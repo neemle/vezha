@@ -16159,3 +16159,224 @@ or not at all; "this run changed nothing" is asserted on the run's own result, n
   final snapshot-drift step cannot run `git` inside a worktree container, `git status` on the host shows no snapshot file changed);
   the whole DB tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh db` 1362 passed (floor 1362). No test was added or removed, so
   `ci/baselines/test-floor.txt` is unchanged.
+
+## VEZHA-178 / VEZHA-181
+
+One work stream, one branch (`run5-identity`). VEZHA-178: the agent's certificate renewal could never succeed (it sent a made-up
+bootstrap token) and legacy NULL-secret servers never gained an identity secret (a comment promised they would, at their next
+renewal). VEZHA-181: `MintCert` stored the new identity secret BEFORE the response was delivered, with no acknowledgement, so a
+lost response locked the agent out until an admin issued a reconnect OTP. Out of scope (owner-only, `stack/`): mTLS enforcement and
+revocation (VEZHA-177).
+
+### The decision (orchestrator) and what was built
+
+* **Authorisation of a renewal** = proof of the agent's CURRENT identity secret, with the Hello's proof and no second scheme:
+  `HMAC-SHA256(secret, "identity_v1|{server_id}|{purpose}|{nonce}|{timestamp}")`, checked by the very function the Hello uses
+  (`check_identity_proof`: constant-time comparison, +-120 s window, an unknown server is checked against a fixed key after the same
+  work as a wrong proof). A renewal is a `MintCert` with **no bootstrap token** and the proof fields set.
+* **Two-phase rotation.** `servers.pending_identity_secret` / `pending_identity_expires_at` (reviewed, idempotent `ALTER TABLE ... ADD
+  COLUMN IF NOT EXISTS` and one partial index in `BUSINESS_SCHEMA_SQL`). One pending secret per server (one column).
+
+  | state of a server | event | next state |
+  |---|---|---|
+  | current S1, no pending | renewal proven with S1 | current S1, pending S2 (live, 24 h); audit `AgentCertRenew` |
+  | current S1, pending S2 live | renewal proven with S1 (a retry after a lost answer, or a concurrent one) | unchanged: the SAME S2 is told again (expiry NOT extended); audit `AgentCertRenew` (`reissued: true`) |
+  | current S1, pending S2 live | `AcknowledgeIdentityRotation` proven with S2, or a Hello signed with S2 | current S2, no pending; S1 is retired; audit `AgentIdentityPromote` (`via`: `ack` / `hello`) |
+  | current S1, pending S2 live | any proof with S1 as an acknowledgement | refused (it proves nothing about S2) |
+  | current S1, pending S2 expired | a renewal | S2 cleared (audit `AgentIdentityExpire`), new pending S3 |
+  | current S1, pending S2 expired | an acknowledgement or Hello with S2 | refused like any wrong proof; S1 still authenticates |
+  | current S1, pending S2 expired | the sweeper (every 10 min, enrollment server) | pending cleared; audit `AgentIdentityExpire` |
+  | current S2, no pending | an acknowledgement proven with S2 again (its answer was lost) | unchanged, answered `promoted: true` (idempotent) |
+  | any | an admin reconnect OTP, then `MintCert` with the token | current = the new secret AT ONCE, pending cleared (the old agent's recovery path, unchanged) |
+* **Proto (additive only, `proto/vezha/v1/enrollment.proto`)**: `MintCertRequest` gets `server_id` (2), `identity_hmac_hex` (3),
+  `identity_nonce_hex` (4), `identity_timestamp` (5); `MintCertResponse` gets `identity_secret_pending` (8) and
+  `identity_pending_expires_at` (9); a new unary rpc `AcknowledgeIdentityRotation` (request: server id and a proof; response:
+  `promoted`). No field number or type was changed. The comment of `Hello` (`agent_control.proto`) that promised a legacy agent a
+  secret "at its next cert renewal" is corrected, as is the one on `servers.identity_secret` in the schema.
+* **Backward compatibility.** A request is a renewal only if `bootstrap_token` is empty AND at least one proof field is set. The
+  request of every deployed agent (a token, nothing else, field 1 only on the wire), an empty request, and a request with a token AND
+  proof fields all take the unchanged enrolment path (answers byte for byte as before: the 12 rows of `enrollment_mint_matrix` are
+  unchanged and the existing wire fixtures are unchanged). A deployed agent keeps working and keeps failing to renew exactly as
+  before until upgraded; it is never locked out because the backend never touches its secret except on its own proven renewal. A new
+  agent against an old backend: the renewal is answered `[0x000C0004]`, the acknowledgement `Unimplemented`; nothing is stored
+  anywhere, the agent backs off 15 minutes.
+* **Agent** (`agent/src/grpc/renewal.rs`, `agent/src/tls/mod.rs`): the renewal builds the proof with the Hello's own signer
+  (`sign_hello_with_secret`), stores the pending secret in `identity.pending` (atomically, BEFORE the certificate files) and leaves
+  `identity.secret` alone, then acknowledges; on success `identity.secret` is replaced by the pending one (atomic rename) and the
+  pending file removed. Every Hello is still signed with the CURRENT secret. At the start of EVERY connection attempt a leftover
+  pending secret is acknowledged first (a no-op when there is none). Credential files (`client.crt`, `client.key`, `ca.crt`,
+  `cert_meta.json`, both identity files) are now written with tmp + fsync + rename, mode 0600 from the first byte (they were
+  `std::fs::write` + a later chmod). A failed renewal is not tried again for 15 minutes (the server counts refused proofs against the
+  caller's address). An agent without an identity secret does NOT invent a token any more: it logs that an administrator's
+  reconnect OTP is the way out.
+
+### Refinements of the decision (each one is a choice the orchestrator did not make)
+
+1. **The pending secret is stored raw, not as a hash.** The orchestrator suggested "hash only". The proof is an HMAC and the Hello
+   with the new secret (a required path) needs the key itself, exactly like `identity_secret`, which has always been raw bytes.
+   The exposure of a database read grows by one secret per server for at most 24 h (OWNER NOTE 1).
+2. **A renewal is authorised by the CURRENT secret only**, never by the pending one: the pending secret proves receipt (the
+   acknowledgement, a Hello), the current one proves identity. An agent that holds an unacknowledged pending secret acknowledges
+   first and renews after.
+3. **Domain separation** by a fixed purpose label in the proof's session slot (`mint_cert_v1`, `mint_ack_v1`), not a new scheme. A
+   Hello whose `session_id` is one of the labels is refused even with a valid proof (a captured renewal proof cannot be played as a
+   Hello). A proof's nonce is remembered in the Hello's `ReplayGuard` (per process, shared across processes only with Redis, the same
+   limit as the Hello): a proof is good once.
+4. **A live pending secret is re-told, not replaced.** One pending secret, a retry after a lost answer and concurrent renewals
+   converge on it, and an agent that keeps retrying cannot keep an unacknowledged secret alive past its 24 h (the expiry is not
+   extended).
+5. **Compare-and-set**: the stage statement requires the current secret the proof was checked against to still be the current one; a
+   promotion or an admin reconnect between the proof and the store makes the renewal fail (no row) with the uniform refusal.
+6. **Legacy NULL-secret servers (the "safer reading", consistent with VEZHA-158).** A renewal for a server without an identity
+   secret is refused like any wrong proof and creates nothing. Reasons: a bare server id is no identity (VEZHA-158: that is why a
+   never-seen secret-less server is already refused at the Hello); the legacy Hello is not an authenticated stream (it carries no
+   proof), so there is nothing to authorise an issue of the FIRST secret on, and issuing one to whoever asks would let a stranger who
+   knows the id take the server over and lock the real agent out. The first secret still comes only from an admin reconnect OTP
+   (unchanged path, `ReconnectWithOtp` then `MintCert` with the token; it now also clears a pending rotation). The false comments
+   are corrected (see above). Consequence: a legacy agent cannot self-heal; it logs the way out.
+7. **Uniform refusal.** Every unauthorised renewal or acknowledgement (unknown server, legacy server, wrong, stale, future, replayed,
+   foreign-purpose, malformed or oversize proof, an owner that may not run agents, a throttled peer) gets ONE answer,
+   `Unauthenticated [0x000C001A]`; the cause is in the server log (server id and a fixed word). An id that is not a UUID is
+   `InvalidArgument [0x000C000C] invalid server_id` as in `ReconnectWithOtp`. A refused proof counts against the peer in the existing
+   enrolment guard (`peer_failure_limit`), and a throttled peer is refused before anything is looked at.
+8. **The acknowledgement is a new rpc, not a field of `MintCertRequest`**, and is idempotent (see the state table): a retried
+   acknowledgement is proven with what is now the current secret.
+9. **Expiry** is lazy (a renewal meets an expired pending secret and clears it, with its audit row) plus a sweeper in the
+   enrollment server (10 min). The expiry condition is also in every statement that accepts a pending secret (`> now()` on the
+   database's clock), so an expired secret authenticates nothing even before it is swept.
+10. **A Hello with a live pending secret** tries it only after the current secret failed (a second MAC). Only a server that has a
+    live pending secret does that second computation (OWNER NOTE 2).
+
+### Tests (spec 701)
+
+Backend, database tier (`grpc_ingress_tests/identity_rotation_tests.rs`, plus two in `grpc_ingress_tests.rs` itself because the
+method-coverage guard reads that file): `a_renewal_by_proof_of_the_current_secret_stages_a_pending_secret_and_keeps_the_old_one_valid`
+(successful renewal), `a_lost_renewal_answer_promotes_nothing_and_the_retry_gets_the_same_pending_secret` (the simulated lost
+response: nothing promoted, the old secret still authenticates, the retry works),
+`an_acknowledged_rotation_retires_the_old_secret_and_the_new_one_authenticates` (acknowledgement promotes, the old secret fails
+afterwards), `the_first_hello_signed_with_the_pending_secret_promotes_it_and_retires_the_old_one`,
+`an_unacknowledged_pending_secret_expires_and_the_old_secret_stays_valid`, `the_sweep_expires_the_expired_pending_secrets_and_only_those`,
+`a_replayed_proof_is_refused_for_a_renewal_and_for_an_acknowledgement`,
+`wrong_secret_wrong_server_cross_server_stale_and_foreign_purpose_proofs_get_one_answer` (wrong secret, wrong server id,
+cross-server, stale, future, a Hello's proof, an acknowledgement's proof, not hex, oversize, no proof; and for acknowledgements the old
+secret, a wrong one, a renewal's proof, an unknown server, stale),
+`a_hello_whose_session_id_is_a_purpose_label_is_refused_even_with_a_valid_proof`,
+`concurrent_renewals_leave_one_pending_secret_and_concurrent_acknowledgements_promote_once` (8 racing renewals, 4 racing
+acknowledgements), `a_legacy_server_without_a_secret_cannot_renew_and_gains_its_first_secret_only_from_a_reconnect_otp`,
+`the_old_request_shape_is_answered_as_before_and_an_enrolment_clears_a_pending_rotation` (backward compatibility),
+`an_owner_that_may_not_run_agents_cannot_renew_or_acknowledge`, `a_peer_that_keeps_sending_bad_proofs_is_throttled_with_the_same_answer`,
+`no_secret_proof_or_nonce_reaches_a_log_line_or_an_audit_row` (the process-wide warning capture of `enrolment_otp_tests`: a scoped
+capture loses events under load, the VEZHA-165 flake class; the audit rows are read from the database), and the snapshot
+`enrollment_mint_renewal_matrix` (`snapshots/grpc/enrollment_mint_renewal_matrix.snap`, 20 rows and a closing audit line, each with the row's state before =>
+after). No test asserts equality or a delta on a process-global counter: the counters (`identity_rotation::counters()`) are only
+checked with `>`.
+Plain tier: `identity_rotation::tests::*` (3: the request classification, the purpose labels, the refusal text and the audit SQL).
+Agent (`grpc::renewal::tests`, 14): the exchange against a model of the backend that can lose the answer of either call AFTER
+applying it (successful renewal; lost mint answer; lost acknowledgement answer; unreachable acknowledgement; a pending secret the
+server forgot; the proof is the Hello scheme with the purpose label, independently recomputed; a legacy agent makes no call; a wrong
+secret; a crash between the secret swap and the pending removal; the atomic write and a leftover temporary file; mode 0600; a pending
+answer never overwrites the current secret; the 15-minute backoff; no secret, proof or nonce in any log line). The property every
+exchange test ends on: the agent's Hello secret is the server's current or pending one (never locked out).
+Wire: four new fixtures (`wire_fixtures/enrol_mint_cert_renewal_request`, `enrol_acknowledge_identity_rotation_request`,
+`enrol_mint_cert_renewal_response`, `enrol_acknowledge_identity_rotation_response`); the old `enrol_mint_cert_*` fixtures are
+unchanged and still pass (an old agent's bytes are what they were).
+
+### Flipped rows and re-recorded snapshots (before / after)
+
+| what | before | after |
+|---|---|---|
+| `PINNED_QUESTIONABLE` entry of VEZHA-178 (`enrollment_mint_matrix / code reading`) | SEVERITY MEDIUM, "certificate renewal can never succeed" | SEVERITY LOW, fixed (the proofs now name `enrollment_mint_renewal_matrix` and `an_acknowledged_rotation_...`); what is left: a legacy server cannot renew, the certificate is checked by nothing (VEZHA-177) |
+| `PINNED_QUESTIONABLE` entry of VEZHA-181 (`code reading (grpc_modes.rs mint_cert)`) | SEVERITY LOW, "a lost response locks the agent out", proof: code reading only | fixed for the renewal, proof: a database test with a simulated lost response; still true for an enrolment mint (token) |
+| `snapshots/grpc/method_inventory.snap` | 4 rpcs x 2 servers | +2 lines: `Enrollment/AcknowledgeIdentityRotation on the enrollment server: InvalidArgument [0x000C000C] invalid server_id` and `... on the ingress server: Unimplemented` (the `MintCert` line is unchanged: an empty request is not a renewal) |
+| `snapshots/grpc/enrollment_mint_matrix.snap` | 12 rows | UNCHANGED (the evidence that the old request shape is answered as before; the row "guessed token: the real server id, a random suffix" is still `Unauthenticated [0x000C0004]`: that old token shape is still refused, a renewal is a different request) |
+| `snapshots/grpc/enrollment_mint_renewal_matrix.snap` | did not exist | new, 20 rows |
+| `grpc_modes/pool_cooldown_tests.rs` source check (`.within_db_bound(` count) | 7 | 9 (the renewal mint and the acknowledgement are bounded like the other enrolment calls) |
+| the struct literals of `MintCertRequest` / `MintCertResponse` in the tests, `mock-agent` and the agent | field 1 only | `..Default::default()` added (43 sites, mechanical) |
+| swagger / route inventory | | not affected: no HTTP route or schema changed (the plain tier's inventory tests pass unchanged, no snapshot of them moved) |
+
+### Planted failures (each killed by the named tests, then reverted; `.claude/r5id-mut.sh`, `.claude/r5id-amut.sh`, untracked)
+
+Backend (database tier; each run `cargo test -p vezha-backend -- --ignored --test-threads 4 <filters>`; the 14 results are in the
+order of the script; the sed expression of each is in `.claude/r5id-mut.sh`):
+
+| # | planted failure | killed by |
+|---|---|---|
+| P1 | the replay memory of a renewal / acknowledgement proof is skipped | `a_replayed_proof_is_refused_for_a_renewal_and_for_an_acknowledgement` |
+| P2 | a server without a secret (or an unknown one) needs no proof | `a_legacy_server_without_a_secret_cannot_renew_and_gains_its_first_secret_only_from_a_reconnect_otp` |
+| P3 | the stage statement stores the new secret as CURRENT at once (the old single-phase behaviour, VEZHA-181) | `a_lost_renewal_answer_promotes_nothing_and_the_retry_gets_the_same_pending_secret`, `a_renewal_by_proof_of_the_current_secret_stages_a_pending_secret_and_keeps_the_old_one_valid` |
+| P4 | a Hello signed with the pending secret is refused (never promotes) | `the_first_hello_signed_with_the_pending_secret_promotes_it_and_retires_the_old_one` |
+| P5 | the pending secret's expiry is ignored in the Hello query AND in the promotion and the lookup | `an_unacknowledged_pending_secret_expires_and_the_old_secret_stays_valid` (a mutation of ONE of the layers survives on purpose: the expiry condition is in three places, a planted single one is covered by the others) |
+| P6 | the purpose labels are not reserved (a Hello with `session_id` = a label is admitted) | `a_hello_whose_session_id_is_a_purpose_label_is_refused_even_with_a_valid_proof` |
+| P7 | a retry (or a concurrent renewal) gets a NEW pending secret instead of the live one | `a_lost_renewal_answer_promotes_nothing_and_the_retry_gets_the_same_pending_secret`, `concurrent_renewals_leave_one_pending_secret_and_concurrent_acknowledgements_promote_once` |
+| P8 | an empty request is classified as a renewal (the old request shape answered differently) | `enrollment_mint_matrix` (the old snapshot), `the_old_request_shape_is_answered_as_before_and_an_enrolment_clears_a_pending_rotation` |
+| P9 | the pending secret is written into the audit row's metadata | `no_secret_proof_or_nonce_reaches_a_log_line_or_an_audit_row` |
+| P10 | an enrolment mint (admin reconnect OTP) leaves the pending secret in place | `the_old_request_shape_is_answered_as_before_and_an_enrolment_clears_a_pending_rotation` |
+| P11 | the acknowledgement is not idempotent (a retried one is refused) | `enrollment_mint_renewal_matrix` (the row "the same acknowledgement retried") |
+| P12 | the owner gate is skipped | `an_owner_that_may_not_run_agents_cannot_renew_or_acknowledge` |
+| P13 | a refused proof is not counted against the peer | `a_peer_that_keeps_sending_bad_proofs_is_throttled_with_the_same_answer` |
+| P14 | the promotion never matches (the acknowledgement and the Hello cannot promote) | `an_acknowledged_rotation_retires_the_old_secret_and_the_new_one_authenticates`, `concurrent_renewals_leave_one_pending_secret_and_concurrent_acknowledgements_promote_once` |
+
+Agent (`cargo test grpc::renewal`, `.claude/r5id-amut.sh`):
+
+| # | planted failure | killed by (among others) |
+|---|---|---|
+| A1 | the agent sends a made-up bootstrap token again (VEZHA-178) | `the_proof_is_the_hello_scheme_with_a_purpose_label_and_a_fresh_nonce_every_time`, `a_lost_mint_answer_changes_nothing_and_the_retry_converges` (7 tests) |
+| A2 | the pending secret is promoted locally BEFORE the server answers | `an_acknowledgement_that_cannot_reach_the_server_keeps_the_pending_secret_for_the_retry`, `a_lost_acknowledgement_is_resolved_by_the_next_attempt_and_never_locks_the_agent_out` (3) |
+| A3 | a pending answer overwrites the current secret | `a_renewal_answer_never_overwrites_the_current_secret_and_an_enrolment_answer_clears_a_pending_one` (6) |
+| A4 | the pending secret is dropped on any error, not only `Unauthenticated` | `an_acknowledgement_that_cannot_reach_the_server_keeps_the_pending_secret_for_the_retry` (3) |
+| A5 | the credential write is not atomic (`std::fs::write`) | `an_atomic_write_leaves_the_old_content_until_the_rename_and_ignores_a_leftover_temporary_file`, `the_secret_files_are_private_from_the_first_byte` (2) |
+| A6 | no backoff after a failed renewal | `a_failed_renewal_is_not_tried_again_for_fifteen_minutes` (1) |
+| A7 | an agent without an identity secret calls `MintCert` anyway | `an_agent_with_no_identity_secret_does_not_invent_a_token_and_writes_nothing` |
+| A8 | the pending secret is logged | `no_secret_proof_or_nonce_reaches_a_log_line_on_any_path` |
+
+(The agent's log test first used a capture scoped to the thread and was flaky under load for the reason the backend note above
+describes (it lost its events in two of the first eight planted runs); it now uses a process-wide capture. The numbers above are
+from the second, complete run of all eight planted failures after that change; 5 plain runs and the gate run were green.)
+
+### Gates
+
+Container `vezha165-live:1`, Postgres `scripts/ci/start-postgres.sh -c max_connections=100`.
+
+* `cargo fmt --all --check` (backend): clean. Agent `scripts/ci/fmt-gate.sh agent`: nothing new relative to its baseline (the agent is not
+  formatted as a whole; the new files `renewal.rs`, `renewal/tests.rs`, `tls/mod.rs` and the hunks added to `client.rs` are formatted).
+* `scripts/ci/clippy-gate.sh backend`: 148 warnings in 24 groups, "nothing new relative to the baseline" (committed baseline 171 / 26;
+  see OWNER NOTE 8 for the difference with the 147 / 23 measured on main). `scripts/ci/clippy-gate.sh agent`: 27 in 21 groups, OK
+  (the 28 / 22 of the committed baseline; one group improved).
+* `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 1982 passed (was 1979: +3, `identity_rotation::tests`). `... db` (the whole DB tier,
+  `FLOOR_SLACK=25`, 571 s): 1378 passed, 0 failed (was 1362: +16 = 14 in `identity_rotation_tests` + `enrollment_mint_renewal_matrix` +
+  `an_acknowledged_rotation_retires_...`). `scripts/ci/agent-tests.sh`: 161 passed (was 147: +14). The final snapshot-drift step
+  of `backend-tests.sh` cannot run `git` inside a worktree container (as in the earlier runs); `git status` on the host shows the
+  snapshot changes are exactly the two listed above.
+  `ci/baselines/test-floor.txt` is set to the measured counts: `plain 1982`, `db 1378`, `agent 161`.
+* Flake runs of the new tests: 12 consecutive runs of `identity_rotation_tests`, `enrollment_mint_renewal_matrix`,
+  `an_acknowledged_rotation_...` and `method_inventory` with `--test-threads 8`: 12 of 12 green (17 tests each); 5 consecutive runs
+  of the agent tests: green.
+* Proto compile on both sides: the backend (`build.rs`) and the agent (`build.rs`) both compile the extended
+  `proto/vezha/v1/enrollment.proto`; `wire_compat` (11 tests, DB tier included, fixtures recorded with
+  `VEZHA_WIRE_FIXTURES_RECORD=1` once for the four new ones) passes.
+
+### Owner notes (nothing was filed as a ticket)
+
+1. **Pending secrets are stored raw** (see refinement 1). Both identity secrets are readable by whoever can read `servers`;
+   encrypting them at rest (a key outside the database) would be the owner's decision and is a change of the proof scheme's
+   key handling, not of this work.
+2. **Timing**: a Hello that fails the current-secret check does a second MAC only for a server that has a live pending secret, so a
+   caller who knows a server id can tell, by timing, that a rotation is pending for it (it learns nothing else). Closing it means a
+   second MAC on every Hello for every server, which changes the pinned work counts of `hello_refusal_tests` (`macs == 1`); not done.
+3. **Counters**: the rotation counters are process-global atomics in the enrollment and ingress processes, neither of which exposes
+   `/metrics` (the registry lives in the business API). They are read by tests and the events are logged (server id only). Exporting
+   them means plumbing a registry into those two modes.
+4. **An enrolment mint (a token from a join or an admin reconnect OTP) is still single-phase**: a lost answer there still needs a new
+   OTP. Making it two-phase needs the agent to prove something it does not yet have (a first secret), so only the renewal is.
+5. **A legacy agent (no identity secret) cannot self-heal.** It logs that it needs an administrator's reconnect OTP. VEZHA-158 slice B
+   (reject every NULL-secret hello) stays owner-gated.
+6. **mTLS, certificate checking and revocation (VEZHA-177)** are still not there: after this change the renewed certificate is
+   valid for 30 more days and checked by nothing, like the first one.
+7. **The replay memory of renewal and acknowledgement proofs is per process** (the enrollment process; shared only with Redis).
+   Two enrollment replicas without Redis can each accept a captured proof once inside the 120 s window, the same limit the Hello has.
+8. **Clippy**: the gate counts 148 warnings in 24 groups against the 147 / 23 the orchestrator measured on main; none of the 148 is in a
+   file or a line this change added (checked by listing the warnings of every touched file), the gate itself passes against its
+   committed baseline. The difference is not explained (OWNER to look if it matters).
+9. The mutation of a MAC comparison to a non-constant-time one is not planted: the comparison is `check_identity_proof`'s, the Hello's
+   own, and its constant-time property is pinned by the Hello's structural guard in `hello_refusal_tests` (the call count of
+   `identity_compare` per branch).
