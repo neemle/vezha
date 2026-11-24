@@ -38,7 +38,16 @@
 //! against the rules that name it, so the window of any other metric was computed and thrown
 //! away. What it buys is memory and cap pressure: a message of 30 metrics, of which three are
 //! alerted on, now creates and maintains three series, and an agent that sends thousands of
-//! unreferenced metrics or label sets costs nothing here.
+//! UNREFERENCED metrics, or label sets of an unreferenced metric, costs nothing here.
+//!
+//! What is NOT free: the label sets of a REFERENCED metric. The window is keyed by
+//! `(server, metric_key, labels_hash)`, and the evaluator hashes ALL the labels of a sample, not
+//! only the ones a rule's dimension filter looks at, so an agent that invents label values for a
+//! metric some rule names makes one series per distinct label set (decisions are unaffected: a
+//! rule with a dimension filter just ignores the series it does not match, but the series was
+//! windowed first). That flood is bounded by the per-server quota and the cluster cap below, not
+//! prevented. (Windowing only the label sets a rule's filter can match would close it; it is a
+//! follow-up, see TESTING.md `## VEZHA-21 integration`.)
 //!
 //! A metric that BECOMES referenced (a rule is created or edited; the rule cache lasts 30 s at
 //! most and is dropped at once by the writers of this process) starts cold: its series is created
@@ -76,19 +85,34 @@
 //!   the cost to others is that THEIR new series are refused until idle ones expire.) Before
 //!   refusing, idle series are reclaimed (a sweep, at most once per [`CAP_SWEEP_INTERVAL_MS`],
 //!   so a flood cannot make every push scan the shard).
-//! * the refusals are visible in ONE place: a `warn` log line from the shard, at most once per
-//!   minute per cluster, with the structured fields `cluster_id`, `refused_total` (since the
-//!   process started) and `max_series`. There is NO scrape metric: the auxiliary modes serve an
-//!   empty `/metrics` (`metrics_empty`), so the counter cannot be scraped; it can be alerted on
-//!   from the log.
+//! * the per-SERVER quota ([`server_quota`]: a quarter of the cap, 5 000 series at the default) is
+//!   what keeps ONE server from taking the whole cap: a server at its quota has its NEW series
+//!   refused (counted, logged with its `server_id`) while every other server's new series are
+//!   still admitted and every established series, its own too, goes on. The quota is freed
+//!   as the server's series expire or are swept. Residual: ONE server can still fill its own
+//!   quota with invented label sets, and four such servers fill the cluster cap; a legitimate
+//!   server that really has more than a quarter of the cap in referenced series is refused
+//!   beyond that (none of the agent's real metrics comes near: a few hundred at most).
+//! * the refusals are visible in ONE place: `warn` log lines from the shard, each at most once
+//!   per minute per cluster and per reason (the cap of the cluster, the quota of a server), with
+//!   the structured fields `cluster_id`, `server_id` (the server whose series was refused),
+//!   `refused_total` (since the process started) and `max_series`, or `quota_refused_total` and
+//!   `max_series_per_server`. There is NO scrape metric: the auxiliary modes serve an empty
+//!   `/metrics` (`metrics_empty`), so the counters cannot be scraped; they can be alerted on from
+//!   the log.
 //! * memory is an ESTIMATE, not a measurement: a series is its three map entries (the keys are
 //!   `String`s, the labels hash is 16 hex characters), a `Series` of about 100 bytes, a ring of
-//!   `window_size` `f64` (80 bytes) and the session id (36 bytes) plus allocator and hash table
-//!   overhead: about 350 to 450 bytes. At the cap that is about 8 MB per cluster, and the cap is
-//!   PER CLUSTER, so the worst case is `clusters x 8 MB` (100 clusters, all flooded: 800 MB).
-//!   The shard map itself never shrinks: a cluster that stops reporting leaves an empty shard
-//!   (about 150 bytes) behind until the process restarts. Both are accepted; nothing here
-//!   removes a shard because a push could be holding it.
+//!   `window_size` `f64` (80 bytes) and the session id, plus allocator and hash table overhead.
+//!   With the 36-byte session id of the real agent (a UUID) that is about 350 to 450 bytes. The
+//!   session id is the one variable part: the ingress accepts one of up to
+//!   `MAX_SESSION_ID_BYTES` (256) bytes and the series keeps a copy, so up to about 220 bytes more
+//!   per series: 570 to 670 bytes. At the cap that is about 7 to 9 MB per cluster with real
+//!   agents and up to about 13 MB with 256-byte session ids, and the cap is PER CLUSTER, so the
+//!   worst case is `clusters x 13 MB` (100 clusters, all flooded: 1.3 GB; with real session ids
+//!   about 0.9 GB). The shard map itself never shrinks: a cluster that stops reporting leaves an
+//!   empty shard (about 150 bytes) behind until the process restarts. Both are accepted; nothing
+//!   here removes a shard because a push could be holding it. A process-wide cap is a follow-up
+//!   (TESTING.md `## VEZHA-21 integration`).
 //!
 //! # One evaluator only
 //!
@@ -121,8 +145,15 @@
 //!
 //! 1. The Redis sum was written as `{sum:.17}` and the ring as JSON, so a sum below about 0.1
 //!    lost digits below the 17th decimal and a ring value could come back one ulp off. The memory
-//!    window keeps the exact `f64`. The averages differ by at most about 1e-17 for such small
-//!    values; `a_sum_below_a_tenth_is_more_exact_than_the_redis_text_form` pins it. The
+//!    window keeps the exact `f64`. For such small values the averages differ by at most about
+//!    1e-17 in absolute terms (`a_sum_below_a_tenth_is_more_exact_than_the_redis_text_form` pins
+//!    it); that bound is for SMALL values only. For LARGE values the difference is relative, not
+//!    absolute: the old window read its ring back from JSON with `serde_json`'s default float
+//!    parser, which is not correctly rounded (a stored value could come back one ulp off, and the
+//!    running sum then drifts by ulps of the large value), and QA measured a relative difference
+//!    up to 8.7e-14 over twelve decades of range (and the asserted bound is 1e-9). The memory
+//!    window is the more exact one (it is bit identical to an independent model of the specified
+//!    arithmetic); the difference is far below anything a threshold comparison can see. The
 //!    differential tests use two kinds of value that both windows hold exactly: multiples of
 //!    1/1024, and decimal values of one sign with a magnitude of at least 0.1 (17 decimals are
 //!    then at least 17 significant digits, which round-trips an `f64`).
@@ -136,7 +167,6 @@
 //!    SERVER's clock at millisecond resolution, the memory window by the evaluator's; they agree
 //!    to within the latency of the three Redis commands (not measured).
 
-use crate::alert_eval::AbortOnDrop;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -155,6 +185,16 @@ pub(crate) const RETENTION_MS: i64 = RETENTION_SECS * 1000;
 
 /// The hard memory cap of one cluster shard: the most series it holds.
 pub(crate) const MAX_SERIES_PER_CLUSTER: usize = 20_000;
+
+/// The share of the cluster cap ONE server may hold: `max_series / SERVER_QUOTA_DIVISOR`. A flood
+/// from one agent (it can invent label sets of a referenced metric) fills its own quota and no
+/// more, so it cannot take the whole cap and starve the new series of the other servers.
+pub(crate) const SERVER_QUOTA_DIVISOR: usize = 4;
+
+/// The most series one server may hold in a shard whose cap is `max_series` (at least one).
+pub(crate) fn server_quota(max_series: usize) -> usize {
+    (max_series / SERVER_QUOTA_DIVISOR).max(1)
+}
 
 /// The most samples one series may be asked to hold (a bound on a caller's `window_size`).
 pub(crate) const MAX_WINDOW_SAMPLES: usize = 1024;
@@ -280,38 +320,77 @@ impl Series {
 /// `&str` allocates nothing.
 type SeriesMap = HashMap<Uuid, HashMap<String, HashMap<String, Series>>>;
 
+/// Why a new series was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The shard holds `max_series` series.
+    ClusterCap,
+    /// The server holds its quota of series ([`server_quota`]).
+    ServerQuota,
+}
+
+/// Gives back `n` series of `server` to its quota.
+fn release(per_server: &mut HashMap<Uuid, usize>, server: Uuid, n: usize) {
+    if let Some(held) = per_server.get_mut(&server) {
+        *held = held.saturating_sub(n);
+        if *held == 0 {
+            per_server.remove(&server);
+        }
+    }
+}
+
 /// The windows of ONE cluster.
 struct Shard {
     series: SeriesMap,
     series_count: usize,
+    /// How many series each server holds (the quota counter): raised when a series is added,
+    /// lowered when one is removed or swept; a server that holds none has no entry.
+    per_server: HashMap<Uuid, usize>,
     max_series: usize,
+    max_per_server: usize,
     last_sweep_ms: i64,
+    /// Every refused sample, whatever the reason.
     refused_total: u64,
-    last_refusal_log_ms: Option<i64>,
+    /// The refused samples whose server was at its quota (a part of `refused_total`).
+    quota_refused_total: u64,
+    last_cap_log_ms: Option<i64>,
+    last_quota_log_ms: Option<i64>,
 }
 
 impl Shard {
-    fn new(max_series: usize, now_ms: i64) -> Self {
+    fn new(max_series: usize, max_per_server: usize, now_ms: i64) -> Self {
+        let max_series = max_series.max(1);
         Shard {
             series: HashMap::new(),
             series_count: 0,
-            max_series: max_series.max(1),
+            per_server: HashMap::new(),
+            max_series,
+            max_per_server: max_per_server.max(1),
             last_sweep_ms: now_ms,
             refused_total: 0,
-            last_refusal_log_ms: None,
+            quota_refused_total: 0,
+            last_cap_log_ms: None,
+            last_quota_log_ms: None,
         }
     }
 
-    /// Drops the series idle for the retention; returns how many.
+    /// Drops the series idle for the retention; returns how many. The quota counters of the
+    /// servers go down with them.
     fn sweep(&mut self, now_ms: i64) -> usize {
+        let Shard {
+            series, per_server, ..
+        } = self;
         let mut dropped = 0;
-        self.series.retain(|_, by_metric| {
+        series.retain(|server, by_metric| {
+            let mut gone = 0;
             by_metric.retain(|_, by_dim| {
                 let before = by_dim.len();
                 by_dim.retain(|_, s| !is_expired(s.last_ms, now_ms));
-                dropped += before - by_dim.len();
+                gone += before - by_dim.len();
                 !by_dim.is_empty()
             });
+            release(per_server, *server, gone);
+            dropped += gone;
             !by_metric.is_empty()
         });
         self.series_count -= dropped;
@@ -319,32 +398,64 @@ impl Shard {
         dropped
     }
 
-    /// Whether a NEW series may be added now. Below the cap: yes. At the cap the idle series are
-    /// reclaimed first (a sweep, at most once per [`CAP_SWEEP_INTERVAL_MS`]); when that frees no
-    /// room the series is REFUSED: counted, and logged at most once a minute. An established
-    /// series is never evicted.
-    fn admit(&mut self, now_ms: i64, cluster_id: Uuid) -> bool {
-        if self.series_count < self.max_series {
-            return true;
+    /// Why a new series of `server_id` cannot be added now, or `None` when it can. The cap of the
+    /// cluster comes first: it is the larger bound and the one that needs the operator.
+    fn refusal_for(&self, server_id: Uuid) -> Option<Refusal> {
+        if self.series_count >= self.max_series {
+            Some(Refusal::ClusterCap)
+        } else if self.per_server.get(&server_id).copied().unwrap_or(0) >= self.max_per_server {
+            Some(Refusal::ServerQuota)
+        } else {
+            None
         }
+    }
+
+    /// Whether a NEW series of `server_id` may be added now. Below the cap of the cluster and the
+    /// quota of the server: yes. Otherwise the idle series are reclaimed first (a sweep, at most
+    /// once per [`CAP_SWEEP_INTERVAL_MS`]); when that frees no room the series is REFUSED: counted,
+    /// and logged at most once a minute per reason. An established series is never evicted.
+    fn admit(&mut self, now_ms: i64, cluster_id: Uuid, server_id: Uuid) -> bool {
+        let Some(mut refusal) = self.refusal_for(server_id) else {
+            return true;
+        };
         if now_ms.saturating_sub(self.last_sweep_ms) >= CAP_SWEEP_INTERVAL_MS {
             self.sweep(now_ms);
-            if self.series_count < self.max_series {
-                return true;
+            match self.refusal_for(server_id) {
+                None => return true,
+                Some(still) => refusal = still,
             }
         }
         self.refused_total += 1;
-        let due = self
-            .last_refusal_log_ms
-            .is_none_or(|at| now_ms.saturating_sub(at) >= REFUSAL_LOG_INTERVAL_MS);
-        if due {
-            self.last_refusal_log_ms = Some(now_ms);
-            warn!(
-                %cluster_id,
-                refused_total = self.refused_total,
-                max_series = self.max_series,
-                "alert window: the series cap of the cluster is reached, new series are refused (the established ones are kept; a refused series is not windowed, so the rules on it evaluate nothing until idle series expire)"
-            );
+        let log_due = |last: Option<i64>| {
+            last.is_none_or(|at| now_ms.saturating_sub(at) >= REFUSAL_LOG_INTERVAL_MS)
+        };
+        match refusal {
+            Refusal::ClusterCap => {
+                if log_due(self.last_cap_log_ms) {
+                    self.last_cap_log_ms = Some(now_ms);
+                    warn!(
+                        %cluster_id,
+                        %server_id,
+                        refused_total = self.refused_total,
+                        max_series = self.max_series,
+                        "alert window: the series cap of the cluster is reached, new series are refused (the established ones are kept; a refused series is not windowed, so the rules on it evaluate nothing until idle series expire; server_id is the server whose series was refused first in this minute)"
+                    );
+                }
+            }
+            Refusal::ServerQuota => {
+                self.quota_refused_total += 1;
+                if log_due(self.last_quota_log_ms) {
+                    self.last_quota_log_ms = Some(now_ms);
+                    warn!(
+                        %cluster_id,
+                        %server_id,
+                        refused_total = self.refused_total,
+                        quota_refused_total = self.quota_refused_total,
+                        max_series_per_server = self.max_per_server,
+                        "alert window: a server holds its series quota, its new series are refused (its established ones are kept, other servers are not affected; one agent is sending more distinct label sets of the metrics some rule names than its quota)"
+                    );
+                }
+            }
         }
         false
     }
@@ -370,7 +481,7 @@ impl Shard {
         if !alive {
             // an expired one is dropped (the Redis key had vanished), a missing one is new
             self.remove(key);
-            if !self.admit(now_ms, cluster_id) {
+            if !self.admit(now_ms, cluster_id, key.server_id) {
                 return None;
             }
             self.series
@@ -380,6 +491,7 @@ impl Shard {
                 .or_default()
                 .insert(key.dim_hash.to_owned(), Series::fresh(window_size));
             self.series_count += 1;
+            *self.per_server.entry(key.server_id).or_insert(0) += 1;
         }
         let series = self
             .series
@@ -398,6 +510,7 @@ impl Shard {
             if let Some(by_dim) = by_metric.get_mut(key.metric_key) {
                 if by_dim.remove(key.dim_hash).is_some() {
                     self.series_count -= 1;
+                    release(&mut self.per_server, key.server_id, 1);
                 }
                 if by_dim.is_empty() {
                     by_metric.remove(key.metric_key);
@@ -448,6 +561,7 @@ pub(crate) struct ClusterWindows {
     shards: RwLock<HashMap<Uuid, Arc<Mutex<Shard>>>>,
     clock: Clock,
     max_series: usize,
+    max_per_server: usize,
 }
 
 impl Default for ClusterWindows {
@@ -458,14 +572,31 @@ impl Default for ClusterWindows {
 
 impl ClusterWindows {
     pub(crate) fn new() -> Self {
-        Self::with_clock_and_cap(monotonic_clock(), MAX_SERIES_PER_CLUSTER)
+        Self::with_clock_cap_and_quota(
+            monotonic_clock(),
+            MAX_SERIES_PER_CLUSTER,
+            server_quota(MAX_SERIES_PER_CLUSTER),
+        )
     }
 
+    /// The cap of a cluster is `max_series`; the quota of a server is [`server_quota`] of it.
+    #[cfg(test)]
     pub(crate) fn with_clock_and_cap(clock: Clock, max_series: usize) -> Self {
+        Self::with_clock_cap_and_quota(clock, max_series, server_quota(max_series))
+    }
+
+    /// As [`Self::with_clock_and_cap`] with an explicit per-server quota (tests that need the cap
+    /// and the quota to bind apart from each other).
+    pub(crate) fn with_clock_cap_and_quota(
+        clock: Clock,
+        max_series: usize,
+        max_per_server: usize,
+    ) -> Self {
         ClusterWindows {
             shards: RwLock::new(HashMap::new()),
             clock,
             max_series,
+            max_per_server,
         }
     }
 
@@ -483,7 +614,13 @@ impl ClusterWindows {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(cluster_id)
-            .or_insert_with(|| Arc::new(Mutex::new(Shard::new(self.max_series, now))))
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(Shard::new(
+                    self.max_series,
+                    self.max_per_server,
+                    now,
+                )))
+            })
             .clone()
     }
 
@@ -560,6 +697,50 @@ impl ClusterWindows {
             .map_or(0, |m| m.values().map(HashMap::len).sum())
     }
 
+    /// The refused samples of one cluster whose server was at its quota (a part of `refused`).
+    #[cfg(test)]
+    pub(crate) fn quota_refused(&self, cluster_id: Uuid) -> u64 {
+        let shard = self.shard(cluster_id);
+        let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+        shard.quota_refused_total
+    }
+
+    /// Checks that every counter of every shard agrees with the maps: the series count, and the
+    /// quota counter of each server against the series it really holds (and no counter of a
+    /// server that holds none). Panics when they do not.
+    #[cfg(test)]
+    pub(crate) fn assert_consistent(&self) {
+        let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
+        for (cluster, shard) in shards.iter() {
+            let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut total = 0;
+            for (server, by_metric) in &shard.series {
+                let held: usize = by_metric.values().map(HashMap::len).sum();
+                assert!(
+                    held > 0,
+                    "cluster {cluster}: an empty server entry {server}"
+                );
+                assert_eq!(
+                    shard.per_server.get(server).copied(),
+                    Some(held),
+                    "cluster {cluster}: the quota counter of server {server}"
+                );
+                assert!(
+                    held <= shard.max_per_server,
+                    "cluster {cluster}: server {server} holds {held}, over its quota"
+                );
+                total += held;
+            }
+            assert_eq!(
+                shard.per_server.len(),
+                shard.series.len(),
+                "cluster {cluster}: a quota counter for a server that holds nothing"
+            );
+            assert_eq!(shard.series_count, total, "cluster {cluster}: series_count");
+            assert!(total <= shard.max_series, "cluster {cluster}: over the cap");
+        }
+    }
+
     /// The values a series holds, oldest first; empty when it has none.
     #[cfg(test)]
     pub(crate) fn samples_of(&self, cluster_id: Uuid, key: &SeriesRef<'_>) -> Vec<f64> {
@@ -628,6 +809,17 @@ const PEER_ALIVE_MS: i64 = 30_000;
 
 /// How often the "another evaluator" error is repeated while the peer keeps beating, in ms.
 const PEER_LOG_INTERVAL_MS: i64 = 60_000;
+
+/// Aborts its task when dropped, so a background task ends with the evaluator (the presence beat
+/// here, the rule-change watcher of `alert_eval`). It lives in this module, which `alert_eval`
+/// imports, so that the dependency between the two goes one way only.
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Tracks the beats of other evaluators (pure: the caller supplies the time).
 pub(crate) struct PresenceTracker {

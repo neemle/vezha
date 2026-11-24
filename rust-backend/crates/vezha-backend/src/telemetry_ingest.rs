@@ -89,8 +89,10 @@ pub(crate) const MAX_METRICS_PER_SAMPLE: usize = 10_000;
 /// sends (a VNC JPEG frame, terminal output chunks), see the note in TESTING.md.
 pub(crate) const NATS_METRICS_BUDGET_BYTES: usize = 900_000;
 
-/// The longest session id in bytes (the agent sends a UUID); it is part of the NATS message and of
-/// the evaluator's Redis keys. A frame with a longer one is dropped whole.
+/// The longest session id in bytes (the agent sends a UUID); it is part of the NATS message, and the
+/// evaluator keeps a copy of it in the in-memory window of every series it windows
+/// (`alert_window`: up to this many bytes per series, which is the largest part of the per-series
+/// memory when it is long). A frame with a longer one is dropped whole.
 pub(crate) const MAX_SESSION_ID_BYTES: usize = 256;
 
 /// The most entries of each list of a sample (process groups, process entries, services,
@@ -101,8 +103,9 @@ pub(crate) const MAX_LIST_ENTRIES: usize = 5_000;
 /// The most metrics of ONE process group (the agent sends under ten).
 pub(crate) const MAX_METRICS_PER_GROUP: usize = 100;
 
-/// The longest metric key in bytes. A key becomes the key of an evaluator window in Redis and a
-/// row of `metric_samples`; the longest the agent sends is about 40.
+/// The longest metric key in bytes. A key becomes a row of `metric_samples` and, when a rule names
+/// it, the key of an evaluator window in memory (`alert_window`); the longest the agent sends is
+/// about 40.
 pub(crate) const MAX_METRIC_KEY_BYTES: usize = 256;
 
 /// The most labels of one metric or process group (the agent sends at most seven: the

@@ -177,14 +177,18 @@ async fn differential_at_the_memory_cap_new_series_are_refused_and_the_establish
  {
     // cap 5, eight series. The memory window REFUSES a series that is new (or expired and
     // returning) while 5 live ones exist: it answers `None`, counts it, and keeps every
-    // established series untouched. The model mirrors that on the Redis side by not sending the
-    // refused sample at all (the old window has no notion of a cap); everything the two windows
-    // both hold must answer alike, and the counter must match the model.
+    // established series untouched. The same for a server that holds its QUOTA of 2 (three
+    // servers of eight series, so the quota and the cap both bind). The model mirrors that on the
+    // Redis side by not sending the refused sample at all (the old window has no notion of a cap
+    // or a quota); everything the two windows both hold must answer alike, and the counters must
+    // match the model.
     const CAP: usize = 5;
+    const QUOTA: usize = 2;
     let mut refusals_total = 0u64;
+    let mut quota_refusals_seen = false;
     let mut seen_established_after_refusal = false;
     for seed in 1..=60u64 {
-        let mut both = Both::with_cap(CAP).await;
+        let mut both = Both::with_cap_and_quota(CAP, QUOTA).await;
         let mut rng = Rng(seed.wrapping_mul(0xE703_7ED1_A0B4_28DB) | 1);
         let mut streams: Vec<Vec<_>> = (0..8).map(|_| stream(&mut rng, 30, false)).collect();
         let mut live: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
@@ -198,8 +202,11 @@ async fn differential_at_the_memory_cap_new_series_are_refused_and_the_establish
             let now = both.now();
             // a series idle for MORE than the retention is gone (strict, as the Redis key)
             live.retain(|_, last| now - *last <= both.retention_ms);
-            if !live.contains_key(&idx) && live.len() >= CAP {
-                // the cap refuses it: nothing is stored on either side
+            let server = Both::server(idx);
+            let of_server = live.keys().filter(|i| Both::server(**i) == server).count();
+            if !live.contains_key(&idx) && (live.len() >= CAP || of_server >= QUOTA) {
+                quota_refusals_seen |= live.len() < CAP && of_server >= QUOTA;
+                // the cap or the quota refuses it: nothing is stored on either side
                 let answer = both.fresh_push(idx, step.value, WINDOW, &step.session, step.seq);
                 assert_eq!(
                     answer, None,
@@ -216,6 +223,7 @@ async fn differential_at_the_memory_cap_new_series_are_refused_and_the_establish
             assert!(count <= CAP, "round {round}: {count} series, cap {CAP}");
             assert_eq!(count, live.len(), "round {round}");
             assert_eq!(counted, refused, "round {round}");
+            both.windows.assert_consistent();
         }
         refusals_total += refused;
     }
@@ -223,6 +231,7 @@ async fn differential_at_the_memory_cap_new_series_are_refused_and_the_establish
         refusals_total > 100,
         "the scenario really refuses ({refusals_total})"
     );
+    assert!(quota_refusals_seen, "the quota refused below the cap too");
     assert!(seen_established_after_refusal);
 }
 
@@ -467,6 +476,43 @@ fn a_flood_at_the_cap_does_not_sweep_the_shard_on_every_push() {
 }
 
 #[test]
+fn the_cap_sweep_is_due_at_exactly_its_interval_not_a_millisecond_before() {
+    // pins CAP_SWEEP_INTERVAL_MS: the sweep that makes room at the cap runs when the last sweep
+    // is at least this old (`>=`)
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 10);
+    let c = Uuid::from_u128(1);
+    let t0 = t.load(Ordering::SeqCst);
+    for series in 1..=10u128 {
+        put(&w, c, series, 5.0, "s", 1);
+    }
+    // 599 999 ms on: the push of series 3 sweeps the shard (the last sweep was 30 s or more ago),
+    // finds nothing expired and keeps series 3 alive; the sweep clock is now t1
+    let t1 = t0 + RETENTION_MS - 1;
+    t.store(t1, Ordering::SeqCst);
+    put(&w, c, 3, 5.0, "s", 2);
+    // the other nine are idle more than the retention from t0 + 600 001 on. 999 ms after t1 the
+    // cap sweep is NOT due: the new series is refused although nine series are expired
+    t.store(t1 + CAP_SWEEP_INTERVAL_MS - 1, Ordering::SeqCst);
+    assert_eq!(put(&w, c, 11, 5.0, "s", 1), None);
+    assert_eq!(
+        w.cluster_stats(c),
+        (10, 1),
+        "no sweep one millisecond early"
+    );
+    // exactly one interval after the last sweep it is due: the nine are reclaimed, the new series
+    // is admitted
+    t.store(t1 + CAP_SWEEP_INTERVAL_MS, Ordering::SeqCst);
+    assert_eq!(
+        put(&w, c, 11, 5.0, "s", 1),
+        None,
+        "warming up, but admitted"
+    );
+    assert_eq!(w.cluster_stats(c), (2, 1), "series 3 and the new one");
+    w.assert_consistent();
+}
+
+#[test]
 fn a_shard_never_grows_past_its_cap_and_other_clusters_are_not_touched() {
     let (clk, t) = clock();
     let w = ClusterWindows::with_clock_and_cap(clk, 100);
@@ -495,32 +541,64 @@ fn a_shard_never_grows_past_its_cap_and_other_clusters_are_not_touched() {
 // F1: a flood from one server must not cost the others their windows
 // ---------------------------------------------------------------------------------------------
 
+/// One sample of the metric `metric` of `server` with the label set `dim`.
+fn put_series(
+    windows: &ClusterWindows,
+    cluster: Uuid,
+    server: u128,
+    metric: &str,
+    dim: &str,
+    seq: u64,
+) -> Option<f64> {
+    windows.push(
+        cluster,
+        &SeriesRef {
+            server_id: Uuid::from_u128(server),
+            metric_key: metric,
+            dim_hash: dim,
+        },
+        &Sample {
+            value: 1.0,
+            session_id: "s",
+            seq,
+        },
+        WINDOW,
+    )
+}
+
 #[test]
-fn a_flood_of_label_sets_from_server_a_leaves_server_b_established_series_intact_and_warming() {
+fn several_flooding_servers_fill_the_cap_but_server_b_established_series_stay_intact_and_warming() {
     let (clk, t) = clock();
-    let cap = 1_000;
+    let cap = 1_000; // the quota of a server is 250
     let w = ClusterWindows::with_clock_and_cap(clk, cap);
     let c = Uuid::from_u128(1);
-    let (a, b) = (0xA_u128, 0xB_u128);
+    let b = 0xB_u128;
     // server B: 20 series (its dimensions), two samples each: warming up
     for dim in 0..20 {
         for seq in 1..=2u64 {
             assert_eq!(put_dim(&w, c, b, &format!("b{dim}"), seq), None);
         }
     }
-    // server A floods 50 000 distinct label sets, one sample each (the agent can invent them)
-    for flood in 0..50_000u64 {
-        t.fetch_add(1, Ordering::SeqCst);
-        put_dim(&w, c, a, &format!("a{flood}"), 1);
+    // four servers flood 12 500 distinct label sets each, one sample each (an agent can invent
+    // them): 50 000 in all, and between them they can take the whole cap
+    // (one after the other: A1 to A3 stop at their quota of 250, A4 at the cap, with 230)
+    let flooders = [0xA1_u128, 0xA2, 0xA3, 0xA4];
+    for a in flooders {
+        for flood in 0..12_500u64 {
+            t.fetch_add(1, Ordering::SeqCst);
+            put_dim(&w, c, a, &format!("a{flood}"), 1);
+        }
     }
     let (series, refused) = w.cluster_stats(c);
     assert_eq!(series, cap, "the shard stops at its cap");
+    w.assert_consistent();
     assert_eq!(
         w.series_of_server(c, Uuid::from_u128(b)),
         20,
         "B lost nothing"
     );
-    assert_eq!(w.series_of_server(c, Uuid::from_u128(a)), cap - 20);
+    // 20 of B + 250 + 250 + 250 of the first three flooders + what is left of the cap
+    assert_eq!(w.series_of_server(c, Uuid::from_u128(flooders[3])), 230);
     assert_eq!(refused, 50_000 - (cap as u64 - 20), "the rest was refused");
     // B's established windows were not reset by the flood: the third sample reports, over THREE
     // samples (the two before the flood and this one)
@@ -542,18 +620,286 @@ fn a_flood_of_label_sets_from_server_a_leaves_server_b_established_series_intact
         refused,
         "established series are never refused"
     );
-    // the honest cost to B: a NEW series of B is refused until the flooder's idle series expire
+    // the honest cost to B at the CLUSTER cap: a NEW series of B is refused until idle ones expire
     assert_eq!(put_dim(&w, c, b, "brand-new", 1), None);
     assert_eq!(w.cluster_stats(c).1, refused + 1);
-    // ... which they do, 600 s after the flood stopped: B's new series is admitted then
-    t.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
-    for dim in 0..20 {
-        put_dim(&w, c, b, &format!("b{dim}"), 4); // B keeps reporting
+    assert_eq!(
+        w.quota_refused(c),
+        3 * (12_500 - 250),
+        "the quota refused every sample of the three flooders that stopped at it; A4 and B met the cap"
+    );
+    // ... which they do, 600 s after the flood stopped. B keeps reporting all that time (one
+    // sample every 100 s, refreshing its idle clock), so only the flooders' series expire
+    for step in 0..7u64 {
+        t.fetch_add(100_000, Ordering::SeqCst);
+        for dim in 0..20 {
+            assert_eq!(
+                put_dim(&w, c, b, &format!("b{dim}"), 4 + step),
+                Some(1.0),
+                "B series {dim} is alive after {} s",
+                (step + 1) * 100
+            );
+        }
     }
     for seq in 1..=3u64 {
         let got = put_dim(&w, c, b, "brand-new", seq);
         assert_eq!(got.is_some(), seq == 3, "seq {seq}");
     }
+    w.assert_consistent();
+}
+
+#[test]
+fn one_server_cannot_take_more_than_its_quota_and_the_others_new_series_still_get_windows() {
+    let (clk, t) = clock();
+    let cap = 1_000;
+    let w = ClusterWindows::with_clock_and_cap(clk, cap);
+    let c = Uuid::from_u128(1);
+    let (a, b, other) = (0xA_u128, 0xB_u128, 0xC_u128);
+    assert_eq!(server_quota(cap), 250, "a quarter of the cap");
+    // server B: 20 established series, two samples each
+    for dim in 0..20 {
+        for seq in 1..=2u64 {
+            put_dim(&w, c, b, &format!("b{dim}"), seq);
+        }
+    }
+    // server A floods 50 000 distinct label sets of the referenced metric, one sample each
+    for flood in 0..50_000u64 {
+        t.fetch_add(1, Ordering::SeqCst);
+        put_dim(&w, c, a, &format!("a{flood}"), 1);
+    }
+    let a_id = Uuid::from_u128(a);
+    assert_eq!(
+        w.series_of_server(c, a_id),
+        250,
+        "A holds its quota, no more"
+    );
+    assert_eq!(w.cluster_stats(c), (270, 50_000 - 250));
+    assert_eq!(
+        w.quota_refused(c),
+        50_000 - 250,
+        "every refusal was the quota's: the cap was never reached"
+    );
+    w.assert_consistent();
+    // the others' NEW series still get windows, at once
+    for (server, dim) in [(b, "brand-new"), (other, "first")] {
+        for seq in 1..=3u64 {
+            assert_eq!(
+                put_dim(&w, c, server, dim, seq).is_some(),
+                seq == 3,
+                "server {server:#x} {dim} seq {seq}"
+            );
+        }
+    }
+    assert_eq!(
+        w.cluster_stats(c).1,
+        50_000 - 250,
+        "nobody else was refused"
+    );
+    // the established series are intact, A's own too: its first flood series warms up normally
+    for dim in 0..20 {
+        assert_eq!(put_dim(&w, c, b, &format!("b{dim}"), 3), Some(1.0));
+    }
+    for flood in 0..250u64 {
+        assert_eq!(put_dim(&w, c, a, &format!("a{flood}"), 2), None);
+        assert_eq!(put_dim(&w, c, a, &format!("a{flood}"), 3), Some(1.0));
+    }
+    assert_eq!(
+        w.cluster_stats(c).1,
+        50_000 - 250,
+        "an established series is not a refusal"
+    );
+    // A's next NEW series is refused again, and counted
+    assert_eq!(put_dim(&w, c, a, "one-more", 1), None);
+    assert_eq!(w.cluster_stats(c).1, 50_000 - 250 + 1);
+    assert_eq!(w.series_of_server(c, a_id), 250);
+    // the quota is freed as A's series expire: A stops, 600 s pass (B and C keep reporting)
+    t.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
+    for dim in 0..20 {
+        put_dim(&w, c, b, &format!("b{dim}"), 4);
+    }
+    // (B's series were idle too, so those samples restarted them: that is not under test here)
+    for seq in 1..=3u64 {
+        assert_eq!(put_dim(&w, c, a, "after-expiry", seq).is_some(), seq == 3);
+    }
+    assert_eq!(
+        w.series_of_server(c, a_id),
+        1,
+        "A's 250 expired and its quota was freed"
+    );
+    w.assert_consistent();
+}
+
+#[test]
+fn the_quota_is_freed_by_the_sweep_of_the_evaluator_loop_too() {
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 40); // quota 10
+    let c = Uuid::from_u128(1);
+    for dim in 0..10 {
+        put_dim(&w, c, 0xA, &format!("a{dim}"), 1);
+    }
+    put_dim(&w, c, 0xB, "b0", 1);
+    assert_eq!(put_dim(&w, c, 0xA, "a-over", 1), None, "at the quota");
+    assert_eq!(w.cluster_stats(c), (11, 1));
+    // the loop sweeper (not a push) removes the idle series: the quota counters go down with them
+    t.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
+    assert_eq!(w.sweep(), 11);
+    assert_eq!(w.cluster_stats(c).0, 0);
+    w.assert_consistent();
+    for dim in 0..10 {
+        put_dim(&w, c, 0xA, &format!("again{dim}"), 1);
+    }
+    assert_eq!(w.series_of_server(c, Uuid::from_u128(0xA)), 10);
+    assert_eq!(
+        w.cluster_stats(c),
+        (10, 1),
+        "no new refusal: the quota was free"
+    );
+    assert_eq!(put_dim(&w, c, 0xA, "over-again", 1), None);
+    assert_eq!(w.cluster_stats(c), (10, 2));
+    w.assert_consistent();
+}
+
+#[test]
+fn the_quota_counts_every_metric_and_label_set_of_the_server_not_each_metric_alone() {
+    let (clk, _) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 40); // quota 10
+    let c = Uuid::from_u128(1);
+    // 5 metrics x 3 label sets = 15 series of one server: 10 are admitted, 5 refused
+    let mut admitted = 0;
+    for metric in 0..5 {
+        for dim in 0..3 {
+            put_series(
+                &w,
+                c,
+                0xA,
+                &format!("metric.{metric}"),
+                &format!("d{dim}"),
+                1,
+            );
+            admitted = w.series_of_server(c, Uuid::from_u128(0xA));
+        }
+    }
+    assert_eq!(admitted, 10);
+    assert_eq!(w.cluster_stats(c), (10, 5));
+    // another server has a quota of its own, and so has the same metric of another cluster
+    assert_eq!(put_series(&w, c, 0xB, "metric.0", "d0", 1), None);
+    assert_eq!(w.series_of_server(c, Uuid::from_u128(0xB)), 1);
+    let other = Uuid::from_u128(2);
+    put_series(&w, other, 0xA, "metric.0", "d0", 1);
+    assert_eq!(w.cluster_stats(other), (1, 0));
+    // an established series of the server at its quota is never refused
+    for seq in 2..=3u64 {
+        put_series(&w, c, 0xA, "metric.0", "d0", seq);
+    }
+    assert_eq!(w.cluster_stats(c).1, 5);
+    w.assert_consistent();
+}
+
+#[test]
+fn the_quota_of_a_tiny_cap_is_at_least_one_series_and_the_default_is_a_quarter() {
+    assert_eq!(server_quota(0), 1);
+    assert_eq!(server_quota(1), 1);
+    assert_eq!(server_quota(3), 1);
+    assert_eq!(server_quota(4), 1);
+    assert_eq!(server_quota(7), 1);
+    assert_eq!(server_quota(8), 2);
+    assert_eq!(server_quota(MAX_SERIES_PER_CLUSTER), 5_000);
+}
+
+#[test]
+fn a_quota_refusal_is_logged_with_the_server_once_a_minute_per_reason() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 40); // quota 10
+    let c = Uuid::new_v4(); // no other test logs this id
+    let lines = |what: &str| -> Vec<String> {
+        log.text()
+            .lines()
+            .filter(|l| l.contains(&c.to_string()) && l.contains(what))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (a, b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
+    for dim in 0..10 {
+        put_dim(&w, c, 0xA, &format!("a{dim}"), 1);
+        put_dim(&w, c, 0xB, &format!("b{dim}"), 1);
+    }
+    assert!(
+        lines("series quota").is_empty(),
+        "nothing is logged below the quota"
+    );
+    for n in 0..30 {
+        put_dim(&w, c, 0xA, &format!("over{n}"), 1);
+    }
+    let first = lines("series quota");
+    assert_eq!(
+        first.len(),
+        1,
+        "30 refusals in one instant, one line: {first:?}"
+    );
+    assert!(first[0].contains(&format!("server_id={a}")), "{first:?}");
+    assert!(first[0].contains("quota_refused_total=1 "), "{first:?}");
+    assert!(first[0].contains("max_series_per_server=10"), "{first:?}");
+    // another server at its quota within the same minute: counted, not logged again
+    put_dim(&w, c, 0xB, "over", 1);
+    assert_eq!(lines("series quota").len(), 1);
+    assert_eq!(w.quota_refused(c), 31);
+    // a minute later the next refusal is logged, naming ITS server and the running total
+    t.fetch_add(60_000, Ordering::SeqCst);
+    for dim in 0..10 {
+        // keep the established series alive (their idle clock) so that the quota still binds
+        put_dim(&w, c, 0xB, &format!("b{dim}"), 2);
+    }
+    put_dim(&w, c, 0xB, "over-later", 1);
+    let second = lines("series quota");
+    assert_eq!(second.len(), 2, "{second:?}");
+    assert!(second[1].contains(&format!("server_id={b}")), "{second:?}");
+    assert!(second[1].contains("quota_refused_total=32 "), "{second:?}");
+    // the quota lines and the cap lines are separate (the cap was never reached here)
+    assert!(lines("series cap").is_empty());
+}
+
+#[test]
+fn the_alert_window_module_does_not_import_the_evaluator() {
+    // the dependency goes one way: `alert_eval` imports `alert_window`, never the reverse (it did,
+    // for `AbortOnDrop`, before the guard moved here). This reads the module's own file only: the
+    // test files under `alert_window/` are children and may use the evaluator's helpers.
+    let source = include_str!("../alert_window.rs");
+    for (n, line) in source.lines().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue; // the documentation may name the evaluator
+        }
+        assert!(
+            !code.contains("crate::alert_eval") && !code.contains("super::alert_eval"),
+            "alert_window.rs line {} uses the evaluator: {line}",
+            n + 1
+        );
+    }
+}
+
+#[test]
+fn the_evaluator_loop_still_sweeps_the_windows_and_keeps_the_presence_watch() {
+    // pins the wiring of `alert_eval::run` that no unit test reaches without NATS and two
+    // databases: a refactor that drops the tick would leave the windows of silent servers held
+    // for ever, and one that drops the watch would silence the second-evaluator error. (The
+    // behaviour of the sweeper itself is pinned by the loop-sweep tests below.)
+    let source = include_str!("../alert_eval.rs");
+    let run = source
+        .split("pub async fn run(")
+        .nth(1)
+        .expect("alert_eval::run exists")
+        .split("\n}\n")
+        .next()
+        .expect("run has a body");
+    assert!(
+        run.contains("window_sweeper.tick(&windows)"),
+        "run() must tick the idle sweeper for every message"
+    );
+    assert!(
+        run.contains("spawn_presence_watch(nats.clone())"),
+        "run() must start the presence watch"
+    );
 }
 
 #[test]
@@ -635,6 +981,10 @@ fn the_refusals_are_logged_once_a_minute_with_the_counter_as_a_structured_field(
     );
     assert!(first[0].contains("refused_total=1 "), "{first:?}");
     assert!(first[0].contains("max_series=2"), "{first:?}");
+    assert!(
+        first[0].contains(&format!("server_id={}", Uuid::from_u128(99))),
+        "the line names the server whose series was refused: {first:?}"
+    );
     // a minute later the next refusal is logged again, with the running total
     t.fetch_add(60_000, Ordering::SeqCst);
     put(&w, c, 99, 1.0, "s", 51);

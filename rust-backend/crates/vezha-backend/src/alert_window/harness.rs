@@ -159,6 +159,10 @@ impl Both {
     }
 
     pub(crate) async fn with_cap(max_series: usize) -> Both {
+        Both::with_cap_and_quota(max_series, super::server_quota(max_series)).await
+    }
+
+    pub(crate) async fn with_cap_and_quota(max_series: usize, max_per_server: usize) -> Both {
         let stub = RedisStub::start().await;
         let redis = crate::connect_redis_at(stub.url())
             .await
@@ -168,9 +172,10 @@ impl Both {
         Both {
             _stub: stub,
             redis,
-            windows: ClusterWindows::with_clock_and_cap(
+            windows: ClusterWindows::with_clock_cap_and_quota(
                 Arc::new(move || reader.load(Ordering::SeqCst)),
                 max_series,
+                max_per_server,
             ),
             clock,
             cluster: Uuid::from_u128(0xC1),

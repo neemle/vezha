@@ -42,7 +42,8 @@ use uuid::Uuid;
 
 use crate::PgPool;
 use crate::alert_window::{
-    ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef, spawn_presence_watch,
+    AbortOnDrop, ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef,
+    spawn_presence_watch,
 };
 
 /// Telemetry payload published by Ingress after accepting agent data.
@@ -825,16 +826,6 @@ pub(crate) async fn announce_rules_changed(nats: Option<&async_nats::Client>, cl
     }
 }
 
-/// Aborts its task when dropped, so the watcher ends with the evaluator (the rule-change watcher
-/// here, the presence beat of `alert_window`).
-pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Runs `on_change` with the cluster id of every [`RULES_CHANGED_SUBJECT`] message (a payload that
 /// is not a cluster id is ignored). async-nats resubscribes on reconnect; a stream that ends is
 /// subscribed again, and when every attempt fails the watcher ends (the TTL is the bound).
@@ -986,9 +977,12 @@ fn judge_message(
 ) -> (HashMap<Uuid, RuleTrigger>, Verdicts) {
     let mut triggers: HashMap<Uuid, RuleTrigger> = HashMap::new();
     let mut verdicts = Verdicts::default();
+    // the metric keys some rule names, built once per message: a message carries tens of metrics
+    // and a cluster tens of rules, so asking `rules.iter().any(..)` per metric is a scan each
+    let referenced: HashSet<&str> = rules.iter().map(|r| r.metric_key.as_str()).collect();
 
     for metric in &telemetry.metrics {
-        if !rules.iter().any(|r| r.metric_key == metric.metric_key) {
+        if !referenced.contains(metric.metric_key.as_str()) {
             continue;
         }
         let dim_hash = compute_dim_hash(&metric.labels);

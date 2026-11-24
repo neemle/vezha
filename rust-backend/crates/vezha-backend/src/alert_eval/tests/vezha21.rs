@@ -418,7 +418,10 @@ fn a_flood_of_unreferenced_metrics_and_label_sets_costs_no_window_at_all() {
 }
 
 #[test]
-fn a_flood_of_label_sets_of_a_referenced_metric_fills_the_cap_but_never_evicts_server_b() {
+fn a_flood_of_label_sets_of_a_referenced_metric_stops_at_the_servers_quota_and_never_touches_server_b()
+ {
+    // cap 50: the quota of ONE server is a quarter of it (12), so A's flood stops at 12 series and
+    // never reaches the cap (it did, with 45 series, before the per-server quota was added)
     let windows = ClusterWindows::with_clock_and_cap(Arc::new(|| 0), 50);
     let rules = rules_for(&["disk.used_pct"]);
     let cluster = Uuid::from_u128(0xC1);
@@ -446,13 +449,20 @@ fn a_flood_of_label_sets_of_a_referenced_metric_fills_the_cap_but_never_evicts_s
         judge_into(&windows, &rules, &message(0xA, chunk + 1, points));
     }
     let (series, refused) = windows.cluster_stats(cluster);
-    assert_eq!(series, 50, "the cap holds");
+    assert_eq!(series, 12 + 5, "A holds its quota of 12, B its five");
+    assert_eq!(
+        windows.series_of_server(cluster, Uuid::from_u128(0xA)),
+        12,
+        "A stops at its quota"
+    );
     assert_eq!(
         windows.series_of_server(cluster, Uuid::from_u128(0xB)),
         5,
         "B kept all five"
     );
-    assert_eq!(refused, 20_000 - 45);
+    assert_eq!(refused, 20_000 - 12);
+    assert_eq!(windows.quota_refused(cluster), refused, "all by the quota");
+    windows.assert_consistent();
     // B's third sample reports over three samples: nothing was reset
     let asked = judge_into(&windows, &rules, &message(0xB, 3, b_points()));
     assert_eq!(asked.len(), 5);
