@@ -7,21 +7,47 @@ use crate::grpc_modes::{
     AGENT_STUCK_ERROR, COMMAND_WAITER_DROPPED, HUB_COMMAND_TIMED_OUT, HUB_NOT_CONNECTED,
     HUB_SEND_FAILED, HubErrorKind, command_reply_json,
 };
-use crate::{agent_transport_error, hub_command_error, parse_nats_command_reply, unknown_outcome_reason};
+use crate::{
+    agent_transport_error, hub_command_error, parse_nats_command_reply, unknown_outcome_reason,
+};
 use axum::http::StatusCode;
 
 #[test]
 fn the_hub_error_texts_are_read_through_the_shared_constants() {
     // `hub_command_error` matched the text with `contains`; it reads the hub's own constants now
-    assert_eq!(HubErrorKind::classify(HUB_NOT_CONNECTED), HubErrorKind::NotConnected);
-    assert_eq!(HubErrorKind::classify(AGENT_STUCK_ERROR), HubErrorKind::NotConnected);
-    assert_eq!(HubErrorKind::classify(HUB_COMMAND_TIMED_OUT), HubErrorKind::TimedOut);
-    assert_eq!(HubErrorKind::classify(HUB_SEND_FAILED), HubErrorKind::SendFailed);
-    assert_eq!(HubErrorKind::classify(COMMAND_WAITER_DROPPED), HubErrorKind::WaiterDropped);
-    assert_eq!(HubErrorKind::classify("something else"), HubErrorKind::Other);
+    assert_eq!(
+        HubErrorKind::classify(HUB_NOT_CONNECTED),
+        HubErrorKind::NotConnected
+    );
+    assert_eq!(
+        HubErrorKind::classify(AGENT_STUCK_ERROR),
+        HubErrorKind::NotConnected
+    );
+    assert_eq!(
+        HubErrorKind::classify(HUB_COMMAND_TIMED_OUT),
+        HubErrorKind::TimedOut
+    );
+    assert_eq!(
+        HubErrorKind::classify(HUB_SEND_FAILED),
+        HubErrorKind::SendFailed
+    );
+    assert_eq!(
+        HubErrorKind::classify(COMMAND_WAITER_DROPPED),
+        HubErrorKind::WaiterDropped
+    );
+    assert_eq!(
+        HubErrorKind::classify("something else"),
+        HubErrorKind::Other
+    );
     // a text that merely mentions a word is not the hub's error
-    assert_eq!(HubErrorKind::classify("the disk timed out"), HubErrorKind::Other);
-    assert_eq!(HubErrorKind::classify("is not connected"), HubErrorKind::Other);
+    assert_eq!(
+        HubErrorKind::classify("the disk timed out"),
+        HubErrorKind::Other
+    );
+    assert_eq!(
+        HubErrorKind::classify("is not connected"),
+        HubErrorKind::Other
+    );
     // the words of the wire round trip, an unknown word is `Other`
     for kind in [
         HubErrorKind::NotConnected,
@@ -31,7 +57,10 @@ fn the_hub_error_texts_are_read_through_the_shared_constants() {
     ] {
         assert_eq!(HubErrorKind::from_wire(kind.wire()), kind);
     }
-    assert_eq!(HubErrorKind::from_wire("from_the_future"), HubErrorKind::Other);
+    assert_eq!(
+        HubErrorKind::from_wire("from_the_future"),
+        HubErrorKind::Other
+    );
     assert_eq!(HubErrorKind::Other.wire(), "send_failed");
 }
 
@@ -64,9 +93,27 @@ fn the_reply_of_the_ingress_handler_marks_only_hub_errors() {
 fn a_relayed_transport_error_is_the_answer_of_the_local_hub_error() {
     // (the word on the wire, the text, status, code, outcome of the VEZHA-211 audit)
     let cases = [
-        ("not_connected", "Agent not connected", StatusCode::BAD_GATEWAY, 0x000D0012, None),
-        ("timeout", "Command timed out", StatusCode::GATEWAY_TIMEOUT, 0x000D0015, Some("timeout")),
-        ("send_failed", "Send to agent failed", StatusCode::BAD_GATEWAY, 0x000D0008, None),
+        (
+            "not_connected",
+            "Agent not connected",
+            StatusCode::BAD_GATEWAY,
+            0x000D0012,
+            None,
+        ),
+        (
+            "timeout",
+            "Command timed out",
+            StatusCode::GATEWAY_TIMEOUT,
+            0x000D0015,
+            Some("timeout"),
+        ),
+        (
+            "send_failed",
+            "Send to agent failed",
+            StatusCode::BAD_GATEWAY,
+            0x000D0008,
+            None,
+        ),
         (
             "waiter_dropped",
             COMMAND_WAITER_DROPPED,
@@ -75,7 +122,13 @@ fn a_relayed_transport_error_is_the_answer_of_the_local_hub_error() {
             Some("reply_lost"),
         ),
         // a word of a newer ingress node is still a transport failure, never a command result
-        ("from_the_future", "odd", StatusCode::BAD_GATEWAY, 0x000D0008, None),
+        (
+            "from_the_future",
+            "odd",
+            StatusCode::BAD_GATEWAY,
+            0x000D0008,
+            None,
+        ),
     ];
     for (word, text, status, code, reason) in cases {
         let body = serde_json::json!({
@@ -128,7 +181,11 @@ fn a_reply_that_is_no_command_result_is_a_502_not_a_500() {
     };
     assert_eq!(error.status, StatusCode::BAD_GATEWAY);
     assert_eq!(error.code, 0x00FF000D);
-    assert!(error.message.starts_with("bad NATS result"), "{}", error.message);
+    assert!(
+        error.message.starts_with("bad NATS result"),
+        "{}",
+        error.message
+    );
     assert_eq!(unknown_outcome_reason(&error), Some("unparsable_reply"));
 }
 

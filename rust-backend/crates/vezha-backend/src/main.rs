@@ -21231,7 +21231,11 @@ fn hub_command_error(e: String) -> ApiError {
 /// is `0x000D0015` there, the code of the relay's own wait). One mapping, so a hub failure is
 /// the same answer whether the agent is on this node or behind the relay. The text is the hub's,
 /// untouched: the VEZHA-211 classifier (`unknown_outcome_reason`) reads code and text.
-fn hub_error_answer(kind: grpc_modes::HubErrorKind, message: String, timeout_code: u64) -> ApiError {
+fn hub_error_answer(
+    kind: grpc_modes::HubErrorKind,
+    message: String,
+    timeout_code: u64,
+) -> ApiError {
     use grpc_modes::HubErrorKind;
     match kind {
         HubErrorKind::NotConnected => agent_transport_error(0x000D0012, message),

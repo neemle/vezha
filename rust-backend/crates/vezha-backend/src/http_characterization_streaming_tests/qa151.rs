@@ -329,8 +329,8 @@ async fn an_ingress_that_reports_a_hub_error_is_the_same_transport_answer_on_eve
     // local hub's errors do, with the relay's own timeout code; the VEZHA-211 audit classifies
     // them like the local ones. A stub plays the ingress node (the handler itself is driven in
     // `nats_command_error_tests`).
-    use crate::grpc_modes::{COMMAND_WAITER_DROPPED, HUB_COMMAND_TIMED_OUT, HUB_NOT_CONNECTED};
     use crate::grpc_modes::HUB_SEND_FAILED;
+    use crate::grpc_modes::{COMMAND_WAITER_DROPPED, HUB_COMMAND_TIMED_OUT, HUB_NOT_CONNECTED};
     // (the word, the hub's text, status, code, the audit reason of the nine writes)
     let cases = [
         (
