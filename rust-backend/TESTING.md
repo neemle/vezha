@@ -14691,7 +14691,8 @@ Planted failures (scratch mutations of the working tree, restored after each, ne
   bounded steps (exactly two) and the refresh pin had been a third; the pin now runs inside the licence-days bounded step (same bound, same
   skip-the-tick behaviour), the test is unchanged. The script's last step (snapshot drift) cannot run `git` in the container of a worktree: `git
   status` on the host was read instead: no snapshot file changed by the run. `ci/baselines/test-floor.txt`: plain 1829 -> 1838, db 1274 -> 1288
-  (the integrator sets the exact floors at the merge; slack 25 on a branch, 0 on main).
+  (the integrator sets the exact floors at the merge; slack 25 on a branch, 0 on main). The last run on the final tree failed once on the known load
+  flake of the `notify::tests` flood test (right after a clippy / DB run) and passed on the immediate re-run: 1838 / 0.
 * Database tests of the touched suites, 4 threads, `--ignored`, filters `http_characterization_admin_tests`, `grpc_ingress_tests`, `grpc_modes::`,
   `client_ip`, `route_inventory`, `health_auth`, `http_characterization_tests`: 397 passed, 0 failed (includes the 14 new). Not run: the whole
   database tier (a gate agent does it). Re-recorded snapshots (the only ones changed): `grpc/handshake_matrix` (the flipped row),
