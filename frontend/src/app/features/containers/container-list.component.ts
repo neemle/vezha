@@ -245,7 +245,8 @@ export class ContainerListComponent implements OnInit, OnDestroy {
               if (result.success) {
                 this.message.success('Unused images pruned');
               } else {
-                this.message.error(result.error || 'Prune failed');
+                // the text the agent reported is shown as text: a message renders a string as HTML
+                this.message.error(escapeHtml(result.error || 'Prune failed'));
               }
             },
             error: (err: unknown) => {
