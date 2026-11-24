@@ -541,9 +541,16 @@
           "activeLicenseId": {"type": "string", "format": "uuid", "nullable": true, "description": "The id of that licence; null when none is in force."}
         }
       },
+      "SetIpStickModeRequest": {
+        "type": "object",
+        "required": ["enabled"],
+        "properties": {
+          "enabled": {"type": "boolean", "description": "true: the server MAY change its address (the default; a new address is accepted and pinned). false: the server must stick to its pinned address; data from a different address is ignored (IP_MISMATCH)."}
+        }
+      },
       "AdminServerRowResponse": {
         "type": "object",
-        "required": ["id", "name", "clusterId", "clusterName", "ownerId", "ownerEmail", "platformPaused", "ipStickMode", "ingestMode", "activeSshSession", "activeVncSession", "createdAt"],
+        "required": ["id", "name", "clusterId", "clusterName", "ownerId", "ownerEmail", "platformPaused", "ipStickMode", "ingestMode", "activeSshSession", "activeVncSession", "pinnedIp", "ipMismatchIgnored", "createdAt"],
         "properties": {
           "id": {"type": "string", "format": "uuid"},
           "name": {"type": "string"},
@@ -562,6 +569,8 @@
           "licenseDaysRemaining": {"type": "integer", "format": "int64", "nullable": true},
           "activeSshSession": {"type": "boolean"},
           "activeVncSession": {"type": "boolean"},
+          "pinnedIp": {"type": "string", "nullable": true, "description": "The address the hub last accepted the server from (servers.pinned_ip), written by the agent ingress: with ipStickMode true it follows the server's address, with false the first address seen is kept and never replaced. An address the policy ignored for a geo block is never pinned. null while no address is known (an empty stored text is shown as null too)."},
+          "ipMismatchIgnored": {"type": "boolean", "description": "LIVE state of the hub of the node that answers: true while an ingress stream of this server is decided Ignore with the reason IP_MISMATCH (ipStickMode is false, an address is pinned and the server is reached from another one), so its telemetry is being dropped. false when no such stream is connected to this node, whatever the stored fields say; like activeSshSession / activeVncSession it is a per-node view. ingestMode is the stored column and its meaning is unchanged."},
           "createdAt": {"type": "string", "format": "date-time"}
         }
       },
@@ -1433,17 +1442,34 @@
     "/api/platform-admin/servers": {
       "get": {
         "summary": "List all servers with cluster, customer and licence (admin only)",
-        "description": "Sorted by server name ascending unless `sort` / `order` say otherwise. The sort is a whitelist; ties are broken by the server name and then the server id (ascending), so the order is stable.",
+        "description": "Sorted by the name the table shows (the alias, else the server name) ascending unless `sort` / `order` say otherwise. The sort is a whitelist; ties are broken by the displayed name (for customer and cluster), then the server name and then the server id (ascending), so the order is stable.",
         "tags": ["Platform Admin"],
         "parameters": [
           {"name": "ownerId", "in": "query", "required": false, "schema": {"type": "string", "format": "uuid"}, "description": "Only the servers of the clusters this customer owns"},
           {"name": "clusterId", "in": "query", "required": false, "schema": {"type": "string", "format": "uuid"}, "description": "Only the servers of this cluster"},
-          {"name": "sort", "in": "query", "required": false, "schema": {"type": "string", "enum": ["customer", "cluster", "name"], "default": "name"}, "description": "What the list is sorted by: the customer (the owner's e-mail), the cluster's name or the server's name"},
+          {"name": "sort", "in": "query", "required": false, "schema": {"type": "string", "enum": ["customer", "cluster", "name"], "default": "name"}, "description": "What the list is sorted by: the customer (the owner's e-mail), the cluster's name or the server's displayed name (the alias when it has one, else the name)"},
           {"name": "order", "in": "query", "required": false, "schema": {"type": "string", "enum": ["asc", "desc"], "default": "asc"}, "description": "The direction of the sort"}
         ],
         "responses": {
           "200": {"description": "Server list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AdminServerRowResponse"}}}}},
           "400": {"description": "Code 0x00080097: sort is not customer, cluster or name, or order is not asc or desc (the text names the parameter, never the value). An ownerId or clusterId that is not a UUID is also a 400", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/platform-admin/servers/{server_id}/ip-stick-mode": {
+      "put": {
+        "summary": "Set whether a server may change its address (admin only)",
+        "description": "`enabled: true` (the default of every server) means the server MAY change its address: a hello or a policy refresh from a new address is accepted and the address becomes the server's pinned address (pinnedIp). `enabled: false` means the server must stick to its address: once an address is pinned, data from a different address is ignored (the stream is told Ignore with IGNORE_REASON_IP_MISMATCH and its telemetry is dropped; the licence is untouched), and the first address seen is kept while none is pinned yet. Turning it back to true accepts the new address at the next hello or at the next policy refresh of a live stream (within 30 seconds, no reconnect). The write is audited (ServerIpStickModeSet) when the process runs on the database. 204 has no body.",
+        "tags": ["Platform Admin"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SetIpStickModeRequest"}}}},
+        "responses": {
+          "204": {"description": "The mode is stored; no body"},
+          "400": {"description": "The id in the path is not a UUID (code 0x00FF0006, text \"invalid uuid\")", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"description": "Missing or invalid bearer token (code 0x00010023 when it is missing). An unauthenticated caller gets this before the body is looked at", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "The caller is not a platform admin (code 0x00080038, text \"platform admin role is required\")", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "No such server: code 0x00080005, text \"server not found\" (0x00080006 when the process runs on the in-memory store)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "422": {"description": "An authenticated caller sent a body that is not JSON with a boolean `enabled` (for example `{}`): code 0x00FF0013, text \"the request body does not fit the route\"", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },

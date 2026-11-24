@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::log_gate::{AtomicGate, IntervalGate, LogGate, Window};
+use crate::log_gate::{AtomicGate, IntervalGate, KeyedGate, LogGate, Window};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -119,4 +119,54 @@ fn a_caller_that_loses_the_claim_only_counts() {
     assert_eq!(gate.held_back(), 1, "the loser is counted");
     assert_eq!(gate.last_ms(), 1_000, "the loser did not move the clock");
     assert_eq!(gate.admit_from(1_000, 1_500, 500), Some(1));
+}
+
+/// VEZHA-1 TL review (F1): one line per interval PER KEY, so several servers that go wrong at
+/// once are each named, each with the count it held back itself.
+#[test]
+fn a_keyed_gate_gives_each_key_its_own_window_and_count() {
+    let gate: KeyedGate<u32> = KeyedGate::new(Duration::from_secs(10), 8);
+    let t0 = Instant::now();
+    let at = |secs: u64| t0 + Duration::from_secs(secs);
+    assert_eq!(gate.due(1, at(0)), Some(0));
+    assert_eq!(
+        gate.due(2, at(1)),
+        Some(0),
+        "another key is not held back by the first"
+    );
+    assert_eq!(gate.due(1, at(2)), None);
+    assert_eq!(gate.due(1, at(3)), None);
+    assert_eq!(gate.due(2, at(4)), None);
+    assert_eq!(gate.due(1, at(10)), Some(2), "key 1 carries ITS two");
+    assert_eq!(gate.due(2, at(11)), Some(1), "key 2 carries ITS one");
+    assert_eq!(gate.len(), 2);
+}
+
+#[test]
+fn a_keyed_gate_is_bounded_and_forgets_the_keys_whose_window_is_over() {
+    let gate: KeyedGate<u32> = KeyedGate::new(Duration::from_secs(10), 3);
+    let t0 = Instant::now();
+    let at = |secs: u64| t0 + Duration::from_secs(secs);
+    for key in 0..3 {
+        assert_eq!(gate.due(key, at(0)), Some(0), "key {key}");
+    }
+    // every key is inside its window and the map is full: new keys share ONE overflow window
+    assert_eq!(
+        gate.due(100, at(1)),
+        Some(0),
+        "the first key that did not fit"
+    );
+    assert_eq!(
+        gate.due(101, at(2)),
+        None,
+        "...shares one line with the next"
+    );
+    assert_eq!(gate.len(), 3, "the map did not grow");
+    // the windows are over: the expired keys are dropped to make room, the map stays bounded
+    assert_eq!(gate.due(200, at(20)), Some(0));
+    assert!(gate.len() <= 3, "{}", gate.len());
+    for key in 300..400 {
+        let _ = gate.due(key, at(20));
+        assert!(gate.len() <= 3, "{}", gate.len());
+    }
 }

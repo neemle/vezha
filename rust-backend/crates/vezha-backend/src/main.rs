@@ -2029,6 +2029,12 @@ struct AdminServerRow {
     license_days_remaining: Option<i64>,
     active_ssh_session: bool,
     active_vnc_session: bool,
+    /// `servers.pinned_ip`: the address the hub last accepted the server from (VEZHA-1); `null`
+    /// while none is known (an empty stored text is shown as `null` too)
+    pinned_ip: Option<String>,
+    /// LIVE, from the hub of this node: an ingress stream of the server is decided Ignore with the
+    /// reason IP_MISMATCH right now (VEZHA-1 TL review)
+    ip_mismatch_ignored: bool,
     created_at: String,
 }
 
@@ -11866,6 +11872,10 @@ async fn list_admin_servers(
 /// here): true when at least one is open. A session whose browser socket is on another node of a
 /// multi-node deployment is that node's to show, so this is a per-node view (as the dashboard's
 /// counters are). Docker-exec tunnels are in neither field (as on the dashboard).
+///
+/// The same live merge sets `ipMismatchIgnored` (VEZHA-1 TL review, F1): true while an ingress
+/// stream of the server on this node is decided Ignore with the reason IP_MISMATCH
+/// ([`grpc_modes::AgentHub::ip_mismatch_ignored_of`]); a server with no stream here is false.
 async fn mark_live_sessions(hub: &grpc_modes::AgentHub, rows: &mut [AdminServerRow]) {
     for row in rows {
         let Ok(server_id) = Uuid::parse_str(&row.id) else {
@@ -11874,6 +11884,7 @@ async fn mark_live_sessions(hub: &grpc_modes::AgentHub, rows: &mut [AdminServerR
         let live = hub.live_session_counts_of(server_id).await;
         row.active_ssh_session = live.terminals > 0;
         row.active_vnc_session = live.vnc > 0;
+        row.ip_mismatch_ignored = hub.ip_mismatch_ignored_of(server_id);
     }
 }
 
@@ -11890,7 +11901,7 @@ async fn list_admin_servers_db(
 
     let sql = format!(
         "SELECT s.id, s.name, s.alias, s.hostname, s.os, \
-         s.cluster_id, s.platform_paused, s.ip_stick_mode, \
+         s.cluster_id, s.platform_paused, s.ip_stick_mode, s.pinned_ip, \
          s.ingest_mode, s.created_at, \
          c.name AS cluster_name, \
          c.owner_id, \
@@ -12025,6 +12036,12 @@ fn admin_server_row_from_db(
         license_days_remaining: licence.as_ref().map(|l| l.days_remaining),
         active_ssh_session: false,
         active_vnc_session: false,
+        pinned_ip: row
+            .try_get::<_, Option<String>>("pinned_ip")
+            .ok()
+            .flatten()
+            .filter(|p| !p.is_empty()),
+        ip_mismatch_ignored: false,
         created_at: to_rfc3339(row.get("created_at")),
     }
 }
@@ -12114,6 +12131,8 @@ async fn list_admin_servers_in_memory(
             license_days_remaining: None,
             active_ssh_session: false,
             active_vnc_session: false,
+            pinned_ip: server.pinned_ip.clone().filter(|p| !p.is_empty()),
+            ip_mismatch_ignored: false,
             created_at: to_rfc3339(server.created_at),
         });
     }

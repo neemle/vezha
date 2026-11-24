@@ -19,11 +19,11 @@
 use super::*;
 use crate::metrics::IngestDropReason;
 
-const IP_MISMATCH: i32 = grpc::IgnoreReason::IpMismatch as i32;
-const OLD: &str = "203.0.113.50";
-const NEW: &str = "198.51.100.9";
+pub(super) const IP_MISMATCH: i32 = grpc::IgnoreReason::IpMismatch as i32;
+pub(super) const OLD: &str = "203.0.113.50";
+pub(super) const NEW: &str = "198.51.100.9";
 
-async fn set_stick(world: &World, server: &str, stick: bool, pinned: Option<&str>) {
+pub(super) async fn set_stick(world: &World, server: &str, stick: bool, pinned: Option<&str>) {
     let pinned = pinned.map_or("NULL".to_string(), |p| format!("'{p}'"));
     world
         .exec(&format!(
@@ -33,7 +33,7 @@ async fn set_stick(world: &World, server: &str, stick: bool, pinned: Option<&str
         .await;
 }
 
-async fn pinned_of(world: &World, server: &str) -> Option<String> {
+pub(super) async fn pinned_of(world: &World, server: &str) -> Option<String> {
     world
         .db
         .query_one(
@@ -65,7 +65,7 @@ async fn licence_state(world: &World, server: &str) -> String {
 
 /// One hello (run to the end, as `run_hello` does) of `server` from the effective address `xff`
 /// (a forwarded address behind the trusted loopback peer), with the agent's own claim `claim`.
-async fn hello_from(
+pub(super) async fn hello_from(
     world: &World,
     ingress: &Ingress,
     server: &str,
@@ -84,7 +84,7 @@ async fn hello_from(
 }
 
 #[track_caller]
-fn assert_active(w: &grpc::Welcome, why: &str) {
+pub(super) fn assert_active(w: &grpc::Welcome, why: &str) {
     assert_eq!(w.admission, ADMITTED, "{why}: {w:?}");
     assert_eq!(
         w.ingest_mode,
@@ -95,7 +95,7 @@ fn assert_active(w: &grpc::Welcome, why: &str) {
 }
 
 #[track_caller]
-fn assert_mismatch(w: &grpc::Welcome, why: &str) {
+pub(super) fn assert_mismatch(w: &grpc::Welcome, why: &str) {
     assert_eq!(
         w.admission, ADMITTED,
         "{why}: admitted, not rejected: {w:?}"
@@ -362,7 +362,7 @@ async fn a_refused_hello_pins_nothing() {
 }
 
 /// The next PolicyUpdate (a ConfigUpdate before it is skipped).
-async fn next_policy(stream: &mut OpenStream) -> grpc::PolicyUpdate {
+pub(super) async fn next_policy(stream: &mut OpenStream) -> grpc::PolicyUpdate {
     loop {
         match stream.next(STEP).await {
             Inbound::Message(m) => {
@@ -483,6 +483,8 @@ async fn the_hub_drops_the_telemetry_of_an_ignored_stream_and_recovers_when_the_
         "{policy:?}"
     );
     assert!(policy.ignore_reasons.is_empty(), "{policy:?}");
+    // (the pin is the last statement of the refresh's licence-days step, which runs BEFORE the
+    // PolicyUpdate is sent: it has landed by the time the update is read)
     assert_eq!(
         pinned_of(&world, "s_total").await.as_deref(),
         Some(NEW),

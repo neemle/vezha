@@ -45,6 +45,49 @@ async fn a_stream_with_no_gate_or_one_of_another_generation_reads_as_active() {
     );
 }
 
+/// VEZHA-1 TL review (F1): the admin list's `ipMismatchIgnored` is read from the gate of the
+/// stream the hub holds: on while that stream is decided Ignore / IP_MISMATCH, cleared by the
+/// next policy that is not, gone when the stream's gate is unbound, never taken from a server
+/// that has no stream or from another server's stream, and merged into the list rows by
+/// `mark_live_sessions` the way the session flags are.
+#[tokio::test]
+async fn the_hub_tells_which_servers_stream_is_ignored_for_its_address() {
+    const MISMATCH: i32 = grpc::IgnoreReason::IpMismatch as i32;
+    let hub = AgentHub::new();
+    let (server, other) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(!hub.ip_mismatch_ignored_of(server), "no stream, no flag");
+
+    let stream = gate(IGNORE, &[MISMATCH]);
+    hub.bind_ingest_gate(server, 1, stream.clone());
+    hub.bind_ingest_gate(other, 1, gate(IGNORE, &[PAUSED]));
+    assert!(hub.ip_mismatch_ignored_of(server));
+    assert!(
+        !hub.ip_mismatch_ignored_of(other),
+        "another server, ignored for another reason"
+    );
+    assert!(!hub.ip_mismatch_ignored_of(Uuid::new_v4()));
+
+    // the merge into a list row, the way `list_admin_servers` does it
+    let mut rows = vec![crate::live_session_count_tests::admin_row(server)];
+    rows.push(crate::live_session_count_tests::admin_row(other));
+    crate::mark_live_sessions(&hub, &mut rows).await;
+    assert!(rows[0].ip_mismatch_ignored && !rows[1].ip_mismatch_ignored);
+
+    // the decision changes at a refresh: cleared; changes back: set again
+    stream.set(ACTIVE, &[]);
+    assert!(!hub.ip_mismatch_ignored_of(server));
+    stream.set(IGNORE, &[PAUSED, MISMATCH]);
+    assert!(hub.ip_mismatch_ignored_of(server), "not the first reason");
+    crate::mark_live_sessions(&hub, &mut rows).await;
+    assert!(rows[0].ip_mismatch_ignored);
+
+    // the stream ends: its gate is unbound and the flag is gone, and the row is recomputed
+    hub.unbind_ingest_gate(server, 1);
+    assert!(!hub.ip_mismatch_ignored_of(server));
+    crate::mark_live_sessions(&hub, &mut rows).await;
+    assert!(!rows[0].ip_mismatch_ignored, "recomputed, never kept");
+}
+
 #[tokio::test]
 async fn an_older_streams_late_bind_does_not_take_the_newer_streams_gate() {
     // `register_relaying` awaits after the generation is handed out: the task of the older stream

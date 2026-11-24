@@ -18,12 +18,14 @@ content-type: application/json
     "hostname": "b-01.example.test",
     "id": "<server-b>",
     "ingestMode": "Active",
+    "ipMismatchIgnored": false,
     "ipStickMode": true,
     "licenseDaysRemaining": null,
     "name": "b-01",
     "os": "macos",
     "ownerEmail": "other-owner@vezha.test",
     "ownerId": "<other-owner>",
+    "pinnedIp": null,
     "platformPaused": false
   }
 ]

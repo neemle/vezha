@@ -10,7 +10,7 @@
 //! results do not pass through the gate. The gate follows the policy, so a stream that was
 //! ignored is stored again at the first refresh that says Active, with no reconnect.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::metrics::IngestDropReason;
 use crate::proto::v1 as grpc;
@@ -60,12 +60,28 @@ pub(crate) fn drop_reason(mode: i32, ignore_reasons: &[i32]) -> Option<IngestDro
 
 /// The recorded ingest mode of one stream. One word, so the reader never sees a mode with the
 /// reason of another one.
-pub(crate) struct IngestGate(AtomicU8);
+pub(crate) struct IngestGate {
+    code: AtomicU8,
+    /// VEZHA-1 TL review (F1): the stream is ignored AND the reason IP_MISMATCH is among the
+    /// reasons it was told (whatever its position: the drop label is the first reason only), for
+    /// the admin servers list. Set and cleared with the mode by the same `set`, and gone with the
+    /// gate when the stream closes.
+    ip_mismatch: AtomicBool,
+}
+
+/// True when the policy ignores the stream and names the address mismatch among its reasons.
+pub(crate) fn ignored_for_ip_mismatch(ingest_mode: i32, ignore_reasons: &[i32]) -> bool {
+    ingest_mode != grpc::IngestMode::Active as i32
+        && ignore_reasons.contains(&(grpc::IgnoreReason::IpMismatch as i32))
+}
 
 impl IngestGate {
     /// The gate of a stream that was just told `ingest_mode` and `ignore_reasons` in its Welcome.
     pub(crate) fn from_policy(ingest_mode: i32, ignore_reasons: &[i32]) -> Self {
-        let gate = Self(AtomicU8::new(ACTIVE));
+        let gate = Self {
+            code: AtomicU8::new(ACTIVE),
+            ip_mismatch: AtomicBool::new(false),
+        };
         gate.set(ingest_mode, ignore_reasons);
         gate
     }
@@ -73,12 +89,21 @@ impl IngestGate {
     /// Records the policy the stream is being told (the hello's and each refresh's).
     pub(crate) fn set(&self, ingest_mode: i32, ignore_reasons: &[i32]) {
         let code = drop_reason(ingest_mode, ignore_reasons).map_or(ACTIVE, code_of);
-        self.0.store(code, Ordering::Release);
+        self.ip_mismatch.store(
+            ignored_for_ip_mismatch(ingest_mode, ignore_reasons),
+            Ordering::Release,
+        );
+        self.code.store(code, Ordering::Release);
     }
 
     /// `Some(reason)` while the stream's telemetry must be dropped, `None` while it is stored.
     pub(crate) fn dropping(&self) -> Option<IngestDropReason> {
-        reason_of(self.0.load(Ordering::Acquire))
+        reason_of(self.code.load(Ordering::Acquire))
+    }
+
+    /// True while the stream is decided Ignore with the reason IP_MISMATCH (VEZHA-1 TL review).
+    pub(crate) fn ip_mismatch_ignored(&self) -> bool {
+        self.ip_mismatch.load(Ordering::Acquire)
     }
 }
 
@@ -140,5 +165,33 @@ mod tests {
         assert_eq!(gate.dropping(), None);
         let ignored = IngestGate::from_policy(IGNORE_MODE, &[3]);
         assert_eq!(ignored.dropping(), Some(IngestDropReason::GeoBlocked));
+    }
+
+    /// VEZHA-1 TL review (F1): the admin list shows that a server is ignored for its address.
+    /// The flag follows the policy both ways, whatever the position of the reason, and an Active
+    /// policy never carries it.
+    #[test]
+    fn the_ip_mismatch_flag_follows_the_policy_both_ways() {
+        const MISMATCH: i32 = grpc::IgnoreReason::IpMismatch as i32;
+        let gate = IngestGate::from_policy(ACTIVE_MODE, &[]);
+        assert!(!gate.ip_mismatch_ignored());
+        gate.set(IGNORE_MODE, &[MISMATCH]);
+        assert!(gate.ip_mismatch_ignored());
+        // the reason is not the first one (the drop label is the first reason): still flagged
+        gate.set(IGNORE_MODE, &[2, MISMATCH]);
+        assert!(gate.ip_mismatch_ignored());
+        assert_eq!(gate.dropping(), Some(IngestDropReason::PlatformPaused));
+        // the decision changes: cleared
+        gate.set(IGNORE_MODE, &[2]);
+        assert!(!gate.ip_mismatch_ignored());
+        gate.set(IGNORE_MODE, &[MISMATCH]);
+        gate.set(ACTIVE_MODE, &[]);
+        assert!(!gate.ip_mismatch_ignored());
+        // an Active mode that lists the reason is not "ignored"
+        gate.set(ACTIVE_MODE, &[MISMATCH]);
+        assert!(!gate.ip_mismatch_ignored());
+        // a stream told at its hello
+        assert!(IngestGate::from_policy(IGNORE_MODE, &[MISMATCH]).ip_mismatch_ignored());
+        assert!(!IngestGate::from_policy(IGNORE_MODE, &[1, 3]).ip_mismatch_ignored());
     }
 }
