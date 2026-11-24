@@ -15169,3 +15169,128 @@ build and the failing tests attributed by name; the ones that overlap were also 
    scope here (not a command line); a cap at the audit write would be one more call of the same helper.
 6. Text beyond 4096 characters of a typed line is no longer recorded (only the count): the reversal of the VEZHA-156 QA continuation rows (decision 6). If the owner wants the full paste
    evidence, that is a different design (a size-bounded side store), not a longer cap.
+
+## VEZHA-206 QA (independent)
+
+Second pair of eyes on branch `run4-206` (`c1de6fa7`, cut from `02254453`). QA branch `run4-206-qa`. No production code was changed; every addition is a new test file or a
+two-line `mod` registration (`main.rs`, `http_characterization_streaming_tests.rs`). The developer's tests were read, not trusted: each was attacked by a mutant (below).
+
+**Verdict: PASS WITH NOTES.** The retention worker and the cap do what the ticket asks and what the developer wrote. 48 mutants of the production code: 42 were killed by the developer's
+tests, 6 survived and were killed by new tests, 0 equivalent. Seven findings, none a blocker; the one the owner should read before deploying is F1 (a design decision, not a defect).
+
+**Mutation testing.** The mutants were planted as run-time switches (`MUT=<name>`) in a scratch copy of the tree (`git archive` of the branch tip, one compiled test binary, the
+relevant tests run per mutant: plain `audit_command`, `audit_retention`, `terminal_audit`; database tier `audit_retention`, `terminal_audit`, `audit_command`, which includes the
+streaming terminal tests). A switch in a SQL string changes the string the statement is built from at run time, so the plain statement-TEXT tests do not see it: the "killed by" column for a
+SQL mutant is therefore a statement of what the BEHAVIOURAL tests do (the text tests would also catch most of them). Three more mutants (W1 to W3) are real source edits, one build each.
+
+| # | Mutant | Result | Killed by (first test) |
+|---|---|---|---|
+| 1 | cap at 4095 (`cap_4095`) | killed | 17 plain, 6 DB (boundary, writer, streaming) |
+| 2 | cap at 4097 | killed | 8 plain, 6 DB |
+| 3 | cap counts bytes, not characters (`cap_bytes`) | killed | 3 plain, 2 DB (the multibyte tests) |
+| 4 | marker counts the KEPT characters (`marker_kept`) | killed | 8 plain, 2 DB |
+| 5 | marker off by one (`marker_plus1`) | killed | 8 plain, 2 DB |
+| 6 | marker ignores the parser's counter (`marker_no_already`) | killed | 2 plain (parser tests) |
+| 7 | counted text gets no marker (`no_marker_counted`) | killed | 9 plain, 4 DB |
+| 8 | not idempotent: a second cap cuts the marker off (`not_idem`) | killed | 2 plain, 4 DB |
+| 9 | any text with the marker PREFIX counts as capped, a bypass of the cap (`marker_loose`) | killed | 2 plain (`a_text_that_only_looks_like_a_marker_is_still_cut`) |
+| 10 | writer re-cap missing (`no_writer_cap`) | killed | 2 DB (`the_writer_caps_a_line_that_reaches_it_uncapped`) |
+| 11 | parser: no marker on a counted line (`parser_no_marker`) | killed | 6 plain, 4 DB |
+| 12 | parser: still splits a long line into rows (the VEZHA-156 design back, `parser_split`) | killed | 7 plain, 4 DB |
+| 13 | parser: pending buffer unbounded (`parser_unbounded`) | killed | 3 plain |
+| 14 | parser: cap + 1 (`parser_cap_plus1`) | killed | 3 plain |
+| 15 | parser: counter counts double (`dropped_x2`) | killed | 7 plain, 4 DB |
+| 16 | parser: backspace pops the buffer before the counter (`bs_pops_buf`) | killed | 2 plain |
+| 17 | parser: Ctrl+C keeps the counter (`ctrlc_keeps_dropped`) | killed | 2 plain |
+| 18 | parser: leading blanks kept (`leading_kept`) | killed | 3 plain |
+| 19 | cutoff `>` instead of `<` (`cut_gt`) | killed | 12 DB |
+| 20 | cutoff in hours, not days (`cut_hours`) | killed | 5 DB |
+| 21 | cutoff `NOW() + interval` (`cut_plus`) | killed | 7 DB |
+| 22 | cutoff `<=` (`cut_le`) | **survived**, killed by `qa_a_row_exactly_at_the_cutoff_is_kept_and_one_microsecond_older_goes` | one transaction has one `NOW()`: a row EXACTLY at the cutoff can be made, so `<=` is not equivalent |
+| 23 | oldest first becomes newest first (`order_desc`) | killed | 2 DB |
+| 24 | `LIMIT $2` ignored (`limit_ignored`) | killed | 12 DB |
+| 25 | `SKIP LOCKED` removed, row locks kept (`no_skip_locked`) | killed | 2 DB (the run waits, the 20 s bound fails it) |
+| 26 | no row lock at all (`no_lock`) | killed | 2 DB |
+| 27 | only the cluster of the oldest row (`one_cluster_only`) | **survived**, killed by `qa_the_cutoff_is_over_all_clusters_not_one` | every developer test seeds ONE cluster |
+| 28 | `0` is "delete all" (`zero_all`) | killed | 3 plain, 2 DB |
+| 29 | unset is off, not 30 (`unset_off`) | killed | 2 plain, 2 DB |
+| 30 | unset is 31 (`default_31`) | killed | 2 plain |
+| 31 | invalid falls back to the default (`invalid_default`) | killed | 2 plain, 2 DB |
+| 32 | `-N` accepted as N days (`neg_ok`) | killed | 2 plain, 2 DB |
+| 33 | the 36500 limit removed (`no_max`) | killed | 2 plain, 2 DB |
+| 34 | a value over 36500 clamps to 36500 (`over_clamps`) | killed | 2 plain, 2 DB |
+| 35 | the clamp in `run_once` removed (`no_clamp`) | **survived**, killed by `qa_a_huge_number_of_days_is_clamped_and_deletes_nothing_recent` | nothing called `run_once` with a value over `INT` |
+| 36 | per-run cap ignored (`cap_ignored`) | killed | 3 DB |
+| 37 | per-run cap + one batch (`cap_plus_batch`) | killed | 2 DB |
+| 38 | `capped` never set (`capped_false`) | killed | 3 DB |
+| 39 | last batch ignores the room left (`size_ignores_room`) | killed | 2 DB |
+| 40 | statement bound removed (`no_timeout`) | **survived**, killed by `qa_a_blocked_statement_ends_the_run_as_a_failure_at_the_bound` | nothing blocked a statement |
+| 41 | short batch is `<=` (`short_le`) | killed | 7 DB |
+| 42 | pause removed (`no_pause`) | **survived**, killed by `qa_the_pause_is_taken_between_full_batches_and_not_after_the_last` | no test measured the pause |
+| 43 | failed run not flagged (`failed_not_flagged`) | killed | 2 DB |
+| 44 | metric not counted (`no_metric`) | killed | 2 DB |
+| 45 | log line missing (`no_log`) | killed | 2 DB |
+| 46 | the setting is not read (`env_ignored`) | killed | 2 DB |
+| 47 | worker started twice by one start (`start_twice`) | **survived**, killed by `qa_one_start_is_one_worker_and_one_run_line` | two workers are harmless (SKIP LOCKED), so only the log shows them |
+| 48 | `0` still starts a worker (`disabled_still_runs`) | killed | 2 DB |
+| W1 | the start removed from `run_business_api` (real edit) | killed | `the_worker_is_started_by_business_api_and_only_there` (plain) |
+| W2 | the call moved into `spawn_aux_workers` (real edit) | killed | the same test (the aux region now mentions `audit_retention`) |
+| W3 | the index renamed away in the schema (real edit) | killed | `the_schema_has_the_index_the_cutoff_needs` (plain) |
+
+The wiring is guarded only by source-text tests (`the_worker_is_started_by_business_api_and_only_there`); no test starts `business-api` and sees the worker run. That is how every
+mode's wiring is tested in this codebase, so it is a note, not a finding. Not mutated: the audit READ (`LIST_MAX_PAGE_SIZE`, an existing bound that this ticket did not touch; the
+end-to-end test below proves the size).
+
+**Exploratory results** (new tests; every one passes on the branch tip).
+* Rows within 3 s either side of the cutoff for 1 and 30 days, a row now, a row tomorrow and a row ten years ahead (clock skew): only the older ones go (`qa_rows_within_seconds_of_the_cutoff_and_rows_from_the_future`). A row exactly at the cutoff stays, one microsecond older goes (survivor test).
+* 140,000 rows (120k due, 20k recent), the defaults of the worker except a 2 ms pause: run 1 = 100,000 rows, 100 statements, `capped`; run 2 = 20,000 rows, 21 statements; run 3 = nothing. A second connection inserted
+  new rows every 2 ms the whole time: none was lost, and none waited more than 2 s (`qa_140k_rows_...`). Millions of rows are not feasible here.
+* A run racing a `DELETE FROM clusters` cascade of 25,000 rows, 4 rounds with staggered starts: neither failed, no deadlock, the other cluster's old rows went, its recent rows stayed.
+* The plan on a populated table with the planner's DEFAULT settings (the developer's test sets `enable_seqscan = off`): the inner `SELECT ... ORDER BY created_at LIMIT` is an index scan on `idx_audit_log_created_at` with nothing due,
+  with a tenth due, and at 1.2 million rows. The OUTER `DELETE ... USING doomed` is a hash join with a sequential scan of the table at 200,000 rows (cheap there) and goes by the primary key at 1.2 million rows (the test asserts it does).
+  Cost: that test seeds 1.2 million rows and takes about 75 s of the database tier.
+* The schema script on a database whose index was dropped: applied twice, the index comes back and the second apply is a no-op; rows kept.
+* End to end through the real terminal (WebSocket, parser, writer, database, audit read): a 4 MiB line is ONE row of 4096 characters and `…[truncated 4190208 chars]` (also in 64 frames of 64 KiB); the edges 4095 / 4096 / 4097, 300 blanks in front,
+  blanks behind, backspace and Ctrl+C past the cap; non-ASCII, NUL and ESC bytes inside a long line never reach the row and are not counted; ten 399,000-character lines in one frame give ten rows and a 45 KB audit read (the old code ~4 MB).
+* The cap helper with a 4-byte emoji, a 2- and 3-byte letter and a combining accent at the cut, a text that contains the marker (prefix, suffix, 21 digits, a sign), the largest counter (`usize::MAX`), control characters, and the idempotence over 17 lengths x 4 alphabets.
+* Every `INSERT INTO audit_log` (14 in `main.rs`, 3 in `grpc_modes.rs`) and every `audit_server_write` / `AuditedWrite` was read. The developer's claim holds: `TerminalCommand` is the only row with free typed text. The rest are ids, fixed words,
+  `left(metric_key, 64)`, a service name (256 characters), a container id (128), a number, a report or watch id (`validate_report_id`: at most 64 of `[A-Za-z0-9-]`), a snapshot stamp (canonical, fixed length) and the integrity watch path
+  (see F5). A plain test pins the inventory so a new free-text writer is noticed.
+* The dropped VEZHA-156 behaviour: the rewritten terminal tests were compared with the old ones. The cut-and-continue tests were REPLACED (cap 4096, exact, one over, one under, 399,000, paste without newline, blanks, counter does not leak, backspace and
+  Ctrl+C with the counter): nothing was weakened without a replacement. The one test with no replacement, `a_cut_line_still_audits_a_command_behind_a_long_benign_prefix`, pinned the evidence property that F1 is about.
+
+**Findings.**
+* **F1 (medium, a decision for the owner, not a defect against the ticket).** The cap REPLACES the VEZHA-156 QA design on purpose: text after character 4096 of one line is no longer on the record (only the number of characters dropped).
+  Decision 6 justifies it with "a canonical tty line holds 4096 bytes, a longer line is not one command the shell reads". That is true of a tty in canonical mode and not of a readline shell: bash, zsh and fish read the terminal in raw mode and accept a
+  line of any length, so `echo <4096 characters>; <a destructive command>` is executed and the part after the 4096th character is not audited. The QA that created the continuation rows named exactly this evasion. The ticket asks for the cap and
+  the owner can accept it, but the stated reason should not be the acceptance criterion. Alternatives are outside this ticket (a size-bounded side store, or recording a hash and the count of the dropped part). Not verified with a live shell here: it rests on how readline works.
+* **F2 (low).** The 60 s statement bound is a client-side `tokio::time::timeout` around `execute`. Dropping the future does not cancel the statement: the server finishes the delete, and the run reports `failed`, `deleted = 0`, so the log line and the counter
+  undercount (`qa_note_the_statement_bound_is_client_side_and_the_server_finishes_the_delete` pins it). The connection is then handed back to the pool while its statement may still be running (not verified here). A server-side `SET LOCAL statement_timeout` (or a cancel token) would make the bound real.
+* **F3 (low).** `run_once` has no floor of one day of its own: `run_once(client, 0, ..)` deletes every row older than `NOW()`. The "never later than now minus one day" property is enforced only by `retention_from_value`, the single production caller
+  (`qa_note_run_once_itself_does_not_floor_the_days_at_one`). `days.clamp(1, MAX_RETENTION_DAYS)` in `run_once` would make it hold for any caller.
+* **F4 (low).** The `audit_retention_deleted` counter is not in the scrape registry, so the "metric" cannot be read from outside; only the log line carries the counts (documented by the developer, as for `audit_write_failures`). An alert on "retention
+  has not run" is not possible today.
+* **F5 (info, an owner note overstated).** Decision 7 and owner note 5 say the integrity watch `path` is "not capped at the audit write, validated by the agent command builder". The BACKEND validates it before any audit row exists
+  (`validate_watch_path`: not empty, at most 4096 BYTES, no control character, absolute), so the row is bounded to the same order as the command cap. No change needed.
+* **F6 (cosmetic).** (a) Blanks typed after exactly 4096 characters are counted by the parser, which cannot know they are the trailing ones the old code trimmed: `a x 4096 + "   "` is stored as `a x 4096…[truncated 3 chars]` (the marker for blanks only;
+  pinned in `qa206_the_lines_at_the_edges_of_the_cap_through_the_terminal`). (b) The marker reads "1 chars". (c) A combining accent at the cut is dropped and its base letter kept, because the cap counts scalar values, not grapheme clusters.
+* **F7 (info).** The first run on a table that was never pruned deletes at most 100,000 rows per run, with 60 s between capped runs (5 min after a failure, an hour when nothing is due): a backlog of 10 million rows is about 100 runs. Each statement holds
+  its row locks only for its own duration, and an insert made during a run was never held up more than 2 s in the 140k-row test. The developer's owner note 4 (the `CREATE INDEX` blocks audit inserts for the build) stands.
+
+**Honesty of the developer's section.** The planted-failure table holds up: mutants of the same kind as P1, P3, P5, P6, P8, P9, P10, P11, P15 and P16 are among mine (1, 8, 10, 19, 36, 31, 28, 25, 18, 16) and went red in tests of the kind the table names.
+Two statements are weaker than they read: the retention tests were all run against ONE cluster (survivor 27: a statement that took one cluster passed them), and "the index serves the cutoff" was proved only with sequential scans forbidden
+(the default-planner plan is above). Owner note 5 is overstated (F5). The rest I checked against the code and the tests (the setting's table, the bounds, the schedule, the test counts 14 + 9 + 1 and the floors) is true.
+
+**New tests** (all plain/DB tests in new files; nothing existing was edited or weakened).
+* `audit_command_qa_tests.rs` plain (8): emoji / multibyte / combining at the cut, a literal marker in the text, the counted form and the largest counter, control characters, `Cow` borrow, idempotence over a sweep.
+* `audit_retention_qa_tests.rs` plain (4): the setting at its edges and a 0..40,000 sweep, the statement touches only `audit_log`, the inventory of free-text audit keys; DB (6): the cutoff within seconds and in the future, 140k rows with concurrent inserts, a run racing a cascade,
+  the plan on a populated table, the idempotent schema apply, and the characterisation `qa_note_the_statement_bound_is_client_side_...` (F2).
+* `audit_retention_survivor_tests.rs` DB (7): the six survivors above plus `qa_note_run_once_itself_does_not_floor_the_days_at_one` (F3).
+* `http_characterization_streaming_tests/qa206.rs` DB (4): the 4 MiB line, the edges of the cap, non-ASCII / control bytes, ten 399,000-character lines and the audit read.
+* Floors: plain 1881 -> 1893 (+12), db 1333 -> 1350 (+17).
+
+**Gates** (Docker `vezha165-live:1`, own target `/target/q4206`, disposable `pg.lite` `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), on the QA tip:
+* `cargo fmt --check`: clean. Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups, nothing new relative to the baseline (the baseline file still says 171 / 26, not refreshed).
+* Plain tier (`FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`): 1893 passed, 0 failed, 1350 ignored (the database tier), 27 s. The script's last step (snapshot drift) cannot run `git` in the container of a worktree (as on the developer's branch); no snapshot file changed.
+* Database tier (`scripts/ci/backend-tests.sh db`, 8 threads): 1350 tests. The first full run passed 1349 in 848 s and failed one, a timing bound of my own (`qa_140k_...` asserted that an insert never waited 2 s; it waited 2.02 s on a host that was also running the whole tier, a mutant build and a 1.2M-row seed). The bound is now 15 s and the test passed in the filter run below, so the floor is db 1350.
+* The filters run alone on the final tree (database tier): `audit_` 111 passed (the developer's 15 and my 13 among them), `terminal` 36, `tunnel_terminal` 26, `qa206` 4; 0 failed.

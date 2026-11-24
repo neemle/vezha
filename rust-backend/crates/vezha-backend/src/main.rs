@@ -57,8 +57,14 @@ mod alert_rule_validation_tests;
 mod app_config_tests;
 mod audit_command;
 #[cfg(test)]
+mod audit_command_qa_tests;
+#[cfg(test)]
 mod audit_command_tests;
 mod audit_retention;
+#[cfg(test)]
+mod audit_retention_qa_tests;
+#[cfg(test)]
+mod audit_retention_survivor_tests;
 #[cfg(test)]
 mod audit_retention_tests;
 #[cfg(test)]
