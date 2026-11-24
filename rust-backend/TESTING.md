@@ -14282,3 +14282,101 @@ routes, `400 InvalidPathId` on the ~70 path-id operations, the 429 of `login` / 
 From this settlement: the two literals `0x000D0034` / `0x00FF000D` (decision 5); the stage-3 text above ("the three cookie
 routes 429 `0x00010013`") describes the state before F9. Checks that need the live stack (verify before concluding, CLAUDE.md):
 the live Prometheus scrape config and `TRUSTED_PROXY_COUNT`.
+
+
+## BERSERK QA (independent) VEZHA-151 / 198 (run 2, tip 9477e2b9)
+
+Branch `berserk2-qa151` (exists at 9477e2b9; no fallback branch was needed). Commits: `c61a7481` (frontend: the integrity page and the
+web-stats error report escape agent text, 4 xss spec files), `72c2659b` (backend: one small fix, 9 plain tests, 1 database test, the floors),
+and this section. Method: the parts changed LAST (the TL fix batch) and the whole surface were mutated by the QA itself: a scratch copy of the
+tree in the build container, every mutant a run-time switch (`QA_MUT=<name>`, one test binary), never a mutation in the tree; the frontend
+mutants were applied one at a time and restored.
+
+### Mutants (backend: 58, every one killed; frontend: 32, 5 survived the existing specs and are killed by the new ones)
+
+"red" = tests that turned red beyond the tests that are red on the scratch tree anyway (the source-pin tests, which read the mutated text).
+`DB` = killed only by the database tier (the plain tier alone left it green).
+
+| Group | Mutants (switch) -> killed by |
+|---|---|
+| Relay mapping | `nc_code` (not_connected -> 0x000D0008), `nc_504`, `to_502`, `to_localcode` (relay timeout code 0x000D0013), `sf_code`, `wd_500`, `sf_500`, `bad_env_500` (0x00FF000D as 500) -> `a_relayed_transport_error_is_the_answer_of_the_local_hub_error`, `hub_command_error_maps_...`, the new `the_word_decides_not_the_success_flag_...` (3 to 9 tests each) |
+| Words | `unknown_panics`, `unknown_is_domain` (an unknown word answers `success:false` 200), `missing_is_transport` (no field = transport: breaks the OLD ingress), `success_true_ignored`, `empty_word_none`, `wd_text`, `empty_text` -> the new `a_typo_of_a_transport_word_...`, `the_word_decides_...`, `rolling_upgrade_an_old_ingress_reply_...`, the existing relay tests. `empty_word_none` and `success_true_ignored` SURVIVED the dev tests (2 new tests each now kill them) |
+| Wire word of the ingress | `reply_no_field`, `reply_success_true`, `k_wire_other`, `k_wire_wd` -> `the_reply_of_the_ingress_handler_marks_only_hub_errors`, the keyed `typed_transport_error`, the new rolling-upgrade test (old parser on the new reply) |
+| HubErrorKind | `k_stuck_other` (9 red), `k_nc_contains`, `k_to_contains`, `k_from_wire_loose` (trim + lower case), `k_from_wire_prefix` (`timeoutx` = timeout) -> `the_text_the_hub_error_kinds_read_is_matched_exactly`, `a_typo_of_a_transport_word_...`, `the_hub_error_texts_are_read_through_the_shared_constants`. The last two SURVIVED the dev tests |
+| No responders | `nr_never` (6 red), `nr_drop_payload` (503 WITH a payload taken as no responders), `nr_any_status`, `nr_no_status_check`, `nr_404`, `nr_after_open` (checked after `nats_auth::open`: the keyed reply waits the 30 s), `nr_code_hub` (0x000D0012), `nr_504`, `nr_text` -> `no_responders_is_a_503_with_an_empty_payload_and_nothing_else` (new; `nr_drop_payload`, `nr_any_status`, `nr_no_status_check`, `nr_404` SURVIVED the dev tests), `a_request_nobody_listens_to_...`, the keyed `keyed_no_responders_...` (`nr_after_open`, `nr_code_hub`, `nr_504`, `nr_text`) |
+| Audit classifier | `au_relay_timeout_none`, `au_local_timeout_none`, `au_wd_timeout`, `au_nc_reply_lost`, `au_sf_reply_lost`, `au_unparsable_none`, `au_replylost_none`, `au_notconn_row` -> `only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome`, `the_outcome_classifier_of_vezha_211_...`, `a_relayed_transport_error_...` |
+| Codes and texts | `c0014_text` (0x000D0014 says "Agent not connected": `a_reply_stream_that_closes_..._agent_reply_lost`), `c0034_500` (0x000D0034 as 500: `DB` `integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row`) |
+| 501 gate order (DB) | `g501_before_auth`, `g501_before_role`, `g501_viewer_gate` (Viewer reaches the 501), `g501_before_name`, `g501_after_send` (the agent is sent the command, then 501), `g501_audit_row`, `g501_status_500`, `g501_code`, `g501_text` -> `DB` `the_501_comes_after_every_gate_and_before_the_agent_and_the_audit_row` (all nine), `the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_it` (7 of them) |
+| VEZHA-104 gates | `gate_manager_viewer`, `gate_fwrite_viewer`, `gate_fread_viewer`, `gate_iadmin_manager` (rank of a gate lowered: a Viewer / Manager passes) -> plain `role_gates_follow_the_ladder_...`, `the_forensics_read_gate_refuses_a_viewer_...`, `the_integrity_admin_gate_refuses_a_manager_...`; `h_update_manager` (watch update uses the Manager gate), `h_fstatus_member` (forensic status needs membership only: a Viewer allowed on one of the 16) -> `DB` `the_role_matrix_over_the_16_integrity_and_forensic_routes_is_the_vezha_104_table` |
+
+Plain tier alone leaves 13 of the 58 green (`g501_*` x 9, `h_*` x 2, `c0034_500`, and the gate behaviour of the 16 routes): they are killed by the
+database tier, which the gate runs. Frontend (32 mutants; M01 to M27, X01 to X11 in the commit message of `c61a7481`): `SERVER_MANAGER_ROLES` with
+Viewer or without Manager, `roleAllows` ignoring the platform admin / the grant holder / accepting any role, the service and container `canControl`
+(Viewer, Manager, grant holder), `canReadLogs` with the Manager list, `SERVICE_CONTROL_AVAILABLE_TOKEN` default `true`, `showServiceControl` with `||`,
+escapeHtml dropping each of `& < > " '`, escapeHtml removed on each message path: all red in the existing specs EXCEPT five that stayed green: the container
+control result text and its error branch, the service Restart confirmation, the container Stop and Restart confirmations (unescaped agent / container
+names); `container-list.xss.spec.ts` and `service-list.xss.spec.ts` kill them. The integrity and web-stats sinks (X01 to X11) were found unescaped and
+fixed (finding 2), each with a killed mutant.
+
+### The wire-level compatibility matrix (rolling upgrade; `berserk2_qa151_tests`)
+
+| Ingress node | Business node | Reply | Behaviour (pinned) |
+|---|---|---|---|
+| OLD (no `transport_error`) | NEW | `success:false`, hub text in `error` | a command result (200 `success:false` / the 500 `0x000D0033` of a forensic route): the domain failure it always was |
+| NEW | OLD (a copy of its three-field struct) | all 6 hub errors incl. an unknown text | parsed, `success:false`, the hub's text: as before; the agent's own answer has no new key at all |
+| NEW | NEW | the four words | 502 `0x000D0012` / 504 `0x000D0015` / 502 `0x000D0008` / 502 `0x000D0008` (text fixed `Command waiter dropped`) |
+| FUTURE (unknown word, an empty word, a typo, another case, a padded word, `timeoutx`) | NEW | `transport_error` set | transport 502 `0x000D0008`, never a panic, never the timeout / not-connected of the word it resembles; no audit row |
+| any | NEW | `success:true` next to a word | still the transport failure (the word decides) |
+| any | NEW | extra unknown fields of any JSON type, a missing `output` / `error`, the field as a number / bool / array / object | extra fields ignored; a missing field or a wrong type is the 502 `0x00FF000D` (`unparsable_reply` row), no panic |
+| any | NEW | a 900 000 byte text, HTML / script text | carried untouched (JSON-encoded on the way out), no panic |
+| (server) | NEW | 503 with an empty payload | "no responders": 502 `0x000D0011` at once; 503 WITH a payload, 404, 408, 500, 502, 504 with no body, no status: not "no responders" |
+
+Decision pinned: the task text asked that an unknown word be "a domain failure, not a panic"; the code (fix batch, `from_wire`) makes it the transport 502
+`0x000D0008` (the sender said the hub failed), which is the safer reading and is what the tests now pin; flip: `from_wire`'s `_ =>` arm.
+
+Service control 501 on a server whose agent is NOT connected anywhere (`berserk2_qa151::the_501_is_the_answer_for_a_server_with_no_agent_...`, DB):
+the gate order decides: Owner, cluster Admin, Manager and platform admin get the 501 `0x00030030` (NOT the 502 `0x000D0011`: the route reaches no
+agent), a Viewer 403 `0x000B000A`, an outsider 403, on start, stop and restart; no audit row. HEAD / OPTIONS: pinned by the dev test
+`head_and_options_on_the_service_control_route_are_not_the_501_and_send_nothing` (the mutants above did not touch it; not re-driven). A legacy
+access-grant holder is NOT driven (the harness has no such caller for this route; the frontend specs cover the grant-holder rule).
+
+The cross-route relay variant: the dev matrix (`qa151`) already drives the relay variants on all 20 agent-command rows (not 4: every handler that reaches
+an agent is derived from the audit tables and a new one is a red test); the routes it does not drive are the three sockets and the service-control route,
+which reach no command relay. No further route was left for this QA to add.
+
+### Findings
+
+1. LOW, fixed (`72c2659b`): `parse_nats_command_reply` put the serde error into the 502 answer, and a serde type error QUOTES the offending value of the
+   signed reply (`invalid type: string "..."`): an agent-controlled value reached the HTTP caller. The text is now `bad NATS result: invalid reply
+   (Data error at line L column C)`. Test: `the_logs_and_the_answer_of_the_new_transport_paths_hold_no_reply_content` (also: no reply content in the logs
+   of any of the new transport paths at DEBUG; the client library's TRACE logs the protocol bytes and is not the application's).
+2. MEDIUM, fixed (`c61a7481`): the integrity page (`message.error(humanError(err))` x 7 sinks, `res.error`) and the web-stats forensic error report passed
+   AGENT-reported text to `NzMessageService`, which renders a string through `[innerHTML]`; Angular's sanitiser strips scripts and handlers but keeps
+   markup (links, images with a `src`): a compromised host could inject a link or a tracking image into an admin's toast. Escaped at the sink only
+   (`humanError` stays raw for the `{{ }}` page error: escaping there would double escape); 17 specs.
+3. LOW, open (owner decision): about 19 single-line and a few multi-line `message.error(getApiErrorMessage(err.error, ...))` sites (alert rules, clusters,
+   servers, geo blocks, channels) show the backend's OWN error text unescaped. Not checked whether any backend error echoes user input (a cluster or
+   server name, a metric key). No safe central fix in `getApiErrorMessage` (also used for `{{ }}`): a small `NzMessageService` wrapper that escapes strings
+   would be the central one.
+4. INFO: `unknown_outcome_reason` classifies a lost reply by the code AND the text (`0x000D0008` + `Command waiter dropped`); a relayed word `send_failed`
+   with that very text from an inconsistent ingress node is therefore a `reply_lost` row. The version pair that exists cannot produce it; no test.
+5. INFO: the plain tier alone does not kill 13 of the 58 backend mutants (see above): the database tier is part of the evidence, as the dev notes say.
+
+### Verdict
+
+* VEZHA-151: PASS WITH NOTES. The relay mapping, the no-responders detection, the audit classifier, the codes and `HubErrorKind` are killed by tests
+  (4 mutants of the dev tests survived and are now killed); one small leak fixed (finding 1); notes: the unknown-word decision (above) and finding 4.
+* VEZHA-198: PASS WITH NOTES. The 501 gate order and the 16 route gates are killed by the existing database tests; the frontend role gating is
+  killed by the existing specs; the escaping gap of the agent-text sinks is fixed (finding 2); notes: finding 3 (open), the grant-holder 501 not driven,
+  the HEAD / OPTIONS cell not re-driven.
+
+### Gates of the QA (container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres 18 with `max_connections=100`)
+
+`cargo fmt --all -- --check` clean (after one `cargo fmt` of the new files); `scripts/ci/clippy-gate.sh backend`: 147 warnings in 23 (lint, file) groups
+(limits 155 / 24; baselines not refreshed), "nothing new relative to the baseline"; `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain`: 1813 passed, 0 failed,
+1274 ignored (floor 1813; the script's last step, the snapshot drift check, cannot run `git` inside the container of a worktree, so `git status` on the
+host was read instead: no snapshot file changed); the database filters `http_characterization_streaming_tests`, `nats_command_error_tests`,
+`remote_action_audit`, `forensic`, `integrity`, `grpc_ingress_tests`, `nats_`, 4 threads, `--ignored`: 482 passed, 0 failed (the new
+`the_501_is_the_answer_for_a_server_with_no_agent_...` included); frontend `npm run test:ci` 81 files, 1140 tests passed (77 / 1123 at the tip: +4 files,
++17 tests), `npm run build` green. `ci/baselines/test-floor.txt`: plain 1804 -> 1813 (+9: `berserk2_qa151_tests`), db 1273 -> 1274 (+1); the other QA
+agent (VEZHA-64) adds tests too: the orchestrator re-sets the exact numbers at the merge. The whole database tier was not run (by instruction).
