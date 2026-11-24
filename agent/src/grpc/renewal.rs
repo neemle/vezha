@@ -224,4 +224,6 @@ impl Backoff {
 pub static BACKOFF: Mutex<Backoff> = Mutex::new(Backoff::new());
 
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod tests;
