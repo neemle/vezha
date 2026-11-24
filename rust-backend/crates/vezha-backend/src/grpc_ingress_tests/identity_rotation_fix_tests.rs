@@ -49,9 +49,7 @@ async fn a_proof_verified_against_a_secret_that_changed_before_the_stage_does_no
     let result = with_change_at_the_gate(
         &rig.world,
         gate,
-        format!(
-            "UPDATE servers SET identity_secret = decode('{s2}', 'hex') WHERE id = '{server}'"
-        ),
+        format!("UPDATE servers SET identity_secret = decode('{s2}', 'hex') WHERE id = '{server}'"),
         rig.client.mint_cert(renewal(server, SECRET_HEX)),
     )
     .await;
@@ -283,7 +281,7 @@ async fn a_hello_under_a_purpose_label_signed_with_the_pending_secret_is_refused
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_hello_proof_is_no_mint_proof_a_mint_proof_is_no_hello_proof_and_odd_shapes_are_refused()
- {
+{
     let rig = rig().await;
     let server = rig.server();
     let ts = now();
@@ -583,11 +581,7 @@ async fn a_row_another_replica_holds_is_skipped_and_cleared_by_the_next_sweep() 
         1
     );
     assert_eq!(pending_count(&rig.world, &ids).await, 0);
-    assert_eq!(
-        expire_rows(&rig.world, &ids).await.len(),
-        6,
-        "one row each"
-    );
+    assert_eq!(expire_rows(&rig.world, &ids).await.len(), 6, "one row each");
 }
 
 // ---------------------------------------------------------------------------

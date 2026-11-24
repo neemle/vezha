@@ -89,7 +89,10 @@ pub(super) fn renewal_at(
     }
 }
 
-pub(super) fn ack(server: impl ToString, secret_hex: &str) -> grpc::AcknowledgeIdentityRotationRequest {
+pub(super) fn ack(
+    server: impl ToString,
+    secret_hex: &str,
+) -> grpc::AcknowledgeIdentityRotationRequest {
     ack_at(server, secret_hex, &fresh_nonce(), now())
 }
 
@@ -162,7 +165,12 @@ pub(super) fn actions(rows: &[(String, String)]) -> Vec<&str> {
 }
 
 /// Whether a Hello signed with `secret_hex` is admitted (and then ends the stream).
-pub(super) async fn hello_admitted(world: &World, ingress: &Ingress, server: Uuid, secret_hex: &str) -> bool {
+pub(super) async fn hello_admitted(
+    world: &World,
+    ingress: &Ingress,
+    server: Uuid,
+    secret_hex: &str,
+) -> bool {
     let mut stream = ingress
         .open_stream(
             Some(hello_message(sign_hello(

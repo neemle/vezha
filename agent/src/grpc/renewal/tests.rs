@@ -515,7 +515,10 @@ async fn ack_applied_answer_lost_and_the_retry_refused_the_hello_fallback_authen
     })
     .await
     .expect("the agent authenticates");
-    assert_eq!(attempts, 2, "the current secret first, then the pending one");
+    assert_eq!(
+        attempts, 2,
+        "the current secret first, then the pending one"
+    );
     assert_eq!(
         backend.model().hellos,
         vec![(S1.to_vec(), false), (new.clone(), true)]
@@ -538,8 +541,8 @@ async fn ack_applied_answer_lost_and_the_retry_refused_the_hello_fallback_authen
 /// The same lockout with the enrolment endpoint not reachable at all after the promotion whose
 /// answer was lost (the Hello goes to the ingress, a different endpoint).
 #[tokio::test]
-async fn promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_the_hello_fallback_authenticates()
-{
+async fn promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_the_hello_fallback_authenticates(
+) {
     let backend = FakeBackend::with(&S1);
     let dir = agent_dir(&S1);
     backend.model().lose_ack_answer = true;

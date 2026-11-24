@@ -419,10 +419,7 @@ impl ReplayGuard {
                 Err(Refused::Replayed)
             }
             Ok(Err(error)) => {
-                self.redis_failed(
-                    &format!("answered with an error: {error}"),
-                    closed,
-                );
+                self.redis_failed(&format!("answered with an error: {error}"), closed);
                 Self::failed_verdict(closed)
             }
             Err(_) => {

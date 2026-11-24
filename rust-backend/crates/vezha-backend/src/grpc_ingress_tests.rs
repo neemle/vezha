@@ -68,9 +68,9 @@ mod berserk_s2g2_tests;
 mod enrolment_audit_tests;
 mod geo_fail_closed_tests;
 mod geo_refresh_tests;
+mod identity_rotation_fix_tests;
 mod identity_rotation_qa_tests;
 mod identity_rotation_tests;
-mod identity_rotation_fix_tests;
 mod ingest_mode_tests;
 mod ip_stick_qa_tests;
 mod ip_stick_review_tests;
@@ -6765,7 +6765,8 @@ async fn after_a_restart_only_the_redis_layer_still_refuses_the_capture() {
 /// `IDENTITY_FIELD_MAX_BYTES` (256; a real agent sends 36, 32 and 64) is refused WITHOUT the MAC,
 /// even when the proof over it is a good one, with the answer of a wrong proof, for a server that
 /// exists and for an id that is not one, and leaves no trace in the nonce memory. A nonce of
-/// exactly the cap is still accepted (once).
+/// exactly the cap is no longer accepted (VEZHA-178 TL F4: a nonce is exactly 32 lowercase hex), a
+/// session id of exactly the cap is still accepted (once).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_trace() {
@@ -6780,10 +6781,19 @@ async fn a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_
     let wrong = answer_to(&ingress, wrong_proof_of(&world, &nonce_of(900), now)).await;
     assert_eq!(wrong.0, REJECTED);
 
-    // exactly the cap: signed, admitted once, remembered once
+    // FLIPPED by VEZHA-178 TL F4 (see TESTING.md `## VEZHA-178 / VEZHA-181 integration`). Before: a
+    // NONCE of exactly the cap, signed, was admitted once and remembered once. Now the nonce must be
+    // exactly 32 lowercase hex (the shape every agent sends), so a signed nonce of the cap's length is
+    // refused like a wrong proof and leaves no trace; the cap itself is kept for the other fields and
+    // the exactly-at-the-cap case moves to the SESSION ID (signed, admitted once, remembered once).
     let at_cap = "ab".repeat(IDENTITY_FIELD_MAX_BYTES / 2);
     assert_eq!(at_cap.len(), IDENTITY_FIELD_MAX_BYTES);
-    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &at_cap, now);
+    let refused_shape = signed_hello(&world, "s_secret", SECRET_HEX, &at_cap, now);
+    assert_eq!(answer_to(&ingress, refused_shape).await, wrong);
+    assert_eq!(ingress.hello_replay().local().len(), 0);
+    let mut session_at_cap = hello_for(&world, "s_secret");
+    session_at_cap.session_id = "s".repeat(IDENTITY_FIELD_MAX_BYTES);
+    let captured = sign_hello(session_at_cap, SECRET_HEX, &nonce_of(904), now);
     assert_eq!(answer_to(&ingress, captured.clone()).await.0, ADMITTED);
     assert_eq!(answer_to(&ingress, captured).await, wrong);
     assert_eq!(ingress.hello_replay().local().len(), 1);

@@ -160,7 +160,10 @@ fn the_sweeper_is_bounded_set_based_and_logs_the_counters_in_production_builds()
         "refused_renewals",
         "refused_acknowledgements",
     ] {
-        assert!(log.contains(&format!("{field} = c.{field}")), "{field}: {log}");
+        assert!(
+            log.contains(&format!("{field} = c.{field}")),
+            "{field}: {log}"
+        );
     }
     assert!(!log.contains("secret ="), "numbers only: {log}");
 }

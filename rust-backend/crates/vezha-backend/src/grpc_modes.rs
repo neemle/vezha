@@ -7319,7 +7319,9 @@ impl IdentityCause {
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",
             Self::ProofNotHex => "proof is not hex",
-            Self::ProofMalformed => "session id has a separator or the nonce is not 32 hex characters",
+            Self::ProofMalformed => {
+                "session id has a separator or the nonce is not 32 hex characters"
+            }
             Self::ProofMismatch => "proof does not match",
         }
     }

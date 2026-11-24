@@ -290,9 +290,9 @@ where
 /// the current secret here (atomically; the pending file goes after).
 pub fn note_admitted_with_pending(data_dir: &Path) {
     match crate::tls::promote_pending_in(data_dir) {
-        Ok(true) => tracing::info!(
-            "Admitted with the pending identity secret: it is now the current one"
-        ),
+        Ok(true) => {
+            tracing::info!("Admitted with the pending identity secret: it is now the current one")
+        }
         Ok(false) => {}
         Err(e) => tracing::warn!("Could not store the promoted identity secret: {e}"),
     }
@@ -345,8 +345,7 @@ impl Backoff {
 pub static BACKOFF: Mutex<Backoff> = Mutex::new(Backoff::new());
 
 /// The process's pacing of acknowledgement retries.
-pub static ACK_BACKOFF: Mutex<Backoff> =
-    Mutex::new(Backoff::with_delay(RETRY_ACK_AFTER_FAILURE));
+pub static ACK_BACKOFF: Mutex<Backoff> = Mutex::new(Backoff::with_delay(RETRY_ACK_AFTER_FAILURE));
 
 #[cfg(test)]
 mod qa_tests;

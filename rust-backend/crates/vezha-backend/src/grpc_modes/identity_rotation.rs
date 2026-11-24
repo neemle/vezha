@@ -251,8 +251,7 @@ fn check(key: Option<&[u8]>, server_id: Uuid, hello: &grpc::Hello) -> Result<(),
 /// The text of the answer when the shared replay layer cannot be asked (VEZHA-178 TL F7). Only a
 /// caller whose proof VERIFIED gets it (the replay memory is asked after the proof), so it tells
 /// an outsider nothing.
-const REPLAY_LAYER_DOWN: &str =
-    "[0x000C001B] replay protection is unavailable, try again later";
+const REPLAY_LAYER_DOWN: &str = "[0x000C001B] replay protection is unavailable, try again later";
 
 /// Remembers the verified proof of a call (a proof is good once) and FAILS CLOSED when the shared
 /// replay layer cannot say (VEZHA-178 TL F7): a replayed renewal proof returns a private key and
@@ -619,7 +618,10 @@ pub(crate) async fn sweep_expired(db: &Client, limit: i64) -> Result<u64, Status
         COUNTERS
             .expired
             .fetch_add(cleared, std::sync::atomic::Ordering::Relaxed);
-        info!(cleared, "unacknowledged pending identity secrets expired (sweep)");
+        info!(
+            cleared,
+            "unacknowledged pending identity secrets expired (sweep)"
+        );
     }
     Ok(cleared)
 }

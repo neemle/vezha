@@ -22,7 +22,8 @@ fn hex(bytes: &[u8]) -> String {
 
 fn mac(secret: &[u8], purpose: &str, nonce: &str, ts: i64) -> String {
     let mut m = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
-    m.update(format!("identity_v1|{SERVER}|{purpose}|{nonce}|{ts}").as_bytes());
+    // VEZHA-178 TL F4: the enrolment calls have their own payload prefix (the Hello's is `identity_v1`)
+    m.update(format!("identity_mint_v1|{SERVER}|{purpose}|{nonce}|{ts}").as_bytes());
     hex(&m.finalize().into_bytes())
 }
 
@@ -42,7 +43,11 @@ fn certificate(secret: &[u8]) -> MintCertResponse {
         serial: "0a1b2c".to_string(),
         identity_secret_hex: hex(secret),
         identity_secret_pending: true,
-        identity_pending_expires_at: None,
+        // the server's answer carries the pending secret's expiry (TL F1); the tests' clock is NOW
+        identity_pending_expires_at: Some(prost_types::Timestamp {
+            seconds: NOW + 24 * 3_600,
+            nanos: 0,
+        }),
     }
 }
 
@@ -61,7 +66,10 @@ impl Scripted {
         self
     }
 
-    fn ack_answers(self, answers: Vec<Result<AcknowledgeIdentityRotationResponse, Status>>) -> Self {
+    fn ack_answers(
+        self,
+        answers: Vec<Result<AcknowledgeIdentityRotationResponse, Status>>,
+    ) -> Self {
         *self.acks.lock().unwrap() = answers.into();
         self
     }
@@ -100,7 +108,12 @@ fn dir_with(current: Option<&[u8]>, pending: Option<&[u8]>) -> tempfile::TempDir
         std::fs::write(dir.path().join("identity.secret"), hex(current)).unwrap();
     }
     if let Some(pending) = pending {
-        std::fs::write(dir.path().join("identity.pending"), hex(pending)).unwrap();
+        // the file of VEZHA-178 TL F1: the hex secret, a newline, the expiry (Unix seconds)
+        std::fs::write(
+            dir.path().join("identity.pending"),
+            format!("{}\n{}\n", hex(pending), NOW + 24 * 3_600),
+        )
+        .unwrap();
     }
     dir
 }
@@ -113,11 +126,15 @@ fn pending(dir: &tempfile::TempDir) -> Option<Vec<u8>> {
     crate::tls::load_pending_identity_secret_from(dir.path())
 }
 
-/// MUTANT g3 (the pending secret is discarded on ANY error): only `Unauthenticated` drops it; every
-/// other failure keeps both files exactly as they were, and the error is returned for the retry.
+/// MUTANT g3 (the pending secret is discarded on ANY error). FLIPPED by the TL decision F1 (see
+/// TESTING.md `## VEZHA-178 / VEZHA-181 integration`): before, only `Unauthenticated` dropped the
+/// pending secret and every other failure kept it; now NO failure drops it, `Unauthenticated`
+/// included (the server answers every refusal with it), and only the expiry does (the next test).
+/// Both files stay exactly as they were, and the error is returned for the retry.
 #[tokio::test]
-async fn no_failure_other_than_unauthenticated_discards_the_pending_secret() {
+async fn no_failure_discards_the_pending_secret_not_even_unauthenticated() {
     for code in [
+        Code::Unauthenticated,
         Code::Unavailable,
         Code::DeadlineExceeded,
         Code::Internal,
@@ -153,7 +170,9 @@ async fn proofs_use_the_right_secret_and_label_and_nothing_is_promoted_before_th
     let api = Scripted::default()
         .mint_answers(vec![Ok(certificate(&S2))])
         .ack_answers(vec![Err(Status::unavailable("down"))]);
-    renew(&api, dir.path(), SERVER, NOW).await.expect("the certificate IS renewed");
+    renew(&api, dir.path(), SERVER, NOW)
+        .await
+        .expect("the certificate IS renewed");
     {
         let sent = api.mint_seen.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -162,26 +181,49 @@ async fn proofs_use_the_right_secret_and_label_and_nothing_is_promoted_before_th
         assert_eq!(r.server_id, SERVER);
         assert_eq!(
             r.identity_hmac_hex,
-            mac(&S1, MINT_PURPOSE, &r.identity_nonce_hex, r.identity_timestamp),
+            mac(
+                &S1,
+                MINT_PURPOSE,
+                &r.identity_nonce_hex,
+                r.identity_timestamp
+            ),
             "the renewal is proven with the CURRENT secret under the renewal label"
         );
         assert_eq!(r.identity_nonce_hex.len(), 32);
         let asked = api.ack_seen.lock().unwrap();
-        assert_eq!(asked.len(), 1, "the acknowledgement is attempted after the renewal");
+        assert_eq!(
+            asked.len(),
+            1,
+            "the acknowledgement is attempted after the renewal"
+        );
         let a = &asked[0];
         assert_eq!(
             a.identity_hmac_hex,
-            mac(&S2, ACK_PURPOSE, &a.identity_nonce_hex, a.identity_timestamp),
+            mac(
+                &S2,
+                ACK_PURPOSE,
+                &a.identity_nonce_hex,
+                a.identity_timestamp
+            ),
             "the acknowledgement is proven with the PENDING secret under the ack label"
         );
-        assert_ne!(a.identity_nonce_hex, r.identity_nonce_hex, "a fresh nonce for each call");
+        assert_ne!(
+            a.identity_nonce_hex, r.identity_nonce_hex,
+            "a fresh nonce for each call"
+        );
     }
-    assert_eq!(current(&dir), Some(S1.to_vec()), "nothing promoted before the answer");
+    assert_eq!(
+        current(&dir),
+        Some(S1.to_vec()),
+        "nothing promoted before the answer"
+    );
     assert_eq!(pending(&dir), Some(S2.to_vec()));
 
     // (2) the answer arrives: the new secret becomes the current one
     let api = Scripted::default().ack_answers(vec![promoted()]);
-    let outcome = acknowledge_pending(&api, dir.path(), SERVER, NOW).await.unwrap();
+    let outcome = acknowledge_pending(&api, dir.path(), SERVER, NOW)
+        .await
+        .unwrap();
     assert_eq!(outcome, AckOutcome::Promoted);
     assert_eq!(current(&dir), Some(S2.to_vec()));
     assert_eq!(pending(&dir), None);
@@ -202,42 +244,98 @@ async fn an_answer_that_did_not_promote_changes_nothing() {
     assert_eq!(pending(&dir), Some(S2.to_vec()));
 }
 
-/// MUTANT g12 (a dropped pending secret takes the current one with it): `Unauthenticated` removes
-/// ONLY identity.pending.
+/// MUTANT g12 (a dropped pending secret takes the current one with it). FLIPPED by the TL decision
+/// F1: before, an `Unauthenticated` answer removed identity.pending (and only it); now only the
+/// EXPIRY does (the server's expiry plus the 10 minute grace), without a call to the server, and
+/// the current file is never touched.
 #[tokio::test]
-async fn an_unauthenticated_answer_drops_only_the_pending_file() {
+async fn only_the_expiry_drops_the_pending_file_and_never_the_current_one() {
+    // inside the grace after the server's expiry the secret is still kept (and still asked about)
     let dir = dir_with(Some(&S1), Some(&S2));
+    let just_expired = NOW + 24 * 3_600 + 1;
     let api = Scripted::default().ack_answers(vec![Err(Status::unauthenticated("no"))]);
-    let outcome = acknowledge_pending(&api, dir.path(), SERVER, NOW).await.unwrap();
+    assert!(acknowledge_pending(&api, dir.path(), SERVER, just_expired)
+        .await
+        .is_err());
+    assert_eq!(pending(&dir), Some(S2.to_vec()), "kept inside the grace");
+    // past the grace it is forgotten without asking the server
+    let long_gone = NOW + 24 * 3_600 + crate::tls::PENDING_FORGET_GRACE_SECS + 1;
+    let api = Scripted::default();
+    let outcome = acknowledge_pending(&api, dir.path(), SERVER, long_gone)
+        .await
+        .unwrap();
     assert_eq!(outcome, AckOutcome::Discarded);
-    assert_eq!(current(&dir), Some(S1.to_vec()));
-    assert_eq!(pending(&dir), None);
-}
-
-/// DEFECT PINNED (QA finding F-A1, see TESTING.md): every `Unauthenticated` answer to the
-/// acknowledgement drops the pending secret, but the server answers `Unauthenticated` (the one
-/// refusal) also for a THROTTLED peer, a skewed clock and a transient failure to read the row.
-/// When the server had ALREADY promoted the secret (an earlier acknowledgement whose ANSWER was
-/// lost) and has retired the old one, dropping the pending file leaves the agent with only the
-/// retired secret: it can no longer authenticate (an admin's reconnect OTP is the way back).
-/// This test pins today's behaviour; the day the agent keeps the pending secret on an
-/// `Unauthenticated` answer it cannot tell from "unknown" (or retries first), it must be flipped.
-#[tokio::test]
-async fn pinned_defect_a_throttled_acknowledgement_after_a_lost_answer_locks_the_agent_out() {
-    let dir = dir_with(Some(&S1), Some(&S2));
-    // the server promoted S2 on the first acknowledgement (answer lost); now S1 is retired. The
-    // retry is refused for a reason that has nothing to do with the secret (a throttled peer)
-    let api = Scripted::default().ack_answers(vec![Err(Status::unauthenticated(
-        "[0x000C001A] identity verification failed",
-    ))]);
-    let outcome = acknowledge_pending(&api, dir.path(), SERVER, NOW).await.unwrap();
-    assert_eq!(outcome, AckOutcome::Discarded, "today: dropped");
-    assert_eq!(pending(&dir), None, "S2, the server's current secret, is gone from the agent");
+    assert!(
+        api.ack_seen.lock().unwrap().is_empty(),
+        "no call for an expired secret"
+    );
     assert_eq!(
         current(&dir),
         Some(S1.to_vec()),
-        "the agent now holds only S1, which the server retired: it is locked out"
+        "the current secret is never touched"
     );
+    assert_eq!(pending(&dir), None);
+    assert!(!dir.path().join("identity.pending").exists());
+}
+
+/// QA finding F2 / F7, FLIPPED by the TL decision F1 (was `pinned_defect_a_throttled_acknowledgement_
+/// after_a_lost_answer_locks_the_agent_out`, which asserted that the agent drops S2 on an
+/// `Unauthenticated` answer and is left with the retired S1). The server answers `Unauthenticated`
+/// (the one refusal) also for a THROTTLED peer, a skewed clock and a transient failure. The server
+/// had ALREADY promoted S2 (an earlier acknowledgement whose answer was lost) and retired S1; the
+/// retry is refused for a reason that has nothing to do with the secret. Now the agent keeps S2,
+/// and its next Hello, refused with S1, is tried once more signed with S2 (QA F7: the agent used to
+/// never sign a Hello with the pending secret), which the server admits: the agent is not locked
+/// out and ends with S2 as its current secret.
+#[tokio::test]
+async fn a_throttled_acknowledgement_after_a_lost_answer_no_longer_locks_the_agent_out() {
+    let dir = dir_with(Some(&S1), Some(&S2));
+    let api = Scripted::default().ack_answers(vec![Err(Status::unauthenticated(
+        "[0x000C001A] identity verification failed",
+    ))]);
+    let refused = acknowledge_pending(&api, dir.path(), SERVER, NOW).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(RenewalError::Server(Code::Unauthenticated, _))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        pending(&dir),
+        Some(S2.to_vec()),
+        "S2, the server's current secret, is kept"
+    );
+    assert_eq!(current(&dir), Some(S1.to_vec()));
+
+    // the Hello: the server retired S1 and knows S2 only
+    let used = Mutex::new(Vec::<HelloSecret>::new());
+    let connected = with_pending_fallback(dir.path(), NOW, |secret| {
+        used.lock().unwrap().push(secret.clone());
+        async move {
+            match secret {
+                HelloSecret::Current => {
+                    Err(Box::new(IdentityRefused) as Box<dyn std::error::Error>)
+                }
+                HelloSecret::Pending(_) => Ok(()),
+            }
+        }
+    })
+    .await;
+    assert!(connected.is_ok(), "{connected:?}");
+    assert_eq!(
+        *used.lock().unwrap(),
+        vec![HelloSecret::Current, HelloSecret::Pending(S2.to_vec())],
+        "the first attempt signs with the current secret, the second with the pending one"
+    );
+    // an admitted Hello with the pending secret makes it the current one
+    note_admitted_with_pending(dir.path());
+    assert_eq!(
+        current(&dir),
+        Some(S2.to_vec()),
+        "the agent now holds the server's secret"
+    );
+    assert_eq!(pending(&dir), None);
 }
 
 /// A storage failure AFTER the pending secret was written (the certificate file cannot be
@@ -250,16 +348,29 @@ async fn a_storage_failure_after_the_pending_write_loses_nothing() {
     std::fs::create_dir(dir.path().join("client.crt")).unwrap();
     let api = Scripted::default().mint_answers(vec![Ok(certificate(&S2))]);
     let result = renew(&api, dir.path(), SERVER, NOW).await;
-    assert!(matches!(result, Err(RenewalError::Storage(_))), "{result:?}");
-    assert_eq!(current(&dir), Some(S1.to_vec()), "the current secret is untouched");
-    assert_eq!(pending(&dir), Some(S2.to_vec()), "the pending secret was stored first");
+    assert!(
+        matches!(result, Err(RenewalError::Storage(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        current(&dir),
+        Some(S1.to_vec()),
+        "the current secret is untouched"
+    );
+    assert_eq!(
+        pending(&dir),
+        Some(S2.to_vec()),
+        "the pending secret was stored first"
+    );
     assert!(
         api.ack_seen.lock().unwrap().is_empty(),
         "no acknowledgement while the credentials are not stored"
     );
     let api = Scripted::default().ack_answers(vec![promoted()]);
     assert_eq!(
-        acknowledge_pending(&api, dir.path(), SERVER, NOW).await.unwrap(),
+        acknowledge_pending(&api, dir.path(), SERVER, NOW)
+            .await
+            .unwrap(),
         AckOutcome::Promoted
     );
     assert_eq!(current(&dir), Some(S2.to_vec()));
@@ -273,7 +384,11 @@ fn a_promotion_that_cannot_replace_the_current_file_keeps_the_pending_one() {
     // a directory where identity.secret goes: the replacement fails
     std::fs::create_dir(dir.path().join("identity.secret")).unwrap();
     assert!(crate::tls::promote_pending_in(dir.path()).is_err());
-    assert_eq!(pending(&dir), Some(S2.to_vec()), "the pending secret survived the failure");
+    assert_eq!(
+        pending(&dir),
+        Some(S2.to_vec()),
+        "the pending secret survived the failure"
+    );
 }
 
 /// Partially written or damaged pending files are no pending secret: nothing is sent, nothing is
@@ -284,7 +399,9 @@ async fn an_undecodable_pending_file_is_ignored() {
         let dir = dir_with(Some(&S1), None);
         std::fs::write(dir.path().join("identity.pending"), junk).unwrap();
         let api = Scripted::default();
-        let outcome = acknowledge_pending(&api, dir.path(), SERVER, NOW).await.unwrap();
+        let outcome = acknowledge_pending(&api, dir.path(), SERVER, NOW)
+            .await
+            .unwrap();
         assert_eq!(outcome, AckOutcome::NothingPending, "{junk:?}");
         assert!(api.ack_seen.lock().unwrap().is_empty(), "{junk:?}");
         assert_eq!(current(&dir), Some(S1.to_vec()), "{junk:?}");
@@ -298,10 +415,17 @@ async fn a_legacy_agent_sends_nothing_and_writes_nothing() {
     let dir = dir_with(None, None);
     let api = Scripted::default();
     let result = renew(&api, dir.path(), SERVER, NOW).await;
-    assert!(matches!(result, Err(RenewalError::NoIdentitySecret)), "{result:?}");
+    assert!(
+        matches!(result, Err(RenewalError::NoIdentitySecret)),
+        "{result:?}"
+    );
     assert!(api.mint_seen.lock().unwrap().is_empty());
     assert!(api.ack_seen.lock().unwrap().is_empty());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing was written");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "nothing was written"
+    );
 }
 
 /// MUTANT g2 / g13: a renewal's pending secret never lands in identity.secret, and an enrolment
@@ -316,7 +440,11 @@ fn a_pending_answer_and_an_enrolment_answer_write_different_files() {
     enrolment.identity_secret_pending = false;
     crate::tls::store_credentials_in(dir.path(), SERVER, &enrolment).unwrap();
     assert_eq!(current(&dir), Some(vec![0xC3; 32]));
-    assert_eq!(pending(&dir), None, "an enrolment voids an older pending secret");
+    assert_eq!(
+        pending(&dir),
+        None,
+        "an enrolment voids an older pending secret"
+    );
 }
 
 /// MUTANT g5 (no temporary file and rename): `write_atomic` goes through `<name>.tmp`. With a
@@ -352,12 +480,19 @@ fn every_credential_file_is_0600_and_no_temporary_file_stays() {
         "ca.crt",
         "cert_meta.json",
     ] {
-        let mode = std::fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(dir.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "{name}");
     }
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(!name.ends_with(".tmp"), "a temporary file stayed behind: {name}");
+        assert!(
+            !name.ends_with(".tmp"),
+            "a temporary file stayed behind: {name}"
+        );
     }
 }
 

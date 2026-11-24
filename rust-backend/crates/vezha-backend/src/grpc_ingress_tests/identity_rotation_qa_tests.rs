@@ -6,8 +6,8 @@
 //! No test here asserts equality or a delta on a process-global counter.
 
 use super::identity_rotation_tests::{
-    ack, ack_at, actions, expire_pending, fresh_nonce, hello_admitted, now, proof, renewal,
-    renewal_at, rig, rotation_rows, secrets, Rig, REFUSAL,
+    REFUSAL, Rig, ack, ack_at, actions, expire_pending, fresh_nonce, hello_admitted, now, proof,
+    renewal, renewal_at, rig, rotation_rows, secrets,
 };
 use super::*;
 
@@ -75,7 +75,9 @@ async fn a_proof_that_does_not_bind_this_servers_id_is_refused_by_both_calls() {
         &format!("identity_v1||{}|{nonce}|{ts}", rotation::MINT_PURPOSE),
     );
     assert_refused(
-        rig.client.mint_cert(mint_with(server, &nonce, ts, no_id)).await,
+        rig.client
+            .mint_cert(mint_with(server, &nonce, ts, no_id))
+            .await,
         "a renewal proof without the server id",
     );
     let other_id = proof(SECRET_HEX, other, rotation::MINT_PURPOSE, &nonce, ts);
@@ -232,7 +234,10 @@ async fn only_a_hello_with_the_pending_secret_promotes_it() {
     let server = rig.server();
     let pending = rig.renew(SECRET_HEX).await.identity_secret_hex;
 
-    assert!(hello_outcome(&rig, server, SECRET_HEX).await, "the old secret");
+    assert!(
+        hello_outcome(&rig, server, SECRET_HEX).await,
+        "the old secret"
+    );
     let (current, still_pending, live) = secrets(&rig.world, server).await;
     assert_eq!(
         (current.as_str(), still_pending.as_str(), live),
@@ -252,9 +257,15 @@ async fn only_a_hello_with_the_pending_secret_promotes_it() {
     let rows = rotation_rows(&rig.world, server).await;
     assert_eq!(actions(&rows), ["AgentCertRenew"], "{rows:?}");
 
-    assert!(hello_outcome(&rig, server, &pending).await, "the pending secret");
+    assert!(
+        hello_outcome(&rig, server, &pending).await,
+        "the pending secret"
+    );
     let (current, still_pending, _) = secrets(&rig.world, server).await;
-    assert_eq!((current.as_str(), still_pending.as_str()), (pending.as_str(), ""));
+    assert_eq!(
+        (current.as_str(), still_pending.as_str()),
+        (pending.as_str(), "")
+    );
     let rows = rotation_rows(&rig.world, server).await;
     assert_eq!(
         actions(&rows),
@@ -336,7 +347,11 @@ async fn a_legacy_server_never_gains_a_secret_from_a_renewal_or_an_acknowledgeme
         use hmac::{Hmac, Mac};
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&[]).expect("an empty key");
         mac.update(
-            format!("identity_v1|{legacy}|{}|{nonce}|{ts}", rotation::MINT_PURPOSE).as_bytes(),
+            format!(
+                "identity_v1|{legacy}|{}|{nonce}|{ts}",
+                rotation::MINT_PURPOSE
+            )
+            .as_bytes(),
         );
         hex::encode(mac.finalize().into_bytes())
     };
@@ -391,8 +406,17 @@ async fn nothing_in_a_refusal_tells_the_kinds_of_server_apart() {
     let mut seen: Vec<(String, String)> = Vec::new();
     for (label, id) in &kinds {
         for (shape, request) in [
-            ("bare id", grpc::MintCertRequest { server_id: id.to_string(), ..Default::default() }),
-            ("garbage proof", mint_with(id, &fresh_nonce(), now(), "zz".to_string())),
+            (
+                "bare id",
+                grpc::MintCertRequest {
+                    server_id: id.to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "garbage proof",
+                mint_with(id, &fresh_nonce(), now(), "zz".to_string()),
+            ),
             ("wrong key", renewal(id, &"ee".repeat(32))),
         ] {
             let status = rig.client.mint_cert(request).await.expect_err(label);
@@ -408,7 +432,10 @@ async fn nothing_in_a_refusal_tells_the_kinds_of_server_apart() {
         }
         for (shape, request) in [
             ("bare id", ack_with(id, "", 0, String::new())),
-            ("garbage proof", ack_with(id, &fresh_nonce(), now(), "zz".to_string())),
+            (
+                "garbage proof",
+                ack_with(id, &fresh_nonce(), now(), "zz".to_string()),
+            ),
             ("wrong key", ack(id, &"ee".repeat(32))),
         ] {
             let status = rig
@@ -435,8 +462,9 @@ async fn nothing_in_a_refusal_tells_the_kinds_of_server_apart() {
 }
 
 /// Charset and size abuse of the proof fields: a nonce with `|`, a nonce with non-hex text, a
-/// huge MAC, a huge nonce and a server id of 100 000 characters never panic, never get past the
-/// proof, and a properly keyed nonce that contains `|` is judged by the MAC alone.
+/// huge MAC, a huge nonce and a server id of 100 000 characters never panic and never get past the
+/// proof; a nonce that is not 32 lowercase hex is refused even when properly keyed (VEZHA-178 TL F4;
+/// it used to be judged by the MAC alone), and a well-formed one is judged by the MAC.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn odd_proof_fields_are_judged_by_the_mac_and_never_crash_the_handler() {
@@ -449,20 +477,35 @@ async fn odd_proof_fields_are_judged_by_the_mac_and_never_crash_the_handler() {
         ("a multi-byte nonce", "\u{1F980}\u{1F980}"),
     ] {
         // wrong key: refused
-        let wrong = proof(&"ab".repeat(32), server, rotation::MINT_PURPOSE, nonce, now());
+        let wrong = proof(
+            &"ab".repeat(32),
+            server,
+            rotation::MINT_PURPOSE,
+            nonce,
+            now(),
+        );
         assert_refused(
             rig.client
                 .mint_cert(mint_with(server, nonce, now(), wrong))
                 .await,
             label,
         );
-        // the right key: the MAC is over the text as sent, so it is accepted (the nonce is an
-        // opaque string; only a holder of the secret can choose it)
-        rig.client
-            .mint_cert(renewal_at(server, SECRET_HEX, nonce, now()))
-            .await
-            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        // the right key: FLIPPED by VEZHA-178 TL F4 (see TESTING.md `## VEZHA-178 / VEZHA-181
+        // integration`). Before: the MAC is over the text as sent, so it was accepted (the nonce was
+        // an opaque string). Now a nonce that is not exactly 32 lowercase hex is refused before the
+        // MAC counts, with the one answer, whoever signed it
+        assert_refused(
+            rig.client
+                .mint_cert(renewal_at(server, SECRET_HEX, nonce, now()))
+                .await,
+            label,
+        );
     }
+    // the same fields in the shape the agent sends are judged by the MAC (accepted with the right key)
+    rig.client
+        .mint_cert(renewal_at(server, SECRET_HEX, &fresh_nonce(), now()))
+        .await
+        .expect("a well-formed nonce signed with the right key");
     let mut huge_mac = renewal(server, SECRET_HEX);
     huge_mac.identity_hmac_hex = "ab".repeat(500_000);
     assert_refused(rig.client.mint_cert(huge_mac).await, "a 1 MB MAC");
@@ -471,7 +514,12 @@ async fn odd_proof_fields_are_judged_by_the_mac_and_never_crash_the_handler() {
     assert_refused(rig.client.mint_cert(huge_nonce).await, "a 1 MB nonce");
     let status = rig
         .client
-        .mint_cert(mint_with("a".repeat(100_000), &fresh_nonce(), now(), "ab".repeat(32)))
+        .mint_cert(mint_with(
+            "a".repeat(100_000),
+            &fresh_nonce(),
+            now(),
+            "ab".repeat(32),
+        ))
         .await
         .expect_err("a server id of 100 000 characters");
     assert!(
@@ -518,7 +566,10 @@ async fn a_pending_secret_stops_working_at_its_expiry_second_and_the_next_renewa
         (SECRET_HEX, first.as_str()),
         "the refusals changed nothing (the pending secret is only dead, not cleared)"
     );
-    assert!(hello_outcome(&rig, server, SECRET_HEX).await, "the old secret");
+    assert!(
+        hello_outcome(&rig, server, SECRET_HEX).await,
+        "the old secret"
+    );
 
     let second = rig.renew(SECRET_HEX).await.identity_secret_hex;
     assert_ne!(second, first, "an expired pending secret is not re-issued");
@@ -557,7 +608,10 @@ async fn a_renewal_that_loses_a_race_with_a_change_of_the_current_secret_stages_
             .await;
     };
     let (result, ()) = tokio::join!(renew, change);
-    assert_refused(result, "a renewal proven with a secret that is no longer the current one");
+    assert_refused(
+        result,
+        "a renewal proven with a secret that is no longer the current one",
+    );
     let (current, pending, _) = secrets(&rig.world, server).await;
     assert_eq!(
         (current.as_str(), pending.as_str()),
@@ -599,7 +653,10 @@ async fn a_hello_that_loses_a_race_with_a_replacement_of_the_pending_secret_prom
         (SECRET_HEX, replacement.as_str()),
         "the secret the caller proved was replaced, so nothing was promoted (admitted={admitted})"
     );
-    assert!(!admitted, "a Hello proven with a secret that was replaced is not admitted");
+    assert!(
+        !admitted,
+        "a Hello proven with a secret that was replaced is not admitted"
+    );
 }
 
 /// Direct calls of the promotion and the expiry (pub(crate) API): an EXPIRED pending secret is not
@@ -622,7 +679,9 @@ async fn promote_and_expire_called_directly_respect_the_expiry_and_the_secret_as
         "a secret that is neither pending nor current"
     );
     assert!(
-        !rotation::expire_server(client, server).await.expect("expire"),
+        !rotation::expire_server(client, server)
+            .await
+            .expect("expire"),
         "a live pending secret is not expired"
     );
     expire_pending(&rig.world, server).await;
@@ -633,17 +692,36 @@ async fn promote_and_expire_called_directly_respect_the_expiry_and_the_secret_as
         "an expired pending secret is not promoted"
     );
     let (current, stored, _) = secrets(&rig.world, server).await;
-    assert_eq!((current.as_str(), stored.as_str()), (SECRET_HEX, pending_hex.as_str()));
-    assert!(rotation::expire_server(client, server).await.expect("expire"));
-    assert!(!rotation::expire_server(client, server).await.expect("expire again"));
+    assert_eq!(
+        (current.as_str(), stored.as_str()),
+        (SECRET_HEX, pending_hex.as_str())
+    );
+    assert!(
+        rotation::expire_server(client, server)
+            .await
+            .expect("expire")
+    );
+    assert!(
+        !rotation::expire_server(client, server)
+            .await
+            .expect("expire again")
+    );
     let (_, stored, _) = secrets(&rig.world, server).await;
     assert_eq!(stored, "");
 
     // a live one: promoted once, then idempotent
     let again = rig.renew(SECRET_HEX).await.identity_secret_hex;
     let again = hex::decode(again).expect("hex");
-    assert!(rotation::promote(client, server, &again, rotation::Via::Ack).await.expect("promote"));
-    assert!(rotation::promote(client, server, &again, rotation::Via::Ack).await.expect("promote"));
+    assert!(
+        rotation::promote(client, server, &again, rotation::Via::Ack)
+            .await
+            .expect("promote")
+    );
+    assert!(
+        rotation::promote(client, server, &again, rotation::Via::Ack)
+            .await
+            .expect("promote")
+    );
     let rows = rotation_rows(&rig.world, server).await;
     let promotions = actions(&rows)
         .iter()
@@ -677,7 +755,11 @@ async fn random_interleavings_never_leave_a_secret_nobody_was_given() {
             for step in 0..12usize {
                 match (id * 7 + step * 5 + step / 3) % 5 {
                     0 | 1 => {
-                        if let Ok(r) = rig.client.mint_cert(renewal(server, &pick(id + step))).await {
+                        if let Ok(r) = rig
+                            .client
+                            .mint_cert(renewal(server, &pick(id + step)))
+                            .await
+                        {
                             known.lock().unwrap().push(r.identity_secret_hex);
                         }
                     }
@@ -712,9 +794,15 @@ async fn random_interleavings_never_leave_a_secret_nobody_was_given() {
     let (current, pending, live) = secrets(&rig.world, server).await;
     let known = known.lock().unwrap().clone();
     assert!(!current.is_empty(), "the current secret is never NULL");
-    assert!(known.contains(&current), "the current secret was handed to nobody: {current}");
+    assert!(
+        known.contains(&current),
+        "the current secret was handed to nobody: {current}"
+    );
     if live {
-        assert!(known.contains(&pending), "a live pending secret nobody was given: {pending}");
+        assert!(
+            known.contains(&pending),
+            "a live pending secret nobody was given: {pending}"
+        );
     }
     assert!(
         hello_outcome(&rig, server, &current).await,
