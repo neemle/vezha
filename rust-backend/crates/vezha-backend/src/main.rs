@@ -4,7 +4,7 @@ use std::env;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,7 +20,7 @@ use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
-use log_gate::{LogGate, Window};
+use log_gate::{IntervalGate, LogGate, Window};
 use path_rejection::ApiPath;
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
@@ -71,6 +71,8 @@ mod auth_qa64b_tests;
 mod auth_qa_tests;
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod berserk2_fix64_tests;
 #[cfg(test)]
 mod berserk2_s2a_tests;
 #[cfg(test)]
@@ -17031,10 +17033,46 @@ const AUTH_RATE_UNKNOWN_CLIENT: &str = "unknown";
 /// open tabs silently refresh at once and a redirect loop retries within seconds, which a limit
 /// of one per window broke before (the reason they were left out).
 fn auth_rate_limit_allowance(route: &str) -> u32 {
-    match route {
-        "refresh-cookie" | "oidc-exchange" | "logout" => 20,
-        _ => 1,
+    if is_cookie_flow_route(route) { 20 } else { 1 }
+}
+
+/// The three cookie-flow routes (VEZHA-64): called by every signed-in browser, anonymously.
+fn is_cookie_flow_route(route: &str) -> bool {
+    matches!(route, "refresh-cookie" | "oidc-exchange" | "logout")
+}
+
+/// At most one "the cookie routes are not limited" line per this long.
+const AUTH_RATE_INDISTINCT_WARN_INTERVAL: StdDuration = StdDuration::from_secs(600);
+
+static AUTH_RATE_INDISTINCT_GATE: IntervalGate =
+    IntervalGate::new(AUTH_RATE_INDISTINCT_WARN_INTERVAL);
+static AUTH_RATE_INDISTINCT_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+/// Says (rate limited by `gate`: one line per interval) that a cookie route was let through
+/// unlimited because its callers cannot be told apart. Returns whether a line was logged. Never
+/// carries anything the caller sent.
+fn note_cookie_route_unlimited(
+    gate: &IntervalGate,
+    logged: &AtomicUsize,
+    route: &'static str,
+    reason: client_ip::IndistinctPeer,
+    now: Instant,
+) -> bool {
+    if gate.due(now).is_none() {
+        return false;
     }
+    let occurrence = logged.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    warn!(
+        occurrence,
+        route,
+        reason = reason.as_str(),
+        "the auth rate limit is NOT applied to this cookie route: the callers cannot be told apart \
+         (a reverse proxy is the TCP peer and TRUSTED_PROXY_COUNT does not name it), so one shared \
+         bucket would let a single caller lock every user's silent refresh out; set \
+         TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md). Logged at most once \
+         every 10 minutes"
+    );
+    true
 }
 
 /// Enforce 1-request-per-AUTH_RATE_LIMIT_WINDOW per (route, client_ip).
@@ -17051,6 +17089,25 @@ fn auth_rate_limit_allowance(route: &str) -> u32 {
 /// socket, as in the in-process tests, lacks it) is counted in the one shared `unknown` bucket
 /// of its route, so a path that strips the address gets the strictest treatment, not none.
 fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
+    // Behind a proxy the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset or wrong: the
+    // TCP peer is the proxy): the same client-key policy as the other limiters (`ClientIpPolicy::
+    // limit_key`) applies. The three cookie routes are called by every signed-in browser, so one
+    // shared bucket would let ONE anonymous caller 429 everybody's silent refresh (and the
+    // frontend turns a 429 on oidc-exchange into a navigation to /auth/login: a redirect loop):
+    // they are not limited then, and the line says so once per interval. login, register and
+    // refresh keep their one request per window (they carry a secret the caller must know).
+    if is_cookie_flow_route(route)
+        && let Some(reason) = client_ip::indistinct_peer(headers)
+    {
+        note_cookie_route_unlimited(
+            &AUTH_RATE_INDISTINCT_GATE,
+            &AUTH_RATE_INDISTINCT_LOGGED,
+            route,
+            reason,
+            Instant::now(),
+        );
+        return Ok(());
+    }
     let client = match extract_client_ip(headers) {
         Some(ip) => client_ip::throttle_key(&ip),
         None => AUTH_RATE_UNKNOWN_CLIENT.to_string(),
