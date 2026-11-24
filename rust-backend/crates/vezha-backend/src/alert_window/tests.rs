@@ -760,6 +760,34 @@ fn the_quota_is_freed_by_the_sweep_of_the_evaluator_loop_too() {
 }
 
 #[test]
+fn an_expired_series_that_returns_gives_back_its_own_quota_slot_before_it_is_admitted_again() {
+    // the path that is not the sweep's: a series that expired BETWEEN two sweeps is removed by its
+    // own next sample (the Redis key had vanished) and then admitted as a new one. Its slot must
+    // be given back first, or a server at its quota would refuse its own returning series.
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 40); // quota 10
+    let c = Uuid::from_u128(1);
+    let a = Uuid::from_u128(0xA);
+    let t0 = t.load(Ordering::SeqCst);
+    for dim in 0..10 {
+        put_dim(&w, c, 0xA, &format!("a{dim}"), 1);
+    }
+    // a push 10 ms before the series expire sweeps the shard (nothing is expired yet): the next
+    // sweep is 30 s away
+    t.store(t0 + RETENTION_MS - 10, Ordering::SeqCst);
+    put_dim(&w, c, 0xB, "b0", 1);
+    t.store(t0 + RETENTION_MS + 1, Ordering::SeqCst);
+    assert_eq!(put_dim(&w, c, 0xA, "a0", 2), None, "restarted: warming up");
+    assert_eq!(
+        w.series_of_server(c, a),
+        10,
+        "the returning series took its own slot, the other nine have not been swept yet"
+    );
+    assert_eq!(w.cluster_stats(c), (11, 0), "and nothing was refused");
+    w.assert_consistent();
+}
+
+#[test]
 fn the_quota_counts_every_metric_and_label_set_of_the_server_not_each_metric_alone() {
     let (clk, _) = clock();
     let w = ClusterWindows::with_clock_and_cap(clk, 40); // quota 10
