@@ -1,9 +1,9 @@
 gRPC AgentControl: the policy in the Welcome for every licence and server state
 (hello of a legacy agent, loopback, no GeoIP). `ingest` Ignore tells the agent to
 stop sending telemetry; the ingress itself keeps accepting it (see telemetry_acceptance).
-The proto also declares IgnoreReason IP_MISMATCH and RejectionReason
-IP_MISMATCH_REJECTED / CLUSTER_DISABLED: none of them is ever produced (INVALID_CERT is,
-for every identity refusal: see handshake_identity_matrix).
+The proto also declares RejectionReason IP_MISMATCH_REJECTED, which is never produced
+(INVALID_CERT is, for every identity refusal: see handshake_identity_matrix; CLUSTER_DISABLED
+since VEZHA-163; IgnoreReason IP_MISMATCH since VEZHA-1, see ip_stick_tests).
 
 licence Total, 30 days left
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""

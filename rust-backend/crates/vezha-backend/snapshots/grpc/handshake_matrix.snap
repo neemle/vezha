@@ -114,8 +114,8 @@ same, owner policy IGNORE
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
 
-same, ip_stick_mode = false on the server (the column is not read by the ingress)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=<peer> pinned_ip=203.0.113.50
+same, ip_stick_mode = false on the server (VEZHA-1: the column is read: the pinned address is not the effective one, so the hello is told Ignore with IP_MISMATCH)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=<peer> pinned_ip=203.0.113.50
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set

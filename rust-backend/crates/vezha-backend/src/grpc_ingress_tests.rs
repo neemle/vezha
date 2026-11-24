@@ -5183,11 +5183,15 @@ async fn render_hello_effects(world: &World, server: Uuid) -> String {
 /// Puts the row back to the state before a hello: `last_seen_at` is reset to a long-past marker
 /// (not NULL: since VEZHA-158 a server without a secret that was NEVER seen is refused, and the
 /// legacy rows of these tests must stay admissible). The render of the effects and `said` count a
-/// row as stamped only when `last_seen_at` is after 2001.
+/// row as stamped only when `last_seen_at` is after 2001. Since VEZHA-1 a hello of a server whose
+/// `ip_stick_mode` is on pins the address it came from, so the pinned address goes back to its seed
+/// too (`203.0.113.50` for the `s_pinned*` servers, none for the others): the rows of a matrix
+/// that share a server do not see each other's address in their Welcome.
 async fn reset_server_row(world: &World, server: Uuid) {
     world
         .exec(&format!(
-            "UPDATE servers SET agent_version = NULL, arch = 'seed-arch', last_ip = NULL, has_gui = NULL, last_seen_at = TIMESTAMPTZ '2000-01-01' WHERE id = '{server}'"
+            "UPDATE servers SET agent_version = NULL, arch = 'seed-arch', last_ip = NULL, has_gui = NULL, last_seen_at = TIMESTAMPTZ '2000-01-01', \
+             pinned_ip = CASE WHEN name LIKE 's\\_pinned%' THEN '203.0.113.50' ELSE '' END WHERE id = '{server}'"
         ))
         .await;
 }

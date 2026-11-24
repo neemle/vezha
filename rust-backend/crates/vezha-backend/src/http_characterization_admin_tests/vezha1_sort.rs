@@ -30,12 +30,12 @@ async fn database_app() -> Built {
 }
 
 /// customers: `amy-owner` owns cluster B, `zed-owner` owns cluster A. clusters: A is `mid`, B is
-/// `zzz`. servers: a-srv, c-srv (A), b-srv (B), and two servers named `dup` (A) whose ids are
-/// the smallest and the next smallest possible.
+/// `zzz`. servers: a-srv, c-srv, e-srv (A; the fixture's own third server is renamed e-srv), b-srv
+/// (B), and two servers named `dup` (A) whose ids are the smallest and the next smallest possible.
 ///
-/// by name:     a-srv, b-srv, c-srv, dup(1), dup(2)
-/// by customer: amy: b-srv | zed: a-srv, c-srv, dup(1), dup(2)
-/// by cluster:  mid (A): a-srv, c-srv, dup(1), dup(2) | zzz (B): b-srv
+/// by name:     a-srv, b-srv, c-srv, dup(1), dup(2), e-srv
+/// by customer: amy: b-srv | zed: a-srv, c-srv, dup(1), dup(2), e-srv
+/// by cluster:  mid (A): a-srv, c-srv, dup(1), dup(2), e-srv | zzz (B): b-srv
 async fn arrange(built: &Built) {
     sql(
         built,
@@ -46,6 +46,7 @@ async fn arrange(built: &Built) {
          UPDATE servers SET name = 'c-srv' WHERE id = '{server_id}';
          UPDATE servers SET name = 'a-srv' WHERE id = '{db_server_id}';
          UPDATE servers SET name = 'b-srv' WHERE id = '{other_server_id}';
+         UPDATE servers SET name = 'e-srv', cluster_id = '{cluster_id}' WHERE name = 'app-01';
          INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode)
            VALUES ('00000000-0000-4000-8000-000000000001', '{cluster_id}', 'dup', 'dup1.test', 'linux', '', false, 'Active', true),
                   ('00000000-0000-4000-8000-000000000002', '{cluster_id}', 'dup', 'dup2.test', 'linux', '', false, 'Active', true);",
@@ -87,44 +88,26 @@ async fn every_key_and_direction_sorts_with_stable_tie_breakers() {
     let built = database_app().await;
     arrange(&built).await;
 
-    let cases: [(&str, [&str; 5]); 11] = [
+    const BY_NAME: [&str; 6] = ["a-srv", "b-srv", "c-srv", "dup(1)", "dup(2)", "e-srv"];
+    // two servers of one name come in id order in BOTH directions
+    const BY_NAME_DESC: [&str; 6] = ["e-srv", "dup(1)", "dup(2)", "c-srv", "b-srv", "a-srv"];
+    const BY_CUSTOMER: [&str; 6] = ["b-srv", "a-srv", "c-srv", "dup(1)", "dup(2)", "e-srv"];
+    const BY_CUSTOMER_DESC: [&str; 6] = ["a-srv", "c-srv", "dup(1)", "dup(2)", "e-srv", "b-srv"];
+    const BY_CLUSTER: [&str; 6] = ["a-srv", "c-srv", "dup(1)", "dup(2)", "e-srv", "b-srv"];
+    const BY_CLUSTER_DESC: [&str; 6] = ["b-srv", "a-srv", "c-srv", "dup(1)", "dup(2)", "e-srv"];
+    let cases: [(&str, [&str; 6]); 11] = [
         // the default and its spelled-out forms
-        ("", ["a-srv", "b-srv", "c-srv", "dup(1)", "dup(2)"]),
-        ("sort=name", ["a-srv", "b-srv", "c-srv", "dup(1)", "dup(2)"]),
-        ("order=asc", ["a-srv", "b-srv", "c-srv", "dup(1)", "dup(2)"]),
-        (
-            "sort=name&order=asc",
-            ["a-srv", "b-srv", "c-srv", "dup(1)", "dup(2)"],
-        ),
-        // two servers of one name come in id order in BOTH directions
-        (
-            "sort=name&order=desc",
-            ["dup(1)", "dup(2)", "c-srv", "b-srv", "a-srv"],
-        ),
-        (
-            "order=desc",
-            ["dup(1)", "dup(2)", "c-srv", "b-srv", "a-srv"],
-        ),
-        (
-            "sort=customer",
-            ["b-srv", "a-srv", "c-srv", "dup(1)", "dup(2)"],
-        ),
-        (
-            "sort=customer&order=desc",
-            ["a-srv", "c-srv", "dup(1)", "dup(2)", "b-srv"],
-        ),
-        (
-            "sort=cluster",
-            ["a-srv", "c-srv", "dup(1)", "dup(2)", "b-srv"],
-        ),
-        (
-            "sort=cluster&order=desc",
-            ["b-srv", "a-srv", "c-srv", "dup(1)", "dup(2)"],
-        ),
-        (
-            "sort=customer&order=asc",
-            ["b-srv", "a-srv", "c-srv", "dup(1)", "dup(2)"],
-        ),
+        ("", BY_NAME),
+        ("sort=name", BY_NAME),
+        ("order=asc", BY_NAME),
+        ("sort=name&order=asc", BY_NAME),
+        ("sort=name&order=desc", BY_NAME_DESC),
+        ("order=desc", BY_NAME_DESC),
+        ("sort=customer", BY_CUSTOMER),
+        ("sort=customer&order=asc", BY_CUSTOMER),
+        ("sort=customer&order=desc", BY_CUSTOMER_DESC),
+        ("sort=cluster", BY_CLUSTER),
+        ("sort=cluster&order=desc", BY_CLUSTER_DESC),
     ];
     for (query, want) in cases {
         assert_eq!(listed(&built, query).await, want, "?{query}");
@@ -144,7 +127,7 @@ async fn the_filters_still_work_next_to_the_sort() {
     // cluster A only
     assert_eq!(
         listed(&built, "clusterId={cluster_id}&sort=name&order=desc").await,
-        ["dup(1)", "dup(2)", "c-srv", "a-srv"]
+        ["e-srv", "dup(1)", "dup(2)", "c-srv", "a-srv"]
     );
     // the owner of cluster B only
     assert_eq!(
@@ -158,7 +141,7 @@ async fn the_filters_still_work_next_to_the_sort() {
     // the owner of A, by cluster, descending (one cluster: the names decide)
     assert_eq!(
         listed(&built, "ownerId={owner_user_id}&sort=cluster&order=desc").await,
-        ["a-srv", "c-srv", "dup(1)", "dup(2)"]
+        ["a-srv", "c-srv", "dup(1)", "dup(2)", "e-srv"]
     );
     // an owner and a cluster that do not match: empty, not an error
     assert!(
@@ -279,7 +262,7 @@ async fn an_unknown_key_or_direction_is_a_400_that_names_the_parameter_and_reads
         scalar(&built, "SELECT count(*)::text FROM servers").await,
         servers_before
     );
-    assert_eq!(listed(&built, "").await.len(), 5);
+    assert_eq!(listed(&built, "").await.len(), 6);
 }
 
 #[tokio::test]
