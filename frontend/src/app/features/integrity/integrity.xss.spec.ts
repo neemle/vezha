@@ -208,7 +208,17 @@ describe('IntegrityComponent: agent text in a message is escaped (XSS)', { timeo
 
   it('escapes the error of a PDF export that failed (the diff is the agent\'s payload)', async () => {
     await open();
-    const poisoned = { path: '/a', size: 1, hash: { slice: () => { throw new Error(HOSTILE); } } };
+    // throws only when the PDF export calls it: the table of the open diff calls `hash.slice` too, and an Error
+    // thrown while the template renders reaches vitest as an unhandled error (a red run)
+    const poisoned = {
+      path: '/a', size: 1,
+      hash: {
+        slice: () => {
+          if (new Error().stack?.includes('exportPdf')) throw new Error(HOSTILE);
+          return 'h';
+        },
+      },
+    };
     (cmp() as unknown as { mutateUi(id: string, fn: (u: { diff: unknown }) => void): void })
       .mutateUi('w1', (u) => {
         u.diff = {
