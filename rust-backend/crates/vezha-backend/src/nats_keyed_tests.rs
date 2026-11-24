@@ -102,6 +102,16 @@ fn keyed_execute_command_signs_the_request_and_ignores_forged_replies() {
 }
 
 #[test]
+fn keyed_no_responders_is_a_502_at_once_before_the_signature_is_looked_at() {
+    run_child("nats_keyed_tests::child::no_responders", &[]);
+}
+
+#[test]
+fn keyed_ingress_hub_errors_travel_signed_and_end_as_the_transport_answers() {
+    run_child("nats_keyed_tests::child::typed_transport_error", &[]);
+}
+
+#[test]
 fn an_unkeyed_process_drops_the_signed_messages_of_a_keyed_peer_with_one_warn() {
     run_child("nats_keyed_tests::child::unkeyed_receiver", &[]);
 }
@@ -227,6 +237,83 @@ mod child {
             3,
             "exactly the three forged replies were refused"
         );
+    }
+
+    /// VEZHA-151 fix batch: with a key, a request nobody listens to is answered by the server's own
+    /// "no responders" status, which is not signed: it must end the wait at once as the 502
+    /// `0x000D0011`, not be dropped by `open` (that left the wait to run its 30 s out, then a 504).
+    #[tokio::test]
+    async fn no_responders() {
+        if !child_prelude() {
+            return;
+        }
+        let stub = NatsStub::start().await;
+        stub.answer_no_responders();
+        let nats = async_nats::connect(stub.url()).await.expect("connect");
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::execute_command_via_nats(&nats, Uuid::new_v4(), 5, HashMap::new()),
+        )
+        .await
+        .expect("the answer is at once, not after the 30 s wait");
+        let Err(error) = result else {
+            panic!("a request nobody listens to must fail");
+        };
+        assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(error.code, 0x000D0011, "{}", error.message);
+        assert_eq!(error.message, "Agent not connected");
+        assert_eq!(
+            nats_auth::global().expect("keyed").rejected(),
+            0,
+            "the status message was not taken for a forged reply"
+        );
+    }
+
+    /// VEZHA-151 fix batch: the REAL ingress handler with the key answers a hub error with a SIGNED
+    /// reply that carries `transport_error`; the business side verifies it and answers the 502.
+    #[tokio::test]
+    async fn typed_transport_error() {
+        use futures_util::StreamExt;
+        if !child_prelude() {
+            return;
+        }
+        let stub = NatsStub::start().await;
+        let business = async_nats::connect(stub.url()).await.expect("connect");
+        let ingress = async_nats::connect(stub.url()).await.expect("connect");
+        let server_id = Uuid::new_v4();
+        let subject = format!("vezha.cmd.{server_id}");
+        let mut sub = ingress.subscribe(subject.clone()).await.expect("subscribe");
+        ingress.flush().await.expect("flush");
+        wait_until("the ingress subscription", || {
+            stub.subscriptions().contains(&subject)
+        })
+        .await;
+        let hub = crate::grpc_modes::AgentHub::new();
+        tokio::spawn(async move {
+            while let Some(msg) = sub.next().await {
+                crate::grpc_modes::handle_nats_command_with(
+                    nats_auth::global(),
+                    &hub,
+                    server_id,
+                    msg,
+                    &ingress,
+                )
+                .await;
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::execute_command_via_nats(&business, server_id, 14, HashMap::new()),
+        )
+        .await
+        .expect("the signed reply ends the wait");
+        let Err(error) = result else {
+            panic!("a hub failure must not be a command result");
+        };
+        assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(error.code, 0x000D0012, "{}", error.message);
+        assert_eq!(error.message, "Agent not connected");
+        assert_eq!(nats_auth::global().expect("keyed").rejected(), 0);
     }
 
     /// VEZHA-210 batch 4, the keyed child technique inverted: this process has NO key (nothing is

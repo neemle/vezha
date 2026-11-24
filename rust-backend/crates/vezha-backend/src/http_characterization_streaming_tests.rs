@@ -202,7 +202,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "control_service_agent_failure_is_a_200_with_success_false / control_container_agent_failure_is_a_200_with_success_false / container_logs_agent_failure_is_a_200_with_success_false / prune_images_agent_failure_is_a_200_with_success_false",
-        "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. DECIDED by VEZHA-151 (an orchestrator default pending owner veto, see TESTING.md): keep both, they are two failure FAMILIES. A DOMAIN failure (the agent ran the command and reports it failed) keeps the shape of its route family: 200 + `success: false` for service, container, logs and prune (a result the UI renders), 500 `0x000D0033` for forensic and integrity (the proxy of a JSON document has no result to render). A TRANSPORT failure (the agent is not connected, the way to it or back broke, the NATS relay failed) is the same on EVERY route since VEZHA-151: 502 (`0x000D0011`, `0x000D0012`, `0x000D0008`, `0x000D0009`, `0x000D000A`, `0x000D000B`, `0x000D0014`), 504 on the 30 s timeout (`0x000D0013`, `0x000D0015`). Proof: snapshots (VEZHA-151)",
+        "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. DECIDED by VEZHA-151 (an orchestrator default pending owner veto, see TESTING.md): keep both, they are two failure FAMILIES. A DOMAIN failure (the agent ran the command and reports it failed) keeps the shape of its route family: 200 + `success: false` for service, container, logs and prune (a result the UI renders), 500 `0x000D0033` for forensic and integrity (the proxy of a JSON document has no result to render). A TRANSPORT failure (the agent is not connected, the way to it or back broke, the NATS relay failed) is the same on EVERY route since VEZHA-151: 502 (`0x000D0011`, `0x000D0012`, `0x000D0008`, `0x000D0009`, `0x000D000A`, `0x000D000B`, `0x000D0014`), 504 on the 30 s timeout (`0x000D0013`, `0x000D0015`). That holds through the NATS relay too (BERSERK fix batch): the ingress node reports a hub error as `transport_error` next to `success: false`, the business node answers it as the local hub error, and an offline agent (no subscriber, the server's 'no responders') is the 502 `0x000D0011` at once. An answer that did not come back intact (an agent output that is not JSON `0x000D0034`, a reply that is no command result `0x00FF000D`) is a 502 as well. Only an `error` WITHOUT `transport_error` is a domain failure. Proof: snapshots (VEZHA-151) and `qa151`",
     ),
     (
         "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events / live_telemetry_default_flags_omit_services_and_containers / live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role / live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag",
@@ -13174,9 +13174,11 @@ async fn integrity_writes_that_time_out_on_the_nats_relay_leave_an_outcome_unkno
     }
 }
 
-/// An agent that answered `success` with an output that is not JSON (500 `0x000D0034`), or a
-/// relay reply that is no command result at all (500 `0x00FF000D`), has run the command: the row
-/// is marked `unknown`, and neither the output nor the parse error is in it.
+/// An agent that answered `success` with an output that is not JSON (502 `0x000D0034`), or a
+/// relay reply that is no command result at all (502 `0x00FF000D`; both were a 500 before the
+/// VEZHA-151 fix batch: the answer did not come back intact, the backend itself did not fail),
+/// has run the command: the row is marked `unknown`, and neither the output nor the parse error
+/// is in it.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row() {
@@ -13202,7 +13204,7 @@ async fn integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknow
             .await;
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
-                (StatusCode::INTERNAL_SERVER_ERROR, Some(code)),
+                (StatusCode::BAD_GATEWAY, Some(code)),
                 "{reply:?} {}: {}",
                 route.path,
                 response.text()

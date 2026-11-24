@@ -20920,8 +20920,11 @@ async fn run_agent_json_command(
         ));
     }
     let raw = result.output.unwrap_or_else(|| "{}".into());
+    // the agent's answer did not come back intact (it is not the JSON document the route
+    // proxies): a transport failure like the rest (502), not a failure of this backend (VEZHA-151
+    // fix batch; it was a 500)
     let parsed: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| ApiError::internal(0x000D0034, format!("invalid agent JSON: {e}")))?;
+        .map_err(|e| agent_transport_error(0x000D0034, format!("invalid agent JSON: {e}")))?;
     Ok(Json(parsed))
 }
 
@@ -21218,22 +21221,29 @@ async fn execute_agent_command_local(
 /// are untouched, so the VEZHA-211 outcome classifier (`unknown_outcome_reason`, it reads the
 /// code and the text) is unaffected.
 fn hub_command_error(e: String) -> ApiError {
-    if e.contains("not connected") {
-        ApiError {
-            status: StatusCode::BAD_GATEWAY,
-            code: 0x000D0012,
-            message: e,
-            retry_after: None,
-        }
-    } else if e.contains("timed out") {
-        ApiError {
+    let kind = grpc_modes::HubErrorKind::classify(&e);
+    hub_error_answer(kind, e, 0x000D0013)
+}
+
+/// The answer for a hub error of the kind `kind` with the text `message`: the local hub's
+/// (`hub_command_error`, the 30 s wait is `0x000D0013`) and the ingress node's, which reaches the
+/// business node through the NATS relay as `transport_error` (`parse_nats_command_reply`, the wait
+/// is `0x000D0015` there, the code of the relay's own wait). One mapping, so a hub failure is
+/// the same answer whether the agent is on this node or behind the relay. The text is the hub's,
+/// untouched: the VEZHA-211 classifier (`unknown_outcome_reason`) reads code and text.
+fn hub_error_answer(kind: grpc_modes::HubErrorKind, message: String, timeout_code: u64) -> ApiError {
+    use grpc_modes::HubErrorKind;
+    match kind {
+        HubErrorKind::NotConnected => agent_transport_error(0x000D0012, message),
+        HubErrorKind::TimedOut => ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
-            code: 0x000D0013,
-            message: e,
+            code: timeout_code,
+            message,
             retry_after: None,
+        },
+        HubErrorKind::SendFailed | HubErrorKind::WaiterDropped | HubErrorKind::Other => {
+            agent_transport_error(0x000D0008, message)
         }
-    } else {
-        agent_transport_error(0x000D0008, e)
     }
 }
 
@@ -21279,6 +21289,14 @@ async fn execute_command_via_nats(
             let result = tokio::time::timeout_at(deadline, sub.next()).await;
             break match result {
                 Ok(Some(msg)) => {
+                    // VEZHA-151 fix batch: nobody listens on `vezha.cmd.{id}` (no node holds this
+                    // agent): the server answers the request itself with a status message (503,
+                    // no payload, "no responders"). It is not an agent's answer and is not signed,
+                    // so it is read BEFORE `nats_auth::open`, which would drop it and leave the
+                    // wait to run its 30 s out. The agent is not connected, at once.
+                    if is_no_responders(&msg) {
+                        break Err(agent_transport_error(0x000D0011, "Agent not connected"));
+                    }
                     // VEZHA-210: only a reply that verifies is the agent's answer; a forged or
                     // unsigned one is dropped (one bounded warn) and the wait goes on, so a
                     // stranger on the inbox cannot cut the real answer short
@@ -21287,12 +21305,9 @@ async fn execute_command_via_nats(
                         None => continue,
                     }
                 }
-                Ok(None) => Err(ApiError {
-                    status: StatusCode::BAD_GATEWAY,
-                    code: 0x000D0014,
-                    message: "Agent not connected".into(),
-                    retry_after: None,
-                }),
+                // the reply subscription closed after the publish: the command may have run, the
+                // answer is lost (not "not connected": that is `0x000D0011` / `0x000D0012`)
+                Ok(None) => Err(agent_transport_error(0x000D0014, "Agent reply lost")),
                 Err(_) => Err(ApiError {
                     status: StatusCode::GATEWAY_TIMEOUT,
                     code: 0x000D0015,
@@ -21308,15 +21323,39 @@ async fn execute_command_via_nats(
     result
 }
 
+/// Whether `msg` is the server's "no responders" status (503 with no payload) for a request
+/// nobody is subscribed to.
+fn is_no_responders(msg: &async_nats::Message) -> bool {
+    msg.status.is_some_and(|status| status.as_u16() == 503) && msg.payload.is_empty()
+}
+
 fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiError> {
     #[derive(Deserialize)]
     struct R {
         success: bool,
         output: String,
         error: String,
+        /// VEZHA-151 fix batch: set by an ingress node when the hub failed to carry the command
+        /// (`grpc_modes::command_reply_json`); an older ingress node does not send it, and its
+        /// `success: false` stays a domain failure.
+        #[serde(default)]
+        transport_error: Option<String>,
     }
     let r: R = serde_json::from_slice(data)
-        .map_err(|e| ApiError::internal(0x00FF000D, format!("bad NATS result: {e}")))?;
+        .map_err(|e| agent_transport_error(0x00FF000D, format!("bad NATS result: {e}")))?;
+    if let Some(word) = r.transport_error {
+        // the same answers as the local hub's errors; the lost reply keeps the hub's text, which
+        // the audit classifier reads, whatever the sender put in `error`
+        let kind = grpc_modes::HubErrorKind::from_wire(&word);
+        let message = if kind == grpc_modes::HubErrorKind::WaiterDropped {
+            grpc_modes::COMMAND_WAITER_DROPPED.to_string()
+        } else if r.error.is_empty() {
+            word
+        } else {
+            r.error
+        };
+        return Err(hub_error_answer(kind, message, 0x000D0015));
+    }
     Ok(Json(CommandResultDto {
         success: r.success,
         output: if r.output.is_empty() {
