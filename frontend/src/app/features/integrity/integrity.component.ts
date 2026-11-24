@@ -36,6 +36,7 @@ import {
   SERVER_MANAGER_ROLES,
 } from '../../core/utils/server-roles';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { escapeHtml } from '../../core/utils/escape-html';
 import {
   IntegrityDiffReport,
   IntegritySnapshot,
@@ -285,7 +286,8 @@ export class IntegrityComponent implements OnInit, OnDestroy {
             .createIntegrityWatch(this.clusterId(), this.serverId(), body)
             .toPromise();
       if (!res?.ok) {
-        this.message.error(res?.error ?? 'Failed to save watch');
+        // the text the agent reported is shown as text: a message renders a string as HTML
+        this.message.error(escapeHtml(res?.error ?? 'Failed to save watch'));
         return;
       }
       const newId = (res as { watchId?: string }).watchId ?? e.id;
@@ -301,7 +303,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
         this.scheduleBaselinePolling(newId);
       }
     } catch (err) {
-      this.message.error(this.humanError(err));
+      this.message.error(this.messageError(err));
     } finally {
       this.editor.update((s) => s && { ...s, saving: false });
     }
@@ -357,7 +359,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
             .toPromise();
           await this.refreshWatches();
         } catch (err) {
-          this.message.error(this.humanError(err));
+          this.message.error(this.messageError(err));
         }
       },
     });
@@ -381,7 +383,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
           await this.refreshWatches();
           await this.loadSnapshots(w.id);
         } catch (err) {
-          this.message.error(this.humanError(err));
+          this.message.error(this.messageError(err));
         }
       },
     });
@@ -412,7 +414,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
         }
       });
     } catch (err) {
-      this.message.error(this.humanError(err));
+      this.message.error(this.messageError(err));
     }
   }
 
@@ -438,7 +440,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
         this.schedulePolling(w.id);
       }
     } catch (err) {
-      this.message.error(this.humanError(err));
+      this.message.error(this.messageError(err));
     } finally {
       this.mutateUi(w.id, (s) => { s.runningSnapshot = false; });
     }
@@ -521,7 +523,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       this.mutateUi(w.id, (s) => { s.diff = payload; });
     } catch (err) {
       console.error('[integrity] diff failed', err);
-      const hint = this.humanError(err);
+      const hint = this.messageError(err);
       this.message.error(
         `${this.translate.instant('integrity.diffFailed')}: ${hint}`,
         { nzDuration: 8000 },
@@ -676,7 +678,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       doc.save(`integrity-diff-${safe}-${safeWatch}-${date}.pdf`);
     } catch (err) {
       console.error('[integrity] PDF failed', err);
-      this.message.error(this.humanError(err), { nzDuration: 8000 });
+      this.message.error(this.messageError(err), { nzDuration: 8000 });
     }
   }
 
@@ -722,6 +724,17 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     if (err instanceof HttpErrorResponse) return getApiErrorMessage(err.error, err.message);
     if (err instanceof Error) return err.message;
     return String(err);
+  }
+
+  /**
+   * `humanError` for a toast. A message renders a string as HTML (ng-zorro binds it with
+   * `[innerHTML]`) and the text can be the agent's own (a refusal it reported, or a JSON parse
+   * error quoting its payload), so it is escaped here, at the sink. `humanError` stays unescaped
+   * because `errorMessage` is rendered by `{{ }}`, which Angular escapes (escaping twice would
+   * show `&lt;`).
+   */
+  private messageError(err: unknown): string {
+    return escapeHtml(this.humanError(err));
   }
 }
 

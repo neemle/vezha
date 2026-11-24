@@ -27,6 +27,7 @@ import { ClosedStreamExplainer } from '../../core/services/closed-stream-explain
 import { Server } from '../../core/models/server.model';
 import { MyRole, roleAllows, SERVER_MANAGER_ROLES } from '../../core/utils/server-roles';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { escapeHtml } from '../../core/utils/escape-html';
 import {
   ForensicStatusResponse,
   WebForensicReport,
@@ -215,7 +216,9 @@ export class WebStatsComponent implements OnInit, OnDestroy {
       } else if (err instanceof Error && err.message) {
         hint = `${fallback}: ${err.message}`;
       }
-      this.message.error(hint, { nzDuration: 8000 });
+      // `hint` can carry text the agent reported (a scan error, a JSON parse error quoting its
+      // payload) and a message renders a string as HTML: escape it at the sink
+      this.message.error(escapeHtml(hint), { nzDuration: 8000 });
     } finally {
       // Always try to free the temp file. Best-effort.
       if (reportId) {

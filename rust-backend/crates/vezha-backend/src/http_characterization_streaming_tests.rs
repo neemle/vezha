@@ -64,6 +64,7 @@ use super::connect_postgres;
 use super::fake_agent::AgentScript;
 use super::pg_test_harness::TestDb;
 
+mod berserk2_qa151;
 mod berserk_s2_g1;
 mod berserk_s2g2b;
 mod qa151;
