@@ -74,9 +74,9 @@ mod auth_tests;
 #[cfg(test)]
 mod berserk2_fix64_tests;
 #[cfg(test)]
-mod berserk2_qa64_tests;
-#[cfg(test)]
 mod berserk2_qa151_tests;
+#[cfg(test)]
+mod berserk2_qa64_tests;
 #[cfg(test)]
 mod berserk2_s2a_tests;
 #[cfg(test)]
