@@ -12550,6 +12550,123 @@ document 429 on the cookie routes nor the envelope codes; (e) an `Allow`/envelop
 HEAD of a websocket route with the extractor text; only `/terminal` GET is pinned); (f) the frontend does not read the envelope;
 (g) the limiter map is still process-global, so a replica sees its own buckets (as before).
 
+### BERSERK stage 2 (group A): the debt of items (1) to (4) paid (branch `berserk2-s2-A`, file `src/berserk2_s2a_tests.rs`)
+
+Stage 2 of the berserk run (rulebook 0.22 / 702.1): the tests the first stage owed for the four items above, the
+coverage of the lines the run wrote for them, and a planted failure (a mutant) for every guard. **No production code was
+changed** and no bug was found; every test below is red when the behaviour it names is removed (mutant table).
+
+**Tests added**: 21 plain + 3 database (`#[ignore]`), floors `plain 1668 -> 1689`, `db 1256 -> 1259`.
+
+| Item | Tests (module `berserk2_s2a_tests`) |
+|---|---|
+| (1) `/metrics` | `metrics_is_for_a_platform_admin_and_head_is_gated_the_same` (anonymous 401 `0x000A0001`, plain user 403 `0x000A0004`, admin 200, each for GET and HEAD); `metrics_refuses_a_user_whose_token_arrives_in_the_cookie_too` (also an expired admin token = 401); the static scrape token, in a CHILD PROCESS of the test binary with `PROMETHEUS_BEARER_TOKEN` set (a `set_var` in the shared process would race `the_environment_switches_that_change_responses_are_unset` and every snapshot case that asks `/metrics`): `child_metrics_with_the_static_scrape_token` (GET and HEAD 200; five near misses 401: a prefix, one byte more, a changed last byte, a changed first byte, a trailing space; an ordinary user still 403; an admin 200) and `child_metrics_with_an_empty_static_scrape_token` (empty variable: `Bearer `, `Bearer x`, an empty cookie are 401), each started by a parent test that fails when its child did not run or did not pass (`the_static_scrape_token_gate_runs_in_a_child_process_with_the_variable_set`, `an_empty_static_scrape_token_gate_...`; the `child_*` tests pass without asserting when run alone: that is how a child recognises itself, `VEZHA_S2A_CHILD`); DB: `metrics_on_the_database_tier_is_for_the_platform_admin_row_only` (outsider, owner, cluster admin, manager, viewer: 403 for GET and HEAD; the platform admin row: 200) |
+| (2) SPA | `a_path_is_at_or_under_a_root_only_on_a_segment_boundary` and `the_internal_path_guard_names_the_four_roots_on_a_segment_boundary` (unit tables: exact, `/`, below, `x`, `zz/a`, `/app` + root, case, empty); `the_spa_fallback_answers_head_like_get_without_a_body` (HEAD: shell and cache headers; under a root 404); `the_spa_fallback_refuses_every_other_method_with_405_and_allow` (POST, PUT, DELETE, PATCH, OPTIONS, TRACE on an SPA route, `/`, a static file, `/apiary`, `/healthzzz`, `/metricsx`: 405 + `Allow: GET, HEAD`, empty body); `the_internal_guard_answers_404_for_every_method_under_a_root` (the internal guard comes BEFORE the method check: 404, no `Allow`); `the_spa_serves_the_near_misses_of_the_internal_roots_as_routes` (`/apiary`, `/api-docs`, `/apix/y`, `/swaggers`, `/metricsx`, `/healthzzz`, `/API` ... are the shell; `/api`, `/api/`, `/swagger` ... are not) |
+| (3) login | plain (in memory): `a_login_whose_email_is_not_the_idp_identity_stores_nothing` (401 `0x00010019` "invalid credentials", no token, the store (users, e-mail index, memberships) unchanged, then the matching login stores the user), `a_login_email_that_only_contains_or_extends_the_identity_is_refused` (seven look-alikes), `a_login_email_matches_the_idp_identity_ignoring_case_and_blanks` (typed e-mail with case and blanks; the IdP's own spelling with case and blanks; the IdP is asked for the lower-case username), `a_login_whose_idp_identity_has_no_email_stores_nothing` (401 `0x00010021`; a blank typed e-mail is the 400); DB: `a_mismatched_login_stores_nothing_and_accepts_no_invitation` (a pending invitation, both directions of the mismatch, a stored user whose token carries an admin claim: the three tables `app_users` / `cluster_members` / `cluster_invitations` do not move, the flag is not synced; the matching login, typed in another case, accepts the invitation: the control), `a_mismatched_login_is_refused_without_the_database_and_a_failed_sync_issues_nothing` (every database connection cut: the mismatch is still the 401, the matching login is a server error with no token and no cookie, then it signs in after the restore) |
+| (4) CSRF | `the_cookie_reader_matches_the_exact_name_of_a_pair` (unit: the exact name, among pairs, blanks, `xauth_token=`, `auth_token2=`, `foo=auth_token=x`, case, empty value, no `=`, no header, a non-text header, first match, `=` inside the value, the `csrf_token` name); `the_bearer_extraction_takes_the_header_first_then_the_exact_cookie`; `the_csrf_guard_acts_on_the_exact_auth_cookie_only` (through the router: nine cookie spellings that do not trigger it incl. `xauth_token=`, empty `auth_token=`, no `=`; six that do; a bearer header excuses it); `the_csrf_guard_wants_both_halves_of_the_synchroniser_equal` (different, prefix both ways, one half missing, both empty, `xcsrf_token`); `the_csrf_guard_covers_api_on_a_segment_boundary` (`/api`, `/api/`, `/api/x` guarded for POST, PUT, PATCH, DELETE; `/apiary`, `/api-docs`, `/apix/y`, `/API/x`, `/x/api/y`, `/some-page`, `/` not; GET, HEAD, OPTIONS never; the exempt routes stay exempt) |
+
+The characterization runner was NOT changed (the `Creds` variant that would add `xauth_token=` touches six tables): the
+cases above are plain-tier tests of the guard through the same router.
+
+**Coverage** (`cargo llvm-cov`, the instrumented test binary; stable has no branch counters, so LLVM regions stand for
+branches; the lines are those of the functions the run wrote or changed). BEFORE = the whole plain tier without the new
+module (1668 passed) plus the DB filters `health_auth`, `http_characterization_tests`, `auth_first`, `auth_db_outage_tests`,
+`vezha70` (32 passed); AFTER = BEFORE plus the new module (21 plain, 3 database):
+
+| Item (lines of `main.rs`) | Lines before -> after | Regions before -> after |
+|---|---|---|
+| (1) `serve_metrics` | 37/37 -> 37/37 | 26/26 -> 26/26 |
+| (1b) `is_static_prometheus_token` + `require_prometheus_auth` (not written by the run; the scrape token branch) | 19/25 -> 25/25 | 22/26 -> 26/26 |
+| (2) `spa_fallback`, `INTERNAL_PATH_ROOTS`, `path_is_at_or_under`, `is_internal_path` | 33/34 -> 33/34 | 34/35 -> 34/35 |
+| (3) `login_oidc`, `ensure_oidc_user_for_profile` | 59/59 -> 59/59 | 75/77 -> 76/77 |
+| (4) `csrf_guard`, `extract_cookie_token` | 41/41 -> 41/41 | 54/55 -> 55/55 |
+
+The measure says what the debt was: the snapshot cases already EXECUTED almost every line of the four items (the new tests
+add only the `to_str().ok()?` of the cookie reader, the sync-failure branch of the login and the scrape-token branch), so
+line and region coverage were never the gap; the gap was the boundaries the snapshots do not assert (the dropped
+spellings, the near misses, the nothing-stored property, the scrape token), which is what the mutants below measure. What is
+left uncovered, named:
+
+* `24399` (`spa_fallback`: a static file that exists but cannot be read; `try_serve_file` fails): older than the run, and
+  not reachable in the container (it runs as root, a permission test cannot make the read fail) except by a race with a
+  deletion. Not written by the run.
+* `6278:64` (the `?` after `ensure_oidc_user_in_memory`): that function never returns an error (an infallible `Result`);
+  unreachable by construction.
+* tracing-macro argument lines are an artefact of the tool (shown uncovered even when asserted); none of the item lines is
+  such a line except as above.
+
+**Planted failures (mutants).** A scratch copy of the tree (never the repository) carried every mutation behind one runtime
+switch `S2A_MUT=<id>`; the new module (plain 21, db 3) ran against each: the baseline `none` is green, **all 28 mutants
+turn at least one test red** (none survived):
+
+| Id | Mutation of the production code | Red tests (first ones) |
+|---|---|---|
+| m1a | the `is_admin` check of `serve_metrics` dropped | `metrics_is_for_a_platform_admin...`, `metrics_refuses_a_user...`, `child_metrics_with_the_static_scrape_token`, DB `metrics_on_the_database_tier...` |
+| m1b | the scrape token compared by prefix (`starts_with`) | `child_metrics_with_the_static_scrape_token` |
+| m1c | an empty configured scrape token matches an empty presented one | `child_metrics_with_an_empty_static_scrape_token` |
+| m1d | the scrape token answered as a non-admin context | `child_metrics_with_the_static_scrape_token` |
+| m1e | HEAD skips the gate | `metrics_is_for_a_platform_admin_and_head_...`, DB `metrics_on_the_database_tier...` |
+| m1f | the scrape token compared by length only | `child_metrics_with_the_static_scrape_token` |
+| m2a | the SPA method check dropped (POST answers the shell) | `the_spa_fallback_refuses_every_other_method...` |
+| m2b | `Allow: GET` | same |
+| m2c | HEAD refused with 405 | `the_spa_fallback_answers_head_like_get...` |
+| m2d | the boundary restored to `starts_with` | six tests (units, near misses, HEAD, 405, csrf `/api`) |
+| m2e | the exact root is not internal (`/api` is the shell) | six tests |
+| m2f | `/metrics` dropped from the roots | four tests |
+| m2g | the method check before the internal guard | `the_internal_guard_answers_404...`, `..._405_and_allow` |
+| m2h | PUT allowed | `the_spa_fallback_refuses_every_other_method...` |
+| m2i | `-` counted as a segment boundary | three tests |
+| m3a | the identity comparison skipped | three plain tests, DB `a_mismatched_login_stores_nothing...`, DB `a_mismatched_login_is_refused_without_the_database...` |
+| m3b | the user synced (invitations accepted) BEFORE the comparison | plain `..._stores_nothing`, `..._contains_or_extends...`, both DB tests |
+| m3c | case-sensitive comparison (the typed e-mail is not lower-cased) | `a_login_email_matches_the_idp_identity_ignoring_case...`, DB `a_mismatched_login_stores_nothing...` (control login) |
+| m3d | prefix comparison (`starts_with`) | `a_login_email_that_only_contains_or_extends...` |
+| m3e | the mismatch answers another code | three plain tests, both DB tests |
+| m3h | the username sent to the IdP in the typed case | `a_login_email_matches_the_idp_identity_ignoring_case...` |
+| m4a | the `contains("auth_token=")` match restored | `the_csrf_guard_acts_on_the_exact_auth_cookie_only` |
+| m4b | `starts_with("/api")` restored | `the_csrf_guard_covers_api_on_a_segment_boundary` |
+| m4c | the cookie name found anywhere in a pair | four tests |
+| m4d | an empty cookie value accepted | `the_cookie_reader...`, `the_csrf_guard_acts_on_the_exact...` |
+| m4e | the synchroniser halves not compared | `the_csrf_guard_wants_both_halves...` |
+| m4f | a bearer header no longer excuses the cookie | `the_csrf_guard_acts_on_the_exact_auth_cookie_only` |
+| m4g | PATCH dropped from the unsafe methods | `the_csrf_guard_covers_api_on_a_segment_boundary` |
+| m4i | the pairs of the Cookie header not trimmed | three tests |
+
+The same switches against the EXISTING suites (the plain tier without the new module, plus the five DB filters), thirteen of
+them tried (m1a, m1b, m1e, m2a, m2d, m2g, m3a, m3b, m3c, m4a, m4b, m4c, m4e): nine were already red (m1a, m1b by the unit
+test of the helper, m2a, m2d, m2g, m3a, m3c and m4e through the snapshot cases and `cookies_from_login_authenticate_...`, m3b only by
+`db_token_routes_issue_nothing_while_the_status_cannot_be_read` and only by accident: a database that cannot be read), and
+**four survived** until this stage: m1e (HEAD skips the metrics gate), m4a (`contains("auth_token=")`), m4b (`starts_with("/api")`
+in the guard) and m4c (the cookie name found anywhere in a pair): these are the guards whose boundaries had no test.
+
+Equivalent mutants (no test can tell them apart, by construction, so none was written): in `login_oidc` the `trim()` and the
+`eq_ignore_ascii_case` of the comparison (`fetch_oidc_profile` already trims and lower-cases the IdP's e-mail and the typed
+one is lower-cased at the top, so `==` gives the same answers; the case-insensitivity is held by the lower-casing of the
+typed e-mail, m3c, and by the IdP side the test with `"  Victim@Vezha.TEST  "` pins); `!h.is_empty()` in `csrf_guard` (an empty
+header can never equal a non-empty cookie: the lengths differ, and an empty cookie is `None`).
+
+**What still owes (named, not padded):**
+* The `register` path of the login (it logs in with the normalised e-mail; it needs `ALLOW_SELF_SERVE_REGISTRATION` and a
+  Keycloak admin stub) and the `oidc-exchange` / `refresh` routes, which do NOT compare an identity (decision 3 is the
+  password login only): not tested for a comparison because there is none.
+* HEAD on the wire: `oneshot` keeps the body of a HEAD answer of the SPA fallback (the server drops it); the real-socket
+  tier is the place to assert it. HEAD on `/metrics` is checked without a body (axum drops it for a `get` route).
+* Observation (not changed, no test pins it): `extract_bearer_token` reads the `auth_token` COOKIE too, so the static scrape
+  token is also accepted when a scraper sends it as that cookie; and `PROMETHEUS_BEARER_TOKEN` is read from the process
+  environment at every request.
+* The environment of the stage-2 gate runs `git` inside the container, which cannot read this worktree's `.git` file:
+  the snapshot-drift step of `backend-tests.sh` prints a failure there; the drift was checked with `git status` on the host
+  (no snapshot file changed).
+
+**Gates** (container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres, `max_connections=100`, branch `berserk2-s2-A`
+at the tip of the last test commit):
+
+| Gate | Result |
+|---|---|
+| `scripts/ci/fmt-gate.sh backend` | OK |
+| `scripts/ci/clippy-gate.sh backend` (no refresh) | 150 warnings in 23 groups (limit 155 / 24), nothing new |
+| `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` | 1689 passed, 0 failed, 1259 ignored (floor 1689; the script's snapshot-drift step cannot run `git` in the container: checked on the host, no snapshot changed) |
+| the new database tests alone (`berserk2_s2a`, `--ignored --test-threads 4`) | 3 passed (floor `db 1259` = 1256 + 3; the whole DB tier was NOT run) |
+| DB filters `health_auth`, `http_characterization_tests`, `auth_first`, `auth_db_outage_tests`, `vezha70` (`--ignored`, 4 threads) | 32 passed, 0 failed |
 ## VEZHA-151: read rules and failure answers of the agent-command routes (BERSERK run 2)
 
 Two decisions, both **orchestrator defaults pending owner veto** (ticket refined description; the stage
