@@ -15171,7 +15171,6 @@ build and the failing tests attributed by name; the ones that overlap were also 
 6. (Superseded by the TL review fixes below, owner note 4 there.) Text beyond 4096 characters of a typed line is no longer recorded (only the count): the reversal of the VEZHA-156 QA continuation rows (decision 6). If the owner wants the full paste
    evidence, that is a different design (a size-bounded side store), not a longer cap.
 
-<<<<<<< HEAD
 ## VEZHA-206 TL review fixes
 
 Branch `run4-206-fix` (from `run4-206` = `c1de6fa7`). The decisions of the TL review (ticket comment of 2026-11-24, orchestrator): F3 and F2 keep the VEZHA-156 cut-and-continue, F1 the
@@ -15295,7 +15294,7 @@ name; the parser mutants M2 / M3 share a build and share some of the red tests).
    (this replaces owner note 6 of the section above). A larger budget is one constant (`TERMINAL_AUDIT_LINE_ROWS`).
 5. The worker's panics and failures are counted in process-wide counters that are NOT exposed at `/metrics` (the log lines carry the running totals: `failures_total`, `panics_total`).
    Exposing them is an owner decision (a registry series changes the recorded snapshots), like `audit_write_failures`.
-=======
+
 ## VEZHA-206 QA (independent)
 
 Second pair of eyes on branch `run4-206` (`c1de6fa7`, cut from `02254453`). QA branch `run4-206-qa`. No production code was changed; every addition is a new test file or a
@@ -15420,4 +15419,3 @@ Two statements are weaker than they read: the retention tests were all run again
 * Plain tier (`FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`): 1893 passed, 0 failed, 1350 ignored (the database tier), 27 s. The script's last step (snapshot drift) cannot run `git` in the container of a worktree (as on the developer's branch); no snapshot file changed.
 * Database tier (`scripts/ci/backend-tests.sh db`, 8 threads): 1350 tests. The first full run passed 1349 in 848 s and failed one, a timing bound of my own (`qa_140k_...` asserted that an insert never waited 2 s; it waited 2.02 s on a host that was also running the whole tier, a mutant build and a 1.2M-row seed). The bound is now 15 s and the test passed in the filter run below, so the floor is db 1350.
 * The filters run alone on the final tree (database tier): `audit_` 111 passed (the developer's 15 and my 13 among them), `terminal` 36, `tunnel_terminal` 26, `qa206` 4; 0 failed.
->>>>>>> run4-206-qa
