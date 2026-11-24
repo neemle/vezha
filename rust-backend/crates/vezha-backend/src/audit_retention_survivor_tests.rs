@@ -1,0 +1,281 @@
+//! VEZHA-206 QA (independent): tests added because a mutant of the developer's suite survived
+//! (TESTING.md, `## VEZHA-206 QA (independent)`, mutants table). Database tier.
+//!
+//! * `one_cluster_only`: every developer test seeds ONE cluster;
+//! * `no_pause`: nothing measured the pause between two statements;
+//! * `no_timeout`: nothing blocked a statement to see the bound end the run;
+//! * `start_twice`: nothing counted the workers one start makes.
+
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
+
+use super::audit_retention::{RunLimits, run_once, start};
+use super::pg_test_harness::TestDb;
+use super::{PgPool, connect_postgres};
+
+const DAY: i64 = 86_400;
+
+struct World {
+    db: TestDb,
+    client: tokio_postgres::Client,
+    actor: Uuid,
+}
+
+async fn world() -> World {
+    let db = TestDb::create().await.expect("a test database");
+    let client = connect_postgres(db.url(), "audit-retention-qa2")
+        .await
+        .expect("connect");
+    let actor = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ($1, $2, 'x', 'u', false)",
+            &[&actor, &format!("{actor}@qa206b.test")],
+        )
+        .await
+        .unwrap();
+    World { db, client, actor }
+}
+
+impl World {
+    async fn cluster(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        self.client
+            .execute(
+                "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+                 VALUES ($1, $2, 'c', 300)",
+                &[&id, &self.actor],
+            )
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn seed_secs(&self, cluster: Uuid, offset_secs: i64, n: i32, action: &str) {
+        self.client
+            .execute(
+                "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type, created_at) \
+                 SELECT $1, 'User', $2, $3, 'Server', \
+                        NOW() + make_interval(secs => $4::float8) - make_interval(secs => g / 1000.0) \
+                 FROM generate_series(1, $5) g",
+                &[&cluster, &self.actor, &action, &(offset_secs as f64), &n],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn count(&self, filter: &str) -> i64 {
+        self.client
+            .query_one(
+                &format!("SELECT count(*) FROM audit_log WHERE {filter}"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+}
+
+fn limits(batch_rows: i64, max_rows_per_run: i64, pause_ms: u64) -> RunLimits {
+    RunLimits {
+        batch_rows,
+        max_rows_per_run,
+        pause: Duration::from_millis(pause_ms),
+        statement_timeout: Duration::from_secs(120),
+    }
+}
+
+/// Survivor `one_cluster_only`: a statement that took only the cluster of the oldest row passed
+/// every developer test. The cutoff is over ALL clusters.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_cutoff_is_over_all_clusters_not_one() {
+    let w = world().await;
+    let mut clusters = Vec::new();
+    for _ in 0..3 {
+        let c = w.cluster().await;
+        w.seed_secs(c, -(40 * DAY), 10, "Old").await;
+        w.seed_secs(c, -(5 * DAY), 2, "Recent").await;
+        clusters.push(c);
+    }
+    let outcome = run_once(&w.client, 30, &limits(7, 1_000, 0)).await;
+    assert_eq!(outcome.deleted, 30);
+    assert_eq!(w.count("action = 'Old'").await, 0);
+    for c in clusters {
+        assert_eq!(w.count(&format!("cluster_id = '{c}'")).await, 2);
+    }
+}
+
+/// Survivor `no_pause`: 3500 old rows in batches of 1000 are three full batches (a pause after
+/// each) and a short one: at least 3 pauses, and none is waited after the short batch that ends
+/// the run.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_pause_is_taken_between_full_batches_and_not_after_the_last() {
+    let w = world().await;
+    let c = w.cluster().await;
+    w.seed_secs(c, -(40 * DAY), 3_500, "Old").await;
+    let started = Instant::now();
+    let outcome = run_once(&w.client, 30, &limits(1_000, 100_000, 150)).await;
+    let took = started.elapsed();
+    assert_eq!((outcome.deleted, outcome.batches), (3_500, 4));
+    assert!(
+        took >= Duration::from_millis(3 * 150 - 20),
+        "3 pauses of 150 ms were not taken: the run took {took:?}"
+    );
+    // a run that finds nothing due waits for nothing
+    let started = Instant::now();
+    let outcome = run_once(&w.client, 30, &limits(1_000, 100_000, 5_000)).await;
+    assert_eq!((outcome.deleted, outcome.batches), (0, 1));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "waited after a short batch"
+    );
+}
+
+/// Survivor `no_timeout`: a statement that is blocked (here by a table lock another session
+/// holds, which SKIP LOCKED does not skip) ends the run as a failure at the bound.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_blocked_statement_ends_the_run_as_a_failure_at_the_bound() {
+    let w = world().await;
+    let c = w.cluster().await;
+    w.seed_secs(c, -(40 * DAY), 50, "Old").await;
+    let holder = connect_postgres(w.db.url(), "audit-retention-qa-holder")
+        .await
+        .unwrap();
+    holder
+        .batch_execute("BEGIN; LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_once(
+            &w.client,
+            30,
+            &RunLimits {
+                batch_rows: 10,
+                max_rows_per_run: 100,
+                pause: Duration::ZERO,
+                statement_timeout: Duration::from_millis(400),
+            },
+        ),
+    )
+    .await
+    .expect("the run did not end at its statement bound (it waits for the lock)");
+    assert!(outcome.failed, "{outcome:?}");
+    assert_eq!((outcome.deleted, outcome.batches), (0, 0));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    holder.batch_execute("ROLLBACK").await.unwrap();
+}
+
+/// Survivor `start_twice`: the worker is ONE task per start. Observable as ONE
+/// "audit retention run" line for the first run (the next one is an hour away).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_one_start_is_one_worker_and_one_run_line() {
+    let w = world().await;
+    let c = w.cluster().await;
+    w.seed_secs(c, -(40 * DAY), 20, "Old").await;
+    let buffer = crate::auth_db_outage_tests::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let pool = PgPool::new(w.db.url(), "audit-retention-qa-worker")
+        .await
+        .unwrap();
+    let worker = start(
+        pool,
+        &|key: &str| (key == "AUDIT_DB_RETENTION_DAYS").then(|| "30".to_string()),
+        limits(1_000, 100_000, 0),
+        Duration::ZERO,
+    )
+    .expect("a worker");
+    let mut waited = 0;
+    while w.count("action = 'Old'").await > 0 {
+        assert!(waited < 100, "the worker did not delete the rows");
+        waited += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    worker.abort();
+    let text = buffer.text();
+    let runs = text
+        .lines()
+        .filter(|l| l.contains("audit retention run"))
+        .count();
+    assert_eq!(runs, 1, "{text}");
+    let starts = text
+        .lines()
+        .filter(|l| l.contains("audit retention worker started"))
+        .count();
+    assert_eq!(starts, 1, "{text}");
+}
+
+/// Survivor `cut_le` (a mutant `created_at <= NOW() - ...`): the boundary itself. Inside ONE
+/// transaction `NOW()` is the same instant for the insert and for the delete, so a row whose
+/// `created_at` is EXACTLY the cutoff can be made: it is not older than the retention, and a row
+/// one microsecond before it is.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_row_exactly_at_the_cutoff_is_kept_and_one_microsecond_older_goes() {
+    let w = world().await;
+    let c = w.cluster().await;
+    w.client.batch_execute("BEGIN").await.unwrap();
+    for (action, back) in [("AtCutoff", "0"), ("OneMicroOlder", "1 microsecond")] {
+        w.client
+            .execute(
+                &format!(
+                    "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type, created_at) \
+                     VALUES ($1, 'User', $2, $3, 'Server', NOW() - make_interval(days => 7) - interval '{back}')"
+                ),
+                &[&c, &w.actor, &action],
+            )
+            .await
+            .unwrap();
+    }
+    let outcome = run_once(&w.client, 7, &limits(1_000, 100_000, 0)).await;
+    assert!(!outcome.failed, "{outcome:?}");
+    assert_eq!(outcome.deleted, 1);
+    w.client.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(w.count("action = 'AtCutoff'").await, 1);
+    assert_eq!(w.count("action = 'OneMicroOlder'").await, 0);
+}
+
+/// Survivor `no_clamp` (the `min(MAX_RETENTION_DAYS)` in `run_once` removed): `run_once` is
+/// `pub(crate)` and takes any `u32`; a value that does not fit a PostgreSQL `INT` must neither
+/// fail the run nor delete anything recent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_huge_number_of_days_is_clamped_and_deletes_nothing_recent() {
+    let w = world().await;
+    let c = w.cluster().await;
+    w.seed_secs(c, -(3 * DAY), 5, "Recent").await;
+    for days in [u32::MAX, u32::from(u16::MAX) * 2, 36_501] {
+        let outcome = run_once(&w.client, days, &limits(1_000, 100_000, 0)).await;
+        assert!(!outcome.failed, "{days}: {outcome:?}");
+        assert_eq!(outcome.deleted, 0, "{days}");
+    }
+    assert_eq!(w.count("TRUE").await, 5);
+}
+
+/// FINDING (low, characterisation): `run_once` has no floor of one day of its own. The
+/// "never later than now minus one day" of the module comment is enforced ONLY by
+/// `retention_from_value` (the one production caller); `run_once(.., 0, ..)` deletes every row
+/// older than NOW(), that is, everything. Pinned so a change is noticed; defence in depth would
+/// be `days.clamp(1, MAX)` in `run_once`.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_note_run_once_itself_does_not_floor_the_days_at_one() {
+    let w = world().await;
+    let c = w.cluster().await;
+    w.seed_secs(c, -5, 4, "FiveSecondsOld").await;
+    let outcome = run_once(&w.client, 0, &limits(1_000, 100_000, 0)).await;
+    assert_eq!(outcome.deleted, 4, "run_once(0) deletes rows seconds old");
+}
