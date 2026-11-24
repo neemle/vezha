@@ -243,7 +243,7 @@ async fn evaluate_resizes_the_windows_of_its_cluster_when_the_rules_it_is_given_
         &windows,
         &w.client,
         &tel(1),
-        &[short.clone()],
+        std::slice::from_ref(&short),
     )
     .await
     .unwrap();
@@ -255,7 +255,7 @@ async fn evaluate_resizes_the_windows_of_its_cluster_when_the_rules_it_is_given_
         &windows,
         &w.client,
         &tel(2),
-        &[long.clone()],
+        std::slice::from_ref(&long),
     )
     .await
     .unwrap();

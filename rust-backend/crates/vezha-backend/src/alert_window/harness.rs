@@ -222,10 +222,10 @@ impl Both {
     ) -> Option<f64> {
         let now = self.now();
         // Redis: a key not written for the retention has expired
-        if let Some((generation, last)) = self.state.get_mut(&idx) {
-            if now - *last >= self.retention_ms {
-                *generation += 1;
-            }
+        if let Some((generation, last)) = self.state.get_mut(&idx)
+            && now - *last >= self.retention_ms
+        {
+            *generation += 1;
         }
         let key = self.legacy_key(idx);
         let legacy =

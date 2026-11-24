@@ -247,6 +247,32 @@ fn a_series_is_gone_exactly_when_it_has_been_idle_for_the_retention() {
 }
 
 #[test]
+fn the_lookup_and_the_sweep_each_drop_a_series_at_the_exact_millisecond() {
+    // the lookup alone: a sweep ran 1 ms before, so the push below does not sweep and it is
+    // `is_expired` that decides (a push after a long pause is decided by the sweep it triggers)
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 100);
+    let c = Uuid::from_u128(1);
+    for n in 1..=3u64 {
+        put(&w, c, 1, 100.0, "s", n);
+    }
+    t.fetch_add(599_999, Ordering::SeqCst);
+    assert_eq!(w.sweep(), 0, "idle 599 999 ms: alive");
+    t.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(put(&w, c, 1, 100.0, "s", 4), None, "idle 600 000 ms: gone");
+    // the sweep alone
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 100);
+    for n in 1..=3u64 {
+        put(&w, c, 1, 100.0, "s", n);
+    }
+    t.fetch_add(599_999, Ordering::SeqCst);
+    assert_eq!(w.sweep(), 0);
+    t.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(w.sweep(), 1);
+}
+
+#[test]
 fn the_horizon_is_twice_the_longest_cooldown_at_most_an_hour_and_at_least_the_shortest() {
     assert_eq!(
         horizon_secs([]),

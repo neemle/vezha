@@ -211,10 +211,10 @@ impl Series {
             self.sum = 0.0;
         }
         // the window is full: the oldest sample leaves the sum before the new one joins it
-        if self.ring.len() >= self.window_size {
-            if let Some((_, oldest)) = self.ring.pop_front() {
-                self.sum -= oldest;
-            }
+        if self.ring.len() >= self.window_size
+            && let Some((_, oldest)) = self.ring.pop_front()
+        {
+            self.sum -= oldest;
         }
         self.ring.push_back((now_ms, value));
         self.sum += value;
@@ -631,15 +631,14 @@ impl PresenceTracker {
         // a bound on what a forged stream of ids can make us hold
         self.peers
             .retain(|_, at| now_ms.saturating_sub(*at) < PEER_ALIVE_MS);
-        if self.peers.len() > 64 {
-            if let Some(oldest) = self
+        if self.peers.len() > 64
+            && let Some(oldest) = self
                 .peers
                 .iter()
                 .min_by_key(|(_, at)| **at)
                 .map(|(k, _)| *k)
-            {
-                self.peers.remove(&oldest);
-            }
+        {
+            self.peers.remove(&oldest);
         }
         let due = self
             .last_logged_ms
