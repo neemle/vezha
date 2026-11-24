@@ -2684,6 +2684,22 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
         .ok_or_else(|| ApiError::internal(0x00010004, "identity provider admin token missing"))
 }
 
+/// The Keycloak user representation of a self-serve registration. `emailVerified` is FALSE: the
+/// registrant never proved that the address is theirs (BERSERK run 2 fix batch, F3; it was
+/// `true`), and an invitation sent to that address is accepted only for a token whose
+/// `email_verified` claim is true (VEZHA-70), so a registrant must not be able to claim somebody
+/// else's invitation just by typing their address.
+fn keycloak_registration_payload(email: &str, first: &str, last: &str) -> serde_json::Value {
+    serde_json::json!({
+        "username": email,
+        "email": email,
+        "emailVerified": false,
+        "enabled": true,
+        "firstName": first,
+        "lastName": last,
+    })
+}
+
 async fn create_keycloak_user(
     oidc: &OidcConfig,
     admin_token: &str,
@@ -2699,14 +2715,7 @@ async fn create_keycloak_user(
         first
     };
 
-    let user_payload = serde_json::json!({
-        "username": email,
-        "email": email,
-        "emailVerified": true,
-        "enabled": true,
-        "firstName": first,
-        "lastName": last,
-    });
+    let user_payload = keycloak_registration_payload(email, first, last);
 
     let response = keycloak_exchange(
         keycloak_admin_request(
