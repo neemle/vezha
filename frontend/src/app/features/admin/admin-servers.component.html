@@ -31,13 +31,13 @@
         [nzShowPagination]="false"
         [nzFrontPagination]="false"
         nzSize="middle"
-        [nzScroll]="{ x: '1500px' }">
+        [nzScroll]="{ x: '1700px' }">
         <thead>
           <tr>
             <th nzColumnKey="name"
                 [nzSortOrder]="sortOrderOf('name')"
                 (nzSortOrderChange)="onSortChange('name', $event)">
-              {{ 'admin.alias' | translate }}
+              {{ 'admin.server' | translate }}
             </th>
             <th nzColumnKey="cluster"
                 [nzSortOrder]="sortOrderOf('cluster')"
@@ -52,7 +52,8 @@
             <th>{{ 'admin.status' | translate }}</th>
             <th>{{ 'admin.activeLicense' | translate }}</th>
             <th>{{ 'admin.daysLeft' | translate }}</th>
-            <th [nz-tooltip]="'admin.ipStick' | translate">{{ 'admin.ipStick' | translate }}</th>
+            <th class="ip-stick-th" [nz-tooltip]="'admin.ipStickHelp' | translate">{{ 'admin.ipStick' | translate }}</th>
+            <th class="pinned-ip-th">{{ 'admin.pinnedIp' | translate }}</th>
             <th>{{ 'admin.diskUsed' | translate }}</th>
             <th>{{ 'admin.estFull' | translate }}</th>
             <th>{{ 'admin.ssh' | translate }}</th>
@@ -108,6 +109,19 @@
                   [nzUnCheckedChildren]="'common.no' | translate"
                   nzSize="small">
                 </nz-switch>
+              </td>
+              <td class="pinned-ip-cell">
+                @if (server.pinnedIp) {
+                  <span class="pinned-ip">{{ server.pinnedIp }}</span>
+                } @else {
+                  <span class="pinned-ip text-muted">—</span>
+                }
+                @if (server.ipMismatchIgnored) {
+                  <nz-tag class="ip-mismatch-badge" nzColor="warning"
+                          [nz-tooltip]="'admin.ipMismatchIgnoredHelp' | translate">
+                    {{ 'admin.ipMismatchIgnored' | translate }}
+                  </nz-tag>
+                }
               </td>
               <td>
                 @if (getDiskUsage(server.id); as du) {

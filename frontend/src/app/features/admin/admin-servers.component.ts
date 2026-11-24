@@ -116,6 +116,9 @@ export class AdminServersComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.destroy$.next();
     this.destroy$.complete();
+    // an in-flight list request must not outlive the page (it would write to the signals of a destroyed component)
+    this.loadSub?.unsubscribe();
+    this.loadSub = null;
   }
 
   onSearchInput(value: string): void {
