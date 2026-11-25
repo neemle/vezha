@@ -6,6 +6,9 @@ use tokio::sync::mpsc;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalAction};
 use crate::process::docker_input::{docker_exec_args, validate_container_id};
+use super::exec_guard::{daemon_cgroup_version, host_config_danger};
+#[cfg(test)]
+use super::exec_guard::host_config_is_dangerous;
 
 /// Interval at which an idle terminal session emits an empty
 /// `TerminalData` frame on the gRPC stream to the ingress. The frame
@@ -418,14 +421,10 @@ impl Drop for PtySession {
 /// dangerous and refused. Better to fail closed than to let the cloud
 /// pivot through a malformed query.
 ///
-/// The check parses `docker inspect` output and looks at:
-///   * `HostConfig.Privileged` — full privilege escalation
-///   * `HostConfig.PidMode` == "host"
-///   * `HostConfig.NetworkMode` == "host"
-///   * `HostConfig.IpcMode` == "host"
-///   * `HostConfig.UTSMode` == "host"
-///   * `HostConfig.Binds` containing `/:` or `/etc:` style host-fs mounts
-///   * `HostConfig.CapAdd` containing CAP_SYS_ADMIN / CAP_SYS_PTRACE
+/// The check parses `docker inspect` output and hands the `HostConfig` to
+/// [`host_config_danger`] (`exec_guard.rs`: privileged mode, host namespaces, normalised bind and
+/// mount sources against a deny-list by path component, disabled confinement, dangerous
+/// capabilities and devices).
 fn container_runs_with_dangerous_privs(container_id: &str) -> bool {
     // VEZHA-196: an id that is not a container id (a leading `-` would be an option of
     // `docker inspect`) is never handed to the CLI; it is refused like an unreadable one.
@@ -457,45 +456,17 @@ fn container_runs_with_dangerous_privs(container_id: &str) -> bool {
             return true;
         }
     };
-    host_config_is_dangerous(&host_config)
-}
-
-/// The predicate half of [`container_runs_with_dangerous_privs`]: takes the `HostConfig` object
-/// of `docker inspect` and answers "is `docker exec` into this container a host shell". Moved out
-/// of the function above unchanged (VEZHA-23 fix batch, F8) so that it can be fed fixture JSON
-/// without a Docker daemon.
-fn host_config_is_dangerous(host_config: &serde_json::Value) -> bool {
-    if host_config.get("Privileged").and_then(|v| v.as_bool()) == Some(true) {
-        return true;
-    }
-    for k in ["PidMode", "NetworkMode", "IpcMode", "UTSMode"] {
-        if host_config.get(k).and_then(|v| v.as_str()) == Some("host") {
-            return true;
+    match host_config_danger(&host_config, || daemon_cgroup_version(docker_cmd)) {
+        Some(why) => {
+            tracing::warn!(
+                container_id,
+                why,
+                "container configuration is host-level; refusing exec"
+            );
+            true
         }
+        None => false,
     }
-    if let Some(arr) = host_config.get("Binds").and_then(|v| v.as_array()) {
-        for bind in arr {
-            let s = bind.as_str().unwrap_or("");
-            // Hard host-root or any system-critical mount.
-            if s.starts_with("/:") || s.starts_with("/etc:") || s.starts_with("/root:")
-                || s.starts_with("/var/run/docker.sock:")
-                || s.starts_with("/proc:")
-            {
-                return true;
-            }
-        }
-    }
-    if let Some(arr) = host_config.get("CapAdd").and_then(|v| v.as_array()) {
-        for cap in arr {
-            let s = cap.as_str().unwrap_or("").to_ascii_uppercase();
-            if s == "CAP_SYS_ADMIN" || s == "SYS_ADMIN" || s == "CAP_SYS_PTRACE"
-                || s == "SYS_PTRACE" || s == "ALL"
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn which_exists(name: &str) -> bool {
@@ -542,11 +513,11 @@ mod tests {
 
     // ---- the predicate on fixture `HostConfig` JSON (VEZHA-23 fix batch, F8; no Docker needed) ----
     //
-    // The tests named `pinned_defect_*` pin what the guard does TODAY with configurations that are
-    // as dangerous as the ones it refuses: it matches `Binds` by string prefix (`/etc:`) and looks
-    // at nothing but the fields listed in its doc comment. They PASS today and fail the day the
-    // guard is fixed (a production change that is an owner decision, see TESTING.md `## VEZHA-23
-    // owner decisions`): then flip each `assert!(!...)` to `assert!(...)` and drop the prefix.
+    // The four tests that were named `pinned_defect_*` (VEZHA-23 QA / fix batch F8) pinned what the
+    // old guard let through. The guard was rewritten in the VEZHA-23 agent fix batch (item 5,
+    // `exec_guard.rs`), and each of them is flipped below into a positive refusal test (names
+    // `*_are_refused`); the QA's list of cases is kept, case by case. The exhaustive and the
+    // property-style tests of the rewritten predicate are in `exec_guard.rs`.
 
     fn dangerous(host_config: serde_json::Value) -> bool {
         host_config_is_dangerous(&host_config)
@@ -608,12 +579,13 @@ mod tests {
         })));
     }
 
-    /// DEFECT (LOW, behind the PTY running as root): the prefix is `/etc:`, so a bind of anything
-    /// UNDER a critical directory, or of the same directory spelled with a trailing slash, is not
-    /// refused. `/etc/ssh`, `/etc/shadow`, `/root/.ssh`, `/var/lib/docker` and `/run/docker.sock`
-    /// (the same socket as `/var/run/docker.sock`) all give a host shell or host secrets.
+    /// FLIPPED (was `pinned_defect_a_bind_of_a_path_under_a_critical_directory_is_not_refused`):
+    /// the old prefix `/etc:` let a bind of anything UNDER a critical directory, or of the same
+    /// directory spelled with a trailing slash, through. `/etc/ssh`, `/etc/shadow`, `/root/.ssh`,
+    /// `/var/lib/docker` and `/run/docker.sock` all give a host shell or host secrets: all refused
+    /// now (by path component, after normalisation).
     #[test]
-    fn pinned_defect_a_bind_of_a_path_under_a_critical_directory_is_not_refused() {
+    fn a_bind_of_a_path_under_a_critical_directory_is_refused() {
         use serde_json::json;
         for bind in [
             "/etc/ssh:/x",
@@ -630,86 +602,89 @@ mod tests {
             "/dev:/x",
         ] {
             assert!(
-                !dangerous(json!({ "Binds": [bind] })),
-                "DEFECT: {bind} is not refused today (flip when the guard is fixed)"
+                dangerous(json!({ "Binds": [bind] })),
+                "{bind} must be refused"
             );
         }
     }
 
-    /// DEFECT: the structured `Mounts` of the HostConfig (what `--mount type=bind,source=/` creates)
-    /// are not looked at, only the legacy `Binds` strings.
+    /// FLIPPED (was `pinned_defect_structured_bind_mounts_are_not_inspected`): the structured
+    /// `Mounts` of the HostConfig (what `--mount type=bind,source=/` creates) are inspected now.
     #[test]
-    fn pinned_defect_structured_bind_mounts_are_not_inspected() {
+    fn structured_bind_mounts_are_refused() {
         use serde_json::json;
         assert!(
-            !dangerous(json!({
+            dangerous(json!({
                 "Mounts": [{ "Type": "bind", "Source": "/", "Target": "/host", "ReadOnly": false }]
             })),
-            "DEFECT: a --mount of / is not refused today (flip when the guard is fixed)"
+            "a --mount of / must be refused"
         );
         assert!(
-            !dangerous(json!({
+            dangerous(json!({
                 "Mounts": [{ "Type": "bind", "Source": "/var/run/docker.sock", "Target": "/s" }]
             })),
-            "DEFECT: a --mount of the Docker socket is not refused today"
+            "a --mount of the Docker socket must be refused"
         );
     }
 
-    /// DEFECT: `SecurityOpt` is not looked at: a container started without its seccomp profile,
-    /// AppArmor or SELinux confinement passes.
+    /// FLIPPED (was `pinned_defect_disabled_security_options_are_not_inspected`): `SecurityOpt`
+    /// that turns a confinement off is refused. One case of the QA's list is NOT flipped and is
+    /// recorded as a decision instead: `no-new-privileges=false` is the Docker default (it only
+    /// restates that setuid binaries may gain privileges), so it is allowed
+    /// (`exec_guard::tests::an_ordinary_container_is_allowed_and_so_are_the_decided_non_defects`).
     #[test]
-    fn pinned_defect_disabled_security_options_are_not_inspected() {
+    fn disabled_security_options_are_refused() {
         use serde_json::json;
-        for opt in [
-            "seccomp=unconfined",
-            "apparmor=unconfined",
-            "label=disable",
-            "no-new-privileges=false",
-        ] {
+        for opt in ["seccomp=unconfined", "apparmor=unconfined", "label=disable"] {
             assert!(
-                !dangerous(json!({ "SecurityOpt": [opt] })),
-                "DEFECT: SecurityOpt {opt} is not refused today (flip when the guard is fixed)"
+                dangerous(json!({ "SecurityOpt": [opt] })),
+                "SecurityOpt {opt} must be refused"
             );
         }
     }
 
-    /// DEFECT: only `SYS_ADMIN`, `SYS_PTRACE` and `ALL` are refused as added capabilities (and
-    /// device access, user-namespace and cgroup modes are not looked at): `SYS_MODULE` (load a
-    /// kernel module), `SYS_RAWIO`, `DAC_READ_SEARCH` (read any file), `NET_ADMIN`, `BPF` and
-    /// `SYS_BOOT` pass, and so do `--device /dev/sda` and `--userns host`.
+    /// FLIPPED (was `pinned_defect_other_dangerous_capabilities_and_devices_are_not_refused`):
+    /// `SYS_MODULE`, `SYS_RAWIO`, `DAC_READ_SEARCH`, `NET_ADMIN`, `BPF` and `SYS_BOOT`, device access
+    /// and `--userns host` are refused. NOT flipped (decisions, recorded in TESTING.md and in
+    /// `exec_guard.rs`): `DAC_OVERRIDE`, `SYS_CHROOT` and `MKNOD` are in Docker's default capability
+    /// set (adding them changes nothing) and `PidMode: container:<id>` joins another container, not
+    /// the host: all four are allowed.
     #[test]
-    fn pinned_defect_other_dangerous_capabilities_and_devices_are_not_refused() {
+    fn other_dangerous_capabilities_and_devices_are_refused() {
         use serde_json::json;
         for cap in [
             "SYS_MODULE",
             "CAP_SYS_MODULE",
             "SYS_RAWIO",
             "DAC_READ_SEARCH",
-            "DAC_OVERRIDE",
             "NET_ADMIN",
             "BPF",
             "SYS_BOOT",
-            "SYS_CHROOT",
-            "MKNOD",
         ] {
             assert!(
+                dangerous(json!({ "CapAdd": [cap] })),
+                "CapAdd {cap} must be refused"
+            );
+        }
+        for cap in ["DAC_OVERRIDE", "SYS_CHROOT", "MKNOD"] {
+            assert!(
                 !dangerous(json!({ "CapAdd": [cap] })),
-                "DEFECT: CapAdd {cap} is not refused today (flip when the guard is fixed)"
+                "{cap} is a default capability"
             );
         }
         assert!(
-            !dangerous(json!({
+            dangerous(json!({
                 "Devices": [{ "PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda", "CgroupPermissions": "rwm" }]
             })),
-            "DEFECT: a raw disk device is not refused today"
+            "a raw disk device must be refused"
         );
         assert!(
-            !dangerous(json!({ "UsernsMode": "host" })),
-            "DEFECT: --userns host is not refused today"
+            dangerous(json!({ "UsernsMode": "host" })),
+            "--userns host must be refused"
         );
         assert!(
             !dangerous(json!({ "PidMode": "container:abcdef" })),
-            "DEFECT: joining another container's PID namespace is not refused today"
+            "joining another container's PID namespace is lateral, not a host shell (decided)"
         );
     }
 }

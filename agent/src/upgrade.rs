@@ -7,7 +7,11 @@ use std::time::Duration;
 /// (`openssl genpkey -algorithm Ed25519` → extract pubkey), committed
 /// here. The matching private key lives outside this repo entirely
 /// (1Password / hardware key) and is mirrored to a GitHub Actions
-/// secret used at release time to sign each agent binary's SHA256.
+/// secret used at release time to sign each agent binary's update
+/// message: NOT the SHA-256 alone but `version || os || arch || sha256
+/// || expiry` (see [`signed_message`]; VEZHA-23 item 6), so that a
+/// compromised cloud cannot replay an older signed binary (a downgrade)
+/// or one of another platform, and a signature does not live forever.
 ///
 /// When this constant is empty (current default during rollout),
 /// the agent accepts unsigned updates — preserves the legacy flow
@@ -19,15 +23,415 @@ use std::time::Duration;
 /// SHA256.
 pub const SIGNING_PUBKEY_HEX: &str = "";
 
+/// The signature policy of [`perform_upgrade`], as a function of the embedded key and the signature
+/// the cloud sent (TASK-040-B; VEZHA-23 item 6 keeps it exactly, so that it can be pinned for both
+/// states of the key):
+///
+/// | embedded key | signature sent | result |
+/// |---|---|---|
+/// | set | set | Ok: verify after the download (scope and signature) |
+/// | set | empty | refused: signed updates required |
+/// | empty | empty | Ok: the legacy, unsigned flow |
+/// | empty | set | refused: **the ordering trap**: a build WITHOUT the key refuses an update that carries a signature, so the first release that ships a `.sig` stops every keyless agent from self-updating (see TESTING.md `## VEZHA-23 fix batch (agent)`, owner note on the rollout order) |
+fn signature_policy(pubkey_hex: &str, signature_b64: &str) -> Result<(), String> {
+    if !pubkey_hex.is_empty() && signature_b64.is_empty() {
+        return Err(
+            "signed updates required but cloud sent no signature; \
+             refusing to upgrade"
+                .to_string(),
+        );
+    }
+    if pubkey_hex.is_empty() && !signature_b64.is_empty() {
+        return Err(
+            "agent has no embedded signing pubkey but cloud supplied a \
+             signature; refusing to upgrade until the pubkey is deployed"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The running build, against which a signed update is judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningBuild {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+}
+
+impl RunningBuild {
+    pub(crate) fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+        }
+    }
+}
+
+/// What an `UpgradeAgent` command says about the scope of the signature, besides the version
+/// (`target_version`): the platform the binary is for and when the signature stops being valid.
+/// All three are optional on the wire (no backend sends them yet); with a key embedded, a missing
+/// expiry refuses the update, and a missing platform means "the running one" (a signature made for
+/// another platform then fails to verify).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateScope {
+    /// `target_os` (`linux`, `macos`, `windows`: Rust's `std::env::consts::OS`)
+    pub os: Option<String>,
+    /// `target_arch` (`x86_64`, `aarch64`: `std::env::consts::ARCH`)
+    pub arch: Option<String>,
+    /// `signature_expires`: unix seconds, ASCII digits only
+    pub expiry_unix: Option<u64>,
+}
+
+/// The scope of an `UpgradeAgent` command (see [`UpdateScope`]).
+pub fn scope_from_params(params: &std::collections::HashMap<String, String>) -> UpdateScope {
+    let text = |k: &str| params.get(k).filter(|v| !v.is_empty()).cloned();
+    let expiry_unix = params
+        .get("signature_expires")
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok());
+    UpdateScope {
+        os: text("target_os"),
+        arch: text("target_arch"),
+        expiry_unix,
+    }
+}
+
+/// A version as `(numeric core, pre-release identifiers)`: `0.8.36`, `v0.8.36`, `1.2`,
+/// `0.9.0-rc.1`, `0.9.0+build5`. Rules (SemVer 2.0.0, with the leniency the agent's own tags
+/// need: an optional `v` prefix, one to six numeric core parts):
+///
+/// * the BUILD METADATA after the first `+` is one or more dot-separated identifiers of
+///   `[0-9A-Za-z-]`, none of them empty (VEZHA-23 QA-fix batch 2, F7; it used to be dropped before
+///   any check, so a version could carry a newline or an escape sequence into the log and into the
+///   signed message). It takes no part in the comparison.
+/// * the PRE-RELEASE after the first `-` of the rest is one or more dot-separated identifiers of
+///   `[0-9A-Za-z-]`, none empty, and a numeric identifier has no leading zero (`rc.01` is not a
+///   version).
+///
+/// `None` for anything else (empty, a non-numeric core, an unexpected character): an update whose
+/// version cannot be read is refused.
+fn parse_version(v: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+    fn identifiers_ok(s: &str) -> bool {
+        !s.is_empty()
+            && s.split('.').all(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+    let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
+    let (v, build) = match v.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (v, None),
+    };
+    if let Some(b) = build {
+        if !identifiers_ok(b) {
+            return None;
+        }
+    }
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let pre = match pre {
+        None => None,
+        Some(p) => {
+            if !identifiers_ok(p) {
+                return None;
+            }
+            let ids: Vec<String> = p.split('.').map(str::to_string).collect();
+            // SemVer: a numeric identifier must not have a leading zero
+            if ids.iter().any(|id| {
+                id.len() > 1 && id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return None;
+            }
+            Some(ids)
+        }
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 6 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for p in parts {
+        if p.is_empty() || p.len() > 18 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums.push(p.parse::<u64>().ok()?);
+    }
+    while nums.len() > 1 && nums.last() == Some(&0) {
+        nums.pop(); // 1.2.0 == 1.2
+    }
+    Some((nums, pre))
+}
+
+/// Compares two pre-release identifier lists by SemVer 2.0.0 precedence: identifiers are compared
+/// one by one from the left; two numeric identifiers by their NUMERIC value (`rc.2 < rc.10`; a
+/// length-then-text comparison, so that no identifier can overflow), two others as ASCII text, a
+/// numeric one is lower than a non-numeric one; if all common identifiers are equal, the longer
+/// list is the higher (`rc < rc.1`).
+fn cmp_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let numeric = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (numeric(x), numeric(y)) {
+            (true, true) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Is `candidate` STRICTLY newer than `running`? A pre-release is older than its release
+/// (`0.9.0-rc.1 < 0.9.0`); two pre-releases of the same core are compared by SemVer precedence
+/// (numeric identifiers numerically: `rc.2 < rc.10`; see [`cmp_prerelease`]). Build metadata is
+/// ignored. Equal is not newer. `Err` if either cannot be read.
+pub(crate) fn is_strictly_newer(candidate: &str, running: &str) -> Result<bool, String> {
+    let (c_core, c_pre) = parse_version(candidate)
+        .ok_or_else(|| "the update's version is not a version number".to_string())?;
+    let (r_core, r_pre) = parse_version(running)
+        .ok_or_else(|| "this agent's own version is not a version number".to_string())?;
+    Ok(match c_core.cmp(&r_core) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (&c_pre, &r_pre) {
+            (None, None) => false,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (Some(c), Some(r)) => cmp_prerelease(c, r) == std::cmp::Ordering::Greater,
+        },
+    })
+}
+
+/// What the signature of an update covers, once the scope has been checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Claim {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub expiry_unix: u64,
+}
+
+/// The cheap refusals of a SIGNED update, made before anything is downloaded: the version must be
+/// strictly newer than the running one (no downgrade, no replay of the same release), the platform
+/// must be the running one, the signature must carry an expiry and it must not have passed.
+/// Returns the claim the signature is then verified over.
+pub(crate) fn check_update_scope(
+    running: &RunningBuild,
+    target_version: &str,
+    scope: &UpdateScope,
+    now_unix: u64,
+) -> Result<Claim, String> {
+    if !is_strictly_newer(target_version, &running.version)? {
+        return Err(format!(
+            "refusing a downgrade or a repeat: the update is version {target_version}, this \
+             agent is {}",
+            running.version
+        ));
+    }
+    let os = match &scope.os {
+        Some(o) if *o != running.os => {
+            return Err(format!(
+                "the update is for the operating system {o}, this agent runs on {}",
+                running.os
+            ))
+        }
+        _ => running.os.clone(),
+    };
+    let arch = match &scope.arch {
+        Some(a) if *a != running.arch => {
+            return Err(format!(
+                "the update is for the architecture {a}, this agent runs on {}",
+                running.arch
+            ))
+        }
+        _ => running.arch.clone(),
+    };
+    let Some(expiry_unix) = scope.expiry_unix else {
+        return Err("the signed update carries no expiry".to_string());
+    };
+    if expiry_unix <= now_unix {
+        return Err(format!(
+            "the signature expired (at {expiry_unix}, it is now {now_unix})"
+        ));
+    }
+    Ok(Claim {
+        version: target_version.to_string(),
+        os,
+        arch,
+        expiry_unix,
+    })
+}
+
+/// The claim a signature will be verified over, or `None` when no key is embedded (the legacy
+/// flow: no scope is enforced, an unsigned update is accepted, exactly as before VEZHA-23 item 6).
+fn claim_for(
+    pubkey_hex: &str,
+    running: &RunningBuild,
+    target_version: &str,
+    scope: &UpdateScope,
+    now_unix: u64,
+) -> Result<Option<Claim>, String> {
+    if pubkey_hex.is_empty() {
+        return Ok(None);
+    }
+    check_update_scope(running, target_version, scope, now_unix).map(Some)
+}
+
+/// The exact bytes an update signature is made over:
+///
+/// ```text
+/// "vezha-agent-update/v1\n" version "\n" os "\n" arch "\n" sha256_hex_lowercase "\n" expiry_unix_decimal
+/// ```
+///
+/// that is `version || os || arch || sha256 || expiry` with a domain-separation prefix and `\n`
+/// between the fields (a field never contains one: [`parse_version`] limits the version to
+/// `[0-9A-Za-z.+-]`, the platform names are compared with the running build's, the hash is hex and
+/// the expiry digits), so two different tuples can never give the same message. A release signer
+/// must produce exactly this message (Ed25519 over these bytes, the signature base64 as before).
+pub(crate) fn signed_message(claim: &Claim, sha256: &[u8; 32]) -> Vec<u8> {
+    let hex: String = sha256.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "vezha-agent-update/v1\n{}\n{}\n{}\n{}\n{}",
+        claim.version, claim.os, claim.arch, hex, claim.expiry_unix
+    )
+    .into_bytes()
+}
+
+/// Verifies the Ed25519 signature of an update (see [`signed_message`]) against `pubkey_hex`.
+/// `verify_strict` rejects malleable signatures and weak keys. The scope (version, platform,
+/// expiry) is checked by [`check_update_scope`]; this checks that the signature covers exactly it.
+pub(crate) fn verify_update_signature(
+    pubkey_hex: &str,
+    claim: &Claim,
+    sha_hex: &str,
+    sig_b64: &str,
+) -> Result<(), String> {
+    use base64::Engine;
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    let sha_bytes = hex_decode(sha_hex.trim()).ok_or_else(|| "invalid sha256 hex".to_string())?;
+    let sha: [u8; 32] = sha_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("sha256 must be 32 bytes, got {}", sha_bytes.len()))?;
+    let pub_bytes = hex_decode(pubkey_hex)
+        .ok_or_else(|| "embedded SIGNING_PUBKEY_HEX is malformed".to_string())?;
+    let pub_arr: [u8; 32] = pub_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "pubkey must be 32 bytes")?;
+    let verifying_key = VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("pubkey: {e}"))?;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64.trim())
+        .map_err(|e| format!("signature base64: {e}"))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "signature must be 64 bytes")?;
+    let signature = Signature::from_bytes(&sig_arr);
+    verifying_key
+        .verify_strict(&signed_message(claim, &sha), &signature)
+        .map_err(|e| format!("verify: {e}"))
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Download the new agent binary, verify its SHA256 + Ed25519
 /// signature, swap it in place of the currently running executable,
 /// and exit so the service manager restarts us.
+///
+/// The form without a scope (no platform, no expiry): what the tests of the download and of the
+/// unsigned flow call; the agent itself calls [`perform_upgrade_scoped`].
+#[cfg(test)]
 pub async fn perform_upgrade(
     url: &str,
     expected_sha256: &str,
     target_version: &str,
     signature_b64: &str,
     expected_size: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    perform_upgrade_scoped(
+        url,
+        expected_sha256,
+        target_version,
+        signature_b64,
+        expected_size,
+        &UpdateScope::default(),
+    )
+    .await
+}
+
+/// [`perform_upgrade`] with the scope of the signature (platform, expiry) the command carried.
+/// With no key embedded the scope is not used (the legacy flow is unchanged); with a key, the
+/// update is refused unless it is strictly newer, for this platform, unexpired and signed over
+/// `version || os || arch || sha256 || expiry` (see [`signed_message`]).
+pub async fn perform_upgrade_scoped(
+    url: &str,
+    expected_sha256: &str,
+    target_version: &str,
+    signature_b64: &str,
+    expected_size: Option<u64>,
+    scope: &UpdateScope,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    perform_upgrade_with_key(
+        SIGNING_PUBKEY_HEX,
+        url,
+        expected_sha256,
+        target_version,
+        signature_b64,
+        expected_size,
+        scope,
+        restart_after_swap,
+    )
+    .await
+}
+
+/// What the agent does once the new binary is in place: keep the upgrade slot until the process is
+/// gone (no second upgrade in the meantime), return first so that the caller can send the success
+/// `CommandResult` over gRPC, then restart after a short grace period.
+fn restart_after_swap(slot: UpgradeSlot) {
+    // Keep the slot until the process is gone: no second upgrade in the meantime.
+    std::mem::forget(slot);
+    // Return first so the caller can send the success CommandResult over
+    // gRPC (previously the process exited before it was ever sent), then
+    // restart after a short grace period.
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        restart_service();
+        // If restart_service fails or returns (shouldn't), exit as fallback
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        std::process::exit(0);
+    });
+}
+
+/// The upgrade, with the verifying key and the post-install step as PARAMETERS (VEZHA-23 QA-fix
+/// batch 2, F9). The agent calls it with [`SIGNING_PUBKEY_HEX`] (the production default, `""`
+/// today: the legacy flow, unchanged) and [`restart_after_swap`]; the tests call it with a test key
+/// so that the KEYED path (scope before the download, the signature after it, the refusal, the
+/// swap only after a good signature) is executed by behavioural tests, and with an `after_swap`
+/// that does not restart the test process.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn perform_upgrade_with_key(
+    pubkey_hex: &str,
+    url: &str,
+    expected_sha256: &str,
+    target_version: &str,
+    signature_b64: &str,
+    expected_size: Option<u64>,
+    scope: &UpdateScope,
+    after_swap: impl FnOnce(UpgradeSlot),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
         "Upgrade requested: {} (sha={}, url={}, signed={}, size={:?})",
@@ -52,20 +456,16 @@ pub async fn perform_upgrade(
     //   * pubkey empty + sig set   → refuse (operator hasn't deployed
     //                                 the pubkey yet; would silently
     //                                 succeed-without-verify otherwise).
-    if !SIGNING_PUBKEY_HEX.is_empty() && signature_b64.is_empty() {
-        return Err(
-            "signed updates required but cloud sent no signature; \
-             refusing to upgrade"
-                .into(),
-        );
-    }
-    if SIGNING_PUBKEY_HEX.is_empty() && !signature_b64.is_empty() {
-        return Err(
-            "agent has no embedded signing pubkey but cloud supplied a \
-             signature; refusing to upgrade until the pubkey is deployed"
-                .into(),
-        );
-    }
+    signature_policy(pubkey_hex, signature_b64)?;
+    // VEZHA-23 item 6: with a key, the scope the signature claims is enforced BEFORE the download
+    // (downgrade, platform, expiry) and the signature is verified over it after.
+    let claim = claim_for(
+        pubkey_hex,
+        &RunningBuild::current(),
+        target_version,
+        scope,
+        now_unix(),
+    )?;
 
     // One upgrade at a time (see UPGRADE_RUNNING).
     let slot = UpgradeSlot::take().ok_or("another upgrade is already running")?;
@@ -91,9 +491,9 @@ pub async fn perform_upgrade(
     )
     .await?;
 
-    // 4. Verify Ed25519 signature over the SHA256 bytes (when enforced).
-    if !SIGNING_PUBKEY_HEX.is_empty() {
-        if let Err(e) = verify_signature(&actual_sha, signature_b64) {
+    // 4. Verify the Ed25519 signature over (version, os, arch, sha256, expiry) when enforced.
+    if let Some(claim) = &claim {
+        if let Err(e) = verify_update_signature(pubkey_hex, claim, &actual_sha, signature_b64) {
             return Err(format!("signature verification failed: {e}").into());
         }
         tracing::info!("agent binary signature verified");
@@ -111,18 +511,7 @@ pub async fn perform_upgrade(
     tmp_guard.keep();
 
     tracing::info!("Binary swapped. Restarting service shortly...");
-    // Keep the slot until the process is gone: no second upgrade in the meantime.
-    std::mem::forget(slot);
-    // Return first so the caller can send the success CommandResult over
-    // gRPC (previously the process exited before it was ever sent), then
-    // restart after a short grace period.
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        restart_service();
-        // If restart_service fails or returns (shouldn't), exit as fallback
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        std::process::exit(0);
-    });
+    after_swap(slot);
     Ok(())
 }
 
@@ -163,50 +552,6 @@ pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(exe.with_extension("old"));
     }
-}
-
-/// Verify the Ed25519 signature over the binary's SHA256 (32 bytes)
-/// against the embedded `SIGNING_PUBKEY_HEX`. Returns Ok(()) on
-/// match, Err with a short reason otherwise.
-///
-/// Signing scheme (must match the release CI):
-///   message  = sha256_bytes  (the binary's hash, raw 32 bytes —
-///                              NOT the hex string)
-///   pubkey   = SIGNING_PUBKEY_HEX as bytes (32 bytes Ed25519)
-///   sig      = ed25519::Signature, base64-encoded for transport
-fn verify_signature(sha_hex: &str, sig_b64: &str) -> Result<(), String> {
-    use base64::Engine;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
-    // The Hello/UpgradeAgent params carry hex strings; convert back to
-    // raw bytes for the signature check.
-    let sha_bytes = hex_decode(sha_hex.trim())
-        .ok_or_else(|| "invalid sha256 hex".to_string())?;
-    if sha_bytes.len() != 32 {
-        return Err(format!("sha256 must be 32 bytes, got {}", sha_bytes.len()));
-    }
-
-    let pub_bytes = hex_decode(SIGNING_PUBKEY_HEX)
-        .ok_or_else(|| "embedded SIGNING_PUBKEY_HEX is malformed".to_string())?;
-    let pub_arr: [u8; 32] = pub_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| "pubkey must be 32 bytes")?;
-    let verifying_key =
-        VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("pubkey: {e}"))?;
-
-    let sig_bytes = base64::engine::general_purpose::STANDARD
-        .decode(sig_b64.trim())
-        .map_err(|e| format!("signature base64: {e}"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| "signature must be 64 bytes")?;
-    let signature = Signature::from_bytes(&sig_arr);
-
-    verifying_key
-        .verify(&sha_bytes, &signature)
-        .map_err(|e| format!("verify: {e}"))
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -453,7 +798,7 @@ static UPGRADE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 /// The right to upgrade; released when dropped (an error, a cancelled task). A successful upgrade
 /// keeps it until the process exits (a second command in the 2 s before the restart is refused).
-struct UpgradeSlot;
+pub(crate) struct UpgradeSlot;
 
 impl UpgradeSlot {
     fn take() -> Option<Self> {

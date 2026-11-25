@@ -1,4 +1,7 @@
+mod exec_guard;
 mod pty_session;
+#[cfg(test)]
+mod qa8_tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;

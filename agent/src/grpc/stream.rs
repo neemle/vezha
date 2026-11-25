@@ -668,11 +668,16 @@ where
                         // The size of the binary, from the backend (VEZHA-225); an older backend
                         // sends none, and the download is then bounded by the named cap.
                         let size = crate::upgrade::expected_size_param(&cmd.params);
+                        // platform and expiry the signature covers (VEZHA-23 item 6; used only
+                        // by a build that embeds the signing key)
+                        let scope = crate::upgrade::scope_from_params(&cmd.params);
                         let cmd_id = cmd.command_id.clone();
                         let tx_cmd = tx.clone();
                         tokio::spawn(async move {
                             let result =
-                                match crate::upgrade::perform_upgrade(&url, &sha, &ver, &sig, size)
+                                match crate::upgrade::perform_upgrade_scoped(
+                                    &url, &sha, &ver, &sig, size, &scope,
+                                )
                                     .await
                                 {
                                     Ok(_) => CommandResult {

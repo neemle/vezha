@@ -62,7 +62,6 @@ use flate2::write::GzEncoder;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 use crate::clock::{self, Timestamp};
 
@@ -152,33 +151,18 @@ fn invalid_id_error(field: &str) -> serde_json::Value {
     serde_json::json!({ "ok": false, "error": format!("invalid {field}") })
 }
 
-/// True if `p` is acceptable under the operator's
-/// `integrity_allowed_paths` policy. Empty allowlist = legacy
-/// behaviour (any absolute dir). Non-empty = path must canonicalise
-/// underneath at least one allowed prefix.
-fn is_path_allowed_for_integrity(p: &Path) -> bool {
-    let allowed = match crate::config::AgentConfig::load_default() {
-        Ok(cfg) => cfg.integrity_allowed_paths,
-        Err(_) => Vec::new(),
-    };
-    if allowed.is_empty() {
-        return true;
-    }
-    // Canonicalise: resolves `..`, symlinks, and gives an absolute
-    // path we can reliably prefix-check. A path that fails to
-    // canonicalise (deleted, no permission to traverse) is rejected
-    // — better to deny than to fall back to lexical compare.
-    let target = match fs::canonicalize(p) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    allowed.iter().any(|prefix| {
-        let prefix = match fs::canonicalize(prefix) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        target.starts_with(&prefix)
-    })
+/// The operator's `integrity_allowed_paths` policy for `p`, see [`policy`]: an empty list is the
+/// open default, a non-empty one confines by canonical path, and a configuration that cannot be
+/// loaded refuses (fail closed). Called when a watch is created or changed, at every snapshot and
+/// at every diff.
+fn path_policy(p: &Path) -> Result<(), policy::Refusal> {
+    policy::check(p)
+}
+
+/// [`path_policy`] that also returns what the decision was made against (the canonical allowed
+/// directories), so that the walk can verify the directory it opens against the same list (F3).
+fn path_confinement(p: &Path) -> Result<policy::Confinement, policy::Refusal> {
+    policy::check_confined(p)
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -248,9 +232,33 @@ fn run_cycle_best_effort() {
     }
 }
 
+/// Test seam: called by `run_cycle` between the allowlist decision and the walk.
+#[cfg(test)]
+type Hook = Box<dyn Fn() + Send>;
+#[cfg(test)]
+static AFTER_DECISION_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
 fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
     let store = Store::new(&watch.id);
     store.ensure_layout().map_err(|e| format!("ensure layout: {e}"))?;
+    // The policy is checked again here (VEZHA-23 item 4), not only when the watch was created:
+    // a path that stopped being allowed is skipped, with the reason recorded, and nothing under it
+    // is read; a configuration that cannot be loaded refuses too (fail closed).
+    let confine = match path_confinement(&watch.path) {
+        Ok(c) => c,
+        Err(refusal) => {
+            let reason = refusal.reason();
+            store.record_skip(&reason);
+            tracing::warn!(watch = %watch.id, %reason, "integrity: watch skipped by policy");
+            return Err(format!("skipped: {reason}"));
+        }
+    };
+    store.clear_skip();
+    // test seam: lets a test change the file system between the decision and the walk (F3)
+    #[cfg(test)]
+    if let Some(hook) = AFTER_DECISION_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        hook();
+    }
     let baseline_path = store.baseline_path();
     let filter = watch.filter().map_err(|e| format!("bad patterns: {e}"))?;
     if !baseline_path.exists() {
@@ -258,7 +266,7 @@ fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
             watch = %watch.id, path = %watch.path.display(),
             "integrity: writing baseline",
         );
-        write_snapshot(&watch.path, &baseline_path, &filter)?;
+        write_snapshot_confined(&watch.path, &baseline_path, &filter, &confine)?;
     } else {
         let ts = format_snapshot_timestamp(SystemTime::now());
         let out = store.snapshot_path(&ts);
@@ -266,7 +274,7 @@ fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
             watch = %watch.id, path = %watch.path.display(), %ts,
             "integrity: writing snapshot",
         );
-        write_snapshot(&watch.path, &out, &filter)?;
+        write_snapshot_confined(&watch.path, &out, &filter, &confine)?;
     }
     store.retain(RETENTION_DAYS).map_err(|e| format!("retain: {e}"))?;
     Ok(())
@@ -319,11 +327,8 @@ pub fn cmd_watch_set(
     // TASK-040-I — enforce operator-configured allowlist if set.
     // Canonicalise to strip `..` / symlinks before the prefix check
     // so neither obvious traversal nor symlink games defeat it.
-    if !is_path_allowed_for_integrity(&p) {
-        return serde_json::json!({
-            "ok": false,
-            "error": "path not permitted by agent integrity_allowed_paths policy",
-        });
+    if let Err(refusal) = path_policy(&p) {
+        return serde_json::json!({ "ok": false, "error": refusal.reason() });
     }
     let includes = parse_pattern_list(includes_csv, true);
     let excludes = parse_pattern_list(excludes_csv, false);
@@ -572,6 +577,49 @@ fn sweep_diff_jobs(map: &mut HashMap<String, Arc<DiffJob>>) {
     }
 }
 
+/// Removes the diff reports (`vezha-integrity-diff-*.json`) and the `.json.tmp` a crash during
+/// their write left (VEZHA-23 QA-fix batch 2, F11) from `dir` when they are older than `max_age`.
+/// The in-memory job map is gone after a restart, so nothing else would ever remove them; they are
+/// 0600, but they hold file paths and hashes and would stay in the temporary directory. Returns
+/// how many were removed. Only plain files and links are touched, by name: a link is removed,
+/// never its target; other names in the directory are not the sweeper's business.
+fn sweep_stale_diff_reports(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !name.starts_with("vezha-integrity-diff-")
+            || !(name.ends_with(".json") || name.ends_with(".json.tmp"))
+        {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow a link
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if stale && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// At start-up (`run`, `service`) and when a diff starts: sweep what a crashed or abandoned diff
+/// left in the temporary directory (older than [`DIFF_JOB_TTL`]).
+pub fn cleanup_stale_diff_reports() {
+    let n = sweep_stale_diff_reports(&std::env::temp_dir(), DIFF_JOB_TTL);
+    if n > 0 {
+        tracing::info!(removed = n, "integrity: removed stale diff report files");
+    }
+}
+
 fn diff_jobs() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<DiffJob>>>> {
     let mut g = DIFF_JOBS.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
@@ -594,6 +642,19 @@ pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json:
     if !store.root().exists() {
         return serde_json::json!({ "error": "watch not found" });
     }
+    // The policy applies to what a diff returns too (paths and hashes of a tree the operator no
+    // longer permits): re-checked here against the watch's recorded path (VEZHA-23 item 4).
+    match load_watch(watch_id) {
+        Ok(Some(w)) => {
+            if let Err(refusal) = path_policy(&w.path) {
+                let reason = refusal.reason();
+                store.record_skip(&reason);
+                tracing::warn!(watch = %watch_id, %reason, "integrity: diff refused by policy");
+                return serde_json::json!({ "error": reason });
+            }
+        }
+        _ => return serde_json::json!({ "error": "watch not found" }),
+    }
     let from = match store.resolve_snapshot_path(from_ts) {
         Some(p) => p,
         None => return serde_json::json!({ "error": format!("from snapshot not found: {from_ts}") }),
@@ -603,6 +664,7 @@ pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json:
         None => return serde_json::json!({ "error": format!("to snapshot not found: {to_ts}") }),
     };
 
+    cleanup_stale_diff_reports();
     let report_id = Uuid::new_v4().to_string();
     let temp_path = std::env::temp_dir().join(format!("vezha-integrity-diff-{report_id}.json"));
     let job = Arc::new(DiffJob {
@@ -630,6 +692,8 @@ pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json:
             Err(e) => {
                 *g = DiffState::Error { message: e };
                 let _ = fs::remove_file(&job.temp_path);
+                // what a failed write left (private, see `write_json`)
+                let _ = fs::remove_file(crate::tls::temp_sibling(&job.temp_path));
             }
         }
     });
@@ -882,8 +946,12 @@ fn watch_summary_json(w: &WatchConfig) -> serde_json::Value {
 }
 
 fn watch_detail_json(w: &WatchConfig) -> serde_json::Value {
-    // Same shape as summary for now; room to grow.
-    watch_summary_json(w)
+    // The summary, plus why the last cycle or diff was skipped by the policy (if it was).
+    let mut v = watch_summary_json(w);
+    if let (Some(obj), Some(skip)) = (v.as_object_mut(), Store::new(&w.id).last_skip()) {
+        obj.insert("lastSkip".to_string(), skip);
+    }
+    v
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -919,6 +987,28 @@ impl Store {
 
     fn snapshot_path(&self, ts: &str) -> PathBuf {
         self.snapshots_dir().join(format!("{ts}.tsv.gz"))
+    }
+
+    fn skip_path(&self) -> PathBuf {
+        self.root.join("skipped.json")
+    }
+
+    /// Records why the policy skipped this watch (`skipped.json`, private like every file of the
+    /// store). Best effort: a failure to record never turns a refusal into a read.
+    fn record_skip(&self, reason: &str) {
+        let body = serde_json::json!({ "at": clock::to_rfc3339(clock::now()), "reason": reason });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&body) {
+            let _ = crate::tls::write_atomic(&self.skip_path(), &bytes);
+        }
+    }
+
+    /// The watch is permitted again: the recorded reason goes.
+    fn clear_skip(&self) {
+        let _ = fs::remove_file(self.skip_path());
+    }
+
+    fn last_skip(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(&fs::read(self.skip_path()).ok()?).ok()
     }
 
     fn ensure_layout(&self) -> std::io::Result<()> {
@@ -1083,58 +1173,48 @@ fn migrate_legacy_layout() -> std::io::Result<()> {
 // Snapshot writer
 // ──────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn write_snapshot(root: &Path, out: &Path, filter: &PatternFilter) -> Result<(), String> {
+    write_snapshot_confined(root, out, filter, &policy::Confinement::open())
+}
+
+/// [`write_snapshot`] with the allowlist decision of `run_cycle` BOUND to the walk (VEZHA-23
+/// QA-fix batch 2, F3; see `walk.rs`): the confinement is verified against the directory the walk
+/// really opens, not against a path that was canonicalised a moment earlier.
+fn write_snapshot_confined(
+    root: &Path,
+    out: &Path,
+    filter: &PatternFilter,
+    confine: &policy::Confinement,
+) -> Result<(), String> {
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    let tmp_name = format!(
-        "{}.tmp",
-        out.file_name().and_then(|s| s.to_str()).unwrap_or("snapshot.tsv.gz")
-    );
-    let tmp = out.with_file_name(tmp_name);
-    {
-        let f = File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
-        let mut w = BufWriter::new(GzEncoder::new(f, Compression::default()));
-        let mut lines: Vec<String> = Vec::new();
-        let walker = WalkDir::new(root).follow_links(false).into_iter();
-        for entry in walker {
-            let entry = match entry { Ok(e) => e, Err(_) => continue };
-            let ft = entry.file_type();
-            if !ft.is_file() && !ft.is_symlink() {
-                continue;
-            }
-            let abs = entry.path();
-            let Ok(rel) = abs.strip_prefix(root) else { continue };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str.contains('\n') || rel_str.contains('\t') {
-                continue;
-            }
-            if !filter.matches(&rel_str) {
-                continue;
-            }
-            if ft.is_symlink() {
-                lines.push(format!("symlink\t0\t{rel_str}"));
-                continue;
-            }
-            match hash_file(abs) {
-                Ok((hash, size)) => { lines.push(format!("{hash}\t{size}\t{rel_str}")); }
-                Err(_) => {}
-            }
-        }
+    // The snapshot is compressed in memory (the sorted lines are already all in memory) and
+    // written through the private-file writer, so the file exists 0600 from its first byte
+    // (VEZHA-23 item 1; it used to be `File::create` with the default mode).
+    let gz = {
+        let mut w = BufWriter::new(GzEncoder::new(Vec::new(), Compression::default()));
+        let mut lines: Vec<String> = walk::collect_lines(root, filter, confine)?;
         lines.sort_by(|a, b| path_of(a).cmp(path_of(b)));
         for line in lines {
             w.write_all(line.as_bytes()).map_err(|e| format!("write: {e}"))?;
             w.write_all(b"\n").map_err(|e| format!("write nl: {e}"))?;
         }
         w.into_inner().map_err(|e| format!("gz flush: {e}"))?
-            .finish().map_err(|e| format!("gz finish: {e}"))?;
-    }
-    fs::rename(&tmp, out).map_err(|e| format!("rename: {e}"))?;
+            .finish().map_err(|e| format!("gz finish: {e}"))?
+    };
+    crate::tls::write_atomic(out, &gz).map_err(|e| format!("write snapshot: {e}"))?;
     Ok(())
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // the Linux walk hashes the handle it opened
 fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
-    let mut f = File::open(path)?;
+    hash_reader(&mut File::open(path)?)
+}
+
+/// SHA-256 and length of what `f` yields (the walk hashes the handle it opened itself).
+fn hash_reader(f: &mut File) -> std::io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_READ_BUF];
     let mut total: u64 = 0;
@@ -1240,31 +1320,22 @@ fn load_snapshot_map(path: &Path) -> std::io::Result<HashMap<String, (String, u6
 // Helpers
 // ──────────────────────────────────────────────────────────────────────
 
+/// The integrity store's writer (watch configs): the agent's one private-file writer,
+/// [`crate::tls::write_atomic`] (a 0600 temporary file from its first byte on Unix, flushed,
+/// renamed). It used to create the file with the default mode and rely on the 0700 directory
+/// (VEZHA-23 F10).
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)
+    crate::tls::write_atomic(path, bytes)
 }
 
+/// Writes a diff report. TASK-040-H / VEZHA-23 item 1: the report is written to the shared
+/// `/tmp` and holds full file paths and SHA-256 hashes, so it must never be readable by another
+/// local user, not even while it is written: it goes through [`crate::tls::write_atomic`], which
+/// creates the file 0600 (`OpenOptions::mode`) BEFORE the first byte is written. (Before the fix:
+/// `File::create`, write, then `chmod`, a window in which it was world-readable.)
 fn write_json(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
     let bytes = serde_json::to_vec(json).map_err(|e| format!("serialise: {e}"))?;
-    let mut f = File::create(path).map_err(|e| format!("create: {e}"))?;
-    f.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
-    f.sync_all().ok();
-    // TASK-040-H — diff reports are written to /tmp on Linux, which is
-    // shared. The contents include full file paths + sha256 hashes
-    // for every file under a watched directory, so any local user
-    // could read them between scan completion and the cloud's DELETE
-    // call. Restrict to owner only.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
+    crate::tls::write_atomic(path, &bytes).map_err(|e| format!("write: {e}"))?;
     Ok(bytes.len() as u64)
 }
 
@@ -1280,8 +1351,14 @@ fn parse_snapshot_timestamp(ts: &str) -> Option<Timestamp> {
 // Tests
 // ──────────────────────────────────────────────────────────────────────
 
+mod policy;
+mod walk;
+
 #[cfg(test)]
 pub(crate) mod qa23_tests;
+
+#[cfg(test)]
+mod fix23_tests;
 
 /// Test-only seam (VEZHA-23 fix batch, F1): the integrity store of the tests is a tempdir, never
 /// `{config_dir}/integrity`. See `WatchConfig::integrity_root` and `WatchConfig::watch_dir`.
@@ -1310,10 +1387,30 @@ pub(crate) mod test_root {
             std::fs::create_dir_all(&root).unwrap();
             *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
             UNSAFE_IDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            Self {
+            // The active `agent.toml` of the test is a file in the tempdir (an empty allowlist),
+            // never the machine's: the allowlist policy fails closed on a missing configuration.
+            crate::config::AgentConfig::set_active_path(Some(
+                dir.path().join("config").join("agent.toml"),
+            ));
+            let this = Self {
                 dir,
                 _serial: serial,
-            }
+            };
+            this.write_agent_toml(&[]);
+            this
+        }
+
+        /// The `agent.toml` that the policy reads in this test.
+        pub(crate) fn agent_toml_path(&self) -> PathBuf {
+            self.dir.path().join("config").join("agent.toml")
+        }
+
+        /// Writes a valid `agent.toml` with the given `integrity_allowed_paths`.
+        pub(crate) fn write_agent_toml(&self, allowed: &[&str]) {
+            let mut cfg = crate::config::AgentConfig::new_for_join("https://enrol.test");
+            cfg.server_id = "test-server".to_string();
+            cfg.integrity_allowed_paths = allowed.iter().map(|s| s.to_string()).collect();
+            cfg.save_to(&self.agent_toml_path()).unwrap();
         }
 
         /// The tempdir that contains the store (and its two parents).
@@ -1329,6 +1426,7 @@ pub(crate) mod test_root {
 
     impl Drop for TestRoot {
         fn drop(&mut self) {
+            crate::config::AgentConfig::set_active_path(None);
             *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
