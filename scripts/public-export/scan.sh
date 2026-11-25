@@ -152,6 +152,10 @@ run_selftest() {
   plant 'src/i02.rs' 'const E: &str = "https://grpc.app.vezha.io";'
   plant 'src/i03.rs' 'const E: &str = "https://admin.vezha.io/x";'
   plant 'docker/Dockerfile.agent-x' 'COPY .docker-certs/ /tmp/certs/'
+  plant 'docker/Dockerfile.agent-y' 'RUN echo a corporate proxy; custom-ca.crt'
+  plant 'docker/Dockerfile.agent-z' 'ENV CARGO_HTTP_CHECK_REVOKE=false'
+  plant 'docker/Dockerfile.agent-ok' 'ARG CARGO_HTTP_CHECK_REVOKE=true
+ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}'
   plant 'src/i05.rs' 'let h = "192.168.4.17";'
   plant 'tests/i05_test_fixture.rs' 'let h = "192.168.4.17";'
   plant 'src/i06.rs' '// contact real.person@corp-employer.example'
@@ -198,7 +202,8 @@ run_selftest() {
   expect C05 'src/c05a.rs:1'; expect C05 'src/c05b.rs:1'; expect C06 'src/c06.rs:1'
   expect C07 'src/c07.sh:1'; expect C08 'src/c08.rs:1'; expect C09 'src/c09.rs:1'
   expect I01 'src/i01.yml:1'; expect I02 'src/i02.rs:1'; refute I03 'src/i02.rs'; expect I03 'src/i03.rs:1'
-  expect I04 'docker/Dockerfile.agent-x:1'
+  expect I04 'docker/Dockerfile.agent-x:1'; expect I04 'docker/Dockerfile.agent-y:1'; expect I04 'docker/Dockerfile.agent-z:1'
+  refute I04 'docker/Dockerfile.agent-ok'
   expect I05 'src/i05.rs:1'; refute I05 'tests/i05_test_fixture.rs'
   expect I06 'src/i06.rs:1'; refute I06 'src/i06_ok.rs'
   expect I07 'src/i07.rs:1'; expect I07 'src/i07b.rs:1'
@@ -338,7 +343,9 @@ content_rule C09 WARN '[a-z][a-z0-9+.-]*://[^/[:space:]:@]+:[^/[:space:]@]{3,}@[
 content_rule I01 FAIL 'neemle|pg\.lite' '' '' 1
 content_rule I02 WARN 'vezha\.io' '' '' 1
 content_rule I03 FAIL '[A-Za-z0-9-]+\.vezha\.io' 'grpc\.app\.vezha\.io' '' 1
-content_rule I04 FAIL '\.docker-certs|custom-ca\.crt|CARGO_HTTP_CHECK_REVOKE|corporate[ -]proxy' '' '' 1
+# The revocation variable is flagged only when it is switched OFF (assigned false, FALSE, 0, no or off in an
+# ENV, ARG or assignment); the safe default form `ARG CARGO_HTTP_CHECK_REVOKE=true` is allowed (VEZHA-58 B1).
+content_rule I04 FAIL '\.docker-certs|custom-ca\.crt|corporate[ -]proxy|CARGO_HTTP_CHECK_REVOKE[[:space:]=]+["'"'"']?(false|FALSE|False|0|no|off)([^A-Za-z0-9]|$)' '' '' 1
 content_rule I05 FAIL '(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9]|$)' '' 'test|fixture'
 email_rule I06 FAIL
 content_rule I09 WARN 'Co-Authored-By|Generated with \[?Claude|claude\.ai/code' '' '' 1
