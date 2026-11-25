@@ -222,7 +222,8 @@ async fn five_concurrent_enrollment_calls_against_a_hung_database_fail_within_th
 async fn callers_whose_connection_closed_under_them_share_one_hung_reconnect() {
     let fake = FaultyPostgres::never_answering_a_query().await;
     let clock = ManualClock::new();
-    let pool = pool_on(&fake, &clock).await;
+    // a connection per caller (VEZHA-33: exclusive checkout): room for the five
+    let pool = pool_on(&fake, &clock).await.with_max_size(5);
     let app = TestApp::in_memory().await;
     let service = service_over(&app, pool.clone());
 
@@ -1104,15 +1105,24 @@ async fn enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_re
         "premise: the statements really reached the dead end ({})",
         fake.swallowed()
     );
-    assert_eq!(
-        fake.accepted(),
-        attempts,
-        "the calls themselves made no new connection (nothing was closed)"
+    // each call took a connection of its own (VEZHA-33: exclusive checkout; the first one is the
+    // connection the pool held, the other two were opened for the calls): three at most
+    let used = fake.accepted();
+    assert!(
+        (attempts..=attempts + 2).contains(&used),
+        "one connection per call at most, none for a retry ({attempts} before, {used} after)"
     );
-    // the connection that did not answer is not handed out again: the next caller replaces it
+    assert_eq!(
+        pool.stats().idle,
+        0,
+        "every connection a call ran out of time on was closed, not put back"
+    );
+    // the connections that did not answer are not handed out again: the next caller opens a new one
+    let generation_now = pool.generation();
+    assert!(generation_now >= generation);
     let fresh = pool.get().await.expect("a new connection is made");
-    assert_eq!(fake.accepted(), attempts + 1, "one new connection");
-    assert_eq!(pool.generation(), generation + 1);
+    assert_eq!(fake.accepted(), used + 1, "one new connection");
+    assert_eq!(pool.generation(), generation_now + 1);
     drop(fresh);
 }
 

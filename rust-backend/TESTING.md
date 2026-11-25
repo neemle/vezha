@@ -18218,3 +18218,82 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+
+## VEZHA-33 S1
+
+The database pool and the transaction API (`rust-backend/crates/vezha-backend/src/pg_pool.rs`). This
+section is the pool part of the VEZHA-33 architecture (comment 180b74d4 on the ticket); the many
+"one connection" sentences in the sections above describe the sequential case, which is unchanged
+(see "Connection budget" below), and are not rewritten here.
+
+### What the pool is
+
+`PgPool` / `PgConn` / `PoolHealth` / `CallerClass` / `TICK_CONNECTION` keep their names and methods
+(`get`, `get_as`, `usable_connection`, `cooling_down`, `mark_stalled`, `generation`,
+`force_reconnect(_as)`, `with_reconnect_settings/limits`). Inside, the pool is a bounded, lazily
+grown set of `tokio_postgres::Client`s with **exclusive checkout**, built on tokio's semaphore (no new
+dependency):
+
+| Property | Value |
+|---|---|
+| Size | `DB_POOL_MAX_SIZE` (environment, at least 1); default per mode: business-api 10, ingress 6, enrollment 4, notifications 3, alert-evaluator 2, live-view 2, audit-export 2 (the metrics pool of a mode: the smaller of that and 4). `PgPool::new` in a test process: 4 (`TEST_POOL_MAX_SIZE`; the shell's `DB_POOL_MAX_SIZE` is ignored there). `PgPool::with_config(url, label, PoolConfig::new(n))` for a size of its own |
+| Idle list | last-in-first-out; the pool opens a connection only when a caller finds none free and a place is left. A sequential caller therefore uses ONE connection |
+| Wait | `DB_POOL_ACQUIRE_TIMEOUT` 5 s (60 s in a test process): the wait for a free place AND the connect that may follow share this one deadline; an unauthenticated caller keeps its own 2 s. Out of time: the pool's 503 `[0x00090001]`, one log line per window (`database pool exhausted`) |
+| Lifetime | `DB_POOL_MAX_LIFETIME` 30 min: an older connection is closed when it is released, never in the middle of use |
+| Closed, not recycled | a connection the driver reports closed; one reported stalled while a caller held it (its place is freed AT ONCE, the holder closes it when it lets go: a statement on a silent socket may never end); one whose transaction was left open; one dropped at or after the deadline of an enclosing bound (`TickScope`, VEZHA-218: the session tick and `within_db_bound_on`, which drop the step future first and report second); one older than a forced reconnect |
+| Reconnect | unchanged contract: one connect at a time, a caller that waited shares the failure of the attempt it waited for, the hold-off window after a failed connect (3 s; none in a test process), one `ERROR` line per window |
+
+Deployment rule (for DEPLOY.md): the sum of `max_size` over all replicas of all modes stays at 70 or
+below under Postgres's default `max_connections` of 100; the audit retention and the metrics vacuum
+keep private connections of their own, operators need some too.
+
+### Transactions
+
+```rust
+let mut conn = pool.get().await?;       // exclusive
+let tx = conn.begin().await?;           // BEGIN + SET LOCAL lock_timeout 5 s, statement_timeout 15 s,
+                                        // idle_in_transaction_session_timeout 30 s (the SERVER enforces them)
+tx.execute(..).await?;                  // Tx derefs to tokio_postgres::Transaction; &*tx is a GenericClient
+tx.best_effort(sql, params).await.ok(); // runs in a SAVEPOINT: its failure does not abort the transaction
+tx.commit().await?;                     // a Tx dropped without commit is rolled back AND its connection closed
+```
+
+Rules for the slices that convert multi-step writes: no nested `pool.get()` while a transaction (or any
+`PgConn`) is held (a pool of one place deadlocks on itself until the acquire bound answers 503; the
+test `a_pool_of_one_place_runs_a_transaction_but_refuses_a_nested_get_with_the_503` shows it); no
+non-database I/O (Keycloak, NATS, mail, JWKS) while a connection is held; read-backs of a write stay on
+the same `PgConn`; READ COMMITTED everywhere, serialisation with `pg_advisory_xact_lock`, not session locks.
+
+### Tests of this section
+
+| Tier | File | Tests |
+|---|---|---|
+| plain (fake server, no Postgres) | `pg_pool_tests.rs` | acquire and release, LIFO reuse, size respected, acquire timeout (standard and unauthenticated), `usable_connection` never waits, a connection dropped after the deadline of a bound is closed (and one dropped inside it is recycled), a stalled connection held by a caller frees its place and is closed on release, a report about an idle connection and a stale report, a database-closed connection is not handed out, a forced reconnect, reconnect single-flight, health (hold-off), 500-acquisition leak test, many callers never exceed the size, default sizes per mode, `DB_POOL_MAX_SIZE` parsing, production constants (source pin) |
+| db | `pg_tx_tests.rs` | commit, rollback on drop, explicit rollback, error inside a transaction, savepoint (best effort), default timeouts, statement timeout, lock timeout, idle-in-transaction timeout, planted failure on the second statement (pattern and negative control), a connection cut in the middle of a transaction, five callers on a pool of two, acquire timeout on a real pool, nested get on a pool of one, 500-acquisition leak test, concurrent transactions on one row |
+
+Reusable by the later slices: `tx_fault_harness.rs` (`plant_failure`, `assert_atomic_under_planted_failure`,
+`cuttable_pool`). To prove a converted write atomic: `assert_atomic_under_planted_failure(admin, "<table of
+the second statement>", "INSERT" | "UPDATE" | "DELETE", what, probe, action)`; for a connection that dies
+between two statements use `cuttable_pool(db.url(), n)` and `proxy.cut()` / `proxy.restore()`.
+
+Connection budget: the db tier's peak is unchanged (a sequential test uses one pooled connection); the
+new db tests open at most 4 pooled connections each, the concurrency tests 4.
+
+### Existing tests adapted to the pool (VEZHA-33 S1)
+
+The sequential contract is unchanged; what changed is that callers that OVERLAP no longer share one
+socket. Tests that pinned "N callers, one connection" now pin the exclusive-checkout form of the same
+property, and none was relaxed beyond that:
+
+| Test | Was | Now |
+|---|---|---|
+| `ws_session_recheck_tests::many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round` | 24 ticks on one connection: 1 accepted, 1 warning, then 1 reconnect | 24 ticks, a pool with room for 24: 24 connections, one warning per stalled connection (24), the next round opens 24 new ones (48 accepted, 48 warnings): a stalled connection is closed, never handed out again |
+| `ws_session_recheck_tests::callers_that_find_the_connection_lost_share_one_reconnect` | the 32 callers get the same `Arc` | the 32 callers get the same connection id (one reconnect for all; the connection goes back before the next caller asks) |
+| `ws_session_recheck_tests::a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers` | `fresh` held while another `get()` reuses the shared connection | `fresh` is given back before the next `get()` |
+| `grpc_modes::pool_cooldown_tests::enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_replace_the_connection` | 3 calls on one connection, 0 new connections, then 1 new | each call has a connection of its own (at most 2 new), every one is closed at the bound (`idle == 0`), then 1 new |
+| `grpc_modes::pool_cooldown_tests::callers_whose_connection_closed_under_them_share_one_hung_reconnect` | five statements in flight on one connection | a pool with room for five (`with_max_size(5)`); still ONE forced reconnect for the five |
+| `grpc_modes::agent_frames_tests::qa::many_streams_on_one_pool_never_have_more_refreshes_in_flight_than_the_process_allows` | 8 refreshes pipelined on the pool's one connection | the pool holds 8 idle connections (a refresh never opens one); still never more than 8 in flight |
+| `http_characterization_admin_tests::*_parked_in_keycloak_holds_no_connection_*` | `Weak` count of the replaced `Arc<Client>` reaches 0 | `pool.stats().in_use == 0` while the handler is parked, and after the pool replaced its connection |
+| 13 sites reading `pool.client.read().await.is_closed()` | the one connection | `PgPool::all_connections_closed()` (and `take_idle_unchecked()` for the driver's own `Closed` error) |
+| 4 source pins reading `main.rs` | the pool constants and the connection-task log site | the same text, in `pg_pool.rs` |

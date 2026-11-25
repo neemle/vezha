@@ -225,7 +225,11 @@ pub(crate) use pg_pool::{
     CallerClass, PgConn, PgPool, TICK_CONNECTION, connect_postgres, connect_postgres_within,
 };
 #[cfg(test)]
+mod pg_pool_tests;
+#[cfg(test)]
 mod pg_test_harness;
+#[cfg(test)]
+mod pg_tx_tests;
 #[cfg(test)]
 mod platform_admin_constraint_tests;
 #[cfg(test)]
@@ -277,6 +281,8 @@ mod terminal_audit_tests;
 mod trusted_proxies_wiring_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
+#[cfg(test)]
+mod tx_fault_harness;
 #[cfg(test)]
 mod upstream_text_guard_tests;
 mod vacuum_gate;
