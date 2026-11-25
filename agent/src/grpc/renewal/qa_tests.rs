@@ -244,12 +244,14 @@ async fn an_answer_that_did_not_promote_changes_nothing() {
     assert_eq!(pending(&dir), Some(S2.to_vec()));
 }
 
-/// MUTANT g12 (a dropped pending secret takes the current one with it). FLIPPED by the TL decision
-/// F1: before, an `Unauthenticated` answer removed identity.pending (and only it); now only the
-/// EXPIRY does (the server's expiry plus the 10 minute grace), without a call to the server, and
-/// the current file is never touched.
+/// MUTANT g12 (a dropped pending secret takes the current one with it). FLIPPED twice: by the TL
+/// decision F1 (an `Unauthenticated` answer no longer removes identity.pending: only the expiry
+/// does) and by the TL re-review (the expiry alone no longer removes it either, the residual
+/// lockout window): the file goes only when a Hello with the CURRENT secret is admitted and the
+/// server's expiry (plus the 10 minute grace) has passed; `identity.secret` is never touched.
+/// (Was `only_the_expiry_drops_the_pending_file_and_never_the_current_one`.)
 #[tokio::test]
-async fn only_the_expiry_drops_the_pending_file_and_never_the_current_one() {
+async fn the_expiry_alone_drops_nothing_only_an_admitted_current_hello_after_it_does() {
     // inside the grace after the server's expiry the secret is still kept (and still asked about)
     let dir = dir_with(Some(&S1), Some(&S2));
     let just_expired = NOW + 24 * 3_600 + 1;
@@ -258,17 +260,28 @@ async fn only_the_expiry_drops_the_pending_file_and_never_the_current_one() {
         .await
         .is_err());
     assert_eq!(pending(&dir), Some(S2.to_vec()), "kept inside the grace");
-    // past the grace it is forgotten without asking the server
+    // past the grace it is NOT acknowledged any more (no call) and NOT deleted either
     let long_gone = NOW + 24 * 3_600 + crate::tls::PENDING_FORGET_GRACE_SECS + 1;
     let api = Scripted::default();
     let outcome = acknowledge_pending(&api, dir.path(), SERVER, long_gone)
         .await
         .unwrap();
-    assert_eq!(outcome, AckOutcome::Discarded);
+    assert_eq!(outcome, AckOutcome::Expired);
     assert!(
         api.ack_seen.lock().unwrap().is_empty(),
         "no call for an expired secret"
     );
+    assert_eq!(
+        pending(&dir),
+        Some(S2.to_vec()),
+        "the expiry alone deletes nothing"
+    );
+    assert!(dir.path().join("identity.pending").exists());
+    // a Hello with the current secret admitted BEFORE the expiry (plus grace) leaves it
+    note_admitted_with_current(dir.path(), just_expired);
+    assert_eq!(pending(&dir), Some(S2.to_vec()), "still to be acknowledged");
+    // an admitted Hello with the current secret after it drops it, and only it
+    note_admitted_with_current(dir.path(), long_gone);
     assert_eq!(
         current(&dir),
         Some(S1.to_vec()),
@@ -310,7 +323,7 @@ async fn a_throttled_acknowledgement_after_a_lost_answer_no_longer_locks_the_age
 
     // the Hello: the server retired S1 and knows S2 only
     let used = Mutex::new(Vec::<HelloSecret>::new());
-    let connected = with_pending_fallback(dir.path(), NOW, |secret| {
+    let connected = with_pending_fallback(dir.path(), |secret| {
         used.lock().unwrap().push(secret.clone());
         async move {
             match secret {

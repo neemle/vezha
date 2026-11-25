@@ -422,10 +422,12 @@ async fn an_acknowledgement_that_cannot_reach_the_server_keeps_the_pending_secre
 
 /// VEZHA-178 TL F1: `Unauthenticated` is the answer of EVERY refusal (a throttle, a clock that is
 /// off, a replay, and a secret the server does not know alike), so it never deletes the pending
-/// secret. The secret is forgotten only after its expiry (the server's, plus the grace) has passed,
-/// and then without asking the server anything.
+/// secret. VEZHA-178 TL re-review: neither does the expiry (the server's, plus the grace): past it
+/// the secret is no longer acknowledged (no call to the server) but stays on disk until a Hello
+/// with the current secret is admitted. (Was `a_refusal_never_deletes_the_pending_secret_only_its_
+/// expiry_does`.)
 #[tokio::test]
-async fn a_refusal_never_deletes_the_pending_secret_only_its_expiry_does() {
+async fn a_refusal_never_deletes_the_pending_secret_and_neither_does_its_expiry() {
     let backend = FakeBackend::with(&S1);
     let dir = agent_dir(&S1);
     backend.model().ack_unreachable = true;
@@ -458,18 +460,23 @@ async fn a_refusal_never_deletes_the_pending_secret_only_its_expiry_does() {
         ));
         assert_eq!(local_pending(&dir), Some(vec![1u8; 32]), "kept at {at}");
     }
-    // past the expiry and the grace the secret is forgotten, with no call to the server
+    // past the expiry and the grace the secret is no longer acknowledged (no call to the server)
+    // but it is NOT deleted: only an admitted Hello with the current secret deletes it
     let calls = backend.model().ack_calls;
-    let outcome = acknowledge_pending(
-        &backend,
-        dir.path(),
-        SERVER,
-        expires + crate::tls::PENDING_FORGET_GRACE_SECS + 1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(outcome, AckOutcome::Discarded);
+    let past = expires + crate::tls::PENDING_FORGET_GRACE_SECS + 1;
+    let outcome = acknowledge_pending(&backend, dir.path(), SERVER, past)
+        .await
+        .unwrap();
+    assert_eq!(outcome, AckOutcome::Expired);
     assert_eq!(backend.model().ack_calls, calls, "no call was made");
+    assert_eq!(
+        local_pending(&dir),
+        Some(vec![1u8; 32]),
+        "the expiry alone deletes nothing"
+    );
+    // the Hello with the current secret is admitted (the server never promoted): now it goes
+    assert!(backend.hello_admitted(&local_current(&dir)));
+    note_admitted_with_current(dir.path(), past);
     assert_eq!(local_pending(&dir), None);
     assert_eq!(
         local_current(&dir),
@@ -508,7 +515,7 @@ async fn ack_applied_answer_lost_and_the_retry_refused_the_hello_fallback_authen
 
     // the Hello with the retired secret is refused; the fallback signs with the pending one
     let mut attempts = 0;
-    with_pending_fallback(dir.path(), NOW + 6, |secret| {
+    with_pending_fallback(dir.path(), |secret| {
         attempts += 1;
         let result = backend.connect(&dir, secret);
         async move { result }
@@ -528,7 +535,7 @@ async fn ack_applied_answer_lost_and_the_retry_refused_the_hello_fallback_authen
     assert_eq!(local_pending(&dir), None);
     // and the next connection needs no fallback
     let mut attempts = 0;
-    with_pending_fallback(dir.path(), NOW + 60, |secret| {
+    with_pending_fallback(dir.path(), |secret| {
         attempts += 1;
         let result = backend.connect(&dir, secret);
         async move { result }
@@ -558,7 +565,7 @@ async fn promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_the_hello_
     assert!(matches!(err, RenewalError::Server(Code::Unavailable, _)));
     assert_eq!(local_pending(&dir), Some(vec![1u8; 32]));
 
-    with_pending_fallback(dir.path(), NOW + 6, |secret| {
+    with_pending_fallback(dir.path(), |secret| {
         let result = backend.connect(&dir, secret);
         async move { result }
     })
@@ -568,17 +575,18 @@ async fn promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_the_hello_
     assert_eq!(local_pending(&dir), None);
 }
 
-/// The fallback is for a Hello refused for IDENTITY only, and only with a pending secret that the
-/// server can still accept: another failure is returned as it is, a refusal with nothing pending
-/// (or with an expired secret) makes no second attempt.
+/// The fallback is for a Hello refused for IDENTITY only, and only when there is a pending secret
+/// (also an EXPIRED one, VEZHA-178 TL re-review: the server refuses it harmlessly when it never
+/// promoted it): another failure is returned as it is, a refusal with nothing pending makes no
+/// second attempt. (Was `..._with_an_unexpired_pending_secret_only`.)
 #[tokio::test]
-async fn the_hello_fallback_is_for_an_identity_refusal_with_an_unexpired_pending_secret_only() {
+async fn the_hello_fallback_is_for_an_identity_refusal_with_a_pending_secret_only() {
     let backend = FakeBackend::with(&[0x77; 32]);
     let dir = agent_dir(&S1);
 
     // nothing pending: one attempt, the refusal is returned
     let mut attempts = 0;
-    let err = with_pending_fallback(dir.path(), NOW, |secret| {
+    let err = with_pending_fallback(dir.path(), |secret| {
         attempts += 1;
         let result = backend.connect(&dir, secret);
         async move { result }
@@ -588,22 +596,29 @@ async fn the_hello_fallback_is_for_an_identity_refusal_with_an_unexpired_pending
     assert!(err.is::<IdentityRefused>());
     assert_eq!(attempts, 1);
 
-    // an expired pending secret is not offered to the server
-    write_pending(&dir, &[0x88; 32], NOW - 1);
+    // an EXPIRED pending secret is offered once all the same; the server never promoted it and
+    // refuses it, harmlessly: the file stays (nothing but an admitted current Hello deletes it)
+    write_pending(&dir, &[0x88; 32], NOW - 1_000_000);
     let mut attempts = 0;
-    let _ = with_pending_fallback(dir.path(), NOW, |secret| {
+    let err = with_pending_fallback(dir.path(), |secret| {
         attempts += 1;
         let result = backend.connect(&dir, secret);
         async move { result }
     })
     .await
     .expect_err("refused");
-    assert_eq!(attempts, 1);
+    assert!(err.is::<IdentityRefused>());
+    assert_eq!(
+        attempts, 2,
+        "the current secret, then the expired pending one"
+    );
+    assert_eq!(local_pending(&dir), Some(vec![0x88; 32]));
+    assert_eq!(local_current(&dir), S1);
 
     // a failure that is not an identity refusal (the network) is returned as it is, no second try
     write_pending(&dir, &[0x88; 32], NOW + 100);
     let mut attempts = 0;
-    let err = with_pending_fallback(dir.path(), NOW, |_secret| {
+    let err = with_pending_fallback(dir.path(), |_secret| {
         attempts += 1;
         async move { Err::<(), Box<dyn std::error::Error>>("connection reset".into()) }
     })
@@ -615,7 +630,7 @@ async fn the_hello_fallback_is_for_an_identity_refusal_with_an_unexpired_pending
     // an admitted first attempt leaves the pending secret alone (the server never promoted it)
     let backend = FakeBackend::with(&S1);
     let mut attempts = 0;
-    with_pending_fallback(dir.path(), NOW, |secret| {
+    with_pending_fallback(dir.path(), |secret| {
         attempts += 1;
         let result = backend.connect(&dir, secret);
         async move { result }
@@ -654,7 +669,7 @@ async fn whatever_is_lost_and_whatever_the_retries_meet_the_agent_still_authenti
                     _ => {}
                 }
                 let _ = acknowledge_pending(&backend, dir.path(), SERVER, NOW + 5).await;
-                with_pending_fallback(dir.path(), NOW + 6, |secret| {
+                with_pending_fallback(dir.path(), |secret| {
                     let result = backend.connect(&dir, secret);
                     async move { result }
                 })
@@ -700,12 +715,11 @@ fn the_pending_file_holds_the_secret_and_the_expiry_in_one_atomic_write() {
         "{}",
         pending.expires_at
     );
-    // usable until the expiry, forgettable only after expiry + grace
+    // forgettable only after expiry + grace
     let p = crate::tls::PendingIdentity {
         secret: vec![1],
         expires_at: 1_000,
     };
-    assert!(p.usable_at(1_000) && !p.usable_at(1_001));
     assert!(!p.forgettable_at(1_000 + crate::tls::PENDING_FORGET_GRACE_SECS));
     assert!(p.forgettable_at(1_001 + crate::tls::PENDING_FORGET_GRACE_SECS));
     // promotion keeps only the secret
@@ -1003,3 +1017,5 @@ async fn no_secret_proof_or_nonce_reaches_a_log_line_on_any_path() {
         );
     }
 }
+
+mod rereview_tests;

@@ -129,8 +129,9 @@ pub(crate) mod counters_impl {
         refused_acknowledgements: AtomicU64::new(0),
     };
 
-    pub(super) fn bump(cell: &AtomicU64) {
-        cell.fetch_add(1, Ordering::Relaxed);
+    /// Adds one and returns the new total of the cell (for the log line of the site that bumps it).
+    pub(super) fn bump(cell: &AtomicU64) -> u64 {
+        cell.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 
@@ -542,11 +543,14 @@ pub(crate) async fn promote(
         .await
         .map_err(db_status)?;
     if row.get::<_, i64>("written") == 1 {
-        bump(match via {
+        let promoted_via_this_path = bump(match via {
             Via::Ack => &COUNTERS.promoted_by_ack,
             Via::Hello => &COUNTERS.promoted_by_hello,
         });
-        info!(%server_id, via = via.word(), "identity secret rotation promoted; the previous secret is retired");
+        // `promoted_by_hello` / `promoted_by_ack` are visible HERE: the ingress mode (which serves
+        // the Hello) never runs the sweeper that logs the whole counter set, so the running total
+        // of the path that promoted rides on this line (the counter's name is `promoted_by_<via>`)
+        info!(%server_id, via = via.word(), promoted_via_this_path, "identity secret rotation promoted; the previous secret is retired");
         return Ok(true);
     }
     let current = db

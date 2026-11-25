@@ -72,7 +72,7 @@ async fn a_proof_that_does_not_bind_this_servers_id_is_refused_by_both_calls() {
 
     let no_id = mac_over(
         SECRET_HEX,
-        &format!("identity_v1||{}|{nonce}|{ts}", rotation::MINT_PURPOSE),
+        &format!("identity_mint_v1||{}|{nonce}|{ts}", rotation::MINT_PURPOSE),
     );
     assert_refused(
         rig.client
@@ -98,7 +98,7 @@ async fn a_proof_that_does_not_bind_this_servers_id_is_refused_by_both_calls() {
     let (nonce, ts) = (fresh_nonce(), now());
     let no_id = mac_over(
         &pending,
-        &format!("identity_v1||{}|{nonce}|{ts}", rotation::ACK_PURPOSE),
+        &format!("identity_mint_v1||{}|{nonce}|{ts}", rotation::ACK_PURPOSE),
     );
     assert_refused(
         rig.client
@@ -348,7 +348,7 @@ async fn a_legacy_server_never_gains_a_secret_from_a_renewal_or_an_acknowledgeme
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&[]).expect("an empty key");
         mac.update(
             format!(
-                "identity_v1|{legacy}|{}|{nonce}|{ts}",
+                "identity_mint_v1|{legacy}|{}|{nonce}|{ts}",
                 rotation::MINT_PURPOSE
             )
             .as_bytes(),

@@ -584,6 +584,85 @@ async fn a_row_another_replica_holds_is_skipped_and_cleared_by_the_next_sweep() 
     assert_eq!(expire_rows(&rig.world, &ids).await.len(), 6, "one row each");
 }
 
+/// TL re-review: the CLUSTER filter of the sweep (`FOR KEY SHARE SKIP LOCKED` on the server's
+/// cluster row, taken before the server's own row lock). A cluster row that another transaction
+/// holds (a cluster deletion in flight) makes its servers skipped, not waited for: the sweep clears
+/// the servers of the other clusters at once and writes no audit row for the skipped ones, and the
+/// next sweep, after the lock is gone, clears them with one audit row each. Planted failure:
+/// the filter line deleted from `SWEEP_SQL`: the sweep takes the server rows, its audit insert
+/// then waits for the cluster row (the foreign-key check) and the call below times out.
+/// (No assertion on a process-global counter: the cleared numbers are the sweep's own return.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_whose_cluster_row_is_locked_is_skipped_by_the_sweep_and_swept_by_the_next_one() {
+    let rig = rig().await;
+    let ids = expire_pending_of(&rig, &SIX).await;
+    let held = ids[0];
+    let cluster: Uuid = rig
+        .world
+        .db
+        .query_one("SELECT cluster_id FROM servers WHERE id = $1", &[&held])
+        .await
+        .expect("the cluster of the server")
+        .get(0);
+    let in_cluster: i64 = rig
+        .world
+        .db
+        .query_one(
+            "SELECT count(*) FROM servers WHERE id = ANY($1) AND cluster_id = $2",
+            &[&ids, &cluster],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert!(in_cluster >= 1);
+    let others = 6 - in_cluster;
+
+    // another transaction holds the cluster row (what a deletion of the cluster does first)
+    rig.world.exec("BEGIN").await;
+    rig.world
+        .exec(&format!(
+            "SELECT id FROM clusters WHERE id = '{cluster}' FOR UPDATE"
+        ))
+        .await;
+    let cleared = within(
+        "a sweep next to a locked cluster row (it must skip, not wait)",
+        Duration::from_secs(8),
+        rotation::sweep_tick(rig._enrollment.runtime()),
+    )
+    .await
+    .expect("the sweep");
+    assert_eq!(
+        i64::try_from(cleared).unwrap(),
+        others,
+        "the servers of the other clusters only"
+    );
+    assert_eq!(
+        expire_rows(&rig.world, &[held]).await.len(),
+        0,
+        "no audit row for a skipped server"
+    );
+    rig.world.exec("COMMIT").await;
+    assert_eq!(
+        pending_count(&rig.world, &ids).await,
+        in_cluster,
+        "the skipped servers wait"
+    );
+
+    let next = rotation::sweep_tick(rig._enrollment.runtime())
+        .await
+        .expect("the next sweep");
+    assert_eq!(i64::try_from(next).unwrap(), in_cluster);
+    assert_eq!(pending_count(&rig.world, &ids).await, 0);
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(
+        expire_rows(&rig.world, &ids).await,
+        expected,
+        "one audit row per server, the skipped ones from the next sweep"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // F7: the shared replay layer fails closed for the two enrolment calls
 // ---------------------------------------------------------------------------

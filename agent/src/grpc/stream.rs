@@ -24,17 +24,29 @@ pub async fn run_agent_loop(config: AgentConfig) -> Result<(), Box<dyn std::erro
     let config = &config;
     let attempt = || async move {
         check_cert_renewal(config).await;
-        // a Hello refused for identity is tried once more with the pending secret of an
-        // unacknowledged rotation, when there is one (VEZHA-178 TL F1)
-        super::renewal::with_pending_fallback(
-            &AgentConfig::data_dir(),
-            crate::clock::unix_now(),
-            |secret| run_stream(config, secret),
-        )
+        connect_once(&AgentConfig::data_dir(), |secret| {
+            run_stream(config, secret)
+        })
         .await
     };
     let jitter = || rand::Rng::random::<f64>(&mut rand::rng());
     match super::reconnect::reconnect_loop(attempt, jitter).await {}
+}
+
+/// One connection attempt as the loop makes it: `open` is one stream (the Hello signed with the
+/// secret it is given, then the stream behind it). A Hello refused for identity is tried once more
+/// with the pending secret of an unacknowledged rotation, when there is one (VEZHA-178 TL F1,
+/// [`super::renewal::with_pending_fallback`]). The seam of the tests: they give an `open` that
+/// signs and answers a Hello without a network.
+async fn connect_once<T, F, Fut>(
+    data_dir: &std::path::Path,
+    open: F,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnMut(super::renewal::HelloSecret) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
+{
+    super::renewal::with_pending_fallback(data_dir, open).await
 }
 
 async fn check_cert_renewal(config: &AgentConfig) {
@@ -44,84 +56,21 @@ async fn check_cert_renewal(config: &AgentConfig) {
     }
 }
 
-/// The renewal check of every connection attempt (VEZHA-178 / VEZHA-181, see `renewal`): first a
-/// pending identity secret of an earlier renewal is acknowledged (a no-op when there is none),
-/// then, when the certificate is within 7 days of expiry, it is renewed by proof of the current
-/// identity secret. A failed renewal is not tried again for 15 minutes.
+/// The renewal check of every connection attempt (VEZHA-178 / VEZHA-181), with the process's
+/// pacing state: the logic is [`super::renewal::renewal_check`] (the tests run it with a state of
+/// their own).
 async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let data_dir = AgentConfig::data_dir();
     let api = super::client::EnrollmentApi { config };
-    // A pending secret is acknowledged at most every `RETRY_ACK_AFTER_FAILURE`: a failure of any
-    // kind (the server's refusal included) is not repeated at every reconnect, the Hello fallback
-    // authenticates the agent in the meantime (VEZHA-178 TL F1). A failed acknowledgement does
-    // not stop the renewal check below.
-    let ack_allowed = super::renewal::ACK_BACKOFF
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allows(std::time::Instant::now());
-    if ack_allowed {
-        let ack = super::renewal::acknowledge_pending(
-            &api,
-            &data_dir,
-            &config.server_id,
-            crate::clock::unix_now(),
-        )
-        .await;
-        let mut ack_backoff = super::renewal::ACK_BACKOFF
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match ack {
-            Ok(_) => ack_backoff.succeeded(),
-            Err(e) => {
-                ack_backoff.failed(std::time::Instant::now());
-                tracing::warn!("Identity secret not acknowledged: {e}");
-            }
-        }
-    }
-    let meta = crate::tls::load_cert_meta()?;
-    let not_after = prost_types::Timestamp {
-        seconds: meta.not_after_seconds,
-        nanos: meta.not_after_nanos,
-    };
-    if !crate::tls::needs_renewal(&not_after) {
-        return Ok(());
-    }
-    let allowed = super::renewal::BACKOFF
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allows(std::time::Instant::now());
-    if !allowed {
-        return Ok(());
-    }
-    tracing::info!("Certificate nearing expiry, renewing");
-    let result = super::renewal::renew(
+    super::renewal::renewal_check(
         &api,
-        &data_dir,
+        &AgentConfig::data_dir(),
         &config.server_id,
         crate::clock::unix_now(),
+        std::time::Instant::now(),
+        &super::renewal::ACK_BACKOFF,
+        &super::renewal::BACKOFF,
     )
-    .await;
-    let mut backoff = super::renewal::BACKOFF
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    match result {
-        Ok(()) => {
-            backoff.succeeded();
-            // the renewal's own acknowledgement failed (its answer may be lost): the next try is
-            // paced like any failed acknowledgement, the Hello fallback covers the time between
-            if crate::tls::load_pending_identity_from(&data_dir).is_some() {
-                super::renewal::ACK_BACKOFF
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .failed(std::time::Instant::now());
-            }
-        }
-        Err(e) => {
-            backoff.failed(std::time::Instant::now());
-            return Err(e.into());
-        }
-    }
-    Ok(())
+    .await
 }
 
 /// TLS config of the agent stream channel, or `None` for a plaintext `http://` endpoint without
@@ -186,6 +135,47 @@ async fn build_channel(
     Ok(endpoint.connect().await?)
 }
 
+/// What the agent does with the server's answer to its Hello (VEZHA-178 TL F1 and re-review). The
+/// part of `run_stream` that decides on the credentials, apart from the network so that the tests
+/// run it with real `Welcome` values:
+///
+/// * a rejection for `InvalidCert` (the one answer for an unknown id, a stale secret, a bad clock...)
+///   is the [`super::renewal::IdentityRefused`] marker, which makes [`connect_once`] try once more
+///   with the pending secret of an unacknowledged rotation;
+/// * any other rejection is a plain error;
+/// * an admission under the PENDING secret means that the server has promoted it (a Hello signed
+///   with it is its acknowledgement): it becomes the current secret on disk too
+///   ([`super::renewal::note_admitted_with_pending`]);
+/// * an admission under the CURRENT secret drops a pending secret whose expiry has passed
+///   ([`super::renewal::note_admitted_with_current`]).
+fn handle_welcome(
+    welcome: &super::proto::Welcome,
+    hello_secret: &super::renewal::HelloSecret,
+    data_dir: &std::path::Path,
+    now_unix: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if welcome.admission() == super::proto::AdmissionStatus::Rejected {
+        tracing::error!(
+            "Connection rejected: {:?} - {}",
+            welcome.rejection_reason(),
+            welcome.rejection_message
+        );
+        if welcome.rejection_reason() == super::proto::RejectionReason::InvalidCert {
+            return Err(Box::new(super::renewal::IdentityRefused));
+        }
+        return Err("Connection rejected".into());
+    }
+    match hello_secret {
+        super::renewal::HelloSecret::Pending(_) => {
+            super::renewal::note_admitted_with_pending(data_dir)
+        }
+        super::renewal::HelloSecret::Current => {
+            super::renewal::note_admitted_with_current(data_dir, now_unix)
+        }
+    }
+    Ok(())
+}
+
 /// Upper bound of the process entry limit (`run_stream` applies it to the Welcome, `serve_messages`
 /// to every ConfigUpdate).
 const MAX_PROCESS_ENTRIES: u32 = 2000;
@@ -233,8 +223,12 @@ async fn run_stream(
     // secret if we have one. Older agents / backends with no secret
     // leave these fields empty and the backend's admission falls
     // through to the legacy unproven path.
-    let (identity_hmac_hex, identity_nonce_hex, identity_timestamp) =
-        sign_hello_identity(&config.server_id, &session_id, &hello_secret);
+    let (identity_hmac_hex, identity_nonce_hex, identity_timestamp) = sign_hello_identity(
+        &config.server_id,
+        &session_id,
+        &hello_secret,
+        &AgentConfig::data_dir(),
+    );
 
     tx.send(AgentToServer {
         payload: Some(agent_to_server::Payload::Hello(Hello {
@@ -272,25 +266,12 @@ async fn run_stream(
         None => return Err("Stream closed before Welcome".into()),
     };
 
-    let admission = welcome.admission();
-    if admission == super::proto::AdmissionStatus::Rejected {
-        tracing::error!(
-            "Connection rejected: {:?} - {}",
-            welcome.rejection_reason(),
-            welcome.rejection_message
-        );
-        // the identity refusal (the one answer for an unknown id, a stale secret, a bad clock...):
-        // the caller may try once more with the pending secret of an unacknowledged rotation
-        if welcome.rejection_reason() == super::proto::RejectionReason::InvalidCert {
-            return Err(Box::new(super::renewal::IdentityRefused));
-        }
-        return Err("Connection rejected".into());
-    }
-    // VEZHA-178 TL F1: admitted with the PENDING secret: the server has promoted it (a Hello
-    // signed with it is its acknowledgement), so it becomes the current secret here too
-    if matches!(hello_secret, super::renewal::HelloSecret::Pending(_)) {
-        super::renewal::note_admitted_with_pending(&AgentConfig::data_dir());
-    }
+    handle_welcome(
+        &welcome,
+        &hello_secret,
+        &AgentConfig::data_dir(),
+        crate::clock::unix_now(),
+    )?;
 
     let initial_ingest = welcome.ingest_mode();
     tracing::info!(
@@ -983,17 +964,26 @@ fn sign_hello_identity(
     server_id: &str,
     session_id: &str,
     hello_secret: &super::renewal::HelloSecret,
+    data_dir: &std::path::Path,
 ) -> (String, String, i64) {
-    // VEZHA-178 TL F1: a Hello that was refused for identity is tried once more with the PENDING
-    // secret of an unacknowledged rotation (the server accepts it and promotes it)
-    let secret = match hello_secret {
-        super::renewal::HelloSecret::Pending(secret) => Some(secret.clone()),
-        super::renewal::HelloSecret::Current => crate::tls::load_identity_secret(),
-    };
-    let Some(secret) = secret else {
+    let Some(secret) = secret_for(hello_secret, data_dir) else {
         return (String::new(), String::new(), 0);
     };
     sign_hello_with_secret(&secret, server_id, session_id, crate::clock::unix_now())
+}
+
+/// The secret a Hello is signed with: the CURRENT one on disk, or, for the second attempt after a
+/// Hello was refused for identity, the PENDING secret of an unacknowledged rotation that the
+/// caller read (the server accepts it and promotes it; VEZHA-178 TL F1). `None`: an agent with no
+/// identity secret (legacy), whose Hello is unsigned.
+fn secret_for(
+    hello_secret: &super::renewal::HelloSecret,
+    data_dir: &std::path::Path,
+) -> Option<Vec<u8>> {
+    match hello_secret {
+        super::renewal::HelloSecret::Pending(secret) => Some(secret.clone()),
+        super::renewal::HelloSecret::Current => crate::tls::load_identity_secret_from(data_dir),
+    }
 }
 
 /// [`sign_hello_identity`] with the secret and the clock given (the body is unchanged: a seam
@@ -1296,3 +1286,6 @@ mod serve_tests {
         assert_eq!(ingest, IngestMode::Ignore as i32);
     }
 }
+
+#[cfg(test)]
+mod welcome_tests;

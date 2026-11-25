@@ -358,6 +358,11 @@ impl ReplayGuard {
     /// can wait for the shared layer to come back. The pause that a failing Hello started is NOT
     /// honoured here (the layer is asked, within its bound, so that a recovered layer is used at
     /// once). A deployment with no shared layer configured has only the local cache, as before.
+    /// The same holds for a replica whose Redis connection was NOT established at startup
+    /// (`connect_redis_at` retries for about 18 s and then returns `None` for the life of the
+    /// process): `admit_closed` degrades to the local cache for it, exactly like `admit`. Failing
+    /// closed covers only the errors that happen AFTER a successful connect; a restart of that
+    /// replica, once Redis is up, restores the shared layer.
     pub(crate) async fn admit_closed(
         &self,
         server: Uuid,

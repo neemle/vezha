@@ -73,6 +73,12 @@ pub fn store_credentials(
 /// acknowledges), then the certificate, the key and the CA, then the metadata that says when the
 /// certificate expires: a crash anywhere leaves a renewal that is simply made again (the server
 /// answers a retry with the same pending secret).
+///
+/// The certificate and the key are two files, each replaced atomically but NOT together: a crash
+/// between `client.crt` and `client.key` leaves a mismatched pair (a new certificate with the old
+/// key) on disk until the retried renewal, which the next connection attempt makes because
+/// `cert_meta.json`, written last, still shows the old, near expiry. Until then the agent cannot
+/// build its TLS identity from that pair. (Relevant for mTLS enforcement, VEZHA-177.)
 pub fn store_credentials_in(
     data_dir: &Path,
     server_id: &str,
@@ -156,10 +162,6 @@ fn store_cert_meta(
     Ok(())
 }
 
-pub fn load_cert_meta() -> Result<CertMeta, Box<dyn std::error::Error>> {
-    load_cert_meta_from(&AgentConfig::data_dir())
-}
-
 pub fn load_cert_meta_from(data_dir: &Path) -> Result<CertMeta, Box<dyn std::error::Error>> {
     let path = data_dir.join("cert_meta.json");
     let content = std::fs::read_to_string(&path)?;
@@ -177,18 +179,11 @@ pub fn load_credentials() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Box<dyn std::er
     Ok((cert, key, ca))
 }
 
-/// Load the per-agent HMAC secret persisted at `mint_cert` time
-/// (TASK-039-A residual). Returns `None` if no secret was ever
-/// stored — the agent operates in legacy mode against backends
-/// that don't yet require identity proof.
-///
-/// The file holds the hex-encoded 32-byte secret, the same string
-/// returned by the backend in `MintCertResponse.identity_secret_hex`.
-pub fn load_identity_secret() -> Option<Vec<u8>> {
-    load_identity_secret_from(&AgentConfig::data_dir())
-}
-
-/// The CURRENT identity secret in `data_dir` (the one every Hello is signed with).
+/// The CURRENT identity secret in `data_dir` (the one every Hello is signed with): the per-agent
+/// HMAC secret persisted at `mint_cert` time (TASK-039-A residual). `None` if no secret was ever
+/// stored: the agent operates in legacy mode against backends that don't yet require identity
+/// proof. The file holds the hex-encoded 32-byte secret, the same string returned by the backend
+/// in `MintCertResponse.identity_secret_hex`.
 pub fn load_identity_secret_from(data_dir: &Path) -> Option<Vec<u8>> {
     read_secret_file(&data_dir.join(IDENTITY_SECRET_FILE))
 }
@@ -204,9 +199,10 @@ pub fn load_pending_identity_secret_from(data_dir: &Path) -> Option<Vec<u8>> {
 /// lifetime of an unacknowledged secret).
 const PENDING_DEFAULT_TTL_SECS: i64 = 24 * 60 * 60;
 
-/// How long after the server's expiry the agent still keeps the pending secret before it forgets
-/// it: the agent's clock may be behind the server's, and a secret that is kept too long costs
-/// nothing (it is never used to sign after the expiry, [`PendingIdentity::usable_at`]).
+/// How long after the server's expiry a pending secret counts as forgettable
+/// ([`PendingIdentity::forgettable_at`]): the agent's clock may be behind the server's. Being
+/// forgettable deletes nothing by itself: the file goes only when a Hello with the current secret
+/// is admitted (VEZHA-178 TL re-review), and until then it may still sign one fallback Hello.
 pub const PENDING_FORGET_GRACE_SECS: i64 = 10 * 60;
 
 /// The content of `identity.pending`: the hex secret, a newline, the expiry in Unix seconds.
@@ -223,15 +219,11 @@ pub struct PendingIdentity {
 }
 
 impl PendingIdentity {
-    /// Whether the server may still accept this secret at `now_unix`: the secret signs a Hello
-    /// (the fallback of a refused one) only while this holds.
-    pub fn usable_at(&self, now_unix: i64) -> bool {
-        now_unix <= self.expires_at
-    }
-
-    /// Whether the agent may forget this secret at `now_unix`: only after the server's expiry has
-    /// passed (and the grace for the clocks). Never because the server refused a call: the
-    /// refusal of a throttle, a clock skew or a replay looks the same as an unknown secret.
+    /// Whether this secret is of no use any more at `now_unix`: the server's expiry has passed
+    /// (and the grace for the clocks). It is deleted only when a Hello with the CURRENT secret is
+    /// admitted as well (`renewal::note_admitted_with_current`), so that an agent whose clock is
+    /// wrong can still offer it once; never because the server refused a call: the refusal of a
+    /// throttle, a clock skew or a replay looks the same as an unknown secret.
     pub fn forgettable_at(&self, now_unix: i64) -> bool {
         now_unix > self.expires_at.saturating_add(PENDING_FORGET_GRACE_SECS)
     }
@@ -284,9 +276,11 @@ pub fn promote_pending_in(data_dir: &Path) -> std::io::Result<bool> {
 }
 
 /// Forgets the pending secret. ONLY for a secret whose expiry has passed
-/// ([`PendingIdentity::forgettable_at`]) or that is void because an enrolment replaced the
-/// credentials; never because a server answered `Unauthenticated` (VEZHA-178 TL F1: every refusal
-/// of the server is that one answer). The current secret was never touched.
+/// ([`PendingIdentity::forgettable_at`]) AFTER a Hello with the current secret was admitted
+/// (`renewal::note_admitted_with_current`), or that is void because an enrolment replaced the
+/// credentials; never because the expiry passed alone and never because a server answered
+/// `Unauthenticated` (VEZHA-178 TL F1: every refusal of the server is that one answer). The
+/// current secret was never touched.
 pub fn discard_pending_in(data_dir: &Path) {
     let _ = std::fs::remove_file(data_dir.join(IDENTITY_PENDING_FILE));
 }

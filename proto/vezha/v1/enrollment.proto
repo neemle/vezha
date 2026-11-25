@@ -57,12 +57,12 @@ message MintCertRequest {
 
   // ── VEZHA-178: renewal by proof of the CURRENT identity secret ──
   //
-  // Set when bootstrap_token is empty. The proof is the one of the Hello (one scheme,
-  // HMAC-SHA256 hex over "identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}",
-  // keyed with the identity secret), with the session_id slot holding the fixed purpose
-  // label "mint_cert_v1" (so that a proof made for a Hello cannot be played here and the
-  // other way round). The timestamp must be within +-120 s of the server's clock and a
-  // nonce is accepted once. A server that has no identity secret (a legacy server) cannot
+  // Set when bootstrap_token is empty. The proof is the Hello's scheme under its OWN payload
+  // prefix (HMAC-SHA256 hex over "identity_mint_v1|{server_id}|{purpose}|{nonce_hex}|{timestamp}",
+  // keyed with the identity secret; the Hello's payload starts "identity_v1|"), with the purpose
+  // slot holding the fixed label "mint_cert_v1" (so that a proof made for a Hello cannot be
+  // played here and the other way round, and neither can the other enrolment call's). The
+  // timestamp must be within +-120 s of the server's clock and a nonce is accepted once. A server that has no identity secret (a legacy server) cannot
   // renew this way: its first secret comes from an admin reconnect OTP.
   string server_id = 2;
   string identity_hmac_hex = 3;
@@ -100,8 +100,9 @@ message MintCertResponse {
 
 message AcknowledgeIdentityRotationRequest {
   string server_id = 1;
-  // The proof of the Hello's scheme, keyed with the NEW (pending) secret, with the session_id
-  // slot holding the purpose label "mint_ack_v1".
+  // The proof (HMAC-SHA256 hex over "identity_mint_v1|{server_id}|{purpose}|{nonce_hex}|{timestamp}",
+  // the same scheme and prefix as MintCertRequest's, not the Hello's "identity_v1|"), keyed with
+  // the NEW (pending) secret, with the purpose slot holding the label "mint_ack_v1".
   string identity_hmac_hex = 2;
   string identity_nonce_hex = 3;
   int64  identity_timestamp = 4;

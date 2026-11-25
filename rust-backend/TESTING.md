@@ -16170,10 +16170,13 @@ revocation (VEZHA-177).
 
 ### The decision (orchestrator) and what was built
 
-* **Authorisation of a renewal** = proof of the agent's CURRENT identity secret, with the Hello's proof and no second scheme:
-  `HMAC-SHA256(secret, "identity_v1|{server_id}|{purpose}|{nonce}|{timestamp}")`, checked by the very function the Hello uses
-  (`check_identity_proof`: constant-time comparison, +-120 s window, an unknown server is checked against a fixed key after the same
-  work as a wrong proof). A renewal is a `MintCert` with **no bootstrap token** and the proof fields set.
+* **Authorisation of a renewal** = proof of the agent's CURRENT identity secret, with the Hello's proof scheme and no second scheme:
+  `HMAC-SHA256(secret, "identity_mint_v1|{server_id}|{purpose}|{nonce}|{timestamp}")`, checked by the very function the Hello uses
+  (`check_proof_kind`; the Hello's wrapper is `check_identity_proof`: constant-time comparison, +-120 s window, an unknown server is checked against
+  a fixed key after the same work as a wrong proof). **The prefix is `identity_mint_v1`, not the Hello's `identity_v1`** (the TL
+  re-review F4 of the fix batch split it, so that no Hello is an enrolment proof and no enrolment proof is a Hello; this paragraph
+  first said `identity_v1` and was corrected by the second fix batch). A renewal is a `MintCert` with **no bootstrap token** and the
+  proof fields set.
 * **Two-phase rotation.** `servers.pending_identity_secret` / `pending_identity_expires_at` (reviewed, idempotent `ALTER TABLE ... ADD
   COLUMN IF NOT EXISTS` and one partial index in `BUSINESS_SCHEMA_SQL`). One pending secret per server (one column).
 
@@ -16200,8 +16203,9 @@ revocation (VEZHA-177).
   before until upgraded; it is never locked out because the backend never touches its secret except on its own proven renewal. A new
   agent against an old backend: the renewal is answered `[0x000C0004]`, the acknowledgement `Unimplemented`; nothing is stored
   anywhere, the agent backs off 15 minutes.
-* **Agent** (`agent/src/grpc/renewal.rs`, `agent/src/tls/mod.rs`): the renewal builds the proof with the Hello's own signer
-  (`sign_hello_with_secret`), stores the pending secret in `identity.pending` (atomically, BEFORE the certificate files) and leaves
+* **Agent** (`agent/src/grpc/renewal.rs`, `agent/src/tls/mod.rs`): the renewal builds the proof with the Hello's own signing
+  code under the enrolment prefix (`sign_enrolment_with_secret`, `identity_mint_v1`; the Hello's `sign_hello_with_secret` keeps
+  `identity_v1`), stores the pending secret in `identity.pending` (atomically, BEFORE the certificate files) and leaves
   `identity.secret` alone, then acknowledges; on success `identity.secret` is replaced by the pending one (atomic rename) and the
   pending file removed. Every Hello is still signed with the CURRENT secret. At the start of EVERY connection attempt a leftover
   pending secret is acknowledged first (a no-op when there is none). Credential files (`client.crt`, `client.key`, `ca.crt`,
@@ -16384,9 +16388,13 @@ Container `vezha165-live:1`, Postgres `scripts/ci/start-postgres.sh -c max_conne
 ## VEZHA-178 / VEZHA-181 TL review fixes
 
 Branch `run5-identity-fix` (from `run5-identity` 0f64a232). The TL review of `run5-identity` was FAIL (three majors); the decisions
-below are the orchestrator's and are final. **STATUS OF THIS SECTION: the code and the tests below are written and committed, but
+below are the orchestrator's and are final. **SUPERSEDED: every number, gate and planted failure of this
+section was measured later, on the integrated tree: see `## VEZHA-178 / VEZHA-181 integration` (and, for the second fix batch,
+`## VEZHA-178 / VEZHA-181 TL re-review fixes`). The status text that follows is the historical state at the time of writing.**
+**HISTORICAL STATUS OF THIS SECTION: the code and the tests below are written and committed, but
 the gates, the planted-failure runs and the measured floors are NOT recorded here yet: the host disk (C:) was full and Docker
-Desktop could not start (see "What is not verified"). Do not read any number in this section as measured.**
+Desktop could not start (see "What is not verified"). At the time of writing no number in this section was measured; the measured ones
+are in the integration section named above.**
 
 ### Decisions implemented, by finding
 
@@ -16532,10 +16540,14 @@ Desktop could not start (see "What is not verified"). Do not read any number in 
 
 ## VEZHA-178 / VEZHA-181 QA (independent)
 
-Branch `run5-identity-qa` (cut from `run5-identity` 0f64a232). **STATUS: INCOMPLETE. The verification environment failed, so
-nothing below under "Tests added" has been compiled or run, and no mutant, gate or clippy comparison was executed.** What exists is
+Branch `run5-identity-qa` (cut from `run5-identity` 0f64a232). **SUPERSEDED: the tests below were compiled and run, the mutants run and
+the gates measured on the integrated tree: see `## VEZHA-178 / VEZHA-181 integration` (the "Planted failures against the integrated
+tree" and "Gates of the integration tip" tables are the measured record; the findings F1-F15 and their dispositions are there and in
+`## VEZHA-178 / VEZHA-181 TL re-review fixes`).** The text that follows is the state at the time of writing:
+**STATUS: INCOMPLETE. The verification environment failed, so
+nothing below under "Tests added" had been compiled or run, and no mutant, gate or clippy comparison was executed.** What existed was
 (a) a code-reading review with findings, (b) tests written but NOT compiled, (c) the mutation plan and the two mutation scripts,
-ready to run. Do not read this section as a pass.
+ready to run. Do not read this section as a pass; read the integration section.
 
 ### What went wrong (environment, not the code under test)
 
@@ -16559,7 +16571,7 @@ other data); I did not delete or compact anything that is not mine. Containers `
 | F5 | LOW (an estimate, not a measurement) | **Pending-rotation timing oracle** (owner note 2): a Hello with a wrong proof for a server with a live pending secret does ONE extra HMAC-SHA256 over about 120 bytes: about 1 microsecond of CPU, against network jitter of 50 to 500 microseconds on a LAN and milliseconds across the internet. Telling the two cases apart needs on the order of 10^5 to 10^6 samples per server from a LAN-adjacent attacker; from the internet it is not practical. It reveals one bit (a rotation is pending, at most 24 h), no id enumeration. I could not run the measurement; to measure it, send 5 000 wrong-proof Hellos to a server with and without a pending secret, interleaved, and compare medians. |
 | F6 | LOW now, MEDIUM with VEZHA-177 | `client.crt`, `client.key`, `ca.crt` are each written atomically but not as a SET: a crash between the certificate and the key leaves a mismatched pair, and `cert_meta.json` (written last) still says the old certificate is near expiry, so the next renewal repairs it (15 min backoff). No effect until a certificate is checked. |
 | F7 | LOW | The agent never signs a Hello with its pending secret (the server accepts one). If the answer to an acknowledgement was lost AFTER promotion and the enrollment endpoint is then unreachable while the ingress is reachable, the agent signs Hellos with the retired S1 until it can reach the enrollment endpoint. It recovers when it can (the acknowledgement is retried at every connection attempt, before the Hello). |
-| F8 | INFO | **Field-boundary ambiguity**: the MAC payload `identity_v1 \| server_id \| purpose \| nonce \| ts` has no length prefixes and the nonce and the Hello's session id are free strings, so (session "a\|b", nonce "c") and (session "a", nonce "b\|c") give the same MAC. Not exploitable from captured proofs: a legitimate agent's fields never contain a pipe (UUID session id, 32 hex nonce) and the reserved-label check is on the whole session id, so a mint proof cannot be replayed as a Hello; it matters only to a holder of the secret. The server id is canonicalised by `parse_uuid` before the MAC and the replay key, so spellings of one UUID do not bypass either (tests written, not run). |
+| F8 | INFO | **Field-boundary ambiguity**: the MAC payload (as it was then; the enrolment calls' payload now starts `identity_mint_v1`, the F4 split) `identity_v1 \| server_id \| purpose \| nonce \| ts` has no length prefixes and the nonce and the Hello's session id are free strings, so (session "a\|b", nonce "c") and (session "a", nonce "b\|c") give the same MAC. Not exploitable from captured proofs: a legitimate agent's fields never contain a pipe (UUID session id, 32 hex nonce) and the reserved-label check is on the whole session id, so a mint proof cannot be replayed as a Hello; it matters only to a holder of the secret. The server id is canonicalised by `parse_uuid` before the MAC and the replay key, so spellings of one UUID do not bypass either (tests written, not run). |
 | F9 | INFO | Clippy 148/24 vs 147/23: NOT determined (needs `clippy-gate.sh backend` on e7558ba5 and on 0f64a232 in one container and a diff of the two warning lists). The dev's claim (owner note 8) is that no warning is in a changed line. |
 
 Review points that held up (read, not run): the two-phase state machine matches the dev's table; every statement that accepts a
@@ -16765,3 +16777,166 @@ counters are process-global (`rotation::counters()`), and every DB test reads th
 by the same test, or `>=`: `identity_rotation_tests.rs`, `identity_rotation_fix_tests.rs`), never `==` or an exact delta. The
 `hello_replay().local().counters()` and `redis_counters()` assertions of `grpc_ingress_tests.rs` and `nonce_cache_tests.rs` are
 per-instance (each test builds its own cache), not process-global.
+
+## VEZHA-178 / VEZHA-181 TL re-review fixes
+
+Branch `run5-identity-fix2`, cut from `run5-identity-int` aed52bed (compiled and gated: plain 1988, db 1401, agent 180). The TL re-review of
+the integrated branch was FAIL, narrowly (backend side closed; one major test gap, one residual agent lockout window, hygiene); the
+decisions are the orchestrator's. Everything below was built and run in the Docker image `vezha165-live:1` (Rust 1.100.0; targets
+`/target/r5fix2/backend` and `/target/r5fix2/agent`; a disposable Postgres `pg.lite` with `max_connections=100`,
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`; `PROTOC_INCLUDE` set to the vendored protobuf include directory of the cargo registry).
+
+### 1. The production wiring of the F1 fix is now tested through the production functions
+
+Until now `stream.rs` (the `InvalidCert` -> `IdentityRefused` mapping, `note_admitted_with_pending`, `with_pending_fallback` around
+`run_stream`, `ACK_BACKOFF` gating the acknowledgement, which secret signs the Hello) was covered only by a MODEL in `renewal/tests.rs`
+that re-implemented it. Extracted, with the production path calling them:
+
+| production function | what it decides | used by |
+|---|---|---|
+| `stream::handle_welcome(&Welcome, &HelloSecret, data_dir, now)` | `InvalidCert` -> `IdentityRefused`; any other rejection -> plain `Connection rejected`; admitted under the Pending secret -> `note_admitted_with_pending` (promotes on disk); admitted under the Current secret -> `note_admitted_with_current` (drops an EXPIRED pending file, see 2) | `run_stream` (the Welcome) |
+| `stream::secret_for(&HelloSecret, data_dir)` and `sign_hello_identity(.., data_dir)` | the Pending secret that was given signs the second Hello, the Current one on disk the first; `None` = a legacy agent, an unsigned Hello | `run_stream` (the Hello) |
+| `stream::connect_once(data_dir, open)` | one connection attempt = `with_pending_fallback` around one stream | `run_agent_loop` (`open` is `run_stream`) |
+| `renewal::renewal_check(api, data_dir, server_id, now_unix, now, ack_backoff, renew_backoff)` | the acknowledgement (gated by `ack_backoff`), then the renewal (gated by `renew_backoff`) | `stream::try_renew_cert` with the process's `ACK_BACKOFF` / `BACKOFF` |
+
+Signature differences from the ticket text: `handle_welcome` also takes `now_unix` (the cleanup of 2 needs a clock), `secret_for` takes
+the data directory (a parameter, so that the tests do not touch the machine's), `with_pending_fallback` lost its `now_unix` (the
+expiry no longer decides, see 2). The two wrappers `tls::load_identity_secret()` and `tls::load_cert_meta()` had no caller left and
+are gone (their `_from(data_dir)` forms stay).
+
+Tests (`agent/src/grpc/stream/welcome_tests.rs`: REAL `Welcome` values and a server that verifies the real Hello signature;
+`agent/src/grpc/renewal/tests/rereview_tests.rs`: the model of the parent module):
+
+| test | pins |
+|---|---|
+| `an_invalid_cert_rejection_is_the_identity_refusal_and_every_other_rejection_is_a_plain_error` | the mapping, for every other `RejectionReason`, under both secrets |
+| `an_admitted_welcome_under_the_pending_secret_promotes_it_on_disk` | admitted under Pending: current = the pending secret, pending file gone; a rejection under it promotes nothing |
+| `an_admitted_welcome_under_the_current_secret_drops_only_an_expired_pending_secret` | a live pending secret kept, an expired one dropped |
+| `the_pending_secret_signs_the_second_hello_and_the_current_one_the_first` | which secret signs (the proof is recomputed in the test from the documented `identity_v1` format) and the legacy unsigned Hello |
+| `a_hello_refused_with_the_retired_secret_is_admitted_with_the_pending_one_and_promoted` | the lockout flow through `connect_once`: refused with the retired secret, admitted with the pending one, ends with it current; with a live AND a long expired pending secret |
+| `the_fallback_makes_exactly_the_attempts_it_should` | no pending: one attempt and the refusal; admitted first: one attempt, a live pending file untouched; admitted with an expired pending file: the file goes; another failure: not retried |
+| `the_ack_backoff_gates_the_acknowledgement_of_the_renewal_check` | a failed acknowledgement is not repeated before `RETRY_ACK_AFTER_FAILURE`, is after it, a success clears the pacing |
+| `the_renewal_check_paces_a_failed_renewal_and_the_ack_of_a_renewal_that_could_not_finish` | `renew_backoff` after a failed renewal; the ack pacing set by a renewal whose own acknowledgement failed |
+
+Planted failures (production code mutated, the named tests red, reverted; the `grpc::` tests of the agent, 77 in all, were run for each):
+
+| planted failure | red |
+|---|---|
+| the `InvalidCert` mapping deleted from `handle_welcome` | `an_invalid_cert_rejection_is_the_identity_refusal_and_every_other_rejection_is_a_plain_error`, `a_hello_refused_with_the_retired_secret_is_admitted_with_the_pending_one_and_promoted`, `the_fallback_makes_exactly_the_attempts_it_should` |
+| `note_admitted_with_pending` not called | `an_admitted_welcome_under_the_pending_secret_promotes_it_on_disk`, `a_hello_refused_with_the_retired_secret_is_admitted_with_the_pending_one_and_promoted` |
+| `with_pending_fallback` bypassed in `connect_once` (the first attempt only) | `a_hello_refused_with_the_retired_secret_is_admitted_with_the_pending_one_and_promoted` |
+| `ACK_BACKOFF` ignored (`ack_allowed` forced true) in `renewal_check` | `the_ack_backoff_gates_the_acknowledgement_of_the_renewal_check`, `the_renewal_check_paces_a_failed_renewal_and_the_ack_of_a_renewal_that_could_not_finish` |
+| the Pending secret not chosen when signing (`secret_for` reads the disk for both) | `the_pending_secret_signs_the_second_hello_and_the_current_one_the_first`, `a_hello_refused_with_the_retired_secret_is_admitted_with_the_pending_one_and_promoted` |
+| `note_admitted_with_current` not called (item 2) | `an_admitted_welcome_under_the_current_secret_drops_only_an_expired_pending_secret`, `the_fallback_makes_exactly_the_attempts_it_should` |
+| the Hello fallback only with an unexpired pending secret again (item 2; planted as an expiry filter) | `the_hello_fallback_is_for_an_identity_refusal_with_a_pending_secret_only`, `a_hello_refused_with_the_retired_secret_is_admitted_with_the_pending_one_and_promoted` |
+| `acknowledge_pending` deletes the pending file at the expiry again (item 2) | `the_expiry_alone_drops_nothing_only_an_admitted_current_hello_after_it_does`, `an_expired_pending_secret_the_server_promoted_still_lets_the_agent_in`, `a_refusal_never_deletes_the_pending_secret_and_neither_does_its_expiry` |
+
+What the stream tests do NOT cover: `run_stream` itself (the tonic client, the channel, the real Welcome off the wire). The glue that
+calls `sign_hello_identity` and then `handle_welcome` is a few lines, and a network-level test needs a tonic server in the agent's
+test build (there is none). OWNER: a live check on a staging stack remains the proof of the whole path.
+
+### 2. The residual lockout window: the expiry no longer deletes the pending secret
+
+Decision: the agent does NOT delete `identity.pending` at its expiry (the server's, plus the 10 minute grace). The window it closes: the
+server promoted (the acknowledgement was applied, its answer lost), and the agent was offline, or its clock is wrong, past the expiry:
+the old code deleted the pending file at the next start and was left with the retired secret for good.
+
+Now: past the expiry `acknowledge_pending` makes no call and deletes nothing (`AckOutcome::Expired`, was `Discarded`); the Hello
+fallback with the pending secret is offered EVEN AFTER the expiry (a server that never promoted refuses it, harmlessly, one refused
+Hello; one that promoted admits it and the agent promotes it locally); the file is deleted only (a) after a promotion, or (b) by
+`note_admitted_with_current` when a Hello with the CURRENT secret was admitted AND the expiry plus grace has passed (a promotion
+retires the old secret, so an admitted current secret proves that the server never promoted the pending one). A live pending secret is
+never touched by an admitted current Hello (its acknowledgement is still to be retried). `PendingIdentity::usable_at` is gone.
+
+Tests: `an_expired_pending_secret_the_server_promoted_still_lets_the_agent_in` (new, the window itself: a week past the expiry,
+fallback admitted, new secret current); `an_admitted_current_hello_removes_an_expired_pending_secret_and_only_that` (new: none / live /
+expired inside the grace / expired past it); the stream-level tests of section 1.
+
+Flipped tests (each keeps its intent, none weakened, none `#[ignore]`d):
+
+| test | before | after | why |
+|---|---|---|---|
+| agent `only_the_expiry_drops_the_pending_file_and_never_the_current_one` (qa_tests), now `the_expiry_alone_drops_nothing_only_an_admitted_current_hello_after_it_does` | past the expiry plus grace `acknowledge_pending` returned `Discarded` and deleted the file without a call | it returns `Expired`, makes no call, deletes NOTHING; `note_admitted_with_current` deletes it, and only past the expiry plus grace; `identity.secret` is never touched | the rename is the change of meaning: the EXPIRY no longer deletes, an admitted Hello with the current secret does |
+| agent `a_refusal_never_deletes_the_pending_secret_only_its_expiry_does`, now `a_refusal_never_deletes_the_pending_secret_and_neither_does_its_expiry` | past the grace: `Discarded`, file gone | `Expired`, the file stays; it goes after an admitted current Hello; the next renewal starts clean | the same decision |
+| agent `the_hello_fallback_is_for_an_identity_refusal_with_an_unexpired_pending_secret_only`, now `..._with_a_pending_secret_only` | an expired pending secret was not offered (one attempt) | it is offered once (two attempts), refused by a server that never promoted it, the file stays | the same decision |
+| agent `the_pending_file_holds_the_secret_and_the_expiry_in_one_atomic_write` | asserted `usable_at` | the `usable_at` line removed (the function is gone); `forgettable_at` unchanged | the same decision |
+
+The integration section's row for `an_unauthenticated_answer_drops_only_the_pending_file` (QA g12) ends at
+`only_the_expiry_drops_the_pending_file_and_never_the_current_one`; this section is its last stop.
+
+### 3. Hygiene
+
+* **Prefix comments.** `proto/vezha/v1/enrollment.proto` (the `MintCertRequest` proof, the `AcknowledgeIdentityRotationRequest` proof)
+  said the proof was the Hello's `identity_v1|...`; it is `identity_mint_v1|{server_id}|{purpose}|{nonce_hex}|{timestamp}` (the F4
+  split), the Hello's `identity_v1|...` unchanged. `## VEZHA-178 / VEZHA-181`, "The decision": corrected the same way, as is its agent
+  bullet (`sign_enrolment_with_secret`). Every remaining `identity_v1` in a comment is the HELLO's (checked by grep).
+* **QA "proof without the server id" arms** (`identity_rotation_qa_tests.rs`: the renewal arm, the acknowledgement arm, and the legacy
+  server's empty-key arm): they were built with the Hello's `identity_v1` prefix, so the backend refused them for the PREFIX whatever
+  else they lacked (the arm proved nothing about the missing id). Rebuilt with `identity_mint_v1`: now the only thing wrong is the
+  missing id (for the legacy arm: the key). The positive control in the same test (the other server's own correct proof is answered)
+  shows that the payload shape is accepted when the id is there.
+* **Counters in the logs.** The ingress mode serves the Hello and never runs the sweeper that logs the whole counter set
+  (`log_counters`), so `promoted_by_hello` was visible nowhere in an ingress process. The line of the promotion itself now carries the
+  running total of the path that promoted (`promoted_via_this_path`, beside `via = "hello"|"ack"`). `redis_fail_closed` is logged at
+  its own site already (`nonce_cache.rs`, `redis_failed`: a warn with `redis_fail_closed = <total>` at every power of two, so a
+  failing Redis is a few lines, not one per call): nothing to add there, documented here.
+* **DB test of the sweep's cluster filter**: `a_server_whose_cluster_row_is_locked_is_skipped_by_the_sweep_and_swept_by_the_next_one`
+  (`identity_rotation_fix_tests.rs`): a transaction holds the cluster row `FOR UPDATE` (what a cluster deletion does first); the sweep
+  (`sweep_tick`, bounded to 8 s) skips the servers of that cluster and clears the others, and writes no audit row for the skipped; after
+  the commit the next sweep clears them, one audit row each. The cleared numbers are the sweep's own return values; no assertion on a
+  process-global counter. Planted failure: the `FOR KEY SHARE SKIP LOCKED` filter lines deleted from `SWEEP_SQL`: the sweep takes the
+  server rows, its audit insert waits for the cluster row (the foreign-key check) and the call times out at 8 s: RED ("timed out after
+  8s waiting for a sweep next to a locked cluster row"), reverted. (The text test of `SWEEP_SQL` in `identity_rotation_sweep_tests` greps
+  for the same line; this one pins the behaviour.)
+* **Banners.** The `STATUS OF THIS SECTION` text of `## ... TL review fixes` ("not measured") and the `STATUS: INCOMPLETE` of
+  `## ... QA (independent)` are marked SUPERSEDED and point at `## ... integration` (the measured record) and at this section.
+
+### 4. Documented behaviours (nothing changed in code beyond comments)
+
+* **No Redis at startup.** `ReplayGuard::admit_closed` (the renewal and the acknowledgement) fails closed on an error, a timeout or a
+  pause of the shared layer AFTER a successful connect. A replica whose Redis connection was not established at startup
+  (`connect_redis_at` retries for about 18 s, then returns `None` for the life of the process; also a deployment with no
+  `REDIS_CONNECTION`) has only the local cache: `admit_closed` degrades to it, exactly like the Hello's `admit`. Restarting that replica
+  once Redis is up restores the shared layer. (The doc comment of `admit_closed` says so now.)
+* **The certificate and the key are not an atomic pair.** `client.crt`, `client.key`, `ca.crt` are written by `write_atomic` one after
+  the other (each file atomic, the set not): a crash between the certificate and the key leaves a MISMATCHED pair on disk until the
+  retried renewal; `cert_meta.json` is written last, so the next connection attempt still sees the old, near expiry and renews again.
+  Until then the agent cannot build its TLS identity from that pair. Harmless while mTLS is not enforced; RELEVANT FOR VEZHA-177 (mTLS
+  enforcement): a renewal that crashes at that point must not leave the agent unable to reconnect, so the enforcement slice has to
+  either write the pair as one unit (a directory swap) or fall back to the previous pair. (Said in the doc comment of
+  `store_credentials_in`, too.)
+* **Deployment order: backend before agents.** A new agent against an old backend gets `[0x000C0004]` for a renewal and `Unimplemented`
+  for an acknowledgement and stores nothing; the strict Hello rule (a 32 lowercase hex nonce, no `|` in a session id) is met by every
+  agent since the first one that signed a Hello. The backend with this change accepts old agents unchanged.
+* **Day one: watch the `ProofMalformed` refusal cause.** The server log of a refused Hello names a cause (a fixed word, never a value of
+  the peer): `session id has a separator or the nonce is not 32 hex characters` is `IdentityCause::ProofMalformed`. After the
+  deployment a spike of it means a Hello signer that does not draw a 32 hex nonce (a custom or third-party agent, a test tool such as
+  `mock-agent`): the strict rule is the F4 decision and stays, the log line is how to find that signer.
+
+### 5. Owner notes (NO ticket was filed; the standing rule)
+
+F6 alert consumer for `AgentCertRenew` / `AgentIdentityPromote`; F8 `stack.yml` per-peer throttle and `TRUSTED_PROXY_COUNT`
+(owner-only, `stack/`); F9 timing oracle; F10 raw identity-secret storage against the key-custody rules (per-server keys from a master
+key outside the database, and a decision record for the rotation procedure); F11 bulk admin reconnect of legacy NULL-secret agents
+BEFORE mTLS enforcement (VEZHA-177); refresh of the improved clippy baselines (backend 147 in 23 against the baseline 171 in 26, agent
+27 in 21 against 28 in 22) and of the agent rustfmt baseline.
+
+### 6. Gates
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (backend) | OK |
+| agent rustfmt | the files of this batch that were clean are clean (`renewal.rs`, `renewal/tests.rs`, `renewal/qa_tests.rs`, `renewal/tests/rereview_tests.rs`, `stream/welcome_tests.rs`, `tls/mod.rs`); `stream.rs` was not clean on the base (36 hunks) and has 35 now (the code added here is formatted; the rest of the file is the old baseline) |
+| `clippy-gate.sh backend` | OK: **147 in 23** (the base: 147 in 23) |
+| `clippy-gate.sh agent` | OK: **27 in 21** (the base: 27 in 21) |
+| `backend-tests.sh plain` | **1988 passed**, 0 failed, 1402 ignored (the one new test is a DB test), floor 1988 |
+| DB filters (`--ignored`): `identity_rotation` / `enrol` / `grpc_ingress` | 38 passed (37 + the new one) / 50 passed / 300 passed, 0 failed |
+| `backend-tests.sh db` (whole tier) | **1402 passed**, 0 failed, floor 1402 (1401 + the new sweep test) |
+| `agent-tests.sh` | **190 passed**, 0 failed, floor 190 (180 + 6 stream tests + 4 renewal-check / residual-window tests) |
+| snapshot drift | the script's own check cannot run in the container (a Windows worktree is not a repository there: `fatal: not a git repository`, a failure of that last step only); checked on the host: `git diff --stat -- '*.snap'` empty, no untracked `.snap` |
+
+`ci/baselines/test-floor.txt`: `plain 1988`, `db 1402`, `agent 190` (the measured counts). The clippy baselines and the agent rustfmt
+baseline were not touched (an improvement is tolerated; refreshing is the owner's call).
+
+NOT verified: a live run of the agent against a real ingress (see the end of section 1); the Windows and macOS builds of the agent (the
+changed files have no `cfg(windows)` or `cfg(macos)` code, but they were compiled on Linux only).
