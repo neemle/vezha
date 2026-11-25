@@ -458,7 +458,11 @@ fn container_runs_with_dangerous_privs(container_id: &str) -> bool {
     };
     match host_config_danger(&host_config) {
         Some(why) => {
-            tracing::warn!(container_id, why, "container configuration is host-level; refusing exec");
+            tracing::warn!(
+                container_id,
+                why,
+                "container configuration is host-level; refusing exec"
+            );
             true
         }
         None => false,
@@ -663,7 +667,10 @@ mod tests {
             );
         }
         for cap in ["DAC_OVERRIDE", "SYS_CHROOT", "MKNOD"] {
-            assert!(!dangerous(json!({ "CapAdd": [cap] })), "{cap} is a default capability");
+            assert!(
+                !dangerous(json!({ "CapAdd": [cap] })),
+                "{cap} is a default capability"
+            );
         }
         assert!(
             dangerous(json!({

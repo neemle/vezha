@@ -307,7 +307,10 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        run_in_child("config::tests::agent_toml_is_private_from_the_first_byte", dir.path());
+        run_in_child(
+            "config::tests::agent_toml_is_private_from_the_first_byte",
+            dir.path(),
+        );
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert!(!left.is_empty(), "the experiment did not observe the file");
         for e in left {

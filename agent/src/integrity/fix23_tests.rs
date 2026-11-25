@@ -70,7 +70,10 @@ fn creation_refuses_a_path_outside_the_list() {
     let r = cmd_watch_set("", t.path().to_str().unwrap(), "n", "", "");
     assert_eq!(r["ok"], false, "{r}");
     assert!(
-        r["error"].as_str().unwrap().contains("integrity_allowed_paths"),
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("integrity_allowed_paths"),
         "{r}"
     );
     assert_eq!(list_watches().unwrap().len(), 0);
@@ -91,10 +94,16 @@ fn a_path_that_stopped_being_allowed_is_skipped_with_a_recorded_reason() {
     // the list no longer covers the path
     root.write_agent_toml(&[root.dir().join("elsewhere").to_str().unwrap()]);
     let err = run_cycle(&w).unwrap_err();
-    assert!(err.starts_with("skipped:") && err.contains("integrity_allowed_paths"), "{err}");
+    assert!(
+        err.starts_with("skipped:") && err.contains("integrity_allowed_paths"),
+        "{err}"
+    );
     no_baseline_or_snapshot(&store);
     let skip = store.last_skip().expect("the reason is recorded");
-    assert!(skip["reason"].as_str().unwrap().contains("not permitted"), "{skip}");
+    assert!(
+        skip["reason"].as_str().unwrap().contains("not permitted"),
+        "{skip}"
+    );
     assert!(skip["at"].as_str().unwrap().contains('T'), "{skip}");
     // visible through the detail command
     let detail = cmd_watch_get(WATCH_ID);
@@ -122,10 +131,16 @@ fn a_config_error_skips_the_scan() {
     let store = store();
     fs::remove_file(root.agent_toml_path()).unwrap();
     let err = run_cycle(&w).unwrap_err();
-    assert!(err.starts_with("skipped:") && err.contains("fail closed"), "{err}");
+    assert!(
+        err.starts_with("skipped:") && err.contains("fail closed"),
+        "{err}"
+    );
     no_baseline_or_snapshot(&store);
     let skip = store.last_skip().unwrap();
-    assert!(skip["reason"].as_str().unwrap().contains("fail closed"), "{skip}");
+    assert!(
+        skip["reason"].as_str().unwrap().contains("fail closed"),
+        "{skip}"
+    );
 
     // the scheduler's own entry point does the same for every watch
     run_cycle_best_effort();
@@ -153,7 +168,10 @@ fn a_diff_is_refused_when_the_path_is_no_longer_allowed() {
     // allowed: the policy passes, the (nonexistent) snapshot is what the answer is about
     let r = cmd_diff_start(WATCH_ID, "20200101T000000Z", "baseline");
     assert!(
-        r["error"].as_str().unwrap().contains("from snapshot not found"),
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("from snapshot not found"),
         "{r}"
     );
 
@@ -161,7 +179,10 @@ fn a_diff_is_refused_when_the_path_is_no_longer_allowed() {
     root.write_agent_toml(&[root.dir().join("elsewhere").to_str().unwrap()]);
     let r = cmd_diff_start(WATCH_ID, "baseline", "baseline");
     assert!(r.get("reportId").is_none(), "a diff was started: {r}");
-    assert!(r["error"].as_str().unwrap().contains("not permitted"), "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("not permitted"),
+        "{r}"
+    );
     assert!(store().last_skip().is_some());
 
     // configuration unreadable

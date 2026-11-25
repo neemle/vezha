@@ -10,7 +10,12 @@ use std::collections::HashMap;
 
 fn key(seed: u8) -> (SigningKey, String) {
     let sk = SigningKey::from_bytes(&[seed; 32]);
-    let hex: String = sk.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = sk
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     (sk, hex)
 }
 
@@ -30,7 +35,11 @@ fn running() -> RunningBuild {
 const NOW: u64 = 1_800_000_000;
 
 fn scope(expiry: Option<u64>) -> UpdateScope {
-    UpdateScope { os: None, arch: None, expiry_unix: expiry }
+    UpdateScope {
+        os: None,
+        arch: None,
+        expiry_unix: expiry,
+    }
 }
 
 fn sha(data: &[u8]) -> ([u8; 32], String) {
@@ -77,7 +86,9 @@ fn keyed_decision(
 fn the_signature_policy_for_every_state_of_the_key_is_pinned() {
     let (_, pubkey) = key(1);
     assert_eq!(signature_policy(&pubkey, "c2ln"), Ok(()));
-    assert!(signature_policy(&pubkey, "").unwrap_err().contains("signed updates required"));
+    assert!(signature_policy(&pubkey, "")
+        .unwrap_err()
+        .contains("signed updates required"));
     assert_eq!(signature_policy("", ""), Ok(()));
     let e = signature_policy("", "c2ln").unwrap_err();
     assert!(e.contains("no embedded signing pubkey"), "{e}");
@@ -90,22 +101,53 @@ fn the_signature_policy_for_every_state_of_the_key_is_pinned() {
 /// accepted by the claim step (the download is then judged by its SHA-256 as before).
 #[test]
 fn the_shipped_build_embeds_no_signing_key_so_the_legacy_flow_is_unchanged() {
-    assert_eq!(SIGNING_PUBKEY_HEX, "", "a key is embedded: see the rollout order in TESTING.md");
+    assert_eq!(
+        SIGNING_PUBKEY_HEX, "",
+        "a key is embedded: see the rollout order in TESTING.md"
+    );
     // no key: no claim, whatever the version and the expiry say
     for (version, s) in [
         ("0.0.1", scope(Some(1))),
         ("0.8.35", scope(None)),
-        ("not a version", UpdateScope { os: Some("plan9".into()), arch: Some("m68k".into()), expiry_unix: None }),
+        (
+            "not a version",
+            UpdateScope {
+                os: Some("plan9".into()),
+                arch: Some("m68k".into()),
+                expiry_unix: None,
+            },
+        ),
     ] {
-        assert_eq!(claim_for("", &running(), version, &s, NOW), Ok(None), "{version}");
+        assert_eq!(
+            claim_for("", &running(), version, &s, NOW),
+            Ok(None),
+            "{version}"
+        );
     }
     // and the real constant gives the same through the whole decision
     let (_, sha_hex) = sha(b"binary");
     assert_eq!(
-        keyed_decision(SIGNING_PUBKEY_HEX, &running(), "0.0.1", &scope(None), NOW, &sha_hex, ""),
+        keyed_decision(
+            SIGNING_PUBKEY_HEX,
+            &running(),
+            "0.0.1",
+            &scope(None),
+            NOW,
+            &sha_hex,
+            ""
+        ),
         Ok(())
     );
-    assert!(keyed_decision(SIGNING_PUBKEY_HEX, &running(), "9.9.9", &scope(None), NOW, &sha_hex, "c2ln").is_err());
+    assert!(keyed_decision(
+        SIGNING_PUBKEY_HEX,
+        &running(),
+        "9.9.9",
+        &scope(None),
+        NOW,
+        &sha_hex,
+        "c2ln"
+    )
+    .is_err());
 }
 
 // ---- versions ----
@@ -146,8 +188,24 @@ fn versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release() 
 #[test]
 fn a_version_that_cannot_be_read_is_an_error_never_newer() {
     for bad in [
-        "", "x", "v", "1..2", "1.2.", ".1", "1.2.x", "-1", "1.-2", "latest", "1.2.3\n", "1.2.3 ",
-        "1.2.3-", "1.2.3-a b", "1 .2", "1.2.3/../x", "99999999999999999999.0", "1.2.3.4.5.6.7",
+        "",
+        "x",
+        "v",
+        "1..2",
+        "1.2.",
+        ".1",
+        "1.2.x",
+        "-1",
+        "1.-2",
+        "latest",
+        "1.2.3\n",
+        "1.2.3 ",
+        "1.2.3-",
+        "1.2.3-a b",
+        "1 .2",
+        "1.2.3/../x",
+        "99999999999999999999.0",
+        "1.2.3.4.5.6.7",
         "９.0.0",
     ] {
         assert!(is_strictly_newer(bad, "0.8.35").is_err(), "{bad:?}");
@@ -175,14 +233,26 @@ fn the_scope_refuses_a_downgrade_a_repeat_another_platform_and_an_expired_or_mis
     assert!(e.contains("expired"), "{e}");
     let e = check_update_scope(&running(), "0.8.36", &scope(Some(NOW - 1)), NOW).unwrap_err();
     assert!(e.contains("expired"), "{e}");
-    let s = UpdateScope { os: Some("windows".into()), arch: None, expiry_unix: Some(NOW + 60) };
+    let s = UpdateScope {
+        os: Some("windows".into()),
+        arch: None,
+        expiry_unix: Some(NOW + 60),
+    };
     let e = check_update_scope(&running(), "0.8.36", &s, NOW).unwrap_err();
     assert!(e.contains("windows") && e.contains("linux"), "{e}");
-    let s = UpdateScope { os: None, arch: Some("aarch64".into()), expiry_unix: Some(NOW + 60) };
+    let s = UpdateScope {
+        os: None,
+        arch: Some("aarch64".into()),
+        expiry_unix: Some(NOW + 60),
+    };
     let e = check_update_scope(&running(), "0.8.36", &s, NOW).unwrap_err();
     assert!(e.contains("aarch64") && e.contains("x86_64"), "{e}");
     // a matching platform is fine, and an unreadable version is refused
-    let s = UpdateScope { os: Some("linux".into()), arch: Some("x86_64".into()), expiry_unix: Some(NOW + 60) };
+    let s = UpdateScope {
+        os: Some("linux".into()),
+        arch: Some("x86_64".into()),
+        expiry_unix: Some(NOW + 60),
+    };
     assert!(check_update_scope(&running(), "0.8.36", &s, NOW).is_ok());
     assert!(check_update_scope(&running(), "newest", &s, NOW).is_err());
 }
@@ -190,7 +260,9 @@ fn the_scope_refuses_a_downgrade_a_repeat_another_platform_and_an_expired_or_mis
 #[test]
 fn the_scope_comes_from_the_command_params_and_a_malformed_value_is_none() {
     let p = |kv: &[(&str, &str)]| -> HashMap<String, String> {
-        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        kv.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     };
     assert_eq!(scope_from_params(&p(&[])), UpdateScope::default());
     assert_eq!(
@@ -205,7 +277,17 @@ fn the_scope_comes_from_the_command_params_and_a_malformed_value_is_none() {
             expiry_unix: Some(1_800_000_000),
         }
     );
-    for bad in ["", "-1", "+5", "1e9", " 12", "12 ", "0x10", "99999999999999999999999", "1.5"] {
+    for bad in [
+        "",
+        "-1",
+        "+5",
+        "1e9",
+        " 12",
+        "12 ",
+        "0x10",
+        "99999999999999999999999",
+        "1.5",
+    ] {
         assert_eq!(
             scope_from_params(&p(&[("signature_expires", bad)])).expiry_unix,
             None,
@@ -242,16 +324,53 @@ fn a_signature_covers_version_os_arch_hash_and_expiry() {
     let sig = sign(&sk, &c, &digest);
     assert_eq!(verify_update_signature(&pubkey, &c, &hex, &sig), Ok(()));
     // surrounding whitespace in the transport fields is tolerated as before
-    assert_eq!(verify_update_signature(&pubkey, &c, &format!(" {hex}\n"), &format!(" {sig} ")), Ok(()));
+    assert_eq!(
+        verify_update_signature(&pubkey, &c, &format!(" {hex}\n"), &format!(" {sig} ")),
+        Ok(())
+    );
     // uppercase hex is the same hash
-    assert_eq!(verify_update_signature(&pubkey, &c, &hex.to_uppercase(), &sig), Ok(()));
+    assert_eq!(
+        verify_update_signature(&pubkey, &c, &hex.to_uppercase(), &sig),
+        Ok(())
+    );
 
-    let mut tampered = vec![];
-    tampered.push(("version", Claim { version: "0.8.37".into(), ..c.clone() }));
-    tampered.push(("version prefix", Claim { version: "v0.8.36".into(), ..c.clone() }));
-    tampered.push(("os", Claim { os: "macos".into(), ..c.clone() }));
-    tampered.push(("arch", Claim { arch: "aarch64".into(), ..c.clone() }));
-    tampered.push(("expiry", Claim { expiry_unix: 1_800_000_061, ..c.clone() }));
+    let tampered = [
+        (
+            "version",
+            Claim {
+                version: "0.8.37".into(),
+                ..c.clone()
+            },
+        ),
+        (
+            "version prefix",
+            Claim {
+                version: "v0.8.36".into(),
+                ..c.clone()
+            },
+        ),
+        (
+            "os",
+            Claim {
+                os: "macos".into(),
+                ..c.clone()
+            },
+        ),
+        (
+            "arch",
+            Claim {
+                arch: "aarch64".into(),
+                ..c.clone()
+            },
+        ),
+        (
+            "expiry",
+            Claim {
+                expiry_unix: 1_800_000_061,
+                ..c.clone()
+            },
+        ),
+    ];
     for (what, t) in tampered {
         let e = verify_update_signature(&pubkey, &t, &hex, &sig).unwrap_err();
         assert!(e.starts_with("verify:"), "{what}: {e}");
@@ -260,8 +379,16 @@ fn a_signature_covers_version_os_arch_hash_and_expiry() {
     let (_, other_hex) = sha(b"another binary");
     assert!(verify_update_signature(&pubkey, &c, &other_hex, &sig).is_err());
     // a field boundary cannot be moved: version "1" + os "2linux"... is a different message
-    let a = Claim { version: "1".into(), os: "2linux".into(), ..c.clone() };
-    let b = Claim { version: "12".into(), os: "linux".into(), ..c.clone() };
+    let a = Claim {
+        version: "1".into(),
+        os: "2linux".into(),
+        ..c.clone()
+    };
+    let b = Claim {
+        version: "12".into(),
+        os: "linux".into(),
+        ..c.clone()
+    };
     assert_ne!(signed_message(&a, &digest), signed_message(&b, &digest));
 }
 
@@ -286,12 +413,23 @@ fn another_key_the_old_sha_only_scheme_and_malformed_input_are_refused() {
         ("long", b64(&[1u8; 65])),
         ("truncated", good[..good.len() - 8].to_string()),
     ] {
-        assert!(verify_update_signature(&pubkey, &c, &hex, &sig).is_err(), "{what}");
+        assert!(
+            verify_update_signature(&pubkey, &c, &hex, &sig).is_err(),
+            "{what}"
+        );
     }
-    assert!(verify_update_signature(&pubkey, &c, "zz", &good).unwrap_err().contains("sha256"));
-    assert!(verify_update_signature(&pubkey, &c, "abcd", &good).unwrap_err().contains("32 bytes"));
-    assert!(verify_update_signature("zz", &c, &hex, &good).unwrap_err().contains("malformed"));
-    assert!(verify_update_signature("abcd", &c, &hex, &good).unwrap_err().contains("32 bytes"));
+    assert!(verify_update_signature(&pubkey, &c, "zz", &good)
+        .unwrap_err()
+        .contains("sha256"));
+    assert!(verify_update_signature(&pubkey, &c, "abcd", &good)
+        .unwrap_err()
+        .contains("32 bytes"));
+    assert!(verify_update_signature("zz", &c, &hex, &good)
+        .unwrap_err()
+        .contains("malformed"));
+    assert!(verify_update_signature("abcd", &c, &hex, &good)
+        .unwrap_err()
+        .contains("32 bytes"));
     assert!(verify_update_signature("", &c, &hex, &good).is_err());
 }
 
@@ -338,9 +476,16 @@ fn only_a_newer_in_scope_unexpired_update_signed_over_that_scope_is_accepted() {
     assert!(e.contains("downgrade or a repeat"), "{e}");
 
     // a binary signed for another platform: refused whether the command says so or not
-    let mac = Claim { os: "macos".into(), ..good_claim.clone() };
+    let mac = Claim {
+        os: "macos".into(),
+        ..good_claim.clone()
+    };
     let mac_sig = sign(&sk, &mac, &digest);
-    let says = UpdateScope { os: Some("macos".into()), arch: None, expiry_unix: Some(exp) };
+    let says = UpdateScope {
+        os: Some("macos".into()),
+        arch: None,
+        expiry_unix: Some(exp),
+    };
     let e = decide("0.8.36", &says, NOW, &mac_sig).unwrap_err();
     assert!(e.contains("macos") && e.contains("linux"), "{e}");
     let silent = scope(Some(exp));
@@ -360,5 +505,9 @@ fn the_running_build_is_this_build() {
     assert_eq!(r.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(r.os, std::env::consts::OS);
     assert_eq!(r.arch, std::env::consts::ARCH);
-    assert!(parse_version(&r.version).is_some(), "the crate version is readable: {}", r.version);
+    assert!(
+        parse_version(&r.version).is_some(),
+        "the crate version is readable: {}",
+        r.version
+    );
 }

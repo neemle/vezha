@@ -152,10 +152,7 @@ mod tests {
         let dotdot = www.join("..").join("wwwx");
         assert_eq!(decide(&list, &dotdot), Err(Refusal::NotPermitted));
         // a path that does not exist is refused, not compared lexically
-        assert_eq!(
-            decide(&list, &www.join("gone")),
-            Err(Refusal::NotPermitted)
-        );
+        assert_eq!(decide(&list, &www.join("gone")), Err(Refusal::NotPermitted));
         // an allowed entry that does not exist allows nothing
         let list = some(&[dir.path().join("missing").to_str().unwrap()]);
         assert_eq!(decide(&list, &www), Err(Refusal::NotPermitted));
@@ -204,16 +201,10 @@ mod tests {
         assert_eq!(check(target.path()), Ok(()));
         // missing: the active configuration cannot be loaded
         fs::remove_file(&toml_path).unwrap();
-        assert!(matches!(
-            check(target.path()),
-            Err(Refusal::ConfigError(_))
-        ));
+        assert!(matches!(check(target.path()), Err(Refusal::ConfigError(_))));
         // unparseable (a torn write): refused too
         fs::write(&toml_path, "server_id = \"x\"\nendpoint = ").unwrap();
-        assert!(matches!(
-            check(target.path()),
-            Err(Refusal::ConfigError(_))
-        ));
+        assert!(matches!(check(target.path()), Err(Refusal::ConfigError(_))));
         // good with a list that does not contain the path: refused as not permitted
         root.write_agent_toml(&[root.dir().join("only-here").to_str().unwrap()]);
         assert_eq!(check(target.path()), Err(Refusal::NotPermitted));
@@ -228,11 +219,23 @@ mod tests {
     fn a_config_error_is_logged_once() {
         let _root = TestRoot::new(); // serialises the tests that touch the process-wide slot
         *LAST_LOGGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        assert!(log_config_error_once(Some("a")), "the first error is logged");
-        assert!(!log_config_error_once(Some("a")), "the same error is not logged again");
+        assert!(
+            log_config_error_once(Some("a")),
+            "the first error is logged"
+        );
+        assert!(
+            !log_config_error_once(Some("a")),
+            "the same error is not logged again"
+        );
         assert!(!log_config_error_once(Some("a")));
-        assert!(log_config_error_once(Some("b")), "a different error is logged");
+        assert!(
+            log_config_error_once(Some("b")),
+            "a different error is logged"
+        );
         assert!(!log_config_error_once(None), "a success logs nothing");
-        assert!(log_config_error_once(Some("b")), "after a success the log is re-armed");
+        assert!(
+            log_config_error_once(Some("b")),
+            "after a success the log is re-armed"
+        );
     }
 }

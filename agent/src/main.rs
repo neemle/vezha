@@ -139,7 +139,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match cli.command {
-        Commands::Join { cluster_id, otp, endpoint, ingress_endpoint, insecure_http } => {
+        Commands::Join {
+            cluster_id,
+            otp,
+            endpoint,
+            ingress_endpoint,
+            insecure_http,
+        } => {
             // Endpoints and OTP source are checked before anything goes out (VEZHA-23 items 2, 3).
             let otp = enrol::prepare(
                 &endpoint,
@@ -171,7 +177,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_config.save_default()?;
             tracing::info!("Config saved. Run 'vezha-agent run' to start.");
         }
-        Commands::Reconnect { server_id, otp, endpoint, ingress_endpoint, insecure_http } => {
+        Commands::Reconnect {
+            server_id,
+            otp,
+            endpoint,
+            ingress_endpoint,
+            insecure_http,
+        } => {
             let otp = enrol::prepare(
                 &endpoint,
                 &ingress_endpoint,
@@ -315,11 +327,24 @@ mod cli_tests {
             // no OTP flag at all (VEZHA_OTP)
             let cli = parse(&cmd).unwrap();
             match cli.command {
-                Commands::Join { otp, insecure_http, endpoint, .. }
-                | Commands::Reconnect { otp, insecure_http, endpoint, .. } => {
+                Commands::Join {
+                    otp,
+                    insecure_http,
+                    endpoint,
+                    ..
+                }
+                | Commands::Reconnect {
+                    otp,
+                    insecure_http,
+                    endpoint,
+                    ..
+                } => {
                     assert!(otp.otp.is_none() && !otp.otp_stdin && otp.otp_file.is_none());
                     assert!(!insecure_http);
-                    assert!(endpoint.starts_with("https://"), "the default endpoint is https");
+                    assert!(
+                        endpoint.starts_with("https://"),
+                        "the default endpoint is https"
+                    );
                 }
                 _ => panic!("wrong command"),
             }
@@ -336,7 +361,8 @@ mod cli_tests {
             let mut insecure = cmd.to_vec();
             insecure.extend(["--insecure-http", "--endpoint", "http://dev.example"]);
             match parse(&insecure).unwrap().command {
-                Commands::Join { insecure_http, .. } | Commands::Reconnect { insecure_http, .. } => {
+                Commands::Join { insecure_http, .. }
+                | Commands::Reconnect { insecure_http, .. } => {
                     assert!(insecure_http)
                 }
                 _ => panic!("wrong command"),
@@ -348,7 +374,14 @@ mod cli_tests {
     #[test]
     fn the_otp_arguments_become_the_enrol_sources() {
         let Commands::Join { otp, .. } = parse(&[
-            "join", "--cluster-id", "c1", "--otp-file", "/x/otp", "--otp-stdin", "--otp", "1",
+            "join",
+            "--cluster-id",
+            "c1",
+            "--otp-file",
+            "/x/otp",
+            "--otp-stdin",
+            "--otp",
+            "1",
         ])
         .unwrap()
         .command

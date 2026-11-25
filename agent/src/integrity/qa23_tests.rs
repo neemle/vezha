@@ -191,11 +191,9 @@ mod unix {
             std::fs::create_dir_all(&src).unwrap();
             // (creating a file is allowed under RLIMIT_FSIZE=0; writing a byte is not)
             std::fs::File::create(src.join("empty")).unwrap();
-            let filter = super::super::WatchConfig::build_filter(
-                &super::super::default_includes(),
-                &[],
-            )
-            .unwrap();
+            let filter =
+                super::super::WatchConfig::build_filter(&super::super::default_includes(), &[])
+                    .unwrap();
             let out = dir.join("out").join("baseline.tsv.gz");
             let err = super::super::write_snapshot(&src, &out, &filter)
                 .expect_err("the write must fail under RLIMIT_FSIZE=0");

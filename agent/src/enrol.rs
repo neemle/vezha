@@ -108,9 +108,12 @@ fn parse(endpoint: &str) -> Result<Parsed, String> {
         };
         let host_ok = !host.is_empty()
             && host.len() <= 253
-            && host
-                .split('.')
-                .all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            && host.split('.').all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && l.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
         if !host_ok {
             return Err("has a host that is not a plain ASCII name or address".to_string());
         }
@@ -120,7 +123,9 @@ fn parse(endpoint: &str) -> Result<Parsed, String> {
         let ok = !p.is_empty()
             && p.len() <= 5
             && p.bytes().all(|b| b.is_ascii_digit())
-            && p.parse::<u32>().map(|n| (1..=65535).contains(&n)).unwrap_or(false);
+            && p.parse::<u32>()
+                .map(|n| (1..=65535).contains(&n))
+                .unwrap_or(false);
         if !ok {
             return Err("has an invalid port".to_string());
         }
@@ -130,7 +135,11 @@ fn parse(endpoint: &str) -> Result<Parsed, String> {
 
 /// Checks one endpoint (`what` names it in the message: "enrolment endpoint", ...). The message
 /// never repeats the endpoint (it may carry user information).
-pub fn check_endpoint(what: &str, endpoint: &str, insecure_http: bool) -> Result<Transport, String> {
+pub fn check_endpoint(
+    what: &str,
+    endpoint: &str,
+    insecure_http: bool,
+) -> Result<Transport, String> {
     let parsed = parse(endpoint).map_err(|e| format!("the {what} {e}"))?;
     if parsed.https {
         return Ok(Transport::Secure);
@@ -155,9 +164,17 @@ pub fn check_endpoints(
     ingress_endpoint: &str,
     insecure_http: bool,
 ) -> Result<Vec<Transport>, String> {
-    let mut out = vec![check_endpoint("enrolment endpoint", endpoint, insecure_http)?];
+    let mut out = vec![check_endpoint(
+        "enrolment endpoint",
+        endpoint,
+        insecure_http,
+    )?];
     if !ingress_endpoint.is_empty() {
-        out.push(check_endpoint("ingress endpoint", ingress_endpoint, insecure_http)?);
+        out.push(check_endpoint(
+            "ingress endpoint",
+            ingress_endpoint,
+            insecure_http,
+        )?);
     }
     Ok(out)
 }
@@ -170,7 +187,10 @@ pub const INSECURE_WARNING: &str = "--insecure-http: this agent talks to its ser
 /// At `run`: a plaintext non-loopback endpoint in `agent.toml` is warned about, not refused (an
 /// existing installation must keep running; the refusal is at enrolment).
 pub fn warn_if_plaintext(endpoint: &str, ingress_endpoint: &str) {
-    for (what, e) in [("endpoint", endpoint), ("ingress_endpoint", ingress_endpoint)] {
+    for (what, e) in [
+        ("endpoint", endpoint),
+        ("ingress_endpoint", ingress_endpoint),
+    ] {
         if e.is_empty() {
             continue;
         }
@@ -232,10 +252,14 @@ fn clean(raw: &str, source: &str) -> Result<Otp, String> {
         return Err(format!("the OTP from {source} is empty"));
     }
     if v.len() > OTP_MAX_LEN {
-        return Err(format!("the OTP from {source} is longer than {OTP_MAX_LEN} bytes"));
+        return Err(format!(
+            "the OTP from {source} is longer than {OTP_MAX_LEN} bytes"
+        ));
     }
     if v.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("the OTP from {source} contains whitespace or a control character"));
+        return Err(format!(
+            "the OTP from {source} contains whitespace or a control character"
+        ));
     }
     Ok(Otp(v.to_string()))
 }
@@ -287,9 +311,7 @@ pub fn resolve_otp(
         + usize::from(sources.stdin)
         + usize::from(sources.file.is_some());
     if explicit > 1 {
-        return Err(
-            "give the OTP by only one of --otp-stdin, --otp-file and --otp".to_string()
-        );
+        return Err("give the OTP by only one of --otp-stdin, --otp-file and --otp".to_string());
     }
     if sources.stdin {
         let mut line = String::new();
@@ -478,7 +500,10 @@ mod tests {
             let err = verdict(e, false);
             assert!(err.is_err(), "{e:?} was accepted: {err:?}");
             // and the flag does not rescue a malformed endpoint
-            assert!(verdict(e, true).is_err(), "{e:?} was accepted with the flag");
+            assert!(
+                verdict(e, true).is_err(),
+                "{e:?} was accepted with the flag"
+            );
         }
     }
 
@@ -490,9 +515,18 @@ mod tests {
             verdict("http://enrol.example:50051", true),
             Ok(Transport::PlaintextByFlag)
         );
-        assert_eq!(verdict("http://10.1.2.3", true), Ok(Transport::PlaintextByFlag));
-        assert_eq!(verdict("https://enrol.example", true), Ok(Transport::Secure));
-        assert_eq!(verdict("http://localhost", true), Ok(Transport::LoopbackPlaintext));
+        assert_eq!(
+            verdict("http://10.1.2.3", true),
+            Ok(Transport::PlaintextByFlag)
+        );
+        assert_eq!(
+            verdict("https://enrol.example", true),
+            Ok(Transport::Secure)
+        );
+        assert_eq!(
+            verdict("http://localhost", true),
+            Ok(Transport::LoopbackPlaintext)
+        );
     }
 
     /// The refusal text never repeats the endpoint (it could carry credentials).
@@ -512,7 +546,9 @@ mod tests {
     fn both_endpoints_are_checked_and_an_empty_ingress_is_skipped() {
         assert!(check_endpoints("https://a.example", "https://b.example", false).is_ok());
         assert_eq!(
-            check_endpoints("https://a.example", "", false).unwrap().len(),
+            check_endpoints("https://a.example", "", false)
+                .unwrap()
+                .len(),
             1
         );
         let err = check_endpoints("https://a.example", "http://b.example", false).unwrap_err();
@@ -538,32 +574,64 @@ mod tests {
         let file = dir.path().join("otp");
         write_private(&file, "246810\n");
         assert_eq!(
-            resolve(&OtpSources { stdin: true, ..Default::default() }, "123456\r\n"),
+            resolve(
+                &OtpSources {
+                    stdin: true,
+                    ..Default::default()
+                },
+                "123456\r\n"
+            ),
             Ok(("123456".to_string(), OtpVia::Stdin))
         );
         assert_eq!(
-            resolve(&OtpSources { file: Some(&file), ..Default::default() }, ""),
+            resolve(
+                &OtpSources {
+                    file: Some(&file),
+                    ..Default::default()
+                },
+                ""
+            ),
             Ok(("246810".to_string(), OtpVia::File))
         );
         assert_eq!(
-            resolve(&OtpSources { env: Some(" 111222 ".into()), ..Default::default() }, ""),
+            resolve(
+                &OtpSources {
+                    env: Some(" 111222 ".into()),
+                    ..Default::default()
+                },
+                ""
+            ),
             Ok(("111222".to_string(), OtpVia::Env))
         );
         assert_eq!(
-            resolve(&OtpSources { flag: Some("333444"), ..Default::default() }, ""),
+            resolve(
+                &OtpSources {
+                    flag: Some("333444"),
+                    ..Default::default()
+                },
+                ""
+            ),
             Ok(("333444".to_string(), OtpVia::Flag))
         );
         // an explicit source beats the environment
         assert_eq!(
             resolve(
-                &OtpSources { flag: Some("333444"), env: Some("111222".into()), ..Default::default() },
+                &OtpSources {
+                    flag: Some("333444"),
+                    env: Some("111222".into()),
+                    ..Default::default()
+                },
                 ""
             ),
             Ok(("333444".to_string(), OtpVia::Flag))
         );
         assert_eq!(
             resolve(
-                &OtpSources { stdin: true, env: Some("111222".into()), ..Default::default() },
+                &OtpSources {
+                    stdin: true,
+                    env: Some("111222".into()),
+                    ..Default::default()
+                },
                 "555666\n"
             ),
             Ok(("555666".to_string(), OtpVia::Stdin))
@@ -574,9 +642,15 @@ mod tests {
     #[test]
     fn no_source_and_two_sources_are_errors() {
         let err = resolve(&OtpSources::default(), "").unwrap_err();
-        assert!(err.contains("VEZHA_OTP") && err.contains("--otp-stdin"), "{err}");
+        assert!(
+            err.contains("VEZHA_OTP") && err.contains("--otp-stdin"),
+            "{err}"
+        );
         let err = resolve(
-            &OtpSources { env: Some("   ".into()), ..Default::default() },
+            &OtpSources {
+                env: Some("   ".into()),
+                ..Default::default()
+            },
             "",
         )
         .unwrap_err();
@@ -585,13 +659,28 @@ mod tests {
         let file = dir.path().join("otp");
         write_private(&file, "246810\n");
         for s in [
-            OtpSources { flag: Some("123456"), stdin: true, ..Default::default() },
-            OtpSources { flag: Some("123456"), file: Some(&file), ..Default::default() },
-            OtpSources { stdin: true, file: Some(&file), ..Default::default() },
+            OtpSources {
+                flag: Some("123456"),
+                stdin: true,
+                ..Default::default()
+            },
+            OtpSources {
+                flag: Some("123456"),
+                file: Some(&file),
+                ..Default::default()
+            },
+            OtpSources {
+                stdin: true,
+                file: Some(&file),
+                ..Default::default()
+            },
         ] {
             let err = resolve(&s, "654321\n").unwrap_err();
             assert!(err.contains("only one"), "{err}");
-            assert!(!err.contains("123456") && !err.contains("654321") && !err.contains("246810"), "{err}");
+            assert!(
+                !err.contains("123456") && !err.contains("654321") && !err.contains("246810"),
+                "{err}"
+            );
         }
     }
 
@@ -606,21 +695,51 @@ mod tests {
             ("12\t34\n", "tab"),
             (long.as_str(), "long"),
         ] {
-            let err = resolve(&OtpSources { stdin: true, ..Default::default() }, stdin).unwrap_err();
-            assert!(!err.contains("12 34") && !err.contains("99999"), "{what}: {err}");
+            let err = resolve(
+                &OtpSources {
+                    stdin: true,
+                    ..Default::default()
+                },
+                stdin,
+            )
+            .unwrap_err();
+            assert!(
+                !err.contains("12 34") && !err.contains("99999"),
+                "{what}: {err}"
+            );
         }
-        let err = resolve(&OtpSources { flag: Some("12 34"), ..Default::default() }, "").unwrap_err();
+        let err = resolve(
+            &OtpSources {
+                flag: Some("12 34"),
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap_err();
         assert!(!err.contains("12 34"), "{err}");
         // `--otp-stdin` with an empty stream
-        assert!(resolve_otp(&OtpSources { stdin: true, ..Default::default() }, &mut no_stdin()).is_err());
+        assert!(resolve_otp(
+            &OtpSources {
+                stdin: true,
+                ..Default::default()
+            },
+            &mut no_stdin()
+        )
+        .is_err());
     }
 
     /// `--otp-stdin` reads one line and nothing else (the rest of the stream stays unread).
     #[test]
     fn stdin_is_read_one_line_only() {
         let mut stdin = Cursor::new(b"123456\nrest".to_vec());
-        let (otp, _) =
-            resolve_otp(&OtpSources { stdin: true, ..Default::default() }, &mut stdin).unwrap();
+        let (otp, _) = resolve_otp(
+            &OtpSources {
+                stdin: true,
+                ..Default::default()
+            },
+            &mut stdin,
+        )
+        .unwrap();
         assert_eq!(otp.expose(), "123456");
         let mut rest = String::new();
         stdin.read_to_string(&mut rest).unwrap();
@@ -655,7 +774,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("otp");
         write_private(&file, "246810\n");
-        let sources = OtpSources { file: Some(&file), ..Default::default() };
+        let sources = OtpSources {
+            file: Some(&file),
+            ..Default::default()
+        };
         for mode in [0o600, 0o400] {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(resolve(&sources, "").unwrap().0, "246810", "{mode:o}");
@@ -667,15 +789,24 @@ mod tests {
             assert!(!err.contains("246810"), "{err}");
         }
         // a directory, a missing file
-        let d = OtpSources { file: Some(dir.path()), ..Default::default() };
+        let d = OtpSources {
+            file: Some(dir.path()),
+            ..Default::default()
+        };
         assert!(resolve(&d, "").is_err());
         let missing = dir.path().join("nope");
-        let m = OtpSources { file: Some(&missing), ..Default::default() };
+        let m = OtpSources {
+            file: Some(&missing),
+            ..Default::default()
+        };
         assert!(resolve(&m, "").unwrap_err().contains("cannot open"));
         // an empty file
         let empty = dir.path().join("empty");
         write_private(&empty, "\n");
-        let e = OtpSources { file: Some(&empty), ..Default::default() };
+        let e = OtpSources {
+            file: Some(&empty),
+            ..Default::default()
+        };
         assert!(resolve(&e, "").unwrap_err().contains("empty"));
     }
 
@@ -690,7 +821,10 @@ mod tests {
         write_private(&real, "246810\n");
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let sources = OtpSources { file: Some(&link), ..Default::default() };
+        let sources = OtpSources {
+            file: Some(&link),
+            ..Default::default()
+        };
         assert_eq!(resolve(&sources, "").unwrap().0, "246810");
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(resolve(&sources, "").is_err());
@@ -700,7 +834,10 @@ mod tests {
     #[test]
     fn debug_hides_the_otp_and_the_endpoint_is_checked_before_stdin_is_read() {
         let (otp, _) = resolve(
-            &OtpSources { flag: Some("123456"), ..Default::default() },
+            &OtpSources {
+                flag: Some("123456"),
+                ..Default::default()
+            },
             "",
         )
         .map(|(v, via)| (Otp(v), via))
@@ -713,12 +850,19 @@ mod tests {
             "http://enrol.example",
             "https://enrol.example",
             false,
-            &OtpSources { stdin: true, ..Default::default() },
+            &OtpSources {
+                stdin: true,
+                ..Default::default()
+            },
             &mut stdin,
         )
         .unwrap_err();
         assert!(err.contains("--insecure-http"), "{err}");
-        assert_eq!(stdin.position(), 0, "stdin was read before the endpoint was refused");
+        assert_eq!(
+            stdin.position(),
+            0,
+            "stdin was read before the endpoint was refused"
+        );
     }
 
     /// `prepare` logs the deprecation of `--otp` (with the reason) and the insecure warning, and
@@ -730,14 +874,23 @@ mod tests {
             "http://enrol.example",
             "https://enrol.example",
             true,
-            &OtpSources { flag: Some("987654"), ..Default::default() },
+            &OtpSources {
+                flag: Some("987654"),
+                ..Default::default()
+            },
             &mut no_stdin(),
         )
         .unwrap();
         drop(guard);
         let log = buf.text();
-        assert!(log.contains("deprecated") && log.contains("process list"), "{log}");
-        assert!(log.contains("--insecure-http") && log.contains("in clear"), "{log}");
+        assert!(
+            log.contains("deprecated") && log.contains("process list"),
+            "{log}"
+        );
+        assert!(
+            log.contains("--insecure-http") && log.contains("in clear"),
+            "{log}"
+        );
         assert!(!log.contains("987654"), "{log}");
 
         // the other sources log no deprecation
@@ -746,12 +899,18 @@ mod tests {
             "https://enrol.example",
             "",
             false,
-            &OtpSources { stdin: true, ..Default::default() },
+            &OtpSources {
+                stdin: true,
+                ..Default::default()
+            },
             &mut Cursor::new(b"987654\n".to_vec()),
         )
         .unwrap();
         drop(guard);
         let log = buf.text();
-        assert!(!log.contains("deprecated") && !log.contains("987654"), "{log}");
+        assert!(
+            !log.contains("deprecated") && !log.contains("987654"),
+            "{log}"
+        );
     }
 }

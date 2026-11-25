@@ -123,7 +123,9 @@ fn denied_bind(bind: &str) -> Option<String> {
     }
     if source.contains('/') {
         // neither a volume name nor an absolute path
-        return Some(format!("bind source {source:?} is neither a volume name nor an absolute path"));
+        return Some(format!(
+            "bind source {source:?} is neither a volume name nor an absolute path"
+        ));
     }
     None
 }
@@ -213,7 +215,14 @@ pub(super) fn host_config_danger(hc: &Value) -> Option<String> {
         Some(Value::Bool(true)) => return Some("the container is privileged".to_string()),
         Some(_) => return Some("HostConfig.Privileged is not a boolean".to_string()),
     }
-    for k in ["PidMode", "NetworkMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"] {
+    for k in [
+        "PidMode",
+        "NetworkMode",
+        "IpcMode",
+        "UTSMode",
+        "UsernsMode",
+        "CgroupnsMode",
+    ] {
         if let Some(why) = denied_mode(hc, k) {
             return Some(why);
         }
@@ -274,7 +283,7 @@ pub(super) fn host_config_danger(hc: &Value) -> Option<String> {
     }
 
     match list(hc, "Devices") {
-        Ok(a) if a.is_empty() => {}
+        Ok([]) => {}
         Ok(_) => return Some("a host device is passed into the container".to_string()),
         Err(e) => return Some(e),
     }
@@ -289,7 +298,9 @@ pub(super) fn host_config_danger(hc: &Value) -> Option<String> {
                 return Some("a device cgroup rule allows every device".to_string())
             }
             Some(_) => {}
-            None => return Some("a HostConfig.DeviceCgroupRules entry is not a string".to_string()),
+            None => {
+                return Some("a HostConfig.DeviceCgroupRules entry is not a string".to_string())
+            }
         }
     }
     None
@@ -425,8 +436,15 @@ mod tests {
             assert!(!mount_refused(source), "Mounts {source} was refused");
         }
         // named volumes, with options
-        for bind in ["vezha-vol:/var/lib/app", "data:/data:ro", "my_vol.1:/x:rw,z"] {
-            assert!(!host_config_is_dangerous(&json!({ "Binds": [bind] })), "{bind}");
+        for bind in [
+            "vezha-vol:/var/lib/app",
+            "data:/data:ro",
+            "my_vol.1:/x:rw,z",
+        ] {
+            assert!(
+                !host_config_is_dangerous(&json!({ "Binds": [bind] })),
+                "{bind}"
+            );
         }
     }
 
@@ -434,18 +452,33 @@ mod tests {
     #[test]
     fn malformed_binds_and_mounts_are_refused() {
         for bind in [":/x", "", "./etc:/x", "etc/ssh:/x", "../etc:/x", "a/b:/x"] {
-            assert!(host_config_is_dangerous(&json!({ "Binds": [bind] })), "{bind:?}");
+            assert!(
+                host_config_is_dangerous(&json!({ "Binds": [bind] })),
+                "{bind:?}"
+            );
         }
         assert!(host_config_is_dangerous(&json!({ "Binds": [42] })));
         assert!(host_config_is_dangerous(&json!({ "Binds": "/etc:/x" })));
         assert!(host_config_is_dangerous(&json!({ "Binds": { "a": "b" } })));
         assert!(host_config_is_dangerous(&json!({ "Mounts": ["/etc"] })));
-        assert!(host_config_is_dangerous(&json!({ "Mounts": [{ "Type": "bind" }] })));
-        assert!(host_config_is_dangerous(&json!({ "Mounts": [{ "Type": "bind", "Source": "" }] })));
-        assert!(host_config_is_dangerous(&json!({ "Mounts": [{ "Type": "bind", "Source": "rel/dir" }] })));
-        assert!(host_config_is_dangerous(&json!({ "Mounts": [{ "Type": 7, "Source": "/data" }] })));
-        assert!(host_config_is_dangerous(&json!({ "Mounts": [{ "Type": "weird", "Source": "/data" }] })));
-        assert!(host_config_is_dangerous(&json!({ "Mounts": { "Type": "bind" } })));
+        assert!(host_config_is_dangerous(
+            &json!({ "Mounts": [{ "Type": "bind" }] })
+        ));
+        assert!(host_config_is_dangerous(
+            &json!({ "Mounts": [{ "Type": "bind", "Source": "" }] })
+        ));
+        assert!(host_config_is_dangerous(
+            &json!({ "Mounts": [{ "Type": "bind", "Source": "rel/dir" }] })
+        ));
+        assert!(host_config_is_dangerous(
+            &json!({ "Mounts": [{ "Type": 7, "Source": "/data" }] })
+        ));
+        assert!(host_config_is_dangerous(
+            &json!({ "Mounts": [{ "Type": "weird", "Source": "/data" }] })
+        ));
+        assert!(host_config_is_dangerous(
+            &json!({ "Mounts": { "Type": "bind" } })
+        ));
         // a NUL in the source
         assert!(bind_refused("/data\0/x"));
         // not an object at all
@@ -472,7 +505,9 @@ mod tests {
             ]
         })));
         // no Type, host-looking Source
-        assert!(host_config_is_dangerous(&json!({ "Mounts": [{ "Source": "/root/.ssh" }] })));
+        assert!(host_config_is_dangerous(
+            &json!({ "Mounts": [{ "Source": "/root/.ssh" }] })
+        ));
         // a volume mounted over a host directory
         assert!(host_config_is_dangerous(&json!({
             "Mounts": [{ "Type": "volume", "Source": "v", "Target": "/x",
@@ -509,7 +544,10 @@ mod tests {
             "label:disable",
             "label=type:spc_t",
         ] {
-            assert!(host_config_is_dangerous(&json!({ "SecurityOpt": [opt] })), "{opt}");
+            assert!(
+                host_config_is_dangerous(&json!({ "SecurityOpt": [opt] })),
+                "{opt}"
+            );
         }
         for cap in [
             "SYS_ADMIN",
@@ -531,7 +569,10 @@ mod tests {
             "all",
             "CAP_ALL",
         ] {
-            assert!(host_config_is_dangerous(&json!({ "CapAdd": [cap] })), "{cap}");
+            assert!(
+                host_config_is_dangerous(&json!({ "CapAdd": [cap] })),
+                "{cap}"
+            );
             // among harmless ones
             assert!(
                 host_config_is_dangerous(&json!({ "CapAdd": ["CHOWN", cap, "NET_BIND_SERVICE"] })),
@@ -542,9 +583,20 @@ mod tests {
             "Devices": [{ "PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda", "CgroupPermissions": "rwm" }]
         })));
         assert!(host_config_is_dangerous(&json!({ "Devices": [{}] })));
-        assert!(host_config_is_dangerous(&json!({ "DeviceCgroupRules": ["a *:* rwm"] })));
-        assert!(host_config_is_dangerous(&json!({ "DeviceCgroupRules": ["c 1:3 rmw", "c *:* m"] })));
-        for k in ["PidMode", "NetworkMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"] {
+        assert!(host_config_is_dangerous(
+            &json!({ "DeviceCgroupRules": ["a *:* rwm"] })
+        ));
+        assert!(host_config_is_dangerous(
+            &json!({ "DeviceCgroupRules": ["c 1:3 rmw", "c *:* m"] })
+        ));
+        for k in [
+            "PidMode",
+            "NetworkMode",
+            "IpcMode",
+            "UTSMode",
+            "UsernsMode",
+            "CgroupnsMode",
+        ] {
             for v in ["host", "HOST", " host "] {
                 assert!(host_config_is_dangerous(&json!({ k: v })), "{k}={v}");
             }
@@ -594,14 +646,28 @@ mod tests {
             "NetworkMode": "container:abcdef",
             "IpcMode": "shareable",
         })));
-        for opt in ["no-new-privileges=false", "no-new-privileges:false", "label=level:s0:c1,c2"] {
-            assert!(!host_config_is_dangerous(&json!({ "SecurityOpt": [opt] })), "{opt}");
+        for opt in [
+            "no-new-privileges=false",
+            "no-new-privileges:false",
+            "label=level:s0:c1,c2",
+        ] {
+            assert!(
+                !host_config_is_dangerous(&json!({ "SecurityOpt": [opt] })),
+                "{opt}"
+            );
         }
         for cap in ["DAC_OVERRIDE", "SYS_CHROOT", "MKNOD", "NET_RAW", "SYS_NICE"] {
-            assert!(!host_config_is_dangerous(&json!({ "CapAdd": [cap] })), "{cap}");
+            assert!(
+                !host_config_is_dangerous(&json!({ "CapAdd": [cap] })),
+                "{cap}"
+            );
         }
-        assert!(!host_config_is_dangerous(&json!({ "PidMode": "container:abcdef" })));
-        assert!(!host_config_is_dangerous(&json!({ "DeviceCgroupRules": ["c 1:3 rmw"] })));
+        assert!(!host_config_is_dangerous(
+            &json!({ "PidMode": "container:abcdef" })
+        ));
+        assert!(!host_config_is_dangerous(
+            &json!({ "DeviceCgroupRules": ["c 1:3 rmw"] })
+        ));
     }
 
     /// Property style: a denied source stays denied under any decoration the path syntax allows:
