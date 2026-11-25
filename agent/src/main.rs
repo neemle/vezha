@@ -1,5 +1,6 @@
 mod clock;
 mod config;
+mod enrol;
 mod grpc;
 mod integrity;
 mod metrics;
@@ -38,6 +39,33 @@ struct Cli {
     command: Commands,
 }
 
+/// How the OTP reaches the agent (VEZHA-23 item 3): not on the command line, where every local
+/// user sees it in the process list. See `enrol.rs`.
+#[derive(clap::Args, Debug)]
+struct OtpArgs {
+    /// DEPRECATED: the OTP code on the command line is visible in the process list and the shell
+    /// history. Set VEZHA_OTP, or use --otp-stdin or --otp-file instead.
+    #[arg(long)]
+    otp: Option<String>,
+    /// Read the OTP from the first line of standard input
+    #[arg(long)]
+    otp_stdin: bool,
+    /// Read the OTP from a file (must be a regular file, mode 0600 on Unix)
+    #[arg(long, value_name = "PATH")]
+    otp_file: Option<String>,
+}
+
+impl OtpArgs {
+    fn sources(&self) -> enrol::OtpSources<'_> {
+        enrol::OtpSources {
+            flag: self.otp.as_deref(),
+            stdin: self.otp_stdin,
+            file: self.otp_file.as_deref().map(std::path::Path::new),
+            env: std::env::var(enrol::OTP_ENV).ok(),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Join a new server to a cluster using OTP
@@ -45,30 +73,36 @@ enum Commands {
         /// Cluster ID
         #[arg(long)]
         cluster_id: String,
-        /// OTP code
-        #[arg(long)]
-        otp: String,
-        /// Enrollment service endpoint (protocol://host)
+        #[command(flatten)]
+        otp: OtpArgs,
+        /// Enrollment service endpoint (https://host; http:// only for localhost)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         endpoint: String,
-        /// Ingress service endpoint (protocol://host)
+        /// Ingress service endpoint (https://host; http:// only for localhost)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
+        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost. The OTP,
+        /// the bootstrap token and the private key then cross the network in clear.
+        #[arg(long)]
+        insecure_http: bool,
     },
     /// Reconnect an existing server using reconnect OTP
     Reconnect {
         /// Server ID
         #[arg(long)]
         server_id: String,
-        /// Reconnect OTP code
-        #[arg(long)]
-        otp: String,
-        /// Enrollment service endpoint (protocol://host)
+        #[command(flatten)]
+        otp: OtpArgs,
+        /// Enrollment service endpoint (https://host; http:// only for localhost)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         endpoint: String,
-        /// Ingress service endpoint (protocol://host)
+        /// Ingress service endpoint (https://host; http:// only for localhost)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
+        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost. The OTP,
+        /// the bootstrap token and the private key then cross the network in clear.
+        #[arg(long)]
+        insecure_http: bool,
     },
     /// Run the agent (normal service mode)
     Run {
@@ -105,12 +139,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match cli.command {
-        Commands::Join { cluster_id, otp, endpoint, ingress_endpoint } => {
+        Commands::Join { cluster_id, otp, endpoint, ingress_endpoint, insecure_http } => {
+            // Endpoints and OTP source are checked before anything goes out (VEZHA-23 items 2, 3).
+            let otp = enrol::prepare(
+                &endpoint,
+                &ingress_endpoint,
+                insecure_http,
+                &otp.sources(),
+                &mut std::io::stdin().lock(),
+            )?;
+            let otp = otp.expose();
             tracing::info!("Joining cluster {} with OTP", cluster_id);
             tracing::info!("Enrollment endpoint: {}", endpoint);
             tracing::info!("Ingress endpoint: {}", ingress_endpoint);
             let cfg = config::AgentConfig::new_for_join(&endpoint);
-            let result = grpc::client::join_with_otp(&cfg, &cluster_id, &otp).await?;
+            let result = grpc::client::join_with_otp(&cfg, &cluster_id, otp).await?;
             tracing::info!("Joined as server_id={}", result.server_id);
 
             // Mint certificate
@@ -128,11 +171,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_config.save_default()?;
             tracing::info!("Config saved. Run 'vezha-agent run' to start.");
         }
-        Commands::Reconnect { server_id, otp, endpoint, ingress_endpoint } => {
+        Commands::Reconnect { server_id, otp, endpoint, ingress_endpoint, insecure_http } => {
+            let otp = enrol::prepare(
+                &endpoint,
+                &ingress_endpoint,
+                insecure_http,
+                &otp.sources(),
+                &mut std::io::stdin().lock(),
+            )?;
+            let otp = otp.expose();
             tracing::info!("Reconnecting server {}", server_id);
             let mut cfg = config::AgentConfig::new_for_join(&endpoint);
             cfg.ingress_endpoint = ingress_endpoint.clone();
-            let result = grpc::client::reconnect_with_otp(&cfg, &server_id, &otp).await?;
+            let result = grpc::client::reconnect_with_otp(&cfg, &server_id, otp).await?;
 
             let cert = grpc::client::mint_cert(&cfg, &result.bootstrap_token).await?;
             tls::store_credentials(&server_id, &cert)?;
@@ -178,7 +229,10 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
             .to_string()
     });
     let cfg = config::AgentConfig::load(&path)?;
+    // Policy read at run time (the integrity allowlist) follows the file this process started with.
+    config::AgentConfig::set_active_path(Some(std::path::PathBuf::from(&path)));
     tracing::info!("Starting agent for server_id={}", cfg.server_id);
+    enrol::warn_if_plaintext(&cfg.endpoint, &cfg.ingress_endpoint);
     #[cfg(windows)]
     upgrade::cleanup_old_binary();
     // A half-downloaded `<install>.new` of an interrupted upgrade (VEZHA-225).
@@ -237,4 +291,73 @@ fn open_service_log() -> std::io::Result<std::fs::File> {
         let _ = std::fs::rename(&path, dir.join("agent.log.old"));
     }
     std::fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        let mut v = vec!["vezha-agent"];
+        v.extend_from_slice(args);
+        Cli::try_parse_from(v)
+    }
+
+    /// VEZHA-23 item 3 on the real CLI: `--otp` is optional now (the code can come from the
+    /// environment, stdin or a file), the old form still parses, and `--insecure-http` is off by
+    /// default. Planted failure: make `otp` required again (the first case no longer parses).
+    #[test]
+    fn join_and_reconnect_parse_every_otp_source_and_the_insecure_flag_is_off_by_default() {
+        for cmd in [
+            ["join", "--cluster-id", "c1"],
+            ["reconnect", "--server-id", "s1"],
+        ] {
+            // no OTP flag at all (VEZHA_OTP)
+            let cli = parse(&cmd).unwrap();
+            match cli.command {
+                Commands::Join { otp, insecure_http, endpoint, .. }
+                | Commands::Reconnect { otp, insecure_http, endpoint, .. } => {
+                    assert!(otp.otp.is_none() && !otp.otp_stdin && otp.otp_file.is_none());
+                    assert!(!insecure_http);
+                    assert!(endpoint.starts_with("https://"), "the default endpoint is https");
+                }
+                _ => panic!("wrong command"),
+            }
+            // the deprecated flag still parses
+            let mut with_flag = cmd.to_vec();
+            with_flag.extend(["--otp", "123456"]);
+            assert!(parse(&with_flag).is_ok());
+            let mut with_stdin = cmd.to_vec();
+            with_stdin.push("--otp-stdin");
+            assert!(parse(&with_stdin).is_ok());
+            let mut with_file = cmd.to_vec();
+            with_file.extend(["--otp-file", "/run/secrets/otp"]);
+            assert!(parse(&with_file).is_ok());
+            let mut insecure = cmd.to_vec();
+            insecure.extend(["--insecure-http", "--endpoint", "http://dev.example"]);
+            match parse(&insecure).unwrap().command {
+                Commands::Join { insecure_http, .. } | Commands::Reconnect { insecure_http, .. } => {
+                    assert!(insecure_http)
+                }
+                _ => panic!("wrong command"),
+            }
+        }
+    }
+
+    /// The sources handed to `enrol` mirror the arguments.
+    #[test]
+    fn the_otp_arguments_become_the_enrol_sources() {
+        let Commands::Join { otp, .. } = parse(&[
+            "join", "--cluster-id", "c1", "--otp-file", "/x/otp", "--otp-stdin", "--otp", "1",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        let s = otp.sources();
+        assert_eq!(s.flag, Some("1"));
+        assert!(s.stdin);
+        assert_eq!(s.file, Some(std::path::Path::new("/x/otp")));
+    }
 }
