@@ -1,0 +1,88 @@
+# Third-party licence policy of the public client repository (VEZHA-58, slice S2).
+#
+# Read by scripts/public-export/licence_report.py (through scripts/public-export/licences.sh), which
+# evaluates the SPDX `license` expression of every crate in the dependency graph of agent/Cargo.lock:
+#   OR   any alternative that the policy accepts is enough (the cheapest one is chosen)
+#   AND  every part must be accepted
+#   WITH an exception clause (LLVM-exception ...) is accepted when its base licence is
+# The result per crate: ALLOW | OBLIGATION (allowed, carries a duty) | EXCEPTION (named in
+# [[exceptions]] below) | DENY | UNKNOWN. A crate with no `license` field, an expression that cannot be
+# parsed, or an identifier that is neither allowed nor denied is UNKNOWN and blocks, like DENY.
+
+[policy]
+# SPDX identifiers accepted everywhere (case-insensitive, exact match).
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "MPL-2.0",   # file-level copyleft: see [obligations]
+    "CC0-1.0",
+    "0BSD",
+    "Unlicense",
+    "BSL-1.0",
+]
+
+# Identifiers that are never accepted, even as part of an AND (glob, case-insensitive). As one branch
+# of an OR they are simply not chosen: `MIT OR Apache-2.0 OR LGPL-2.1-or-later` resolves to MIT.
+deny = [
+    "GPL*",
+    "AGPL*",
+    "LGPL*",
+    "SSPL*",
+    "BUSL*",
+    "EUPL*",
+    "CC-BY-NC*",
+    "Commons-Clause*",
+]
+
+# A crate without a usable licence is not published by accident: it needs an [[exceptions]] entry
+# with `clarify` (the expression established by reading its repository) or it blocks.
+unknown = "deny"
+
+[obligations]
+# Duties that follow an ACCEPTED licence; shown in the report and carried into NOTICE.
+"MPL-2.0" = "MPL-2.0 file-level copyleft: unmodified use is fine; keep the licence text and a pointer to the source of the MPL files; any MODIFIED MPL file must be published under MPL-2.0"
+
+# [[exceptions]]: reviewed crates. `allow` adds identifiers accepted for THAT crate only, `clarify`
+# supplies the expression when the crate has none, `obligation` states the duty (copied into NOTICE),
+# `reason` is mandatory. `version` pins the entry: a new version is reviewed again (the entry then
+# reports as stale and the crate falls back to the general policy).
+
+# --- F-06 of the VEZHA-58 audit ---------------------------------------------------------------------
+
+[[exceptions]]
+crate = "option-ext"
+version = "0.2.0"
+obligation = "ship the MPL-2.0 text in THIRD_PARTY_NOTICES and name the crate's source repository (NOTICE lists it); the crate is linked unmodified (dependency of dirs-sys)"
+reason = "only MPL-2.0 crate of the graph; file-level copyleft is satisfied by an unmodified dependency plus notice"
+
+[[exceptions]]
+crate = "webpki-roots"
+version = "1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+obligation = "ship the CDLA-Permissive-2.0 text with the Mozilla root-store data it covers"
+reason = "permissive data licence for the embedded root certificates; not on the general allow list because it is a data licence and no other crate uses it"
+
+[[exceptions]]
+crate = "ring"
+version = "0.17.14"
+obligation = "ring's LICENSE combines ISC with OpenSSL/BoringSSL-derived notices: reproduce the crate's LICENSE file in THIRD_PARTY_NOTICES"
+reason = "TLS primitives; the SPDX field is permissive but the attribution text is longer than the identifier says"
+
+[[exceptions]]
+crate = "aws-lc-rs"
+version = "1.19.0"
+obligation = "reproduce the crate's LICENSE and NOTICE files in THIRD_PARTY_NOTICES"
+reason = "TLS provider (rustls); permissive, the notices must travel with every binary"
+
+[[exceptions]]
+crate = "aws-lc-sys"
+version = "0.47.0"
+obligation = "vendored C (AWS-LC, derived from BoringSSL/OpenSSL): reproduce its LICENSE file, which carries the OpenSSL and SSLeay attribution texts, in THIRD_PARTY_NOTICES"
+reason = "the SPDX field lists the permissive licences but omits the OpenSSL text that the vendored sources require"

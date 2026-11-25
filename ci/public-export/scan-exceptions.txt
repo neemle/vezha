@@ -1,0 +1,19 @@
+# Reviewed exceptions of scripts/public-export/scan.sh (VEZHA-58, slice S1).
+#
+# One per line:  RULE-ID  PATH  LINE-or-*  reason...
+# A finding of RULE-ID in PATH (relative to the export root) on that line (or any line when `*`)
+# is not counted; the scan still reports how many it skipped (last column of the summary). Keep
+# this file short and justified: every entry is a person saying "I looked, this is not a secret".
+# The reason must not contain the matched value. A line number is pinned on purpose: when the file
+# moves the line, the entry stops applying and the finding comes back for a new review.
+
+# F-16 of the audit: the only PEM-like literal in the agent. It is the 27-character header string
+# written by a test that expects the write to FAIL (RLIMIT_FSIZE=0); there is no key material.
+C01  agent/src/integrity/qa23_tests.rs  84  test marker string, no key body
+
+# RFC 1918 addresses used as unit-test inputs of the endpoint-scheme checks (#[cfg(test)] modules
+# inside non-test files, which is why the path-based test filter of rule I05 does not skip them).
+I05  agent/src/grpc/client.rs  676  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/client.rs  677  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/stream.rs  1158  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/stream.rs  1161  unit-test literal for the plain-http endpoint check

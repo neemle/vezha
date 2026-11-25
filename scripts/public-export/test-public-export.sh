@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Self-test of the public-export tooling (VEZHA-58, slices S1 and S2): plants failures and checks that
+# every one is caught.
+#
+#   test-public-export.sh            syntax checks, scan.sh --selftest, export.sh on synthetic repositories,
+#                                    licence tooling self-test (test-licences.sh)
+#   test-public-export.sh --real     additionally exports the REAL repository (HEAD) into a scratch
+#                                    directory and prints the scan result (informational: it does not
+#                                    fail the self-test, the scan of the real tree has its own verdict)
+#
+# Runs offline. Needs bash, git, tar, awk, sed, grep; the licence part needs python3 >= 3.11 and
+# skips itself with a notice without it. Works in Git Bash and in the vezha165-live:1 container:
+#   docker run --rm -v <repo>:/work:ro vezha165-live:1 bash /work/scripts/public-export/test-public-export.sh
+# Every scratch directory lives under mktemp and is removed on exit. Exit 0 = every case behaved.
+# shellcheck disable=SC2016 # fixtures name literal ${...} text
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+real=0
+[ "${1:-}" != "--real" ] || real=1
+
+tmp=$(mktemp -d)
+trap "rm -rf '$tmp'" EXIT
+
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; }
+# check DESCRIPTION CONDITION-EXIT-CODE
+check() { if [ "$2" = 0 ]; then ok "$1"; else bad "$1"; fi; }
+
+printf '[1] syntax\n'
+for f in "$here"/*.sh; do
+  if bash -n "$f" 2>/dev/null; then ok "bash -n $(basename "$f")"; else bad "bash -n $(basename "$f")"; fi
+done
+if command -v shellcheck >/dev/null 2>&1; then
+  for f in "$here"/*.sh; do
+    if shellcheck -x "$f" >/dev/null 2>&1; then ok "shellcheck $(basename "$f")"; else bad "shellcheck $(basename "$f")"; fi
+  done
+else
+  printf '  skip  shellcheck is not installed here\n'
+fi
+
+printf '[2] scan.sh --selftest\n'
+rc=0
+bash "$here/scan.sh" --selftest >"$tmp/scan-selftest.out" 2>&1 || rc=$?
+tail -1 "$tmp/scan-selftest.out"
+if [ "$rc" = 0 ]; then ok "scan.sh --selftest"; else cat "$tmp/scan-selftest.out"; bad "scan.sh --selftest"; fi
+
+printf '[3] export.sh on synthetic repositories\n'
+mk_repo() { # mk_repo DIR : an empty repository with a fixed identity
+  mkdir -p "$1"
+  git -C "$1" init -q
+  git -C "$1" config user.name Fixture
+  git -C "$1" config user.email fixture@example.com
+  git -C "$1" config core.autocrlf false
+  git -C "$1" config commit.gpgsign false
+}
+put() { mkdir -p "$(dirname "$1/$2")"; printf '%s\n' "$3" >"$1/$2"; }
+export_in() { # export_in REPO OUT [args...] : runs export.sh against REPO with the REAL allow-list
+  local r=$1 o=$2
+  shift 2
+  bash "$here/export.sh" --repo "$r" --allowlist "$root/ci/public-export/allowlist.txt" \
+    --denylist /nonexistent --exceptions /nonexistent "$@" "$o"
+}
+
+repo="$tmp/repo"
+mk_repo "$repo"
+put "$repo" agent/src/lib.rs 'pub fn f() {}'
+put "$repo" agent/Cargo.toml '[package]'
+put "$repo" proto/vezha/v1/a.proto 'syntax = "proto3";'
+put "$repo" ci/RUST_VERSION '1.100.0'
+# everything below must NOT reach the public tree
+put "$repo" stack/stack.env 'X=1'
+put "$repo" stack/DEPLOY.md 'x'
+put "$repo" rust-backend/crates/a/src/lib.rs 'x'
+put "$repo" docs/plan.md 'x'
+put "$repo" claude.md 'x'
+put "$repo" task.md 'x'
+put "$repo" .mcp.json '{}'
+put "$repo" .claude/settings.json '{}'
+put "$repo" docker/geoip/GeoLite2-Country.mmdb 'x'
+put "$repo" docker/keycloak/vezha-realm.json '{}'
+put "$repo" secrets/unlisted.txt 'unlisted file outside every allow-list line'
+put "$repo" agent/local.env 'A=1'           # allow-listed directory, but `!**/*.env` wins
+put "$repo" agent/key.pem 'x'               # same for `!**/*.pem`
+put "$repo" agent/target/debug/out.bin 'x'  # same for `!**/target/**`
+put "$repo" scripts/public-export/scan.sh 'the tooling itself is not exported'
+put "$repo" ci/public-export/denylist.patterns 'x'
+git -C "$repo" add -A
+git -C "$repo" commit -q -m base
+base=$(git -C "$repo" rev-parse HEAD)
+
+out1="$tmp/out1"
+rc=0
+export_in "$repo" "$out1" >"$tmp/o1.txt" 2>&1 || rc=$?
+check "clean export exits 0" "$rc"
+for p in agent/src/lib.rs agent/Cargo.toml proto/vezha/v1/a.proto ci/RUST_VERSION; do
+  if [ -f "$out1/$p" ]; then ok "allow-listed $p is exported"; else bad "allow-listed $p is missing"; fi
+done
+for p in stack/stack.env stack/DEPLOY.md rust-backend/crates/a/src/lib.rs docs/plan.md claude.md task.md .mcp.json \
+  .claude/settings.json docker/geoip/GeoLite2-Country.mmdb docker/keycloak/vezha-realm.json secrets/unlisted.txt \
+  agent/local.env agent/key.pem agent/target/debug/out.bin scripts/public-export/scan.sh ci/public-export/denylist.patterns; do
+  if [ -e "$out1/$p" ]; then bad "$p must NOT be exported (deny by default / exclude wins)"; else ok "$p is refused"; fi
+done
+if [ -e "$out1/.git" ]; then bad "the export contains .git"; else ok "the export has no .git"; fi
+n=$(find "$out1" -type f | wc -l | tr -d ' ')
+if [ "$n" = 4 ]; then ok "exactly the 4 allow-listed files are exported"; else bad "exported $n files, expected 4"; fi
+
+# --list copies nothing and agrees with the export
+rc=0
+bash "$here/export.sh" --repo "$repo" --allowlist "$root/ci/public-export/allowlist.txt" --list 2>/dev/null | sort >"$tmp/list.txt" || rc=$?
+(cd "$out1" && find . -type f | sed 's#^\./##' | sort) >"$tmp/have.txt"
+if [ "$rc" = 0 ] && cmp -s "$tmp/list.txt" "$tmp/have.txt"; then ok "--list equals the exported file set"; else bad "--list differs from the export"; fi
+
+# untracked files and uncommitted edits are never exported
+put "$repo" agent/src/untracked.rs 'untracked'
+put "$repo" agent/src/lib.rs 'pub fn edited_but_uncommitted() {}'
+out2="$tmp/out2"
+rc=0
+export_in "$repo" "$out2" >"$tmp/o2.txt" 2>&1 || rc=$?
+if [ ! -e "$out2/agent/src/untracked.rs" ]; then ok "an untracked file in an allow-listed directory is not exported"; else bad "untracked file was exported"; fi
+if ! grep -q edited_but_uncommitted "$out2/agent/src/lib.rs"; then ok "uncommitted edits are not exported (the committed blob is)"; else bad "uncommitted edit was exported"; fi
+git -C "$repo" checkout -q -- agent/src/lib.rs
+rm -f "$repo/agent/src/untracked.rs"
+
+# a non-empty or file output directory is refused (nothing overwritten or merged), exit 2
+mkdir -p "$tmp/out3"
+printf 'x' >"$tmp/out3/keep"
+rc=0; export_in "$repo" "$tmp/out3" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 2 ] && [ -f "$tmp/out3/keep" ] && [ "$(find "$tmp/out3" -type f | wc -l | tr -d ' ')" = 1 ]; then ok "a non-empty output directory is refused and left alone"; else bad "non-empty output directory handling (rc=$rc)"; fi
+printf 'x' >"$tmp/afile"
+rc=0; export_in "$repo" "$tmp/afile" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 2 ]; then ok "an output path that is a file is refused"; else bad "output path being a file: rc=$rc"; fi
+rc=0; export_in "$repo" "$tmp/out-badrev" --rev no-such-revision >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 2 ] && [ ! -e "$tmp/out-badrev/agent" ]; then ok "an unknown revision exits 2"; else bad "unknown revision: rc=$rc"; fi
+
+# an allow-list without include lines, and a missing allow-list, fail closed
+printf '# only comments\n!**/*.env\n' >"$tmp/empty-allow.txt"
+rc=0; bash "$here/export.sh" --repo "$repo" --allowlist "$tmp/empty-allow.txt" "$tmp/out4" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 2 ] && [ ! -e "$tmp/out4/agent" ]; then ok "an allow-list with no include line exports nothing (exit 2)"; else bad "empty allow-list: rc=$rc"; fi
+rc=0; bash "$here/export.sh" --repo "$repo" --allowlist "$tmp/missing.txt" "$tmp/out5" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 2 ]; then ok "a missing allow-list exits 2"; else bad "missing allow-list: rc=$rc"; fi
+printf 'secrets/**\n' >"$tmp/only-secrets.txt"
+rc=0; bash "$here/export.sh" --repo "$repo" --allowlist "$tmp/only-secrets.txt" --no-scan --denylist /nonexistent "$tmp/out6" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 0 ] && [ -f "$tmp/out6/secrets/unlisted.txt" ] && [ ! -e "$tmp/out6/agent" ]; then ok "only what a line lists is exported (an allow-list for another path exports exactly that)"; else bad "custom allow-list: rc=$rc"; fi
+
+# planted failures in a committed, ALLOW-LISTED path: the scan stops the export (exit 1), no value is printed
+tg="123456789:$(printf 'Q%.0s' $(seq 1 35))"
+put "$repo" agent/src/leak.rs "const T: &str = \"$tg\";"
+git -C "$repo" add agent/src/leak.rs
+git -C "$repo" commit -q -m leak
+out7="$tmp/out7"
+rc=0; export_in "$repo" "$out7" >"$tmp/o7.txt" 2>&1 || rc=$?
+if [ "$rc" = 1 ] && grep -q '^FAIL  C02  agent/src/leak.rs:1' "$tmp/o7.txt"; then ok "a token committed under an allow-listed path fails the export (exit 1, rule C02, file:line)"; else bad "planted token: rc=$rc"; fi
+if grep -qF "$tg" "$tmp/o7.txt"; then bad "the token VALUE appears in the export output"; else ok "the token value is not printed"; fi
+rc=0; export_in "$repo" "$tmp/out7b" --no-scan >/dev/null 2>&1 || rc=$?
+check "--no-scan exports without scanning (exit 0, warns)" "$rc"
+git -C "$repo" rm -q -f agent/src/leak.rs
+git -C "$repo" commit -q -m unleak
+
+# an allow-listed directory that holds a forbidden NAME (assistant file, key by name): the scan catches it
+put "$repo" agent/CLAUDE.md 'assistant notes'
+put "$repo" agent/docs/notes.md 'x'
+git -C "$repo" add -A
+git -C "$repo" commit -q -m names
+rc=0; export_in "$repo" "$tmp/out8" >"$tmp/o8.txt" 2>&1 || rc=$?
+if [ "$rc" = 1 ] && grep -q '^FAIL  N05  agent/CLAUDE.md' "$tmp/o8.txt" && grep -q '^FAIL  N06  agent/docs' "$tmp/o8.txt"; then ok "forbidden names under an allow-listed directory fail the export (N05, N06)"; else bad "forbidden names: rc=$rc"; fi
+git -C "$repo" rm -q -f agent/CLAUDE.md agent/docs/notes.md
+git -C "$repo" commit -q -m unname
+
+# git identities: an author address of the HISTORY, found in an exported file, fails the export without being printed
+GIT_AUTHOR_EMAIL='someone@acme-employer-fixture.example' GIT_COMMITTER_EMAIL='someone@acme-employer-fixture.example' \
+  git -C "$repo" commit -q --allow-empty -m 'employer commit'
+put "$repo" agent/README.md 'maintained at https://git.acme-employer-fixture.example/team'
+git -C "$repo" add agent/README.md
+git -C "$repo" commit -q -m readme
+rc=0; export_in "$repo" "$tmp/out9" >"$tmp/o9.txt" 2>&1 || rc=$?
+if [ "$rc" = 1 ] && grep -q '^FAIL  I08  agent/README.md:1' "$tmp/o9.txt"; then ok "an author domain from the history in an exported file fails (I08)"; else bad "git identities: rc=$rc"; fi
+if grep -q 'acme-employer-fixture' "$tmp/o9.txt"; then bad "the derived domain was printed"; else ok "the derived domain is not printed"; fi
+rc=0; export_in "$repo" "$tmp/out9b" --no-identities >"$tmp/o9b.txt" 2>&1 || rc=$?
+if [ "$rc" = 0 ]; then ok "--no-identities skips the derived rules"; else bad "--no-identities: rc=$rc"; fi
+git -C "$repo" rm -q -f agent/README.md
+git -C "$repo" commit -q -m unreadme
+
+# --strict: WARN findings (tracker tags) fail
+put "$repo" agent/src/tagged.rs '// VEZHA-1 internal ticket'
+git -C "$repo" add agent/src/tagged.rs
+git -C "$repo" commit -q -m tag
+rc=0; export_in "$repo" "$tmp/out10" >"$tmp/o10.txt" 2>&1 || rc=$?
+if [ "$rc" = 0 ] && grep -q '^T01 ' "$tmp/o10.txt"; then ok "tracker tags are a WARN (exit 0) and show in the summary"; else bad "tracker tag without --strict: rc=$rc"; fi
+rc=0; export_in "$repo" "$tmp/out11" --strict >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 1 ]; then ok "--strict makes the tracker tag fail the export"; else bad "--strict: rc=$rc"; fi
+
+# a symlink in the selection (mode 120000 recorded without touching the file system) is refused
+blob=$(printf 'target' | git -C "$repo" hash-object -w --stdin)
+git -C "$repo" update-index --add --cacheinfo "120000,$blob,agent/linked"
+git -C "$repo" commit -q -m symlink
+rc=0; export_in "$repo" "$tmp/out12" >"$tmp/o12.txt" 2>&1 || rc=$?
+if [ "$rc" = 2 ] && grep -q 'refusing a symlink' "$tmp/o12.txt"; then ok "a tracked symlink under an allow-listed path is refused"; else bad "symlink: rc=$rc"; fi
+git -C "$repo" rm -q --cached agent/linked
+git -C "$repo" commit -q -m unsymlink
+
+# the older revision still exports (REV is honoured, not the tip)
+rc=0; export_in "$repo" "$tmp/out13" --rev "$base" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 0 ] && [ ! -e "$tmp/out13/agent/src/tagged.rs" ]; then ok "--rev exports that revision, not the tip"; else bad "--rev: rc=$rc"; fi
+
+printf '[4] the real allow-list never selects a private path\n'
+if git -C "$root" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+  bash "$here/export.sh" --repo "$root" --list 2>/dev/null >"$tmp/real-list.txt" || true
+  if [ -s "$tmp/real-list.txt" ]; then
+    if grep -qE '(^|/)(stack|docs|rust-backend|frontend|\.claude)/|(^|/)(claude|agents|task)\.md$|\.mmdb$|\.pem$|\.key$|\.env$|\.mcp\.json$' "$tmp/real-list.txt"; then
+      bad "the real allow-list selects a private path"
+    else
+      ok "no private path among the $(wc -l <"$tmp/real-list.txt" | tr -d ' ') files the real allow-list selects"
+    fi
+  else
+    bad "the real allow-list selects nothing"
+  fi
+else
+  printf '  skip  %s is not a usable git checkout here (the synthetic cases above stand on their own)\n' "$root"
+fi
+
+printf '[5] licence tooling\n'
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import tomllib' 2>/dev/null; then
+  rc=0
+  bash "$here/test-licences.sh" >"$tmp/lic.out" 2>&1 || rc=$?
+  tail -1 "$tmp/lic.out"
+  if [ "$rc" = 0 ]; then ok "test-licences.sh"; else cat "$tmp/lic.out"; bad "test-licences.sh"; fi
+else
+  printf '  skip  python3 >= 3.11 is not available here: run this self-test in the vezha165-live:1 container\n'
+fi
+
+if [ "$real" = 1 ]; then
+  printf '[real] export of the real repository (HEAD), informational\n'
+  rc=0
+  bash "$here/export.sh" --repo "$root" "$tmp/real-out" || rc=$?
+  printf '[real] export.sh exit code: %s\n' "$rc"
+fi
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" = 0 ]
