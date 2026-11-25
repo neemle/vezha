@@ -18271,6 +18271,33 @@ check; the cargo-audit cache hit and the restore after a runner image change; `d
 that GitHub reports `@OWNER-PLACEHOLDER` as an unknown owner until it is replaced and that a code-owner review can be made required
 (branch protection; a paid plan on a private repository); `baseline-guard` and `lint-rust` as required status checks.
 
+### Added after the first report: merge of main, the call check, the refreshed baselines
+
+- **Main merged** (`7eb455dc`, the audit-fix merge of VEZHA-224 / VEZHA-191): conflicts only in `ci.yml` (two adjacent
+  self-test steps, both kept), `ci/README.md` (the `lint-rust` row and the "no guard" bullet, both texts combined) and this
+  file (two appended sections, both kept). The audit steps, `baseline.py` and the waiver records were taken as they are; the
+  cargo-audit cache steps sit between the toolchain step and the `audit-gate.sh` step, the waiver-scope step is after it.
+  `baseline-guard` still fits the new audit baselines (the `RUSTSEC` pair lines and `TODO(owner)` marker are unchanged); it
+  does not read the waiver fields (`Expires`, `Approval`, `Record`): `audit-gate.sh` does.
+- **Call check** (`check-ci-guards.sh`, section 1; self-test `scripts/ci/test-ci-guard-calls.sh`, 12 cases, 10 planted red):
+  `ci.yml` must call `audit-gate.sh` and `check-waiver-scope.sh` in job `audit-rust` and `test-waiver-scope.sh` in job
+  `lint-rust`, as a command line `bash scripts/ci/<name> [plain words]` of a step that has no key besides
+  `name` / `id` / `timeout-minutes` / `run` (so no `continue-on-error`, `if`, `shell`, `env`), no other form of the call
+  (`|| true`, a pipe), no `set +e` / `exit 0` / `trap` line in the same `run:` block, and no job-level `continue-on-error` or
+  `if`. Planted: `continue-on-error` on the step and on the job, `|| true`, a renamed call, a commented-out call, an `if:`, a
+  `shell:` key, `set +e`.
+- **The baselines on the base were already stale** (found by running the real gates, `vezha165-live:1`, Rust 1.100.0,
+  `--locked`, with the new no-slack check): backend clippy 147 in 23 groups against the committed 171 in 26 (8 groups better:
+  `collapsible_if` in `main.rs` 30 -> 19, `alert_eval.rs`, `grpc_ingress_tests.rs`, `grpc_modes.rs` 2 -> 0, `explicit_auto_deref`
+  94 -> 90, `redundant_closure`, `manual_clamp` 2 -> 0, `notify.rs` `unnecessary_lazy_evaluations` 1 -> 0) and agent rustfmt 1941
+  diff lines in 30 files against 2017 (`grpc/client.rs` 22 -> 16, `grpc/stream.rs` 303 -> 250, `vnc/mod.rs` 68 -> 51). Without a
+  refresh the new gate would be red on the first run, so both baselines are refreshed in their own commit (`--refresh`,
+  pinned toolchain); `baseline-guard` accepts that commit (checked: base `7eb455dc` against the refreshed files, `OK: 7
+  baseline file(s) checked`). **Not checked:** the agent clippy baseline: `clippy-gate.sh agent` could not run in this image
+  (`protoc` cannot find `google/protobuf/timestamp.proto`: `libprotobuf-dev` is missing; CI installs `protobuf-compiler` with
+  its recommended packages), so if that baseline is stale the first CI run reports it and `--refresh agent` fixes it. Other
+  branches that fix warnings must re-run `--refresh` when they merge (their baseline hunks will conflict by design).
+
 ### Open points for the owner
 
 - **F4 deferred (owner-sequenced):** format `agent/` in ONE dedicated mechanical `cargo fmt` commit, then switch

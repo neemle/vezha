@@ -656,7 +656,9 @@ records (they used to print it as tolerated). The fix and its `--refresh` go in 
 accepts (the totals did not rise). Together with 1 this closes the room that a clean-up used to leave for a later
 regression. `BASELINE_NO_SLACK=0` disables it locally. The first run after merging this change fails if a
 baseline is already stale (better than the tree) on that branch: refresh it once with the pinned toolchain
-(`clippy-gate.sh --refresh`, `fmt-gate.sh --refresh agent`) and commit it.
+(`clippy-gate.sh --refresh`, `fmt-gate.sh --refresh agent`) and commit it. The change that introduced the check
+refreshed `clippy-backend.txt` (171 -> 147) and `fmt-agent.txt` (2017 -> 1941), which were stale on its base; the agent
+clippy baseline could not be run where that was done (no `libprotobuf-dev`), so it is the one that may still be stale.
 
 **3. `.github/CODEOWNERS`** names an owner for `/ci/`, `/scripts/ci/` and `/.github/`. The owner is the
 placeholder `@OWNER-PLACEHOLDER`: replace it with the real user or team. The file only REQUESTS the review; making it
