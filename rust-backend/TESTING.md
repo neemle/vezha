@@ -18218,3 +18218,84 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-39 A1
+
+Slice A1 of VEZHA-39 (enforce the architecture): the checker, in REPORT mode. Nothing fails yet and `ci.yml` is not touched: slice A2 wires the job after the `main.rs` split, slice A4 arms strict mode. Tree: `refactor/backend-hexagonal` at ebfd9738, branch `run8-a1`. Run the way the other batches were run: Docker only (`vezha165-live:1`, volumes `vezha-shared-cargo` and `vezha165-target`, subdirectory `/target/r8a1`, `cargo ... --locked --offline`).
+
+### What was added (new files only, plus this section)
+
+| Path | What |
+|---|---|
+| `tools/arch-check/` | The checker: a standalone Rust crate with its own `[workspace]` and `Cargo.lock`, outside `rust-backend/` (it adds no test to the plain floor and no clippy baseline entry). `syn` 2.0.119 (`full`, `visit`, `parsing`) parses every `.rs` file; `toml` reads the layer map; 3 unit tests (glob, SQL shape). |
+| `ci/arch/architecture.toml` | The frozen artifact of rulebook 201.2 and the checker's input at once: 4 layers (domain, application, adapters, backend), the closed edge list (6 edges, acyclic, checked at load), the crate map, forbidden crates per layer, the module-to-layer path globs (every production file in exactly one), the 2000-line limit, the informational rules, the `[[allow_sql]]` / `[[ignore]]` waiver formats (both empty). |
+| `ci/arch/baseline.txt` | `<count> <rule> <file>`, the grammar of `ci/baselines/clippy-backend.txt`, generated from the current tree (78 groups); `scripts/ci/baseline.py refresh-counted` writes it, the tool compares in ratchet mode with the same semantics as `compare-counted`. |
+| `scripts/ci/arch-gate.sh` | Builds the tool (`cargo build --locked --release`) and runs it on the repository; `ARCH_GATE_MODE` = `report` (default, exit 0), `ratchet`, `strict`; `--refresh` rewrites the baseline. |
+| `scripts/ci/test-arch-gate.sh` | The self-test (below). |
+| `tools/arch-check/fixtures/{ok,bad}/` | Two mini workspaces (3 crates each) with their own `architecture.toml`; `bad/expected.txt` is the exact output the planted violations must produce. |
+
+The tool needs one dependency that the repository did not have: **`toml` 0.8.23 (MIT OR Apache-2.0)** with its family `toml_edit` 0.22.27, `toml_datetime` 0.6.11, `serde_spanned` 0.6.9, `winnow` 0.7.15 (MIT), `indexmap` 2.14.2, `hashbrown` 0.17.1, `equivalent` 1.0.3, `memchr` 2.8.3 (all MIT and/or Apache-2.0; no copyleft). `syn` 2.0.119, `proc-macro2` 1.0.107 (feature `span-locations`), `quote`, `unicode-ident`, `serde` 1.0.229 and `serde_derive` are the versions already in `rust-backend/Cargo.lock`. 17 packages in `tools/arch-check/Cargo.lock`; offline `cargo build --locked --offline` works from the `vezha-shared-cargo` cache. `tools/arch-check/Cargo.lock` is not scanned by `audit-gate.sh` (it scans the two product lockfiles); A2 decides whether to add it.
+
+### Rules and how they are decided
+
+| Rule | Decided by |
+|---|---|
+| `crate-edge`, `crate-cycle`, `forbidden-crate`, `banned-crate` | The `Cargo.toml` of each configured crate: a workspace dependency whose layer edge is not in the list; a dependency cycle between workspace crates; a dependency on a crate forbidden for the layer; a dependency listed in `ci/baselines/banned-crates.txt` (read by the tool from that file). Dev-dependencies count only for the banned list. |
+| `unmapped-file`, `ambiguous-layer` | A production file that no `[[module]]` glob (or more than one) matches: fail closed. |
+| `layer-edge` | `use` leaves and paths (`crate::m::..`, `super::..`, bare `m::..` in the root file, `other_crate::..`) mapped file to layer; an edge not in the list is a finding, one per imported item. Test code is excluded. |
+| `forbidden-crate-use`, `banned-crate-use` | The first segment of a source path against the per-layer forbidden set / the banned list. |
+| `raw-sql-literal`, `raw-sql-call`, `sql-interpolated`, `raw-sql-in-adapter` | A string literal whose first word is an UPPERCASE SQL verb followed by a second SQL keyword (or a whole-literal `COMMIT`, `SELECT 1`, ...; macro arguments are parsed, `#[doc]` is skipped); a method call named `query`, `query_one`, `execute`, `batch_execute`, `simple_query`, `prepare`, `copy_in` ... with the arity of the database call (reqwest's one-argument `.query(&[..])` is not one); a SQL literal inside `format!`, `concat!`, `write!` or an `+`. Inside the Postgres adapter globs the same findings are renamed `raw-sql-in-adapter` (the 202.10 debt counter). |
+| `db-handle-outside-adapter`, `orm-escape-hatch` | `PgPool`, `PgConn`, `DatabaseConnection`, `DatabaseTransaction`, `tokio_postgres::Client` / `Transaction`, `sqlx::`; `Statement::from_string`, `Expr::cust`, `Func::cust`, `sea_query::`; per occurrence, production code outside the adapter. |
+| `infra-literal-nats`, `-redis`, `-url` | A string literal starting `vezha.` (not the protobuf package `vezha.v1`), `vezha:` or `http(s)://` in production code outside the `adapters` layer. |
+| `file-size` | A production file over 2000 lines; the count is the number of lines, so the ratchet also fails when an oversize file grows. |
+| `raw-sql-literal-test`, `raw-sql-call-test` | The same literal and call detection in test code (`#[cfg(test)]` items, modules reached only through `#[cfg(test)] mod x;`, `tests/` and `*_tests` files): informational, printed, never failing, not in the baseline (the orchestrator's decision on VEZHA-30: counted, not failing). |
+| `parse-error` | A file `syn` cannot parse: nothing in it was checked. |
+
+Heuristic and name-based on purpose (202.10 NAMED RESIDUAL): it finds the obvious sites, not the laundered ones (SQL in a `const` is a literal finding but its call site `query(PIN_SQL, ..)` has no literal; a wrapper that forwards a string reads as ordinary code). Section 803 review stays the control; a green scan means no RECOGNIZED site.
+
+### Current numbers (baseline, tree ebfd9738)
+
+284 `.rs` files scanned in `vezha-backend` and `mock-agent` (46 production, 238 test), 0 findings dropped by `[[ignore]]`, 0 unmapped, 0 parse errors (`syn` 2.0.119 parses all 284 files, edition 2024 included).
+
+| Rule | Count | Files | Largest |
+|---|---:|---:|---|
+| `crate-edge`, `crate-cycle`, `forbidden-crate`, `banned-crate` | 0 | 0 | one crate today, nothing to derive between crates |
+| `unmapped-file`, `ambiguous-layer`, `parse-error`, `banned-crate-use`, `orm-escape-hatch`, `raw-sql-in-adapter` | 0 | 0 | |
+| `layer-edge` | 35 | 13 | `alert_eval` 5, `audit_retention` 5, `incident_visibility` 5, `verification_mail_guard` 4 (production modules reaching `crate::` items of `main.rs` and `client_ip`, `proto`, `fixed_status`, `notify`) |
+| `forbidden-crate-use` | 47 | 12 | `alert_eval` 17 (tokio_postgres, async_nats), `alert_window` 5, `datetime` 5 (E1: tokio_postgres for the Timestamp ToSql impls), `verification_mail_guard` 5 |
+| `raw-sql-literal` (production) | 292 | 13 | `main.rs` 223, `alert_eval` 23, `grpc_modes` 19, `grpc_modes/identity_rotation` 6 |
+| `raw-sql-call` (production) | 295 | 12 | `main.rs` 227, `alert_eval` 23, `grpc_modes` 19, `identity_rotation` 6 (the architect's estimate was about 275) |
+| `sql-interpolated` (subset of the literals) | 29 | 6 | `main.rs` 21, `owner_standing` 3, `grpc_modes` 2 |
+| `db-handle-outside-adapter` | 206 | 11 | `main.rs` 171 (`PgPool` / `PgConn` / `tokio_postgres::Client`), `grpc_modes` 8, `notify` 7 |
+| `infra-literal-nats` | 35 | 4 | `main.rs` 21, `grpc_modes` 8, `alert_eval` 5, `alert_window` 1 |
+| `infra-literal-redis` | 4 | 3 | `alert_eval` 2, `grpc_modes` 1, `main.rs` 1 |
+| `infra-literal-url` | 3 | 1 | `main.rs` 3 (swagger-ui CDN, dev origins) |
+| `file-size` (lines) | 35,735 | 3 | `main.rs` 25,650, `grpc_modes.rs` 7,718, `alert_eval.rs` 2,367 |
+| `raw-sql-literal-test` (informational) | 2,187 | 135 | `http_characterization_alerts_tests` 255, `..._clusters_tests` 225, `..._admin_tests` 222 |
+| `raw-sql-call-test` (informational) | 739 | 92 | `http_characterization_alerts_tests` 63, `alert_eval/tests` 56 (the architect's estimate: about 750) |
+
+`ip_stick.rs` shows the literal rule finding SQL that is held in a `const` (`PIN_SQL`): two literals, no call site in that file.
+
+### Self-test: `scripts/ci/test-arch-gate.sh`
+
+Run in the container (`bash scripts/ci/test-arch-gate.sh`): **58 checks, all passed** (the run also builds and runs the 3 unit tests). It proves:
+
+- `ok` fixture, strict mode: exit 0, nothing emitted; the negative controls stay quiet (prose such as "Select a server from the list", SQL in a `#[cfg(test)]` module counted only as `raw-sql-*-test`, a one-argument `.query(&[..])`, `vezha.v1`, an oversize test file, an `[[ignore]]`d false positive, an `[[allow_sql]]` maintenance file).
+- `bad` fixture, report mode: exit 0, and the emitted lines equal `bad/expected.txt` exactly (20 groups); each of the 19 rules the fixture plants fires; strict mode exits 1. The two fail-closed rules the fixture does not plant (`ambiguous-layer`, `parse-error`) fire on a mutated copy.
+- ratchet: exit 0 on its own baseline; exit 1 on a new file with raw SQL (`+2 raw-sql-in-adapter ... (0 -> 2)`), on raw SQL planted in a clean domain file, on a larger count in an existing group (`4 -> 5`), on an oversize file that grows (`50 -> 52`); exit 0 and "improved on the baseline" when a violation is removed; exit 0 on SQL in a `#[cfg(test)]` module.
+- exit 2 (refusal): ratchet without a baseline file or without `--baseline`, an unknown mode, a garbled baseline line, a duplicate baseline entry, a config whose edge list has a cycle, an `[[allow_sql]]` without justification and approval, an `[[ignore]]` without a justification.
+- the real `ci/arch/architecture.toml` loads and the repository scans clean of `unmapped-file` and `parse-error`.
+
+Mutation: with the Redis rule broken in the tool (`starts_with("vezha:")` changed to `"vezha;"`) the self-test fails on the `expected.txt` diff and on "rule infra-literal-redis did not fire" (restored afterwards; the passing runs above are on the restored tree).
+
+### Measurements and decisions
+
+- One scan of the repository takes about 20 s in the container on the bind-mounted checkout (release build; first build with a warm registry cache 1 min 26 s, incremental about 22 s). Memory: the first version kept all 284 syntax trees and failed with "Cannot allocate memory" on a loaded Docker VM; the scan now keeps only the `mod` skeleton of each file and parses a second time while visiting, with identical numbers.
+- The layer assignment of today's single crate is by role, by hand (`ci/arch/architecture.toml` carries the reasoning per module); the layer edges it derives measure the work the split has to do, and A2 refines the `backend` layer into http / grpc / ws and bootstrap when the code moves.
+- `[[ignore]]` and `[[allow_sql]]` formats are implemented and tested but empty; A3 fills `[[allow_sql]]` with the maintenance statements.
+- Not in A1: the `ci.yml` job, the `check-ci-guards.sh` and `pre-push.sh` registration, the `ci/README.md` section, the name rule C7 of the architect's handoff (A2); the route inventory stays its own test.
+- Rollback: delete the new files; nothing existing was edited except this file (appended).
+
+### Cleanup
+
+Every container was started with `--rm` (none left); `cargo clean` of `/target/r8a1`, the scratchpad files and the temporary files removed.

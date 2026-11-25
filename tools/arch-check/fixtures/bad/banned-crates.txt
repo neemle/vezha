@@ -1,0 +1,3 @@
+# fixture copy of the format of ci/baselines/banned-crates.txt
+# chrono: planted
+chrono

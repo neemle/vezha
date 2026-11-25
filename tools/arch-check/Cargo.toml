@@ -1,0 +1,23 @@
+[package]
+name = "arch-check"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Architecture checker of the Vezha backend (VEZHA-39): layer map, edge list, raw-SQL and infrastructure-literal rules"
+
+# Standalone on purpose: not a member of rust-backend/ (it adds no test to the plain tier and no clippy
+# baseline entry there) and with its own Cargo.lock. Build: cargo build --locked --release
+[workspace]
+
+[dependencies]
+# All MIT OR Apache-2.0. syn / proc-macro2 / quote / unicode-ident / serde are already in rust-backend/Cargo.lock
+# (syn 2.0.119, proc-macro2 1.0.107, serde 1.0.229); toml (with its toml_edit family) is what this tool adds.
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+syn = { version = "2.0.119", default-features = false, features = ["full", "visit", "parsing"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
+
+[profile.release]
+opt-level = 2
+debug = false

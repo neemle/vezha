@@ -1,0 +1,337 @@
+# The frozen architecture artifact of the Vezha backend (VEZHA-39; rulebook 201, 201.1, 201.2, 202.10).
+#
+# ONE file is both the record and the input of the checker (tools/arch-check, run by scripts/ci/arch-gate.sh):
+# the layer map, the closed list of allowed edges, the forbidden crates per layer and the waivers. Findings
+# are compared with ci/arch/baseline.txt ('<count> <rule> <file>', the grammar of ci/baselines/clippy-backend.txt).
+# Slice A1 runs the checker in REPORT mode only; the ratchet and strict modes are armed by slices A2 / A4.
+#
+# STATE OF THE MAP. Today the backend is ONE crate (vezha-backend, a 25k-line main.rs plus ~40 production modules),
+# so the layer of a file is the layer of its ROLE in the target hexagon, assigned by hand below from what the
+# module does. The edges the checker derives (`use crate::..`, `super::..`, bare module paths in main.rs) are
+# therefore a measure of the work the split has to do, not a verdict on a finished design: the baseline records
+# them and the ratchet keeps them from growing. When the split creates crates (vezha-domain, vezha-application,
+# vezha-adapter-*), add a [[crate]] entry for each and move the [[module]] globs with the files.
+#
+# Test code (`#[cfg(test)]` items, modules reached only through `#[cfg(test)] mod x;`, `tests/` directories and
+# `*_tests` / `*_test` files) has no layer: it is exempt from the layer rules and from the size limit.
+
+[settings]
+# VEZHA-37 AC1: no production file over 2000 lines. A finding's count is the file's line count, so the
+# ratchet also fails when an oversize file GROWS.
+size_limit_lines = 2000
+# Crates that must not appear anywhere (Cargo.toml of a configured crate, or a source path).
+banned_crates_file = "ci/baselines/banned-crates.txt"
+# Counted and printed, never failing, not part of the baseline: raw SQL in TEST code (~750 sites; the owner
+# decides later between a waiver and a test-support repository: orchestrator approval on VEZHA-30).
+informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
+# The Postgres adapter crate (created by VEZHA-35 PG0). Raw SQL inside it is NOT exempt: it is counted as
+# `raw-sql-in-adapter`, the interim-waiver debt counter (rulebook 202.10, section 5.3.3 waiver approved by the
+# orchestrator on VEZHA-30, review date 2027-02-25), and slice A3 ratchets it to zero.
+sql_adapter_globs = ["rust-backend/crates/vezha-adapter-postgres/**"]
+# NATS subjects ("vezha."), Redis keys ("vezha:") and HTTP URLs belong in the integration adapters only.
+infra_allowed_layers = ["adapters"]
+
+# ---------------------------------------------------------------------------------------------- layers
+
+[[layer]]
+name = "domain"
+description = "Business Logic, pure: values, rules, policies; no I/O, no framework, no clock of its own (vezha-domain)"
+
+[[layer]]
+name = "application"
+description = "Business Logic, use cases and ports: orchestration over the domain through traits (vezha-application)"
+
+[[layer]]
+name = "adapters"
+description = "Persistence and outbound integrations behind ports: Postgres, NATS, Redis, Keycloak, SMTP/Telegram (vezha-adapter-*)"
+
+[[layer]]
+name = "backend"
+description = "Presentation (http, grpc, ws) and the composition root (bootstrap): the only code that may name an adapter"
+
+# ---------------------------------------------------------------------------------------------- allowed edges
+# The closed allow-set (201.2): `A -> B` lets A depend on B; every other cross-layer edge is a violation.
+# Acyclic by construction (the checker refuses a config whose edge list has a cycle). Adapters never depend
+# on adapters. backend -> adapters is the composition root; the http/grpc/ws modules must not use it
+# (module-granular split of `backend` lands with the main.rs split, slice A2).
+
+[[edge]]
+from = "backend"
+to = "application"
+
+[[edge]]
+from = "backend"
+to = "domain"
+
+[[edge]]
+from = "backend"
+to = "adapters"
+
+[[edge]]
+from = "adapters"
+to = "application"
+
+[[edge]]
+from = "adapters"
+to = "domain"
+
+[[edge]]
+from = "application"
+to = "domain"
+
+# ---------------------------------------------------------------------------------------------- crates
+
+[[crate]]
+name = "vezha-backend"
+path = "rust-backend/crates/vezha-backend"
+layer = "backend"
+
+[[crate]]
+name = "mock-agent"
+path = "rust-backend/crates/mock-agent"
+layer = "backend"
+
+# ---------------------------------------------------------------------------------------------- forbidden crates
+
+[[forbid]]
+layers = ["domain", "application"]
+crates = ["tokio_postgres", "postgres-types", "sea_orm", "sea_query", "sqlx", "axum", "tonic", "async_nats", "redis", "reqwest", "lettre"]
+reason = "201.1: the business layers never import a database driver, ORM, web framework or integration client; ports are traits owned by the application"
+
+[[forbid]]
+layers = ["domain"]
+crates = ["tokio"]
+reason = "the domain is synchronous and pure; async runtime types belong to the application and above"
+
+[[forbid]]
+layers = ["adapters"]
+crates = ["axum", "tonic"]
+reason = "an adapter implements an outbound port; it must not depend on the inbound frameworks"
+
+# ---------------------------------------------------------------------------------------------- module -> layer
+# Path globs relative to the repository root; each production file must match EXACTLY ONE entry (none = the
+# `unmapped-file` rule, several = `ambiguous-layer`: fail closed).
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/main.rs"
+layer = "backend"
+note = "bootstrap and, today, every handler, repository function and helper that has not been split out"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/build.rs"
+layer = "backend"
+note = "build script (protoc)"
+
+[[module]]
+glob = "rust-backend/crates/mock-agent/**"
+layer = "backend"
+note = "the mock agent binary used by the end-to-end stack"
+
+# -- backend: presentation (http, grpc, ws) -------------------------------------------------------------------
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/grpc_modes.rs"
+layer = "backend"
+note = "gRPC ingress, hub, tunnels (7.7k lines; its own split is slice G1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/grpc_modes/**"
+layer = "backend"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/auth_first.rs"
+layer = "backend"
+note = "http extractors (auth, csrf)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/browser_socket.rs"
+layer = "backend"
+note = "socket options of the browser-facing listener"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/client_ip.rs"
+layer = "backend"
+note = "client address from the HTTP request (axum extractor types)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/path_rejection.rs"
+layer = "backend"
+note = "axum path-extractor rejection mapping"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/proto.rs"
+layer = "backend"
+note = "generated gRPC types (tonic)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/fixed_status.rs"
+layer = "backend"
+note = "tonic status text helpers"
+
+# -- adapters: outbound integrations ---------------------------------------------------------------------------
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/nats_auth.rs"
+layer = "adapters"
+note = "NATS credentials / JWT minting (async_nats)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/nonce_cache.rs"
+layer = "adapters"
+note = "Redis-backed nonce cache (the `cache` reading of 201.1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/notify.rs"
+layer = "adapters"
+note = "notification delivery: SMTP (lettre), Telegram and webhook (reqwest)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/notify/**"
+layer = "adapters"
+
+# -- application: use cases, workers, guards ---------------------------------------------------------------------
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/alert_eval.rs"
+layer = "application"
+note = "alert evaluation worker (NATS subscriber + incidents)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/alert_eval/**"
+layer = "application"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/audit_command.rs"
+layer = "application"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/audit_retention.rs"
+layer = "application"
+note = "retention worker (later a MaintenancePort consumer)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/vacuum_gate.rs"
+layer = "application"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/enrolment_guard.rs"
+layer = "application"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/ingress_guard.rs"
+layer = "application"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/verification_mail_guard.rs"
+layer = "application"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/channel_config.rs"
+layer = "application"
+note = "notification channel configuration validation"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/log_filter.rs"
+layer = "application"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/ca.rs"
+layer = "application"
+note = "agent certificate authority"
+
+# -- domain: pure rules and values -------------------------------------------------------------------------------
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/codes.rs"
+layer = "domain"
+note = "the wire contract of error codes"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/datetime.rs"
+layer = "domain"
+note = "Timestamp / Day facade (E1: the postgres feature lives here today)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/hello_text.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/integrity_input.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/license_duration.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/licence_resolver.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/log_gate.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/pagination.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/prom_text.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/metrics.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/ip_stick.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/ingest_gate.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/telemetry_ingest.rs"
+layer = "domain"
+note = "ingress validation of agent telemetry (pure rules, VEZHA-172)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/telemetry_ingest/**"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/alert_window.rs"
+layer = "domain"
+note = "in-memory sliding windows of the evaluator"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/alert_window/**"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/admin_server_sort.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/owner_standing.rs"
+layer = "domain"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/incident_visibility.rs"
+layer = "domain"
+
+# ---------------------------------------------------------------------------------------------- waivers
+# [[allow_sql]]: a file glob where hand-written SQL is allowed, with its justification AND the approval that
+# carries it (rulebook 202.10 has no exception class: the allowlist is the waiver's scope). Slice A3 adds the
+# maintenance statements of the Postgres adapter (VACUUM, ANALYZE, partition DDL, COPY), each with the owner
+# approval "Можна заекстендитись від орм і реалізувати" (VEZHA-29). Empty today.
+#
+# [[allow_sql]]
+# file = "rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs"
+# justification = "..."
+# approval = "..."
+#
+# [[ignore]]: a finding that is a known false positive (a `.execute(` on a non-database type), by file glob and
+# rule, with the reason. Never an inline comment. Empty today.
+#
+# [[ignore]]
+# file = "..."
+# rule = "raw-sql-call"
+# justification = "..."
