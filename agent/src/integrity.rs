@@ -65,7 +65,6 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::clock::{self, Timestamp};
-use crate::config::AgentConfig;
 
 // ──────────────────────────────────────────────────────────────────────
 // Constants
@@ -729,11 +728,28 @@ fn default_includes() -> Vec<String> { vec!["**".to_string()] }
 
 impl WatchConfig {
     fn integrity_root() -> PathBuf {
-        AgentConfig::config_dir().join("integrity")
+        // Test builds never see the machine's integrity store: the root is the tempdir of the
+        // `test_root::TestRoot` the test holds (VEZHA-23 fix batch, F1), and a test that touches
+        // the store without one panics instead of reaching `/etc/vezha`.
+        #[cfg(test)]
+        return test_root::root();
+        #[cfg(not(test))]
+        crate::config::AgentConfig::config_dir().join("integrity")
+    }
+
+    /// `{integrity root}/{watch id}`. In production this is a plain `join`: the id has been
+    /// checked by `is_safe_uuid` in every handler. Test builds confine an id that is not a clean
+    /// UUID (a traversal, an absolute path, the empty string) to a directory inside the test root
+    /// and record it, so a handler that lost its guard cannot reach a path outside the tempdir.
+    fn watch_dir(id: &str) -> PathBuf {
+        #[cfg(test)]
+        return test_root::confine(&Self::integrity_root(), id);
+        #[cfg(not(test))]
+        Self::integrity_root().join(id)
     }
 
     fn config_path(id: &str) -> PathBuf {
-        Self::integrity_root().join(id).join("config.json")
+        Self::watch_dir(id).join("config.json")
     }
 
     fn save(&self) -> std::io::Result<()> {
@@ -888,7 +904,7 @@ struct SnapshotListItem {
 
 impl Store {
     fn new(watch_id: &str) -> Self {
-        Self { root: WatchConfig::integrity_root().join(watch_id) }
+        Self { root: WatchConfig::watch_dir(watch_id) }
     }
 
     fn root(&self) -> &Path { &self.root }
@@ -1263,6 +1279,78 @@ fn parse_snapshot_timestamp(ts: &str) -> Option<Timestamp> {
 // ──────────────────────────────────────────────────────────────────────
 // Tests
 // ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+pub(crate) mod qa23_tests;
+
+/// Test-only seam (VEZHA-23 fix batch, F1): the integrity store of the tests is a tempdir, never
+/// `{config_dir}/integrity`. See `WatchConfig::integrity_root` and `WatchConfig::watch_dir`.
+#[cfg(test)]
+pub(crate) mod test_root {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+
+    static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static UNSAFE_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// One test at a time owns the store (the handlers spawn threads, so a thread-local would not do).
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Layout of the tempdir: `{dir}/config/integrity` is the store; `{dir}/config` and `{dir}`
+    /// hold what a `../..` id would reach, so a test can plant files there and assert them intact.
+    pub(crate) struct TestRoot {
+        dir: tempfile::TempDir,
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl TestRoot {
+        pub(crate) fn new() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("config").join("integrity");
+            std::fs::create_dir_all(&root).unwrap();
+            *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
+            UNSAFE_IDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            Self {
+                dir,
+                _serial: serial,
+            }
+        }
+
+        /// The tempdir that contains the store (and its two parents).
+        pub(crate) fn dir(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// Every id a path was built from although it is not a clean UUID, since `new`.
+        pub(crate) fn unsafe_ids(&self) -> Vec<String> {
+            UNSAFE_IDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(super) fn root() -> PathBuf {
+        ROOT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("a test touched the integrity store without a test_root::TestRoot")
+    }
+
+    pub(super) fn confine(root: &Path, id: &str) -> PathBuf {
+        if super::is_safe_uuid(id) {
+            return root.join(id);
+        }
+        UNSAFE_IDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id.to_string());
+        root.join("__unsafe_id_confined__")
+    }
+}
 
 #[cfg(test)]
 mod tests {
