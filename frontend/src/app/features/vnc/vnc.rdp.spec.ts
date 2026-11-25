@@ -98,7 +98,7 @@ describe('VncComponent Windows RDP viewer (VEZHA-26 R4v)', () => {
     opts.onOpen?.({ reconnect: false, attempt: 0 });
     fixture.detectChanges();
     vi.useFakeTimers();
-  });
+  }, 60_000); // the first TestBed compile of the file is slow on a loaded host
 
   afterEach(() => {
     vi.useRealTimers();
@@ -213,7 +213,9 @@ describe('VncComponent Windows RDP viewer (VEZHA-26 R4v)', () => {
 
     it('the ack timeout is shorter than the connect timeout, which is above the agent own 30 s', () => {
       expect(RDP_LOGIN_ACK_TIMEOUT_MS).toBeLessThan(RDP_CONNECT_TIMEOUT_MS);
-      expect(RDP_CONNECT_TIMEOUT_MS).toBeGreaterThan(30_000);
+      // 20 s host guard + 30 s agent connect timeout = 50 s, so the agent error wins; 75 s with margin
+      expect(RDP_CONNECT_TIMEOUT_MS).toBeGreaterThanOrEqual(50_000);
+      expect(RDP_CONNECT_TIMEOUT_MS).toBe(75_000);
     });
 
     it('destroying the viewer clears the login deadlines', () => {

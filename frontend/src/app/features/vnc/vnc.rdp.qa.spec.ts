@@ -11,9 +11,9 @@ import en from '../../../../public/assets/i18n/en.json';
 
 /**
  * VEZHA-26 R4v independent QA (run8-r4v-qa): extra cases for mutants the author's spec
- * does not kill, plus the display-text gaps found in review. The `it.fails` cases pin a
- * KNOWN GAP of the implementation: when the dev fixes the gap they start passing and
- * vitest then reports them red, which is the cue to flip them to plain `it`.
+ * does not kill, plus the display-text gaps found in review. The former `it.fails` cases pinned a
+ * gap of the implementation; the gaps are fixed and they are now plain `it`s (they were
+ * flipped when the fix landed).
  */
 describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
   let fixture: ComponentFixture<VncComponent>;
@@ -74,7 +74,7 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
     opts.onOpen?.({ reconnect: false, attempt: 0 });
     fixture.detectChanges();
     vi.useFakeTimers();
-  });
+  }, 60_000);
 
   afterEach(() => {
     vi.useRealTimers();
@@ -116,24 +116,24 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(errText()).toBe('Access denied');
     });
 
-    // KNOWN GAP (finding F1): only C0 + DEL are removed. These are not markup (text
+    // FIXED (finding F1): C0, DEL, C1, separators, bidi and zero-width are removed. These are not markup (text
     // interpolation is safe) but they let the agent reorder / hide displayed text.
-    it.fails('C1 control characters are dropped', () => {
+    it('C1 control characters are dropped', () => {
       login();
       deliver(status({ type: 'rdp_error', message: 'a\u0085b\u009bc' }));
       expect(errText()).not.toMatch(/[\u0080-\u009f]/);
     });
-    it.fails('line and paragraph separators U+2028 / U+2029 are dropped', () => {
+    it('line and paragraph separators U+2028 / U+2029 are dropped', () => {
       login();
       deliver(status({ type: 'rdp_error', message: 'a\u2028b\u2029c' }));
       expect(errText()).not.toMatch(/[\u2028\u2029]/);
     });
-    it.fails('bidi overrides and isolates (U+202A-202E, U+2066-2069) are dropped', () => {
+    it('bidi overrides and isolates (U+202A-202E, U+2066-2069) are dropped', () => {
       login();
       deliver(status({ type: 'rdp_error', message: 'Logon failure \u202eexe.txt\u202c \u2066x\u2069' }));
       expect(errText()).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/);
     });
-    it.fails('zero-width characters (U+200B-200F, U+2060, U+FEFF) are dropped', () => {
+    it('zero-width characters (U+200B-200F, U+2060, U+FEFF) are dropped', () => {
       login();
       deliver(status({ type: 'rdp_error', message: 'pa\u200bss\u200dwo\u2060rd\ufeff' }));
       expect(errText()).not.toMatch(/[\u200b-\u200f\u2060\ufeff]/);
@@ -179,7 +179,7 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(comp.rdpProblem()).toBe('no_ack');
     });
 
-    it('each deadline fires at its own time: ack at 15 s, connect at 45 s (not swapped)', () => {
+    it('each deadline fires at its own time: ack at 15 s, connect at 75 s (not swapped)', () => {
       login();
       deliver(status({ type: 'rdp_connecting' }));
       vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS + 1);
@@ -230,9 +230,9 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(comp.rdpProblem()).toBe('no_ack');
     });
 
-    // KNOWN GAP (finding F4, low): after a no_ack the agent may still answer late; the
+    // FIXED (finding F4): after a no_ack the agent may still answer late; the
     // late rdp_connecting puts the view back to "connecting" with no deadline armed.
-    it.fails('a late rdp_connecting after a no_ack re-arms a connect deadline', () => {
+    it('a late rdp_connecting after a no_ack re-arms a connect deadline', () => {
       login();
       vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS);
       expect(comp.rdpProblem()).toBe('no_ack');
@@ -274,9 +274,9 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(comp.rdpProblem()).toBe('no_ack');
     });
 
-    // KNOWN GAP (finding F5, low, pre-existing code path): `JSON.parse('null')` parses, then
+    // FIXED (finding F5): `JSON.parse('null')` parses, then
     // `status.type` throws inside the socket handler.
-    it.fails('a status frame whose JSON is null is ignored without throwing', () => {
+    it('a status frame whose JSON is null is ignored without throwing', () => {
       login();
       expect(() => deliver(tagged(0x03, 'null'))).not.toThrow();
     });

@@ -53,10 +53,15 @@ export const VNC_CLIENT_KEEPALIVE_MS = 20_000;
 export const RDP_LOGIN_ACK_TIMEOUT_MS = 15_000;
 
 /**
- * VEZHA-26 R4v: upper bound from the login to the first desktop. The agent's own
- * connect timeout is 30 s; this stays above it so the agent's message wins.
+ * VEZHA-26 R4v: upper bound from the login to the first desktop. It must stay above
+ * everything the agent can spend before it reports its own error, so the agent's message
+ * (not this generic timeout) is what the user sees. The agent's budget (agent/src/vnc/
+ * rdp.rs `run`, rdp_host.rs `HostGuard::acquire_blocking`): up to 20 s for the host
+ * guard (40 polls of a 250 ms connect timeout plus a 250 ms sleep), then its own 30 s
+ * connect timeout = 50 s, plus 25 s margin for the `sc start TermService` / `reg`
+ * subprocesses and scheduling = 75 s.
  */
-export const RDP_CONNECT_TIMEOUT_MS = 45_000;
+export const RDP_CONNECT_TIMEOUT_MS = 75_000;
 
 /** Longest agent error text shown (agent messages embed library error text). */
 const MAX_AGENT_TEXT = 300;
@@ -85,8 +90,13 @@ export type RdpProblem = 'none' | 'legacy' | 'no_ack' | 'timeout';
  */
 function agentText(value: unknown): string {
   if (typeof value !== 'string') return '';
-  // eslint-disable-next-line no-control-regex
-  const clean = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  const clean = value
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u{0}-\u{1f}\u{7f}-\u{9f}\u{2028}\u{2029}]+/gu, ' ')
+    // invisible formatting that reorders or hides text: zero-width (U+200B-200F, U+2060,
+    // U+FEFF) and bidi overrides, embeddings and isolates (U+202A-202E, U+2066-2069)
+    .replace(/[\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}]/gu, '')
+    .trim();
   return clean.length > MAX_AGENT_TEXT ? `${clean.slice(0, MAX_AGENT_TEXT)}...` : clean;
 }
 
@@ -453,6 +463,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     } catch {
       return;
     }
+    // `null`, a number or an array parses but is not a status: not an ack either
+    if (status === null || typeof status !== 'object' || Array.isArray(status)) return;
     // Any bridge status is the login acknowledgement: the agent is new enough.
     if (this.ackTimer) {
       clearTimeout(this.ackTimer);
@@ -462,6 +474,14 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
       case 'rdp_connecting':
         this.rdpProblem.set('none');
         this.rdpState.set('connecting');
+        // A late answer after a `no_ack` finds both deadlines gone: arm the connect one again,
+        // so the view cannot stay on "connecting" for ever.
+        if (!this.connectTimer) {
+          this.connectTimer = setTimeout(() => {
+            this.connectTimer = null;
+            this.failLogin('timeout');
+          }, RDP_CONNECT_TIMEOUT_MS);
+        }
         break;
       case 'rdp_connected':
         this.clearLoginTimers();

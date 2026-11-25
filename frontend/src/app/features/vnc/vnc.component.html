@@ -54,7 +54,7 @@
           <h3>{{ 'vnc.loginTitle' | translate }}</h3>
           <p class="rdp-hint">{{ 'vnc.loginHint' | translate }}</p>
           @if (reloginNeeded()) {
-            <p class="rdp-hint" role="status" data-testid="rdp-relogin">{{ 'vnc.reloginNeeded' | translate }}</p>
+            <p class="rdp-hint" role="status" aria-live="polite" data-testid="rdp-relogin">{{ 'vnc.reloginNeeded' | translate }}</p>
           }
           @if (rdpProblem() === 'no_ack') {
             <div class="rdp-error" role="alert" data-testid="rdp-no-ack">{{ 'vnc.noLoginAck' | translate }}</div>
