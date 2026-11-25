@@ -27,6 +27,20 @@
 //!
 //! The password arrives in `rdp_login`, is used for the NLA handshake and
 //! dropped; it is never logged or stored.
+//!
+//! # Off-Windows tests (VEZHA-26 R1)
+//!
+//! Nothing in this file is a Windows API: the loopback client, the parsers and
+//! the wire encoders are portable, and the only Windows part (the registry and
+//! service handling of the host's RDP setting) is behind a seam in
+//! `rdp_host.rs`. `vnc/mod.rs` therefore compiles this module for
+//! `cfg(any(windows, test))`: release builds are unchanged, and the unit tests
+//! run on Linux in `scripts/ci/agent-tests.sh` as well as on Windows. The wire
+//! format is pinned by golden fixtures in `agent/tests/fixtures/rdp_inband/`.
+
+// Off Windows this module exists for the tests only (the production entry
+// point `run` is cfg(windows)).
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -91,7 +105,13 @@ pub fn parse_login(data: &[u8]) -> Option<Login> {
         .map(str::to_owned);
     let dim = |k: &str, default: u64| v.get(k).and_then(|x| x.as_u64()).unwrap_or(default);
     let (width, height) = clamp_size(dim("width", 1280), dim("height", 720));
-    Some(Login { username, password, domain, width, height })
+    Some(Login {
+        username,
+        password,
+        domain,
+        width,
+        height,
+    })
 }
 
 fn clamp_size(w: u64, h: u64) -> (u16, u16) {
@@ -138,9 +158,56 @@ impl Out {
         v
     }
 
-    async fn status(&self, json: serde_json::Value) {
-        let _ = self.send(Self::status_bytes(json)).await;
+    /// Send a status frame built by one of the `build_*` functions below.
+    async fn status(&self, frame: Vec<u8>) {
+        let _ = self.send(frame).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// The status frames, built in one place (VEZHA-26 R1 QA-fix): the session and the
+// tests (golden fixtures) both use these, so a changed message or a swapped field
+// shows up against the fixtures. Each is `[TAG_STATUS] + JSON`.
+// ---------------------------------------------------------------------------
+
+/// What the viewer is told when the RDP read ends.
+const MSG_CONNECTION_CLOSED: &str = "Remote Desktop connection closed";
+
+fn build_connecting() -> Vec<u8> {
+    Out::status_bytes(serde_json::json!({ "type": "rdp_connecting" }))
+}
+
+fn build_connected(image: &DecodedImage) -> Vec<u8> {
+    Out::status_bytes(serde_json::json!({
+        "type": "rdp_connected",
+        "width": image.width(),
+        "height": image.height(),
+    }))
+}
+
+fn build_error(message: &str) -> Vec<u8> {
+    Out::status_bytes(serde_json::json!({ "type": "rdp_error", "message": message }))
+}
+
+fn build_connection_closed() -> Vec<u8> {
+    build_error(MSG_CONNECTION_CLOSED)
+}
+
+fn build_protocol_error(e: &dyn std::fmt::Display) -> Vec<u8> {
+    build_error(&format!("RDP protocol error: {e}"))
+}
+
+fn build_mic_open(rate: u32, channels: u16, packet_size: usize) -> Vec<u8> {
+    Out::status_bytes(serde_json::json!({
+        "type": "mic_open",
+        "rate": rate,
+        "channels": channels,
+        "packet_size": packet_size,
+    }))
+}
+
+fn build_mic_close() -> Vec<u8> {
+    Out::status_bytes(serde_json::json!({ "type": "mic_close" }))
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +230,16 @@ fn pcm_formats() -> Vec<AudioFormat> {
         .collect()
 }
 
+/// `[0x02] + u32le rate + u8 channels + PCM s16le`: one desktop-audio packet.
+fn audio_packet(rate: u32, channels: u16, pcm: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(pcm.len() + 6);
+    v.push(TAG_AUDIO);
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.push(channels as u8);
+    v.extend_from_slice(pcm);
+    v
+}
+
 #[derive(Debug)]
 struct SoundOut {
     formats: Vec<AudioFormat>,
@@ -180,12 +257,11 @@ impl RdpsndClientHandler for SoundOut {
         &self.formats
     }
     fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
-        let mut v = Vec::with_capacity(data.len() + 6);
-        v.push(TAG_AUDIO);
-        v.extend_from_slice(&format.n_samples_per_sec.to_le_bytes());
-        v.push(format.n_channels as u8);
-        v.extend_from_slice(&data);
-        self.out.try_send(v);
+        self.out.try_send(audio_packet(
+            format.n_samples_per_sec,
+            format.n_channels,
+            &data,
+        ));
     }
     fn set_volume(&mut self, _volume: VolumePdu) {}
     fn set_pitch(&mut self, _pitch: PitchPdu) {}
@@ -242,12 +318,11 @@ impl RdpeaiCaptureHandler for MicIn {
             st.packet_size = packet_size;
             st.pending.clear();
         }
-        self.out.try_send(Out::status_bytes(serde_json::json!({
-            "type": "mic_open",
-            "rate": capture_format.n_samples_per_sec,
-            "channels": capture_format.n_channels,
-            "packet_size": packet_size,
-        })));
+        self.out.try_send(build_mic_open(
+            capture_format.n_samples_per_sec,
+            capture_format.n_channels,
+            packet_size,
+        ));
         0
     }
     fn set_format(&mut self, _encode_format: &AudioFormat, _packet_size: usize) -> bool {
@@ -258,8 +333,7 @@ impl RdpeaiCaptureHandler for MicIn {
             st.sink = None;
             st.pending.clear();
         }
-        self.out
-            .try_send(Out::status_bytes(serde_json::json!({ "type": "mic_close" })));
+        self.out.try_send(build_mic_close());
     }
 }
 
@@ -291,9 +365,16 @@ fn build_config(login: &Login) -> Result<Config, String> {
         keyboard_functional_keys_count: 12,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
-        desktop_size: DesktopSize { width: login.width, height: login.height },
+        desktop_size: DesktopSize {
+            width: login.width,
+            height: login.height,
+        },
         desktop_scale_factor: 0,
-        bitmap: Some(BitmapConfig { color_depth: 32, lossy_compression: true, codecs }),
+        bitmap: Some(BitmapConfig {
+            color_depth: 32,
+            lossy_compression: true,
+            codecs,
+        }),
         client_build: 0,
         client_name: "vezha-agent".to_owned(),
         client_dir: String::new(),
@@ -343,7 +424,11 @@ async fn connect(
     let config = build_config(login)?;
 
     let mic_client = RdpeaiClient::new(
-        Box::new(MicIn { formats: pcm_formats(), state: mic, out: out.clone() }),
+        Box::new(MicIn {
+            formats: pcm_formats(),
+            state: mic,
+            out: out.clone(),
+        }),
         Box::new(move |_channel_id, messages| {
             let _ = cmd_tx.send(Cmd::Dvc(messages));
             Ok(())
@@ -404,6 +489,7 @@ async fn connect(
 // ---------------------------------------------------------------------------
 
 /// DOM `KeyboardEvent.code` → PS/2 set-1 scancode (what RDP carries).
+#[rustfmt::skip]
 fn scancode_for(code: &str) -> Option<Scancode> {
     let (ext, sc): (bool, u8) = match code {
         "Escape" => (false, 0x01),
@@ -526,7 +612,11 @@ impl InputState {
                 let key = v.get("key").and_then(|k| k.as_str()).unwrap_or("");
                 let down = ty == "keydown";
                 if let Some(sc) = scancode_for(code) {
-                    vec![if down { Operation::KeyPressed(sc) } else { Operation::KeyReleased(sc) }]
+                    vec![if down {
+                        Operation::KeyPressed(sc)
+                    } else {
+                        Operation::KeyReleased(sc)
+                    }]
                 } else if key.chars().count() == 1 {
                     let c = key.chars().next().unwrap_or(' ');
                     vec![if down {
@@ -575,16 +665,34 @@ impl InputState {
 // ---------------------------------------------------------------------------
 
 fn encode_jpeg(image: &DecodedImage, quality: u8, rgb: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let (w, h) = (u32::from(image.width()), u32::from(image.height()));
+    encode_rgba_frame(
+        image.data(),
+        u32::from(image.width()),
+        u32::from(image.height()),
+        quality,
+        rgb,
+    )
+}
+
+/// `[TAG_FRAME] + JPEG` of `w` x `h` pixels given as RGBA bytes (R, G, B, A per pixel: the byte
+/// order of `PixelFormat::RgbA32`, which is what the session decodes into). The seam of
+/// [`encode_jpeg`] that the colour-order test drives with raw bytes.
+fn encode_rgba_frame(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    quality: u8,
+    rgb: &mut Vec<u8>,
+) -> Option<Vec<u8>> {
     rgb.clear();
-    rgb.reserve(image.data().len() / 4 * 3);
-    for px in image.data().chunks_exact(4) {
+    rgb.reserve(rgba.len() / 4 * 3);
+    for px in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[..3]);
     }
     let mut buf = Cursor::new(vec![TAG_FRAME]);
     buf.set_position(1);
     JpegEncoder::new_with_quality(&mut buf, quality)
-        .encode(rgb, w, h, ColorType::Rgb8.into())
+        .encode(rgb, w, h, ColorType::Rgb8)
         .ok()?;
     Some(buf.into_inner())
 }
@@ -592,6 +700,7 @@ fn encode_jpeg(image: &DecodedImage, quality: u8, rgb: &mut Vec<u8>) -> Option<V
 /// Run one RDP bridge session until the viewer leaves, `cancel` fires or
 /// the RDP connection drops. Reports problems to the viewer as status
 /// messages; never returns an error to the caller.
+#[cfg(windows)]
 pub async fn run(
     sid: String,
     tx: mpsc::Sender<AgentToServer>,
@@ -599,17 +708,49 @@ pub async fn run(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
-    let out = Out { tx, sid: sid.clone() };
-    out.status(serde_json::json!({ "type": "rdp_connecting" })).await;
-
     // Make sure the host's RDP service is on (and put it back afterwards).
-    let host = super::rdp_host::HostGuard::acquire().await;
+    run_with_host(
+        super::rdp_host::HostGuard::acquire(),
+        sid,
+        tx,
+        login,
+        quality,
+        fps,
+        cancel,
+        input_rx,
+    )
+    .await
+}
+
+/// [`run`] with the host guard supplied as a future, so the session logic runs
+/// against any host (the tests use a fake one). The guard is awaited after the
+/// `rdp_connecting` status, as it always was, and dropped when the session ends.
+#[allow(clippy::too_many_arguments)]
+async fn run_with_host<H>(
+    acquire_host: H,
+    sid: String,
+    tx: mpsc::Sender<AgentToServer>,
+    login: Login,
+    quality: u8,
+    fps: u32,
+    cancel: CancellationToken,
+    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) where
+    H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
+{
+    let out = Out {
+        tx,
+        sid: sid.clone(),
+    };
+    out.status(build_connecting()).await;
+
+    let host = acquire_host.await;
     let port = match &host {
         Ok(g) => g.port(),
         Err(e) => {
-            out.status(serde_json::json!({ "type": "rdp_error", "message": e })).await;
+            out.status(build_error(e)).await;
             return;
         }
     };
@@ -634,14 +775,17 @@ pub async fn run(
         Ok(c) => c,
         Err(message) => {
             tracing::warn!("RDP bridge {}: {}", sid, message);
-            out.status(serde_json::json!({ "type": "rdp_error", "message": message })).await;
+            out.status(build_error(&message)).await;
             return;
         }
     };
 
     let (mut reader, mut writer) = split_tokio_framed(framed);
-    let mut image =
-        DecodedImage::new(PixelFormat::RgbA32, result.desktop_size.width, result.desktop_size.height);
+    let mut image = DecodedImage::new(
+        PixelFormat::RgbA32,
+        result.desktop_size.width,
+        result.desktop_size.height,
+    );
     let activation_factory = result.activation_factory;
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -655,13 +799,13 @@ pub async fn run(
     }
     .build();
 
-    out.status(serde_json::json!({
-        "type": "rdp_connected",
-        "width": image.width(),
-        "height": image.height(),
-    }))
-    .await;
-    tracing::info!("RDP bridge {} connected ({}x{})", sid, image.width(), image.height());
+    out.status(build_connected(&image)).await;
+    tracing::info!(
+        "RDP bridge {} connected ({}x{})",
+        sid,
+        image.width(),
+        image.height()
+    );
 
     let mut input = InputState {
         db: Database::new(),
@@ -691,18 +835,14 @@ pub async fn run(
                     Ok(f) => f,
                     Err(e) => {
                         tracing::info!("RDP bridge {} read ended: {}", sid, e);
-                        out.status(serde_json::json!({
-                            "type": "rdp_error", "message": "Remote Desktop connection closed"
-                        })).await;
+                        out.status(build_connection_closed()).await;
                         break 'session;
                     }
                 };
                 match stage.process(&mut image, action, &payload, None) {
                     Ok(o) => o,
                     Err(e) => {
-                        out.status(serde_json::json!({
-                            "type": "rdp_error", "message": format!("RDP protocol error: {e}")
-                        })).await;
+                        out.status(build_protocol_error(&e)).await;
                         break 'session;
                     }
                 }
@@ -763,11 +903,18 @@ pub async fn run(
                     let mut act = activation_factory.create();
                     let mut buf = WriteBuf::new();
                     loop {
-                        let written = match single_sequence_step_read(&mut reader, &mut act, &mut buf).await {
+                        let written = match single_sequence_step_read(
+                            &mut reader,
+                            &mut act,
+                            &mut buf,
+                        )
+                        .await
+                        {
                             Ok(w) => w,
                             Err(_) => break 'session,
                         };
-                        if written.size().is_some() && writer.write_all(buf.filled()).await.is_err() {
+                        if written.size().is_some() && writer.write_all(buf.filled()).await.is_err()
+                        {
                             break 'session;
                         }
                         if let ConnectionActivationState::Finalized {
@@ -778,7 +925,11 @@ pub async fn run(
                             ..
                         } = act.connection_activation_state()
                         {
-                            image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+                            image = DecodedImage::new(
+                                PixelFormat::RgbA32,
+                                desktop_size.width,
+                                desktop_size.height,
+                            );
                             input.width = desktop_size.width;
                             input.height = desktop_size.height;
                             stage.set_fastpath_processor(
@@ -834,14 +985,24 @@ mod tests {
     #[test]
     fn maps_dom_codes_to_scancodes() {
         assert_eq!(scancode_for("KeyA"), Some(Scancode::from_u8(false, 0x1E)));
-        assert_eq!(scancode_for("ArrowLeft"), Some(Scancode::from_u8(true, 0x4B)));
-        assert_eq!(scancode_for("NumpadEnter"), Some(Scancode::from_u8(true, 0x1C)));
+        assert_eq!(
+            scancode_for("ArrowLeft"),
+            Some(Scancode::from_u8(true, 0x4B))
+        );
+        assert_eq!(
+            scancode_for("NumpadEnter"),
+            Some(Scancode::from_u8(true, 0x1C))
+        );
         assert_eq!(scancode_for("Nope"), None);
     }
 
     #[test]
     fn input_state_translates_viewer_events() {
-        let mut st = InputState { db: Database::new(), width: 100, height: 50 };
+        let mut st = InputState {
+            db: Database::new(),
+            width: 100,
+            height: 50,
+        };
         // coordinates are clamped to the desktop
         match st.handle(br#"{"type":"mousemove","x":5000,"y":-3}"#) {
             InputAction::Events(ev) => assert_eq!(ev.len(), 1),
@@ -878,3 +1039,1408 @@ mod tests {
         assert_eq!(st.pending.len(), 3);
     }
 }
+
+/// Golden fixtures and session tests (VEZHA-26 R1). They run on every platform.
+///
+/// Fixture format (`agent/tests/fixtures/rdp_inband/`, shared with the viewer's tests):
+/// * `status_*.json`: the JSON of a `[0x03]` status frame (the tag is implied; key order is not part
+///   of the contract, so tests compare parsed values);
+/// * `*.hex`: exact bytes as hex, whitespace-separated, `#` starts a comment line;
+/// * `login_*.json`, `input_*.json`: the viewer's text messages, byte for byte as the SPA sends them.
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::vnc::rdp_host::{HostGuard, HostOps, HostState, System, WindowsHost};
+    use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+    use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/rdp_inband/",
+                $name
+            ))
+        };
+    }
+
+    /// The bytes of a `.hex` fixture.
+    fn hex(text: &str) -> Vec<u8> {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split_whitespace())
+            .map(|b| u8::from_str_radix(b, 16).expect("hex byte"))
+            .collect()
+    }
+
+    /// A `[0x03] + JSON` status frame → its JSON value.
+    fn status_json(frame: &[u8]) -> serde_json::Value {
+        assert_eq!(frame[0], TAG_STATUS, "not a status frame: {frame:?}");
+        serde_json::from_slice(&frame[1..]).expect("status JSON")
+    }
+
+    fn json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).expect("fixture JSON")
+    }
+
+    // ----- tags and envelopes ------------------------------------------------
+
+    #[test]
+    fn the_tag_bytes_are_pinned_and_never_collide_with_a_legacy_raw_jpeg() {
+        assert_eq!((TAG_FRAME, TAG_AUDIO, TAG_STATUS), (0x01, 0x02, 0x03));
+        let legacy = hex(fixture!("legacy_raw_jpeg_prefix.hex"));
+        assert_eq!(legacy[0], 0xFF);
+        for tag in [TAG_FRAME, TAG_AUDIO, TAG_STATUS] {
+            assert_ne!(
+                tag, legacy[0],
+                "a tag must never look like a legacy raw frame"
+            );
+        }
+    }
+
+    #[test]
+    fn the_legacy_capture_encoder_still_starts_a_frame_with_0xff() {
+        // vnc/capture.rs sends the bare encoder output; this is the premise of the viewer's
+        // "first byte 0xFF = legacy raw JPEG" detection.
+        let mut buf = Cursor::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut buf, 60)
+            .encode(&[0u8; 16 * 16 * 3], 16, 16, ColorType::Rgb8)
+            .expect("encode");
+        let bytes = buf.into_inner();
+        assert_eq!(
+            &bytes[..3],
+            &hex(fixture!("legacy_raw_jpeg_prefix.hex"))[..]
+        );
+    }
+
+    #[test]
+    fn a_frame_is_the_frame_tag_then_a_jpeg_of_the_desktop_size() {
+        use image::codecs::jpeg::JpegDecoder;
+        use image::ImageDecoder;
+        let image = DecodedImage::new(PixelFormat::RgbA32, 64, 48);
+        let mut rgb = Vec::new();
+        let frame = encode_jpeg(&image, 70, &mut rgb).expect("jpeg");
+        let prefix = hex(fixture!("frame_envelope_prefix.hex"));
+        assert_eq!(&frame[..prefix.len()], &prefix[..]);
+        assert_eq!(
+            &frame[frame.len() - 2..],
+            &[0xFF, 0xD9],
+            "JPEG end-of-image"
+        );
+        let decoder = JpegDecoder::new(&frame[1..]).expect("decodable JPEG after the tag");
+        assert_eq!(decoder.dimensions(), (64, 48));
+
+        // The scratch buffer is reused: a different size gives that size.
+        let wide = DecodedImage::new(PixelFormat::RgbA32, 100, 30);
+        let frame = encode_jpeg(&wide, 70, &mut rgb).expect("jpeg");
+        let decoder = JpegDecoder::new(&frame[1..]).expect("decodable");
+        assert_eq!(decoder.dimensions(), (100, 30));
+    }
+
+    #[test]
+    fn audio_packets_match_the_golden_bytes() {
+        let pcm = [0x00, 0x00, 0x00, 0x01, 0xff, 0x7f, 0x00, 0x80];
+        assert_eq!(
+            audio_packet(44_100, 2, &pcm),
+            hex(fixture!("audio_44100_stereo.hex"))
+        );
+        assert_eq!(
+            audio_packet(48_000, 1, &[0x01, 0x00, 0xff, 0xff]),
+            hex(fixture!("audio_48000_mono.hex"))
+        );
+        let header_only = audio_packet(44_100, 2, &[]);
+        assert_eq!(header_only, hex(fixture!("audio_header_only.hex")));
+        assert_eq!(
+            header_only.len(),
+            6,
+            "the viewer ignores packets of 6 bytes or fewer"
+        );
+    }
+
+    #[test]
+    fn status_frames_match_the_golden_json() {
+        // The frames are built by the production functions the session sends them with
+        // (VEZHA-26 R1 QA-fix): the fixtures are the oracle, not a constant in the test.
+        let desktop = DecodedImage::new(PixelFormat::RgbA32, 1280, 720);
+        let cases: [(&str, Vec<u8>); 5] = [
+            (fixture!("status_rdp_connecting.json"), build_connecting()),
+            (
+                fixture!("status_rdp_connected.json"),
+                build_connected(&desktop),
+            ),
+            (fixture!("status_rdp_error.json"), build_connection_closed()),
+            (
+                fixture!("status_mic_open.json"),
+                build_mic_open(44_100, 2, 3200),
+            ),
+            (fixture!("status_mic_close.json"), build_mic_close()),
+        ];
+        for (golden, frame) in cases {
+            assert_eq!(frame[0], 0x03);
+            assert_eq!(
+                status_json(&frame),
+                json(golden),
+                "built: {}",
+                String::from_utf8_lossy(&frame)
+            );
+        }
+    }
+
+    #[test]
+    fn the_connected_status_carries_the_width_then_the_height_of_the_desktop() {
+        // A non-square desktop whose sides differ from every default: a swap shows.
+        let tall = DecodedImage::new(PixelFormat::RgbA32, 800, 1200);
+        assert_eq!(
+            status_json(&build_connected(&tall)),
+            serde_json::json!({ "type": "rdp_connected", "width": 800, "height": 1200 })
+        );
+    }
+
+    #[test]
+    fn error_statuses_carry_the_message_and_never_more() {
+        assert_eq!(
+            status_json(&build_error("Login failed: boom")),
+            serde_json::json!({ "type": "rdp_error", "message": "Login failed: boom" })
+        );
+        assert_eq!(
+            status_json(&build_protocol_error(&"bad pdu")),
+            serde_json::json!({ "type": "rdp_error", "message": "RDP protocol error: bad pdu" })
+        );
+        assert_eq!(
+            status_json(&build_connection_closed()),
+            serde_json::json!({ "type": "rdp_error", "message": "Remote Desktop connection closed" })
+        );
+    }
+
+    #[test]
+    fn the_wire_envelope_of_a_status_is_a_frame_action_vnc_data() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let out = Out {
+            tx,
+            sid: "sess-1".to_owned(),
+        };
+        out.try_send(Out::status_bytes(
+            serde_json::json!({ "type": "mic_close" }),
+        ));
+        let msg = rx.try_recv().expect("message");
+        match msg.payload {
+            Some(agent_to_server::Payload::VncData(d)) => {
+                assert_eq!(d.session_id, "sess-1");
+                assert_eq!(d.action, i32::from(VncAction::Frame));
+                assert_eq!(
+                    status_json(&d.data),
+                    json(fixture!("status_mic_close.json"))
+                );
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    // ----- viewer -> agent: login --------------------------------------------
+
+    fn login(text: &str) -> Option<Login> {
+        parse_login(text.trim_end().as_bytes())
+    }
+
+    #[test]
+    fn rdp_login_fixtures_parse() {
+        let l = login(fixture!("login_full.json")).expect("login");
+        assert_eq!(l.username, "Administrator");
+        assert_eq!(l.password, "S3cr3t-planted p@ss");
+        assert_eq!(l.domain.as_deref(), Some("CORP"));
+        assert_eq!((l.width, l.height), (1366, 768));
+
+        // The SPA sends the size of its page: odd numbers are rounded down to even.
+        let l = login(fixture!("login_viewer.json")).expect("login");
+        assert_eq!(
+            (l.username.as_str(), l.password.as_str()),
+            ("alice", "hunter2")
+        );
+        assert!(l.domain.is_none());
+        assert_eq!((l.width, l.height), (1240, 700));
+
+        // Only username and password are required; an empty password is accepted, the size defaults.
+        let l = login(fixture!("login_minimal.json")).expect("login");
+        assert_eq!((l.username.as_str(), l.password.as_str()), ("bob", ""));
+        assert_eq!((l.width, l.height), (1280, 720));
+
+        // Trimmed username, blank domain dropped, size clamped to 640..4096 x 480..4096.
+        let l = login(fixture!("login_clamped.json")).expect("login");
+        assert_eq!(l.username, "admin");
+        assert_eq!(l.password, "p w", "the password is never trimmed");
+        assert!(l.domain.is_none());
+        assert_eq!((l.width, l.height), (4096, 480));
+    }
+
+    #[test]
+    fn malformed_rdp_logins_are_refused() {
+        assert!(login(fixture!("login_missing_password.json")).is_none());
+        assert!(login(fixture!("login_empty_username.json")).is_none());
+        assert!(login(fixture!("login_password_number.json")).is_none());
+        // Not JSON, truncated JSON, binary, empty, a JSON array and a bare string.
+        let bad_inputs: [&[u8]; 6] = [
+            b"",
+            b"{",
+            br#"{"type":"rdp_login","username":"a""#,
+            &[0x02, 1, 2, 3],
+            b"[]",
+            br#""rdp_login""#,
+        ];
+        for bad in bad_inputs {
+            assert!(parse_login(bad).is_none(), "{bad:?}");
+        }
+        // The type must be exactly rdp_login.
+        assert!(parse_login(br#"{"type":"RDP_LOGIN","username":"a","password":"b"}"#).is_none());
+        assert!(parse_login(br#"{"username":"a","password":"b"}"#).is_none());
+    }
+
+    #[test]
+    fn a_login_with_mistyped_size_falls_back_to_the_defaults() {
+        // "1280" (a string) and -720 are not u64: the default 1280x720 is used, not an error.
+        let l = login(fixture!("login_wrong_types.json")).expect("login");
+        assert_eq!((l.width, l.height), (1280, 720));
+    }
+
+    #[test]
+    fn an_oversized_login_is_parsed_without_a_length_cap() {
+        // PINS TODAY'S BEHAVIOUR: parse_login has no size or length limit of its own (the relay and
+        // the transport bound a frame); a 1 MiB password is kept whole. If a cap is added, this test
+        // is the one to change.
+        let big = "x".repeat(1 << 20);
+        let text = format!(r#"{{"type":"rdp_login","username":"u","password":"{big}"}}"#);
+        let l = parse_login(text.as_bytes()).expect("login");
+        assert_eq!(l.password.len(), 1 << 20);
+    }
+
+    #[test]
+    fn size_clamp_table() {
+        for (w, h, want) in [
+            (0, 0, (640, 480)),
+            (639, 479, (640, 480)),
+            (641, 481, (640, 480)),
+            (1281, 721, (1280, 720)),
+            (4095, 4095, (4094, 4094)),
+            (4096, 4096, (4096, 4096)),
+            (u64::MAX, u64::MAX, (4096, 4096)),
+        ] {
+            assert_eq!(clamp_size(w, h), want, "{w}x{h}");
+        }
+    }
+
+    // ----- viewer -> agent: input --------------------------------------------
+
+    fn state() -> InputState {
+        InputState {
+            db: Database::new(),
+            width: 100,
+            height: 50,
+        }
+    }
+
+    fn events(a: InputAction) -> Vec<FastPathInputEvent> {
+        match a {
+            InputAction::Events(ev) => ev,
+            InputAction::Resize(..) => panic!("resize, not events"),
+            InputAction::Mic(_) => panic!("mic, not events"),
+            InputAction::None => panic!("no action, not events"),
+        }
+    }
+
+    fn feed(st: &mut InputState, text: &str) -> InputAction {
+        st.handle(text.trim_end().as_bytes())
+    }
+
+    #[test]
+    fn mouse_clicks_move_then_press_then_release() {
+        let mut st = state();
+        let down = events(feed(&mut st, fixture!("input_mousedown.json")));
+        assert_eq!(down.len(), 2, "a move to (10,20), then the press: {down:?}");
+        assert!(matches!(
+            down[0],
+            FastPathInputEvent::MouseEvent(MousePdu { flags, x_position: 10, y_position: 20, .. })
+                if flags == PointerFlags::MOVE
+        ));
+        assert!(matches!(
+            down[1],
+            FastPathInputEvent::MouseEvent(MousePdu { flags, .. })
+                if flags.contains(PointerFlags::DOWN) && flags.contains(PointerFlags::LEFT_BUTTON)
+        ));
+        let up = events(feed(&mut st, fixture!("input_mouseup.json")));
+        assert_eq!(up.len(), 1, "same position, so only the release: {up:?}");
+        assert!(matches!(
+            up[0],
+            FastPathInputEvent::MouseEvent(MousePdu { flags, .. })
+                if flags == PointerFlags::LEFT_BUTTON
+        ));
+    }
+
+    #[test]
+    fn mouse_coordinates_are_clamped_to_the_desktop() {
+        let mut st = state();
+        let _ = st.handle(br#"{"type":"mousemove","x":5000,"y":-3}"#);
+        let p = st.db.mouse_position();
+        assert_eq!((p.x, p.y), (99, 0));
+        let _ = st.handle(br#"{"type":"mousemove","x":-5,"y":900}"#);
+        let p = st.db.mouse_position();
+        assert_eq!((p.x, p.y), (0, 49));
+        // A message without coordinates means (0, 0).
+        let _ = st.handle(br#"{"type":"mousemove"}"#);
+        let p = st.db.mouse_position();
+        assert_eq!((p.x, p.y), (0, 0));
+    }
+
+    #[test]
+    fn an_unknown_mouse_button_only_moves() {
+        let mut st = state();
+        let ev = events(st.handle(br#"{"type":"mousedown","x":3,"y":4,"button":9}"#));
+        assert_eq!(ev.len(), 1, "{ev:?}");
+    }
+
+    #[test]
+    fn the_wheel_is_inverted_for_rdp() {
+        let mut st = state();
+        let ev = events(feed(&mut st, fixture!("input_wheel_down.json")));
+        // the move to (10,20), then the vertical wheel: the browser's +deltaY (down) is -120 in RDP
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(matches!(
+            ev[1],
+            FastPathInputEvent::MouseEvent(MousePdu {
+                flags,
+                number_of_wheel_rotation_units: -120,
+                ..
+            }) if flags == PointerFlags::VERTICAL_WHEEL
+        ));
+        let ev = events(st.handle(br#"{"type":"wheel","x":10,"y":20,"dx":5,"dy":-1}"#));
+        assert_eq!(ev.len(), 2, "vertical up and horizontal right: {ev:?}");
+        assert!(matches!(
+            ev[0],
+            FastPathInputEvent::MouseEvent(MousePdu {
+                number_of_wheel_rotation_units: 120,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ev[1],
+            FastPathInputEvent::MouseEvent(MousePdu {
+                flags,
+                number_of_wheel_rotation_units: 120,
+                ..
+            }) if flags == PointerFlags::HORIZONTAL_WHEEL
+        ));
+    }
+
+    #[test]
+    fn keys_use_scancodes_first_and_unicode_for_the_rest() {
+        let mut st = state();
+        let a = Scancode::from_u8(false, 0x1E);
+        assert_eq!(
+            events(feed(&mut st, fixture!("input_keydown_a.json"))).len(),
+            1
+        );
+        assert!(st.db.is_key_pressed(a));
+        assert_eq!(
+            events(feed(&mut st, fixture!("input_keyup_a.json"))).len(),
+            1
+        );
+        assert!(!st.db.is_key_pressed(a));
+        // A keyup without a keydown sends nothing (the state machine drops it).
+        assert!(events(feed(&mut st, fixture!("input_keyup_a.json"))).is_empty());
+
+        // A single character with a code that has no scancode goes as a Unicode key.
+        assert_eq!(
+            events(feed(
+                &mut st,
+                fixture!("input_keydown_unmapped_unicode.json")
+            ))
+            .len(),
+            1
+        );
+        assert!(st.db.is_unicode_key_pressed('ж'));
+        // A mapped code wins over the character: Quote is a scancode, not "є".
+        let _ = feed(&mut st, fixture!("input_keydown_unicode.json"));
+        assert!(st.db.is_key_pressed(Scancode::from_u8(false, 0x28)));
+        assert!(!st.db.is_unicode_key_pressed('є'));
+        // A named key with no scancode and no single character is ignored.
+        assert!(matches!(
+            feed(&mut st, fixture!("input_keydown_named.json")),
+            InputAction::None
+        ));
+    }
+
+    #[test]
+    fn resize_is_clamped_and_small_sizes_are_ignored() {
+        let mut st = state();
+        assert!(matches!(
+            feed(&mut st, fixture!("input_resize.json")),
+            InputAction::Resize(1000, 700)
+        ));
+        assert!(matches!(
+            feed(&mut st, fixture!("input_resize_tiny.json")),
+            InputAction::None
+        ));
+        assert!(matches!(
+            st.handle(br#"{"type":"resize","width":200,"height":200}"#),
+            InputAction::Resize(640, 480)
+        ));
+        assert!(matches!(
+            st.handle(br#"{"type":"resize"}"#),
+            InputAction::None
+        ));
+    }
+
+    #[test]
+    fn ctrl_alt_del_is_ctrl_alt_end_down_and_up() {
+        let mut st = state();
+        let ev = events(feed(&mut st, fixture!("input_ctrl_alt_del.json")));
+        assert_eq!(ev.len(), 6, "{ev:?}");
+        // the order: Ctrl, Alt, End down; End, Alt, Ctrl up
+        let key = |i: usize| match &ev[i] {
+            FastPathInputEvent::KeyboardEvent(flags, code) => (flags.bits(), *code),
+            other => panic!("not a key: {other:?}"),
+        };
+        let (down_ctrl, down_alt, down_end) = (key(0), key(1), key(2));
+        assert_eq!((down_ctrl.1, down_alt.1, down_end.1), (0x1D, 0x38, 0x4F));
+        let (up_end, up_alt, up_ctrl) = (key(3), key(4), key(5));
+        assert_eq!((up_end.1, up_alt.1, up_ctrl.1), (0x4F, 0x38, 0x1D));
+        assert_ne!(down_end.0, up_end.0, "release flag differs from press");
+        assert_ne!(
+            down_end.0, down_alt.0,
+            "End is the extended key, Alt is not"
+        );
+        assert!(
+            !st.db.is_key_pressed(Scancode::from_u8(false, 0x1D)),
+            "nothing left pressed"
+        );
+    }
+
+    #[test]
+    fn the_microphone_frame_and_non_messages() {
+        let mut st = state();
+        let frame = hex(fixture!("mic_pcm.hex"));
+        assert!(
+            matches!(st.handle(&frame), InputAction::Mic(v) if v == vec![0x01, 0x00, 0xff, 0xff])
+        );
+        // Not JSON, an unknown type, an rdp_login that reached a running session: all ignored.
+        assert!(matches!(st.handle(b"\x00\x01garbage"), InputAction::None));
+        assert!(matches!(
+            st.handle(br#"{"type":"nope"}"#),
+            InputAction::None
+        ));
+        assert!(matches!(st.handle(br#"{"x":1}"#), InputAction::None));
+        assert!(matches!(
+            feed(&mut st, fixture!("login_viewer.json")),
+            InputAction::None
+        ));
+    }
+
+    // ----- audio ------------------------------------------------------------
+
+    #[test]
+    fn the_offered_audio_formats_are_pinned() {
+        let f = pcm_formats();
+        let got: Vec<(u32, u16, u32, u16, u16)> = f
+            .iter()
+            .map(|a| {
+                (
+                    a.n_samples_per_sec,
+                    a.n_channels,
+                    a.n_avg_bytes_per_sec,
+                    a.n_block_align,
+                    a.bits_per_sample,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (44_100, 2, 176_400, 4, 16),
+                (48_000, 2, 192_000, 4, 16),
+                (44_100, 1, 88_200, 2, 16)
+            ]
+        );
+        assert!(f
+            .iter()
+            .all(|a| a.format == WaveFormat::PCM && a.data.is_none()));
+    }
+
+    #[test]
+    fn desktop_audio_reaches_the_viewer_as_the_golden_packet() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let out = Out {
+            tx,
+            sid: "s".to_owned(),
+        };
+        let mut sound = SoundOut {
+            formats: pcm_formats(),
+            out,
+        };
+        let fmt = sound.get_formats()[0].clone();
+        let pcm = [0x00, 0x00, 0x00, 0x01, 0xff, 0x7f, 0x00, 0x80];
+        sound.wave(&fmt, 0, Cow::Borrowed(&pcm));
+        match rx.try_recv().expect("audio message").payload {
+            Some(agent_to_server::Payload::VncData(d)) => {
+                assert_eq!(d.data, hex(fixture!("audio_44100_stereo.hex")));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn microphone_open_and_close_announce_themselves_to_the_viewer() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let out = Out {
+            tx,
+            sid: "s".to_owned(),
+        };
+        let state = Arc::new(Mutex::new(MicState::default()));
+        let mut mic = MicIn {
+            formats: pcm_formats(),
+            state: state.clone(),
+            out,
+        };
+        let fmt = pcm_formats()[0].clone();
+        let sent = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let s = sent.clone();
+        let result = mic.open(
+            &fmt,
+            &fmt,
+            3200,
+            Box::new(move |p| s.lock().unwrap().push(p.len())),
+        );
+        assert_eq!(result, 0);
+        let data = |m: AgentToServer| match m.payload {
+            Some(agent_to_server::Payload::VncData(d)) => d.data,
+            other => panic!("unexpected payload: {other:?}"),
+        };
+        assert_eq!(
+            status_json(&data(rx.try_recv().expect("mic_open"))),
+            json(fixture!("status_mic_open.json"))
+        );
+
+        // Viewer PCM now flows to the sink in packets of the announced size.
+        state.lock().unwrap().push(&[0u8; 3200 * 2]);
+        assert_eq!(*sent.lock().unwrap(), vec![3200, 3200]);
+
+        mic.close();
+        assert_eq!(
+            status_json(&data(rx.try_recv().expect("mic_close"))),
+            json(fixture!("status_mic_close.json"))
+        );
+        // After close nothing reaches the (dropped) sink.
+        state.lock().unwrap().push(&[0u8; 3200]);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_stalled_microphone_uplink_drops_its_backlog() {
+        let got = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let g = got.clone();
+        let mut st = MicState {
+            sink: Some(Box::new(move |p| g.lock().unwrap().push(p.len()))),
+            packet_size: 8,
+            pending: Vec::new(),
+        };
+        // Exactly 16 packets' worth is delivered; one byte more than that is dropped whole.
+        st.push(&[0u8; 8 * 16]);
+        assert_eq!(got.lock().unwrap().len(), 16);
+        st.push(&[0u8; 8 * 16 + 1]);
+        assert_eq!(
+            got.lock().unwrap().len(),
+            16,
+            "the over-long backlog was cleared, not sent"
+        );
+        assert!(st.pending.is_empty());
+        // No sink, or no packet size yet (the server has not opened the channel): nothing is kept.
+        let mut closed = MicState::default();
+        closed.push(&[0u8; 64]);
+        assert!(closed.pending.is_empty());
+    }
+
+    // ----- the connection settings --------------------------------------------
+
+    #[test]
+    fn the_rdp_config_is_the_secure_loopback_client() {
+        let l = login(fixture!("login_full.json")).expect("login");
+        let c = build_config(&l).expect("config");
+        assert!(c.enable_tls && c.enable_credssp, "TLS and NLA/CredSSP");
+        assert!(!c.enable_standard_rdp_security, "no legacy RDP security");
+        assert!(!c.autologon);
+        assert_eq!(c.domain.as_deref(), Some("CORP"));
+        assert_eq!((c.desktop_size.width, c.desktop_size.height), (1366, 768));
+        assert_eq!(c.client_name, "vezha-agent");
+        assert!(c.enable_audio_playback && c.enable_audio_capture);
+        assert!(
+            c.pointer_software_rendering,
+            "the cursor is composited into the frame"
+        );
+        match &c.credentials {
+            Credentials::UsernamePassword { username, password } => {
+                assert_eq!(
+                    (username.as_str(), password.as_str()),
+                    ("Administrator", "S3cr3t-planted p@ss")
+                );
+            }
+            _ => panic!("expected username and password"),
+        }
+    }
+
+    // ----- the session: error reporting and cancellation, over a real loopback socket -------
+
+    /// A fake host whose Remote Desktop is on and "listening" on `port`; records the flip.
+    struct TestHost {
+        port: u16,
+        deny: Mutex<u32>,
+        /// Every value written to `fDenyTSConnections`, in order.
+        sets: Mutex<Vec<u32>>,
+    }
+
+    impl HostOps for TestHost {
+        fn read_dword(&self, _key: &str, name: &str) -> Option<u32> {
+            match name {
+                "PortNumber" => Some(u32::from(self.port)),
+                "fDenyTSConnections" => Some(*self.deny.lock().unwrap()),
+                _ => None,
+            }
+        }
+        fn set_deny_ts_connections(&self, value: u32) -> Result<(), String> {
+            *self.deny.lock().unwrap() = value;
+            self.sets.lock().unwrap().push(value);
+            Ok(())
+        }
+        fn start_term_service(&self) {}
+        fn wait_listening(&self, _port: u16) -> bool {
+            true
+        }
+        fn rdp_auto_enable(&self) -> bool {
+            true
+        }
+    }
+
+    struct Session {
+        host: Arc<TestHost>,
+        rx: mpsc::Receiver<AgentToServer>,
+        cancel: CancellationToken,
+        input_tx: mpsc::UnboundedSender<Vec<u8>>,
+        done: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+    }
+
+    /// Start `run_with_host` against a fake host that says RDP is DISABLED on `port` (so the guard
+    /// flips it and must restore it) with the planted login of `login_full.json`.
+    fn session(port: u16) -> Session {
+        session_with(port, login(fixture!("login_full.json")).expect("login"))
+    }
+
+    fn session_with(port: u16, login: Login) -> Session {
+        let host = Arc::new(TestHost {
+            port,
+            deny: Mutex::new(1),
+            sets: Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let ops: Arc<dyn HostOps> = host.clone();
+        let done = Box::pin(run_with_host(
+            async move { HostGuard::acquire_with(ops, Arc::new(HostState::default())) },
+            "sess-9".to_owned(),
+            tx,
+            login,
+            70,
+            10,
+            cancel.clone(),
+            input_rx,
+        ));
+        Session {
+            host,
+            rx,
+            cancel,
+            input_tx,
+            done,
+        }
+    }
+
+    /// Everything the session sent, as `[tag] + body` frames.
+    fn drain(rx: &mut mpsc::Receiver<AgentToServer>) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            match m.payload {
+                Some(agent_to_server::Payload::VncData(d)) => {
+                    assert_eq!(d.session_id, "sess-9");
+                    frames.push(d.data);
+                }
+                other => panic!("unexpected payload: {other:?}"),
+            }
+        }
+        frames
+    }
+
+    fn assert_no_password(frames: &[Vec<u8>]) {
+        for f in frames {
+            let text = String::from_utf8_lossy(f);
+            assert!(
+                !text.contains("S3cr3t-planted"),
+                "the password leaked into a viewer frame: {text}"
+            );
+        }
+    }
+
+    /// A port nobody listens on, held for the length of the test: the socket is bound (so no other
+    /// test or process can be given the port) but never `listen`ed on, so a connect is refused.
+    /// Keep the returned socket alive until the session has ended (VEZHA-26 R1 QA-fix: the old
+    /// version bound a listener, read its port and dropped it, which left a window for a parallel
+    /// test's `bind("127.0.0.1:0")` to be handed the same port).
+    fn closed_port() -> (tokio::net::TcpSocket, u16) {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("addr"))
+            .expect("bind");
+        let port = socket.local_addr().expect("addr").port();
+        (socket, port)
+    }
+
+    async fn within<F: std::future::Future>(secs: u64, f: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(secs), f)
+            .await
+            .expect("the session did not end in time")
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_enable_rdp_is_reported_as_rdp_error() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let login = login(fixture!("login_viewer.json")).expect("login");
+        within(
+            5,
+            run_with_host(
+                async {
+                    Err(
+                        "Remote Desktop is disabled on this host (rdp_auto_enable = false)"
+                            .to_owned(),
+                    )
+                },
+                "sess-9".to_owned(),
+                tx,
+                login,
+                70,
+                10,
+                CancellationToken::new(),
+                input_rx,
+            ),
+        )
+        .await;
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(
+            status_json(&frames[0]),
+            json(fixture!("status_rdp_connecting.json"))
+        );
+        assert_eq!(
+            status_json(&frames[1]),
+            serde_json::json!({
+                "type": "rdp_error",
+                "message": "Remote Desktop is disabled on this host (rdp_auto_enable = false)"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_listening_is_reported_and_the_rdp_setting_is_restored() {
+        let (_held, port) = closed_port();
+        let mut s = session(port);
+        within(10, &mut s.done).await;
+        let frames = drain(&mut s.rx);
+        assert_eq!(
+            frames.len(),
+            2,
+            "{:?}",
+            frames
+                .iter()
+                .map(|f| String::from_utf8_lossy(f).into_owned())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(status_json(&frames[0])["type"], "rdp_connecting");
+        let err = status_json(&frames[1]);
+        assert_eq!(err["type"], "rdp_error");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Remote Desktop service is not reachable on this host"),
+            "{err}"
+        );
+        assert_no_password(&frames);
+        // The fake host starts with Remote Desktop disabled (1): the transition 1 -> 0 -> 1 is what
+        // proves the guard enabled it for the session and put it back, not the final value alone.
+        assert_eq!(
+            *s.host.sets.lock().unwrap(),
+            vec![0, 1],
+            "enabled for the session, then restored"
+        );
+        assert_eq!(*s.host.deny.lock().unwrap(), 1);
+        assert_eq!(*s.host.sets.lock().unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn the_closed_port_is_held_and_refuses_connections() {
+        let (held, port) = closed_port();
+        assert_ne!(port, 0);
+        // Nobody else can bind it while it is held (the old helper released it at once).
+        let again = tokio::net::TcpSocket::new_v4().expect("socket");
+        assert!(again
+            .bind(format!("127.0.0.1:{port}").parse().expect("addr"))
+            .is_err());
+        let err = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(2),
+        )
+        .expect_err("nothing listens on it");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_hangs_up_during_negotiation_is_a_negotiation_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            // Accept and close at once: the client's first read hits end of stream.
+            let _ = listener.accept().await;
+        });
+        let mut s = session(port);
+        within(10, &mut s.done).await;
+        let frames = drain(&mut s.rx);
+        assert_eq!(frames.len(), 2);
+        let err = status_json(&frames[1]);
+        assert_eq!(err["type"], "rdp_error");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("RDP negotiation failed"),
+            "{err}"
+        );
+        assert_no_password(&frames);
+        assert_eq!(*s.host.deny.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_rdp_is_a_negotiation_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.write_all(&[0xFF; 64]).await;
+                // keep the socket open: the client must give up on the garbage itself
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        });
+        let mut s = session(port);
+        within(10, &mut s.done).await;
+        let frames = drain(&mut s.rx);
+        let err = status_json(frames.last().expect("a frame"));
+        assert_eq!(err["type"], "rdp_error");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("RDP negotiation failed"),
+            "{err}"
+        );
+        assert_no_password(&frames);
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_connecting_ends_quietly_and_restores_the_setting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            // Accept and stay silent: the client waits for the server's answer.
+            let held = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            drop(held);
+        });
+        let mut s = session(port);
+        let cancel = s.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+        });
+        within(10, &mut s.done).await;
+        let frames = drain(&mut s.rx);
+        assert_eq!(
+            frames.len(),
+            1,
+            "only rdp_connecting, no error for a viewer that left: {frames:?}"
+        );
+        assert_eq!(status_json(&frames[0])["type"], "rdp_connecting");
+        assert_eq!(*s.host.deny.lock().unwrap(), 1);
+        assert_eq!(*s.host.sets.lock().unwrap(), vec![0, 1]);
+        drop(s.input_tx);
+    }
+
+    // ----- VEZHA-26 R1 QA-fix (run8-r1-fix) -------------------------------------------------------
+
+    // Finding 2: the colour order of the JPEG, driven through the raw-bytes seam.
+
+    fn decode_frame(frame: &[u8]) -> image::RgbImage {
+        assert_eq!(frame[0], TAG_FRAME, "a frame starts with the frame tag");
+        image::load_from_memory_with_format(&frame[1..], image::ImageFormat::Jpeg)
+            .expect("the frame decodes")
+            .to_rgb8()
+    }
+
+    /// Three 16 px wide stripes, red | green | blue, as RGBA bytes. The alpha of the green stripe is
+    /// 0 and the others 255: the alpha channel must be dropped, not applied.
+    fn rgb_stripes() -> Vec<u8> {
+        let mut rgba = Vec::new();
+        for _y in 0..16 {
+            for x in 0..48 {
+                let px: [u8; 4] = match x / 16 {
+                    0 => [255, 0, 0, 255],
+                    1 => [0, 255, 0, 0],
+                    _ => [0, 0, 255, 255],
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn the_jpeg_keeps_the_red_green_blue_order_of_the_rgba_pixels() {
+        let mut scratch = Vec::new();
+        let frame = encode_rgba_frame(&rgb_stripes(), 48, 16, 90, &mut scratch).expect("frame");
+        let img = decode_frame(&frame);
+        assert_eq!((img.width(), img.height()), (48, 16));
+        let [r, g, b] = [8u32, 24, 40].map(|x| img.get_pixel(x, 8).0);
+        assert!(r[0] > 200 && r[1] < 60 && r[2] < 60, "red stripe: {r:?}");
+        assert!(g[1] > 200 && g[0] < 60 && g[2] < 60, "green stripe: {g:?}");
+        assert!(b[2] > 200 && b[0] < 60 && b[1] < 60, "blue stripe: {b:?}");
+    }
+
+    #[test]
+    fn the_jpeg_seam_sizes_the_frame_by_width_then_height_and_reuses_its_scratch() {
+        let mut scratch = vec![7u8; 5];
+        let wide =
+            encode_rgba_frame(&vec![200u8; 40 * 8 * 4], 40, 8, 70, &mut scratch).expect("frame");
+        let tall =
+            encode_rgba_frame(&vec![200u8; 8 * 40 * 4], 8, 40, 70, &mut scratch).expect("frame");
+        assert_eq!(decode_frame(&wide).dimensions(), (40, 8));
+        assert_eq!(decode_frame(&tall).dimensions(), (8, 40));
+        assert_eq!(
+            scratch.len(),
+            8 * 40 * 3,
+            "RGB scratch: 3 bytes per pixel, rebuilt each frame"
+        );
+    }
+
+    #[test]
+    fn encode_jpeg_goes_through_the_same_seam_for_a_decoded_image() {
+        let image = DecodedImage::new(PixelFormat::RgbA32, 48, 16);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let via_image = encode_jpeg(&image, 80, &mut a).expect("frame");
+        let via_seam = encode_rgba_frame(image.data(), 48, 16, 80, &mut b).expect("frame");
+        assert_eq!(via_image, via_seam);
+    }
+
+    // Finding 3: nothing the session logs carries the login.
+
+    const PLANTED_PASSWORD: &str = "r1-S3cr3t-never-log-9f2c";
+    const PLANTED_USER: &str = "r1-planted-user-7d41";
+    const PLANTED_DOMAIN: &str = "r1-planted-domain-3b8e";
+
+    fn planted_login() -> Login {
+        Login {
+            username: PLANTED_USER.to_owned(),
+            password: PLANTED_PASSWORD.to_owned(),
+            domain: Some(PLANTED_DOMAIN.to_owned()),
+            width: 1280,
+            height: 720,
+        }
+    }
+
+    /// A tracing sink: everything logged on this thread (the tests run on a current-thread runtime,
+    /// so the session and the tasks it spawns are on it) at any level, as text.
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+        fn make_writer(&'a self) -> LogSink {
+            self.clone()
+        }
+    }
+
+    impl LogSink {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// What was logged, in three views of the same events.
+    struct Logs {
+        /// every event of every crate at every level (an operator running with `RUST_LOG=trace`)
+        all: LogSink,
+        /// the agent's own events (`vezha_agent::*`) at every level
+        agent: LogSink,
+        /// every crate at INFO and above (the agent's default level)
+        default: LogSink,
+    }
+
+    fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::filter::{LevelFilter, Targets};
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::Layer;
+        // A process-wide subscriber that records nothing, installed once. Without it a callsite that
+        // is first hit by a test with no subscriber of its own can be cached as "disabled" for the
+        // threads that capture below (the IronRDP DEBUG events went missing in 4 of 25 runs). With
+        // it every callsite is enabled; the scoped subscriber of the test still gets the events.
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        });
+        let logs = Logs {
+            all: LogSink::default(),
+            agent: LogSink::default(),
+            default: LogSink::default(),
+        };
+        let layer = |sink: &LogSink| {
+            tracing_subscriber::fmt::layer()
+                .with_writer(sink.clone())
+                .with_ansi(false)
+        };
+        let layers = vec![
+            layer(&logs.all).with_filter(LevelFilter::TRACE).boxed(),
+            layer(&logs.agent)
+                .with_filter(Targets::new().with_target("vezha_agent", tracing::Level::TRACE))
+                .boxed(),
+            layer(&logs.default).with_filter(LevelFilter::INFO).boxed(),
+        ];
+        let subscriber = tracing_subscriber::registry().with(layers);
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[test]
+    fn the_log_capture_sees_a_secret_that_is_logged() {
+        // The positive control of the test below: a password logged by the agent IS found, in all
+        // three views.
+        let (logs, _guard) = capture_logs();
+        tracing::warn!("RDP bridge sess-9: login for {}", PLANTED_PASSWORD);
+        for (view, sink) in [
+            ("all", &logs.all),
+            ("agent", &logs.agent),
+            ("default", &logs.default),
+        ] {
+            assert!(
+                sink.text().contains(PLANTED_PASSWORD),
+                "{view}: {}",
+                sink.text()
+            );
+        }
+    }
+
+    fn assert_no_login(what: &str, text: &str, secrets: &[&str]) {
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{what}: {secret} leaked into: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_failure_writes_the_password_or_the_user_name_to_the_log() {
+        let (logs, _guard) = capture_logs();
+        let mut all_frames: Vec<Vec<u8>> = Vec::new();
+
+        // 1. the host refuses
+        {
+            let (tx, mut rx) = mpsc::channel(8);
+            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            within(
+                5,
+                run_with_host(
+                    async { Err("Could not enable Remote Desktop: access denied".to_owned()) },
+                    "sess-9".to_owned(),
+                    tx,
+                    planted_login(),
+                    70,
+                    10,
+                    CancellationToken::new(),
+                    input_rx,
+                ),
+            )
+            .await;
+            all_frames.extend(drain(&mut rx));
+        }
+        // 2. nothing listens
+        {
+            let (_held, port) = closed_port();
+            let mut s = session_with(port, planted_login());
+            within(10, &mut s.done).await;
+            all_frames.extend(drain(&mut s.rx));
+        }
+        // 3. the server hangs up during negotiation
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                let _ = listener.accept().await;
+            });
+            let mut s = session_with(port, planted_login());
+            within(10, &mut s.done).await;
+            all_frames.extend(drain(&mut s.rx));
+        }
+        // 4. the server is not RDP
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let _ = sock.write_all(&[0xFF; 64]).await;
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                }
+            });
+            let mut s = session_with(port, planted_login());
+            within(10, &mut s.done).await;
+            all_frames.extend(drain(&mut s.rx));
+        }
+        // 5. the viewer leaves while connecting
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                let held = listener.accept().await;
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                drop(held);
+            });
+            let mut s = session_with(port, planted_login());
+            let cancel = s.cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel();
+            });
+            within(10, &mut s.done).await;
+            all_frames.extend(drain(&mut s.rx));
+        }
+
+        // The capture was live: the session logs its failures and the guard logs the flip.
+        let all = logs.all.text();
+        assert!(
+            all.contains("RDP bridge sess-9"),
+            "no session log captured: {all}"
+        );
+        assert!(
+            all.contains("enabled Remote Desktop on the host"),
+            "no guard log captured: {all}"
+        );
+        assert!(
+            all.contains("ironrdp_"),
+            "no IronRDP log captured at TRACE: {all}"
+        );
+
+        let everything = [PLANTED_PASSWORD, PLANTED_USER, PLANTED_DOMAIN];
+        // The password and the domain are in no log of any crate at any level.
+        assert_no_login(
+            "log, all crates, all levels",
+            &all,
+            &[PLANTED_PASSWORD, PLANTED_DOMAIN],
+        );
+        // The agent's own log, at every level, and every crate at the default level (INFO): nothing.
+        assert_no_login("agent log", &logs.agent.text(), &everything);
+        assert_no_login("default-level log", &logs.default.text(), &everything);
+        for f in &all_frames {
+            assert_no_login("viewer frame", &String::from_utf8_lossy(f), &everything);
+        }
+    }
+
+    #[tokio::test]
+    async fn known_quirk_ironrdp_logs_the_user_name_at_debug_level() {
+        // PINNED, not wanted: IronRDP's X.224 connection request carries the user name as the routing
+        // cookie, and `ironrdp_connector` prints that request at DEBUG. With RUST_LOG=debug (or
+        // trace) the user name, never the password, is therefore in the agent's log. The default
+        // level is INFO, and the test above proves the default log and the agent's own log are clean.
+        // If this test fails after an IronRDP upgrade, the quirk is gone: delete this test and let
+        // the test above assert the user name for all levels.
+        let (logs, _guard) = capture_logs();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let mut s = session_with(port, planted_login());
+        within(10, &mut s.done).await;
+        let all = logs.all.text();
+        assert!(all.contains(PLANTED_USER), "the quirk is gone: {all}");
+        assert!(!all.contains(PLANTED_PASSWORD));
+        assert!(!logs.default.text().contains(PLANTED_USER));
+    }
+
+    // Finding 1: `run_with_host` over `WindowsHost`: the whole path except the real `System`.
+
+    /// `System` for a recording machine: `reg query` answers from memory, `reg add` is applied.
+    struct RecSys {
+        port: u16,
+        auto: bool,
+        deny: Mutex<u32>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl System for RecSys {
+        fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", args.join(" ")));
+            match args.first().map(String::as_str) {
+                Some("query") => {
+                    let name = args.last().expect("a value name");
+                    let v = if name == "PortNumber" {
+                        u32::from(self.port)
+                    } else {
+                        *self.deny.lock().unwrap()
+                    };
+                    Ok(format!("    {name}    REG_DWORD    0x{v:x}"))
+                }
+                Some("add") => {
+                    *self.deny.lock().unwrap() = args[7].parse().expect("a number");
+                    Ok(String::new())
+                }
+                _ => Err("sc exit code: 1056".to_owned()),
+            }
+        }
+        fn probe(&self, port: u16) -> bool {
+            self.log.lock().unwrap().push(format!("probe {port}"));
+            true
+        }
+        fn pause(&self) {}
+        fn rdp_auto_enable(&self) -> bool {
+            self.auto
+        }
+    }
+
+    const TS_LINE: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server";
+
+    #[tokio::test]
+    async fn the_session_drives_windows_host_with_the_exact_commands_and_restores_at_the_end() {
+        let (_held, port) = closed_port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sys = RecSys {
+            port,
+            auto: true,
+            deny: Mutex::new(1),
+            log: log.clone(),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let ops: Arc<dyn HostOps> = Arc::new(WindowsHost(sys));
+        within(
+            10,
+            run_with_host(
+                HostGuard::acquire_on(ops, Arc::new(HostState::default())),
+                "sess-9".to_owned(),
+                tx,
+                login(fixture!("login_viewer.json")).expect("login"),
+                70,
+                10,
+                CancellationToken::new(),
+                input_rx,
+            ),
+        )
+        .await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                format!(r"reg query {TS_LINE}\WinStations\RDP-Tcp /v PortNumber"),
+                format!("reg query {TS_LINE} /v fDenyTSConnections"),
+                format!("reg add {TS_LINE} /v fDenyTSConnections /t REG_DWORD /d 0 /f"),
+                "sc start TermService".to_owned(),
+                format!("probe {port}"),
+                // the connection to the closed port failed; the guard dropped at the end of the session
+                format!("reg add {TS_LINE} /v fDenyTSConnections /t REG_DWORD /d 1 /f"),
+            ]
+        );
+        let frames = drain(&mut rx);
+        assert_eq!(status_json(&frames[0])["type"], "rdp_connecting");
+        assert_eq!(
+            status_json(&frames[1])["type"],
+            "rdp_error",
+            "the guard was acquired after rdp_connecting, then the connect failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn rdp_auto_enable_false_stops_the_session_before_any_registry_write() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sys = RecSys {
+            port: 3389,
+            auto: false,
+            deny: Mutex::new(1),
+            log: log.clone(),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let ops: Arc<dyn HostOps> = Arc::new(WindowsHost(sys));
+        within(
+            5,
+            run_with_host(
+                HostGuard::acquire_on(ops, Arc::new(HostState::default())),
+                "sess-9".to_owned(),
+                tx,
+                login(fixture!("login_viewer.json")).expect("login"),
+                70,
+                10,
+                CancellationToken::new(),
+                input_rx,
+            ),
+        )
+        .await;
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("reg add") || l.starts_with("sc ")),
+            "{:?}",
+            log.lock().unwrap()
+        );
+        let frames = drain(&mut rx);
+        assert_eq!(
+            status_json(&frames[1]),
+            serde_json::json!({
+                "type": "rdp_error",
+                "message": "Remote Desktop is disabled on this host (rdp_auto_enable = false)"
+            })
+        );
+    }
+}
+
+// VEZHA-26 R1 QA (run8-r1-qa): gaps found by the mutation round, in their own file.
+#[cfg(test)]
+#[path = "rdp_qa_tests.rs"]
+mod qa_r1_tests;

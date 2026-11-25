@@ -5,10 +5,13 @@ mod capture;
 #[allow(dead_code)]
 mod win_desktop;
 // Loopback RDP bridge: a real RDP session (own virtual display, resize,
-// audio) instead of screen-scraping the console. See rdp.rs.
-#[cfg(windows)]
+// audio) instead of screen-scraping the console. See rdp.rs. Nothing in the
+// two modules is a Windows API except `rdp_host::WindowsHost` and `rdp::run`
+// (cfg(windows) inside), so the tests compile and run them on every platform
+// (VEZHA-26 R1); release builds off Windows do not contain them.
+#[cfg(any(windows, test))]
 mod rdp;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod rdp_host;
 #[cfg(feature = "enigo")]
 mod input;

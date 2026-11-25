@@ -1,0 +1,3 @@
+# agent -> viewer frame: [0x01] + a JPEG. Only the envelope is pinned (tag + JPEG start-of-image
+# FF D8); the JPEG bytes themselves depend on the encoder version, so tests decode them instead.
+01 ff d8

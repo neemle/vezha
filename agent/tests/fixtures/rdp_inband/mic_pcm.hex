@@ -1,0 +1,2 @@
+# viewer -> agent microphone: [0x02] + PCM s16le in the format announced by mic_open (4 bytes here).
+02 01 00 ff ff

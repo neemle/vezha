@@ -1,0 +1,2 @@
+# A packet with no samples: the 6-byte header alone. The viewer ignores it (byteLength <= 6).
+02 44 ac 00 00 02

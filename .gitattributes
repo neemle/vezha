@@ -22,3 +22,7 @@ Dockerfile.* text eol=lf
 # Operator SQL runbooks (VEZHA-195) are fed to psql on Linux hosts and in Linux containers: always LF
 # (a CR would print at the end of every \echo line).
 scripts/ops/** text eol=lf
+
+# Wire fixtures of the RDP bridge (VEZHA-26 R1): byte-exact golden files shared with the viewer's tests,
+# so they are LF on every platform (the agent tests also run on windows-latest). The loaders tolerate CRLF anyway.
+agent/tests/fixtures/** text eol=lf
