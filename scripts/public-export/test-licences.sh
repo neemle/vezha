@@ -115,7 +115,7 @@ meta "$tmp/m9.json" 'other-cdla|1.0.0|CDLA-Permissive-2.0|normal'
 run t9 "$policy" "$tmp/m9.json" --all
 expect_row other-cdla UNKNOWN
 expect_rc "the same licence on another crate blocks (exceptions are per crate)" 1
-if printf '%s\n' "$out" | grep -q 'stale exception'; then ok "exceptions that match nothing are reported as stale"; else bad "stale exceptions are not reported"; fi
+if grep -q 'stale exception' <<<"$out"; then ok "exceptions that match nothing are reported as stale"; else bad "stale exceptions are not reported"; fi
 run t9s "$policy" "$tmp/m1.json" --strict
 expect_rc "--strict fails on stale exceptions" 1
 
@@ -166,6 +166,19 @@ if [ "$rc" = 0 ] && [ -s "$tmp/wrap/NOTICE" ] && [ -s "$tmp/wrap/licences.tsv" ]
 rc=0
 bash "$here/licences.sh" --metadata "$tmp/m2.json" --policy "$policy" >"$tmp/wrap2.out" 2>&1 || rc=$?
 if [ "$rc" = 1 ]; then ok "licences.sh exits 1 on a denied licence"; else bad "licences.sh on a denied licence (exit $rc)"; fi
+
+printf '[licences] QA run 8: survivors of the first mutation round\n'
+# the wrapper forwards --strict (a dev-only copyleft crate fails only with it)
+rc=0
+bash "$here/licences.sh" --metadata "$tmp/m11.json" --policy "$policy" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 0 ]; then ok "licences.sh: a dev-only copyleft crate does not block"; else bad "licences.sh dev-only (exit $rc)"; fi
+rc=0
+bash "$here/licences.sh" --metadata "$tmp/m11.json" --policy "$policy" --strict >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 1 ]; then ok "licences.sh --strict is forwarded (dev-only copyleft blocks)"; else bad "licences.sh --strict not forwarded (exit $rc)"; fi
+# an exception entry must carry a reason (the policy is refused otherwise)
+printf '[policy]\nallow = ["MIT"]\ndeny = []\nunknown = "deny"\n\n[[exceptions]]\ncrate = "a-mit"\nversion = "1.0.0"\n' >"$tmp/noreason.toml"
+run t16 "$tmp/noreason.toml" "$tmp/m1.json"
+expect_rc "an [[exceptions]] entry without a reason is refused" 2
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

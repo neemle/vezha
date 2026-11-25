@@ -87,10 +87,12 @@ run_selftest() {
   bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; }
   # expect RULE PATH: the report names that rule on that path
   expect() {
-    if printf '%s\n' "$out" | grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)"; then ok "$1 fires on $2"; else bad "$1 did NOT fire on $2"; fi
+    # here-string, not a pipe: under pipefail `grep -q` that exits early makes printf die of SIGPIPE
+    # and the check reads "no match" (observed as a random missing rule in 1 of 8 loaded runs)
+    if grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)" <<<"$out"; then ok "$1 fires on $2"; else bad "$1 did NOT fire on $2"; fi
   }
   refute() {
-    if printf '%s\n' "$out" | grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)"; then bad "$1 fired on $2 (it must not)"; else ok "$1 stays quiet on $2"; fi
+    if grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)" <<<"$out"; then bad "$1 fired on $2 (it must not)"; else ok "$1 stays quiet on $2"; fi
   }
 
   # -- a clean tree passes (and a harmless doc, a placeholder e-mail, a test-only private IP stay quiet)
@@ -101,7 +103,7 @@ run_selftest() {
   printf '[package]\nname = "x"\n' >"$clean/Cargo.toml"
   rc=0
   out=$("$0" --denylist /nonexistent --exceptions /nonexistent "$clean" 2>&1) || rc=$?
-  if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^RESULT: PASS'; then ok "clean tree passes"; else bad "clean tree did not pass (rc=$rc)"; fi
+  if [ "$rc" = 0 ] && grep -q '^RESULT: PASS' <<<"$out"; then ok "clean tree passes"; else bad "clean tree did not pass (rc=$rc)"; fi
 
   # -- tokens are assembled from pieces so that this file never contains a full token shape
   local tg gh aws jwt slack goog
@@ -161,7 +163,7 @@ run_selftest() {
   plant 'src/t01.rs' '// VEZHA-123 BUG-4 TASK-77'
   # owner denylist + derived git identities (a synthetic repository, never the real one)
   plant 'src/deny.rs' '// colleague: zebra-quokka-placeholder'
-  printf 'DENY-TEST  zebra-quokka-[p]laceholder\n# comment\n\n' >"$tmp/denylist"
+  printf 'DENY-TEST  zebra-quokka-[p]laceholder\nDENY-PATH  yak-[w]hisker-fixture\n# comment\n\n' >"$tmp/denylist"
   local gr="$tmp/identity-repo"
   mkdir -p "$gr"
   git -C "$gr" init -q
@@ -173,6 +175,21 @@ run_selftest() {
     git -C "$gr" commit -q -m fixture
   GIT_AUTHOR_EMAIL='owner.person@gmail.com' GIT_COMMITTER_EMAIL='bot@users.noreply.github.com' \
     git -C "$gr" commit -q --allow-empty -m fixture2
+  # a committer-only identity (the author is a placeholder): the committer address must be derived too
+  GIT_AUTHOR_EMAIL='fixture@example.com' GIT_COMMITTER_EMAIL='ci.person@committer-only-fixture.example' \
+    git -C "$gr" commit -q --allow-empty -m fixture3
+  plant 'src/i07c.rs' '// ci.person@committer-only-fixture.example'
+  # more shapes (QA run 8: mutants of these rules survived the first suite)
+  plant 'src/i06_gmail.rs' '// contact stranger.person@gmail.com'                 # a public-provider address is still an address
+  plant 'src/c07_key.sh' 'export VEZHA_API_KEY=Zq8wPzx41lKmnb'
+  local asia
+  asia="AS""IA$(rep B 16)"
+  plant 'src/c04_asia.rs' "let t = \"$asia\";"
+  plant 'certs/secret.gpg' 'x'                                                      # N02
+  mkdir -p "$t/emptydir/docs"                                                       # N06 by a directory name alone
+  plant 'src/i04_proxy.sh' '# works behind the corporate proxy'
+  plant 'src/deny_case.rs' '// COLLEAGUE: ZEBRA-QUOKKA-PLACEHOLDER'
+  plant 'src/yak-whisker-fixture.txt' 'x'                                           # DENY-PATH by path
   plant 'src/i07.rs' '// author dev.person@acme-employer-fixture.example'
   plant 'src/i08.rs' '// see https://git.acme-employer-fixture.example/team'
   plant 'src/i07b.rs' '// the owner owner.person@gmail.com'
@@ -204,14 +221,17 @@ run_selftest() {
   expect I07 'src/i07.rs:1'; expect I07 'src/i07b.rs:1'
   expect I08 'src/i08.rs:1'; refute I08 'src/i08_gmail.rs'; refute I07 'src/i06_ok.rs'
   expect I09 'NOTE.txt:1'
+  expect I07 'src/i07c.rs:1'; expect I06 'src/i06_gmail.rs:1'; expect C07 'src/c07_key.sh:1'; expect C04 'src/c04_asia.rs:1'
+  expect N02 'certs/secret\.gpg'; expect N06 'emptydir/docs'; expect I04 'src/i04_proxy.sh:1'
+  expect DENY-TEST 'src/deny_case.rs:1'; expect DENY-PATH 'src/yak-whisker-fixture\.txt'
   expect R01 'src/r01.md:1'; expect T01 'src/t01.rs:1'
   expect DENY-TEST 'src/deny.rs:1'
 
   # no planted value may ever reach the output
   local leaked=0 v
-  for v in "$tg" "$gh" "$aws" "$jwt" "$slack" "$goog" 'Zq8wPzx41lKmnb' 'zebra-quokka' 'dev.person' 'acme-employer-fixture' \
+  for v in "$tg" "$gh" "$aws" "$asia" "$jwt" "$slack" "$goog" 'Zq8wPzx41lKmnb' 'ci.person' 'committer-only-fixture' 'stranger.person' 'zebra-quokka' 'dev.person' 'acme-employer-fixture' \
     'owner.person' 'real.person' 'corp-employer' '192.168.4.17' 'BEGIN RSA'; do
-    if printf '%s\n' "$out" | grep -qF -- "$v"; then leaked=1; fi
+    if grep -qF -- "$v" <<<"$out"; then leaked=1; fi
   done
   if [ "$leaked" = 0 ]; then ok "no planted value appears in the output"; else bad "a planted value LEAKED into the output"; fi
 
@@ -219,7 +239,15 @@ run_selftest() {
   printf 'C02 src/c02.rs 1 fixture, reviewed\nI01 src/i01.yml 99 wrong line, must not apply\n' >"$tmp/exc"
   out=$("$0" -v --denylist "$tmp/denylist" --exceptions "$tmp/exc" --git-identities "$gr" "$t" 2>&1) || true
   refute C02 'src/c02.rs'; expect I01 'src/i01.yml:1'
-  if printf '%s\n' "$out" | grep -qE '^C02 +(FAIL|WARN) +[0-9]+ +[0-9]+ +1 *$'; then ok "excepted finding is counted in the summary"; else bad "summary does not show the exception"; fi
+  if grep -qE '^C02 +(FAIL|WARN) +[0-9]+ +[0-9]+ +1 *$' <<<"$out"; then ok "excepted finding is counted in the summary"; else bad "summary does not show the exception"; fi
+
+  # --rev: an identity that only appears in a LATER commit is not derived at an earlier revision
+  mkdir -p "$tmp/late"
+  printf '// ci.person@committer-only-fixture.example\n' >"$tmp/late/x.rs"
+  out=$("$0" -v --denylist /nonexistent --exceptions /nonexistent --git-identities "$gr" --rev HEAD~1 "$tmp/late" 2>&1) || true
+  refute I07 'x.rs'
+  out=$("$0" -v --denylist /nonexistent --exceptions /nonexistent --git-identities "$gr" "$tmp/late" 2>&1) || true
+  expect I07 'x.rs:1'
 
   # --strict: warnings alone fail
   local warn="$tmp/warn"
@@ -236,6 +264,16 @@ run_selftest() {
   mkdir -p "$tmp/not-a-repo"
   rc=0; "$0" --git-identities "$tmp/not-a-repo" "$clean" >/dev/null 2>&1 || rc=$?
   if [ "$rc" = 2 ]; then ok "unreadable history exits 2 (fail closed)"; else bad "unreadable history exited $rc"; fi
+
+  # a history without any usable address must fail closed, not scan against an empty identity list
+  local nr="$tmp/no-address-repo"
+  mkdir -p "$nr"
+  git -C "$nr" init -q
+  echo x >"$nr/f"
+  git -C "$nr" add f
+  GIT_AUTHOR_NAME=n GIT_COMMITTER_NAME=n GIT_AUTHOR_EMAIL=nomail GIT_COMMITTER_EMAIL=nomail git -C "$nr" commit -q -m x
+  rc=0; "$0" --denylist /nonexistent --exceptions /nonexistent --git-identities "$nr" "$clean" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" = 2 ]; then ok "a history with no address exits 2 (fail closed)"; else bad "a history with no address exited $rc"; fi
 
   printf '[scan self-test] %d passed, %d failed\n' "$pass" "$fail"
   [ "$fail" = 0 ]

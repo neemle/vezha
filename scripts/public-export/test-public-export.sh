@@ -203,6 +203,19 @@ if [ "$rc" = 2 ] && grep -q 'refusing a symlink' "$tmp/o12.txt"; then ok "a trac
 git -C "$repo" rm -q --cached agent/linked
 git -C "$repo" commit -q -m unsymlink
 
+# QA run 8 (survivors of the first mutation round): a submodule (gitlink, mode 160000) in the selection is refused,
+# and an allow-list whose include lines match no tracked file exits 2 instead of exporting an empty tree
+sha=$(git -C "$repo" rev-parse HEAD)
+git -C "$repo" update-index --add --cacheinfo "160000,$sha,agent/sub"
+git -C "$repo" commit -q -m submodule
+rc=0; export_in "$repo" "$tmp/out14" >"$tmp/o14.txt" 2>&1 || rc=$?
+if [ "$rc" = 2 ] && grep -q 'refusing a submodule' "$tmp/o14.txt"; then ok "a tracked submodule under an allow-listed path is refused"; else bad "submodule: rc=$rc"; fi
+git -C "$repo" rm -q --cached agent/sub
+git -C "$repo" commit -q -m unsubmodule
+printf 'no-such-dir/**\n' >"$tmp/nomatch-allow.txt"
+rc=0; bash "$here/export.sh" --repo "$repo" --allowlist "$tmp/nomatch-allow.txt" --no-scan "$tmp/out15" >"$tmp/o15.txt" 2>&1 || rc=$?
+if [ "$rc" = 2 ] && grep -q 'selects no tracked file' "$tmp/o15.txt"; then ok "an allow-list that matches no tracked file exits 2"; else bad "no-match allow-list: rc=$rc"; fi
+
 # the older revision still exports (REV is honoured, not the tip)
 rc=0; export_in "$repo" "$tmp/out13" --rev "$base" >/dev/null 2>&1 || rc=$?
 if [ "$rc" = 0 ] && [ ! -e "$tmp/out13/agent/src/tagged.rs" ]; then ok "--rev exports that revision, not the tip"; else bad "--rev: rc=$rc"; fi
