@@ -12,16 +12,26 @@
 #     -f docker/Dockerfile.agent-macos --target output \
 #     --build-arg RUST_TARGET=aarch64-apple-darwin \
 #     --output type=local,dest=./dist .
+#
+# Optional extra CA bundle (builds behind a TLS-intercepting proxy): pass a directory of PEM files named
+# *.crt as an additional named build context. Without it the `certs` stage below is empty and the
+# image trusts exactly what the base image trusts.
+#   --build-context certs=<dir>
+
+# --- Stage 0: extra CA bundle, empty unless `--build-context certs=<dir>` is given ---
+FROM scratch AS certs
 
 # --- Stage 1: build osxcross toolchain ---
 FROM rust:1.100-bookworm AS osxcross
 
-# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
-COPY .docker-certs/ /tmp/certs/
-RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
-      cp /tmp/certs/custom-ca.crt /usr/local/share/ca-certificates/custom.crt \
-      && update-ca-certificates; \
-    fi && rm -rf /tmp/certs
+# Extra CA certificates, if the `certs` build context was given (see the header).
+COPY --from=certs / /tmp/certs/
+RUN n=0; for f in /tmp/certs/*.crt; do \
+      [ -f "$f" ] || continue; \
+      n=$((n + 1)); cp "$f" "/usr/local/share/ca-certificates/extra-$n.crt"; \
+    done; \
+    if [ "$n" -gt 0 ]; then update-ca-certificates; fi; \
+    rm -r /tmp/certs
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang llvm-dev libxml2-dev uuid-dev libssl-dev \
@@ -40,12 +50,14 @@ FROM rust:1.100-bookworm AS build
 
 ARG RUST_TARGET=aarch64-apple-darwin
 
-# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
-COPY .docker-certs/ /tmp/certs/
-RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
-      cp /tmp/certs/custom-ca.crt /usr/local/share/ca-certificates/custom.crt \
-      && update-ca-certificates; \
-    fi && rm -rf /tmp/certs
+# Extra CA certificates, if the `certs` build context was given (see the header).
+COPY --from=certs / /tmp/certs/
+RUN n=0; for f in /tmp/certs/*.crt; do \
+      [ -f "$f" ] || continue; \
+      n=$((n + 1)); cp "$f" "/usr/local/share/ca-certificates/extra-$n.crt"; \
+    done; \
+    if [ "$n" -gt 0 ]; then update-ca-certificates; fi; \
+    rm -r /tmp/certs
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler \
@@ -74,7 +86,9 @@ linker = "oa64-clang"
 ar = "aarch64-apple-darwin-ar"
 TOML
 
-ENV CARGO_HTTP_CHECK_REVOKE=false
+# Cargo's certificate-revocation check stays at its default (on); only an explicit build argument changes it.
+ARG CARGO_HTTP_CHECK_REVOKE=true
+ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}
 
 COPY proto/ /build/proto/
 COPY agent/Cargo.toml agent/Cargo.lock agent/build.rs /build/agent/

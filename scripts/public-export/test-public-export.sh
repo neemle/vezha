@@ -341,6 +341,82 @@ else
   printf '  skip  python3 >= 3.11 is not available here: run this self-test in the vezha165-live:1 container\n'
 fi
 
+printf '[6] agent Dockerfiles: no internal CA specifics, safe defaults kept (VEZHA-58 B1)\n'
+ad="$tmp/ad"
+ad_fresh() { # ad_fresh NAME : a fresh copy of the three Dockerfiles and the three build scripts under $tmp/ad/NAME
+  local d="$ad/$1" os
+  mkdir -p "$d/docker" "$d/scripts"
+  for os in linux macos windows; do
+    cp "$root/docker/Dockerfile.agent-$os" "$d/docker/"
+    cp "$root/scripts/build-agent-$os.sh" "$d/scripts/"
+  done
+}
+ad_run() { # ad_run NAME : prints "<checker rc> <scan rc>"
+  local d="$ad/$1" a=0 b=0
+  bash "$here/check-agent-dockerfiles.sh" "$d" >"$tmp/ad-$1.chk" 2>&1 || a=$?
+  bash "$here/scan.sh" --denylist /nonexistent --exceptions /nonexistent "$d" >"$tmp/ad-$1.scan" 2>&1 || b=$?
+  printf '%s %s' "$a" "$b"
+}
+ad_fresh clean
+if [ "$(ad_run clean)" = "0 0" ]; then ok "the real agent Dockerfiles and build scripts pass the contract and the scan (FAIL rules)"; else bad "the real agent Dockerfiles: $(ad_run clean)"; fi
+if [ ! -s "$tmp/real-list.txt" ]; then
+  printf '  skip  no usable git checkout here: the allow-list selection of the Dockerfiles is not checked\n'
+elif [ "$(grep -cE '^docker/Dockerfile\.agent-(linux|macos|windows)$' "$tmp/real-list.txt")" = 3 ]; then
+  ok "the real allow-list exports all three (so the contract above is what the public repository gets)"
+else
+  bad "the real allow-list does not export the three agent Dockerfiles"
+fi
+# planted failures: each must turn red in the right place (checker rc, scan rc)
+ad_plant() { # ad_plant NAME EXPECTED "description" : EXPECTED is "<checker rc> <scan rc>"; the plant itself is done by the caller
+  local got
+  got=$(ad_run "$1")
+  if [ "$got" = "$2" ]; then ok "planted: $3 -> checker/scan exit '$got'"; else bad "planted: $3 -> '$got' (want '$2')"; fi
+}
+ad_fresh p1
+printf 'RUN cp /tmp/certs/custom-ca.crt /usr/local/share/ca-certificates/x.crt\n' >>"$ad/p1/docker/Dockerfile.agent-linux"
+ad_plant p1 "0 1" "a custom-ca reference re-added (scan I04)"
+grep -q '^FAIL  I04  docker/Dockerfile.agent-linux:' "$tmp/ad-p1.scan" && ok "  ... named as I04 on that file" || bad "  ... I04 not named"
+ad_fresh p2
+sed -i 's/^ARG CARGO_HTTP_CHECK_REVOKE=true$/ARG CARGO_HTTP_CHECK_REVOKE=false/' "$ad/p2/docker/Dockerfile.agent-windows"
+ad_plant p2 "1 1" "revocation checking off by default (checker and scan I04)"
+ad_fresh p3
+sed -i 's/^ARG CARGO_HTTP_CHECK_REVOKE=true$/ARG CARGO_HTTP_CHECK_REVOKE/' "$ad/p3/docker/Dockerfile.agent-macos"
+ad_plant p3 "1 0" "the ARG default dropped (checker only: an empty value is invisible to the scan)"
+ad_fresh p4
+sed -i 's#^COPY --from=certs / /tmp/certs/$#COPY .docker-certs/ /tmp/certs/#' "$ad/p4/docker/Dockerfile.agent-macos"
+ad_plant p4 "1 1" "the old unconditional COPY of the internal directory back (checker and scan I04)"
+ad_fresh p5
+printf 'RUN curl -k https://example.com/x\n' >>"$ad/p5/docker/Dockerfile.agent-linux"
+ad_plant p5 "1 0" "TLS verification switched off in a command (checker)"
+ad_fresh p6
+sed -i 's/^  \${extra_ca\[@\]+"\${extra_ca\[@\]}"} \\$//' "$ad/p6/scripts/build-agent-windows.sh"
+ad_plant p6 "1 0" "a build script that no longer passes the optional context (checker)"
+ad_fresh p7
+sed -i 's/^FROM scratch AS certs$/FROM alpine AS certs/' "$ad/p7/docker/Dockerfile.agent-windows"
+ad_plant p7 "1 0" "the certs stage no longer empty by default (checker)"
+# independent QA mutants that survived the first checker (spellings of "TLS verification off" the line-start and
+# "curl before the flag" rules missed); each is appended to a fresh copy: ad_mut NAME FILE TEXT EXPECTED DESCRIPTION
+ad_mut() {
+  ad_fresh "$1"
+  printf '%b\n' "$3" >>"$ad/$1/$2"
+  ad_plant "$1" "$4" "$5"
+}
+ad_mut q01 docker/Dockerfile.agent-linux   'RUN curl -sSLk https://example.com/x' "1 0" "curl with -k inside a flag cluster (-sSLk)"
+ad_mut q02 docker/Dockerfile.agent-linux   'RUN curl https://example.com/x -k' "1 0" "curl -k as the last word of the line"
+ad_mut q03 docker/Dockerfile.agent-macos   'RUN sh -c "curl -k https://example.com/x"' "1 0" "curl -k inside a quoted sh -c string"
+ad_mut q04 docker/Dockerfile.agent-windows 'RUN curl -sS \\\n    -k https://example.com/x' "1 0" "curl -k on a continuation line"
+ad_mut q05 docker/Dockerfile.agent-linux   'RUN export GIT_SSL_NO_VERIFY=true && cargo fetch' "1 0" "GIT_SSL_NO_VERIFY exported before the command"
+ad_mut q06 docker/Dockerfile.agent-linux   'ENV OPENSSL_STATIC=1 \\\n    NODE_TLS_REJECT_UNAUTHORIZED=0' "1 0" "NODE_TLS_REJECT_UNAUTHORIZED=0 on an ENV continuation line"
+ad_mut q07 docker/Dockerfile.agent-linux   'ENV SSL_CERT_FILE=/dev/null' "1 0" "the trust store pointed at /dev/null"
+ad_mut q08 docker/Dockerfile.agent-windows 'ENV CARGO_HTTP_CAINFO=/dev/null' "1 0" "CARGO_HTTP_CAINFO pointed at /dev/null"
+ad_mut q09 docker/Dockerfile.agent-linux   'ENV CURL_CA_BUNDLE=' "1 0" "CURL_CA_BUNDLE emptied"
+ad_mut q10 docker/Dockerfile.agent-macos   'RUN git config --global http.sslVerify false' "1 0" "git http.sslVerify false (space form)"
+ad_mut q11 docker/Dockerfile.agent-linux   'RUN cargo --config http.check-revoke=false fetch' "1 0" "cargo --config http.check-revoke=false (invisible to the I04 text rule)"
+ad_mut q12 docker/Dockerfile.agent-linux   'RUN echo insecure >> ~/.curlrc' "1 0" "insecure written to .curlrc"
+ad_mut q13 scripts/build-agent-linux.sh    'export GIT_SSL_NO_VERIFY=1' "1 0" "a build script that exports GIT_SSL_NO_VERIFY"
+# the guard against false alarms: ordinary lines that mention curl, -k, comments or the safe settings must pass
+ad_mut g01 docker/Dockerfile.agent-linux   'RUN apk add --no-cache curl && curl -fsSL https://example.com/x -o /tmp/x\n# never curl -k here, never --insecure, GIT_SSL_NO_VERIFY stays unset\nRUN tar -xkf /tmp/x.tar && git config --global http.sslVerify true\nRUN curl -K /tmp/curl.cfg https://example.com/y' "0 0" "ordinary curl, tar -k, comments and sslVerify true are not flagged"
+
 if [ "$real" = 1 ]; then
   printf '[real] export of the real repository (HEAD), informational\n'
   rc=0
