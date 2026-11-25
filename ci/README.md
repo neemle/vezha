@@ -15,6 +15,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | `baseline-guard` | **pull requests only** (VEZHA-184): diffs `ci/baselines/*` against the base branch and fails when any baseline got weaker (see "Baseline governance" below); the PR label `baseline-accepted` is the owner's override | `baseline-guard.sh`, `baseline_guard.py` |
 | `changes` | **pull requests only** (VEZHA-184): says whether the PR touches what the macOS / Windows agent builds depend on; both builds `need` it and run only on `agent=true` (see "Path filter and the `Dockerfile.tests` decision" below) | `changed-paths.sh` |
 | `build-agent-macos`, `build-agent-windows` | pull requests that touch `agent/`, `proto/`, `ci/RUST_VERSION`, the `rust-version.sh` reader, `ci.yml` or an agent Dockerfile (VEZHA-184); never on a push, as before | `changed-paths.sh` (via `changes`), `rust-version.sh` |
+| `agent-builds-ok` | **always runs** (VEZHA-184 QA fix): the ONE check to require for the macOS / Windows builds. Green when the builds ran green or were skipped because `changes` said no agent file changed (or on a push, where they never run); red when a build failed or was cancelled, when `changes` did not succeed, or when agent files changed and a build did not run green (see "Required checks and skipped matrix jobs" below) | inline `run:` of the job (no script of the pull request) |
 | `test-frontend`, `audit-node`, `build`, `build-agent-linux`, `build-production` | unchanged | |
 
 VEZHA-54 (no backend test ever ran in CI): the old job built `Dockerfile.tests`, but BuildKit skipped
@@ -107,6 +108,20 @@ in plain scripts so they can be run in a container:
   the switch is kept so the self-test can show both states: 0 would let a tree without both pass).
   The two thresholds are each pinned to their own canary, not to each other. It also fails on any
   `uses:` under `.github/` that is not pinned by a 40-hex commit SHA (VEZHA-245, "GitHub Actions pins").
+  **Call requirement (VEZHA-184 and its QA fix).** `audit-gate.sh` and `check-waiver-scope.sh` (job `audit-rust`)
+  and `test-waiver-scope.sh` (job `lint-rust`) must be CALLED, and the check is a whitelist, not a list of known
+  bypasses: every line of the `run:` text of the step that holds the call must be `set -e` / `set -eu` /
+  `set -euo pipefail` / `set -o pipefail` or `bash scripts/ci/<name>.sh [plain words]` (words are `[A-Za-z0-9_.]+`,
+  so no `--refresh`); the step has no key besides `name` / `id` / `timeout-minutes` / `run`, exactly one `run:`, no
+  folded `run: >` scalar, and no `exit` in any spelling (`exit  0`, `exit "0"`, `:; exit 0`, `false || exit 0`),
+  `trap`, `set +e`, trailing backslash or a line that starts with `||` / `&&` / `|`; an `if false; then`, `if :`,
+  heredoc or any other construct fails the whole step. The job has no job-level `continue-on-error` or `if`, and the
+  script is INVOKED exactly once in the job (`bash` / `sh` / `source` / `. ` / a command position; reading it with
+  `sed` does not count), so a clean decoy step next to a `continue-on-error` step that does the real run is red.
+  `test-ci-guard-calls.sh` plants each of these. **The three pull-request jobs** (`baseline-guard`, `changes`,
+  `agent-builds-ok`) must exist once, without `continue-on-error`, with their job-level `if:`, with `needs:` that
+  keep the aggregate wired, with no `${{ }}` in a `run:` text and the labels read only through `env:` (see
+  "Baseline governance" and "Required checks and skipped matrix jobs").
 - `verify-action-pins.sh` (VEZHA-245, run by hand, **not** in CI) re-checks every pin against upstream
   with `gh`; `test-verify-action-pins.sh` is its self-test (the parsing and the judging of the API
   answers, with a fake `gh`: no network).
@@ -248,7 +263,10 @@ and no database left (not in the workflow: it needs a second Postgres).
 and the `docker run` are tried up to 3 times (`PG_TRIES`, `PG_RETRY_SLEEP` seconds apart, default 5); the pull
 happens only when the image is not already local, so a cached image still starts offline; a failed `run` first removes
 its never-started container (a plain `docker rm`, never `-f`) so the next attempt does not stop on "name in
-use". The default is unchanged: port 54330, the same `docker run` arguments (a test pins them). The optional
+use". When all tries fail the script exits with DOCKER'S OWN exit code (125 daemon error, 126 / 127 command not
+executable or not found, 1), not a flat 1 (QA fix; `test-start-postgres.sh` pins 125, 7, 126 and a pull failing with 3,
+including a real `docker run` that collides on a published port, and that `PG_RETRY_SLEEP` is honoured by a fake
+`sleep`, with a mutant that drops the sleep). The default is unchanged: port 54330, the same `docker run` arguments (a test pins them). The optional
 `PG_PORT=auto` publishes `127.0.0.1::5432` and reads the port Docker picked with `docker port`, so concurrent jobs
 on one self-hosted runner cannot collide; the port is then not known beforehand, so take it from the URL that
 the script prints (`url=$(bash scripts/ci/start-postgres.sh)`), the workflow keeps the fixed port. Before the
@@ -649,7 +667,29 @@ workflow it is the PR label `baseline-accepted`, passed through `env:` (a label 
 must never be interpolated into a `run:` script; the self-test checks that no `${{ }}` sits in that job's `run:`).
 Only the exact value `true` counts. The job sees the labels of the event that started the run: add the label,
 then push or close and reopen the PR (a re-run of the job keeps the old label list). Only users with triage or
-write access can label; on a fork PR nobody outside the repository can.
+write access can label; on a fork PR nobody outside the repository can. **Limitation: the label persists across
+pushes.** The workflow does not run on the `labeled` event and the event payload carries label NAMES only (no
+time stamps), so "the label is newer than the last push" cannot be checked: once applied, `baseline-accepted` also
+accepts every LATER push of the same PR, including a later, worse one. Remove the label as soon as the accepted
+push is in (the job prints every accepted change as an `ACCEPTED` line in its log, which is what a reviewer
+reads), and treat a label that is still there when the PR merges as part of the review.
+
+**Self-protection (the guard runs from the BASE).** The job runs from the merge ref, so a pull request could edit
+`baseline-guard.sh`, `baseline_guard.py` or the job together with the baselines and be judged by its own rules. The
+job therefore checks out the BASE commit a second time (`actions/checkout`, `ref:
+${{ github.event.pull_request.base.sha }}`, `path: base`, the same pin as the first checkout) and runs
+`base/scripts/ci/baseline-guard.sh` with `BASELINE_TREE` set to the pull request's workspace: the code and the rules
+are the base branch's, the baselines and the history are the pull request's. While the base has no guard script
+(the PR that introduces it) the job says so and uses the PR's own copy. `check-ci-guards.sh` fails when the
+`baseline-guard`, `changes` or `agent-builds-ok` job is missing or renamed, when any of them (job or step) has
+`continue-on-error`, when `baseline-guard` loses its `pull_request` condition, the base checkout, the
+`base/scripts/ci/baseline-guard.sh` call or the `BASELINE_TREE` / `BASELINE_ACCEPTED` env lines, when a `${{ }}`
+expression is interpolated into any `run:` text of these jobs, or when the labels are read anywhere but an `env:`
+entry. What this does NOT cover: a PR that edits `ci.yml` itself (it can change the job, and `check-ci-guards.sh`
+with it): CODEOWNERS review of `/.github/` and `/scripts/ci/` is the control for that, and the guard code of the base
+is only as good as the base. `test-baseline-guard.sh` plants both holes (a neutered `baseline_guard.py` and a
+replaced `baseline-guard.sh` in the same commit as a weakened baseline: the PR's own copy passes, the base's code
+fails it).
 
 **2. No slack (F2).** `clippy-gate.sh` and `fmt-gate.sh agent` fail when a group is BETTER than the baseline
 records (they used to print it as tolerated). The fix and its `--refresh` go in one change, which the guard then
@@ -716,6 +756,32 @@ targets), and PR CI tests glibc, so a musl-only failure would first show on a ta
 not a per-PR build, with the path-filtered PR build (trigger: `Dockerfile.tests`, a `Cargo.lock`, a crate manifest)
 as the alternative if a musl-only break ever slips past the nightly. It is NOT implemented in this item: a nightly
 needs a `schedule:` workflow (which `ci.yml` must not get, see above), and an owner decision on who watches it.
+
+### Required checks and skipped matrix jobs (VEZHA-184 QA fix)
+
+A job that is skipped at job level (`if:` false, or a `needs:` that was skipped) reports a check called by its
+UNEXPANDED `name:`. For the matrix job `build-agent-macos` that is the literal text `Agent macOS ${{ matrix.suffix }}`:
+the checks `Agent macOS x86_64` and `Agent macOS aarch64` are never reported on a pull request without agent changes,
+so a branch protection that REQUIRES either of them waits for a check that never comes and the PR hangs as Pending.
+
+| Check name (as GitHub shows it) | Require it? |
+|---------------------------------|-------------|
+| `Agent builds (aggregate)` (job `agent-builds-ok`) | **YES: this is the check to require for the agent builds** |
+| `Baseline guard (ci/baselines)` (job `baseline-guard`) | yes (pull requests; a push to a branch skips it, which a required check does not see: only PRs are gated) |
+| `Agent macOS x86_64`, `Agent macOS aarch64`, `Agent macOS ${{ matrix.suffix }}` | **NO: never required.** The first two exist only when the build ran; the third is what a skipped run reports and never completes |
+| `Agent Windows x86_64` | **NO** (a skipped job with a plain name counts as passing, but it is covered by the aggregate and must not become the only gate) |
+| `Changed paths (agent builds)` (job `changes`) | no: the aggregate fails when `changes` did not succeed |
+
+`agent-builds-ok` has `if: ${{ always() }}` and `needs: [changes, build-agent-macos, build-agent-windows]`. Its verdict,
+per event: on a pull request `changes` must have succeeded and `agent` must be `true` or `false`; with `agent=true` both
+builds must be `success` (a build that was skipped because `test-backend` failed is red here too); with `agent=false`
+each build must be `success` or `skipped`; on a push `changes` is skipped and the builds are `success` or `skipped`
+(they never run). Anything else (a failed or cancelled build, an unknown value) is red. `test-ci-paths.sh` extracts the
+job's `run:` text from `ci.yml` and runs it for every combination of event, `changes` result, agent flag, `test-backend`
+result and build outcome, deriving the builds' results from their real `if:` / `needs:`, plus every raw combination of
+the five inputs; `check-ci-guards.sh` fails when the job is renamed, loses `always()` or one of its needs, or gets a
+`continue-on-error`. What only GitHub can show: how the check list looks in the branch-protection picker and that a
+skipped matrix job really reports the unexpanded name (the reasoning above is GitHub's documented behaviour).
 
 **Dependabot** for `github-actions` (weekly, one grouped PR) already exists (`.github/dependabot.yml`, VEZHA-245);
 nothing to add, the pins are untouched.

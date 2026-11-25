@@ -74,7 +74,7 @@ fresh; edit Dockerfile.tests 's#rust:1\.100-alpine#rust:1.93-alpine#'; run
 check "PLANTED Dockerfile.tests says rust:1.93 (the value the ticket quotes)" 1 'Dockerfile\.tests: rust:1\.93 is 1\.93, but ci/RUST_VERSION is 1\.100\.0'
 
 fresh; edit Dockerfile.production 's#^ARG RUST_VERSION=1\.100#ARG RUST_VERSION=1.101#'; run
-check "PLANTED Dockerfile.production ARG RUST_VERSION=1.101 (both FROM lines drift)" 1 'Dockerfile\.production: rust:\$\{RUST_VERSION\} is 1\.101'
+check "PLANTED Dockerfile.production ARG RUST_VERSION=1.101 (both FROM lines drift)" 1 'Dockerfile.production: rust:1.101 is 1.101.*FROM rust:[$][{]RUST_VERSION'
 
 fresh; edit docker/Dockerfile.agent-linux 's#^ARG RUST_VERSION=1\.100#ARG RUST_VERSION=1.99.2#'; run
 check "PLANTED docker/Dockerfile.agent-linux ARG RUST_VERSION=1.99.2" 1 'Dockerfile\.agent-linux: rust:.*is 1\.99'
@@ -83,7 +83,63 @@ fresh; edit docker/Dockerfile.agent-linux '/^ARG RUST_VERSION=/d'; run
 check "PLANTED the ARG is deleted, the FROM still uses \${RUST_VERSION}" 1 "no 'ARG RUST_VERSION=<version>' line"
 
 fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM alpine:3#'; run
-check "PLANTED Dockerfile.tests no longer starts FROM rust (the pin vanished silently)" 1 "Dockerfile\\.tests: no 'FROM rust:<tag>' line"
+check "PLANTED Dockerfile.tests no longer starts FROM rust (the pin vanished silently)" 1 "Dockerfile\\.tests: no recognisable rust FROM line"
+
+# VEZHA-184 QA fix (finding 6): spellings the first version could not see. Each drifted form is planted red, each
+# current form must pass (so the parser reads them, instead of skipping them as 'no rust FROM').
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#from rust:1.100-alpine#'; run
+check "PASS a lowercase 'from rust:1.100-alpine' is read (and counted)" 0 'OK: 5 rust: tag\(s\)'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#from rust:1.93-alpine#'; run
+check "PLANTED a lowercase 'from rust:1.93-alpine' (a case-sensitive reader saw no FROM at all)" 1 'rust:1.93 is 1.93, but ci/RUST_VERSION'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM docker.io/library/rust:1.100-alpine#'; run
+check "PASS 'FROM docker.io/library/rust:1.100-alpine' is read (and counted)" 0 'OK: 5 rust: tag\(s\)'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM docker.io/library/rust:1.93-alpine#'; run
+check "PLANTED 'FROM docker.io/library/rust:1.93-alpine' (the registry prefix hid the image)" 1 'rust:1.93 is 1.93, but ci/RUST_VERSION'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM ghcr.io/mirror/rust:1.93-alpine#'; run
+check "PLANTED a mirror 'FROM ghcr.io/mirror/rust:1.93-alpine'" 1 'rust:1.93 is 1.93, but ci/RUST_VERSION'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM --platform=$BUILDPLATFORM rust:1.100-alpine#'; run
+check "PASS 'FROM --platform=\$BUILDPLATFORM rust:1.100-alpine' is read (and counted)" 0 'OK: 5 rust: tag\(s\)'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM --platform=$BUILDPLATFORM rust:1.93-alpine#'; run
+check "PLANTED 'FROM --platform=\$BUILDPLATFORM rust:1.93-alpine'" 1 'rust:1.93 is 1.93, but ci/RUST_VERSION'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#ARG V=1.100\nFROM rust:$V-alpine#'; run
+check "PASS an ARG-based tag 'rust:\$V-alpine' (ARG V=1.100) is expanded and counted" 0 'OK: 5 rust: tag\(s\)'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#ARG V=1.93\nFROM rust:$V-alpine#'; run
+check "PLANTED an ARG-based tag 'rust:\$V-alpine' with ARG V=1.93" 1 'rust:1.93 is 1.93.*FROM rust:[$]V-alpine'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM rust:${V:-1.93}-alpine#'; run
+check "PLANTED 'rust:\${V:-1.93}-alpine' (the ARG-less default is the version)" 1 'is 1\.93, but ci/RUST_VERSION'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#ARG IMAGE=rust:1.93-alpine\nFROM ${IMAGE} AS test#'; run
+check "PLANTED 'FROM \${IMAGE}' with ARG IMAGE=rust:1.93-alpine (the whole reference is an ARG)" 1 'is 1\.93, but ci/RUST_VERSION'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#ARG IMAGE="rust:1.100-alpine"\nFROM ${IMAGE} AS test#'; run
+check "PASS 'FROM \${IMAGE}' with a quoted ARG IMAGE=\"rust:1.100-alpine\"" 0 'OK: 5 rust: tag\(s\)'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM ${IMAGE} AS test#'; run
+check "PLANTED 'FROM \${IMAGE}' with no ARG at all: no recognisable rust FROM (fails closed)" 1 'Dockerfile\.tests: no recognisable rust FROM line'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM rust:${V}-alpine#'; run
+check "PLANTED 'rust:\${V}-alpine' with no ARG V" 1 "no 'ARG V=<version>' line"
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM rust AS test#'; run
+check "PLANTED an untagged 'FROM rust AS test' (latest is not a pin)" 1 'FROM rust has no tag'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM rust@sha256:0000000000000000000000000000000000000000000000000000000000000000#'; run
+check "PLANTED a digest-only 'FROM rust@sha256:...' (no version to compare)" 1 'has no tag'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM rust:1.100@sha256:0000000000000000000000000000000000000000000000000000000000000000#'; run
+check "PASS 'FROM rust:1.100@sha256:...' (tag plus digest) is compared by its tag" 0 'OK: 5 rust: tag\(s\)'
+
+fresh; edit Dockerfile.tests 's#^FROM rust:1\.100-alpine#FROM alpine:3 AS test#'; edit Dockerfile.production 's#^FROM rust:\$\{RUST_VERSION\}-alpine AS chef#from chef-base AS chef#'; run
+check "PLANTED Dockerfile.tests loses its rust FROM although Dockerfile.production still has one (per file)" 1 "Dockerfile\\.tests: no recognisable rust FROM line"
 
 fresh; rm "$tmp/t/docker/Dockerfile.agent-linux"; run
 check "PLANTED docker/Dockerfile.agent-linux is missing" 1 'Dockerfile\.agent-linux is missing'

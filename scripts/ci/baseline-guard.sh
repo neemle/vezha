@@ -16,6 +16,9 @@
 #   BASE_REF           the base branch ref to compare with                      (default origin/main)
 #                      The checkout needs its history (actions/checkout fetch-depth: 0): a shallow
 #                      one without the merge base fails here instead of passing blind.
+#   BASELINE_TREE      the tree to check (its ci/baselines and its git history)    (default: this script's tree)
+#                      The pull-request job runs the script from a checkout of the BASE commit and points this at
+#                      the pull request's checkout, so the rules are the base branch's, not the pull request's.
 #   BASELINE_ACCEPTED  exactly `true` turns every finding into a printed ACCEPTED line (exit 0). The
 #                      workflow sets it from the PR label `baseline-accepted` through `env:` (never
 #                      interpolated into a run: script). Anything else (empty, false, True, 1) means no.
@@ -26,8 +29,16 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-cd "$root"
+# The guard CODE is the one this script sits in (root); the TREE it checks is BASELINE_TREE (default: the same
+# directory). In the pull-request job the code comes from a checkout of the BASE commit (`base/`) and the tree is
+# the pull request's own (the workspace), so a pull request that edits baseline-guard.sh, baseline_guard.py or the
+# job together with the baselines is still judged by the base branch's rules (VEZHA-184 QA fix).
+tree=${BASELINE_TREE:-$root}
+[ -d "$tree" ] || { echo "baseline-guard: BASELINE_TREE '${tree}' is not a directory" >&2; exit 2; }
+tree=$(cd "$tree" && pwd)
+cd "$tree"
 tool="$root/scripts/ci/baseline_guard.py"
+[ -f "$tool" ] || { echo "baseline-guard: ${tool} is missing" >&2; exit 2; }
 base_ref=${BASE_REF:-origin/main}
 args=()
 if [ "${BASELINE_ACCEPTED:-}" = "true" ]; then

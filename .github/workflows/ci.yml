@@ -521,7 +521,16 @@ jobs:
   # PR label `baseline-accepted`; the label reaches the script as an environment variable (never
   # interpolated into the run: text, where a label name would be code). The labels are those of the event
   # that started the run: add the label, then push or close and reopen the PR (a re-run keeps the old
-  # list). Full history (fetch-depth: 0) because the merge base is needed. ci/README.md, "Baseline governance".
+  # list); the label then stays on the PR and also covers every LATER push (the event payload has no label
+  # timestamps, so "newer than the last push" cannot be checked: remove the label once the change is
+  # accepted). Full history (fetch-depth: 0) because the merge base is needed. ci/README.md, "Baseline governance".
+  #
+  # Self-protection (VEZHA-184 QA fix): this job runs from the merge ref, so a pull request could edit
+  # baseline-guard.sh / baseline_guard.py together with the baselines. The guard CODE therefore comes from a
+  # second checkout of the BASE commit (path: base) and is run against the pull request's tree
+  # (BASELINE_TREE). check-ci-guards.sh requires this job, the base checkout and the call below to stay.
+  # Editing this job (ci.yml) itself is what CODEOWNERS is for. Bootstrap: while the base has no guard
+  # script yet (the pull request that introduces it) the pull request's own copy is used, and says so.
   baseline-guard:
     name: Baseline guard (ci/baselines)
     if: github.event_name == 'pull_request'
@@ -530,15 +539,29 @@ jobs:
     env:
       BASE_REF: origin/${{ github.base_ref }}
       BASELINE_ACCEPTED: ${{ contains(github.event.pull_request.labels.*.name, 'baseline-accepted') }}
+      BASELINE_TREE: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Baselines against the base branch
+      - name: Check out the guard code from the base commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Baselines against the base branch (guard code of the base)
         timeout-minutes: 5
-        run: bash scripts/ci/baseline-guard.sh
+        run: |
+          if [ -f base/scripts/ci/baseline-guard.sh ]; then
+            bash base/scripts/ci/baseline-guard.sh
+          else
+            echo "baseline-guard: the base commit has no scripts/ci/baseline-guard.sh yet (this pull request introduces it): using the pull request's own copy"
+            bash scripts/ci/baseline-guard.sh
+          fi
 
   # ── Changed paths (pull requests only, VEZHA-184) ───────────────────
   # The macOS and Windows agent builds (build-agent-macos, build-agent-windows) need this job's output:
@@ -565,6 +588,51 @@ jobs:
         id: filter
         timeout-minutes: 2
         run: bash scripts/ci/changed-paths.sh agent
+
+  # ── Agent builds: the ONE check to require (VEZHA-184 QA fix) ───────
+  # A matrix job that is skipped at job level reports its UNEXPANDED name (`Agent macOS ${{ matrix.suffix }}`):
+  # a branch protection that requires `Agent macOS x86_64` would wait for a check that never comes. So the three
+  # build checks are NOT required; this job is. It runs always() and is green when the builds ran green, or were
+  # skipped because `changes` said no agent file changed (or because the event is a push, where they never ran),
+  # and red when a build failed or was cancelled, when `changes` did not succeed, or when the agent files changed
+  # and a build did not run green (for example skipped because test-backend failed). Self-test: test-ci-paths.sh
+  # runs THIS run: text for every event type. Inline on purpose: no checkout, no script of the pull request.
+  agent-builds-ok:
+    name: Agent builds (aggregate)
+    if: ${{ always() }}
+    needs: [changes, build-agent-macos, build-agent-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      AGENT_CHANGED: ${{ needs.changes.outputs.agent }}
+      MACOS_RESULT: ${{ needs.build-agent-macos.result }}
+      WINDOWS_RESULT: ${{ needs.build-agent-windows.result }}
+    steps:
+      - name: Agent builds green or not needed
+        run: |
+          fail() { echo "agent-builds-ok: FAIL: $*" >&2; exit 1; }
+          echo "agent-builds-ok: event=${EVENT_NAME} changes=${CHANGES_RESULT} agent=${AGENT_CHANGED:-} macOS=${MACOS_RESULT} windows=${WINDOWS_RESULT}"
+          if [ "${EVENT_NAME}" = pull_request ]; then
+            [ "${CHANGES_RESULT}" = success ] || fail "job changes is ${CHANGES_RESULT}, not success: it is unknown whether the agent builds were needed"
+            case "${AGENT_CHANGED:-}" in
+              true)
+                [ "${MACOS_RESULT}" = success ] || fail "agent files changed and the macOS builds are ${MACOS_RESULT}, not success"
+                [ "${WINDOWS_RESULT}" = success ] || fail "agent files changed and the Windows build is ${WINDOWS_RESULT}, not success"
+                ;;
+              false)
+                case "${MACOS_RESULT}" in success | skipped) ;; *) fail "the macOS builds are ${MACOS_RESULT}" ;; esac
+                case "${WINDOWS_RESULT}" in success | skipped) ;; *) fail "the Windows build is ${WINDOWS_RESULT}" ;; esac
+                ;;
+              *) fail "job changes gave agent='${AGENT_CHANGED:-}', neither true nor false" ;;
+            esac
+          else
+            case "${CHANGES_RESULT}" in skipped) ;; *) fail "job changes is ${CHANGES_RESULT} on a ${EVENT_NAME}, expected skipped" ;; esac
+            case "${MACOS_RESULT}" in success | skipped) ;; *) fail "the macOS builds are ${MACOS_RESULT}" ;; esac
+            case "${WINDOWS_RESULT}" in success | skipped) ;; *) fail "the Windows build is ${WINDOWS_RESULT}" ;; esac
+          fi
+          echo "agent-builds-ok: OK"
 
   audit-node:
     name: Node security audit

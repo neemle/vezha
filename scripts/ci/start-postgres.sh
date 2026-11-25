@@ -71,11 +71,20 @@ fi
 args+=("$IMAGE" -c max_connections=100)
 
 # pull only when the image is not local: a local image still starts offline, as before this change
+#
+# The exit code of the LAST failed docker call is the exit code of this script (VEZHA-184 QA fix): docker's
+# own 125 (daemon error), 126 / 127 (command not executable / not found) and 1 stay distinguishable in the
+# job log instead of all becoming 1. The checks that are not docker's (a bad PG_TRIES, an unreadable port)
+# keep their own codes (2 and 1).
 attempt=1
-while ! "$docker_cmd" image inspect "$IMAGE" >/dev/null 2>&1 && ! "$docker_cmd" pull --quiet "$IMAGE" >/dev/null; do
+while true; do
+  docker_rc=0
+  if "$docker_cmd" image inspect "$IMAGE" >/dev/null 2>&1; then break; fi
+  "$docker_cmd" pull --quiet "$IMAGE" >/dev/null || docker_rc=$?
+  if [ "$docker_rc" -eq 0 ]; then break; fi
   if [ "$attempt" -ge "$tries" ]; then
-    echo "start-postgres: docker pull failed ${attempt} time(s); giving up" >&2
-    exit 1
+    echo "start-postgres: docker pull failed ${attempt} time(s) (last exit ${docker_rc}); giving up" >&2
+    exit "$docker_rc"
   fi
   echo "start-postgres: docker pull failed (attempt ${attempt} of ${tries}); retrying in ${retry_sleep} s" >&2
   attempt=$((attempt + 1))
@@ -84,12 +93,15 @@ done
 
 echo "start-postgres: docker ${args[*]}" >&2
 attempt=1
-while ! "$docker_cmd" "${args[@]}" >/dev/null; do
+while true; do
+  docker_rc=0
+  "$docker_cmd" "${args[@]}" >/dev/null || docker_rc=$?
+  if [ "$docker_rc" -eq 0 ]; then break; fi
   # a container that was created but did not start (a port in use) is not removed by --rm
   "$docker_cmd" rm "$name" >/dev/null 2>&1 || true
   if [ "$attempt" -ge "$tries" ]; then
-    echo "start-postgres: docker run failed ${attempt} time(s); giving up" >&2
-    exit 1
+    echo "start-postgres: docker run failed ${attempt} time(s) (last exit ${docker_rc}); giving up" >&2
+    exit "$docker_rc"
   fi
   echo "start-postgres: docker run failed (attempt ${attempt} of ${tries}); retrying in ${retry_sleep} s" >&2
   attempt=$((attempt + 1))

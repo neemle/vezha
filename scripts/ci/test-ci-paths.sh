@@ -254,6 +254,141 @@ check "PLANTED an if: that lets a push through when the builds do not need chang
 evaluate "github.event_name == 'pull_request' && needs.changes.outputs.agent == 'true' && contains(x)" "[test-backend, changes]"
 check "PLANTED an unsupported function in the expression is refused, not guessed" 1 'unsupported'
 
+# ---------------------------------------------------------------- B2. the aggregator `agent-builds-ok` (QA fix, finding 4)
+# A skipped matrix job reports an unexpanded check name, so the build checks cannot be required; the job
+# agent-builds-ok is. Its run: text is extracted from ci.yml and executed for EVERY event type x changes result x
+# agent flag x test-backend result x build outcome, with the build results DERIVED from the real if: / needs: of the
+# two build jobs (a skipped build is what the workflow would produce), and compared with the rule it must keep.
+run_text() { # run_text FILE: the `run: |` block of the first step of job agent-builds-ok, dedented
+  awk '
+    /^  agent-builds-ok:[ \t]*$/ { on = 1; next }
+    on && /^  [A-Za-z0-9_-]+:/ { exit }
+    on && /^        run: \|[ \t]*$/ { inrun = 1; next }
+    inrun { if ($0 ~ /^          / || $0 ~ /^[ \t]*$/) { sub(/^          /, ""); print } else { exit } }
+  ' "$1"
+}
+cat >"$tmp/agg.py" <<'EOF'
+import itertools, os, re, subprocess, sys
+
+# the expression evaluator of eval.py, kept in one place by exec'ing its function definitions
+src = open(sys.argv[1]).read().split("expr, needs_text = sys.argv[1], sys.argv[2]")[0]
+exec(src)
+
+script, mac_if, mac_needs, win_if, win_needs = sys.argv[2:7]
+
+def build(expr, needs_text, event, tb, changes_result, flag, outcome):
+    needs = re.findall(r"[A-Za-z0-9_-]+", needs_text)
+    if "test-backend" in needs and tb != "success":
+        return "skipped"
+    if "changes" in needs and changes_result != "success":
+        return "skipped"
+    return outcome if runs(expr, needs, event, flag) else "skipped"
+
+def run_script(env):
+    full = dict(os.environ)
+    full.update(env)
+    p = subprocess.run(["bash", script], env=full, capture_output=True, text=True)
+    return p.returncode
+
+wrong = []
+count = 0
+for event in ["push", "pull_request"]:
+    for tb in ["success", "failure"]:
+        for flag in ["true", "false"]:
+            for changes_result in (["success", "failure", "cancelled"] if event == "pull_request" else ["skipped"]):
+                for mac_out, win_out in itertools.product(["success", "failure", "cancelled"], repeat=2):
+                    mac = build(mac_if, mac_needs, event, tb, changes_result, flag, mac_out)
+                    win = build(win_if, win_needs, event, tb, changes_result, flag, win_out)
+                    agent = "" if event != "pull_request" or changes_result != "success" else flag
+                    # the rule: what must be true for the aggregate to be green
+                    if event == "pull_request" and changes_result != "success":
+                        want = False
+                    elif event == "pull_request" and agent == "true":
+                        want = mac == "success" and win == "success"
+                    else:
+                        want = mac in ("success", "skipped") and win in ("success", "skipped")
+                    got = run_script({"EVENT_NAME": event, "CHANGES_RESULT": changes_result, "AGENT_CHANGED": agent,
+                                      "MACOS_RESULT": mac, "WINDOWS_RESULT": win}) == 0
+                    count += 1
+                    if got != want:
+                        wrong.append(f"{event} changes={changes_result} agent={agent!r} test-backend={tb} macOS={mac} windows={win}: aggregate {'green' if got else 'red'}, must be {'green' if want else 'red'}")
+# robustness: EVERY raw combination of the five inputs, not only those the workflow can produce (a result the
+# conditions never give today, such as a failed build when nothing changed, must still be red)
+results = ["success", "failure", "cancelled", "skipped"]
+for event in ["push", "pull_request"]:
+    for changes_result in results:
+        for agent in ["true", "false", "", "maybe", "TRUE"]:
+            for mac, win in itertools.product(results, repeat=2):
+                if event == "pull_request":
+                    if changes_result != "success":
+                        want = False
+                    elif agent == "true":
+                        want = mac == "success" and win == "success"
+                    elif agent == "false":
+                        want = mac in ("success", "skipped") and win in ("success", "skipped")
+                    else:
+                        want = False
+                else:
+                    want = changes_result == "skipped" and mac in ("success", "skipped") and win in ("success", "skipped")
+                got = run_script({"EVENT_NAME": event, "CHANGES_RESULT": changes_result, "AGENT_CHANGED": agent,
+                                  "MACOS_RESULT": mac, "WINDOWS_RESULT": win}) == 0
+                count += 1
+                if got != want:
+                    wrong.append(f"raw {event} changes={changes_result} agent={agent!r} macOS={mac} windows={win}: aggregate {'green' if got else 'red'}, must be {'green' if want else 'red'}")
+unique = sorted(set(wrong))
+if unique:
+    print(f"{len(unique)} wrong verdict(s) of {count}:")
+    print("\n".join(unique[:40]))
+    sys.exit(1)
+print(f"ok: {count} combinations of event, changes result, agent flag, test-backend and build outcomes: the aggregate is green exactly when it must be")
+EOF
+agg_run() { # agg_run SCRIPT-FILE: all combinations against the real build if:/needs:
+  rc=0
+  out=$(python3 -I "$tmp/agg.py" "$tmp/eval.py" "$1" "$(job_field "$workflow" build-agent-macos if)" "$(job_field "$workflow" build-agent-macos needs)" \
+    "$(job_field "$workflow" build-agent-windows if)" "$(job_field "$workflow" build-agent-windows needs)" 2>&1) || rc=$?
+}
+run_text "$workflow" >"$tmp/agg-run.sh"
+rc=0; [ "$(wc -l <"$tmp/agg-run.sh")" -ge 15 ] || rc=1; out="extracted $(wc -l <"$tmp/agg-run.sh") lines of the aggregator's run: block"
+check "PASS ci.yml: job agent-builds-ok has a run: block to test" 0 ''
+agg_run "$tmp/agg-run.sh"
+check "PASS agent-builds-ok: green exactly when the builds ran green or were skipped for a reason (push, pull request, every outcome)" 0 'the aggregate is green exactly when it must be'
+agg_if=$(job_field "$workflow" agent-builds-ok if)
+rc=0; [ "$agg_if" = '${{ always() }}' ] || rc=1; out="agent-builds-ok if: '$agg_if'"
+check "PASS ci.yml: agent-builds-ok runs always() (a skipped or failed need must not skip the aggregate)" 0 ''
+agg_needs=$(job_field "$workflow" agent-builds-ok needs)
+rc=0; for n in changes build-agent-macos build-agent-windows; do case "$agg_needs" in *"$n"*) ;; *) rc=1 ;; esac; done; out="agent-builds-ok needs: $agg_needs"
+check "PASS ci.yml: agent-builds-ok needs changes and both agent builds" 0 ''
+rc=0
+for line in 'EVENT_NAME: ${{ github.event_name }}' 'CHANGES_RESULT: ${{ needs.changes.result }}' 'AGENT_CHANGED: ${{ needs.changes.outputs.agent }}' \
+  'MACOS_RESULT: ${{ needs.build-agent-macos.result }}' 'WINDOWS_RESULT: ${{ needs.build-agent-windows.result }}'; do
+  grep -Fxq "      $line" "$workflow" || { rc=1; echo "missing env wiring: $line"; }
+done
+out="env wiring of agent-builds-ok"
+check "PASS ci.yml: the five env: values of agent-builds-ok read the right needs.<job>.result / output" 0 ''
+rc=0; sed -n '/^  agent-builds-ok:/,/^  [a-z-]*:$/p' "$workflow" | grep -q 'continue-on-error' && rc=1; out="no continue-on-error in agent-builds-ok"
+check "PASS ci.yml: agent-builds-ok has no continue-on-error" 0 ''
+
+# planted: each mutation of the aggregator (or of the builds' conditions) must be noticed by the same matrix
+sed '/agent files changed and the macOS builds are/d' "$tmp/agg-run.sh" >"$tmp/agg-m1.sh"
+agg_run "$tmp/agg-m1.sh"
+check "PLANTED agent changed but the macOS result is no longer checked: a failed macOS build passes" 1 'macOS=failure.*aggregate green, must be red'
+sed 's/\[ "\${CHANGES_RESULT}" = success \] || fail .*$/true/' "$tmp/agg-run.sh" >"$tmp/agg-m2.sh"
+agg_run "$tmp/agg-m2.sh"
+check "PLANTED the changes result no longer checked: a failed path filter passes" 1 'changes=failure.*aggregate green, must be red'
+printf 'exit 0\n' >"$tmp/agg-m3.sh"
+agg_run "$tmp/agg-m3.sh"
+check "PLANTED an aggregate that always succeeds" 1 'aggregate green, must be red'
+printf 'exit 1\n' >"$tmp/agg-m4.sh"
+agg_run "$tmp/agg-m4.sh"
+check "PLANTED an aggregate that always fails: a skipped build (no agent change) would block every pull request" 1 'aggregate red, must be green'
+sed 's/success | skipped) ;; \*) fail "the Windows build is \${WINDOWS_RESULT}" ;; esac/*) ;; esac/' "$tmp/agg-run.sh" >"$tmp/agg-m5.sh"
+cmp -s "$tmp/agg-run.sh" "$tmp/agg-m5.sh" && { echo "FAIL: planted edit m5 changed nothing"; exit 2; }
+agg_run "$tmp/agg-m5.sh"
+check "PLANTED the Windows result accepts anything when no agent file changed" 1 'windows=(failure|cancelled).*aggregate green, must be red'
+sed 's/true)$/yes)/' "$tmp/agg-run.sh" >"$tmp/agg-m6.sh"
+agg_run "$tmp/agg-m6.sh"
+check "PLANTED the agent=true branch renamed: a changed agent with skipped builds passes through the fail-closed branch (red) so green cases go red" 1 'aggregate red, must be green'
+
 # ---------------------------------------------------------------- C. the cargo-audit cache key
 sed_cmd="sed -n 's/^CARGO_AUDIT_VERSION=//p' scripts/ci/audit-gate.sh"
 version_of() { # version_of FILE: what the workflow step reads from FILE

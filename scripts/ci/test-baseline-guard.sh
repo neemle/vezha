@@ -143,7 +143,7 @@ guard
 check "PASS a comment-only edit" 0 'OK:'
 
 fresh
-edit clippy-agent.txt 's#^1 (clippy::manual_inspect)#2 \1#'
+edit clippy-agent.txt 's#^1 (clippy::too_many_arguments)#2 \1#'
 commit
 guard BASELINE_ACCEPTED=true
 check "PASS the same rise with BASELINE_ACCEPTED=true is printed as ACCEPTED" 0 'ACCEPTED \(label baseline-accepted\)'
@@ -253,7 +253,7 @@ check "PLANTED an unknown baseline kind is not waved through" 1 'other-new.txt: 
 # the label value must be exactly `true` (a string expression result): nothing else opens the gate
 for value in false True 1 yes ''; do
   fresh
-  edit clippy-agent.txt 's#^1 (clippy::manual_inspect)#2 \1#'
+  edit clippy-agent.txt 's#^1 (clippy::too_many_arguments)#2 \1#'
   commit
   guard "BASELINE_ACCEPTED=$value"
   check "PLANTED BASELINE_ACCEPTED='$value' is not the label" 1 'FAIL: 1 change'
@@ -271,13 +271,13 @@ guard BASE_REF=origin/unrelated
 check "PLANTED no merge base (what a shallow checkout looks like) fails closed" 2 'no merge base'
 
 fresh
-edit clippy-agent.txt 's#^1 (clippy::manual_inspect) src/grpc/client.rs#1 \1#'
+edit clippy-agent.txt 's#^1 (clippy::too_many_arguments) src/metrics/mod.rs#1 \1#'
 commit
 guard BASELINE_ACCEPTED=true
 check "PLANTED a malformed baseline line fails even with the label" 2 "expected '<count> <lint> <file>'"
 
 fresh
-edit clippy-agent.txt 's#^1 (clippy::manual_inspect)#abc \1#'
+edit clippy-agent.txt 's#^1 (clippy::too_many_arguments)#abc \1#'
 commit
 guard BASELINE_ACCEPTED=true
 check "PLANTED a non-numeric count fails with the format message, even with the label (QA mutant Q21)" 2 "expected '<count> <lint> <file>'"
@@ -298,7 +298,7 @@ guard
 check "PLANTED a nested baseline file on the base side is refused (QA mutant S04)" 2 'nested baseline file'
 
 fresh
-printf '1 clippy::manual_inspect src/grpc/client.rs\n1 clippy::manual_inspect src/grpc/client.rs\n' >>"$(b clippy-agent.txt)"
+printf '1 clippy::too_many_arguments src/metrics/mod.rs\n1 clippy::too_many_arguments src/metrics/mod.rs\n' >>"$(b clippy-agent.txt)"
 commit
 guard BASELINE_ACCEPTED=true
 check "PLANTED a duplicated (lint, file) line is refused, even with the label (QA mutant Q14)" 2 "duplicate entry"
@@ -434,11 +434,72 @@ out=""
 check "PASS ci.yml: no expression is interpolated into a run: text of the job" 0 ""
 # plant: the label interpolated inline into the run line
 rc=0
-printf '%s\n' "$job" | sed 's#run: bash scripts/ci/baseline-guard.sh#run: echo ${{ github.event.pull_request.title }}#' | awk '/^ +run:/{r=1} r && /\$\{\{/{bad=1} END{exit bad}' && rc=0 || rc=1
+printf '%s\n' "$job" | sed 's#run: |#run: echo ${{ github.event.pull_request.title }}#' | awk '/^ +run:/{r=1} r && /\$\{\{/{bad=1} END{exit bad}' && rc=0 || rc=1
 out=""
 check "PLANTED an inline \${{ }} in the run: line is detected by the same scan" 1 ""
 rc=0; printf '%s\n' "$job" | sed "s#^    if: github.event_name == 'pull_request'##" | grep -Eq "^    if: github.event_name == 'pull_request'" || rc=1; out=""
 check "PLANTED the job without its pull_request-only condition is detected" 1 ""
+
+# ---------------------------------------------------------------- QA fix (finding 3): the guard code comes from the BASE
+# The job runs from the merge ref: a pull request that edits baseline-guard.sh / baseline_guard.py together with the
+# baselines would be judged by its own, weakened rules. The job therefore runs the guard of a checkout of the base
+# commit (`base/`) against the pull request's tree (BASELINE_TREE). Here `$tmp/pristine` is the base's code and
+# `$tmp/r` the pull request's tree.
+base_guard() { # base_guard [VAR=value...]: the BASE copy of the script against the tree $tmp/r
+  rc=0
+  out=$(cd "$tmp/r" && env BASELINE_TREE="$tmp/r" "$@" bash "$tmp/pristine/scripts/ci/baseline-guard.sh" 2>&1) || rc=$?
+}
+neuter() { # the pull request replaces the guard's rules by 'always pass', in the same commit as the weakened baseline
+  printf 'import sys\nsys.exit(0)\n' >"$tmp/r/scripts/ci/baseline_guard.py"
+  git -C "$tmp/r" add -A
+  git -C "$tmp/r" commit -qm "neuter the guard"
+}
+
+fresh
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N + 3)) \\1#"
+commit
+guard
+check "PLANTED a weakened baseline is red with the tree's own guard (control)" 1 'rose'
+neuter
+guard
+check "PLANTED (the hole) the same weakened baseline + a neutered baseline_guard.py in the SAME pull request passes the PR's own guard" 0 ''
+base_guard
+check "PASS the base's guard code against the neutered pull request tree: still RED (self-protection)" 1 'rose'
+base_guard BASELINE_ACCEPTED=true
+check "PASS the base's guard code with the label: ACCEPTED (the override is unchanged)" 0 'ACCEPTED'
+
+fresh
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/r/scripts/ci/baseline-guard.sh"
+edit test-floor.txt "s#^plain ${P}#plain $((P - 1))#"
+commit
+guard
+check "PLANTED (the hole) a replaced baseline-guard.sh + a lowered floor passes the PR's own script" 0 ''
+base_guard
+check "PASS the base's guard code: the lowered floor is RED although the PR replaced the script" 1 'floor plain lowered'
+
+fresh
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 4)) \\1#"
+commit
+base_guard
+check "PASS the base's guard code against a clean improvement of the pull request tree" 0 'OK:'
+rc=0; printf '%s\n' "$out" | grep -q "at HEAD against" || rc=1
+check "PASS the base's guard code reads the PULL REQUEST's history and baselines, not its own" 0 ''
+
+fresh
+base_guard BASELINE_TREE=/nonexistent-r8ci184fix
+check "PLANTED BASELINE_TREE that is not a directory is refused" 2 'is not a directory'
+
+# the job: the guard code is a second checkout of the BASE commit and the script run is the base's
+rc=0; job_ok 'path: base' || rc=1; out=""
+check "PASS ci.yml: the baseline-guard job checks out the base commit into base/" 0 ""
+rc=0; job_ok 'ref: \$\{\{ github.event.pull_request.base.sha \}\}' || rc=1; out=""
+check "PASS ci.yml: ... at github.event.pull_request.base.sha" 0 ""
+rc=0; job_ok 'bash base/scripts/ci/baseline-guard.sh' || rc=1; out=""
+check "PASS ci.yml: ... and runs base/scripts/ci/baseline-guard.sh" 0 ""
+rc=0; job_ok 'BASELINE_TREE: \$\{\{ github.workspace \}\}' || rc=1; out=""
+check "PASS ci.yml: ... against the pull request's workspace (BASELINE_TREE)" 0 ""
+rc=0; printf '%s\n' "$job" | sed 's#bash base/scripts/ci/baseline-guard.sh#bash scripts/ci/baseline-guard.sh#' | grep -Eq 'bash base/scripts/ci/baseline-guard.sh' || rc=1; out=""
+check "PLANTED the job running the pull request's own script is detected by the same match" 1 ""
 
 echo
 echo "test-baseline-guard: $cases cases, $planted planted failures went red as expected, $failures unexpected"

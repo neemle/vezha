@@ -197,17 +197,41 @@ function keyof(s,   k) {
   return k
 }
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-function runline(v,   p, rest) {
+# WHITELIST (VEZHA-184 QA fix): every line of the run: text of the step that holds the call must be one of
+#   set -e | set -eu | set -euo pipefail | set -o pipefail        (strict-mode lines)
+#   bash scripts/ci/<name>.sh [plain words]                       (a plain call; words are [A-Za-z0-9_.]+, so no
+#                                                                  --refresh or other option)
+# Anything else (an `if false; then`, `if :`, a heredoc, `cat <<EOF`, `|| true` or `&&` on a line of its own, a
+# trailing backslash, `exit` in any spelling, `trap`, `set +e`, a bare `:`) makes the step not count. Spaces are
+# collapsed and quotes dropped first (exit  0, exit "0"). A folded `run: >` scalar joins its lines, so it never counts.
+function norm(s) { gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+function runline(v,   p, n, t) {
   v = trim(v)
-  p = "bash scripts/ci/" script
-  rest = substr(v, length(p) + 2)
-  if (v == p || (substr(v, 1, length(p) + 1) == p " " && rest ~ /^[A-Za-z0-9_. -]*$/)) { hit = 1; return }
-  if (index(v, "scripts/ci/" script) > 0) { stepbad = 1; return }
-  if (v ~ /^(set \+e|set \+o errexit|exit 0|trap )/) stepbad = 1
+  if (v == "") return
+  n = norm(v)
+  t = n; gsub(/["\047]/, "", t)
+  if (t ~ /(^|[^A-Za-z0-9_])exit([^A-Za-z0-9_]|$)/ || t ~ /(^|[^A-Za-z0-9_])trap([^A-Za-z0-9_]|$)/ || t ~ /(^| )set \+/) { stepbad = 1; return }
+  if (t ~ /\\$/ || t ~ /^(\|\||&&|\||;|&|\)|\})/) { stepbad = 1; return }
+  if (n ~ /^set -(e|eu|euo pipefail|o pipefail)$/) return
+  if (n ~ /^bash scripts\/ci\/[A-Za-z0-9_.-]+\.sh( [A-Za-z0-9_.]+)*$/) {
+    p = "bash scripts/ci/" script
+    if (n == p || substr(n, 1, length(p) + 1) == p " ") hit++
+    return
+  }
+  stepbad = 1
+}
+# any invocation of the script anywhere in the job (bash/sh/source/exec/. SCRIPT, or SCRIPT at a command position):
+# the step that holds the call must be the ONLY one, so a clean decoy step cannot stand next to a
+# continue-on-error step that does the real run. Reading the file (sed, cat, grep) is not an invocation.
+function mention(line,   esc, a, b) {
+  esc = "scripts/ci/" script; gsub(/\./, "\\.", esc)
+  a = "(^|[^A-Za-z0-9_/.-])(bash|sh|source|exec|\\.)[ \t]+[^|;&#]*" esc "([^A-Za-z0-9_.-]|$)"
+  b = "(^|[;&|(])[ \t]*(\\./)?" esc "([^A-Za-z0-9_.-]|$)"
+  return (line ~ a || line ~ b)
 }
 function flush() {
-  if (instep) { if (hit && !stepbad) good = 1; else if (hit) badstep = 1 }
-  instep = 0; hit = 0; stepbad = 0; inblock = 0; lastrun = 0
+  if (instep) { if (hit && !stepbad && !folded && nrun == 1) good = 1; else if (hit) badstep = 1 }
+  instep = 0; hit = 0; stepbad = 0; inblock = 0; lastrun = 0; folded = 0; nrun = 0
 }
 BEGIN {
   SQ = "\047"
@@ -231,6 +255,7 @@ BEGIN {
     next
   }
   if (!isjob) next
+  if (mention($0)) inv++
   if (jkind < 0) jkind = i
   dash = ($0 ~ /^ +-([ \t]|$)/)
   if (i == jkind && !(insteps && dash)) {
@@ -258,8 +283,9 @@ BEGIN {
   if (k == "") { stepbad = 1; next }
   if (!(k in allowed)) stepbad = 1
   if (k == "run") {
+    nrun++
     v = $0; sub(/^[^:]*:[ \t]*/, "", v); v = trim(v)
-    if (v ~ /^[|>][-+0-9]*$/) inblock = 1
+    if (v ~ /^[|>][-+0-9]*$/) { inblock = 1; if (v ~ /^>/) folded = 1 }
     else { runline(v); lastrun = (v != "") }
   }
 }
@@ -269,20 +295,120 @@ END {
   if (jobseen > 1) { print "job " job " is defined more than once"; exit 1 }
   if (jobbad != "") { print "job " job " has a job-level " jobbad ":"; exit 1 }
   if (!good) {
-    if (badstep) print "the step that calls " script " in job " job " has a key besides name/id/timeout-minutes/run (continue-on-error, if, shell, env ...), another form of the call (|| true, a pipe, a comment), a set +e / exit 0 / trap line, or a continuation line"
+    if (badstep) print "the step that calls " script " in job " job " has a key besides name/id/timeout-minutes/run (continue-on-error, if, shell, env ...), a second run:, a folded run: > scalar, another form of the call (|| true, a pipe, a comment, an option such as --refresh), a line that is not a plain bash scripts/ci/<name>.sh call (if, heredoc, exit, trap, set +e ...), or a continuation line"
     else print "no step of job " job " calls `bash scripts/ci/" script "`"
     exit 1
   }
+  if (inv != 1) { print "job " job " invokes " script " " inv " times (it must be exactly once, in the step that is checked: a clean decoy next to the real run would hide a continue-on-error step)"; exit 1 }
 }'
 
 call_ok() { # call_ok JOB SCRIPT: 0 when the workflow calls the script from the job, unconditionally and fatally
   call_why=$(awk -v job="$1" -v script="$2" "$call_awk" "$workflow") && return 0 || return 1
 }
 
+# VEZHA-184 (QA fix): the three jobs that make the pull-request checks mean something stay in ci.yml and stay fatal:
+# `baseline-guard` (baselines only get stricter), `changes` (the path filter) and `agent-builds-ok` (the ONE check to
+# require for the macOS / Windows builds). job_ok JOB WANT_IF WANT_NEEDS MUSTS passes when the job exists exactly once,
+# has no continue-on-error anywhere (job or step), has the job-level `if:` WANT_IF (compared without the ${{ }} wrapper
+# and spaces; '' = not compared), has every word of WANT_NEEDS in its `needs:`, no step-level `if:`, no ${{ }} inside
+# a run: text (a value reaches a script through env:, never by interpolation: a label or a branch name is attacker-
+# chosen text), reads github.event.pull_request.labels only as the value of an env: entry, and contains every line of
+# MUSTS (newline separated, comment lines do not count) as a substring. Block-style YAML only, like the checks above.
+# shellcheck disable=SC2016
+job_awk='
+function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+function keyof(s,   k) {
+  k = s; sub(/^ +(- +)?/, "", k)
+  if (k !~ ("^(\"[^\"]*\"|" SQ "[^" SQ "]*" SQ "|[A-Za-z0-9_.-]+)[ \t]*:([ \t]|$)")) return ""
+  sub(/[ \t]*:([ \t].*)?$/, "", k)
+  gsub("^[\"" SQ "]|[\"" SQ "]$", "", k)
+  return k
+}
+function eff(s,   t) { t = s; if (t ~ /^ +-([ \t]|$)/) { sub(/^ +-[ ]*/, "", t); return length(s) - length(t) } return ind(s) }
+function squash(s) { gsub(/\$\{\{|\}\}|[ \t]/, "", s); return s }
+function valueof(s,   v) { v = s; sub(/^[^:]*:[ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v); return v }
+BEGIN {
+  SQ = "\047"
+  jobind = -1; jkind = -1; inrun = 0
+}
+{
+  sub(/\r$/, "")
+  if (match($0, /^[ \t]+/)) { lead = substr($0, 1, RLENGTH); gsub(/\t/, " ", lead); $0 = lead substr($0, RLENGTH + 1) }
+}
+/^[[:space:]]*(#.*)?$/ { next }
+{
+  i = ind($0)
+  if (i == 0) { isjob = 0; injobs = ($0 ~ /^jobs:[ \t]*$/); inrun = 0; next }
+  if (!injobs) next
+  if (jobind < 0) jobind = i
+  if (i == jobind) {
+    isjob = (keyof($0) == job)
+    if (isjob) jobseen++
+    inrun = 0
+    for (x in stack) delete stack[x]
+    next
+  }
+  if (!isjob) next
+  if (inrun) {
+    if (i > runind) { if (index($0, "${{") > 0) exprinrun = 1; text = text "\n" $0; next }
+    inrun = 0
+  }
+  text = text "\n" $0
+  e = eff($0)
+  if (jkind < 0) jkind = e
+  k = keyof($0)
+  if (k == "") {
+    if (index($0, "pull_request.labels") > 0) labelbad = 1
+    if (inneeds && $0 ~ /^ +-[ \t]/) { t = $0; sub(/^ +-[ \t]+/, "", t); needsval = needsval " " t }
+    next
+  }
+  for (x in stack) if (x + 0 >= e) delete stack[x]
+  parent = ""; pi = -1
+  for (x in stack) if (x + 0 < e && x + 0 > pi) { pi = x + 0; parent = stack[x] }
+  stack[e] = k
+  if (e == jkind) inneeds = 0
+  if (k == "continue-on-error") coe = 1
+  if (k == "if") { if (e == jkind) { jobif = valueof($0); hasif = 1 } else stepif = 1 }
+  if (k == "needs" && e == jkind) { needsval = valueof($0); inneeds = 1 }
+  if (k == "run") {
+    v = valueof($0)
+    if (v ~ /^[|>][-+0-9]*$/) { inrun = 1; runind = e }
+    else if (index(v, "${{") > 0) exprinrun = 1
+  }
+  if (index($0, "pull_request.labels") > 0 && parent != "env") labelbad = 1
+}
+END {
+  if (!jobseen) { print "job " job " not found"; exit 1 }
+  if (jobseen > 1) { print "job " job " is defined more than once"; exit 1 }
+  if (coe) { print "job " job " has a continue-on-error (on the job or on a step): it could never fail the workflow"; exit 1 }
+  wif = ENVIRON["WANT_IF"]
+  if (wif != "" && (!hasif || squash(jobif) != squash(wif))) { print "job " job " must have the job-level if: " wif " (it has: " (hasif ? jobif : "none") ")"; exit 1 }
+  if (stepif) { print "a step of job " job " has an if: (every step of this job must run)"; exit 1 }
+  if (exprinrun) { print "job " job " interpolates a ${{ }} expression into a run: text (pass it through env:)"; exit 1 }
+  if (labelbad) { print "job " job " reads github.event.pull_request.labels outside an env: entry (a label name is attacker-chosen text)"; exit 1 }
+  nw = split(ENVIRON["WANT_NEEDS"], want, " ")
+  for (w = 1; w <= nw; w++) {
+    if (want[w] == "") continue
+    n = split(needsval, have, /[^A-Za-z0-9_-]+/); okneed = 0
+    for (h = 1; h <= n; h++) if (have[h] == want[w]) okneed = 1
+    if (!okneed) { print "job " job " does not need " want[w] " (needs: " needsval ")"; exit 1 }
+  }
+  nm = split(ENVIRON["MUSTS"], must, "\n")
+  for (m = 1; m <= nm; m++) {
+    if (must[m] == "") continue
+    if (index(text, must[m]) == 0) { print "job " job " lost the line: " must[m]; exit 1 }
+  }
+}'
+
+job_ok() { # job_ok JOB WANT_IF WANT_NEEDS MUSTS: 0 when the job passes every check above; reason in $job_why
+  job_why=$(WANT_IF=$2 WANT_NEEDS=$3 MUSTS=$4 awk -v job="$1" "$job_awk" "$workflow") && return 0 || return 1
+}
+
 # 1. the guard steps of ci.yml
 steps=0
 setups=0
 audit_calls=0
+pr_jobs=0
 if [ ! -f "$workflow" ]; then
   report "$workflow is missing (nothing was checked)"
 else
@@ -302,6 +428,31 @@ else
       report "$workflow: $call_why [${pair#*:} in job ${pair%%:*}: it must be called there without continue-on-error, if, || true or set +e]"
     fi
   done
+  # the pull-request jobs of VEZHA-184 (see job_awk): present, fatal, no expression interpolated into a run: text
+  pr_if="github.event_name == 'pull_request'"
+  # shellcheck disable=SC2016
+  must_baseline='path: base
+ref: ${{ github.event.pull_request.base.sha }}
+bash base/scripts/ci/baseline-guard.sh
+BASELINE_TREE: ${{ github.workspace }}
+BASELINE_ACCEPTED: ${{ contains(github.event.pull_request.labels.*.name, '"'"'baseline-accepted'"'"') }}'
+  # shellcheck disable=SC2016
+  must_changes='run: bash scripts/ci/changed-paths.sh agent'
+  # shellcheck disable=SC2016
+  must_aggregate='CHANGES_RESULT: ${{ needs.changes.result }}
+MACOS_RESULT: ${{ needs.build-agent-macos.result }}
+WINDOWS_RESULT: ${{ needs.build-agent-windows.result }}'
+  pr_job_ok() { # pr_job_ok JOB WANT_IF WANT_NEEDS MUSTS
+    if job_ok "$1" "$2" "$3" "$4"; then
+      pr_jobs=$((pr_jobs + 1))
+    else
+      report "$workflow: $job_why [job $1: it must stay, run fatally and read nothing attacker-chosen through run:; see ci/README.md]"
+    fi
+  }
+  pr_job_ok baseline-guard "$pr_if" "" "$must_baseline"
+  pr_job_ok changes "$pr_if" "" "$must_changes"
+  # shellcheck disable=SC2016
+  pr_job_ok agent-builds-ok '${{ always() }}' "changes build-agent-macos build-agent-windows" "$must_aggregate"
   # every job that installs the toolchain runs setup-rust.sh, which runs the guards: that step is
   # part of the guarantee, so a job that stops calling it (a new or edited Rust job) is flagged too
   for job in test-backend lint-rust test-agent audit-rust; do
@@ -498,4 +649,4 @@ if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope calls unconditional in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local)"
+echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope calls unconditional and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local)"
