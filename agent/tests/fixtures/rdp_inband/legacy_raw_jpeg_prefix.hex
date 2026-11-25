@@ -1,0 +1,4 @@
+# Non-RDP and pre-bridge Windows agents (vnc/capture.rs) send the raw JPEG with NO tag byte, so the
+# first byte of a legacy frame is 0xFF (JPEG SOI FF D8, then a marker FF). 0xFF is none of the RDP tags
+# 0x01 / 0x02 / 0x03, which is how a viewer tells the two apart.
+ff d8 ff

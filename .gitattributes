@@ -18,3 +18,7 @@ ci/** text eol=lf
 Dockerfile text eol=lf
 Dockerfile.* text eol=lf
 *.Dockerfile text eol=lf
+
+# Wire fixtures of the RDP bridge (VEZHA-26 R1): byte-exact golden files shared with the viewer's tests,
+# so they are LF on every platform (the agent tests also run on windows-latest). The loaders tolerate CRLF anyway.
+agent/tests/fixtures/** text eol=lf
