@@ -18345,7 +18345,7 @@ Licence notes: `ring` now names its three files (`LICENSE`, `LICENSE-BoringSSL` 
 | `test-public-export.sh` (includes the two others, `[3b]` is new) | 52 | 83 |
 | `test-licences.sh` | 71 | 76 |
 
-Flake runs (each suite 10 times, 5 containers in parallel on a loaded machine): 30 runs, 10 per suite, 0 failures, 0 flakes (scan 148/148, export 83/83, licences 76/76 every time). Host (Git Bash, one run, 24 min under load): the first run was green except the colon-in-path export case (Git Bash maps `:` in a name, but `git archive | tar` cannot extract it, so that case is now skipped on MINGW/MSYS; the scan self-test creates and finds such names there: 147 passed, the S02 symlink case skipped as before); HOST_RERUN
+Flake runs (each suite 10 times, 5 containers in parallel on a loaded machine): 30 runs, 10 per suite, 0 failures, 0 flakes (scan 148/148, export 83/83, licences 76/76 every time). Host (Git Bash, one run, 24 min under load): the first run was green except the colon-in-path export case (Git Bash maps `:` in a name, but `git archive | tar` cannot extract it, so that case is now skipped on MINGW/MSYS; the scan self-test creates and finds such names there: 147 passed, the S02 symlink case skipped as before); the re-run after that change: 82 passed, 0 failed (the 83rd, the colon case, skipped), 22 min.
 
 ### Planted failures (12, on a copy of the real export tree, container)
 
