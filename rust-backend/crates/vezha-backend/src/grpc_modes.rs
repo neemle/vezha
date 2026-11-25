@@ -3658,12 +3658,15 @@ async fn within_db_bound_on<T>(
     limit: StdDuration,
     step: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, Status> {
-    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let bounded = crate::TICK_CONNECTION.scope(asked.clone(), step);
+    // the scope knows the step's deadline: a connection the step's future drops when the bound
+    // runs out is closed, not put back in the pool (`PgConn::drop`), and the one it asked last is
+    // the one reported below
+    let scope = crate::pg_pool::TickScope::within(limit);
+    let bounded = crate::TICK_CONNECTION.scope(scope.clone(), step);
     match tokio::time::timeout(limit, bounded).await {
         Ok(answer) => answer,
         Err(_elapsed) => {
-            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            let asked = scope.asked();
             if asked != 0 && pool.mark_stalled(asked) {
                 error!(
                     bound = ?limit,

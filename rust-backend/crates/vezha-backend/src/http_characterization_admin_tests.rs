@@ -4932,22 +4932,24 @@ async fn keycloak_call_parked_pins_no_connection(
             .business_db
             .as_ref()
             .expect("a database app");
-        let old = {
-            let current = pool.raw().read().await;
-            std::sync::Arc::downgrade(&*current)
-        };
+        // every connection of the pool is idle: a handler that kept its `PgConn` would hold a
+        // place of the pool (and its connection) until Keycloak answered, up to 20 s
+        assert_eq!(
+            pool.stats().in_use,
+            0,
+            "{label}: a connection is still held (by the parked handler)"
+        );
+        let old = pool.generation();
         pool.force_reconnect().await;
-        let mut released = false;
-        for _ in 0..60 {
-            if old.strong_count() == 0 {
-                released = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(
-            released,
-            "{label}: the connection the pool replaced is still held (by the parked handler)"
+        assert_eq!(
+            pool.generation(),
+            old + 1,
+            "{label}: the pool replaced its connection"
+        );
+        assert_eq!(
+            pool.stats().in_use,
+            0,
+            "{label}: nothing is held after the replacement either"
         );
         hold.release();
     };

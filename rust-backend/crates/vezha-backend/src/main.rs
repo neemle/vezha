@@ -4347,11 +4347,13 @@ async fn build_app_state_from(
     let business_db = if let Some(ref connection) = business_db_url {
         let pool = PgPool::new(connection, "business").await?;
         {
-            let mut client_guard = pool.client.write().await;
-            // the pool was created a line ago: nobody else shares the connection yet, which
-            // the transaction of the legacy-user sync needs (`&mut`)
-            let client = Arc::get_mut(&mut *client_guard)
-                .expect("the new pool's connection has no other holder at startup");
+            // the connection is exclusive to this caller, which the transaction of the legacy-user
+            // sync needs (`&mut`)
+            let mut conn = pool
+                .get()
+                .await
+                .map_err(|_| anyhow!("could not take a connection from the new business pool"))?;
+            let client: &mut tokio_postgres::Client = &mut conn;
             client
                 .batch_execute(BUSINESS_SCHEMA_SQL)
                 .await
@@ -22969,17 +22971,18 @@ async fn session_tick_outcome_within(
     recheck: &SessionRecheck,
     limit: StdDuration,
 ) -> TickOutcome {
-    // the connection the tick asked last is the one to condemn (see `TICK_CONNECTION`)
-    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // the connection the tick asked last is the one to condemn, and one the tick's future drops
+    // when the bound runs out is closed, not put back in the pool (see `TICK_CONNECTION`)
+    let scope = pg_pool::TickScope::within(limit);
     let tick = TICK_CONNECTION.scope(
-        asked.clone(),
+        scope.clone(),
         ask_the_session_gates(state, user_id, recheck),
     );
     match tokio::time::timeout(limit, tick).await {
         Ok(outcome) => outcome,
         Err(_elapsed) => {
-            // (the tick future is gone, its share of the connection with it)
-            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            // (the tick future is gone, the connection it held with it: closed)
+            let asked = scope.asked();
             let first_report = state
                 .business_db
                 .as_ref()

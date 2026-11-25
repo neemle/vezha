@@ -78,7 +78,7 @@ async fn dead_pool() -> (FaultyPostgres, PgPool) {
 
 async fn until_closed(pool: &PgPool) {
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             return;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;

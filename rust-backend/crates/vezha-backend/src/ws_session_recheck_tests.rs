@@ -554,7 +554,7 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
         if round == "no connection" {
             fake.cut();
             for _ in 0..500 {
-                if pool.client.read().await.is_closed() {
+                if pool.all_connections_closed() {
                     break;
                 }
                 tokio::time::sleep(StdDuration::from_millis(10)).await;
@@ -1169,11 +1169,7 @@ async fn callers_that_find_the_connection_lost_share_one_reconnect() {
     for _ in 0..32 {
         let pool = pool.clone();
         // the identity of the connection a caller got
-        callers.spawn(async move {
-            pool.get()
-                .await
-                .map(|connection| Arc::as_ptr(&connection.0) as usize)
-        });
+        callers.spawn(async move { pool.get().await.map(|connection| connection.id() as usize) });
     }
     let mut generations = Vec::new();
     while let Some(done) = callers.join_next().await {
@@ -2463,7 +2459,7 @@ async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
 
 async fn wait_until_closed(pool: &PgPool) {
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             return;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;

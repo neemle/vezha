@@ -487,12 +487,12 @@ mod tests {
         let pool = PgPool::new(fake.url(), "fault-test").await.unwrap();
         fake.cut();
         for _ in 0..200 {
-            if pool.client.read().await.is_closed() {
+            if pool.all_connections_closed() {
                 break;
             }
             tokio::time::sleep(StdDuration::from_millis(10)).await;
         }
-        assert!(pool.client.read().await.is_closed(), "the connection died");
+        assert!(pool.all_connections_closed(), "the connection died");
         assert!(pool.get().await.is_err(), "the reconnect is refused");
         fake.restore();
         assert!(pool.get().await.is_ok(), "the same pool reconnects");
