@@ -32,6 +32,18 @@ physical access or an already compromised host.
 
 ## Release integrity
 
-Release assets come with `SHA256SUMS` and a `manifest.json`. TODO(owner): once the update signing key is
-published, state here where the public key and its key identifier are listed, how to verify
-`manifest.json.sig`, and how a key rotation is announced.
+Releases are currently **UNSIGNED**. Each release carries `SHA256SUMS`, an informational `manifest.json` (version,
+platform, size and SHA-256 of each binary; nothing reads or verifies it), a CycloneDX SBOM and the third-party
+notices. `SHA256SUMS` detects a corrupted download; it does not prove who built the file, because it is published
+next to the files it covers. Build provenance is not attested yet either.
+
+The agent can verify updates, and the mechanism is already in the code: one detached `<binary>.sig` file per
+binary (a base64 Ed25519 signature) that the update service hands to the agent, which checks it against a public
+key compiled into the agent (`SIGNING_PUBKEY_HEX` in `agent/src/upgrade.rs`; it is empty in the current builds, so
+the agent accepts unsigned updates). The signed message covers the version, the platform, the SHA-256 of the
+binary and an expiry, so an old or foreign binary cannot be replayed. No release has been signed and no public key
+is published.
+
+TODO(owner): when signing is switched on, state here where the public key and its key identifier are listed, how
+to verify a `.sig` file by hand, and how a key rotation is announced. Until then, do not describe a release as
+signed.

@@ -59,6 +59,7 @@ scripts/build-agent-windows.sh
 scripts/public-export/check-workflows.sh
 scripts/public-export/check_workflows.py
 scripts/public-export/test-public-workflows.sh
+scripts/public-export/xsfx-pack.sh
 
 # --- licence tooling (VEZHA-58 S2): the public repo keeps it to regenerate NOTICE ---------------
 ci/public-export/licence-policy.toml

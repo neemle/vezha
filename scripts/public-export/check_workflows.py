@@ -43,6 +43,24 @@ Rules (id: what). FAIL fails the run, WARN is reported only.
   W14  a `run:` that writes GITHUB_ENV or GITHUB_PATH, or uses `eval`                          FAIL
   W15  download-artifact with run-id/github-token/repository; rust-cache without a `save-if`
        on a branch ref in a pull_request workflow; `cache-to` in a tag workflow                FAIL
+  VEZHA-62 QA-fix batch (release drift, gating, signing, DCO):
+  W16  `check-tag` must compare the tag with the version in agent/Cargo.toml and publish that version as the
+       job output (a tag that differs from the agent version is refused)                           FAIL
+  W17  a write job must (transitively) need a job `release-gate` that asks the GitHub API whether the commit
+       is on the default branch and whether ci.yml concluded success for it, reading with
+       a read-only token; a write job that cannot be reached only through it is "ungated"          FAIL
+  W18  signing consistency of a tag workflow: with an enabled `sign*` job it must sit in a protected
+       `environment:`, be needed by the write job, and EVERY published vezha-agent binary needs a
+       `<binary>.sig` entry in the file list; without one (switched off) the file must carry an
+       `UNSIGNED-RELEASE` marker line and list no `.sig` entry                                      FAIL
+  W19  a script that exempts Dependabot must test GitHub's verification (`verification.verified`) of the
+       committer; an e-mail or name test (`%ae`, `%ce`, `%an`, `%cn`) next to `dependabot` is spoofable  FAIL
+  W20  the Linux and macOS build jobs of a tag workflow run scripts/public-export/xsfx-pack.sh (which fails
+       closed without a pinned packer): no unpacked binary is shipped silently                      FAIL
+  W21  `paths` or `paths-ignore` on pull_request or push (a skipped workflow leaves a required check
+       pending: filter inside the workflow)                                                       FAIL
+  W22  a workflow with a schedule next to push/pull_request whose concurrency group lacks
+       `github.event_name` (the nightly would replace a pending main run)                         FAIL
   I01  number of owner-TODO markers (information)
 
 Output never repeats a secret: workflows hold none. Exit 0 = no FAIL, 1 = FAIL, 2 = usage error.
@@ -451,6 +469,16 @@ def check_doc(name, text, doc, known_pins, out):
         if not branches or any("*" in str(b) for b in branches):
             out.add("FAIL", "W11", name, "`push` next to `pull_request` must list explicit `branches` (no `**`): else every PR branch runs twice")
 
+    # W21, W22
+    for ev in ("pull_request", "push"):
+        evv = triggers.get(ev)
+        if isinstance(evv, dict) and any(k in evv for k in ("paths", "paths-ignore")):
+            out.add("FAIL", "W21", name, "`paths`/`paths-ignore` on %s: a skipped workflow leaves a required check pending forever (filter inside the workflow instead, and require one aggregate job)" % ev)
+    conc = doc.get("concurrency")
+    cgroup = str(conc.get("group", "")) if isinstance(conc, dict) else str(conc or "")
+    if "schedule" in events and (events & {"pull_request", "push"}) and "github.event_name" not in cgroup:
+        out.add("FAIL", "W22", name, "the concurrency group must contain `github.event_name`: the nightly schedule shares the ref of main and would replace a pending main run")
+
     for key, val in doc.items():
         if key == "jobs":
             continue
@@ -548,6 +576,12 @@ def check_doc(name, text, doc, known_pins, out):
                     out.add("FAIL", "W14", sw, "writes GITHUB_ENV or GITHUB_PATH: text from one step would steer every later step (use GITHUB_OUTPUT and read it through env:)")
                 if EVAL_CMD.search(str(run)):
                     out.add("FAIL", "W14", sw, "`eval` in a script: an untrusted value passed through env: becomes code again")
+                if "dependabot" in str(run).lower():
+                    if "verification.verified" not in str(run) or ".committer.login" not in str(run):
+                        out.add("FAIL", "W19", sw, "a Dependabot exemption must test the committer login AND GitHub's `verification.verified` of the commit (API field), not text in the commit")
+                    for ln in str(run).split("\n"):
+                        if "dependabot" in ln.lower() and re.search(r"%[ac][enEN]\b|noreply", ln):
+                            out.add("FAIL", "W19", sw, "a Dependabot exemption by author/committer name or e-mail is spoofable (anyone can write it into a commit): `%s`" % ln.strip()[:80])
             if uses is not None and str(uses).startswith("actions/download-artifact@"):
                 w = step.get("with")
                 if isinstance(w, dict) and any(k in w for k in ("run-id", "github-token", "repository")):
@@ -602,8 +636,89 @@ def check_doc(name, text, doc, known_pins, out):
             out.add("FAIL", "W13", name, "`check-tag` must contain the anchored pattern %s, an `exit 1`, and a `merge-base --is-ancestor` test against main" % GUARD_REGEX)
         if push.get("branches") is not None:
             out.add("FAIL", "W13", name, "a tag-triggered `push` must not also list branches")
+        check_release(name, text, jobs, writers, ct, body, out)
+    else:
+        for w in writers:
+            check_gate(name, jobs, w, out)
     # W01c is raised in check_pin through known_pins
     return
+
+
+def job_runs(job):
+    """The text of every `run:` of a job, joined."""
+    if not isinstance(job, dict):
+        return ""
+    return "\n".join(str(s.get("run", "")) for s in as_list(job.get("steps")) if isinstance(s, dict))
+
+
+def check_gate(name, jobs, writer, out):
+    """W17: the write job is reachable only through a `release-gate` job that really asks the API."""
+    where = "%s job %s" % (name, writer)
+    if "release-gate" not in closure(jobs, writer):
+        out.add("FAIL", "W17", where, "the write job must (transitively) need the job `release-gate` (commit on the default branch and a successful CI run for it)")
+        return
+    gate = jobs.get("release-gate")
+    gbody = job_runs(gate)
+    wants = ["/compare/", "actions/workflows/ci.yml/runs", "head_sha=", '.conclusion == "success"']
+    missing = [w for w in wants if w not in gbody]
+    if missing or len(re.findall(r"(^|\n)\s*exit 1\b", gbody)) < 2 or "GH_TOKEN" not in str(gate.get("env", "")) + gbody:
+        out.add("FAIL", "W17", "%s job release-gate" % name, "the gate must read the default-branch compare status and the ci.yml runs of the commit (missing: %s), `exit 1` on both, with GH_TOKEN from the job token" % (", ".join(missing) or "an exit 1 or GH_TOKEN"))
+    gp = gate.get("permissions")
+    if isinstance(gp, dict) and any(v == "write" for v in gp.values()):
+        out.add("FAIL", "W17", "%s job release-gate" % name, "the gate reads only: no write permission")
+
+
+def publish_files(job):
+    """The lines of the `files:` list of every step of a job (softprops/action-gh-release)."""
+    res = []
+    if not isinstance(job, dict):
+        return res
+    for s in as_list(job.get("steps")):
+        w = s.get("with") if isinstance(s, dict) else None
+        if isinstance(w, dict) and w.get("files"):
+            res += [ln.strip() for ln in str(w["files"]).split("\n") if ln.strip()]
+    return res
+
+
+def check_release(name, text, jobs, writers, ct, ctbody, out):
+    # W16: the tag equals the agent version, and the job publishes it
+    if not (re.search(r"agent/Cargo\.toml", ctbody)
+            and re.search(r'\$\{GITHUB_REF_NAME#v\}"\s*!=\s*"\$[A-Za-z_]+"', ctbody)
+            and "GITHUB_OUTPUT" in ctbody
+            and len(re.findall(r"(^|\n)\s*exit 1\b", ctbody)) >= 3):
+        out.add("FAIL", "W16", name, "`check-tag` must compare the tag (without v) with the version of agent/Cargo.toml, `exit 1` on a mismatch, and write the version to GITHUB_OUTPUT")
+    # W17: gating
+    for w in writers:
+        check_gate(name, jobs, w, out)
+    # W18: signing consistency
+    sign_jobs = [j for j in jobs if str(j).startswith("sign")]
+    enabled = [j for j in sign_jobs if re.sub(r"\s+", "", str(jobs[j].get("if") or "")) not in ("${{false}}", "false")]
+    marker = re.search(r"^#\s*UNSIGNED-RELEASE\b", text, re.M) is not None
+    for w in writers:
+        files = publish_files(jobs.get(w))
+        binaries = [f for f in files if os.path.basename(f).startswith("vezha-agent-") and not f.endswith(".sig")]
+        sigs = set(f for f in files if f.endswith(".sig"))
+        where = "%s job %s" % (name, w)
+        if enabled:
+            if marker:
+                out.add("FAIL", "W18", name, "signing is enabled but the file still carries the UNSIGNED-RELEASE marker")
+            for j in enabled:
+                if not jobs[j].get("environment"):
+                    out.add("FAIL", "W18", "%s job %s" % (name, j), "the signing job must run in a protected `environment:`")
+                if j not in closure(jobs, w):
+                    out.add("FAIL", "W18", where, "the write job must need the enabled signing job `%s`: else it publishes before the signatures exist" % j)
+            for b in binaries:
+                if b + ".sig" not in sigs:
+                    out.add("FAIL", "W18", where, "signing is enabled but `%s` has no `%s.sig` entry in the published files" % (b, b))
+        else:
+            if not marker:
+                out.add("FAIL", "W18", name, "no enabled signing job and no `# UNSIGNED-RELEASE` marker line: an unsigned release must say so")
+            if sigs:
+                out.add("FAIL", "W18", where, "signing is off but the file list names `.sig` files (the draft would fail on the missing files, or claim a signature it does not have)")
+    # W20: xsfx packing on the Linux and macOS jobs, fail closed
+    for j in ("build-linux", "build-native"):
+        if "scripts/public-export/xsfx-pack.sh" not in job_runs(jobs.get(j)):
+            out.add("FAIL", "W20", "%s job %s" % (name, j), "the job must run scripts/public-export/xsfx-pack.sh (packing, failing closed without a pinned packer): no unpacked binary is shipped silently")
 
 
 def closure(jobs, start):

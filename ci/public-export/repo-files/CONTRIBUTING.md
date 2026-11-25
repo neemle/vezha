@@ -18,7 +18,8 @@ Sign off with `git commit -s`, which appends a line using your configured name a
 
 Forgot it on the last commit: `git commit --amend -s --no-edit`. On several commits:
 `git rebase --signoff main`, then push again. The `dco` job of the CI workflow fails a pull request that has a
-commit without that line (merge commits and Dependabot's are exempt). There is no CLA.
+commit without that line (merge commits are exempt; so are commits that GitHub itself shows as verified and as
+committed by `dependabot[bot]`, nothing else: a name or e-mail address in a commit proves nothing). There is no CLA.
 
 ## Before you open a pull request
 
@@ -40,7 +41,10 @@ commit without that line (merge commits and Dependabot's are exempt). There is n
 
 ## Workflows and the supply chain
 
-Third-party GitHub Actions are pinned by commit SHA with a version comment; Dependabot proposes the updates. A
+Third-party GitHub Actions are pinned by commit SHA with a version comment (`# v4.4.0 (v4), 2026-07-16`);
+Dependabot proposes the updates. It rewrites the SHA and, as far as we know, the version in the comment, but it
+does not refresh the date after it: the reviewer of a Dependabot pull request corrects the date by hand (and runs
+`scripts/ci/verify-action-pins.sh`, which checks a pin against upstream). A
 change to `.github/` is reviewed by the code owners, must keep `scripts/public-export/check-workflows.sh` green
 (read-only token, no secret on pull requests, no `${{ }}` expression inside a `run:` script, a timeout on every
 job), and must not introduce `pull_request_target`.

@@ -11,7 +11,9 @@
 #                     when it is a different directory from --workflows, i.e. in the private repository).
 #   -q                print only the summary
 #
-# The rules (W01..W13, Y00) are listed at the top of check_workflows.py: unpinned or comment-less
+# The rules (W01..W22, Y00) are listed at the top of check_workflows.py (W16..W22: tag against the agent
+# version, release gating through the API, per-binary .sig consistency or the UNSIGNED-RELEASE marker, a
+# verified Dependabot exemption, xsfx packing, no paths filter, the event in the concurrency group): unpinned or comment-less
 # actions, pull_request_target / workflow_run, a top-level permission that is not read-only, a secret on a
 # pull_request trigger or outside a protected environment, a ${{ }} expression inside a run: script, a job
 # without timeout-minutes, checkout that keeps its token, self-hosted or paid runners, curl|sh, missing

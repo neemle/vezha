@@ -13,36 +13,77 @@
 # Open owner steps are marked TODO(owner).
 name: CI
 
+# No `paths-ignore`: with required status checks a skipped workflow leaves a documentation-only pull request
+# waiting for checks that never start. The `changes` job below does the filtering INSIDE the workflow (the
+# workflow always runs, the jobs of a documentation-only change are skipped) and `ci-result` is the one check the
+# owner makes required.
 on:
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "LICENSE"
-      - "NOTICE"
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "LICENSE"
-      - "NOTICE"
   # Nightly: builds the whole platform matrix once so bit-rot shows within a day. A scheduled workflow
   # is paused by GitHub after 60 days without repository activity (re-enable it by hand).
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
 
-# One run per ref; a newer push to a pull request cancels the older run, main always completes.
+# One run per ref AND event; a newer push to a pull request cancels the older run, main always completes. The
+# event is part of the group so that the nightly schedule (it runs on main, like a push) and a manual run do not
+# take the place of a main run that is still pending.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  # -- Which jobs run: everything, unless the change touches only documentation ---------------------------
+  # A documentation-only change is a pull request or a push whose changed files are all `*.md`, `LICENSE` or
+  # `NOTICE`. The nightly and the manual run always build everything. When the range cannot be read (a new
+  # branch, a force push, a missing commit) the answer is "code": it runs everything, never less. The commit
+  # range comes in through env, never through the script text. The dco job does not wait for it.
+  changes:
+    name: Changed files (code or documentation only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    env:
+      EVENT: ${{ github.event_name }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Is any changed file code?
+        id: filter
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
+            if files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null) && [ -n "$files" ]; then
+              code=false
+              while IFS= read -r f; do
+                case "$f" in
+                  *.md | LICENSE | NOTICE) ;;
+                  *) code=true ;;
+                esac
+              done <<<"$files"
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "changed files are code: $code"
+
   # -- Pin guard, workflow validator, fmt and clippy gates ------------------------------------------
   lint:
     name: Lint (pins, workflows, rustfmt, clippy)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -104,6 +145,8 @@ jobs:
   # No Docker daemon, no database, no secret and no write to the cache from a fork: the tests need none.
   test:
     name: Agent tests (Linux)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -162,11 +205,14 @@ jobs:
         run: echo "no Windows test floor is recorded yet (see the TODO(owner) above this job)"
 
   # -- Platform compile checks (PR, main) and the full build (nightly, manual) ----------------------
-  # Free in a public repository, so there is no paths filter: every code change is compiled for all
-  # three platforms (macOS is capped at 5 concurrent jobs per account, this uses 2). The cache step is
+  # Free in a public repository, so there is no path filter beyond "documentation only": every code change is
+  # compiled for all three platforms (macOS is capped at 5 concurrent jobs per account, this uses 2). macos-14
+  # as in the private workflows (the arm64 runner builds both targets); macos-15 was not exercised. The cache step is
   # best effort: its save flakes on Windows when MSVC's vctip.exe holds files of target/ open.
   platform:
     name: Agent ${{ matrix.name }}
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -177,10 +223,10 @@ jobs:
             runner: windows-latest
             target: x86_64-pc-windows-msvc
           - name: macOS x86_64
-            runner: macos-15
+            runner: macos-14
             target: x86_64-apple-darwin
           - name: macOS aarch64
-            runner: macos-15
+            runner: macos-14
             target: aarch64-apple-darwin
     env:
       TARGET: ${{ matrix.target }}
@@ -224,12 +270,13 @@ jobs:
         run: cargo "$CARGO_VERB" --locked --release --features enigo --target "$TARGET"
 
   # -- Linux musl build (Docker, cargo-chef) ---------------------------------------------------------
-  # Pull requests only: the release workflow builds the shipped binary. One GHA cache scope with
-  # mode=min: the repository cache is 10 GB for every target, and a mode=max export of the whole
+  # Pull requests only: the release workflow builds the shipped binary (cold: the cache written here belongs
+  # to the pull request and a tag run cannot restore it). One GHA cache scope with mode=min: the repository cache is 10 GB for every target, and a mode=max export of the whole
   # musl + X11 stack could evict the Rust caches. A fork cannot write the cache, hence ignore-error.
   build-linux:
     name: Build agent (Linux musl x86_64)
-    if: github.event_name == 'pull_request'
+    needs: [changes]
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -260,6 +307,8 @@ jobs:
   # -- Security audit: cargo audit against the committed, owner-accepted baseline --------------------
   audit:
     name: Security audit (cargo audit)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -289,6 +338,8 @@ jobs:
   # -- Third-party licence report and policy check ----------------------------------------------------
   licences:
     name: Licence report (policy check + NOTICE skeleton)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -324,7 +375,11 @@ jobs:
 
   # -- Developer Certificate of Origin: every commit of a pull request is signed off ----------------------
   # CONTRIBUTING.md asks for `git commit -s`. The commit messages are only read by grep here, never run;
-  # the two SHAs come in through env, not through the script text. Dependabot commits are exempt.
+  # the SHAs and the repository come in through env, not through the script text. It runs for every pull
+  # request, documentation-only ones included. Dependabot commits are exempt ONLY when the GitHub API says
+  # that the commit's committer is the account dependabot[bot] AND that GitHub verified the signature
+  # (`verification.verified` with reason `valid`): an author or committer e-mail address is text anyone can write
+  # into a commit, so it proves nothing. If the API cannot be read, the commit is not exempt (fail closed).
   dco:
     name: DCO sign-off (pull requests)
     if: github.event_name == 'pull_request'
@@ -333,6 +388,8 @@ jobs:
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
@@ -343,23 +400,52 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
+          dependabot_verified() {
+            local row
+            row=$(gh api "repos/$REPO/commits/$1" --jq '[.committer.login, .commit.verification.verified, .commit.verification.reason] | @tsv' 2>/dev/null) || return 1
+            [ "$row" = "$(printf 'dependabot[bot]\ttrue\tvalid')" ]
+          }
           bad=0
           for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
-            if git show -s --format=%ae "$c" | grep -Eq 'dependabot\[bot\]@users\.noreply\.github\.com$'; then
+            if git show -s --format=%B "$c" | grep -Eq '^Signed-off-by: .+ <.+@.+>$'; then
               continue
             fi
-            if ! git show -s --format=%B "$c" | grep -Eq '^Signed-off-by: .+ <.+@.+>$'; then
-              echo "::error::commit $c has no Signed-off-by line (use: git commit -s)"
-              bad=1
+            if dependabot_verified "$c"; then
+              echo "commit $c: Dependabot (committer verified by GitHub), exempt"
+              continue
             fi
+            echo "::error::commit $c has no Signed-off-by line (use: git commit -s)"
+            bad=1
           done
           exit "$bad"
+
+  # -- The one check to require: every job above passed or was skipped ------------------------------------
+  # Required status checks (owner setting) name THIS job only. A job skipped by `changes` counts as passed here;
+  # a failed, cancelled or never-started one does not. Requiring the matrix job `platform` directly would leave a
+  # documentation-only pull request pending forever (a skipped matrix job reports under its unexpanded name).
+  ci-result:
+    name: CI result
+    if: ${{ always() }}
+    needs: [changes, lint, test, platform, build-linux, audit, licences, dco, proto]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - name: Every needed job succeeded or was skipped
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          printf '%s\n' "$NEEDS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' >/dev/null
 
   # -- Protocol buffers: every contract compiles --------------------------------------------------------
   # There is no buf configuration yet, so this is a compile and a header check; a breaking-change check
   # against the last release tag needs `buf` (TODO(owner): pin a buf release by sha256 and add it).
   proto:
     name: Proto contracts (protoc compile + header check)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
