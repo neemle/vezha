@@ -47,17 +47,24 @@ fn sign(sk: &SigningKey, version: &str, os: &str, arch: &str, body: &[u8], expir
         .to_bytes())
 }
 
+/// One expiry for the whole test process (an hour from the first call): a signature made with it
+/// and a scope that carries it must agree, whatever second each of them was made in.
+fn valid_until() -> u64 {
+    static UNTIL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *UNTIL.get_or_init(|| now_unix() + 3600)
+}
+
 /// The honest signature for `body` as version `version`, for this platform, valid for an hour.
 fn sign_ok(sk: &SigningKey, version: &str, body: &[u8]) -> String {
     let run = RunningBuild::current();
-    sign(sk, version, &run.os, &run.arch, body, now_unix() + 3600)
+    sign(sk, version, &run.os, &run.arch, body, valid_until())
 }
 
 fn scope_ok() -> UpdateScope {
     UpdateScope {
         os: None,
         arch: None,
-        expiry_unix: Some(now_unix() + 3600),
+        expiry_unix: Some(valid_until()),
     }
 }
 

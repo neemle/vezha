@@ -252,7 +252,7 @@ fn the_four_read_only_files_are_allowed_in_both_forms_with_harmless_options() {
         }
         assert!(host_config_danger(&json!({ "Binds": [format!("{src}:/x:ro:extra")] })).is_some());
         assert!(host_config_danger(&json!({ "Binds": [format!("{src}:ro")] })).is_some());
-        assert!(host_config_danger(&json!({ "Binds": [format!("{src}")] })).is_some());
+        assert!(host_config_danger(&json!({ "Binds": [src.to_string()] })).is_some());
         assert!(host_config_danger(&json!({ "Binds": [format!("{src}::ro")] })).is_some());
         assert!(host_config_danger(&json!({
             "Mounts": [{ "Type": "bind", "Source": src, "Target": "/x", "ReadOnly": true,
