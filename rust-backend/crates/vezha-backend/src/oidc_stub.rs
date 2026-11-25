@@ -191,6 +191,12 @@ Ftpb0uQO8CVTxL13M5iSN+4q
 };
 
 impl TestKey {
+    /// The base64url modulus (JWK `n`): the public key material an algorithm-confusion probe
+    /// (VEZHA-22 QA) uses as the HMAC secret of an `HS*` token.
+    pub(crate) fn public_modulus(&self) -> &'static str {
+        self.n
+    }
+
     fn encoding_key(&self) -> jsonwebtoken::EncodingKey {
         jsonwebtoken::EncodingKey::from_rsa_pem(self.private_pem.as_bytes())
             .expect("embedded test key is valid PKCS#8 PEM")
