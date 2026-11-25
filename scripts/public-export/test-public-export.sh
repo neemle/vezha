@@ -286,6 +286,28 @@ ad_plant p6 "1 0" "a build script that no longer passes the optional context (ch
 ad_fresh p7
 sed -i 's/^FROM scratch AS certs$/FROM alpine AS certs/' "$ad/p7/docker/Dockerfile.agent-windows"
 ad_plant p7 "1 0" "the certs stage no longer empty by default (checker)"
+# independent QA mutants that survived the first checker (spellings of "TLS verification off" the line-start and
+# "curl before the flag" rules missed); each is appended to a fresh copy: ad_mut NAME FILE TEXT EXPECTED DESCRIPTION
+ad_mut() {
+  ad_fresh "$1"
+  printf '%b\n' "$3" >>"$ad/$1/$2"
+  ad_plant "$1" "$4" "$5"
+}
+ad_mut q01 docker/Dockerfile.agent-linux   'RUN curl -sSLk https://example.com/x' "1 0" "curl with -k inside a flag cluster (-sSLk)"
+ad_mut q02 docker/Dockerfile.agent-linux   'RUN curl https://example.com/x -k' "1 0" "curl -k as the last word of the line"
+ad_mut q03 docker/Dockerfile.agent-macos   'RUN sh -c "curl -k https://example.com/x"' "1 0" "curl -k inside a quoted sh -c string"
+ad_mut q04 docker/Dockerfile.agent-windows 'RUN curl -sS \\\n    -k https://example.com/x' "1 0" "curl -k on a continuation line"
+ad_mut q05 docker/Dockerfile.agent-linux   'RUN export GIT_SSL_NO_VERIFY=true && cargo fetch' "1 0" "GIT_SSL_NO_VERIFY exported before the command"
+ad_mut q06 docker/Dockerfile.agent-linux   'ENV OPENSSL_STATIC=1 \\\n    NODE_TLS_REJECT_UNAUTHORIZED=0' "1 0" "NODE_TLS_REJECT_UNAUTHORIZED=0 on an ENV continuation line"
+ad_mut q07 docker/Dockerfile.agent-linux   'ENV SSL_CERT_FILE=/dev/null' "1 0" "the trust store pointed at /dev/null"
+ad_mut q08 docker/Dockerfile.agent-windows 'ENV CARGO_HTTP_CAINFO=/dev/null' "1 0" "CARGO_HTTP_CAINFO pointed at /dev/null"
+ad_mut q09 docker/Dockerfile.agent-linux   'ENV CURL_CA_BUNDLE=' "1 0" "CURL_CA_BUNDLE emptied"
+ad_mut q10 docker/Dockerfile.agent-macos   'RUN git config --global http.sslVerify false' "1 0" "git http.sslVerify false (space form)"
+ad_mut q11 docker/Dockerfile.agent-linux   'RUN cargo --config http.check-revoke=false fetch' "1 0" "cargo --config http.check-revoke=false (invisible to the I04 text rule)"
+ad_mut q12 docker/Dockerfile.agent-linux   'RUN echo insecure >> ~/.curlrc' "1 0" "insecure written to .curlrc"
+ad_mut q13 scripts/build-agent-linux.sh    'export GIT_SSL_NO_VERIFY=1' "1 0" "a build script that exports GIT_SSL_NO_VERIFY"
+# the guard against false alarms: ordinary lines that mention curl, -k, comments or the safe settings must pass
+ad_mut g01 docker/Dockerfile.agent-linux   'RUN apk add --no-cache curl && curl -fsSL https://example.com/x -o /tmp/x\n# never curl -k here, never --insecure, GIT_SSL_NO_VERIFY stays unset\nRUN tar -xkf /tmp/x.tar && git config --global http.sslVerify true\nRUN curl -K /tmp/curl.cfg https://example.com/y' "0 0" "ordinary curl, tar -k, comments and sslVerify true are not flagged"
 
 if [ "$real" = 1 ]; then
   printf '[real] export of the real repository (HEAD), informational\n'
