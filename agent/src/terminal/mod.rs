@@ -1,3 +1,4 @@
+mod exec_guard;
 mod pty_session;
 
 use std::collections::HashMap;
