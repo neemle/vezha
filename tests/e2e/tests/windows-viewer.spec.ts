@@ -40,19 +40,19 @@ import {
  * The storage state of the signed-in user. Playwright reads the `storageState` option when a
  * test's auto fixtures start, BEFORE `beforeAll` has made the user, and again, by reference,
  * when each context is created; so the fixture hands out ONE object whose contents are replaced in
- * place by `refreshState` (in `beforeAll`, and in `beforeEach` once the cookies are older than the
- * access token's comfortable life).
+ * place by `signInOnce` (in `beforeAll`). The sign-in happens once per project and run: when the
+ * access cookie expires during a long run the SPA refreshes it itself (`/api/auth/refresh-cookie`,
+ * from the refresh cookie in the same state), exactly as for a user whose tab stays open. An
+ * earlier version signed in again whenever the state was 2 minutes old; under load that sign-in
+ * itself took more than a test's whole 60 s budget (r1 of the QA-fix run), so it was dropped.
  */
 let user: TestUser;
 const liveState: StorageState = { cookies: [], origins: [] };
-let stateAt = 0;
-const STATE_MAX_AGE_MS = 120_000;
 
-async function refreshState(): Promise<StorageState> {
+async function signInOnce(): Promise<StorageState> {
   const fresh = await signIn(user);
   liveState.cookies.splice(0, liveState.cookies.length, ...fresh.cookies);
   liveState.origins.splice(0, liveState.origins.length, ...fresh.origins);
-  stateAt = Date.now();
   return liveState;
 }
 
@@ -89,7 +89,7 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     user = newTestUser(testInfo.project.name.replace(/[^a-z0-9]/gi, ''));
     await createPlatformAdmin(user);
     // the password and the session cookies exist only here and in the untraced sign-in browser
-    api = new ApiClient(await refreshState());
+    api = new ApiClient(await signInOnce());
     clusterId = await createCluster(api, `r3-${user.username}`);
 
     const start = async (name: string, legacyMode: boolean) => {
@@ -296,10 +296,8 @@ test.describe('Windows viewer against the mock RDP agent', () => {
   }
 
   let base = 0;
-  test.beforeEach(async () => {
+  test.beforeEach(() => {
     base = win.readLog().length;
-    // the context is created later (by the test's `page`), from the refreshed cookies
-    if (Date.now() - stateAt > STATE_MAX_AGE_MS) await refreshState();
   });
   const winLog = (kind?: string) => logFrom(win, base)(kind);
 
