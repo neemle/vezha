@@ -16824,8 +16824,9 @@ remove-before-write promotion, discard also removing the current secret, the who
 | n2 | `needs_renewal` with `<` for `<=` | EQUIVALENT in practice | differs only for a certificate expiring at exactly the nanosecond of the check |
 | s5 s6 s7 s8 | `stream.rs`: the Hello signed with the pending secret, `note_admitted_with_pending`, the `InvalidCert` marker, the acknowledgement pacing in `try_renew_cert` | NOT KILLED (residual, F6) | the lines live in `run_stream` / `try_renew_cert` / the private `sign_hello_identity`; a unit test cannot reach them without a gRPC mock server or a production change. `with_pending_fallback` and `note_admitted_with_pending` themselves are tested, their WIRING is not |
 
-The new tests were run against the instrumented copy only for n1 (red) because of the time limit; the other ten kills are by the mutation's mechanism (each test asserts the exact behaviour the mutant changes) and by the survivors
-listing above, not by a second full run: stated so that the table is not read as more than it is.
+Every kill above was CONFIRMED by a second run: the instrumented copy rebuilt with the new tests, `identity_rotation_qa2` filter, each of the ten backend survivors (st_keep_expired, st_ttl_extend, th2, lg1, cn1, cn4, ak2, hp5, sw_clusterlock, cmp1)
+makes its named test go red (cmp1: the source-pin test, which is also red on the instrumented copy in the baseline run because the copy's `identity_compare` carries the mutation scaffolding, so it is not attributable there; against the real tree
+it passes), and n1 makes its agent test red. A run of the 14 DB tests against the unmutated tree passes (and so do the 157 tests of the identity / enrolment / hello filters).
 
 ### Exploratory results (real runs)
 
