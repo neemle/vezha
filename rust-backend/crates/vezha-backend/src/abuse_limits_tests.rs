@@ -469,7 +469,7 @@ async fn behind_an_untrusted_proxy_the_address_bucket_is_skipped_and_the_user_bu
         ("TRUSTED_PROXY_COUNT", "0"),
     ])
     .await;
-    let proxy = format!("{}", next_client_ip());
+    let proxy = next_client_ip();
     let anonymous = || {
         TestRequest::new("POST", "/api/clusters")
             .json_body(r#"{"name":"x"}"#)
