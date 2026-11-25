@@ -171,6 +171,30 @@ struct PoolState {
     checked_out: HashSet<u64>,
     /// Checked out and reported stalled: closed, not put back, when its holder lets go of it.
     condemned: HashSet<u64>,
+    /// The ids of the connections that were reported stalled (the most recent ones): a report is
+    /// a FIRST report only when its id is not in here, whether the connection is still open or not
+    /// (a tick reports after its future, and the connection with it, is gone).
+    reported: HashSet<u64>,
+    reported_order: std::collections::VecDeque<u64>,
+}
+
+/// How many reported ids the pool remembers (ids are never reused; the oldest are forgotten first).
+const REMEMBERED_REPORTS: usize = 4096;
+
+impl PoolState {
+    /// Remembers that `id` was reported stalled; `true` when it was not remembered yet.
+    fn record_report(&mut self, id: u64) -> bool {
+        if !self.reported.insert(id) {
+            return false;
+        }
+        self.reported_order.push_back(id);
+        if self.reported_order.len() > REMEMBERED_REPORTS {
+            if let Some(oldest) = self.reported_order.pop_front() {
+                self.reported.remove(&oldest);
+            }
+        }
+        true
+    }
 }
 
 /// What every clone of a [`PgPool`] shares.
@@ -884,6 +908,19 @@ impl PgPool {
         state.checked_out.is_empty() && state.idle.iter().all(|slot| slot.client.is_closed())
     }
 
+    /// TEST-ONLY: the same pool with room for `size` connections (the connections it holds stay):
+    /// a test that needs more callers at once than the 4 places of a test pool.
+    #[cfg(test)]
+    pub(crate) fn with_max_size(self, size: usize) -> Self {
+        let shared = PoolShared::new(&PoolConfig::new(size));
+        {
+            let mut old = self.shared.lock();
+            let mut new = shared.lock();
+            new.idle.append(&mut old.idle);
+        }
+        Self { shared, ..self }
+    }
+
     /// TEST-ONLY: the most recently used idle connection, WITHOUT looking at whether it may be used
     /// (a test that needs the driver's own error of a connection the database closed).
     #[cfg(test)]
@@ -909,27 +946,27 @@ impl PgPool {
     /// connection, so that an outage is logged once, not once per caller.
     pub(crate) fn mark_stalled(&self, asked: u64) -> bool {
         let id = if asked == 0 { self.generation() } else { asked };
-        let previous = self.health.stalled.fetch_max(id, Ordering::SeqCst);
+        self.health.stalled.fetch_max(id, Ordering::SeqCst);
         let mut state = self.shared.lock();
+        let first = state.record_report(id);
         if let Some(position) = state.idle.iter().position(|slot| slot.id == id) {
             let slot = state.idle.remove(position);
             drop(state);
             drop(slot);
-            return true;
+            return first;
         }
         if state.checked_out.contains(&id) {
-            let first = state.condemned.insert(id);
+            let newly_condemned = state.condemned.insert(id);
             drop(state);
-            if first {
+            if newly_condemned {
                 // the holder may never let go (a statement that never ends): its place in the pool
                 // is given back now, and its permit is forgotten when it does
                 self.shared.permits.add_permits(1);
             }
             return first;
         }
-        drop(state);
-        // gone already: a first report only when nothing newer was reported before it
-        previous < id
+        // gone already (closed with the future that dropped it, or replaced): nothing to close
+        first
     }
 
     /// A connection made by this pool is about to be used: the next id.
@@ -1046,6 +1083,11 @@ impl PgPool {
     pub(crate) async fn get_as(&self, class: CallerClass) -> Result<PgConn, ApiError> {
         let limit = self.health.limit_for(class);
         let deadline = TokioInstant::now() + limit;
+        // read BEFORE the wait for a place: a caller that waits (for a place, then for the connect
+        // lock) while an attempt fails shares that failure instead of making one of its own; with
+        // a pool smaller than the crowd the later callers would otherwise each make an attempt
+        // (`PoolHealth::connect_failures`)
+        let failures_before = self.health.failures_for(class);
         let Some(permit) = self.acquire_permit(deadline).await else {
             return Err(self.exhausted(class));
         };
@@ -1061,7 +1103,6 @@ impl PgPool {
             tracing::debug!("database reconnect held off after a recent failure");
             return Err(ApiError::pool_unavailable());
         }
-        let failures_before = self.health.failures_for(class);
         let Ok(_reconnecting) =
             tokio::time::timeout_at(deadline, self.health.reconnecting.lock()).await
         else {
