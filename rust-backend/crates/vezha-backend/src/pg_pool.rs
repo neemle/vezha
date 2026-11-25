@@ -188,10 +188,10 @@ impl PoolState {
             return false;
         }
         self.reported_order.push_back(id);
-        if self.reported_order.len() > REMEMBERED_REPORTS {
-            if let Some(oldest) = self.reported_order.pop_front() {
-                self.reported.remove(&oldest);
-            }
+        if self.reported_order.len() > REMEMBERED_REPORTS
+            && let Some(oldest) = self.reported_order.pop_front()
+        {
+            self.reported.remove(&oldest);
         }
         true
     }
