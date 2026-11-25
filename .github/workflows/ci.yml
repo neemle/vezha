@@ -462,16 +462,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked 2>&1 | tee "$RUNNER_TEMP/agent-tests-windows.log"
-          log="$RUNNER_TEMP/agent-tests-windows.log"
-          grep -q '^test result:' "$log" || { echo "FAIL: no 'test result:' line: no test ran" >&2; exit 1; }
-          if grep -E '^test result:.* [1-9][0-9]* failed' "$log"; then
-            echo "FAIL: a test failed" >&2
-            exit 1
-          fi
-          for module in 'vnc::rdp::wire_tests::' 'vnc::rdp_host::tests::'; do
-            grep -q "^test ${module}.* ok$" "$log" || { echo "FAIL: no passing test of ${module}: the Windows RDP code was not exercised" >&2; exit 1; }
-          done
-          echo "agent tests (Windows): $(grep -c '^test .* ok$' "$log") tests passed"
+          # the checks (a result line, no failure, both RDP modules, the passed-count floor) live in a script
+          # with a self-test (scripts/ci/test-agent-tests.sh, run by lint-rust); run from the repo root
+          bash ../scripts/ci/windows-agent-tests-check.sh "$RUNNER_TEMP/agent-tests-windows.log"
 
   # ── Security audits ─────────────────────────────────────────────────
   #

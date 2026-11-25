@@ -254,6 +254,93 @@ kill -TERM "$script_pid" 2>/dev/null || true
 wait "$script_pid" 2>/dev/null || true
 if [ -z "$(ls -A "$tmp/td")" ] && [ "$waited" -lt 50 ]; then echo "ok   no temp directory left after SIGTERM to the script"; else echo "FAIL temp directory after SIGTERM: waited $waited, left: $(ls -A "$tmp/td")"; failures=$((failures + 1)); fi
 
+# --- the checks of the `Agent tests (Windows)` job (windows-agent-tests-check.sh, VEZHA-26 R1 QA-fix):
+# fake `cargo test` logs, no Windows needed. The floor is the real 'agent-windows-rdp' line.
+wfloor=$(awk '$1 == "agent-windows-rdp" && $2 ~ /^[0-9]+$/ { print $2 }' "$root/ci/baselines/test-floor.txt")
+if [ -z "$wfloor" ]; then
+  echo "FAIL test-floor.txt: no 'agent-windows-rdp <number>' line (the floor of the Windows job)"
+  failures=$((failures + 1))
+  wfloor=1
+fi
+wcheck="$root/scripts/ci/windows-agent-tests-check.sh"
+
+# winlog FILE WIRE HOST OTHER: a fake log with that many passing tests of vnc::rdp::wire_tests::,
+# vnc::rdp_host::tests:: and of other modules, then one `test result:` line
+winlog() {
+  local f=$1 wire=$2 host=$3 other=$4 i
+  : >"$f"
+  for ((i = 1; i <= wire; i++)); do echo "test vnc::rdp::wire_tests::case_$i ... ok" >>"$f"; done
+  for ((i = 1; i <= host; i++)); do echo "test vnc::rdp_host::tests::case_$i ... ok" >>"$f"; done
+  for ((i = 1; i <= other; i++)); do echo "test grpc::client::tests::case_$i ... ok" >>"$f"; done
+  echo "test result: ok. $((wire + host + other)) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s" >>"$f"
+}
+# wrun NAME WANT TEXT LOG [FLOOR_FILE]
+wrun() {
+  local name=$1 want=$2 text=$3 lg=$4 ff=${5:-$root/ci/baselines/test-floor.txt} rc=0
+  bash "$wcheck" "$lg" "$ff" >"$tmp/wout" 2>&1 || rc=$?
+  if [ "$rc" -ne "$want" ]; then
+    echo "FAIL $name: windows check exit $rc, expected $want"
+    sed -e 's/^/     | /' "$tmp/wout"
+    failures=$((failures + 1))
+  elif [ "$text" != "-" ] && ! grep -qF -- "$text" "$tmp/wout"; then
+    echo "FAIL $name: exit $rc as expected, but the output lacks: $text"
+    sed -e 's/^/     | /' "$tmp/wout"
+    failures=$((failures + 1))
+  else
+    echo "ok   $name"
+  fi
+}
+
+winlog "$tmp/w.log" $((wfloor - 3)) 3 10
+wrun "windows job: exactly the floor of RDP tests passes" 0 "floor ${wfloor})" "$tmp/w.log"
+winlog "$tmp/w.log" $((wfloor - 4)) 3 10
+wrun "windows job: one RDP test fewer than the floor fails" 1 "below the committed floor of ${wfloor}" "$tmp/w.log"
+winlog "$tmp/w.log" $((wfloor + 2)) 3 10
+wrun "windows job: more RDP tests than the floor passes and prints the line to raise it" 0 "raise it: set 'agent-windows-rdp $((wfloor + 5))'" "$tmp/w.log"
+winlog "$tmp/w.log" $((wfloor - 3)) 3 500
+wrun "windows job: tests of other modules do not make up for missing RDP tests" 0 "floor ${wfloor})" "$tmp/w.log"
+winlog "$tmp/w.log" $((wfloor - 4)) 3 500
+wrun "windows job: 500 other tests do not hide one missing RDP test" 1 "below the committed floor" "$tmp/w.log"
+winlog "$tmp/w.log" 0 3 0
+wrun "windows job: no passing test of vnc::rdp::wire_tests fails" 1 "no passing test of vnc::rdp::wire_tests::" "$tmp/w.log"
+winlog "$tmp/w.log" "$wfloor" 0 0
+wrun "windows job: no passing test of vnc::rdp_host::tests fails" 1 "no passing test of vnc::rdp_host::tests::" "$tmp/w.log"
+winlog "$tmp/w.log" $((wfloor - 3)) 3 0
+echo "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s" >>"$tmp/w.log"
+wrun "windows job: a failed test fails even with the RDP floor met" 1 "a test failed" "$tmp/w.log"
+printf 'running 0 tests\n' >"$tmp/w.log"
+wrun "windows job: no test result line fails" 1 "no test ran" "$tmp/w.log"
+: >"$tmp/w.log"
+wrun "windows job: an empty log fails" 1 "no test ran" "$tmp/w.log"
+wrun "windows job: a missing log fails" 1 "does not exist" "$tmp/no-such.log"
+winlog "$tmp/w.log" $((wfloor - 3)) 3 0
+sed -e 's/$/\r/' "$tmp/w.log" >"$tmp/w-crlf.log"
+wrun "windows job: a log with CRLF line ends is read the same (equal to the floor)" 0 "floor ${wfloor})" "$tmp/w-crlf.log"
+# a 'test ... FAILED' line is not a passing test
+winlog "$tmp/w.log" $((wfloor - 4)) 3 0
+echo "test vnc::rdp::wire_tests::broken ... FAILED" >>"$tmp/w.log"
+wrun "windows job: a FAILED line is not counted as a passing RDP test" 1 "below the committed floor" "$tmp/w.log"
+# a prefix collision: vnc::rdp_hostile:: is neither module
+winlog "$tmp/w.log" $((wfloor - 4)) 3 0
+echo "test vnc::rdp_hostile::tests::x ... ok" >>"$tmp/w.log"
+wrun "windows job: a module that only starts with the same letters is not counted" 1 "below the committed floor" "$tmp/w.log"
+# the floor file: missing line, two lines, not a number
+winlog "$tmp/w.log" $((wfloor - 3)) 3 0
+grep -v '^agent-windows-rdp' "$root/ci/baselines/test-floor.txt" >"$tmp/ff-none.txt"
+wrun "windows job: a floor file without the line fails" 1 "no 'agent-windows-rdp <number>' line" "$tmp/w.log" "$tmp/ff-none.txt"
+{ cat "$root/ci/baselines/test-floor.txt"; echo "agent-windows-rdp 1"; } >"$tmp/ff-two.txt"
+wrun "windows job: a floor file with two lines fails (the floor of 1 would let anything through)" 1 "exactly one" "$tmp/w.log" "$tmp/ff-two.txt"
+sed -e 's/^agent-windows-rdp .*/agent-windows-rdp many/' "$root/ci/baselines/test-floor.txt" >"$tmp/ff-nan.txt"
+wrun "windows job: a floor that is not a number fails" 1 "exactly one" "$tmp/w.log" "$tmp/ff-nan.txt"
+wrun "windows job: a missing floor file fails" 1 "is missing" "$tmp/w.log" "$tmp/no-such-floor.txt"
+# the agent tier reads its own line only: the Windows line does not disturb it
+if [ "$(awk '$1 == "agent"' "$root/ci/baselines/test-floor.txt" | wc -l)" -eq 1 ]; then
+  echo "ok   test-floor.txt: the agent-windows-rdp line is not an 'agent' line"
+else
+  echo "FAIL test-floor.txt: more than one 'agent' line"
+  failures=$((failures + 1))
+fi
+
 if [ "$failures" -ne 0 ]; then
   echo "test-agent-tests: $failures case(s) failed" >&2
   exit 1

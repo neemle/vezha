@@ -73,13 +73,17 @@ impl HostGuard {
     /// manager, one process-wide state.
     #[cfg(windows)]
     pub async fn acquire() -> Result<HostGuard, String> {
-        tokio::task::spawn_blocking(|| {
-            static STATE: std::sync::OnceLock<Arc<HostState>> = std::sync::OnceLock::new();
-            let state = STATE.get_or_init(|| Arc::new(HostState::default())).clone();
-            Self::acquire_with(Arc::new(WindowsHost), state)
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        Self::acquire_on(Arc::new(WindowsHost(RealSystem)), process_state()).await
+    }
+
+    /// [`HostGuard::acquire_with`] on the blocking pool (the calls it makes block).
+    pub async fn acquire_on(
+        ops: Arc<dyn HostOps>,
+        state: Arc<HostState>,
+    ) -> Result<HostGuard, String> {
+        tokio::task::spawn_blocking(move || Self::acquire_with(ops, state))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     /// The guard's logic against any host. Blocking.
@@ -144,79 +148,158 @@ fn parse_reg_dword(text: &str) -> Option<u32> {
     u32::from_str_radix(token.trim_start_matches("0x"), 16).ok()
 }
 
-/// The real host: `reg.exe`, `sc.exe` and a TCP probe of the loopback port.
-#[cfg(windows)]
-pub struct WindowsHost;
+// ---------------------------------------------------------------------------
+// The Windows host, split so that everything but the last syscall is portable
+// (VEZHA-26 R1 QA-fix): the exact command lines and the wait loop are pure
+// functions, `WindowsHost` is generic over a `System` (process spawn, TCP
+// probe, sleep, agent.toml), and only `RealSystem` is cfg(windows).
+// ---------------------------------------------------------------------------
 
+/// Registry value written to allow or refuse Remote Desktop.
+const DENY_VALUE: &str = "fDenyTSConnections";
+/// The service the guard starts.
+const TERM_SERVICE: &str = "TermService";
+/// The wait for the RDP port: this many probes, a pause after each failed one.
+const WAIT_ATTEMPTS: usize = 40;
+/// Connect timeout of one probe, and the pause after a failed probe (milliseconds).
 #[cfg(windows)]
-impl HostOps for WindowsHost {
+const PROBE_TIMEOUT_MS: u64 = 250;
+#[cfg(windows)]
+const RETRY_PAUSE_MS: u64 = 250;
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| (*a).to_owned()).collect()
+}
+
+/// Arguments of `reg query KEY /v NAME`.
+fn reg_query_args(key: &str, name: &str) -> Vec<String> {
+    owned(&["query", key, "/v", name])
+}
+
+/// Arguments of `reg add ... fDenyTSConnections /t REG_DWORD /d VALUE /f`.
+fn reg_set_deny_args(value: u32) -> Vec<String> {
+    owned(&[
+        "add",
+        TS_KEY,
+        "/v",
+        DENY_VALUE,
+        "/t",
+        "REG_DWORD",
+        "/d",
+        &value.to_string(),
+        "/f",
+    ])
+}
+
+/// Arguments of `sc start TermService`.
+fn sc_start_args() -> Vec<String> {
+    owned(&["start", TERM_SERVICE])
+}
+
+/// The address probed while waiting for the RDP port: loopback only.
+fn probe_addr(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// The wait loop: up to `attempts` probes, `pause` after each probe that failed
+/// (the last failed one included), true as soon as a probe succeeds.
+fn wait_until(attempts: usize, mut probe: impl FnMut() -> bool, mut pause: impl FnMut()) -> bool {
+    (0..attempts).any(|_| {
+        if probe() {
+            true
+        } else {
+            pause();
+            false
+        }
+    })
+}
+
+/// What `WindowsHost` needs from the machine.
+pub trait System: Send + Sync {
+    /// Run `program args...` without a window; stdout on success, a message on failure.
+    fn run(&self, program: &str, args: &[String]) -> Result<String, String>;
+    /// One TCP connect to 127.0.0.1:`port` (bounded by `PROBE_TIMEOUT_MS`).
+    fn probe(&self, port: u16) -> bool;
+    /// Sleep `RETRY_PAUSE_MS`.
+    fn pause(&self);
+    /// `rdp_auto_enable` of agent.toml (true when the file cannot be read).
+    fn rdp_auto_enable(&self) -> bool;
+}
+
+/// The Windows host: `reg.exe`, `sc.exe` and a TCP probe of the loopback port.
+pub struct WindowsHost<S: System>(pub S);
+
+impl<S: System> HostOps for WindowsHost<S> {
     fn read_dword(&self, key: &str, name: &str) -> Option<u32> {
-        let text = run("reg", &["query", key, "/v", name]).ok()?;
+        let text = self.0.run("reg", &reg_query_args(key, name)).ok()?;
         parse_reg_dword(&text)
     }
 
     fn set_deny_ts_connections(&self, value: u32) -> Result<(), String> {
-        run(
-            "reg",
-            &[
-                "add",
-                TS_KEY,
-                "/v",
-                "fDenyTSConnections",
-                "/t",
-                "REG_DWORD",
-                "/d",
-                &value.to_string(),
-                "/f",
-            ],
-        )
-        .map(|_| ())
+        self.0.run("reg", &reg_set_deny_args(value)).map(|_| ())
     }
 
     fn start_term_service(&self) {
-        let _ = run("sc", &["start", "TermService"]);
+        let _ = self.0.run("sc", &sc_start_args());
     }
 
     fn wait_listening(&self, port: u16) -> bool {
-        (0..40).any(|_| {
-            if std::net::TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                Duration::from_millis(250),
-            )
-            .is_ok()
-            {
-                true
-            } else {
-                std::thread::sleep(Duration::from_millis(250));
-                false
-            }
-        })
+        wait_until(WAIT_ATTEMPTS, || self.0.probe(port), || self.0.pause())
+    }
+
+    fn rdp_auto_enable(&self) -> bool {
+        self.0.rdp_auto_enable()
+    }
+}
+
+/// The process-wide guard state of the agent.
+#[cfg(windows)]
+fn process_state() -> Arc<HostState> {
+    static STATE: std::sync::OnceLock<Arc<HostState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| Arc::new(HostState::default())).clone()
+}
+
+/// The real machine.
+#[cfg(windows)]
+pub struct RealSystem;
+
+#[cfg(windows)]
+impl System for RealSystem {
+    fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new(program)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!(
+                "{} {}: {}",
+                program,
+                out.status,
+                String::from_utf8_lossy(&out.stdout).trim()
+            ))
+        }
+    }
+
+    fn probe(&self, port: u16) -> bool {
+        std::net::TcpStream::connect_timeout(
+            &probe_addr(port),
+            Duration::from_millis(PROBE_TIMEOUT_MS),
+        )
+        .is_ok()
+    }
+
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_millis(RETRY_PAUSE_MS));
     }
 
     fn rdp_auto_enable(&self) -> bool {
         crate::config::AgentConfig::load_default()
             .map(|c| c.rdp_auto_enable)
             .unwrap_or(true)
-    }
-}
-
-#[cfg(windows)]
-fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(program)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!(
-            "{} {}: {}",
-            program,
-            out.status,
-            String::from_utf8_lossy(&out.stdout).trim()
-        ))
     }
 }
 
@@ -461,3 +544,8 @@ mod tests {
 #[cfg(test)]
 #[path = "rdp_host_qa_tests.rs"]
 mod qa_r1_tests;
+
+// VEZHA-26 R1 QA-fix (run8-r1-fix): the command lines, the wait loop and `WindowsHost`.
+#[cfg(test)]
+#[path = "rdp_host_fix_tests.rs"]
+mod fix_r1_tests;
