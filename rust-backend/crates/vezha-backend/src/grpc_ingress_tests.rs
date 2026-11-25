@@ -69,6 +69,7 @@ mod enrolment_audit_tests;
 mod geo_fail_closed_tests;
 mod geo_refresh_tests;
 mod identity_rotation_fix_tests;
+mod identity_rotation_qa2_tests;
 mod identity_rotation_qa_tests;
 mod identity_rotation_tests;
 mod ingest_mode_tests;

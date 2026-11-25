@@ -16940,3 +16940,106 @@ baseline were not touched (an improvement is tolerated; refreshing is the owner'
 
 NOT verified: a live run of the agent against a real ingress (see the end of section 1); the Windows and macOS builds of the agent (the
 changed files have no `cfg(windows)` or `cfg(macos)` code, but they were compiled on Linux only).
+
+## VEZHA-178 / VEZHA-181 QA round 2 (independent)
+
+Branch `run5-identity-qa2`, cut from the integration tip `run5-identity-int` (aed52bed). The first QA round (`run5-identity-qa`) wrote 26
+tests and a mutation plan but Docker died before anything ran. This round runs the plan against the INTEGRATED code (every mutation point
+re-validated: the plan of the pre-fix branch no longer matched the code, so both scripts were rewritten), adds mutants for what the fix batch
+added, and does the exploratory work that code reading could not settle. Docker image `vezha165-live:1`, target subdir `/target/q5id2`
+(backend; the agent in `/target/q5id2/agent`), Postgres `pg.lite` `max_connections=100`, three disposable Postgres containers for the three
+parallel mutation streams. **No production code was changed**; the only production-file edits are the two `mod ...qa2...;` lines that wire the
+new test modules (`grpc_ingress_tests.rs`, `agent/src/grpc/renewal.rs`).
+
+**Verdict: PASS WITH NOTES.** No way was found to enumerate servers, stage, promote or take over with a server id alone or with a retired
+secret. One agent-side lockout (F1, medium-low) and four low/info findings were found and pinned.
+
+### How the mutants were run
+
+`mutate_backend2.py` / `mutate_agent2.py` (kept outside the repository) apply run-time switched mutants (`VMUT=<name>`) to a COPY of the tree;
+the copy is compiled once and each mutant is one run of the prebuilt test binary with the variable set (backend: the `identity_rotation` and
+`hello_refusal` filters, plain and `--ignored` together, about 10 s each; agent: the whole 180-test binary, 2 s each). A mutant is KILLED when a
+test goes red. The baseline (no `VMUT`) passes 55 of 56 tests: the one red test, `the_sweeper_is_bounded_set_based_and_logs_the_counters_in_production_builds`,
+reads the production source TEXT that the instrumentation edits, so it is skipped in the runs (it also kills sv3 below).
+
+### Mutants: 127 (84 backend, 43 agent)
+
+111 killed by the existing tests, 11 survivors killed by the new tests (10 backend + n1), 1 killed structurally (sv3), 3 equivalent backend + 1 practically equivalent agent (n2), 4 residual (s5 to s8).
+
+Backend killed by the existing tests (first red test in brackets for the less obvious ones): SQL: st_cas (stage without the compare-and-set), st_keep (always a new pending),
+st_audit_off, st_audit_leak (the secret hex in the audit row), st_audit_action, st_reissued_flag, pr_expiry (promote an expired pending), pr_cas, pr_keep_pending, pr_via, pr_audit_off,
+ex_live (expire a live pending), ex_audit_off, sw_live, sw_noskip (no SKIP LOCKED), sw_nolimit, sw_audit_off. Purposes and shape: rv1 rv2 rv3 (reserved labels), c1 c2 (what a renewal is),
+px1 (the enrolment check with the Hello prefix) and px2 (the Hello check with the enrolment prefix) [`a_hello_proof_is_no_mint_proof_a_mint_proof_is_no_hello_proof_and_odd_shapes_are_refused`],
+sh1 to sh5 (nonce length, upper case, non hex, `|` in the session id), pl1 pl2 pl3 (the MAC payload without the purpose, the server id, the timestamp), wd1 wd2 (the 120 s window +1 s, off).
+Replay: rp1 (the enrolment calls on the fail-open `admit`), rp2 (a replay admitted), rp3 (the code of the unavailable answer), rp4 rp5 (no memory of a proof), rp6 (the fail-open flag inside `admit_closed`)
+[`a_failing_shared_replay_layer_refuses_a_renewal_and_an_acknowledgement_but_not_a_hello`]. Refusals: r1 r2 r5 r6 (a different answer for an unknown id, a legacy server, a blocked owner, a replay)
+[`nothing_in_a_refusal_tells_the_kinds_of_server_apart`], r4 th1 (no throttle accounting, no throttle on a renewal), og1 og2 (no owner gate), ex1 (no lazy expiry), rn4 ak4 (purposes interchangeable),
+ak1 ak3, rs1 (the answer carries a secret that was not stored) rs2 rs3 tt1 (25 h), cn2 cn3 cn5 (counters), p2, sv1 sv2 (the sweeper), hr1 hr2 (a Hello under a purpose label), hp1 (a pending Hello not promoted),
+hp2 hp4, em1 (an enrolment mint that keeps a pending rotation), em2.
+Agent, 33 killed by the existing 180 tests: g1 g3 g3b g8 g9 g9b g10 g7 g16 g15 g41 (the acknowledgement: promote before the answer, delete on an error or on Unauthenticated, accept `promoted: false`, wrong purpose,
+wrong secret, a made-up token, ack not run after a renewal, an ack error failing the renewal, no discard at expiry), g31 g32 (the Hello fallback on any error, with an expired pending secret), g6 g6b g6c g6d
+(the 15 min backoff removed, a third, `>`, never reset), g2 g13 (a pending answer written over `identity.secret`, an enrolment that keeps a pending file), g5 g5b g11 g12 g29 (non-atomic write, mode 0644,
+remove-before-write promotion, discard also removing the current secret, the whole pending file copied into `identity.secret`), g23 g24 g20 g21 g25 g26 (forget and usable arithmetic), g27 g28 g30 (the file's expiry).
+
+| mutant | what | status | killed by |
+|---|---|---|---|
+| st_keep_expired | the stage keeps an EXPIRED pending secret | survived, now killed | new `a_pending_secret_that_expires_during_a_renewal_is_replaced_and_never_reissued` (race hook between the lazy expiry and the stage) |
+| st_ttl_extend | a retry of a lost answer extends the pending life | survived, now killed | new `a_pending_secret_lives_24_hours_from_its_first_issue_and_a_retry_does_not_extend_it` |
+| th2 | the acknowledgement skips the per-peer throttle | survived, now killed | new `an_acknowledgement_from_a_throttled_peer_is_refused_without_being_looked_at` |
+| lg1 | a legacy NULL-secret server is checked against an EMPTY key | survived, now killed | new `a_proof_made_with_an_empty_key_opens_nothing_on_any_kind_of_server` |
+| cn1 cn4 | staged and reissued swapped; the lazy expiry not counted | survived, now killed | new `the_staged_reissued_and_expired_counters_count_what_they_are_named_for` (lower bounds over 24 operations) |
+| ak2 | a retried acknowledgement after the promotion is refused | survived, now killed | new `a_retried_acknowledgement_after_the_promotion_is_answered_again_and_the_old_secret_is_refused` |
+| hp5 | the Hello that promotes a pending secret is not remembered (replayable) | survived, now killed | new `a_hello_signed_with_the_pending_secret_is_single_use_after_it_promoted` |
+| sw_clusterlock | the sweep waits behind a cluster deletion | survived, now killed | new `the_sweep_skips_a_server_whose_cluster_is_being_deleted_and_never_waits_for_it` |
+| cmp1 | the proof compared with `==` | survived (no functional difference, timing only); pinned | new plain `the_proof_is_compared_in_one_place_and_in_constant_time` (a source pin, like `hello_refusal_tests`) |
+| n1 | the agent renews 3 days before expiry instead of 7 | survived, now killed (checked: red under n1) | new `the_backoff_gives_the_renewal_hundreds_of_attempts_inside_its_seven_day_window` |
+| sv3 | the sweeper's batch of 200 unbounded | killed structurally | the plain `the_sweeper_is_bounded_set_based_...` reads the source text (skipped in the runtime runs) |
+| eq1 | `written >= 1` for `written == 1` | EQUIVALENT | `written` is `count(*)` of an audit CTE fed by `upd`, which has at most one row (`id = $1`, a primary key): 0 or 1 |
+| ld1 hs1 | the live-pending SELECT of `load` / of the Hello without the expiry filter | EQUIVALENT in every answer | the promote statement re-checks `pending_identity_expires_at > now()` and the refusal text is the same; the only trace is a spent nonce in the replay memory |
+| n2 | `needs_renewal` with `<` for `<=` | EQUIVALENT in practice | differs only for a certificate expiring at exactly the nanosecond of the check |
+| s5 s6 s7 s8 | `stream.rs`: the Hello signed with the pending secret, `note_admitted_with_pending`, the `InvalidCert` marker, the acknowledgement pacing in `try_renew_cert` | NOT KILLED (residual, F6) | the lines live in `run_stream` / `try_renew_cert` / the private `sign_hello_identity`; a unit test cannot reach them without a gRPC mock server or a production change. `with_pending_fallback` and `note_admitted_with_pending` themselves are tested, their WIRING is not |
+
+Every kill above was CONFIRMED by a second run: the instrumented copy rebuilt with the new tests, `identity_rotation_qa2` filter, each of the ten backend survivors (st_keep_expired, st_ttl_extend, th2, lg1, cn1, cn4, ak2, hp5, sw_clusterlock, cmp1)
+makes its named test go red (cmp1: the source-pin test, which is also red on the instrumented copy in the baseline run because the copy's `identity_compare` carries the mutation scaffolding, so it is not attributable there; against the real tree
+it passes), and n1 makes its agent test red. A run of the 14 DB tests against the unmutated tree passes (and so do the 157 tests of the identity / enrolment / hello filters).
+
+### Exploratory results (real runs)
+
+* **Enumeration and takeover with only a server id** (`every_refusal_for_a_caller_that_knows_only_a_server_id_is_one_answer_down_to_the_metadata`): 6 kinds of id (unknown, nil, legacy, a server with a LIVE pending secret,
+  owner blocked, owner deleted) x 5 renewal shapes (bare id, retired key, the pending key as the current one, a Hello's proof, a stale timestamp) and 3 acknowledgement shapes (retired key, the current key while a rotation is
+  pending, a stale proof): 48 refusals, every one `Unauthenticated | [0x000C001A] ...`, equal in code, message, details and every metadata entry; nothing staged or promoted. The only different answer is a malformed
+  `server_id` (`[0x000C000C]`), which says nothing about existence.
+* **Timing of a refused renewal** (10 000 samples per kind, interleaved, gRPC over loopback, debug build): unknown id mean 2184.9 us (median 1880.0), legacy 2201.6 (1895.8), a secret and a wrong proof 2198.7 (1899.3).
+  AUC 0.509 / 0.511 / 0.502 (0.5 = indistinguishable). **Not distinguishable.**
+* **Timing of a pending-rotation Hello** (`pinned_leak_...`, 10 000 samples per group, interleaved, `verify_hello_identity` in process against the database, debug build): a refused Hello on a server with a LIVE pending secret
+  costs mean 583.1 us (median 530.2, p90 804.4) against 565.1 us (508.8, 788.9) with none: **+18 us, +3.2 %, AUC 0.551** (a random sample is slower on the pending server 55 % of the time). The cause is deterministic and pinned:
+  such a Hello does TWO MAC computations, every other refused Hello (unknown, legacy, no pending) one. **So it IS statistically distinguishable in process** (standard error about 1 us), but one extra HMAC against a network jitter of
+  milliseconds needs on the order of 10^5 to 10^6 probes per decision, and it leaks only "a renewal happened in the last 24 h" (F3).
+* **Cross-purpose / cross-server / cross-prefix** (`the_proof_matrix_accepts_exactly_the_four_intended_cells_of_thirty_six`): 4 proof families (renewal label, acknowledgement label, a Hello under a purpose label, a Hello under a
+  real session id) x 3 secrets (current, pending, retired) x 3 endpoints (renewal, acknowledgement, Hello) = 36 cells; exactly 4 are accepted. A Hello proof used as a mint proof, and back, is refused in every cell.
+* **Field boundaries.** The payload is `prefix|server_id|slot|nonce|timestamp` with a UUID, a fixed purpose label or a `|`-free session id, exactly 32 lowercase hex and an integer: five unambiguous fields, and the first differs
+  between the two kinds, so no Hello payload equals an enrolment payload (sh1 to sh5, px1, px2, pl1 to pl3 all killed).
+* **Interleavings** (`random_interleavings_never_lock_the_modelled_agent_out_and_never_resurrect_a_retired_secret`): renewal x acknowledgement x Hello with the pending fallback x expiry x sweeper x admin reconnect, 3 seeds x 40 steps,
+  answers lost at random, against a model of the agent's state machine: after every step the agent can authenticate and no retired secret is current again. No violation. (The agent's own forgetting rule is left out of the model: F1 is that rule.)
+* **No secret anywhere** (`no_secret_proof_or_nonce_is_in_any_log_audit_row_or_error_of_the_whole_exchange`): secrets, MACs and nonces of the whole exchange as needles; none is in a captured warning, in ANY column of ANY `audit_log`
+  row of the server, or in the code, message, details or metadata of an error status.
+* **Agent crash windows, clocks, upgrade paths** (`agent/src/grpc/renewal/qa2_tests.rs`, 7 tests): every prefix of a pending or secret file is read without a panic (F2); corrupt pending files are ignored or given the default lifetime; the expiry
+  arithmetic holds at the edges of the clock; a new agent against a backend without the rpc (`Unimplemented`) or without the renewal (the old `Unauthenticated`) writes and forgets nothing and is paced to 5 min / 15 min to the second (no loop,
+  no lockout); the 15 min backoff gives a renewal that always fails 672 to 673 attempts inside the 7 day window (F4).
+
+### Findings
+
+| id | severity | finding | pinned by |
+|---|---|---|---|
+| F1 | **medium-low** (agent lockout; recovery needs an admin reconnect OTP; no security impact) | The agent forgets `identity.pending` WITHOUT a call once the server's expiry plus 10 minutes has passed (`acknowledge_pending`, `forgettable_at`), before the Hello fallback can use it. That expiry is when the server stops accepting the secret AS PENDING; a secret the server has PROMOTED does not expire. Sequence: the acknowledgement is applied (S2 current, S1 retired), its answer is lost (a laptop sleeps as it renews), the agent is away for 24 h 10 min; at the next start `check_cert_renewal` drops S2 and the Hello signed with S1 is refused for ever. An agent clock more than 10 minutes ahead of the server does the same early. Fix: keep the pending file until a Hello with the CURRENT secret has been admitted, or try one Hello with the pending secret before forgetting it. | agent `pinned_defect_an_acknowledgement_applied_with_its_answer_lost_and_a_day_offline_locks_the_agent_out`, `an_agent_clock_more_than_the_grace_ahead_forgets_...` (flip when fixed) |
+| F2 | info | `identity.pending` and `identity.secret` carry no length check: an even-length prefix of a torn file is read as a shorter valid secret. The atomic write makes a torn file impossible on a sound file system. | agent `pinned_defect_a_truncated_secret_file_is_read_as_a_shorter_secret` |
+| F3 | low | A refused Hello does one more MAC on a server with a live pending secret (timing above): tells an outsider that a rotation is in flight. Fix: always run the second check, with a dummy key when nothing is pending, as the unknown-server branch does. | DB `pinned_leak_a_refused_hello_does_one_more_mac_on_a_server_with_a_live_pending_secret` (flips to `(1, 1)` when fixed) |
+| F4 | info | The per-peer limit (20 refusals per 600 s) counts a refused renewal or acknowledgement; every failing agent adds 4 an hour, so more than about 130 failing agents behind ONE address (a clock fault, a rolled-back backend) can throttle that address's renewals and acknowledgements. | agent `the_backoff_gives_the_renewal_hundreds_of_attempts_...` (the arithmetic) |
+| F5 | info | When the shared replay layer errors for a renewal (fail closed) it also pauses the layer for the Hello (`redis_failed(.., closed)` sets `redis_paused_until`), which then runs on the local cache alone, as when its own call fails. No new exposure: the layer was already failing. | by reading |
+| F6 | info | The wiring of the agent's Hello fallback in `stream.rs` (s5 to s8) has no test. | residual mutants |
+
+### New tests
+
+Backend `grpc_ingress_tests/identity_rotation_qa2_tests.rs`: 14 DB tests and 1 plain source pin (the DB ones: the 8 survivor killers, the enumeration matrix, the 36-cell proof matrix, the random interleavings, the no-secret scan and the two
+measurements, which assert only the deterministic part; `QA2_SAMPLES` is 200 by default and was 10 000 for the numbers above). Agent `agent/src/grpc/renewal/qa2_tests.rs`: 7 tests. No test asserts equality or a delta on a process-global counter
+(only lower bounds over 24 operations).
