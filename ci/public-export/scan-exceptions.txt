@@ -1,0 +1,24 @@
+# Reviewed exceptions of scripts/public-export/scan.sh (VEZHA-58, slice S1; hash-bound since the QA-fix batch).
+#
+# One per line:  RULE-ID  PATH  LINE  hash=SHA256  reason...
+# A finding of RULE-ID in PATH (relative to the export root) on LINE is not counted, but ONLY while the sha256
+# of that exact line (its bytes including the newline) is still HASH. The scan
+# reports how many findings it skipped (the "excepted" column of the summary). When the line is edited, even
+# by appending a second secret to it, the hash no longer matches and the finding comes back for a new review;
+# the same happens when the file moves the line. An entry without a valid hash= is ignored. There is no
+# wildcard line any more.
+#
+# Do not write the hash by hand: run  scripts/public-export/scan.sh --suggest-exception <export dir>  on the
+# tree you reviewed, check every proposed line against the file, and paste the lines you accept here.
+# Every entry is a person saying "I looked, this is not a secret". The reason must not contain the matched value.
+
+# F-16 of the audit: the only PEM-like literal in the agent. It is the 27-character header string
+# written by a test that expects the write to FAIL (RLIMIT_FSIZE=0); there is no key material.
+C01  agent/src/integrity/qa23_tests.rs  84  hash=aa6aba3bc3765ed8232878e55331135adadd9968f112e85c7be67c577cfe2c64  test marker string, no key body
+
+# RFC 1918 addresses used as unit-test inputs of the endpoint-scheme checks (#[cfg(test)] modules
+# inside non-test files, which is why the path-based test filter of rule I05 does not skip them).
+I05  agent/src/grpc/client.rs  676  hash=f1900910e0a7aba0993d0472a3a5f49c1514965b3ee419526498214c81ff0cbe  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/client.rs  677  hash=a3f8350dde70041102858ebf0d1dae9d3a408875a0a93e7f5c05262a51c71e86  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/stream.rs  1158  hash=11c40660d019c1ead0ed3d71516830215dcecccb8ca9199b9b4951cd98b0f412  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/stream.rs  1161  hash=2393b0866db017bfd7a66e72fb45de4647c71d572eafe38c5f8b9d4cb650c2c7  unit-test literal for the plain-http endpoint check

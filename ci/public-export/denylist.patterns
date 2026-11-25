@@ -1,0 +1,23 @@
+# Owner-maintained identity denylist for scripts/public-export/scan.sh (VEZHA-58, slice S1).
+#
+# THIS FILE IS A PLACEHOLDER. The owner fills it in on the machine that runs the export: it is
+# NOT exported, and the real values (employer domain and e-mail addresses, other personal or
+# organisation names that must not appear in public) are never to be committed, pasted into a
+# ticket, or printed. The scan reports only "rule id + file:line", never the matched text.
+#
+# Format, one entry per line:
+#     RULE-ID   extended regular expression (grep -E, case-insensitive)
+# The first word is the rule id shown in the report, the rest of the line is the pattern.
+# Every pattern is matched against the CONTENT of each exported file and against its PATH.
+# A hit is a FAILURE. Lines starting with # and blank lines are ignored.
+#
+# Examples (commented out: replace the placeholders, then uncomment):
+#   EMPLOYER-DOMAIN   @mail\.employer-placeholder\.example
+#   EMPLOYER-NAME     employer-placeholder[ -]?(gmbh|inc|ltd)
+#   PERSONAL-EMAIL    owner-placeholder@mail\.example
+#
+# Besides this file the scan derives, at run time and without printing them, every author and
+# committer e-mail address of the repository history (`--git-identities`, on by default when the
+# scan runs inside a repository through export.sh): the exact addresses and the domains of those
+# that are not a public mail provider or a placeholder. That covers the employer domain of the
+# 2026-03-11 commits (VEZHA-60 F-04) without writing it down anywhere.
