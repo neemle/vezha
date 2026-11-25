@@ -204,7 +204,7 @@ async fn a_connection_made_inside_the_window_clears_the_hold_off() {
 /// production value).
 #[test]
 fn a_production_build_holds_off_for_three_seconds() {
-    let main = include_str!("main.rs").replace("\r\n", "\n");
+    let main = include_str!("pg_pool.rs").replace("\r\n", "\n");
     assert_eq!(main.matches("const RECONNECT_BACKOFF").count(), 2);
     assert_eq!(
         main.matches(

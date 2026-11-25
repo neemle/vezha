@@ -617,7 +617,7 @@ mod tests {
     /// the source, as the other pins of this crate do.
     #[test]
     fn a_production_build_keeps_the_ten_second_connect_bound() {
-        let main = include_str!("main.rs").replace("\r\n", "\n");
+        let main = include_str!("pg_pool.rs").replace("\r\n", "\n");
         assert_eq!(
             main.matches("const POSTGRES_CONNECT_TIMEOUT").count(),
             2,

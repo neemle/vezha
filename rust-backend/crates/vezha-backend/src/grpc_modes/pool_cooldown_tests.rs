@@ -641,13 +641,15 @@ async fn a_healthy_database_is_served_as_before() {
 #[test]
 fn the_production_bound_is_two_seconds_and_only_the_unauthenticated_entry_points_use_it() {
     let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let pool_source = include_str!("../pg_pool.rs").replace("\r\n", "\n");
     assert_eq!(
-        main.matches("const UNAUTHENTICATED_CONNECT_TIMEOUT")
+        pool_source
+            .matches("const UNAUTHENTICATED_CONNECT_TIMEOUT")
             .count(),
         2
     );
     assert_eq!(
-        main.matches(
+        pool_source.matches(
             "#[cfg(not(test))]\nconst UNAUTHENTICATED_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(2);\n"
         )
         .count(),
