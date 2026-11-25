@@ -18419,3 +18419,120 @@ Findings fixed in this commit:
 Mutation run of the validator (52 one-line mutants of `check_workflows.py`, sections 1 to 6 of the self-test only): the original 58 cases killed 32 and let 20 survive, 4 of them equivalent (the local-path refusal of W01 is redundant with the SHA test, one W06 mutant changed nothing, one multi-line scalar case). The real survivors (docker digest, list-form `on:`, `contents: read`, workflow-level secret, secret with an environment in a PR workflow, `secrets: inherit`, github-script scan, timeout upper bound, undefined matrix `runs-on`, `curl | sh`, push `**`, second writer, string permissions, tag with branches, no jobs) now have cases (93 passed in total); re-running those mutants: all killed except two equivalent ones (list-form `runs-on`, anchor in a sequence item: the neighbouring rule still fires).
 
 Reported, not fixed here: the nightly row of the cost table (the schedule runs every job of `ci.yml`, not only `platform`; `platform` alone is 134 effective minutes a night, 4020 a month, not 150 and 4500); `manifest.json` and `manifest.json.sig` do not match what the agent and backend consume (a per-binary `<asset>.sig`, base64 Ed25519 over the raw SHA-256 bytes; the manifest is read by nothing); the tag is not compared with the version in `agent/Cargo.toml`; the Docker layer cache is written only by pull-request runs and a tag run cannot restore it (VEZHA-51 found the same), so the release build is cold.
+
+## VEZHA-62 QA-fix batch
+
+Branch `run8-p62fix` on `2e210bfe` (the QA tip of `run8-p62-qa`). Scope: the five findings the QA reported, all drafts and tooling under `ci/public-export/` and `scripts/public-export/`; nothing is live, nothing was pushed, no tracker item was created, and `stack/`, `.github/workflows/`, `docker/`, `agent/` and the backend are untouched. No key material, token or secret value appears in any file below.
+
+### Findings and status
+
+| # | Finding | Fix | Tests |
+|---|---|---|---|
+| 1 | `manifest.json.sig` and a `tools/vezha-sign` that do not exist; the agent and the backend verify a per-binary `<asset>.sig` | `release.yml` and `SECURITY.md` describe the real scheme (next section). The job `sign` is a switched-off placeholder: key only from the secret of the protected environment `release-signing` through `env:`, no write permission, the signer itself is `TODO(owner)` and the step fails closed (it never reports an unsigned release as signed). `manifest.json` stays as an informational, unsigned listing that nothing reads (the `signature: null` field is gone). The unsigned state is declared by a marker line `# UNSIGNED-RELEASE` | validator rule W18; 7 planted cases and 1 quiet case (the consistently enabled variant) |
+| 2a | Tag not compared with the agent version | `check-tag` reads `version` of the `[package]` table of `agent/Cargo.toml` with awk (pure shell, the tag from the runner's `GITHUB_REF_NAME`), refuses a mismatch, and publishes the value as the job output `version`; `assemble` takes the manifest version from that output through `env:` and asserts `tag == v<version>` again | W16, 3 planted cases; the REAL script runs against fixture repositories (4 cases: match, mismatch, `-rc1`, tag not on main) and a mutant without the comparison is noticed by the same harness |
+| 2b | xsfx packing missing | Linux and the two macOS binaries are packed by `scripts/public-export/xsfx-pack.sh` (new, in the allow-list), the private workflow's step (`ratushnyi-labs/xsfx`, release `v0.2.0`, `xsfx-<target>.tar.gz`, `xsfx <in> <out> --target <t>`) with ONE addition. **Decision: fail closed.** The private workflow pins the packer by tag only; there is no sha256 anywhere in this repository, so the pin is private-only. The script therefore REQUIRES `XSFX_SHA256` (marked `TODO(owner)`, empty in the draft), verifies the downloaded archive against it before running anything, and exits 1 otherwise. The first tag run of the draft fails at the packing step until the owner supplies the three hashes; it never ships an unpacked binary and never runs an unverified packer. Windows is not packed (Defender, the private workflow's own finding) | W20 (2 planted); `xsfx-pack.sh` run against a fake `gh` and a fake packer: no pin, wrong pin, malformed pin, no repository (all exit 1, binary untouched, packer never ran) and the right pin (binary packed) |
+| 2c | Runner label | `macos-14` in `release.yml` and `ci.yml`, as in the private workflows. `macos-15` has no evidence in this repository (nothing ran on it), so it is not justified | the validator already accepts the label |
+| 2d | Docker cache claim | Removed. `cache-from` is gone from the release build, the step comment states that the build is cold, and a tag run cannot restore a pull-request cache (the PR scope belongs to that PR, `main` writes none). Cold time: about 9 to 10 minutes for `Dockerfile.agent-linux` (the header of the Dockerfile, the figure the cost estimate above used); VEZHA-51 measured the same effect for its weekly job (15 to 20 minutes cold, for the same reason). A public runner has 4 vCPU, so this is an upper bound; no timing was measured here | W15 already refuses `cache-to` in a tag workflow (planted case kept) |
+| 2e | `--locked` in the Dockerfile | NOT edited (`docker/Dockerfile.agent-*` belong to `run8-pub-b1`). Hand-off item 1 below | none |
+| 3 | Release gating | New job `release-gate` (after `check-tag`, before every build, so a refused tag costs about a minute and no build): with the job's own read token (`contents: read`, `actions: read`), inputs through `env:`, it asks the API for `compare/<default>...<sha>` (status `identical` or `behind` means the commit is on the default branch) and for the runs of `ci.yml` for the commit: at least one completed run with conclusion `success`, on the default branch, and not a pull-request run. `publish` can only be reached through it. Owner settings no file can make stay open: protected tags `v*` and the reviewer of the `release` environment (documented in the header of `release.yml` as checks, not access control) | W17, 4 planted cases (ungated publish, no CI query, no compare, write permission on the gate); the REAL script runs against a fake `gh` (9 cases: main with a green run, tip of main with a manual run, diverged, ahead, no run, failed and cancelled runs, a pull-request run, another branch, an API error) with 2 mutants noticed |
+| 4 | Cost table | Recomputed in "Cost estimate, corrected" below, with every unmeasured number flagged as an ASSUMPTION | the arithmetic is in the section |
+| 5a | DCO exemption by e-mail is spoofable | Dependabot is exempt only when `gh api repos/<repo>/commits/<sha>` says the committer login is `dependabot[bot]` AND `verification.verified` is true with reason `valid`; any other answer, or an API error, is not an exemption. The API is asked only for a commit with no sign-off. The `dco` job also runs now on documentation-only pull requests (the old `paths-ignore` skipped it) | W19 (2 planted); the REAL script runs against a fake `gh` (6 cases: signed-off; unsigned; Dependabot e-mail with another committer; Dependabot e-mail with no API answer; Dependabot unverified; genuine Dependabot verified) and the mutant with the e-mail exemption is noticed |
+| 5b | Nightly replaces a pending `main` run | The concurrency group is `ci-<workflow>-<event>-<ref>`: schedule, manual and push runs have their own groups | W22, 1 planted case |
+| 5c | `paths-ignore` leaves required checks pending | `paths-ignore` is gone. A `changes` job (a `git diff --name-only base...head`, docs are `*.md`, `LICENSE`, `NOTICE`; unreadable range means code) lets the jobs of a documentation-only change skip, and a final job `ci-result` (`if: always()`, passes when every needed job succeeded or was skipped) is the ONE check to require. Requiring `platform` itself would leave a skipped matrix job pending under its unexpanded name | W21, 1 planted case |
+| 5d | Dependabot does not refresh the date of a pin comment | Said in `CONTRIBUTING.md` ("as far as we know": not tested here, it needs a real Dependabot run): the reviewer fixes the date and runs `verify-action-pins.sh` | none (text) |
+| 5e | W01c unknown-pin WARN | Kept as is (a pin no private workflow uses stays a WARN) | existing case |
+
+### What the release must emit, for each signature scheme
+
+Both schemes use a DETACHED file `<asset>.sig` next to the binary, holding one line: the base64 (standard alphabet, padded) of a 64-byte Ed25519 signature. The backend (`main.rs`, the update command) reads `<asset>.sig` from its agent-binary directory, trims it and sends the text as `signature_b64`; if the file is absent it sends an empty string. Nothing reads `manifest.json`.
+
+| | Scheme A (agents before VEZHA-23, and every agent of THIS branch's `agent/src/upgrade.rs`) | Scheme B (the agent on `main`, VEZHA-23 item 6, read from `1da77615`) |
+|---|---|---|
+| Message that is signed | the raw 32 bytes of the SHA-256 of the binary as served | the bytes `vezha-agent-update/v1` `\n` version `\n` os `\n` arch `\n` sha256 as 64 lowercase hex characters `\n` expiry as decimal unix seconds (no trailing newline) |
+| Fields | none | version = the tag without `v` (it must be newer than the running agent: no downgrade, no repeat); os and arch as Rust's `std::env::consts` (`linux`, `macos`, `windows`; `x86_64`, `aarch64`); expiry must lie in the future |
+| Verification | `verify` | `verify_strict` (malleable signatures and weak keys refused) |
+| Where the agent gets the extra fields | not needed | from the update command: `signature_expires`, and optionally `target_os` and `target_arch`. **The backend sends none of the three today** (searched `rust-backend`, `agent`, `proto` at `1da77615`), so with a key embedded the agent refuses every update ("the signed update carries no expiry") |
+| Key | public key hex in `SIGNING_PUBKEY_HEX`, EMPTY in the code today | the same constant |
+
+Consequences, none of them fixable by the release workflow (hand-off items 2 and 3): the first signed release needs a backend change that supplies the expiry (and the platform), and a rollout order: an agent built WITHOUT the key refuses an update that carries a signature ("the ordering trap" of `signature_policy`), so the key has to ship in an agent release that is still unsigned, and signing starts with the next one. The draft documents scheme B (the agent that gets published is `main`) and mentions scheme A; the release workflow emits no `.sig` at all while the signer is missing.
+
+### Validator rules added (`check_workflows.py`)
+
+W16 `check-tag` compares the tag with `agent/Cargo.toml` and publishes the version. W17 the write job is reachable only through a `release-gate` that queries the compare status and the `ci.yml` runs with `exit 1` paths and a read-only token. W18 signing consistency: enabled `sign*` job means protected environment, needed by the write job, no `UNSIGNED-RELEASE` marker and a `.sig` entry for EVERY published `vezha-agent-*` binary; disabled means the marker line and no `.sig` entry (the draft would fail on a missing file otherwise). W19 a script that mentions Dependabot must test `.committer.login` and `verification.verified`, and no line may combine `dependabot` with `%ae`, `%ce`, `%an`, `%cn` or `noreply` (a line-level heuristic; the first check is the real one). W20 the `build-linux` and `build-native` jobs run `xsfx-pack.sh`. W21 no `paths` or `paths-ignore` on pull_request or push. W22 a schedule next to push or pull_request needs `github.event_name` in the concurrency group.
+
+### Planted failures (validator, `test-public-workflows.sh`)
+
+| Planted | Rule | Result |
+|---|---|---|
+| tag not compared with the agent version (the comparison replaced by `if false`) | W16 | caught |
+| `check-tag` that stops publishing the version, or never reads `agent/Cargo.toml` | W16 | caught (2) |
+| ungated publish (build jobs no longer need `release-gate`) | W17 | caught |
+| gate that does not ask for the CI run, does not compare with the default branch, has a write permission | W17 | caught (3) |
+| signing enabled, one binary without `.sig` (missing `.sig`); none at all; publish not needing `sign`; marker left; sign job outside an environment | W18 | caught (5) |
+| signing off but `.sig` listed; unsigned release without the marker | W18 | caught (2) |
+| the consistently enabled variant (sign on, needed, every binary signed) | W18 | quiet (as it must) |
+| xsfx step removed from Linux; macOS packing replaced by `echo` | W20 | caught (2) |
+| Dependabot exempt by e-mail (spoofable); verification field dropped | W19 | caught (2) |
+| `paths-ignore` on pull_request | W21 | caught |
+| concurrency group without the event | W22 | caught |
+| behavioural mutants of the real scripts: tag check without the version comparison, gate without the compare status, gate that counts pull-request runs, DCO with the e-mail exemption | harness | each noticed by its fixture cases |
+
+### Cost estimate, corrected (replaces the nightly row and the Linux numbers of the VEZHA-62 table above)
+
+Arithmetic. Effective minutes are what a PRIVATE repository would be charged (Linux x1, Windows x2, macOS x10; public repositories pay nothing). Basis column: STATED = a number the repository itself gives (comment of the private `release.yml` or the header of `Dockerfile.agent-linux`, quoted in the VEZHA-62 section); ASSUMPTION = nobody measured it (the cold compile of the Linux jobs did not finish in VEZHA-62 either), an upper bound for a cold 4-vCPU runner. The new jobs are counted too.
+
+| Job | Raw min | Basis | Runs on |
+|---|---|---|---|
+| `changes` | 1 | ASSUMPTION | PR, push, nightly, manual |
+| `lint` | 12 | ASSUMPTION | same |
+| `test` | 10 | ASSUMPTION (the private note says under 5 minutes for the 216 tests warm) | same |
+| `audit` | 6 | ASSUMPTION | same |
+| `licences` | 4 | ASSUMPTION | same |
+| `proto` | 1 | ASSUMPTION | same |
+| `ci-result` | 1 | ASSUMPTION | same |
+| `platform` Windows | 7 | STATED (cold build, private `release.yml`); on PR and push the job is `cargo check`, taken at the same 7 as an upper bound | same |
+| `platform` macOS, 2 targets | 6 each, 12 | STATED (cold build, private `release.yml`; the private PR job is about 2 minutes); upper bound for a check | same |
+| `dco` | 1 | ASSUMPTION | PR only |
+| `build-linux` | 10 | STATED (9 to 10 cold, 1 to 2 warm) | PR only |
+
+- Nightly (every job except the PR-only `dco` and `build-linux`): Linux 1 + 12 + 10 + 6 + 4 + 1 + 1 = 35; Windows 7 x 2 = 14; macOS 12 x 10 = 120. Effective 35 + 14 + 120 = **169 per night**, of which 167 are the jobs of the first draft (33 Linux + 134) and 2 are the new `changes` and `ci-result`. The `platform` job alone is 14 + 120 = **134 per night, 4020 per month** (30 nights), not the 150 and 4500 of the first table (which also counted only `platform`). The whole nightly is 169 x 30 = 5070 effective minutes a month; raw 35 + 7 + 12 = 54 a night, 1620 a month. Public cost 0.
+- Pull request: Linux 35 + `dco` 1 + `build-linux` 10 = 46; plus 14 and 120: **180 effective** (was 178), raw 65, wall clock the longest job (about 10 to 12 minutes); with the layer cache `build-linux` is 2 and the total 172. A documentation-only pull request: `changes` + `dco` + `ci-result` = **3**.
+- Tag: `check-tag` 1 + `release-gate` 1 + `build-linux` 10 + packing 1 (ASSUMPTION) = 13 Linux; Windows 7 x 2 = 14; macOS (6 + 1) x 2 = 14 raw, x 10 = 140; `assemble` 12 (ASSUMPTION, from the first table); `publish` 1. Effective 13 + 14 + 140 + 12 + 1 = **180** (about 1.08 USD private at 0.006), raw 47; wall clock about 20 minutes (the builds run in parallel after the gate). Public cost 0.
+- The tag run is a COLD build in every row (see finding 2d), and the packing minute is not measured.
+
+### Hand-off list (nothing here was done on this branch)
+
+1. `--locked` in `docker/Dockerfile.agent-linux`: `cargo chef cook --release ...` (line 147) and `cargo build --release --features enigo ...` (line 160) have no `--locked`, so a release build can resolve different versions than `Cargo.lock` (the macOS and Windows jobs of the workflows do pass it). `Dockerfile.agent-macos` (lines 86, 91) and `Dockerfile.agent-windows` (lines 60, 65) have the same gap. Owner of the change: `run8-pub-b1` (the branch editing `docker/Dockerfile.agent-*`).
+2. Backend: send `signature_expires` (unix seconds), `target_os` and `target_arch` in the update command, from a source that does not exist yet (where the expiry lives is TODO(owner)); without it no keyed agent can update.
+3. Rollout order for the key: ship `SIGNING_PUBKEY_HEX` in an unsigned release first (a keyless agent refuses an update that carries a signature).
+4. Owner inputs left as `TODO(owner)`: the three xsfx archive sha256 values (the first tag run fails at the packing step without them), the signer for the job `sign` and the owner decision above, plus everything the first VEZHA-62 section listed. The scan reports 28 owner markers (rule O01, 7 files) and `--strict` refuses to publish while any is left.
+5. Repository settings no file can set: required status check `CI result` (the one aggregate job; not `platform`, not the matrix names), protected tags `v*`, the reviewer of the environment `release`, the environment `release-signing` only if signing is ever enabled, and that `ratushnyi-labs/xsfx` is readable with the job token (it must be public for `gh release download` with `GITHUB_TOKEN`; not checked).
+
+### What only GitHub can verify (new items)
+
+1. `release-gate`: the response shapes (`compare` status values, `head_branch` and `event` on workflow runs, the `workflow_dispatch` and `schedule` events in the run list), that the job token with `actions: read` may list the runs, and that a tag pushed seconds after a merge fails the gate while CI is still running (by design) and passes on a re-run.
+2. `dco`: `committer.login` and `verification` of a real Dependabot commit, and that the token of a pull request from a fork may read `repos/<repo>/commits/<sha>` of a fork commit (if not, a Dependabot-style commit stays refused: fail closed). `gh` and `jq` are used on the runners (preinstalled on `ubuntu-latest`).
+3. `changes`: the three-dot diff on a real pull request, on a push with a `before` that no longer exists (force push) and on the first push of a branch (must answer "code"); a skipped job reporting as success inside `ci-result`; the cost of the extra jobs.
+4. `xsfx-pack.sh`: the real archive name, its layout (the script takes the first file named `xsfx*` in the archive), and that the x86_64 packer runs on the arm64 `macos-14` runner (the private workflow does the same).
+5. The `awk` of `check-tag` on the real `agent/Cargo.toml` of the exported tree (tested here against fixtures with `mawk`).
+
+### Results and cleanup
+
+All in `vezha165-live:1`, offline, `--rm` containers named `r8p62fix-*`.
+
+| Gate | Result |
+|---|---|
+| `test-public-workflows.sh` | 143 passed, 0 failed (was 93; +50 counted cases; the 4 behavioural mutant runs are excluded from the count) |
+| `test-public-export.sh` (runs the previous one, the scan self-test and the licence tests) | 54 passed, 0 failed; scan self-test 62; licence tests 68 |
+| `bash -n` of `scan.sh`, `test-licences.sh`, `xsfx-pack.sh`, `check-workflows.sh`, `test-public-workflows.sh`, `export.sh`, `test-public-export.sh` | all ok |
+| Validator on the drafts | 0 FAIL, 0 WARN, 17 owner-TODO markers |
+| Export of the committed tip into a scratch tree | scan exit 1 with the known single FAIL class only: I04, 19 lines in the three agent Dockerfiles (fixed on another branch); no other FAIL. WARN classes: I02, O01 (28 lines, 7 files: the new `xsfx-pack.sh` and workflow markers added), R01, T01. The validator over the exported `.github/workflows`: 0 FAIL, 0 WARN. `check-toolchain-pin.sh` in the export: OK |
+
+**The 10-consecutive-runs flake requirement is NOT met, because the host was saturated (27 containers, every one near 100% CPU, free memory 9 of 64 GB).** Honest record:
+
+- First loop (tree bind-mounted from Windows, `test-public-workflows.sh` and, in a second container, `scan.sh --selftest` and `test-licences.sh`, 10 rounds planned): scan self-test 10 of 10 passed; licence tests 9 of 10 passed, run 8 reported "65 passed, 3 failed" and its output was not captured, so the cause is UNKNOWN (it ran during the memory pressure below; it did not repeat); workflow self-test runs 1 and 2 passed (143/0), run 3 died in `cp: error reading ...ci.yml: Cannot allocate memory` and run 4 in `cp: cannot stat ...*.yml`, both read errors of the bind mount under host memory pressure (an infrastructure failure of the harness before any test logic ran); the loop was stopped after run 4.
+- Second loop (container-local copy of `scripts/` and `ci/`, failure output captured): each of the three gates ran once, all passed (143/0, 62/0, 68/0); one round took more than 25 minutes under the load, so the loop was stopped, not completed.
+- Net: workflow self-test 3 of 3 clean runs where it could read its files, scan self-test 11 of 11, licence tests 10 of 11 with one unexplained failure. A 10x run of all three must be repeated on a quiet host (`flake_all` shape: copy the tree into the container first, capture the output of a failing run). The same load stopped the run of the exported tree's own `test-public-workflows.sh` (ENOMEM before it finished): not claimed.
+- The new fixture cases (a fake `gh`, throwaway repositories) use `RANDOM` directory names and `find -delete`, no wildcard `rm`; nothing in them reads the network.
+
+Cleanup: every container ran with `--rm`; temp files are under the scratchpad folder `r8p62fix` (a clone of the branch `clone/`, the export tree `out/`, scripts and logs; recursive deletes are blocked, so the two directories are left).
