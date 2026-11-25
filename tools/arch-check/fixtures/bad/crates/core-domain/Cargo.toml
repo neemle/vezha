@@ -1,0 +1,11 @@
+# Planted: domain depends on an adapter crate (crate-edge, and with core-adapter -> core-domain a crate-cycle),
+# on a forbidden crate (forbidden-crate) and on a banned crate (banned-crate). Never built.
+[package]
+name = "core-domain"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+core-adapter = { path = "../core-adapter" }
+sqlx = "0.8"
+chrono = "0.4"

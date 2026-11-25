@@ -1,0 +1,12 @@
+[package]
+name = "core-adapter"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+core-domain = { path = "../core-domain" }
+tokio-postgres = "0.7"
+
+# Planted: a forbidden crate in a target-specific table (adapters must not depend on axum, QA finding 5).
+[target.'cfg(unix)'.dependencies]
+axum = "0.8"

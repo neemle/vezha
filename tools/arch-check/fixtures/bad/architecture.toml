@@ -1,0 +1,144 @@
+# Planted-violation fixture (VEZHA-39 A1): every rule of arch-check fires here, with the exact counts of
+# expected.txt. The layer map is the shape of ci/arch/architecture.toml in miniature.
+
+[settings]
+size_limit_lines = 40
+banned_crates_file = "banned-crates.txt"
+informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
+sql_adapter_globs = ["crates/core-adapter/**"]
+infra_allowed_layers = ["adapters"]
+workspace_manifests = ["Cargo.toml"]
+
+[[layer]]
+name = "domain"
+description = "pure rules"
+
+[[layer]]
+name = "application"
+description = "use cases"
+
+[[layer]]
+name = "adapters"
+description = "outbound integrations"
+same_layer = "deny"
+
+[[layer]]
+name = "backend"
+description = "presentation and composition root"
+
+[[edge]]
+from = "backend"
+to = "application"
+
+[[edge]]
+from = "backend"
+to = "domain"
+
+[[edge]]
+from = "backend"
+to = "adapters"
+
+[[edge]]
+from = "adapters"
+to = "application"
+
+[[edge]]
+from = "adapters"
+to = "domain"
+
+[[edge]]
+from = "application"
+to = "domain"
+
+[[crate]]
+name = "core-domain"
+path = "crates/core-domain"
+layer = "domain"
+
+[[crate]]
+name = "core-adapter"
+path = "crates/core-adapter"
+layer = "adapters"
+
+[[crate]]
+name = "core-app"
+path = "crates/core-app"
+layer = "backend"
+
+[[forbid]]
+layers = ["domain", "application"]
+crates = ["tokio_postgres", "sea_query", "sqlx", "axum"]
+reason = "the business layers never import a driver, ORM or web framework"
+
+[[forbid]]
+layers = ["domain"]
+crates = ["tokio"]
+reason = "the domain is synchronous"
+
+[[forbid]]
+layers = ["adapters"]
+crates = ["axum"]
+reason = "an adapter must not depend on the inbound framework"
+
+# core-domain: stray.rs is deliberately NOT listed (unmapped-file)
+[[module]]
+glob = "crates/core-domain/src/lib.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/pure.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/leaky.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/big.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-adapter/src/**"
+layer = "adapters"
+
+[[module]]
+glob = "crates/core-app/src/main.rs"
+layer = "backend"
+
+[[module]]
+glob = "crates/core-app/src/rules.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-app/src/store.rs"
+layer = "adapters"
+
+[[module]]
+glob = "crates/core-app/src/web.rs"
+layer = "backend"
+
+# QA-fix batch: modules that exercise the corrected detections (see expected.txt)
+[[module]]
+glob = "crates/core-domain/src/billing_test.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/cfg_any.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/macro_paths.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/deep/**"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-app/src/store2.rs"
+layer = "adapters"
+
+# Files no module declares: test code only when they match and hold nothing but test items.
+[[test_glob]]
+glob = "crates/core-domain/src/orphan*_tests.rs"
+reason = "orphan test files kept next to the sources (fixture)"

@@ -1,0 +1,77 @@
+# QA fixture (VEZHA-39 A1 independent QA): realistic variants of violations and non-violations, one case per
+# file under crates/qa/src, each file starting with `// EXPECT: rule=count ...` (the IDEAL result) and, when the
+# checker misses it today, `// KNOWN-GAP: why`. Run by scripts/ci/test-arch-gate-qa.sh.
+
+[settings]
+size_limit_lines = 400
+informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
+infra_allowed_layers = ["adapters"]
+workspace_manifests = ["Cargo.toml"]
+
+[[layer]]
+name = "domain"
+description = "pure rules"
+
+[[layer]]
+name = "application"
+description = "use cases"
+
+[[layer]]
+name = "adapters"
+description = "outbound integrations"
+same_layer = "deny"
+
+[[layer]]
+name = "backend"
+description = "presentation and composition root"
+
+[[edge]]
+from = "backend"
+to = "application"
+
+[[edge]]
+from = "backend"
+to = "domain"
+
+[[edge]]
+from = "backend"
+to = "adapters"
+
+[[edge]]
+from = "adapters"
+to = "application"
+
+[[edge]]
+from = "adapters"
+to = "domain"
+
+[[edge]]
+from = "application"
+to = "domain"
+
+[[crate]]
+name = "qa"
+path = "crates/qa"
+layer = "domain"
+
+[[forbid]]
+layers = ["domain", "application"]
+crates = ["tokio_postgres", "sea_query", "sqlx", "axum", "tonic", "redis"]
+reason = "the business layers never import a driver, ORM, web framework or client"
+
+[[forbid]]
+layers = ["domain"]
+crates = ["tokio"]
+reason = "the domain is synchronous"
+
+[[module]]
+glob = "crates/qa/src/lib.rs"
+layer = "backend"
+
+[[module]]
+glob = "crates/qa/src/ad_*.rs"
+layer = "adapters"
+
+[[module]]
+glob = "crates/qa/src/d_*.rs"
+layer = "domain"

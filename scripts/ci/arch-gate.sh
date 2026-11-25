@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# architecture gate against a committed baseline (VEZHA-39, slice A1).
+#
+#   arch-gate.sh [--refresh [--allow-increase]]
+#
+# Builds tools/arch-check (its own Cargo.lock, `--locked`, no network needed once the crates are cached) and runs
+# it on the repository with the committed layer map ci/arch/architecture.toml. The findings are reduced to
+# '<count> <rule> <file>' (line numbers dropped, the grammar of ci/baselines/clippy-backend.txt) and compared
+# with ci/arch/baseline.txt.
+#
+# Mode (ARCH_GATE_MODE): report (the default, slice A1: prints everything, exits 0), ratchet (fails on a NEW
+# (rule, file) group or a larger count; armed by slice A2), strict (fails on any finding; slice A4).
+# Raw SQL in test code is counted and printed but never part of the baseline (informational rules).
+#
+# --refresh rewrites ci/arch/baseline.txt from the current tree: review the diff and commit it. It REFUSES to
+# raise any count (or add a group): the increases are printed and the exit code is 1. Only an owner-accepted
+# increase is refreshed, with `--refresh --allow-increase` (the increases are printed then too).
+# CARGO_TARGET_DIR is honoured (the binary is looked up there).
+#
+# Test hooks of scripts/ci/test-arch-gate.sh (never set by the CI job): ARCH_GATE_ROOT, ARCH_GATE_CONFIG,
+# ARCH_GATE_BASELINE point the gate at a fixture; ARCH_GATE_BIN skips the build. Without ARCH_GATE_ROOT the date of
+# the waiver check is always the real one (ARCH_CHECK_TODAY is unset).
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -euo pipefail
+
+refresh=0
+allow_increase=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --refresh) refresh=1 ;;
+    --allow-increase) allow_increase=1 ;;
+    *) echo "usage: $0 [--refresh [--allow-increase]]" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [ "$allow_increase" -eq 1 ] && [ "$refresh" -eq 0 ]; then
+  echo "usage: $0 [--refresh [--allow-increase]] (--allow-increase belongs to --refresh)" >&2
+  exit 2
+fi
+
+mode=${ARCH_GATE_MODE:-report}
+case "$mode" in
+  report | ratchet | strict) ;;
+  *) echo "arch-gate: ARCH_GATE_MODE must be report, ratchet or strict (got '$mode')" >&2; exit 2 ;;
+esac
+
+here=$(cd "$(dirname "$0")/../.." && pwd)
+root=${ARCH_GATE_ROOT:-$here}
+tool_dir="$here/tools/arch-check"
+config=${ARCH_GATE_CONFIG:-$root/ci/arch/architecture.toml}
+baseline=${ARCH_GATE_BASELINE:-$root/ci/arch/baseline.txt}
+baseline_py="$here/scripts/ci/baseline.py"
+[ -n "${ARCH_GATE_ROOT:-}" ] || unset ARCH_CHECK_TODAY
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+if [ -n "${ARCH_GATE_BIN:-}" ]; then
+  bin=$ARCH_GATE_BIN
+else
+  cd "$tool_dir"
+  echo "arch-gate: cargo build --locked --release (tools/arch-check)"
+  started=$SECONDS
+  if ! cargo build --locked --release >"$work/build.log" 2>&1; then
+    tail -n 40 "$work/build.log" >&2
+    echo "arch-gate FAIL: tools/arch-check does not build (--locked: is its Cargo.lock current?)." >&2
+    exit 1
+  fi
+  echo "arch-gate: built in $((SECONDS - started)) s"
+  bin="${CARGO_TARGET_DIR:-$tool_dir/target}/release/arch-check"
+fi
+[ -x "$bin" ] || { echo "arch-gate FAIL: $bin was not produced" >&2; exit 1; }
+
+args=(--root "$root" --config "$config" --emit "$work/current.txt")
+if [ "$refresh" -eq 1 ]; then
+  "$bin" "${args[@]}" --mode report >"$work/report.txt"
+  tail -n 3 "$work/report.txt"
+  if [ -f "$baseline" ]; then
+    # the increases = what a ratchet run against the committed baseline would fail on
+    rc=0
+    "$bin" --root "$root" --config "$config" --mode ratchet --baseline "$baseline" >"$work/increase.txt" || rc=$?
+    case "$rc" in
+      0) ;;
+      1)
+        if [ "$allow_increase" -eq 1 ]; then
+          echo "arch-gate: --allow-increase: the baseline is RAISED for these groups (explain each in the commit):"
+          sed -n '/^FAIL:/,/^Fix them/p' "$work/increase.txt" | grep -E '^  \+' || true
+        else
+          sed -n '/^FAIL:/,/^Fix them/p' "$work/increase.txt" | grep -E '^(FAIL|  \+)' >&2 || true
+          echo "arch-gate FAIL: --refresh would RAISE the baseline (the groups above). Fix the findings; only an owner-accepted increase is refreshed, with: $0 --refresh --allow-increase" >&2
+          exit 1
+        fi
+        ;;
+      *) echo "arch-gate FAIL: the checker could not compare with $baseline (exit $rc)" >&2; tail -n 5 "$work/increase.txt" >&2; exit 1 ;;
+    esac
+  fi
+  python3 -I "$baseline_py" refresh-counted "$baseline" "$work/current.txt" \
+    "# architecture baseline (VEZHA-39): '<count> <rule> <file>' = findings of tools/arch-check against ci/arch/architecture.toml.
+# file-size counts the lines of the file; raw SQL in test code is informational and not listed.
+# Refresh: scripts/ci/arch-gate.sh --refresh (see ci/README.md). Regenerated after a rebase, never hand-merged."
+  exit 0
+fi
+
+if [ -f "$baseline" ]; then
+  args+=(--baseline "$baseline")
+elif [ "$mode" != "report" ]; then
+  echo "arch-gate FAIL: $baseline is missing; create it with: scripts/ci/arch-gate.sh --refresh" >&2
+  exit 1
+fi
+echo "arch-gate: mode=$mode"
+"$bin" "${args[@]}" --mode "$mode"

@@ -19253,3 +19253,141 @@ All 11 own mutants (P01 to P06, P10 to P14) plus the 4 CI mutants and the 10 nam
 ### Cleanup
 
 `cargo clean` of `/target/r8r1fix/ag` done (4.8 GiB removed); every container ran with `--rm` (none left). Hook-blocked leftover: the source copy `/target/r8r1fix/ws` (1.9 MB, a recursive remove is blocked) in the volume `vezha165-target`. Scratch files `r8r1fix-*` in the session scratchpad `r8r1fix` folder (logs, the sync and mutation scripts, the formatter tars). Not run: a real Windows host, the Windows job on GitHub; the 10 named mutants were not re-run after the global-subscriber fix of the log helper.
+
+## VEZHA-39 A1
+
+Slice A1 of VEZHA-39 (enforce the architecture): the checker, in REPORT mode. Nothing fails yet and `ci.yml` is not touched: slice A2 wires the job after the `main.rs` split, slice A4 arms strict mode. Tree: `refactor/backend-hexagonal` at ebfd9738, branch `run8-a1`. Run the way the other batches were run: Docker only (`vezha165-live:1`, volumes `vezha-shared-cargo` and `vezha165-target`, subdirectory `/target/r8a1`, `cargo ... --locked --offline`).
+
+### What was added (new files only, plus this section)
+
+| Path | What |
+|---|---|
+| `tools/arch-check/` | The checker: a standalone Rust crate with its own `[workspace]` and `Cargo.lock`, outside `rust-backend/` (it adds no test to the plain floor and no clippy baseline entry). `syn` 2.0.119 (`full`, `visit`, `parsing`) parses every `.rs` file; `toml` reads the layer map; 3 unit tests (glob, SQL shape). |
+| `ci/arch/architecture.toml` | The frozen artifact of rulebook 201.2 and the checker's input at once: 4 layers (domain, application, adapters, backend), the closed edge list (6 edges, acyclic, checked at load), the crate map, forbidden crates per layer, the module-to-layer path globs (every production file in exactly one), the 2000-line limit, the informational rules, the `[[allow_sql]]` / `[[ignore]]` waiver formats (both empty). |
+| `ci/arch/baseline.txt` | `<count> <rule> <file>`, the grammar of `ci/baselines/clippy-backend.txt`, generated from the current tree (78 groups); `scripts/ci/baseline.py refresh-counted` writes it, the tool compares in ratchet mode with the same semantics as `compare-counted`. |
+| `scripts/ci/arch-gate.sh` | Builds the tool (`cargo build --locked --release`) and runs it on the repository; `ARCH_GATE_MODE` = `report` (default, exit 0), `ratchet`, `strict`; `--refresh` rewrites the baseline. |
+| `scripts/ci/test-arch-gate.sh` | The self-test (below). |
+| `tools/arch-check/fixtures/{ok,bad}/` | Two mini workspaces (3 crates each) with their own `architecture.toml`; `bad/expected.txt` is the exact output the planted violations must produce. |
+
+The tool needs one dependency that the repository did not have: **`toml` 0.8.23 (MIT OR Apache-2.0)** with its family `toml_edit` 0.22.27, `toml_datetime` 0.6.11, `serde_spanned` 0.6.9, `winnow` 0.7.15 (MIT), `indexmap` 2.14.2, `hashbrown` 0.17.1, `equivalent` 1.0.3, `memchr` 2.8.3 (all MIT and/or Apache-2.0; no copyleft). `syn` 2.0.119, `proc-macro2` 1.0.107 (feature `span-locations`), `quote`, `unicode-ident`, `serde` 1.0.229 and `serde_derive` are the versions already in `rust-backend/Cargo.lock`. 17 packages in `tools/arch-check/Cargo.lock`; offline `cargo build --locked --offline` works from the `vezha-shared-cargo` cache. `tools/arch-check/Cargo.lock` is not scanned by `audit-gate.sh` (it scans the two product lockfiles); A2 decides whether to add it.
+
+### Rules and how they are decided
+
+| Rule | Decided by |
+|---|---|
+| `crate-edge`, `crate-cycle`, `forbidden-crate`, `banned-crate` | The `Cargo.toml` of each configured crate: a workspace dependency whose layer edge is not in the list; a dependency cycle between workspace crates; a dependency on a crate forbidden for the layer; a dependency listed in `ci/baselines/banned-crates.txt` (read by the tool from that file). Dev-dependencies count only for the banned list. |
+| `unmapped-file`, `ambiguous-layer` | A production file that no `[[module]]` glob (or more than one) matches: fail closed. |
+| `layer-edge` | `use` leaves and paths (`crate::m::..`, `super::..`, bare `m::..` in the root file, `other_crate::..`) mapped file to layer; an edge not in the list is a finding, one per imported item. Test code is excluded. |
+| `forbidden-crate-use`, `banned-crate-use` | The first segment of a source path against the per-layer forbidden set / the banned list. |
+| `raw-sql-literal`, `raw-sql-call`, `sql-interpolated`, `raw-sql-in-adapter` | A string literal whose first word is an UPPERCASE SQL verb followed by a second SQL keyword (or a whole-literal `COMMIT`, `SELECT 1`, ...; macro arguments are parsed, `#[doc]` is skipped); a method call named `query`, `query_one`, `execute`, `batch_execute`, `simple_query`, `prepare`, `copy_in` ... with the arity of the database call (reqwest's one-argument `.query(&[..])` is not one); a SQL literal inside `format!`, `concat!`, `write!` or an `+`. Inside the Postgres adapter globs the same findings are renamed `raw-sql-in-adapter` (the 202.10 debt counter). |
+| `db-handle-outside-adapter`, `orm-escape-hatch` | `PgPool`, `PgConn`, `DatabaseConnection`, `DatabaseTransaction`, `tokio_postgres::Client` / `Transaction`, `sqlx::`; `Statement::from_string`, `Expr::cust`, `Func::cust`, `sea_query::`; per occurrence, production code outside the adapter. |
+| `infra-literal-nats`, `-redis`, `-url` | A string literal starting `vezha.` (not the protobuf package `vezha.v1`), `vezha:` or `http(s)://` in production code outside the `adapters` layer. |
+| `file-size` | A production file over 2000 lines; the count is the number of lines, so the ratchet also fails when an oversize file grows. |
+| `raw-sql-literal-test`, `raw-sql-call-test` | The same literal and call detection in test code (`#[cfg(test)]` items, modules reached only through `#[cfg(test)] mod x;`, `tests/` and `*_tests` files): informational, printed, never failing, not in the baseline (the orchestrator's decision on VEZHA-30: counted, not failing). |
+| `parse-error` | A file `syn` cannot parse: nothing in it was checked. |
+
+Heuristic and name-based on purpose (202.10 NAMED RESIDUAL): it finds the obvious sites, not the laundered ones (SQL in a `const` is a literal finding but its call site `query(PIN_SQL, ..)` has no literal; a wrapper that forwards a string reads as ordinary code). Section 803 review stays the control; a green scan means no RECOGNIZED site.
+
+### Current numbers (baseline, tree ebfd9738)
+
+284 `.rs` files scanned in `vezha-backend` and `mock-agent` (46 production, 238 test), 0 findings dropped by `[[ignore]]`, 0 unmapped, 0 parse errors (`syn` 2.0.119 parses all 284 files, edition 2024 included).
+
+| Rule | Count | Files | Largest |
+|---|---:|---:|---|
+| `crate-edge`, `crate-cycle`, `forbidden-crate`, `banned-crate` | 0 | 0 | one crate today, nothing to derive between crates |
+| `unmapped-file`, `ambiguous-layer`, `parse-error`, `banned-crate-use`, `orm-escape-hatch`, `raw-sql-in-adapter` | 0 | 0 | |
+| `layer-edge` | 35 | 13 | `alert_eval` 5, `audit_retention` 5, `incident_visibility` 5, `verification_mail_guard` 4 (production modules reaching `crate::` items of `main.rs` and `client_ip`, `proto`, `fixed_status`, `notify`) |
+| `forbidden-crate-use` | 47 | 12 | `alert_eval` 17 (tokio_postgres, async_nats), `alert_window` 5, `datetime` 5 (E1: tokio_postgres for the Timestamp ToSql impls), `verification_mail_guard` 5 |
+| `raw-sql-literal` (production) | 292 | 13 | `main.rs` 223, `alert_eval` 23, `grpc_modes` 19, `grpc_modes/identity_rotation` 6 |
+| `raw-sql-call` (production) | 295 | 12 | `main.rs` 227, `alert_eval` 23, `grpc_modes` 19, `identity_rotation` 6 (the architect's estimate was about 275) |
+| `sql-interpolated` (subset of the literals) | 29 | 6 | `main.rs` 21, `owner_standing` 3, `grpc_modes` 2 |
+| `db-handle-outside-adapter` | 206 | 11 | `main.rs` 171 (`PgPool` / `PgConn` / `tokio_postgres::Client`), `grpc_modes` 8, `notify` 7 |
+| `infra-literal-nats` | 35 | 4 | `main.rs` 21, `grpc_modes` 8, `alert_eval` 5, `alert_window` 1 |
+| `infra-literal-redis` | 4 | 3 | `alert_eval` 2, `grpc_modes` 1, `main.rs` 1 |
+| `infra-literal-url` | 3 | 1 | `main.rs` 3 (swagger-ui CDN, dev origins) |
+| `file-size` (lines) | 35,735 | 3 | `main.rs` 25,650, `grpc_modes.rs` 7,718, `alert_eval.rs` 2,367 |
+| `raw-sql-literal-test` (informational) | 2,187 | 135 | `http_characterization_alerts_tests` 255, `..._clusters_tests` 225, `..._admin_tests` 222 |
+| `raw-sql-call-test` (informational) | 739 | 92 | `http_characterization_alerts_tests` 63, `alert_eval/tests` 56 (the architect's estimate: about 750) |
+
+`ip_stick.rs` shows the literal rule finding SQL that is held in a `const` (`PIN_SQL`): two literals, no call site in that file.
+
+### Self-test: `scripts/ci/test-arch-gate.sh`
+
+Run in the container (`bash scripts/ci/test-arch-gate.sh`): **58 checks, all passed** (the run also builds and runs the 3 unit tests). It proves:
+
+- `ok` fixture, strict mode: exit 0, nothing emitted; the negative controls stay quiet (prose such as "Select a server from the list", SQL in a `#[cfg(test)]` module counted only as `raw-sql-*-test`, a one-argument `.query(&[..])`, `vezha.v1`, an oversize test file, an `[[ignore]]`d false positive, an `[[allow_sql]]` maintenance file).
+- `bad` fixture, report mode: exit 0, and the emitted lines equal `bad/expected.txt` exactly (20 groups); each of the 19 rules the fixture plants fires; strict mode exits 1. The two fail-closed rules the fixture does not plant (`ambiguous-layer`, `parse-error`) fire on a mutated copy.
+- ratchet: exit 0 on its own baseline; exit 1 on a new file with raw SQL (`+2 raw-sql-in-adapter ... (0 -> 2)`), on raw SQL planted in a clean domain file, on a larger count in an existing group (`4 -> 5`), on an oversize file that grows (`50 -> 52`); exit 0 and "improved on the baseline" when a violation is removed; exit 0 on SQL in a `#[cfg(test)]` module.
+- exit 2 (refusal): ratchet without a baseline file or without `--baseline`, an unknown mode, a garbled baseline line, a duplicate baseline entry, a config whose edge list has a cycle, an `[[allow_sql]]` without justification and approval, an `[[ignore]]` without a justification.
+- the real `ci/arch/architecture.toml` loads and the repository scans clean of `unmapped-file` and `parse-error`.
+
+Mutation: with the Redis rule broken in the tool (`starts_with("vezha:")` changed to `"vezha;"`) the self-test fails on the `expected.txt` diff and on "rule infra-literal-redis did not fire" (restored afterwards; the passing runs above are on the restored tree).
+
+### Measurements and decisions
+
+- One scan of the repository takes about 20 s in the container on the bind-mounted checkout (release build; first build with a warm registry cache 1 min 26 s, incremental about 22 s). Memory: the first version kept all 284 syntax trees and failed with "Cannot allocate memory" on a loaded Docker VM; the scan now keeps only the `mod` skeleton of each file and parses a second time while visiting, with identical numbers.
+- The layer assignment of today's single crate is by role, by hand (`ci/arch/architecture.toml` carries the reasoning per module); the layer edges it derives measure the work the split has to do, and A2 refines the `backend` layer into http / grpc / ws and bootstrap when the code moves.
+- `[[ignore]]` and `[[allow_sql]]` formats are implemented and tested but empty; A3 fills `[[allow_sql]]` with the maintenance statements.
+- Not in A1: the `ci.yml` job, the `check-ci-guards.sh` and `pre-push.sh` registration, the `ci/README.md` section, the name rule C7 of the architect's handoff (A2); the route inventory stays its own test.
+- Rollback: delete the new files; nothing existing was edited except this file (appended).
+
+### Cleanup
+
+Every container was started with `--rm` (none left); `cargo clean` of `/target/r8a1`, the scratchpad files and the temporary files removed.
+
+## VEZHA-39 A1 QA-fix batch
+
+Fixes for the seven findings of the independent QA of slice A1 (`scripts/ci/test-arch-gate-qa.sh`, 35 cases: 21 ok and 14 known gaps). Branch `run8-a1-fix`, cut from `ef9160a5` (the developer's `run8-a1` 373b39d2 plus the QA fixtures); same Docker setup (`vezha165-live:1`, `vezha-shared-cargo`, `vezha165-target`, subdirectory `/target/r8a1fix`, `--locked --offline`). Not wired into `ci.yml` (A2). No `stack/`, no backend code, no frontend touched.
+
+### Findings and what closed them
+
+| # | Finding | Fix | Proof |
+|---|---|---|---|
+| 1 | A file NAME (`*_test`, `*_tests`, a `tests` module) exempted production code; `cfg(any(test, ..))` was test code; a crate outside the map was not scanned and not reported | A file is test code only when EVERY way the module tree reaches it goes through a `#[cfg(test)]` declaration (a file first reached through a test declaration and later through a production one becomes production, children included), or it sits under the crate-level `tests/` directory, or a `[[test_glob]]` lists it and all its items are `use` / `#[test]` / `#[cfg(test)]`. `cfg` predicates are evaluated: `test` and `all(test, ..)` are test, `any(test, X)` and `not(test)` are production. Crate roots now include `build.rs`, `src/bin/*`, `examples/`, `benches/` and `tests/*.rs` (test targets). New rule `unmapped-crate`: the members of `[workspace]` of each `settings.workspace_manifests` (required; members and `exclude` read from the manifest itself, globs expanded; an unreadable manifest, no `[workspace]` table, or a member matching no directory is exit 2, fail closed) must all be `[[crate]]`. I did not use `cargo metadata`: parsing the manifest is deterministic and needs no resolver or network | `bad/` plants `billing_test.rs` (plain `mod`, SQL: counted), `cfg_any.rs` (counted), `tests/it.rs` and `orphan_tests.rs` (test), `orphan_mixed_tests.rs` (production, unmapped); QA `d_billing_test`, `d_cfg_any_test` now ok; self-test section 7 (10 checks: unmapped member, ratchet on it, `exclude`, literal member, missing manifest, no `[workspace]`, setting absent, ghost member) and section 9; unit tests `cfg_predicates`, `aux_roots` |
+| 2 | Paths inside a macro body that is not an expression list (`tokio::select!`, tracing `name = %crate::x()`, `?redis::E`) were invisible | `scan_tokens` fallback now also extracts `a::b::c` paths (skipping `.method` and `$crate` / `$var`), `use` trees and nested macro calls (keeping the macro name for the `format!` / `concat!` interpolation rule) from the token tree | `bad/macro_paths.rs` (2 forbidden-crate-use + 1 db-handle), QA `d_select_macro`, `d_tracing_sigil` ok; real tree `layer-edge` 35 to 37 (`notify.rs` lines 471 and 594, as predicted) |
+| 3 | The same-layer edge was always allowed, so "adapters never depend on adapters" was only a comment | Per-layer `same_layer = "allow" \| "deny"` (default allow; an `[[edge]]` to itself stays refused). `deny` is a finding between DIFFERENT top-level modules (`layer-edge`) and between different crates (`crate-edge`); inside one module (nested modules of a file) it is allowed. `adapters` is `deny` in `ci/arch/architecture.toml`, whose comment is now true | `bad/store2.rs`, QA `ad_cross` (finding) and `ad_same` (none); self-test section 8 (allow by default, unknown value refused, crate-level, self edge refused). The real tree has no adapter-to-adapter use today (notify, nats_auth, nonce_cache do not reference each other): the count did not move |
+| 4 | `[[ignore]]` / `[[allow_sql]]` took any text; `--refresh` could raise any count | Both need `reason` (>= 20 characters; the field replaces `justification`), `owner`, `expires` (quoted `YYYY-MM-DD`, UTC, at most 180 days ahead, else exit 2). A past `expires` makes the waiver stop applying and raises the counted rule `waiver-expired` (not waivable; a new group, so the ratchet fails). Globs must be a concrete file, one directory level (`dir/*_x.rs`) or `<2+ literal dirs>/**/<file>`: `**`, `x/**`, `*.rs`, `**/f.rs`, a wildcard directory are exit 2. `arch-gate.sh --refresh` runs the checker in ratchet mode against the committed baseline first and REFUSES (exit 1, increases printed) unless `--allow-increase` is given (then the increases are printed again for the commit message); a missing baseline can still be created; `ARCH_CHECK_TODAY` pins the date for the self-test only and the gate unsets it on the real repository | self-test section 6 (about 40 checks: short reason, no/blank owner, no/garbled expiry, 180 and 181 days, retired field name, expired and last-day, expired fails the ratchet, 9 broad globs, 3 narrow ones, the same for `[[allow_sql]]`, a garbled date variable, a new file under an ignore glob) and section 11 (refresh refused / allowed / improvement / created) |
+| 5 | SQL detection gaps | Lowercase SQL (structural pair `select .. from`, `insert into`, `update x set`, `delete from`, `create|alter|drop table|index..`, `with .. as (select` AND a SQL signal: `$1`, `*`, `(`, `=`, `;`, `::`, a clause keyword, or a one-word select list over a one-word table; Title-case and `select a server from the list` stay prose); byte strings (`b".."`, in expressions and in the token fallback); `include_str!` / `include_bytes!` of any `.sql` path (also inside `concat!(env!(..), "/q.sql")`) is a `raw-sql-literal`; leading `-- ..` and `/* .. */` comments are skipped; `concat!` fragments are joined and judged as one statement (one literal plus one `sql-interpolated`); utility verbs with one object name (`VACUUM metric_samples`, `LISTEN vezha_events`, name with an underscore or a dot, so `ANALYZE failed` and `LOCK poisoned` stay prose) and `SELECT` of a keyword value (`CURRENT_DATE + 1`, `*`, `$1`, `'x'`); `derive(..)` and `cfg_attr(.., derive(..))` attributes are scanned for paths (`#[derive(sqlx::FromRow)]` is a forbidden-crate-use and a db-handle: the QA fixture expected only the first, the same path in an expression yields both, so the fixture says both); `extern crate sqlx as db;` is counted like a `use` (the alias is not followed, as for `use x as y`); `[target.'cfg(..)'.dependencies]` (and `build_`/`dev_` spellings) in `Cargo.toml` | unit tests `closed_gaps` and `closed_gaps_keep_prose_quiet` (15 positives, 13 prose controls); QA `d_byte_str`, `d_comment_lead`, `d_concat_split`, `d_derive_attr`, `d_extern_rename`, `d_include_str`, `d_lowercase`, `d_vacuum_bare` and `Cargo.toml` all ok; `bad/core-adapter/Cargo.toml` plants a target table |
+| 6 | `#[path]` on a module of a non-`mod.rs` file resolved against the wrong directory | The module walk keeps two bases: where `mod x;` looks (`dir/stem/` for a non-mod-rs file) and what `#[path]` is relative to (the directory of the file; inside an inline module, the inline module's directory); a file loaded through `#[path]` is mod-rs-like; paths are normalised lexically (`..`) | QA `d_path_attr_helpers` ok; unit test `lexical_clean` |
+| 7 | `strict` and `ratchet` through `arch-gate.sh` were never exercised | `arch-gate.sh` takes test hooks (`ARCH_GATE_ROOT`, `ARCH_GATE_CONFIG`, `ARCH_GATE_BASELINE`, `ARCH_GATE_BIN`, none set by CI) | self-test section 10 (about 20 checks): report / ratchet / strict on `ok/` and `bad/` (exit 0 / 0 / 0 and 0 / 0 / 1), ratchet against an empty or missing baseline (1), an unknown mode and argument (2), a refused config passed through (2), and, on the repository, `ARCH_GATE_MODE=ratchet scripts/ci/arch-gate.sh` against `ci/arch/baseline.txt` (0) |
+
+Also: a baseline line is read with any run of blanks or tabs between its fields (and CRLF), a rule name that is not a rule of the tool (for example upper-cased) is exit 2 instead of silently becoming a different group.
+
+### Real-tree numbers (tree ef9160a5, 284 files: 46 production, 238 test, both before and after)
+
+| Rule | Before | After | Why it moved |
+|---|---:|---:|---|
+| `layer-edge` | 35 | **37** | `notify.rs` 3 to 5: the paths in the `name = %crate::..` fields of two `tracing` macros (lines 471 and 594, adapters to the crate root) |
+| `raw-sql-literal` | 292 | **298** | `main.rs` 223 to 229: `VACUUM metric_samples` (line 14189), `SELECT CURRENT_DATE + 1` (15977) and 4 `concat!` statements whose first fragment had no second SQL keyword |
+| `sql-interpolated` | 29 | **33** | `main.rs` 21 to 25: the same 4 `concat!` statements |
+| `raw-sql-literal-test` (informational, not in the baseline) | 2,187 | 2,214 | the same shapes in test code |
+| `unmapped-crate`, `waiver-expired` (new rules) | n/a | 0, 0 | `rust-backend/Cargo.toml` lists the two mapped crates |
+| `forbidden-crate-use` 47, `raw-sql-call` 295, `db-handle-outside-adapter` 206, `infra-literal-nats` 35 / `-redis` 4 / `-url` 3, `file-size` 35,735, `unmapped-file`, `parse-error`, the crate rules, `raw-sql-call-test` 739 | | same | no lowercase, byte-string or `include_str!` SQL, no adapter-to-adapter use and no derive path exists in the tree |
+
+Baseline refreshed with the documented command: `scripts/ci/arch-gate.sh --refresh` first refused (exit 1) and printed the three increases, then `scripts/ci/arch-gate.sh --refresh --allow-increase` wrote them. `git diff ci/arch/baseline.txt`: `notify.rs` layer-edge 3 to 5, `main.rs` raw-sql-literal 223 to 229, `main.rs` sql-interpolated 21 to 25; 78 groups before and after, nothing removed.
+
+### Tests
+
+| Suite | Before | After |
+|---|---|---|
+| `cargo test` (unit) | 3 | 10 (date parsing, waiver globs, cfg predicates, crate-root names, lexical path clean, SQL shapes and prose controls) |
+| `cargo build --locked`, `cargo fmt --check`, `cargo clippy --all-targets` | clean | clean (no warning) |
+| `scripts/ci/test-arch-gate.sh` | 58 checks | **167 checks, all passed** (including the ratchet scenarios and the real-tree ratchet) |
+| `scripts/ci/test-arch-gate-qa.sh` | 21 ok, 14 gaps | **37 ok, 3 known gaps, 0 failures** |
+| `scripts/ci/test-arch-gate-mutants.sh` (new) | none | **16 mutants, 16 killed, 0 survived** (control run on the unmutated copy green) |
+
+Remaining known gaps (all marked `// KNOWN-GAP:` in the QA fixtures, all documented residuals of rulebook 202.10, none fixable without a type-aware tool): `d_residual_alias` (an alias made by `use x as y` is counted at the `use` only; `pg::Client` later is not followed), `d_residual_runtime_verb` (a statement whose verb is a runtime value, `format!("{verb} a FROM t ..")`), `d_residual_lowercase_list` (lowercase `select name, id from users`: a multi-word select list with no operator, placeholder or clause keyword cannot be told from prose). The first 14 gaps of the QA are closed: 13 fixtures flipped to must-pass (one with a corrected expectation, see finding 5) and the `Cargo.toml` case; three residual cases were added.
+
+Ratchet scenarios (the QA's unfinished checks, now tests in `test-arch-gate.sh` section 12): a violation moved to another file fails (the larger group is named, the emptied one reported as improved); a renamed file fails as a new group until the baseline is refreshed, `--refresh` refuses it without `--allow-increase` and records it with it (then the ratchet passes); a file split in two fails the same way (new half `0 -> 1`, old half `2 -> 1`): the main.rs split of A2 will need `--refresh --allow-increase` per step, with the moves explained in the commit; baseline edits: padding blanks, a tab and CRLF are tolerated, an upper-cased rule is exit 2, a changed path case or a deleted line turns the groups into new ones (fails closed), a hand-raised count passes (review of the baseline diff is the control, which is why `--refresh` guards increases); a NEW file matching an `[[ignore]]` glob is silenced by it and counted in the report (the glob is the waiver's scope, which is why a glob wider than a file name or one directory level is refused).
+
+Mutants (each run through the full self-test): 1 layer edge inverted, 2 first forbidden crate dropped, 3 strict never fails, 4 ratchet `>` to `>=`, 5 ratchet tolerates +1, 6 a directory skipped, 7 no directory recursion, 8 file-size limit doubled, 9 a `*_test` name exempts a module, 10 `cfg(any(test, ..))` is test code, 11 `same_layer = deny` ignored, 12 an expired waiver keeps applying, 13 `arch-gate.sh` swallows the checker's exit code, 14 `--refresh` never refuses an increase, 15 ratchet tolerates a new group, 16 the macro token scanner off. Each is killed by a named check (for example 9 and 10 by the exact diff against `bad/expected.txt`, 13 by the gate's ratchet exit code on the bad fixture, 14 by the refused refresh).
+
+### Notes
+
+- Config schema changes (breaking, the only consumer is `ci/arch/architecture.toml` and the fixtures): `settings.workspace_manifests` (required), `[[layer]] same_layer`, `[[test_glob]]`, waivers `reason` / `owner` / `expires` (`justification` is refused as an unknown field). `ci/arch/architecture.toml` has the new setting and the true "adapters never depend on adapters" comment.
+- The self-test pins `ARCH_CHECK_TODAY=2026-06-01` so the fixture waivers (`expires = "2026-08-01"`) never rot; running `arch-check` by hand on `ok/` after 2026-08-01 needs the same pin.
+- The mutant runner copies the tool and the scripts to a throwaway directory per mutant and builds each in the debug profile (about 40 s each on the shared host); the control run on the unmutated copy must be green first.
+
+### Cleanup
+
+Containers were started with `--rm` and explicit names (`r8a1fix-*`, none left); `cargo clean` of `/target/r8a1fix` and `/target/r8a1fix/mut`; the scratchpad subfolder `r8a1fix` files removed explicitly.

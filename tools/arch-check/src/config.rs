@@ -1,0 +1,467 @@
+//! The committed layer map (`ci/arch/architecture.toml`): the frozen artifact of rulebook 201.2 and the
+//! input of this checker at once.
+
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub settings: Settings,
+    #[serde(default)]
+    pub layer: Vec<Layer>,
+    #[serde(default)]
+    pub edge: Vec<Edge>,
+    #[serde(default, rename = "crate")]
+    pub krate: Vec<CrateDef>,
+    #[serde(default)]
+    pub module: Vec<Module>,
+    #[serde(default)]
+    pub forbid: Vec<Forbid>,
+    #[serde(default)]
+    pub allow_sql: Vec<AllowSql>,
+    #[serde(default)]
+    pub ignore: Vec<Ignore>,
+    /// Files that no module path reaches but that are test-only (`#[test]` / `#[cfg(test)]` items and imports).
+    #[serde(default)]
+    pub test_glob: Vec<TestGlob>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// A production file with more lines than this is a `file-size` finding (the count is its line count).
+    pub size_limit_lines: usize,
+    /// One crate name per line, `#` comments (the format of ci/baselines/banned-crates.txt), relative to the root.
+    #[serde(default)]
+    pub banned_crates_file: Option<String>,
+    /// Rules that are counted and printed but never fail a mode and are not part of the baseline.
+    #[serde(default)]
+    pub informational_rules: Vec<String>,
+    /// The Postgres adapter: raw SQL found here is `raw-sql-in-adapter` (the interim debt counter), not exempt.
+    #[serde(default)]
+    pub sql_adapter_globs: Vec<String>,
+    /// Layers whose production code may hold NATS subject / Redis key / URL literals (the integration adapters).
+    #[serde(default)]
+    pub infra_allowed_layers: Vec<String>,
+    /// Cargo manifests (relative to the root) whose `[workspace] members` must all be listed as `[[crate]]`
+    /// (rule `unmapped-crate`). Required: a crate that is not scanned is a crate that is not governed.
+    #[serde(default)]
+    pub workspace_manifests: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer {
+    pub name: String,
+    pub description: String,
+    /// `deny`: a module or crate of this layer may not depend on a DIFFERENT module or crate of the same layer
+    /// (inside one module it is fine). Default `allow`.
+    #[serde(default)]
+    pub same_layer: SameLayer,
+}
+
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SameLayer {
+    #[default]
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrateDef {
+    pub name: String,
+    pub path: String,
+    pub layer: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Module {
+    pub glob: String,
+    pub layer: String,
+    /// Why the module is in this layer (documentation of the frozen map; not read by the checker).
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub note: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forbid {
+    pub layers: Vec<String>,
+    pub crates: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowSql {
+    pub file: String,
+    pub reason: String,
+    pub approval: String,
+    pub owner: String,
+    /// `YYYY-MM-DD` (UTC) in quotes, at most [`MAX_WAIVER_DAYS`] days ahead; past it the waiver is a finding.
+    pub expires: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ignore {
+    pub file: String,
+    pub rule: String,
+    pub reason: String,
+    pub owner: String,
+    pub expires: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestGlob {
+    pub glob: String,
+    pub reason: String,
+}
+
+pub const MAX_WAIVER_DAYS: i64 = 180;
+pub const MIN_REASON_CHARS: usize = 20;
+
+/// A calendar day as days since 1970-01-01 (proleptic Gregorian, UTC).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// `YYYY-MM-DD` strictly (a real calendar day) -> days since the epoch.
+pub fn parse_date(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |s: &str| -> Option<i64> {
+        if s.bytes().all(|c| c.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    let (y, m, d) = (num(&text[0..4])?, num(&text[5..7])?, num(&text[8..10])?);
+    let days = days_from_civil(y, m, d);
+    (civil_from_days(days) == (y, m, d)).then_some(days)
+}
+
+/// Today in UTC as days since the epoch. `ARCH_CHECK_TODAY=YYYY-MM-DD` pins it (the self-test; arch-gate.sh
+/// unsets it, so the gate always runs on the real date).
+pub fn today() -> Result<i64, String> {
+    if let Ok(pinned) = std::env::var("ARCH_CHECK_TODAY") {
+        return parse_date(&pinned)
+            .ok_or_else(|| format!("ARCH_CHECK_TODAY '{pinned}' is not a YYYY-MM-DD date"));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    Ok((secs / 86_400) as i64)
+}
+
+/// A waiver glob must stay narrow: a concrete file, one directory level (`dir/*_x.rs`) or
+/// `<literal prefix of 2+ segments>/**/<file>`; never `**` alone, a trailing `**`, a bare `*.rs`, or a wildcard in a
+/// directory name.
+pub fn check_waiver_glob(what: &str, glob: &str) -> Result<(), String> {
+    let parts: Vec<&str> = glob.split('/').collect();
+    let wild = |s: &str| s.contains('*') || s.contains('?');
+    let bad = |why: &str| Err(format!("{what} glob '{glob}' is too broad: {why}"));
+    if glob.trim().is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return bad("empty path segment");
+    }
+    if parts.len() < 2 {
+        return bad("a waiver names a file inside a directory, not a bare name");
+    }
+    let file = parts[parts.len() - 1];
+    let dirs = &parts[..parts.len() - 1];
+    if file == "**" {
+        return bad("it ends in `**` (a whole tree)");
+    }
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    if stem.chars().filter(|c| !matches!(c, '*' | '?')).count() < 3 {
+        return bad("the file name needs at least 3 literal characters (no `*`, `*.rs`)");
+    }
+    let doubles = dirs.iter().filter(|p| **p == "**").count();
+    if doubles > 1 {
+        return bad("more than one `**`");
+    }
+    if dirs.iter().any(|p| *p != "**" && wild(p)) {
+        return bad("a wildcard in a directory name");
+    }
+    if doubles == 1 {
+        if wild(file) {
+            return bad("`**` needs a concrete file name after it");
+        }
+        let at = dirs.iter().position(|p| *p == "**").unwrap_or(0);
+        if at < 2 {
+            return bad("`**` needs a literal prefix of at least 2 directories");
+        }
+        if at != dirs.len() - 1 {
+            return bad("`**` must be the last directory before the file name");
+        }
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn parse(text: &str, today: i64) -> Result<Config, String> {
+        let config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+        config.validate(today)?;
+        Ok(config)
+    }
+
+    pub fn layer_names(&self) -> BTreeSet<&str> {
+        self.layer.iter().map(|l| l.name.as_str()).collect()
+    }
+
+    pub fn edges(&self) -> BTreeSet<(String, String)> {
+        self.edge
+            .iter()
+            .map(|e| (e.from.clone(), e.to.clone()))
+            .collect()
+    }
+
+    /// Layers with `same_layer = "deny"`.
+    pub fn deny_same_layer(&self) -> BTreeSet<String> {
+        self.layer
+            .iter()
+            .filter(|l| l.same_layer == SameLayer::Deny)
+            .map(|l| l.name.clone())
+            .collect()
+    }
+
+    fn validate_waiver(
+        what: &str,
+        file: &str,
+        reason: &str,
+        owner: &str,
+        expires: &str,
+        today: i64,
+    ) -> Result<(), String> {
+        check_waiver_glob(what, file)?;
+        if reason.trim().chars().count() < MIN_REASON_CHARS {
+            return Err(format!(
+                "{what} {file}: `reason` needs at least {MIN_REASON_CHARS} characters"
+            ));
+        }
+        if owner.trim().is_empty() {
+            return Err(format!("{what} {file}: `owner` is required"));
+        }
+        let Some(date) = parse_date(expires) else {
+            return Err(format!(
+                "{what} {file}: `expires` must be a quoted YYYY-MM-DD date, got '{expires}'"
+            ));
+        };
+        if date > today + MAX_WAIVER_DAYS {
+            return Err(format!(
+                "{what} {file}: `expires` {expires} is more than {MAX_WAIVER_DAYS} days ahead"
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate(&self, today: i64) -> Result<(), String> {
+        let names = self.layer_names();
+        if names.len() != self.layer.len() {
+            return Err("two [[layer]] entries share a name".into());
+        }
+        if self.layer.iter().any(|l| l.description.trim().is_empty()) {
+            return Err("a [[layer]] has an empty description".into());
+        }
+        let known = |layer: &str, what: &str| -> Result<(), String> {
+            if names.contains(layer) {
+                Ok(())
+            } else {
+                Err(format!("{what} names the undefined layer '{layer}'"))
+            }
+        };
+        for edge in &self.edge {
+            known(&edge.from, "an [[edge]] 'from'")?;
+            known(&edge.to, "an [[edge]] 'to'")?;
+            if edge.from == edge.to {
+                return Err(format!(
+                    "[[edge]] {0} -> {0}: a layer needs no edge to itself (use same_layer on the [[layer]])",
+                    edge.from
+                ));
+            }
+        }
+        for c in &self.krate {
+            known(&c.layer, &format!("[[crate]] {}", c.name))?;
+        }
+        for m in &self.module {
+            known(&m.layer, &format!("[[module]] {}", m.glob))?;
+        }
+        for f in &self.forbid {
+            for l in &f.layers {
+                known(l, "a [[forbid]]")?;
+            }
+            if f.reason.trim().is_empty() {
+                return Err("a [[forbid]] has no reason".into());
+            }
+        }
+        for l in &self.settings.infra_allowed_layers {
+            known(l, "settings.infra_allowed_layers")?;
+        }
+        if self.settings.workspace_manifests.is_empty() {
+            return Err(
+                "settings.workspace_manifests is required (the Cargo manifests whose workspace members must all be [[crate]] entries)"
+                    .into(),
+            );
+        }
+        for a in &self.allow_sql {
+            if a.approval.trim().is_empty() {
+                return Err(format!(
+                    "[[allow_sql]] {} needs the approval that carries it (rulebook 5.3.3 waiver)",
+                    a.file
+                ));
+            }
+            Self::validate_waiver(
+                "[[allow_sql]]",
+                &a.file,
+                &a.reason,
+                &a.owner,
+                &a.expires,
+                today,
+            )?;
+        }
+        for i in &self.ignore {
+            Self::validate_waiver(
+                "[[ignore]]",
+                &i.file,
+                &i.reason,
+                &i.owner,
+                &i.expires,
+                today,
+            )?;
+            if !crate::RULES.iter().any(|(rule, _)| *rule == i.rule) {
+                return Err(format!("[[ignore]] names the unknown rule '{}'", i.rule));
+            }
+            if i.rule == crate::rules::WAIVER_EXPIRED {
+                return Err("[[ignore]] cannot waive the rule waiver-expired".into());
+            }
+        }
+        for t in &self.test_glob {
+            if t.reason.trim().chars().count() < MIN_REASON_CHARS {
+                return Err(format!(
+                    "[[test_glob]] {}: `reason` needs at least {MIN_REASON_CHARS} characters",
+                    t.glob
+                ));
+            }
+            if t.glob.trim_end_matches("/**").len() < 8 {
+                return Err(format!("[[test_glob]] {} is too broad", t.glob));
+            }
+        }
+        for rule in &self.settings.informational_rules {
+            if !crate::RULES.iter().any(|(r, _)| r == rule) {
+                return Err(format!(
+                    "settings.informational_rules names the unknown rule '{rule}'"
+                ));
+            }
+        }
+        // The edge list must be acyclic (rulebook 201.1).
+        let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for e in &self.edge {
+            graph
+                .entry(e.from.as_str())
+                .or_default()
+                .push(e.to.as_str());
+        }
+        for start in graph.keys() {
+            let mut stack = vec![*start];
+            let mut seen = BTreeSet::new();
+            while let Some(node) = stack.pop() {
+                for next in graph.get(node).into_iter().flatten() {
+                    if next == start {
+                        return Err(format!(
+                            "the [[edge]] list has a cycle through layer '{start}'"
+                        ));
+                    }
+                    if seen.insert(*next) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(parse_date("1970-01-01"), Some(0));
+        assert_eq!(
+            parse_date("2026-11-25"),
+            Some(days_from_civil(2026, 11, 25))
+        );
+        assert_eq!(
+            parse_date("2024-02-29").map(civil_from_days),
+            Some((2024, 2, 29))
+        );
+        assert!(parse_date("2025-02-29").is_none());
+        assert!(parse_date("2026-13-01").is_none());
+        assert!(parse_date("2026-1-01").is_none());
+        assert!(parse_date("20260101").is_none());
+        assert!(parse_date("2026-01-0a").is_none());
+    }
+
+    #[test]
+    fn narrow_globs() {
+        for ok in [
+            "rust-backend/crates/x/src/legacy.rs",
+            "rust-backend/crates/x/src/*_helper.rs",
+            "rust-backend/crates/**/legacy.rs",
+            "rust-backend/src/**/legacy.rs",
+        ] {
+            assert!(check_waiver_glob("w", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "**",
+            "rust-backend/**",
+            "*.rs",
+            "a.rs",
+            "src/*.rs",
+            "**/legacy.rs",
+            "rust-backend/**/*.rs",
+            "rust-backend/crates/*/src/a.rs",
+            "rust-backend/a/**/b/**/c.rs",
+            "rust-backend/**/b/c.rs",
+            "rust-backend//a.rs",
+            "",
+        ] {
+            assert!(check_waiver_glob("w", bad).is_err(), "{bad}");
+        }
+    }
+}
