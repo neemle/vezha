@@ -18248,7 +18248,7 @@ Identity and infrastructure: I01 personal org and image names (FAIL), I02 any `v
 
 | Rule | Sev | Findings | Files | Excepted | What |
 |---|---|---|---|---|---|
-| I04 | FAIL | 19 | 3 | 0 | `docker/Dockerfile.agent-linux` (5), `-macos` (9), `-windows` (5): `COPY .docker-certs/`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE=false` (VEZHA-60 F-14; needs a Dockerfile change, not part of this slice) |
+| I04 | FAIL | 19 | 3 | 0 | `docker/Dockerfile.agent-linux` (5), `-macos` (9), `-windows` (5): `COPY .docker-certs/`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE=false` (VEZHA-60 F-14; needs a Dockerfile change, not part of this slice). Resolved by B1 below: 0 findings at `f39e4fd9` |
 | C01 | FAIL | 0 | 0 | 1 | `agent/src/integrity/qa23_tests.rs:84`: test marker string, no key body (F-16), excepted by path and line |
 | I05 | FAIL | 0 | 0 | 4 | `agent/src/grpc/client.rs:676,677`, `agent/src/grpc/stream.rs:1158,1161`: `10.0.0.1` unit-test literals inside `#[cfg(test)]` modules, excepted by path and line |
 | I02 | WARN | 4 | 1 | 0 | `agent/src/main.rs`: the default endpoint `grpc.app.vezha.io` (F-10, intentional) |
@@ -18297,7 +18297,7 @@ Run in the container (offline, git and python3 3.11): `docker run --rm -v <repo>
 | Suite | Result |
 |---|---|
 | `bash -n` of all five shell scripts | pass (shellcheck is not installed in the container or on the host: not run) |
-| `scan.sh --selftest` (a planted fixture per rule, clean tree passes, exceptions, `--strict`, fail-closed on a missing tree and an unreadable history, no planted value in the output, symlink case) | 61 passed, 0 failed (60 on a host that cannot create symlinks; S02 is then skipped) |
+| `scan.sh --selftest` (a planted fixture per rule, clean tree passes, exceptions, `--strict`, fail-closed on a missing tree and an unreadable history, no planted value in the output, symlink case) | 64 passed, 0 failed since B1 added three I04 fixtures (was 61; 63 on a host that cannot create symlinks, S02 is then skipped) |
 | `export.sh` on synthetic repositories (allow-list refuses unlisted, excluded and tooling paths, untracked and uncommitted content not exported, non-empty output refused, empty or missing allow-list fails, token / forbidden names / author domain committed under an allow-listed path stop the export with exit 1 and the value is not printed, `--strict`, symlink refused, `--rev`) | 50 passed, 0 failed (same count on the Git Bash host; the host run takes about 5.5 minutes, the container about 70 s) |
 | `test-licences.sh` (canned metadata under the REAL policy: permissive graph passes; GPL-3.0-only, GPL-2.0-or-later, `GPL-2.0+`, LGPL-2.1-only, AGPL, SSPL, BUSL, CC-BY-NC, `MIT AND GPL`, LGPL OR GPL, no licence, unknown id, unparseable expression block; OR picks the permissive branch; MPL carries its duty; exceptions are per crate and per version; build-only copyleft blocks, dev-only copyleft does not unless `--strict`; deny wins over allow; TSV and NOTICE outputs; wrapper exit codes) | 68 passed, 0 failed |
 
@@ -18306,3 +18306,62 @@ Mutation check (container, mutants applied to a scratch copy of the scripts): 15
 ### Cleanup
 
 Every container of this work ran with `--rm` on `vezha165-live:1` (named `r8pub-*` or `licences-<pid>`; none is left); the first licence run populated the `vezha-shared-cargo` registry cache. The export trees and report files were written to a scratch directory outside the repository and deleted file by file afterwards; the self-tests clean their own `mktemp` directories on exit.
+
+## VEZHA-58 B1: agent Dockerfiles without corporate-CA specifics (finding F-14)
+
+The only rule that failed the real export scan was I04: 19 lines in `docker/Dockerfile.agent-linux` (5), `-macos` (9), `-windows` (5), all corporate-proxy CA artefacts (`COPY .docker-certs/`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE=false`). After B1 the scan of the real allow-listed tree (HEAD `f39e4fd9`, 100 files) is `RESULT: PASS (0 FAIL, 245 WARN, 5 excepted)`: I04 0, C01 0 (1 excepted), I05 0 (4 excepted), WARN unchanged (I02 4, R01 35, T01 206).
+
+### Who builds these Dockerfiles
+
+`ci.yml` job `build-agent-linux` (every push) and `release.yml` job `build-agent-linux` build `docker/Dockerfile.agent-linux` with `docker/build-push-action`, after a step `mkdir -p .docker-certs` (so the old `COPY` found an empty directory: the CI build always ran WITHOUT an extra CA). The macOS and Windows agents are built natively in both workflows (`macos-14` and `windows-latest` runners); `docker/Dockerfile.agent-macos` and `-windows` are used only by `scripts/build-agent-{macos,windows}.sh` (developer cross-builds), and `scripts/build-agent-linux.sh` builds the Linux one the same way. `release.yml` also hashes `docker/Dockerfile.agent-linux` for its change detection (unchanged mechanism; the hash changes once with this commit, so the first release after it rebuilds the Linux agent, as intended). All three Dockerfiles ARE on the allow-list (the public repository builds the agent from source), which is why they must be clean.
+
+### Decision: one optional named build context, not replacement files
+
+Chosen: **the extra CA bundle is an optional named build context `certs`**. Each Dockerfile has `FROM scratch AS certs` (an empty stage) and installs with `COPY --from=certs / /tmp/certs/` plus a loop over `/tmp/certs/*.crt`. Without `--build-context certs=<dir>` the stage is empty, the loop does nothing and the image trusts exactly what the base image trusts; with it, every `*.crt` in `<dir>` is appended (Alpine: to `/etc/ssl/certs/ca-certificates.crt`) or installed with `update-ca-certificates` (Debian). No name of the internal setup appears in the Dockerfiles, so the scan needs no exception.
+
+Why not the alternative (exclude the three files and ship `docker/public/Dockerfile.agent-*`): it forks three long recipes, so the public ones would drift from what CI and releases build (the toolchain pin guard, the cargo-chef layering and the `--features enigo` cook would each need a second copy kept in sync, and nothing would test the public copy). With one file the public repository builds exactly what the owner builds. Costs of the chosen option: it needs BuildKit named contexts (`docker buildx build` / BuildKit `docker build`; `build-push-action` has the `build-contexts` input), and the internal developer must now pass the CA explicitly.
+
+`CARGO_HTTP_CHECK_REVOKE` is kept only as `ARG CARGO_HTTP_CHECK_REVOKE=true` plus `ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}` (the ENV keeps the value for later stages, as the old ENV did). The default is Cargo's own default (revocation checking on); a build that needs it off says so with `--build-arg CARGO_HTTP_CHECK_REVOKE=false`. The setting only affects Cargo's Windows (schannel) HTTP backend, so on these Linux containers the old `false` was inert; it is nevertheless no longer weakened by default. No other TLS setting was touched.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `docker/Dockerfile.agent-{linux,macos,windows}` | `certs` stage, optional CA install (macOS: both stages), `ARG CARGO_HTTP_CHECK_REVOKE=true`, header documents `--build-context certs=<dir>` |
+| `scripts/build-agent-{linux,macos,windows}.sh` | optional `EXTRA_CA_DIR=<dir>` environment variable, passed as `--build-context certs=$EXTRA_CA_DIR` (error if not a directory); unset = the old CI behaviour |
+| `scripts/public-export/scan.sh` | I04 no longer matches the bare variable name: it fires on `.docker-certs`, `custom-ca.crt`, `corporate proxy`, and on `CARGO_HTTP_CHECK_REVOKE` assigned false/FALSE/0/no/off; the self-test grew three fixtures (64 passed) |
+| `scripts/public-export/check-agent-dockerfiles.sh` (new) | the contract the scan cannot see: the `certs` stage, `COPY --from=certs`, exactly one `ARG ...=true`, no other assignment of the variable, no TLS-off switch (`-k`, `--insecure`, `--no-check-certificate`, `GIT_SSL_NO_VERIFY`, ...), the build scripts pass the context |
+| `scripts/public-export/test-public-export.sh` | new section [6]: contract and scan on the real files, and seven planted failures |
+
+CI: **no workflow change is needed.** The workflows never supplied a CA (empty `.docker-certs`), and an unset `certs` context is that same empty set. The `mkdir -p .docker-certs` steps before the agent-linux builds are now dead (harmless; the root `Dockerfile.production/.services/.tests` still COPY the directory, and they are not exported); they were left alone to keep this change out of the workflows and the CI guard scripts.
+
+Internal developer builds behind the proxy: `EXTRA_CA_DIR=<repo>/.docker-certs scripts/build-agent-linux.sh` (same for macos and windows), or by hand `docker buildx build --build-context certs=.docker-certs ...`. Before B1 the CA was picked up automatically when `.docker-certs/custom-ca.crt` existed; now the directory is passed explicitly and every `*.crt` file in it is used (the file name no longer matters).
+
+### Evidence
+
+Docker 29.9.3, BuildKit 0.34.2, tags `vezha-r8pubb1-*` (removed afterwards). A self-signed throw-away CA (`CN=vezha-r8pubb1-test-ca`) was the extra bundle.
+
+| What | Result |
+|---|---|
+| `docker build --check` of the three Dockerfiles | "Check complete, no warnings found." (3 of 3) |
+| Linux Dockerfile, the real file cut after the CA step (`rust:1.100-alpine`), certificates in `/etc/ssl/certs/ca-certificates.crt` | 118 without the context, 119 with it; `/tmp/certs` removed; `CARGO_HTTP_CHECK_REVOKE=true` |
+| Windows Dockerfile, real file cut after the CA step (`rust:1.100-bookworm`), `--no-cache` | 148 bundle certificates and 0 `extra-*` without the context; 149 and 1 with it |
+| macOS Dockerfile, both CA blocks (osxcross stage and build stage), `--no-cache` | 0 extra without the context, 1 with it, in both stages |
+| the real `ARG`/`ENV` lines of each Dockerfile, effective value in a `RUN` | `true` by default, `false` only with `--build-arg CARGO_HTTP_CHECK_REVOKE=false` (3 of 3) |
+| Linux Dockerfile, FULL build to the `output` stage, default (no context) | built successfully on the host Docker (`docker build -f docker/Dockerfile.agent-linux --target output`, about 30 minutes cold: cargo-chef install 7 min, cook 17 min, agent crate 12 min), exit 0, `vezha-agent` produced; no context passed, so the `certs` stage was empty |
+
+NOT done: the full Windows and macOS builds (the macOS one needs an SDK tarball that is not in the repository; the Windows one is a long cross-compile), and a full Linux build WITH the extra CA (the CA step sits before the cook layer, so it repeats the whole cook; the CA step itself is shown above). Windows and macOS were proven up to and including the CA step plus `--check`; the rest of those files is unchanged text.
+
+### Planted failures (`test-public-export.sh` section [6]; container run: 60 passed, 0 failed; `scan.sh --selftest` 64 passed; `test-licences.sh` 68 passed)
+
+| Planted in a copy of the real files | Checker exit | Scan exit | Turns red |
+|---|---|---|---|
+| `custom-ca.crt` reference re-added to the Linux Dockerfile | 0 | 1 | scan: `FAIL I04 docker/Dockerfile.agent-linux:<line>` |
+| `ARG CARGO_HTTP_CHECK_REVOKE=false` (revocation off by default) in the Windows Dockerfile | 1 | 1 | checker and scan I04 |
+| `ARG CARGO_HTTP_CHECK_REVOKE` without its default (macOS) | 1 | 0 | checker only (an empty value is invisible to a text scan) |
+| the old `COPY .docker-certs/ /tmp/certs/` back in the macOS Dockerfile | 1 | 1 | checker and scan I04 |
+| `curl -k` appended to the Linux Dockerfile | 1 | 0 | checker |
+| a build script without the optional context argument | 1 | 0 | checker |
+| `certs` stage no longer `FROM scratch` (not empty by default) | 1 | 0 | checker |
+
+The fourth requested plant (the file added back to the allow-list) belongs to the replacement-file option and does not exist here: the allow-list keeps listing the three Dockerfiles, and the test checks (in a git checkout) that the real allow-list selects all three. Its analogue, the old unconditional `COPY` coming back, is the fourth row.
