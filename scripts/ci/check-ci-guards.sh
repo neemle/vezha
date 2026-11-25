@@ -178,9 +178,111 @@ step_ok() { # step_ok JOB SCRIPT: 0 when the step is there and unconditional; re
   step_why=$(awk -v job="$1" -v script="$2" "$step_awk" "$workflow") && return 0 || return 1
 }
 
+# VEZHA-184 (coordinator item): the audit gate and the waiver-scope checks are enforced only while the workflow
+# CALLS them: scripts/ci/audit-gate.sh and check-waiver-scope.sh in job audit-rust, test-waiver-scope.sh in
+# job lint-rust. call_ok JOB SCRIPT is true when some step of the job has a command line
+# `bash scripts/ci/SCRIPT [plain words]` (a one-line `run:` or one line of a `run: |` block) and that step has
+# no key besides name, id, timeout-minutes and run (so no continue-on-error, if, shell, env, working-directory),
+# no other mention of the script (`|| true`, `; true`, `echo`, a comment-out in the same line) and no `set +e`,
+# `exit 0` or `trap` line in the same run block; the job has no job-level continue-on-error or if. Block-style YAML
+# only, like the checks above; anything else fails closed.
+# shellcheck disable=SC2016
+call_awk='
+function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+function keyof(s,   k) {
+  k = s; sub(/^ +(- +)?/, "", k)
+  if (k !~ ("^(\"[^\"]*\"|" SQ "[^" SQ "]*" SQ "|[A-Za-z0-9_.-]+)[ \t]*:([ \t]|$)")) return ""
+  sub(/[ \t]*:([ \t].*)?$/, "", k)
+  gsub("^[\"" SQ "]|[\"" SQ "]$", "", k)
+  return k
+}
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function runline(v,   p, rest) {
+  v = trim(v)
+  p = "bash scripts/ci/" script
+  rest = substr(v, length(p) + 2)
+  if (v == p || (substr(v, 1, length(p) + 1) == p " " && rest ~ /^[A-Za-z0-9_. -]*$/)) { hit = 1; return }
+  if (index(v, "scripts/ci/" script) > 0) { stepbad = 1; return }
+  if (v ~ /^(set \+e|set \+o errexit|exit 0|trap )/) stepbad = 1
+}
+function flush() {
+  if (instep) { if (hit && !stepbad) good = 1; else if (hit) badstep = 1 }
+  instep = 0; hit = 0; stepbad = 0; inblock = 0; lastrun = 0
+}
+BEGIN {
+  SQ = "\047"
+  allowed["name"] = 1; allowed["id"] = 1; allowed["timeout-minutes"] = 1; allowed["run"] = 1
+  jobind = -1; jkind = -1; stepind = -1; keyind = -1
+}
+{
+  sub(/\r$/, "")
+  if (match($0, /^[ \t]+/)) { lead = substr($0, 1, RLENGTH); gsub(/\t/, " ", lead); $0 = lead substr($0, RLENGTH + 1) }
+}
+/^[[:space:]]*(#.*)?$/ { next }
+{
+  i = ind($0)
+  if (i == 0) { flush(); isjob = 0; insteps = 0; injobs = ($0 ~ /^jobs:[ \t]*$/); next }
+  if (!injobs) next
+  if (jobind < 0) jobind = i
+  if (i == jobind) {
+    flush(); insteps = 0; stepind = -1; jkind = -1
+    isjob = (keyof($0) == job)
+    if (isjob) jobseen++
+    next
+  }
+  if (!isjob) next
+  if (jkind < 0) jkind = i
+  dash = ($0 ~ /^ +-([ \t]|$)/)
+  if (i == jkind && !(insteps && dash)) {
+    flush(); insteps = 0; stepind = -1
+    k = keyof($0)
+    if (k == "continue-on-error" || k == "if") jobbad = k
+    if (k == "steps") insteps = 1
+    next
+  }
+  if (!insteps) next
+  if (stepind < 0) stepind = i
+  if (i == stepind && dash) {
+    flush(); instep = 1
+    t = $0; sub(/^ +-[ ]*/, "", t); keyind = length($0) - length(t)
+  } else if (!instep) {
+    next
+  } else if (i > keyind) {
+    if (inblock) runline($0); else if (lastrun) stepbad = 1
+    next
+  } else if (i != keyind) {
+    next
+  }
+  k = keyof($0)
+  inblock = 0; lastrun = 0
+  if (k == "") { stepbad = 1; next }
+  if (!(k in allowed)) stepbad = 1
+  if (k == "run") {
+    v = $0; sub(/^[^:]*:[ \t]*/, "", v); v = trim(v)
+    if (v ~ /^[|>][-+0-9]*$/) inblock = 1
+    else { runline(v); lastrun = (v != "") }
+  }
+}
+END {
+  flush()
+  if (!jobseen) { print "job " job " not found"; exit 1 }
+  if (jobseen > 1) { print "job " job " is defined more than once"; exit 1 }
+  if (jobbad != "") { print "job " job " has a job-level " jobbad ":"; exit 1 }
+  if (!good) {
+    if (badstep) print "the step that calls " script " in job " job " has a key besides name/id/timeout-minutes/run (continue-on-error, if, shell, env ...), another form of the call (|| true, a pipe, a comment), a set +e / exit 0 / trap line, or a continuation line"
+    else print "no step of job " job " calls `bash scripts/ci/" script "`"
+    exit 1
+  }
+}'
+
+call_ok() { # call_ok JOB SCRIPT: 0 when the workflow calls the script from the job, unconditionally and fatally
+  call_why=$(awk -v job="$1" -v script="$2" "$call_awk" "$workflow") && return 0 || return 1
+}
+
 # 1. the guard steps of ci.yml
 steps=0
 setups=0
+audit_calls=0
 if [ ! -f "$workflow" ]; then
   report "$workflow is missing (nothing was checked)"
 else
@@ -189,6 +291,15 @@ else
       steps=$((steps + 1))
     else
       report "$workflow: $step_why (the guard cannot be dropped, skipped or made non-fatal; see ci/README.md)"
+    fi
+  done
+  # the audit gate and the waiver-scope checks (VEZHA-224 / VEZHA-191, merged 7eb455dc) are only as good as the
+  # step that calls them: job:script pairs
+  for pair in audit-rust:audit-gate.sh audit-rust:check-waiver-scope.sh lint-rust:test-waiver-scope.sh; do
+    if call_ok "${pair%%:*}" "${pair#*:}"; then
+      audit_calls=$((audit_calls + 1))
+    else
+      report "$workflow: $call_why [${pair#*:} in job ${pair%%:*}: it must be called there without continue-on-error, if, || true or set +e]"
     fi
   done
   # every job that installs the toolchain runs setup-rust.sh, which runs the guards: that step is
@@ -387,4 +498,4 @@ if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps and $setups setup-rust.sh steps unconditional in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local)"
+echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope calls unconditional in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local)"
