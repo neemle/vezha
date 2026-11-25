@@ -1,6 +1,7 @@
 import { spawn, ChildProcess } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
+import { mask, registerSecret } from './secrets';
 
 /**
  * Spawn the `mock-agent` Rust binary so tests have a populated
@@ -83,6 +84,7 @@ export async function startMockAgent(
   // stream's, when it is not the enrollment's.
   const streamEndpoint =
     opts.streamEndpoint || process.env.VEZHA_E2E_GRPC_STREAM_ENDPOINT;
+  registerSecret(opts.otp); // on the command line, and so possibly in the agent's own log
   const args: string[] = [
     '--endpoint',
     endpoint,
@@ -140,11 +142,12 @@ export async function startMockAgent(
     const deadline = Date.now() + 30_000;
     while (!ready) {
       if (proc.exitCode !== null) {
-        throw new Error(`mock-agent exited (${proc.exitCode}) before it was ready:\n${log}`);
+        // the agent's output can echo its arguments (the join OTP): masked before it is attached
+        throw new Error(mask(`mock-agent exited (${proc.exitCode}) before it was ready:\n${log}`));
       }
       if (Date.now() > deadline) {
         proc.kill('SIGTERM');
-        throw new Error(`mock-agent not ready after 30 s:\n${log}`);
+        throw new Error(mask(`mock-agent not ready after 30 s:\n${log}`));
       }
       await wait(100);
     }

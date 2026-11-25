@@ -2,17 +2,18 @@ import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test, expect, Page } from '@playwright/test';
+import { test as base, expect, Page } from '@playwright/test';
 import { startMockAgent, MockAgentHandle, RdpLogEntry } from '../fixtures/mock-agent';
 import {
-  BASE_URL,
+  ApiClient,
+  StorageState,
   TestUser,
   createCluster,
   createPlatformAdmin,
   generateOtp,
   issueLicense,
-  loginViaKeycloak,
   newTestUser,
+  signIn,
   waitForServer,
 } from '../fixtures/stack';
 
@@ -28,11 +29,38 @@ import {
  * Chromium only: the microphone test needs Chromium's fake media device, and every project that
  * uses it is Chromium (desktop-1920, laptop-1440, phone-pixel5); the WebKit projects skip.
  * The tests of a project share one user, cluster, licence and agent, so they run serially.
+ *
+ * Secrets (README "Artifacts are sensitive"): the user's password is random per user and exists
+ * only in this worker's memory and in the untraced sign-in browser (`signIn`); the specs' pages
+ * start from the resulting storage state, so no `fill` of a password and no Keycloak login POST is
+ * ever in a trace. Seeding goes through Node's fetch, not through a Playwright context.
  */
 
-// Set when the viewer ends a login that an old agent never answers with a visible message
-// (VEZHA-26 R4v, G4). Unset: the spec pins the behaviour of the viewer as it was before R4v.
-const EXPECT_LEGACY_TIMEOUT = process.env.VEZHA_E2E_EXPECT_LEGACY_TIMEOUT === '1';
+/**
+ * The storage state of the signed-in user. Playwright reads the `storageState` option when a
+ * test's auto fixtures start, BEFORE `beforeAll` has made the user, and again, by reference,
+ * when each context is created; so the fixture hands out ONE object whose contents are replaced in
+ * place by `refreshState` (in `beforeAll`, and in `beforeEach` once the cookies are older than the
+ * access token's comfortable life).
+ */
+let user: TestUser;
+const liveState: StorageState = { cookies: [], origins: [] };
+let stateAt = 0;
+const STATE_MAX_AGE_MS = 120_000;
+
+async function refreshState(): Promise<StorageState> {
+  const fresh = await signIn(user);
+  liveState.cookies.splice(0, liveState.cookies.length, ...fresh.cookies);
+  liveState.origins.splice(0, liveState.origins.length, ...fresh.origins);
+  stateAt = Date.now();
+  return liveState;
+}
+
+const test = base.extend({
+  // the option's type is a path or this object shape
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  storageState: async ({}, use) => use(liveState as any),
+});
 
 test.use({
   launchOptions: {
@@ -48,7 +76,7 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     'Chromium only (fake media device flags)',
   );
 
-  let user: TestUser;
+  let api: ApiClient;
   let clusterId: string;
   let win: MockAgentHandle;
   let winId: string;
@@ -56,37 +84,35 @@ test.describe('Windows viewer against the mock RDP agent', () => {
   let legacyId: string;
   const logs: string[] = [];
 
-  test.beforeAll(async ({ browser }, testInfo) => {
+  test.beforeAll(async ({}, testInfo) => {
     test.setTimeout(180_000);
     user = newTestUser(testInfo.project.name.replace(/[^a-z0-9]/gi, ''));
     await createPlatformAdmin(user);
-    const seed = await browser.newContext({ baseURL: BASE_URL });
-    const page = await seed.newPage();
-    await loginViaKeycloak(page, user);
-    clusterId = await createCluster(seed, `r3-${user.username}`);
+    // the password and the session cookies exist only here and in the untraced sign-in browser
+    api = new ApiClient(await refreshState());
+    clusterId = await createCluster(api, `r3-${user.username}`);
 
     const start = async (name: string, legacyMode: boolean) => {
       const rdpLog = join(tmpdir(), `r3-${user.username}-${name}.jsonl`);
       logs.push(rdpLog);
       const agent = await startMockAgent({
         clusterId,
-        otp: await generateOtp(seed, clusterId),
+        otp: await generateOtp(api, clusterId),
         hostname: `${name}-${user.username}`,
         rdpSim: !legacyMode,
         rdpLegacy: legacyMode,
         rdpLog,
       });
       expect(agent.serverId, 'the join returned a server id').toMatch(/^[0-9a-f-]{36}$/);
-      const row = await waitForServer(seed, clusterId, agent.serverId);
+      const row = await waitForServer(api, clusterId, agent.serverId);
       expect(row.os, 'the viewer enters Windows mode on this OS').toMatch(/win/i);
-      await issueLicense(seed, agent.serverId);
+      await issueLicense(api, agent.serverId);
       return agent;
     };
     win = await start('win', false);
     winId = win.serverId;
     legacy = await start('legacy', true);
     legacyId = legacy.serverId;
-    await seed.close();
   });
 
   test.afterAll(async () => {
@@ -128,10 +154,23 @@ test.describe('Windows viewer against the mock RDP agent', () => {
         return (draw as (...a: any[]) => void).apply(this, args);
       } as typeof CanvasRenderingContext2D.prototype.drawImage;
       w['__sockets'] = [];
+      // every agent status message the viewer received (tag 0x03 frames, parsed): what the agent
+      // told the viewer, to compare with what the viewer then showed and used
+      w['__status'] = [] as unknown[];
       w['WebSocket'] = new Proxy(w['WebSocket'], {
         construct(target, args) {
           const s = new target(...(args as [string, string?]));
           w['__sockets'].push(s);
+          s.addEventListener('message', (ev: MessageEvent) => {
+            if (!(ev.data instanceof ArrayBuffer)) return;
+            const bytes = new Uint8Array(ev.data);
+            if (bytes[0] !== 3) return;
+            try {
+              w['__status'].push(JSON.parse(new TextDecoder().decode(bytes.subarray(1))));
+            } catch {
+              /* a malformed status: the viewer ignores it, so does this log */
+            }
+          });
           return s;
         },
       });
@@ -140,12 +179,30 @@ test.describe('Windows viewer against the mock RDP agent', () => {
 
   const viewerUrl = (serverId: string) => `/clusters/${clusterId}/servers/${serverId}/vnc`;
 
-  /** Sign in, open the viewer of a server, wait until its socket is up (the form's Connect works). */
+  /**
+   * Open the viewer of a server (the page starts signed in from the storage state, see the
+   * `storageState` fixture) and wait for the Windows login form.
+   */
   async function openViewer(page: Page, serverId: string): Promise<void> {
     await instrument(page);
-    await loginViaKeycloak(page, user);
     await page.goto(viewerUrl(serverId));
     await expect(page.locator('form.rdp-login'), 'Windows login form').toBeVisible();
+  }
+
+  /** The agent statuses received by the page so far (`instrument`). */
+  async function statuses(page: Page): Promise<Array<Record<string, unknown>>> {
+    return page.evaluate(() => (window as any).__status as Array<Record<string, unknown>>);
+  }
+
+  /** The `rdp_connected` message the page received, once it has. */
+  async function connectedStatus(page: Page): Promise<{ width: number; height: number }> {
+    await expect
+      .poll(async () => (await statuses(page)).some((s) => s['type'] === 'rdp_connected'), {
+        message: 'the agent said rdp_connected',
+      })
+      .toBe(true);
+    const s = (await statuses(page)).filter((x) => x['type'] === 'rdp_connected').at(-1)!;
+    return { width: s['width'] as number, height: s['height'] as number };
   }
 
   async function fillLogin(page: Page, username: string, password: string): Promise<void> {
@@ -194,15 +251,27 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     });
   }
 
-  // gray level of the scene n (rdp_inband.rs SCENE_LEVELS)
-  const SCENE = [60, 110, 160, 210];
+  // the background colour of the scene n (rdp_inband.rs SCENE_RGB): the frames are colour JPEGs,
+  // so the browser's colour path runs; the red channel alone is 60, 110, 160, 210 as before
+  const SCENE_RGB = [
+    [60, 100, 150],
+    [110, 160, 80],
+    [160, 80, 120],
+    [210, 170, 60],
+  ];
+  const SCENE = SCENE_RGB.map((c) => c[0]);
   const near = (got: number, want: number) => Math.abs(got - want) <= 4;
+  /** The pixel is the scene's colour in all three channels (chroma survives the decoder). */
+  const isScene = (px: number[], n: number) =>
+    near(px[0], SCENE_RGB[n][0]) &&
+    Math.abs(px[1] - SCENE_RGB[n][1]) <= 8 &&
+    Math.abs(px[2] - SCENE_RGB[n][2]) <= 8;
 
   async function expectDesktop(page: Page, w: number, h: number, scene: number): Promise<void> {
     await expect
       .poll(async () => {
         const c = await canvas(page);
-        return `${c.w}x${c.h} bg ${near(c.bg[0], SCENE[scene]) ? 'scene' + scene : c.bg[0]}`;
+        return `${c.w}x${c.h} bg ${isScene(c.bg, scene) ? 'scene' + scene : c.bg.join(',')}`;
       }, { message: `desktop ${w}x${h} drawn, scene ${scene}` })
       .toBe(`${w}x${h} bg scene${scene}`);
   }
@@ -227,8 +296,10 @@ test.describe('Windows viewer against the mock RDP agent', () => {
   }
 
   let base = 0;
-  test.beforeEach(() => {
+  test.beforeEach(async () => {
     base = win.readLog().length;
+    // the context is created later (by the test's `page`), from the refreshed cookies
+    if (Date.now() - stateAt > STATE_MAX_AGE_MS) await refreshState();
   });
   const winLog = (kind?: string) => logFrom(win, base)(kind);
 
@@ -270,6 +341,50 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     // the login frame is number 0; a layout resize right after connect (the card changes width
     // once the form is replaced by the toolbar) may already have sent number 1
     expect(c.seq, 'a frame of the first session').toBeLessThanOrEqual(1);
+
+    // The dimensions the agent announced (`rdp_connected`) are the ones the viewer uses: the
+    // canvas is that wide and that high, width and height not swapped, and the click mapping
+    // (see the input test) scales by them. Only the Rust tests pinned the message before.
+    const conn = await connectedStatus(page);
+    expect(
+      { width: conn.width, height: conn.height },
+      'rdp_connected carries the size that was asked for (made even), width first',
+    ).toEqual({ width: even(wanted.width), height: even(wanted.height) });
+    expect(wanted.width, 'the test only tells a swap from the real thing when the sides differ').not.toBe(
+      wanted.height,
+    );
+    expect({ width: c.w, height: c.h }, 'the canvas has the announced size').toEqual({
+      width: conn.width,
+      height: conn.height,
+    });
+    expect(winLog('rdp_login')[0].server_width, 'the simulator chose the same').toBe(conn.width);
+    expect(winLog('rdp_login')[0].server_height).toBe(conn.height);
+  });
+
+  test('a server that gives a smaller desktop than asked: the viewer follows the announced size', async ({
+    page,
+  }) => {
+    await openViewer(page, winId);
+    await fillLogin(page, 'capped', 'x');
+    const wanted = await wantedSize(page);
+    await submitLogin(page);
+    await expect(page.locator('.rdp-toolbar')).toBeVisible();
+    // the simulated host caps the desktop at 1280x720 (rdp_inband.rs scenario `capped`)
+    const want = { width: Math.min(even(wanted.width), 1280), height: Math.min(even(wanted.height), 720) };
+    const conn = await connectedStatus(page);
+    expect({ width: conn.width, height: conn.height }, 'rdp_connected: the server size').toEqual(want);
+    await expectDesktop(page, want.width, want.height, 0);
+    const c = await canvas(page);
+    expect({ width: c.w, height: c.h }, 'the canvas follows the announced size, not the request').toEqual(want);
+    // input is mapped by that size: a click in the middle of the canvas lands in the middle of
+    // the desktop the server gave
+    const target = page.locator('canvas.vnc-canvas');
+    const box = (await target.boundingBox())!;
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect.poll(() => winLog('mousedown').length).toBe(1);
+    const down = winLog('mousedown')[0];
+    expect(Math.abs((down.x as number) - want.width / 2)).toBeLessThanOrEqual(3);
+    expect(Math.abs((down.y as number) - want.height / 2)).toBeLessThanOrEqual(3);
   });
 
   test('a wrong password shows the reason, asks again, and a retry connects', async ({ page }) => {
@@ -398,7 +513,8 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     expect(down.button).toBe(0);
     expect(winLog('mouseup')).toHaveLength(1);
     // the click changed the picture (scene 1)
-    await expect.poll(async () => near((await canvas(page)).bg[0], SCENE[1])).toBe(true);
+    await expect.poll(async () => isScene((await canvas(page)).bg, 1)).toBe(true);
+    expect(down.repaint, "a left click changes what the desktop shows").toBe(true);
 
     await page.keyboard.press('a');
     await expect.poll(() => winLog('keydown').length).toBe(1);
@@ -406,7 +522,22 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     expect(winLog('keydown')[0].key).toBe('a');
     await expect.poll(() => winLog('keyup').length, { message: 'the key release arrives' }).toBe(1);
     expect(winLog('keyup')[0].code).toBe('KeyA');
-    await expect.poll(async () => near((await canvas(page)).bg[0], SCENE[2])).toBe(true);
+    await expect.poll(async () => isScene((await canvas(page)).bg, 2)).toBe(true);
+    expect(winLog('keydown')[0].repaint, 'a printable key changes the desktop').toBe(true);
+
+    // An input that changes nothing on a desktop (a modifier key) is logged but draws no frame:
+    // the picture and its frame number stay as they are (the simulator repaints on a real scene
+    // change only, at the agent's frame rate, not on every key).
+    const before = await canvas(page);
+    await page.keyboard.press('Shift');
+    await expect.poll(() => winLog('keydown').length, { message: 'the Shift key arrives' }).toBe(2);
+    expect(winLog('keydown')[1].repaint).toBe(false);
+    await page.waitForTimeout(700);
+    const after = await canvas(page);
+    expect({ seq: after.seq, bg: after.bg }, 'no new frame for a modifier').toEqual({
+      seq: before.seq,
+      bg: before.bg,
+    });
 
     await target.hover();
     await page.mouse.wheel(0, 120);
@@ -469,20 +600,34 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     // on, but the remote session is not recording yet: the idle hint is shown
     await expect(page.locator('.rdp-toolbar .rdp-hint')).toBeVisible();
     await expect(page.locator('.rdp-toolbar .rdp-error-inline')).toHaveCount(0);
-    expect(winLog('mic'), 'nothing is sent before the agent asks for the mic').toHaveLength(0);
+    expect(winLog("mic"), "nothing is sent before the agent asks for the mic").toHaveLength(0);
+    expect(winLog("mic_dropped"), "nor dropped by the agent for being early").toHaveLength(0);
 
     win.send('mic-open 16000 1 640');
     await expect(page.locator('.rdp-toolbar .rdp-hint')).toHaveCount(0);
     await expect
       .poll(() => winLog('mic').length, { message: 'microphone packets', timeout: 15_000 })
       .toBeGreaterThanOrEqual(4);
-    expect(new Set(winLog('mic').map((m) => m.bytes))).toEqual(new Set([640]));
+    // The simulator re-chunks what arrives into the announced packet size (the agent's
+    // `MicState::push`): every packet it forwarded is exactly `packet_size` bytes, and what the
+    // viewer sent is accounted for (forwarded plus the sub-packet remainder it keeps).
+    const snap = winLog('mic'); // one snapshot: the viewer keeps sending while this runs
+    const packets = snap.flatMap((m) => m.packets as number[]);
+    expect(new Set(packets), 'every forwarded packet is 640 bytes').toEqual(new Set([640]));
+    const inBytes = snap.reduce((n, m) => n + (m.bytes as number), 0);
+    expect(inBytes, 'bytes in = packets out + the pending remainder').toBe(
+      packets.length * 640 + (snap.at(-1)!.pending as number),
+    );
+    expect(winLog('mic_dropped').filter((m) => m.reason === 'backlog'), 'no backlog drop at a steady rate').toHaveLength(0);
 
     win.send('mic-close');
     await expect(page.locator('.rdp-toolbar .rdp-hint')).toBeVisible();
-    const sent = winLog('mic').length;
     await page.waitForTimeout(1200);
-    expect(winLog('mic').length, 'no packets after mic_close').toBeLessThanOrEqual(sent + 1);
+    const forwarded = winLog('mic').length;
+    await page.waitForTimeout(1200);
+    // the agent disarmed the sink: whatever is still in flight is dropped and logged as dropped,
+    // none is forwarded
+    expect(winLog('mic').length, 'no packet is forwarded after mic_close').toBe(forwarded);
   });
 
   test('the session ends when the agent says so: no reconnect, the page shows disconnected', async ({
@@ -513,43 +658,85 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     await expect(page.locator('.rdp-toolbar')).toBeVisible();
   });
 
-  test('after the socket drops and reconnects the viewer logs in again by itself', async ({
+  test('after the socket drops and reconnects the sign-in form returns (user name kept, password gone) and a manual sign-in connects', async ({
     page,
   }) => {
     await openViewer(page, winId);
     await connect(page, 'alice', 'Windows-pw-2');
     expect(winLog('vnc_start')).toHaveLength(1);
-    // age the first session: two key presses push its frame number to at least 2 and its scene to
-    // 2, so a frame of the NEW session (number 0, scene 0; 1 after a layout resize) is told apart
-    await page.locator('canvas.vnc-canvas').focus();
-    await page.keyboard.press('a');
-    await page.keyboard.press('b');
-    await expect
-      .poll(async () => (await canvas(page)).seq)
-      .toBeGreaterThanOrEqual(2);
-    const aged = (await canvas(page)).seq;
+    expect(winLog('rdp_login')).toHaveLength(1);
+    const dropped = (await canvas(page)).seq;
     await page.evaluate(() => {
       const sockets = (window as any).__sockets as WebSocket[];
       sockets[sockets.length - 1].close();
     });
+
+    // VEZHA-26 R4v: the password is not kept past the login frame, so the viewer cannot sign in
+    // again by itself. The form comes back with the user name filled in, the password empty and
+    // the "sign in again" hint (a polite status region), on a NEW tunnel session.
+    const hint = page.locator('[data-testid="rdp-relogin"]');
+    await expect(hint, 'the sign-in-again hint').toBeVisible({ timeout: 30_000 });
+    await expect(hint).toHaveAttribute('role', 'status');
+    await expect(hint).toHaveAttribute('aria-live', 'polite');
+    await expect(page.locator('form.rdp-login input[name="username"]')).toHaveValue('alice');
+    await expect(page.locator('form.rdp-login input[name="password"]')).toHaveValue('');
+    await expect(page.locator('.rdp-toolbar')).toHaveCount(0);
+    await expect(page.locator('canvas.vnc-canvas')).toHaveClass(/vnc-hidden/);
     await expect
-      .poll(() => winLog('rdp_login').length, { message: 're-login on the new session', timeout: 30_000 })
-      .toBeGreaterThanOrEqual(2);
-    await page.waitForTimeout(2000);
+      .poll(() => winLog('vnc_start').length, { message: 'the reconnect opened a new tunnel session' })
+      .toBe(2);
+    // and it stays that way: no second rdp_login on its own
+    await page.waitForTimeout(2500);
     expect(
       winLog('rdp_login').length,
-      `one re-login per reconnect; log: ${JSON.stringify(winLog().map((e) => [e.kind, e.session.slice(0, 4), e.t_ms]))}`,
-    ).toBe(2);
+      `no automatic re-login; log: ${JSON.stringify(winLog().map((e) => [e.kind, e.session.slice(0, 4), e.t_ms]))}`,
+    ).toBe(1);
+    await expect(page.locator('form.rdp-login button[type="submit"]')).toBeEnabled();
+
+    // a manual sign-in on the new session sends the second rdp_login and reaches connected
+    await page.locator('form.rdp-login input[name="password"]').fill('Windows-pw-3');
+    await submitLogin(page);
+    await expect(page.locator('.rdp-toolbar')).toBeVisible();
     const [first, second] = winLog('rdp_login');
-    expect(second.session, 'a new tunnel session').not.toBe(first.session);
-    expect(second.password_sha256, 'the same credentials, from memory').toBe(sha('Windows-pw-2'));
-    await expect(page.locator('[role="status"]'), 'the "new session" notice').toBeVisible();
+    expect(winLog('rdp_login')).toHaveLength(2);
+    expect(second.session, 'on the new tunnel session').not.toBe(first.session);
+    expect(second.username).toBe('alice');
+    expect(second.password_sha256, 'the password typed again, not the first one').toBe(sha('Windows-pw-3'));
+    expect(second.password_sha256).not.toBe(first.password_sha256);
+    await expectDesktop(page, even((await wantedSize(page)).width), even((await wantedSize(page)).height), 0);
+    expect((await canvas(page)).seq, 'a frame of the new session').toBeLessThanOrEqual(Math.max(1, dropped));
+    expect(
+      (await statuses(page)).filter((s) => s['type'] === 'rdp_connected'),
+      'connected twice: once per session',
+    ).toHaveLength(2);
+  });
+
+  test('a second rdp_login on a live session is ignored by the bridge', async ({ page }) => {
+    await openViewer(page, winId);
+    await connect(page, 'alice', 'Windows-pw-4');
+    const size = await canvas(page);
+    // the form is gone while connected, so send the message the way the viewer would (a binary
+    // frame holding the JSON): the agent hands it to the running bridge, which ignores it
+    await page.evaluate(() => {
+      const sockets = (window as any).__sockets as WebSocket[];
+      sockets[sockets.length - 1].send(
+        new TextEncoder().encode(
+          JSON.stringify({ type: 'rdp_login', username: 'mallory', password: 'x', width: 800, height: 600 }),
+        ),
+      );
+    });
     await expect
-      .poll(async () => {
-        const c = await canvas(page);
-        return c.seq < aged && near(c.bg[0], SCENE[0]);
-      }, { message: 'a frame of the new session is drawn', timeout: 15_000 })
-      .toBe(true);
+      .poll(() => winLog('rdp_login_ignored').length, { message: 'the agent logged the ignored login' })
+      .toBe(1);
+    expect(winLog('rdp_login_ignored')[0].reason).toBe('bridge_live');
+    expect(winLog('rdp_login'), 'no second login was processed').toHaveLength(1);
+    await page.waitForTimeout(1000);
+    const after = await canvas(page);
+    expect({ w: after.w, h: after.h }, 'the desktop keeps its size').toEqual({ w: size.w, h: size.h });
+    expect(
+      (await statuses(page)).filter((s) => s['type'] === 'rdp_connected'),
+      'no second rdp_connected',
+    ).toHaveLength(1);
     await expect(page.locator('.rdp-toolbar')).toBeVisible();
   });
 
@@ -562,43 +749,134 @@ test.describe('Windows viewer against the mock RDP agent', () => {
       .toBeGreaterThanOrEqual(1);
   });
 
-  // ───────────── an agent from before the bridge (VEZHA-26 G4) ─────────────
+  // ───────────── the viewer's own deadlines (VEZHA-26 R4v), driven by the page clock ─────────────
+  //
+  // The deadlines are constants of the viewer (15 s for the login acknowledgement, 75 s for the
+  // desktop) and production code has no test hook, so the specs do not wait for them: Playwright's
+  // page clock jumps the page's timers forward after the real login went out. The agent side is the
+  // simulator's `mute` (no answer at all) and `stuck` (rdp_connecting, then nothing) logins.
+  //
+  // The fake clock is installed only once the form is ready and just before the submit (the viewer
+  // arms its deadlines in the submit handler, so they are fake timers), because with it the page's
+  // own retry polling (Playwright's `expect(locator)` retries on animation frames) does not run
+  // on its own: after the install every wait is `eventually`, which advances the fake clock by 100 ms
+  // per attempt, and the long jumps are `fastForward`.
+
+  /** Open the viewer, type the login, install the fake clock, submit: the deadlines are armed on it. */
+  async function submitWithFakeTimers(page: Page, username: string): Promise<void> {
+    await openViewer(page, winId);
+    await fillLogin(page, username, 'x');
+    const button = page.locator('form.rdp-login button[type="submit"]');
+    await expect(button, 'Connect enabled: the socket is open').toBeEnabled();
+    await page.clock.install();
+    await button.click();
+  }
+
+  /** A retrying check that lets the fake page clock run 100 ms per attempt. */
+  async function eventually(page: Page, message: string, check: () => Promise<boolean>): Promise<void> {
+    await expect
+      .poll(
+        async () => {
+          await page.clock.runFor(100);
+          return check();
+        },
+        { message },
+      )
+      .toBe(true);
+  }
+
+  const shown = (page: Page, sel: string) => async () => (await page.locator(sel).count()) > 0;
+  const absent = (page: Page, sel: string) => async () => (await page.locator(sel).count()) === 0;
+  const submitDisabled = (page: Page) => async () =>
+    page.locator('form.rdp-login button[type="submit"]').isDisabled();
+  const submitEnabled = (page: Page) => async () =>
+    page.locator('form.rdp-login button[type="submit"]').isEnabled();
+
+  test('no answer to the login within 15 s: the form comes back with "no answer", the user name kept', async ({
+    page,
+  }) => {
+    await submitWithFakeTimers(page, 'mute');
+    await expect.poll(() => winLog('rdp_login').length, { message: 'the login reached the agent' }).toBe(1);
+    await eventually(page, 'waiting for the agent: connecting', submitDisabled(page));
+    await page.clock.fastForward(13_000);
+    await eventually(page, 'no message yet at 13 s', absent(page, '[data-testid="rdp-no-ack"]'));
+    await page.clock.fastForward(3_000);
+    const sel = '[data-testid="rdp-no-ack"]';
+    await eventually(page, 'the no-answer message after 15 s', shown(page, sel));
+    const alert = page.locator(sel);
+    await expect(alert).toHaveAttribute('role', 'alert');
+    await expect(alert).toContainText('The agent did not answer the sign-in');
+    await eventually(page, 'the form is usable again', submitEnabled(page));
+    await expect(page.locator('form.rdp-login input[name="username"]')).toHaveValue('mute');
+    await expect(page.locator('.rdp-toolbar')).toHaveCount(0);
+  });
+
+  test('an agent that says connecting and then nothing: after 75 s the viewer reports a timeout', async ({
+    page,
+  }) => {
+    await submitWithFakeTimers(page, 'stuck');
+    await expect
+      .poll(async () => (await statuses(page)).some((s) => s['type'] === 'rdp_connecting'), {
+        message: 'the agent acknowledged the login',
+      })
+      .toBe(true);
+    // past 15 s: the acknowledgement deadline was cancelled by rdp_connecting, nothing happens
+    await page.clock.fastForward(20_000);
+    await eventually(page, 'no no-answer message', absent(page, '[data-testid="rdp-no-ack"]'));
+    await eventually(page, 'no timeout yet', absent(page, '[data-testid="rdp-timeout"]'));
+    // 74 s in: still waiting (the agent has up to 20 s of host preparation and 30 s of connecting)
+    await page.clock.fastForward(54_000);
+    await eventually(page, 'no timeout at 74 s', absent(page, '[data-testid="rdp-timeout"]'));
+    await eventually(page, 'still connecting', submitDisabled(page));
+    await page.clock.fastForward(2_000);
+    const sel = '[data-testid="rdp-timeout"]';
+    await eventually(page, 'the timeout message after 75 s', shown(page, sel));
+    await expect(page.locator(sel)).toHaveAttribute('role', 'alert');
+    await expect(page.locator(sel)).toContainText('did not open a desktop in time');
+    await eventually(page, 'the form is usable again', submitEnabled(page));
+  });
+
+  test('a late rdp_connecting after the no-answer message re-arms the connect deadline', async ({
+    page,
+  }) => {
+    await submitWithFakeTimers(page, 'mute');
+    await expect.poll(() => winLog('rdp_login').length).toBe(1);
+    await page.clock.fastForward(16_000);
+    await eventually(page, 'the no-answer message', shown(page, '[data-testid="rdp-no-ack"]'));
+    // the bridge was only slow: it speaks up after the viewer gave up
+    win.send('status {"type":"rdp_connecting"}');
+    await eventually(page, 'the message is gone', absent(page, '[data-testid="rdp-no-ack"]'));
+    await eventually(page, 'connecting again', submitDisabled(page));
+    // and the view cannot stay there for ever: a connect deadline runs again
+    await page.clock.fastForward(76_000);
+    await eventually(page, 'the timeout message', shown(page, '[data-testid="rdp-timeout"]'));
+  });
+
+
+  // ───────────── an agent from before the bridge (VEZHA-26 G4, R4v) ─────────────
 
   test.describe('an old Windows agent (raw 0xFF frames, rdp_login ignored)', () => {
-    async function login(page: Page): Promise<void> {
-      await openViewer(page, legacyId);
-      await fillLogin(page, 'alice', 'x');
-      await submitLogin(page);
-      // the agent got the login and ignored it, and it streams raw frames meanwhile
-      await expect
-        .poll(() => logFrom(legacy, 0)('ignored_by_legacy').length, { timeout: 10_000 })
-        .toBeGreaterThanOrEqual(1);
-    }
-
-    test('current behaviour: the viewer drops the frames and waits for ever (G4)', async ({
+    test('the viewer shows the "agent too old" alert instead of the login form and draws nothing', async ({
       page,
     }) => {
-      test.skip(EXPECT_LEGACY_TIMEOUT, 'VEZHA_E2E_EXPECT_LEGACY_TIMEOUT=1: the R4v behaviour is tested');
-      await login(page);
-      await page.waitForTimeout(8000);
-      // the user sees: a form whose button spins, no error, no desktop: a blank page
+      await instrument(page);
+      await page.goto(viewerUrl(legacyId));
+      // the first raw 0xFF frame replaces the login form (the old agent streams from the start)
+      const alert = page.locator('[data-testid="rdp-agent-too-old"]');
+      await expect(alert, 'the agent-too-old alert').toBeVisible({ timeout: 20_000 });
+      await expect(alert).toHaveAttribute('role', 'alert');
+      await expect(alert).toContainText('The agent on this computer is too old');
+      await expect(alert).toContainText('vezha-agent install');
+      await expect(page.locator('form.rdp-login'), 'the login form is gone').toHaveCount(0);
       await expect(page.locator('canvas.vnc-canvas')).toHaveClass(/vnc-hidden/);
-      await expect(page.locator('form.rdp-login .rdp-error')).toHaveCount(0);
       await expect(page.locator('.rdp-toolbar')).toHaveCount(0);
-      await expect(page.locator('form.rdp-login button[type="submit"]')).toBeDisabled();
-    });
-
-    test('R4v behaviour: the user is told the agent is too old instead of waiting', async ({
-      page,
-    }) => {
-      test.skip(!EXPECT_LEGACY_TIMEOUT, 'set VEZHA_E2E_EXPECT_LEGACY_TIMEOUT=1 once R4v is in the viewer');
-      test.setTimeout(120_000);
-      await login(page);
-      await expect(
-        page.locator('form.rdp-login .rdp-error'),
-        'a visible message within the connecting timeout',
-      ).toBeVisible({ timeout: 60_000 });
-      await expect(page.locator('form.rdp-login button[type="submit"]')).toBeEnabled();
+      // the old agent keeps streaming raw frames; none is drawn, the alert stays
+      await page.waitForTimeout(1500);
+      await expect(alert).toBeVisible();
+      expect(
+        await page.evaluate(() => ((window as any).__draws as number[][]).length),
+        'no legacy frame was painted',
+      ).toBe(0);
     });
   });
 });

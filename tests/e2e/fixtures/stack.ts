@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { APIRequestContext, BrowserContext, Page, expect } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
+import { createdUserIds, mask, readRunStart, registerSecret, recordCreatedUser } from './secrets';
 
 /**
  * Seeding and sign-in for specs that need a real user, cluster, server and licence
@@ -9,16 +10,20 @@ import { APIRequestContext, BrowserContext, Page, expect } from '@playwright/tes
  *  1. a user is created in Keycloak through its admin REST API, with the realm role
  *     `platform-admin` (what `issue-license` requires; the realm file
  *     `docker/keycloak/vezha-realm.json` ships no user and is not edited: the user
- *     is made at run time and is unique per run);
- *  2. the browser signs in through Keycloak's real login form (Authorization Code +
- *     PKCE, the SPA's own flow), which sets the HttpOnly cookies;
- *  3. with those cookies (plus the `X-CSRF-Token` header the CSRF guard wants) the
- *     cluster is created, a join OTP is generated, the mock agent enrols with it, and
- *     the server gets a licence (remote control needs one, the Free level has none).
+ *     is made at run time, its password is random per user, and global teardown deletes it);
+ *  2. a browser that Playwright Test does NOT instrument (`chromium.launch()` here, so no trace,
+ *     video or screenshot can hold the password or the cookies) signs in through Keycloak's real
+ *     login form (Authorization Code + PKCE, the SPA's own flow) and hands back the storage state;
+ *  3. the specs' browser contexts start from that storage state (no form, no password in any
+ *     trace), and the seeding calls (cluster, join OTP, licence: remote control needs one, the
+ *     Free level has none) go through Node's `fetch` with the same cookies and the
+ *     `X-CSRF-Token` header, which Playwright never records either.
  *
- * The Keycloak admin credentials are the bootstrap pair of README step 5
- * (`KC_BOOTSTRAP_ADMIN_USERNAME`/`PASSWORD`); the defaults are the README's throwaway
- * test values, override them with VEZHA_E2E_KC_ADMIN / VEZHA_E2E_KC_ADMIN_PASSWORD.
+ * Credentials: the Keycloak admin pair comes from the environment ONLY, there is no default in
+ * source: `VEZHA_E2E_KC_ADMIN` and `VEZHA_E2E_KC_ADMIN_PASSWORD`. They are the pair the stack was
+ * started with (README step 0 generates one; the docker-compose file reads the same two values from
+ * `KEYCLOAK_ADMIN` / `KEYCLOAK_ADMIN_PASSWORD`, so for a compose stack export
+ * `VEZHA_E2E_KC_ADMIN="$KEYCLOAK_ADMIN" VEZHA_E2E_KC_ADMIN_PASSWORD="$KEYCLOAK_ADMIN_PASSWORD"`).
  * Keycloak must be reachable from the test runner at VEZHA_E2E_KC_URL (default
  * http://localhost:8180, the same address the browser uses).
  */
@@ -26,8 +31,22 @@ import { APIRequestContext, BrowserContext, Page, expect } from '@playwright/tes
 export const BASE_URL = process.env.VEZHA_E2E_BASE_URL || 'http://localhost:8080';
 const KC_URL = process.env.VEZHA_E2E_KC_URL || 'http://localhost:8180';
 const KC_REALM = process.env.VEZHA_E2E_KC_REALM || 'vezha';
-const KC_ADMIN = process.env.VEZHA_E2E_KC_ADMIN || 'e2e';
-const KC_ADMIN_PASSWORD = process.env.VEZHA_E2E_KC_ADMIN_PASSWORD || 'e2e-test-only';
+export const USER_PREFIX = 'r3-';
+
+/** The Keycloak admin pair from the environment; a clear failure when it is not there. */
+export function kcAdminCredentials(): { user: string; password: string } {
+  const user = process.env.VEZHA_E2E_KC_ADMIN;
+  const password = process.env.VEZHA_E2E_KC_ADMIN_PASSWORD;
+  if (!user || !password) {
+    throw new Error(
+      'VEZHA_E2E_KC_ADMIN and VEZHA_E2E_KC_ADMIN_PASSWORD must be set to the Keycloak admin pair the ' +
+        'stack was started with (tests/e2e/README.md, step 0: the pair is generated per stack, ' +
+        'there is no default in the source).',
+    );
+  }
+  registerSecret(password);
+  return { user, password };
+}
 
 export interface TestUser {
   username: string;
@@ -35,37 +54,49 @@ export interface TestUser {
   password: string;
 }
 
-/** A user unique to this run (a rerun against the same Keycloak never collides). */
+/** A user unique to this run (a rerun against the same Keycloak never collides), random password. */
 export function newTestUser(tag: string): TestUser {
   const id = randomBytes(4).toString('hex');
+  const password = `Pw-${randomBytes(18).toString('hex')}!`;
+  registerSecret(password);
   return {
-    username: `r3-${tag}-${id}`,
-    email: `r3-${tag}-${id}@example.test`,
-    password: `Pw-${randomBytes(6).toString('hex')}!`,
+    username: `${USER_PREFIX}${tag}-${id}`,
+    email: `${USER_PREFIX}${tag}-${id}@example.test`,
+    password,
   };
 }
 
 async function kcAdminToken(): Promise<string> {
+  const { user, password } = kcAdminCredentials();
   const res = await fetch(`${KC_URL}/realms/master/protocol/openid-connect/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       grant_type: 'password',
       client_id: 'admin-cli',
-      username: KC_ADMIN,
-      password: KC_ADMIN_PASSWORD,
+      username: user,
+      password,
     }),
   });
   if (!res.ok) {
-    throw new Error(`Keycloak admin token: ${res.status} ${await res.text()}`);
+    throw new Error(mask(`Keycloak admin token: ${res.status} ${await res.text()}`));
   }
-  return ((await res.json()) as { access_token: string }).access_token;
+  const token = ((await res.json()) as { access_token: string }).access_token;
+  registerSecret(token);
+  return token;
 }
 
-/** Create the user in the `vezha` realm and give it the platform-admin realm role. */
-export async function createPlatformAdmin(user: TestUser): Promise<void> {
-  const token = await kcAdminToken();
-  const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+async function kcAuth(): Promise<Record<string, string>> {
+  return { Authorization: `Bearer ${await kcAdminToken()}`, 'Content-Type': 'application/json' };
+}
+
+/**
+ * Create the user in the `vezha` realm with the platform-admin realm role. The id is recorded
+ * the moment Keycloak returns it, so global teardown deletes the user even when a later step of
+ * this function, or any test, fails.
+ */
+export async function createPlatformAdmin(user: TestUser): Promise<string> {
+  const auth = await kcAuth();
   const create = await fetch(`${KC_URL}/admin/realms/${KC_REALM}/users`, {
     method: 'POST',
     headers: auth,
@@ -81,78 +112,171 @@ export async function createPlatformAdmin(user: TestUser): Promise<void> {
     }),
   });
   if (create.status !== 201) {
-    throw new Error(`Keycloak create user: ${create.status} ${await create.text()}`);
+    throw new Error(mask(`Keycloak create user: ${create.status} ${await create.text()}`));
   }
   const location = create.headers.get('location') ?? '';
   const userId = location.substring(location.lastIndexOf('/') + 1);
-  const roleRes = await fetch(
-    `${KC_URL}/admin/realms/${KC_REALM}/roles/platform-admin`,
-    { headers: auth },
-  );
+  recordCreatedUser(userId);
+  const roleRes = await fetch(`${KC_URL}/admin/realms/${KC_REALM}/roles/platform-admin`, {
+    headers: auth,
+  });
   if (!roleRes.ok) {
-    throw new Error(`Keycloak role lookup: ${roleRes.status} ${await roleRes.text()}`);
+    throw new Error(mask(`Keycloak role lookup: ${roleRes.status} ${await roleRes.text()}`));
   }
   const role = (await roleRes.json()) as { id: string; name: string };
-  const map = await fetch(
-    `${KC_URL}/admin/realms/${KC_REALM}/users/${userId}/role-mappings/realm`,
-    {
-      method: 'POST',
-      headers: auth,
-      body: JSON.stringify([{ id: role.id, name: role.name }]),
-    },
-  );
+  const map = await fetch(`${KC_URL}/admin/realms/${KC_REALM}/users/${userId}/role-mappings/realm`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify([{ id: role.id, name: role.name }]),
+  });
   if (map.status !== 204) {
-    throw new Error(`Keycloak role mapping: ${map.status} ${await map.text()}`);
+    throw new Error(mask(`Keycloak role mapping: ${map.status} ${await map.text()}`));
+  }
+  return userId;
+}
+
+/** Delete a user by id (404 is fine: already gone). */
+export async function deleteUser(id: string): Promise<void> {
+  const res = await fetch(`${KC_URL}/admin/realms/${KC_REALM}/users/${id}`, {
+    method: 'DELETE',
+    headers: await kcAuth(),
+  });
+  if (res.status !== 204 && res.status !== 404) {
+    throw new Error(mask(`Keycloak delete user ${id}: ${res.status} ${await res.text()}`));
+  }
+}
+
+interface KcUser {
+  id: string;
+  username: string;
+  createdTimestamp?: number;
+}
+
+/** Every `r3-*` user in the realm. */
+export async function listTestUsers(): Promise<KcUser[]> {
+  const auth = await kcAuth();
+  const found: KcUser[] = [];
+  for (let first = 0; ; first += 100) {
+    const res = await fetch(
+      `${KC_URL}/admin/realms/${KC_REALM}/users?search=${encodeURIComponent(USER_PREFIX)}&first=${first}&max=100`,
+      { headers: auth },
+    );
+    if (!res.ok) throw new Error(mask(`Keycloak list users: ${res.status} ${await res.text()}`));
+    const page = (await res.json()) as KcUser[];
+    found.push(...page.filter((u) => u.username.startsWith(USER_PREFIX)));
+    if (page.length < 100) return found;
   }
 }
 
 /**
- * Sign in through Keycloak's login form, the SPA's real flow. Ends on an SPA page past the
- * callback with the auth cookies set.
+ * Delete `r3-*` users left behind by an earlier run that crashed before its teardown: every one
+ * created before `olderThanMs` minus the grace period (`VEZHA_E2E_SWEEP_GRACE_MIN`, default 0).
+ * On a Keycloak that other runs share, set the grace period to cover the longest run, or the
+ * sweeper deletes a concurrent run's user. Returns how many it deleted.
  */
-export async function loginViaKeycloak(page: Page, user: TestUser): Promise<void> {
-  await page.goto('/auth/login');
-  await page.locator('input[name="username"]').fill(user.username);
-  await page.locator('input[name="password"]').fill(user.password);
-  await page.locator('#kc-login').click();
-  // back on the SPA origin, past /auth/callback
-  await page.waitForURL(
-    (url) => url.origin === new URL(BASE_URL).origin && !url.pathname.startsWith('/auth/'),
-    { timeout: 30_000 },
-  );
-  const me = await page.request.get('/api/auth/me');
-  expect(me.status(), 'signed in: /api/auth/me').toBe(200);
-}
-
-async function csrfHeader(context: BrowserContext): Promise<Record<string, string>> {
-  const cookies = await context.cookies(BASE_URL);
-  const csrf = cookies.find((c) => c.name === 'csrf_token');
-  if (!csrf) throw new Error('no csrf_token cookie: not signed in');
-  return { 'X-CSRF-Token': csrf.value };
-}
-
-export async function apiPost<T = unknown>(
-  context: BrowserContext,
-  path: string,
-  data: unknown,
-): Promise<T> {
-  const res = await context.request.post(path, {
-    data,
-    headers: await csrfHeader(context),
-  });
-  if (!res.ok()) {
-    throw new Error(`POST ${path}: ${res.status()} ${await res.text()}`);
+export async function sweepStaleUsers(olderThanMs: number): Promise<number> {
+  const grace = Number(process.env.VEZHA_E2E_SWEEP_GRACE_MIN || '0') * 60_000;
+  const cutoff = olderThanMs - grace;
+  let deleted = 0;
+  for (const u of await listTestUsers()) {
+    if ((u.createdTimestamp ?? Number.MAX_SAFE_INTEGER) < cutoff) {
+      await deleteUser(u.id);
+      deleted++;
+    }
   }
-  const text = await res.text();
-  return (text ? JSON.parse(text) : undefined) as T;
+  return deleted;
 }
 
-export async function apiGet<T = unknown>(request: APIRequestContext, path: string): Promise<T> {
-  const res = await request.get(path);
-  if (!res.ok()) {
-    throw new Error(`GET ${path}: ${res.status()} ${await res.text()}`);
+/** What global teardown does: delete what this run created, then whatever else this run made. */
+export async function cleanUpRun(): Promise<{ deleted: number }> {
+  let deleted = 0;
+  for (const id of createdUserIds()) {
+    await deleteUser(id);
+    deleted++;
   }
-  return (await res.json()) as T;
+  // a user created but not yet recorded (a crash between the two calls) is still ours: it is
+  // newer than the start of the run
+  const start = readRunStart();
+  if (start !== undefined) {
+    for (const u of await listTestUsers()) {
+      if ((u.createdTimestamp ?? 0) >= start) {
+        await deleteUser(u.id);
+        deleted++;
+      }
+    }
+  }
+  return { deleted };
+}
+
+export interface StorageState {
+  cookies: { name: string; value: string; domain: string; path: string }[];
+  origins: unknown[];
+}
+
+/**
+ * Sign in through Keycloak's login form, the SPA's real flow, in a browser Playwright Test does
+ * not instrument: no trace, video or screenshot of this step can exist, so neither the password
+ * nor the session cookies it sets reach an artifact. Returns the storage state to start
+ * contexts from.
+ */
+export async function signIn(user: TestUser): Promise<StorageState> {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ baseURL: BASE_URL, ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    await page.goto('/auth/login');
+    await page.locator('input[name="username"]').fill(user.username);
+    await page.locator('input[name="password"]').fill(user.password);
+    await page.locator('#kc-login').click();
+    // back on the SPA origin, past /auth/callback
+    await page.waitForURL(
+      (url) => url.origin === new URL(BASE_URL).origin && !url.pathname.startsWith('/auth/'),
+      { timeout: 30_000 },
+    );
+    const me = await page.request.get('/api/auth/me');
+    expect(me.status(), 'signed in: /api/auth/me').toBe(200);
+    const state = (await context.storageState()) as StorageState;
+    for (const c of state.cookies) registerSecret(c.value);
+    return state;
+  } finally {
+    await browser.close();
+  }
+}
+
+/** Seeding calls with the signed-in cookies, through Node's fetch (never recorded by Playwright). */
+export class ApiClient {
+  private readonly cookie: string;
+  private readonly csrf: string;
+
+  constructor(state: StorageState) {
+    this.cookie = state.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    const csrf = state.cookies.find((c) => c.name === 'csrf_token');
+    if (!csrf) throw new Error('no csrf_token cookie: not signed in');
+    this.csrf = csrf.value;
+  }
+
+  private async call<T>(method: string, path: string, data?: unknown): Promise<T> {
+    const res = await fetch(`${BASE_URL}${path}`, {
+      method,
+      headers: {
+        Cookie: this.cookie,
+        'X-CSRF-Token': this.csrf,
+        ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: data !== undefined ? JSON.stringify(data) : undefined,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(mask(`${method} ${path}: ${res.status} ${text}`));
+    return (text ? JSON.parse(text) : undefined) as T;
+  }
+
+  post<T = unknown>(path: string, data: unknown): Promise<T> {
+    return this.call<T>('POST', path, data);
+  }
+
+  get<T = unknown>(path: string): Promise<T> {
+    return this.call<T>('GET', path);
+  }
 }
 
 export interface ServerRow {
@@ -163,24 +287,21 @@ export interface ServerRow {
 }
 
 /** A cluster owned by the signed-in user. */
-export async function createCluster(context: BrowserContext, name: string): Promise<string> {
-  const cluster = await apiPost<{ id: string }>(context, '/api/clusters', { name });
+export async function createCluster(api: ApiClient, name: string): Promise<string> {
+  const cluster = await api.post<{ id: string }>('/api/clusters', { name });
   return cluster.id;
 }
 
 /** A one-time join code for the cluster (every agent that joins needs its own). */
-export async function generateOtp(context: BrowserContext, clusterId: string): Promise<string> {
-  const otp = await apiPost<{ otp: string }>(
-    context,
-    `/api/clusters/${clusterId}/servers/generate-otp`,
-    {},
-  );
+export async function generateOtp(api: ApiClient, clusterId: string): Promise<string> {
+  const otp = await api.post<{ otp: string }>(`/api/clusters/${clusterId}/servers/generate-otp`, {});
+  registerSecret(otp.otp);
   return otp.otp;
 }
 
 /** Wait until the server with this id is listed (the agent's Hello registered it). */
 export async function waitForServer(
-  context: BrowserContext,
+  api: ApiClient,
   clusterId: string,
   serverId: string,
 ): Promise<ServerRow> {
@@ -188,7 +309,7 @@ export async function waitForServer(
   await expect
     .poll(
       async () => {
-        const rows = await apiGet<ServerRow[]>(context.request, `/api/clusters/${clusterId}/servers`);
+        const rows = await api.get<ServerRow[]>(`/api/clusters/${clusterId}/servers`);
         found = rows.find((r) => r.id === serverId);
         return found?.os ?? '';
       },
@@ -199,9 +320,9 @@ export async function waitForServer(
 }
 
 /** Give the server a licence of the first paid level, valid now (remote control needs one). */
-export async function issueLicense(context: BrowserContext, serverId: string): Promise<void> {
+export async function issueLicense(api: ApiClient, serverId: string): Promise<void> {
   const year = new Date().getUTCFullYear();
-  await apiPost(context, `/api/platform-admin/servers/${serverId}/issue-license`, {
+  await api.post(`/api/platform-admin/servers/${serverId}/issue-license`, {
     level: 'Level360',
     startDate: `${year - 1}-01-01`,
     endDate: `${year + 5}-12-31`,

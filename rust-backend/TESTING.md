@@ -17958,7 +17958,7 @@ At 8 to 10 min cached and 15 to 20 min cold, at 0.006 USD per minute: **0.048 to
 
 - **A workflow file can only be verified on GitHub.** Nothing below has run there; the draft was not even syntax-checked by Actions. The repository's own guards (`scripts/ci/verify-action-pins.sh`, `scripts/ci/check-ci-guards.sh`) were not run against it. The actions in the draft carry the pins (SHA plus the comment form) that `ci.yml` and `release.yml` already use; run `verify-action-pins.sh` and `check-ci-guards.sh` once the file exists. The Docker images in the draft (`redis:7-alpine`, `nats:2-alpine`, `keycloak:26.1`) are tags, not digests, unlike `neemle/pg.lite` in `start-postgres.sh`: a weekly job on floating tags can go red without a repository change. **The digests must be filled at wiring time** (they are not recorded here and none is invented): for each image, `docker buildx imagetools inspect redis:7-alpine --format '{{.Manifest.Digest}}'` (or `docker pull <tag>` and then `docker inspect --format '{{index .RepoDigests 0}}' <tag>`), and put `<tag>@sha256:<digest>` into the three `*_IMAGE` variables of the draft.
 - **The draft's form differs from the measured form, so "12 pass + 3 skip" has never been observed in it.** The measured runs used the official Playwright image (browsers, fonts and libraries inside) in a shared network namespace; the draft installs Chromium and WebKit on the runner (`npx playwright install --with-deps chromium webkit`, different fonts and libraries) and uses host networking. A first red run there may come from that difference and not from a regression.
-- **Host networking exposes the unauthenticated services on the runner.** With `--network host`, Keycloak `start-dev` (with its throwaway admin), Redis and NATS (no authentication) listen on 0.0.0.0 of the runner. That is fine on an ephemeral GitHub-hosted VM and NOT fine on a self-hosted runner (`start-postgres.sh` itself notes reused self-hosted runners): there, bind them to 127.0.0.1 (`--http-host=127.0.0.1` for Keycloak, Redis and NATS bound to 127.0.0.1) or do not use host networking. The `KC_PASS` literal is not a secret (a throwaway value of a container that dies with the runner); the first spec that logs in must be reviewed before its traces and videos are uploaded as artifacts.
+- **Host networking exposes the unauthenticated services on the runner.** With `--network host`, Keycloak `start-dev` (with its throwaway admin), Redis and NATS (no authentication) listen on 0.0.0.0 of the runner. That is fine on an ephemeral GitHub-hosted VM and NOT fine on a self-hosted runner (`start-postgres.sh` itself notes reused self-hosted runners): there, bind them to 127.0.0.1 (`--http-host=127.0.0.1` for Keycloak, Redis and NATS bound to 127.0.0.1) or do not use host networking. `KC_PASS` is generated per run by the first step (no literal in the file, masked in the log), and the artifacts are scanned for secrets and purged before the upload (R3 QA-fix: `tests/e2e/README.md`, "Artifacts are sensitive").
 - GitHub disables the scheduled workflows of a public repository after 60 days without repository activity (besides the notification limit recorded below).
 - The draft uses host networking on the runner; the stack that was measured used a shared network namespace (equivalent for `localhost`, not identical). The image built by `Dockerfile.services` was run (10 green runs), but with the shared namespace, not with `--network host`, and not on a GitHub runner. The draft's Postgres wait is the repository's `wait-for-tcp.sh --postgres` (TCP plus the protocol handshake), the form `ci.yml` runs, and is NOT the form that was run in Docker here (`nc -z` from a throwaway container: with `PG_NETWORK` nothing is published on the host). The QA showed the first draft's wait, a bare `/dev/tcp` connect, cannot fail while Docker's published-port proxy listens, which is why it was replaced.
 - A failing weekly run notifies only the user who last edited the cron line; nothing alerts the team.
@@ -17995,8 +17995,8 @@ permissions:
 env:
   PG_PORT: '5432'
   PG_CONTAINER: e2e-pg
-  KC_USER: e2e
-  KC_PASS: e2e-test-only   # not a secret: a throwaway value of a container that dies with the runner
+  KC_USER: e2e-admin
+  # KC_PASS is generated per run by the first step (never a literal in the file)
   # FILL AT WIRING TIME: replace each tag by <tag>@sha256:<digest>, e.g.
   #   docker buildx imagetools inspect redis:7-alpine --format '{{.Manifest.Digest}}'
   REDIS_IMAGE: redis:7-alpine
@@ -18012,6 +18012,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           persist-credentials: false   # the job never pushes
+
+      - name: Generate the throwaway Keycloak admin password
+        timeout-minutes: 1
+        run: |
+          pass=$(openssl rand -hex 16)
+          echo "::add-mask::$pass"
+          {
+            echo "KC_PASS=$pass"
+            echo "VEZHA_E2E_KC_ADMIN=$KC_USER"
+            echo "VEZHA_E2E_KC_ADMIN_PASSWORD=$pass"
+          } >> "$GITHUB_ENV"
 
       - name: Ensure .docker-certs exists
         timeout-minutes: 1
@@ -18086,6 +18097,21 @@ jobs:
         working-directory: tests/e2e
         timeout-minutes: 10
         run: CI=1 npm test
+
+      # Artifacts are sensitive (tests/e2e/README.md): scan them for the run's secrets and delete the
+      # files that hold one BEFORE the upload; the step fails the job when it finds something. It runs
+      # whatever the suite's result was, and so does the check that no test user is left in Keycloak.
+      - name: Scan the artifacts for secrets
+        if: always()
+        working-directory: tests/e2e
+        timeout-minutes: 3
+        run: sh scripts/scan-artifacts.sh --purge --cleanup
+
+      - name: No test user left in Keycloak
+        if: always()
+        working-directory: tests/e2e
+        timeout-minutes: 3
+        run: npm run check:users
 
       - name: Container logs on failure
         if: failure() || cancelled()

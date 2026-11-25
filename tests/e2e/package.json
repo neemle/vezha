@@ -8,7 +8,11 @@
     "test:ui": "playwright test --ui",
     "test:phone": "playwright test --project='phone-iphone13' --project='phone-pixel5'",
     "test:desktop": "playwright test --project='desktop-1920' --project='laptop-1440'",
-    "report": "playwright show-report"
+    "report": "playwright show-report",
+    "scan:artifacts": "sh scripts/scan-artifacts.sh",
+    "test:guards": "node --test scripts/guards.test.mjs",
+    "check:users": "node scripts/count-test-users.mjs",
+    "test:checked": "playwright test; rc=$?; sh scripts/scan-artifacts.sh --purge --cleanup || rc=1; node scripts/count-test-users.mjs || rc=1; exit $rc"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.0",
