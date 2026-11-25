@@ -290,6 +290,20 @@ guard
 check "PLANTED no baseline file on either side is refused, not read as 'nothing weaker' (QA mutant Q19)" 2 'nothing was compared'
 
 fresh
+mkdir -p "$tmp/r/ci/baselines/sub"
+echo "# nested" >"$tmp/r/ci/baselines/sub/x.txt"
+commit
+git -C "$tmp/r" update-ref refs/remotes/origin/main HEAD
+guard
+check "PLANTED a nested baseline file on the base side is refused (QA mutant S04)" 2 'nested baseline file'
+
+fresh
+printf '1 clippy::manual_inspect src/grpc/client.rs\n1 clippy::manual_inspect src/grpc/client.rs\n' >>"$(b clippy-agent.txt)"
+commit
+guard BASELINE_ACCEPTED=true
+check "PLANTED a duplicated (lint, file) line is refused, even with the label (QA mutant Q14)" 2 "duplicate entry"
+
+fresh
 guard BASE_REF=
 check "PASS an empty BASE_REF still means origin/main" 0 'OK:'
 

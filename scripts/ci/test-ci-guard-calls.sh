@@ -94,8 +94,14 @@ check "PLANTED a shell: key on the check-waiver-scope.sh step (errexit can be dr
 fresh; edit 's#^(    timeout-minutes: 30)$#\1\n    continue-on-error: true#'; guards
 check "PLANTED continue-on-error on the whole audit-rust job" 1 'job audit-rust has a job-level continue-on-error'
 
+fresh; edit 's#^(    timeout-minutes: 30)$#\1\n    if: ${{ github.ref == '"'refs/heads/never'"' }}#'; guards
+check "PLANTED a job-level if: on the whole audit-rust job" 1 'job audit-rust has a job-level if'
+
 fresh; edit 's#^( +)bash scripts/ci/test-waiver-scope\.sh$#\1set +e\n\1bash scripts/ci/test-waiver-scope.sh#'; guards
 check "PLANTED 'set +e' before test-waiver-scope.sh in its run block" 1 'test-waiver-scope\.sh in job lint-rust'
+
+fresh; edit 's#^( +)bash scripts/ci/test-waiver-scope\.sh$#\1exit 0\n\1bash scripts/ci/test-waiver-scope.sh#'; guards
+check "PLANTED 'exit 0' before test-waiver-scope.sh in its run block (QA mutant K06)" 1 'test-waiver-scope\.sh in job lint-rust'
 
 fresh; edit 's#^( +)bash scripts/ci/test-waiver-scope\.sh$#\1\# bash scripts/ci/test-waiver-scope.sh#'; guards
 check "PLANTED the test-waiver-scope.sh line commented out" 1 'no step of job lint-rust calls `bash scripts/ci/test-waiver-scope\.sh`'
