@@ -26,9 +26,13 @@ FROM rust:1.100-bookworm AS osxcross
 
 # Extra CA certificates, if the `certs` build context was given (see the header).
 COPY --from=certs / /tmp/certs/
-RUN n=0; for f in /tmp/certs/*.crt; do \
+RUN set -eu; \
+    n=0; \
+    for f in /tmp/certs/*.crt; do \
       [ -f "$f" ] || continue; \
-      n=$((n + 1)); cp "$f" "/usr/local/share/ca-certificates/extra-$n.crt"; \
+      n=$((n + 1)); \
+      cp "$f" "/usr/local/share/ca-certificates/extra-$n.crt"; \
+      echo >> "/usr/local/share/ca-certificates/extra-$n.crt"; \
     done; \
     if [ "$n" -gt 0 ]; then update-ca-certificates; fi; \
     rm -r /tmp/certs
@@ -52,9 +56,13 @@ ARG RUST_TARGET=aarch64-apple-darwin
 
 # Extra CA certificates, if the `certs` build context was given (see the header).
 COPY --from=certs / /tmp/certs/
-RUN n=0; for f in /tmp/certs/*.crt; do \
+RUN set -eu; \
+    n=0; \
+    for f in /tmp/certs/*.crt; do \
       [ -f "$f" ] || continue; \
-      n=$((n + 1)); cp "$f" "/usr/local/share/ca-certificates/extra-$n.crt"; \
+      n=$((n + 1)); \
+      cp "$f" "/usr/local/share/ca-certificates/extra-$n.crt"; \
+      echo >> "/usr/local/share/ca-certificates/extra-$n.crt"; \
     done; \
     if [ "$n" -gt 0 ]; then update-ca-certificates; fi; \
     rm -r /tmp/certs

@@ -417,6 +417,28 @@ ad_mut q13 scripts/build-agent-linux.sh    'export GIT_SSL_NO_VERIFY=1' "1 0" "a
 # the guard against false alarms: ordinary lines that mention curl, -k, comments or the safe settings must pass
 ad_mut g01 docker/Dockerfile.agent-linux   'RUN apk add --no-cache curl && curl -fsSL https://example.com/x -o /tmp/x\n# never curl -k here, never --insecure, GIT_SSL_NO_VERIFY stays unset\nRUN tar -xkf /tmp/x.tar && git config --global http.sslVerify true\nRUN curl -K /tmp/curl.cfg https://example.com/y' "0 0" "ordinary curl, tar -k, comments and sslVerify true are not flagged"
 
+# the shape of the CA install step (VEZHA-58 integration, B1 QA notes 1 and 2): `set -e` so that a failed cat,
+# cp or update-ca-certificates fails the build instead of being masked by the exit status of the final
+# `rm -r /tmp/certs`, `rm` last, no `|| true`, and a newline written after every appended or installed file
+ad_sed() { # ad_sed NAME FILE SED-EXPRESSION PHRASE DESCRIPTION : the plant is a sed on a fresh copy; the checker must name PHRASE
+  ad_fresh "$1"
+  sed -i "$3" "$ad/$1/$2"
+  ad_plant "$1" "1 0" "$5"
+  if grep -qF -- "$4" "$tmp/ad-$1.chk"; then ok "  ... reported as: $4"; else bad "  ... '$4' not reported"; fi
+}
+ad_sed r01 docker/Dockerfile.agent-linux   's/^RUN set -eu; \\$/RUN true; \\/' "does not start with 'set -e'" "Linux CA step without set -e (the \`; rm -r\` masking is back)"
+ad_sed r02 docker/Dockerfile.agent-windows 's/^RUN set -eu; \\$/RUN true; \\/' "does not start with 'set -e'" "Windows CA step without set -e (the \`fi; rm -r\` masking is back)"
+ad_sed r03 docker/Dockerfile.agent-macos   's/^RUN set -eu; \\$/RUN true; \\/' "CA install step 2 does not start with 'set -e'" "macOS CA steps without set -e (both stages)"
+ad_sed r04 docker/Dockerfile.agent-linux   '/^      echo >> \/etc\/ssl\/certs\/ca-certificates\.crt; \\$/d' "does not write a newline after each appended file" "Linux CA loop without the newline after cat (certificates fuse)"
+ad_sed r05 docker/Dockerfile.agent-windows '/^      echo >> "\/usr\/local\/share\/ca-certificates\/extra-\$n\.crt"; \\$/d' "does not write a newline after each installed file" "Windows CA loop without the newline after cp"
+ad_sed r06 docker/Dockerfile.agent-macos   '0,/^      echo >> "\/usr\/local\/share\/ca-certificates\/extra-\$n\.crt"; \\$/{//d}' "CA install step 1 does not write a newline" "macOS first CA stage without the newline"
+ad_sed r07 docker/Dockerfile.agent-windows 's/then update-ca-certificates; fi; \\$/then update-ca-certificates || true; fi; \\/' "discards a failure" "update-ca-certificates failure discarded with || true"
+ad_sed r08 docker/Dockerfile.agent-linux   's/^    rm -r \/tmp\/certs$/    rm -r \/tmp\/certs; true/' "does not end with 'rm -r /tmp/certs'" "a command after the final rm (its status is no longer the last word)"
+ad_sed r09 docker/Dockerfile.agent-linux   's/^RUN set -eu; \\$/RUN set -u; \\/' "does not start with 'set -e'" "set -u alone is not set -e"
+ad_fresh g02
+printf 'RUN apk add --no-cache git || true\nRUN set +e; true\n' >>"$ad/g02/docker/Dockerfile.agent-linux"
+ad_plant g02 "0 0" "an unrelated RUN with || true outside the CA step is not flagged"
+
 if [ "$real" = 1 ]; then
   printf '[real] export of the real repository (HEAD), informational\n'
   rc=0

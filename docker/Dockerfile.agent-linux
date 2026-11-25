@@ -60,9 +60,11 @@ ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}
 
 # Extra CA certificates, if the `certs` build context was given (see the header).
 COPY --from=certs / /tmp/certs/
-RUN for f in /tmp/certs/*.crt; do \
+RUN set -eu; \
+    for f in /tmp/certs/*.crt; do \
       [ -f "$f" ] || continue; \
       cat "$f" >> /etc/ssl/certs/ca-certificates.crt; \
+      echo >> /etc/ssl/certs/ca-certificates.crt; \
     done; \
     rm -r /tmp/certs
 

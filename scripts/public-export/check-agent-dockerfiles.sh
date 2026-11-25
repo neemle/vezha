@@ -40,6 +40,40 @@ tls_off() {
   if printf '%s\n' "$lines" | grep -E '(^|[^[:alnum:]_./-])curl([^[:alnum:]_-]|$)' | grep -qE '[[:space:]]-[A-Za-z]*k[A-Za-z]*([[:space:]"'"'"';&|)]|$)'; then bad "$f" "curl -k (flag cluster included) turns TLS verification off"; fi
 }
 
+# ca_step NAME PATH OS : shape of the optional CA install RUN (VEZHA-58 integration, B1 QA notes 1 and 2).
+# Every logical RUN that loops over /tmp/certs/*.crt must
+#   a. start with `set -e...` (or `set -eu`): without it the RUN's exit status is that of its LAST command
+#      (`...; done; rm -r /tmp/certs` and `...; fi; rm -r /tmp/certs` mask a failed cat, cp or
+#      update-ca-certificates, and the build goes on without the CA the owner asked for);
+#   b. not discard a failure (no `|| true` and no `|| :` anywhere in the step);
+#   c. end the chain with the removal of /tmp/certs, as the LAST command (so the layer carries no CA files);
+#   d. write a newline after every file it appends or installs (`echo >> TARGET` after the cat on Alpine, after
+#      the cp on Debian): a .crt without a trailing newline would otherwise fuse its last line with the
+#      BEGIN line of the next certificate in the bundle.
+# One step per Dockerfile, two in the macOS file (the osxcross stage and the build stage).
+ca_step() {
+  local f=$1 p=$2 os=$3 want=1 steps n i step
+  [ "$os" = macos ] && want=2
+  steps=$(awk '{ if (sub(/\\[ \t]*$/, "")) { buf = buf $0 " "; next } print buf $0; buf = "" } END { if (buf != "") print buf }' "$p" | grep -E '^RUN .*/tmp/certs/\*\.crt' || true)
+  n=$(printf '%s' "$steps" | grep -c . || true)
+  [ "$n" = "$want" ] || bad "$f" "$n CA install step(s) over /tmp/certs/*.crt, want $want"
+  i=0
+  while IFS= read -r step; do
+    [ -n "$step" ] || continue
+    i=$((i + 1))
+    printf '%s\n' "$step" | grep -qE '^RUN +set +-[a-z]*e[a-z]* *;' || bad "$f" "CA install step $i does not start with 'set -e' (a failed cat, cp or update-ca-certificates would be masked by the exit status of the final rm)"
+    if printf '%s\n' "$step" | grep -qE '\|\| *(true|:)([^A-Za-z0-9]|$)'; then bad "$f" "CA install step $i discards a failure with '|| true' or '|| :'"; fi
+    printf '%s\n' "$step" | grep -qE '; *rm +-r +/tmp/certs *$' || bad "$f" "CA install step $i does not end with 'rm -r /tmp/certs' as its last command"
+    if [ "$os" = linux ]; then
+      printf '%s\n' "$step" | grep -qE 'cat +"\$f" +>> +/etc/ssl/certs/ca-certificates\.crt *; *echo +>> +/etc/ssl/certs/ca-certificates\.crt *;' || bad "$f" "CA install step $i does not write a newline after each appended file (a .crt without a trailing newline fuses with the next certificate)"
+    else
+      printf '%s\n' "$step" | grep -qE 'cp +"\$f" +"([^"]*)extra-\$n\.crt" *; *echo +>> +"\1extra-\$n\.crt" *;' || bad "$f" "CA install step $i does not write a newline after each installed file (a .crt without a trailing newline fuses with the next certificate)"
+    fi
+  done <<EOF
+$steps
+EOF
+}
+
 for os in linux macos windows; do
   f="docker/Dockerfile.agent-$os"
   p="$root/$f"
@@ -51,6 +85,7 @@ for os in linux macos windows; do
   stray=$(grep -n 'CARGO_HTTP_CHECK_REVOKE' "$p" | grep -vE '^[0-9]+:(ARG CARGO_HTTP_CHECK_REVOKE=true|ENV CARGO_HTTP_CHECK_REVOKE=\$\{CARGO_HTTP_CHECK_REVOKE\}|#.*)$' | cut -d: -f1 | tr '\n' ' ' || true)
   [ -z "$stray" ] || bad "$f" "CARGO_HTTP_CHECK_REVOKE is set in a way other than the safe ARG default and its pass-through (line $stray)"
   tls_off "$f" "$p"
+  ca_step "$f" "$p" "$os"
 done
 
 for os in linux macos windows; do
