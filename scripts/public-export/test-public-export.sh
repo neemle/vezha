@@ -304,7 +304,8 @@ git -C "$repo2" rm -q -f agent/notes.txt
 git -C "$repo2" commit -q -m unmarker
 
 # a colon in a path keeps its findings (skipped where the host file system refuses such a name)
-if ( : >"$tmp/colon:probe" ) 2>/dev/null && [ -f "$tmp/colon:probe" ]; then
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) win=1 ;; *) win=0 ;; esac   # Git Bash maps ':' in a name, but `git archive | tar` still cannot extract it
+if [ "$win" = 0 ] && ( : >"$tmp/colon:probe" ) 2>/dev/null && [ -f "$tmp/colon:probe" ]; then
   put "$repo2" 'agent/src/a:b.rs' "const T: &str = \"$tg\";"
   git -C "$repo2" add -A
   git -C "$repo2" commit -q -m colon
