@@ -86,18 +86,16 @@ const S1: [u8; 32] = [0x11; 32];
 const S2: [u8; 32] = [0x22; 32];
 const SERVER: &str = "5b0c1a2e-7d3f-4c8a-9e61-0a1b2c3d4e5f";
 
-/// FINDING (pinned, medium-low): the acknowledgement WAS applied by the server (S2 is now its
-/// CURRENT secret and S1 is retired) and its answer was lost; the agent then stays away for longer
-/// than the pending secret's expiry plus the 10 minute grace (a laptop that went to sleep as it
-/// renewed). On the next start `acknowledge_pending` forgets the pending file WITHOUT a call
-/// (`forgettable_at`), BEFORE the Hello's fallback could use it, and the Hello signed with S1 is
-/// refused for ever: the agent is locked out until an administrator issues a reconnect OTP. The
-/// expiry of a pending secret is when the SERVER stops accepting it AS PENDING; a secret the server
-/// has promoted does not expire, and the agent cannot tell the two apart. A fix keeps the pending
-/// file until a Hello with the CURRENT secret has been admitted (then S1 is still the server's), or
-/// tries one Hello with the pending secret before forgetting it. This test flips when that is done.
+/// FLIPPED (QA2 F1, fixed by the TL re-review batch; before it was
+/// `pinned_defect_an_acknowledgement_applied_with_its_answer_lost_and_a_day_offline_locks_the_agent_out`,
+/// which pinned the lockout). The acknowledgement WAS applied by the server (S2 is its CURRENT
+/// secret, S1 is retired) and its answer was lost; the agent then stays away for longer than the
+/// pending secret's expiry plus the 10 minute grace (a laptop that went to sleep as it renewed). On
+/// the next start `acknowledge_pending` makes no call and DELETES NOTHING ([`AckOutcome::Expired`]);
+/// the Hello signed with S1 is refused, and the one fallback Hello, signed with the pending S2 even
+/// after the expiry, is admitted: S2 becomes the current secret and the pending file goes.
 #[tokio::test]
-async fn pinned_defect_an_acknowledgement_applied_with_its_answer_lost_and_a_day_offline_locks_the_agent_out(
+async fn an_acknowledgement_applied_with_its_answer_lost_and_a_day_offline_no_longer_locks_the_agent_out(
 ) {
     let dir = agent_dir(&S1, Some((&S2, NOW + 24 * 3_600)));
     // a day and eleven minutes later: the agent starts, and the attempt begins with the ack check
@@ -105,59 +103,112 @@ async fn pinned_defect_an_acknowledgement_applied_with_its_answer_lost_and_a_day
     let api = Scripted::new(None, None);
     let outcome = acknowledge_pending(&api, dir.path(), SERVER, later)
         .await
-        .expect("the expired pending secret is dropped without a call");
-    assert_eq!(outcome, AckOutcome::Discarded);
+        .expect("the expired pending secret is skipped without a call");
+    assert_eq!(outcome, AckOutcome::Expired);
     assert_eq!(*api.calls.lock().unwrap(), 0, "no call was made");
-    assert!(
-        crate::tls::load_pending_identity_from(dir.path()).is_none(),
-        "S2, which the server holds as CURRENT, is forgotten"
+    assert_eq!(
+        crate::tls::load_pending_identity_from(dir.path()).map(|p| p.secret),
+        Some(S2.to_vec()),
+        "S2, which the server holds as CURRENT, is KEPT"
     );
-    // the Hello: S1 is refused (the server's current secret is S2); nothing is left to fall back to
+    // the Hello: S1 is refused (the server's current secret is S2); the fallback signs with S2
     let tried = std::sync::atomic::AtomicU32::new(0);
     let result: Result<(), Box<dyn std::error::Error>> =
-        with_pending_fallback(dir.path(), later, |secret| {
-            tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(
-                secret,
-                HelloSecret::Current,
-                "there is no pending secret to try"
-            );
-            async { Err(Box::new(IdentityRefused) as Box<dyn std::error::Error>) }
+        with_pending_fallback(dir.path(), |secret| {
+            let n = tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let outcome = match (n, secret) {
+                (0, HelloSecret::Current) => {
+                    Err(Box::new(IdentityRefused) as Box<dyn std::error::Error>)
+                }
+                (1, HelloSecret::Pending(secret)) => {
+                    assert_eq!(
+                        secret,
+                        S2.to_vec(),
+                        "the fallback carries the pending secret"
+                    );
+                    Ok(())
+                }
+                (n, secret) => panic!("unexpected attempt {n} with {secret:?}"),
+            };
+            async move { outcome }
         })
         .await;
-    assert!(result.unwrap_err().is::<IdentityRefused>());
-    assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 1);
+    result.expect("the fallback Hello with the pending secret is admitted");
+    assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // the admitted fallback promotes the pending secret, atomically
+    note_admitted_with_pending(dir.path());
     assert_eq!(
         crate::tls::load_identity_secret_from(dir.path()),
-        Some(S1.to_vec())
+        Some(S2.to_vec()),
+        "S2 is the current secret now"
+    );
+    assert!(crate::tls::load_pending_identity_from(dir.path()).is_none());
+}
+
+/// The other half of the flipped F1: the server NEVER promoted (the first Hello, with the current
+/// S1, is admitted). Past the expiry plus the grace that is the ONLY thing that deletes the pending
+/// secret; inside the expiry the admitted Hello deletes nothing (its acknowledgement is still due).
+#[test]
+fn an_admitted_current_hello_drops_an_expired_pending_secret_and_nothing_before_the_expiry() {
+    let dir = agent_dir(&S1, Some((&S2, NOW + 24 * 3_600)));
+    note_admitted_with_current(dir.path(), NOW + 3_600);
+    assert!(
+        crate::tls::load_pending_identity_from(dir.path()).is_some(),
+        "inside the expiry nothing is dropped"
+    );
+    note_admitted_with_current(dir.path(), NOW + 24 * 3_600 + 9 * 60);
+    assert!(
+        crate::tls::load_pending_identity_from(dir.path()).is_some(),
+        "inside the grace nothing is dropped"
+    );
+    note_admitted_with_current(dir.path(), NOW + 24 * 3_600 + 11 * 60);
+    assert!(
+        crate::tls::load_pending_identity_from(dir.path()).is_none(),
+        "past the expiry and the grace, with the current secret admitted: dropped"
+    );
+    assert_eq!(
+        crate::tls::load_identity_secret_from(dir.path()),
+        Some(S1.to_vec()),
+        "the current secret is never touched"
     );
 }
 
-/// The same loss with the agent's clock ahead of the server's by an hour: the agent forgets a
-/// pending secret the server still accepts (23 h 30 min into its 24 h). The grace is 10 minutes,
-/// so a skew beyond it makes the forgetting early (pinned together with the finding above).
-#[test]
-fn an_agent_clock_more_than_the_grace_ahead_forgets_a_pending_secret_the_server_still_accepts() {
-    let pending = crate::tls::PendingIdentity {
-        secret: S2.to_vec(),
-        expires_at: NOW + 24 * 3_600,
-    };
+/// FLIPPED from `an_agent_clock_more_than_the_grace_ahead_forgets_a_pending_secret_the_server_still_accepts`
+/// (it asserted `usable_at`, which is removed, and that the agent DROPS the secret). The agent's
+/// clock an hour ahead of the server's (23 h 30 min into the pending secret's 24 h on the server)
+/// still makes the secret `forgettable_at`, so the acknowledgement is skipped with no call
+/// ([`AckOutcome::Expired`]), but the secret is no longer deleted: it stays for the Hello fallback.
+#[tokio::test]
+async fn an_agent_clock_more_than_the_grace_ahead_skips_the_acknowledgement_but_keeps_the_pending_secret(
+) {
+    let dir = agent_dir(&S1, Some((&S2, NOW + 24 * 3_600)));
+    let pending = crate::tls::load_pending_identity_from(dir.path()).expect("pending");
     let server_time = NOW + 23 * 3_600 + 1_800;
     assert!(
-        pending.usable_at(server_time),
-        "the server still accepts it"
+        !pending.forgettable_at(server_time),
+        "on the server's clock it is nowhere near forgettable"
     );
     let skewed = server_time + 3_600;
     assert!(
         pending.forgettable_at(skewed),
-        "an agent whose clock is an hour ahead would drop it"
+        "an agent whose clock is an hour ahead sees it as past its end"
     );
-    // within the grace it does not
+    let api = Scripted::new(None, None);
+    let outcome = acknowledge_pending(&api, dir.path(), SERVER, skewed)
+        .await
+        .expect("skipped, not failed");
+    assert_eq!(outcome, AckOutcome::Expired);
+    assert_eq!(*api.calls.lock().unwrap(), 0);
+    assert!(
+        crate::tls::load_pending_identity_from(dir.path()).is_some(),
+        "and nothing was deleted"
+    );
+    // within the grace it is not even skipped
     assert!(!pending.forgettable_at(NOW + 24 * 3_600 + 9 * 60));
 }
 
 /// The pending secret's expiry arithmetic at the edges: the extremes of the clock never overflow
-/// and never forget or use a secret by accident.
+/// and never forget a secret by accident.
 #[test]
 fn the_expiry_arithmetic_holds_at_the_edges_of_the_clock() {
     let at = |expires_at: i64| crate::tls::PendingIdentity {
@@ -171,12 +222,15 @@ fn the_expiry_arithmetic_holds_at_the_edges_of_the_clock() {
             "no expiry is never forgotten ({now})"
         );
         let long_gone = at(i64::MIN);
-        assert!(now == i64::MIN || !long_gone.usable_at(now), "{now}");
+        assert!(
+            now == i64::MIN || long_gone.forgettable_at(now),
+            "an expiry in the far past is forgettable ({now})"
+        );
     }
     let exact = at(NOW);
     assert!(
-        exact.usable_at(NOW) && !exact.usable_at(NOW + 1),
-        "usable up to the second"
+        !exact.forgettable_at(NOW) && !exact.forgettable_at(NOW + 1),
+        "not forgettable at its expiry second nor just after: the grace covers it"
     );
     assert!(
         !exact.forgettable_at(NOW + crate::tls::PENDING_FORGET_GRACE_SECS)
@@ -350,4 +404,39 @@ fn the_backoff_gives_the_renewal_hundreds_of_attempts_inside_its_seven_day_windo
         !crate::tls::needs_renewal(&in_days(30)),
         "a fresh 30 day certificate"
     );
+}
+
+/// Final integration (a survivor of the mutation sample: "the fallback honours the agent's own
+/// clock", which the tests above could not see because they use a fixed fake time and the
+/// fallback reads no clock). A pending secret whose expiry is long past on the REAL clock of the
+/// agent (year 2001) is still offered once to a Hello the server refused for identity.
+#[tokio::test]
+async fn the_fallback_hello_is_made_with_a_pending_secret_that_expired_long_ago_on_the_real_clock()
+{
+    let dir = agent_dir(&S1, Some((&S2, 1_000_000_000)));
+    assert!(
+        crate::tls::load_pending_identity_from(dir.path())
+            .expect("pending")
+            .forgettable_at(crate::clock::unix_now()),
+        "expired by the real clock"
+    );
+    let tried = std::sync::atomic::AtomicU32::new(0);
+    let result: Result<(), Box<dyn std::error::Error>> =
+        with_pending_fallback(dir.path(), |secret| {
+            let n = tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let outcome = match (n, secret) {
+                (0, HelloSecret::Current) => {
+                    Err(Box::new(IdentityRefused) as Box<dyn std::error::Error>)
+                }
+                (1, HelloSecret::Pending(secret)) => {
+                    assert_eq!(secret, S2.to_vec());
+                    Ok(())
+                }
+                (n, secret) => panic!("unexpected attempt {n} with {secret:?}"),
+            };
+            async move { outcome }
+        })
+        .await;
+    result.expect("one fallback Hello with the expired pending secret");
+    assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
