@@ -95,7 +95,8 @@ describe('escapedApiError (VEZHA-23 N-F4: backend error text on its way into a m
     const text = '<'.repeat(1_000_000) + '&' + '"'.repeat(1000);
     const started = Date.now();
     const out = escapedApiError({ error: text }, 'f');
-    expect(Date.now() - started).toBeLessThan(2000);
+    // wall-clock bound only to catch a quadratic blow-up (minutes), generous because the CI hosts are shared and loaded
+    expect(Date.now() - started).toBeLessThan(10000);
     expect(out.length).toBe(4 * 1_000_000 + 5 + 6 * 1000);
     expect(out).not.toMatch(/[<>"']/);
   });
