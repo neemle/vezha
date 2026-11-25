@@ -14,8 +14,9 @@ leasevibe MCP tracker, project **Vezha** (`0bd3a4c4-3ef5-4904-be33-c3850c773c38`
   `rules.describe_project` for the legal work-item types and board statuses before
   creating or moving anything. Statuses are per-project; do not assume a vocabulary.
 
-The MCP server is user-scoped (`~/.claude.json`), so it is **not** visible from Claude Code
-cloud sessions — only from a local session or Remote Control.
+The MCP server is configured in the project-scoped `.mcp.json` (token from the
+`LEASEVIBE_PAT` environment variable); a session that does not have that variable has no
+tracker access.
 
 ## Repository layout notes
 
@@ -27,8 +28,8 @@ cloud sessions — only from a local session or Remote Control.
 
 ## Ground rules
 
-- Global rules come from the CodexOfLaws rulebook at `~/.agent-rules` — read
-  `README.md` + `src/SUMMARY.md` there, then only the chapters relevant to the task.
+- Global rules come from the LeaseVibe rulebook served by the MCP (see the managed block
+  below): call `rules.contents`, then read only the chapters relevant to the task.
 - No direct database mutation outside migrations.
 - No agent attribution in commit messages.
 - Verify against live state before concluding: several past bugs (BUG-002, BUG-004)
@@ -55,3 +56,11 @@ Read order (`rules_backend_mode: mcp`): `rules.contents` -> `rules.list_chapters
 
 Operating rules: consume the lawbook through the MCP (the active version, 6.2); if it is unreachable, fall back to a committed copy as a temporary floor or FAIL CLOSED (6.3). Collaboration mode precedence: explicit instruction -> backlog item -> `default_user_mode` above -> GUIDED. Keep this block short and reference-based - never copy the lawbook. Repo-specific instructions stay OUTSIDE this block. Durable working knowledge goes to the MCP `memory.*` tools and is read back before it is relied on; no memory goes to a local file, and that store is a carrier, never an authority (0.14). The hooks under `.claude/hooks` are built on this machine from the MCP-served contracts (rulebook 10005.1), wired in `.claude/settings.json`, and are not committed.
 <!-- agent-rules:end -->
+
+## Governance notes (outside the managed block)
+
+- **Hooks are machine-local.** The hook scripts under `.claude/hooks/` are gitignored and are built on each host from the MCP-served contracts (rulebook 10005.1); no executable is committed. `.claude/settings.json` (the hook wiring) IS committed. `.claude/settings.local.json` (a per-machine allow-list) is gitignored and not committed. A fresh clone, a worktree-rooted session or a cloud session therefore has the wiring but not the scripts, and the CRR-3 guard is silently absent there until the hooks are rebuilt (steps in `rust-backend/TESTING.md`, section "VEZHA-28 / VEZHA-195 hygiene and runbook").
+- **Pin reading on this host.** The pin above says `rules_backend_mode: mcp`, but this host has no real YAML parser (a hand-rolled reader is forbidden), so a conforming reader here resolves `rules_backend_mode` to FILE and 803 to ENABLED (the fail-safe readings): the pin is declared and authorized, not resolver-verified. Installing a parser is a host action and has not been done.
+- **Destructive-action guard: accepted residuals of rulebook 4.8.** The CRR-3 guard does not catch a bare `git checkout` of the working tree (checkout of a dot path) or `git switch --discard-changes`, `git worktree remove --force`, `find` with `-delete`, interpreter deletes (Python `shutil.rmtree`, Node `fs.rmSync`), `Get-ChildItem | Remove-Item` without `-Recurse`, a forced `docker rm`, and `rm` of named files. They are accepted; the compensating control is the agent brief (it forbids them by name) plus review of the diff, `git status` and `git worktree list` at hand-back.
+- **Rollback (6.6.3.2).** De-adopt by setting `governed: false` in the pin through a NEW commit; never delete the managed block (a governed history without a pin fails bootstrap closed) and never rewrite pushed history (CRR-3): revert by new commits. Removing the PreToolUse entries from `.claude/settings.json` unwires the CRR-3 guard; that is a user decision.
+- **MCP configuration.** The project `.mcp.json` is the source (the token is `${LEASEVIBE_PAT}` from the environment). A user-level leasevibe entry in `~/.claude.json` duplicates it and may be removed by the user; no agent edits that file.
