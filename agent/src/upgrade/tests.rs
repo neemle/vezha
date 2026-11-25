@@ -365,5 +365,6 @@ async fn the_policy_refusals_come_before_any_download() {
 }
 
 mod qa;
+mod qa8;
 mod scope;
 mod tl;

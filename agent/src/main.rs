@@ -12,6 +12,8 @@ mod terminal;
 mod tls;
 mod upgrade;
 mod wake_lock;
+#[cfg(test)]
+mod qa8_tests;
 
 // On Windows, replace the System allocator with mimalloc to avoid the
 // "fatal runtime error: the System allocator may not use TLS with

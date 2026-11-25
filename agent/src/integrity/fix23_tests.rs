@@ -224,3 +224,4 @@ fn the_store_files_are_private() {
         assert_eq!(mode, 0o600, "{}", p.display());
     }
 }
+mod qa8;

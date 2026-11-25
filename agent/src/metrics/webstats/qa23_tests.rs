@@ -60,3 +60,4 @@ mod unix {
         assert_eq!(mode_of(&path), 0o600);
     }
 }
+mod qa8;

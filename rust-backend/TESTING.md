@@ -18310,3 +18310,298 @@ Container `vezha165-live:1`, target `/target/r8ag`, `PROTOC_INCLUDE` = the vendo
 ### Cleanup
 
 One container (`r8ag`, started with `--rm`), one target subdirectory `/target/r8ag`; the planted-failure copy lives in the container's `/tmp`. At the end: the container stopped (and so removed), `cargo clean` of `/target/r8ag`, the temporary files of the harness in the session scratchpad deleted. Left alone: the older `r5base-src` and `r6final` in `vezha165-target`, the volumes `vezha-shared-cargo`, `vezha165-target`, `q23-nm`, and the containers of the other batches.
+
+## VEZHA-23 fix batch (agent) QA (independent)
+
+Branch `run8-agent-qa`, cut from `run8-agent` (tip 3262173e, on main ebfd9738). Second reader of the agent fix batch above: the claims re-run, the production code of the batch mutated one fault at a time, the CLI and the docker guard attacked with real data. Everything ran in Docker: `vezha165-live:1` (Rust 1.100.0), volumes `vezha-shared-cargo` (mounted as `CARGO_HOME`) and `vezha165-target` (ONE subdirectory, `/target/q8ag`, with one sub-target per parallel mutation worker), `PROTOC_INCLUDE` = the vendored protobuf include of the cargo registry, `CARGO_NET_OFFLINE=true`. The Docker daemon of the host (Docker Desktop 29.9.3, cgroup v2) was used only to `docker create` throw-away `alpine:3` containers (never started, 25 of them, removed with `docker rm -v`) to capture real `HostConfig` JSON. The machine was shared and loaded (load average 70 to 85 during the runs). No production code, no `stack/` file, no ticket was changed; the only non-test lines touched are two `#[cfg(test)] mod qa8_tests;` registrations (`main.rs`, `terminal/mod.rs`), the way the QA rounds before did it.
+
+### Verdict: PASS WITH NOTES
+
+Every FIXED claim of the batch holds under attack; no defect in the new code lets the documented threat through. Notes (details below): one platform-dependent regression risk in the docker guard (`CgroupnsMode: host` on a cgroup v1 daemon, not reproducible on this machine), two Medium design and test-coverage points, and a handful of Low findings, each pinned by a test so that the day it is fixed the test flips.
+
+### 1. The gates, re-run on the tip of `run8-agent` (before any test of this round)
+
+| gate | result |
+|---|---|
+| `scripts/ci/agent-tests.sh` | 266 passed, 0 failed, floor 266: matches the dev's number |
+| `scripts/ci/fmt-gate.sh agent` | OK, 1954 in 30 groups (baseline 2017): matches |
+| `scripts/ci/clippy-gate.sh agent` | OK, 27 in 21 groups (baseline 28 in 22): matches |
+
+After this round (tests added): **301 passed**, 0 failed, 1 ignored (the race experiment), floor set to `agent 301`; fmt 1958 in 30 groups (the new files are rustfmt-clean; the +4 against the dev's 1954 are the registration lines in `main.rs` and `terminal/mod.rs`, both files below their per-file baseline); clippy 27 in 21 (not grown; two `octal_escapes` of my own test were fixed, not baselined). The full suite was run 5 times in a row: 5 of 5 green (301 passed each time, 2.4 s to 4.2 s).
+
+### 2. Mutation testing: 186 distinct mutants, one fault each
+
+The dev's 47 "planted failures" were applied in GROUPS (the table of the batch says so: one run per group, the failing set listed, "not attributed per mutation"); a group counts as killed as soon as ONE member is. Here every mutant is a single fault in the production code of the batch, applied to a fresh copy of the source, the whole agent suite run (a mutant is killed by the first red test; a run with no `test result` line is a build error and is redone). The harness was a script inside the container; its outputs are summarised in the table.
+
+Totals: **182 mutants + 4 variants of the 4 that did not compile (type errors, redone) = 186.** Against the dev's suite alone: **145 killed, 33 survived, 4 did not compile.** The 33 survivors: **23 killed by the new tests of this round**, **8 equivalent** (no observable behaviour: reasons in the table), **2 accepted survivors** (I12, W03: the error-path removal of the `.tmp` sibling of the diff report and of the forensic report is not asserted; low). The 4 variants are all killed. Two of the 23 are killed by a source-text tripwire only (U27, U28: see finding F9).
+
+Areas covered (the number of mutants): endpoint parser E01-E30 (30: userinfo, `@` and `#` anywhere, backslash, control character, whitespace, scheme case, other schemes, empty authority, IPv6 brackets and literal, text after `]`, host and label length, `_` and `-`, port bounds, empty ingress, loopback detection by list and by prefix, host case, trailing dot and empty label); OTP O01-O22 (22: source count, stdin one line and the 128-byte bound, file bound, trimming, control and inner whitespace, group and other mode bits, regular-file check, owner check, first line of the file, env versus flag precedence, redacted Debug, both warnings, order of checks, read to end); exec guard G01-G46, GD01-GD12, GC01-GC11 (69: `.`, `..`, relative path, NUL, root, descendant, ancestor, exact-only, empty and path-like bind sources, every wrong type, Type of a mount, the `device` option, typeless mounts, unknown mount types, the six host modes one by one, case and spacing of a mode, `Privileged`, Binds and Mounts ignored, `unconfined`, `label=disable`, `spc_t`, `:` separator, SecurityOpt case and spacing, CapAdd spacing, case and `CAP_` prefix, Devices, the two device-cgroup-rule shapes, non-object HostConfig, each of the 12 denied directories removed from the list, each of the 11 capabilities removed); upgrade U01-U28 (28 + U26b: both halves of the signature policy, expiry digits, `v` prefix, build metadata, pre-release rules, every refusal of the scope, the expiry boundary, missing expiry, scope without a key, the message prefix, field order, delimiter, hex case, `verify_strict` to `verify`, the verify result ignored, the claim never computed); writer, config, policy, integrity, forensic T01-T07, C01-C02, P01-P09, I01-I12, W01-W03 (33: mode before the first byte, leftover mode, truncate, fsync, rename versus copy, write in place, plain `fs::write` in each of the seven writers, `load_active` falling back to defaults, fail-open of the allowlist, uncanonicalisable path, string prefix, nonexistent list entry, `any` to `all`, log once and re-arm, the policy check removed at the watch, at the snapshot and at the diff, skip record not written and not cleared, run continuing after a skip, the sweeper pattern).
+
+What the dev's suite did not catch, now caught (the 23): a backslash, NUL or space in the PATH of an endpoint (E01-E03), a `#` fragment (E09), `?` ending the authority (E10), host and label length (E14, E15), `_` in a host (E16), a long port with leading zeros (E20), the OTP file and stdin bounds (O04, O05), a control character in an OTP (O07), a non-regular OTP file (O12), a file owned by another user (O13), only the first line of the file (O15), `any` versus `all` in the allowlist (P08), no truncate of a leftover temporary file (T04), a repeat of a pre-release counted newer (U13), `verify_strict` replaced by `verify` (U26b), the keyed wiring (U27, U28, tripwire only), the sweeper's `.json.tmp` (W02), a spaced `label=disable` (G36), an `a 1:2 rwm` device rule (G43).
+
+### 3. Exploratory results
+
+**CLI end to end** (the real binary, `join` and `reconnect`, offline; the checks run before any network):
+
+| input | result |
+|---|---|
+| `https://grpc.example.invalid` | accepted, goes on to connect |
+| `http://localhost.evil.com`, `http://127.0.0.1.evil.com`, `http://127.1`, `http://[0:0:0:0:0:0:0:1]:1` | refused as plain http, names `--insecure-http` (the last two are loopback in meaning and refused on the safe side) |
+| `http://[::1]@evil.example`, `http://localhost@evil.example` | refused: user information |
+| `HTTP://LOCALHOST:1` | accepted (loopback) |
+| `http://localhost.`, `http://пример.example`, `http://%6c%6fcalhost`, a 300-character host | refused: not a plain ASCII name |
+| `http://localhost:80%00` | refused: invalid port |
+| leading or trailing space | refused: whitespace |
+| `ftp://localhost`, `localhost:50051`, `xn--e1afmkfd.example` | refused: scheme missing or wrong |
+| `--insecure-http` with `http://enrol.invalid:80` | loud WARN, goes on |
+| no OTP source | `no OTP given: set VEZHA_OTP, or use --otp-stdin or --otp-file <path>` |
+| `--otp-stdin` with `123456\r\n`, with a BOM before the code | accepted (the BOM variant: finding F8) |
+| `--otp-file` 0644 | refused, says mode 0644; 0600 accepted |
+| `--otp-file` with `--otp-stdin` | refused: only one source |
+| `--otp 123456` | deprecation WARN, accepted; the code is in no log line |
+| `reconnect` with an `http://` non-loopback enrolment endpoint | refused |
+
+Cosmetic: the refusals are printed by the `main` return value, so they appear as `Error: "the enrolment endpoint ..."` with Debug quoting.
+
+**Real `HostConfig` JSON** (`docker create` then `docker inspect --format '{{json .HostConfig}}'`: the exact command `container_runs_with_dangerous_privs` runs; fixture `agent/src/terminal/qa8_real_hostconfigs.json`, 25 entries). Real values on this daemon (Docker Desktop 29.9.3, cgroup v2): an ordinary container reports `CgroupnsMode: private`, `NetworkMode: bridge`, `IpcMode: private`, `PidMode: ""`, `Privileged: false`, `CapAdd: null`, `SecurityOpt: null`. `--cgroupns host` reports `host`. `--privileged`, `--pid host` and `--ipc host` also report `SecurityOpt: ["label=disable"]`. `--cap-add SYS_ADMIN` reports `CapAdd: ["CAP_SYS_ADMIN"]`. `--mount type=volume,target=/data2` reports `Mounts: [{Type: volume, Target: /data2}]` (no `Source`). `-v /data` (anonymous) leaves `Binds` empty.
+
+| container | guard |
+|---|---|
+| plain, `--restart unless-stopped`, `--init`, anonymous volume, `-p 8080:80 -P`, named volume `vol:/t:ro` in `Binds`, `--mount type=volume`, memory/cpu limits + read-only + tmpfs + custom network + `--cap-drop ALL --cap-add NET_BIND_SERVICE` + `no-new-privileges` + health check, `--mount type=bind,source=/tmp`, `-v /mnt:/mnt`, `--cgroupns private` (11) | ALLOWED |
+| `--privileged`, `--pid host`, `--ipc host`, `--net host`, `-v /var/run/docker.sock:...`, `--mount type=bind,source=/run/docker.sock`, `-v /etc:/hostetc`, `-v /:/host:ro`, `--cap-add SYS_ADMIN`, `--security-opt seccomp=unconfined`, `--device /dev/null`, `--cgroupns host` (12) | REFUSED, each for its own reason (asserted) |
+| `-v /etc/localtime:/etc/localtime:ro`, `-v /etc/hosts:/etc/hosts:ro` (2) | REFUSED (finding F2) |
+
+**The cgroup v1 concern.** Decided from what could be verified: on THIS daemon (cgroup v2) ordinary containers do NOT report `host`, so the guard does not break `docker exec` here. For a cgroup v1 daemon it could not be run. The Docker CLI reference for `docker run` says an empty `--cgroupns` uses the daemon's `default-cgroupns-mode`; the current `dockerd` reference lists that option's default as `private` without a v1/v2 split. Older engines (as far as I know from the engine's behaviour, not from a page I could fetch) defaulted to `host` on v1 and wrote it into the container's `HostConfig`, which is the case the dev raised. Whether a given v1 host is affected therefore depends on the engine version and the daemon setting: see finding F1.
+
+**TOCTOU of the allowlist.** The policy canonicalises the watch path; the walk then opens the path again. Reproduced (exploratory test, `#[ignore]`): the watch path is a symlink flipped atomically by a second thread between a directory inside the allowed tree and one outside; the outside file reached a snapshot at the THIRD cycle (finding F3).
+
+**Links and modes on the private writer.** A hard link to the target is not written through (the old inode keeps its old content and mode); a symlink at the target name is replaced, not followed; a pre-existing world-readable `agent.toml`, `config.json`, `skipped.json` or snapshot is replaced by a 0600 file; a leftover world-writable `<target>.tmp` is tightened, truncated and renamed. A symlink or a hard link planted at `<target>.tmp` is FOLLOWED (finding F4). A symlink INSIDE a watched tree is recorded as `symlink` and never followed (no outside file in the snapshot). A list entry that does not exist permits nothing; a vanished path is refused, not compared as text.
+
+**Existing flows.** Terminal start and the docker exec path are covered by the dev's tests plus the real-JSON test above; the fixture is the command's own output. Not run: a real `docker exec` through the PTY (no Docker socket was given to the test container), podman (its `HostConfig` is a different producer), Windows, macOS.
+
+### 4. Findings
+
+| # | severity | finding | pinned by |
+|---|---|---|---|
+| F1 | Medium (platform dependent, not reproduced) | The guard refuses `CgroupnsMode: host`. On a cgroup v1 daemon whose engine defaults to a host cgroup namespace, EVERY container reports it, so `docker exec` into any container is refused: a regression of a working feature on RHEL 8, Ubuntu 20.04, Debian 10, Amazon Linux 2 class hosts. A host cgroup namespace alone is not a host shell (using it needs `SYS_ADMIN` or `privileged`, both already refused). Decide: drop `CgroupnsMode` from the list, or refuse it only together with another capability, or detect v1. The dev's operator note says the same and chose not to soften it. | `pinned_finding_cgroup_v1_default_makes_every_container_look_like_cgroupns_host` |
+| F2 | Medium (usability, by the owner's list) | An ordinary container with `-v /etc/localtime:/etc/localtime:ro` or `/etc/hosts` (two of the commonest compose options) is refused: everything under `/etc` is denied and `ro` is ignored; likewise `NetworkMode: host` containers (the real value is `host`). Per the owner's list, not a bug of the batch; recorded so that the decision is made knowingly (narrow the list to `/etc/shadow`, `/etc/ssh`, ... or allow read-only sources). | `pinned_finding_a_read_only_etc_localtime_bind_makes_an_ordinary_container_unreachable` |
+| F3 | Low | The check and the read of the integrity allowlist are not atomic: a path component swapped between `canonicalize` and the walk escapes the list (reproduced in 3 cycles). Needs write access to the parent of the watch path; the attacker learns names, sizes and SHA-256 hashes, not content. `exec_guard.rs` documents its own time of check; `policy.rs` does not. Fix: walk the canonical path that was checked (narrows it) or an opened directory. | `exploratory_the_allowlist_check_and_the_walk_race` (`#[ignore]`) |
+| F4 | Low | `tls::write_atomic` opens `<target>.tmp` with `create` and `truncate` but neither `O_EXCL` nor `O_NOFOLLOW`: a symlink planted there is followed (the victim is overwritten and chmod'ed 0600, and the rename then puts the SYMLINK on the target name); a planted hard link makes the new content readable through the other name. Needs write access to the directory (the credential and store directories are 0700; the reports in the temp directory carry a random UUID in the name, so the name cannot be guessed). Fix: remove the stale temporary file and open it `O_EXCL`. | `pinned_defect_a_symlink_at_the_temporary_name_is_followed`, `pinned_defect_a_hard_link_at_the_temporary_name_shares_the_new_content` |
+| F5 | Low | `policy.rs` says the reason "never contains file content", and the recorded reason does not; the LOG line of a configuration error does: the `toml` parser quotes the offending line of `agent.toml`, which holds `server_id`. | `pinned_defect_the_config_error_log_quotes_the_file` |
+| F6 | Low | Two pre-releases of one core are compared as text: `rc.2` counts as newer than `rc.10` (a downgrade replay between pre-releases) and `rc.10` is not newer than `rc.9`. Release builds have no pre-release part. | `pinned_defect_prereleases_are_compared_as_text` |
+| F7 | Info | The doc of `signed_message` says the version is limited to `[0-9A-Za-z.+-]`; the build metadata after `+` is dropped before any check, so a version can hold a newline or an escape sequence (it reaches the log). The message stays unambiguous (the fixed-shape fields are at the end). | `pinned_note_build_metadata_is_not_validated_and_can_hold_a_newline` |
+| F8 | Low | The OTP charset is "no whitespace, no control character": a BOM (Windows Notepad), a zero-width space and non-ASCII digits are accepted as part of the code; the server then says "invalid OTP" with no hint. Strip the BOM or restrict to ASCII alphanumerics. | `pinned_defect_a_bom_or_a_zero_width_character_is_part_of_the_otp` |
+| F9 | Medium (test coverage, dormant until a key is embedded) | The keyed path of `perform_upgrade_scoped` (the claim before the download, `verify_update_signature` after it, the refusal) cannot be executed by any behavioural test because the key is `const ""`: mutants U27 (verify result ignored) and U28 (claim never computed) survive the whole suite. `verify_strict` was untested too (the dev's note): killed now by a weak-key test. A tripwire test pins the order of the wiring in the source text (weak by nature). Fix: pass the key into `perform_upgrade_scoped` (the download tests already serve a local file) so that a keyed end-to-end test exists before the first key is embedded. | `tripwire_the_keyed_wiring_of_perform_upgrade_scoped`, `a_weak_public_key_with_a_universal_signature_is_refused` |
+| F10 | Info | The deny-list of capabilities is an enumeration: `SYS_TIME`, `SYSLOG`, `AUDIT_CONTROL`, `PERFMON`, `LINUX_IMMUTABLE`, `SYS_RESOURCE`, `CHECKPOINT_RESTORE` act on the host and are allowed (not on the owner's list). The deny-list is case-sensitive by path (right on Linux). | `pinned_finding_host_affecting_capabilities_that_are_not_on_the_list_are_allowed`, `pinned_note_the_deny_list_is_case_sensitive` |
+| F11 | Info | `sweep_diff_jobs` removes the final report of an expired diff job but not its `.tmp` sibling, and nothing sweeps `vezha-integrity-diff-*` files left by a crash (only the forensic sweeper learned `.json.tmp`). The files are 0600; they stay in the temp directory. The error paths' removal of the sibling is untested (I12, W03). | mutants I12, W03 |
+| F12 | Info | Doc and claim precision of the batch: the "percent-encoding refused" of the endpoint parser is effective only in the host and the port (a `%` in the path is accepted: `https://host/a%20b`); "All 47 mutations were killed" is true of the groups, not of the individual faults (33 of 182 survived the dev's suite). | table below |
+
+### 5. Owner notes of the batch, read for honesty
+
+* The three "not done" items the batch states are true, and now closed or classified: the forensic sweeper's `.json.tmp` pattern (test added, mutant W02 killed), `verify_strict` (weak-key test, U26b killed), the keyed wiring (NOT closed: F9). The statement that no real Docker daemon was used is true and is now complemented with real `HostConfig` JSON.
+* The rollout-order owner note (an agent without the key refuses a signed update; a keyed agent refuses an unsigned one) matches the code line for line.
+* The gate numbers (266, 1954 in 30, 27 in 21) reproduce exactly. The 12-run stability claim was not repeated; a 5-run repeat of the final suite was green.
+* The grouped mutation claim (F12) is the one statement that overstates: the groups hid 33 individual survivors, 23 of them real gaps.
+* The Windows ACL paragraph is accurate (no ACL is set; open owner item 10).
+
+### 6. Tests added (all in new files; agent 266 to 301)
+
+`agent/src/qa8_tests.rs` (endpoint matrix of about 90 spellings, OTP edge cases from stdin, environment, flag and file, owner check, writer attacks, 13 tests), `agent/src/terminal/qa8_tests.rs` plus the fixture `agent/src/terminal/qa8_real_hostconfigs.json` (real `HostConfig`, 9 tests), `agent/src/upgrade/tests/qa8.rs` (weak key, strict verification, scope boundaries, version spellings, scope params, tripwire; 8 tests), `agent/src/integrity/fix23_tests/qa8.rs` (allowlist edges, symlink in the tree, store modes, log quoting, the ignored race; 4 tests + 1 ignored), `agent/src/metrics/webstats/qa23_tests/qa8.rs` (the sweeper through a child process with `TMPDIR`; 1 test). Registration lines only in `main.rs`, `terminal/mod.rs` and the three test files `fix23_tests.rs`, `qa23_tests.rs`, `upgrade/tests.rs`. `ci/baselines/test-floor.txt`: `agent 301`.
+
+### 7. Mutant table (one row per mutant)
+
+"dev suite" is the result of the batch's own 266 tests; "after the QA tests" is the result with this round's tests (or the reason for an equivalent mutant).
+
+| id | file | mutation | dev suite (individually) | after the QA tests |
+|---|---|---|---|---|
+| E01 | enrol.rs | no backslash check | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E02 | enrol.rs | control chars not refused | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E03 | enrol.rs | whitespace not refused | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E04 | enrol.rs | scheme case-sensitive | killed by the_endpoint_matrix_without_the_flag | killed |
+| E05 | enrol.rs | https treated as plaintext | killed by both_endpoints_are_checked_and_an_empty_ingress_is_skipped (+3) | killed |
+| E06 | enrol.rs | http treated as secure | killed by a_refusal_does_not_echo_the_endpoint (+5) | killed |
+| E07 | enrol.rs | other schemes accepted as http | killed by the_endpoint_matrix_without_the_flag | killed |
+| E08 | enrol.rs | userinfo @ allowed | killed by the_endpoint_matrix_without_the_flag | killed |
+| E09 | enrol.rs | fragment allowed | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E10 | enrol.rs | ? does not end authority | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E11 | enrol.rs | empty authority check removed | **SURVIVED** | equivalent: an empty authority is refused by the host check that follows |
+| E12 | enrol.rs | IPv6 literal not validated | killed by the_endpoint_matrix_without_the_flag | killed |
+| E13 | enrol.rs | text after ] accepted | killed by the_endpoint_matrix_without_the_flag | killed |
+| E14 | enrol.rs | host length unbounded | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E15 | enrol.rs | label length unbounded | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E16 | enrol.rs | underscore refused | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E17 | enrol.rs | hyphen refused | killed by the_endpoint_matrix_without_the_flag | killed |
+| E18 | enrol.rs | port 0 accepted | killed by the_endpoint_matrix_without_the_flag | killed |
+| E19 | enrol.rs | port 65536 accepted | killed by the_endpoint_matrix_without_the_flag | killed |
+| E20 | enrol.rs | port length unbounded | **SURVIVED** | killed by new test weird_endpoints_land_in_the_class_the_contract_promises |
+| E21 | enrol.rs | empty port accepted | **SURVIVED** | equivalent: an empty port is refused by the numeric parse that follows |
+| E22 | enrol.rs | ::1 not loopback | build error (type), redone as E22b | - |
+| E23 | enrol.rs | 127.0.0.1 not loopback | build error (type), redone as E23b | - |
+| E24 | enrol.rs | loopback by prefix | killed by the_endpoint_matrix_without_the_flag | killed |
+| E25 | enrol.rs | plaintext always allowed | killed by a_refusal_does_not_echo_the_endpoint (+3) | killed |
+| E26 | enrol.rs | ingress never checked | killed by both_endpoints_are_checked_and_an_empty_ingress_is_skipped | killed |
+| E27 | enrol.rs | v6 host not lowercased | **SURVIVED** | equivalent: the loopback names contain no letter whose case matters |
+| E28 | enrol.rs | host case-sensitive | killed by the_endpoint_matrix_without_the_flag | killed |
+| E29 | enrol.rs | empty label (trailing dot, a..b) accepted | killed by the_endpoint_matrix_without_the_flag | killed |
+| E30 | enrol.rs | brackets not parsed | killed by the_endpoint_matrix_without_the_flag | killed |
+| O01 | enrol.rs | 3 sources needed to error | killed by no_source_and_two_sources_are_errors | killed |
+| O02 | enrol.rs | file not counted as a source | killed by no_source_and_two_sources_are_errors | killed |
+| O03 | enrol.rs | stdin truncated to the limit | killed by an_empty_long_or_spaced_otp_is_refused_without_echo | killed |
+| O04 | enrol.rs | file truncated to the limit | **SURVIVED** | killed by new test otp_edge_cases_from_a_file |
+| O05 | enrol.rs | limit off by one | **SURVIVED** | killed by new test otp_edge_cases_from_stdin |
+| O06 | enrol.rs | empty OTP accepted | killed by an_empty_long_or_spaced_otp_is_refused_without_echo (+1) | killed |
+| O07 | enrol.rs | control char in OTP accepted | **SURVIVED** | killed by new test otp_edge_cases_from_stdin |
+| O08 | enrol.rs | inner space in OTP accepted | killed by an_empty_long_or_spaced_otp_is_refused_without_echo | killed |
+| O09 | enrol.rs | no trimming | killed by each_source_gives_the_otp_and_reports_where_it_came_from (+2) | killed |
+| O10 | enrol.rs | group bits allowed | killed by the_otp_file_must_be_private_and_regular | killed |
+| O11 | enrol.rs | other bits allowed | killed by the_otp_file_must_be_private_and_regular | killed |
+| O12 | enrol.rs | non-regular file allowed | **SURVIVED** | killed by new test not_a_regular_file_and_the_symlink_rules |
+| O13 | enrol.rs | owner not checked | **SURVIVED** | killed by new test a_file_owned_by_another_user_is_refused |
+| O14 | enrol.rs | root-owned file refused (stricter) | **SURVIVED** | equivalent: a root-owned 0600 file cannot be opened by a non-root user, so the clause only matters to root, who passes the first clause |
+| O15 | enrol.rs | whole file (not first line) | **SURVIVED** | killed by new test otp_edge_cases_from_a_file |
+| O16 | enrol.rs | empty env gives 'empty' not 'no OTP' | killed by no_source_and_two_sources_are_errors | killed |
+| O17 | enrol.rs | Debug prints the OTP | killed by debug_hides_the_otp_and_the_endpoint_is_checked_before_stdin_is_read | killed |
+| O18 | enrol.rs | no deprecation warning | killed by prepare_warns_about_the_flag_and_about_plaintext_and_never_logs_the_code | killed |
+| O19 | enrol.rs | no insecure warning | killed by prepare_warns_about_the_flag_and_about_plaintext_and_never_logs_the_code | killed |
+| O20 | enrol.rs | OTP resolved before the endpoints are checked | killed by debug_hides_the_otp_and_the_endpoint_is_checked_before_stdin_is_read | killed |
+| O21 | enrol.rs | env beats --otp | killed by each_source_gives_the_otp_and_reports_where_it_came_from | killed |
+| O22 | enrol.rs | stdin read to end | killed by stdin_is_read_one_line_only | killed |
+| G01 | terminal/exec_guard.rs | `.` kept | killed by decorated_denied_sources_stay_denied (+1) | killed |
+| G02 | terminal/exec_guard.rs | .. dropped not resolved | killed by decorated_denied_sources_stay_denied (+1) | killed |
+| G03 | terminal/exec_guard.rs | relative path accepted as absolute | killed by malformed_binds_and_mounts_are_refused | killed |
+| G04 | terminal/exec_guard.rs | NUL allowed | killed by malformed_binds_and_mounts_are_refused | killed |
+| G05 | terminal/exec_guard.rs | root special case removed (ancestor rule covers) | **SURVIVED** | equivalent: the ancestor rule refuses the root as well |
+| G06 | terminal/exec_guard.rs | descendants of a denied dir allowed | killed by decorated_denied_sources_stay_denied (+6) | killed |
+| G07 | terminal/exec_guard.rs | ancestors of a denied dir allowed | killed by decorated_denied_sources_stay_denied (+1) | killed |
+| G08 | terminal/exec_guard.rs | only the exact denied dir refused | killed by decorated_denied_sources_stay_denied (+6) | killed |
+| G09 | terminal/exec_guard.rs | bind with empty source allowed | killed by malformed_binds_and_mounts_are_refused | killed |
+| G10 | terminal/exec_guard.rs | relative path-ish bind source allowed | killed by malformed_binds_and_mounts_are_refused | killed |
+| G11 | terminal/exec_guard.rs | non-list fails open | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G12 | terminal/exec_guard.rs | non-string mount Type judged by Source | killed by malformed_binds_and_mounts_are_refused | killed |
+| G13 | terminal/exec_guard.rs | bind mount w/o Source allowed | killed by malformed_binds_and_mounts_are_refused | killed |
+| G14 | terminal/exec_guard.rs | volume device option ignored | killed by mounts_of_every_type_are_inspected | killed |
+| G15 | terminal/exec_guard.rs | typeless mount not judged | killed by mounts_of_every_type_are_inspected | killed |
+| G16 | terminal/exec_guard.rs | unknown mount type allowed | killed by malformed_binds_and_mounts_are_refused | killed |
+| G17 | terminal/exec_guard.rs | mode HOST allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G18 | terminal/exec_guard.rs | mode ' host' allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G19 | terminal/exec_guard.rs | non-string mode allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G20 | terminal/exec_guard.rs | wrong-typed Privileged allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G21 | terminal/exec_guard.rs | Privileged ignored | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G22 | terminal/exec_guard.rs | PidMode not checked | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G23 | terminal/exec_guard.rs | NetworkMode not checked | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G24 | terminal/exec_guard.rs | IpcMode not checked | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G25 | terminal/exec_guard.rs | UTSMode not checked | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G26 | terminal/exec_guard.rs | UsernsMode not checked | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G27 | terminal/exec_guard.rs | CgroupnsMode not checked | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G28 | terminal/exec_guard.rs | non-string Binds entry allowed | killed by malformed_binds_and_mounts_are_refused | killed |
+| G29 | terminal/exec_guard.rs | Mounts ignored | killed by decorated_denied_sources_stay_denied (+4) | killed |
+| G30 | terminal/exec_guard.rs | Binds ignored | killed by decorated_denied_sources_stay_denied (+5) | killed |
+| G31 | terminal/exec_guard.rs | unconfined ignored | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G32 | terminal/exec_guard.rs | label=disable allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G33 | terminal/exec_guard.rs | spc_t allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G34 | terminal/exec_guard.rs | `:` separator not normalised | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G35 | terminal/exec_guard.rs | SecurityOpt case-sensitive | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G36 | terminal/exec_guard.rs | SecurityOpt not trimmed | **SURVIVED** | killed by new test spaced_security_options_and_all_type_device_rules_are_refused |
+| G37 | terminal/exec_guard.rs | non-string SecurityOpt allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G38 | terminal/exec_guard.rs | non-string CapAdd allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G39 | terminal/exec_guard.rs | CapAdd not trimmed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G40 | terminal/exec_guard.rs | CapAdd case-sensitive | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G41 | terminal/exec_guard.rs | CAP_ prefix not stripped | build error (type), redone as G41b | - |
+| G42 | terminal/exec_guard.rs | Devices allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| G43 | terminal/exec_guard.rs | rule `a` not refused | **SURVIVED** | killed by new test spaced_security_options_and_all_type_device_rules_are_refused |
+| G44 | terminal/exec_guard.rs | rule `*:*` not refused | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G45 | terminal/exec_guard.rs | non-string cgroup rule allowed | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| G46 | terminal/exec_guard.rs | non-object HostConfig not refused | killed by malformed_binds_and_mounts_are_refused | killed |
+| GD01 | terminal/exec_guard.rs | DENIED entry etc removed | killed by decorated_denied_sources_stay_denied (+5) | killed |
+| GD02 | terminal/exec_guard.rs | DENIED entry root removed | killed by decorated_denied_sources_stay_denied (+4) | killed |
+| GD03 | terminal/exec_guard.rs | DENIED entry proc removed | killed by decorated_denied_sources_stay_denied (+2) | killed |
+| GD04 | terminal/exec_guard.rs | DENIED entry sys removed | killed by decorated_denied_sources_stay_denied (+2) | killed |
+| GD05 | terminal/exec_guard.rs | DENIED entry dev removed | killed by decorated_denied_sources_stay_denied (+2) | killed |
+| GD06 | terminal/exec_guard.rs | DENIED entry boot removed | killed by decorated_denied_sources_stay_denied (+2) | killed |
+| GD07 | terminal/exec_guard.rs | DENIED entry run removed | killed by decorated_denied_sources_stay_denied (+2) | killed |
+| GD08 | terminal/exec_guard.rs | DENIED entry var/run removed | killed by decorated_denied_sources_stay_denied (+5) | killed |
+| GD09 | terminal/exec_guard.rs | DENIED entry var/lib/docker removed | killed by decorated_denied_sources_stay_denied (+2) | killed |
+| GD10 | terminal/exec_guard.rs | DENIED entry var/lib/containerd removed | killed by every_spelling_of_a_denied_source_is_refused | killed |
+| GD11 | terminal/exec_guard.rs | DENIED entry var/lib/kubelet removed | killed by every_spelling_of_a_denied_source_is_refused | killed |
+| GD12 | terminal/exec_guard.rs | DENIED entry var/lib/vezha removed | killed by every_spelling_of_a_denied_source_is_refused | killed |
+| GC01 | terminal/exec_guard.rs | cap SYS_ADMIN removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| GC02 | terminal/exec_guard.rs | cap SYS_MODULE removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+2) | killed |
+| GC03 | terminal/exec_guard.rs | cap SYS_PTRACE removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| GC04 | terminal/exec_guard.rs | cap SYS_RAWIO removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| GC05 | terminal/exec_guard.rs | cap NET_ADMIN removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| GC06 | terminal/exec_guard.rs | cap DAC_READ_SEARCH removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| GC07 | terminal/exec_guard.rs | cap SYS_BOOT removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| GC08 | terminal/exec_guard.rs | cap MAC_ADMIN removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| GC09 | terminal/exec_guard.rs | cap MAC_OVERRIDE removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused | killed |
+| GC10 | terminal/exec_guard.rs | cap BPF removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| GC11 | terminal/exec_guard.rs | cap ALL removed from the deny list | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused (+1) | killed |
+| U01 | upgrade.rs | key set + no signature accepted | killed by only_a_newer_in_scope_unexpired_update_signed_over_that_scope_is_accepted (+1) | killed |
+| U02 | upgrade.rs | no key + signature accepted (trap removed) | killed by the_shipped_build_embeds_no_signing_key_so_the_legacy_flow_is_unchanged (+2) | killed |
+| U03 | upgrade.rs | expiry digits-only dropped | killed by the_scope_comes_from_the_command_params_and_a_malformed_value_is_none | killed |
+| U04 | upgrade.rs | v prefix not tolerated | killed by versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release | killed |
+| U05 | upgrade.rs | build metadata not dropped | killed by versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release | killed |
+| U06 | upgrade.rs | empty pre-release accepted | killed by a_version_that_cannot_be_read_is_an_error_never_newer | killed |
+| U07 | upgrade.rs | unbounded version parts | killed by a_version_that_cannot_be_read_is_an_error_never_newer | killed |
+| U08 | upgrade.rs | empty version part accepted | **SURVIVED** | equivalent: an empty version part fails the number parse that follows |
+| U09 | upgrade.rs | 1.2.0 != 1.2 | killed by versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release | killed |
+| U10 | upgrade.rs | repeat release is newer | killed by only_a_newer_in_scope_unexpired_update_signed_over_that_scope_is_accepted (+2) | killed |
+| U11 | upgrade.rs | release not newer than its rc | killed by versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release | killed |
+| U12 | upgrade.rs | rc newer than its release | killed by versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release | killed |
+| U13 | upgrade.rs | same rc newer | **SURVIVED** | killed by new test version_spellings |
+| U14 | upgrade.rs | rc order reversed | killed by versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release | killed |
+| U15 | upgrade.rs | downgrade accepted | killed by only_a_newer_in_scope_unexpired_update_signed_over_that_scope_is_accepted (+2) | killed |
+| U16 | upgrade.rs | OS not compared | killed by only_a_newer_in_scope_unexpired_update_signed_over_that_scope_is_accepted (+1) | killed |
+| U17 | upgrade.rs | arch not compared | killed by the_scope_refuses_a_downgrade_a_repeat_another_platform_and_an_expired_or_missing_expiry | killed |
+| U18 | upgrade.rs | expiry boundary: now accepted | killed by only_a_newer_in_scope_unexpired_update_signed_over_that_scope_is_accepted (+1) | killed |
+| U19 | upgrade.rs | expiry not enforced | killed by only_a_newer_in_scope_unexpired_update_signed_over_that_scope_is_accepted (+1) | killed |
+| U20 | upgrade.rs | missing expiry = never expires | killed by the_scope_refuses_a_downgrade_a_repeat_another_platform_and_an_expired_or_missing_expiry | killed |
+| U21 | upgrade.rs | scope enforced without a key | killed by a_second_upgrade_is_refused_while_one_downloads_and_a_cancelled_one_frees_the_way (+3) | killed |
+| U22 | upgrade.rs | domain prefix changed | killed by the_signed_message_is_the_documented_one | killed |
+| U23 | upgrade.rs | os/arch swapped | killed by the_signed_message_is_the_documented_one | killed |
+| U24 | upgrade.rs | no delimiter between version and os | killed by a_signature_covers_version_os_arch_hash_and_expiry (+1) | killed |
+| U25 | upgrade.rs | hex upper-case | killed by the_signed_message_is_the_documented_one | killed |
+| U26 | upgrade.rs | verify_strict -> verify | build error (type), redone as U26b | - |
+| U27 | upgrade.rs | keyed verify result ignored in perform_upgrade_scoped | **SURVIVED** | killed by new test tripwire_the_keyed_wiring_of_perform_upgrade_scoped |
+| U28 | upgrade.rs | claim_for not called (scope never enforced) | **SURVIVED** | killed by new test tripwire_the_keyed_wiring_of_perform_upgrade_scoped |
+| T01 | tls/mod.rs | tmp created 0644 (then fchmod 0600 before first byte) | **SURVIVED** | equivalent: the temporary file is chmod 0600 before the first byte is written, the open mode only narrows an empty window |
+| T02 | tls/mod.rs | leftover tmp mode not tightened | killed by every_credential_file_is_0600_and_no_temporary_file_stays | killed |
+| T03 | tls/mod.rs | neither mode nor fchmod | killed by agent_toml_is_0600_and_replaces_a_world_readable_one (+11) | killed |
+| T04 | tls/mod.rs | no truncate | **SURVIVED** | killed by new test a_leftover_temporary_file_is_tightened_truncated_and_renamed |
+| T05 | tls/mod.rs | no fsync | **SURVIVED** | equivalent: fsync is not observable without a crash |
+| T06 | tls/mod.rs | copy instead of rename (tmp stays) | killed by agent_toml_is_0600_and_replaces_a_world_readable_one (+2) | killed |
+| T07 | tls/mod.rs | write in place (no tmp) | killed by agent_toml_is_0600_and_replaces_a_world_readable_one (+51) | killed |
+| C01 | config.rs | agent.toml plain write | killed by agent_toml_is_0600_and_replaces_a_world_readable_one (+1) | killed |
+| C02 | config.rs | load_active: broken file = defaults | killed by load_active_follows_the_active_path_and_never_defaults_to_empty (+4) | killed |
+| P01 | integrity/policy.rs | empty list = refuse all | killed by a_config_error_skips_the_scan (+4) | killed |
+| P02 | integrity/policy.rs | config error fails open | killed by a_config_error_refuses_the_creation_of_a_watch (+4) | killed |
+| P03 | integrity/policy.rs | uncanonicalisable path compared lexically | killed by an_empty_list_is_the_open_default_and_a_list_confines_by_component | killed |
+| P04 | integrity/policy.rs | string prefix instead of components | killed by an_empty_list_is_the_open_default_and_a_list_confines_by_component | killed |
+| P05 | integrity/policy.rs | list entry that does not exist permits everything | killed by a_diff_is_refused_when_the_path_is_no_longer_allowed (+5) | killed |
+| P06 | integrity/policy.rs | config error logged every time | killed by a_config_error_is_logged_once | killed |
+| P07 | integrity/policy.rs | success does not re-arm the log | killed by a_config_error_is_logged_once | killed |
+| P08 | integrity/policy.rs | all entries required instead of any | **SURVIVED** | killed by new test a_list_entry_that_does_not_exist_permits_nothing |
+| P09 | integrity/policy.rs | load error = empty list | killed by a_config_error_refuses_the_creation_of_a_watch (+3) | killed |
+| I01 | integrity.rs | no policy check at snapshot | killed by a_config_error_skips_the_scan (+2) | killed |
+| I02 | integrity.rs | no policy check at diff | killed by a_diff_is_refused_when_the_path_is_no_longer_allowed | killed |
+| I03 | integrity.rs | no policy check at watch set | killed by a_config_error_refuses_the_creation_of_a_watch (+1) | killed |
+| I04 | integrity.rs | skip record never cleared | killed by a_path_that_stopped_being_allowed_is_skipped_with_a_recorded_reason | killed |
+| I05 | integrity.rs | skip not recorded at snapshot | killed by a_config_error_skips_the_scan (+2) | killed |
+| I06 | integrity.rs | diff of a store without a watch config proceeds | killed by a_diff_of_a_store_without_a_watch_config_is_not_found | killed |
+| I07 | integrity.rs | run_cycle continues after the skip | killed by a_config_error_skips_the_scan (+2) | killed |
+| I08 | integrity.rs | snapshot plain write | killed by the_store_files_are_private (+1) | killed |
+| I09 | integrity.rs | diff report plain write | killed by the_diff_report_is_private_from_the_first_byte (+1) | killed |
+| I10 | integrity.rs | watch config plain write | killed by the_store_files_are_private (+1) | killed |
+| I11 | integrity.rs | skipped.json plain write | killed by the_store_files_are_private | killed |
+| W01 | metrics/webstats.rs | forensic report plain write | killed by the_forensic_report_is_private_from_the_first_byte (+1) | killed |
+| W02 | metrics/webstats.rs | sweeper skips .json.tmp | **SURVIVED** | killed by new test the_sweeper_removes_a_stale_json_tmp_and_only_what_it_names |
+| W03 | metrics/webstats.rs | forensic error path leaves the tmp sibling | **SURVIVED** | SURVIVOR (accepted, low): same for the forensic scan |
+| I12 | integrity.rs | diff error path leaves the tmp sibling | **SURVIVED** | SURVIVOR (accepted, low): no test makes the diff write fail and then looks for the .tmp sibling |
+| E22b | enrol.rs | ::1 not loopback | (variant of the build-error mutant, run with the QA tests) | killed by the_endpoint_matrix_without_the_flag |
+| E23b | enrol.rs | 127.0.0.1 not loopback | (variant of the build-error mutant, run with the QA tests) | killed by the_endpoint_matrix_without_the_flag |
+| U26b | upgrade.rs | verify_strict -> verify | (variant of the build-error mutant, run with the QA tests) | killed by a_weak_public_key_with_a_universal_signature_is_refused |
+| G41b | terminal/exec_guard.rs | CAP_ prefix not stripped | (variant of the build-error mutant, run with the QA tests) | killed by disabled_security_options_dangerous_caps_devices_and_modes_are_refused |
+
+
+### 8. Cleanup
+
+The test container (`q8ag`, started with `--rm`) was stopped and is gone. The 25 throw-away `alpine:3` containers used for `docker inspect` were never started and were deleted with the plain container-remove command and its volumes flag (their anonymous volumes with them; no named volume was created, no image was pulled). `cargo clean` of `/target/q8ag` removed 53501 files, 27.9 GiB (the sub-targets of the nine mutation and test workers were inside it); the source copies and logs lived in the container and went with it. The temporary files of this round in the session scratchpad (harness, fixtures captured from `docker inspect`, CLI script, table) were deleted. Disk: 922 GB free on `/target`, far above the 30 GB stop line. Left alone: the targets, containers and volumes of other batches (`r5base-src`, `r6final`, `r8*`, `q23-nm`, the e2e and `-pg` containers). Hook blocks met on the way: a recursive delete of a work copy (not needed, the copy lived in the container) and wildcard deletes of the captured fixtures (done with explicit file names). No leftover.
