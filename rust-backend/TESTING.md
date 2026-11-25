@@ -18218,3 +18218,33 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-26 R4v
+
+Windows RDP viewer hardening (frontend only). Files: `frontend/src/app/features/vnc/vnc.component.ts` and `.html`, the new spec `vnc.rdp.spec.ts` (23 tests), and five keys under `vnc.` in `frontend/public/assets/i18n/en.json` and `uk.json`.
+
+| Gap | Behaviour now | Spec group |
+|---|---|---|
+| G4 legacy agent (raw 0xFF JPEG, `rdp_login` ignored) | A 0xFF first byte on a Windows server shows the "agent too old" alert (`role="alert"`, run `vezha-agent install`) and is not drawn; an established bridge session is never disturbed by one | `legacy agent (G4)` |
+| login handshake timeout | After `rdp_login` the agent must answer with any status frame within `RDP_LOGIN_ACK_TIMEOUT_MS` (15 s) or the viewer shows "no answer, may be too old or offline" (`rdpProblem = no_ack`) and the form returns for a retry; acknowledged but no desktop within `RDP_CONNECT_TIMEOUT_MS` (45 s, above the agent's own 30 s) is a distinct `timeout`; `rdp_connected`, `rdp_error`, a reconnect and destroy cancel the deadlines | `login handshake` |
+| agent error text | `rdp_error` `code` and `message` are accepted only as strings, control characters are dropped, 300 character cap, shown by text interpolation with `role="alert"`; the hostile spec proves no element is created. `escapeHtml` is deliberately NOT applied (there is no HTML sink here and it would print a literal `&lt;`; the `xss-sinks` scan keeps `innerHTML` out of the SPA) | `agent errors are shown as text` |
+| password retention | The password is read once in `onLoginSubmit`; the signal and the input element are cleared at once and no field keeps it. BEHAVIOUR CHANGE: a WebSocket reconnect no longer re-logs in automatically (that needed the password in memory); the form returns with the user name filled in and a "sign in again" hint | `the password is not kept` |
+| keepalive and reconnect banner | Unchanged (`clientKeepaliveMs`, stale threshold 120 s for Windows, restart banner); the two existing specs still pass | `keepalive and reconnect banner are unchanged` |
+
+Note for R3 (Playwright windows-viewer spec): the planned "reconnect re-login" scenario must now expect the login form with a pre-filled user name and NO second `rdp_login` frame.
+
+Gate (node:24, source copied to a tmpfs, `npm ci` there, nothing left on the host): `npm run test:ci` 85 files / 1210 tests (baseline 84 / 1187 plus the new spec's 1 file / 23 tests; best full run 1209 passed, 1 unrelated 5 s timeout, never a vnc test; the vnc, admin-servers and xss-sinks files together 5 files / 64 tests green); `ng build --configuration production` green (existing CommonJS warnings only). On this host, with several agents' containers running, the 5 s per-test timeouts of unrelated specs (admin-servers, xss-sinks, server-list, historical-view) fail 1 to 6 tests per run, a different set each time and green when those files run alone: re-run when the host is quiet.
+
+Planted failures (each mutation applied to the component or template, the vnc specs run, restored, `cmp` identical):
+
+| Mutation | Red tests |
+|---|---|
+| `LEGACY_JPEG_BYTE` 0xff to 0xfe | 2 |
+| ack timeout set to 2e9 ms | 2 |
+| a status frame no longer cancels the ack timer | 2 |
+| error rendered with `[innerHTML]` | 1 (hostile text) |
+| password signal not cleared at submit | 3 |
+| password copied to a private field | 2 |
+| `console.log` of the password | 1 |
+| `clientKeepaliveMs: 0` | 2 (one is the existing keepalive spec) |
+| reconnect leaves the state `connecting` | 1 |
