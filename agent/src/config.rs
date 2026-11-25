@@ -78,6 +78,12 @@ fn default_topn() -> usize {
     50
 }
 
+/// The configuration path of this process, set by `run` (see [`AgentConfig::set_active_path`]).
+fn active_path_slot() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static SLOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    &SLOT
+}
+
 #[cfg(unix)]
 fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
@@ -88,6 +94,27 @@ impl AgentConfig {
         let content = std::fs::read_to_string(path)?;
         let config: AgentConfig = toml::from_str(&content)?;
         Ok(config)
+    }
+
+    /// Load the configuration file this agent process runs with: the path given to
+    /// [`AgentConfig::set_active_path`] (`run --config <path>`), else the platform default. For
+    /// policy that must follow the file the agent was really started with (the integrity
+    /// allowlist, VEZHA-23 item 4), unlike [`AgentConfig::load_default`], which always reads the
+    /// default path. A missing or unparseable file is an error here, never "no policy".
+    pub fn load_active() -> Result<Self, Box<dyn std::error::Error>> {
+        let path = active_path_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| Self::config_dir().join("agent.toml"));
+        let content = std::fs::read_to_string(&path)?;
+        let config: AgentConfig = toml::from_str(&content)?;
+        Ok(config)
+    }
+
+    /// Records the configuration path of this process (`None` = the platform default again).
+    pub fn set_active_path(path: Option<PathBuf>) {
+        *active_path_slot().lock().unwrap_or_else(|e| e.into_inner()) = path;
     }
 
     /// Load from the platform-default config path. Used by code that
@@ -128,16 +155,18 @@ impl AgentConfig {
             let _ = std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700));
         }
         let path = config_dir.join("agent.toml");
-        let content = toml::to_string_pretty(self)?;
-        std::fs::write(&path, content)?;
-        // Config holds server_id (long-lived agent identity bearer for
-        // the gRPC stream session). 0600 keeps it root-only.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        self.save_to(&path)?;
         tracing::info!("Config saved to {:?}", path);
+        Ok(())
+    }
+
+    /// Writes this config to `path` through [`crate::tls::write_atomic`]: a private temporary
+    /// file (mode 0600 on Unix from its first byte, never create-then-chmod), flushed, renamed
+    /// over `path`. The config holds the server id (the identity of the gRPC stream session) and
+    /// the integrity allowlist. Windows: the ACL the file inherits; none is set here.
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let content = toml::to_string_pretty(self)?;
+        crate::tls::write_atomic(path, content.as_bytes())?;
         Ok(())
     }
 
@@ -223,5 +252,83 @@ impl AgentConfig {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("Vezha")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> AgentConfig {
+        let mut cfg = AgentConfig::new_for_join("https://enrol.test");
+        cfg.server_id = "srv-1".to_string();
+        cfg.integrity_allowed_paths = vec!["/var/www".to_string()];
+        cfg
+    }
+
+    /// `save_to` round-trips and the file is 0600 (VEZHA-23 item 1), also when it replaces a file
+    /// that was world-readable. Planted failure: `std::fs::write` instead of the private writer
+    /// leaves the old 0644 mode: red.
+    #[cfg(unix)]
+    #[test]
+    fn agent_toml_is_0600_and_replaces_a_world_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        sample().save_to(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let back = AgentConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(back.server_id, "srv-1");
+        assert_eq!(back.integrity_allowed_paths, vec!["/var/www".to_string()]);
+        // no temporary file stays
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+    }
+
+    /// F10 / item 1: `agent.toml` (the server id, the allowlist) is private BEFORE its first byte
+    /// is written: the child writes under `RLIMIT_FSIZE` = 0 (see `integrity/qa23_tests.rs`), the
+    /// write fails and what is left must be 0600. Planted failure: `fs::write` + chmod: 0644, red.
+    #[cfg(unix)]
+    #[test]
+    fn agent_toml_is_private_from_the_first_byte() {
+        use crate::integrity::qa23_tests::{run_in_child, CHILD_DIR_ENV};
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let path = std::path::Path::new(&dir).join("agent.toml");
+            let err = sample().save_to(&path).expect_err("the write must fail");
+            assert!(!err.to_string().is_empty());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        run_in_child("config::tests::agent_toml_is_private_from_the_first_byte", dir.path());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert!(!left.is_empty(), "the experiment did not observe the file");
+        for e in left {
+            let mode = std::fs::metadata(e.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", e.path().display());
+        }
+        assert!(!dir.path().join("agent.toml").exists());
+    }
+
+    /// The active path: `load_active` follows `set_active_path` and a missing or broken file is an
+    /// error, never an empty configuration.
+    #[test]
+    fn load_active_follows_the_active_path_and_never_defaults_to_empty() {
+        let _serial = crate::integrity::test_root::TestRoot::new(); // owns the process-wide slot
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.toml");
+        AgentConfig::set_active_path(Some(path.clone()));
+        assert!(AgentConfig::load_active().is_err(), "missing file");
+        std::fs::write(&path, "not toml at all = = =").unwrap();
+        assert!(AgentConfig::load_active().is_err(), "broken file");
+        sample().save_to(&path).unwrap();
+        assert_eq!(AgentConfig::load_active().unwrap().server_id, "srv-1");
     }
 }

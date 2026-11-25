@@ -18,15 +18,27 @@ pub struct CertMeta {
     pub serial: String,
 }
 
-/// Writes `bytes` to `path` so that a crash leaves either the old file or the new one, never a
-/// torn one: a private temporary file beside it (mode 0600 on Unix from the start, so the
-/// content is never readable by others), flushed to disk, then renamed over `path` (VEZHA-181;
-/// the pattern of `integrity::write_atomic`, which writes the ".tmp" beside it too). A temporary
-/// file a crash left behind is overwritten by the next write and read by nobody.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// The temporary file [`write_atomic`] writes beside `path`: `<file name>.tmp`. A caller that
+/// gives up on a failed write removes it with this name (the writer leaves it, private, so that a
+/// failure is inspectable).
+pub(crate) fn temp_sibling(path: &Path) -> std::path::PathBuf {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
+    path.with_file_name(tmp_name)
+}
+
+/// Writes `bytes` to `path` so that a crash leaves either the old file or the new one, never a
+/// torn one: a private temporary file beside it (mode 0600 on Unix from the start, so the
+/// content is never readable by others), flushed to disk, then renamed over `path` (VEZHA-181).
+/// A temporary file a crash left behind is overwritten by the next write and read by nobody.
+///
+/// This is the ONE writer of every private file of the agent (VEZHA-23 fix batch, items H and
+/// F10): the credential files, `agent.toml`, the integrity store (watch configs and snapshots) and
+/// the temporary reports of the integrity diff and the web forensic scan. Windows: the file gets
+/// the ACL it inherits from its directory; the writer sets none (an owner item, see TESTING.md
+/// `## VEZHA-23 fix batch (agent)`).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_sibling(path);
     {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);

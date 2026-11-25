@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1301,7 +1301,10 @@ pub fn cleanup_stale_forensic_files() {
             Ok(n) => n,
             Err(_) => continue,
         };
-        if !name.starts_with("vezha-forensic-") || !name.ends_with(".json") {
+        // the report, and the `.json.tmp` a crash during its write left (private, but 6 h is enough)
+        if !name.starts_with("vezha-forensic-")
+            || !(name.ends_with(".json") || name.ends_with(".json.tmp"))
+        {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -1360,8 +1363,9 @@ pub fn start_forensic_scan(days: u32) -> serde_json::Value {
             Err(e) => {
                 let mut guard = job.state.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = ForensicState::Error { message: e };
-                // Best-effort cleanup on error
+                // Best-effort cleanup on error (and of what a failed write left, which is private)
                 let _ = std::fs::remove_file(&job.temp_path);
+                let _ = std::fs::remove_file(crate::tls::temp_sibling(&job.temp_path));
             }
         }
     });
@@ -1673,19 +1677,12 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
 fn write_report(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
     let bytes = serde_json::to_vec(json)
         .map_err(|e| format!("serialise report: {e}"))?;
-    let mut f = File::create(path)
-        .map_err(|e| format!("create temp file {}: {e}", path.display()))?;
-    f.write_all(&bytes)
+    // TASK-040-H / VEZHA-23 item 1 — forensic reports contain raw web-log lines (request paths,
+    // IPs, user-agents) and are written to the shared temp dir. They go through the agent's one
+    // private-file writer, which creates the file 0600 BEFORE the first byte is written (it used
+    // to be `File::create`, write, then chmod: world-readable for the whole write).
+    crate::tls::write_atomic(path, &bytes)
         .map_err(|e| format!("write report: {e}"))?;
-    f.sync_all().ok();
-    // TASK-040-H — forensic reports contain raw web-log lines (request
-    // paths, IPs, user-agents). Written to /tmp which is world-readable
-    // by default; restrict to owner before any local user can read.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
     Ok(bytes.len() as u64)
 }
 

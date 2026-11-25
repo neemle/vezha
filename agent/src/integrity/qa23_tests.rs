@@ -108,13 +108,37 @@ mod unix {
         );
     }
 
-    /// TASK-040-H, integrity diff report (`write_json`): STILL VULNERABLE (VEZHA-23). The file is
-    /// created with the default mode (0644 under umask 022) and only chmodded to 0600 AFTER the
-    /// content is written, so for the whole write it is readable by every local user. This test
-    /// PINS THE DEFECT (it passes today): when the writer is fixed (create with `mode(0o600)`),
-    /// the assertion fails: flip it to `mode == 0o600` and drop the "pinned_defect" prefix.
+    /// The files a failed write left in `dir`: the experiment ran (there IS a leftover, so the
+    /// assertion below is not vacuous), and every one of them is private (0600, no group or
+    /// other bit), and the target itself was never created torn.
+    fn assert_the_failed_write_left_only_private_files(dir: &Path, target_name: &str) {
+        let left: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+        assert!(
+            !left.is_empty(),
+            "the child left nothing behind: the experiment did not observe the file"
+        );
+        for entry in left {
+            assert_eq!(
+                mode_of(&entry.path()),
+                0o600,
+                "{} existed with a mode other than 0600 at the failed write (readable before any chmod)",
+                entry.path().display()
+            );
+        }
+        assert!(
+            !dir.join(target_name).exists(),
+            "the target is never created torn"
+        );
+    }
+
+    /// TASK-040-H, integrity diff report (`write_json`), FIXED (VEZHA-23 fix batch, item 1). It
+    /// used to be `pinned_defect_the_diff_report_is_world_readable_while_it_is_written`: the file
+    /// was created with the default mode (0644 under umask 022) and chmodded 0600 only AFTER the
+    /// content was written. Flipped: the report is written through the agent's private-file writer
+    /// (`tls::write_atomic`), so what the failed write (EFBIG at the first `write_all`) leaves is
+    /// 0600. Planted failure: `File::create` + write + chmod in `write_json`: 0644 leftover, red.
     #[test]
-    fn pinned_defect_the_diff_report_is_world_readable_while_it_is_written() {
+    fn the_diff_report_is_private_from_the_first_byte() {
         if let Some(dir) = std::env::var_os(CHILD_DIR_ENV) {
             let path = Path::new(&dir).join("vezha-integrity-diff-x.json");
             let json = serde_json::json!({ "changed": ["/etc/shadow"], "sha256": "ab" });
@@ -124,26 +148,21 @@ mod unix {
         }
         let dir = tempfile::tempdir().unwrap();
         run_in_child(
-            "integrity::qa23_tests::unix::pinned_defect_the_diff_report_is_world_readable_while_it_is_written",
+            "integrity::qa23_tests::unix::the_diff_report_is_private_from_the_first_byte",
             dir.path(),
         );
-        let path = dir.path().join("vezha-integrity-diff-x.json");
-        assert_eq!(
-            mode_of(&path) & 0o044,
-            0o044,
-            "DEFECT H: the file existed with group and other read permission before the chmod"
-        );
+        assert_the_failed_write_left_only_private_files(dir.path(), "vezha-integrity-diff-x.json");
     }
 
-    /// F10 (VEZHA-23 fix batch; LOW, the same class as H): the integrity store's own writer
-    /// (`write_atomic`: watch configs and snapshots) creates its temporary file with the default
-    /// mode and never chmods it at all; only the 0700 directory above it protects the file. PINS
-    /// THE DEFECT (passes today): when the writer creates the file 0600, the assertion fails: flip
-    /// it to `== 0o600` and drop the "pinned_defect" prefix. (`config.rs::save_default` has the
-    /// create-then-chmod pattern too, but its directory is a machine path, so it has no test: see
-    /// TESTING.md `## VEZHA-23 owner decisions`, item 5.)
+    /// F10 (LOW, the same class as H), FIXED (VEZHA-23 fix batch, item 1). It used to be
+    /// `pinned_defect_the_integrity_store_writer_creates_files_with_the_default_mode`: the integrity
+    /// store's own writer (`write_atomic`: watch configs) created its temporary file with the
+    /// default mode and never chmodded it. Flipped: it is the agent's private-file writer now, the
+    /// temporary file is 0600 from its first byte. Planted failure: `File::create` in
+    /// `integrity::write_atomic`: 0644 leftover, red. (`config.rs::save_default` is covered by
+    /// `config::tests::agent_toml_is_private_from_the_first_byte`.)
     #[test]
-    fn pinned_defect_the_integrity_store_writer_creates_files_with_the_default_mode() {
+    fn the_integrity_store_writer_is_private_from_the_first_byte() {
         if let Some(dir) = std::env::var_os(CHILD_DIR_ENV) {
             let path = Path::new(&dir).join("watch.json");
             let err = super::super::write_atomic(&path, b"{\"id\":\"x\"}")
@@ -153,15 +172,42 @@ mod unix {
         }
         let dir = tempfile::tempdir().unwrap();
         run_in_child(
-            "integrity::qa23_tests::unix::pinned_defect_the_integrity_store_writer_creates_files_with_the_default_mode",
+            "integrity::qa23_tests::unix::the_integrity_store_writer_is_private_from_the_first_byte",
             dir.path(),
         );
-        let tmp = dir.path().join("watch.tmp");
-        assert_eq!(
-            mode_of(&tmp) & 0o044,
-            0o044,
-            "DEFECT F10: the temporary file existed with group and other read permission"
+        assert_the_failed_write_left_only_private_files(dir.path(), "watch.json");
+    }
+
+    /// The snapshot writer is private from the first byte too (item 1: the snapshot temporary
+    /// file was `File::create` with the default mode). The child writes a snapshot of a small tree
+    /// under `RLIMIT_FSIZE` = 0: the write fails and the leftover must be 0600. Planted failure:
+    /// `File::create` for the snapshot temporary file in `write_snapshot`: red.
+    #[test]
+    fn a_snapshot_is_private_from_the_first_byte() {
+        if let Some(dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let dir = Path::new(&dir);
+            let src = dir.join("src");
+            // the tree to hash lives in a sub directory, the output in `out` (which the parent checks)
+            std::fs::create_dir_all(&src).unwrap();
+            // (creating a file is allowed under RLIMIT_FSIZE=0; writing a byte is not)
+            std::fs::File::create(src.join("empty")).unwrap();
+            let filter = super::super::WatchConfig::build_filter(
+                &super::super::default_includes(),
+                &[],
+            )
+            .unwrap();
+            let out = dir.join("out").join("baseline.tsv.gz");
+            let err = super::super::write_snapshot(&src, &out, &filter)
+                .expect_err("the write must fail under RLIMIT_FSIZE=0");
+            assert!(err.starts_with("write snapshot:"), "{err}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        run_in_child(
+            "integrity::qa23_tests::unix::a_snapshot_is_private_from_the_first_byte",
+            dir.path(),
         );
+        assert_the_failed_write_left_only_private_files(&dir.path().join("out"), "baseline.tsv.gz");
     }
 
     /// The end state the review promised does hold: after a successful write the report is 0600.

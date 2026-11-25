@@ -12,12 +12,14 @@ mod unix {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
-    /// STILL VULNERABLE (VEZHA-23, finding H): `write_report` creates the file with the default mode
-    /// (0644 under umask 022), writes the raw web-log lines (client IPs, URLs, user agents), and
-    /// only then chmods 0600. PINS THE DEFECT (passes today): when the writer is fixed, flip the
-    /// assertion to `0o600` and drop the "pinned_defect" prefix.
+    /// FIXED (VEZHA-23 fix batch, item 1; finding H). It used to be
+    /// `pinned_defect_the_forensic_report_is_world_readable_while_it_is_written`: `write_report`
+    /// created the file with the default mode (0644 under umask 022), wrote the raw web-log lines
+    /// (client IPs, URLs, user agents) and only then chmodded 0600. Flipped: the report goes
+    /// through the agent's private-file writer, so what the failed write leaves is 0600. Planted
+    /// failure: `File::create` + write + chmod in `write_report`: 0644 leftover, red.
     #[test]
-    fn pinned_defect_the_forensic_report_is_world_readable_while_it_is_written() {
+    fn the_forensic_report_is_private_from_the_first_byte() {
         if let Some(dir) = std::env::var_os(CHILD_DIR_ENV) {
             let path = Path::new(&dir).join("vezha-forensic-x.json");
             let json = serde_json::json!({ "ips": ["203.0.113.9"], "reports": [] });
@@ -27,14 +29,22 @@ mod unix {
         }
         let dir = tempfile::tempdir().unwrap();
         run_in_child(
-            "metrics::webstats::qa23_tests::unix::pinned_defect_the_forensic_report_is_world_readable_while_it_is_written",
+            "metrics::webstats::qa23_tests::unix::the_forensic_report_is_private_from_the_first_byte",
             dir.path(),
         );
-        let path = dir.path().join("vezha-forensic-x.json");
-        assert_eq!(
-            mode_of(&path) & 0o044,
-            0o044,
-            "DEFECT H: the file existed with group and other read permission before the chmod"
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert!(!left.is_empty(), "the experiment did not observe the file");
+        for entry in left {
+            assert_eq!(
+                mode_of(&entry.path()),
+                0o600,
+                "{} existed with a mode other than 0600 at the failed write",
+                entry.path().display()
+            );
+        }
+        assert!(
+            !dir.path().join("vezha-forensic-x.json").exists(),
+            "the report is never created torn"
         );
     }
 
