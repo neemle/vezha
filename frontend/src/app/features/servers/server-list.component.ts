@@ -22,9 +22,8 @@ import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
-import { getApiErrorMessage } from '../../core/utils/type-guards';
 import { grpcEndpoint } from '../../core/utils/grpc-endpoint';
-import { escapeHtml } from '../../core/utils/escape-html';
+import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
 import {
   isGrantHolderAnswer,
   MyRole,
@@ -197,7 +196,7 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to toggle pause'));
+          this.message.error(escapedApiError(err.error, 'Failed to toggle pause'));
         }
       },
     });
@@ -228,7 +227,7 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
           },
           error: (err: unknown) => {
             if (err instanceof HttpErrorResponse) {
-              this.message.error(getApiErrorMessage(err.error, 'Failed to start upgrade'));
+              this.message.error(escapedApiError(err.error, 'Failed to start upgrade'));
             }
           },
         });
@@ -254,7 +253,7 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to generate OTP'));
+          this.message.error(escapedApiError(err.error, 'Failed to generate OTP'));
         }
       },
     });
@@ -267,7 +266,7 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to generate reconnect OTP'));
+          this.message.error(escapedApiError(err.error, 'Failed to generate reconnect OTP'));
         }
       },
     });
@@ -295,7 +294,7 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to delete server'));
+          this.message.error(escapedApiError(err.error, 'Failed to delete server'));
         }
       },
     });

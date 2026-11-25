@@ -15,7 +15,10 @@ class FakeEventSource {
   onerror: (() => void) | null = null;
   closed = false;
 
-  constructor(readonly url: string) {
+  constructor(
+    readonly url: string,
+    readonly init?: { withCredentials?: boolean },
+  ) {
     FakeEventSource.instances.push(this);
   }
 
@@ -64,6 +67,8 @@ describe('HistoricalViewComponent: a stream that ends without its done event', (
   beforeEach(async () => {
     FakeEventSource.instances = [];
     vi.stubGlobal('EventSource', FakeEventSource);
+    // a stream that fails before any data asks the server's detail route why (access-probe): 500, no verdict
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 500 })));
 
     await TestBed.configureTestingModule({
       imports: [HistoricalViewComponent, TranslateModule.forRoot()],
@@ -76,7 +81,11 @@ describe('HistoricalViewComponent: a stream that ends without its done event', (
         },
         // No cluster answer: no chart group is active, so no canvas is needed.
         { provide: ClusterService, useValue: { getById: () => NEVER } },
-        { provide: AuthService, useValue: { getAccessToken: () => 'token' } },
+        // The session is the cookie: the view reads no token (F-H1), it only refreshes on a 401.
+        {
+          provide: AuthService,
+          useValue: { refreshSession: vi.fn().mockResolvedValue('denied'), login: vi.fn() },
+        },
       ],
     }).compileComponents();
 
@@ -109,6 +118,13 @@ describe('HistoricalViewComponent: a stream that ends without its done event', (
     // the page stays: the controls are still there and the view is not replaced by an error
     expect(text()).not.toContain('Failed to load historical metrics.');
     expect(fixture.nativeElement.querySelector('.charts-grid')).not.toBeNull();
+  });
+
+  it('opens the stream with the session cookie and no token in the URL (F-H1)', () => {
+    component.loadData();
+    expect(source().init?.withCredentials).toBe(true);
+    expect(source().url).not.toMatch(/token/i);
+    expect(source().url).toContain('/api/clusters/c1/servers/s1/historical-metrics-stream?');
   });
 
   it('closes the stream and does not open another one', () => {

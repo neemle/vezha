@@ -22,8 +22,6 @@ describe('AppComponent', () => {
       silentRefresh: vi.fn().mockResolvedValue(false),
       handleCallback: vi.fn().mockResolvedValue(false),
       loadOidcConfig: vi.fn().mockResolvedValue({ issuerUrl: 'https://kk.test/realms/vezha', clientId: 'vezha-app' }),
-      getAccessToken: vi.fn(),
-      getRefreshToken: vi.fn(),
       currentUser,
       isAuthenticated,
       isPlatformAdmin,

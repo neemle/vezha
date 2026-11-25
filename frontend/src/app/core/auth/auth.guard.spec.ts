@@ -8,15 +8,16 @@ import { AuthService } from './auth.service';
 describe('authGuard', () => {
   let authServiceSpy: {
     isAuthenticated: ReturnType<typeof vi.fn>;
-    getRefreshToken: ReturnType<typeof vi.fn>;
     silentRefresh: ReturnType<typeof vi.fn>;
     login: ReturnType<typeof vi.fn>;
   };
 
+  const run = () => TestBed.runInInjectionContext(() => authGuard({} as never, {} as never));
+
   beforeEach(() => {
+    localStorage.clear();
     authServiceSpy = {
       isAuthenticated: vi.fn(),
-      getRefreshToken: vi.fn().mockReturnValue(null),
       silentRefresh: vi.fn().mockResolvedValue(false),
       login: vi.fn().mockResolvedValue(undefined),
     };
@@ -31,42 +32,64 @@ describe('authGuard', () => {
     });
   });
 
-  it('should return true when user is authenticated', async () => {
+  afterEach(() => localStorage.clear());
+
+  it('should return true when user is authenticated, without a refresh', async () => {
     authServiceSpy.isAuthenticated.mockReturnValue(true);
 
-    const result = await TestBed.runInInjectionContext(() => authGuard({} as never, {} as never));
-    expect(result).toBe(true);
+    expect(await run()).toBe(true);
+    expect(authServiceSpy.silentRefresh).not.toHaveBeenCalled();
   });
 
   it('should try silentRefresh and return true when refresh succeeds', async () => {
     authServiceSpy.isAuthenticated.mockReturnValue(false);
-    authServiceSpy.getRefreshToken.mockReturnValue('some-refresh-token');
     authServiceSpy.silentRefresh.mockResolvedValue(true);
 
-    const result = await TestBed.runInInjectionContext(() => authGuard({} as never, {} as never));
-    expect(result).toBe(true);
+    expect(await run()).toBe(true);
     expect(authServiceSpy.silentRefresh).toHaveBeenCalled();
     expect(authServiceSpy.login).not.toHaveBeenCalled();
   });
 
   it('should call login and return false when silentRefresh fails', async () => {
     authServiceSpy.isAuthenticated.mockReturnValue(false);
-    authServiceSpy.getRefreshToken.mockReturnValue('some-refresh-token');
     authServiceSpy.silentRefresh.mockResolvedValue(false);
 
-    const result = await TestBed.runInInjectionContext(() => authGuard({} as never, {} as never));
-    expect(result).toBe(false);
+    expect(await run()).toBe(false);
     expect(authServiceSpy.silentRefresh).toHaveBeenCalled();
     expect(authServiceSpy.login).toHaveBeenCalled();
   });
 
-  it('should call login and return false when no refresh token exists', async () => {
+  // VEZHA-23 F-H2 (flipped): before, a session without a client-side refresh token went straight to
+  // login() (a Keycloak bounce) and silentRefresh was never tried. The refresh token is an HttpOnly
+  // cookie JS cannot see, so the guard always asks the cookie flow once.
+  // Planted failure: put `if (authService.getRefreshToken())` (or any localStorage read) back.
+  it('tries the cookie refresh even with nothing in localStorage (a cookie-only session)', async () => {
+    localStorage.clear();
     authServiceSpy.isAuthenticated.mockReturnValue(false);
-    authServiceSpy.getRefreshToken.mockReturnValue(null);
+    authServiceSpy.silentRefresh.mockResolvedValue(true);
 
-    const result = await TestBed.runInInjectionContext(() => authGuard({} as never, {} as never));
-    expect(result).toBe(false);
-    expect(authServiceSpy.silentRefresh).not.toHaveBeenCalled();
-    expect(authServiceSpy.login).toHaveBeenCalled();
+    expect(await run()).toBe(true);
+    expect(authServiceSpy.silentRefresh).toHaveBeenCalledTimes(1);
+    expect(authServiceSpy.login).not.toHaveBeenCalled();
+  });
+
+  it('does not depend on a leftover refresh token in localStorage', async () => {
+    // a leftover (purged at startup by the real service) neither enables nor disables the refresh
+    localStorage.setItem('vezha_refresh_token', 'leftover');
+    authServiceSpy.isAuthenticated.mockReturnValue(false);
+    authServiceSpy.silentRefresh.mockResolvedValue(false);
+
+    expect(await run()).toBe(false);
+    expect(authServiceSpy.silentRefresh).toHaveBeenCalledTimes(1);
+    expect(authServiceSpy.login).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not written in terms of a client-side token: the guard source reads no storage and no getRefreshToken', async () => {
+    const fs = (await import(/* @vite-ignore */ ['node', 'fs'].join(':'))) as {
+      readFileSync(path: string, encoding: 'utf8'): string;
+    };
+    const cwd = (globalThis as unknown as { process: { cwd(): string } }).process.cwd();
+    const text = fs.readFileSync(`${cwd}/src/app/core/auth/auth.guard.ts`, 'utf8').replace(/\/\/.*$/gm, '');
+    expect(text).not.toMatch(/getRefreshToken|getAccessToken|localStorage|sessionStorage/);
   });
 });

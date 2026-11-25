@@ -95,25 +95,11 @@ describe('AuthService', () => {
     });
   });
 
-  describe('getAccessToken', () => {
-    it('should return token from localStorage', () => {
-      localStorage.setItem('vezha_access_token', 'my-token');
-      expect(service.getAccessToken()).toBe('my-token');
-    });
-
-    it('should return null when no token stored', () => {
-      expect(service.getAccessToken()).toBeNull();
-    });
-  });
-
-  describe('getRefreshToken', () => {
-    it('should return refresh token from localStorage', () => {
-      localStorage.setItem('vezha_refresh_token', 'my-refresh');
-      expect(service.getRefreshToken()).toBe('my-refresh');
-    });
-
-    it('should return null when no refresh token stored', () => {
-      expect(service.getRefreshToken()).toBeNull();
+  // VEZHA-23 F-H2: no client-side token accessor is left (the session is the HttpOnly cookie pair).
+  describe('no client-side token accessors', () => {
+    it('AuthService exposes no getAccessToken / getRefreshToken', () => {
+      expect((service as unknown as Record<string, unknown>)['getAccessToken']).toBeUndefined();
+      expect((service as unknown as Record<string, unknown>)['getRefreshToken']).toBeUndefined();
     });
   });
 
@@ -174,16 +160,96 @@ describe('AuthService', () => {
       expect(svc.currentUser()?.name).toBe('Test User Updated');
     });
 
-    it('issues /api/auth/me when a legacy access token is in localStorage', () => {
+    // FLIPPED (VEZHA-23 N-F1). Before: 'issues /api/auth/me when a legacy access token is in
+    // localStorage' (a leftover token counted as a session indicator). After: the token is purged at
+    // construction, before restoreSession, so it is neither used nor an indicator.
+    // Planted failures: remove purgeLegacyToken() from the constructor; re-add the `hasLegacyToken` indicator.
+    it('purges a leftover access token on startup and does not treat it as a session', () => {
       localStorage.setItem('vezha_access_token', validToken);
-      const { http } = freshService();
-      const req = http.expectOne('/api/auth/me');
-      req.flush({
-        id: 'user-123',
-        email: 'test@example.com',
-        name: 'Test User',
-        isPlatformAdmin: false,
+      const { svc, http } = freshService();
+      expect(localStorage.getItem('vezha_access_token')).toBeNull();
+      expect(svc.currentUser()).toBeNull();
+      http.expectNone('/api/auth/me');
+    });
+
+    // VEZHA-23 F-H2: the refresh and id tokens are purged at startup exactly like the access token.
+    // Planted failures: drop REFRESH_TOKEN_KEY or ID_TOKEN_KEY from LEGACY_TOKEN_KEYS.
+    it('purges a leftover refresh token and id token on startup, not only the access token', () => {
+      localStorage.setItem('vezha_access_token', validToken);
+      localStorage.setItem('vezha_refresh_token', 'leftover-refresh');
+      localStorage.setItem('vezha_id_token', 'leftover-id');
+      const { svc, http } = freshService();
+      expect(localStorage.getItem('vezha_access_token')).toBeNull();
+      expect(localStorage.getItem('vezha_refresh_token')).toBeNull();
+      expect(localStorage.getItem('vezha_id_token')).toBeNull();
+      expect(svc.currentUser()).toBeNull();
+      http.expectNone('/api/auth/me');
+    });
+
+    it('purges the refresh and id tokens also on the OIDC callback route', () => {
+      window.history.pushState({}, '', '/auth/callback');
+      try {
+        localStorage.setItem('vezha_refresh_token', 'leftover-refresh');
+        localStorage.setItem('vezha_id_token', 'leftover-id');
+        freshService();
+        expect(localStorage.getItem('vezha_refresh_token')).toBeNull();
+        expect(localStorage.getItem('vezha_id_token')).toBeNull();
+      } finally {
+        window.history.pushState({}, '', '/');
+      }
+    });
+
+    it('purging the refresh and id tokens keeps a cached profile session working', () => {
+      localStorage.setItem('vezha_refresh_token', 'leftover-refresh');
+      localStorage.setItem('vezha_id_token', 'leftover-id');
+      localStorage.setItem('vezha_user_profile', JSON.stringify({
+        id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false,
+      }));
+      const { svc, http } = freshService();
+      expect(localStorage.getItem('vezha_refresh_token')).toBeNull();
+      expect(localStorage.getItem('vezha_id_token')).toBeNull();
+      expect(svc.currentUser()?.id).toBe('user-123');
+      http.expectOne('/api/auth/me').flush({
+        id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false,
       });
+    });
+
+    it('purges the leftover token also on the OIDC callback route, where restoreSession is skipped', () => {
+      window.history.pushState({}, '', '/auth/callback');
+      try {
+        localStorage.setItem('vezha_access_token', validToken);
+        const { http } = freshService();
+        expect(localStorage.getItem('vezha_access_token')).toBeNull();
+        http.expectNone('/api/auth/me');
+      } finally {
+        window.history.pushState({}, '', '/');
+      }
+    });
+
+    it('purges the leftover token but keeps a cached profile session working', () => {
+      localStorage.setItem('vezha_access_token', validToken);
+      localStorage.setItem('vezha_user_profile', JSON.stringify({
+        id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false,
+      }));
+      const { svc, http } = freshService();
+      expect(localStorage.getItem('vezha_access_token')).toBeNull();
+      expect(svc.currentUser()?.id).toBe('user-123');
+      http.expectOne('/api/auth/me').flush({
+        id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false,
+      });
+    });
+
+    it('a blocked localStorage does not make the constructor throw', () => {
+      const real = Storage.prototype.removeItem;
+      vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, key: string) {
+        if (key === 'vezha_access_token') throw new DOMException('blocked', 'SecurityError');
+        return real.call(this, key);
+      });
+      try {
+        expect(() => freshService()).not.toThrow();
+      } finally {
+        vi.restoreAllMocks();
+      }
     });
   });
 
@@ -198,9 +264,14 @@ describe('AuthService', () => {
 
     it('should return false when PKCE verifier is missing', async () => {
       sessionStorage.setItem('vezha_oidc_state', 'state');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
       const result = await service.handleCallback('code', 'state');
       expect(result).toBe(false);
+      // the state matched, so it is the verifier that refused it
+      expect(warn).toHaveBeenCalledWith('AUTH_PKCE_MISSING');
+      expect(warn).not.toHaveBeenCalledWith('AUTH_STATE_MISMATCH');
+      warn.mockRestore();
     });
   });
 

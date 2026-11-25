@@ -37,18 +37,8 @@ const PKCE_VERIFIER_KEY = 'vezha_pkce_verifier';
 const OIDC_STATE_KEY = 'vezha_oidc_state';
 const ID_TOKEN_KEY = 'vezha_id_token';
 const OIDC_CONFIG_KEY = 'vezha_oidc_config';
-
-/**
- * Legacy localStorage access token, readable WITHOUT the AuthService
- * instance. The HTTP interceptor needs it for every request, including the
- * first /api/auth/me that the AuthService constructor itself fires
- * (restoreSession); resolving the service from the interceptor at that moment
- * is a circular dependency (NG0200) that dropped the first /me before it
- * reached the network (VEZHA-212 TL).
- */
-export function readStoredAccessToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
+/** Credentials an old SPA version kept in localStorage; purged at startup and at logout, never read. */
+const LEGACY_TOKEN_KEYS = [TOKEN_KEY, REFRESH_TOKEN_KEY, ID_TOKEN_KEY];
 
 @Injectable({ providedIn: 'root' })
 export class AuthService implements OnDestroy {
@@ -77,7 +67,26 @@ export class AuthService implements OnDestroy {
 
   constructor(http: HttpClient) {
     this.http = http;
+    this.purgeLegacyToken();
     this.restoreSession();
+  }
+
+  /**
+   * Remove a leftover access token that an old SPA version wrote to
+   * localStorage. Nothing writes this key any more and nothing may use it:
+   * it is a bearer credential at rest that any script on the origin could
+   * read (VEZHA-23 N-F1). Runs before restoreSession so that a leftover
+   * token is never even an indicator of a session. Never throws (storage
+   * can be blocked).
+   */
+  private purgeLegacyToken(): void {
+    try {
+      // The access, refresh and id tokens: all three are bearer credentials of the pre-cookie
+      // SPA (VEZHA-23 F-H2); none is read by anything any more.
+      for (const key of LEGACY_TOKEN_KEYS) localStorage.removeItem(key);
+    } catch {
+      /* storage unavailable: nothing to purge, and nothing can be read */
+    }
   }
 
   ngOnDestroy(): void {
@@ -167,8 +176,13 @@ export class AuthService implements OnDestroy {
    * exchange that landed tokens in localStorage (XSS exfil risk).
    */
   async handleCallback(code: string, state: string | null): Promise<boolean> {
+    // Strict (VEZHA-23 N-F9): the callback is accepted only when BOTH the
+    // returned `state` and the one this tab stored before the redirect are
+    // present and equal. A missing value on either side is a refusal, not a
+    // pass: a callback this tab did not start (login CSRF / code injection)
+    // has no stored state, and a provider answer without `state` is not ours.
     const savedState = sessionStorage.getItem(OIDC_STATE_KEY);
-    if (state && savedState && state !== savedState) {
+    if (!state || !savedState || state !== savedState) {
       console.warn('AUTH_STATE_MISMATCH');
       return false;
     }
@@ -367,7 +381,6 @@ export class AuthService implements OnDestroy {
     // not after the (possibly slow, during an outage) requests below.
     this.sessionEpoch += 1;
     const config = this.oidcConfig ?? await this.loadOidcConfig().catch(() => null);
-    const idToken = localStorage.getItem(ID_TOKEN_KEY);
     // Backend clears the HttpOnly auth_token + auth_refresh_token
     // cookies (we can't from JS). Best-effort — still redirect to
     // Keycloak even if this fails.
@@ -386,21 +399,12 @@ export class AuthService implements OnDestroy {
         client_id: config.clientId,
         post_logout_redirect_uri: window.location.origin + '/auth/login',
       });
-      if (idToken) {
-        params.set('id_token_hint', idToken);
-      }
+      // No id_token_hint: the id token is not kept client-side any more (client_id plus the
+      // registered post_logout_redirect_uri identify the client to the issuer).
       window.location.href = `${config.issuerUrl}/protocol/openid-connect/logout?${params.toString()}`;
     } else {
       window.location.href = '/auth/login';
     }
-  }
-
-  getAccessToken(): string | null {
-    return readStoredAccessToken();
-  }
-
-  getRefreshToken(): string | null {
-    return localStorage.getItem(REFRESH_TOKEN_KEY);
   }
 
   // ---------------------------------------------------------------------------
@@ -410,7 +414,6 @@ export class AuthService implements OnDestroy {
   /** On startup, ask the backend who we are when there's any reason
    *  to think we might be logged in. Indicators:
    *   * a cached profile in localStorage (user was logged in last time)
-   *   * a legacy access token in localStorage
    *   * a csrf_token cookie (the non-HttpOnly half of cookie auth —
    *     when this exists, the auth_token cookie almost certainly
    *     does too)
@@ -438,9 +441,8 @@ export class AuthService implements OnDestroy {
     }
 
     const cached = this.loadCachedProfile();
-    const hasLegacyToken = !!localStorage.getItem(TOKEN_KEY);
     const hasCsrfCookie = document.cookie.includes('csrf_token=');
-    if (!cached && !hasLegacyToken && !hasCsrfCookie) {
+    if (!cached && !hasCsrfCookie) {
       return;
     }
 
@@ -456,8 +458,7 @@ export class AuthService implements OnDestroy {
     }
 
     // Source of truth: ask the backend. Cookies attach automatically
-    // for same-origin; legacy Bearer header is added by the
-    // interceptor.
+    // for same-origin; the interceptor adds only the CSRF echo.
     //
     // VEZHA-212: only 401/403 may end the session. A 5xx / 429 / network
     // error keeps the cached user and retries /me with bounded backoff.
@@ -535,9 +536,7 @@ export class AuthService implements OnDestroy {
       clearTimeout(this.refreshTimerId);
       this.refreshTimerId = null;
     }
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
-    localStorage.removeItem(ID_TOKEN_KEY);
+    for (const key of LEGACY_TOKEN_KEYS) localStorage.removeItem(key);
     localStorage.removeItem(PROFILE_KEY);
     this.currentUser.set(null);
   }

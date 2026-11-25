@@ -40,7 +40,7 @@ import {
 } from '../../core/utils/server-roles';
 import { Server } from '../../core/models/server.model';
 import { ContainerInfo } from '../../core/models/container.model';
-import { escapeHtml } from '../../core/utils/escape-html';
+import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
 
 interface ContainerGroup {
   stackName: string;
@@ -254,11 +254,9 @@ export class ContainerListComponent implements OnInit, OnDestroy {
               // The server's own text (the 403 of the Manager gate, 0x000B000A), not a blanket
               // failure; shown as text (VEZHA-198).
               this.message.error(
-                escapeHtml(
-                  err instanceof HttpErrorResponse
-                    ? getApiErrorMessage(err.error, 'Prune failed')
-                    : 'Prune failed',
-                ),
+                err instanceof HttpErrorResponse
+                  ? escapedApiError(err.error, 'Prune failed')
+                  : 'Prune failed',
               );
             },
           });
@@ -286,9 +284,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
         error: (err: unknown) => {
           this.actionLoading.set(null);
           if (err instanceof HttpErrorResponse) {
-            this.message.error(
-              escapeHtml(getApiErrorMessage(err.error, `Container ${action} failed`)),
-            );
+            this.message.error(escapedApiError(err.error, `Container ${action} failed`));
           } else {
             this.message.error(`Container ${action} failed`);
           }

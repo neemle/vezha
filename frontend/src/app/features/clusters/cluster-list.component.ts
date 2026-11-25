@@ -16,8 +16,7 @@ import { EmptyStateComponent } from '../../shared/components';
 import { RelativeTimePipe } from '../../shared/pipes';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Cluster, CreateClusterDto } from '../../core/models/cluster.model';
-import { getApiErrorMessage } from '../../core/utils/type-guards';
-import { escapeHtml } from '../../core/utils/escape-html';
+import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
 
 @Component({
   selector: 'app-cluster-list',
@@ -105,7 +104,7 @@ export class ClusterListComponent implements OnInit {
       error: (err: unknown) => {
         this.creating.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to create cluster'));
+          this.message.error(escapedApiError(err.error, 'Failed to create cluster'));
         }
       },
     });
@@ -119,7 +118,7 @@ export class ClusterListComponent implements OnInit {
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to delete cluster'));
+          this.message.error(escapedApiError(err.error, 'Failed to delete cluster'));
         }
       },
     });

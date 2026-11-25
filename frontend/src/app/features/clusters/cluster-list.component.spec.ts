@@ -126,6 +126,21 @@ describe('ClusterListComponent', () => {
     expect(messageSpy.error).toHaveBeenCalledWith('Duplicate name');
   });
 
+  // VEZHA-23 N-F4: ng-zorro renders a message string through [innerHTML]; the backend's error text
+  // can echo a name another user controls, so the toast gets it escaped.
+  // Planted failure: route the create-error toast through getApiErrorMessage alone (raw).
+  it('shows a hostile backend error text escaped in the create toast', () => {
+    const hostile = '<img src=x onerror=alert(1)> "Staging" & \'x\'';
+    const escaped = '&lt;img src=x onerror=alert(1)&gt; &quot;Staging&quot; &amp; &#39;x&#39;';
+    clusterServiceSpy.create.mockReturnValue(
+      throwError(() => new HttpErrorResponse({ error: { error: hostile }, status: 409, statusText: 'Conflict' })),
+    );
+    component.newClusterName = 'Staging';
+    component.onCreate();
+    expect(messageSpy.error).toHaveBeenLastCalledWith(escaped);
+    expect(messageSpy.error.mock.calls.flat().join('')).not.toMatch(/[<>"']/);
+  });
+
   it('should toggle create form visibility', () => {
     expect(component.showCreateForm()).toBe(false);
     component.showCreateForm.set(true);

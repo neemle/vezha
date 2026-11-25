@@ -49,6 +49,12 @@
 #      SHA belongs to the tag in the trailing comment, nor that it is on the upstream's default
 #      history: ci/README.md ("GitHub Actions pins") has the gh commands that do.
 #
+#   5. the frontend audit gate (VEZHA-23 QA-fix batch 2): ci.yml has exactly one `npm audit` step, a
+#      one-line `run: [cd DIR && ]npm audit ...` with `--omit=dev` and `--audit-level=high`, nothing
+#      after the command that could make it pass (`|| true`, `; true`, a pipe), and neither `if:` nor
+#      `continue-on-error` on the step or its job. A weakened level, a dropped flag or a deleted step
+#      was invisible to every other check.
+#
 # What it cannot do (review, CODEOWNERS and the required status checks, see ci/README.md): stop one
 # commit that removes a guard and this script's own checks together; notice a step that runs a
 # guard script whose content was emptied (test-toolchain-pin.sh then fails, unless it was emptied
@@ -375,8 +381,84 @@ else
   fi
 fi
 
+# 5. the frontend dependency audit gate (VEZHA-23 QA-fix batch 2): ci.yml has exactly one step that
+# runs `npm audit`; it is a single-line `run:` of the form `[cd DIR && ]npm audit <flags>` (no shell
+# operator after the command: `|| true`, `; true`, a pipe or `&` would make it unable to fail), the
+# flags include `--omit=dev` (the production bundle) and `--audit-level=high` (never critical: a
+# High advisory must fail, never absent: the default is noisy and easy to drop), and neither the step
+# nor its job carries `if:` or `continue-on-error`. Deleting the step, weakening the level, dropping
+# --omit=dev or making it non-fatal was invisible to every other check (the frontend spec
+# ci-audit-gate.spec.ts guards the same facts from the test-frontend job).
+# shellcheck disable=SC2016
+audit_awk='
+function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+function keyof(s,   k) {
+  k = s; sub(/^ +(- +)?/, "", k)
+  if (k !~ /^[A-Za-z0-9_.-]+[ \t]*:([ \t]|$)/) return ""
+  sub(/[ \t]*:([ \t].*)?$/, "", k)
+  return k
+}
+function flush(   v, pre, rest, p) {
+  if (instep && runv != "" && runv ~ /npm[ \t]+audit/) {
+    n++
+    v = runv
+    p = match(v, /npm[ \t]+audit/)
+    pre = substr(v, 1, p - 1); rest = substr(v, p + RLENGTH)
+    if (pre != "" && pre !~ /^cd [A-Za-z0-9_.\/-]+[ \t]+&&[ \t]+$/) why = why "the step runs something before npm audit (" pre "); "
+    if (rest !~ /^[-A-Za-z0-9=_. \t]*$/) why = why "a shell operator or quote follows npm audit, the step may not be able to fail; "
+    if ((" " rest " ") !~ /[ \t]--omit=dev[ \t]/) why = why "no --omit=dev; "
+    if ((" " rest " ") !~ /[ \t]--audit-level=high[ \t]/) why = why "no --audit-level=high; "
+    if (haskey["continue-on-error"] || haskey["if"]) why = why "the step has if: or continue-on-error:; "
+    if (jobbad[job] != "") why = why "its job has a job-level " jobbad[job] ":; "
+  }
+  instep = 0; runv = ""; delete haskey
+}
+{ sub(/\r$/, "") }
+/^[ \t]*(#.*)?$/ { next }
+{
+  i = ind($0)
+  if (i == 0) { flush(); injobs = ($0 ~ /^jobs:[ \t]*$/); jobind = -1; next }
+  if (!injobs) next
+  if (jobind < 0) jobind = i
+  if (i == jobind) { flush(); insteps = 0; stepind = -1; jkind = -1; job = keyof($0); next }
+  if (jkind < 0) jkind = i
+  dash = ($0 ~ /^ +-([ \t]|$)/)
+  if (i == jkind && !(insteps && dash)) {
+    flush(); insteps = 0; stepind = -1
+    k = keyof($0)
+    if (k == "if" || k == "continue-on-error") jobbad[job] = k
+    if (k == "steps") insteps = 1
+    next
+  }
+  if (!insteps) next
+  if (stepind < 0) stepind = i
+  if (i == stepind && dash) {
+    flush(); instep = 1
+    t = $0; sub(/^ +-[ ]*/, "", t); keyind = length($0) - length(t)
+  } else if (!instep || i != keyind) {
+    next
+  }
+  k = keyof($0)
+  if (k == "") next
+  haskey[k] = 1
+  if (k == "run") { v = $0; sub(/^[^:]*:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); runv = v }
+}
+END {
+  flush()
+  if (n != 1) why = "ci.yml has " n+0 " npm audit steps, expected exactly one; " why
+  if (why != "") { print why; exit 1 }
+}'
+audit_ok=0
+if [ -f "$workflow" ]; then
+  if audit_why=$(awk "$audit_awk" "$workflow"); then
+    audit_ok=1
+  else
+    report "$workflow: the npm audit gate is missing or weakened: $audit_why (it must be one step: run: [cd frontend && ]npm audit --omit=dev --audit-level=high, with no if / continue-on-error and nothing after the command; see ci/README.md)"
+  fi
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps and $setups setup-rust.sh steps unconditional in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local)"
+echo "check-ci-guards: OK: $steps guard steps and $setups setup-rust.sh steps unconditional in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
