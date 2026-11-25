@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Self-test of scripts/ops/detect-foreign-licence-attachments.sql (VEZHA-195).
+#
+#   test-detect-foreign-licence-attachments.sh
+#
+# Part 1 (always, needs only bash, grep, sed, tr): a STATIC check that the SQL file is read-only: it opens
+# with BEGIN READ ONLY, ends with ROLLBACK, every statement starts with BEGIN, SET, SELECT or ROLLBACK, and
+# it names no write or DDL keyword (INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, COPY, ...).
+# The checker is itself tested on planted copies (an UPDATE, a missing READ ONLY, a COMMIT, a CREATE) that
+# it must reject.
+#
+# Part 2 (needs a working Docker): the file is RUN with `psql -v ON_ERROR_STOP=1` against a DISPOSABLE Postgres
+# (scripts/ci/start-postgres.sh) whose schema is the backend's own BUSINESS_SCHEMA_SQL, cut out of main.rs.
+# Three customers' rows are planted (an own attachment, a foreign deactivated one, a foreign live one, a
+# foreign one on an ended licence) and the counts and ids of the four sections are checked; a write attempted
+# inside the same read-only session is refused; the planted data is unchanged afterwards.
+#
+# Environment (all optional):
+#   PSQL_IMAGE    image that has `psql` and is allowed to run as a client   (default postgres:17-alpine)
+#   PG_NETWORK    Docker network of the disposable Postgres and the client    (default vezha-ops-test-net;
+#                 created here and removed at the end when it did not exist; an existing one is only used)
+#   REQUIRE_DB=1  fail instead of skipping Part 2 when Docker is not usable
+#
+# The disposable Postgres is stopped (its --rm removes it) on every exit, and every temp file is removed.
+# Exit 0 when every case behaves as expected.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+sql="$root/scripts/ops/detect-foreign-licence-attachments.sql"
+tmp=$(mktemp -d)
+pg_name="vezha195-pg-$$"
+pg_started=0
+net=${PG_NETWORK:-vezha-ops-test-net}
+net_created=0
+
+cleanup() {
+  if [ "$pg_started" = 1 ]; then docker stop "$pg_name" >/dev/null 2>&1 || true; fi
+  if [ "$net_created" = 1 ]; then docker network rm "$net" >/dev/null 2>&1 || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok: $*"; }
+
+# ---- Part 1: static read-only check -------------------------------------------------------------------
+
+# check_readonly FILE: prints the reason and returns 1 when FILE is not a read-only detection script.
+check_readonly() {
+  local f=$1 body first last stmt word
+  # drop `--` comment lines and psql meta-commands (\echo ...), keep the statements
+  body=$(sed -e '/^[[:space:]]*--/d' -e '/^[[:space:]]*\\/d' "$f")
+  [ -n "$body" ] || { echo "no statements"; return 1; }
+  first=$(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | sed 's/^ *//' | cut -d';' -f1)
+  [ "$(printf '%s' "$first" | tr '[:lower:]' '[:upper:]')" = "BEGIN READ ONLY" ] \
+    || { echo "does not open with BEGIN READ ONLY (opens with: $first)"; return 1; }
+  last=$(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | sed 's/ *$//' | tr ';' '\n' | sed '/^ *$/d' | tail -n 1 | sed 's/^ *//')
+  [ "$(printf '%s' "$last" | tr '[:lower:]' '[:upper:]')" = "ROLLBACK" ] \
+    || { echo "does not end with ROLLBACK (ends with: $last)"; return 1; }
+  # every statement starts with BEGIN, SET, SELECT or ROLLBACK
+  while IFS= read -r stmt; do
+    stmt=$(printf '%s' "$stmt" | sed 's/^ *//')
+    [ -n "$stmt" ] || continue
+    word=$(printf '%s' "${stmt%% *}" | tr '[:lower:]' '[:upper:]')
+    case "$word" in
+      BEGIN | SET | SELECT | ROLLBACK) ;;
+      *) echo "statement starts with $word (only BEGIN, SET, SELECT, ROLLBACK are allowed)"; return 1 ;;
+    esac
+  done < <(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | tr ';' '\n')
+  # no write / DDL / transaction-ending keyword anywhere, not even inside a SELECT (a data-modifying CTE)
+  if printf '%s\n' "$body" | grep -n -i -w -E 'insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|call|do|vacuum|reindex|cluster|lock|merge|refresh|comment|commit|end|savepoint|prepare|execute|listen|notify|set_config|pg_terminate_backend|pg_cancel_backend|nextval|setval|lo_import|lo_export|dblink' >"$tmp/hit"; then
+    echo "write or session keyword found: $(head -n 1 "$tmp/hit")"
+    return 1
+  fi
+  # SET LOCAL only (a plain SET outlives the transaction)
+  if printf '%s\n' "$body" | grep -n -i -E '^[[:space:]]*set[[:space:]]+' | grep -v -i -E 'set[[:space:]]+local[[:space:]]' >"$tmp/hit"; then
+    echo "a SET without LOCAL: $(head -n 1 "$tmp/hit")"
+    return 1
+  fi
+  return 0
+}
+
+# the committed file passes
+reason=$(check_readonly "$sql") || fail "the committed SQL file is not read-only: $reason"
+pass "static: $(basename "$sql") is read-only (BEGIN READ ONLY ... ROLLBACK, only SELECT inside)"
+
+# it carries both variants of the ticket's query
+grep -q 'WHERE l.customer_id <> c.owner_id;' "$sql" || fail "the plain ticket query (WHERE l.customer_id <> c.owner_id) is missing"
+grep -q 'WHERE l.customer_id <> c.owner_id AND sla.deactivated_at IS NULL' "$sql" || fail "the deactivated_at IS NULL variant is missing"
+pass "static: both variants of the ticket's query are present"
+
+# the checker rejects planted write statements (a checker that cannot fail proves nothing)
+plant() { # plant NAME SED-EXPRESSION
+  sed -e "$2" "$sql" >"$tmp/$1.sql"
+  if reason=$(check_readonly "$tmp/$1.sql"); then fail "checker accepted a planted file: $1"; fi
+  pass "static: planted '$1' is rejected ($reason)"
+}
+plant update 's/^ROLLBACK;/UPDATE licenses SET is_active = FALSE;\nROLLBACK;/'
+plant delete 's/^ROLLBACK;/DELETE FROM server_license_assignments;\nROLLBACK;/'
+plant no-read-only 's/^BEGIN READ ONLY;/BEGIN;/'
+plant commit 's/^ROLLBACK;/COMMIT;/'
+plant create 's/^ROLLBACK;/CREATE TABLE t (i int);\nROLLBACK;/'
+plant plain-set 's/SET LOCAL statement_timeout/SET statement_timeout/'
+plant writable-cte 's/^FROM server_license_assignments sla$/FROM (WITH d AS (DELETE FROM licenses RETURNING 1) SELECT 1) x, server_license_assignments sla/'
+
+# ---- Part 2: run it against a disposable Postgres ------------------------------------------------------
+
+skip_db() {
+  if [ "${REQUIRE_DB:-0}" = 1 ]; then fail "Part 2 needs Docker: $1"; fi
+  echo "SKIP: Part 2 (run against a disposable Postgres): $1"
+  echo "PASS (Part 1 only)"
+  exit 0
+}
+command -v docker >/dev/null 2>&1 || skip_db "docker is not installed"
+docker info >/dev/null 2>&1 || skip_db "the Docker daemon is not reachable"
+
+psql_image=${PSQL_IMAGE:-postgres:17-alpine}
+if ! docker network inspect "$net" >/dev/null 2>&1; then
+  docker network create "$net" >/dev/null
+  net_created=1
+fi
+
+PG_NETWORK=$net PG_CONTAINER=$pg_name bash "$root/scripts/ci/start-postgres.sh" >"$tmp/url" 2>"$tmp/start.log" \
+  || { cat "$tmp/start.log" >&2; fail "start-postgres.sh failed"; }
+pg_started=1
+
+# psql through a client container on the same network; the SQL goes in on stdin (no mounts, so no host path
+# conversion on Windows). -X: no psqlrc. ON_ERROR_STOP: the first error is the exit code.
+psql_run() {
+  docker run --rm -i --network "$net" --entrypoint psql "$psql_image" \
+    -X -q -v ON_ERROR_STOP=1 -h "$pg_name" -U postgres -d postgres "$@"
+}
+# the same client with the SESSION default read-only, set the way that works: through the server option PGOPTIONS
+# (psql --set default_transaction_read_only=on only sets a psql variable and does NOT reach the server)
+psql_ro() {
+  docker run --rm -i --network "$net" -e "PGOPTIONS=-c default_transaction_read_only=on" --entrypoint psql "$psql_image" \
+    -X -q -v ON_ERROR_STOP=1 -h "$pg_name" -U postgres -d postgres "$@"
+}
+for _ in $(seq 1 60); do
+  if echo 'select 1' | psql_run -At -f - >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+echo 'select 1' | psql_run -At -f - >/dev/null 2>&1 || fail "the disposable Postgres did not come up"
+
+# the backend's own schema: the BUSINESS_SCHEMA_SQL raw string of main.rs
+main_rs="$root/rust-backend/crates/vezha-backend/src/main.rs"
+sed -n '/^const BUSINESS_SCHEMA_SQL: &str = r#"$/,/^"#;$/p' "$main_rs" | sed -e '1d' -e '$d' >"$tmp/schema.sql"
+[ "$(wc -l <"$tmp/schema.sql")" -gt 100 ] || fail "could not cut BUSINESS_SCHEMA_SQL out of main.rs"
+psql_run -f - <"$tmp/schema.sql" >"$tmp/schema.out" 2>&1 || { tail -n 20 "$tmp/schema.out" >&2; fail "BUSINESS_SCHEMA_SQL did not apply"; }
+pass "db: BUSINESS_SCHEMA_SQL applied ($(wc -l <"$tmp/schema.sql") lines)"
+
+# planted data: owner A (cluster CA, server SA1), customer B (licences), the attachments:
+#   own        : A's licence on A's server                       -> not foreign
+#   foreign_off: B's licence on SA1, deactivated yesterday       -> foreign, deactivated
+#   foreign_on : B's licence on SA1, live                        -> foreign, live, in force
+#   foreign_end: B's ended licence on SA1, not deactivated       -> foreign, live, NOT in force
+cat >"$tmp/fixture.sql" <<'SQL'
+INSERT INTO app_users (id, email, password, name) VALUES
+  ('a0000000-0000-0000-0000-00000000000a', 'a@example.test', 'x', 'owner A'),
+  ('b0000000-0000-0000-0000-00000000000b', 'b@example.test', 'x', 'customer B');
+INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES
+  ('c0000000-0000-0000-0000-0000000000ca', 'a0000000-0000-0000-0000-00000000000a', 'cluster A', 60);
+INSERT INTO servers (id, cluster_id, name) VALUES
+  ('51000000-0000-0000-0000-0000000000a1', 'c0000000-0000-0000-0000-0000000000ca', 'SA1');
+INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) VALUES
+  ('10000000-0000-0000-0000-0000000000a1', 'a0000000-0000-0000-0000-00000000000a', 'Total', CURRENT_DATE - 30, 12, CURRENT_DATE + 300, 'a0000000-0000-0000-0000-00000000000a'),
+  ('10000000-0000-0000-0000-0000000000b1', 'b0000000-0000-0000-0000-00000000000b', 'Total', CURRENT_DATE - 30, 12, CURRENT_DATE + 300, 'b0000000-0000-0000-0000-00000000000b'),
+  ('10000000-0000-0000-0000-0000000000b2', 'b0000000-0000-0000-0000-00000000000b', 'Total', CURRENT_DATE - 30, 12, CURRENT_DATE + 300, 'b0000000-0000-0000-0000-00000000000b'),
+  ('10000000-0000-0000-0000-0000000000b3', 'b0000000-0000-0000-0000-00000000000b', 'Total', CURRENT_DATE - 400, 12, CURRENT_DATE - 35, 'b0000000-0000-0000-0000-00000000000b');
+INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at) VALUES
+  ('a5000000-0000-0000-0000-000000000001', '51000000-0000-0000-0000-0000000000a1', '10000000-0000-0000-0000-0000000000a1', CURRENT_DATE - 30, NULL),
+  ('a5000000-0000-0000-0000-000000000002', '51000000-0000-0000-0000-0000000000a1', '10000000-0000-0000-0000-0000000000b1', CURRENT_DATE - 30, CURRENT_DATE - 1),
+  ('a5000000-0000-0000-0000-000000000003', '51000000-0000-0000-0000-0000000000a1', '10000000-0000-0000-0000-0000000000b2', CURRENT_DATE - 30, NULL),
+  ('a5000000-0000-0000-0000-000000000004', '51000000-0000-0000-0000-0000000000a1', '10000000-0000-0000-0000-0000000000b3', CURRENT_DATE - 400, NULL);
+INSERT INTO audit_log (cluster_id, actor_id, action, resource_type, resource_id, metadata) VALUES
+  ('c0000000-0000-0000-0000-0000000000ca', 'a0000000-0000-0000-0000-00000000000a', 'LicenseAssign', 'Server', '51000000-0000-0000-0000-0000000000a1',
+   jsonb_build_object('license_id', '10000000-0000-0000-0000-0000000000b2', 'assignment_id', 'a5000000-0000-0000-0000-000000000003'));
+SQL
+psql_run -f - <"$tmp/fixture.sql" >/dev/null || fail "the fixture did not insert"
+
+fp() {
+  echo "select (select md5(string_agg(a::text, '|' order by a.id)) from server_license_assignments a) || (select md5(string_agg(l::text, '|' order by l.id)) from licenses l)" | psql_run -At -f -
+}
+before=$(fp)
+
+# the production-style invocation: read-only session default + the file
+psql_ro -A -t -F '|' -f - <"$sql" >"$tmp/out.txt" 2>"$tmp/err.txt" \
+  || { cat "$tmp/err.txt" >&2; fail "the SQL file did not run (parse or execution error)"; }
+pass "db: the SQL file parses and runs under psql -v ON_ERROR_STOP=1 with PGOPTIONS default_transaction_read_only=on"
+
+# section 1: counts foreign|not_deactivated|in_force_today = 3|2|1   (own row excluded; one deactivated; one ended licence)
+grep -q '^3|2|1$' "$tmp/out.txt" || { cat "$tmp/out.txt" >&2; fail "section 1 counts are not 3|2|1"; }
+pass "db: section 1 counts: 3 foreign, 2 not deactivated, 1 in force today"
+# section 2: three ids (…002, …003, …004), never the own row (…001)
+for n in 2 3 4; do grep -q "^a5000000-0000-0000-0000-00000000000$n|" "$tmp/out.txt" || fail "foreign row $n is not reported"; done
+if grep -q "^a5000000-0000-0000-0000-000000000001|" "$tmp/out.txt"; then fail "the own attachment is reported as foreign"; fi
+# the row ids appear: 2 once (section 2), 3 and 4 twice (sections 2 and 3), 3 three times (also section 4)
+c2=$(grep -c "^a5000000-0000-0000-0000-000000000002|" "$tmp/out.txt")
+c3=$(grep -c "^a5000000-0000-0000-0000-000000000003|" "$tmp/out.txt")
+c4=$(grep -c "^a5000000-0000-0000-0000-000000000004|" "$tmp/out.txt")
+[ "$c2" = 1 ] && [ "$c3" = 3 ] && [ "$c4" = 2 ] || fail "section membership wrong (row2 x$c2, row3 x$c3, row4 x$c4; expected 1, 3, 2)"
+pass "db: sections 2-4 hold exactly the expected rows (deactivated only in 2; live in 2 and 3; in force in 2, 3 and 4)"
+# section 5: row 3 has its audit row (actor A, not a platform admin), row 4 has none (empty attached_at and actor); row 2 is deactivated and absent
+grep -q "^[^|][^|]*|a0000000-0000-0000-0000-00000000000a|f|a5000000-0000-0000-0000-000000000003|a0000000-0000-0000-0000-00000000000a|b0000000-0000-0000-0000-00000000000b$" "$tmp/out.txt" || { cat "$tmp/out.txt" >&2; fail "section 5 row 3 (audited attach) is wrong"; }
+grep -q "^|||a5000000-0000-0000-0000-000000000004|" "$tmp/out.txt" || fail "section 5 row 4 (no audit row) is wrong"
+if grep -q "|a5000000-0000-0000-0000-000000000002|" "$tmp/out.txt"; then fail "section 5 lists a deactivated row"; fi
+pass "db: section 5 names the actor of the audited attach and leaves the unaudited one empty"
+
+# a write inside the same read-only session is refused by Postgres, and nothing changed
+if echo "UPDATE licenses SET is_active = FALSE" | psql_ro -f - >/dev/null 2>"$tmp/ro.err"; then
+  fail "a write succeeded in a read-only session"
+fi
+grep -qi 'read-only transaction' "$tmp/ro.err" || { cat "$tmp/ro.err" >&2; fail "the refused write did not name the read-only transaction"; }
+[ "$(fp)" = "$before" ] || fail "planted data changed"
+pass "db: a write in the read-only session is refused; planted data unchanged"
+
+# the empty case: no foreign rows -> section 1 prints 0|0|0 and the file still runs
+echo "DELETE FROM server_license_assignments WHERE license_id <> '10000000-0000-0000-0000-0000000000a1'" | psql_run -f - >/dev/null
+psql_ro -A -t -F '|' -f - <"$sql" >"$tmp/out0.txt" || fail "the SQL file failed on a clean database"
+grep -q '^0|0|0$' "$tmp/out0.txt" || { cat "$tmp/out0.txt" >&2; fail "the clean-database count is not 0|0|0"; }
+pass "db: a clean database reports 0|0|0"
+
+echo "PASS"
