@@ -34,7 +34,30 @@
 //! | `timeout` | `rdp_error` "Timed out connecting to the Remote Desktop service" |
 //! | `slowhost` | `rdp_connecting`, 2.5 s of nothing, then connected |
 //! | `dropper` | connected, one frame, 1.5 s later `rdp_error` "Remote Desktop connection closed" |
-//! | anything else | `rdp_connecting`, `rdp_connected` (size of the login), one frame |
+//! | `mute` | the bridge hangs before it says anything: no message at all (the viewer's 15 s login-ack deadline) |
+//! | `stuck` | `rdp_connecting`, then nothing for ever (the viewer's connect deadline) |
+//! | `capped` | connected at a size the SERVER chose (at most 1280x720), not the one asked for |
+//! | anything else | `rdp_connecting`, `rdp_connected` (size the server chose), one frame |
+//!
+//! # Where it follows the agent, and where it does not (VEZHA-26 R3 QA fix)
+//!
+//! Followed: a `resize` is answered with a frame only when the adjusted size (`adjust_display_size`)
+//! differs from the current desktop; a second `rdp_login` while the bridge is live is ignored (the
+//! agent forwards it to the bridge, whose input handler has no such message); microphone packets are
+//! dropped before `mic_open`, re-chunked to the announced `packet_size`, and a backlog of more than
+//! 16 packets is dropped (`MicState::push`); a mouse or key event repaints only when the scene really
+//! changes and the repaint is rate-limited by fps (the dirty flag and the 20 ms tick of the agent's
+//! session loop); the JPEG is colour (YCbCr 4:4:4 baseline), so the browser's colour path runs;
+//! `rdp_connected` carries the size the simulated server chose.
+//!
+//! NOT followed (cannot be, or not worth it): the real server's resize is a re-activation round trip
+//! (`DeactivateAll`) that takes real time, here the answer is immediate; the login and resize frames
+//! are sent at once and not through the fps limiter (they only stamp its clock); there is no real
+//! desktop: the picture is four flat scenes, so "the scene changes" is a rule of this file (left
+//! click, printable keys, Enter, Backspace, Delete and Tab change it; modifiers, arrows, the wheel,
+//! mouse moves and Ctrl+Alt+Del do not), not what a Windows desktop does; the host guard, NLA and
+//! the 30 s connect timeout of the agent are replaced by the scenario table above; JPEG quality
+//! and chroma subsampling of the real encoder (`image` crate, 4:2:0) are not reproduced.
 
 use std::time::Duration;
 
@@ -93,6 +116,22 @@ pub fn clamp_size(w: u64, h: u64) -> (u16, u16) {
     (w, h)
 }
 
+/// What the agent's bridge does with the size it asks the server for (ironrdp's
+/// `MonitorLayoutEntry::adjust_display_size`): each side clamped to 200..=8192 and the width made
+/// even. After `clamp_size` it is the identity; it is repeated because the guard must give the same
+/// answer should the clamp bounds ever move.
+pub fn adjust_display_size(w: u32, h: u32) -> (u16, u16) {
+    let w = w.clamp(200, 8192) & !1;
+    let h = h.clamp(200, 8192);
+    (w as u16, h as u16)
+}
+
+/// The agent's `MicState::push` backlog bound: more than this many packets pending is dropped.
+pub const MIC_BACKLOG_PACKETS: usize = 16;
+
+/// The agent's default frame rate (`fps` of `VNC_START`, 10 when the command carries none).
+pub const DEFAULT_FPS: u32 = 10;
+
 // ---------------------------------------------------------------------------
 // Encoders (agent to viewer)
 // ---------------------------------------------------------------------------
@@ -136,25 +175,15 @@ pub fn tone_pcm(rate: u32, channels: u8, frames: usize, freq: f64) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// JPEG (grayscale, flat 8x8 blocks): no codec dependency
+// JPEG (flat 8x8 blocks, grayscale or colour): no codec dependency
 // ---------------------------------------------------------------------------
 
-/// A baseline JPEG, grayscale, of `width` x `height` whose 8x8 blocks are flat: `level(bx, by)`
-/// is the gray level (0..=255) of block (`bx`, `by`). Each block carries a DC coefficient only
-/// (quantiser 8, so the coefficient is the level minus 128) and ends with the end-of-block code,
-/// which makes the encoder a page long and the picture exactly checkable in a browser canvas
-/// (edges fall on multiples of 8 pixels). The Huffman tables are the smallest that cover this:
-/// DC categories 0..=8 as 4-bit codes, AC with the end-of-block symbol only.
-pub fn jpeg_gray(width: u16, height: u16, level: impl Fn(u16, u16) -> u8) -> Vec<u8> {
-    let mut out: Vec<u8> = vec![0xFF, 0xD8];
+/// The quantisation table (all 8) and the two Huffman tables both encoders share: DC categories
+/// 0..=8 as 4-bit codes, AC with the end-of-block symbol only (`00`).
+fn write_tables(out: &mut Vec<u8>) {
     // DQT: table 0, 8-bit entries, all 8
     out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
     out.extend_from_slice(&[8u8; 64]);
-    // SOF0: 8 bits, height, width, one component (id 1, 1x1 sampling, quantiser 0)
-    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
-    out.extend_from_slice(&height.to_be_bytes());
-    out.extend_from_slice(&width.to_be_bytes());
-    out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
     // DHT, DC table 0: nine codes of length 4, symbols 0..=8
     out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x1C, 0x00]);
     let mut counts = [0u8; 16];
@@ -167,6 +196,47 @@ pub fn jpeg_gray(width: u16, height: u16, level: impl Fn(u16, u16) -> u8) -> Vec
     counts[1] = 1;
     out.extend_from_slice(&counts);
     out.push(0x00);
+}
+
+/// One block of one component: the DC difference against the previous block of the SAME component
+/// (`prev` is that predictor), then the end-of-block code.
+fn put_block(bits: &mut BitWriter, prev: &mut i32, level: u8) {
+    let dc = i32::from(level) - 128;
+    let diff = dc - *prev;
+    *prev = dc;
+    let cat = if diff == 0 {
+        0
+    } else {
+        32 - diff.unsigned_abs().leading_zeros()
+    };
+    bits.put(cat, 4);
+    if cat > 0 {
+        let value = if diff > 0 {
+            diff
+        } else {
+            diff + (1 << cat) - 1
+        };
+        bits.put(value as u32, cat);
+    }
+    bits.put(0, 2); // end of block
+}
+
+/// A baseline JPEG, grayscale, of `width` x `height` whose 8x8 blocks are flat: `level(bx, by)`
+/// is the gray level (0..=255) of block (`bx`, `by`). Each block carries a DC coefficient only
+/// (quantiser 8, so the coefficient is the level minus 128) and ends with the end-of-block code,
+/// which makes the encoder a page long and the picture exactly checkable in a browser canvas
+/// (edges fall on multiples of 8 pixels). The Huffman tables are the smallest that cover this.
+/// The simulator's own frames are colour ([`jpeg_rgb`]); this one stays as the one-component
+/// reference the tests check the shared tables and the stuffing against.
+#[cfg(test)]
+pub fn jpeg_gray(width: u16, height: u16, level: impl Fn(u16, u16) -> u8) -> Vec<u8> {
+    let mut out: Vec<u8> = vec![0xFF, 0xD8];
+    write_tables(&mut out);
+    // SOF0: 8 bits, height, width, one component (id 1, 1x1 sampling, quantiser 0)
+    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
     // SOS: one component, DC table 0 / AC table 0, spectral 0..63
     out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
 
@@ -174,24 +244,54 @@ pub fn jpeg_gray(width: u16, height: u16, level: impl Fn(u16, u16) -> u8) -> Vec
     let mut prev = 0i32;
     for by in 0..height.div_ceil(8) {
         for bx in 0..width.div_ceil(8) {
-            let dc = i32::from(level(bx, by)) - 128;
-            let diff = dc - prev;
-            prev = dc;
-            let cat = if diff == 0 {
-                0
-            } else {
-                32 - diff.unsigned_abs().leading_zeros()
-            };
-            bits.put(cat, 4);
-            if cat > 0 {
-                let value = if diff > 0 {
-                    diff
-                } else {
-                    diff + (1 << cat) - 1
-                };
-                bits.put(value as u32, cat);
+            put_block(&mut bits, &mut prev, level(bx, by));
+        }
+    }
+    out.extend_from_slice(&bits.finish());
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+/// JFIF's RGB to YCbCr (full range), each component rounded and clamped to a byte.
+pub fn rgb_to_ycbcr([r, g, b]: [u8; 3]) -> [u8; 3] {
+    let (r, g, b) = (f64::from(r), f64::from(g), f64::from(b));
+    let q = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+    [
+        q(0.299 * r + 0.587 * g + 0.114 * b),
+        q(128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b),
+        q(128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b),
+    ]
+}
+
+/// A baseline COLOUR JPEG (JFIF, three components Y, Cb, Cr, no subsampling), flat 8x8 blocks:
+/// `color(bx, by)` is the RGB of block (`bx`, `by`). The same one-DC-per-block scheme as
+/// [`jpeg_gray`], three blocks per MCU, so the browser's real colour conversion runs (a grayscale
+/// picture would not tell a viewer that drops the chroma planes from one that keeps them).
+pub fn jpeg_rgb(width: u16, height: u16, color: impl Fn(u16, u16) -> [u8; 3]) -> Vec<u8> {
+    let mut out: Vec<u8> = vec![0xFF, 0xD8];
+    // APP0 JFIF 1.01, no density, no thumbnail
+    out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00]);
+    out.extend_from_slice(&[0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+    write_tables(&mut out);
+    // SOF0: 8 bits, height, width, three components (ids 1..3, 1x1 sampling, quantiser 0)
+    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+    // SOS: three components, all on DC table 0 / AC table 0, spectral 0..63
+    out.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
+    ]);
+    out.extend_from_slice(&[0x00, 0x3F, 0x00]);
+
+    let mut bits = BitWriter::default();
+    let mut prev = [0i32; 3];
+    for by in 0..height.div_ceil(8) {
+        for bx in 0..width.div_ceil(8) {
+            let ycc = rgb_to_ycbcr(color(bx, by));
+            for (c, level) in ycc.iter().enumerate() {
+                put_block(&mut bits, &mut prev[c], *level);
             }
-            bits.put(0, 2); // end of block
         }
     }
     out.extend_from_slice(&bits.finish());
@@ -239,20 +339,31 @@ impl BitWriter {
     }
 }
 
-/// Gray levels of the four scenes (the desktop background).
-pub const SCENE_LEVELS: [u8; 4] = [60, 110, 160, 210];
+/// The four scenes (the desktop background), as RGB. The red channel is 60, 110, 160, 210, so a
+/// test that reads the red channel tells them apart as before; green and blue differ from it and
+/// from each other, so a viewer that lost the chroma planes would show gray and be caught.
+pub const SCENE_RGB: [[u8; 3]; 4] = [
+    [60, 100, 150],
+    [110, 160, 80],
+    [160, 80, 120],
+    [210, 170, 60],
+];
 
-/// Sequence bits ride in the top row of 8x8 blocks: block `bx` (0..16) is 255 when bit `bx` of
-/// the sequence number is set and 0 when it is clear. Everything else is the scene's gray.
+/// Sequence bits ride in the top row of 8x8 blocks: block `bx` (0..16) is white when bit `bx` of
+/// the sequence number is set and black when it is clear. Everything else is the scene's colour.
 pub const SEQ_BITS: u16 = 16;
 
 /// A frame of the simulated desktop: `scene` picks the background, `seq` is readable from the top
-/// row (a test reads the pixel at `(bx * 8 + 4, 4)`).
+/// row (a test reads the pixel at `(bx * 8 + 4, 4)`, red channel above or below 128).
 pub fn desktop_jpeg(width: u16, height: u16, scene: u8, seq: u16) -> Vec<u8> {
-    let bg = SCENE_LEVELS[usize::from(scene) % SCENE_LEVELS.len()];
-    jpeg_gray(width, height, |bx, by| {
+    let bg = SCENE_RGB[usize::from(scene) % SCENE_RGB.len()];
+    jpeg_rgb(width, height, |bx, by| {
         if by == 0 && bx < SEQ_BITS {
-            if (seq >> bx) & 1 == 1 { 255 } else { 0 }
+            if (seq >> bx) & 1 == 1 {
+                [255, 255, 255]
+            } else {
+                [0, 0, 0]
+            }
         } else {
             bg
         }
@@ -278,13 +389,29 @@ pub enum Action {
     Stop,
 }
 
+/// The agent's `MicState`: armed by `mic_open`, disarmed by `mic_close`.
+struct Mic {
+    packet_size: usize,
+    pending: Vec<u8>,
+}
+
 /// One simulated bridge session.
 pub struct SimSession {
     legacy: bool,
     /// `Some((w, h))` while a login succeeded and the "desktop" is up.
     connected: Option<(u16, u16)>,
+    /// A bridge task is running (the agent's `rdp_input` is set): from an accepted login until
+    /// the bridge ends by an error. While it is, everything the viewer sends goes to the bridge.
+    bridge_live: bool,
     seq: u16,
     scene: u8,
+    fps: u32,
+    /// The scene changed since the last frame (the agent's `dirty`).
+    dirty: bool,
+    /// The last time the tick told this session (the driver's clock) and when a frame last left.
+    clock: Duration,
+    last_sent: Option<Duration>,
+    mic: Option<Mic>,
 }
 
 impl SimSession {
@@ -293,9 +420,21 @@ impl SimSession {
         Self {
             legacy,
             connected: None,
+            bridge_live: false,
             seq: 0,
             scene: 0,
+            fps: DEFAULT_FPS,
+            dirty: false,
+            clock: Duration::ZERO,
+            last_sent: None,
+            mic: None,
         }
+    }
+
+    /// The frame rate of the session (`fps` of `VNC_START`, default [`DEFAULT_FPS`]).
+    pub fn with_fps(mut self, fps: u32) -> Self {
+        self.fps = fps;
+        self
     }
 
     pub fn is_legacy(&self) -> bool {
@@ -305,6 +444,11 @@ impl SimSession {
     #[cfg(test)]
     pub fn is_connected(&self) -> bool {
         self.connected.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_bridge_live(&self) -> bool {
+        self.bridge_live
     }
 
     /// The next frame of an old agent: a raw JPEG, no tag (first byte 0xFF).
@@ -319,13 +463,38 @@ impl SimSession {
         s
     }
 
+    /// A frame at once: it carries the current scene, so nothing is dirty any more, and it stamps
+    /// the fps limiter's clock.
     fn frame(&mut self, w: u16, h: u16) -> Action {
         let seq = self.bump_seq();
+        self.dirty = false;
+        self.last_sent = Some(self.clock);
         Action::Send(frame_msg(&desktop_jpeg(w, h, self.scene, seq)))
     }
 
     fn status(json: &Value) -> Action {
         Action::Send(status_msg(json))
+    }
+
+    /// The tick of the session loop (the agent runs it every 20 ms; `now` is the time since the
+    /// simulator started): a repaint that input made dirty leaves when the fps limit allows, as in
+    /// `rdp.rs` (`dirty && last_sent.elapsed() >= frame_interval`).
+    pub fn on_tick(&mut self, now: Duration) -> Vec<Action> {
+        self.clock = now;
+        let Some((w, h)) = self.connected else {
+            return vec![];
+        };
+        if self.legacy || !self.dirty {
+            return vec![];
+        }
+        let interval = Duration::from_millis(1000 / u64::from(self.fps.max(1)));
+        if self
+            .last_sent
+            .is_some_and(|last| now.saturating_sub(last) < interval)
+        {
+            return vec![];
+        }
+        vec![self.frame(w, h)]
     }
 
     /// One message of the viewer. Returns the actions and the record of what arrived (what a
@@ -343,26 +512,84 @@ impl SimSession {
             );
         }
         if data[0] == TAG_AUDIO {
-            return (vec![], json!({"kind": "mic", "bytes": data.len() - 1}));
+            return self.mic_in(&data[1..]);
         }
         let Ok(v) = serde_json::from_slice::<Value>(data) else {
             return (vec![], json!({"kind": "ignored", "len": data.len()}));
         };
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "rdp_login" && self.bridge_live {
+            // the agent hands every message to a running bridge, whose input handler knows no
+            // `rdp_login`: nothing happens (no second connection, no answer)
+            return (
+                vec![],
+                json!({"kind": "rdp_login_ignored", "reason": "bridge_live", "len": data.len()}),
+            );
+        }
         match ty {
             "rdp_login" => self.login(data),
             "resize" => self.resize(&v),
             "mousedown" | "keydown" if self.connected.is_some() => {
-                let record = input_record(ty, &v);
-                // "typed input changes the picture": the next frame has another background
-                self.scene = (self.scene + 1) % 4;
-                let (w, h) = self.connected.unwrap_or((640, 480));
-                (vec![self.frame(w, h)], record)
+                let mut record = input_record(ty, &v);
+                // "typed input changes the picture", but only an input that does something on a
+                // desktop: the next frame (when the fps limit allows) has another background
+                let repaint = changes_scene(ty, &v);
+                if repaint {
+                    self.scene = (self.scene + 1) % 4;
+                    self.dirty = true;
+                }
+                record["repaint"] = json!(repaint);
+                (vec![], record)
             }
             "mousemove" | "mousedown" | "mouseup" | "wheel" | "keydown" | "keyup"
             | "ctrl_alt_del" => (vec![], input_record(ty, &v)),
             _ => (vec![], json!({"kind": "ignored", "len": data.len()})),
         }
+    }
+
+    /// Microphone samples (`[0x02] + PCM`): the agent's `MicState::push`.
+    fn mic_in(&mut self, pcm: &[u8]) -> (Vec<Action>, Value) {
+        let dropped = |reason: &str| {
+            (
+                vec![],
+                json!({"kind": "mic_dropped", "reason": reason, "bytes": pcm.len()}),
+            )
+        };
+        let Some(mic) = self.mic.as_mut().filter(|m| m.packet_size > 0) else {
+            return dropped("not_open");
+        };
+        mic.pending.extend_from_slice(pcm);
+        // a stalled uplink must not build a backlog (more than ~0.5 s): everything is dropped
+        if mic.pending.len() > mic.packet_size * MIC_BACKLOG_PACKETS {
+            mic.pending.clear();
+            return dropped("backlog");
+        }
+        let mut packets = Vec::new();
+        while mic.pending.len() >= mic.packet_size {
+            mic.pending.drain(..mic.packet_size);
+            packets.push(mic.packet_size);
+        }
+        (
+            vec![],
+            json!({
+                "kind": "mic",
+                "bytes": pcm.len(),
+                "packets": packets,
+                "pending": mic.pending.len(),
+            }),
+        )
+    }
+
+    /// The size the simulated server gives the session (it may differ from the one asked for).
+    fn server_size(login: &Login) -> (u16, u16) {
+        let (w, h) = (login.width, login.height);
+        let (w, h) = if login.username == "capped" {
+            // a host whose display driver caps the desktop at 1280x720
+            (w.min(1280), h.min(720))
+        } else {
+            (w, h)
+        };
+        adjust_display_size(u32::from(w), u32::from(h))
     }
 
     fn login(&mut self, data: &[u8]) -> (Vec<Action>, Value) {
@@ -374,6 +601,7 @@ impl SimSession {
             );
         };
         let raw: Value = serde_json::from_slice(data).unwrap_or(Value::Null);
+        let (sw, sh) = Self::server_size(&login);
         let record = json!({
             "kind": "rdp_login",
             "username": login.username,
@@ -384,9 +612,19 @@ impl SimSession {
             "req_height": raw.get("height"),
             "width": login.width,
             "height": login.height,
+            "server_width": sw,
+            "server_height": sh,
         });
-        let mut actions = vec![Self::status(&json!({"type": "rdp_connecting"}))];
         let err = |message: &str| Self::status(&json!({"type": "rdp_error", "message": message}));
+        let mut actions = Vec::new();
+        // `mute`: the bridge never says anything (the agent always says `rdp_connecting` first,
+        // so this is a hung or a too old bridge), the viewer's own deadline has to end it
+        if login.username == "mute" {
+            self.bridge_live = true;
+            return (actions, record);
+        }
+        actions.push(Self::status(&json!({"type": "rdp_connecting"})));
+        // the bridge task ends on every error below: the viewer may log in again
         if login.password == WRONG_PASSWORD || login.username == "baduser" {
             actions.push(err(
                 "Login failed: the user name or password is incorrect (logon failure)",
@@ -411,20 +649,26 @@ impl SimSession {
                 actions.push(err("Timed out connecting to the Remote Desktop service"));
                 return (actions, record);
             }
+            "stuck" => {
+                self.bridge_live = true;
+                return (actions, record);
+            }
             "slowhost" => actions.push(Action::Sleep(Duration::from_millis(2500))),
             _ => {}
         }
-        self.connected = Some((login.width, login.height));
+        self.bridge_live = true;
+        self.connected = Some((sw, sh));
         actions.push(Self::status(&json!({
             "type": "rdp_connected",
-            "width": login.width,
-            "height": login.height,
+            "width": sw,
+            "height": sh,
         })));
-        actions.push(self.frame(login.width, login.height));
+        actions.push(self.frame(sw, sh));
         if login.username == "dropper" {
             actions.push(Action::Sleep(Duration::from_millis(1500)));
             actions.push(err("Remote Desktop connection closed"));
             self.connected = None;
+            self.bridge_live = false;
         }
         (actions, record)
     }
@@ -439,11 +683,19 @@ impl SimSession {
             return (vec![], record);
         }
         let (cw, ch) = clamp_size(w, h);
-        self.connected = Some((cw, ch));
+        let (aw, ah) = adjust_display_size(u32::from(cw), u32::from(ch));
+        // the server re-creates the desktop (and a frame follows) only when the size is another
+        // one: the same size asked for again changes nothing
+        let changed = self.connected != Some((aw, ah));
         record["applied"] = json!(true);
-        record["width"] = json!(cw);
-        record["height"] = json!(ch);
-        (vec![self.frame(cw, ch)], record)
+        record["changed"] = json!(changed);
+        record["width"] = json!(aw);
+        record["height"] = json!(ah);
+        if !changed {
+            return (vec![], record);
+        }
+        self.connected = Some((aw, ah));
+        (vec![self.frame(aw, ah)], record)
     }
 
     /// One line from the test (`end`, `error <text>`, `status <json>`, `audio <ms> [rate [ch]]`,
@@ -479,13 +731,24 @@ impl SimSession {
                 }
                 out
             }
-            "mic-open" => vec![Self::status(&json!({
-                "type": "mic_open",
-                "rate": num(0, 16_000),
-                "channels": num(1, 1),
-                "packet_size": num(2, 640),
-            }))],
-            "mic-close" => vec![Self::status(&json!({"type": "mic_close"}))],
+            "mic-open" => {
+                // the agent's `MicIn::open`: arms the sink, clears the pending bytes, says so
+                let packet_size = num(2, 640);
+                self.mic = Some(Mic {
+                    packet_size: packet_size as usize,
+                    pending: Vec::new(),
+                });
+                vec![Self::status(&json!({
+                    "type": "mic_open",
+                    "rate": num(0, 16_000),
+                    "channels": num(1, 1),
+                    "packet_size": packet_size,
+                }))]
+            }
+            "mic-close" => {
+                self.mic = None;
+                vec![Self::status(&json!({"type": "mic_close"}))]
+            }
             "frame" => {
                 let (w, h) = match (self.connected, nums.as_slice()) {
                     (_, [w, h, ..]) => clamp_size(*w, *h),
@@ -504,6 +767,19 @@ impl SimSession {
             },
             _ => vec![],
         }
+    }
+}
+
+/// Whether an input changes what the simulated desktop shows: a left click, a printable key,
+/// Enter, Backspace, Delete or Tab do; modifiers, arrows, a right or middle click do not.
+fn changes_scene(ty: &str, v: &Value) -> bool {
+    match ty {
+        "mousedown" => v.get("button").and_then(Value::as_u64).unwrap_or(0) == 0,
+        "keydown" => {
+            let key = v.get("key").and_then(Value::as_str).unwrap_or("");
+            key.chars().count() == 1 || matches!(key, "Enter" | "Backspace" | "Delete" | "Tab")
+        }
+        _ => false,
     }
 }
 
@@ -608,10 +884,49 @@ mod tests {
     /// Decodes the flat-block grayscale JPEG this file produces (DC-only, the tables above).
     /// An independent reading of the bitstream: it does not call the encoder's helpers.
     fn decode_levels(jpeg: &[u8]) -> Vec<Vec<u8>> {
+        decode_components(jpeg, 1)
+            .into_iter()
+            .map(|row| row.into_iter().map(|block| block[0]).collect())
+            .collect()
+    }
+
+    /// YCbCr (JFIF, full range) back to RGB, the way a decoder does it.
+    fn ycc_to_rgb(ycc: &[u8]) -> [i32; 3] {
+        let (y, cb, cr) = (
+            f64::from(ycc[0]),
+            f64::from(ycc[1]) - 128.0,
+            f64::from(ycc[2]) - 128.0,
+        );
+        let q = |v: f64| v.round().clamp(0.0, 255.0) as i32;
+        [
+            q(y + 1.402 * cr),
+            q(y - 0.344_136 * cb - 0.714_136 * cr),
+            q(y + 1.772 * cb),
+        ]
+    }
+
+    /// The colour JPEG of this file as RGB per 8x8 block, rows of blocks.
+    fn decode_rgb(jpeg: &[u8]) -> Vec<Vec<[i32; 3]>> {
+        decode_components(jpeg, 3)
+            .into_iter()
+            .map(|row| row.iter().map(|b| ycc_to_rgb(b)).collect())
+            .collect()
+    }
+
+    fn near_rgb(got: [i32; 3], want: [u8; 3]) -> bool {
+        got.iter()
+            .zip(want)
+            .all(|(g, w)| (g - i32::from(w)).abs() <= 3)
+    }
+
+    /// Rows of blocks of `ncomp` components each (the DC levels), read from the entropy data.
+    fn decode_components(jpeg: &[u8], ncomp: usize) -> Vec<Vec<Vec<u8>>> {
         let (w, h) = jpeg_dims(jpeg);
-        // the entropy data starts after the SOS segment (fixed 10 bytes here)
+        // the entropy data starts after the SOS segment (marker, then its length field)
         let sos = jpeg.windows(2).position(|p| p == [0xFF, 0xDA]).unwrap();
-        let data = &jpeg[sos + 10..jpeg.len() - 2];
+        let sos_len = usize::from(u16::from_be_bytes([jpeg[sos + 2], jpeg[sos + 3]]));
+        assert_eq!(jpeg[sos + 4], ncomp as u8, "components in the scan");
+        let data = &jpeg[sos + 2 + sos_len..jpeg.len() - 2];
         let mut bits: Vec<u8> = Vec::new();
         let mut k = 0;
         while k < data.len() {
@@ -630,25 +945,29 @@ mod tests {
             v
         };
         let mut pos = 0;
-        let mut prev = 0i32;
+        let mut prev = vec![0i32; ncomp];
         let mut rows = Vec::new();
         for _ in 0..h.div_ceil(8) {
             let mut row = Vec::new();
             for _ in 0..w.div_ceil(8) {
-                let cat = take(&bits, &mut pos, 4);
-                let diff = if cat == 0 {
-                    0
-                } else {
-                    let v = take(&bits, &mut pos, cat as usize) as i32;
-                    if v < (1 << (cat - 1)) {
-                        v - (1 << cat) + 1
+                let mut block = Vec::new();
+                for p in prev.iter_mut() {
+                    let cat = take(&bits, &mut pos, 4);
+                    let diff = if cat == 0 {
+                        0
                     } else {
-                        v
-                    }
-                };
-                assert_eq!(take(&bits, &mut pos, 2), 0, "end of block");
-                prev += diff;
-                row.push((prev + 128) as u8);
+                        let v = take(&bits, &mut pos, cat as usize) as i32;
+                        if v < (1 << (cat - 1)) {
+                            v - (1 << cat) + 1
+                        } else {
+                            v
+                        }
+                    };
+                    assert_eq!(take(&bits, &mut pos, 2), 0, "end of block");
+                    *p += diff;
+                    block.push((*p + 128) as u8);
+                }
+                row.push(block);
             }
             rows.push(row);
         }
@@ -662,19 +981,26 @@ mod tests {
         for (w, h) in [(8, 8), (640, 480), (1000, 700), (13, 9)] {
             let jpeg = desktop_jpeg(w, h, 2, 0xA5C3);
             assert_eq!(jpeg_dims(&jpeg), (w, h));
-            let rows = decode_levels(&jpeg);
+            let rows = decode_rgb(&jpeg);
             assert_eq!(rows.len(), usize::from(h.div_ceil(8)));
-            let bg = SCENE_LEVELS[2];
+            let bg = SCENE_RGB[2];
             for (by, row) in rows.iter().enumerate() {
                 assert_eq!(row.len(), usize::from(w.div_ceil(8)));
-                for (bx, level) in row.iter().enumerate() {
+                for (bx, got) in row.iter().enumerate() {
                     let want = if by == 0 && bx < 16 {
-                        if (0xA5C3u32 >> bx) & 1 == 1 { 255 } else { 0 }
+                        if (0xA5C3u32 >> bx) & 1 == 1 {
+                            [255, 255, 255]
+                        } else {
+                            [0, 0, 0]
+                        }
                     } else {
                         bg
                     };
                     // 8 columns of the seq row do not exist in a 13 px wide picture
-                    assert_eq!(*level, want, "block ({bx},{by}) of {w}x{h}");
+                    assert!(
+                        near_rgb(*got, want),
+                        "block ({bx},{by}) of {w}x{h}: {got:?} vs {want:?}"
+                    );
                 }
             }
         }
@@ -875,14 +1201,18 @@ mod tests {
         s.on_input(&login_json("alice", "x", 800, 600));
         let (a, r) = s.on_input(br#"{"type":"keydown","key":"a","code":"KeyA"}"#);
         assert_eq!(r["code"], "KeyA");
+        assert_eq!(r["repaint"], true);
+        // the key marks the desktop dirty; the frame leaves with the next tick, not with the key
+        assert!(a.is_empty());
+        let a = s.on_tick(Duration::from_millis(500));
         let Viewer::Frame(jpeg) = demux(sent(&a)[0]) else {
             panic!("frame")
         };
         // seq 1 (the login frame was 0), scene 1
-        let rows = decode_levels(&jpeg);
-        assert_eq!(rows[5][5], SCENE_LEVELS[1]);
-        assert_eq!(rows[0][0], 255);
-        assert_eq!(rows[0][1], 0);
+        let rows = decode_rgb(&jpeg);
+        assert!(near_rgb(rows[5][5], SCENE_RGB[1]), "{:?}", rows[5][5]);
+        assert!(near_rgb(rows[0][0], [255, 255, 255]));
+        assert!(near_rgb(rows[0][1], [0, 0, 0]));
         for (msg, kind) in [
             (&br#"{"type":"mousemove","x":3,"y":4}"#[..], "mousemove"),
             (br#"{"type":"mouseup","x":3,"y":4,"button":0}"#, "mouseup"),
@@ -906,12 +1236,25 @@ mod tests {
         assert_eq!(r["kind"], "keepalive");
         let mut pcm = vec![TAG_AUDIO];
         pcm.extend_from_slice(&[0u8; 640]);
+        // the agent has not asked for the microphone yet: the samples are dropped
+        let (a, r) = s.on_input(&pcm);
+        assert!(a.is_empty());
+        assert_eq!(
+            (
+                r["kind"].as_str(),
+                r["reason"].as_str(),
+                r["bytes"].as_u64()
+            ),
+            (Some("mic_dropped"), Some("not_open"), Some(640))
+        );
+        s.on_command("mic-open 16000 1 640");
         let (a, r) = s.on_input(&pcm);
         assert!(a.is_empty());
         assert_eq!(
             (r["kind"].as_str(), r["bytes"].as_u64()),
             (Some("mic"), Some(640))
         );
+        assert_eq!(r["packets"], json!([640]));
         let (_, r) = s.on_input(b"\x01\x02 not json");
         assert_eq!(r["kind"], "ignored");
         let (_, r) = s.on_input(br#"{"type":"nope"}"#);
@@ -1002,8 +1345,377 @@ mod tests {
         // the microphone packet the viewer sends is `[0x02] + PCM`: a message starting with 0x02
         // is audio, and nothing else the viewer sends starts with it (JSON starts with `{`)
         let mut s = SimSession::new(false);
+        // (dropped before `mic_open`, but still read as audio, not as JSON)
+        let (_, r) = s.on_input(&[0x02, 1, 2, 3, 4]);
+        assert_eq!(r["kind"], "mic_dropped");
+        s.on_command("mic-open 16000 1 4");
         let (_, r) = s.on_input(&[0x02, 1, 2, 3, 4]);
         assert_eq!(r["kind"], "mic");
+    }
+
+    fn status_of(actions: &[Action]) -> Vec<Value> {
+        sent(actions)
+            .iter()
+            .filter_map(|b| match demux(b) {
+                Viewer::Status(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn frame_dims_of(actions: &[Action]) -> Vec<(u16, u16)> {
+        sent(actions)
+            .iter()
+            .filter_map(|b| match demux(b) {
+                Viewer::Frame(j) => Some(jpeg_dims(&j)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn adjust_display_size_is_pinned_like_ironrdp() {
+        // each side clamped to 200..=8192, the width made even, the height left alone
+        assert_eq!(adjust_display_size(301, 301), (300, 301));
+        assert_eq!(adjust_display_size(100, 100), (200, 200));
+        assert_eq!(adjust_display_size(9000, 9001), (8192, 8192));
+        assert_eq!(adjust_display_size(1280, 720), (1280, 720));
+        assert_eq!(adjust_display_size(1281, 721), (1280, 721));
+    }
+
+    #[test]
+    fn resize_is_answered_only_when_the_adjusted_size_changes() {
+        let mut s = SimSession::new(false);
+        s.on_input(&login_json("alice", "x", 1280, 720));
+        // 1281x721 clamps to 1280x720: the desktop already has that size, no frame
+        let (a, r) = s.on_input(br#"{"type":"resize","width":1281,"height":721}"#);
+        assert!(
+            a.is_empty(),
+            "same adjusted size: no re-activation, no frame"
+        );
+        assert_eq!(
+            (r["applied"].as_bool(), r["changed"].as_bool()),
+            (Some(true), Some(false))
+        );
+        // the very same size again
+        let (a, _) = s.on_input(br#"{"type":"resize","width":1280,"height":720}"#);
+        assert!(a.is_empty());
+        // another size: one frame of that size
+        let (a, r) = s.on_input(br#"{"type":"resize","width":1000,"height":700}"#);
+        assert_eq!(frame_dims_of(&a), vec![(1000, 700)]);
+        assert_eq!(r["changed"], true);
+        // asked again (and odd): the same adjusted size, silent
+        let (a, _) = s.on_input(br#"{"type":"resize","width":1001,"height":700}"#);
+        assert!(a.is_empty());
+        // the clamped size is the unit, not the requested one: 9000 and 5000 both mean 4096
+        let (a, _) = s.on_input(br#"{"type":"resize","width":9000,"height":9000}"#);
+        assert_eq!(frame_dims_of(&a), vec![(4096, 4096)]);
+        let (a, _) = s.on_input(br#"{"type":"resize","width":5000,"height":4097}"#);
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_second_login_on_a_live_bridge_is_ignored() {
+        let mut s = SimSession::new(false);
+        let (a, _) = s.on_input(&login_json("alice", "x", 1280, 720));
+        assert_eq!(a.len(), 3);
+        assert!(s.is_bridge_live());
+        // another user, another size: nothing happens, and the log says it was ignored
+        let (a, r) = s.on_input(&login_json("bob", "y", 800, 600));
+        assert!(a.is_empty(), "no answer, no second connection");
+        assert_eq!(r["kind"], "rdp_login_ignored");
+        assert_eq!(r["reason"], "bridge_live");
+        assert!(
+            !r.to_string().contains("bob"),
+            "the ignored login is not even parsed"
+        );
+        assert!(s.is_connected());
+        let (a, _) = s.on_input(br#"{"type":"resize","width":1280,"height":720}"#);
+        assert!(
+            a.is_empty(),
+            "the desktop is still the first login's 1280x720"
+        );
+        // a login that failed ended the bridge: the next one is a real login again
+        for (user, pass) in [
+            ("baduser", "x"),
+            ("nlafail", "x"),
+            ("hostoff", "x"),
+            ("timeout", "x"),
+            ("alice", WRONG_PASSWORD),
+        ] {
+            let mut s = SimSession::new(false);
+            s.on_input(&login_json(user, pass, 1280, 720));
+            assert!(
+                !s.is_bridge_live(),
+                "{user}: the bridge ended with the error"
+            );
+            let (a, r) = s.on_input(&login_json("alice", "good", 1280, 720));
+            assert_eq!(r["kind"], "rdp_login", "{user}");
+            assert_eq!(a.len(), 3, "{user}: connects");
+        }
+        // a drop after connect ends the bridge too; a hung login does not
+        let mut d = SimSession::new(false);
+        d.on_input(&login_json("dropper", "x", 1280, 720));
+        assert!(!d.is_bridge_live());
+        for user in ["mute", "stuck", "slowhost"] {
+            let mut h = SimSession::new(false);
+            h.on_input(&login_json(user, "x", 1280, 720));
+            assert!(h.is_bridge_live(), "{user}");
+            let (a, r) = h.on_input(&login_json("alice", "x", 1280, 720));
+            assert!(a.is_empty(), "{user}");
+            assert_eq!(r["kind"], "rdp_login_ignored", "{user}");
+        }
+    }
+
+    #[test]
+    fn mute_says_nothing_and_stuck_only_says_connecting() {
+        let mut s = SimSession::new(false);
+        let (a, r) = s.on_input(&login_json("mute", "x", 1280, 720));
+        assert!(a.is_empty(), "not even rdp_connecting");
+        assert_eq!(r["kind"], "rdp_login");
+        assert!(!s.is_connected());
+        let mut s = SimSession::new(false);
+        let (a, _) = s.on_input(&login_json("stuck", "x", 1280, 720));
+        assert_eq!(status_of(&a), vec![json!({"type": "rdp_connecting"})]);
+        assert_eq!(a.len(), 1);
+        assert!(!s.is_connected());
+        assert!(s.on_tick(ms(10_000)).is_empty(), "and nothing later");
+    }
+
+    #[test]
+    fn the_microphone_is_gated_rechunked_and_bounded_like_the_agent() {
+        let push = |s: &mut SimSession, n: usize| {
+            let mut m = vec![TAG_AUDIO];
+            m.extend(std::iter::repeat_n(7u8, n));
+            s.on_input(&m).1
+        };
+        let mut s = SimSession::new(false);
+        s.on_input(&login_json("alice", "x", 800, 600));
+        // before mic_open: dropped, and logged as dropped (not as a microphone packet)
+        let r = push(&mut s, 640);
+        assert_eq!(
+            (r["kind"].as_str(), r["reason"].as_str()),
+            (Some("mic_dropped"), Some("not_open"))
+        );
+        // packet size 8: 14 bytes make one packet, 6 stay; 14 more make two, 4 stay
+        s.on_command("mic-open 16000 1 8");
+        let r = push(&mut s, 14);
+        assert_eq!(
+            (r["packets"].clone(), r["pending"].as_u64()),
+            (json!([8]), Some(6))
+        );
+        let r = push(&mut s, 14);
+        assert_eq!(
+            (r["packets"].clone(), r["pending"].as_u64()),
+            (json!([8, 8]), Some(4))
+        );
+        // exactly 16 packets pending-worth is allowed (128 bytes on top of 4: 132 > 128 drops)
+        let r = push(&mut s, 128);
+        assert_eq!(
+            (r["kind"].as_str(), r["reason"].as_str()),
+            (Some("mic_dropped"), Some("backlog"))
+        );
+        // the drop cleared the backlog: the next bytes start from nothing
+        let r = push(&mut s, 8);
+        assert_eq!(
+            (r["packets"].clone(), r["pending"].as_u64()),
+            (json!([8]), Some(0))
+        );
+        let r = push(&mut s, 128);
+        assert_eq!(
+            r["packets"].as_array().map(Vec::len),
+            Some(16),
+            "128 bytes = 16 packets is not over the bound"
+        );
+        // mic_open clears what was pending
+        push(&mut s, 5);
+        s.on_command("mic-open 16000 1 8");
+        let r = push(&mut s, 3);
+        assert_eq!(
+            (r["packets"].clone(), r["pending"].as_u64()),
+            (json!([]), Some(3))
+        );
+        // a packet size of 0 never delivers (the agent returns early)
+        s.on_command("mic-open 16000 1 0");
+        let r = push(&mut s, 64);
+        assert_eq!(r["kind"], "mic_dropped");
+        // mic_close disarms it
+        s.on_command("mic-open 16000 1 8");
+        s.on_command("mic-close");
+        let r = push(&mut s, 64);
+        assert_eq!(
+            (r["kind"].as_str(), r["reason"].as_str()),
+            (Some("mic_dropped"), Some("not_open"))
+        );
+    }
+
+    #[test]
+    fn input_repaints_only_when_the_scene_changes_and_at_the_fps_rate() {
+        // 10 fps: one frame per 100 ms at most
+        let mut s = SimSession::new(false);
+        s.on_input(&login_json("alice", "x", 800, 600)); // the login frame, seq 0, clock 0
+        let click = br#"{"type":"mousedown","x":5,"y":5,"button":0}"#;
+        let (a, r) = s.on_input(click);
+        assert!(a.is_empty(), "the frame does not leave with the click");
+        assert_eq!(r["repaint"], true);
+        assert!(
+            s.on_tick(ms(60)).is_empty(),
+            "inside the 100 ms of the login frame"
+        );
+        let a = s.on_tick(ms(100));
+        assert_eq!(frame_dims_of(&a), vec![(800, 600)]);
+        assert!(s.on_tick(ms(120)).is_empty(), "clean: nothing to send");
+        // inputs that do not change what a desktop shows: no repaint, ever
+        for (msg, kind) in [
+            (
+                &br#"{"type":"mousedown","x":5,"y":5,"button":2}"#[..],
+                "right click",
+            ),
+            (
+                br#"{"type":"keydown","key":"Shift","code":"ShiftLeft"}"#,
+                "modifier",
+            ),
+            (
+                br#"{"type":"keydown","key":"ArrowLeft","code":"ArrowLeft"}"#,
+                "arrow",
+            ),
+            (br#"{"type":"keyup","key":"a","code":"KeyA"}"#, "key up"),
+            (br#"{"type":"mouseup","x":5,"y":5,"button":0}"#, "mouse up"),
+            (br#"{"type":"mousemove","x":9,"y":9}"#, "move"),
+            (br#"{"type":"wheel","x":9,"y":9,"dx":0,"dy":120}"#, "wheel"),
+            (br#"{"type":"ctrl_alt_del"}"#, "ctrl alt del"),
+        ] {
+            let (a, _) = s.on_input(msg);
+            assert!(a.is_empty(), "{kind}");
+            assert!(s.on_tick(ms(10_000)).is_empty(), "{kind}: no frame");
+        }
+        // keys that do: printable, Enter, Backspace, Delete, Tab, each one a repaint
+        for (i, key) in ["a", "Enter", "Backspace", "Delete", "Tab"]
+            .iter()
+            .enumerate()
+        {
+            let msg = format!(r#"{{"type":"keydown","key":"{key}","code":"X"}}"#);
+            let (_, r) = s.on_input(msg.as_bytes());
+            assert_eq!(r["repaint"], true, "{key}");
+            assert_eq!(
+                s.on_tick(ms(20_000 + 1000 * i as u64)).len(),
+                1,
+                "{key}: one frame"
+            );
+        }
+        // two changes inside one interval coalesce into one frame that carries the latest scene
+        let t = 30_000;
+        assert!(s.on_tick(ms(t)).is_empty());
+        s.on_input(br#"{"type":"keydown","key":"a","code":"KeyA"}"#);
+        s.on_input(br#"{"type":"keydown","key":"b","code":"KeyB"}"#);
+        let a = s.on_tick(ms(t + 20));
+        assert_eq!(a.len(), 1, "one frame for two changes");
+        assert!(s.on_tick(ms(t + 40)).is_empty());
+        // a slower frame rate stretches the interval: 2 fps = 500 ms
+        let mut slow = SimSession::new(false).with_fps(2);
+        slow.on_input(&login_json("alice", "x", 800, 600));
+        slow.on_input(click);
+        assert!(slow.on_tick(ms(400)).is_empty());
+        assert_eq!(slow.on_tick(ms(500)).len(), 1);
+        // not connected, or an old agent: ticks never send
+        let mut off = SimSession::new(false);
+        assert!(off.on_tick(ms(1000)).is_empty());
+        let mut old = SimSession::new(true);
+        assert!(old.on_tick(ms(1000)).is_empty());
+        // a typed key before the login changes nothing at all
+        let (_, r) = off.on_input(click);
+        assert_eq!(r["kind"], "mousedown");
+        assert!(r.get("repaint").is_none());
+    }
+
+    #[test]
+    fn a_frame_sent_at_once_carries_the_scene_so_nothing_stays_dirty() {
+        let mut s = SimSession::new(false);
+        s.on_input(&login_json("alice", "x", 800, 600));
+        s.on_input(br#"{"type":"keydown","key":"a","code":"KeyA"}"#);
+        // a resize before the tick: its frame already shows scene 1, the tick adds nothing
+        let (a, _) = s.on_input(br#"{"type":"resize","width":900,"height":600}"#);
+        let Viewer::Frame(jpeg) = demux(sent(&a)[0]) else {
+            panic!("frame")
+        };
+        assert!(near_rgb(decode_rgb(&jpeg)[5][5], SCENE_RGB[1]));
+        assert!(s.on_tick(ms(10_000)).is_empty());
+    }
+
+    #[test]
+    fn the_picture_is_colour_not_gray() {
+        let jpeg = desktop_jpeg(64, 32, 1, 0);
+        assert_eq!(&jpeg[2..4], &[0xFF, 0xE0], "JFIF header first");
+        assert_eq!(&jpeg[6..11], b"JFIF\0");
+        let sof = jpeg.windows(2).position(|p| p == [0xFF, 0xC0]).unwrap();
+        assert_eq!(jpeg[sof + 9], 3, "three components in the frame header");
+        let rows = decode_rgb(&jpeg);
+        for scene in 0..4u8 {
+            let rows = decode_rgb(&desktop_jpeg(64, 32, scene, 0));
+            let px = rows[2][3];
+            assert!(
+                near_rgb(px, SCENE_RGB[usize::from(scene)]),
+                "scene {scene}: {px:?}"
+            );
+            assert!(
+                px[0] != px[1] && px[1] != px[2],
+                "scene {scene} is not a gray: {px:?}"
+            );
+        }
+        // the red channel carries the scene as it did when the frame was gray
+        let reds: Vec<u8> = SCENE_RGB.iter().map(|c| c[0]).collect();
+        assert_eq!(reds, vec![60, 110, 160, 210]);
+        assert!(near_rgb(rows[2][3], [110, 160, 80]));
+        // the conversion matches the JFIF matrix: pure red, green, blue
+        assert_eq!(rgb_to_ycbcr([255, 0, 0]), [76, 85, 255]);
+        assert_eq!(rgb_to_ycbcr([0, 255, 0]), [150, 44, 21]);
+        assert_eq!(rgb_to_ycbcr([0, 0, 255]), [29, 255, 107]);
+        assert_eq!(rgb_to_ycbcr([128, 128, 128]), [128, 128, 128]);
+    }
+
+    #[test]
+    fn rdp_connected_carries_the_size_the_server_chose() {
+        // an ordinary host gives what was asked, made even by the clamp
+        let mut s = SimSession::new(false);
+        let (a, r) = s.on_input(&login_json("alice", "x", 1921, 1081));
+        assert_eq!(
+            status_of(&a)[1],
+            json!({"type": "rdp_connected", "width": 1920, "height": 1080})
+        );
+        assert_eq!(frame_dims_of(&a), vec![(1920, 1080)]);
+        assert_eq!(
+            (r["server_width"].as_u64(), r["server_height"].as_u64()),
+            (Some(1920), Some(1080))
+        );
+        // a capped host gives less than was asked: the message AND the frame say so
+        let mut s = SimSession::new(false);
+        let (a, r) = s.on_input(&login_json("capped", "x", 1920, 1080));
+        assert_eq!(
+            status_of(&a)[1],
+            json!({"type": "rdp_connected", "width": 1280, "height": 720})
+        );
+        assert_eq!(frame_dims_of(&a), vec![(1280, 720)]);
+        assert_eq!(
+            (
+                r["req_width"].as_u64(),
+                r["width"].as_u64(),
+                r["server_width"].as_u64()
+            ),
+            (Some(1920), Some(1920), Some(1280))
+        );
+        // asked for less than the cap: the cap does not enlarge it
+        let mut s = SimSession::new(false);
+        let (a, _) = s.on_input(&login_json("capped", "x", 800, 600));
+        assert_eq!(frame_dims_of(&a), vec![(800, 600)]);
+        // the resize guard compares with the server's size, not the requested one
+        let mut s = SimSession::new(false);
+        s.on_input(&login_json("capped", "x", 1920, 1080));
+        let (a, _) = s.on_input(br#"{"type":"resize","width":1280,"height":720}"#);
+        assert!(a.is_empty(), "already 1280x720");
     }
 
     #[test]

@@ -23,7 +23,10 @@ use tokio::sync::mpsc;
 use crate::proto::{
     AgentToServer, CommandType, ServerToAgent, VncAction, VncData, agent_to_server, server_to_agent,
 };
-use crate::rdp_inband::{Action, SimSession};
+use crate::rdp_inband::{Action, DEFAULT_FPS, SimSession};
+
+/// The agent's session loop ticks every 20 ms (`rdp.rs`): the frame rate limiter runs on it.
+const SESSION_TICK: Duration = Duration::from_millis(20);
 
 /// How often an old agent's capture loop sent a frame (roughly; the real one ran at about 10 fps).
 const LEGACY_FRAME_EVERY: Duration = Duration::from_millis(500);
@@ -86,7 +89,12 @@ impl Sim {
                     return;
                 };
                 if cmd.command_type == CommandType::VncStart as i32 {
-                    self.start_session(sid).await;
+                    let fps = cmd
+                        .params
+                        .get("fps")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(DEFAULT_FPS);
+                    self.start_session(sid, fps).await;
                 } else if cmd.command_type == CommandType::VncStop as i32 {
                     self.send_to(&sid, Msg::Stop);
                 }
@@ -117,7 +125,7 @@ impl Sim {
         }
     }
 
-    async fn start_session(self: &Arc<Self>, sid: String) {
+    async fn start_session(self: &Arc<Self>, sid: String, fps: u32) {
         let (tx, rx) = mpsc::unbounded_channel();
         if let Ok(mut map) = self.sessions.lock() {
             // a second start of the same id replaces the first (the real agent does)
@@ -128,7 +136,7 @@ impl Sim {
         self.record(&sid, json!({"kind": "vnc_start", "legacy": self.legacy}));
         self.send(&sid, Vec::new(), VncAction::Started).await;
         let me = self.clone();
-        tokio::spawn(async move { me.run_session(sid, rx).await });
+        tokio::spawn(async move { me.run_session(sid, rx, fps).await });
     }
 
     async fn send(&self, sid: &str, data: Vec<u8>, action: VncAction) -> bool {
@@ -164,8 +172,14 @@ impl Sim {
         true
     }
 
-    async fn run_session(self: Arc<Self>, sid: String, mut rx: mpsc::UnboundedReceiver<Msg>) {
-        let mut session = SimSession::new(self.legacy);
+    async fn run_session(
+        self: Arc<Self>,
+        sid: String,
+        mut rx: mpsc::UnboundedReceiver<Msg>,
+        fps: u32,
+    ) {
+        let mut session = SimSession::new(self.legacy).with_fps(fps);
+        let mut tick = tokio::time::interval(SESSION_TICK);
         let mut legacy_tick = tokio::time::interval(LEGACY_FRAME_EVERY);
         loop {
             tokio::select! {
@@ -188,6 +202,13 @@ impl Sim {
                         }
                     }
                 },
+                _ = tick.tick() => {
+                    // the agent's own 20 ms loop: a repaint that input made dirty leaves here
+                    let actions = session.on_tick(self.started.elapsed());
+                    if !self.exec(&sid, actions).await {
+                        break;
+                    }
+                }
                 _ = legacy_tick.tick(), if session.is_legacy() => {
                     let frame = session.legacy_frame();
                     if !self.send(&sid, frame, VncAction::Frame).await {
