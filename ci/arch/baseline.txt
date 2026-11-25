@@ -56,10 +56,10 @@
 1 infra-literal-redis rust-backend/crates/vezha-backend/src/main.rs
 3 infra-literal-url rust-backend/crates/vezha-backend/src/main.rs
 227 raw-sql-call rust-backend/crates/vezha-backend/src/main.rs
-223 raw-sql-literal rust-backend/crates/vezha-backend/src/main.rs
-21 sql-interpolated rust-backend/crates/vezha-backend/src/main.rs
+229 raw-sql-literal rust-backend/crates/vezha-backend/src/main.rs
+25 sql-interpolated rust-backend/crates/vezha-backend/src/main.rs
 7 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/notify.rs
-3 layer-edge rust-backend/crates/vezha-backend/src/notify.rs
+5 layer-edge rust-backend/crates/vezha-backend/src/notify.rs
 3 raw-sql-call rust-backend/crates/vezha-backend/src/notify.rs
 3 raw-sql-literal rust-backend/crates/vezha-backend/src/notify.rs
 2 layer-edge rust-backend/crates/vezha-backend/src/notify/incident_link.rs

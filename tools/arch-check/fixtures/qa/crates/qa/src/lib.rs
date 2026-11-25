@@ -31,3 +31,8 @@ pub mod d_super_nested;
 pub mod d_infra;
 pub mod d_negatives;
 pub mod d_vacuum_bare;
+pub mod ad_cross;
+pub mod ad_same;
+pub mod d_residual_alias;
+pub mod d_residual_runtime_verb;
+pub mod d_residual_lowercase_list;

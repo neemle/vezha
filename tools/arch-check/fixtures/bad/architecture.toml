@@ -7,6 +7,7 @@ banned_crates_file = "banned-crates.txt"
 informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 sql_adapter_globs = ["crates/core-adapter/**"]
 infra_allowed_layers = ["adapters"]
+workspace_manifests = ["Cargo.toml"]
 
 [[layer]]
 name = "domain"
@@ -19,6 +20,7 @@ description = "use cases"
 [[layer]]
 name = "adapters"
 description = "outbound integrations"
+same_layer = "deny"
 
 [[layer]]
 name = "backend"
@@ -114,3 +116,29 @@ layer = "adapters"
 [[module]]
 glob = "crates/core-app/src/web.rs"
 layer = "backend"
+
+# QA-fix batch: modules that exercise the corrected detections (see expected.txt)
+[[module]]
+glob = "crates/core-domain/src/billing_test.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/cfg_any.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/macro_paths.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-domain/src/deep/**"
+layer = "domain"
+
+[[module]]
+glob = "crates/core-app/src/store2.rs"
+layer = "adapters"
+
+# Files no module declares: test code only when they match and hold nothing but test items.
+[[test_glob]]
+glob = "crates/core-domain/src/orphan*_tests.rs"
+reason = "orphan test files kept next to the sources (fixture)"

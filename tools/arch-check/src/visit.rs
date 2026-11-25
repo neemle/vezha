@@ -10,7 +10,8 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    BinOp, Expr, ExprBinary, ExprMethodCall, ItemMod, ItemUse, LitStr, Macro, Path, Token, UseTree,
+    BinOp, Expr, ExprBinary, ExprMethodCall, ItemMod, ItemUse, LitStr, Macro, Meta, Path, Token,
+    UseTree,
 };
 
 /// What the walker knows about the crate that holds the file.
@@ -22,8 +23,13 @@ pub struct CrateInfo {
     pub top_layer: BTreeMap<String, Option<String>>,
 }
 
+/// (description, layer, identity) of what a path points at.
+type Target = (String, Option<String>, String);
+
 pub struct World {
     pub edges: BTreeSet<(String, String)>,
+    /// Layers with `same_layer = "deny"`.
+    pub deny_same: BTreeSet<String>,
     /// Layer of each configured crate, keyed by its normalised (`-` -> `_`) name.
     pub crate_layers: BTreeMap<String, String>,
 }
@@ -74,6 +80,8 @@ pub struct Visitor<'a> {
     inline: Vec<String>,
     macros: Vec<String>,
     add_depth: usize,
+    /// Inside a `concat!` whose joined text was judged as one SQL statement: its fragments are not judged again.
+    concat_sql: usize,
 }
 
 impl<'a> Visitor<'a> {
@@ -87,6 +95,7 @@ impl<'a> Visitor<'a> {
             inline: Vec::new(),
             macros: Vec::new(),
             add_depth: 0,
+            concat_sql: 0,
         }
     }
 
@@ -122,6 +131,20 @@ impl<'a> Visitor<'a> {
         })
     }
 
+    /// One SQL statement found (a literal, a joined `concat!`): the literal finding, and the interpolation one.
+    fn sql_text(&mut self, shown: &str, line: usize, interpolated: bool) {
+        if let Some(rule) = self.sql_rule(false) {
+            self.push(rule, line, format!("SQL literal: {shown}"));
+        }
+        if interpolated && !self.in_test() && !self.cx.sql_allowed {
+            self.push(
+                rules::SQL_INTERPOLATED,
+                line,
+                format!("SQL text built by format!/concat/+: {shown}"),
+            );
+        }
+    }
+
     fn literal(&mut self, value: &str, line: usize) {
         let shown: String = value
             .split_whitespace()
@@ -130,22 +153,13 @@ impl<'a> Visitor<'a> {
             .chars()
             .take(60)
             .collect();
-        if is_sql(value) {
-            if let Some(rule) = self.sql_rule(false) {
-                self.push(rule, line, format!("SQL literal: {shown}"));
-            }
+        if self.concat_sql == 0 && is_sql(value) {
             let formatted = self
                 .macros
                 .last()
                 .is_some_and(|m| FORMAT_MACROS.contains(&m.as_str()))
                 || self.add_depth > 0;
-            if formatted && !self.in_test() && !self.cx.sql_allowed {
-                self.push(
-                    rules::SQL_INTERPOLATED,
-                    line,
-                    format!("SQL text built by format!/concat/+: {shown}"),
-                );
-            }
+            self.sql_text(&shown, line, formatted);
         }
         if self.in_test() || self.cx.infra_ok {
             return;
@@ -235,21 +249,43 @@ impl<'a> Visitor<'a> {
         self.check_edge(segs, line);
     }
 
-    fn top_target(&self, name: &str) -> (String, Option<String>) {
+    /// A target of an edge: what it is called, its layer, and its identity (crate + top-level module), which
+    /// `same_layer = "deny"` compares with the identity of the file that makes the reference.
+    fn root_target(&self) -> Target {
+        (
+            "the crate root".to_string(),
+            self.ci.root_layer.clone(),
+            format!("{}::", self.ci.name_norm),
+        )
+    }
+
+    fn top_target(&self, name: &str) -> Target {
         match self.ci.top_layer.get(name) {
-            Some(layer) => (format!("module {name}"), layer.clone()),
-            None => ("the crate root".to_string(), self.ci.root_layer.clone()),
+            Some(layer) => (
+                format!("module {name}"),
+                layer.clone(),
+                format!("{}::{name}", self.ci.name_norm),
+            ),
+            None => self.root_target(),
         }
+    }
+
+    fn source_id(&self) -> String {
+        format!(
+            "{}::{}",
+            self.ci.name_norm,
+            self.cx.modpath.first().map_or("", String::as_str)
+        )
     }
 
     fn check_edge(&mut self, segs: &[String], line: usize) {
         let Some(from) = self.cx.layer else { return };
-        let target: Option<(String, Option<String>)> = match segs[0].as_str() {
+        let target: Option<Target> = match segs[0].as_str() {
             "crate" => segs.get(1).map(|name| {
                 if self.ci.top_names.contains(name) {
                     self.top_target(name)
                 } else {
-                    ("the crate root".into(), self.ci.root_layer.clone())
+                    self.root_target()
                 }
             }),
             "super" => {
@@ -263,7 +299,7 @@ impl<'a> Visitor<'a> {
                         Some(name) if self.ci.top_names.contains(name) => {
                             Some(self.top_target(name))
                         }
-                        _ => Some(("the crate root".into(), self.ci.root_layer.clone())),
+                        _ => Some(self.root_target()),
                     }
                 }
             }
@@ -274,18 +310,31 @@ impl<'a> Visitor<'a> {
                 } else {
                     let n = norm(first);
                     match self.world.crate_layers.get(&n) {
-                        Some(layer) if n != self.ci.name_norm => {
-                            Some((format!("crate {n}"), Some(layer.clone())))
-                        }
+                        Some(layer) if n != self.ci.name_norm => Some((
+                            format!("crate {n}"),
+                            Some(layer.clone()),
+                            format!("crate {n}"),
+                        )),
                         _ => None,
                     }
                 }
             }
         };
-        let Some((what, Some(to))) = target else {
+        let Some((what, Some(to), target_id)) = target else {
             return;
         };
-        if to != from && !self.world.edges.contains(&(from.to_string(), to.clone())) {
+        if to == from {
+            // same layer: free unless the layer says `same_layer = "deny"`, and then only inside one module
+            if self.world.deny_same.contains(from) && target_id != self.source_id() {
+                self.push(
+                    rules::LAYER_EDGE,
+                    line,
+                    format!(
+                        "{from} -> {to} between different modules is denied (same_layer = \"deny\"; {what})"
+                    ),
+                );
+            }
+        } else if !self.world.edges.contains(&(from.to_string(), to.clone())) {
             self.push(
                 rules::LAYER_EDGE,
                 line,
@@ -294,20 +343,103 @@ impl<'a> Visitor<'a> {
         }
     }
 
-    fn scan_tokens(&mut self, tokens: TokenStream) {
-        let list: Vec<TokenTree> = tokens.into_iter().collect();
-        for (i, token) in list.iter().enumerate() {
+    /// Every string literal of a token stream (nested groups included).
+    fn string_literals(tokens: &TokenStream, out: &mut Vec<String>) {
+        for token in tokens.clone() {
             match token {
                 TokenTree::Literal(l) => {
+                    if let Ok(s) = syn::parse_str::<LitStr>(&l.to_string()) {
+                        out.push(s.value());
+                    }
+                }
+                TokenTree::Group(g) => Self::string_literals(&g.stream(), out),
+                _ => {}
+            }
+        }
+    }
+
+    /// The fallback for a macro body that is not a comma list of expressions (`tokio::select! { .. }`, tracing's
+    /// `name = %expr`, `macro_rules!` bodies): walk the token tree and count what a syn visit would have:
+    /// string literals, `.call(..)` shapes, `a::b::c` paths, `use` trees and nested macro calls.
+    fn scan_tokens(&mut self, tokens: TokenStream) {
+        self.scan_tokens_in(tokens, false);
+    }
+
+    /// `paths_only`: attributes (`derive(sqlx::FromRow)`): paths of two or more segments only.
+    fn scan_tokens_in(&mut self, tokens: TokenStream, paths_only: bool) {
+        let list: Vec<TokenTree> = tokens.into_iter().collect();
+        let is_punct = |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+        let mut i = 0;
+        while i < list.len() {
+            let token = &list[i];
+            match token {
+                TokenTree::Literal(l) if !paths_only => {
                     let text = l.to_string();
+                    let line = l.span().start().line;
                     if (text.starts_with('"') || text.starts_with('r'))
                         && let Ok(s) = syn::parse_str::<LitStr>(&text)
                     {
-                        self.literal(&s.value(), l.span().start().line);
+                        self.literal(&s.value(), line);
+                    } else if (text.starts_with("b\"") || text.starts_with("br"))
+                        && let Ok(s) = syn::parse_str::<syn::LitByteStr>(&text)
+                    {
+                        self.literal(&String::from_utf8_lossy(&s.value()), line);
                     }
                 }
+                TokenTree::Ident(id) => {
+                    let line = id.span().start().line;
+                    if id == "use" && !paths_only {
+                        // `use a::{b, c};` inside a macro body: parse it as a use tree
+                        let end = list[i..]
+                            .iter()
+                            .position(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ';'))
+                            .map_or(list.len(), |p| i + p);
+                        let body: TokenStream = list[i + 1..end].iter().cloned().collect();
+                        if let Ok(tree) = syn::parse2::<UseTree>(body) {
+                            let mut leaves = Vec::new();
+                            flatten(&tree, &mut Vec::new(), &mut leaves);
+                            for (segs, line) in leaves {
+                                self.check_path(&segs, line, true);
+                            }
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                    let after_dot = i > 0 && is_punct(list.get(i - 1), '.');
+                    let after_dollar = i > 0 && is_punct(list.get(i - 1), '$');
+                    let mut segs = vec![id.to_string()];
+                    let mut j = i + 1;
+                    while is_punct(list.get(j), ':')
+                        && is_punct(list.get(j + 1), ':')
+                        && let Some(TokenTree::Ident(next)) = list.get(j + 2)
+                    {
+                        segs.push(next.to_string());
+                        j += 3;
+                    }
+                    let macro_call = is_punct(list.get(j), '!')
+                        && matches!(list.get(j + 1), Some(TokenTree::Group(_)));
+                    if !after_dot && !after_dollar && (segs.len() >= 2 || macro_call && !paths_only)
+                    {
+                        if segs.len() >= 2 {
+                            self.check_path(&segs, line, false);
+                        }
+                        if macro_call
+                            && !paths_only
+                            && let Some(TokenTree::Group(g)) = list.get(j + 1)
+                        {
+                            self.macros.push(segs.last().cloned().unwrap_or_default());
+                            self.scan_tokens_in(g.stream(), false);
+                            self.macros.pop();
+                            i = j + 2;
+                            continue;
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
                 TokenTree::Group(g) => {
-                    if g.delimiter() == Delimiter::Parenthesis
+                    if !paths_only
+                        && g.delimiter() == Delimiter::Parenthesis
                         && i >= 2
                         && let (TokenTree::Punct(dot), TokenTree::Ident(name)) =
                             (&list[i - 2], &list[i - 1])
@@ -324,10 +456,11 @@ impl<'a> Visitor<'a> {
                             self.call(&name, list[i - 1].span().start().line);
                         }
                     }
-                    self.scan_tokens(g.stream());
+                    self.scan_tokens_in(g.stream(), paths_only);
                 }
                 _ => {}
             }
+            i += 1;
         }
     }
 }
@@ -420,8 +553,51 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         }
     }
 
-    // Attributes (doc comments, derive, serde) are not code.
-    fn visit_attribute(&mut self, _node: &'ast syn::Attribute) {}
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        // `extern crate sqlx as db;` names the crate once, like a `use`; the alias is not followed
+        let test = is_test_attrs(&node.attrs);
+        if test {
+            self.test_depth += 1;
+        }
+        if node.ident != "self" {
+            self.check_path(
+                &[node.ident.to_string()],
+                node.ident.span().start().line,
+                true,
+            );
+        }
+        if test {
+            self.test_depth -= 1;
+        }
+    }
+
+    // Attributes (doc comments, serde, ..) are not code, except `derive(..)` and `cfg_attr(.., derive(..))`:
+    // `#[derive(sqlx::FromRow)]` on a domain type is a persistence dependency.
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        let path = node.path();
+        let Meta::List(list) = &node.meta else { return };
+        if path.is_ident("derive") {
+            self.scan_tokens_in(list.tokens.clone(), true);
+        } else if path.is_ident("cfg_attr") {
+            // `cfg_attr(test, ..)` applies in test builds only
+            let tokens = list.tokens.clone();
+            let first_is_test = tokens
+                .clone()
+                .into_iter()
+                .next()
+                .is_some_and(|t| matches!(t, TokenTree::Ident(i) if i == "test"));
+            if !first_is_test {
+                self.scan_tokens_in(tokens, true);
+            }
+        }
+    }
+
+    fn visit_lit_byte_str(&mut self, node: &'ast syn::LitByteStr) {
+        self.literal(
+            &String::from_utf8_lossy(&node.value()),
+            node.span().start().line,
+        );
+    }
 
     fn visit_path(&mut self, node: &'ast Path) {
         if let Some(first) = node.segments.first() {
@@ -462,12 +638,61 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
-        self.macros.push(name);
+        let line = node
+            .path
+            .segments
+            .last()
+            .map_or(0, |s| s.ident.span().start().line);
+        // SQL kept in a .sql file and pulled in at compile time is SQL in this file
+        if name == "include_str" || name == "include_bytes" {
+            let mut lits = Vec::new();
+            Self::string_literals(&node.tokens, &mut lits);
+            if let Some(file) = lits
+                .iter()
+                .find(|l| l.to_ascii_lowercase().ends_with(".sql"))
+                && let Some(rule) = self.sql_rule(false)
+            {
+                self.push(rule, line, format!("SQL file included: {file}"));
+            }
+        }
+        self.macros.push(name.clone());
         let parsed = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(node.tokens.clone());
         match parsed {
             Ok(args) => {
+                // concat!("SELECT a, ", "b ", "FROM t"): the fragments are one statement
+                let mut joined_sql = false;
+                if name == "concat" {
+                    let parts: Vec<String> = args
+                        .iter()
+                        .filter_map(|a| match a {
+                            Expr::Lit(syn::ExprLit {
+                                lit: syn::Lit::Str(s),
+                                ..
+                            }) => Some(s.value()),
+                            _ => None,
+                        })
+                        .collect();
+                    let joined = parts.join(" ");
+                    if parts.len() > 1 && self.concat_sql == 0 && is_sql(&joined) {
+                        let shown: String = joined
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(60)
+                            .collect();
+                        self.sql_text(&shown, line, true);
+                        joined_sql = true;
+                    }
+                }
+                if joined_sql {
+                    self.concat_sql += 1;
+                }
                 for arg in &args {
                     self.visit_expr(arg);
+                }
+                if joined_sql {
+                    self.concat_sql -= 1;
                 }
             }
             Err(_) => self.scan_tokens(node.tokens.clone()),

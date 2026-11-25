@@ -34,6 +34,8 @@ pub mod rules {
     pub const BANNED_USE: &str = "banned-crate-use";
     pub const LAYER_EDGE: &str = "layer-edge";
     pub const UNMAPPED: &str = "unmapped-file";
+    pub const UNMAPPED_CRATE: &str = "unmapped-crate";
+    pub const WAIVER_EXPIRED: &str = "waiver-expired";
     pub const AMBIGUOUS: &str = "ambiguous-layer";
     pub const RAW_SQL_LITERAL: &str = "raw-sql-literal";
     pub const RAW_SQL_CALL: &str = "raw-sql-call";
@@ -71,6 +73,14 @@ pub const RULES: &[(&str, &str)] = &[
     (
         rules::UNMAPPED,
         "production file with no layer in the map (fail closed)",
+    ),
+    (
+        rules::UNMAPPED_CRATE,
+        "workspace member crate that is not a [[crate]] of the map (its sources are not scanned; fail closed)",
+    ),
+    (
+        rules::WAIVER_EXPIRED,
+        "an [[ignore]] / [[allow_sql]] waiver past its `expires` date (it no longer applies)",
     ),
     (
         rules::AMBIGUOUS,
@@ -253,28 +263,178 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Dependencies of one Cargo.toml: (name, section) with `package = ".."` renames resolved.
-fn manifest_deps(path: &Path) -> Vec<(String, &'static str)> {
+/// One dependency of a Cargo.toml: its (renamed-resolved, normalised) name, the table it sits in and whether
+/// that is a dev table.
+struct ManifestDep {
+    name: String,
+    section: String,
+    dev: bool,
+}
+
+/// Dependencies of one Cargo.toml, `package = ".."` renames resolved, `[target.'cfg(..)'.dependencies]` included.
+fn manifest_deps(path: &Path) -> Vec<ManifestDep> {
     let text =
         std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
     let value: toml::Value = text
         .parse()
         .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    const KINDS: [&str; 5] = [
+        "dependencies",
+        "build-dependencies",
+        "dev-dependencies",
+        "build_dependencies",
+        "dev_dependencies",
+    ];
+    let mut tables: Vec<(String, &toml::value::Table)> = Vec::new();
+    for kind in KINDS {
+        if let Some(table) = value.get(kind).and_then(|v| v.as_table()) {
+            tables.push((kind.to_string(), table));
+        }
+        if let Some(targets) = value.get("target").and_then(|v| v.as_table()) {
+            for (cfg, target) in targets {
+                if let Some(table) = target.get(kind).and_then(|v| v.as_table()) {
+                    tables.push((format!("target.{cfg}.{kind}"), table));
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
-    for (section, label) in [
-        ("dependencies", "dependencies"),
-        ("build-dependencies", "build-dependencies"),
-        ("dev-dependencies", "dev-dependencies"),
-    ] {
-        let Some(table) = value.get(section).and_then(|v| v.as_table()) else {
-            continue;
-        };
+    let mut seen = HashSet::new();
+    for (section, table) in tables {
         for (key, dep) in table {
+            if !seen.insert((section.clone(), key.clone())) {
+                continue;
+            }
             let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
-            out.push((norm(name), label));
+            out.push(ManifestDep {
+                name: norm(name),
+                dev: section.contains("dev"),
+                section: section.clone(),
+            });
         }
     }
     out
+}
+
+/// Directories below `dir` that hold a Cargo.toml (relative to `root`, `/` separated).
+fn manifest_dirs(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    if dir.join("Cargo.toml").is_file() {
+        out.push(rel_of(root, dir));
+    }
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.path().is_dir()
+            && name != "target"
+            && name != "node_modules"
+            && !name.starts_with('.')
+        {
+            manifest_dirs(root, &entry.path(), out);
+        }
+    }
+}
+
+fn join_rel(dir: &str, part: &str) -> String {
+    let part = part.trim_start_matches("./").trim_end_matches('/');
+    let joined = if dir.is_empty() || dir == "." {
+        part.to_string()
+    } else {
+        format!("{dir}/{part}")
+    };
+    joined.trim_start_matches("./").to_string()
+}
+
+/// `unmapped-crate`: every member of each configured Cargo workspace must be a `[[crate]]` of the map. The
+/// members come from the `[workspace] members` / `exclude` lists of the manifest itself (a glob member such as
+/// `crates/*` is expanded against the directories that hold a Cargo.toml); a manifest that cannot be read or
+/// has no `[workspace]` table stops the run (exit 2): an unreadable member list must not read as "all mapped".
+fn workspace_check(root: &Path, config: &Config, findings: &mut Vec<Finding>) {
+    let mapped: HashSet<String> = config.krate.iter().map(|c| join_rel("", &c.path)).collect();
+    for manifest in &config.settings.workspace_manifests {
+        let path = root.join(manifest);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| die(&format!("workspace manifest {manifest}: {e}")));
+        let value: toml::Value = text
+            .parse()
+            .unwrap_or_else(|e| die(&format!("workspace manifest {manifest}: {e}")));
+        let Some(workspace) = value.get("workspace").and_then(|w| w.as_table()) else {
+            die(&format!(
+                "workspace manifest {manifest} has no [workspace] table (settings.workspace_manifests)"
+            ));
+        };
+        let strings = |key: &str| -> Vec<String> {
+            workspace
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let base = manifest
+            .rsplit_once('/')
+            .map_or(String::new(), |(dir, _)| dir.to_string());
+        let mut all_dirs = Vec::new();
+        manifest_dirs(root, path.parent().unwrap_or(root), &mut all_dirs);
+        let expand = |pattern: &str| -> Vec<String> {
+            let full = join_rel(&base, pattern);
+            all_dirs
+                .iter()
+                .filter(|d| glob::matches(&full, d))
+                .cloned()
+                .collect()
+        };
+        let mut members: BTreeSet<String> = BTreeSet::new();
+        if value.get("package").is_some() {
+            members.insert(if base.is_empty() {
+                ".".into()
+            } else {
+                base.clone()
+            });
+        }
+        for pattern in strings("members") {
+            let found = expand(&pattern);
+            if found.is_empty() {
+                die(&format!(
+                    "workspace manifest {manifest}: member '{pattern}' matches no directory with a Cargo.toml"
+                ));
+            }
+            members.extend(found);
+        }
+        for pattern in strings("exclude") {
+            for dir in expand(&pattern) {
+                members.remove(&dir);
+            }
+        }
+        for member in members {
+            let key = if member == "." {
+                String::new()
+            } else {
+                member.clone()
+            };
+            if !mapped.contains(&key) {
+                let dir = if key.is_empty() {
+                    String::new()
+                } else {
+                    format!("{key}/")
+                };
+                findings.push(Finding {
+                    rule: rules::UNMAPPED_CRATE,
+                    file: format!("{dir}Cargo.toml"),
+                    line: 0,
+                    message: format!(
+                        "workspace member {member} of {manifest} has no [[crate]] entry in the map"
+                    ),
+                });
+            }
+        }
+    }
 }
 
 struct Scan {
@@ -284,9 +444,10 @@ struct Scan {
     ignored: usize,
 }
 
-fn scan(root: &Path, config: &Config) -> Scan {
+fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
     let banned = read_banned(root, &config.settings.banned_crates_file);
     let edges = config.edges();
+    let deny_same = config.deny_same_layer();
     let crate_layers: BTreeMap<String, String> = config
         .krate
         .iter()
@@ -294,11 +455,46 @@ fn scan(root: &Path, config: &Config) -> Scan {
         .collect();
     let world = World {
         edges: edges.clone(),
+        deny_same: deny_same.clone(),
         crate_layers: crate_layers.clone(),
     };
     let mut findings: Vec<Finding> = Vec::new();
     let mut files_total = 0;
     let mut files_test = 0;
+
+    // ---- waivers: one past its `expires` date stops applying and is itself a finding (config validation
+    // already guaranteed the dates parse and lie at most 180 days ahead)
+    let live = |expires: &str| config::parse_date(expires).is_some_and(|d| d >= today);
+    let allow_sql: Vec<&config::AllowSql> = config
+        .allow_sql
+        .iter()
+        .filter(|a| live(&a.expires))
+        .collect();
+    let ignores: Vec<&config::Ignore> = config.ignore.iter().filter(|i| live(&i.expires)).collect();
+    for a in config.allow_sql.iter().filter(|a| !live(&a.expires)) {
+        findings.push(Finding {
+            rule: rules::WAIVER_EXPIRED,
+            file: config_rel.to_string(),
+            line: 0,
+            message: format!(
+                "[[allow_sql]] {} (owner {}) expired {}",
+                a.file, a.owner, a.expires
+            ),
+        });
+    }
+    for i in config.ignore.iter().filter(|i| !live(&i.expires)) {
+        findings.push(Finding {
+            rule: rules::WAIVER_EXPIRED,
+            file: config_rel.to_string(),
+            line: 0,
+            message: format!(
+                "[[ignore]] {} {} (owner {}) expired {}",
+                i.rule, i.file, i.owner, i.expires
+            ),
+        });
+    }
+
+    workspace_check(root, config, &mut findings);
 
     let forbidden_for = |layer: &str| -> HashSet<String> {
         config
@@ -315,7 +511,12 @@ fn scan(root: &Path, config: &Config) -> Scan {
         let manifest = root.join(&def.path).join("Cargo.toml");
         let rel = rel_of(root, &manifest);
         let forbidden = forbidden_for(&def.layer);
-        for (dep, section) in manifest_deps(&manifest) {
+        for ManifestDep {
+            name: dep,
+            section,
+            dev,
+        } in manifest_deps(&manifest)
+        {
             if banned.contains(&dep) {
                 findings.push(Finding {
                     rule: rules::BANNED_CRATE,
@@ -324,7 +525,7 @@ fn scan(root: &Path, config: &Config) -> Scan {
                     message: format!("{dep} in [{section}]"),
                 });
             }
-            if section == "dev-dependencies" {
+            if dev {
                 continue;
             }
             if forbidden.contains(&dep) {
@@ -347,6 +548,19 @@ fn scan(root: &Path, config: &Config) -> Scan {
                         line: 0,
                         message: format!(
                             "{} ({}) -> {dep} ({to}) is not an allowed edge",
+                            def.name, def.layer
+                        ),
+                    });
+                } else if *to == def.layer
+                    && deny_same.contains(&def.layer)
+                    && dep != norm(&def.name)
+                {
+                    findings.push(Finding {
+                        rule: rules::CRATE_EDGE,
+                        file: rel.clone(),
+                        line: 0,
+                        message: format!(
+                            "{} -> {dep}: two {} crates may not depend on each other (same_layer = \"deny\")",
                             def.name, def.layer
                         ),
                     });
@@ -399,7 +613,7 @@ fn scan(root: &Path, config: &Config) -> Scan {
         let mut files = Vec::new();
         collect_rs(&crate_dir, &mut files);
         // Phase 1: parse every file once, keep only its `mod` declarations (and its text), drop the syntax tree.
-        let mut skeletons: HashMap<PathBuf, Vec<tree::ModDecl>> = HashMap::new();
+        let mut skeletons: HashMap<PathBuf, tree::Skel> = HashMap::new();
         let mut texts: HashMap<PathBuf, String> = HashMap::new();
         for path in &files {
             let rel = rel_of(root, path);
@@ -409,7 +623,7 @@ fn scan(root: &Path, config: &Config) -> Scan {
             };
             match syn::parse_file(&text) {
                 Ok(ast) => {
-                    skeletons.insert(path.clone(), tree::skeleton(&ast.items));
+                    skeletons.insert(path.clone(), tree::skeleton(&ast));
                 }
                 Err(e) => findings.push(Finding {
                     rule: rules::PARSE_ERROR,
@@ -424,14 +638,35 @@ fn scan(root: &Path, config: &Config) -> Scan {
             .iter()
             .map(|f| crate_dir.join(f))
             .find(|p| skeletons.contains_key(p));
-        let tree = match &root_file {
-            Some(file) => tree::build(file, &skeletons),
-            None => tree::Tree {
-                files: HashMap::new(),
-                top_files: BTreeMap::new(),
-                top_names: BTreeSet::new(),
-            },
-        };
+        // every crate root: the primary one (`crate::name` resolves against it), a second main/lib, binaries, the
+        // build script, examples, benches and the integration-test targets (test code all the way down)
+        let mut roots: Vec<tree::Root> = Vec::new();
+        if let Some(file) = &root_file {
+            roots.push(tree::Root {
+                file: file.clone(),
+                test: false,
+                primary: true,
+            });
+        }
+        for path in &files {
+            let in_crate = rel_of(&crate_dir, path);
+            let other_main = matches!(in_crate.as_str(), "src/main.rs" | "src/lib.rs")
+                && root_file.as_ref() != Some(path);
+            if other_main {
+                roots.push(tree::Root {
+                    file: path.clone(),
+                    test: false,
+                    primary: false,
+                });
+            } else if let Some(test) = tree::aux_root(&in_crate) {
+                roots.push(tree::Root {
+                    file: path.clone(),
+                    test,
+                    primary: false,
+                });
+            }
+        }
+        let tree = tree::build(&roots, &skeletons);
 
         let layer_of = |rel: &str| -> Result<Option<String>, usize> {
             let hits: Vec<&config::Module> = config
@@ -470,8 +705,19 @@ fn scan(root: &Path, config: &Config) -> Scan {
             let rel = rel_of(root, path);
             let in_crate = rel_of(&crate_dir, path);
             let info = tree.files.get(path);
-            let file_is_test =
-                info.map(|i| i.test).unwrap_or(false) || tree::test_by_name(&in_crate);
+            // Test code is what only `#[cfg(test)]` declarations reach, the crate-level `tests/` directory, or a
+            // `[[test_glob]]` file that holds nothing but test items. A file NAME proves nothing.
+            let file_is_test = match info {
+                Some(i) => i.test,
+                None => {
+                    tree::in_crate_tests_dir(&in_crate)
+                        || (config
+                            .test_glob
+                            .iter()
+                            .any(|t| glob::matches(&t.glob, &rel))
+                            && skeletons.get(path).is_some_and(|s| s.test_only))
+                }
+            };
             files_total += 1;
             if file_is_test {
                 files_test += 1;
@@ -536,10 +782,7 @@ fn scan(root: &Path, config: &Config) -> Scan {
                     .sql_adapter_globs
                     .iter()
                     .any(|g| glob::matches(g, &rel)),
-                sql_allowed: config
-                    .allow_sql
-                    .iter()
-                    .any(|a| glob::matches(&a.file, &rel)),
+                sql_allowed: allow_sql.iter().any(|a| glob::matches(&a.file, &rel)),
                 infra_ok: layer
                     .as_deref()
                     .is_some_and(|l| config.settings.infra_allowed_layers.iter().any(|x| x == l)),
@@ -560,8 +803,7 @@ fn scan(root: &Path, config: &Config) -> Scan {
 
     let before = findings.len();
     findings.retain(|f| {
-        !config
-            .ignore
+        !ignores
             .iter()
             .any(|i| i.rule == f.rule && glob::matches(&i.file, &f.file))
     });
@@ -621,10 +863,16 @@ fn read_baseline(path: &Path) -> Counts {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.splitn(3, char::is_whitespace).collect();
-        let valid = parts.len() == 3
-            && parts[0].chars().all(|c| c.is_ascii_digit())
-            && !parts[0].is_empty();
+        // any run of blanks separates the fields (an editor that re-aligns the columns must not turn every
+        // group into a "new" one), but the rule must be a rule of this tool, spelled exactly
+        let mut fields = line.split_whitespace();
+        let count = fields.next().unwrap_or("");
+        let rule = fields.next().unwrap_or("");
+        let file = fields.collect::<Vec<_>>().join(" ");
+        let valid = !count.is_empty()
+            && count.chars().all(|c| c.is_ascii_digit())
+            && !rule.is_empty()
+            && !file.is_empty();
         if !valid {
             die(&format!(
                 "{}:{}: expected '<count> <rule> <file>', got: {line}",
@@ -632,14 +880,19 @@ fn read_baseline(path: &Path) -> Counts {
                 number + 1
             ));
         }
-        let key = (parts[1].to_string(), parts[2].trim().to_string());
-        if counts.insert(key, parts[0].parse().unwrap_or(0)).is_some() {
+        if !RULES.iter().any(|(r, _)| *r == rule) {
             die(&format!(
-                "{}:{}: duplicate entry for '{} {}'",
+                "{}:{}: unknown rule '{rule}' (rule ids are lowercase, spelled as in the report)",
+                path.display(),
+                number + 1
+            ));
+        }
+        let key = (rule.to_string(), file.clone());
+        if counts.insert(key, count.parse().unwrap_or(0)).is_some() {
+            die(&format!(
+                "{}:{}: duplicate entry for '{rule} {file}'",
                 path.display(),
                 number + 1,
-                parts[1],
-                parts[2]
             ));
         }
     }
@@ -697,7 +950,7 @@ fn compare(baseline: &Counts, current: &Counts) -> bool {
             "Fix them. Only if the owner accepts the new finding(s), refresh the baseline and commit it:"
         );
         println!(
-            "  scripts/ci/arch-gate.sh --refresh   # then review 'git diff ci/arch' and commit"
+            "  scripts/ci/arch-gate.sh --refresh --allow-increase   # then review 'git diff ci/arch' and commit"
         );
         return false;
     }
@@ -718,9 +971,11 @@ fn run() -> i32 {
     let args = parse_args();
     let text = std::fs::read_to_string(&args.config)
         .unwrap_or_else(|e| die(&format!("config {}: {e}", args.config.display())));
-    let config = Config::parse(&text)
+    let today = config::today().unwrap_or_else(|e| die(&e));
+    let config = Config::parse(&text, today)
         .unwrap_or_else(|e| die(&format!("config {}: {e}", args.config.display())));
-    let scan = scan(&args.root, &config);
+    let config_rel = rel_of(&args.root, &args.config);
+    let scan = scan(&args.root, &config, &config_rel, today);
     let informational: HashSet<&str> = config
         .settings
         .informational_rules

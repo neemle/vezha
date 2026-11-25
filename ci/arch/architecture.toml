@@ -12,8 +12,10 @@
 # them and the ratchet keeps them from growing. When the split creates crates (vezha-domain, vezha-application,
 # vezha-adapter-*), add a [[crate]] entry for each and move the [[module]] globs with the files.
 #
-# Test code (`#[cfg(test)]` items, modules reached only through `#[cfg(test)] mod x;`, `tests/` directories and
-# `*_tests` / `*_test` files) has no layer: it is exempt from the layer rules and from the size limit.
+# Test code has no layer: it is exempt from the layer rules and from the size limit. A file is test code only when
+# every way the module tree reaches it goes through a `#[cfg(test)]` declaration (`#[cfg(any(test, ..))]` and
+# `#[cfg(not(test))]` are production), when it sits under a crate-level `tests/` directory, or when a [[test_glob]]
+# lists it and it holds nothing but test items. A file NAME (`*_tests`, `*_test`, a `tests` module) proves nothing.
 
 [settings]
 # VEZHA-37 AC1: no production file over 2000 lines. A finding's count is the file's line count, so the
@@ -30,6 +32,9 @@ informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 sql_adapter_globs = ["rust-backend/crates/vezha-adapter-postgres/**"]
 # NATS subjects ("vezha."), Redis keys ("vezha:") and HTTP URLs belong in the integration adapters only.
 infra_allowed_layers = ["adapters"]
+# Every member of these Cargo workspaces must be a [[crate]] below (rule `unmapped-crate`, fail closed): a crate
+# that is not listed is not scanned, so adding one without a map entry is a finding, not a silent gap.
+workspace_manifests = ["rust-backend/Cargo.toml"]
 
 # ---------------------------------------------------------------------------------------------- layers
 
@@ -44,6 +49,9 @@ description = "Business Logic, use cases and ports: orchestration over the domai
 [[layer]]
 name = "adapters"
 description = "Persistence and outbound integrations behind ports: Postgres, NATS, Redis, Keycloak, SMTP/Telegram (vezha-adapter-*)"
+# `same_layer = "deny"`: a module or crate of this layer may not depend on a DIFFERENT module or crate of the same
+# layer (inside one module it is fine). This is what makes "adapters never depend on adapters" true below.
+same_layer = "deny"
 
 [[layer]]
 name = "backend"
@@ -51,8 +59,9 @@ description = "Presentation (http, grpc, ws) and the composition root (bootstrap
 
 # ---------------------------------------------------------------------------------------------- allowed edges
 # The closed allow-set (201.2): `A -> B` lets A depend on B; every other cross-layer edge is a violation.
-# Acyclic by construction (the checker refuses a config whose edge list has a cycle). Adapters never depend
-# on adapters. backend -> adapters is the composition root; the http/grpc/ws modules must not use it
+# Acyclic by construction (the checker refuses a config whose edge list has a cycle). Same-layer dependencies
+# are free unless the layer says `same_layer = "deny"`: adapters do (an adapter module or crate never depends on
+# another adapter module or crate; the edge to itself is not an [[edge]]). backend -> adapters is the composition root; the http/grpc/ws modules must not use it
 # (module-granular split of `backend` lands with the main.rs split, slice A2).
 
 [[edge]]
@@ -325,13 +334,29 @@ layer = "domain"
 #
 # [[allow_sql]]
 # file = "rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs"
-# justification = "..."
+# reason = "at least 20 characters: why this file may hold SQL"
 # approval = "..."
+# owner = "who answers for it"
+# expires = "2027-02-25"   # quoted YYYY-MM-DD (UTC), at most 180 days ahead; past it the waiver stops applying
+#                          # and the rule `waiver-expired` fires
 #
 # [[ignore]]: a finding that is a known false positive (a `.execute(` on a non-database type), by file glob and
 # rule, with the reason. Never an inline comment. Empty today.
 #
 # [[ignore]]
-# file = "..."
+# file = "rust-backend/crates/vezha-backend/src/some_file.rs"
 # rule = "raw-sql-call"
-# justification = "..."
+# reason = "at least 20 characters: why this is a false positive"
+# owner = "who answers for it"
+# expires = "2027-02-25"
+#
+# A waiver `file` stays narrow (checked at load, exit 2 otherwise): a concrete file, `dir/*_x.rs` (one directory
+# level), or `<2+ literal directories>/**/<file>`. Never `**` alone, `rust-backend/**`, `*.rs` or a wildcard in a
+# directory name.
+#
+# [[test_glob]]: a file no `mod` declaration reaches that is test-only anyway (every item is a `use` or carries
+# `#[test]` / `#[cfg(test)]`). Empty today.
+#
+# [[test_glob]]
+# glob = "rust-backend/crates/vezha-backend/src/some_helper_tests.rs"
+# reason = "at least 20 characters: why no module declares it"

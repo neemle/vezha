@@ -6,6 +6,7 @@
 size_limit_lines = 400
 informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 infra_allowed_layers = ["adapters"]
+workspace_manifests = ["Cargo.toml"]
 
 [[layer]]
 name = "domain"
@@ -18,6 +19,7 @@ description = "use cases"
 [[layer]]
 name = "adapters"
 description = "outbound integrations"
+same_layer = "deny"
 
 [[layer]]
 name = "backend"

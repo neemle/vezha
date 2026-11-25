@@ -7,6 +7,7 @@ banned_crates_file = "banned-crates.txt"
 informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 sql_adapter_globs = ["crates/core-adapter/**"]
 infra_allowed_layers = ["adapters"]
+workspace_manifests = ["Cargo.toml"]
 
 [[layer]]
 name = "domain"
@@ -19,6 +20,7 @@ description = "use cases"
 [[layer]]
 name = "adapters"
 description = "outbound integrations"
+same_layer = "deny"
 
 [[layer]]
 name = "backend"
@@ -105,11 +107,16 @@ layer = "backend"
 # The maintenance file of the adapter may hold raw SQL: a waiver with its justification and approval.
 [[allow_sql]]
 file = "crates/core-adapter/src/maintenance.rs"
-justification = "VACUUM and ANALYZE have no ORM form"
+reason = "VACUUM and ANALYZE have no ORM form"
 approval = "fixture: stands for the owner approval of the maintenance exception"
+owner = "fixture-owner"
+# the waiver dates of a fixture are tied to the pinned date of the self-test (ARCH_CHECK_TODAY=2026-06-01)
+expires = "2026-08-01"
 
 # A known false positive: `.execute(a, b)` on a non-database type.
 [[ignore]]
 file = "crates/core-domain/src/legacy.rs"
 rule = "raw-sql-call"
-justification = "Job::execute(a, b) runs a job, it is not a database call"
+reason = "Job::execute(a, b) runs a job, it is not a database call"
+owner = "fixture-owner"
+expires = "2026-08-01"

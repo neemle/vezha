@@ -1,3 +1,3 @@
 // EXPECT: raw-sql-literal=1
-// KNOWN-GAP: lowercase SQL is treated as prose by design (sqlshape.rs); a cheap way round the gate
+// fixed (QA-fix 5): lowercase SQL with a structural pair and a SQL signal is recognised (prose stays quiet)
 pub const Q: &str = "select id from users where id = $1";

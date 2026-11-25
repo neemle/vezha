@@ -64,7 +64,7 @@ for f in "$fx"/crates/qa/src/*.rs; do
   judge "$name" "$ideal" "$(actual_of "$rel")" "$gap"
 done
 # the manifest: a renamed dependency and a target-specific table, both forbidden for the domain layer
-judge "Cargo.toml (rename + [target.*.dependencies])" "forbidden-crate=2" "$(actual_of crates/qa/Cargo.toml)" 1
+judge "Cargo.toml (rename + [target.*.dependencies])" "forbidden-crate=2" "$(actual_of crates/qa/Cargo.toml)" 0
 
 echo "test-arch-gate-qa: $oks ok, $gaps known gap(s), $failures failure(s)"
 [ "$failures" -eq 0 ]
