@@ -129,6 +129,9 @@ mod datetime_oracle_tests;
 mod datetime_tests;
 #[cfg(test)]
 mod db_fault_harness;
+mod disk_usage;
+#[cfg(test)]
+mod disk_usage_tests;
 #[cfg(test)]
 mod docker_input_tests;
 mod enrolment_guard;
@@ -257,6 +260,9 @@ mod session_grace_tests;
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
+mod storage_health;
+#[cfg(test)]
+mod storage_health_tests;
 #[cfg(test)]
 mod stub_net;
 #[cfg(test)]
@@ -4040,10 +4046,21 @@ SELECT add_compression_policy('metric_samples', INTERVAL '1 day', if_not_exists 
 SELECT add_retention_policy('metric_samples', INTERVAL '7 days', if_not_exists => TRUE);
 
 -- Continuous aggregate: pre-bucketed 1-minute samples for fast
--- historical chart rendering (TASK-042-C). Refreshes every 5 minutes;
--- real-time aggregation unions materialised data with recent raw
--- rows (TSDB default `materialized_only = false`), so charts include
--- the freshest minute without waiting for the refresh.
+-- historical chart rendering (TASK-042-C). Refreshes every 5 minutes.
+-- This view is MATERIALIZED-ONLY: it does NOT union the recent raw rows
+-- (real-time aggregation is OFF). The statement below sets no
+-- `timescaledb.materialized_only`, so the version's default applies, and
+-- since TimescaleDB 2.13 that default is `true` (before it was `false`,
+-- which is where an older version of this comment came from; BUG-005
+-- records the live value). A chart therefore lags the raw table by up to
+-- the 5-minute schedule plus the 1-minute end_offset below; the readers
+-- that need the freshest edge add the raw table themselves
+-- (METRICS_RANGE_SQL). Decision (VEZHA-2): stay materialized-only,
+-- it is the cheaper mode (no raw scan on every read) and the lag is
+-- acceptable for historical charts. To check what a deployment runs:
+--   SELECT view_name, materialized_only
+--     FROM timescaledb_information.continuous_aggregates
+-- (this comment changes no SQL: the statement is exactly as it was)
 CREATE MATERIALIZED VIEW IF NOT EXISTS metric_samples_1m
     WITH (timescaledb.continuous) AS
     SELECT time_bucket('1 minute', recorded_at) AS bucket,
@@ -5674,6 +5691,8 @@ async fn serve_metrics(
     state.metrics.connected_agents.set(agent_count as i64);
 
     refresh_db_gauges(&state).await;
+    // VEZHA-2 S1: the storage-health gauges of the metrics database (cached, bounded, absent without TimescaleDB)
+    storage_health::refresh_gauges(&state).await;
 
     let body = state.metrics.encode();
     Ok((
@@ -14036,10 +14055,9 @@ async fn admin_server_disk_usage(
 ) -> Result<Json<Vec<ServerDiskUsage>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    let retention_days: i64 = env::var("VEZHA_TIMESCALE_RETENTION_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(7);
+    // VEZHA-2 S3: the retention the schema really applies (the variable this used to read never
+    // reached the database policy); see `disk_usage`.
+    let retention_days: i64 = disk_usage::RAW_RETENTION_DAYS;
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(vec![]));
@@ -14057,17 +14075,10 @@ async fn admin_server_disk_usage(
         .map(|r| r.get("sz"))
         .unwrap_or(0);
 
-    // Per-server row count + time range
+    // Per-server row count + time range (VEZHA-2 S4: from the 1-minute aggregate plus the raw tail,
+    // not a count over the 7 days of raw samples; see `disk_usage`)
     let rows = met_client
-        .query(
-            "SELECT server_id, \
-                    COUNT(*) AS row_count, \
-                    MIN(recorded_at) AS oldest, \
-                    MAX(recorded_at) AS newest \
-             FROM metric_samples \
-             GROUP BY server_id",
-            &[],
-        )
+        .query(disk_usage::PER_SERVER_USAGE_SQL, &[])
         .await
         .map_err(|e| db_error("failed to query server disk usage", e))?;
 

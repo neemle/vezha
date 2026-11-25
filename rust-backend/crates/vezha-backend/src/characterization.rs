@@ -778,9 +778,10 @@ pub(crate) fn assert_clean_environment() {
 /// The two boolean flags are parsed by production with `is_truthy_env_flag`
 /// (1/true/yes/on), so `0`/`false` leave the defaults in place and are accepted
 /// too; the bearer token and the retention override matter whenever they are
-/// non-blank. `VEZHA_TIMESCALE_RETENTION_DAYS` (VEZHA-46) is the one variable the
-/// platform admin handlers read at request time (`disk-usage` reports it as
-/// `retentionDays`; the snapshots assume the default 7); every other
+/// non-blank. `VEZHA_TIMESCALE_RETENTION_DAYS` (VEZHA-46) was the one variable the
+/// platform admin handlers read at request time; since VEZHA-2 S3 `disk-usage` shows the
+/// schema's own 7 days and ignores it, and it stays in this list so a stale shell
+/// variable is noticed (and so `backend-tests.sh`, which rejects it, stays in step); every other
 /// `env::var` in `main.rs` is read at start-up, by code these suites do not
 /// run, or by routes of other suites.
 fn environment_problems(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
@@ -4272,11 +4273,13 @@ GET /api/other
 
     /// The stand-in copies: every place that creates `metric_samples` itself
     /// instead of running `METRICS_SCHEMA_SQL`.
-    const STAND_IN_FILES: [&str; 4] = [
+    const STAND_IN_FILES: [&str; 6] = [
         "alert_pipeline.rs",
         "cluster_fixture.rs",
         "vacuum_route_tests.rs",
         "http_characterization_admin_tests.rs",
+        "disk_usage_tests.rs",
+        "storage_health_tests.rs",
     ];
 
     #[test]

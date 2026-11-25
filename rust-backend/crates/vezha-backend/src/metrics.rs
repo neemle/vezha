@@ -16,6 +16,8 @@ pub struct VezhaMetrics {
     /// could not and the gauges are STALE (VEZHA-214). Set to 1 at start: no failure seen yet
     /// (and in the in-memory dev mode there is no database to fail).
     pub db_up: Gauge<i64, AtomicI64>,
+    /// The storage-health gauges of the metrics database and their cache (VEZHA-2 S1).
+    pub storage: crate::storage_health::StorageGauges,
 }
 
 /// Audit rows that could NOT be written (VEZHA-214): the pool had no connection or the insert
@@ -142,6 +144,9 @@ impl VezhaMetrics {
             ingest_mode_drops.0,
         );
 
+        let storage = crate::storage_health::StorageGauges::default();
+        storage.register(&mut registry);
+
         Arc::new(Self {
             registry,
             connected_agents,
@@ -149,6 +154,7 @@ impl VezhaMetrics {
             total_clusters,
             total_users,
             db_up,
+            storage,
         })
     }
 
