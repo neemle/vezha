@@ -15,6 +15,12 @@
 # meta-commands \copy, \!, \set, \o, \i, \gexec) that it must reject, each for the expected reason, and on two
 # harmless extra lines (a SELECT, an \echo) that it must accept.
 # Section 5 of the SQL is also tested with an assignment that has TWO audit rows (it must print once).
+# An ALLOW-LIST of tables and columns (the six tables and the columns the SQL reads; no `*` but count(*); the
+# SET LOCAL statement_timeout line must stay) is checked and proved on planted files (a password, an e-mail, a
+# secret column, other tables, a star, a missing timeout, VALUES, SHOW).
+# A documentation guard reads the hygiene section of rust-backend/TESTING.md (privacy paragraph, Section 4
+# wording, status of the controls, waiver record) and AGENTS.md / CLAUDE.md (the git restore --staged --worktree
+# residual), proved on planted copies; the number of `ok:` lines written there must be the number printed here.
 #
 # Part 2 (needs a working Docker): the file is RUN with `psql -v ON_ERROR_STOP=1` against a DISPOSABLE Postgres
 # (scripts/ci/start-postgres.sh) whose schema is the backend's own BUSINESS_SCHEMA_SQL, cut out of main.rs.
@@ -49,7 +55,8 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
-pass() { echo "ok: $*"; }
+n_ok=0
+pass() { echo "ok: $*"; n_ok=$((n_ok + 1)); }
 
 # ---- Part 1: static read-only check -------------------------------------------------------------------
 
@@ -71,7 +78,7 @@ check_readonly() {
   # \g, \c, ... also one after SQL on the same line, or a second one on an \echo line) is rejected.
   bad=$(printf '%s\n' "$nocomment" | grep -n '\\' | grep -v -E '^[0-9]+:[[:space:]]*\\echo([[:space:]][^\\]*)?$' | head -n 1 || true)
   [ -z "$bad" ] || { echo "a psql meta-command other than \\echo (or a backslash in SQL): $bad"; return 1; }
-  body=$(printf '%s\n' "$nocomment" | sed -e '/^[[:space:]]*\\echo/d')
+  body=$(printf '%s\n' "$nocomment" | { grep -v -E '^[[:space:]]*\\echo' || true; })
   # statements: whitespace collapsed, split on ';'
   while IFS= read -r stmt; do stmts+=("$stmt"); done < <(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | tr ';' '\n' | sed -e 's/^ *//' -e 's/ *$//' -e '/^$/d')
   n=${#stmts[@]}
@@ -99,6 +106,48 @@ check_readonly() {
     echo "write, session or side-effect keyword found: $(head -n 1 "$tmp/hit")"
     return 1
   fi
+  # the statement timeout bounds the production load (the audit_log probe has no index): it must stay
+  printf '%s\n' "${stmts[@]}" | grep -q -i -E '^SET LOCAL statement_timeout ' \
+    || { echo "no SET LOCAL statement_timeout (it bounds the production load and must stay)"; return 1; }
+  check_allowlist "$f" || return 1
+  return 0
+}
+
+# ---- allow-list of tables and columns (TL review F3/F4) -------------------------------------------------
+# The file may read ONLY the six tables and the columns below: the runbook's claim "no e-mail, password,
+# secret, token or otp column is read" is tested here, not only stated. Every identifier of the SQL (whole-line
+# comments, whole-line `\echo` and string literals removed) must be in the vocabulary, every alias-qualified
+# column must be an allowed pair, every table after FROM / JOIN must be one of the six, and no `*` is allowed
+# except count(*). Adding a column or a table is a deliberate edit of these lists, reviewed with the SQL.
+allowed_tables='server_license_assignments licenses servers clusters audit_log app_users'
+allowed_pairs=" $(printf '%s' '
+  sla.id sla.server_id sla.license_id sla.activates_at sla.deactivated_at sla.created_at
+  l.id l.customer_id l.level l.start_date l.end_date l.is_active l.paused_at l.deleted_at
+  s.id s.name s.cluster_id c.id c.owner_id a.id a.action a.metadata a.created_at a.actor_id
+  al.created_at al.actor_id u.id u.is_admin' | tr -s '[:space:]' ' ') "
+allowed_words=" $allowed_tables $(printf '%s' '
+  sla l s c a al u begin read only set local statement_timeout select count filter where and is not null as from
+  join on lateral left order by limit true rollback current_date text
+  id server_id license_id activates_at deactivated_at created_at customer_id level start_date end_date is_active
+  paused_at deleted_at name cluster_id owner_id action metadata actor_id is_admin
+  foreign_rows not_deactivated in_force_today attached_at actor_is_platform_admin assignment_id cluster_owner
+  licence_customer' | tr -s '[:space:]' ' ') "
+
+# check_allowlist FILE: prints the reason and returns 1 when FILE reads a table or column outside the allow-list.
+check_allowlist() {
+  local f=$1 stripped w t
+  stripped=$({ grep -v -E '^[[:space:]]*(--|\\echo)' "$f" || true; } | sed -e "s/'[^']*'/''/g" -e 's/count(\*)/count()/g' | tr '[:upper:]' '[:lower:]')
+  if printf '%s\n' "$stripped" | grep -q '\*'; then echo "a star (SELECT *, x.*) reads every column: not allowed, only count(*)"; return 1; fi
+  for t in $(printf '%s\n' "$stripped" | grep -o -E '(from|join)[[:space:]]+[a-z_]+' | awk '{print $2}'); do
+    [ "$t" = lateral ] && continue
+    case " $allowed_tables " in *" $t "*) ;; *) echo "table '$t' is not in the allow-list of tables ($allowed_tables)"; return 1 ;; esac
+  done
+  for w in $(printf '%s\n' "$stripped" | grep -o -E '[a-z_]+\.[a-z_]+'); do
+    case "$allowed_pairs" in *" $w "*) ;; *) echo "column '$w' is not in the allow-list of columns"; return 1 ;; esac
+  done
+  for w in $(printf '%s\n' "$stripped" | grep -o -E '[a-z_][a-z0-9_]*'); do
+    case "$allowed_words" in *" $w "*) ;; *) echo "identifier '$w' is not in the allow-list (the tables and columns this file may read)"; return 1 ;; esac
+  done
   return 0
 }
 
@@ -171,6 +220,77 @@ for ok in 'SELECT 1;' '\echo == a harmless extra echo'; do
   reason=$(check_readonly "$tmp/control.sql") || fail "checker rejected a harmless control line '$ok': $reason"
 done
 pass "static: harmless extra SELECT and \\echo lines are accepted (controls)"
+
+# the allow-list of tables and columns: each planted read of something the file must not read is rejected for that
+# reason (a table, a column, a bare column, a star, a missing statement timeout), and the keyword-free non-SELECT
+# shapes the denylist does not name are rejected by the statement-shape rule
+plant_line al-password-column "SELECT u.password FROM app_users u;" "column 'u.password' is not in the allow-list"
+plant_line al-bare-email "SELECT email FROM app_users;" "identifier 'email' is not in the allow-list"
+plant_line al-secret-column "SELECT s.identity_secret FROM servers s;" "column 's.identity_secret' is not in the allow-list"
+plant_line al-other-table "SELECT 1 FROM refresh_tokens;" "table 'refresh_tokens' is not in the allow-list"
+plant_line al-otps-table "SELECT o.id FROM otps o;" "table 'otps' is not in the allow-list"
+plant_line al-star "SELECT * FROM licenses;" "a star"
+plant_line al-qualified-star "SELECT u.* FROM app_users u;" "a star"
+plant 'al-email-in-section-5' 's/u.is_admin AS actor_is_platform_admin,/u.is_admin AS actor_is_platform_admin, u.email,/' "column 'u.email' is not in the allow-list"
+plant al-no-timeout '/^SET LOCAL statement_timeout/d' "no SET LOCAL statement_timeout"
+plant_line non-select-values "VALUES (1);" "statement starts with VALUES"
+plant_line non-select-show "SHOW transaction_read_only;" "statement starts with SHOW"
+reason=$(check_allowlist "$sql") || fail "the committed SQL file reads outside the allow-list: $reason"
+pass "static: the committed file reads only the six allowed tables and their allowed columns"
+
+# ---- the documentation guards (TL review F2, F3, F4, F5): what the runbook must say, tested on planted copies ----
+tests_md="$root/rust-backend/TESTING.md"
+doc="$tmp/hygiene-section.md"
+sed -n '/^## VEZHA-28 \/ VEZHA-195 hygiene and runbook$/,/^## VEZHA-28 \/ VEZHA-195 QA (independent)$/p' "$tests_md" >"$doc"
+[ "$(wc -l <"$doc")" -gt 20 ] || fail "could not cut the hygiene section out of rust-backend/TESTING.md"
+
+# check_docs FILE: the runbook section must carry the privacy paragraph, the Section 4 wording, the status of the
+# controls and the waiver record. Returns 1 with the reason when a phrase is missing or a retired claim is back.
+check_docs() {
+  local f=$1 p
+  for p in 'Posting the result' 'SELECT-only role' 'replica' 'SHA-256' 'alias' 'server names' 'only the counts'; do
+    grep -q -F -- "$p" "$f" || { echo "the privacy paragraph lacks '$p'"; return 1; }
+  done
+  for p in 'in force today by the dates and flags' 'over-report'; do
+    grep -q -F -- "$p" "$f" || { echo "the Section 4 wording lacks '$p'"; return 1; }
+  done
+  if grep -q -F -- 'grant entitlement TODAY' "$f"; then echo "the retired claim 'grant entitlement TODAY' is back"; return 1; fi
+  for p in 'Status of the controls' 'NOT in force until'; do
+    grep -q -F -- "$p" "$f" || { echo "the status of the controls lacks '$p'"; return 1; }
+  done
+  for p in 'WAIVER-RECORD v1' '2027-02-23' 'git restore --staged --worktree'; do
+    grep -q -F -- "$p" "$f" || { echo "the waiver record lacks '$p'"; return 1; }
+  done
+  return 0
+}
+reason=$(check_docs "$doc") || fail "rust-backend/TESTING.md hygiene section: $reason"
+if grep -q -F -- 'grant entitlement TODAY' "$sql"; then fail "the SQL file still says 'grant entitlement TODAY' (Section 4 says: in force today)"; fi
+for f in "$root/AGENTS.md" "$root/CLAUDE.md"; do
+  grep -q -F -- 'git restore --staged --worktree' "$f" || fail "$(basename "$f") does not list git restore --staged --worktree among the guard residuals"
+done
+pass "docs: the runbook has the privacy paragraph, the Section 4 wording, the status of the controls and the waiver record; the pointer files list the guard residuals"
+plant_doc() { # plant_doc NAME SED-EXPRESSION EXPECTED-TEXT
+  sed -e "$2" "$doc" >"$tmp/$1.md"
+  if reason=$(check_docs "$tmp/$1.md"); then fail "check_docs accepted a planted copy: $1"; fi
+  case "$reason" in *"$3"*) ;; *) fail "planted doc '$1' was rejected for another reason than '$3': $reason" ;; esac
+  pass "docs: planted '$1' is rejected ($reason)"
+}
+plant_doc doc-no-sha256 's/SHA-256/hash/g' "lacks 'SHA-256'"
+plant_doc doc-no-select-only 's/SELECT-only role/read role/g' "lacks 'SELECT-only role'"
+plant_doc doc-old-section-4 's/in force today by the dates and flags/grant entitlement TODAY/g' "lacks 'in force today by the dates and flags'"
+plant_doc doc-in-force-claim 's/NOT in force until/in force/g' "lacks 'NOT in force until'"
+plant_doc doc-no-waiver 's/WAIVER-RECORD v1/RECORD/g' "lacks 'WAIVER-RECORD v1'"
+plant_doc doc-no-restore 's/git restore --staged --worktree/git restore/g' "lacks 'git restore --staged --worktree'"
+
+# the documented count of ok: lines must equal the real one (checked at the end of Part 1 and of Part 2)
+doc_counts=$(grep -o -E 'prints [0-9]+ `ok:` lines \([0-9]+ static, [0-9]+ database\)' "$doc" | head -n 1 | grep -o -E '[0-9]+' | tr '\n' ' ') || true
+set -- $doc_counts
+[ "$#" = 3 ] || fail "rust-backend/TESTING.md hygiene section does not say 'prints N \`ok:\` lines (S static, D database)'"
+doc_total=$1 doc_static=$2 doc_db=$3
+[ $((doc_static + doc_db)) = "$doc_total" ] || fail "the documented count is not consistent: $doc_total total but $doc_static static + $doc_db database"
+n_static=$((n_ok + 1))   # this check itself is the last static one
+[ "$n_static" = "$doc_static" ] || fail "rust-backend/TESTING.md says $doc_static static ok: lines, the self-test prints $n_static (update the count in the Self-test paragraph)"
+pass "docs: the documented static count ($doc_static) is the real one"
 
 # ---- Part 2: run it against a disposable Postgres ------------------------------------------------------
 
@@ -298,5 +418,9 @@ echo "DELETE FROM server_license_assignments WHERE license_id <> '10000000-0000-
 psql_ro -A -t -F '|' -f - <"$sql" >"$tmp/out0.txt" || fail "the SQL file failed on a clean database"
 grep -q '^0|0|0$' "$tmp/out0.txt" || { cat "$tmp/out0.txt" >&2; fail "the clean-database count is not 0|0|0"; }
 pass "db: a clean database reports 0|0|0"
+
+# the documented total (static + database) is the real one
+[ "$n_ok" = "$doc_total" ] || fail "rust-backend/TESTING.md says $doc_total ok: lines in all, the self-test printed $n_ok (update the count in the Self-test paragraph)"
+echo "counts: $n_ok ok: lines ($doc_static static, $((n_ok - doc_static)) database), as documented"
 
 echo "PASS"

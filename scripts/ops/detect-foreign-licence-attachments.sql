@@ -17,10 +17,12 @@
 -- on production data: the owner does, and records the count and the triage on VEZHA-195.
 --
 -- Output: 1. the counts, 2. every foreign row (the exact query of the ticket), 3. the rows that are
--- not deactivated (the ticket's `AND sla.deactivated_at IS NULL` variant), 4. the rows that grant
--- entitlement TODAY (the predicate of licence_resolver::in_force, the authoritative one), 5. who
+-- not deactivated (the ticket's `AND sla.deactivated_at IS NULL` variant), 4. the rows that are IN FORCE
+-- TODAY by the dates and flags (the predicate of licence_resolver::in_force WITHOUT its level parse, so it
+-- can over-report a row the resolver would not grant, never hide one), 5. who
 -- attached the not-deactivated rows (for the triage). Only ids, names, levels, dates and the actor's
--- platform-admin flag are printed; no secret column and no e-mail address is read.
+-- platform-admin flag are printed; no secret column and no e-mail address is read. The output is
+-- operator-only: post it as the runbook says (counts, redacted), never raw.
 BEGIN READ ONLY;
 SET LOCAL statement_timeout = '2min';
 
@@ -57,7 +59,7 @@ JOIN clusters c ON c.id = s.cluster_id
 WHERE l.customer_id <> c.owner_id AND sla.deactivated_at IS NULL
 ORDER BY sla.created_at, sla.id;
 
-\echo '== 4. foreign rows that grant entitlement TODAY (same predicate as licence_resolver::in_force)'
+\echo '== 4. foreign rows in force today by the dates and flags (the predicate of licence_resolver::in_force without its level parse: can over-report, never hides a row)'
 SELECT sla.id, sla.server_id, s.name, c.id AS cluster_id, c.owner_id, l.id AS license_id, l.customer_id, l.level,
        l.end_date, sla.activates_at, sla.deactivated_at, l.is_active, l.deleted_at
 FROM server_license_assignments sla
