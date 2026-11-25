@@ -473,7 +473,12 @@ jobs:
         working-directory: agent
         run: |
           set -euo pipefail
-          cargo test --locked 2>&1 | tee "$RUNNER_TEMP/agent-tests-windows.log"
+          # Only the RDP modules (`vnc::rdp::` and `vnc::rdp_host::`, the filter `vnc::rdp` matches both): the first
+          # run on windows-latest (23:10 on 2026-11-25) ran all 342 agent tests and found three that assume Unix
+          # (clock::tests::system_times_become_instants_before_and_after_the_epoch, a source-path tripwire in
+          # upgrade::tests::qa8 and vnc::idle_tests::* which hang for 35 minutes); those are Linux/macOS-only
+          # until each is fixed on a Windows host (VEZHA-26 follow-up), the RDP tests are what this job is for.
+          cargo test --locked vnc::rdp 2>&1 | tee "$RUNNER_TEMP/agent-tests-windows.log"
           # the checks (a result line, no failure, both RDP modules, the passed-count floor) live in a script
           # with a self-test (scripts/ci/test-agent-tests.sh, run by lint-rust); run from the repo root
           bash ../scripts/ci/windows-agent-tests-check.sh "$RUNNER_TEMP/agent-tests-windows.log"
