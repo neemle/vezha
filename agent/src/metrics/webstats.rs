@@ -1701,6 +1701,9 @@ struct EndpointAgg {
 }
 
 #[cfg(test)]
+mod qa23_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

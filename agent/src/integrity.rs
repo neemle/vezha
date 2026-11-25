@@ -1265,6 +1265,9 @@ fn parse_snapshot_timestamp(ts: &str) -> Option<Timestamp> {
 // ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+pub(crate) mod qa23_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;

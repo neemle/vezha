@@ -249,6 +249,9 @@ async fn build_enrollment_channel(
 }
 
 #[cfg(test)]
+mod qa23_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
