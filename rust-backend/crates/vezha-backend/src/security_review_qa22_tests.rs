@@ -15,6 +15,38 @@
 //!   token still is (the control that proves the forging helper is not what makes them fail).
 //!
 //! All plain tier: no database, the identity provider is the in-process stub.
+//!
+//! ## Limits of the source scanners (read before trusting or changing them)
+//!
+//! The D / E audit reads the TEXT of `main.rs`; it is a tripwire, not a proof.
+//!
+//! * Comments are stripped (`code_of`: whole-line and trailing `//` comments, nested `/* */`
+//!   blocks), but **string literals are kept** (a marker such as `text/event-stream` is looked
+//!   for inside them), so a streaming marker, a watchdog call or an Origin check that only appears
+//!   in a string literal fools the scanner; so does dead code (a call after `return`, in a
+//!   never-taken branch, or in an unused helper of the same function).
+//! * The credential read is found by name (`extract_streaming_token(`, `extract_bearer_token(`);
+//!   a handler that reads the credential through a new helper reads "no credential" and fails
+//!   loudly (the safe direction).
+//! * The query field is found as `.token`: the destructuring form
+//!   `Query(StreamingTokenQuery { token })` has no `.token` and is therefore flagged separately
+//!   (`{ token` after a query struct name); any other way to name the field (a `let` pattern on
+//!   another struct, a renamed field) is NOT seen. The count of `token: Option<String>` fields
+//!   (3) is the second net for that.
+//! * Calls to `extract_streaming_token(` are blanked up to their first `)`, so an argument that
+//!   itself contains a `)` (`&query.token.clone().unwrap_or(String::new())`) leaves a stray
+//!   `.token` that is reported as a violation (a false alarm, the safe direction).
+//! * A handler is found by `\nasync fn name` / `\nfn name` and ends at the first `\n}\n`:
+//!   it must be a top-level function of `main.rs` (column 0). **Moving a handler out of
+//!   `main.rs`** (the hexagonal refactor of the backend) makes `function_text` return `None` and
+//!   the tests PANIC with "source not found": loud on purpose. Whoever moves the handler must
+//!   point `MAIN_SOURCE` / `function_text` at the new file, not delete the test.
+//! * The six streams are those of the pinned router inventory; a streaming route added through
+//!   a helper that is not a routed handler is seen only by the construct COUNTS of
+//!   `the_streaming_constructs_of_the_router_are_exactly_the_audited_ones`.
+//!
+//! The scanner has self-tests below (`the_audit_sees_...`, `the_comment_stripper_...`) with
+//! planted bad inputs: when you change the scanner, make a planted input fail it first.
 
 use super::oidc_stub::*;
 use super::*;
@@ -53,12 +85,99 @@ fn function_text<'a>(source: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// The text without its `//` comment lines.
+/// The text without its comments: `//` to the end of the line (whole-line or trailing, doc
+/// comments included) and nested `/* */` blocks (their newlines are kept). String literals
+/// (plain, raw, byte) and character literals are copied as they are, so a `//` inside a URL
+/// string is no comment and a marker inside a string is still seen (see the module doc).
 fn code_of(text: &str) -> String {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied();
+        match c[i] {
+            '/' if next == Some('/') => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if next == Some('*') => {
+                let mut depth = 1;
+                i += 2;
+                while i < c.len() && depth > 0 {
+                    if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if c[i] == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            'r' if (next == Some('"') || next == Some('#'))
+                && !out.ends_with(|p: char| p.is_alphanumeric() || p == '_') =>
+            {
+                // a raw string `r#"..."#`, or just an identifier that starts with r
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while c.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if c.get(j) != Some(&'"') {
+                    out.push('r');
+                    i += 1;
+                    continue;
+                }
+                j += 1;
+                while j < c.len() {
+                    if c[j] == '"' && (0..hashes).all(|h| c.get(j + 1 + h) == Some(&'#')) {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                out.extend(&c[i..j.min(c.len())]);
+                i = j;
+            }
+            '"' => {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != '"' {
+                    j += if c[j] == '\\' { 2 } else { 1 };
+                }
+                let end = (j + 1).min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            }
+            '\'' => {
+                // a character literal ('x', '\n', '"') or a lifetime ('a)
+                let end = if next == Some('\\') {
+                    c.get(i + 3..).and_then(|rest| {
+                        rest.iter()
+                            .position(|&ch| ch == '\'')
+                            .map(|e| i + 3 + e + 1)
+                    })
+                } else if c.get(i + 2) == Some(&'\'') {
+                    Some(i + 3)
+                } else {
+                    None
+                };
+                let end = end.unwrap_or(i + 1);
+                out.extend(&c[i..end]);
+                i = end;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Everything wrong with a streaming handler, as a list of sentences (empty = fine).
@@ -96,6 +215,15 @@ fn audit_stream_handler(name: &str, text: &str, upgrades_a_websocket: bool) -> V
     }
     for line in code.lines().filter(|line| line.contains(".token")) {
         problems.push(format!("{name}: reads a token field: {}", line.trim()));
+    }
+    // the destructuring form `Query(StreamingTokenQuery { token })` has no `.token`
+    let squeezed = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    for pattern in ["{ token }", "{ token,", "{ token:"] {
+        if squeezed.contains(pattern) {
+            problems.push(format!(
+                "{name}: destructures a token field of a query struct ({pattern})"
+            ));
+        }
     }
     for reader in ["uri().query", "query_string", "RawQuery"] {
         if code.contains(reader) {
@@ -184,12 +312,21 @@ fn the_streaming_constructs_of_the_router_are_exactly_the_audited_ones() {
     assert_eq!(
         count_code("token: Option<String>"),
         3,
-        "query structs with a token field"
+        "the number of query structs with a `token: Option<String>` field in main.rs changed. A new \
+         one is a candidate for a token in the URL (finding D): find the struct, find its handler, \
+         and if it is a stream make sure it passes the field only to `extract_streaming_token` (which \
+         ignores it) or never reads it, add the handler to WATCHED_STREAMS if it streams; only then \
+         update this number (3 = `HistoricalMetricsStreamQuery`, \
+         `LiveTelemetryQuery`, `StreamingTokenQuery`)"
     );
     assert_eq!(
         count_code("extract_streaming_token(&headers"),
         5,
-        "the five handlers that take a query struct (the dashboard reads the header or cookie directly)"
+        "the number of calls `extract_streaming_token(&headers` in main.rs changed. Five = the two \
+         SSE streams and the terminal, vnc and docker-exec upgrades (the dashboard reads the header \
+         or cookie directly). A new call is a new handler that takes a streaming credential: audit \
+         it, add it to WATCHED_STREAMS if it streams, then update this number; a call that went \
+         missing means a handler stopped using the shared reader: find out why before lowering it"
     );
 }
 
@@ -229,6 +366,62 @@ fn the_audit_sees_a_handler_without_a_watchdog_an_origin_check_or_with_a_query_t
     );
     let raw = good.replace("ws.on_upgrade", "let _ = req.uri().query(); ws.on_upgrade");
     assert_eq!(audit_stream_handler("ws_x", &raw, true).len(), 1);
+
+    // the destructuring form of the query struct has no `.token`
+    let destructured = good.replace(
+        "extract_streaming_token(&headers,\n    &q.token)",
+        "q_token_from(Query(StreamingTokenQuery { token }))",
+    );
+    let problems = audit_stream_handler("ws_x", &destructured, true);
+    assert!(
+        problems.iter().any(|p| p.contains("destructures")),
+        "{problems:?}"
+    );
+
+    // a TRAILING comment or a block comment is no code either (limits of the old scanner)
+    let trailing = no_watchdog.replace("serve(s)", "serve(s) // run_ws_with_session_watchdog(");
+    assert_eq!(audit_stream_handler("ws_x", &trailing, true).len(), 1);
+    let block = no_watchdog.replace(
+        "serve(s)",
+        "serve(s) /* run_ws_with_session_watchdog(\n a, b) */",
+    );
+    assert_eq!(audit_stream_handler("ws_x", &block, true).len(), 1);
+    // ... and a token read that only a trailing or block comment mentions is no violation
+    let commented_token = good.replace(
+        "ws.on_upgrade",
+        "/* q.token.as_deref() */ ws.on_upgrade // q.token\n",
+    );
+    assert_eq!(
+        audit_stream_handler("ws_x", &commented_token, true),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn the_comment_stripper_keeps_code_and_strings_and_drops_every_kind_of_comment() {
+    let src = "let a = 1; // trailing .token\n\
+               /// doc .token\n\
+               let url = \"http://example.test/x\"; // gone\n\
+               /* block .token /* nested .token */ still block */ let b = 2;\n\
+               let c = '\"'; let d = '\\''; let e: &'static str = r#\"raw // kept \" .token\"#;\n\
+               let f = \"escaped \\\" // kept\"; let r = 3; for_r(r);\n";
+    let code = code_of(src);
+    assert!(!code.contains("trailing"), "{code}");
+    assert!(!code.contains("doc .token"), "{code}");
+    assert!(!code.contains("gone"), "{code}");
+    assert!(!code.contains("block"), "{code}");
+    assert!(!code.contains("nested"), "{code}");
+    // strings and code survive
+    assert!(code.contains("\"http://example.test/x\""), "{code}");
+    assert!(code.contains("let b = 2;"), "{code}");
+    assert!(code.contains("'\"'"), "{code}");
+    assert!(code.contains("'\\''"), "{code}");
+    assert!(code.contains("&'static str"), "{code}");
+    assert!(code.contains("r#\"raw // kept \" .token\"#"), "{code}");
+    assert!(code.contains("\"escaped \\\" // kept\""), "{code}");
+    assert!(code.contains("let r = 3; for_r(r);"), "{code}");
+    // the number of lines is kept (a block comment keeps its newlines)
+    assert_eq!(code.lines().count(), src.lines().count());
 }
 
 #[test]
@@ -344,6 +537,68 @@ async fn a_header_whose_algorithm_was_swapped_is_not_an_administrator() {
     }
 }
 
+/// The classic algorithm-confusion probe, for real: an `HS256/384/512` token that carries the
+/// administrator's claims and the PUBLISHED kid, signed with the public key material of the
+/// published RSA key as the HMAC secret (the modulus text, its decoded bytes) and with an
+/// arbitrary secret. The pinned algorithm (`RS256`) must refuse all of them. The header-only
+/// swap above keeps the genuine RSA signature; this one is a signature an attacker can make.
+/// (`auth_admin_sync_tests` carries the same probe with an arbitrary secret through the stub's
+/// `mint_hs256_confusion`; it is repeated here as the control of the new ones.)
+#[tokio::test]
+async fn an_hs_token_signed_with_the_public_key_material_is_not_an_administrator() {
+    let stub = OidcStub::start().await;
+    let genuine = stub.mint(&TokenSpec::user("qa22@vezha.test").admin());
+    let [_, payload, _] = segments(&genuine);
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .expect("payload is base64url"),
+    )
+    .expect("payload is json");
+    let modulus = PRIMARY.public_modulus();
+    let modulus_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(modulus)
+        .expect("the modulus is base64url");
+    let secrets: [(&str, Vec<u8>); 3] = [
+        ("the modulus text", modulus.as_bytes().to_vec()),
+        ("the modulus bytes", modulus_bytes),
+        ("an arbitrary secret", b"attacker".to_vec()),
+    ];
+    let mut probes = 0;
+    for algorithm in [
+        jsonwebtoken::Algorithm::HS256,
+        jsonwebtoken::Algorithm::HS384,
+        jsonwebtoken::Algorithm::HS512,
+    ] {
+        for (what, secret) in &secrets {
+            let mut header = jsonwebtoken::Header::new(algorithm);
+            header.kid = Some(PRIMARY_KID.to_string());
+            let forged = jsonwebtoken::encode(
+                &header,
+                &claims,
+                &jsonwebtoken::EncodingKey::from_secret(secret).expect("an HMAC key"),
+            )
+            .expect("a token signed with a shared secret");
+            // the claims are the administrator's: the probe is a forgery, not a plain user
+            assert!(forged.split('.').count() == 3 && forged != genuine);
+            assert_eq!(
+                verdict_of(&stub, &forged).await,
+                AdminVerdict::NotAdmin,
+                "{algorithm:?} signed with {what}"
+            );
+            probes += 1;
+        }
+    }
+    assert_eq!(probes, 9);
+    // the stub's own probe (the one `auth_admin_sync_tests` runs)
+    assert_eq!(
+        verdict_of(&stub, &stub.mint_hs256_confusion("qa22@vezha.test")).await,
+        AdminVerdict::NotAdmin
+    );
+    // control: the genuine token of the same claims is an administrator
+    assert_eq!(verdict_of(&stub, &genuine).await, AdminVerdict::Admin);
+}
+
 #[tokio::test]
 async fn a_payload_swapped_under_a_valid_signature_or_a_damaged_signature_is_not_an_administrator()
 {
@@ -405,20 +660,48 @@ async fn a_hostile_kid_is_not_an_administrator_and_does_not_break_the_verifier()
         serde_json::json!(["vezha-test-key-1"]),
         serde_json::json!({"kid": "vezha-test-key-1"}),
     ];
-    for kid in kids {
-        let head = b64(
-            serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": kid })
-                .to_string()
-                .as_bytes(),
-        );
-        let forged = format!("{head}.{payload}.{signature}");
-        let shown: String = kid.to_string().chars().take(40).collect();
-        assert_eq!(
-            verdict_of(&stub, &forged).await,
-            AdminVerdict::NotAdmin,
-            "kid {shown}"
-        );
+    // ONE verifier (one key cache, one unknown-kid budget) for every hostile kid, three rounds:
+    // the string kids that reach the key lookup are more than the budget of forced refetches
+    // (`JWKS_UNKNOWN_KID_BURST`), so the budget is exercised, not skipped by a cold cache each time
+    let oidc = stub.oidc_config();
+    for round in 0..3 {
+        for kid in &kids {
+            let head = b64(
+                serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": kid })
+                    .to_string()
+                    .as_bytes(),
+            );
+            let forged = format!("{head}.{payload}.{signature}");
+            let shown: String = kid.to_string().chars().take(40).collect();
+            let verdict = verify_admin_role(&oidc, &forged).await;
+            // NotAdmin while the key set is asked; Unknown (not elevated) once the budget of
+            // forced refetches of the window is used up: never Admin, in any round
+            assert!(
+                matches!(verdict, AdminVerdict::NotAdmin | AdminVerdict::Unknown),
+                "round {round}, kid {shown}: {verdict:?}"
+            );
+        }
     }
+    // the key set was asked once to fill the cache and at most BURST more times for unknown
+    // kids: a flood of made-up kids is not a flood of requests to the identity provider
+    assert_eq!(
+        stub.jwks_hits(),
+        1 + JWKS_UNKNOWN_KID_BURST as usize,
+        "the cold fetch plus exactly the budget of forced refetches (18 string-kid attempts)"
+    );
+    // and the verifier is not broken by it: a genuine token (its kid is in the cache) is still
+    // an administrator, a genuine token of an ordinary user still is not
+    let genuine = stub.mint(&TokenSpec::user("qa22@vezha.test").admin());
+    assert_eq!(
+        verify_admin_role(&oidc, &genuine).await,
+        AdminVerdict::Admin,
+        "after the flood of hostile kids"
+    );
+    let plain = stub.mint(&TokenSpec::user("qa22@vezha.test"));
+    assert_eq!(
+        verify_admin_role(&oidc, &plain).await,
+        AdminVerdict::NotAdmin
+    );
 }
 
 // ---- F: the body of a refused identity provider answer is never logged ----------------
@@ -427,11 +710,27 @@ async fn a_hostile_kid_is_not_an_administrator_and_does_not_break_the_verifier()
 /// refusal, which can echo a secret, a token or the password just sent.
 const CANARY: &str = "CANARY-body-0b7e4c1a-secret-echo";
 
+/// Every level, TRACE included (not only warnings): a body logged at debug or trace is a leak
+/// too, and the status of a call is checked on the line of THAT call.
+fn capture_everything() -> (
+    crate::auth_db_outage_tests::LogBuffer,
+    tracing::subscriber::DefaultGuard,
+) {
+    let buffer = crate::auth_db_outage_tests::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    (buffer, tracing::subscriber::set_default(subscriber))
+}
+
 fn assert_status_logged_and_body_never(log: &str, line: &str, call: &str) {
-    assert!(log.contains(line), "{call}: the log names the call: {log}");
+    let named: Vec<&str> = log.lines().filter(|l| l.contains(line)).collect();
+    assert!(!named.is_empty(), "{call}: the log names the call: {log}");
     assert!(
-        log.contains("500"),
-        "{call}: the log carries the status: {log}"
+        named.iter().any(|l| l.contains("status=500")),
+        "{call}: the log line of the call carries the literal `status=500`: {named:?}"
     );
     assert!(
         !log.contains(CANARY),
@@ -445,7 +744,7 @@ fn assert_status_logged_and_body_never(log: &str, line: &str, call: &str) {
 
 #[tokio::test]
 async fn a_refused_identity_provider_answer_is_logged_by_status_and_never_by_body() {
-    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    let (log, _guard) = capture_everything();
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
 

@@ -17263,18 +17263,101 @@ Severity is my estimate; "conditional" means it depends on live state I could no
 10. **LOW (already recorded, VEZHA-64 F4): `PROMETHEUS_BEARER_TOKEN` has no minimum length check and is read from the environment
     on every request.**
 
-### Owner items
+### Owner items (consolidated after the TL review; this list replaces the seven short items of the dev's draft)
 
-1. Live check: does the running realm match `vezha-realm.json` (registration, redirect URIs, verifyEmail, brute-force)? Decide I.
-2. Live check: `TRUSTED_PROXY_COUNT` on business-api and enrollment; `OIDC_AUDIENCE`, `PROMETHEUS_BEARER_TOKEN` and
-   `NATS_MESSAGE_KEY` are not in `stack/`.
-3. Production counts: `SELECT count(*) FROM servers WHERE identity_secret IS NULL AND last_seen_at IS NOT NULL` (the legacy
-   admission of A) and `... AND last_seen_at IS NULL` (agents that cannot re-enrol without a reconnect OTP); then decide VEZHA-158
-   slice B and VEZHA-177 (enforce mTLS or remove the pretence). Bulk reconnect OTPs BEFORE any mTLS enforcement.
-4. C: decide the transport posture (accept TLS at the proxy and encrypt or isolate the overlay, or end-to-end TLS).
-5. Rotate every secret of `stack.env` if any is live (New observation 1).
-6. E: accept or tighten the revocation latency for IdP-only changes (token expiry is not tracked). J: confirm grant = Owner.
-7. VEZHA-61 / TASK-040-B: the agent update signing key.
+Every entry below is a decision or a live check that only the owner can make. **No ticket was created for any of them: standing
+user rule** (this item is documentation and tests only; "Owning ticket" names an existing ticket only where one is real and
+active, otherwise "none (no active ticket)"). Evidence lines are those of the QA branch tree and shift with every edit.
+Severity is the review's estimate; "if live" means it depends on live state nobody read.
+
+1. **Live checks, then secrets.** Owner decision: read the running deployment for (a) the realm (does it equal
+   `stack/vezha-realm.json`?), (b) `TRUSTED_PROXY_COUNT` on `business-api` and `enrollment`, (c) `OIDC_AUDIENCE`,
+   (d) `NATS_MESSAGE_KEY`, (e) whether the values of `stack/stack.env` are live. Severity: **CRITICAL if the `stack.env` secrets
+   are live and the GitHub repository is public (visibility not verified)**, HIGH if live and private, otherwise n/a. Evidence:
+   `stack/stack.env` is tracked and holds non-empty `VEZHA_POSTGRES_PASSWORD`, `VEZHA_JWT_SECRET`, `VEZHA_S3_SECRET_KEY`,
+   `VEZHA_SMTP_PASS`, `VEZHA_KEYCLOAK_SERVICE_CLIENT_SECRET`, `VEZHA_TELEGRAM_BOT_TOKEN`; `OIDC_AUDIENCE`, `PROMETHEUS_BEARER_TOKEN`,
+   `NATS_MESSAGE_KEY` are absent from `stack/stack.yml`. Recommended default: **rotate every live secret first, then untrack the
+   file** (`git rm --cached`, ignore it, keep a placeholder example); rewriting history alone does not help, the values are
+   already copied wherever the repository was cloned or forked. Owning ticket: none (no active ticket). No ticket created:
+   standing user rule.
+2. **Legacy servers with no identity secret (finding A, HIGH conditional).** Owner decision: run the production counts
+   `SELECT count(*) FROM servers WHERE identity_secret IS NULL AND last_seen_at IS NOT NULL` (admitted on the UUID alone) and
+   `... AND last_seen_at IS NULL` (cannot re-enrol without a reconnect OTP). Severity: HIGH if the first count is not zero,
+   none otherwise. Evidence: `grpc_modes.rs` `verify_hello_identity` returns `HelloIdentity::Legacy` (~7148-7153); pinned by
+   `a_legacy_server_id_alone_takes_over_the_commands`. Recommended default: issue the reconnect OTPs in bulk FIRST, then decide
+   "slice B" (reject every NULL-secret hello; this is only a note of this file: **VEZHA-158 is Done and slice B is not a
+   ticket**) and VEZHA-177 (mTLS enforcement, needs `stack/` infrastructure). Owning ticket: VEZHA-177 (real, Backlog, idle);
+   slice B: none. No ticket created: standing user rule.
+3. **Registration and realm hardening (finding I merged with observation 2, HIGH if the live realm equals the file).** Owner
+   decision: the realm settings `registrationAllowed`, `verifyEmail`, brute-force protection, `sslRequired`, and the redirect
+   URIs / web origins of the public client `vezha-api`. Evidence: `stack/vezha-realm.json` (`registrationAllowed: true`,
+   `sslRequired: none`, `redirectUris: ["*"]`, `webOrigins: ["*"]`, `directAccessGrantsEnabled: true`, no `verifyEmail`, no brute-force
+   protection); `docker/keycloak/vezha-realm.json` is **byte-identical** (`cmp`), and `stack/DEPLOY.md:51` allows either file in
+   production; `--import-realm` applies the file on first start only. PKCE does not help against `redirectUris: ["*"]`: the
+   attacker starts the flow himself, so he holds the verifier. The backend login uses the password grant, so
+   `directAccessGrantsEnabled` cannot simply be turned off: **brute-force protection is mandatory**. Recommended default:
+   `registrationAllowed=false`, exact redirect URIs and origins, `verifyEmail=true`, brute-force protection on, `sslRequired=external`;
+   then check the live realm (the file does not change a realm that already exists). Owning ticket: none (no active ticket):
+   VEZHA-64 and VEZHA-55 are Done, so nobody owns the realm file. No ticket created: standing user rule.
+4. **Transport posture (finding C, LOW-MEDIUM).** Owner decision: accept "TLS at Traefik, cleartext h2c behind it" and encrypt
+   the networks, or end-to-end TLS. Evidence: the gRPC routers use `loadbalancer.server.scheme=h2c` (`stack/stack.yml:228-233`,
+   `:255-260`); `stack/DEPLOY.md:39` creates `traefik-net` with `docker network create --driver overlay --attachable traefik-net`,
+   **without `--opt encrypted`**; ALSO the `internal` network of `stack/stack.yml` (`:346-347`) is declared without `encrypted`:
+   Postgres, NATS and Redis traffic crosses nodes in cleartext if the swarm has more than one node. Recommended default: create
+   `traefik-net` with `--opt encrypted` and declare `internal` with `driver_opts: {encrypted: ""}`, or confirm a single-node swarm
+   and record it. Owning ticket: none (no active ticket; VEZHA-177 / VEZHA-61 are the real but idle Backlog items nearest to
+   it). No ticket created: standing user rule.
+5. **Revocation latency (E) and the grant rule (J).** Owner decision: (E) accept that terminal, VNC and docker-exec sessions survive
+   logout, token expiry and an IdP-only disable, or implement the teardown the old fix asked for ("track `expires_at`");
+   (J) confirm that a `cluster_access_grants` row means Owner rank, and decide the fate of the legacy grants table. Severity:
+   E MEDIUM (root-level control of a host for as long as the tab is open), J LOW-MEDIUM. Evidence: the doc of
+   `WS_REAUTH_INTERVAL` (`main.rs:23375-23449`) states that `expires_at` is not tracked and Keycloak is not re-asked; grants are
+   Owner rank at `main.rs:18634-18640` and `:24687-24700`, but `incident_visibility.rs:95-103` gives a grant holder no role (403);
+   `cluster_access_grants` has no migration and no writer in the backend. Recommended default: E, tear the session down on
+   token expiry or on logout (a server-side session registry); J, either write the rule into the spec or drop grants. Owning
+   ticket: none (no active ticket; VEZHA-139, 214, 218, 219, 220 are Done). No ticket created: standing user rule.
+6. **Agent update signing key (HIGH, open).** Owner decision: generate the signing key and embed the public half. Evidence:
+   `agent/src/upgrade.rs:20` `SIGNING_PUBKEY_HEX = ""`; the expected SHA-256 and the URL come from the same command. Recommended
+   default: ship a key pair, sign in the release pipeline, refuse unsigned updates. Owning ticket: **VEZHA-23 (TASK-040-B)** and
+   VEZHA-61: this is the same item as the agent review's TASK-040-B, **do not count it twice** in a combined tally. No ticket
+   created: standing user rule.
+7. **NATS without authentication (MEDIUM, internal network).** Owner decision: put authentication on NATS and wire the signing.
+   Evidence: `nats:2-alpine` without auth in `stack/stack.yml`; `NATS_MESSAGE_KEY` / `NATS_REQUIRE_SIGNED` are passed to no
+   service (the VEZHA-210 code is Done; the stack wiring is not); `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` is commented out
+   (`stack/stack.yml:179-181`, `stack/stack.env:93`), which **reopens finding B for anything that can publish on NATS:
+   cross-agent command and tunnel injection to agents that run as root**, i.e. fleet-wide command injection. Recommended default:
+   enable NATS user/password or NKeys, set `NATS_MESSAGE_KEY` and `NATS_REQUIRE_SIGNED`, uncomment
+   `VEZHA_TUNNEL_OUT_REQUIRE_OWNER`. Owning ticket: none (no active ticket; VEZHA-210 is Done). No ticket created: standing user
+   rule.
+8. **`TRUSTED_PROXY_COUNT` (MEDIUM, one-variable fix, top of the list).** Owner decision: set `VEZHA_TRUSTED_PROXY_COUNT=1` and
+   uncomment the two lines of `stack/stack.yml:176,219` (and `stack/stack.env:83`). Severity: MEDIUM: with it unset
+   `audit_log.ip` of every terminal-open, integrity and acknowledgement row is the proxy's address (the forensic value of those
+   rows is lost) and the login/register/refresh throttle is shared by the whole site (one anonymous client polling the login
+   route every 5 s denies sign-in to everybody); the enrolment per-peer limit is skipped. Evidence: `client_ip.rs` header,
+   `main.rs` `enforce_auth_rate_limit`. Recommended default: set it to 1 (Traefik is the only proxy). Owning ticket: none (no
+   active ticket; VEZHA-64, 161, 209 are Done). No ticket created: standing user rule.
+9. **Spec refresh (LOW).** Owner decision: update the spec. Evidence: BR-001 still lists `/metrics` and `/api/auth/register` as
+   unauthenticated (now admin-only, and disabled by default); section 5.4 UC-023 / UC-028 still describe the original finding J
+   (grant holders see clusters but reach no server endpoint) and there is no rule "grant = Owner". Recommended default: edit
+   BR-001 and UC-023/UC-028, add the grant rule once item 5 is decided. Owning ticket: none (no active ticket). No ticket
+   created: standing user rule.
+10. **WebSocket / SSE concurrency cap (LOW).** Owner decision: cap the concurrent streams per user in the business API. Evidence:
+    no cap found (the ingress has `INGRESS_MAX_STREAMS_PER_PEER`); the unauthenticated `serve_agent_download` streams about 190 MB
+    per request with no application limit (QA-5). Recommended default: a per-user cap, a per-address download limit at Traefik.
+    Owning ticket: none (no active ticket; VEZHA-64 F8 is Done). No ticket created: standing user rule.
+11. **The process question (section 801.3 / 802.1 of the rulebook against the standing no-tickets rule).** The rulebook says
+    findings "become fix items"; the standing user rule says no tickets from these runs. The owner must either **authorise the
+    candidate fix items** below (they are then filed by the owner's own instruction) or **sign accepted-risk records** (scope, risk,
+    controls, expiry) for each one. Candidate fix items: (1) realm hardening (redirect URIs, `registrationAllowed`, `verifyEmail`,
+    brute-force protection, `sslRequired`); (2) rotate and untrack `stack/stack.env`; (3) NATS authentication plus
+    `NATS_MESSAGE_KEY` and `VEZHA_TUNNEL_OUT_REQUIRE_OWNER`; (4) `TRUSTED_PROXY_COUNT`; (5) legacy no-secret cutover (reconnect OTPs,
+    then slice B); (6) WebSocket teardown on logout, token expiry and IdP changes; (7) overlay encryption (`traefik-net` and
+    `internal`); (8) spec refresh; (9) WebSocket / SSE concurrency cap. The agent update signing key (item 6 above) stays with
+    VEZHA-23. Nothing here was filed: standing user rule.
+
+The cited owners that are Done or idle, stated plainly so that nobody reads them as active owners: VEZHA-158 slice B is a note
+of this file, not a ticket (VEZHA-158 is Done); VEZHA-64 and VEZHA-55 are Done (no active owner); VEZHA-177 and VEZHA-61 are real
+Backlog items and idle.
 
 ### Not verified (honest list)
 
@@ -17297,8 +17380,9 @@ line in `main.rs` and the plain floor.
 
 **Verdict: PASS WITH NOTES.** The dev's table is accurate: every line reference I spot-checked matched (`extract_streaming_token`,
 `verify_admin_role`, `serve_metrics`, `keycloak_exchange`, `deliver_command_result`, `deliver_tunnel_data_from`,
-`run_ws_with_session_watchdog`, `verify_hello_identity` and the `HelloIdentity::Legacy` return), and all 33 tests it cites exist
-and pass. Two rows need a changed wording or severity (E, I/New 2), one finding (F) was unpinned and now is, one more gap
+`run_ws_with_session_watchdog`, `verify_hello_identity` and the `HelloIdentity::Legacy` return), and all the tests it cites exist
+and pass (**the exact number is 40 distinct named tests**, not "33 + 7": see the correction under "Tests run" and the rerun in
+"Final disposition (post-QA)"). Two rows need a changed wording or severity (E, I/New 2), one finding (F) was unpinned and now is, one more gap
 (the stream inventory of D/E) is now pinned, and there are five new observations.
 
 ### Re-verification of the FIXED claims
@@ -17318,8 +17402,15 @@ and pass. Two rows need a changed wording or severity (E, I/New 2), one finding 
 
 * Plain, full: `cargo test --workspace` 1989 passed at the dev's tip (floor matched); after my tests 1999 passed, 0 failed, 1417 ignored,
   `backend-tests.sh plain` OK with `FLOOR_SLACK=0`, snapshots unchanged.
-* The 33 tests the dev's table cites (plain and DB tier, one `--include-ignored` run, 95 tests incl. every test of `ws_origin_tests`,
-  `auth_admin_sync_tests`, `auth_audience_tests` matched by module): **all ok.** By finding: B `a_frame_for_another_servers_command_or_session_is_counted_and_never_delivered`,
+* The tests the dev's table cites (plain and DB tier, one `--include-ignored` run, 95 tests incl. every test of `ws_origin_tests`,
+  `auth_admin_sync_tests`, `auth_audience_tests` matched by module): **all ok.** **Count corrected in the fix batch (TL review):**
+  the first draft of this line said "33" and the ticket said "33 + 7 more (A, G, I)", which counts the A and G/I pins twice (they
+  are inside the 33, not additional). Recounted from the names listed below: B 4, D 5, E 5, H 4 (the three named tests and the
+  audience test; `auth_admin_sync_tests` and `auth_audience_tests` are also run whole), J 4 (the ladder test with and without the
+  grants table, two more), K 2, L 5 = **29** for the FIXED rows, plus A 6 and G/I 5 = 11 for the open rows: **40 distinct named
+  tests**; with the three whole modules (`ws_origin_tests` 30, `auth_admin_sync_tests` 31, `auth_audience_tests` 5) the run
+  executes 114 tests together with the 12 of `security_review_qa22_tests` (4 names are in two groups). The "95" above is the
+  QA's own figure of its first run and is not reproduced by this recount. By finding: B `a_frame_for_another_servers_command_or_session_is_counted_and_never_delivered`,
   `tunnel_terminal_drops_data_for_another_session_or_from_another_agent`, `a_frame_an_agent_names_for_another_agents_session_never_reaches_that_agents_browser`,
   `every_waiter_of_the_ended_stream_fails_and_those_of_other_servers_stay`; D `the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard`,
   `the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides`, `a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line`,
@@ -17414,4 +17505,114 @@ and pass. Two rows need a changed wording or severity (E, I/New 2), one finding 
 ### Not verified
 
 Live deployment state (realm, Traefik, environment, secrets, counts of NULL-secret servers) as in the dev's list; nothing here ran against
-production. The whole DB tier was not re-run (only the tests the table cites).
+production. The whole DB tier was not re-run (only the tests the table cites), and the committed clippy baseline
+(`ci/baselines/clippy-backend.txt`, 171 warnings in 26 groups) is stale against the tree (147 in 23); the gate passes against it
+because fewer is tolerated, so it would not notice 24 new warnings.
+
+### Final disposition (post-QA)
+
+Branch `run6-22-fix` (cut from `run6-22-qa` 47a3cab9; the TL review fix batch: tests and documentation only, no production
+behaviour change). This is the disposition to read; where it differs from the dev's table above or from the QA's corrections,
+this one wins. Recount from the table, not from the dev's summary line: **6 FIXED (B, D, F, H, K, L), 2 FIXED with a stated
+residual or caveats (E, J), 2 OPEN (A, G), 1 OWNER decision (C), 1 STILL VULNERABLE (I, conditional on the live realm)** = 12.
+There is no "7 FIXED": the dev's "FIXED 8" included E and J, which are not plain FIXED.
+
+| # | Final disposition | Severity | What stays open (owner list entry) |
+|---|---|---|---|
+| A | OPEN (partly FIXED): the hardcoded key is gone and a per-server secret proof exists; no mTLS; a server with no `identity_secret` that has connected before is admitted on its UUID alone | **HIGH, conditional on the owner's production count** of such servers | entries 2 (count, reconnect OTPs, slice B, VEZHA-177) |
+| B | FIXED at the agent stream (scope checked on every delivery) | none for the stream; see G/NATS | entry 7: `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` is commented out in the committed stack, which reopens B for anything that can publish on NATS (MEDIUM) |
+| C | OWNER decision: TLS at Traefik, cleartext h2c behind it | LOW-MEDIUM | entry 4 (overlay encryption of `traefik-net` AND `internal`) |
+| D | FIXED (header or cookie only; query token ignored; Origin check on the upgrades) | none | none (QA-4, latent: the SSE routes have no Origin check; review it whenever a CORS layer is proposed) |
+| E | **FIXED with a MEDIUM residual (owner decision).** The review's fix said "track `expires_at` and tear down on expiry"; **that part is NOT implemented** (the doc of `WS_REAUTH_INTERVAL`, `main.rs:23375-23449`, says so): terminal, VNC and docker-exec sessions survive logout, token expiry and an IdP-only disable for as long as the tab is open; revocations made in OUR database end the session within 60 s | MEDIUM (root-level control of a host) | entry 5 |
+| F | FIXED (the body of a refused identity-provider answer is read and discarded; now pinned by `a_refused_identity_provider_answer_is_logged_by_status_and_never_by_body`) | none | none |
+| G | OPEN: the code is FIXED for the auth and OTP routes; no generic state-changing limit and no per-user WebSocket/SSE cap (no owner); the deployment leaves `TRUSTED_PROXY_COUNT` unset | MEDIUM (deployment), LOW (cap) | entries 8 and 10 |
+| H | FIXED (local RS256 verification of the admin role; forged-token matrix and the real HS-confusion probe pinned) | none | none (`OIDC_AUDIENCE` unset: entry 1) |
+| I | **STILL VULNERABLE, merged with new observation 2 (the realm file) as ONE finding: HIGH if the live realm equals the file.** The backend flag guards only its own route; the identity provider allows registration itself (`registrationAllowed: true`, no `verifyEmail`, no brute-force protection, `sslRequired: none`, public client `vezha-api` with `redirectUris: ["*"]`, `directAccessGrantsEnabled`). The two copies `stack/vezha-realm.json` and `docker/keycloak/vezha-realm.json` are byte-identical, and `stack/DEPLOY.md:51` allows either in production. PKCE does not help against `redirectUris: ["*"]` (the attacker starts the flow, so he holds the verifier). The backend login uses the password grant, so `directAccessGrantsEnabled` cannot simply be turned off: brute-force protection is mandatory | **HIGH if live**, MEDIUM otherwise | entry 3 |
+| J | **FIXED with caveats.** Grant holders are Owner rank on server routes (`main.rs:18634-18640`, `:24687-24700`) but get no role on the incident routes (403, `incident_visibility.rs:95-103`); `cluster_access_grants` has no migration and no writer in the backend (the tests create the table; the code calls it legacy); the spec has no rule "grant = Owner" (section 5.4 UC-023 / UC-028 still describe the original bug); **each grant carries root-level terminal access** (Owner rank includes terminal, VNC and docker exec) | LOW-MEDIUM | entries 5 and 9 |
+| K | FIXED | none | none |
+| L | FIXED (spec BR-001 stale: entry 9) | none | entry 9 |
+
+Items outside A-L that the owner list carries: secrets committed in `stack/stack.env` (entry 1: CRITICAL if live and the repository
+is public), the agent update signing key (entry 6, the same item as VEZHA-23 TASK-040-B: not counted twice), NATS without
+authentication (entry 7), the process question of sections 801.3 / 802.1 (entry 11).
+
+### Checked and ruled out (the old review's list, re-verified in this tree)
+
+The old review ended with a list of things it had checked and found sound. Re-verified here by grep and reading in the QA tree:
+
+* **No `process::Command` on the backend: confirmed.** `process::Command` / `std::process::Command` occur in the backend crate
+  only in test support (`pg_test_harness.rs`, `enrolment_lockout_tests/qa_live.rs`); no production file runs a program (the
+  agent does: `agent/src/grpc/stream.rs`, `metrics/ssl.rs`, which is TASK-040 territory, as the old text said).
+* **No `danger_accept_invalid_certs`: confirmed** (no match in `rust-backend/` or `agent/src/`).
+* **Agent download: allowlist and no traversal, confirmed.** `AGENT_BINARY_FILENAMES` (`main.rs:303`, four fixed names),
+  `agent_download_candidates` joins only a name that is in the list, `open_regular_file` accepts a regular file only, and
+  `agent_download_tests.rs` feeds `../../etc`, `linux/../../etc`, `linux\0../../etc/passwd` and `windows/../../x`. The route stays
+  unauthenticated and uncapped (QA-5).
+* **No CORS layer: confirmed** (no `CorsLayer`, `tower_http::cors` or `Access-Control` anywhere in the workspace). Same-origin
+  only, as the old text said; adding a credentialed CORS layer would open the two SSE routes (QA-4).
+* **Notifications use fixed API URLs: confirmed.** `notify.rs` `telegram_api_base` returns the literal `https://api.telegram.org`
+  in a non-test build (the old text cited `notify.rs:196-198`; the code moved); there is no webhook-configuration endpoint, so no
+  SSRF surface from a user-supplied URL.
+* **"No cookies, so CSRF / SameSite N/A" is FALSE now and is withdrawn.** The backend sets `auth_token` and `auth_refresh_token`
+  (HttpOnly, SameSite=Strict, Secure) and a script-readable `csrf_token` (`main.rs:18026-18039`) and runs a double-submit guard
+  `csrf_guard` (`main.rs:4782` layer, definition `:18097`). Bearer-header clients bypass it by design. CSRF is a live topic and is
+  pinned by `berserk2_fix64_tests.rs` (`a_non_bearer_authorization_header_does_not_skip_the_csrf_check`,
+  `a_bearer_authorization_header_still_skips_the_csrf_check`, `the_csrf_guard_reads_both_cookie_lines`) and `berserk2_qa64_tests.rs`
+  (`the_csrf_guard_pins_duplicate_quoted_and_cased_cookies_and_ignores_origin`); those tests were found by name here, not run
+  for this item.
+* **"Parameterised `$N` binds everywhere" is NOT re-verified.** A grep finds dynamic fragments built with `format!` (for example
+  `set_clauses` in an alert-rule update, a `{table}` name in a cleanup, a column list of the channel insert); the values are still
+  bound, and these look like fixed identifiers, but nobody read every one of them for this item. It is a check to do, not a
+  verified claim.
+* **No bearing on this review:** VEZHA-189 and VEZHA-198 (non-security tickets of the related list).
+
+### Scanner and test changes of the fix batch (`security_review_qa22_tests.rs`, `oidc_stub.rs`)
+
+* **F6.** `a_hostile_kid_is_not_an_administrator_and_does_not_break_the_verifier` now uses ONE `oidc` config for every hostile kid
+  (three rounds, 18 string-kid attempts against a budget of `JWKS_UNKNOWN_KID_BURST` = 8 forced refetches): the unknown-kid
+  budget is exercised, the stub's key-set endpoint is hit exactly `1 + BURST` times, no verdict is `Admin` (`NotAdmin`, or
+  `Unknown` once the budget is used up), and a genuine administrator token is still `Admin` afterwards (the key set was not
+  damaged by the flood), a genuine ordinary token still `NotAdmin`. In the F test the status is asserted as the literal
+  `status=500` on the line of THAT call (not `log.contains("500")`, which the first call satisfied for all three), and the capture
+  now takes every level up to TRACE (it was WARN): a body logged at debug is caught. New test
+  `an_hs_token_signed_with_the_public_key_material_is_not_an_administrator`: the real HS256/384/512 confusion probe (admin claims,
+  the published kid, signed with the modulus text, the modulus bytes and an arbitrary secret: 9 probes) plus the stub's
+  `mint_hs256_confusion` of `auth_admin_sync_tests`, with the genuine token as control (`oidc_stub.rs` gained
+  `TestKey::public_modulus`, test support only).
+* **F7.** The module doc now lists the limits of the scanners (see its "Limits" section). `code_of` now strips trailing and block
+  comments too (a state machine that keeps string, raw-string and character literals), so a watchdog or a token read that only a
+  trailing or block comment mentions no longer fools the scanner; the destructuring form `Query(StreamingTokenQuery { token })` is
+  flagged by the audit; the two count assertions say exactly what to check and how to update them (`token: Option<String>` == 3
+  and `extract_streaming_token(&headers` == 5). New self-test
+  `the_comment_stripper_keeps_code_and_strings_and_drops_every_kind_of_comment`; the scanner self-test gained trailing, block and
+  destructuring inputs. Remaining limits, stated in the module doc: string literals and dead code can still fool the scanner;
+  call-blanking stops at the first `)`; a handler moved out of `main.rs` makes the tests panic with "source not found" (loud on
+  purpose: it will bite the hexagonal refactor, whoever moves a handler must repoint `function_text`).
+
+Planted failures of the fix batch (production or the test helper mutated in the container copy only, then restored; each
+changed assertion failed):
+
+| plant | test that failed |
+|---|---|
+| `JWKS_UNKNOWN_KID_BURST` 8 -> 8000 (no budget) | `a_hostile_kid_is_not_an_administrator_and_does_not_break_the_verifier` (hit count) |
+| the exhausted budget clears the key cache | the same test (the genuine token is no longer `Admin` afterwards) |
+| the status field removed from the userinfo error log | `a_refused_identity_provider_answer_is_logged_by_status_and_never_by_body` (literal `status=500`) |
+| the userinfo body logged at DEBUG | the same test (only the TRACE capture sees it; the old WARN capture did not) |
+| `Err(_) => Admin` in `verify_admin_role` | `a_header_whose_algorithm_was_swapped_is_not_an_administrator`, `an_hs_token_signed_with_the_public_key_material_is_not_an_administrator`, `a_payload_swapped_under_a_valid_signature_or_a_damaged_signature_is_not_an_administrator` |
+| the comment stripper strips whole-line comments only (the old scanner) | `the_comment_stripper_keeps_code_and_strings_and_drops_every_kind_of_comment`, `the_audit_sees_a_handler_without_a_watchdog_an_origin_check_or_with_a_query_token` |
+
+The destructuring check and the count-assertion messages have no planted production failure of their own: the destructuring is
+covered by a permanent planted input of the scanner self-test; the messages change text only.
+
+### Gates of the fix batch
+
+Docker image `vezha165-live:1`, one target directory `/target/f22`, a disposable `pg.lite` (`max_connections=100`) on `vezha165-net`,
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`.
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` | OK (after `cargo fmt` of the new test code) |
+| clippy gate backend | **147 in 23 groups, nothing new relative to the baseline** (the baseline file still says 171 in 26: stale, see QA-2) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=25`, then `FLOOR_SLACK=0` at the exact floor) | **2001 passed**, 0 failed, 1417 ignored, floor `plain 1999 -> 2001` (2 new plain tests), snapshots unchanged |
+| the tests the table cites, plain and DB tier, one `--include-ignored` run | **all ok**: 114 tests passed, 0 failed (the 40 named tests, the whole modules `ws_origin_tests` 30, `auth_admin_sync_tests` 31 and `auth_audience_tests` 5, and the 12 tests of `security_review_qa22_tests`, with 4 names counted in two groups) |
+| db floor / agent floor | unchanged: db 1417, agent 199 (no DB test added, no agent file touched); the whole DB tier was not repeated |
