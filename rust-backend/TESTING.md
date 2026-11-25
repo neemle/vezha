@@ -18218,3 +18218,83 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-26 R1
+
+Slice R1 of VEZHA-26 (Windows RDP bridge verification): agent testability, golden wire fixtures, a Windows `cargo test` job. Branch `run8-r1` from `ebfd9738`. Three commits: a formatting-only commit for the two RDP files (so the functional diff is readable), the functional commit, this section.
+
+### What became portable
+
+Nothing in `agent/src/vnc/rdp.rs` is a Windows API: the loopback IronRDP client, the login parser, the scancode and input mapping, the mic re-chunking, the JPEG/audio/status encoders and the whole session loop are portable. The only Windows-specific code in the two files was the registry/service handling of `vnc/rdp_host.rs` (`reg.exe`, `sc.exe`, `std::os::windows`).
+
+| change | detail |
+|---|---|
+| seam | `rdp_host::HostOps` (5 calls: read a DWORD, set `fDenyTSConnections`, start TermService, wait for the port, read `rdp_auto_enable`). `WindowsHost` is the `cfg(windows)` implementation (same `reg`/`sc` calls as before); `HostGuard::acquire_with(ops, state)` holds the logic (flip, count, restore after the last guard). The global state became a `HostState` value held in a `OnceLock` on Windows; tests use their own. `parse_reg_dword` is a pure function. |
+| entry point | `rdp::run` (cfg(windows)) calls `run_with_host(acquire_host_future, ...)`; the guard is still awaited AFTER the `rdp_connecting` status, as before. `audio_packet` is a pure function used by `SoundOut::wave`. |
+| compilation | `vnc/mod.rs`: `#[cfg(any(windows, test))] mod rdp; mod rdp_host;`. A non-test build off Windows contains neither module (same as before); `vnc/mod.rs`'s own Windows wiring (`start_rdp`, the `rdp_login` routing in `handle_input`) stays `cfg(windows)` and is NOT made portable (it needs the real host guard). |
+| dependencies | the 13 IronRDP crates are repeated in `[dev-dependencies]` (same versions and features, a comment says to keep them in step). `Cargo.lock` did not change (`--locked` passes), release builds off Windows do not get them. |
+| clippy | two findings of `encode_jpeg` that the Linux gate never saw (`useless_conversion`, `chunks_exact_to_as_chunks`) are fixed with the same behaviour; `#[allow(clippy::too_many_arguments)]` on `run_with_host`. |
+| not changed | behaviour. Known quirks left as they are and pinned or noted: `PortNumber as u16` truncates a value above 65535; `parse_login` has no length cap (pinned by `an_oversized_login_is_parsed_without_a_length_cap`). |
+
+Compile check of the Windows-only code (not runnable here): `cargo check --locked --target x86_64-pc-windows-gnu` (mingw-w64 installed in the throw-away container) passes for the bin and for `--tests`, with no new warnings, and `cargo clippy --all-targets --target x86_64-pc-windows-gnu` reports nothing in `vnc/rdp*.rs`. That proves `WindowsHost`, `rdp::run`, `start_rdp` compile; it proves nothing about their behaviour on a host.
+
+### Golden fixtures
+
+`agent/tests/fixtures/rdp_inband/` (LF forced by `.gitattributes`; the loaders tolerate CRLF). Shared with the viewer's future tests (R3): `*.hex` are exact bytes (whitespace-separated hex, `#` comment lines), `status_*.json` is the JSON of a `[0x03]` frame (key order is not part of the contract, tests compare parsed values), `login_*.json` and `input_*.json` are the viewer's text messages as the SPA sends them.
+
+| fixture | pins |
+|---|---|
+| `audio_44100_stereo`, `audio_48000_mono`, `audio_header_only` (`.hex`) | `[0x02] + u32le rate + u8 channels + PCM s16le`; a header-only packet is 6 bytes (the viewer ignores it) |
+| `frame_envelope_prefix.hex` | `[0x01]` then a JPEG (`FF D8`); the JPEG body is decoded (size 64x48, then 100x30), not byte-compared, because it depends on the encoder version |
+| `legacy_raw_jpeg_prefix.hex` | legacy frames start with `0xFF` (`FF D8 FF`); no RDP tag is `0xFF`; the legacy capture encoder still starts with it |
+| `status_*.json` (5) | `rdp_connecting`, `rdp_connected` (width/height), `rdp_error` (message), `mic_open` (rate/channels/packet_size), `mic_close` |
+| `login_*.json` (8) | full login with domain, viewer-shaped login (odd size rounded to even), minimal (empty password accepted, default 1280x720), clamped (username trimmed, blank domain dropped, 640..4096 x 480..4096), missing password, empty username, password not a string, mistyped sizes |
+| `input_*.json` (11), `mic_pcm.hex` | mouse down/up (move then press, release only), wheel (inverted: +dy is -120), keys (scancode first, Unicode for the rest, named key ignored, keyup without keydown sends nothing), resize (clamped, below 200 ignored), Ctrl+Alt+End sequence, mic frame |
+
+### Tests (45 new; the 5 existing rdp tests now run on Linux too)
+
+`vnc::rdp_host::tests` (11): `reg query` parsing (CRLF, hex port, missing value, bad hex), enabled host untouched, disabled host flipped once and restored after the LAST guard, missing value counts as disabled, configured port, `rdp_auto_enable = false` refuses without touching anything, the setting is only asked when it matters, failed enable leaves no state, a service that never listens puts the setting back, a failing restore does not panic.
+`vnc::rdp::wire_tests` (29): the fixtures above, the secure loopback config (`enable_tls`, `enable_credssp`, no standard security, no autologon, planted login values), the offered audio formats, mic open/close announcements and the re-chunk backlog bound, and the session over a REAL loopback socket with a fake host: host error, nothing listening, server hangs up, server that is not RDP (64 x `0xFF`), cancel while connecting (only `rdp_connecting` is sent), and in every case the fake RDP setting is put back and the planted password `S3cr3t-planted` appears in no frame sent to the viewer. NOT covered (needs a real RDP server): a successful handshake, frames, resize, audio, NLA (R2 and the Windows runbook).
+
+### Gates (Docker `vezha165-live:1`, Rust 1.100.0, target `/target/r8r1/ag`, `PROTOC_INCLUDE` = the vendored protobuf include)
+
+| gate | result |
+|---|---|
+| `agent-tests.sh` | **261 passed**, 0 failed (was 216: +45), floor set to 261 in `ci/baselines/test-floor.txt` |
+| `fmt-gate.sh agent` | OK, nothing new; `vnc/rdp.rs` 231 -> 0 and `vnc/rdp_host.rs` 25 -> 0 diff lines (the scancode table keeps its layout with `#[rustfmt::skip]`) |
+| `clippy-gate.sh agent` | OK: **27 in 21** groups, not grown (the file says 28 in 22; `grpc/client.rs` is one lower in this tree) |
+| `verify-action-pins.sh`, `check-ci-guards.sh` | OK (14 distinct pins, 84 `uses:` pinned; the new job reuses the pins of `Agent Windows x86_64`) |
+
+### The Windows job `Agent tests (Windows)` (ci.yml, `test-agent-windows`)
+
+`cargo test --locked` for the agent on `windows-latest`, default features (NOT `--features enigo`: a test that reaches the input layer could move the runner's mouse), then a check that fails the step when no `test result:` line exists, a test failed, or no passing test of `vnc::rdp::wire_tests::` and `vnc::rdp_host::tests::` is in the log (the VEZHA-54 class: a green job that ran nothing). The step logic was run here against a fake `cargo` (ok, a failing test, no RDP tests, no output: exit 0, 1, 1, 1) and against the real Linux log (261 tests). **Guard: `if: github.event_name != 'pull_request'`**, so it cannot block a PR until it has been green once on GitHub; it runs on pushes to branches (and on main). To remove the guard after the first green run: delete the `if:` line of the job and, if it should block, add the job to the required checks. It does not `needs:` anything, so it runs in parallel with the other jobs. Windows runners count 2x against the quota (about 10 to 20 minutes with a cold cache).
+
+**Only GitHub can verify:** that the job passes on `windows-latest` at all. Unknown on Windows: whether the other 216 agent tests (many are Unix-only and compiled out, but the rest were never run there) pass; whether the loopback tests of the session see a free port the same way; the cold-cache time. If the job is red for a reason outside the RDP code, fix or exclude that test rather than weakening the step's checks.
+
+### Planted failures (701), each a temporary edit of a committed file, `cargo test --locked vnc::`, the tree put back afterwards
+
+| # | planted change | red |
+|---|---|---|
+| M01 | audio channel byte `+ 1` | `audio_packets_match_the_golden_bytes`, `desktop_audio_reaches_the_viewer_as_the_golden_packet` |
+| M02 | audio rate big-endian | the same two |
+| M03 | `TAG_STATUS` 0x03 -> 0x04 | `status_frames_match_the_golden_json`, `the_tag_bytes_are_pinned_...` |
+| M04 | `TAG_FRAME` -> 0xFF (collides with a legacy frame) | `a_frame_is_the_frame_tag_...`, `the_tag_bytes_are_pinned_...` |
+| M05 | username not trimmed | 4 (`parses_rdp_login_and_clamps_size`, `rejects_other_messages_and_empty_user`, `rdp_login_fixtures_parse`, `malformed_rdp_logins_are_refused`) |
+| M06 | size not rounded to even | `rdp_login_fixtures_parse`, `resize_is_clamped_...`, `size_clamp_table` |
+| M07 | wheel not inverted | `the_wheel_is_inverted_for_rdp` |
+| M08 | the RDP setting is not put back on drop | 7 (4 host tests and 3 session tests, among them `nothing_listening_is_reported_and_the_rdp_setting_is_restored`, `cancelling_while_connecting_...`) |
+| M09 | `reg query` value is the type token (`nth(0)`) | `parses_reg_query_output` |
+| M10 | `enable_credssp: false` | `the_rdp_config_is_the_secure_loopback_client` |
+| M11 | the "not reachable" message changed | `nothing_listening_is_reported_...` |
+| M12 | cancel ignored while connecting | `cancelling_while_connecting_...` (the 10 s bound of the test) |
+| M13 | the password appended to an error shown to the viewer | `nothing_listening_is_reported_...` (`assert_no_password`) |
+| M14 | frame envelope tag = status tag | `a_frame_is_the_frame_tag_...` |
+| M15 | default height 720 -> 768 | `rdp_login_fixtures_parse`, `a_login_with_mistyped_size_falls_back_to_the_defaults` |
+| M16 | a byte of the golden audio fixture changed | the two audio tests (the fixture, not the code, is the oracle) |
+| M17 | the rdp modules compiled out off Windows (`cfg(windows)` only) | `agent-tests.sh`: **216 passed, below the committed floor of 261**: FAIL |
+
+### Hand-offs and not done
+
+* `test-floor.txt` agent is 261 for this branch alone; the integrator reconciles with the other agent slices.
+* Not done: the pure parser and the `HostOps` seam are in place for R4a (persisted restore marker, zeroize, log scrub); `vnc/mod.rs` routing (`rdp_login` to a bridge thread) is untested on any platform; a clippy job on Windows is not added (only the test job).
+* Cleanup: see the report; one target subdir `/target/r8r1/{ag,win}` (`cargo clean` at the end), the work container started with `--rm`, scratch files in the session scratchpad `r8r1` folder.
