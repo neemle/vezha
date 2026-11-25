@@ -173,6 +173,26 @@ describe('ServerListComponent', () => {
     expect(messageSpy.error).toHaveBeenCalledWith('Server not found');
   });
 
+  // VEZHA-23 N-F4: the toast is rendered as HTML by ng-zorro, so backend text (which can echo a
+  // name another user controls) and the status text fallback reach it escaped.
+  // Planted failure: pass getApiErrorMessage's raw result to message.error in generateReconnectOtp.
+  it('shows hostile backend text escaped in the OTP error toasts', () => {
+    const body = { error: '<script>alert(1)</script> "x"' };
+    serverServiceSpy.generateReconnectOtp.mockReturnValue(
+      throwError(() => new HttpErrorResponse({ error: body, status: 400, statusText: 'Bad' })),
+    );
+    component.generateReconnectOtp('server-1');
+    expect(messageSpy.error).toHaveBeenLastCalledWith('&lt;script&gt;alert(1)&lt;/script&gt; &quot;x&quot;');
+
+    serverServiceSpy.generateJoinOtp.mockReturnValue(
+      throwError(() => new HttpErrorResponse({ error: '<i>not json</i>', status: 502, statusText: 'Bad' })),
+    );
+    component.generateJoinOtp();
+    // a body without an `error` field falls back to the fixed text, which is escaped as well
+    expect(messageSpy.error).toHaveBeenLastCalledWith('Failed to generate OTP');
+    expect(messageSpy.error.mock.calls.flat().join('')).not.toMatch(/[<>"']/);
+  });
+
   it('should show license modal for gated action when license below 720', () => {
     const server = mockServers[0];
     component.onGatedAction(server, 'processes');

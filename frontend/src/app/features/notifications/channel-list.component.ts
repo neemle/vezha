@@ -23,10 +23,9 @@ import {
 } from '../../core/models/notification.model';
 import {
   getApiErrorCode,
-  getApiErrorMessage,
   parseRetryAfterSeconds,
 } from '../../core/utils/type-guards';
-import { escapeHtml } from '../../core/utils/escape-html';
+import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
 import {
   CODE_USED_UP_CODE,
   RESEND_GUARD_CODE,
@@ -178,7 +177,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
         if (err instanceof HttpErrorResponse) {
           this.message.error(
             this.verificationLimitText(err) ??
-              getApiErrorMessage(err.error, 'Failed to create channel'),
+              escapedApiError(err.error, 'Failed to create channel'),
           );
         }
       },
@@ -211,7 +210,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
           this.message.error(
             this.verificationLimitText(err, limit) ??
               this.resendGuardText(err) ??
-              getApiErrorMessage(err.error, 'Failed to send code'),
+              escapedApiError(err.error, 'Failed to send code'),
           );
         }
       },
@@ -254,7 +253,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
             this.message.error(
               this.verificationLimitText(err, limit) ??
                 (usedUp ? this.translate.instant('notifications.limit.attempts') : null) ??
-                getApiErrorMessage(err.error, 'Verification failed'),
+                escapedApiError(err.error, 'Verification failed'),
             );
           }
         },

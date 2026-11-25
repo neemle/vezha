@@ -33,7 +33,7 @@ import {
   isGrantHolderAnswer,
   roleAllows,
 } from '../../core/utils/server-roles';
-import { escapeHtml } from '../../core/utils/escape-html';
+import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
 
 @Component({
   selector: 'app-cluster-detail',
@@ -167,7 +167,7 @@ export class ClusterDetailComponent implements OnInit {
       error: (err: unknown) => {
         this.saving.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, `Failed to update: ${err.statusText}`));
+          this.message.error(escapedApiError(err.error, `Failed to update: ${err.statusText}`));
         }
       },
     });
@@ -193,7 +193,7 @@ export class ClusterDetailComponent implements OnInit {
       error: (err: unknown) => {
         this.inviting.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to invite member'));
+          this.message.error(escapedApiError(err.error, 'Failed to invite member'));
         }
       },
     });
@@ -207,7 +207,7 @@ export class ClusterDetailComponent implements OnInit {
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to remove member'));
+          this.message.error(escapedApiError(err.error, 'Failed to remove member'));
         }
       },
     });
@@ -223,7 +223,7 @@ export class ClusterDetailComponent implements OnInit {
         },
         error: (err: unknown) => {
           if (err instanceof HttpErrorResponse) {
-            this.message.error(getApiErrorMessage(err.error, 'Failed to update role'));
+            this.message.error(escapedApiError(err.error, 'Failed to update role'));
           }
           this.loadInvitations();
         },
@@ -238,7 +238,7 @@ export class ClusterDetailComponent implements OnInit {
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to cancel invitation'));
+          this.message.error(escapedApiError(err.error, 'Failed to cancel invitation'));
         }
       },
     });
@@ -261,7 +261,7 @@ export class ClusterDetailComponent implements OnInit {
           },
           error: (err: unknown) => {
             if (err instanceof HttpErrorResponse) {
-              this.message.error(getApiErrorMessage(err.error, 'Failed to delete cluster'));
+              this.message.error(escapedApiError(err.error, 'Failed to delete cluster'));
             }
           },
         });
@@ -296,7 +296,7 @@ export class ClusterDetailComponent implements OnInit {
         error: (err: unknown) => {
           this.savingCollectors.set(false);
           if (err instanceof HttpErrorResponse) {
-            this.message.error(getApiErrorMessage(err.error, `Failed to save: ${err.statusText}`));
+            this.message.error(escapedApiError(err.error, `Failed to save: ${err.statusText}`));
           }
         },
       });
@@ -331,7 +331,7 @@ export class ClusterDetailComponent implements OnInit {
       error: (err: unknown) => {
         this.savingCharts.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, `Failed to save: ${err.statusText}`));
+          this.message.error(escapedApiError(err.error, `Failed to save: ${err.statusText}`));
         }
       },
     });

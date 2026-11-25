@@ -474,15 +474,15 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0 (v4), 2025-04-02
         with:
           node-version: 24
-      # jspdf → dompurify: DOMPurify XSS via HTML we don't ingest.
-      # jsPDF is used only to render our own table data into a local
-      # PDF the user downloads; no attacker-controlled HTML is ever
-      # passed to it. Upgrading jspdf to 4.x is a breaking API change
-      # to the autotable plugin we use — deferred to a focused upgrade.
-      # Lift the audit threshold to 'critical' so the job is green
-      # when only High/Moderate issues remain but red if a new
-      # critical appears.
-      - run: cd frontend && npm audit --audit-level=critical --omit=dev
+      # Production dependencies only (what ships in the SPA bundle). The
+      # gate fails on High and Critical advisories; Moderate and Low are
+      # reported in the log but do not fail the job. Dev dependencies
+      # (the build and test toolchain) are excluded on purpose: they never
+      # reach the browser. As of VEZHA-23 `npm audit --omit=dev` reports 0
+      # vulnerabilities (Angular 21.2.26, jspdf 4.2.1, dompurify 3.5.0),
+      # so a new High advisory is a real regression to fix or to record
+      # as an accepted risk, not a standing exception.
+      - run: cd frontend && npm audit --omit=dev --audit-level=high
 
   # ── Production image (PR only — build verification) ─────────────────
   build-production:

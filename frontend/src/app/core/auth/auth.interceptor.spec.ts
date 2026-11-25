@@ -8,7 +8,7 @@ import { TranslateModule } from '@ngx-translate/core';
 import { authInterceptor } from './auth.interceptor';
 import { AuthService, RefreshOutcome } from './auth.service';
 
-/** The legacy localStorage access token the interceptor sends as a Bearer header. */
+/** The legacy localStorage access token a pre-cutover SPA left behind; it must never be sent. */
 const TOKEN_KEY = 'vezha_access_token';
 
 @Component({ standalone: true, template: '' })
@@ -62,13 +62,37 @@ describe('authInterceptor', () => {
     req.flush({});
   });
 
-  it('should add Authorization header when token is present', () => {
+  // FLIPPED (VEZHA-23 N-F1). Before: 'should add Authorization header when token is present' expected
+  // `Bearer my-access-token`, i.e. a leftover localStorage token was sent on every request.
+  // After: it is never sent, whatever the URL or method, and the cookie path is untouched.
+  // Planted failure: re-add `Authorization: Bearer ${localStorage.getItem('vezha_access_token')}` to decorate().
+  it.each([
+    ['GET', '/api/clusters'],
+    ['POST', '/api/clusters'],
+    ['GET', '/api/auth/me'],
+    ['GET', 'https://third-party.example/data.json'],
+    ['GET', '/assets/i18n/en.json'],
+  ])('never sends a leftover localStorage token as a Bearer: %s %s', (method, url) => {
     localStorage.setItem(TOKEN_KEY, 'my-access-token');
 
-    httpClient.get('/api/clusters').subscribe();
+    httpClient.request(method, url, { body: method === 'POST' ? {} : undefined }).subscribe();
+
+    const req = httpTesting.expectOne(url);
+    expect(req.request.headers.has('Authorization')).toBe(false);
+    expect(JSON.stringify(req.request.headers.keys())).not.toContain('my-access-token');
+    expect(req.request.urlWithParams).not.toContain('my-access-token');
+    // cookie auth still attaches: credentials go with /api requests only
+    expect(req.request.withCredentials).toBe(url.startsWith('/api'));
+    req.flush({});
+  });
+
+  it('does not overwrite an Authorization header the caller set itself', () => {
+    localStorage.setItem(TOKEN_KEY, 'my-access-token');
+
+    httpClient.get('/api/clusters', { headers: { Authorization: 'Bearer caller-own' } }).subscribe();
 
     const req = httpTesting.expectOne('/api/clusters');
-    expect(req.request.headers.get('Authorization')).toBe('Bearer my-access-token');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer caller-own');
     req.flush([]);
   });
 
@@ -278,7 +302,9 @@ describe('authInterceptor', () => {
       retry.flush({});
     });
 
-    it('the retry keeps credentials and the legacy Bearer header, and a GET never gets a CSRF header', async () => {
+    // FLIPPED (VEZHA-23 N-F1): was 'the retry keeps credentials and the legacy Bearer header ...'
+    // and expected `Bearer legacy`; the retry now carries credentials and NO Authorization header.
+    it('the retry keeps credentials, sends no Bearer from storage, and a GET never gets a CSRF header', async () => {
       document.cookie = 'csrf_token=t; path=/';
       localStorage.setItem(TOKEN_KEY, 'legacy');
       authServiceSpy.refreshSession.mockResolvedValue('ok' as RefreshOutcome);
@@ -291,7 +317,7 @@ describe('authInterceptor', () => {
         return r;
       });
       expect(retry.request.withCredentials).toBe(true);
-      expect(retry.request.headers.get('Authorization')).toBe('Bearer legacy');
+      expect(retry.request.headers.has('Authorization')).toBe(false);
       expect(retry.request.headers.has('X-CSRF-Token')).toBe(false);
       retry.flush({});
     });
@@ -541,12 +567,17 @@ describe('authInterceptor + AuthService during a backend outage (VEZHA-212)', ()
       expect(auth.currentUser()?.id).toBe('u1');
     });
 
-    it('the first /me carries the legacy Bearer token read without the AuthService', () => {
+    // FLIPPED (VEZHA-23 N-F1): was 'the first /me carries the legacy Bearer token read without the
+    // AuthService' (expected `Bearer legacy-token`). With the real AuthService the leftover key is
+    // purged before the first /me and no Authorization header is sent.
+    // Planted failures: re-add the Bearer block to the interceptor; or drop purgeLegacyToken().
+    it('the first /me carries no Bearer from a leftover token, and the leftover key is purged on boot', () => {
       localStorage.setItem(TOKEN_KEY, 'legacy-token');
       bootWithCachedProfile();
 
       const req = httpTesting.expectOne('/api/auth/me');
-      expect(req.request.headers.get('Authorization')).toBe('Bearer legacy-token');
+      expect(req.request.headers.has('Authorization')).toBe(false);
+      expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
       req.flush(USER);
     });
 

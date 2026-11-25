@@ -38,18 +38,6 @@ const OIDC_STATE_KEY = 'vezha_oidc_state';
 const ID_TOKEN_KEY = 'vezha_id_token';
 const OIDC_CONFIG_KEY = 'vezha_oidc_config';
 
-/**
- * Legacy localStorage access token, readable WITHOUT the AuthService
- * instance. The HTTP interceptor needs it for every request, including the
- * first /api/auth/me that the AuthService constructor itself fires
- * (restoreSession); resolving the service from the interceptor at that moment
- * is a circular dependency (NG0200) that dropped the first /me before it
- * reached the network (VEZHA-212 TL).
- */
-export function readStoredAccessToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
 @Injectable({ providedIn: 'root' })
 export class AuthService implements OnDestroy {
   private readonly http: HttpClient;
@@ -77,7 +65,24 @@ export class AuthService implements OnDestroy {
 
   constructor(http: HttpClient) {
     this.http = http;
+    this.purgeLegacyToken();
     this.restoreSession();
+  }
+
+  /**
+   * Remove a leftover access token that an old SPA version wrote to
+   * localStorage. Nothing writes this key any more and nothing may use it:
+   * it is a bearer credential at rest that any script on the origin could
+   * read (VEZHA-23 N-F1). Runs before restoreSession so that a leftover
+   * token is never even an indicator of a session. Never throws (storage
+   * can be blocked).
+   */
+  private purgeLegacyToken(): void {
+    try {
+      localStorage.removeItem(TOKEN_KEY);
+    } catch {
+      /* storage unavailable: nothing to purge, and nothing can be read */
+    }
   }
 
   ngOnDestroy(): void {
@@ -167,8 +172,13 @@ export class AuthService implements OnDestroy {
    * exchange that landed tokens in localStorage (XSS exfil risk).
    */
   async handleCallback(code: string, state: string | null): Promise<boolean> {
+    // Strict (VEZHA-23 N-F9): the callback is accepted only when BOTH the
+    // returned `state` and the one this tab stored before the redirect are
+    // present and equal. A missing value on either side is a refusal, not a
+    // pass: a callback this tab did not start (login CSRF / code injection)
+    // has no stored state, and a provider answer without `state` is not ours.
     const savedState = sessionStorage.getItem(OIDC_STATE_KEY);
-    if (state && savedState && state !== savedState) {
+    if (!state || !savedState || state !== savedState) {
       console.warn('AUTH_STATE_MISMATCH');
       return false;
     }
@@ -395,8 +405,11 @@ export class AuthService implements OnDestroy {
     }
   }
 
+  /** Legacy localStorage access token. Always null in practice: the key is
+   *  purged at startup and nothing writes it. Kept for the historical-view
+   *  SSE URL (see the VEZHA-23 frontend notes in TESTING.md). */
   getAccessToken(): string | null {
-    return readStoredAccessToken();
+    return localStorage.getItem(TOKEN_KEY);
   }
 
   getRefreshToken(): string | null {
@@ -410,7 +423,6 @@ export class AuthService implements OnDestroy {
   /** On startup, ask the backend who we are when there's any reason
    *  to think we might be logged in. Indicators:
    *   * a cached profile in localStorage (user was logged in last time)
-   *   * a legacy access token in localStorage
    *   * a csrf_token cookie (the non-HttpOnly half of cookie auth —
    *     when this exists, the auth_token cookie almost certainly
    *     does too)
@@ -438,9 +450,8 @@ export class AuthService implements OnDestroy {
     }
 
     const cached = this.loadCachedProfile();
-    const hasLegacyToken = !!localStorage.getItem(TOKEN_KEY);
     const hasCsrfCookie = document.cookie.includes('csrf_token=');
-    if (!cached && !hasLegacyToken && !hasCsrfCookie) {
+    if (!cached && !hasCsrfCookie) {
       return;
     }
 
@@ -456,8 +467,7 @@ export class AuthService implements OnDestroy {
     }
 
     // Source of truth: ask the backend. Cookies attach automatically
-    // for same-origin; legacy Bearer header is added by the
-    // interceptor.
+    // for same-origin; the interceptor adds only the CSRF echo.
     //
     // VEZHA-212: only 401/403 may end the session. A 5xx / 429 / network
     // error keeps the cached user and retries /me with bounded backoff.

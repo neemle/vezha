@@ -18,7 +18,7 @@ import { LoadingSpinnerComponent, PaginatorComponent, PageEvent } from '../../sh
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
 import { GlobalGeoBlock } from '../../core/models/geo-block.model';
 import { CONTINENTS, COUNTRIES, Country } from '../../core/data/countries';
-import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { escapedApiError } from '../../core/utils/escape-html';
 
 interface GeoRow {
   level: string;
@@ -199,7 +199,7 @@ export class GeoBlocksComponent implements OnInit {
         error: (err: unknown) => {
           if (err instanceof HttpErrorResponse) {
             this.message.error(
-              getApiErrorMessage(
+              escapedApiError(
                 err.error,
                 'Failed to create geo block',
               ),

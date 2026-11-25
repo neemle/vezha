@@ -35,8 +35,7 @@ import {
 } from '../../core/models/alert-rule.model';
 import { Cluster, ClusterMember } from '../../core/models/cluster.model';
 import { NotificationChannel } from '../../core/models/notification.model';
-import { getApiErrorMessage } from '../../core/utils/type-guards';
-import { escapeHtml } from '../../core/utils/escape-html';
+import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
 import { ALERT_OBJECT_CREATE_ROLES } from '../../core/utils/server-roles';
 
 interface MetricOption {
@@ -413,7 +412,7 @@ export class AlertRuleListComponent implements OnInit {
       error: (err: unknown) => {
         this.submitting.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to create group'));
+          this.message.error(escapedApiError(err.error, 'Failed to create group'));
         }
       },
     });
@@ -441,7 +440,7 @@ export class AlertRuleListComponent implements OnInit {
       error: (err: unknown) => {
         this.submitting.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to update group'));
+          this.message.error(escapedApiError(err.error, 'Failed to update group'));
         }
       },
     });
@@ -594,7 +593,7 @@ export class AlertRuleListComponent implements OnInit {
       error: (err: unknown) => {
         this.submitting.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to create rule'));
+          this.message.error(escapedApiError(err.error, 'Failed to create rule'));
         }
       },
     });
@@ -650,7 +649,7 @@ export class AlertRuleListComponent implements OnInit {
       error: (err: unknown) => {
         this.submitting.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to update rule'));
+          this.message.error(escapedApiError(err.error, 'Failed to update rule'));
         }
       },
     });

@@ -7,7 +7,7 @@ import {
 } from '@angular/common/http';
 import { Injector, inject } from '@angular/core';
 import { Observable, from, switchMap, catchError, throwError } from 'rxjs';
-import { AuthService, readStoredAccessToken } from './auth.service';
+import { AuthService } from './auth.service';
 
 /** Read a non-HttpOnly cookie by name. Returns undefined if absent.
  *  Used for the CSRF synchronizer — we read `csrf_token` and echo
@@ -43,7 +43,7 @@ export const authInterceptor: HttpInterceptorFn = (
     return next(req);
   }
 
-  // Decorate (credentials, legacy Bearer, CSRF echo) from the ORIGINAL
+  // Decorate (credentials, CSRF echo) from the ORIGINAL
   // request. Called again for the retry after a refresh: the backend mints
   // a NEW csrf_token cookie on every refresh-cookie (set_auth_cookies), so
   // a retried POST/PUT/PATCH/DELETE that re-sent the old X-CSRF-Token would
@@ -55,16 +55,13 @@ export const authInterceptor: HttpInterceptorFn = (
       ? req.clone({ withCredentials: true })
       : req;
 
-    // Bearer header path is preserved for legacy localStorage sessions
-    // and external API consumers (CLI, curl). Cookie auth is the
-    // primary path post-cutover; if no token is in localStorage the
-    // browser sends the cookie automatically.
-    const token = readStoredAccessToken();
-    if (token) {
-      out = out.clone({
-        setHeaders: { Authorization: `Bearer ${token}` },
-      });
-    }
+    // No Authorization header is ever added here. Cookie auth is the only
+    // browser path: the browser attaches the HttpOnly auth_token cookie.
+    // A leftover `vezha_access_token` in localStorage (an old SPA version
+    // on a shared browser profile) must never leave the browser as a
+    // Bearer on any HttpClient request, /api or not (VEZHA-23 N-F1); the
+    // key is also purged at startup (AuthService.purgeLegacyToken). CLI
+    // and curl clients send their own Bearer and do not use this code.
 
     // CSRF synchronizer (TASK-040-K cookie-cutover finale): every
     // state-changing /api request echoes the csrf_token cookie value

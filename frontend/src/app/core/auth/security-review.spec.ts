@@ -83,24 +83,43 @@ describe('VEZHA-23 QA: token storage (finding K) and the OIDC config (finding N)
     expect(service.getRefreshToken()).toBeNull();
   });
 
-  // PINNED DEFECT (VEZHA-23 N-F9, LOW): the state comparison is skipped when the callback URL has
-  // no `state` (or none was stored). The PKCE verifier is still required and the Keycloak client
-  // enforces S256, so a planted code fails at the exchange; but the CSRF check of the redirect is
-  // not what stops it. When the check is made strict, flip these two expectations to `false`.
-  it('pinned defect: a callback without a state parameter still goes on to the exchange', async () => {
-    sessionStorage.setItem('vezha_oidc_state', 'expected');
+  // FLIPPED (VEZHA-23 N-F9, fixed in the run-8 frontend batch). Before this was
+  // `pinned defect: a callback without a state parameter still goes on to the exchange`
+  // (`handleCallback('planted-code', null)` returned true and the exchange fetch ran), because the
+  // comparison was skipped when either side was missing. After: a missing or mismatching state on
+  // either side refuses the callback before any request. The PKCE verifier is present in every case
+  // below, so it is the state check alone that refuses.
+  // Planted failures: restore `if (state && savedState && state !== savedState)`; and a variant that
+  // only checks the returned state (`!state || state !== savedState`).
+  it.each([
+    ['no state parameter (null)', 'expected', null],
+    ['an empty state parameter', 'expected', ''],
+    ['a state parameter and NO stored state', null, 'attacker-chosen'],
+    ['an empty state parameter and an empty stored state', '', ''],
+    ['no state parameter and no stored state', null, null],
+    ['a WRONG state', 'expected', 'other'],
+    ['a state that differs only in case', 'Expected', 'expected'],
+    ['a state that has the stored one as a prefix', 'expected', 'expected-and-more'],
+  ])('a callback with %s is refused before any request', async (_name, stored, returned) => {
+    if (stored !== null) sessionStorage.setItem('vezha_oidc_state', stored);
     sessionStorage.setItem('vezha_pkce_verifier', 'v1');
     const fetchSpy = fakeExchange({ user: USER });
-    expect(await service.handleCallback('planted-code', null)).toBe(true);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    expect(await service.handleCallback('planted-code', returned)).toBe(false);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('AUTH_STATE_MISMATCH');
+    expect(service.currentUser()).toBeNull();
+    expect(localStorage.getItem('vezha_user_profile')).toBeNull();
   });
 
-  it('a callback with a WRONG state is refused before any request', async () => {
+  it('a callback whose state equals the stored one goes on to the exchange', async () => {
     sessionStorage.setItem('vezha_oidc_state', 'expected');
     sessionStorage.setItem('vezha_pkce_verifier', 'v1');
     const fetchSpy = fakeExchange({ user: USER });
-    expect(await service.handleCallback('planted-code', 'other')).toBe(false);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await service.handleCallback('real-code', 'expected')).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   // Planted failure: delete the `isPlausibleOidcConfig` call on the freshly fetched value.

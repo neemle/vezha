@@ -1,3 +1,5 @@
+import { getApiErrorMessage } from './type-guards';
+
 /**
  * Escapes the five characters that matter when text is placed inside an HTML string.
  *
@@ -16,4 +18,21 @@ export function escapeHtml(text: string | null | undefined): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/**
+ * The text of an API error body, ready for an ng-zorro `message.*` / `notification.*` toast or a
+ * `modal.*` string (VEZHA-23 N-F4 / QA-2).
+ *
+ * Those services bind a string with `[innerHTML]` (after Angular's sanitizer, which strips script
+ * and event handlers but leaves markup, links and forms), and the backend's `error` text can echo
+ * a value another user controls (a cluster, server or channel name). So backend text shown through
+ * them goes through THIS function, never `getApiErrorMessage` alone. `getApiErrorMessage` itself
+ * stays raw on purpose: it also feeds `{{ }}` bindings (cluster-detail, audit-list, the logs
+ * viewer), which Angular escapes itself and which would show `&lt;` if the text were pre-escaped.
+ *
+ * `xss-sinks.spec.ts` fails the suite when a toast or modal call takes a raw `getApiErrorMessage`.
+ */
+export function escapedApiError(errorBody: unknown, fallback: string): string {
+  return escapeHtml(getApiErrorMessage(errorBody, fallback));
 }
