@@ -100,42 +100,157 @@ git-ignored (create it empty), its `e2e-tests` service points at a
 above unless `OIDC_EXTERNAL_ISSUER_URL` is set to a `localhost` URL. None of it
 was run.
 
-What was run (one network, every container named `e2e-*`). The backend image was
-`mkdir -p .docker-certs && docker build -f Dockerfile.services -t e2e-services:1 .`
-(SPA included in `/app/wwwroot`: then leave out `WWWROOT_PATH` and the `docker cp`
-below); the same stack also ran from a release binary built in a Rust toolchain
-image with the SPA copied to `/srv/wwwroot`, as written below.
+
+Everything below ran in Docker: one network, every container named `e2e-*`, every
+long-running container started with `--rm` and, where its image declares a volume
+(`redis:7-alpine` declares `/data`), with `--tmpfs` on that path, so nothing
+anonymous is left behind. Run it in bash from the repository root. On Windows Git
+Bash export `MSYS_NO_PATHCONV=1` (otherwise `/src` and `/target` are rewritten to
+`C:/Program Files/Git/...`) and set `SRC="$(pwd -W)"` in step 0 instead of `$PWD`.
+
+**0. Variables**
+
+```sh
+export MSYS_NO_PATHCONV=1                      # Git Bash on Windows only; harmless elsewhere
+SRC="$PWD"                                     # Git Bash on Windows: SRC="$(pwd -W)"
+KC_USER=e2e; KC_PASS=e2e-test-only             # throwaway test values, used by Keycloak AND business-api
+```
+
+**1. The backend: build the image or the binary (A or B)**
+
+business-api needs the release `vezha-backend`, and the SPA it serves
+(`WWWROOT_PATH`). After this step `API_IMAGE_ARGS` holds what `docker create` of
+step 4 needs, and `NEED_SPA_COPY` says whether step 4 must copy the SPA in.
+
+A. The image that CI builds (SPA and musl backend inside, user `vezha`, entrypoint
+`/app/vezha-backend`, `WWWROOT_PATH=/app/wwwroot`). Nothing to copy later. Takes 4 to
+14 minutes depending on the layer cache, and pulls `rust:1.100-alpine` and `node:24-alpine`:
+
+```sh
+mkdir -p .docker-certs                         # Dockerfile.services COPYs it; git-ignored, may stay empty
+docker build -f Dockerfile.services -t e2e-services:1 .
+API_IMAGE_ARGS=(e2e-services:1); NEED_SPA_COPY=0
+```
+
+B. A release binary built in a Rust toolchain container, the SPA built in `node:24`
+(about 2 minutes of cargo on 24 cores with a warm crate cache, much longer on a
+small machine). `RUST_IMAGE` is any glibc image with cargo 1.100 (`rust:1.100`); the
+binary is built and run in that same image. `TARGET` is a directory (or an existing
+Docker volume) that receives the build output; `rust-backend/target` is git-ignored.
+Add `-v <crate-cache-volume>:/usr/local/cargo/registry` to the first command to reuse
+downloaded crates.
+
+```sh
+RUST_IMAGE=rust:1.100
+TARGET="$SRC/rust-backend/target"
+docker run --rm -v "$SRC:/src:ro" -v "$TARGET:/target" -e CARGO_TARGET_DIR=/target/e2e \
+  -w /src/rust-backend "$RUST_IMAGE" cargo build --locked --release -p vezha-backend -p mock-agent
+# the SPA: built from a copy on a tmpfs (nothing is written into the repository) and
+# written as a tar stream, which step 4 unpacks into the API container
+SPA_TAR="${TMPDIR:-/tmp}/e2e-spa.tar"
+docker run --rm --tmpfs /work:exec,size=3g -v "$SRC/frontend:/src:ro" -w /work node:24 sh -c \
+  'cp -r /src/. . && npm ci --no-audit --no-fund >&2 && npm run build >&2 && tar -C dist/vezha/browser -cf - .' > "$SPA_TAR"
+API_IMAGE_ARGS=(-e WWWROOT_PATH=/srv -v "$TARGET:/target:ro" --entrypoint /target/e2e/release/vezha-backend "$RUST_IMAGE")
+NEED_SPA_COPY=1
+```
+
+**2. Network, Postgres, Redis, NATS**
 
 ```sh
 docker network create vezha-e2e-net
-# Postgres: scripts/ci/start-postgres.sh (digest-pinned neemle/pg.lite, trust auth)
+# Postgres: scripts/ci/start-postgres.sh (digest-pinned neemle/pg.lite, trust auth, --rm)
 PG_NETWORK=vezha-e2e-net PG_CONTAINER=e2e-pg bash scripts/ci/start-postgres.sh
-docker run -d --name e2e-redis --network vezha-e2e-net redis:7-alpine
-docker run -d --name e2e-nats  --network vezha-e2e-net nats:2-alpine --jetstream --store_dir /data -m 8222
-# business-api (the release binary + the built SPA in /srv/wwwroot); it owns the network
-# namespace that Keycloak and Playwright join, so `localhost` is the same for all three
+docker run -d --rm --tmpfs /data --name e2e-redis --network vezha-e2e-net redis:7-alpine
+docker run -d --rm --tmpfs /data --name e2e-nats  --network vezha-e2e-net nats:2-alpine --jetstream --store_dir /data -m 8222
+```
+
+**3. Wait for Postgres (a step of its own, not optional)**
+
+business-api and ingress EXIT at startup (`failed to connect to business database:
+Connection refused`) if Postgres is not accepting connections, and a script that runs
+the next step right away loses that race. On the user-defined network there is no
+published-port proxy, so an open port means Postgres is listening. `scripts/ci/wait-for-tcp.sh`
+cannot be used here: `PG_NETWORK` publishes no port on the host.
+
+```sh
+docker run --rm --network vezha-e2e-net alpine:3 timeout 60 sh -c 'until nc -z e2e-pg 5432; do sleep 0.5; done'
+```
+
+**4. business-api (it owns the network namespace that Keycloak and Playwright join,
+so `localhost` is the same for all three)**
+
+business-api refuses to start unless `KEYCLOAK_SERVICE_CLIENT_ID` or `KEYCLOAK_ADMIN`
+is set (`missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN`, `main.rs`, no default;
+the image sets neither). This stack uses the admin pair, `KEYCLOAK_ADMIN` and
+`KEYCLOAK_ADMIN_PASSWORD`, with the same values as the Keycloak bootstrap admin of step 5
+(with `KEYCLOAK_SERVICE_CLIENT_ID` instead, `KEYCLOAK_SERVICE_CLIENT_SECRET` is the
+secret of that client; the smoke suite never calls the admin API, so the values are not
+checked). Without it the container exits, and the next `--network container:e2e-api`
+fails with `cannot join network namespace of a non running container`.
+
+```sh
 docker create --name e2e-api --network vezha-e2e-net \
-  -e MODE=business-api -e PORT=8080 -e WWWROOT_PATH=/srv/wwwroot -e INSECURE_DEV_COOKIES=1 \
+  -e MODE=business-api -e PORT=8080 -e INSECURE_DEV_COOKIES=1 \
   -e 'ConnectionStrings__BusinessDb=Host=e2e-pg;Port=5432;Database=postgres;Username=postgres' \
   -e REDIS_CONNECTION=e2e-redis:6379 -e NATS_URL=nats://e2e-nats:4222 \
   -e OIDC_ISSUER_URL=http://localhost:8180/realms/vezha -e OIDC_CLIENT_ID=vezha-api \
-  <image with vezha-backend>
-docker cp frontend/dist/vezha/browser e2e-api:/srv/wwwroot && docker start e2e-api
+  -e KEYCLOAK_ADMIN="$KC_USER" -e KEYCLOAK_ADMIN_PASSWORD="$KC_PASS" \
+  "${API_IMAGE_ARGS[@]}"
+if [ "$NEED_SPA_COPY" = 1 ]; then docker cp - e2e-api:/srv < "$SPA_TAR"; fi   # option B only
+docker start e2e-api
 # MODE=ingress is the same image and env with MODE=ingress (it speaks h2c only)
-docker run -d --name e2e-keycloak --network container:e2e-api \
-  -e KEYCLOAK_ADMIN=<admin> -e KEYCLOAK_ADMIN_PASSWORD=<test password> \
-  -v "$PWD/docker/keycloak/vezha-realm.json:/opt/keycloak/data/import/vezha-realm.json:ro" \
-  quay.io/keycloak/keycloak:26.1 start-dev --http-port=8180 --import-realm
-docker run -d --name e2e-pw --network container:e2e-api --ipc=host \
-  mcr.microsoft.com/playwright:v1.65.1-noble sleep infinity
-docker cp tests/e2e e2e-pw:/work
-docker exec -w /work e2e-pw sh -c 'npm ci && CI=1 npx playwright test'
 ```
 
+**5. Keycloak and Playwright, in the API's network namespace**
+
+```sh
+docker run -d --rm --name e2e-keycloak --network container:e2e-api \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME="$KC_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PASS" \
+  -v "$SRC/docker/keycloak/vezha-realm.json:/opt/keycloak/data/import/vezha-realm.json:ro" \
+  quay.io/keycloak/keycloak:26.1 start-dev --http-port=8180 --import-realm
+docker run -d --rm --name e2e-pw --network container:e2e-api --ipc=host \
+  mcr.microsoft.com/playwright:v1.65.1-noble sleep infinity
+docker cp tests/e2e e2e-pw:/work
+```
+
+**6. Wait until the stack is ready**
+
 Ready means: `http://localhost:8080/auth/login` answers 200 and
-`http://localhost:8180/realms/vezha/.well-known/openid-configuration` answers 200.
-Remove everything afterwards (`docker stop` + `docker rm` every `e2e-*`
-container, `docker network rm vezha-e2e-net`).
+`http://localhost:8180/realms/vezha/.well-known/openid-configuration` answers 200
+(Keycloak takes about 30 s). The probe runs from a throwaway container in the same
+namespace, with `127.0.0.1` because busybox `wget` resolves `localhost` to `::1` first
+and the server listens on IPv4 only (the services image has no `curl`):
+
+```sh
+docker run --rm --network container:e2e-api alpine:3 timeout 180 sh -c \
+  'until wget -q -O /dev/null http://127.0.0.1:8080/auth/login && wget -q -O /dev/null http://127.0.0.1:8180/realms/vezha/.well-known/openid-configuration; do sleep 1; done' 2>/dev/null
+echo "exit $?"    # 0 = ready; non-zero = not ready after 180 s: docker logs e2e-api e2e-keycloak
+```
+
+**7. Run the suite**
+
+```sh
+docker exec -w /work e2e-pw sh -c 'npm ci && npm test'            # README mode: 12 passed, 3 skipped
+docker exec -w /work -e CI=1 e2e-pw npx playwright test           # CI mode: 12 passed, 3 skipped, 0 retries
+```
+
+**8. Remove everything**
+
+The `--rm` containers disappear when stopped; the API was created without `--rm` so that
+its logs survive a crash (`docker logs e2e-api`).
+
+```sh
+docker stop e2e-pw e2e-keycloak e2e-api e2e-nats e2e-redis e2e-pg
+docker rm e2e-api
+docker network rm vezha-e2e-net
+docker ps -a --filter name=e2e-; docker volume ls    # nothing named e2e-, no anonymous volumes
+```
+
+Then delete `$SPA_TAR`, the image you built (`docker rmi e2e-services:1`) or
+`rust-backend/target` (option B), and, if the machine is short of disk, the images
+pulled for this (`docker rmi mcr.microsoft.com/playwright:v1.65.1-noble
+quay.io/keycloak/keycloak:26.1 nats:2-alpine redis:7-alpine`).
+
 
 ## Device matrix
 
@@ -156,7 +271,13 @@ An unauthenticated visit to any route ends on the SPA's own `/auth/login` or
 `/auth/callback` only for a moment: with a reachable Keycloak the SPA immediately
 navigates to the Keycloak authorize URL. A bare `toHaveURL(/\/auth\/login/)` is
 therefore a race (and always red on Chromium once Keycloak answers). Accept both,
-as `smoke.spec.ts` does (`IDP_OR_LOGIN`).
+as `smoke.spec.ts` does (`IDP_OR_LOGIN`). A URL match proves nothing about what rendered
+(the API serves `/auth/login` for any `index.html`, even a blank one), so also wait for
+something only the real page has: the Keycloak sign-in form (`input[name="username"]`).
+To inspect the SPA's own login route (the spinner "Redirecting to login...") hold the page
+still, because the SPA leaves for Keycloak right after it renders and a bare
+`page.evaluate` races that navigation: `smoke.spec.ts` answers the authorize request with
+`route.fulfill({ status: 204 })`.
 
 ## Adding a test that needs a populated cluster
 

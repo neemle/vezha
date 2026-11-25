@@ -32,8 +32,18 @@ test.describe('SPA shell', () => {
 
     await page.goto('/auth/login');
     await expect(page).toHaveURL(IDP_OR_LOGIN);
-    // The shell renders the brand somewhere on every page.
-    await expect(page.locator('body')).toBeVisible();
+    // The login surface must REALLY have rendered. `<body>` is visible on a blank page, and the
+    // API's SPA fallback serves /auth/login for any index.html (even an empty one), so neither the
+    // URL nor `body` proves anything (QA mutation, VEZHA-51: a blank index.html passed). A working
+    // SPA (the Angular app booted, its /auth/login route ran and sent the browser to the identity
+    // provider) ends on Keycloak's sign-in form: the username field and the Sign In button. The
+    // suite requires a reachable Keycloak (README, "What the stack must look like"), so waiting for
+    // the form is correct, and a missing or blank SPA never gets there.
+    await expect(
+      page.locator('input[name="username"]'),
+      'Keycloak sign-in form (the SPA booted and redirected to the IdP)',
+    ).toBeVisible();
+    await expect(page.locator('#kc-login')).toBeVisible();
 
     // No JS errors on initial render. Filter known noisy
     // third-party messages so the assertion stays meaningful.
@@ -60,18 +70,35 @@ test.describe('SPA shell', () => {
 });
 
 test.describe('mobile layout', () => {
-  // Skip these on desktop projects — they're checks specifically
-  // for narrow viewports where the layout collapses to a drawer /
-  // hamburger.
+  // Phone viewports ONLY: `phone-iphone13` and `phone-pixel5` (the `phone-` prefix of the
+  // project names in playwright.config.ts). It is skipped on `desktop-1920`, `laptop-1440`
+  // AND `tablet-ipad`: the iPad (landscape) is not a phone, so the one layout check below
+  // is deliberately not run on a tablet viewport. That is 3 skipped slots of 15 in every
+  // run (12 run), not a flake and not a failure.
   test.beforeEach(async ({}, testInfo) => {
     test.skip(
       !testInfo.project.name.startsWith('phone-'),
-      'phone-only test',
+      'phone-only test (skipped on desktop-1920, laptop-1440 and tablet-ipad)',
     );
   });
 
   test('login page fits without horizontal scroll', async ({ page }) => {
+    // The SPA's /auth/login route sends the browser to Keycloak right after it renders, so a
+    // bare `page.evaluate` races that navigation ("Execution context was destroyed": 2 of about
+    // 10 README-mode runs failed on phone-pixel5 in the VEZHA-51 QA-fix re-run, and the QA
+    // flagged the same race). Make the page hold still instead: answer the authorize request
+    // with `204 No Content`, which a browser treats as "stay on this page", and wait for the
+    // SPA's own spinner. What is measured is then the SPA's login route, deterministically,
+    // on Chromium and WebKit alike, and without needing Keycloak for this test.
+    await page.route(/\/protocol\/openid-connect\/auth/, (route) =>
+      route.fulfill({ status: 204 }),
+    );
     await page.goto('/auth/login');
+    // (the spinner's text node is attached but Playwright does not count its box as visible)
+    await expect(
+      page.locator('app-login'),
+      'the SPA login route rendered its spinner',
+    ).toContainText('Redirecting to login...');
     // Assert the document doesn't overflow horizontally — the
     // common phone layout regression.
     const overflow = await page.evaluate(() => {

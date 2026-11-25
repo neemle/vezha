@@ -17856,8 +17856,8 @@ Task: decide whether `tests/e2e` (Playwright, 5 device viewports, `mock-agent` f
 
 **Wire it, as a `workflow_dispatch` plus weekly `schedule` job, NOT as a per-push or per-PR job; the workflow itself is NOT committed.** The draft is at the end of this section as text. The reasons, from the numbers:
 
-- The run itself is cheap and stable once the suite is correct: 12 tests run (3 more are skipped by design), 3.7 to 7.7 s, and 0 failures, 0 flaky, 0 retries in 20 consecutive full runs of the corrected suite (300 test slots: 240 pass, 60 skipped by design; 10 runs against the host-built binary, 10 against the image that `Dockerfile.services` builds).
-- It is cheap in money: the job is dominated by getting a stack up (the Rust build, image pulls, browsers), not by the tests. Estimated 8 to 10 minutes when the image layers are cached and 15 to 20 when they are not (a weekly run finds them stale whenever the code changed) on a 2-vCPU `ubuntu-latest` runner: about 0.06 to 0.16 USD per run (section "Cost").
+- The run itself is cheap and stable once the suite is correct: 12 tests run (3 more are skipped by design: the phone-only overflow check on `desktop-1920`, `laptop-1440` and `tablet-ipad`), 3.7 to 7.7 s, and 0 failures, 0 flaky, 0 retries in 20 consecutive full runs of the corrected suite (300 test slots: 240 pass, 60 skipped by design; 10 runs against the host-built binary, 10 against the image that `Dockerfile.services` builds).
+- It is cheap in money: the job is dominated by getting a stack up (the Rust build, image pulls, browsers), not by the tests. **The weekly run is a COLD run, 15 to 20 minutes** on a 2-vCPU `ubuntu-latest` runner, because the only Docker layer cache of the services image (`scope=services`) is written by the pull-request `build` job of `ci.yml` and a run on the default branch cannot restore a cache scoped to a pull-request ref (the 8 to 10 minute "cached" figure applies only if the job writes its own cache, and a weekly cron sits on the 7-day eviction edge, so do not plan on it). At the current GitHub price of 0.006 USD per minute (Linux, 2 cores): **0.09 to 0.12 USD per run cold (0.048 to 0.060 cached), about 0.39 to 0.52 USD a month for the weekly schedule** (section "Cost").
 - It is NOT worth a per-PR gate today: the only spec covers the unauthenticated SPA shell (the login redirect and a horizontal-overflow check on phones). The realm has no user, no spec logs in, no spec uses the `mock-agent`, and nothing seeds a cluster or an OTP. A per-PR job would spend most of its minutes starting Keycloak and a browser to learn what the Angular unit tests and the backend tests already tell.
 - It is worth a scheduled run because it is the only thing that exercises the built SPA against a real Keycloak and the real `business-api` in a browser, and because it had silently rotted: **as committed, 8 of its 12 tests failed in every one of 10 runs** (below), which nobody noticed because no workflow ever ran it. A weekly run is what would have caught that.
 
@@ -17880,7 +17880,8 @@ Acceptance: criterion 1 (decision with measured startup and flakiness evidence) 
 - Backend: first the cheapest honest way: `cargo build --locked --release -p vezha-backend -p mock-agent` inside the already present `vezha165-live:1` (rust 1.100 on Debian), `CARGO_TARGET_DIR=/target/e2e` on the existing `vezha165-target` volume, registry from the existing `vezha-shared-cargo` volume; the binary ran from that volume, in that image, with the SPA copied to `/srv/wwwroot`. The documented path was then run as well: `docker build -f Dockerfile.services .` (with an empty `.docker-certs/`) produced `e2e-services:1` (73.6 MB), the stack was started from that image (SPA served from its `/app/wwwroot`, no copy), and the corrected suite ran 10 times on it. Two things that surfaced: the Alpine image has no `curl` (readiness probes ran from a throwaway `alpine:3` in the same namespace), and **business-api exits at startup when Postgres does not yet accept connections** (`failed to connect to business database`): the first attempt without a wait died; the start has to wait for Postgres (compose does it with `depends_on: service_healthy`). Also `localhost` resolved to `::1` first in busybox `wget` and the server listens on IPv4 only, so probes use `127.0.0.1`; Chromium falls back to IPv4 on its own.
 - SPA: `npm ci && npm run build` in `node:24` (Dockerfile.services uses `node:24-alpine`), `dist/vezha/browser` copied into the API container.
 - Playwright: `mcr.microsoft.com/playwright:v1.65.1-noble`, `tests/e2e` copied in, `npm ci`, `--network container:e2e-api`, `--ipc=host`. Keycloak also joined `e2e-api`'s namespace (port 8180) so that `localhost:8180` is the same issuer for the browser and the backend.
-- Test credentials: the Keycloak admin of the throwaway container is a made-up test value; nothing else holds a secret.
+- Test credentials: the Keycloak admin of the throwaway container is a made-up test value; nothing else holds a secret. **business-api needs `KEYCLOAK_ADMIN` (and `KEYCLOAK_ADMIN_PASSWORD`) too**, or `KEYCLOAK_SERVICE_CLIENT_ID`: it exits at startup with `missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN` (`main.rs`: the check passes when EITHER the service client id OR the admin user name is set; there is no default and the image sets neither). The first README did not set it on the API container (found by the QA, fixed in the QA-fix batch below); the values are the same as the Keycloak bootstrap admin.
+- Postgres readiness is an explicit step: from a throwaway container on the stack's network, `nc -z e2e-pg 5432` in a loop (3 s). `scripts/ci/wait-for-tcp.sh` is for the CI form, where Postgres is published on the runner's loopback; with `PG_NETWORK` nothing is published on the host.
 
 ### Measurements
 
@@ -17930,18 +17931,20 @@ What the sample cannot say: 10 runs on one warm, unloaded stack on a fast host s
 
 ### Cost on hosted runners (estimates, not measurements)
 
-Assumed price: 0.008 USD per minute for a 2-vCPU Linux runner in a private repository (public repositories are not charged; check the current price list). The job time is extrapolated from the measurements above, not run on GitHub:
+Price: **0.006 USD per minute** for a 2-core Linux x64 runner in a private repository (GitHub "Actions runner pricing", read by the QA on 2026-11-25; the first version of this section assumed 0.008, a stale figure; public repositories are not charged for standard runners; check the current price list). The job time is extrapolated from the measurements above, not run on GitHub.
 
-| Part | Warm | Cold |
+**Warm versus cold.** "Warm" below means the services image layers are restored from a Docker layer cache. The weekly `schedule` run is on the default branch, and the only cache of that image under `scope=services` is written by the `build` job of `ci.yml`, which runs on pull requests only; GitHub scopes the cache of a pull-request run to its own ref, so a default-branch run cannot restore it, and `release.yml` never uses that scope. The draft below therefore has its own scope (`services-e2e`) with `cache-to`, but a cache that is not read for 7 days is evicted and a weekly cron sits exactly on that edge, and a change under `rust-backend/` rebuilds all the Rust anyway (the `--mount=type=cache` contents are not exported). **Plan on the cold column, 15 to 20 minutes, for every weekly run.**
+
+| Part | Warm (only if the job restores its own cache) | Cold (the weekly run) |
 |---|---|---|
-| Services image (`Dockerfile.services`, `type=gha` cache as the existing `build` job; `ci.yml` itself says a rebuild is "~5 minutes") | about 5 min (layers cached) | about 10 to 14 min (about 17 CPU-minutes of Rust on 2 vCPU, plus the SPA; cache mounts are not exported, so any change under `rust-backend/` is this case) |
+| Services image (`Dockerfile.services`; `ci.yml` itself says a rebuild is "~5 minutes") | about 5 min (layers cached) | about 10 to 14 min (about 17 CPU-minutes of Rust on 2 vCPU, plus the SPA; cache mounts are not exported, so any change under `rust-backend/` is this case) |
 | Pull Keycloak, Postgres, Redis | about 1 min | about 1 to 2 min |
 | `npx playwright install --with-deps chromium webkit` | about 1 to 2 min | about 1 to 2 min |
 | Stack to ready (Keycloak dominates) | about 1 min (35 s here) | about 1 min |
 | Suite (`CI=1`) | under 1 min (7 s here) | under 1 min |
 | Total | about 8 to 10 min | about 15 to 20 min |
 
-At 8 to 10 min cached and 15 to 20 min uncached: **0.06 to 0.08 USD per run cached, 0.12 to 0.16 uncached**. A weekly run is nearly always the uncached case: 4.3 runs a month, 0.52 to 0.69 USD a month. Nightly (30 runs, mostly uncached when the code moves daily): 1.8 to 4.8 USD a month. If it were a per-PR job at an assumed 100 runs a month: 6 to 16 USD. Reading the figure for what it is: the money is negligible at every frequency; the argument against per-PR is the low value of the current spec and the 10 to 18 minute wall-clock, not the cost.
+At 8 to 10 min cached and 15 to 20 min cold, at 0.006 USD per minute: **0.048 to 0.060 USD per run cached, 0.090 to 0.120 cold**. The weekly run is the cold case: 4.3 runs a month, **0.39 to 0.52 USD a month** (0.21 to 0.26 if it did get a warm cache every time). Nightly (30 runs, from warm for a quiet week to cold when the code moves daily): 1.44 to 3.60 USD a month. If it were a per-PR job at an assumed 100 runs a month (a pull request run can restore its own ref's cache): 4.80 to 12.00 USD. Reading the figure for what it is: the money is negligible at every frequency; the argument against per-PR is the low value of the current spec and the 10 to 18 minute wall-clock, not the cost.
 
 ### What would change the decision
 
@@ -17951,81 +17954,130 @@ At 8 to 10 min cached and 15 to 20 min uncached: **0.06 to 0.08 USD per run cach
 
 ### Caveats: what was not verified
 
-- **A workflow file can only be verified on GitHub.** Nothing below has run there; the draft was not even syntax-checked by Actions. The repository's own guards (`scripts/ci/verify-action-pins.sh`, `scripts/ci/check-ci-guards.sh`) were not run against it. Pin every `uses:` by SHA as `ci.yml` does before committing.
-- The draft uses host networking on the runner; the stack that was measured used a shared network namespace (equivalent for `localhost`, not identical). The image built by `Dockerfile.services` was run (10 green runs), but with the shared namespace, not with `--network host`, and not on a GitHub runner. The draft's Postgres wait is not in the form that was run (here: a `nc -z` from a throwaway container).
+- **A workflow file can only be verified on GitHub.** Nothing below has run there; the draft was not even syntax-checked by Actions. The repository's own guards (`scripts/ci/verify-action-pins.sh`, `scripts/ci/check-ci-guards.sh`) were not run against it. The actions in the draft carry the pins (SHA plus the comment form) that `ci.yml` and `release.yml` already use; run `verify-action-pins.sh` and `check-ci-guards.sh` once the file exists. The Docker images in the draft (`redis:7-alpine`, `nats:2-alpine`, `keycloak:26.1`) are tags, not digests, unlike `neemle/pg.lite` in `start-postgres.sh`.
+- The draft uses host networking on the runner; the stack that was measured used a shared network namespace (equivalent for `localhost`, not identical). The image built by `Dockerfile.services` was run (10 green runs), but with the shared namespace, not with `--network host`, and not on a GitHub runner. The draft's Postgres wait is the repository's `wait-for-tcp.sh --postgres` (TCP plus the protocol handshake), the form `ci.yml` runs, and is NOT the form that was run in Docker here (`nc -z` from a throwaway container: with `PG_NETWORK` nothing is published on the host). The QA showed the first draft's wait, a bare `/dev/tcp` connect, cannot fail while Docker's published-port proxy listens, which is why it was replaced.
+- A failing weekly run notifies only the user who last edited the cron line; nothing alerts the team.
 - Hosted-runner minutes and dollars are extrapolations from a 24-core Windows host with a slow network.
 - Not run: `docker-compose.yml`, the `mock-agent` against the ingress, any authenticated flow, Firefox, TimescaleDB-dependent behaviour, Windows or macOS runners.
 
 ### Draft workflow (text only, NOT committed: unverified)
 
 ```yaml
-# .github/workflows/e2e.yml  -- DRAFT, never run. Pin every action by SHA (see ci.yml) before use.
+# .github/workflows/e2e.yml  -- DRAFT, never run on GitHub. The action pins are copied from ci.yml and
+# release.yml (scripts/ci/verify-action-pins.sh re-checks them); re-copy them from there, not from here.
 name: E2E (Playwright)
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 4 * * 1'   # Mondays 04:17 UTC
-permissions:
-  contents: read
+    - cron: '17 4 * * 1'   # Mondays 04:17 UTC; a schedule runs on the default branch only
 concurrency:
   group: e2e-${{ github.ref }}
   cancel-in-progress: true
+# Read-only token. The job pushes, comments and publishes nothing and uses no secret: the
+# Keycloak admin below is a throwaway test value of a container that dies with the runner.
+permissions:
+  contents: read
+env:
+  PG_PORT: '5432'
+  PG_CONTAINER: e2e-pg
+  KC_USER: e2e
+  KC_PASS: e2e-test-only
 jobs:
   e2e:
+    name: E2E (Playwright, services image)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35    # cold: 15 to 20 minutes expected (section "Cost"); every step is bounded as well
     steps:
-      - uses: actions/checkout@<sha>
-      - run: mkdir -p .docker-certs
-      - uses: docker/setup-buildx-action@<sha>
-      - name: Build the services image (same file and cache scope as the PR build job)
-        uses: docker/build-push-action@<sha>
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false   # the job never pushes
+
+      - name: Ensure .docker-certs exists
+        timeout-minutes: 1
+        run: mkdir -p .docker-certs
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
+
+      # NOT scope=services: that cache is written by the pull-request build job of ci.yml and a
+      # default-branch run cannot restore a cache scoped to a pull-request ref. This job writes and
+      # reads its own scope; a weekly cron is on the 7-day eviction edge, so plan on a cold build.
+      - name: Build the services image
+        timeout-minutes: 25
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
         with:
           context: .
           file: Dockerfile.services
           tags: vezha-services:e2e
           load: true
-          cache-from: type=gha,scope=services
-      - name: Start the stack (host network; localhost is the secure context the SPA needs)
+          cache-from: type=gha,scope=services-e2e
+          cache-to: type=gha,mode=max,scope=services-e2e
+
+      - name: Start disposable Postgres (published on the runner's 127.0.0.1:5432)
+        timeout-minutes: 5
+        run: bash scripts/ci/start-postgres.sh
+
+      # business-api exits at startup if Postgres is not accepting connections. The repository's
+      # helper does the TCP connect AND the protocol handshake; a bare /dev/tcp connect succeeds as
+      # soon as Docker's port proxy listens, whether or not Postgres is up.
+      - name: Wait for Postgres (TCP + protocol handshake)
+        timeout-minutes: 3
+        run: bash scripts/ci/wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres
+
+      - name: Start Redis, NATS, Keycloak and business-api (host network; localhost is the secure context the SPA needs)
+        timeout-minutes: 10
         run: |
-          PG_PORT=5432 bash scripts/ci/start-postgres.sh >/dev/null
-          # business-api exits if Postgres is not accepting connections yet: wait first
-          timeout 60 bash -c 'until (echo > /dev/tcp/127.0.0.1/5432) 2>/dev/null; do sleep 1; done'
-          docker run -d --name e2e-redis --network host redis:7-alpine
-          docker run -d --name e2e-nats --network host nats:2-alpine --jetstream --store_dir /data -m 8222
-          docker run -d --name e2e-keycloak --network host \
-            -e KC_BOOTSTRAP_ADMIN_USERNAME=e2e -e KC_BOOTSTRAP_ADMIN_PASSWORD=e2e-test-only \
+          docker run -d --rm --tmpfs /data --name e2e-redis --network host redis:7-alpine
+          docker run -d --rm --tmpfs /data --name e2e-nats --network host nats:2-alpine --jetstream --store_dir /data -m 8222
+          docker run -d --rm --name e2e-keycloak --network host \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME="$KC_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PASS" \
             -v "$PWD/docker/keycloak/vezha-realm.json:/opt/keycloak/data/import/vezha-realm.json:ro" \
             quay.io/keycloak/keycloak:26.1 start-dev --http-port=8180 --import-realm
+          # KEYCLOAK_ADMIN is required: without it (or KEYCLOAK_SERVICE_CLIENT_ID) business-api exits
+          # with "missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"
           docker run -d --name e2e-api --network host \
             -e MODE=business-api -e PORT=8080 -e INSECURE_DEV_COOKIES=1 \
             -e 'ConnectionStrings__BusinessDb=Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres' \
             -e REDIS_CONNECTION=127.0.0.1:6379 -e NATS_URL=nats://127.0.0.1:4222 \
             -e OIDC_ISSUER_URL=http://localhost:8180/realms/vezha -e OIDC_CLIENT_ID=vezha-api \
+            -e KEYCLOAK_ADMIN="$KC_USER" -e KEYCLOAK_ADMIN_PASSWORD="$KC_PASS" \
             vezha-services:e2e
           timeout 180 sh -c 'until curl -sf -o /dev/null http://localhost:8080/auth/login \
             && curl -sf -o /dev/null http://localhost:8180/realms/vezha/.well-known/openid-configuration; do sleep 2; done'
-      - uses: actions/setup-node@<sha>
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0 (v4), 2025-04-02
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: tests/e2e/package-lock.json
-      - name: Run the suite
+
+      - name: Install the suite and its browsers
         working-directory: tests/e2e
+        timeout-minutes: 10
         run: |
           npm ci
           npx playwright install --with-deps chromium webkit
-          CI=1 npm test
+
+      - name: Run the suite
+        working-directory: tests/e2e
+        timeout-minutes: 10
+        run: CI=1 npm test
+
       - name: Container logs on failure
-        if: failure()
-        run: for c in e2e-api e2e-keycloak e2e-nats; do echo "== $c"; docker logs --tail 100 $c; done
-      - uses: actions/upload-artifact@<sha>
-        if: failure()
+        if: failure() || cancelled()
+        timeout-minutes: 2
+        run: for c in e2e-api e2e-keycloak e2e-nats e2e-redis "$PG_CONTAINER"; do echo "== $c"; docker logs --tail 100 "$c" || true; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        if: failure() || cancelled()
+        timeout-minutes: 5
         with:
           name: playwright-report
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
+          if-no-files-found: ignore    # a failure before the tests leaves nothing to upload
+          retention-days: 14
 ```
 
 Not in the draft, on purpose: the ingress and the `mock-agent` (no spec uses them), TimescaleDB, and `needs:` on the other jobs (a scheduled run is independent of a push).
@@ -18100,3 +18152,39 @@ Remaining weakness of the regex: `IDP_OR_LOGIN` accepts ANY URL containing `/pro
 ### Cleanup
 
 All `e2e-*` containers stopped and removed (`e2e-pg`, `e2e-redis`, `e2e-nats`, `e2e-keycloak` and the build/SPA containers ran with `--rm`; `e2e-pw` was stopped; `e2e-api` was stopped and removed with `docker rm`); network `vezha-e2e-net` removed; `cargo clean` on `/target/q51` (856.6 MiB removed, the directory is gone); pulled images removed with `docker rmi`: `mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`. No volume was created (`docker volume ls`: `q23-nm`, `vezha165-target`, `vezha-shared-cargo`, all older than this QA) and no anonymous volume was left. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. Leftover: the SPA build output `spa-out/` (104 entries, about 5.6 MB) in this session's scratchpad directory (a recursive delete is hook-blocked). Free disk before and after: 443 GB and 411 GB on `C:` (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-51 QA-fix batch
+
+Branch `run7-51-fix`, cut from `run7-51-qa` (40aa77ce). Changes: `tests/e2e/README.md`, `tests/e2e/tests/smoke.spec.ts` and this file; no application code, no `stack/` file, no workflow, no tracker ticket. Every finding of the QA section above that asked for a fix:
+
+| QA finding | Fix |
+|---|---|
+| README: business-api exits (`missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN`) | `main.rs` (`OidcSettings`): the check passes when EITHER `KEYCLOAK_SERVICE_CLIENT_ID` OR `KEYCLOAK_ADMIN` is set (env names `KEYCLOAK_SERVICE_CLIENT_ID`, `KEYCLOAK_SERVICE_CLIENT_SECRET`, `KEYCLOAK_ADMIN`, `KEYCLOAK_ADMIN_PASSWORD`; no default; the image sets none). The README `e2e-api` block now sets `KEYCLOAK_ADMIN` and `KEYCLOAK_ADMIN_PASSWORD`, the same values as the Keycloak bootstrap admin (`KC_BOOTSTRAP_ADMIN_USERNAME` / `_PASSWORD`, the 26.x names, instead of the deprecated `KEYCLOAK_ADMIN` on Keycloak). The README says that the service-client pair is the alternative. |
+| README: no Postgres wait | Step 3 of the README, explicit: `docker run --rm --network vezha-e2e-net alpine:3 timeout 60 sh -c 'until nc -z e2e-pg 5432; do sleep 0.5; done'` (3 s here). It also says why `wait-for-tcp.sh` is not used in that form (`PG_NETWORK` publishes no port on the host). |
+| README: `<image with vezha-backend>` placeholder | Step 1 has two complete options. A: `mkdir -p .docker-certs && docker build -f Dockerfile.services -t e2e-services:1 .` (SPA inside). B: the release binary from `cargo build --locked --release -p vezha-backend -p mock-agent` in a Rust toolchain image (`RUST_IMAGE`, a `TARGET` directory or volume), the SPA built in `node:24` from a copy on a tmpfs and streamed as a tar into the API container with `docker cp -`, and the `docker create` arguments for each (`API_IMAGE_ARGS`). |
+| README: anonymous volumes | Redis and NATS (and every other long-running container) run with `--rm`; Redis and NATS with `--tmpfs /data`. The README has a "Remove everything" step that ends with `docker ps -a --filter name=e2e-` and `docker volume ls`. |
+| Spec: `login page renders` passes on a blank page (QA mutation) | After the (unchanged) URL assertion the test now waits for Keycloak's sign-in form (`input[name="username"]` and `#kc-login`), which only a booted SPA that redirected to the IdP reaches. The form ids were read from the running Keycloak 26.1 page (title "Sign in to vezha", `#username`, `#kc-login`). |
+| Spec: `tablet-ipad` skip does not match its stated reason | The condition (`!startsWith('phone-')`) is kept: the check is for phone viewports only (`phone-iphone13`, `phone-pixel5`) and the iPad (landscape) is deliberately not covered. The comment and the skip message now say exactly that. The count does not change: 12 run, 3 skipped per run, namely `desktop-1920`, `laptop-1440` and `tablet-ipad` (60 skipped of 300 in the 20 runs above). |
+| Spec: the overflow check is a race by construction (QA, "Remaining weakness") | **Observed in this re-run: 2 of about 10 README-mode runs failed `login page fits without horizontal scroll` on `phone-pixel5` with `page.evaluate: Execution context was destroyed, most likely because of a navigation`** (12 workers; none in the earlier 29 runs of the dev and the QA, so the flake rate depends on host load; with `CI=1` the retry would have hidden it). The test now answers Keycloak's authorize request with `204 No Content` (`page.route`), which makes the browser stay on the page, waits for the SPA's own spinner (`app-login` contains "Redirecting to login...") and then measures: deterministic on Chromium and WebKit, and independent of Keycloak. 25 of 25 README-mode runs green after the change. |
+| Text: cost, warm cache, draft workflow | Corrected above: 0.006 USD per minute, cold 15 to 20 minutes for the weekly run, 0.39 to 0.52 USD a month; the draft YAML has `KEYCLOAK_ADMIN` on the API, `wait-for-tcp.sh ... --postgres`, step timeouts, `persist-credentials: false`, `if-no-files-found: ignore`, `retention-days`, the repository's action pins, `--rm --tmpfs` on Redis and NATS, its own cache scope with `cache-to`, `if: failure() || cancelled()` on logs and upload, and the Postgres container log. Not done (optional, low, in the QA list): tightening `IDP_OR_LOGIN` to the `vezha` realm and `code_challenge`, renaming the titles that still say "redirects /clusters to /auth/login". |
+
+### Re-verification of the corrected path (2026-11-25, same host, Docker only)
+
+The corrected README was followed from step 0 to step 8 with the deviations that this machine requires: backend option B with `RUST_IMAGE=vezha165-live:1`, `TARGET=vezha165-target` (an existing volume) and the build directory `/target/f51` instead of `/target/e2e` (the entrypoint path changed accordingly), the crate registry from the existing `vezha-shared-cargo` volume (`-v vezha-shared-cargo:/usr/local/cargo/registry`, the optional cache of the README), and `$(pwd -W)` for `SRC` as the README says for Git Bash. Option A (`docker build -f Dockerfile.services`) was NOT re-run in this batch (813 s and two large base-image pulls in the dev run; its 10 green runs are the dev's).
+
+| Step | Result |
+|---|---|
+| Pulls (this network) | `playwright:v1.65.1-noble` 3.67 GB about 11 min; keycloak, nats, redis in parallel, a few minutes |
+| Backend build (option B, `cargo build --locked --release -p vezha-backend -p mock-agent`, warm crate registry, cold target dir) | 2 min 02 s wall |
+| SPA (option B: `npm ci` and `npm run build` on a tmpfs copy, tar stream) | 93 s; tar 5.5 MB |
+| Stack: steps 2 to 6, network create to "ready" (login 200 on :8080, realm discovery 200 on :8180), images local | **30 s** (Postgres wait 3 s, API started at 6 s, Keycloak and Playwright containers at 8 s, then about 22 s for Keycloak); this is the stack the final spec was verified on, started from scratch after the spec was developed on an earlier identical one (whose start was not timed) |
+| README mode, step 7 literally (`npm ci && npm test`), 3 consecutive runs | 3.1 s, 3.8 s, 3.8 s reported (wall 4 to 6 s with `npm ci`); 12 passed + 3 skipped in each |
+| `CI=1 npx playwright test`, 1 run | 6.9 s reported (wall 8 s); 12 passed + 3 skipped, 0 retries |
+| Extra: 25 further README-mode runs of the final spec (to measure the overflow race) | 25 of 25 green; the same stack before the overflow change: 2 red in about 10 |
+| Step 8 literally | all `e2e-*` stopped (the `--rm` ones vanish), `docker rm e2e-api`, network removed, `docker volume ls` shows only `q23-nm`, `vezha165-target`, `vezha-shared-cargo` (all older than this batch): no anonymous volume |
+
+**Mutation: blank page.** On the running stack, in the API container only (not in the repository): `/srv/index.html` replaced by `<!doctype html><html><head><title>blank</title></head><body></body></html>`, README-mode run once, then restored (the next run: 12 passed, 3 skipped). Result: **12 failed, 3 skipped.** `login page renders and has no JS console errors` is now RED on all 5 projects (`expect(locator).toBeVisible() failed`, the Keycloak form is never reached; before the fix it passed on all 5), `unauthenticated nav redirects` is red on all 5 as before, and the overflow check on both phones is red too (`app-login` never appears).
+
+### Cleanup
+
+All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
