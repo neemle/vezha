@@ -375,6 +375,29 @@ fn a_path_flipped_between_the_decision_and_the_walk_is_refused_deterministically
         text.contains("ok.txt") && !text.contains("secret.txt"),
         "{text}"
     );
+    // the same flip once a baseline exists: the SNAPSHOT branch of the cycle is the other call
+    let flip_again = {
+        let (link, outside) = (link.clone(), outside.clone());
+        move || {
+            let tmp = link.with_extension("flip");
+            let _ = fs::remove_file(&tmp);
+            symlink(&outside, &tmp).unwrap();
+            fs::rename(&tmp, &link).unwrap();
+        }
+    };
+    *AFTER_DECISION_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(flip_again));
+    let outcome = run_cycle(&w);
+    *AFTER_DECISION_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let err = outcome.expect_err("the flipped path must be refused (snapshot branch)");
+    assert!(err.contains("not permitted"), "{err}");
+    let snapshots = fs::read_dir(st.snapshots_dir())
+        .map(|d| d.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(snapshots, 0, "a snapshot was written for the flipped path");
 }
 
 fn lines_of(files: &[&str]) -> std::collections::BTreeSet<String> {

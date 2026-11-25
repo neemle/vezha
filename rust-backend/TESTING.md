@@ -18626,3 +18626,54 @@ Branch `run8-agent-fix2`, cut from `run8-agent-qa` (e16573c9: the dev batch `run
 | F8 | FIXED | `enrol.rs`: after the whitespace/control check, every byte must be printable ASCII (`is_ascii_graphic`); the message names a byte-order mark and zero-width characters and never echoes the code. | `a_bom_or_a_zero_width_or_any_non_ascii_character_in_the_otp_is_refused_with_a_clear_message` (14 spellings, stdin and env; whitespace and control characters keep their own message; punctuation stays allowed), `a_bom_at_the_start_of_an_otp_file_is_refused_with_a_clear_message` (a Notepad file with BOM and CRLF, a UTF-16 file; plain ASCII with CRLF accepted) | the server's own OTP alphabet is not known to the agent, so any printable ASCII is accepted |
 | F11 | FIXED | `integrity.rs`: `sweep_stale_diff_reports(dir, max_age)` removes `vezha-integrity-diff-*.json` and `.json.tmp` older than the 6 h diff TTL (links removed by name, never their target; a directory of that name left alone), called at agent start (`main.rs`, which now also calls the forensic sweeper there: its doc said "on agent start" but it only ran lazily) and when a diff starts. | `the_sweeper_removes_stale_diff_reports_and_their_tmp_siblings_and_only_those` (stale and fresh files, `.json.tmp`, look-alike names, a link to a file elsewhere, a directory, a missing directory, a zero bound) | the main.rs call sites are not reached by a unit test (the sweep function is); the error-path removal of the `.tmp` sibling (QA mutants I12, W03) stays unasserted, accepted (low) |
 | F12 | FIXED (text) | the two overstated sentences of `## VEZHA-23 fix batch (agent)` were corrected in place: percent-encoding is refused in the host and the port only (a `%` in the path is accepted); "all 47 mutations were killed" now says what it was (every GROUP had a failing test; 33 of 182 single faults survived the dev's suite). The doc comment of `enrol.rs` was corrected the same way. | n/a | none |
+
+### Gates (final tree)
+
+| gate | result |
+|---|---|
+| `scripts/ci/agent-tests.sh` | **323 passed**, 0 failed, 0 ignored; floor set to `agent 323` (the QA tip: 301 passed + 1 ignored; the QA's race experiment now runs and is counted; +22 tests net of the flipped ones) |
+| 5 consecutive full runs (flake check), final tree | 5 of 5 green, 323 each (14 to 20 s each). An earlier 8-run series on the previous tree (322) was green too, AFTER one real flake was found and fixed: the keyed upgrade tests built the signature and the scope from two calls of `now() + 3600`, and a second boundary between them made a good signature fail (`a_bad_signature_is_refused_after_the_download_and_installs_nothing`, 3 of the first 6 runs); both now use one process-wide expiry (`valid_until()`) |
+| `scripts/ci/fmt-gate.sh agent` | OK, nothing new against the baseline (the new and touched clean files were rustfmt-formatted; `upgrade.rs` 17 against the baseline's 23: the two hunks of the new code were fixed by hand, not by running rustfmt over the old ones) |
+| `scripts/ci/clippy-gate.sh agent` | OK, 26 in 20 (lint, file) groups (the QA tip: 27 in 21; baseline 28 in 22). One new group (`useless_format` inside `json!`, in a test) was found by the gate and removed. The new non-test items that only tests use are `#[cfg(test)]` so that the bin build gains no dead-code warning (the bin still has its 2 old ones) |
+
+### Mutation: 29 single faults, one per run, whole suite each
+
+Applied to a container-local copy (the worktree was mounted read-only for this), `cargo test --locked` for each, a mutant is KILLED by the first red test. 10 of my own on the new code plus 10 more (N1 to N20) and the QA's mutants for the findings touched, re-expressed for the current text (U05, U13, U14, U27, U28, T03, P08, G27, O07, W02). The first pass ran with the keyed-test flake described above still in the tree, so a kill that only the flaky test produced is not counted (N7).
+
+| id | finding | mutation | killed by (examples) |
+|---|---|---|---|
+| N1, G27 | F1 | a host `CgroupnsMode` tolerated on v2 / never refused | `cgroupns_host_is_refused_on_a_v2_daemon_and_tolerated_on_a_v1_daemon`, `real_dangerous_containers_are_refused_with_the_right_reason` |
+| N5 | F1 | `docker info` answer `1` parsed as v2 | `the_daemon_cgroup_version_is_parsed_strictly_and_a_failed_detection_is_v2` |
+| N6 | F1 | a failed detection fails OPEN (v1) | `the_cgroup_version_is_cached_once_and_a_failure_is_not_cached_and_fails_closed` |
+| N2 | F2 | `ro` not required | `the_real_localtime_container_stays_refused_when_it_is_anything_but_read_only_exact_and_alone` |
+| N3 | F2 | any file under `/etc` allowed when `ro` | `adversarial_bind_spellings_are_refused`, the same |
+| N4 | F2 | `Mounts` `ReadOnly` not required | the same |
+| N17 | F2 | unknown bind options (`shared`) accepted | `the_four_read_only_files_are_allowed_in_both_forms_with_harmless_options` |
+| N20 | F2 | the destination need not be absolute | the same |
+| N13 | F3 | the handle's real path not checked against the list | `the_walk_follows_the_opened_handle_and_not_the_path`, `the_allowlist_check_and_the_walk_no_longer_race` |
+| N14 | F3 | the decision is not handed to the walk (snapshot branch) | **SURVIVED the first pass** (the flip came between decision and the walk only in the QA's statistical experiment, which cannot see it: the handle-bound walk narrowed the window to microseconds); a test seam in `run_cycle` and `a_path_flipped_between_the_decision_and_the_walk_is_refused_deterministically` were added (it first covered only the baseline branch, which the mutant does not touch: the snapshot branch was added too); **now killed** |
+| N19, P08 | F3 | string-prefix instead of component / `all` instead of `any` | `an_empty_list_is_the_open_default_and_a_list_confines_by_component`, `a_list_entry_that_does_not_exist_permits_nothing` |
+| N7 | F4 | `create(true).truncate(true)` instead of `create_new` | **SURVIVED** (accepted, see below): the unlink before the open already protects against a PLANTED link; the exclusive create only matters for a link planted between the unlink and the open, a race no deterministic test can win |
+| N8, T03 | F4 | the temporary file created 0644 / no mode | the `*_is_private_from_the_first_byte` tests, `agent_toml_is_0600_and_replaces_a_world_readable_one` (+15) |
+| N9 | F5 | the parser's message is appended to the logged error | `the_redacted_config_error_has_a_line_and_a_class_and_never_the_value` |
+| N11, U13, U14 | F6 | pre-release identifiers compared as text / a repeat counted newer / reversed | `prereleases_are_compared_by_semver_precedence`, `version_spellings`, `versions_are_compared_by_number_and_a_prerelease_is_older_than_its_release` |
+| N12, U05 | F7 | build metadata not validated / not split off | `build_metadata_is_validated_and_ignored`, `version_spellings` |
+| N10, O07 | F8 | the printable-ASCII check off / the control check weakened | `a_bom_or_a_zero_width_or_any_non_ascii_character_in_the_otp_is_refused_with_a_clear_message`, `a_bom_at_the_start_of_an_otp_file_is_refused_with_a_clear_message` |
+| N15, N16, W02 | F11 | the `.json.tmp` pattern dropped / the age test reversed | `the_sweeper_removes_stale_diff_reports_and_their_tmp_siblings_and_only_those` |
+| N18 | F9 | the post-install step skipped | `a_signed_update_in_scope_is_installed`, `with_no_key_the_legacy_flow_is_unchanged`, the tripwire |
+| U27 | F9 | the keyed verify result ignored | `a_malformed_key_or_a_wrong_checksum_installs_nothing`, `a_bad_signature_is_refused_after_the_download_and_installs_nothing` (the tripwire as well) |
+| U28 | F9 | the claim never computed (scope not enforced with a key) | `an_update_out_of_scope_is_refused_before_anything_is_downloaded`, `a_signature_over_another_scope_is_refused` |
+
+Result: **28 of 29 killed, 1 accepted survivor (N7, race-only)**; the two QA survivors U27 and U28 that were killed only by the source-text tripwire are now killed by behavioural tests (the tripwire kills them as well). Not mutated (not reachable without a daemon): the `pty_session.rs` call of `daemon_cgroup_version`, and the two call sites in `main.rs`.
+
+### Not done / residual, in one place
+
+* F1: no real cgroup v1 daemon; the `pty_session.rs` call is untested; `podman` is treated as v2.
+* F3: closed on Linux with `/proc`; macOS, Windows and a Linux without `/proc` are narrowed, not closed.
+* F4: the temporary name stays `<target>.tmp` (the one deviation from the decision's wording); N7 survives by construction.
+* F9: the key is still empty in the shipped build; the real restart (`restart_after_swap`) is not run by any test.
+* The fix2 branch was never pushed.
+
+### Cleanup
+
+`cargo clean` of `/target/r8agfix2` (the main target and its three worker sub-targets `w0`, `w1`, `w2`), the container-local source copies went with the `--rm` containers; the scratchpad files of this round (`mutate.py`, the result files, the draft sections, the block files) were deleted by explicit name. No Docker container of this work is left (all were `--rm`); no image was pulled or built; no `docker create` was needed (the real `HostConfig` fixtures of the QA round were reused). No hook-blocked leftover other than a wildcard-free `rm -f` of one result file that the hook refused (the file name was changed instead; it is in the scratchpad).
