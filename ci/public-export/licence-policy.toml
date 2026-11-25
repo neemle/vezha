@@ -69,20 +69,21 @@ allow = ["CDLA-Permissive-2.0"]
 obligation = "ship the CDLA-Permissive-2.0 text with the Mozilla root-store data it covers"
 reason = "permissive data licence for the embedded root certificates; not on the general allow list because it is a data licence and no other crate uses it"
 
+
 [[exceptions]]
 crate = "ring"
 version = "0.17.14"
-obligation = "ring's LICENSE combines ISC with OpenSSL/BoringSSL-derived notices: reproduce the crate's LICENSE file in THIRD_PARTY_NOTICES"
-reason = "TLS primitives; the SPDX field is permissive but the attribution text is longer than the identifier says"
+obligation = "reproduce the crate's three licence files in THIRD_PARTY_NOTICES: LICENSE, LICENSE-BoringSSL (Apache-2.0) and LICENSE-other-bits (ISC)"
+reason = "TLS primitives; the SPDX field is permissive (Apache-2.0 AND ISC) but the attribution lives in three separate files that must travel with every binary"
 
 [[exceptions]]
 crate = "aws-lc-rs"
 version = "1.19.0"
-obligation = "reproduce the crate's LICENSE and NOTICE files in THIRD_PARTY_NOTICES"
-reason = "TLS provider (rustls); permissive, the notices must travel with every binary"
+obligation = "reproduce the crate's licence files (Apache-2.0 and ISC) in THIRD_PARTY_NOTICES; the crate ships no NOTICE file"
+reason = "TLS provider (rustls); permissive, the licence texts must travel with every binary"
 
 [[exceptions]]
 crate = "aws-lc-sys"
 version = "0.47.0"
-obligation = "vendored C (AWS-LC, derived from BoringSSL/OpenSSL): reproduce its LICENSE file, which carries the OpenSSL and SSLeay attribution texts, in THIRD_PARTY_NOTICES"
-reason = "the SPDX field lists the permissive licences but omits the OpenSSL text that the vendored sources require"
+obligation = "vendored C (AWS-LC): reproduce the crate's LICENSE together with aws-lc/LICENSE and third_party/fiat/LICENSE in THIRD_PARTY_NOTICES"
+reason = "the SPDX field lists the permissive licences of the vendored sources; their texts live in several files of the crate and must travel with every binary"
