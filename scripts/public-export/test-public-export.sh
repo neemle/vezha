@@ -63,7 +63,13 @@ export_in() { # export_in REPO OUT [args...] : runs export.sh against REPO with 
   local r=$1 o=$2
   shift 2
   bash "$here/export.sh" --repo "$r" --allowlist "$root/ci/public-export/allowlist.txt" \
-    --denylist /nonexistent --exceptions /nonexistent "$@" "$o"
+    --denylist /nonexistent --exceptions /nonexistent --known /nonexistent --allow-unfilled-denylist "$@" "$o"
+}
+export_strict_deny() { # export_strict_deny REPO OUT DENYLIST [args...] : like export_in, but the denylist state is NOT waved through
+  local r=$1 o=$2 d=$3
+  shift 3
+  bash "$here/export.sh" --repo "$r" --allowlist "$root/ci/public-export/allowlist.txt" \
+    --denylist "$d" --exceptions /nonexistent --known /nonexistent "$@" "$o"
 }
 
 repo="$tmp/repo"
@@ -219,6 +225,94 @@ if [ "$rc" = 2 ] && grep -q 'selects no tracked file' "$tmp/o15.txt"; then ok "a
 # the older revision still exports (REV is honoured, not the tip)
 rc=0; export_in "$repo" "$tmp/out13" --rev "$base" >/dev/null 2>&1 || rc=$?
 if [ "$rc" = 0 ] && [ ! -e "$tmp/out13/agent/src/tagged.rs" ]; then ok "--rev exports that revision, not the tip"; else bad "--rev: rc=$rc"; fi
+
+printf '[3b] QA-fix batch: denylist state, allow-list hygiene, NUL files, defect markers, ratchet\n'
+repo2="$tmp/repo2"
+mk_repo "$repo2"
+put "$repo2" agent/src/lib.rs 'pub fn f() {}'
+put "$repo2" agent/Cargo.toml '[package]'
+put "$repo2" stack/stack.env 'X=1'
+put "$repo2" docker/geoip/x.txt 'x'
+put "$repo2" docker/Dockerfile.agent-linux 'FROM scratch'
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m base
+
+# an unfilled owner denylist stops the export (exit 1, banner) unless --allow-unfilled-denylist says so
+printf '# comments only (the shipped placeholder state)\n' >"$tmp/deny-comments"
+printf 'DENY-X  zebra-quokka-[p]laceholder\n' >"$tmp/deny-filled"
+printf 'EMPLOYER  employer-placeholder-gmbh\n' >"$tmp/deny-placeholder"
+for dn in /nonexistent "$tmp/deny-comments" "$tmp/deny-placeholder"; do
+  rc=0; export_strict_deny "$repo2" "$tmp/o-dn-$(basename "$dn")" "$dn" >"$tmp/o-dn.txt" 2>&1 || rc=$?
+  if [ "$rc" = 1 ] && grep -q '^!!! WARN: the owner denylist is UNFILLED' "$tmp/o-dn.txt"; then ok "export with an unfilled denylist ($(basename "$dn")) exits 1 with the banner"; else bad "unfilled denylist ($dn): rc=$rc"; fi
+  rc=0; export_in "$repo2" "$tmp/o-dn2-$(basename "$dn")" --denylist "$dn" >"$tmp/o-dn.txt" 2>&1 || rc=$?
+  if [ "$rc" = 0 ] && grep -q '^!!! WARN' "$tmp/o-dn.txt"; then ok "--allow-unfilled-denylist lets it through (banner stays)"; else bad "--allow-unfilled-denylist ($dn): rc=$rc"; fi
+done
+rc=0; export_strict_deny "$repo2" "$tmp/o-dn-filled" "$tmp/deny-filled" >"$tmp/o-dn.txt" 2>&1 || rc=$?
+if [ "$rc" = 0 ] && ! grep -q UNFILLED "$tmp/o-dn.txt"; then ok "a filled denylist exports without the banner"; else bad "filled denylist: rc=$rc"; fi
+
+# allow-list entries are normalised, and refused when they carry `..` or resolve into a denied tree
+n=0
+for entry in '../agent/**' 'agent/../stack/**' './stack/**' 'stack/**' 'stack' '/etc/passwd' ':(top)agent' '**' '*/stack.env' 'docker/**' 'docker/geoip/**' 'agent/**/..' '!../x' 'a\b'; do
+  n=$((n + 1))
+  printf 'agent/**\n%s\n' "$entry" >"$tmp/bad-allow.txt"
+  rc=0; bash "$here/export.sh" --repo "$repo2" --allowlist "$tmp/bad-allow.txt" --no-scan "$tmp/o-al-$n" >"$tmp/o-al.txt" 2>&1 || rc=$?
+  if [ "$rc" = 2 ] && [ ! -e "$tmp/o-al-$n/agent" ]; then ok "allow-list entry '$entry' is refused (exit 2, nothing exported)"; else bad "allow-list entry '$entry' was not refused (rc=$rc)"; fi
+done
+printf './agent//src/./**\n' >"$tmp/norm-allow.txt"
+rc=0; bash "$here/export.sh" --repo "$repo2" --allowlist "$tmp/norm-allow.txt" --no-scan "$tmp/o-norm" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 0 ] && [ -f "$tmp/o-norm/agent/src/lib.rs" ] && [ ! -e "$tmp/o-norm/agent/Cargo.toml" ]; then ok "an entry with ./ and // is normalised (agent/src/**) and exports exactly that"; else bad "normalised allow-list entry: rc=$rc"; fi
+
+# a NUL byte hides nothing: the file fails (B01) unless the policy lists path + sha256, and is scanned as text anyway
+put "$repo2" agent/readme.txt 'plain text'
+printf 'a\0b\n' >"$repo2/agent/blob.bin"
+tg="123456789:$(printf 'Q%.0s' $(seq 1 35))"
+printf 'x\0\nconst T: &str = "%s";\n' "$tg" >"$repo2/agent/secret.bin"
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m binary
+: >"$tmp/empty-policy"
+rc=0; export_in "$repo2" "$tmp/o-bin1" --policy "$tmp/empty-policy" >"$tmp/o-bin1.txt" 2>&1 || rc=$?
+if [ "$rc" = 1 ] && grep -q '^FAIL  B01  agent/blob.bin' "$tmp/o-bin1.txt" && grep -q '^FAIL  C02  agent/secret.bin:2' "$tmp/o-bin1.txt"; then ok "an exported NUL-byte file fails (B01) and the token inside it is found (C02 on its line)"; else bad "NUL-byte file: rc=$rc"; fi
+if grep -qF "$tg" "$tmp/o-bin1.txt"; then bad "the token VALUE appears in the export output"; else ok "the token value of the NUL-byte file is not printed"; fi
+bsha=$(sha256sum <"$repo2/agent/blob.bin" | cut -d' ' -f1)
+ssha=$(sha256sum <"$repo2/agent/secret.bin" | cut -d' ' -f1)
+printf 'binary agent/blob.bin %s\nbinary agent/secret.bin %s\n' "$bsha" "$ssha" >"$tmp/bin-policy"
+rc=0; export_in "$repo2" "$tmp/o-bin2" --policy "$tmp/bin-policy" >"$tmp/o-bin2.txt" 2>&1 || rc=$?
+if grep -q '^FAIL  C02' "$tmp/o-bin2.txt" && ! grep -q 'B01' "$tmp/o-bin2.txt"; then ok "a listed binary (path + sha256) is not a B01 finding"; else bad "binary allow-list"; fi
+if grep -q '^FAIL  C02  agent/secret.bin:2' "$tmp/o-bin2.txt" && [ "$rc" = 1 ]; then ok "a listed binary is still scanned: its token still fails the export"; else bad "listed binary scan: rc=$rc"; fi
+printf 'binary agent/blob.bin %s\n' "$(printf 'z%.0s' $(seq 1 64))" >"$tmp/bin-policy2"
+rc=0; export_in "$repo2" "$tmp/o-bin3" --policy "$tmp/bin-policy2" >"$tmp/o-bin3.txt" 2>&1 || rc=$?
+if grep -q '^FAIL  B01  agent/blob.bin' "$tmp/o-bin3.txt"; then ok "a binary whose sha256 differs from the policy entry is a B01 finding"; else bad "binary hash mismatch"; fi
+git -C "$repo2" rm -q -f agent/blob.bin agent/secret.bin
+git -C "$repo2" commit -q -m unbinary
+
+# unfixed-defect markers (D01) fail the export; the ratchet accepts the recorded count and not one more
+put "$repo2" agent/notes.txt 'this endpoint is STILL VULNERABLE'
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m marker
+rc=0; export_in "$repo2" "$tmp/o-d1" >"$tmp/o-d1.txt" 2>&1 || rc=$?
+if [ "$rc" = 1 ] && grep -q '^FAIL  D01  agent/notes.txt:1' "$tmp/o-d1.txt"; then ok "an unfixed-defect marker in an exported file fails the export (D01)"; else bad "D01: rc=$rc"; fi
+printf 'D01 agent/notes.txt 1\n' >"$tmp/known1"
+rc=0; export_in "$repo2" "$tmp/o-d2" --known "$tmp/known1" >"$tmp/o-d2.txt" 2>&1 || rc=$?
+if [ "$rc" = 0 ] && grep -q 'RESULT: PASS' "$tmp/o-d2.txt"; then ok "the ratchet accepts the recorded finding (export exits 0)"; else bad "ratchet accepts: rc=$rc"; fi
+put "$repo2" agent/notes.txt 'this endpoint is STILL VULNERABLE
+and the OWNER DECISION is open'
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m marker2
+rc=0; export_in "$repo2" "$tmp/o-d3" --known "$tmp/known1" >"$tmp/o-d3.txt" 2>&1 || rc=$?
+if [ "$rc" = 1 ] && grep -q '^FAIL  D01  agent/notes.txt:2' "$tmp/o-d3.txt"; then ok "a NEW finding beyond the ratchet fails the export"; else bad "ratchet exceeded: rc=$rc"; fi
+git -C "$repo2" rm -q -f agent/notes.txt
+git -C "$repo2" commit -q -m unmarker
+
+# a colon in a path keeps its findings (skipped where the host file system refuses such a name)
+if ( : >"$tmp/colon:probe" ) 2>/dev/null && [ -f "$tmp/colon:probe" ]; then
+  put "$repo2" 'agent/src/a:b.rs' "const T: &str = \"$tg\";"
+  git -C "$repo2" add -A
+  git -C "$repo2" commit -q -m colon
+  rc=0; export_in "$repo2" "$tmp/o-colon" >"$tmp/o-colon.txt" 2>&1 || rc=$?
+  if [ "$rc" = 1 ] && grep -qF 'FAIL  C02  agent/src/a:b.rs:1' "$tmp/o-colon.txt"; then ok "a token in a file whose name contains ':' fails the export"; else bad "colon in path: rc=$rc"; fi
+else
+  printf '  skip  colon-in-path (this host cannot create such a file name; the container run covers it)\n'
+fi
 
 printf '[4] the real allow-list never selects a private path\n'
 if git -C "$root" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then

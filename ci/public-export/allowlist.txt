@@ -70,3 +70,11 @@ scripts/public-export/test-licences.sh
 !**/.claude/**
 !**/.mcp.json
 !**/target/**
+!**/*.ppk
+!**/*.p12
+!**/*.pfx
+!**/*.keystore
+!**/.netrc
+!**/.npmrc
+!**/credentials.json
+!**/id_rsa*

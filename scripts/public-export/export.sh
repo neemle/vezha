@@ -12,6 +12,10 @@
 #   --repo DIR         repository to export (default: the repository this script lives in)
 #   --denylist FILE    owner pattern file handed to scan.sh
 #   --exceptions FILE  reviewed scan exceptions handed to scan.sh
+#   --policy FILE      scan policy (git hosts, binary allow-list, topology words) handed to scan.sh
+#   --known FILE       ratchet of accepted findings handed to scan.sh
+#   --allow-unfilled-denylist  accept a missing, empty or placeholder-only owner denylist. WITHOUT this option the
+#                      export exits 1 when the denylist is unfilled (the DENY-* rules would not have run)
 #   --strict           the scan fails on WARN findings too (tracker tags, internal references)
 #   --no-identities    do not derive the author e-mails of the history for the scan
 #   --no-scan          export only (never publish a tree that was not scanned)
@@ -33,6 +37,9 @@ allowlist="$root/ci/public-export/allowlist.txt"
 repo=$root
 denylist=""
 exceptions=""
+policy=""
+known=""
+allow_unfilled=0
 strict=0
 identities=1
 scan=1
@@ -49,6 +56,9 @@ while [ $# -gt 0 ]; do
     --repo) shift; [ $# -gt 0 ] || die "--repo needs a directory"; repo=$1 ;;
     --denylist) shift; [ $# -gt 0 ] || die "--denylist needs a file"; denylist=$1 ;;
     --exceptions) shift; [ $# -gt 0 ] || die "--exceptions needs a file"; exceptions=$1 ;;
+    --policy) shift; [ $# -gt 0 ] || die "--policy needs a file"; policy=$1 ;;
+    --known) shift; [ $# -gt 0 ] || die "--known needs a file"; known=$1 ;;
+    --allow-unfilled-denylist) allow_unfilled=1 ;;
     --strict) strict=1 ;;
     --no-identities) identities=0 ;;
     --no-scan) scan=0 ;;
@@ -75,6 +85,29 @@ tmp=$(mktemp -d)
 trap "rm -rf '$tmp'" EXIT
 
 # --- the allow-list -> git pathspecs ---------------------------------------------------------------
+# Every entry is normalised (`./x`, `a//b`, `a/./b` -> `a/b`) and refused when it could reach outside the
+# tracked agent subset: a `..` anywhere, an absolute path, a backslash, a leading `:` (pathspec magic of
+# its own) or a literal prefix inside a tree that never goes public. The same trees are checked again on
+# the SELECTED paths below, which also catches a glob such as `**` or `*/stack/**` that resolves into them.
+denied_trees='^(stack|docs|rust-backend|frontend|agent-downloads|\.claude|\.git)(/|$)|^docker/(geoip|keycloak)(/|$)|^tests/e2e(/|$)'
+norm_entry() { # norm_entry ENTRY -> prints the normalised entry; returns 1 (and says why on stdout) for a refused one
+  local e=$1 prev
+  case "$e" in
+    *..*) echo "contains '..'"; return 1 ;;
+    /*) echo "is an absolute path"; return 1 ;;
+    :*) echo "starts with ':' (pathspec magic)"; return 1 ;;
+    *\\*) echo "contains a backslash"; return 1 ;;
+  esac
+  prev=""
+  while [ "$prev" != "$e" ]; do
+    prev=$e
+    e=${e//\/\//\/}
+    e=${e//\/.\//\/}
+    e=${e#./}
+  done
+  if [ -z "$e" ] || [ "$e" = "." ]; then echo "is empty after normalisation"; return 1; fi
+  printf '%s' "$e"
+}
 includes=()
 excludes=()
 while IFS= read -r line || [ -n "$line" ]; do
@@ -83,8 +116,17 @@ while IFS= read -r line || [ -n "$line" ]; do
   line=${line%"${line##*[![:space:]]}"}
   case "$line" in
     '' | '#'*) continue ;;
-    '!'*) excludes+=(":(exclude,glob)${line#!}") ;;
-    *) includes+=(":(glob)$line") ;;
+    '!'*)
+      e=$(norm_entry "${line#!}") || die "allow-list exclude entry '$line' $e"
+      excludes+=(":(exclude,glob)$e") ;;
+    *)
+      e=$(norm_entry "$line") || die "allow-list entry '$line' $e"
+      # the literal part before the first glob character must not start inside a denied tree
+      lit=${e%%[*?[{]*}
+      if grep -Eq "$denied_trees" <<<"$lit" || grep -Eq "$denied_trees" <<<"${lit%/}"; then
+        die "allow-list entry '$line' resolves into a tree that is never exported (stack, docs, rust-backend, frontend, .claude ...)"
+      fi
+      includes+=(":(glob)$e") ;;
   esac
 done <"$allowlist"
 [ "${#includes[@]}" -gt 0 ] || die "the allow-list has no include line: nothing would be exported"
@@ -103,6 +145,9 @@ while IFS= read -r -d '' entry; do
     160000) die "refusing a submodule in the allow-list selection: $p" ;;
     120000) die "refusing a symlink in the allow-list selection: $p" ;;
   esac
+  if grep -Eq "$denied_trees" <<<"$p"; then
+    die "the allow-list selects a path inside a tree that is never exported: $p"
+  fi
   paths+=("$p")
 done <"$sel"
 [ "${#paths[@]}" -gt 0 ] || die "the allow-list selects no tracked file at $rev"
@@ -152,6 +197,9 @@ args=()
 [ "$strict" = 0 ] || args+=(--strict)
 [ -z "$denylist" ] || args+=(--denylist "$denylist")
 [ -z "$exceptions" ] || args+=(--exceptions "$exceptions")
+[ -z "$policy" ] || args+=(--policy "$policy")
+[ -z "$known" ] || args+=(--known "$known")
+if [ "$allow_unfilled" = 1 ]; then args+=(--allow-unfilled-denylist); else args+=(--require-denylist); fi
 [ "$identities" = 0 ] || args+=(--git-identities "$repo" --rev "$rev")
 rc=0
 bash "$here/scan.sh" ${args[@]+"${args[@]}"} "$out" || rc=$?
