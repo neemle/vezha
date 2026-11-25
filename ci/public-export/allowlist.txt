@@ -27,20 +27,20 @@ ci/baselines/fmt-agent.txt
 ci/baselines/banned-crates.txt
 ci/baselines/test-floor.txt
 scripts/ci/agent-tests.sh
-scripts/ci/test-agent-tests.sh
 scripts/ci/audit-gate.sh
 scripts/ci/baseline.py
-scripts/ci/check-ci-guards.sh
 scripts/ci/check-toolchain-pin.sh
-scripts/ci/test-toolchain-pin.sh
 scripts/ci/clippy-gate.sh
 scripts/ci/fmt-gate.sh
 scripts/ci/rust-version.sh
-scripts/ci/setup-rust.sh
-scripts/ci/unused-deps.sh
-scripts/ci/test-unused-deps.sh
 scripts/ci/verify-action-pins.sh
 scripts/ci/test-verify-action-pins.sh
+# NOT listed, because they only work inside the private tree (verified by running them in an export: exit
+# 1 or 2, they read rust-backend/, README.md, a backend job of ci.yml or backend-tests.sh): check-ci-guards.sh,
+# setup-rust.sh (it calls the previous one), test-toolchain-pin.sh, test-agent-tests.sh (cuts a function
+# out of backend-tests.sh), unused-deps.sh and test-unused-deps.sh. The public ci.yml calls none of them
+# (check-toolchain-pin.sh and scripts/public-export/check-workflows.sh replace the guards). List them again
+# only as agent-only variants that pass inside an export.
 
 # --- agent build recipes ----------------------------------------------------------------------
 docker/Dockerfile.agent-linux

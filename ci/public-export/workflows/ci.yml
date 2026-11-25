@@ -64,10 +64,6 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/public-export/test-public-workflows.sh
 
-      - name: Agent test gate self-test (fake cargo)
-        timeout-minutes: 3
-        run: bash scripts/ci/test-agent-tests.sh
-
       - name: Read the pinned Rust version
         id: rust-version
         shell: bash
@@ -84,7 +80,7 @@ jobs:
 
       - name: Install protoc (agent build script)
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
@@ -130,7 +126,7 @@ jobs:
 
       - name: Install protoc (agent build script)
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
@@ -373,7 +369,7 @@ jobs:
 
       - name: Install protoc
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
 
       - name: Compile every contract and check the headers
         timeout-minutes: 3
