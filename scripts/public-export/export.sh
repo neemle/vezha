@@ -15,10 +15,18 @@
 #   --strict           the scan fails on WARN findings too (tracker tags, internal references)
 #   --no-identities    do not derive the author e-mails of the history for the scan
 #   --no-scan          export only (never publish a tree that was not scanned)
+#   --overlay FILE     overlay map (default ci/public-export/overlay.txt): lines `SOURCE  DESTINATION`, the
+#                      SOURCE (a committed file of REV, usually under ci/public-export/) is written to the
+#                      DESTINATION of the public tree (the workflows, CODEOWNERS, SECURITY.md ...). A
+#                      destination that already exists in the export is an error (nothing is overwritten),
+#                      a source that is not tracked at REV is skipped with a warning.
+#   --no-overlay       do not apply an overlay
 #
 # Deny by default: a tracked path is exported only if an allow-list line includes it and no `!` line
-# excludes it (see the header of the allow-list). After the export scan.sh runs over OUTDIR; the exit
-# code is the scan's: 0 = no FAIL finding, 1 = findings (the tree stays in OUTDIR for review and must
+# excludes it (see the header of the allow-list). The overlay then adds the few files that only exist in
+# the public tree under another name (it is a second, explicit list: nothing else is ever copied by it).
+# After the export scan.sh runs over OUTDIR, and check-workflows.sh over OUTDIR/.github/workflows; the exit
+# code is theirs: 0 = no FAIL finding, 1 = findings (the tree stays in OUTDIR for review and must
 # not be published), 2 = usage or setup error. Nothing is pushed, committed or published by this script.
 #
 # Needs bash, git, tar, awk, sed. No network.
@@ -37,6 +45,8 @@ strict=0
 identities=1
 scan=1
 list=0
+overlay="$root/ci/public-export/overlay.txt"
+overlay_given=0
 out=""
 
 die() { echo "export.sh: $*" >&2; exit 2; }
@@ -52,6 +62,8 @@ while [ $# -gt 0 ]; do
     --strict) strict=1 ;;
     --no-identities) identities=0 ;;
     --no-scan) scan=0 ;;
+    --overlay) shift; [ $# -gt 0 ] || die "--overlay needs a file"; overlay=$1; overlay_given=1 ;;
+    --no-overlay) overlay="" ;;
     --list) list=1 ;;
     -h | --help) usage ;;
     -*) die "unknown option: $1" ;;
@@ -114,8 +126,39 @@ for spec in "${includes[@]}"; do
   [ "$n" -gt 0 ] || echo "export.sh: warning: allow-list entry matches no tracked file: ${spec#:(glob)}" >&2
 done
 
+# --- the overlay map -> (source, destination) pairs; only sources tracked at REV count ---------------
+ov_src=()
+ov_dst=()
+safe_path() { # relative, no `..`, no backslash, not inside .git
+  case "$1" in
+    '' | /* | *\\* | .. | ../* | */../* | */.. | .git | .git/* | ./* | */./* | */.) return 1 ;;
+  esac
+}
+if [ -n "$overlay" ]; then
+  if [ -f "$overlay" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=${line%$'\r'}
+      read -r s d extra <<<"$line"
+      case "${s:-}" in '' | '#'*) continue ;; esac
+      [ -n "${d:-}" ] && [ -z "${extra:-}" ] || die "overlay line needs exactly 'SOURCE DESTINATION': $line"
+      safe_path "$s" || die "overlay source is not a safe relative path: $s"
+      safe_path "$d" || die "overlay destination is not a safe relative path: $d"
+      mode=$(git -C "$repo" ls-tree "$rev" -- "$s" | awk '{ print $1 }')
+      if [ -z "$mode" ]; then
+        echo "export.sh: warning: overlay source is not tracked at $rev: $s (skipped)" >&2
+        continue
+      fi
+      case "$mode" in 100644 | 100755) ;; *) die "refusing an overlay source that is not a regular file ($mode): $s" ;; esac
+      ov_src+=("$s")
+      ov_dst+=("$d")
+    done <"$overlay"
+  elif [ "$overlay_given" = 1 ]; then
+    die "overlay file not found: $overlay"
+  fi
+fi
+
 if [ "$list" = 1 ]; then
-  printf '%s\n' "${paths[@]}" | LC_ALL=C sort
+  { printf '%s\n' "${paths[@]}"; [ "${#ov_dst[@]}" -eq 0 ] || printf '%s\n' "${ov_dst[@]}"; } | LC_ALL=C sort
   exit 0
 fi
 
@@ -146,6 +189,14 @@ if ! cmp -s "$want" "$have"; then
 fi
 printf 'export: %s files from %s (%s) into %s\n' "${#paths[@]}" "$rev" "$(git -C "$repo" rev-parse --short "$rev")" "$out"
 
+# --- overlay: the files that exist in the public tree only under another name ------------------------
+for i in "${!ov_src[@]}"; do
+  [ ! -e "$out/${ov_dst[$i]}" ] || die "overlay destination already exists in the export (not overwritten): ${ov_dst[$i]}"
+  mkdir -p "$(dirname "$out/${ov_dst[$i]}")"
+  git -C "$repo" show "$rev:${ov_src[$i]}" >"$out/${ov_dst[$i]}"
+done
+[ "${#ov_src[@]}" -eq 0 ] || printf 'export: %s overlay files (%s)\n' "${#ov_src[@]}" "${overlay#"$root"/}"
+
 [ "$scan" = 1 ] || { echo "export: --no-scan given: the tree was NOT scanned and must not be published"; exit 0; }
 
 args=()
@@ -157,5 +208,17 @@ rc=0
 bash "$here/scan.sh" ${args[@]+"${args[@]}"} "$out" || rc=$?
 if [ "$rc" != 0 ]; then
   echo "export: the scan reported findings (exit $rc): the tree in $out must NOT be published" >&2
+fi
+
+# the exported workflows: pinned actions, read-only token, no secret on pull requests, no injection ...
+if [ -d "$out/.github/workflows" ]; then
+  vargs=(--workflows "$out/.github/workflows")
+  [ ! -d "$repo/.github/workflows" ] || vargs+=(--known-pins "$repo/.github/workflows")
+  vrc=0
+  bash "$here/check-workflows.sh" "${vargs[@]}" || vrc=$?
+  if [ "$vrc" != 0 ]; then
+    echo "export: the workflow validator reported findings (exit $vrc): the tree in $out must NOT be published" >&2
+    [ "$rc" != 0 ] || rc=$vrc
+  fi
 fi
 exit "$rc"

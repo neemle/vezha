@@ -30,7 +30,8 @@
 #   documented default endpoint / I04 corporate-proxy CA injection / I05 private IP outside tests /
 #   I06 e-mail address that is not a placeholder / I07 git author e-mail / I08 git author e-mail domain /
 #   I09 AI-assistant attribution (WARN) / DENY-* owner denylist
-#   R01 reference to an internal path or process file (WARN) / T01 tracker tag VEZHA-n, TASK-n, BUG-n (WARN)
+#   R01 reference to an internal path or process file (WARN) / T01 tracker tag VEZHA-n, TASK-n, BUG-n (WARN) /
+#   O01 open owner step marker `TODO(owner)` (WARN; `--strict` fails on it: publish only when none is left)
 #
 # Needs bash, GNU grep, awk, sed, find. Runs in Git Bash and in the vezha165-live:1 container.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
@@ -159,6 +160,7 @@ run_selftest() {
   plant 'NOTE.txt' 'Co-Authored-By: Some Assistant <noreply@anthropic.com>'
   plant 'src/r01.md' 'see rust-backend/crates for the server'
   plant 'src/t01.rs' '// VEZHA-123 BUG-4 TASK-77'
+  plant 'SECURITY.md' 'contact: TODO(owner): a mailbox'  # O01 (WARN)
   # owner denylist + derived git identities (a synthetic repository, never the real one)
   plant 'src/deny.rs' '// colleague: zebra-quokka-placeholder'
   printf 'DENY-TEST  zebra-quokka-[p]laceholder\n# comment\n\n' >"$tmp/denylist"
@@ -204,7 +206,7 @@ run_selftest() {
   expect I07 'src/i07.rs:1'; expect I07 'src/i07b.rs:1'
   expect I08 'src/i08.rs:1'; refute I08 'src/i08_gmail.rs'; refute I07 'src/i06_ok.rs'
   expect I09 'NOTE.txt:1'
-  expect R01 'src/r01.md:1'; expect T01 'src/t01.rs:1'
+  expect R01 'src/r01.md:1'; expect T01 'src/t01.rs:1'; expect O01 'SECURITY.md:1'
   expect DENY-TEST 'src/deny.rs:1'
 
   # no planted value may ever reach the output
@@ -363,6 +365,8 @@ fi
 # -- internal vocabulary ----------------------------------------------------------------------------
 content_rule R01 WARN 'rust-backend/|stack\.env|stack/(stack|DEPLOY)|docker/(geoip|keycloak)|(^|[^A-Za-z])(task|claude|agents)\.md|\.claude/' '' '' 1
 content_rule T01 WARN 'VEZHA-[0-9]+|TASK-[0-9]+|BUG-[0-9]+'
+# an open owner step (placeholder contact, handle, legal confirmation): WARN, so --strict refuses to publish it
+content_rule O01 WARN 'TODO\(owner\)'
 
 # ---------------------------------------------------------------------------------------------------
 # exceptions, then the report

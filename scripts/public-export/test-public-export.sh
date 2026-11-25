@@ -63,7 +63,7 @@ export_in() { # export_in REPO OUT [args...] : runs export.sh against REPO with 
   local r=$1 o=$2
   shift 2
   bash "$here/export.sh" --repo "$r" --allowlist "$root/ci/public-export/allowlist.txt" \
-    --denylist /nonexistent --exceptions /nonexistent "$@" "$o"
+    --denylist /nonexistent --exceptions /nonexistent --no-overlay "$@" "$o"
 }
 
 repo="$tmp/repo"
@@ -111,7 +111,7 @@ if [ "$n" = 4 ]; then ok "exactly the 4 allow-listed files are exported"; else b
 
 # --list copies nothing and agrees with the export
 rc=0
-bash "$here/export.sh" --repo "$repo" --allowlist "$root/ci/public-export/allowlist.txt" --list 2>/dev/null | sort >"$tmp/list.txt" || rc=$?
+bash "$here/export.sh" --repo "$repo" --allowlist "$root/ci/public-export/allowlist.txt" --no-overlay --list 2>/dev/null | sort >"$tmp/list.txt" || rc=$?
 (cd "$out1" && find . -type f | sed 's#^\./##' | sort) >"$tmp/have.txt"
 if [ "$rc" = 0 ] && cmp -s "$tmp/list.txt" "$tmp/have.txt"; then ok "--list equals the exported file set"; else bad "--list differs from the export"; fi
 
@@ -231,6 +231,16 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import tomllib' 2>/dev/null
   if [ "$rc" = 0 ]; then ok "test-licences.sh"; else cat "$tmp/lic.out"; bad "test-licences.sh"; fi
 else
   printf '  skip  python3 >= 3.11 is not available here: run this self-test in the vezha165-live:1 container\n'
+fi
+
+printf '[6] workflow validator and overlay\n'
+if command -v python3 >/dev/null 2>&1; then
+  rc=0
+  bash "$here/test-public-workflows.sh" >"$tmp/wf.out" 2>&1 || rc=$?
+  tail -1 "$tmp/wf.out"
+  if [ "$rc" = 0 ]; then ok "test-public-workflows.sh"; else cat "$tmp/wf.out"; bad "test-public-workflows.sh"; fi
+else
+  printf '  skip  python3 is not available here: run this self-test in the vezha165-live:1 container\n'
 fi
 
 if [ "$real" = 1 ]; then

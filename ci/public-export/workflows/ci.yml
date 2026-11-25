@@ -1,0 +1,388 @@
+# CI of the public client repository (free standard GitHub-hosted runners, no secrets).
+# Maintained as a draft in the project's export tooling (ci/public-export/workflows/ci.yml, NOT active
+# there) and copied to .github/workflows/ci.yml of the public tree by the export; it is checked
+# offline by scripts/public-export/check-workflows.sh, which also runs in the `lint` job below.
+#
+# Design:
+#   * pull_request and push to main only, so a PR branch is not run twice; superseded PR runs are cancelled;
+#   * `contents: read` for the whole workflow, no job asks for more, no secret, never pull_request_target;
+#   * every third-party action is pinned by a 40-hex commit SHA with a version comment
+#     (scripts/ci/verify-action-pins.sh re-verifies them against upstream);
+#   * untrusted values (branch names, PR titles ...) are never put into a `run:` script;
+#   * the toolchain version has one source, ci/RUST_VERSION (scripts/ci/rust-version.sh).
+# Open owner steps are marked TODO(owner).
+name: CI
+
+on:
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "NOTICE"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "NOTICE"
+  # Nightly: builds the whole platform matrix once so bit-rot shows within a day. A scheduled workflow
+  # is paused by GitHub after 60 days without repository activity (re-enable it by hand).
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+# One run per ref; a newer push to a pull request cancels the older run, main always completes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # -- Pin guard, workflow validator, fmt and clippy gates ------------------------------------------
+  lint:
+    name: Lint (pins, workflows, rustfmt, clippy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Toolchain pin consistency (ci/RUST_VERSION)
+        timeout-minutes: 2
+        run: bash scripts/ci/check-toolchain-pin.sh
+
+      # The workflows themselves: pinned actions, read-only token, no secret on PRs, no expression
+      # injection, timeouts. The self-test plants one failure per rule and proves each is caught.
+      - name: Workflow validator (pins, permissions, secrets, injection, timeouts)
+        timeout-minutes: 2
+        run: bash scripts/public-export/check-workflows.sh
+
+      - name: Workflow validator self-test (planted failures)
+        timeout-minutes: 5
+        run: bash scripts/public-export/test-public-workflows.sh
+
+      - name: Agent test gate self-test (fake cargo)
+        timeout-minutes: 3
+        run: bash scripts/ci/test-agent-tests.sh
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+          components: clippy, rustfmt
+
+      - name: Install protoc (agent build script)
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
+        with:
+          workspaces: agent
+          key: lint
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # TODO(owner): format the agent once after the import, then replace this baseline gate by a strict
+      # `cargo fmt --check` and delete ci/baselines/fmt-agent.txt (the baseline lists the 32 diff lines).
+      - name: rustfmt (agent, baseline)
+        timeout-minutes: 5
+        run: bash scripts/ci/fmt-gate.sh agent
+
+      - name: clippy (agent, baseline)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: bash scripts/ci/clippy-gate.sh agent
+
+  # -- Agent unit tests (Linux, with the floor on the passed count) ---------------------------------
+  # No Docker daemon, no database, no secret and no write to the cache from a fork: the tests need none.
+  test:
+    name: Agent tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      - name: Install protoc (agent build script)
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
+        with:
+          workspaces: agent
+          key: agent-tests
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Agent tests (unit, zero-test floor)
+        timeout-minutes: 20
+        run: bash scripts/ci/agent-tests.sh
+
+  # -- Windows: RDP bridge tests ---------------------------------------------------------------------
+  # PLACEHOLDER, switched off. There is no Windows test job yet: scripts/ci/agent-tests.sh refuses to run
+  # off Linux/macOS (the Unix-only tests are compiled out and the passed count would fall under the
+  # floor), and `cargo test` of the cfg(windows) RDP bridge has not been run on a Windows runner, so
+  # there is no measured count to use as a floor.
+  # TODO(owner): run `cargo test --locked` for the Windows target once by hand, record the passed count
+  # as a `agent-windows <n>` floor, then replace the `if` below and the step with a real run.
+  test-windows:
+    name: Agent tests (Windows RDP bridge) - placeholder
+    if: ${{ false }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Placeholder
+        shell: bash
+        timeout-minutes: 1
+        run: echo "no Windows test floor is recorded yet (see the TODO(owner) above this job)"
+
+  # -- Platform compile checks (PR, main) and the full build (nightly, manual) ----------------------
+  # Free in a public repository, so there is no paths filter: every code change is compiled for all
+  # three platforms (macOS is capped at 5 concurrent jobs per account, this uses 2). The cache step is
+  # best effort: its save flakes on Windows when MSVC's vctip.exe holds files of target/ open.
+  platform:
+    name: Agent ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS x86_64
+            runner: macos-15
+            target: x86_64-apple-darwin
+          - name: macOS aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_VERB: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'build' || 'check' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+          targets: ${{ matrix.target }}
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
+        with:
+          repo-token: ${{ github.token }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
+        continue-on-error: true
+        with:
+          workspaces: agent
+          key: platform-${{ matrix.target }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo check (PR, main) or cargo build (nightly, manual)
+        shell: bash
+        working-directory: agent
+        timeout-minutes: 35
+        run: cargo "$CARGO_VERB" --locked --release --features enigo --target "$TARGET"
+
+  # -- Linux musl build (Docker, cargo-chef) ---------------------------------------------------------
+  # Pull requests only: the release workflow builds the shipped binary. One GHA cache scope with
+  # mode=min: the repository cache is 10 GB for every target, and a mode=max export of the whole
+  # musl + X11 stack could evict the Rust caches. A fork cannot write the cache, hence ignore-error.
+  build-linux:
+    name: Build agent (Linux musl x86_64)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
+
+      - name: Build agent binary
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
+        with:
+          context: .
+          file: docker/Dockerfile.agent-linux
+          platforms: linux/amd64
+          target: output
+          outputs: type=local,dest=./dist
+          cache-from: type=gha,scope=agent-linux-amd64
+          cache-to: type=gha,mode=min,scope=agent-linux-amd64,ignore-error=true
+
+      - name: Verify binary
+        timeout-minutes: 2
+        run: |
+          ls -lh dist/vezha-agent
+          file dist/vezha-agent
+
+  # -- Security audit: cargo audit against the committed, owner-accepted baseline --------------------
+  audit:
+    name: Security audit (cargo audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      # The gate fetches the RustSec database on every run (no network: it fails, it never passes blind)
+      # and installs the pinned cargo-audit when it is missing. The banned-crates check runs first.
+      - name: cargo audit against ci/baselines/audit-agent.txt
+        timeout-minutes: 20
+        run: bash scripts/ci/audit-gate.sh agent
+
+  # -- Third-party licence report and policy check ----------------------------------------------------
+  licences:
+    name: Licence report (policy check + NOTICE skeleton)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      - name: Licence policy check (all targets, all features)
+        timeout-minutes: 10
+        run: bash scripts/public-export/licences.sh --out-dir "$RUNNER_TEMP/licences"
+
+      - name: Upload the licence report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: licence-report
+          path: ${{ runner.temp }}/licences
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # -- Developer Certificate of Origin: every commit of a pull request is signed off ----------------------
+  # CONTRIBUTING.md asks for `git commit -s`. The commit messages are only read by grep here, never run;
+  # the two SHAs come in through env, not through the script text. Dependabot commits are exempt.
+  dco:
+    name: DCO sign-off (pull requests)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Every non-merge commit has a Signed-off-by line
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          bad=0
+          for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            if git show -s --format=%ae "$c" | grep -Eq 'dependabot\[bot\]@users\.noreply\.github\.com$'; then
+              continue
+            fi
+            if ! git show -s --format=%B "$c" | grep -Eq '^Signed-off-by: .+ <.+@.+>$'; then
+              echo "::error::commit $c has no Signed-off-by line (use: git commit -s)"
+              bad=1
+            fi
+          done
+          exit "$bad"
+
+  # -- Protocol buffers: every contract compiles --------------------------------------------------------
+  # There is no buf configuration yet, so this is a compile and a header check; a breaking-change check
+  # against the last release tag needs `buf` (TODO(owner): pin a buf release by sha256 and add it).
+  proto:
+    name: Proto contracts (protoc compile + header check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Install protoc
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Compile every contract and check the headers
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          protoc --version
+          protoc -I proto --descriptor_set_out=/dev/null proto/vezha/v1/*.proto
+          for f in proto/vezha/v1/*.proto; do
+            grep -q '^syntax = "proto3";' "$f" || { echo "$f: not proto3"; exit 1; }
+            grep -q '^package vezha.v1;' "$f" || { echo "$f: package is not vezha.v1"; exit 1; }
+          done
+          echo "proto: $(ls proto/vezha/v1/*.proto | wc -l) contracts compile"

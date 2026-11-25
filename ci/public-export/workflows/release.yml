@@ -1,0 +1,335 @@
+# Release workflow of the public client repository: builds the agent for every platform from a
+# v<MAJOR>.<MINOR>.<PATCH> tag and uploads a DRAFT GitHub release. Maintained as a draft in the project's
+# export tooling (ci/public-export/workflows/release.yml, NOT active there) and copied to
+# .github/workflows/release.yml of the public tree by the export; checked offline by
+# scripts/public-export/check-workflows.sh.
+#
+# What it does NOT do, on purpose:
+#   * it never signs. The update signing key is offline (the owner signs manifest.json on a machine that
+#     holds it and uploads manifest.json.sig to the draft); no signing key lives in GitHub. The job
+#     `sign-placeholder` below is switched off and exists only to show the one acceptable shape if the
+#     owner ever decides otherwise: the key only from a protected environment secret, never on a branch;
+#   * it never publishes: the release stays a draft until the owner has uploaded the signature;
+#   * it holds no registry credential and no deploy secret, and has no `workflow_dispatch`: a release is
+#     a tag, and tags are protected (owner setting) so that only maintainers can push `v*`.
+#
+# Tag guard: the trigger glob `v*.*.*` is loose (it also matches `v1.2.3-x;y`), so the first job
+# `check-tag` insists on a numeric vMAJOR.MINOR.PATCH name and on a tag that points into main. Every other
+# job needs it. Only the last job, `publish`, has `contents: write`, and it sits behind the protected
+# environment `release` (owner setting: required reviewer).
+#
+# Asset names are exactly what the backend's fetch step expects, do not rename them:
+#   vezha-agent-linux-musl-x86_64   vezha-agent-macos-x86_64   vezha-agent-macos-aarch64
+#   vezha-agent-windows-x86_64.exe  SHA256SUMS  manifest.json  sbom.cdx.json  THIRD_PARTY_NOTICES.txt
+# Open owner steps are marked TODO(owner).
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # -- Guard: a real version tag, on main ----------------------------------------------------------------
+  check-tag:
+    name: Verify the tag name and that it is on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag is vMAJOR.MINOR.PATCH and points into main
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag name is not vMAJOR.MINOR.PATCH (numeric); refusing to release it"
+            exit 1
+          fi
+          tag_commit=$(git rev-list -n 1 "refs/tags/$GITHUB_REF_NAME")
+          if ! git merge-base --is-ancestor "$tag_commit" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME is not on main; aborting the release"
+            exit 1
+          fi
+
+  # -- Linux musl x86_64 (Docker, cargo-chef) ----------------------------------------------------------
+  # TODO(owner): add linux aarch64 (the Dockerfile supports --platform linux/arm64) when a consumer needs it.
+  build-linux:
+    name: Agent linux-musl-x86_64
+    needs: [check-tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
+
+      # The cache is only read here: the pull-request job of ci.yml writes it (mode=min).
+      - name: Build agent binary
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
+        with:
+          context: .
+          file: docker/Dockerfile.agent-linux
+          platforms: linux/amd64
+          target: output
+          outputs: type=local,dest=./out
+          cache-from: type=gha,scope=agent-linux-amd64
+
+      - name: Name and check the asset
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          mv out/vezha-agent vezha-agent-linux-musl-x86_64
+          chmod +x vezha-agent-linux-musl-x86_64
+          ls -lh vezha-agent-linux-musl-x86_64
+          file vezha-agent-linux-musl-x86_64
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: vezha-agent-linux-musl-x86_64
+          path: vezha-agent-linux-musl-x86_64
+          if-no-files-found: error
+          retention-days: 14
+
+  # -- Windows x86_64 and macOS x86_64 + aarch64 (native toolchain, cross-compiled on macos-15) ---------
+  # No self-extracting packer: the binaries are shipped as built (a packer trips antivirus heuristics on
+  # Windows and the original pin of it was not public).
+  build-native:
+    name: Agent ${{ matrix.asset }}
+    needs: [check-tag]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: vezha-agent.exe
+            asset: vezha-agent-windows-x86_64.exe
+          - runner: macos-15
+            target: x86_64-apple-darwin
+            bin: vezha-agent
+            asset: vezha-agent-macos-x86_64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            bin: vezha-agent
+            asset: vezha-agent-macos-aarch64
+    env:
+      TARGET: ${{ matrix.target }}
+      BIN: ${{ matrix.bin }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+          targets: ${{ matrix.target }}
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
+        with:
+          repo-token: ${{ github.token }}
+
+      - name: Build agent
+        shell: bash
+        working-directory: agent
+        timeout-minutes: 45
+        run: cargo build --locked --release --features enigo --target "$TARGET"
+
+      - name: Name the asset
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cp "agent/target/$TARGET/release/$BIN" "$ASSET"
+          chmod +x "$ASSET"
+          ls -lh "$ASSET"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 14
+
+  # -- Checksums, manifest, SBOM and notices ----------------------------------------------------------------
+  assemble:
+    name: Checksums, manifest, SBOM, notices
+    needs: [build-linux, build-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_CYCLONEDX_VERSION: "0.5.7"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Download the four agent binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 (v4), 2025-04-24
+        with:
+          path: bundle
+          pattern: vezha-agent-*
+          merge-multiple: true
+
+      - name: SHA256SUMS and the unsigned manifest
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd bundle
+          test "$(ls vezha-agent-* | wc -l)" = 4 || { echo "::error::expected 4 agent binaries"; ls -l; exit 1; }
+          sha256sum vezha-agent-* > SHA256SUMS
+          cat SHA256SUMS
+          # TODO(owner): replace this provisional manifest by the one the update-signing tool (tools/vezha-sign)
+          # defines: the signed message covers version, os, arch, sha256 AS SERVED, not_after and key id,
+          # and the owner signs it offline. The workflow only lists what was built.
+          python3 - "$GITHUB_REF_NAME" <<'PY'
+          import json, re, sys
+          tag = sys.argv[1]
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag), tag
+          osarch = {
+              "vezha-agent-linux-musl-x86_64": ("linux", "x86_64"),
+              "vezha-agent-macos-x86_64": ("macos", "x86_64"),
+              "vezha-agent-macos-aarch64": ("macos", "aarch64"),
+              "vezha-agent-windows-x86_64.exe": ("windows", "x86_64"),
+          }
+          entries = []
+          for line in open("SHA256SUMS"):
+              digest, name = line.split()
+              name = name.lstrip("*")
+              os_, arch = osarch[name]
+              entries.append({"file": name, "os": os_, "arch": arch, "sha256": digest})
+          json.dump({"schema": 0, "version": tag[1:], "signature": None, "assets": entries}, open("manifest.json", "w"), indent=2)
+          PY
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      # Licence report and notices from the lockfile (all targets, all features); the policy check fails
+      # the release on a denied licence. TODO(owner): replace THIRD_PARTY_NOTICES.txt (the report) by the
+      # full licence texts once cargo-about is configured.
+      - name: Licence policy check and notices
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bash scripts/public-export/licences.sh --out-dir "$RUNNER_TEMP/licences"
+          cp "$RUNNER_TEMP/licences/licence-report.txt" bundle/THIRD_PARTY_NOTICES.txt
+          cp "$RUNNER_TEMP/licences/licences.tsv" bundle/licences.tsv
+
+      # CycloneDX SBOM of the agent. TODO(owner): the version and the flags were not run from here (no
+      # network in the authoring environment): confirm them on the first run.
+      - name: SBOM (CycloneDX)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          cargo install cargo-cyclonedx --locked --version "=${CARGO_CYCLONEDX_VERSION}"
+          cd agent
+          cargo cyclonedx --format json --all-features --override-filename sbom
+          cp sbom.json ../bundle/sbom.cdx.json
+
+      # TODO(owner): provenance attestation. Pin the current release of the attestation action by commit
+      # SHA (scripts/ci/verify-action-pins.sh checks a pin against upstream) and run it over bundle/*
+      # in the `publish` job, which then also needs `id-token: write` and `attestations: write`.
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: release-bundle
+          path: bundle
+          if-no-files-found: error
+          retention-days: 30
+
+  # -- Signature: PLACEHOLDER, switched off, NOT the design ---------------------------------------------
+  # The update signing key is offline (see the header). If the owner ever decides to sign in CI, this is the
+  # only acceptable place: a job behind a protected environment (`release-signing`, required reviewer,
+  # restricted to the tags `v*`), the key only from that environment's secret, passed through `env:` and
+  # never echoed, no `contents: write`, and the signature file added to the bundle for `publish`.
+  sign-placeholder:
+    name: Ed25519 signature (placeholder, OFF)
+    if: ${{ false }}
+    needs: [assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing
+    steps:
+      - name: Sign manifest.json (not implemented)
+        timeout-minutes: 2
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          echo "placeholder: signing happens offline today; the key is never available to a build job"
+          test -n "$UPDATE_SIGNING_KEY" || true
+
+  # -- Draft release ------------------------------------------------------------------------------------------
+  # The only job with a write permission. The release is a DRAFT: the owner signs manifest.json offline,
+  # uploads manifest.json.sig, and publishes by hand.
+  publish:
+    name: Create the draft release
+    needs: [assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download the bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 (v4), 2025-04-24
+        with:
+          name: release-bundle
+          path: bundle
+
+      - name: List the release assets
+        timeout-minutes: 2
+        run: ls -lh bundle
+
+      - name: Create the draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2 (v2), 2026-04-12
+        with:
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            bundle/vezha-agent-linux-musl-x86_64
+            bundle/vezha-agent-macos-x86_64
+            bundle/vezha-agent-macos-aarch64
+            bundle/vezha-agent-windows-x86_64.exe
+            bundle/SHA256SUMS
+            bundle/manifest.json
+            bundle/sbom.cdx.json
+            bundle/THIRD_PARTY_NOTICES.txt
+            bundle/licences.tsv

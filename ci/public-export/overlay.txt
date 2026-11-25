@@ -1,0 +1,16 @@
+# Overlay map of scripts/public-export/export.sh (public client repository).
+#
+# One entry per line:  SOURCE  DESTINATION
+# SOURCE is a committed file of the private repository (never exported under its own name: the allow-list does
+# not list ci/public-export/), DESTINATION is where it lands in the public tree. These are the files that exist
+# only there: the workflows (DRAFTS here, nothing under .github/workflows of the private repository changes),
+# the code owners, the dependency-update policy, the security policy and the contribution rules.
+# A destination that the allow-list already exports is an error (nothing is overwritten); a source that is not
+# tracked at the exported revision is skipped with a warning. The exported .github/workflows is checked by
+# scripts/public-export/check-workflows.sh as the last step of the export.
+ci/public-export/workflows/ci.yml            .github/workflows/ci.yml
+ci/public-export/workflows/release.yml       .github/workflows/release.yml
+ci/public-export/repo-files/CODEOWNERS       .github/CODEOWNERS
+ci/public-export/repo-files/dependabot.yml   .github/dependabot.yml
+ci/public-export/repo-files/SECURITY.md      SECURITY.md
+ci/public-export/repo-files/CONTRIBUTING.md  CONTRIBUTING.md
