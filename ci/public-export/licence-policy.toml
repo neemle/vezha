@@ -1,4 +1,4 @@
-# Third-party licence policy of the public client repository (VEZHA-58, slice S2).
+# Third-party licence policy of the public client repository (public export, licence tooling).
 #
 # Read by scripts/public-export/licence_report.py (through scripts/public-export/licences.sh), which
 # evaluates the SPDX `license` expression of every crate in the dependency graph of agent/Cargo.lock:
@@ -54,7 +54,7 @@ unknown = "deny"
 # `reason` is mandatory. `version` pins the entry: a new version is reviewed again (the entry then
 # reports as stale and the crate falls back to the general policy).
 
-# --- F-06 of the VEZHA-58 audit ---------------------------------------------------------------------
+# --- crates that need a named review (notices, copyleft, data licences) ---------------------------
 
 [[exceptions]]
 crate = "option-ext"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Third-party licence report, policy check and NOTICE skeleton for the agent (VEZHA-58, slice S2).
+# Third-party licence report, policy check and NOTICE skeleton for the agent (public export, licence tooling).
 #
 #   licences.sh [options]
 #

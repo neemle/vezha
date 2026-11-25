@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-test of the licence tooling (VEZHA-58, slice S2): feeds canned `cargo metadata` documents
+# Self-test of the licence tooling (public export, licence tooling): feeds canned `cargo metadata` documents
 # with planted licence problems to licence_report.py under the REAL policy
 # (ci/public-export/licence-policy.toml) and checks every verdict and exit code. No cargo, no
 # network, no registry.

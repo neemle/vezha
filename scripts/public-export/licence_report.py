@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Third-party licence report, policy check and NOTICE skeleton (VEZHA-58, slice S2).
+"""Third-party licence report, policy check and NOTICE skeleton (public export, licence tooling).
 
 Reads the JSON of `cargo metadata --format-version 1` and the policy
 ci/public-export/licence-policy.toml, and prints, per third-party crate, the licence expression and a
