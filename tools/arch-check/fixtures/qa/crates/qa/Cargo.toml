@@ -1,0 +1,11 @@
+[package]
+name = "qa"
+version = "0.0.0"
+edition = "2024"
+
+# QA fixture, never built. Planted: a forbidden crate in a target-specific table and behind a rename.
+[dependencies]
+db = { package = "sqlx", version = "0.8" }
+
+[target.'cfg(unix)'.dependencies]
+redis = "0.27"
