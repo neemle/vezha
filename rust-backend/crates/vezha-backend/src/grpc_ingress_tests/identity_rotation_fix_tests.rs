@@ -180,6 +180,63 @@ async fn a_pending_secret_replaced_between_the_proof_and_the_promotion_is_not_pr
     );
 }
 
+/// Final integration (a survivor of the mutation sample, B05: the promote statement without its
+/// `pending_identity_expires_at > now()` guard). A pending secret that EXPIRES between the proof
+/// (checked against a live one) and the promotion is not promoted, by an acknowledgement or by a
+/// Hello: the old secret stays the current one and no `AgentIdentityPromote` row is written.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_pending_secret_that_expires_between_the_proof_and_the_promotion_is_not_promoted() {
+    let rig = rig().await;
+    let server = rig.server();
+    let p1 = rig.renew(SECRET_HEX).await.identity_secret_hex;
+    let expire = format!(
+        "UPDATE servers SET pending_identity_expires_at = now() - interval '1 second' \
+         WHERE id = '{server}'"
+    );
+
+    // by an acknowledgement
+    let gate = rotation::race_hook::arm(server, rotation::race_hook::BEFORE_PROMOTE);
+    let result = with_change_at_the_gate(
+        &rig.world,
+        gate,
+        expire.clone(),
+        rig.client.acknowledge_identity_rotation(ack(server, &p1)),
+    )
+    .await;
+    let status = result.expect_err("the pending secret expired before it was promoted");
+    assert_eq!(status_text(&status), REFUSAL);
+    let (current, _, _) = secrets(&rig.world, server).await;
+    assert_eq!(current, SECRET_HEX, "nothing was promoted");
+    assert!(
+        !actions(&rotation_rows(&rig.world, server).await).contains(&"AgentIdentityPromote"),
+        "no promotion row"
+    );
+
+    // by a Hello signed with the pending secret (the same statement, the other caller)
+    rig.world
+        .exec(&format!(
+            "UPDATE servers SET pending_identity_secret = decode('{p1}', 'hex'), \
+                                pending_identity_expires_at = now() + interval '1 hour' \
+             WHERE id = '{server}'"
+        ))
+        .await;
+    let gate = rotation::race_hook::arm(server, rotation::race_hook::BEFORE_PROMOTE);
+    let admitted = with_change_at_the_gate(
+        &rig.world,
+        gate,
+        expire,
+        hello_admitted(&rig.world, &rig.ingress, server, &p1),
+    )
+    .await;
+    assert!(
+        !admitted,
+        "a Hello proven with a pending secret that expired meanwhile is refused"
+    );
+    let (current, _, _) = secrets(&rig.world, server).await;
+    assert_eq!(current, SECRET_HEX, "still nothing promoted");
+}
+
 /// F2, the statement itself: the promote statement promotes only the pending secret it is given.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]

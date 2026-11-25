@@ -17043,3 +17043,119 @@ it passes), and n1 makes its agent test red. A run of the 14 DB tests against th
 Backend `grpc_ingress_tests/identity_rotation_qa2_tests.rs`: 14 DB tests and 1 plain source pin (the DB ones: the 8 survivor killers, the enumeration matrix, the 36-cell proof matrix, the random interleavings, the no-secret scan and the two
 measurements, which assert only the deterministic part; `QA2_SAMPLES` is 200 by default and was 10 000 for the numbers above). Agent `agent/src/grpc/renewal/qa2_tests.rs`: 7 tests. No test asserts equality or a delta on a process-global counter
 (only lower bounds over 24 operations).
+
+## VEZHA-178 / VEZHA-181 final integration
+
+Branch `run5-identity-final`: `git switch -c run5-identity-final run5-identity-fix2` (509c18c9, the second TL fix batch, itself cut from
+`run5-identity-int` aed52bed), then `git merge --no-ff run5-identity-qa2` (e517afd2, the independent QA round 2, also cut from aed52bed).
+Nothing of this work stream is pushed; main is `refactor/backend-hexagonal` e7558ba5. Everything below was built and run in the Docker image
+`vezha165-live:1` (Rust 1.100.0), ONE target directory `/target/r5final` (sub-directories `be`, `ag`, and one per mutation stream), a disposable
+Postgres `pg.lite` with `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, `PROTOC_INCLUDE` set to the vendored protobuf
+include directory of the cargo registry (as in "Gates of the integration tip" above).
+
+### Merge conflicts and their resolution
+
+* `rust-backend/TESTING.md`: both sides kept (the TL re-review section of fix2, then the QA round 2 section), markers removed before the merge commit.
+* `ci/baselines/test-floor.txt`: both sides had changed the three numbers; neither was kept. The floors are the measured counts of the merged tree
+  (below), set by hand before the gates, `FLOOR_SLACK=0`.
+* No source file conflicted. `agent/src/grpc/renewal.rs` auto-merged (fix2's functions, QA2's `mod qa2_tests;` line).
+
+### Compile and test fixes
+
+The merged tree did not compile for the agent test target: three QA2 tests used what fix2 removed or changed.
+
+| file | what | why |
+|---|---|---|
+| `agent/src/grpc/renewal/qa2_tests.rs` | the three tests that touched `AckOutcome::Discarded`, `PendingIdentity::usable_at` and `with_pending_fallback(dir, now, ..)` rewritten (see "Flipped tests"); two tests added | `Discarded` is `Expired`, `usable_at` is removed, `with_pending_fallback` takes no clock |
+| `rust-backend/.../grpc_ingress_tests/identity_rotation_qa2_tests.rs`, `answer_of` | the HTTP `date` header is left out of the compared metadata | FLAKE: `every_refusal_for_a_caller_that_knows_only_a_server_id_is_one_answer_down_to_the_metadata` failed 2 of 12 runs beside 24 busy loops because two refusals straddled a second boundary (`date=...:57 GMT` against `...:58 GMT`). The transport's wall clock is not part of the status; every other metadata entry (code, message, details, content-type...) is still compared byte for byte |
+
+The backend compiled without a change. No production code was changed by this integration. Not touched: `stack/`, the proto.
+
+### Flipped tests (name, before, after, why)
+
+QA2 pinned behaviour that fix2 changed. Each keeps its intent; none was weakened and none is `#[ignore]`d (the DB ones are `#[ignore]`d for the
+Postgres, as all of that tier).
+
+| test | before | after | why |
+|---|---|---|---|
+| agent `pinned_defect_an_acknowledgement_applied_with_its_answer_lost_and_a_day_offline_locks_the_agent_out` (QA2 F1), now `an_acknowledgement_applied_with_its_answer_lost_and_a_day_offline_no_longer_locks_the_agent_out` | a day and 11 minutes later `acknowledge_pending` returned `AckOutcome::Discarded` with no call, `identity.pending` was gone and the Hello signed with the retired S1 was the only attempt, refused for ever | `acknowledge_pending` returns `AckOutcome::Expired` with no call and DELETES NOTHING (S2 still on disk); the Hello with S1 is refused (`IdentityRefused`), `with_pending_fallback` makes ONE more attempt signed with the pending S2 (exactly 2 attempts, the second `HelloSecret::Pending(S2)`), and `note_admitted_with_pending` makes S2 the current secret and removes the pending file | the F1 fix of fix2: the pending secret is kept at its expiry and offered once; "flips when fixed" |
+| NEW `an_admitted_current_hello_drops_an_expired_pending_secret_and_nothing_before_the_expiry` | (the other half of the F1 fix had no test in QA2) | `note_admitted_with_current` keeps the pending file inside the expiry and inside the 10 minute grace and drops it past both; `identity.secret` is never touched | the F1 fix: only an admitted CURRENT Hello after expiry plus grace deletes the pending secret |
+| agent `an_agent_clock_more_than_the_grace_ahead_forgets_a_pending_secret_the_server_still_accepts`, now `an_agent_clock_more_than_the_grace_ahead_skips_the_acknowledgement_but_keeps_the_pending_secret` | asserted `usable_at` (removed) and that an agent clock an hour ahead is `forgettable_at` (and would DROP the secret) | `forgettable_at` is false on the server's clock and true on the skewed one; `acknowledge_pending` at the skewed time returns `Expired` with no call and the pending secret is KEPT; inside the grace it is not even skipped | `usable_at` is gone; the consequence changed from "dropped" to "kept for the fallback" |
+| agent `the_expiry_arithmetic_holds_at_the_edges_of_the_clock` | `usable_at` assertions for the extremes and the exact second | the same edges asserted with `forgettable_at` only (far-past expiry forgettable, `i64::MAX` never, not forgettable at the expiry second, forgotten only past the grace, a clock that jumps back never forgets) | `usable_at` removed |
+| NEW `the_fallback_hello_is_made_with_a_pending_secret_that_expired_long_ago_on_the_real_clock` | (a surviving mutant, see below) | a pending file with an expiry in 2001 is still offered to a refused Hello, once | `with_pending_fallback` reads the real clock when a mutant makes it honour the expiry; the tests above use a fixed fake time and could not see that |
+| NEW DB `a_pending_secret_that_expires_between_the_proof_and_the_promotion_is_not_promoted` (in `identity_rotation_fix_tests.rs`) | (a surviving mutant, see below) | a pending secret that expires between the proof and the promotion is promoted neither by an acknowledgement nor by a Hello; the old secret stays current; no `AgentIdentityPromote` row | the `pending_identity_expires_at > now()` guard of `PROMOTE_SQL` had no test of its own |
+
+Agent QA2 tests that needed no change: the truncation test, the corrupt-file test, the upgrade-path test, the backoff test (they use
+`load_pending_identity_from`, `load_identity_secret_from`, `renew`, `Backoff`, `needs_renewal`, all unchanged). The agent test count of the QA2 module is
+now 9 (7 before, +2).
+
+**QA2 F3 is an ACCEPTED owner note and was NOT flipped:** the DB test `pinned_leak_a_refused_hello_does_one_more_mac_on_a_server_with_a_live_pending_secret`
+still pins `(2, 1)` MACs (a refused Hello on a server with a live pending secret does one more MAC); it flips to `(1, 1)` only if the owner decides
+to fix it. QA2 F6 (the wiring of the agent's Hello fallback in `stream.rs` untested) is closed by fix2's `handle_welcome` / `secret_for` /
+`connect_once` / `renewal_check` and their tests (killed mutants A21 to A25 below).
+
+### Gates of the final tree
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (backend), `fmt-gate.sh backend` | OK |
+| `fmt-gate.sh agent` (baseline) | OK: 1941 in 30 groups against the baseline 2017 in 30 (the new agent test file has 0 under `rustfmt --edition 2021`) |
+| `clippy-gate.sh backend` | OK: **147 in 23** groups (the base tree: 147 in 23; the committed baseline file says 171 in 26, the improvement is not refreshed, the owner's call) |
+| `clippy-gate.sh agent` | OK: **27 in 21** groups (the base tree: 27 in 21; the baseline file 28 in 22) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **1989 passed**, 0 failed, 1417 ignored, floor 1989 |
+| `backend-tests.sh db` (`FLOOR_SLACK=0`), the WHOLE tier once, `--test-threads 8` | **1417 passed**, 0 failed, floor 1417 (1402 on fix2 + the 14 DB tests of QA2 + the new expiry-race test) |
+| `agent-tests.sh` | **199 passed**, 0 failed, floor 199 (190 on fix2 + 7 of QA2 + 2 new) |
+| snapshot drift | `git status` / `git diff --stat -- '*.snap'` on the host: no `.snap` file changed (the script's own drift step cannot run `git` inside the container: the worktree's `.git` points to a Windows path, it prints `fatal: not a git repository` and fails, as in the integration run above) |
+
+The plain and DB numbers of the merged tree before the expiry-race test and the `answer_of` fix were 1989 and 1416 (both passed in full once);
+after the two test edits the formatter, the plain tier, the whole DB tier and the agent gates were run again (the numbers in the table).
+
+### Flake runs
+
+The identity DB tests, `--test-threads 8`, 12 times in a row beside 24 busy-loop processes (`sh -c 'while :; do :; done'`, 24 cores):
+filter `identity_rotation` (52 tests): 12 of 12 green. The wider filters `identity hello pending rotation` (105 tests): the first batch (before the
+`answer_of` fix) failed 2 of 12 on the `date` header above and nothing else; the second batch after the fix: 12 of 12 green. No test asserts equality
+or a delta on a process-global counter.
+
+### Planted failures and mutants against the final tree (43 mutants, 2 survivors, both killed after a test was added)
+
+The scripts of the earlier rounds (`r5id-mut.sh` P1..P14, `r5id-amut.sh` A1..A8, `mutate_backend2.py` / `mutate_agent2.py`) were written against the
+code before fix2 and the agent half of them no longer applies (the removed `usable_at`, the old `Err(status) if Unauthenticated` arm, the
+`mutant(..)` hooks; the first sed pattern of the backend script, P1, did not match the final code either). So the mutants of the same
+kinds were re-written against the final code as exact-text replacements applied to a SOURCE COPY (never the worktree), each followed by the
+whole agent suite (`cargo test --locked`) or by the `--ignored` backend tests of its subject. KILLED = a test went red.
+
+Backend (18; 3 parallel streams, 3 target sub-directories): B01 no replay memory of a verified proof, B02 an unknown or legacy server needs no proof, B03 a retried
+renewal gets a new pending secret, B04 the stage without its compare-and-set, B05 the promote statement ignores the expiry, B06 the promote without its
+compare-and-set, B07 the purpose labels are not reserved, B08 the pending secret in the audit metadata, B09 the owner gate skipped, B10 a refused
+proof not counted against the peer, B11 an acknowledgement never promotes, B12 a pending secret lives 25 hours, B13 the replay layer fails open, B14 a Hello
+signed with the pending secret is refused instead of promoting, B15 that Hello is admitted without promoting, B16 a Hello under a purpose label accepted
+with the pending secret, B17 an enrolment keeps the pending rotation, B18 a throttled peer gets another code. **17 killed** at once (the first red test of
+each: `a_replayed_proof_is_refused_for_a_renewal_and_for_an_acknowledgement`, `every_refusal_...`, `a_lost_renewal_answer_promotes_nothing_...`,
+`a_proof_verified_against_a_secret_that_changed_...`, `a_pending_secret_replaced_between_...`, `a_hello_whose_session_id_is_a_purpose_label_...`,
+`no_secret_proof_or_nonce_...`, `an_owner_that_may_not_run_agents_...`, `a_peer_that_keeps_sending_bad_proofs_...`, `an_acknowledged_rotation_retires_...`,
+`a_pending_secret_lives_24_hours_...`, `a_failing_shared_replay_layer_...`, `the_first_hello_signed_with_the_pending_secret_promotes_it_...`,
+`a_hello_under_a_purpose_label_signed_with_the_pending_secret_...`, `the_old_request_shape_...`). **1 survivor, B05**: nothing tested the expiry
+guard of the promote statement itself (the proof's own check already excludes an expired pending secret, so only a race between the proof and the promotion
+reaches it): the new DB test `a_pending_secret_that_expires_between_the_proof_and_the_promotion_is_not_promoted` kills it (verified: green on the real
+tree, red under B05).
+
+Agent (25): A01 an invented bootstrap token, A02 promote before the answer, A03 an expired pending secret deleted at the acknowledgement, A04 delete on
+`Unauthenticated`, A05 no fallback with an expired pending secret, A06 the fallback on any error, A07 an admitted current Hello drops an unexpired pending
+secret, A08 it never drops, A09 an admission with the pending secret never promotes, A10 no backoff, A11 an acknowledgement failure not paced, A12 an
+acknowledgement failure stops the renewal check, A13 it fails the renewal, A14 the acknowledgement never promotes, A15 an answer without `promoted`
+promotes, A16 the acknowledgement label is the renewal label, A17 no grace for the clocks, A18 a non-atomic write, A19 a promotion leaves the pending
+file, A20 a 3 day renewal window, A21 an `InvalidCert` rejection not marked as an identity refusal, A22 an admission under the pending secret treated as a
+current one, A23 the fallback signed with the current secret, A24 the enrolment proof under the Hello prefix, A25 `connect_once` without the fallback.
+**24 killed** (among others: A21 to A25 by fix2's welcome / wiring tests, A03, A07 to A09 and A19 by the flipped F1 tests too). **1 survivor, A05**: the fallback filtered by
+the agent's REAL clock survived because every F1 test uses a fixed fake time; the new test
+`the_fallback_hello_is_made_with_a_pending_secret_that_expired_long_ago_on_the_real_clock` kills it (re-run: red).
+
+### Not verified, owner notes
+
+* A live run of the agent against a real ingress, and the Windows / macOS builds of the agent (Linux only here, as in the earlier rounds).
+* QA2 F3 (one extra MAC on a refused Hello when a live pending secret exists): accepted, pinned, see above. QA2 F2 (no length check of the secret
+  files) and F4 (the per-peer limit against a fleet of failing agents behind one address) are unchanged findings of the QA2 section.
+* The clippy and agent rustfmt baselines were not refreshed (the improvement is tolerated, the owner's call).
+* Cleanup: the containers (`r5final-work`, `r5final-pg`) were stopped and removed and `/target/r5final` was `cargo clean`ed; the source copies of the mutation
+  streams lived in the work container only.

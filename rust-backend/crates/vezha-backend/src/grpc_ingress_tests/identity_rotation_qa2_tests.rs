@@ -380,10 +380,17 @@ async fn the_sweep_skips_a_server_whose_cluster_is_being_deleted_and_never_waits
 // exploratory: enumeration and takeover with nothing but a server id
 // ---------------------------------------------------------------------------------------------
 
+/// The answer of a refusal as one string. The HTTP `date` header is left out: it is the transport's
+/// wall clock to the second (not part of the status), so two refusals that straddle a second
+/// boundary would differ for no reason of the server's logic (a flake found by the final
+/// integration's 12 runs beside 24 busy loops); every other metadata entry is compared.
 fn answer_of(status: &tonic::Status) -> String {
     let mut metadata: Vec<String> = status
         .metadata()
         .iter()
+        .filter(|entry| {
+            !matches!(entry, tonic::metadata::KeyAndValueRef::Ascii(k, _) if k.as_str() == "date")
+        })
         .map(|entry| match entry {
             tonic::metadata::KeyAndValueRef::Ascii(k, v) => {
                 format!("{}={}", k.as_str(), v.to_str().unwrap_or("?"))
