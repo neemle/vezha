@@ -17854,14 +17854,14 @@ Task: decide whether `tests/e2e` (Playwright, 5 device viewports, `mock-agent` f
 
 ### Decision
 
-**Wire it, as a `workflow_dispatch` plus weekly `schedule` job, NOT as a per-push or per-PR job; the workflow itself is NOT committed.** The draft is at the end of this section as text. The reasons, from the numbers:
+**Decision: wire as a weekly scheduled + `workflow_dispatch` job (recommended), NOT as a per-push or per-PR job. It is NOT wired by this item: no workflow file is committed.** The draft workflow at the end of this section is text only and unverified. Criterion 2 (a green run in CI) is not met. A follow-up is needed: commit the workflow via a pull request that carries a temporary `pull_request: paths: ['.github/workflows/e2e.yml']` trigger (a cron schedule and `workflow_dispatch` only work for a file on the default branch), get one green cold run on GitHub, then remove the PR trigger and add the cron. The follow-up is listed under "Owner decisions" below; no tracker ticket was created (standing user rule). The reasons for the recommendation, from the numbers:
 
-- The run itself is cheap and stable once the suite is correct: 12 tests run (3 more are skipped by design: the phone-only overflow check on `desktop-1920`, `laptop-1440` and `tablet-ipad`), 3.7 to 7.7 s, and 0 failures, 0 flaky, 0 retries in 20 consecutive full runs of the corrected suite (300 test slots: 240 pass, 60 skipped by design; 10 runs against the host-built binary, 10 against the image that `Dockerfile.services` builds).
+- The run itself is cheap and stable once the suite is correct: 12 tests run (3 more are skipped by design: the phone-only overflow check on `desktop-1920`, `laptop-1440` and `tablet-ipad`), 3.7 to 7.7 s, and, **for the spec as it was BEFORE the 204 overflow stabilisation**, 0 failures, 0 flaky, 0 retries in 20 consecutive full runs (300 test slots: 240 pass, 60 skipped by design; 10 runs against the host-built binary, 10 against the image that `Dockerfile.services` builds). That claim does not carry over to the final spec: the QA-fix batch saw 2 of about 10 README-mode runs of that earlier spec red (the overflow test on `phone-pixel5`). The FINAL spec has 25 + 3 README-mode runs and one `CI=1` run, all green, none on the `Dockerfile.services` image. **5 consecutive `CI=1` runs of the final spec have NOT been run**, so the ticket's "at least 5 consecutive full runs" is not met for the final spec in CI mode.
 - It is cheap in money: the job is dominated by getting a stack up (the Rust build, image pulls, browsers), not by the tests. **The weekly run is a COLD run, 15 to 20 minutes** on a 2-vCPU `ubuntu-latest` runner, because the only Docker layer cache of the services image (`scope=services`) is written by the pull-request `build` job of `ci.yml` and a run on the default branch cannot restore a cache scoped to a pull-request ref (the 8 to 10 minute "cached" figure applies only if the job writes its own cache, and a weekly cron sits on the 7-day eviction edge, so do not plan on it). At the current GitHub price of 0.006 USD per minute (Linux, 2 cores): **0.09 to 0.12 USD per run cold (0.048 to 0.060 cached), about 0.39 to 0.52 USD a month for the weekly schedule** (section "Cost").
 - It is NOT worth a per-PR gate today: the only spec covers the unauthenticated SPA shell (the login redirect and a horizontal-overflow check on phones). The realm has no user, no spec logs in, no spec uses the `mock-agent`, and nothing seeds a cluster or an OTP. A per-PR job would spend most of its minutes starting Keycloak and a browser to learn what the Angular unit tests and the backend tests already tell.
 - It is worth a scheduled run because it is the only thing that exercises the built SPA against a real Keycloak and the real `business-api` in a browser, and because it had silently rotted: **as committed, 8 of its 12 tests failed in every one of 10 runs** (below), which nobody noticed because no workflow ever ran it. A weekly run is what would have caught that.
 
-Acceptance: criterion 1 (decision with measured startup and flakiness evidence) is met. Criterion 3 for the manual path (instructions verified to work, reasons recorded) is met: `tests/e2e/README.md` is corrected and was followed in Docker. **Criterion 2 (the job runs green in CI) is NOT met and cannot be met here**: a workflow file can only be verified on GitHub, so none is committed; the first dispatch run on GitHub is the verification, and until it is green this decision is "wire, unverified".
+Acceptance: criterion 1 (decision with measured startup and flakiness evidence; the flakiness evidence for the final spec is limited as stated above) is met. Criterion 3 for the manual path (instructions verified to work, reasons recorded) is met: `tests/e2e/README.md` is corrected and was followed in Docker (option B only; option A was last run under the earlier procedure). **Criterion 2 (the job runs green in CI) is NOT met and cannot be met here**: nothing is wired, a workflow file can only be verified on GitHub, and none is committed. The honest record is "NOT wired by this item"; the first green run on GitHub, through the follow-up above, is the verification.
 
 ### What was wrong with the documented path (fixed in `tests/e2e/README.md` and the spec)
 
@@ -17905,9 +17905,9 @@ Host: 24 CPUs, 32 GB. A hosted `ubuntu-latest` runner has 2 vCPU / 7 GB (private
 
 ### Flakiness evidence (per test, per run)
 
-Fifteen slots (3 tests x 5 projects); the "phone only" test is skipped (`s`) on the three non-phone projects by design. `P` pass, `F` fail, `(r1)` one retry used. Runs 1 to 5 left to right; the same table held for README mode and for `CI=1`.
+**Spec version: both tables below are from the spec BEFORE the 204 overflow stabilisation (the "corrected" spec of the dev batch). The final spec is not in them**: it has 25 + 3 README-mode runs and one `CI=1` run, all green (QA-fix batch, below), and no 5 consecutive `CI=1` runs. Fifteen slots (3 tests x 5 projects); the "phone only" test is skipped (`s`) on the three non-phone projects by design. `P` pass, `F` fail, `(r1)` one retry used. Runs 1 to 5 left to right; the same table held for README mode and for `CI=1`.
 
-Corrected spec (20 full runs, 300 test slots: 240 pass, 60 skipped, 0 failed, 0 flaky, 0 retries; the table is the same in all 20, 5 runs shown):
+Corrected spec, before the 204 overflow change (20 full runs, 300 test slots: 240 pass, 60 skipped, 0 failed, 0 flaky, 0 retries; the table is the same in all 20, 5 runs shown):
 
 | Project | login page fits without horizontal scroll | login page renders, no JS console errors | unauthenticated nav redirects |
 |---|---|---|---|
@@ -17927,13 +17927,15 @@ As committed (10 full runs: 80 failures, all deterministic, 0 flaky; in `CI=1` m
 | phone-iphone13 | P P P P P | P P P P P | F F F F F |
 | phone-pixel5 | P P P P P | F F F F F | F F F F F |
 
-What the sample cannot say: 10 runs on one warm, unloaded stack on a fast host say nothing about a 2-vCPU runner under load (the 10 s `toHaveURL` and 60 s test timeouts have 10x and more headroom here), and the three WebKit passes of the console test in the committed state show that the assertion's outcome depends on navigation timing, which is exactly the sort of thing a slower runner changes.
+What the sample cannot say: the same host and spec went red 2 times in about 10 README-mode runs before the 204 change (12 workers; the flake rate depends on host load), so "0 flaky in 20" was a property of that sample, not of the spec, and the 25 + 3 green runs of the final spec are all README-mode on one warm host. 10 runs on one warm, unloaded stack on a fast host say nothing about a 2-vCPU runner under load (the 10 s `toHaveURL` and 60 s test timeouts have 10x and more headroom here), and the three WebKit passes of the console test in the committed state show that the assertion's outcome depends on navigation timing, which is exactly the sort of thing a slower runner changes.
 
 ### Cost on hosted runners (estimates, not measurements)
 
 Price: **0.006 USD per minute** for a 2-core Linux x64 runner in a private repository (GitHub "Actions runner pricing", read by the QA on 2026-11-25; the first version of this section assumed 0.008, a stale figure; public repositories are not charged for standard runners; check the current price list). The job time is extrapolated from the measurements above, not run on GitHub.
 
-**Warm versus cold.** "Warm" below means the services image layers are restored from a Docker layer cache. The weekly `schedule` run is on the default branch, and the only cache of that image under `scope=services` is written by the `build` job of `ci.yml`, which runs on pull requests only; GitHub scopes the cache of a pull-request run to its own ref, so a default-branch run cannot restore it, and `release.yml` never uses that scope. The draft below therefore has its own scope (`services-e2e`) with `cache-to`, but a cache that is not read for 7 days is evicted and a weekly cron sits exactly on that edge, and a change under `rust-backend/` rebuilds all the Rust anyway (the `--mount=type=cache` contents are not exported). **Plan on the cold column, 15 to 20 minutes, for every weekly run.**
+**Warm versus cold.** "Warm" below means the services image layers are restored from a Docker layer cache. The weekly `schedule` run is on the default branch, and the only cache of that image under `scope=services` is written by the `build` job of `ci.yml`, which runs on pull requests only; GitHub scopes the cache of a pull-request run to its own ref, so a default-branch run cannot restore it, and `release.yml` never uses that scope. The draft below therefore has its own scope (`services-e2e`) with `cache-to` at `mode=min` (not `mode=max`: a cold weekly job writing all layers would take gigabytes out of the 10 GB repository cache and could evict the `services`, `agent` and `production` caches of `ci.yml`, slowing the pull-request builds), but a cache that is not read for 7 days is evicted and a weekly cron sits exactly on that edge, and a change under `rust-backend/` rebuilds all the Rust anyway (the `--mount=type=cache` contents are not exported). **Plan on the cold column, 15 to 20 minutes, for every weekly run.** The draft's job timeout is 30 minutes (one number, in this text and in the YAML).
+
+Cost note: the included minutes of a private-repository plan would likely make the weekly run free (about 65 to 86 minutes a month), and public repositories are not charged for standard runners; the dollar figures in this section are the list price once the allowance is used up.
 
 | Part | Warm (only if the job restores its own cache) | Cold (the weekly run) |
 |---|---|---|
@@ -17949,16 +17951,29 @@ At 8 to 10 min cached and 15 to 20 min cold, at 0.006 USD per minute: **0.048 to
 ### What would change the decision
 
 - To per-PR (or pre-release gate): specs that log in and use the `mock-agent` (a realm user, a way to create the cluster and the OTP), so that the job tests something the unit tests cannot; and a warm job under about 10 minutes on GitHub.
-- To "not wired, manual only": the first four weekly runs on GitHub showing flakiness without a product change (any red run that is not a real regression), Keycloak not ready inside 90 s on a hosted runner, image pulls (Docker Hub, Quay, MCR) failing often enough to need retries (one pull failed here with a short read), or the cold build exceeding the 30-minute job limit.
+- To "not wired, manual only": the first four weekly runs on GitHub showing flakiness without a product change (any red run that is not a real regression), Keycloak not ready inside 90 s on a hosted runner, image pulls (Docker Hub, Quay, MCR) failing often enough to need retries (one pull failed here with a short read), or the cold build exceeding the 30-minute job limit (the `timeout-minutes` of the draft).
 - Cost does not change it at any plausible frequency; a switch to larger or macOS runners (not needed: WebKit runs on Linux) would.
 
 ### Caveats: what was not verified
 
-- **A workflow file can only be verified on GitHub.** Nothing below has run there; the draft was not even syntax-checked by Actions. The repository's own guards (`scripts/ci/verify-action-pins.sh`, `scripts/ci/check-ci-guards.sh`) were not run against it. The actions in the draft carry the pins (SHA plus the comment form) that `ci.yml` and `release.yml` already use; run `verify-action-pins.sh` and `check-ci-guards.sh` once the file exists. The Docker images in the draft (`redis:7-alpine`, `nats:2-alpine`, `keycloak:26.1`) are tags, not digests, unlike `neemle/pg.lite` in `start-postgres.sh`.
+- **A workflow file can only be verified on GitHub.** Nothing below has run there; the draft was not even syntax-checked by Actions. The repository's own guards (`scripts/ci/verify-action-pins.sh`, `scripts/ci/check-ci-guards.sh`) were not run against it. The actions in the draft carry the pins (SHA plus the comment form) that `ci.yml` and `release.yml` already use; run `verify-action-pins.sh` and `check-ci-guards.sh` once the file exists. The Docker images in the draft (`redis:7-alpine`, `nats:2-alpine`, `keycloak:26.1`) are tags, not digests, unlike `neemle/pg.lite` in `start-postgres.sh`: a weekly job on floating tags can go red without a repository change. **The digests must be filled at wiring time** (they are not recorded here and none is invented): for each image, `docker buildx imagetools inspect redis:7-alpine --format '{{.Manifest.Digest}}'` (or `docker pull <tag>` and then `docker inspect --format '{{index .RepoDigests 0}}' <tag>`), and put `<tag>@sha256:<digest>` into the three `*_IMAGE` variables of the draft.
+- **The draft's form differs from the measured form, so "12 pass + 3 skip" has never been observed in it.** The measured runs used the official Playwright image (browsers, fonts and libraries inside) in a shared network namespace; the draft installs Chromium and WebKit on the runner (`npx playwright install --with-deps chromium webkit`, different fonts and libraries) and uses host networking. A first red run there may come from that difference and not from a regression.
+- **Host networking exposes the unauthenticated services on the runner.** With `--network host`, Keycloak `start-dev` (with its throwaway admin), Redis and NATS (no authentication) listen on 0.0.0.0 of the runner. That is fine on an ephemeral GitHub-hosted VM and NOT fine on a self-hosted runner (`start-postgres.sh` itself notes reused self-hosted runners): there, bind them to 127.0.0.1 (`--http-host=127.0.0.1` for Keycloak, Redis and NATS bound to 127.0.0.1) or do not use host networking. The `KC_PASS` literal is not a secret (a throwaway value of a container that dies with the runner); the first spec that logs in must be reviewed before its traces and videos are uploaded as artifacts.
+- GitHub disables the scheduled workflows of a public repository after 60 days without repository activity (besides the notification limit recorded below).
 - The draft uses host networking on the runner; the stack that was measured used a shared network namespace (equivalent for `localhost`, not identical). The image built by `Dockerfile.services` was run (10 green runs), but with the shared namespace, not with `--network host`, and not on a GitHub runner. The draft's Postgres wait is the repository's `wait-for-tcp.sh --postgres` (TCP plus the protocol handshake), the form `ci.yml` runs, and is NOT the form that was run in Docker here (`nc -z` from a throwaway container: with `PG_NETWORK` nothing is published on the host). The QA showed the first draft's wait, a bare `/dev/tcp` connect, cannot fail while Docker's published-port proxy listens, which is why it was replaced.
 - A failing weekly run notifies only the user who last edited the cron line; nothing alerts the team.
+- The authorize-URL assertion (`IDP_OR_LOGIN` in `smoke.spec.ts`) is still unanchored: it accepts any URL containing `/protocol/openid-connect/auth`. It could be tightened to require the `vezha` realm and `code_challenge=` (the PKCE parameter). Not done; the test titles also still say "redirects /clusters to /auth/login".
 - Hosted-runner minutes and dollars are extrapolations from a 24-core Windows host with a slow network.
 - Not run: `docker-compose.yml`, the `mock-agent` against the ingress, any authenticated flow, Firefox, TimescaleDB-dependent behaviour, Windows or macOS runners.
+
+### Owner decisions (no ticket created: standing user rule)
+
+| # | Decision | What is needed |
+|---|---|---|
+| D1 | **Rule 701.1: approval of the changes to an existing test.** 701.1 forbids changing existing tests without explicit user approval; `tests/e2e/tests/smoke.spec.ts` was changed in three ways: (1) the URL assertions of `unauthenticated nav redirects` and the console-errors test accept either the SPA route or the Keycloak authorize URL (`IDP_OR_LOGIN`), because with a reachable Keycloak the old `toHaveURL(/\/auth\/login/)` was red on 8 of 12 slots in 10 of 10 runs; (2) `login page renders and has no JS console errors` now waits for Keycloak's sign-in form (`input[name="username"]`, `#kc-login`), so a blank page no longer passes (the blank-page mutation went from green to 12 red); (3) `login page fits without horizontal scroll` (phones) answers Keycloak's authorize request with a `204` (`page.route`) so the page stays put, waits for the SPA's spinner and then measures (it removed the `Execution context was destroyed` flake, 2 of about 10 runs red before, 25 of 25 green after). TL judgement: legitimate, not weakening (the first is a fix of a stale test, the second strengthens it, the third removes a race in the observation, not in the product; the 1-px overflow mutation is still caught). | **Approval needed before merge to main**: an explicit owner approval naming the three changes, or revert them. |
+| D2 | **How the item is closed, and the follow-up that wires the workflow.** Nothing is wired (criterion 2 not met; "NOT wired by this item"). | Either close this item on criteria 1 and 3 with the recorded absence and reason (which also satisfies the parent's "runs in CI or its absence is recorded with the reason"), or keep it open until a green GitHub run. The follow-up needs an owner (no ticket created): commit `.github/workflows/e2e.yml` through a PR that carries a temporary `pull_request: paths: ['.github/workflows/e2e.yml']` trigger, fill the image digests, run `scripts/ci/verify-action-pins.sh` and `scripts/ci/check-ci-guards.sh`, get one green cold run on GitHub, then remove the PR trigger and add the cron. |
+| D3 | **Rule 702.3: the phone-only layout test.** `mobile layout > login page fits without horizontal scroll` skips on `desktop-1920`, `laptop-1440` and `tablet-ipad` (the `phone-` prefix check), 3 skips per run (12 pass + 3 skip). 702.3 requires every test to run on all projects unless the scoping is explicitly approved. The scoping predates this item. | Approve the phone-only scoping, or run the test on all projects (it passes trivially on a desktop; the iPad is deliberately not covered today). |
+| D4 | **Not done: 5 consecutive `CI=1` runs of the final spec** (ideally on the `Dockerfile.services` image). | Accept the stated limit of the flakiness evidence, or run them (about 10 minutes of Docker) before the workflow is wired. |
 
 ### Draft workflow (text only, NOT committed: unverified)
 
@@ -17981,12 +17996,18 @@ env:
   PG_PORT: '5432'
   PG_CONTAINER: e2e-pg
   KC_USER: e2e
-  KC_PASS: e2e-test-only
+  KC_PASS: e2e-test-only   # not a secret: a throwaway value of a container that dies with the runner
+  # FILL AT WIRING TIME: replace each tag by <tag>@sha256:<digest>, e.g.
+  #   docker buildx imagetools inspect redis:7-alpine --format '{{.Manifest.Digest}}'
+  REDIS_IMAGE: redis:7-alpine
+  NATS_IMAGE: nats:2-alpine
+  KC_IMAGE: quay.io/keycloak/keycloak:26.1
 jobs:
   e2e:
     name: E2E (Playwright, services image)
     runs-on: ubuntu-latest
-    timeout-minutes: 35    # cold: 15 to 20 minutes expected (section "Cost"); every step is bounded as well
+    timeout-minutes: 30    # cold: 15 to 20 minutes expected (section "Cost"); every step is bounded as well
+    # Hosted runners ONLY: the host-network services below listen on 0.0.0.0 of the runner (see Caveats).
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
@@ -18002,6 +18023,7 @@ jobs:
       # NOT scope=services: that cache is written by the pull-request build job of ci.yml and a
       # default-branch run cannot restore a cache scoped to a pull-request ref. This job writes and
       # reads its own scope; a weekly cron is on the 7-day eviction edge, so plan on a cold build.
+      # mode=min (not max): a cold job must not fill the 10 GB repo cache and evict ci.yml's caches.
       - name: Build the services image
         timeout-minutes: 25
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
@@ -18011,7 +18033,7 @@ jobs:
           tags: vezha-services:e2e
           load: true
           cache-from: type=gha,scope=services-e2e
-          cache-to: type=gha,mode=max,scope=services-e2e
+          cache-to: type=gha,mode=min,scope=services-e2e
 
       - name: Start disposable Postgres (published on the runner's 127.0.0.1:5432)
         timeout-minutes: 5
@@ -18027,12 +18049,14 @@ jobs:
       - name: Start Redis, NATS, Keycloak and business-api (host network; localhost is the secure context the SPA needs)
         timeout-minutes: 10
         run: |
-          docker run -d --rm --tmpfs /data --name e2e-redis --network host redis:7-alpine
-          docker run -d --rm --tmpfs /data --name e2e-nats --network host nats:2-alpine --jetstream --store_dir /data -m 8222
-          docker run -d --rm --name e2e-keycloak --network host \
+          # No --rm on any container here: a crashed container must stay so that its logs can be read
+          # (the "Container logs on failure" step); the "Remove the containers" step cleans up.
+          docker run -d --tmpfs /data --name e2e-redis --network host "$REDIS_IMAGE"
+          docker run -d --tmpfs /data --name e2e-nats --network host "$NATS_IMAGE" --jetstream --store_dir /data -m 8222
+          docker run -d --name e2e-keycloak --network host \
             -e KC_BOOTSTRAP_ADMIN_USERNAME="$KC_USER" -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PASS" \
             -v "$PWD/docker/keycloak/vezha-realm.json:/opt/keycloak/data/import/vezha-realm.json:ro" \
-            quay.io/keycloak/keycloak:26.1 start-dev --http-port=8180 --import-realm
+            "$KC_IMAGE" start-dev --http-port=8180 --import-realm
           # KEYCLOAK_ADMIN is required: without it (or KEYCLOAK_SERVICE_CLIENT_ID) business-api exits
           # with "missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"
           docker run -d --name e2e-api --network host \
@@ -18078,6 +18102,12 @@ jobs:
             tests/e2e/test-results/
           if-no-files-found: ignore    # a failure before the tests leaves nothing to upload
           retention-days: 14
+
+      # The containers above run without --rm (so that their logs survive a crash): remove them explicitly.
+      - name: Remove the containers
+        if: always()
+        timeout-minutes: 2
+        run: docker rm -f e2e-api e2e-keycloak e2e-nats e2e-redis "$PG_CONTAINER" || true
 ```
 
 Not in the draft, on purpose: the ingress and the `mock-agent` (no spec uses them), TimescaleDB, and `needs:` on the other jobs (a scheduled run is independent of a push).

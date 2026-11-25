@@ -5,7 +5,8 @@ Playwright-driven end-to-end tests against a running stack. The only spec today
 viewports; the `mock-agent` fixture (`fixtures/mock-agent.ts`) is wired for
 specs that need a populated cluster, but no spec uses it yet.
 
-Verified end to end in Docker on 2026-11-25 (VEZHA-51); the measurements and the
+Verified in Docker on 2026-11-25 (VEZHA-51; the corrected steps with backend option B,
+option A last run under the earlier procedure); the measurements and the
 CI decision are in `rust-backend/TESTING.md`, section "VEZHA-51 Playwright E2E CI
 decision". Read "What the stack must look like" before bringing a stack up: the
 suite fails against a stack that is merely "running".
@@ -124,7 +125,9 @@ step 4 needs, and `NEED_SPA_COPY` says whether step 4 must copy the SPA in.
 
 A. The image that CI builds (SPA and musl backend inside, user `vezha`, entrypoint
 `/app/vezha-backend`, `WWWROOT_PATH=/app/wwwroot`). Nothing to copy later. Takes 4 to
-14 minutes depending on the layer cache, and pulls `rust:1.100-alpine` and `node:24-alpine`:
+14 minutes depending on the layer cache, and pulls `rust:1.100-alpine` and `node:24-alpine`.
+**Option A was last run under the earlier procedure (10 green suite runs); it was NOT
+re-verified after the README fixes (the corrected steps were followed with option B).**
 
 ```sh
 mkdir -p .docker-certs                         # Dockerfile.services COPYs it; git-ignored, may stay empty
@@ -173,8 +176,12 @@ published-port proxy, so an open port means Postgres is listening. `scripts/ci/w
 cannot be used here: `PG_NETWORK` publishes no port on the host.
 
 ```sh
-docker run --rm --network vezha-e2e-net alpine:3 timeout 60 sh -c 'until nc -z e2e-pg 5432; do sleep 0.5; done'
+docker run --rm --network vezha-e2e-net alpine:3 timeout 60 sh -c 'until nc -z e2e-pg 5432; do sleep 0.5; done' \
+  || { echo "Postgres not accepting connections after 60 s: docker logs e2e-pg" >&2; exit 1; }
 ```
+
+The `|| { ...; exit 1; }` is the point: `timeout` exits 124 when Postgres never comes up, and
+without it the script would go on and start business-api against a database that is not there.
 
 **4. business-api (it owns the network namespace that Keycloak and Playwright join,
 so `localhost` is the same for all three)**
@@ -223,9 +230,13 @@ and the server listens on IPv4 only (the services image has no `curl`):
 
 ```sh
 docker run --rm --network container:e2e-api alpine:3 timeout 180 sh -c \
-  'until wget -q -O /dev/null http://127.0.0.1:8080/auth/login && wget -q -O /dev/null http://127.0.0.1:8180/realms/vezha/.well-known/openid-configuration; do sleep 1; done' 2>/dev/null
-echo "exit $?"    # 0 = ready; non-zero = not ready after 180 s: docker logs e2e-api e2e-keycloak
+  'until wget -q -O /dev/null http://127.0.0.1:8080/auth/login && wget -q -O /dev/null http://127.0.0.1:8180/realms/vezha/.well-known/openid-configuration; do sleep 1; done' 2>/dev/null \
+  || { echo "stack not ready after 180 s: docker logs e2e-api e2e-keycloak" >&2; exit 1; }
+echo "ready"
 ```
+
+On timeout this prints the hint and exits 1 (`timeout` itself exits 124), so a script
+never runs the suite against a stack that is not up.
 
 **7. Run the suite**
 
@@ -278,6 +289,9 @@ To inspect the SPA's own login route (the spinner "Redirecting to login...") hol
 still, because the SPA leaves for Keycloak right after it renders and a bare
 `page.evaluate` races that navigation: `smoke.spec.ts` answers the authorize request with
 `route.fulfill({ status: 204 })`.
+
+`IDP_OR_LOGIN` is still loose: it accepts any URL containing `/protocol/openid-connect/auth`.
+It could be tightened to the `vezha` realm and the `code_challenge` (PKCE) parameter.
 
 ## Adding a test that needs a populated cluster
 
