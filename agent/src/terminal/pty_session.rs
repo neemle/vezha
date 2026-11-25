@@ -457,7 +457,14 @@ fn container_runs_with_dangerous_privs(container_id: &str) -> bool {
             return true;
         }
     };
+    host_config_is_dangerous(&host_config)
+}
 
+/// The predicate half of [`container_runs_with_dangerous_privs`]: takes the `HostConfig` object
+/// of `docker inspect` and answers "is `docker exec` into this container a host shell". Moved out
+/// of the function above unchanged (VEZHA-23 fix batch, F8) so that it can be fed fixture JSON
+/// without a Docker daemon.
+fn host_config_is_dangerous(host_config: &serde_json::Value) -> bool {
     if host_config.get("Privileged").and_then(|v| v.as_bool()) == Some(true) {
         return true;
     }
@@ -531,5 +538,178 @@ mod tests {
         for (what, id, _) in CASES.iter().filter(|c| !c.2) {
             assert!(container_runs_with_dangerous_privs(id), "{what}: {id:?}");
         }
+    }
+
+    // ---- the predicate on fixture `HostConfig` JSON (VEZHA-23 fix batch, F8; no Docker needed) ----
+    //
+    // The tests named `pinned_defect_*` pin what the guard does TODAY with configurations that are
+    // as dangerous as the ones it refuses: it matches `Binds` by string prefix (`/etc:`) and looks
+    // at nothing but the fields listed in its doc comment. They PASS today and fail the day the
+    // guard is fixed (a production change that is an owner decision, see TESTING.md `## VEZHA-23
+    // owner decisions`): then flip each `assert!(!...)` to `assert!(...)` and drop the prefix.
+
+    fn dangerous(host_config: serde_json::Value) -> bool {
+        host_config_is_dangerous(&host_config)
+    }
+
+    /// What the guard says it refuses, it refuses (the cases of its doc comment, and the bind
+    /// prefixes it names). Planted failure: remove `/proc:` from the prefix list, or drop `ALL`.
+    #[test]
+    fn the_guard_refuses_what_it_names() {
+        use serde_json::json;
+        assert!(dangerous(json!({ "Privileged": true })));
+        for k in ["PidMode", "NetworkMode", "IpcMode", "UTSMode"] {
+            assert!(dangerous(json!({ k: "host" })), "{k}");
+        }
+        for bind in [
+            "/:/host",
+            "/:/host:ro",
+            "/etc:/x",
+            "/etc:/x:ro",
+            "/root:/x",
+            "/proc:/x",
+            "/var/run/docker.sock:/var/run/docker.sock",
+        ] {
+            assert!(dangerous(json!({ "Binds": [bind] })), "{bind}");
+        }
+        for cap in [
+            "SYS_ADMIN",
+            "CAP_SYS_ADMIN",
+            "sys_admin",
+            "SYS_PTRACE",
+            "CAP_SYS_PTRACE",
+            "ALL",
+        ] {
+            assert!(dangerous(json!({ "CapAdd": [cap] })), "{cap}");
+        }
+        // one dangerous entry among harmless ones
+        assert!(dangerous(
+            json!({ "Binds": ["/data:/data", "/etc:/x"], "CapAdd": ["NET_BIND_SERVICE"] })
+        ));
+    }
+
+    /// An ordinary container is allowed (and docker's `null` for "no binds" does not trip it).
+    #[test]
+    fn the_guard_allows_an_ordinary_container() {
+        use serde_json::json;
+        assert!(!dangerous(json!({})));
+        assert!(!dangerous(json!({
+            "Privileged": false,
+            "NetworkMode": "bridge",
+            "PidMode": "",
+            "IpcMode": "private",
+            "UTSMode": "",
+            "Binds": null,
+            "CapAdd": null,
+        })));
+        assert!(!dangerous(json!({
+            "Binds": ["/srv/app/data:/data", "vezha-vol:/var/lib/app:ro"],
+            "CapAdd": ["NET_BIND_SERVICE", "CHOWN"],
+        })));
+    }
+
+    /// DEFECT (LOW, behind the PTY running as root): the prefix is `/etc:`, so a bind of anything
+    /// UNDER a critical directory, or of the same directory spelled with a trailing slash, is not
+    /// refused. `/etc/ssh`, `/etc/shadow`, `/root/.ssh`, `/var/lib/docker` and `/run/docker.sock`
+    /// (the same socket as `/var/run/docker.sock`) all give a host shell or host secrets.
+    #[test]
+    fn pinned_defect_a_bind_of_a_path_under_a_critical_directory_is_not_refused() {
+        use serde_json::json;
+        for bind in [
+            "/etc/ssh:/x",
+            "/etc/shadow:/x",
+            "/etc/:/x",
+            "/root/.ssh:/x",
+            "/root/:/x",
+            "/var/lib/docker:/x",
+            "/run/docker.sock:/var/run/docker.sock",
+            "/var/run/:/x",
+            "//:/x",
+            "/boot:/x",
+            "/sys:/x",
+            "/dev:/x",
+        ] {
+            assert!(
+                !dangerous(json!({ "Binds": [bind] })),
+                "DEFECT: {bind} is not refused today (flip when the guard is fixed)"
+            );
+        }
+    }
+
+    /// DEFECT: the structured `Mounts` of the HostConfig (what `--mount type=bind,source=/` creates)
+    /// are not looked at, only the legacy `Binds` strings.
+    #[test]
+    fn pinned_defect_structured_bind_mounts_are_not_inspected() {
+        use serde_json::json;
+        assert!(
+            !dangerous(json!({
+                "Mounts": [{ "Type": "bind", "Source": "/", "Target": "/host", "ReadOnly": false }]
+            })),
+            "DEFECT: a --mount of / is not refused today (flip when the guard is fixed)"
+        );
+        assert!(
+            !dangerous(json!({
+                "Mounts": [{ "Type": "bind", "Source": "/var/run/docker.sock", "Target": "/s" }]
+            })),
+            "DEFECT: a --mount of the Docker socket is not refused today"
+        );
+    }
+
+    /// DEFECT: `SecurityOpt` is not looked at: a container started without its seccomp profile,
+    /// AppArmor or SELinux confinement passes.
+    #[test]
+    fn pinned_defect_disabled_security_options_are_not_inspected() {
+        use serde_json::json;
+        for opt in [
+            "seccomp=unconfined",
+            "apparmor=unconfined",
+            "label=disable",
+            "no-new-privileges=false",
+        ] {
+            assert!(
+                !dangerous(json!({ "SecurityOpt": [opt] })),
+                "DEFECT: SecurityOpt {opt} is not refused today (flip when the guard is fixed)"
+            );
+        }
+    }
+
+    /// DEFECT: only `SYS_ADMIN`, `SYS_PTRACE` and `ALL` are refused as added capabilities (and
+    /// device access, user-namespace and cgroup modes are not looked at): `SYS_MODULE` (load a
+    /// kernel module), `SYS_RAWIO`, `DAC_READ_SEARCH` (read any file), `NET_ADMIN`, `BPF` and
+    /// `SYS_BOOT` pass, and so do `--device /dev/sda` and `--userns host`.
+    #[test]
+    fn pinned_defect_other_dangerous_capabilities_and_devices_are_not_refused() {
+        use serde_json::json;
+        for cap in [
+            "SYS_MODULE",
+            "CAP_SYS_MODULE",
+            "SYS_RAWIO",
+            "DAC_READ_SEARCH",
+            "DAC_OVERRIDE",
+            "NET_ADMIN",
+            "BPF",
+            "SYS_BOOT",
+            "SYS_CHROOT",
+            "MKNOD",
+        ] {
+            assert!(
+                !dangerous(json!({ "CapAdd": [cap] })),
+                "DEFECT: CapAdd {cap} is not refused today (flip when the guard is fixed)"
+            );
+        }
+        assert!(
+            !dangerous(json!({
+                "Devices": [{ "PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda", "CgroupPermissions": "rwm" }]
+            })),
+            "DEFECT: a raw disk device is not refused today"
+        );
+        assert!(
+            !dangerous(json!({ "UsernsMode": "host" })),
+            "DEFECT: --userns host is not refused today"
+        );
+        assert!(
+            !dangerous(json!({ "PidMode": "container:abcdef" })),
+            "DEFECT: joining another container's PID namespace is not refused today"
+        );
     }
 }

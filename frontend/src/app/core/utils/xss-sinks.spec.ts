@@ -1,13 +1,22 @@
 /**
- * VEZHA-23 QA (independent): the claim "no `innerHTML`, `bypassSecurityTrust*`, `DomSanitizer`,
- * `document.write`, `eval` or `new Function` anywhere in the SPA outside the specs" had no test: a
- * pull request could add one and nothing would fail. This spec reads the sources and fails on any
- * of them (the whitelist is empty: add a file here only with a security review of the sink), and
- * pins the other storage claim: only the profile and two UI preferences are written to
- * localStorage (never a token).
+ * VEZHA-23 QA (independent), widened in the fix batch (F5): the claim "no raw HTML sink, no
+ * dynamic code and no token in browser storage anywhere in the SPA outside the specs" had no test:
+ * a pull request could add one and nothing would fail. This spec reads ALL of `src/` (the
+ * components, `main.ts`, `index.html`; only the specs and the two test-runner files are left out)
+ * and fails on any of the sinks below (the whitelist is empty: add a file here only with a
+ * security review of the sink), and pins the storage claim: the only writes to `localStorage` and
+ * `sessionStorage` are the ones of the allow-list (matched by KEY NAME and the files that may
+ * write it, not by how many times), and the SPA writes no cookie (the CSRF cookie is the
+ * backend's).
  *
- * Planted failures: add `el.innerHTML = x` or `sanitizer.bypassSecurityTrustHtml(x)` to any
- * component; add `localStorage.setItem('vezha_access_token', t)` to any non-spec source.
+ * Planted failures, one per class: add `el.innerHTML = x`, `sanitizer.bypassSecurityTrustHtml(x)`,
+ * `el.setHTMLUnsafe(x)`, `range.createContextualFragment(x)`, `new DOMParser()`,
+ * `document.createElement('script')`, `Function('return 1')()`, `el['inner' + 'HTML'] = x` or
+ * `el['outerHTML'] = x` to any component or to `main.ts`; add a `<script>` with a body to
+ * `index.html`; add `sessionStorage.setItem('vezha_access_token', t)`, `localStorage.setItem(
+ * PROFILE_KEY, ...)` to a file outside the allow-list, `document.cookie = 'a=b'`, or
+ * `const s = localStorage;` to any non-spec source. Each is covered by a sample in the scanner
+ * test below, which runs the same functions over the sample.
  */
 
 interface NodeFs {
@@ -24,11 +33,20 @@ async function loadFs(): Promise<NodeFs> {
   return (await import(/* @vite-ignore */ ['node', 'fs'].join(':'))) as NodeFs;
 }
 
+/** Loaded only by the test runner (angular.json `test` options, tsconfig.spec.json), never bundled. */
+const TEST_RUNNER_FILES = ['test.polyfills.ts', 'test.providers.ts'];
+
 function sourcesUnder(fs: NodeFs, dir: string, out: string[] = []): string[] {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = `${dir}/${entry.name}`;
     if (entry.isDirectory()) sourcesUnder(fs, full, out);
-    else if (/\.(ts|html)$/.test(entry.name) && !/\.spec\.ts$/.test(entry.name)) out.push(full);
+    else if (
+      /\.(ts|html|js|mjs)$/.test(entry.name) &&
+      !/\.spec\.ts$/.test(entry.name) &&
+      !(dir.endsWith('/src') && TEST_RUNNER_FILES.includes(entry.name))
+    ) {
+      out.push(full);
+    }
   }
   return out;
 }
@@ -45,63 +63,204 @@ function code(text: string, file: string): string {
 const FORBIDDEN: [string, RegExp][] = [
   ['innerHTML', /innerHTML/],
   ['outerHTML', /outerHTML/],
+  // computed-property access: the plain token above misses a name that is built at run time
+  ['computed innerHTML/outerHTML', /\[\s*['"`]\s*(inner|outer)HTML\s*['"`]\s*\]/],
+  ['computed innerHTML/outerHTML (concatenated)', /['"`](inner|outer)['"`]\s*\+\s*['"`]HTML/],
+  ['computed innerHTML/outerHTML (joined)', /['"`](inner|outer)['"`]\s*,\s*['"`]HTML['"`]\s*\]\s*\.\s*join/],
   ['bypassSecurityTrust*', /bypassSecurityTrust/],
   ['DomSanitizer', /DomSanitizer/],
   ['document.write', /document\s*\.\s*write/],
   ['insertAdjacentHTML', /insertAdjacentHTML/],
   ['srcdoc', /srcdoc/],
+  ['setHTMLUnsafe', /setHTMLUnsafe/],
+  ['parseHTMLUnsafe', /parseHTMLUnsafe/],
+  ['createContextualFragment', /createContextualFragment/],
+  ['DOMParser', /DOMParser/],
+  ["createElement('script')", /createElement(NS)?\s*\([^)]*['"`]script['"`]/i],
   ['eval(', /(^|[^\w.])eval\s*\(/],
   ['new Function', /new\s+Function\s*\(/],
+  // a call of the Function constructor: `Function('...')`, `(0, Function)('...')`
+  ['Function( without new', /(?<![\w.$])(?<!new\s+)Function\s*(\(|\)\s*\()/],
+  ['string handler of setTimeout/setInterval', /\bset(Timeout|Interval)\s*\(\s*['"`]/],
 ];
 
-/** file (relative to src/app) -> sinks it may use. Empty on purpose. */
+/** Sinks of an HTML file only: an inline script (the CSP is `script-src 'self'`). */
+const FORBIDDEN_HTML: [string, RegExp][] = [['inline <script>', /<script(?![^>]*\bsrc\s*=)[^>]*>/i]];
+
+function sinksIn(text: string, file: string): string[] {
+  const stripped = code(text, file);
+  const found = FORBIDDEN.filter(([, re]) => re.test(stripped)).map(([name]) => name);
+  if (file.endsWith('.html')) {
+    found.push(...FORBIDDEN_HTML.filter(([, re]) => re.test(stripped)).map(([name]) => name));
+  }
+  return found;
+}
+
+/** file (relative to src/) -> sinks it may use. Empty on purpose. */
 const WHITELIST: Record<string, string[]> = {};
 
+type Store = 'localStorage' | 'sessionStorage';
+
+/**
+ * What the SPA may write to browser storage: key identifier -> the files (relative to src/) that
+ * may write it. A write of any other key, or of one of these from another file, fails. The PKCE
+ * verifier, the OIDC state and the cached OIDC discovery document are per-tab session data (no
+ * token); the profile and the two preferences are the only localStorage writes.
+ */
+const STORAGE_ALLOW: Record<Store, Record<string, string[]>> = {
+  localStorage: {
+    PROFILE_KEY: ['app/core/auth/auth.service.ts'],
+    STORAGE_KEY: ['app/core/services/language.service.ts', 'app/core/services/theme.service.ts'],
+  },
+  sessionStorage: {
+    PKCE_VERIFIER_KEY: ['app/core/auth/auth.service.ts'],
+    OIDC_STATE_KEY: ['app/core/auth/auth.service.ts'],
+    OIDC_CONFIG_KEY: ['app/core/auth/auth.service.ts'],
+    LOGIN_ATTEMPTS_KEY: ['app/features/auth/login.component.ts'],
+  },
+};
+
+interface StorageUse {
+  kind: 'write' | 'indirect' | 'cookie';
+  store: string;
+  key: string;
+}
+
+/** Every storage write of a source text, and every use of the storage objects that is not a plain call. */
+function storageUses(text: string, file: string): StorageUse[] {
+  const t = code(text, file);
+  const uses: StorageUse[] = [];
+  for (const m of t.matchAll(/\b(localStorage|sessionStorage)\s*\.\s*setItem\(\s*([^,)]+)/g)) {
+    uses.push({ kind: 'write', store: m[1], key: m[2].trim() });
+  }
+  // any other mention of the objects (an alias, `[...] = `, `.clear()`, `Object.assign(...)`) could hide a write
+  for (const m of t.matchAll(/\b(localStorage|sessionStorage)\b(?!\s*\.\s*(getItem|setItem|removeItem)\s*\()/g)) {
+    uses.push({ kind: 'indirect', store: m[1], key: m[0] });
+  }
+  // cookie writes: an assignment to `.cookie`, or the cookie store API
+  for (const m of t.matchAll(/\.\s*cookie\s*(\+|\|\||\?\?)?=(?!=)/g)) {
+    uses.push({ kind: 'cookie', store: 'document.cookie', key: m[0] });
+  }
+  for (const m of t.matchAll(/\bcookieStore\b/g)) uses.push({ kind: 'cookie', store: 'cookieStore', key: m[0] });
+  return uses;
+}
+
+/** The uses of one file that the allow-list does not permit. */
+function disallowed(uses: StorageUse[], rel: string): string[] {
+  const bad: string[] = [];
+  for (const u of uses) {
+    if (u.kind === 'write') {
+      const files = STORAGE_ALLOW[u.store as Store]?.[u.key];
+      if (!files || !files.includes(rel)) bad.push(`${rel}: ${u.store}.setItem(${u.key})`);
+    } else {
+      bad.push(`${rel}: ${u.kind} use ${u.store} ${u.key}`);
+    }
+  }
+  return bad;
+}
+
 describe('VEZHA-23 QA: the SPA has no raw HTML sink of its own', () => {
-  it('finds no innerHTML, bypassSecurityTrust, DomSanitizer, document.write, eval or new Function in the sources', async () => {
+  it('finds no HTML sink, dynamic code or inline script in any source under src/', async () => {
     const fs = await loadFs();
-    const root = `${cwd()}/src/app`;
-    const files = sourcesUnder(fs, root);
-    // the scan must have seen the app (a wrong cwd would make it pass on nothing)
+    const src = `${cwd()}/src`;
+    const files = sourcesUnder(fs, src);
+    // the scan must have seen the whole tree (a wrong cwd would make it pass on nothing)
     expect(files.length).toBeGreaterThan(100);
-    expect(files.some((f) => f.endsWith('core/utils/escape-html.ts'))).toBe(true);
+    expect(files.some((f) => f.endsWith('app/core/utils/escape-html.ts'))).toBe(true);
+    expect(files.some((f) => f.endsWith('/src/main.ts'))).toBe(true);
+    expect(files.some((f) => f.endsWith('/src/index.html'))).toBe(true);
+    expect(files.some((f) => f.endsWith('/src/styles.scss'))).toBe(false);
 
     const hits: string[] = [];
     for (const file of files) {
-      const rel = file.slice(root.length + 1);
-      const text = code(fs.readFileSync(file, 'utf8'), file);
-      for (const [name, re] of FORBIDDEN) {
-        if (re.test(text) && !(WHITELIST[rel] ?? []).includes(name)) hits.push(`${rel}: ${name}`);
+      const rel = file.slice(src.length + 1);
+      for (const name of sinksIn(fs.readFileSync(file, 'utf8'), file)) {
+        if (!(WHITELIST[rel] ?? []).includes(name)) hits.push(`${rel}: ${name}`);
       }
     }
     expect(hits).toEqual([]);
   });
 
-  it('the stripper sees a real sink in code and ignores one in a comment (the scanner works)', () => {
-    expect(FORBIDDEN.some(([, re]) => re.test(code('el.innerHTML = x;', 'a.ts')))).toBe(true);
-    expect(FORBIDDEN.some(([, re]) => re.test(code('// el.innerHTML = x;\n/* bypassSecurityTrustHtml */', 'a.ts')))).toBe(false);
-    expect(FORBIDDEN.some(([, re]) => re.test(code('<div [innerHTML]="x"></div>', 'a.html')))).toBe(true);
+  it('the scanner sees a real sink of every class in code and ignores one in a comment', () => {
+    const planted: [string, string, string][] = [
+      ['innerHTML', 'el.innerHTML = x;', 'a.ts'],
+      ['innerHTML', '<div [innerHTML]="x"></div>', 'a.html'],
+      ['outerHTML', 'el.outerHTML = x;', 'a.ts'],
+      ['computed innerHTML/outerHTML', "el['outerHTML'] = x;", 'a.ts'],
+      ['computed innerHTML/outerHTML', 'el[ "innerHTML" ] = x;', 'a.ts'],
+      ['computed innerHTML/outerHTML (concatenated)', "el['inner' + 'HTML'] = x;", 'a.ts'],
+      ['computed innerHTML/outerHTML (joined)', "el[['outer', 'HTML'].join('')] = x;", 'a.ts'],
+      ['bypassSecurityTrust*', 'this.s.bypassSecurityTrustHtml(x);', 'a.ts'],
+      ['DomSanitizer', 'constructor(s: DomSanitizer) {}', 'a.ts'],
+      ['document.write', 'document.write(x);', 'a.ts'],
+      ['insertAdjacentHTML', "el.insertAdjacentHTML('beforeend', x);", 'a.ts'],
+      ['srcdoc', 'f.srcdoc = x;', 'a.ts'],
+      ['setHTMLUnsafe', 'el.setHTMLUnsafe(x);', 'a.ts'],
+      ['parseHTMLUnsafe', 'Document.parseHTMLUnsafe(x);', 'a.ts'],
+      ['createContextualFragment', 'range.createContextualFragment(x);', 'a.ts'],
+      ['DOMParser', "new DOMParser().parseFromString(x, 'text/html');", 'a.ts'],
+      ["createElement('script')", "document.createElement('script');", 'a.ts'],
+      ["createElement('script')", 'renderer.createElement("SCRIPT");', 'a.ts'],
+      ['eval(', 'eval(x);', 'a.ts'],
+      ['new Function', "new Function('return 1')();", 'a.ts'],
+      ['Function( without new', "Function('return 1')();", 'a.ts'],
+      ['Function( without new', "(0, Function)('return 1')();", 'a.ts'],
+      ['string handler of setTimeout/setInterval', "setTimeout('alert(1)', 10);", 'a.ts'],
+      ['inline <script>', '<script>window.x = 1;</script>', 'a.html'],
+    ];
+    for (const [name, sample, file] of planted) {
+      expect(sinksIn(sample, file), `${name}: ${sample}`).toContain(name);
+    }
+    const harmless = [
+      ['// el.innerHTML = x;\n/* bypassSecurityTrustHtml, new DOMParser() */', 'a.ts'],
+      ['const f = (cb: Function) => cb; setTimeout(() => 1, 10); const x = obj.Function(1);', 'a.ts'],
+      ['<script src="theme-init.js"></script><!-- <script>x</script> -->', 'a.html'],
+    ];
+    for (const [sample, file] of harmless) {
+      expect(sinksIn(sample, file), sample).toEqual([]);
+    }
   });
 
-  it('writes only the profile and two UI preferences to localStorage, never a token', async () => {
+  it('writes to localStorage and sessionStorage only the keys of the allow-list, from the files that may, and no cookie', async () => {
     const fs = await loadFs();
-    const root = `${cwd()}/src/app`;
-    const writes: string[] = [];
-    for (const file of sourcesUnder(fs, root)) {
-      const text = code(fs.readFileSync(file, 'utf8'), file);
-      for (const m of text.matchAll(/localStorage\s*\.\s*setItem\(\s*([^,)]+)/g)) {
-        writes.push(`${file.slice(root.length + 1)}: ${m[1].trim()}`);
-      }
-      for (const m of text.matchAll(/localStorage\s*\[/g)) writes.push(`${file}: indexed write ${m[0]}`);
+    const src = `${cwd()}/src`;
+    const files = sourcesUnder(fs, src);
+    expect(files.length).toBeGreaterThan(100);
+    const bad: string[] = [];
+    const seen = new Set<string>();
+    for (const file of files) {
+      const rel = file.slice(src.length + 1);
+      const uses = storageUses(fs.readFileSync(file, 'utf8'), file);
+      for (const u of uses) if (u.kind === 'write') seen.add(`${u.store}.${u.key}`);
+      bad.push(...disallowed(uses, rel));
     }
-    expect(writes.sort()).toEqual(
-      [
-        'core/auth/auth.service.ts: PROFILE_KEY',
-        'core/auth/auth.service.ts: PROFILE_KEY',
-        'core/auth/auth.service.ts: PROFILE_KEY',
-        'core/services/language.service.ts: STORAGE_KEY',
-        'core/services/theme.service.ts: STORAGE_KEY',
-      ].sort(),
-    );
+    expect(bad).toEqual([]);
+    // the scan saw the writes it is about (it did not pass on nothing)
+    expect(seen.has('localStorage.PROFILE_KEY')).toBe(true);
+    expect(seen.has('sessionStorage.PKCE_VERIFIER_KEY')).toBe(true);
+  });
+
+  it('the storage scanner flags a write of an unknown key, a write from another file, a cookie and an alias', () => {
+    const flagged = (sample: string, rel: string) => disallowed(storageUses(sample, rel), rel);
+    const auth = 'app/core/auth/auth.service.ts';
+    // allowed: any number of writes of an allow-listed key from its files
+    expect(flagged('localStorage.setItem(PROFILE_KEY, a); localStorage.setItem(PROFILE_KEY, b);', auth)).toEqual([]);
+    expect(flagged('sessionStorage.setItem(OIDC_STATE_KEY, s); localStorage.getItem(PROFILE_KEY);', auth)).toEqual([]);
+    expect(flagged('window.localStorage.setItem(STORAGE_KEY, c);', 'app/core/services/theme.service.ts')).toEqual([]);
+    // not allowed
+    expect(flagged("sessionStorage.setItem('vezha_access_token', t);", auth)).toHaveLength(1);
+    expect(flagged('sessionStorage.setItem(TOKEN_KEY, t);', auth)).toHaveLength(1);
+    expect(flagged('localStorage.setItem(PROFILE_KEY, p);', 'app/features/x/x.component.ts')).toHaveLength(1);
+    expect(flagged('sessionStorage.setItem(PROFILE_KEY, p);', auth)).toHaveLength(1); // the key is allowed for the other store only
+    expect(flagged("document.cookie = 'a=b';", auth).length).toBeGreaterThan(0);
+    expect(flagged("document.cookie += ';x=y';", auth).length).toBeGreaterThan(0);
+    expect(flagged("cookieStore.set('a', 'b');", auth).length).toBeGreaterThan(0);
+    expect(flagged("localStorage['k'] = v;", auth).length).toBeGreaterThan(0);
+    expect(flagged('const s = sessionStorage; s.setItem(k, v);', auth).length).toBeGreaterThan(0);
+    expect(flagged('localStorage.clear();', auth).length).toBeGreaterThan(0);
+    // reading the cookie is not a write
+    expect(flagged("const c = document.cookie.split(';'); if (document.cookie === '') {}", auth)).toEqual([]);
+    // a comment is not code
+    expect(flagged("// sessionStorage.setItem('t', x)\n/* document.cookie = 'a' */", auth)).toEqual([]);
   });
 });
