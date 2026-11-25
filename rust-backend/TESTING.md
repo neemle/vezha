@@ -18399,3 +18399,236 @@ Dev fixes for the TL review (tracker comments `7b5f59f7` on VEZHA-195 and `5fadf
 | waiver record (F2) | FIXED in the repository | WAIVER-RECORD v1 text block in the hygiene section (expiry 2027-02-23); the missing `git restore --staged --worktree` is added to the residual lists. The tracker record is posted by the orchestrator. |
 
 The managed adoption-pin block is unchanged (`b33e3a16...` in `AGENTS.md`, `638d0f20...` in `CLAUDE.md`).
+
+## VEZHA-224 / VEZHA-191 advisory waivers
+
+Branch `run8-audit`, cut from `refactor/backend-hexagonal` ebfd9738. The `Rust security audit` job (`scripts/ci/audit-gate.sh all`) was red: backend 1 entry against a baseline of 0, agent 14 against 4. Run in Docker (`vezha165-live:1`, Rust 1.100.0, cargo-audit 0.23.0, RustSec database commit b9b8a3c2 of 2026-11-25, target `/target/r8au`). Owner decision (delegated to the orchestrator, 2026-11-25): honest waivers where the affected code is demonstrably not reachable, an upgrade where one exists.
+
+| Advisory | Crate, tree | Decision | Evidence |
+|---|---|---|---|
+| RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs) | `url` 2.5.8, backend and agent | FIX | `cargo update -p url@2.5.8 --precise 2.5.9` in both trees (plus `form_urlencoded` 1.2.2 -> 1.2.3, the only other lockfile change; 8 lines per lockfile). A plain `cargo update -p url` said "Locking 0 packages", the precise form works. |
+| RUSTSEC-2026-0574 .. 0582 (nine `unsound`) | `heapless` 0.7.17, agent, Windows only | WAIVER `W-VEZHA-224-HEAPLESS` | `cargo tree --features enigo --target <t> -i heapless`: present for x86_64-pc-windows-msvc and -gnu, "nothing to print" for linux gnu/musl (x86_64, aarch64) and macOS. Path: ironrdp-connector 0.12.0 -> sspi 0.23.0 (`scard`, a non-optional dependency of the connector) -> winscard 0.4.0 -> iso7816 0.1.4 -> heapless. No compatible fix: `cargo update --dry-run -p sspi@0.23.0 --precise 0.23.1` and `-p winscard@0.4.0 --precise 0.4.1` fail on `picky =7.0.0-rc.27` against the connector's `picky =7.0.0-rc.26`; winscard 0.4.1 still needs iso7816 ^0.1; iso7816 0.2.2 is refused. Affected items per the advisory files (FindMutView, SortedLinkedList, Spsc, IndexMap, Deque, HistoryBuf, the pools, `vec::IntoIter::drop`): grep of heapless over iso7816, winscard, sspi and the ironrdp crates finds it only in iso7816, which uses only `heapless::Vec<u8, N>` (its `.into_iter()` calls are slice iterators inside `#[cfg(test)]`); no reference in agent/src. |
+| RUSTSEC-2023-0071 (Marvin attack) | `rsa` 0.10.0-rc.18, agent, Windows only | WAIVER `W-VEZHA-191-RSA` | Only windows targets have it in `cargo tree`; fix needs picky past rc.26 (same pin); the RDP bridge targets 127.0.0.1 with `Credentials::UsernamePassword` (agent/src/vnc/rdp.rs:281, :356, :374); the RSA private-key operations in sspi are pku2u / Kerberos smart-card / `smartcard.rs` paths. |
+| RUSTSEC-2026-0186 (memmap2 unsound) | `memmap2` 0.8.0, Linux agent with `--features enigo` | WAIVER `W-VEZHA-191-MEMMAP2` | one hit for each of the four linux targets, none for windows or macOS; xkbcommon 0.7.0 uses only `MmapOptions::map_copy_read_only` (src/xkb/mod.rs:737-739); grep of xkbcommon 0.7.0 and enigo 0.2.1 for `advise_range` / `flush_range` / `flush_async_range` is empty. Fix is enigo 0.6 (branch `vezha52-p2-candidate-enigo06`, not adopted). |
+| RUSTSEC-2026-0441 (unmaintained) | `pin-utils` 0.1.1, agent, lockfile only | WAIVER `W-VEZHA-191-PIN-UTILS` | `cargo tree -i pin-utils` is empty for all seven targets, found only with `--target all` (async-dnssd, macOS-only, under sspi, which is cfg(windows)). |
+| RUSTSEC-2023-0089 (unmaintained) | `atomic-polyfill` 1.0.3, agent, lockfile only | WAIVER `W-VEZHA-191-ATOMIC-POLYFILL` | empty for all seven targets (heapless 0.7 uses it only without native CAS). |
+| RUSTSEC-2026-0543 (chrono) | backend, agent | already gone | chrono is not in either lockfile and is on `ci/baselines/banned-crates.txt` (VEZHA-52 phase 3); nothing to waive. |
+
+Every waiver record in `ci/baselines/audit-agent.txt` has the rulebook 5.3.3 fields (Waiver, Scope, Rationale, Risk, Controls, Expires 2027-02-23, Approval, Follow-up); the backend baseline stays empty. The follow-ups point at the existing items VEZHA-224 and VEZHA-191, which are meant to stay open until the upstream releases land; no ticket was created here.
+
+### Expiry enforcement (new)
+
+The gate had no expiry. `scripts/ci/baseline.py` now requires the eight fields for every baseline entry that `cargo audit` still reports, rejects a `TODO` (what `--refresh` writes), and fails when `Expires` is today or past (a waiver is expired AT its date, rulebook 5.3.3.1). Entries with no blank line between them share one record (nine heapless entries, one waiver). `audit-gate.sh` has no date override; only the self-test passes `--today` to `baseline.py`. `scripts/ci/test-audit-gate.sh` (a step of `lint-rust` in ci.yml, ci/README.md updated) runs the real gate against a fake `cargo`: valid waiver passes, a planted new advisory fails, an expired waiver and one expiring today fail, a missing Approval / Follow-up, a TODO and a bad date fail, shared records pass and fail together, a fixed-but-expired entry is tolerated, a missing report fails closed, `--refresh` keeps a shared record once; and every record in the committed baselines is complete (checked as of 2000-01-01, so it does not go red by itself on the expiry day: the gate does).
+
+### Results
+
+| gate | result |
+|---|---|
+| `audit-gate.sh all`, before | backend FAIL (1 new: RUSTSEC-2026-0592), agent FAIL (10 new: nine heapless and 0592) |
+| `audit-gate.sh all`, after, live database | backend OK (0 advisories, baseline 0); agent OK (13 advisories, baseline 13, every record valid) |
+| planted: heapless 0580 entry removed | agent FAIL, `+ RUSTSEC-2026-0580 heapless` |
+| planted: rsa waiver removed | agent FAIL, `+ RUSTSEC-2023-0071 rsa` |
+| planted: every `Expires` set to 2026-11-24 | agent FAIL, 13 entries `EXPIRED on 2026-11-24` |
+| planted: backend lockfile with `url` back at 2.5.8 | backend FAIL, `+ RUSTSEC-2026-0592 url` |
+| `test-audit-gate.sh` | all cases passed |
+| `check-ci-guards.sh`, `check-toolchain-pin.sh` | OK |
+| `cargo build --locked --workspace --all-targets` (backend) | OK |
+| `FLOOR_SLACK=25 backend-tests.sh plain` | 2001 passed, floor 2001, 0 failed; the snapshot-drift step then fails only because `git` inside the container cannot read the worktree's `.git` pointer (a Windows path): `git status` on the host shows no snapshot file changed |
+| `agent-tests.sh` (`PROTOC_INCLUDE` = the vendored protobuf include) | 216 passed, floor 216 |
+
+## VEZHA-224 / VEZHA-191 QA (independent)
+
+Branch `run8-audit-qa`, cut from `run8-audit` (1ffd753c, itself cut from ebfd9738). Independent second reader of the dev's claims: every waiver re-derived from `cargo tree` per target and from the source of the crates in the registry, `scripts/ci/baseline.py` read as a reviewer and attacked with 30 planted mutations, the `url` bump re-built and re-tested. Everything ran in Docker (`vezha165-live:1`, Rust 1.100.0, python 3.13, `cargo-audit` 0.23.0, network `vezha165-net`, registry `vezha-shared-cargo`, ONE target directory `/target/q8au` on `vezha165-target`, every container `--rm`). The RustSec database was fetched fresh for each run: commit b9b8a3c2c of 2026-11-25. No application code, `stack/`, ticket or file of the dev was changed; the only repository additions are `scripts/ci/test-audit-gate-qa.sh` and this section.
+
+**Verdict: PASS WITH NOTES.** The gate is green for the right reasons, no waiver covers a reachable path, the `url` fix is clean. Three notes should be settled before the waivers are relied on: F1 (scope claims not machine-checked), F2 (approval), F3 (carrier records and follow-up items missing).
+
+### 1. The gate, re-run
+
+`scripts/ci/audit-gate.sh all` against the fresh database: banned crates OK for both trees; backend `0 advisory entries now; baseline 0`, OK; agent `13 advisory entries now; baseline 13`, OK, "every accepted advisory has a valid waiver record". Same numbers as the dev's.
+
+### 2. Per-waiver re-derivation
+
+`cargo tree --locked --features enigo --target <t> -i <crate>` for eight targets (x86_64 and aarch64 linux gnu and musl, x86_64 and aarch64 macOS, x86_64 windows msvc and gnu; every target the release workflows build is among them: linux musl, macOS x2, windows msvc), plus `--target all`.
+
+| crate | windows msvc / gnu | linux (4) | macOS (2) | `--target all` |
+|---|---|---|---|---|
+| heapless 0.7.17 | present (heapless <- iso7816 0.1.4 <- winscard 0.4.0 <- sspi 0.23.0 <- ironrdp-connector 0.12.0 <- ironrdp-async / ironrdp-tokio / vezha-agent) | nothing to print | nothing to print | present |
+| rsa 0.10.0-rc.18 | present (picky rc.26, sspi, winscard) | nothing | nothing | present |
+| memmap2 0.8.0 | nothing | present (xkbcommon 0.7.0 <- enigo), all four | nothing | present |
+| atomic-polyfill 1.0.3 | nothing | nothing | nothing | present (under heapless) |
+| pin-utils 0.1.1 | nothing | nothing | nothing | present (under async-dnssd 0.5.1) |
+
+The ironrdp stack is in `[target.'cfg(windows)'.dependencies]` of `agent/Cargo.toml` and `vnc/mod.rs` gates `mod rdp` with `#[cfg(windows)]`. A grep of `agent/src` for heapless, memmap2, sspi, winscard, iso7816, xkbcommon is empty. "No compatible fix", independently: `cargo update --dry-run -p sspi@0.23.0 --precise 0.23.1` and `-p winscard@0.4.0 --precise 0.4.1` fail on `picky =7.0.0-rc.26` (the connector's exact pin); `-p iso7816 --precise 0.2.2` and `-p heapless --precise 0.9.4` are refused by winscard's `iso7816 ^0.1`; `-p rsa --precise 0.10.0` by picky's `rsa =0.10.0-rc.18`; `-p memmap2 --precise 0.9.11` by xkbcommon's `memmap2 ^0.8`; `-p ironrdp-connector` and `-p enigo`: "Locking 0 packages".
+
+| waiver | verdict | why |
+|---|---|---|
+| `W-VEZHA-224-HEAPLESS` (nine heapless advisories) | ACCEPTED | I read the nine advisory files: all are `unsound` and name functions (FindMutView::pop, Spsc::peek, IndexMap::truncate / insert / retain / clear, Deque::clear / try_from / make_contiguous, HistoryBuf::clear / write, `vec::IntoIter::drop`, the pools, SortedLinkedList::zeroize). Of the whole chain only `iso7816` names heapless, and only `heapless::Vec<u8, N>` (`Data`, the command writer, TLV length buffers; `Vec::try_from(slice)`, `Vec::new` and push are in no advisory). `vec::IntoIter::drop` needs an element type whose Drop can panic (u8 has none), and the `.into_iter()` calls (command.rs 795-892) are in iso7816's own tests. winscard, sspi and ironrdp-* have no heapless text. The agent has no reference to heapless, iso7816, winscard or sspi; `rdp.rs` builds `Credentials::UsernamePassword` and connects to `127.0.0.1:{port}`. Scope Windows only: shown above. |
+| `W-VEZHA-191-RSA` (rsa rc.18, Marvin) | ACCEPTED, with a precision note (F6) | Present on Windows only. The attack is on RSA PRIVATE-key operations. The agent holds no RSA private key in this flow: the peer is the host's own Remote Desktop service on `127.0.0.1` (`rdp.rs:356`, TLS server name 127.0.0.1 at `:374`) and the agent handles the server's public key. In sspi 0.23.0 the private-key signing sites are `kerberos/client/mod.rs:236` (`smart_card.sign`, PKINIT, smart-card credentials), the emulated smart card in winscard (`rsa_decrypt_and_check`) and PKU2U; ironrdp-connector reaches a smart card only through `Credentials::SmartCard`, which the agent never builds. |
+| `W-VEZHA-191-MEMMAP2` | ACCEPTED | xkbcommon 0.7.0 has exactly one use of memmap2, `MmapOptions::new()...map_copy_read_only` (`xkb/mod.rs:737`). The advisory lists only `advise_range`, `unchecked_advise_range`, `flush_range`, `flush_async_range`; a grep of xkbcommon 0.7.0 and enigo 0.2.1 for them is empty. memmap2 is absent without `--features enigo` ("did not match any packages") and present in all four Linux targets with it, as the Scope says. |
+| `W-VEZHA-191-PIN-UTILS`, `W-VEZHA-191-ATOMIC-POLYFILL` | ACCEPTED | `informational = "unmaintained"`, no patched version, absent for all eight targets (lockfile only, visible with `--target all`). Nothing to be reachable. |
+
+A waiver for a reachable path would have been REJECTED: none was found.
+
+### 3. The `url` bump
+
+Both lockfile diffs are exactly 8 lines: `url` 2.5.8 -> 2.5.9 and `form_urlencoded` 1.2.2 -> 1.2.3 (version and checksum only; no dependency list changed). `cargo tree -i url` of the backend before (the lockfile of ebfd9738) and after: the same five parents (async-nats, lettre, redis, reqwest, tower-http), 2.5.8 -> 2.5.9. The agent shows reqwest and tower-http on linux and macOS and the ironrdp / sspi parents on Windows, all at 2.5.9. `--locked` resolved and downloaded both from the registry against the committed checksums.
+
+Tests on the branch tip (container `vezha165-live:1`, target `/target/q8au/be` and `/target/q8au/ag`, mounted worktree): backend plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 2001 passed, 0 failed, 1417 ignored, floor 2001 (713 s, 3 test binaries); the snapshot-drift step that follows fails only for the reason the dev recorded (`git` inside the container cannot resolve the worktree's `.git` pointer, a Windows path); `git status` on the host after the run shows no snapshot file changed. `scripts/ci/agent-tests.sh` with `PROTOC_INCLUDE` = the vendored `protoc-bin-vendored-win32-3.3.0/include` of the registry: 216 passed, 0 failed, floor 216 (166 s). (A first agent run failed in the build script with "google/protobuf/timestamp.proto: File not found": my `PROTOC_INCLUDE` pointed one directory too deep, `.../include/google`; the corrected path is the one above. Not a repository problem.)
+
+### 4. `baseline.py` read as a reviewer, and the mutation run
+
+Reading notes. The checks are sound for what they claim: `today >= expires` expires AT the date, the eight fields are required per entry, a reported pair that carries only the `--refresh` TODO line is "incomplete", a record is not shared across a blank line, and `audit-gate.sh` has no channel to set the date.
+
+* A record is accepted when each of the eight fields is a non-empty line and no value contains the upper-case text `TODO`. `PENDING`, `x`, `tbd`, `n/a` pass as `Approval` (the architect's design said PENDING must fail).
+* `Expires` has no upper bound: `9999-12-31` is accepted.
+* Python 3.11+ `date.fromisoformat` also accepts `20990101` and `2099-W01-1`; harmless (a past date in any notation is read as a past date). `2020/01/01`, `2099-01-01 (renewed)` and timestamps fail closed.
+* A field name in another case (`# approval:`) is not the field (fails closed). The first occurrence of a field wins.
+* The key is `(RUSTSEC id, crate)`: version and target tree are not part of it. A line appended under an existing record (no blank line) joins that waiver. Documented in `ci/README.md`.
+* `date.today()` is the LOCAL date of the runner; the design says UTC, and the self-test's "expires today" case uses `date -u`. Equal on a CI runner (UTC).
+* Expiry is checked only for pairs that `cargo audit` still reports; an expired record of a fixed advisory is tolerated (by design, tested).
+
+Mutation run: the dev's `test-audit-gate.sh` against 30 planted weakenings of `baseline.py` and `audit-gate.sh` (a script outside the repository, exact-text replacement on a copy in a temporary directory; nothing in the repository touched): expiry `>=` to `>`, to `<=`, to never; TODO check removed (whole, and on the first value only); completeness list empty; empty value accepted; date-parse handler removed, parse replaced by a far date; `check_waivers` not called; `today` frozen in the past; `--today` ignored; new advisory tolerated; blank line / comment no longer end a shared block; each of the eight fields no longer required; warnings or vulnerabilities ignored by `audit_summary`; `--refresh` writing a complete fake record; `audit-gate.sh` always exiting 0 / ignoring the compare failure / ignoring a missing report / passing `--today`; only the first key of a shared block checked.
+
+**24 killed, 6 survived:** empty field value (M06), a bare comment or a record directly after an entry (M14), Scope / Controls / Rationale not required (M18, M19, M21), and `vulnerabilities` ignored (M23: the self-test only feeds `unsound` warnings, while the rsa entry of the real report is a vulnerability).
+
+`scripts/ci/test-audit-gate-qa.sh` (new; NOT wired into ci.yml; the dev's script is untouched) kills them: every field omitted and empty, vulnerability entries not in the baseline / valid / expired, record boundaries, a CRLF baseline, field-name case, malformed `Expires` forms, a duplicate entry, and the committed agent baseline (13 entries) in force on 2026-11-25 and 2027-02-22 and expired on 2027-02-23. 33 required cases pass; the six surviving mutations re-run against it: **6 of 6 killed**. It also prints five `GAP` lines (informational, exit 0): PENDING accepted, any Approval text accepted, no maximum horizon, key not bound to version or target, a new line under a record inherits it.
+
+### 5. ci.yml and pins
+
+`git diff ebfd9738..1ffd753c -- .github` is 6 added lines: a comment and one step `bash scripts/ci/test-audit-gate.sh` in `lint-rust`, `timeout-minutes: 3`, no `if:`, no `continue-on-error`, no `|| true`; the job has none either, and the step runs before the toolchain install (only bash and python3 of the runner). `check-ci-guards.sh`: OK (80 `uses:` pinned by SHA, 0 local). `verify-action-pins.sh` ran online: 14 distinct pins, 0 failed; no `uses:` line changed. The new step is not one of the three steps that `check-ci-guards.sh` protects (deleting or neutering it is not detected), the same as the other self-test steps.
+
+### 6. Expiry and approval against rulebook 5.3.3
+
+`Expires: 2027-02-23` is 90 days after 2026-11-25 (stricter than the architect's 2027-02-25 and 2027-05-25). 5.3.3.1 says a date-only value expires at the START of that date; the gate does exactly that (the committed baseline is in force on 2027-02-22 and fails on 2027-02-23).
+
+The approval text `owner delegated every decision to the orchestrator, 2026-11-25` gives a date and a source, so the field is not blank. 5.3.3 requires an EXPLICIT user approval reference (message/date) and calls a waiver without it invalid; a blanket delegation to an agent that names neither a message nor these five waivers nor their residual risk is the weakest form that can pass, and the architect's own handoff states that an agent cannot supply the approval. I would accept it only when the owner's delegating message is identifiable (time and words) in the work-item thread. Recommendation: the orchestrator quotes that message in the `WAIVER-RECORD` comments, and the owner ratifies the five waivers once at merge (one line). Until then: valid on the face of the text, soft on the approval.
+
+### Findings
+
+| # | severity | finding | recommendation |
+|---|---|---|---|
+| F1 | Medium | The waivers' scope claims ("Windows only", "no Linux or macOS target", "lockfile only") are checked by nobody: the key is `(id, crate)`. If another dependency pulled heapless (any version below 0.9.4), memmap2 or rsa into a Linux or macOS build, the gate would stay green under a record whose Scope says the opposite. The architect's optional slice CI-2 (`# Scope-absent:` directives, `cargo tree -i` per target) was not built. | Build CI-2, or at least put the version into the key so a version bump re-opens the decision. The `cargo tree` commands of section 2 are the checks. |
+| F2 | Medium | Approval is a blanket delegation (section 6). | Quote the owner's message (time, words) in the carrier comment; one explicit owner ratification at merge. |
+| F3 | Medium | The 5.3.3 / 10002.3.3 carrier is missing: no `WAIVER-RECORD v1 <WV-ID>` comment exists on VEZHA-224 or VEZHA-191 (the committed baseline is not the carrier: "Committed half: NONE"); the ids `W-VEZHA-...` differ from the architect's `WV-224`, `WV-191-1..4`; the ids are not stamped on the items (5.3.3.1: an in-force waiver without the stamp has an issuance defect). The `Follow-up:` lines name VEZHA-224 / VEZHA-191 "kept open", but those are the items that go terminal on merge; 5.3.3 wants follow-up backlog items with owner and due window (the architect's F1 and F2, due 2027-02-25, for the orchestrator to create, do not exist yet). | Orchestrator: write the five carrier comments with the ids used in the baseline (or rename the baseline ids to the carrier's), stamp the ids, create the two follow-up items and put their keys in the `Follow-up:` lines. Not done here (no tracker changes were asked). |
+| F4 | Low | `Approval` is not validated beyond non-empty and no upper-case `TODO` (PENDING, x, tbd accepted); `Expires` has no horizon cap. `ci/README.md` already says baseline edits have no guard. | Reject PENDING / TBD / N/A case-insensitively, require a date in `Approval`, cap `Expires` at today + 180 days; a CODEOWNERS entry for `/ci/` and `/scripts/ci/`. |
+| F5 | Low | `date.today()` is local, the design says UTC; the self-test uses `date -u`. | `datetime.datetime.now(datetime.timezone.utc).date()`. |
+| F6 | Low | `W-VEZHA-191-RSA` says a username/password login "never selects" the PKU2U path. Not strictly: `Negotiate` selects PKU2U for an Azure AD domain and `rdp.rs` passes the viewer's `login.domain`. On Windows the PKU2U key then comes from the certificate store and is used through CNG (`pku2u/cert_utils/win_extraction.rs`, NCrypt), not through the `rsa` crate, so the conclusion stands (no `rsa` private-key operation), but the stated reason is imprecise. | Reword the Rationale at the next review. |
+| F7 | Info | The self-test of the dev cannot see six of its own check classes (section 4). | Merge `test-audit-gate-qa.sh` or fold its cases into `test-audit-gate.sh`, and wire it into `lint-rust`. |
+
+### Cleanup
+
+Every container ran with `--rm` and none is left (`docker ps -a` shows no `q8au-*`); the one target subdirectory `/target/q8au` was removed with `cargo clean` (6.0 GiB for the backend, 2.2 GiB for the agent; `ls /target` no longer lists it), no volume or network was created, no image pulled. Side effect: the shared registry volume `vezha-shared-cargo` downloaded the Windows and macOS crates that `cargo tree --target all` needs (a cache, not a leftover to delete). Free disk on `C:`: 416 GB before, 393 GB after (the Docker Desktop disk image does not shrink by itself); the 30 GB stop line was never near. Containers and the four anonymous volumes of other sessions (`r8*`, `q23-*`, `vezha195-*`) were not touched. Leftovers a hook blocks: none; the temporary scripts and outputs of this session in its scratchpad directory were deleted file by file. The pre-existing uncommitted `.claude/settings.local.json` is not part of the commit.
+
+## VEZHA-224 / VEZHA-191 QA-fix batch
+
+Branch `run8-audit-fix`, cut from `run8-audit-qa` (75fe7951: the dev branch `run8-audit` 1ffd753c plus the independent QA's `scripts/ci/test-audit-gate-qa.sh`). It fixes the QA findings F1, F4, F5 and F6, records the tracker comment of each waiver (`Record:`) and rewrites the `Approval:` lines. Everything ran in Docker (`vezha165-live:1`, Rust 1.100.0, python 3.13, `cargo-audit` 0.23.0, network `vezha165-net`, registry `vezha-shared-cargo`, ONE target directory `/target/r8afix`, every container `--rm`, scratch on `--tmpfs`). No tracker item was created; `stack/` and application code are untouched.
+
+### What was fixed
+
+| Finding | Fix | Tests (fail before, pass after) |
+|---|---|---|
+| F1 scope claims not checked | New machine-readable `# Scope-targets:` line per waiver (triples where the crate is expected, or `none`; `; features=enigo`). New `scripts/ci/check-waiver-scope.sh` (plus `scope-plan` / `scope-compare` in `baseline.py`) runs `cargo tree --locked --features enigo --target <t> -i <crate>@<version> --manifest-path agent/Cargo.toml` for the 8 targets of `SHIPPED_TARGETS` and fails on an undeclared target, on a declared target without the crate (stale), on a missing / malformed / unknown-triple declaration, on a crate that is in `Cargo.lock` zero or two times, on a failing `cargo tree` (never read as "absent") and on a workflow that names a target outside the list. `cargo` comes from `PATH`, so the self-test injects canned `cargo tree` output. Wired into job `audit-rust` after the gate; real values for the five waivers below. | `scripts/ci/test-waiver-scope.sh` (33 checks: match, `none`, wrong triple, extra target, stale target, vanished crate, `none` with the crate present, no / malformed / unknown Scope-targets, missing and duplicate crate, cargo failure, workflow drift, cargo call shape, the committed claims, and the committed baseline against the real `Cargo.lock`) |
+| F4 Approval / Expires | `Approval` needs at least 20 characters, must not contain pending, tbd, todo, n/a, none, placeholder or unknown (case-insensitive) and must name a source (comment, record, message, thread, ticket, decision, a UUID or a ticket key). `Expires` more than 180 days after today (UTC) and in the past are refused. `Record` is required and must be a UUID. | `test-audit-gate.sh` (F4 block: 15 Approval cases, 6 Expires cases, 3 Record cases) and the three former GAP lines of `test-audit-gate-qa.sh`, now `gate 1` cases |
+| F5 local time | `baseline.py today()` is `datetime.now(timezone.utc).date()`; `WAIVER_TODAY` overrides it for tests only and is ignored when `CI=true` unless the test script also sets `WAIVER_TODAY_TEST_OK=1`. `--refresh` stamps UTC too. | `test-audit-gate.sh` F5 block: `TZ=UTC-14` against `TZ=UTC+12` (26 hours apart, so the local dates always differ) must both give the UTC date; `WAIVER_TODAY` honoured outside CI, ignored with `CI=true`, honoured with the test flag; end-to-end gate runs under a chosen UTC day |
+| F6 wording | `W-VEZHA-191-RSA` now says: Negotiate can select PKU2U for an Azure-AD-joined account, but the bridge connects only to 127.0.0.1 with username and password and the Windows PKU2U key is used through CNG, not the `rsa` crate; conclusion unchanged. | prose; no test |
+| `Record:` / `Approval:` | Each waiver names the tracker comment of its `WAIVER-RECORD v1` (heapless: 10a89e12-e9a2-4622-8f4a-ebc939fec1b0 on VEZHA-224; rsa fca7aeba-0a0b-4ba7-be49-dc737adb8372, memmap2 408de7d3-78b8-4168-b189-f676fc2604ce, pin-utils 3abc19d2-8336-4a55-876f-d88fb9abb3b1, atomic-polyfill c0ea7248-8101-476d-9655-59331e746a24 on VEZHA-191); `Approval:` reads "owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke". The gate requires the field. | `record without a Record field fails`, `Record that is not a comment id fails`, `Record with a truncated id fails`, the `Record` round of the QA file's required-field loop |
+
+`test-audit-gate-qa.sh` stays and is now run by the same `lint-rust` step as `test-audit-gate.sh` (and `test-waiver-scope.sh`). The fixtures of both audit self-tests moved from `Expires: 2099-01-01` to "today (UTC) + 90 days", because 2099 is now refused by the horizon; the committed-baseline structure check runs as of the baseline date 2026-11-25.
+
+Deviation from the task text: it said seven shipped targets. The workflows build four (x86_64 linux musl, both macOS, windows msvc); the waivers and the QA run use eight (the four plus linux gnu x86_64 / aarch64, linux musl aarch64, windows gnu), which is what `SHIPPED_TARGETS` holds. The PIN-UTILS prose said "all seven"; it now says eight. A waiver without `Scope-targets` fails the scope check (stricter than "every waiver that declares one": a waiver that skips the field would otherwise skip the check).
+
+### Real `cargo tree` output (agent/Cargo.lock, `--locked --features enigo`, fresh run)
+
+`cargo tree --locked --features enigo --target <t> -i <crate>@<version> --manifest-path agent/Cargo.toml`, 8 targets x 5 crates = 40 calls, all exit 0. "Nothing to print" is cargo's message when the crate is not in that target's graph.
+
+| crate | x86_64 / aarch64 linux gnu, x86_64 / aarch64 linux musl | x86_64-pc-windows-msvc, -gnu | x86_64 / aarch64 apple-darwin |
+|---|---|---|---|
+| heapless 0.7.17 | nothing to print (x4) | PRESENT (both) | nothing to print (x2) |
+| rsa 0.10.0-rc.18 | nothing to print (x4) | PRESENT (both) | nothing to print (x2) |
+| memmap2 0.8.0 | PRESENT (all four) | nothing to print (x2) | nothing to print (x2) |
+| pin-utils 0.1.1 | nothing to print (x4) | nothing to print (x2) | nothing to print (x2) |
+| atomic-polyfill 1.0.3 | nothing to print (x4) | nothing to print (x2) | nothing to print (x2) |
+
+The five claims were right, so only the checks and the declarations were added; no claim changed. The printed trees:
+
+```
+heapless v0.7.17                           (x86_64-pc-windows-msvc, same for -gnu)
+└── iso7816 v0.1.4
+    └── winscard v0.4.0
+        └── sspi v0.23.0
+            └── ironrdp-connector v0.12.0
+                ├── ironrdp-async v0.12.0
+                │   └── ironrdp-tokio v0.12.0
+                │       └── vezha-agent v0.8.35 (/work/agent)
+                ├── ironrdp-tokio v0.12.0 (*)
+                └── vezha-agent v0.8.35 (/work/agent)
+
+rsa v0.10.0-rc.18                          (windows msvc and gnu)
+├── picky v7.0.0-rc.26
+│   ├── ironrdp-connector v0.12.0 ... vezha-agent v0.8.35
+│   ├── sspi v0.23.0
+│   └── winscard v0.4.0
+├── sspi v0.23.0 (*)
+└── winscard v0.4.0 (*)
+
+memmap2 v0.8.0                             (all four linux targets)
+└── xkbcommon v0.7.0
+    └── enigo v0.2.1
+        └── vezha-agent v0.8.35 (/work/agent)
+```
+
+The committed baseline against the real tool: `scripts/ci/check-waiver-scope.sh` prints `OK: the scope of 5 waiver crate(s) matches cargo tree on 8 shipped targets.`
+
+### Gates
+
+| Gate | Result |
+|---|---|
+| `scripts/ci/test-audit-gate.sh` | all cases passed |
+| `scripts/ci/test-audit-gate-qa.sh` | all required cases passed (two informational GAP lines remain: the key is `(id, crate)`, not the version; an advisory appended under an existing record inherits it) |
+| `scripts/ci/test-waiver-scope.sh` | all cases passed |
+| `scripts/ci/audit-gate.sh all` (real `cargo audit` 0.23.0, fresh RustSec database) | backend `0 advisory entries now; baseline 0`, agent `13 now; baseline 13`, both OK, every record valid |
+| `scripts/ci/check-waiver-scope.sh` (real `cargo tree`) | OK, 5 waiver crates, 8 targets |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| `scripts/ci/verify-action-pins.sh` | NOT run: needs the `gh` CLI and `gh auth login`, absent in the image; no `uses:` line was changed |
+
+### Mutation checks
+
+Fresh copy of the tree per mutation, one edit, then the named check must go red; the unmutated tree is green (S0: the real check on the committed baseline, exit 0). S3 and S4 edit every line of the kind (two waivers each), so the first failure printed is the first waiver reported.
+
+| # | Planted failure | Check | Result |
+|---|---|---|---|
+| S1 | wrong triple: the heapless waiver declared for linux triples | real `check-waiver-scope.sh` | RED: `heapless@0.7.17 IS in the dependency graph of x86_64-pc-windows-gnu, which the Scope-targets do not declare` |
+| S2 | extra target: memmap2 declared without aarch64-unknown-linux-musl | real `check-waiver-scope.sh` | RED: `memmap2@0.8.0 IS in the dependency graph of aarch64-unknown-linux-musl ...` |
+| S3 | stale waiver: the two `none` waivers declared on x86_64-apple-darwin | real `check-waiver-scope.sh` | RED: `declares x86_64-apple-darwin, but atomic-polyfill@1.0.3 is NOT in its dependency graph: stale waiver` |
+| S4 | stale waiver: the two windows waivers also declared on aarch64-apple-darwin | real `check-waiver-scope.sh` | RED: `declares aarch64-apple-darwin, but heapless@0.7.17 is NOT in its dependency graph` |
+| D1 | placeholder approval (PENDING) in the committed baseline | `compare-audit` as of 2026-11-25 | RED: `Approval is a placeholder or too short (7 chars, at least 20)` |
+| D5 | approval `x` | same | RED: `Approval is a placeholder or too short (1 chars ...)` |
+| D2 | far expiry (2028-01-01) | same | RED: `more than 180 days after today (2026-11-25)` |
+| D3 | past expiry (2026-11-01) | same | RED: `EXPIRED on 2026-11-01` |
+| D4 | missing Record (line deleted) | same | RED: `waiver record incomplete, missing: Record` |
+| D6 | Record that is not a comment id (`fca7aeba`) | same | RED: `Record is not a tracker comment id (UUID)` |
+| C1 | placeholder check disabled in `baseline.py` | `test-audit-gate.sh` | RED (`Approval pending ... fails`) |
+| C2 | 20-character floor removed | `test-audit-gate.sh` | RED (`Approval x fails`) |
+| C3 | 180-day horizon removed | `test-audit-gate.sh` | RED (`Expires 181 days away fails`) |
+| C4 | expiry off by one (`today > expires`) | `test-audit-gate.sh` | RED (`waiver that expires TODAY fails`) |
+| C5 | Record dropped from the required fields | `test-audit-gate.sh` | RED (the tool crashes on the first record) |
+| C6 | local-time date (`datetime.date.today()`) | `test-audit-gate.sh` | RED (`baseline.py today uses the local date: 2026-11-26 in UTC+14, 2026-11-25 in UTC-12`) |
+| C7 | `WAIVER_TODAY` honoured when `CI=true` | `test-audit-gate.sh` | RED (`WAIVER_TODAY must be ignored when CI=true`) |
+| C8 | Record format not checked | `test-audit-gate.sh` | RED (`Record that is not a comment id fails`) |
+| C9 | Approval source check removed | `test-audit-gate.sh` | RED (`Approval of 20+ characters that names no source fails`) |
+| C10 | scope: extra targets ignored | `test-waiver-scope.sh` | RED |
+| C11 | scope: stale declarations ignored | `test-waiver-scope.sh` | RED |
+| C12 | scope: a failing `cargo tree` read as "absent" | `test-waiver-scope.sh` | RED (`cargo tree exits 101 on one target: fails closed`) |
+| C13 | scope: workflow drift guard removed | `test-waiver-scope.sh` | RED |
+| C14 | scope: `--locked` dropped from the call | `test-waiver-scope.sh` | RED (`cargo tree call shape`) |
+| C15 | scope: a crate that is in the lockfile twice accepted | `test-waiver-scope.sh` | RED |
+| C16 | scope: root-line version not compared | `test-waiver-scope.sh` | RED |
+
+26 planted failures, 26 red. The eight asked for are S1 (wrong triple), S2 (extra target), S3 / S4 (stale waiver), D1 (placeholder approval), D2 (far expiry), D3 (past expiry), D4 (missing Record) and C6 (local-time date).
+
+### What only GitHub can verify
+
+- The `lint-rust` step running the three self-tests under the runner's `CI=true`, `ubuntu-latest` bash, python and coreutils (here: Debian, python 3.13, GNU coreutils).
+- Job `audit-rust` running `check-waiver-scope.sh` on the runner: `cargo tree` fetches the crates of every target from crates.io there, with the pinned toolchain (here it ran against a warm shared registry).
+- The Windows and macOS build jobs are untouched; no `uses:` pin changed, so `verify-action-pins.sh` (needs `gh`) was not re-run.
+- That the `Record` comment ids exist on VEZHA-224 / VEZHA-191 and say what the baseline claims: the gate checks the shape (UUID), not the tracker. Nothing here read the tracker.

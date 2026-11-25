@@ -140,6 +140,18 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-unused-deps.sh
 
+      # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted
+      # new advisory, an expired waiver, an incomplete waiver record and a missing report fail it. No network.
+      # The same step runs the independent QA cases (test-audit-gate-qa.sh) and the self-test of the waiver scope
+      # check (test-waiver-scope.sh, a fake cargo tree; VEZHA-224 / VEZHA-191 QA-fix batch). Approval, Expires horizon,
+      # Record and UTC dates are cases of the first two; a wrong, extra or stale Scope-targets target is the third.
+      - name: Audit gate self-test (fake cargo, planted advisory and expired waiver)
+        timeout-minutes: 6
+        run: |
+          bash scripts/ci/test-audit-gate.sh
+          bash scripts/ci/test-audit-gate-qa.sh
+          bash scripts/ci/test-waiver-scope.sh
+
       # setup-rust.sh runs the pin guard first (VEZHA-243): on drift this step fails and the gates
       # below are skipped instead of running against the runner's default toolchain.
       - name: Install pinned Rust toolchain
@@ -428,6 +440,11 @@ jobs:
       - name: cargo audit against the committed baselines
         timeout-minutes: 20
         run: bash scripts/ci/audit-gate.sh all
+      # VEZHA-224 / VEZHA-191 QA F1: the Scope-targets claim of every waiver against `cargo tree -i <crate>@<version>
+      # --target <t>` for the shipped targets (needs the network: cargo tree fetches the crates of every target).
+      - name: Waiver scope against cargo tree (shipped targets)
+        timeout-minutes: 15
+        run: bash scripts/ci/check-waiver-scope.sh
 
   # ── Unused dependencies (REPORT ONLY) ───────────────────────────────
   # VEZHA-244: cargo-machete over rust-backend/ and agent/ (a source-text scan, no compile): the

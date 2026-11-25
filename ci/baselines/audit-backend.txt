@@ -1,9 +1,16 @@
-# cargo audit baseline of backend (VEZHA-50): advisories the owner has accepted. One '<RUSTSEC id> <crate>'
-# per entry, the reason in the comment lines above it. CI fails on any pair that is NOT listed here;
-# an entry that is no longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh backend
+# cargo audit baseline of backend (VEZHA-50): advisories that are ACCEPTED under a waiver (rulebook 5.3.3). Every entry line
+# '<RUSTSEC id> <crate>' is preceded by its WAIVER RECORD as `# Field: value` comment lines, all required, one line each:
+# Waiver, Scope, Rationale, Risk, Controls, Expires (YYYY-MM-DD), Approval, Follow-up; the format and the checks are
+# described in audit-agent.txt (the gate fails on a missing record and on an Expires date that is reached). CI fails on any
+# pair that is NOT listed here; an entry that is no longer reported can (and should) be deleted.
+# Refresh: scripts/ci/audit-gate.sh --refresh backend
 #
-# Baseline of 2026-11-18 (VEZHA-52 phase 3): rust-backend/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-11-18
-# (1533 advisories). EMPTY: no vulnerability, unmaintained, unsound or yanked crate is reported. Phase 1 (Rust 1.100.0 and a
-# semver-compatible cargo update) cleared 23 of the 26 entries of the 2026-11-17 baseline; the jsonwebtoken 10 -> 12 upgrade of
-# phase 2 cleared the two vulnerabilities (rsa RUSTSEC-2023-0071 and crypto-bigint RUSTSEC-2026-0387); phase 3 replaced chrono
-# (RUSTSEC-2026-0543, unmaintained) by `time` 0.3 behind the `datetime` facade of vezha-backend, and chrono is no longer in the lockfile.
+# Baseline of 2026-11-25 (VEZHA-224 / VEZHA-191): rust-backend/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database commit
+# b9b8a3c2 of 2026-11-25. EMPTY: no vulnerability, unmaintained, unsound or yanked crate is reported, and no waiver is in force.
+# History: the baseline of 2026-11-18 (VEZHA-52 phase 3) was empty too. The database then added RUSTSEC-2026-0592 (`url` 2.5.8,
+# stack overflow in Url::origin() on nested blob: URLs, patched in 2.5.9); it is FIXED, not waived: cargo update -p url@2.5.8
+# --precise 2.5.9 (with form_urlencoded 1.2.2 -> 1.2.3), see rust-backend/TESTING.md "VEZHA-224 / VEZHA-191 advisory waivers".
+# Phase 1 (Rust 1.100.0 and a semver-compatible cargo update) had cleared 23 of the 26 entries of the 2026-11-17 baseline; the
+# jsonwebtoken 10 -> 12 upgrade of phase 2 cleared the two vulnerabilities (rsa RUSTSEC-2023-0071 and crypto-bigint
+# RUSTSEC-2026-0387); phase 3 replaced chrono (RUSTSEC-2026-0543, unmaintained) by `time` 0.3 behind the `datetime` facade of
+# vezha-backend, and chrono is a banned crate (ci/baselines/banned-crates.txt).

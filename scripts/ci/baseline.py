@@ -7,9 +7,17 @@ Used by clippy-gate.sh, fmt-gate.sh and audit-gate.sh; not meant to be run by ha
 * counted entries (clippy, rustfmt of the agent): one line `<count> <lint> <file>`.
   A gate fails when an entry is new or its count went up; a vanished or lower entry
   is tolerated (and reported, so the baseline can be tightened).
-* advisory entries (cargo audit): `<ID> <crate>` lines, each optionally preceded by
-  `#` comment lines that carry the reason the advisory is accepted. A gate fails on
-  an (ID, crate) pair that is not in the baseline; a fixed one is tolerated.
+* advisory entries (cargo audit): `<ID> <crate>` lines preceded by `#` comment lines that carry
+  the WAIVER RECORD of the advisory (rulebook 5.3.3): Waiver, Scope, Rationale, Risk, Controls,
+  Expires, Approval, Record and Follow-up, one `# Field: value` line each (AUDIT_WAIVER_FIELDS).
+  Entry lines that follow each other without a blank line share the comment block above them (one
+  waiver for a family of advisories). A gate fails on an (ID, crate) pair that is not in the
+  baseline, on a reported pair whose waiver record is incomplete, on a reported pair whose `Expires`
+  date is reached (the waiver is expired AT that date, rulebook 5.3.3.1) or more than
+  MAX_WAIVER_DAYS away, whose `Approval` is a placeholder or names no source, or whose `Record` is
+  not a tracker comment id; a fixed one is tolerated. Dates are UTC (today(): WAIVER_TODAY is a
+  test-only override, ignored when CI=true). The optional `# Scope-targets:` field is read by
+  scripts/ci/check-waiver-scope.sh (scope-plan / scope-compare below), not by compare-audit.
 * banned crates (ci/baselines/banned-crates.txt): one crate name per line with its reason
   in the comment lines above it. A gate fails when a lockfile lists one of them, whether
   or not an advisory is open for it (an advisory can be withdrawn; the decision to leave
@@ -19,12 +27,27 @@ import collections
 import datetime
 import json
 import os
+import re
 import sys
 
 
 def die(message, code=2):
     print(message, file=sys.stderr)
     sys.exit(code)
+
+
+def today():
+    """Today's date in UTC (never the local date: a runner in another time zone must not move an expiry).
+
+    WAIVER_TODAY=YYYY-MM-DD overrides it for the self-tests only: it is ignored when CI=true (a CI run
+    always uses the real clock), unless the test script itself also sets WAIVER_TODAY_TEST_OK=1."""
+    override = os.environ.get("WAIVER_TODAY")
+    if override and (os.environ.get("CI") != "true" or os.environ.get("WAIVER_TODAY_TEST_OK") == "1"):
+        try:
+            return datetime.date.fromisoformat(override)
+        except ValueError:
+            die(f"WAIVER_TODAY is not a YYYY-MM-DD date: {override!r}")
+    return datetime.datetime.now(datetime.timezone.utc).date()
 
 
 # --------------------------------------------------------------------------- counted
@@ -195,15 +218,22 @@ def audit_summary(document):
 
 
 def read_audit_baseline(path):
-    """-> {(id, crate): [comment lines]} in file order."""
+    """-> {(id, crate): [comment lines]} in file order.
+
+    Entry lines with no blank line between them share the comment block above the first one."""
     entries = collections.OrderedDict()
     pending = []
+    after_entry = False
     with open_baseline(path) as handle:
         for number, raw in enumerate(handle, 1):
             line = raw.rstrip("\n")
             if not line.strip():
                 pending = []
+                after_entry = False
             elif line.startswith("#"):
+                if after_entry:
+                    pending = []
+                    after_entry = False
                 pending.append(line)
             else:
                 parts = line.split()
@@ -212,8 +242,83 @@ def read_audit_baseline(path):
                 if (parts[0], parts[1]) in entries:
                     die(f"{path}:{number}: duplicate entry '{parts[0]} {parts[1]}'")
                 entries[(parts[0], parts[1])] = pending
-                pending = []
+                after_entry = True
     return entries
+
+
+AUDIT_WAIVER_FIELDS = ("Waiver", "Scope", "Rationale", "Risk", "Controls", "Expires", "Approval", "Record", "Follow-up")
+AUDIT_OPTIONAL_FIELDS = ("Scope-targets",)  # read by scope-plan, not required by compare-audit
+MAX_WAIVER_DAYS = 180  # an Expires date further away than this (from today, UTC) is refused
+MIN_APPROVAL_CHARS = 20
+APPROVAL_PLACEHOLDER = re.compile(r"\b(pending|tbd|todo|to be decided|n/a|none|placeholder|unknown)\b", re.IGNORECASE)
+APPROVAL_SOURCE = re.compile(
+    r"\b(comment|record|message|msg|thread|ticket|decision)\b"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[A-Z][A-Z0-9]+-\d+\b",
+    re.IGNORECASE,
+)
+RECORD_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def waiver_record(comments):
+    """The `# Field: value` lines of a comment block -> {field: value}."""
+    record = {}
+    known = AUDIT_WAIVER_FIELDS + AUDIT_OPTIONAL_FIELDS
+    for line in comments:
+        match = re.match(r"#\s*([A-Za-z][A-Za-z-]*):\s*(.*)$", line)
+        if match and match.group(1) in known and match.group(1) not in record:
+            record[match.group(1)] = match.group(2).strip()
+    return record
+
+
+def approval_problem(approval):
+    """Why an `Approval` value is not an approval, or None. It must name a source (a comment id or a message
+    reference) in at least MIN_APPROVAL_CHARS characters, and must not be a placeholder (pending, tbd, todo, x, n/a, none)."""
+    if len(approval) < MIN_APPROVAL_CHARS:
+        return f"Approval is a placeholder or too short ({len(approval)} chars, at least {MIN_APPROVAL_CHARS}): name the source of the approval"
+    found = APPROVAL_PLACEHOLDER.search(approval)
+    if found:
+        return f"Approval is a placeholder ({found.group(0)!r}): name the source of the approval"
+    if not APPROVAL_SOURCE.search(approval):
+        return "Approval names no source (a comment id, a message or the Record comment)"
+    return None
+
+
+def check_waivers(baseline, keys, today):
+    """Problems of the waiver records of `keys` (the accepted pairs that cargo audit still reports):
+    -> list of (key, problem). A missing or empty field, a TODO marker, an Expires that is not an ISO
+    date, an Expires that is today or in the past (a waiver is expired AT its date) or more than
+    MAX_WAIVER_DAYS after `today`, an Approval that is a placeholder or names no source, and a Record that is
+    not a comment id (UUID) each fail."""
+    problems = []
+    for key in sorted(keys):
+        record = waiver_record(baseline[key])
+        missing = [f for f in AUDIT_WAIVER_FIELDS if not record.get(f)]
+        if missing:
+            problems.append((key, "waiver record incomplete, missing: " + ", ".join(missing)))
+            continue
+        if any("TODO" in v for v in record.values()):
+            problems.append((key, "waiver record still has a TODO"))
+            continue
+        try:
+            expires = datetime.date.fromisoformat(record["Expires"])
+        except ValueError:
+            problems.append((key, f"Expires is not a YYYY-MM-DD date: {record['Expires']!r}"))
+            continue
+        if today >= expires:
+            problems.append((key, f"waiver {record['Waiver']} EXPIRED on {expires.isoformat()} (today {today.isoformat()}): "
+                                  "renew with a fresh approval, or fix the advisory"))
+            continue
+        if (expires - today).days > MAX_WAIVER_DAYS:
+            problems.append((key, f"Expires {expires.isoformat()} is more than {MAX_WAIVER_DAYS} days after today ({today.isoformat()}): "
+                                  "a waiver is a short, reviewed exception"))
+            continue
+        problem = approval_problem(record["Approval"])
+        if problem:
+            problems.append((key, problem))
+            continue
+        if not RECORD_ID.fullmatch(record["Record"]):
+            problems.append((key, f"Record is not a tracker comment id (UUID): {record['Record']!r}"))
+    return problems
 
 
 def read_audit_current(path):
@@ -225,7 +330,8 @@ def read_audit_current(path):
     return found
 
 
-def compare_audit(baseline, current, label, refresh_hint):
+def compare_audit(baseline, current, label, refresh_hint, today_date=None):
+    today_date = today_date or today()
     new = sorted(key for key in current if key not in baseline)
     fixed = sorted(key for key in baseline if key not in current)
     print(f"{label}: {len(current)} advisory entries now (id, crate); baseline {len(baseline)}")
@@ -244,7 +350,14 @@ def compare_audit(baseline, current, label, refresh_hint):
         print("Upgrade or remove the dependency. Only if the owner accepts the risk, add the entry WITH its reason:")
         print(f"  {refresh_hint}   (then replace the generated TODO comment with the reason and commit)")
         return 1
-    print("OK: no advisory outside the baseline.")
+    problems = check_waivers(baseline, [key for key in current if key in baseline], today_date)
+    if problems:
+        print(f"FAIL: {len(problems)} accepted advisory entr{'y has' if len(problems) == 1 else 'ies have'} no valid waiver record (rulebook 5.3.3):")
+        for key, problem in problems:
+            print(f"  !  {key[0]}  {key[1]}  {problem}")
+        print("Every accepted advisory needs these comment lines above it: " + ", ".join(f"'# {f}: ...'" for f in AUDIT_WAIVER_FIELDS) + ".")
+        return 1
+    print("OK: no advisory outside the baseline, every accepted advisory has a valid waiver record.")
     return 0
 
 
@@ -307,20 +420,124 @@ def compare_banned(banned, packages, label):
 
 def write_audit_baseline(path, current, header):
     old = read_audit_baseline(path) if os.path.exists(path) else {}
-    today = datetime.date.today().isoformat()
+    added = today().isoformat()
     out = list(header_of(path, header))
     out.append("")
+    previous = None
     for key in sorted(current, key=lambda k: (k[1], k[0])):
         kind, title = current[key]
         comments = old.get(key)
         if comments is None:
-            comments = [f"# TODO(owner): reason required. Added by --refresh on {today}: [{kind}] {title}"]
-        out.extend(comments)
+            comments = [f"# TODO(owner): waiver record required (rulebook 5.3.3). Added by --refresh on {added}: [{kind}] {title}"]
+        if previous is not None and comments == previous:
+            out.pop()  # no blank line: the entry joins the waiver block above it
+        else:
+            out.extend(comments)
         out.append(f"{key[0]} {key[1]}")
         out.append("")
+        previous = comments
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(out).rstrip("\n") + "\n")
+
+
+# --------------------------------------------------------------------------- waiver scope
+
+
+def parse_scope_targets(value):
+    """`# Scope-targets:` -> (set of triples, features) or raises ValueError.
+
+    `<triple>[, <triple>...]` (the targets where the crate is EXPECTED in `cargo tree -i`) or `none` (absent from
+    every shipped target), optionally followed by `; features=<f>[,<f>...]` (the cargo features of the shipped
+    builds, passed to cargo tree as --features)."""
+    parts = [p.strip() for p in value.split(";")]
+    triples = [t.strip() for t in parts[0].split(",") if t.strip()]
+    features = ""
+    for extra in parts[1:]:
+        if not extra.startswith("features="):
+            raise ValueError(f"unknown Scope-targets option {extra!r} (only 'features=<list>')")
+        features = extra[len("features="):].strip()
+        if not features or " " in features:
+            raise ValueError(f"bad features list {features!r}")
+    if not triples:
+        raise ValueError("no target: list triples, or write 'none'")
+    if "none" in triples and len(triples) > 1:
+        raise ValueError("'none' cannot be combined with triples")
+    return (set() if triples == ["none"] else set(triples)), features
+
+
+def lock_versions(path):
+    """-> {crate: [versions]} of a Cargo.lock."""
+    versions = collections.defaultdict(list)
+    name = None
+    try:
+        handle = open(path, encoding="utf-8")
+    except OSError as error:
+        die(f"lockfile {path} cannot be read ({error.strerror})")
+    with handle:
+        for raw in handle:
+            line = raw.rstrip("\r\n")
+            if line.startswith('name = "') and line.endswith('"'):
+                name = line[len('name = "'):-1]
+            elif line.startswith('version = "') and line.endswith('"') and name is not None:
+                versions[name].append(line[len('version = "'):-1])
+                name = None
+    return versions
+
+
+def scope_plan(baseline, lock, shipped):
+    """-> (plan, problems). plan: list of (waiver, crate, version, features, declared targets) for every waiver of the
+    baseline; problems: a waiver without a valid Scope-targets, with a triple that is not a shipped target, or whose
+    crate is not exactly once in the lockfile (a second version makes `-i crate@version` ambiguous)."""
+    versions = lock_versions(lock)
+    groups = collections.OrderedDict()  # waiver id -> (record, [crates])
+    for (identity, crate), comments in baseline.items():
+        record = waiver_record(comments)
+        waiver = record.get("Waiver") or f"{identity} {crate}"
+        groups.setdefault(waiver, (record, []))[1].append(crate)
+    plan, problems = [], []
+    for waiver, (record, crates) in groups.items():
+        if not record.get("Scope-targets"):
+            problems.append(f"{waiver}: no '# Scope-targets:' field (declare the target triples where the crate is expected, or 'none')")
+            continue
+        try:
+            declared, features = parse_scope_targets(record["Scope-targets"])
+        except ValueError as error:
+            problems.append(f"{waiver}: Scope-targets: {error}")
+            continue
+        unknown = sorted(declared - set(shipped))
+        if unknown:
+            problems.append(f"{waiver}: Scope-targets names {', '.join(unknown)}, not a shipped target ({', '.join(shipped)})")
+            continue
+        for crate in sorted(set(crates)):
+            found = versions.get(crate, [])
+            if len(found) != 1:
+                problems.append(f"{waiver}: {crate} is in {lock} {len(found)} times ({', '.join(found) or 'absent'}): "
+                                "a waiver needs exactly one version to check its scope (stale entry, or a second version to review)")
+                continue
+            plan.append((waiver, crate, found[0], features, declared))
+    return plan, problems
+
+
+def scope_compare(plan, results, shipped):
+    """plan from scope_plan; results {(crate, version, target): bool present}. -> (list of problems, report lines)."""
+    problems, report = [], []
+    for waiver, crate, version, features, declared in plan:
+        missing_cells = [t for t in shipped if (crate, version, t) not in results]
+        if missing_cells:
+            problems.append(f"{waiver}: no cargo tree result for {crate}@{version} on {', '.join(missing_cells)}")
+            continue
+        actual = {t for t in shipped if results[(crate, version, t)]}
+        extra = sorted(actual - declared)
+        stale = sorted(declared - actual)
+        report.append(f"{waiver}: {crate}@{version} present on [{', '.join(sorted(actual)) or 'none'}], declared [{', '.join(sorted(declared)) or 'none'}]")
+        for target in extra:
+            problems.append(f"{waiver}: {crate}@{version} IS in the dependency graph of {target}, which the Scope-targets do not declare: "
+                            "the waiver reasoning (reachability) does not cover that target")
+        for target in stale:
+            problems.append(f"{waiver}: Scope-targets declares {target}, but {crate}@{version} is NOT in its dependency graph: "
+                            "stale waiver (fix the advisory entry or the claim)")
+    return problems, report
 
 
 # --------------------------------------------------------------------------- cli
@@ -350,10 +567,49 @@ def main(argv):
         document = json.load(sys.stdin)
         for (identity, crate), (kind, title) in sorted(audit_summary(document).items(), key=lambda kv: (kv[0][1], kv[0][0])):
             print(f"{identity}\t{crate}\t{kind}\t{title.replace(chr(9), ' ').replace(chr(10), ' ')}")
-    elif command == "compare-audit":  # <baseline> <current-tsv> <label> <refresh-hint>
-        sys.exit(compare_audit(read_audit_baseline(argv[2]), read_audit_current(argv[3]), argv[4], argv[5]))
+    elif command == "compare-audit":  # <baseline> <current-tsv> <label> <refresh-hint> [--today YYYY-MM-DD]
+        given = None
+        if len(argv) > 6:  # only the self-tests pass a date; audit-gate.sh never does
+            if len(argv) != 8 or argv[6] != "--today":
+                die(f"unexpected arguments: {argv[6:]}")
+            given = datetime.date.fromisoformat(argv[7])
+        sys.exit(compare_audit(read_audit_baseline(argv[2]), read_audit_current(argv[3]), argv[4], argv[5], given))
     elif command == "check-banned":  # <banned-crates.txt> <Cargo.lock> <label>
         sys.exit(compare_banned(read_banned(argv[2]), read_lock_packages(argv[3]), argv[4]))
+    elif command == "today":  # the date every expiry check uses (UTC; WAIVER_TODAY only outside CI): for the self-tests
+        print(today().isoformat())
+    elif command == "scope-plan":  # <baseline> <Cargo.lock> <shipped triple>...  -> TSV: waiver crate version features declared
+        shipped = argv[4:]
+        if not shipped:
+            die("scope-plan: no shipped target given")
+        plan, problems = scope_plan(read_audit_baseline(argv[2]), argv[3], shipped)
+        if problems:
+            for problem in problems:
+                print(f"FAIL: {problem}", file=sys.stderr)
+            sys.exit(1)
+        for waiver, crate, version, features, declared in plan:
+            # "-" for no features: an empty field would collapse under `IFS=$'\t' read` in check-waiver-scope.sh
+            print("\t".join((waiver, crate, version, features or "-", ",".join(sorted(declared)) or "none")))
+    elif command == "scope-compare":  # <plan-tsv> <results-tsv: crate version target 0|1> <shipped triple>...
+        shipped = argv[4:]
+        plan = []
+        with open(argv[2], encoding="utf-8") as handle:
+            for line in handle:
+                waiver, crate, version, features, declared = line.rstrip("\n").split("\t")
+                plan.append((waiver, crate, version, features, set() if declared == "none" else set(declared.split(","))))
+        results = {}
+        with open(argv[3], encoding="utf-8") as handle:
+            for line in handle:
+                crate, version, target, present = line.rstrip("\n").split("\t")
+                results[(crate, version, target)] = present == "1"
+        problems, report = scope_compare(plan, results, shipped)
+        for line in report:
+            print(line)
+        if problems:
+            for problem in problems:
+                print(f"FAIL: {problem}")
+            sys.exit(1)
+        print(f"OK: the scope of {len(plan)} waiver crate(s) matches cargo tree on {len(shipped)} shipped targets.")
     elif command == "refresh-audit":  # <baseline> <current-tsv> <default-header>
         current = read_audit_current(argv[3])
         write_audit_baseline(argv[2], current, argv[4])
