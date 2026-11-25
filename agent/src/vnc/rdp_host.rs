@@ -456,3 +456,8 @@ mod tests {
         assert!(failing.log().contains(&"set 1".to_owned()));
     }
 }
+
+// VEZHA-26 R1 QA (run8-r1-qa): call order of the host guard, in its own file.
+#[cfg(test)]
+#[path = "rdp_host_qa_tests.rs"]
+mod qa_r1_tests;

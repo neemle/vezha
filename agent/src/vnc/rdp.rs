@@ -1874,3 +1874,8 @@ mod wire_tests {
         drop(s.input_tx);
     }
 }
+
+// VEZHA-26 R1 QA (run8-r1-qa): gaps found by the mutation round, in their own file.
+#[cfg(test)]
+#[path = "rdp_qa_tests.rs"]
+mod qa_r1_tests;
