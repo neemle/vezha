@@ -18254,3 +18254,86 @@ The gate had no expiry. `scripts/ci/baseline.py` now requires the eight fields f
 | `cargo build --locked --workspace --all-targets` (backend) | OK |
 | `FLOOR_SLACK=25 backend-tests.sh plain` | 2001 passed, floor 2001, 0 failed; the snapshot-drift step then fails only because `git` inside the container cannot read the worktree's `.git` pointer (a Windows path): `git status` on the host shows no snapshot file changed |
 | `agent-tests.sh` (`PROTOC_INCLUDE` = the vendored protobuf include) | 216 passed, floor 216 |
+
+## VEZHA-224 / VEZHA-191 QA (independent)
+
+Branch `run8-audit-qa`, cut from `run8-audit` (1ffd753c, itself cut from ebfd9738). Independent second reader of the dev's claims: every waiver re-derived from `cargo tree` per target and from the source of the crates in the registry, `scripts/ci/baseline.py` read as a reviewer and attacked with 30 planted mutations, the `url` bump re-built and re-tested. Everything ran in Docker (`vezha165-live:1`, Rust 1.100.0, python 3.13, `cargo-audit` 0.23.0, network `vezha165-net`, registry `vezha-shared-cargo`, ONE target directory `/target/q8au` on `vezha165-target`, every container `--rm`). The RustSec database was fetched fresh for each run: commit b9b8a3c2c of 2026-11-25. No application code, `stack/`, ticket or file of the dev was changed; the only repository additions are `scripts/ci/test-audit-gate-qa.sh` and this section.
+
+**Verdict: PASS WITH NOTES.** The gate is green for the right reasons, no waiver covers a reachable path, the `url` fix is clean. Three notes should be settled before the waivers are relied on: F1 (scope claims not machine-checked), F2 (approval), F3 (carrier records and follow-up items missing).
+
+### 1. The gate, re-run
+
+`scripts/ci/audit-gate.sh all` against the fresh database: banned crates OK for both trees; backend `0 advisory entries now; baseline 0`, OK; agent `13 advisory entries now; baseline 13`, OK, "every accepted advisory has a valid waiver record". Same numbers as the dev's.
+
+### 2. Per-waiver re-derivation
+
+`cargo tree --locked --features enigo --target <t> -i <crate>` for eight targets (x86_64 and aarch64 linux gnu and musl, x86_64 and aarch64 macOS, x86_64 windows msvc and gnu; every target the release workflows build is among them: linux musl, macOS x2, windows msvc), plus `--target all`.
+
+| crate | windows msvc / gnu | linux (4) | macOS (2) | `--target all` |
+|---|---|---|---|---|
+| heapless 0.7.17 | present (heapless <- iso7816 0.1.4 <- winscard 0.4.0 <- sspi 0.23.0 <- ironrdp-connector 0.12.0 <- ironrdp-async / ironrdp-tokio / vezha-agent) | nothing to print | nothing to print | present |
+| rsa 0.10.0-rc.18 | present (picky rc.26, sspi, winscard) | nothing | nothing | present |
+| memmap2 0.8.0 | nothing | present (xkbcommon 0.7.0 <- enigo), all four | nothing | present |
+| atomic-polyfill 1.0.3 | nothing | nothing | nothing | present (under heapless) |
+| pin-utils 0.1.1 | nothing | nothing | nothing | present (under async-dnssd 0.5.1) |
+
+The ironrdp stack is in `[target.'cfg(windows)'.dependencies]` of `agent/Cargo.toml` and `vnc/mod.rs` gates `mod rdp` with `#[cfg(windows)]`. A grep of `agent/src` for heapless, memmap2, sspi, winscard, iso7816, xkbcommon is empty. "No compatible fix", independently: `cargo update --dry-run -p sspi@0.23.0 --precise 0.23.1` and `-p winscard@0.4.0 --precise 0.4.1` fail on `picky =7.0.0-rc.26` (the connector's exact pin); `-p iso7816 --precise 0.2.2` and `-p heapless --precise 0.9.4` are refused by winscard's `iso7816 ^0.1`; `-p rsa --precise 0.10.0` by picky's `rsa =0.10.0-rc.18`; `-p memmap2 --precise 0.9.11` by xkbcommon's `memmap2 ^0.8`; `-p ironrdp-connector` and `-p enigo`: "Locking 0 packages".
+
+| waiver | verdict | why |
+|---|---|---|
+| `W-VEZHA-224-HEAPLESS` (nine heapless advisories) | ACCEPTED | I read the nine advisory files: all are `unsound` and name functions (FindMutView::pop, Spsc::peek, IndexMap::truncate / insert / retain / clear, Deque::clear / try_from / make_contiguous, HistoryBuf::clear / write, `vec::IntoIter::drop`, the pools, SortedLinkedList::zeroize). Of the whole chain only `iso7816` names heapless, and only `heapless::Vec<u8, N>` (`Data`, the command writer, TLV length buffers; `Vec::try_from(slice)`, `Vec::new` and push are in no advisory). `vec::IntoIter::drop` needs an element type whose Drop can panic (u8 has none), and the `.into_iter()` calls (command.rs 795-892) are in iso7816's own tests. winscard, sspi and ironrdp-* have no heapless text. The agent has no reference to heapless, iso7816, winscard or sspi; `rdp.rs` builds `Credentials::UsernamePassword` and connects to `127.0.0.1:{port}`. Scope Windows only: shown above. |
+| `W-VEZHA-191-RSA` (rsa rc.18, Marvin) | ACCEPTED, with a precision note (F6) | Present on Windows only. The attack is on RSA PRIVATE-key operations. The agent holds no RSA private key in this flow: the peer is the host's own Remote Desktop service on `127.0.0.1` (`rdp.rs:356`, TLS server name 127.0.0.1 at `:374`) and the agent handles the server's public key. In sspi 0.23.0 the private-key signing sites are `kerberos/client/mod.rs:236` (`smart_card.sign`, PKINIT, smart-card credentials), the emulated smart card in winscard (`rsa_decrypt_and_check`) and PKU2U; ironrdp-connector reaches a smart card only through `Credentials::SmartCard`, which the agent never builds. |
+| `W-VEZHA-191-MEMMAP2` | ACCEPTED | xkbcommon 0.7.0 has exactly one use of memmap2, `MmapOptions::new()...map_copy_read_only` (`xkb/mod.rs:737`). The advisory lists only `advise_range`, `unchecked_advise_range`, `flush_range`, `flush_async_range`; a grep of xkbcommon 0.7.0 and enigo 0.2.1 for them is empty. memmap2 is absent without `--features enigo` ("did not match any packages") and present in all four Linux targets with it, as the Scope says. |
+| `W-VEZHA-191-PIN-UTILS`, `W-VEZHA-191-ATOMIC-POLYFILL` | ACCEPTED | `informational = "unmaintained"`, no patched version, absent for all eight targets (lockfile only, visible with `--target all`). Nothing to be reachable. |
+
+A waiver for a reachable path would have been REJECTED: none was found.
+
+### 3. The `url` bump
+
+Both lockfile diffs are exactly 8 lines: `url` 2.5.8 -> 2.5.9 and `form_urlencoded` 1.2.2 -> 1.2.3 (version and checksum only; no dependency list changed). `cargo tree -i url` of the backend before (the lockfile of ebfd9738) and after: the same five parents (async-nats, lettre, redis, reqwest, tower-http), 2.5.8 -> 2.5.9. The agent shows reqwest and tower-http on linux and macOS and the ironrdp / sspi parents on Windows, all at 2.5.9. `--locked` resolved and downloaded both from the registry against the committed checksums.
+
+Tests on the branch tip (container `vezha165-live:1`, target `/target/q8au/be` and `/target/q8au/ag`, mounted worktree): backend plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 2001 passed, 0 failed, 1417 ignored, floor 2001 (713 s, 3 test binaries); the snapshot-drift step that follows fails only for the reason the dev recorded (`git` inside the container cannot resolve the worktree's `.git` pointer, a Windows path); `git status` on the host after the run shows no snapshot file changed. `scripts/ci/agent-tests.sh` with `PROTOC_INCLUDE` = the vendored `protoc-bin-vendored-win32-3.3.0/include` of the registry: 216 passed, 0 failed, floor 216 (166 s). (A first agent run failed in the build script with "google/protobuf/timestamp.proto: File not found": my `PROTOC_INCLUDE` pointed one directory too deep, `.../include/google`; the corrected path is the one above. Not a repository problem.)
+
+### 4. `baseline.py` read as a reviewer, and the mutation run
+
+Reading notes. The checks are sound for what they claim: `today >= expires` expires AT the date, the eight fields are required per entry, a reported pair that carries only the `--refresh` TODO line is "incomplete", a record is not shared across a blank line, and `audit-gate.sh` has no channel to set the date.
+
+* A record is accepted when each of the eight fields is a non-empty line and no value contains the upper-case text `TODO`. `PENDING`, `x`, `tbd`, `n/a` pass as `Approval` (the architect's design said PENDING must fail).
+* `Expires` has no upper bound: `9999-12-31` is accepted.
+* Python 3.11+ `date.fromisoformat` also accepts `20990101` and `2099-W01-1`; harmless (a past date in any notation is read as a past date). `2020/01/01`, `2099-01-01 (renewed)` and timestamps fail closed.
+* A field name in another case (`# approval:`) is not the field (fails closed). The first occurrence of a field wins.
+* The key is `(RUSTSEC id, crate)`: version and target tree are not part of it. A line appended under an existing record (no blank line) joins that waiver. Documented in `ci/README.md`.
+* `date.today()` is the LOCAL date of the runner; the design says UTC, and the self-test's "expires today" case uses `date -u`. Equal on a CI runner (UTC).
+* Expiry is checked only for pairs that `cargo audit` still reports; an expired record of a fixed advisory is tolerated (by design, tested).
+
+Mutation run: the dev's `test-audit-gate.sh` against 30 planted weakenings of `baseline.py` and `audit-gate.sh` (a script outside the repository, exact-text replacement on a copy in a temporary directory; nothing in the repository touched): expiry `>=` to `>`, to `<=`, to never; TODO check removed (whole, and on the first value only); completeness list empty; empty value accepted; date-parse handler removed, parse replaced by a far date; `check_waivers` not called; `today` frozen in the past; `--today` ignored; new advisory tolerated; blank line / comment no longer end a shared block; each of the eight fields no longer required; warnings or vulnerabilities ignored by `audit_summary`; `--refresh` writing a complete fake record; `audit-gate.sh` always exiting 0 / ignoring the compare failure / ignoring a missing report / passing `--today`; only the first key of a shared block checked.
+
+**24 killed, 6 survived:** empty field value (M06), a bare comment or a record directly after an entry (M14), Scope / Controls / Rationale not required (M18, M19, M21), and `vulnerabilities` ignored (M23: the self-test only feeds `unsound` warnings, while the rsa entry of the real report is a vulnerability).
+
+`scripts/ci/test-audit-gate-qa.sh` (new; NOT wired into ci.yml; the dev's script is untouched) kills them: every field omitted and empty, vulnerability entries not in the baseline / valid / expired, record boundaries, a CRLF baseline, field-name case, malformed `Expires` forms, a duplicate entry, and the committed agent baseline (13 entries) in force on 2026-11-25 and 2027-02-22 and expired on 2027-02-23. 33 required cases pass; the six surviving mutations re-run against it: **6 of 6 killed**. It also prints five `GAP` lines (informational, exit 0): PENDING accepted, any Approval text accepted, no maximum horizon, key not bound to version or target, a new line under a record inherits it.
+
+### 5. ci.yml and pins
+
+`git diff ebfd9738..1ffd753c -- .github` is 6 added lines: a comment and one step `bash scripts/ci/test-audit-gate.sh` in `lint-rust`, `timeout-minutes: 3`, no `if:`, no `continue-on-error`, no `|| true`; the job has none either, and the step runs before the toolchain install (only bash and python3 of the runner). `check-ci-guards.sh`: OK (80 `uses:` pinned by SHA, 0 local). `verify-action-pins.sh` ran online: 14 distinct pins, 0 failed; no `uses:` line changed. The new step is not one of the three steps that `check-ci-guards.sh` protects (deleting or neutering it is not detected), the same as the other self-test steps.
+
+### 6. Expiry and approval against rulebook 5.3.3
+
+`Expires: 2027-02-23` is 90 days after 2026-11-25 (stricter than the architect's 2027-02-25 and 2027-05-25). 5.3.3.1 says a date-only value expires at the START of that date; the gate does exactly that (the committed baseline is in force on 2027-02-22 and fails on 2027-02-23).
+
+The approval text `owner delegated every decision to the orchestrator, 2026-11-25` gives a date and a source, so the field is not blank. 5.3.3 requires an EXPLICIT user approval reference (message/date) and calls a waiver without it invalid; a blanket delegation to an agent that names neither a message nor these five waivers nor their residual risk is the weakest form that can pass, and the architect's own handoff states that an agent cannot supply the approval. I would accept it only when the owner's delegating message is identifiable (time and words) in the work-item thread. Recommendation: the orchestrator quotes that message in the `WAIVER-RECORD` comments, and the owner ratifies the five waivers once at merge (one line). Until then: valid on the face of the text, soft on the approval.
+
+### Findings
+
+| # | severity | finding | recommendation |
+|---|---|---|---|
+| F1 | Medium | The waivers' scope claims ("Windows only", "no Linux or macOS target", "lockfile only") are checked by nobody: the key is `(id, crate)`. If another dependency pulled heapless (any version below 0.9.4), memmap2 or rsa into a Linux or macOS build, the gate would stay green under a record whose Scope says the opposite. The architect's optional slice CI-2 (`# Scope-absent:` directives, `cargo tree -i` per target) was not built. | Build CI-2, or at least put the version into the key so a version bump re-opens the decision. The `cargo tree` commands of section 2 are the checks. |
+| F2 | Medium | Approval is a blanket delegation (section 6). | Quote the owner's message (time, words) in the carrier comment; one explicit owner ratification at merge. |
+| F3 | Medium | The 5.3.3 / 10002.3.3 carrier is missing: no `WAIVER-RECORD v1 <WV-ID>` comment exists on VEZHA-224 or VEZHA-191 (the committed baseline is not the carrier: "Committed half: NONE"); the ids `W-VEZHA-...` differ from the architect's `WV-224`, `WV-191-1..4`; the ids are not stamped on the items (5.3.3.1: an in-force waiver without the stamp has an issuance defect). The `Follow-up:` lines name VEZHA-224 / VEZHA-191 "kept open", but those are the items that go terminal on merge; 5.3.3 wants follow-up backlog items with owner and due window (the architect's F1 and F2, due 2027-02-25, for the orchestrator to create, do not exist yet). | Orchestrator: write the five carrier comments with the ids used in the baseline (or rename the baseline ids to the carrier's), stamp the ids, create the two follow-up items and put their keys in the `Follow-up:` lines. Not done here (no tracker changes were asked). |
+| F4 | Low | `Approval` is not validated beyond non-empty and no upper-case `TODO` (PENDING, x, tbd accepted); `Expires` has no horizon cap. `ci/README.md` already says baseline edits have no guard. | Reject PENDING / TBD / N/A case-insensitively, require a date in `Approval`, cap `Expires` at today + 180 days; a CODEOWNERS entry for `/ci/` and `/scripts/ci/`. |
+| F5 | Low | `date.today()` is local, the design says UTC; the self-test uses `date -u`. | `datetime.datetime.now(datetime.timezone.utc).date()`. |
+| F6 | Low | `W-VEZHA-191-RSA` says a username/password login "never selects" the PKU2U path. Not strictly: `Negotiate` selects PKU2U for an Azure AD domain and `rdp.rs` passes the viewer's `login.domain`. On Windows the PKU2U key then comes from the certificate store and is used through CNG (`pku2u/cert_utils/win_extraction.rs`, NCrypt), not through the `rsa` crate, so the conclusion stands (no `rsa` private-key operation), but the stated reason is imprecise. | Reword the Rationale at the next review. |
+| F7 | Info | The self-test of the dev cannot see six of its own check classes (section 4). | Merge `test-audit-gate-qa.sh` or fold its cases into `test-audit-gate.sh`, and wire it into `lint-rust`. |
+
+### Cleanup
+
+Every container ran with `--rm` and none is left (`docker ps -a` shows no `q8au-*`); the one target subdirectory `/target/q8au` was removed with `cargo clean` (6.0 GiB for the backend, 2.2 GiB for the agent; `ls /target` no longer lists it), no volume or network was created, no image pulled. Side effect: the shared registry volume `vezha-shared-cargo` downloaded the Windows and macOS crates that `cargo tree --target all` needs (a cache, not a leftover to delete). Free disk on `C:`: 416 GB before, 393 GB after (the Docker Desktop disk image does not shrink by itself); the 30 GB stop line was never near. Containers and the four anonymous volumes of other sessions (`r8*`, `q23-*`, `vezha195-*`) were not touched. Leftovers a hook blocks: none; the temporary scripts and outputs of this session in its scratchpad directory were deleted file by file. The pre-existing uncommitted `.claude/settings.local.json` is not part of the commit.
