@@ -17847,3 +17847,185 @@ Consolidated list of what the review and its two reconciliations leave to the ow
 | 15 | **§701.4 `[SEC][UC-###]` test-title tag** (F9) | process | No test in the repository carries it. | Adopt it (one rename commit) or amend the rule. | no ticket: standing user rule |
 
 Not verified in this batch: the live Keycloak realm (item 3), the live `SIGNING_PUBKEY_HEX` of released binaries, Docker's raw `Binds` string, the applicability of each npm advisory, Windows. Nothing was run against production.
+
+## VEZHA-51 Playwright E2E CI decision
+
+Task: decide whether `tests/e2e` (Playwright, 5 device viewports, `mock-agent` fixture) goes into CI, from measurements. Everything below was run on 2026-11-25 in user-level Docker on a Windows 11 host (Docker Desktop VM: 24 CPUs, 32 GB), on one disposable stack (network `vezha-e2e-net`, containers `e2e-*`). No application code, no `stack/` file and no existing workflow was touched.
+
+### Decision
+
+**Wire it, as a `workflow_dispatch` plus weekly `schedule` job, NOT as a per-push or per-PR job; the workflow itself is NOT committed.** The draft is at the end of this section as text. The reasons, from the numbers:
+
+- The run itself is cheap and stable once the suite is correct: 12 tests run (3 more are skipped by design), 3.7 to 7.7 s, and 0 failures, 0 flaky, 0 retries in 20 consecutive full runs of the corrected suite (300 test slots: 240 pass, 60 skipped by design; 10 runs against the host-built binary, 10 against the image that `Dockerfile.services` builds).
+- It is cheap in money: the job is dominated by getting a stack up (the Rust build, image pulls, browsers), not by the tests. Estimated 8 to 10 minutes when the image layers are cached and 15 to 20 when they are not (a weekly run finds them stale whenever the code changed) on a 2-vCPU `ubuntu-latest` runner: about 0.06 to 0.16 USD per run (section "Cost").
+- It is NOT worth a per-PR gate today: the only spec covers the unauthenticated SPA shell (the login redirect and a horizontal-overflow check on phones). The realm has no user, no spec logs in, no spec uses the `mock-agent`, and nothing seeds a cluster or an OTP. A per-PR job would spend most of its minutes starting Keycloak and a browser to learn what the Angular unit tests and the backend tests already tell.
+- It is worth a scheduled run because it is the only thing that exercises the built SPA against a real Keycloak and the real `business-api` in a browser, and because it had silently rotted: **as committed, 8 of its 12 tests failed in every one of 10 runs** (below), which nobody noticed because no workflow ever ran it. A weekly run is what would have caught that.
+
+Acceptance: criterion 1 (decision with measured startup and flakiness evidence) is met. Criterion 3 for the manual path (instructions verified to work, reasons recorded) is met: `tests/e2e/README.md` is corrected and was followed in Docker. **Criterion 2 (the job runs green in CI) is NOT met and cannot be met here**: a workflow file can only be verified on GitHub, so none is committed; the first dispatch run on GitHub is the verification, and until it is green this decision is "wire, unverified".
+
+### What was wrong with the documented path (fixed in `tests/e2e/README.md` and the spec)
+
+1. `npm ci` failed: `tests/e2e` had no `package-lock.json` (`npm error ... can only install with an existing package-lock.json`). Added one (`@playwright/test` resolves to 1.65.1; the Playwright image tag must match it).
+2. "The SPA must be reachable on `http://localhost:8080`" is a hard requirement, not a convenience. The SPA's PKCE code uses `crypto.subtle`, which does not exist on an `http://` origin other than `localhost`; on `http://e2e-api:8080` the login page throws `Cannot read properties of undefined (reading 'digest')` and the console test fails. A Playwright container therefore has to share the network namespace of the API container (`--network container:e2e-api`) or use host networking. Documented.
+3. Keycloak must be reachable by the BROWSER at the OIDC issuer URL, and that URL must be `https://` or `http://localhost` (`auth.service.ts` `isPlausibleOidcConfig`, else `OIDC config rejected by client-side validation`). The dev compose default `OIDC_ISSUER_URL=http://keycloak:8080/...` fails that check unless `OIDC_EXTERNAL_ISSUER_URL` is a `localhost` URL. Documented.
+4. `tests/smoke.spec.ts` was stale. With a reachable Keycloak, `/auth/login` immediately navigates to `<issuer>/protocol/openid-connect/auth?...`, so `toHaveURL(/\/auth\/login/)` and `toHaveURL(/\/auth\/(login|callback)/)` are a race at best. Result as committed: the redirect test failed on all 5 projects and the console-errors test on the 3 Chromium projects (the WebKit ones won the race), in every run. Fixed minimally: both assertions accept the SPA route or the Keycloak authorize URL (`IDP_OR_LOGIN`). This is a test change, not an application change.
+5. `fixtures/mock-agent.ts` defaults to `rust-backend/target/release/mock-agent`, relative to the working directory (`tests/e2e`), where it does not exist: set `VEZHA_MOCK_AGENT_BIN` to an absolute path (documented). The binary built and `--help` runs; it was NOT run against the stack (no OTP can be produced: nothing seeds a user, a cluster or an OTP, and `VEZHA_E2E_JOIN_OTP` / `VEZHA_E2E_CLUSTER_ID` appear only in the README).
+6. `npx playwright install --with-deps` installs Firefox, which no project uses (Desktop Chrome and Pixel 5 are Chromium, iPad and iPhone are WebKit). Documented `chromium webkit`. The official image already contains the browsers and libraries.
+7. `docker-compose.yml` ("the existing dev compose") was READ, NOT RUN. It cannot work as shipped for this purpose: no `.env` and no example of one in the repo; its services build `Dockerfile.services`, which `COPY`s `.docker-certs/` (git-ignored; CI does `mkdir -p .docker-certs`); its `e2e-tests` service builds `tests/e2e/Dockerfile`, which does not exist; business-api is published on 5100 and Keycloak on 5180, not 8080. `playwright.config.ts` named a `fixtures/docker-stack.ts` that does not exist (comment corrected).
+
+### How the stack was built (deviations from the README, all recorded)
+
+- Postgres: `scripts/ci/start-postgres.sh` (digest-pinned `neemle/pg.lite`, trust auth) with `PG_NETWORK=vezha-e2e-net`; Redis `redis:7-alpine`; NATS `nats:2-alpine --jetstream`; Keycloak `quay.io/keycloak/keycloak:26.1 start-dev --import-realm` with `docker/keycloak/vezha-realm.json` mounted read-only (`stack/` untouched).
+- No TimescaleDB, MinIO, enrollment, live-view, alert-evaluator, notifications or audit-export containers: the smoke suite does not need them (business-api logs a warning without a metrics database). `MODE=business-api` and `MODE=ingress` ran (the README names both); ingress is h2c only, readiness needs `curl --http2-prior-knowledge`.
+- Backend: first the cheapest honest way: `cargo build --locked --release -p vezha-backend -p mock-agent` inside the already present `vezha165-live:1` (rust 1.100 on Debian), `CARGO_TARGET_DIR=/target/e2e` on the existing `vezha165-target` volume, registry from the existing `vezha-shared-cargo` volume; the binary ran from that volume, in that image, with the SPA copied to `/srv/wwwroot`. The documented path was then run as well: `docker build -f Dockerfile.services .` (with an empty `.docker-certs/`) produced `e2e-services:1` (73.6 MB), the stack was started from that image (SPA served from its `/app/wwwroot`, no copy), and the corrected suite ran 10 times on it. Two things that surfaced: the Alpine image has no `curl` (readiness probes ran from a throwaway `alpine:3` in the same namespace), and **business-api exits at startup when Postgres does not yet accept connections** (`failed to connect to business database`): the first attempt without a wait died; the start has to wait for Postgres (compose does it with `depends_on: service_healthy`). Also `localhost` resolved to `::1` first in busybox `wget` and the server listens on IPv4 only, so probes use `127.0.0.1`; Chromium falls back to IPv4 on its own.
+- SPA: `npm ci && npm run build` in `node:24` (Dockerfile.services uses `node:24-alpine`), `dist/vezha/browser` copied into the API container.
+- Playwright: `mcr.microsoft.com/playwright:v1.65.1-noble`, `tests/e2e` copied in, `npm ci`, `--network container:e2e-api`, `--ipc=host`. Keycloak also joined `e2e-api`'s namespace (port 8180) so that `localhost:8180` is the same issuer for the browser and the backend.
+- Test credentials: the Keycloak admin of the throwaway container is a made-up test value; nothing else holds a secret.
+
+### Measurements
+
+Host: 24 CPUs, 32 GB. A hosted `ubuntu-latest` runner has 2 vCPU / 7 GB (private repositories) or 4 vCPU / 16 GB (public): CPU-bound steps below run roughly 6 to 12 times slower there. The network of this host was slow and unreliable during the run (pulls failed once); download times are therefore an upper bound for a datacentre runner and are given only as sizes plus the observed seconds.
+
+| Step | Measured |
+|---|---|
+| Backend `cargo build --locked --release -p vezha-backend -p mock-agent` (cold target dir, warm registry cache) | 1 min 55 s wall on 24 cores; 16 min 58 s user CPU (about 17 CPU-minutes); target dir 838 MB; `vezha-backend` 28.7 MB, `mock-agent` 6.5 MB |
+| SPA: `npm ci` then `npm run build` (`node:24`) | 44 s + 21 s; `node_modules` 491 MB; `dist` 5.6 MB (817 kB initial bundle) |
+| `docker build -f Dockerfile.services .` (the documented image: SPA + musl release backend, cold BuildKit caches) | 813 s wall in total on this network, of which: base image `rust:1.100-alpine` pull 341 s, `node:24-alpine` pull 105 s, SPA `npm ci` 93 s, `ng build` 19 s, `cargo build --release` 450 s (24 cores; the crates were downloaded because the cache mounts were empty, so this includes network time and is not comparable with the 1 min 55 s above); image 73.6 MB. `--mount=type=cache` contents are not exported by the `type=gha` cache, so on a runner a change under `rust-backend/` rebuilds all the Rust |
+| Pull `mcr.microsoft.com/playwright:v1.65.1-noble` | 3.67 GB image; 436 s on this network |
+| Pull `quay.io/keycloak/keycloak:26.1` / `nats:2-alpine` / `redis:7-alpine` | 702 MB, 32 s / 42.6 MB, 20 s / 58.5 MB, 68 s for the first try which failed with a short read, 295 s for the retry |
+| Browsers without the image: `npx playwright install --with-deps` (README form, all three engines) on `node:24` | 486 s on this network; 1.3 GB in `~/.cache/ms-playwright` (chromium 414 MB + headless shell 282 MB, firefox 317 MB, webkit 278 MB); plus 293 apt packages, 188 MB to download, 642 MB on disk. `chromium webkit` only saves the Firefox 317 MB |
+| Stack cold start: first `docker run` to ready (SPA `GET /auth/login` 200 on :8080, realm discovery 200 on :8180, ingress `/readyz` 200 over h2c), images local, 5 cold starts (3 with the host-built binary, 2 with the `Dockerfile.services` image) | 35.3 s, 33.9 s, 32.8 s, 32.9 s, 32.9 s. The SPA answers after 8.1 to 8.6 s (that includes about 8 s of `docker create` and `docker cp` on a Windows host); Keycloak is the rest (Quarkus logs "started in 11.7 s", then the dev-mode build and the realm import) |
+| Playwright container setup (`docker cp` of `tests/e2e`, `npm ci`) | 3 to 5 s (browsers are in the image) |
+| Suite as committed, README mode (`npm test`, no `CI`: 12 workers, no retry), 5 runs | 12.0 to 13.2 s reported (wall 12.7 to 14.6 s); 8 failed + 4 passed + 3 skipped in EVERY run |
+| Suite as committed, `CI=1` (2 workers, 1 retry, traces and videos), 5 runs | 89.2 to 90.2 s; the same 8 failed in every run, each after its retry (40 retries in 5 runs); the time is the 10 s `toHaveURL` timeouts plus retries |
+| Suite corrected, README mode, 5 runs | 3.7 to 3.9 s reported (wall 4.4 to 5.5 s); 12 passed + 3 skipped in every run |
+| Suite corrected, `CI=1`, 5 runs | 6.9 to 7.7 s reported (wall 7.8 to 8.7 s); 12 passed + 3 skipped in every run, 0 retries |
+| Suite corrected against the `Dockerfile.services` image, 5 runs each | README mode 3.8 to 7.5 s (the 7.5 s was the first run after the container was set up); `CI=1` 6.9 to 7.1 s; 12 passed + 3 skipped, 0 retries in all 10 |
+
+### Flakiness evidence (per test, per run)
+
+Fifteen slots (3 tests x 5 projects); the "phone only" test is skipped (`s`) on the three non-phone projects by design. `P` pass, `F` fail, `(r1)` one retry used. Runs 1 to 5 left to right; the same table held for README mode and for `CI=1`.
+
+Corrected spec (20 full runs, 300 test slots: 240 pass, 60 skipped, 0 failed, 0 flaky, 0 retries; the table is the same in all 20, 5 runs shown):
+
+| Project | login page fits without horizontal scroll | login page renders, no JS console errors | unauthenticated nav redirects |
+|---|---|---|---|
+| desktop-1920 | s s s s s | P P P P P | P P P P P |
+| laptop-1440 | s s s s s | P P P P P | P P P P P |
+| tablet-ipad | s s s s s | P P P P P | P P P P P |
+| phone-iphone13 | P P P P P | P P P P P | P P P P P |
+| phone-pixel5 | P P P P P | P P P P P | P P P P P |
+
+As committed (10 full runs: 80 failures, all deterministic, 0 flaky; in `CI=1` mode every failure also failed its retry):
+
+| Project | login page fits without horizontal scroll | login page renders, no JS console errors | unauthenticated nav redirects |
+|---|---|---|---|
+| desktop-1920 | s s s s s | F F F F F | F F F F F |
+| laptop-1440 | s s s s s | F F F F F | F F F F F |
+| tablet-ipad | s s s s s | P P P P P | F F F F F |
+| phone-iphone13 | P P P P P | P P P P P | F F F F F |
+| phone-pixel5 | P P P P P | F F F F F | F F F F F |
+
+What the sample cannot say: 10 runs on one warm, unloaded stack on a fast host say nothing about a 2-vCPU runner under load (the 10 s `toHaveURL` and 60 s test timeouts have 10x and more headroom here), and the three WebKit passes of the console test in the committed state show that the assertion's outcome depends on navigation timing, which is exactly the sort of thing a slower runner changes.
+
+### Cost on hosted runners (estimates, not measurements)
+
+Assumed price: 0.008 USD per minute for a 2-vCPU Linux runner in a private repository (public repositories are not charged; check the current price list). The job time is extrapolated from the measurements above, not run on GitHub:
+
+| Part | Warm | Cold |
+|---|---|---|
+| Services image (`Dockerfile.services`, `type=gha` cache as the existing `build` job; `ci.yml` itself says a rebuild is "~5 minutes") | about 5 min (layers cached) | about 10 to 14 min (about 17 CPU-minutes of Rust on 2 vCPU, plus the SPA; cache mounts are not exported, so any change under `rust-backend/` is this case) |
+| Pull Keycloak, Postgres, Redis | about 1 min | about 1 to 2 min |
+| `npx playwright install --with-deps chromium webkit` | about 1 to 2 min | about 1 to 2 min |
+| Stack to ready (Keycloak dominates) | about 1 min (35 s here) | about 1 min |
+| Suite (`CI=1`) | under 1 min (7 s here) | under 1 min |
+| Total | about 8 to 10 min | about 15 to 20 min |
+
+At 8 to 10 min cached and 15 to 20 min uncached: **0.06 to 0.08 USD per run cached, 0.12 to 0.16 uncached**. A weekly run is nearly always the uncached case: 4.3 runs a month, 0.52 to 0.69 USD a month. Nightly (30 runs, mostly uncached when the code moves daily): 1.8 to 4.8 USD a month. If it were a per-PR job at an assumed 100 runs a month: 6 to 16 USD. Reading the figure for what it is: the money is negligible at every frequency; the argument against per-PR is the low value of the current spec and the 10 to 18 minute wall-clock, not the cost.
+
+### What would change the decision
+
+- To per-PR (or pre-release gate): specs that log in and use the `mock-agent` (a realm user, a way to create the cluster and the OTP), so that the job tests something the unit tests cannot; and a warm job under about 10 minutes on GitHub.
+- To "not wired, manual only": the first four weekly runs on GitHub showing flakiness without a product change (any red run that is not a real regression), Keycloak not ready inside 90 s on a hosted runner, image pulls (Docker Hub, Quay, MCR) failing often enough to need retries (one pull failed here with a short read), or the cold build exceeding the 30-minute job limit.
+- Cost does not change it at any plausible frequency; a switch to larger or macOS runners (not needed: WebKit runs on Linux) would.
+
+### Caveats: what was not verified
+
+- **A workflow file can only be verified on GitHub.** Nothing below has run there; the draft was not even syntax-checked by Actions. The repository's own guards (`scripts/ci/verify-action-pins.sh`, `scripts/ci/check-ci-guards.sh`) were not run against it. Pin every `uses:` by SHA as `ci.yml` does before committing.
+- The draft uses host networking on the runner; the stack that was measured used a shared network namespace (equivalent for `localhost`, not identical). The image built by `Dockerfile.services` was run (10 green runs), but with the shared namespace, not with `--network host`, and not on a GitHub runner. The draft's Postgres wait is not in the form that was run (here: a `nc -z` from a throwaway container).
+- Hosted-runner minutes and dollars are extrapolations from a 24-core Windows host with a slow network.
+- Not run: `docker-compose.yml`, the `mock-agent` against the ingress, any authenticated flow, Firefox, TimescaleDB-dependent behaviour, Windows or macOS runners.
+
+### Draft workflow (text only, NOT committed: unverified)
+
+```yaml
+# .github/workflows/e2e.yml  -- DRAFT, never run. Pin every action by SHA (see ci.yml) before use.
+name: E2E (Playwright)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'   # Mondays 04:17 UTC
+permissions:
+  contents: read
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@<sha>
+      - run: mkdir -p .docker-certs
+      - uses: docker/setup-buildx-action@<sha>
+      - name: Build the services image (same file and cache scope as the PR build job)
+        uses: docker/build-push-action@<sha>
+        with:
+          context: .
+          file: Dockerfile.services
+          tags: vezha-services:e2e
+          load: true
+          cache-from: type=gha,scope=services
+      - name: Start the stack (host network; localhost is the secure context the SPA needs)
+        run: |
+          PG_PORT=5432 bash scripts/ci/start-postgres.sh >/dev/null
+          # business-api exits if Postgres is not accepting connections yet: wait first
+          timeout 60 bash -c 'until (echo > /dev/tcp/127.0.0.1/5432) 2>/dev/null; do sleep 1; done'
+          docker run -d --name e2e-redis --network host redis:7-alpine
+          docker run -d --name e2e-nats --network host nats:2-alpine --jetstream --store_dir /data -m 8222
+          docker run -d --name e2e-keycloak --network host \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=e2e -e KC_BOOTSTRAP_ADMIN_PASSWORD=e2e-test-only \
+            -v "$PWD/docker/keycloak/vezha-realm.json:/opt/keycloak/data/import/vezha-realm.json:ro" \
+            quay.io/keycloak/keycloak:26.1 start-dev --http-port=8180 --import-realm
+          docker run -d --name e2e-api --network host \
+            -e MODE=business-api -e PORT=8080 -e INSECURE_DEV_COOKIES=1 \
+            -e 'ConnectionStrings__BusinessDb=Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres' \
+            -e REDIS_CONNECTION=127.0.0.1:6379 -e NATS_URL=nats://127.0.0.1:4222 \
+            -e OIDC_ISSUER_URL=http://localhost:8180/realms/vezha -e OIDC_CLIENT_ID=vezha-api \
+            vezha-services:e2e
+          timeout 180 sh -c 'until curl -sf -o /dev/null http://localhost:8080/auth/login \
+            && curl -sf -o /dev/null http://localhost:8180/realms/vezha/.well-known/openid-configuration; do sleep 2; done'
+      - uses: actions/setup-node@<sha>
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - name: Run the suite
+        working-directory: tests/e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium webkit
+          CI=1 npm test
+      - name: Container logs on failure
+        if: failure()
+        run: for c in e2e-api e2e-keycloak e2e-nats; do echo "== $c"; docker logs --tail 100 $c; done
+      - uses: actions/upload-artifact@<sha>
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            tests/e2e/playwright-report/
+            tests/e2e/test-results/
+```
+
+Not in the draft, on purpose: the ingress and the `mock-agent` (no spec uses them), TimescaleDB, and `needs:` on the other jobs (a scheduled run is independent of a push).

@@ -36,6 +36,9 @@ The suite needs more than "the SPA answers on a port":
    NATS are what `MODE=ingress` requires (the README of old named postgres /
    keycloak / business-api / ingress). The metrics database (TimescaleDB) is not
    needed by the smoke suite: business-api only warns without it.
+   business-api (and ingress) EXIT at startup if Postgres is not accepting
+   connections yet (`failed to connect to business database`): start them only
+   after Postgres is up.
 4. **No user and no agent is needed by the current spec.** The realm has no
    users, and the spec never logs in.
 
@@ -97,8 +100,11 @@ git-ignored (create it empty), its `e2e-tests` service points at a
 above unless `OIDC_EXTERNAL_ISSUER_URL` is set to a `localhost` URL. None of it
 was run.
 
-What was run, with the host binaries replaced by containers (one network, every
-container named `e2e-*`):
+What was run (one network, every container named `e2e-*`). The backend image was
+`mkdir -p .docker-certs && docker build -f Dockerfile.services -t e2e-services:1 .`
+(SPA included in `/app/wwwroot`: then leave out `WWWROOT_PATH` and the `docker cp`
+below); the same stack also ran from a release binary built in a Rust toolchain
+image with the SPA copied to `/srv/wwwroot`, as written below.
 
 ```sh
 docker network create vezha-e2e-net

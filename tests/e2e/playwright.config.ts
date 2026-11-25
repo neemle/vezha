@@ -1,9 +1,9 @@
 import { defineConfig, devices } from '@playwright/test';
 
 /**
- * Playwright config for the Vezha SPA. Drives the running stack that
- * `tests/e2e/fixtures/docker-stack.ts` brings up (or expects already
- * running locally).
+ * Playwright config for the Vezha SPA. Drives an already running stack
+ * (nothing in this directory starts one: see README.md for what it must
+ * look like; `fixtures/docker-stack.ts` does not exist).
  *
  * Device matrix below targets:
  *   * desktop-1920  — primary "operator" workstation
