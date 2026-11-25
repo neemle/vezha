@@ -10,6 +10,12 @@ import { test, expect } from '@playwright/test';
  * mock-agent fixture seeding state first.
  */
 
+// With a reachable Keycloak, the SPA's /auth/login route immediately sends the browser to the
+// identity provider (window.location.href = <issuer>/protocol/openid-connect/auth?...), so an
+// unauthenticated visit ends either on the SPA's own /auth/(login|callback) route (a transient
+// state, a race) or on the Keycloak authorize endpoint. Both are correct; VEZHA-51.
+const IDP_OR_LOGIN = /\/auth\/(login|callback)|\/protocol\/openid-connect\/auth/;
+
 test.describe('SPA shell', () => {
   test('login page renders and has no JS console errors', async ({
     page,
@@ -25,7 +31,7 @@ test.describe('SPA shell', () => {
     });
 
     await page.goto('/auth/login');
-    await expect(page).toHaveURL(/\/auth\/login/);
+    await expect(page).toHaveURL(IDP_OR_LOGIN);
     // The shell renders the brand somewhere on every page.
     await expect(page.locator('body')).toBeVisible();
 
@@ -49,7 +55,7 @@ test.describe('SPA shell', () => {
     page,
   }) => {
     await page.goto('/clusters');
-    await expect(page).toHaveURL(/\/auth\/(login|callback)/);
+    await expect(page).toHaveURL(IDP_OR_LOGIN);
   });
 });
 
