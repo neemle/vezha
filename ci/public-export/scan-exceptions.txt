@@ -20,5 +20,26 @@ C01  agent/src/integrity/qa23_tests.rs  84  hash=aa6aba3bc3765ed8232878e55331135
 # inside non-test files, which is why the path-based test filter of rule I05 does not skip them).
 I05  agent/src/grpc/client.rs  676  hash=f1900910e0a7aba0993d0472a3a5f49c1514965b3ee419526498214c81ff0cbe  unit-test literal for the plain-http endpoint check
 I05  agent/src/grpc/client.rs  677  hash=a3f8350dde70041102858ebf0d1dae9d3a408875a0a93e7f5c05262a51c71e86  unit-test literal for the plain-http endpoint check
-I05  agent/src/grpc/stream.rs  1158  hash=11c40660d019c1ead0ed3d71516830215dcecccb8ca9199b9b4951cd98b0f412  unit-test literal for the plain-http endpoint check
-I05  agent/src/grpc/stream.rs  1161  hash=2393b0866db017bfd7a66e72fb45de4647c71d572eafe38c5f8b9d4cb650c2c7  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/stream.rs  1163  hash=11c40660d019c1ead0ed3d71516830215dcecccb8ca9199b9b4951cd98b0f412  unit-test literal for the plain-http endpoint check
+I05  agent/src/grpc/stream.rs  1166  hash=2393b0866db017bfd7a66e72fb45de4647c71d572eafe38c5f8b9d4cb650c2c7  unit-test literal for the plain-http endpoint check
+
+# VEZHA-58 integration (the agent hardening of VEZHA-23 landed after the S1/S2 branches were cut): the two
+# stream.rs entries above only moved (same line bytes, same hash, new line numbers); the same kind of
+# endpoint-scheme test literals arrived in enrol.rs.
+I05  agent/src/enrol.rs  427  hash=60f5eeb1a2103cd8f9465dd9a3684226ae5c27ede73524c802c33b87ab41663e  unit-test literal for the plain-http endpoint refusal (private address as test input)
+I05  agent/src/enrol.rs  444  hash=aa0e912ccb4f3e030f27191e74e23e5030b5faee7495a946905cb5f6aec6fdc8  unit-test literal for the plain-http endpoint refusal (private address as test input)
+I05  agent/src/enrol.rs  531  hash=f1b81c747e3bbdf5cf4921431089b926750c52aacd6f4d11cdf24d66de249c1d  unit-test literal for the plain-http endpoint refusal (private address as test input)
+
+# Userinfo-in-URL test inputs of the enrolment endpoint checks (the host after the at-sign is a reserved
+# `.example` placeholder, the user part is a dummy such as `x` or `localhost`; the checks must refuse these).
+# They look like addresses to rule I06 but name no person or organisation.
+I06  agent/src/enrol.rs  13  hash=96a5150bf6997429783e65eca1acea32b3116b0f0902ebf9ba5bc1c7d85defc3  doc comment on why userinfo in an endpoint is refused (placeholder host)
+I06  agent/src/enrol.rs  462  hash=68b459adba650a15c54177bc59aeabe3c4eeaa93fc06f5361c44386cdc6f06b6  userinfo URL test input, placeholder host
+I06  agent/src/enrol.rs  463  hash=06bb0b25a1f62511eacd43101f372238579c4fabbb38cc301582dd02898ed38f  userinfo URL test input, placeholder host
+I06  agent/src/enrol.rs  464  hash=955fb4ad9a32b5e175d3ee9296ded054802cf854d56963bfa166f407190b74e5  userinfo URL test input, placeholder host
+I06  agent/src/enrol.rs  465  hash=0e372972d0b4b73be3cbf1f287b3bfc171f981a89c2452c4807370fc40a1ac83  userinfo URL test input, placeholder host
+I06  agent/src/enrol.rs  466  hash=df970ac605306107e533d91ce6354afae9d02c12f725b0d2caba7477a4a0240b  userinfo URL test input, placeholder host
+I06  agent/src/enrol.rs  548  hash=c9d57f37a42c3ab95addffaea5bf178dce519d3f70797eaff37a72ebd8f451f4  userinfo URL test input with a dummy password (a well-known joke value, not a credential), placeholder host
+I06  agent/src/qa8_tests.rs  118  hash=1635a386d7cc87f59737ace12e8dfb351aed0f13f4d4c7c3d6fd79bb88bd717e  userinfo URL test input, placeholder host
+I06  agent/src/qa8_tests.rs  123  hash=4a1e14072c8884e80dbc68c613056ceea90245bf4d3bee0772cd4e21f2da39a1  userinfo URL test input, placeholder host
+I06  agent/src/qa8_tests.rs  194  hash=c4131933cd23a5d14f5c604849dbc79a7426da3647f515d720ba06737b2db852  userinfo URL test input, placeholder host
