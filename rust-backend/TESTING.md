@@ -18281,3 +18281,417 @@ that GitHub reports `@OWNER-PLACEHOLDER` as an unknown owner until it is replace
 - Merge notes: the `ci.yml` hunks are small and separate (two `if:`/`needs:` pairs, the audit cache steps before the gate step, the two
   new jobs before `audit-node`, one self-test step in `lint-rust`); `baseline.py` and the audit gate logic are untouched (`run8-audit`).
   The no-slack check is on by default: whoever merges a clean-up second re-runs `--refresh`.
+
+## VEZHA-28 / VEZHA-195 hygiene and runbook
+
+Scope: repository governance hygiene (VEZHA-28, the owner's decisions delegated to the orchestrator and recorded here; each takes effect as the "Status of the controls" paragraph below says, not by being written in this file) and the read-only detection runbook for foreign licence attachments (VEZHA-195). No product code, no `stack/` file and no hook script changed; none of the backend or agent test tiers changed.
+
+### VEZHA-28: decisions and what was done
+
+| Point | Decision | Where it lives |
+|---|---|---|
+| (a) pointer files | `agents.md` / `claude.md` became `AGENTS.md` / `CLAUDE.md` by a case-only rename (commit "case-only rename", bytes unchanged, so no new authorization line is owed). `.gitignore` no longer ignores the two names (the pointers are committed and carry the pin). The managed block (`agent-rules:begin` to `agent-rules:end`) is byte-identical to before in both files and the two yaml `adoption-pin:` fences hash the same. The stale `~/.agent-rules` lines and the "user-scoped in `~/.claude.json`" paragraph outside the block are replaced; a "Governance notes" section after the block carries the honest YAML-parser sentence, the machine-local hooks statement, the accepted residuals and the rollback paragraph. | `AGENTS.md`, `CLAUDE.md`, `.gitignore` |
+| (b) `.claude/settings.local.json` | Untracked (`git rm --cached`; the file stays on disk) and added to `.gitignore`: a per-machine allow-list is not shared configuration. `.claude/settings.json` (the shared hook wiring: PreCompact, Stop, UserPromptSubmit, three PreToolUse matchers) was NOT touched and is still tracked. **Pulling this change into a checkout that has the file unmodified DELETES it silently from that working tree** (it is removed from the index); **if the file is modified locally, git REFUSES the switch or pull** ("Your local changes ... would be overwritten"; verified on `git switch`, a pull follows the same rule). In both cases copy it aside first and copy it back after the pull if the machine still wants it. | `.gitignore` |
+| (c) guard gaps | The hooks are machine-local and gitignored and were NOT edited. The gaps the TL found are documented as ACCEPTED residuals of rulebook 4.8 (list below), with the compensating control: the agent brief forbids them by name, and the diff, `git status` and `git worktree list` are reviewed at hand-back. | `AGENTS.md`, `CLAUDE.md`, this section |
+| (d) hooks on a fresh clone or worktree | Documented below; nothing executable is committed. | this section |
+| (e) user-level `~/.claude.json` entry | Keep only the project `.mcp.json` as the source. The user-level leasevibe entry duplicates it and may be removed by the user; no agent touches that file. | `AGENTS.md`, `CLAUDE.md` |
+| (f) YAML parser | Installing a real YAML parser is a host action and was NOT done here. The fail-safe readings stay: a conforming reader on this host resolves `rules_backend_mode` to FILE and 803 to ENABLED, and the pointers say so in plain words (the pin is declared and authorized, not resolver-verified). | `AGENTS.md`, `CLAUDE.md` |
+
+**Accepted residuals of 4.8 (the CRR-3 guard does not catch these):** the working-tree discard `git checkout` of a dot path and `git switch --discard-changes`; `git worktree remove --force`; `find` with `-delete`; interpreter deletes (Python `shutil.rmtree`, Node `fs.rmSync`); `Get-ChildItem | Remove-Item` without `-Recurse`; `docker rm` (forced or plain, and `docker container rm`); `git switch -f` / `--force` (the synonym of `--discard-changes`); `git reset --keep` / `--merge`; `git push --mirror` (it can delete remote refs); `Remove-Item` / `del` of a named file; `rm` of named files; `git restore --staged --worktree` (the `(?!.*--staged)` lookahead of the guard lets it through although it discards the working-tree copy; found by reading the regex, not executed). They are accepted under the waiver record at the end of this section (rulebook 5.3.3, expiry 2027-02-23). They are compensated by the agent briefs (the briefs are not in this repository, so the repository cannot verify that) and by review of the diff, `git status` and `git worktree list` at hand-back, NOT by the hook. The guard also fails closed on a command word that is a variable (so a script that hides its command word is stopped, not classified), and its documented gaps are runtime calls that are not tool calls, shell aliases and PowerShell variable command words. A deletion that a brief did not authorize is a brief violation, caught in review; it is not a guard decision.
+
+**Hooks on a fresh clone, a worktree-rooted session or another host (how to obtain them).** The five hook scripts (`crr3-guard`, `precompact-permit`, `stop-predone-gate`, `userpromptsubmit-reminder`, `userpromptsubmit-launcher`) live in `.claude/hooks/`, which is gitignored; no executable is committed, by rulebook design (6 / 10005.1). `.claude/settings.json` IS committed and wires them as `powershell.exe -File "$CLAUDE_PROJECT_DIR/.claude/hooks/<name>.ps1"`. So a clone that has the wiring but not the scripts runs no guard (the `-File` call fails without blocking). To obtain them: open a governed session on that host with the user-level request "provision leasevibe rules for this repo" (rulebook 10005.2); the agent uses the MCP skill `global-rules-install`, verifies MCP reachability with `rules.contents`, reads the contracts `10005.1.1` to `10005.1.5` through `rules.read_chapter`, builds the scripts in an interpreter verified present on that host, verifies each one before wiring it, and records the launcher's `# leasevibe-hook-sha256`. The same applies on a regeneration trigger (the contract text changed, the served destructive-operation enumeration changed, `rules_backend_mode` flipped): a missing, inoperable or stale hook is rebuilt at the next governed session, not hard-failed. Two notes: (1) an agent worktree spawned by a session rooted at the main checkout resolved its hooks from the main checkout in the TL's evidence, so the main checkout's hooks cover it; the gap is a session ROOTED in a worktree or fresh clone; (2) the committed wiring names `powershell.exe`, so on a host without it the wiring itself is changed by the user (a settings change, not an agent action).
+
+### VEZHA-195: detection runbook for foreign licence attachments
+
+**What it is.** VEZHA-73 stops new cross-customer attachments through the owner/cluster-Admin POST (`POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments`: a licence that is not provably the cluster owner's is answered 404 `license not found`). An attachment made BEFORE that fix is still a `server_license_assignments` row with `deactivated_at IS NULL`, and the five effective-licence readers (`main.rs` about 7812 and 12772, `grpc_modes.rs` about 1678 and 1874, `alert_eval.rs` about 259) do not re-check ownership, so it keeps granting entitlement. Platform admins are exempt from the owner check by design, so a NEW foreign row can still appear through an intentional support attach; the query below is the standing way to see them all. It is a data-state check, not a code defect; no agent runs it on production data and no agent mutates production.
+
+**The query.** The exact query of VEZHA-195 (columns `sla.id, sla.server_id, s.name, c.id AS cluster_id, c.owner_id, l.id AS license_id, l.customer_id, l.level, l.end_date, sla.activates_at, sla.deactivated_at, l.is_active, l.deleted_at`; `server_license_assignments sla` joined to `licenses l`, `servers s` and `clusters c`) with `WHERE l.customer_id <> c.owner_id`, and the same with `AND sla.deactivated_at IS NULL` (the rows that still grant entitlement unless the licence itself ended, is paused, cancelled or deleted). `scripts/ops/detect-foreign-licence-attachments.sql` runs both inside one `BEGIN READ ONLY` transaction (ended with `ROLLBACK`) and prints five result sets: 1. the counts (`foreign_rows`, `not_deactivated`, `in_force_today`), 2. every foreign row, 3. the not-deactivated ones, 4. the ones in force today by the dates and flags (the predicate of `licence_resolver::in_force` WITHOUT its level parse, so this set can over-report a row the resolver would not grant and never hides one; the claim is "in force today by the dates and flags", not "grants entitlement": not deactivated, `activates_at <= today`, licence `is_active`, not paused, not deleted, `start_date <= today <= end_date`), 5. who attached the not-deactivated rows (`audit_log` `LicenseAssign`, written since VEZHA-82 and VEZHA-194; an older attach, or one removed by the audit retention, has an empty `attached_at`; one row per assignment, taken from its EARLIEST audit row).
+
+**How to run it, read-only (the owner, on the business database):**
+
+```
+PGOPTIONS='-c default_transaction_read_only=on' \
+  psql "$BUSINESS_DB" -X -v ON_ERROR_STOP=1 -f scripts/ops/detect-foreign-licence-attachments.sql
+```
+
+Two independent read-only guards apply: the session default from `PGOPTIONS` and the `BEGIN READ ONLY` in the file; Postgres refuses any write under either (`cannot execute ... in a read-only transaction`). **Correction to the ticket text:** the ticket says `--set default_transaction_read_only=on`; that is the psql variable form (`--set` is `-v`) and does NOT reach the server (checked on the disposable Postgres: a `CREATE TABLE` still succeeded under it, and was refused under `PGOPTIONS`). Use `PGOPTIONS` (or `options=-c%20default_transaction_read_only%3Don` in the connection URI); the in-file `BEGIN READ ONLY` is the guard that does not depend on the invocation. The file only reads ids, names, levels, dates and the actor's platform-admin flag (the self-test enforces an allow-list of the six tables and the columns it may read: no e-mail, password, secret, token or otp column can be added without editing that list).
+
+**Running it safely (the operator).** (1) Connect with a SELECT-only role, ideally on a read replica, off-peak: the join to `audit_log.metadata` in result 5 has no index and the file's 2-minute `statement_timeout` is the bound. (2) Run the file that was reviewed: `git rev-parse HEAD`, then `sha256sum scripts/ops/detect-foreign-licence-attachments.sql`, and record that SHA-256 and the commit id with the result; nothing else ties a result to the reviewed query. (3) Run the self-test first when the file or the schema changed (`bash scripts/ops/test-detect-foreign-licence-attachments.sh`; it is not in CI).
+
+**Posting the result (privacy).** The raw output holds server names (often host names), cluster, owner and customer UUIDs, licence ids, the actor id and a link between one customer's licence and another customer's server. Keep it off the tracker, chat, artifacts and CI logs. Post only the counts (result 1) and, per row, only the licence level, the dates (`end_date`, `activates_at`, `deactivated_at`), whether it is deactivated, and whether the actor is a platform admin; replace every UUID by a stable alias (`CustA`, `CustB`, `SRV1`, `LIC1`, the same alias for the same id in every row of one post) and drop the server names. Keep the alias table, if one is needed at all, with the operator and out of the ticket. A post is: the counts, the aliased rows, the commit id and the SHA-256 of the SQL file, the date and the database it ran on (by role, not by host name).
+
+**Triage (per row of result 3, using 4 and 5).**
+
+| Finding | Meaning | Action |
+|---|---|---|
+| 0 rows in result 2 | no foreign attachment ever existed | record "count 0" on VEZHA-195 and close |
+| row only in result 2 (`deactivated_at` set) | history, grants nothing | none; record the count |
+| row in 3 but not in 4 | not deactivated but the licence ended, is paused, cancelled, deleted, or the attachment has not begun | grants nothing today; it can start granting (a licence unpaused or an `activates_at` reached): remediate like a live row, or accept with a written reason |
+| row in 4, actor in 5 is a platform admin | probably an intentional support attach | the owner decides: keep (a written reason on VEZHA-195) or remediate |
+| row in 4, actor in 5 is the cluster owner or a cluster Admin, or `attached_at` is empty | made before the VEZHA-73 fix: a cross-customer grant nobody intended | remediate; look at the actor and the two customers for abuse before deciding how to talk to them |
+
+**Remediation (an audited admin action, never a startup migration: the repository has only idempotent start-up SQL that would re-run on every boot).** (1) The CLUSTER OWNER re-attaches one of their OWN licences to the server through the safe POST above; the statement closes the server's current assignment (`deactivated_at = today`) in the same statement, but only when the new licence is in force today, so the owner needs an own licence in force. (2) Or the platform admin issues the right licence with `POST /api/platform-admin/servers/{server_id}/issue-license`. **Never cancel or delete the foreign licence**: it belongs to the other customer and cancelling it would remove it from ALL that customer's servers. Re-run the query after each remediation; the expectation is 0 rows in results 3 and 4 (or each remaining row accepted by the owner in writing on VEZHA-195).
+
+**Decision on reader-side enforcement (recorded, deferred).** Whether the five readers should enforce ownership through ONE shared SQL fragment (or a database constraint) is decided ONLY AFTER the production count is known: enforcing it silently revokes the entitlement of every live foreign row, so it must not ship before those rows are remediated or accepted. Until then it stays a documented follow-up (a ticket is filed when the count is above 0 or when the owner wants the fragment as defence in depth). Candidate shape, for that follow-up: one `licence_owned_by_cluster_owner!("l", "c")` macro next to `licence_in_force_today!` in `main.rs`, used by all five readers, with a characterization test per reader; the platform-admin exemption of VEZHA-73 must be kept explicit (for example a recorded support-attach flag on the assignment, not an unconditional `l.customer_id = c.owner_id`), or intentional support attaches would be revoked too.
+
+**Self-test.** `bash scripts/ops/test-detect-foreign-licence-attachments.sh` (not wired into CI; run it when the file or the schema changes). Part 1 is static and needs only bash: the file opens with `BEGIN READ ONLY`, ends with `ROLLBACK`, between them there are only `SELECT` and `SET LOCAL statement_timeout` (any other `SET`, `SET LOCAL transaction_read_only = off` and `SET SESSION` included, is rejected), the only psql meta-command is a whole-line `\echo` (`\copy`, `\!`, `\set`, `\o`, `\i`, an inline `\gexec` are rejected), and no write, DDL, session or side-effect keyword appears, even inside a data-modifying CTE (`COPY`, `set_config`, `SELECT ... INTO`, any `pg_*` function such as `pg_advisory_lock*`, `pg_sleep`, `pg_terminate_backend`); the checker is itself tested on 25 planted files (an `UPDATE`, a `DELETE`, a plain `BEGIN`, a `COMMIT`, a `CREATE`, a plain `SET`, a writable CTE, and the VEZHA-28 / VEZHA-195 QA gaps: `SET LOCAL` of anything but the timeout, `SET SESSION`, `set_config`, `SELECT INTO`, the advisory locks, `pg_sleep`, `COPY`, seven meta-command shapes) that it must reject, each for the expected reason, and on two harmless extra lines (a `SELECT`, an `\echo`) that it must accept. Section 5 is tested with an assignment that has TWO `LicenseAssign` audit rows: it prints the assignment once, with the earliest audit row. Part 1 also holds (TL review of VEZHA-195): an allow-list of tables and columns (every identifier of the SQL must be one of the six tables, `server_license_assignments`, `licenses`, `servers`, `clusters`, `audit_log`, `app_users`, and their allowed columns; no `*` except `count(*)`; the `SET LOCAL statement_timeout` line must stay), proved on 11 planted files (a `password`, a bare `email`, an `identity_secret`, an extra column in section 5, the tables `refresh_tokens` and `otps`, `SELECT *`, `u.*`, a missing timeout, `VALUES`, `SHOW`); and a documentation guard on the hygiene section of this file (the privacy paragraph, the Section 4 wording, the status of the controls, the waiver record, and the `git restore --staged --worktree` residual in `AGENTS.md` and `CLAUDE.md`), proved on 6 planted copies and on the count of this paragraph. The self-test prints 55 `ok:` lines (48 static, 7 database); the checks that read this file fail when the number written here is not the number printed, so a new check means a new number here. Part 2 needs Docker: it starts the disposable Postgres of `scripts/ci/start-postgres.sh`, applies the backend's own `BUSINESS_SCHEMA_SQL` (cut out of `main.rs`), plants an own attachment and three foreign ones (deactivated, live, on an ended licence) and one audit row, runs the file through `psql -v ON_ERROR_STOP=1` with the read-only `PGOPTIONS`, and checks the counts (3 foreign, 2 not deactivated, 1 in force), the membership of every result set, the audit actor, that a write in the same read-only session is refused with the planted data unchanged, and that a clean database reports `0|0|0`. Environment: `PSQL_IMAGE` (an image with `psql`; default `postgres:17-alpine`), `PG_NETWORK` (default `vezha-ops-test-net`, created and removed by the script when absent), `REQUIRE_DB=1` (fail instead of skipping Part 2 when Docker is unusable). The container is stopped (its `--rm` removes it) and every temp file removed on every exit.
+
+**Status of the controls (what is in force, and since when).** Nothing in this section is in force because it is written here.
+
+| Control | State on the branch | In force when |
+|---|---|---|
+| case-only rename `AGENTS.md` / `CLAUDE.md`, `.gitignore` of `.claude/settings.local.json` | committed on the branch | after the branch is merged (a merge commit, not a squash) and, on a host that has the file, after the operator copied `.claude/settings.local.json` aside and back |
+| `scripts/ops/detect-foreign-licence-attachments.sql` and its self-test | committed; the self-test is not in CI | the file is only a tool: nothing is detected until the operator runs it; the self-test guards the file only when someone runs it |
+| the production count of foreign attachments, triage, remediation (VEZHA-195 acceptance 1 to 3) | NOT done; no agent touches production data | NOT in force until the operator runs the file, records the redacted result on VEZHA-195 and remediates or accepts each row in writing |
+| reader-side enforcement of ownership | deferred (see the decision above) | NOT in force until a follow-up ships it after the production count is known |
+| CRR-3 hooks on a fresh clone or worktree | `.claude/settings.json` wiring only; the scripts are machine-local | NOT in force on a host until the hooks are built there (steps above) |
+| the guard residuals waiver | text below | NOT in force until the orchestrator posts it as a tracker record; it lapses on 2027-02-23 |
+| installing a YAML parser, the user-level `~/.claude.json` entry | host actions of the user, not done | NOT in force; the fail-safe readings stay until the user acts |
+
+**Waiver record for the guard residuals (rulebook 5.3.3; the text block is for the tracker, the orchestrator posts it).**
+
+```
+WAIVER-RECORD v1 VEZHA-28-GUARD-RESIDUALS
+rule: 4.8 / 0.8.3 (the CRR-3 destructive-operation guard is a machine-local hook)
+scope: the commands the installed guard does not catch: working-tree discard by git checkout of a dot path and git switch --discard-changes / -f / --force; git worktree remove --force; find with -delete; interpreter deletes (Python shutil.rmtree, Node fs.rmSync); Get-ChildItem piped to Remove-Item without -Recurse; docker rm (forced or plain) and docker container rm; git reset --keep / --merge; git push --mirror; Remove-Item / del of a named file; rm of named files; git restore --staged --worktree
+risk: an agent run can discard uncommitted work or delete a named file, a container or a remote ref without the hook stopping it; local, recoverable only if the work was committed or pushed
+compensating control: the agent briefs forbid these commands by name (the briefs are not in this repository, so the repository cannot verify that) and the diff, git status and git worktree list are reviewed at hand-back; none of this is a hook decision
+expiry: 2027-02-23
+approval: owner delegated to the orchestrator, 2026-11-25 (tracker comment 73cc3125 on VEZHA-28)
+renewal: at expiry either the host-local guard regexes are extended and regenerated per contract 10005.1, or the waiver is renewed with a new expiry and a new approval reference
+```
+
+## VEZHA-28 / VEZHA-195 QA (independent)
+
+Independent QA of branch `run8-hygiene` tip `d02fda1c` (4 commits on `main` `ebfd9738`), run on branch `run8-hygiene-qa`. Read-only against the repository except this section; no production access; the self-test and mutation runs used disposable Postgres containers only (`neemle/pg.lite` by digest through `scripts/ci/start-postgres.sh`, client image `vezha165-live:1`, network `vezha165-net`, all `--rm`). Rulebook read through the leasevibe tools: 4.8, 6.6.1, 6.6.2, 6.6.3.2 (served lawbook as of 2026-11-25) and the VEZHA-27 QA and TL comments (`6e97fc4e`, `0f4a0b94`).
+
+**VERDICT: PASS WITH NOTES.** Every acceptance point holds; nothing is broken. One note (N1) is a false safety statement in the SQL file's own header and should be a one-line fix before merge; the others are LOW or INFO.
+
+### Per-check result
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Managed adoption-pin block | PASS. The extracted yaml block hashes to the same SHA-256 (`21e5297b...e667`) in `agents.md` and `claude.md` at `ebfd9738` and in `AGENTS.md` and `CLAUDE.md` at the tip. The whole managed region (`agent-rules:begin` to `end`) is byte-identical per file (AGENTS `b33e3a16...`, CLAUDE `638d0f20...`, before and after; the two files differ only in the heading, as before). Each file: exactly 2 fence lines (one fenced block), exactly one `^adoption-pin:` line, fields `governed`, `default_user_mode`, `default_target`, `project_class`, `rules_backend_mode` present, `default_method` and `task_backend_mode` absent as keys (count 0). The two `adoption-authorization` lines are unchanged. No CRLF in any of the four versions. |
+| 2 | Case-only rename | PASS. `git diff -M ebfd9738 1b46d1f6` is `rename agents.md => AGENTS.md (100%)` and `rename claude.md => CLAUDE.md (100%)` (bytes unchanged); `git log --follow --stat -M` follows both files back to their first commit (`3243236b`) through the rename. `git ls-files` lists `AGENTS.md` and `CLAUDE.md` only; no lowercase pointer remains in the index or in the tree; no case-insensitive name collision anywhere in `git ls-tree -r HEAD`. On this case-insensitive Windows host (`core.ignorecase=true`) the switch from `ebfd9738` to the tip produced `AGENTS.md` / `CLAUDE.md` on disk with a clean `git status`. A fresh clone on a case-sensitive host (Linux, cloud) sees exactly `AGENTS.md` and `CLAUDE.md` (this is the point of the change: the lowercase names were invisible to a loader that looks for `CLAUDE.md` there). The two file bodies changed in a second commit (`d556e793`), which is why a whole-range diff shows an add and a delete for `AGENTS.md`: the rename itself is pure. |
+| 3 | `.gitignore` and `.claude` | PASS. `git check-ignore -v`: `AGENTS.md` and `CLAUDE.md` are NOT ignored, `.claude/settings.local.json` IS (`.gitignore:41`), `.claude/hooks/` still is. `git ls-files .claude` = `.claude/settings.json` only. `.claude/settings.json` has the same blob at `ebfd9738` and at the tip (`6e67c32e...`). `git ls-tree -r ebfd9738 -- .claude` held two files; the only one gone is `settings.local.json`, nothing else under `.claude` is lost. `.gitignore` diff is 5 added and 3 removed lines (line endings of the rest untouched). The deletion warning is accurate, and verified: in this worktree the file was modified only in line endings; `git switch` to the tip REFUSED ("Your local changes ... would be overwritten"), and after the file was made identical to the index, the same switch DELETED it from the working tree. See N6 for the modified-file case the warning does not say. |
+| 4 | Governance notes vs the rulebook | PASS WITH NOTES (N3, N4, N5). Rollback paragraph: matches 6.6.3.2 (de-adopt by `governed: false`, never delete the block, governed history without a pin fails closed) and CRR-3 (new commits, no rewrite). Fail-safe reading: matches 6.6.1 / 6.6.2 (no real parser -> FILE; 803 fail-safe is ENABLED, the opposite axis, as 6.6.1 states). Guard residuals: every residual the note LISTS was reproduced against the installed `crr3-guard.ps1` (below); the list is not complete (N3). |
+| 5 | VEZHA-195 SQL and self-test | PASS WITH NOTES (N1, N2, N7, N8). Read-only by construction (below). Detection logic correct against the real schema and edge cases (below). Self-test passes. All three mutation families make it red. PGOPTIONS claim verified. |
+| 6 | `.gitattributes` | PASS. `scripts/ops/** text eol=lf` matches only the two new files (the directory did not exist at `ebfd9738`); `git ls-files --eol` shows `i/lf w/lf` for both; the rest of the diff of the whole range outside the planned files is the `.gitattributes` and `.gitignore` hunks only; no other file is renormalised. |
+
+### Guard residuals, reproduced (data fed on stdin to the installed guard; nothing executed)
+
+Listed residuals, all ALLOWED by the guard as the note says: `git checkout .`, `git switch --discard-changes`, `git worktree remove --force`, `find -delete`, Python `shutil.rmtree`, Node `fs.rmSync`, `Get-ChildItem | Remove-Item` without `-Recurse`, `docker rm -f`, `rm file.txt`. Controls DENIED as expected: `git checkout -- .`, `git restore f`, `git branch -D x`, `docker volume rm v1`. Not listed in the note but also ALLOWED (N3): `git switch -f` / `--force` (the synonym of `--discard-changes`), `git reset --keep`, `git push --mirror` (can delete remote refs), `Remove-Item <named file>` and `del <file>`, `docker rm` without `-f` and `docker container rm`.
+
+### VEZHA-195: read-only by construction
+
+The file is `BEGIN READ ONLY;` ... `ROLLBACK;` with one `SET LOCAL statement_timeout` and five `SELECT`s; no DDL, DML, `COPY`, function with side effects, or persisting `set_config`. Independently of the checker, on the disposable Postgres (PG 18): `CREATE TABLE` and `SELECT INTO` inside `BEGIN READ ONLY` are refused (`cannot execute ... in a read-only transaction`).
+
+**PGOPTIONS claim: confirmed.** Under `psql --set default_transaction_read_only=on` the server reported `default_transaction_read_only = off` and `CREATE TABLE` succeeded (the table was there afterwards). Under `PGOPTIONS='-c default_transaction_read_only=on'` the same `CREATE TABLE` was refused.
+
+### VEZHA-195: detection logic against the real schema
+
+Columns checked in `BUSINESS_SCHEMA_SQL`: `server_license_assignments(id, server_id, license_id, activates_at DATE, deactivated_at DATE NULL, created_at)`, `licenses(customer_id NOT NULL, level, start_date, end_date, paused_at, is_active, cancelled_at, deleted_at, ...)`, `servers(cluster_id NOT NULL)`, `clusters(owner_id NOT NULL)`, `audit_log(actor_id, action, metadata JSONB, created_at)`, `app_users(is_admin)`. `customer_id` and `owner_id` are NOT NULL, so `<>` cannot drop a row to NULL logic; servers and clusters have no soft delete (hard delete with cascade), so no deleted-server edge exists. Section 4 equals `licence_resolver::in_force` (`is_active`, not paused, not deleted, not deactivated, `activates_at`, `start_date`, `end_date` against today). The audit join key (`action = 'LicenseAssign'`, `metadata->>'assignment_id'`) matches `ASSIGN_LICENSE_SQL` (`main.rs` ~16402).
+
+Edge-case run on a fresh disposable Postgres with the backend schema (my own fixture, original SQL, PGOPTIONS invocation): 11 assignments, 9 of them foreign (an own licence on an own server, and B's own licence on B's own server, are correctly excluded). Result `9|8|2`: foreign 9; not deactivated 8 (the one deactivated row excluded); in force 2. In force were exactly the two live rows of one foreign licence attached TWICE to the same server (several attachments per server are listed individually). A soft-deleted licence, a paused one, a cancelled one (`is_active` false), a licence that has not started, an ended one, and an attachment whose `activates_at` is in the future are all in sections 2 and 3 and correctly NOT in section 4. Section 5 named the platform admin (`t`) for the support attach, the cluster owner (`f`) for the other, and left the unaudited rows empty. One cosmetic consequence: an assignment with two `LicenseAssign` audit rows is printed twice in section 5 (N8). Section 4 omits `cancelled_at IS NULL` and the level parse that the resolver applies; a cancel clears `is_active`, so this can only over-report, never hide a row.
+
+### Self-test and mutation results
+
+Run as documented (`PSQL_IMAGE=vezha165-live:1 PG_NETWORK=vezha165-net REQUIRE_DB=1 bash scripts/ops/test-detect-foreign-licence-attachments.sh`): exit 0, `PASS`. The output has 16 `ok:` lines (1 read-only, 1 both query variants, 7 planted-file rejections, 7 database checks); the ticket's `automatedTests` says 15 (N7, count only).
+
+Mutations (each one applied to a copy of the SQL in place, full self-test with Docker, original restored byte-for-byte afterwards, `git status` clean):
+
+| Mutation | Self-test | Caught by |
+|---|---|---|
+| (a) a planted `UPDATE licenses ...` before `ROLLBACK` | RED, exit 1 | Part 1: "statement starts with UPDATE" |
+| (b1) wrong join in section 2 (`c.owner_id = s.cluster_id`) | RED, exit 1 | "foreign row 2 is not reported" |
+| (b2) wrong join in section 4 (`l.id = sla.id`) | RED, exit 1 | "section membership wrong" |
+| (b3) wrong audit key in section 5 (`license_id` for `assignment_id`) | RED, exit 1 | "section 5 row 3 is wrong" |
+| (c1) `deactivated_at IS NULL` dropped in section 3 | RED, exit 1 | "section membership wrong (row2 x2 ...)" |
+| (c2) `deactivated_at IS NULL` dropped in section 4 | RED, exit 1 | "section membership wrong (row2 x2 ...)" |
+| (c3) `deactivated_at IS NULL` dropped in section 5 | RED, exit 1 | "section 5 lists a deactivated row" |
+| (c4) `deactivated_at IS NULL` replaced by `TRUE` in the section 1 in-force count | RED, exit 1 | "section 1 counts are not 3\|2\|1" |
+
+Checker gaps probed on Part 1 only (Docker hidden from the PATH, so the checker alone decided): `SELECT ... INTO`, `pg_advisory_lock`, `pg_sleep`, a `\!` shell escape, a `\copy`, a `\set AUTOCOMMIT on`, and `SET LOCAL transaction_read_only = off` were all ACCEPTED as read-only (N2, N7a).
+
+### Findings
+
+| ID | Severity | Finding | Suggested fix |
+|---|---|---|---|
+| N1 | MEDIUM (false safety statement; no data risk, because the in-file guard holds) | The header of `scripts/ops/detect-foreign-licence-attachments.sql` (lines 8 to 14) still gives the invocation `psql ... --set default_transaction_read_only=on` and says the file is "read-only twice over: the session default above". That form does NOT reach the server (verified; it is the exact correction the runbook and the self-test header make). An operator copying the usage line from the file gets one guard (`BEGIN READ ONLY`), not two, and is told otherwise. | Replace the usage line with the `PGOPTIONS='-c default_transaction_read_only=on'` form of the runbook; reword "twice over". |
+| N2 | LOW | The static checker accepts any `SET LOCAL`. Verified on PG 18: `BEGIN READ ONLY; SET LOCAL transaction_read_only = off; CREATE TABLE ...` SUCCEEDS (as the first statement of the transaction; after a query it is refused), and PGOPTIONS does not stop it (it sets only the default). The committed file is not affected, but "provably read-only" is weaker than stated for future edits. | Allow only `SET LOCAL statement_timeout`. |
+| N3 | LOW | The accepted-residuals list in `AGENTS.md`, `CLAUDE.md` and this file is incomplete (see the reproduced list above): `git switch -f/--force`, `git reset --keep/--merge`, `git push --mirror`, `Remove-Item` / `del` of a named file, `docker rm` unforced and `docker container rm`. The sentence "the agent brief forbids them by name" cannot be verified from the repository (the brief is not committed). | Add the missing names to the list, or say "for example". |
+| N4 | LOW | The rollback paragraph does not say that setting `governed: false` is the USER's change: 6.6.3.2 makes every pin field the user's to set and an agent change on its own initiative a 0.15 forbidden action. The paragraph reads as an agent procedure. | Add "by the user" or "on the user's instruction". |
+| N5 | INFO | The Governance note says the conforming reading is FILE. 6.6.1 puts the flag home in the host-local `.leasevibe.yaml` ("never in the pointer") while 6.6.2 and the pointers read the committed pointer (the lawbook inconsistency TL already named as F7 of VEZHA-27). Also under FILE the committed `rule-parts/**` copy is the primary source and this product repo has none, so the FILE reading has no rules source here; the repo in practice runs on the MCP. The note does not say either. Not a defect of this change. | Optional one sentence. |
+| N6 | INFO | The warning about pulling the untracked file covers the unmodified case (file deleted, verified). If the file is modified locally git instead aborts the checkout (verified on `git switch`; `git pull` uses the same rule for a file removed upstream, not run here), and the user must move the file aside before retrying. Both outcomes are safe (nothing is lost silently). | Optional half sentence. |
+| N7 | INFO | (a) The checker is a denylist: `INTO`, `pg_advisory_lock`, `pg_sleep` and psql meta-commands other than `\echo` pass it. `SELECT INTO` is still refused by Postgres in the read-only transaction (verified); the advisory lock and sleep are harmless; the meta-commands (`\!`, `\copy`, `\o`) are client-side effects that the checker never sees because it strips every backslash line before checking. An allowlist for `\echo` only would close that. (b) 16 `ok:` lines, not 15. | Allow only `\echo` lines; fix the count in the record. |
+| N8 | INFO | Section 5 repeats a row when an assignment has more than one `LicenseAssign` audit row. Cosmetic; triage is unaffected. | None needed. |
+
+### Cleanup
+
+All containers started here (`r8qa-*`, `vezha195-pg-*`, and the client containers) ran with `--rm` and the self-test traps stopped them; the Postgres of every run was stopped. No network or volume was created (`vezha165-net` pre-existed and was only used). The temp files of this QA were deleted; the original `.claude/settings.local.json` of this worktree was backed up and the worktree file removed by the switch described in check 3 (the file is gitignored on this branch). Free disk on `C:` 434 GB before and 411 GB after (the Docker Desktop disk image does not shrink by itself). Containers named `q23-*`, `r8*` and `lucid_mirzakhani` were present from other sessions and were not touched.
+
+## VEZHA-28 / VEZHA-195 QA fixes (dev)
+
+Dev fixes for the findings of the QA section above, on branch `run8-hygiene-fix` (from `run8-hygiene-qa`).
+
+| ID | Disposition | What changed |
+|---|---|---|
+| N1 | FIXED | The header of `scripts/ops/detect-foreign-licence-attachments.sql` now gives the `PGOPTIONS='-c default_transaction_read_only=on'` invocation, says that `--set default_transaction_read_only=on` does NOT reach the server (verified), and names the in-file `BEGIN READ ONLY` as the guard that does not depend on how psql is invoked. "Read-only twice over" is gone. |
+| N2 | FIXED | The static checker allows only `SET LOCAL statement_timeout` between `BEGIN READ ONLY` and `ROLLBACK` (anything else, `SET LOCAL transaction_read_only = off` and `SET SESSION` included, is rejected); only `SELECT` and that SET may stand in between; `BEGIN` is accepted only as the first statement and `ROLLBACK` only as the last; the keyword scan now also rejects `set_config`, `INTO`, `COPY`, any `pg_*` function (`pg_advisory_lock*`, `pg_sleep`, `pg_terminate_backend`) and a few more session words. Planted-file cases for each, with the expected rejection reason checked (25 planted files, plus 2 accepted controls; the original 16 checks are all still there and green). |
+| N7a | FIXED | The checker no longer strips every backslash line: only a whole-line `\echo` is accepted; `\copy`, `\!`, `\set`, `\o`, `\i`, an inline `\gexec` and an `\echo` carrying a second backslash are rejected (planted cases). It remains a denylist plus an allowlist of statement shapes, not a SQL parser: Postgres's own `BEGIN READ ONLY` is the guard that holds, the checker is the early warning for future edits. |
+| N7b | NOTED | The QA record counted 16 `ok:` lines and the ticket's `automatedTests` said 15; the count was 35 at `47e61032` (2 static, 25 planted, 1 control line, 7 database), including the original 16; it is superseded by the number in the Self-test paragraph above (checked by the self-test itself), so this row is history and not a count to quote. |
+| N8 | FIXED | Section 5 takes the EARLIEST `LicenseAssign` audit row per assignment (`LEFT JOIN LATERAL ... ORDER BY created_at, id LIMIT 1`), so an assignment with two audit rows is printed once. The fixture has a second, later audit row (actor B) for one assignment, and the test requires one row with actor A. Checked red against the old join. |
+| N3 | FIXED | The accepted-residuals lists (`AGENTS.md`, `CLAUDE.md`, the VEZHA-28 section of this file) now also name `git switch -f` / `--force`, `git reset --keep` / `--merge`, `git push --mirror`, `Remove-Item` / `del` of a named file, and plain `docker rm` / `docker container rm`, and say that these are compensated by the agent briefs and review, NOT by the hook. The brief is not committed, so that sentence states the compensating control; the repository cannot verify it. |
+| N4 | FIXED | The rollback paragraph says de-adoption (`governed: false`) is the USER's change (6.6.3.2; an agent changing it on its own initiative is a forbidden action, 0.15). |
+| N6 | FIXED | The pull warning for the untracked `.claude/settings.local.json` says that git deletes it silently when unmodified and REFUSES the switch or pull when it is modified locally; copy it aside first in both cases. (Met again while making this branch: the switch aborted until the file was copied aside.) |
+| N5 | NOTE, not changed | The lawbook is inconsistent about the flag home: 6.6.1 puts it in the host-local `.leasevibe.yaml` ("never in the pointer"), 6.6.2 and the committed pointers read the pin in the pointer (VEZHA-27 F7). Under the FILE reading the committed `rule-parts/**` copy would be the primary rules source, and this product repo has none, so in practice it runs on the MCP. Not a defect of this change; the TL or the owner resolves the lawbook wording. |
+| N7 | NOTE | The checker is a denylist (plus the statement-shape allowlist above): a new side-effecting construct that is on neither list passes Part 1. Part 2 and Postgres's `BEGIN READ ONLY` are the backstops. |
+
+The managed adoption-pin block is unchanged in both pointer files (the region from `agent-rules:begin` to `agent-rules:end` hashes to `b33e3a16...` in `AGENTS.md` and `638d0f20...` in `CLAUDE.md`, before and after; one fenced block each). Gate: `PSQL_IMAGE=vezha165-live:1 PG_NETWORK=vezha165-net REQUIRE_DB=1 bash scripts/ops/test-detect-foreign-licence-attachments.sh` exits 0 with `PASS`; no backend or agent test tier is touched.
+
+## VEZHA-28 / VEZHA-195 TL-review fixes (dev)
+
+Dev fixes for the TL review (tracker comments `7b5f59f7` on VEZHA-195 and `5fadf57d` on VEZHA-28), on branch `run8-hygiene-fix2` (from `run8-hygiene-fix` `47e61032`). Everything below lives in the "VEZHA-28 / VEZHA-195 hygiene and runbook" section above, in the SQL header and in `AGENTS.md` / `CLAUDE.md` (outside the managed block).
+
+| Item | Disposition | What changed |
+|---|---|---|
+| privacy and least privilege (F3) | FIXED | "Running it safely" and "Posting the result (privacy)" paragraphs: a SELECT-only role on a replica, the commit id and SHA-256 of the SQL file recorded with the result, only counts plus level, dates, deactivated flag and actor-is-admin flag posted, UUIDs replaced by aliases, server names dropped. |
+| allow-list of tables and columns (F3/F4) | FIXED | `check_allowlist` in the self-test (six tables, their columns, no `*` except `count(*)`, the timeout line required), with 11 planted files, plus a documentation guard with 6 planted copies. |
+| Section 4 wording (F4) | FIXED | "in force today by the dates and flags", no resolver level parse, can over-report; the retired "grant entitlement TODAY" is rejected by the self-test. A new "Status of the controls" table says what is in force only after merge or operator action. |
+| stale count (F5) | FIXED | the Self-test paragraph states 55 `ok:` lines (48 static, 7 database) and the self-test fails when the number written there differs from the number printed. The row N7b above is history. |
+| waiver record (F2) | FIXED in the repository | WAIVER-RECORD v1 text block in the hygiene section (expiry 2027-02-23); the missing `git restore --staged --worktree` is added to the residual lists. The tracker record is posted by the orchestrator. |
+
+The managed adoption-pin block is unchanged (`b33e3a16...` in `AGENTS.md`, `638d0f20...` in `CLAUDE.md`).
+
+## VEZHA-224 / VEZHA-191 advisory waivers
+
+Branch `run8-audit`, cut from `refactor/backend-hexagonal` ebfd9738. The `Rust security audit` job (`scripts/ci/audit-gate.sh all`) was red: backend 1 entry against a baseline of 0, agent 14 against 4. Run in Docker (`vezha165-live:1`, Rust 1.100.0, cargo-audit 0.23.0, RustSec database commit b9b8a3c2 of 2026-11-25, target `/target/r8au`). Owner decision (delegated to the orchestrator, 2026-11-25): honest waivers where the affected code is demonstrably not reachable, an upgrade where one exists.
+
+| Advisory | Crate, tree | Decision | Evidence |
+|---|---|---|---|
+| RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs) | `url` 2.5.8, backend and agent | FIX | `cargo update -p url@2.5.8 --precise 2.5.9` in both trees (plus `form_urlencoded` 1.2.2 -> 1.2.3, the only other lockfile change; 8 lines per lockfile). A plain `cargo update -p url` said "Locking 0 packages", the precise form works. |
+| RUSTSEC-2026-0574 .. 0582 (nine `unsound`) | `heapless` 0.7.17, agent, Windows only | WAIVER `W-VEZHA-224-HEAPLESS` | `cargo tree --features enigo --target <t> -i heapless`: present for x86_64-pc-windows-msvc and -gnu, "nothing to print" for linux gnu/musl (x86_64, aarch64) and macOS. Path: ironrdp-connector 0.12.0 -> sspi 0.23.0 (`scard`, a non-optional dependency of the connector) -> winscard 0.4.0 -> iso7816 0.1.4 -> heapless. No compatible fix: `cargo update --dry-run -p sspi@0.23.0 --precise 0.23.1` and `-p winscard@0.4.0 --precise 0.4.1` fail on `picky =7.0.0-rc.27` against the connector's `picky =7.0.0-rc.26`; winscard 0.4.1 still needs iso7816 ^0.1; iso7816 0.2.2 is refused. Affected items per the advisory files (FindMutView, SortedLinkedList, Spsc, IndexMap, Deque, HistoryBuf, the pools, `vec::IntoIter::drop`): grep of heapless over iso7816, winscard, sspi and the ironrdp crates finds it only in iso7816, which uses only `heapless::Vec<u8, N>` (its `.into_iter()` calls are slice iterators inside `#[cfg(test)]`); no reference in agent/src. |
+| RUSTSEC-2023-0071 (Marvin attack) | `rsa` 0.10.0-rc.18, agent, Windows only | WAIVER `W-VEZHA-191-RSA` | Only windows targets have it in `cargo tree`; fix needs picky past rc.26 (same pin); the RDP bridge targets 127.0.0.1 with `Credentials::UsernamePassword` (agent/src/vnc/rdp.rs:281, :356, :374); the RSA private-key operations in sspi are pku2u / Kerberos smart-card / `smartcard.rs` paths. |
+| RUSTSEC-2026-0186 (memmap2 unsound) | `memmap2` 0.8.0, Linux agent with `--features enigo` | WAIVER `W-VEZHA-191-MEMMAP2` | one hit for each of the four linux targets, none for windows or macOS; xkbcommon 0.7.0 uses only `MmapOptions::map_copy_read_only` (src/xkb/mod.rs:737-739); grep of xkbcommon 0.7.0 and enigo 0.2.1 for `advise_range` / `flush_range` / `flush_async_range` is empty. Fix is enigo 0.6 (branch `vezha52-p2-candidate-enigo06`, not adopted). |
+| RUSTSEC-2026-0441 (unmaintained) | `pin-utils` 0.1.1, agent, lockfile only | WAIVER `W-VEZHA-191-PIN-UTILS` | `cargo tree -i pin-utils` is empty for all seven targets, found only with `--target all` (async-dnssd, macOS-only, under sspi, which is cfg(windows)). |
+| RUSTSEC-2023-0089 (unmaintained) | `atomic-polyfill` 1.0.3, agent, lockfile only | WAIVER `W-VEZHA-191-ATOMIC-POLYFILL` | empty for all seven targets (heapless 0.7 uses it only without native CAS). |
+| RUSTSEC-2026-0543 (chrono) | backend, agent | already gone | chrono is not in either lockfile and is on `ci/baselines/banned-crates.txt` (VEZHA-52 phase 3); nothing to waive. |
+
+Every waiver record in `ci/baselines/audit-agent.txt` has the rulebook 5.3.3 fields (Waiver, Scope, Rationale, Risk, Controls, Expires 2027-02-23, Approval, Follow-up); the backend baseline stays empty. The follow-ups point at the existing items VEZHA-224 and VEZHA-191, which are meant to stay open until the upstream releases land; no ticket was created here.
+
+### Expiry enforcement (new)
+
+The gate had no expiry. `scripts/ci/baseline.py` now requires the eight fields for every baseline entry that `cargo audit` still reports, rejects a `TODO` (what `--refresh` writes), and fails when `Expires` is today or past (a waiver is expired AT its date, rulebook 5.3.3.1). Entries with no blank line between them share one record (nine heapless entries, one waiver). `audit-gate.sh` has no date override; only the self-test passes `--today` to `baseline.py`. `scripts/ci/test-audit-gate.sh` (a step of `lint-rust` in ci.yml, ci/README.md updated) runs the real gate against a fake `cargo`: valid waiver passes, a planted new advisory fails, an expired waiver and one expiring today fail, a missing Approval / Follow-up, a TODO and a bad date fail, shared records pass and fail together, a fixed-but-expired entry is tolerated, a missing report fails closed, `--refresh` keeps a shared record once; and every record in the committed baselines is complete (checked as of 2000-01-01, so it does not go red by itself on the expiry day: the gate does).
+
+### Results
+
+| gate | result |
+|---|---|
+| `audit-gate.sh all`, before | backend FAIL (1 new: RUSTSEC-2026-0592), agent FAIL (10 new: nine heapless and 0592) |
+| `audit-gate.sh all`, after, live database | backend OK (0 advisories, baseline 0); agent OK (13 advisories, baseline 13, every record valid) |
+| planted: heapless 0580 entry removed | agent FAIL, `+ RUSTSEC-2026-0580 heapless` |
+| planted: rsa waiver removed | agent FAIL, `+ RUSTSEC-2023-0071 rsa` |
+| planted: every `Expires` set to 2026-11-24 | agent FAIL, 13 entries `EXPIRED on 2026-11-24` |
+| planted: backend lockfile with `url` back at 2.5.8 | backend FAIL, `+ RUSTSEC-2026-0592 url` |
+| `test-audit-gate.sh` | all cases passed |
+| `check-ci-guards.sh`, `check-toolchain-pin.sh` | OK |
+| `cargo build --locked --workspace --all-targets` (backend) | OK |
+| `FLOOR_SLACK=25 backend-tests.sh plain` | 2001 passed, floor 2001, 0 failed; the snapshot-drift step then fails only because `git` inside the container cannot read the worktree's `.git` pointer (a Windows path): `git status` on the host shows no snapshot file changed |
+| `agent-tests.sh` (`PROTOC_INCLUDE` = the vendored protobuf include) | 216 passed, floor 216 |
+
+## VEZHA-224 / VEZHA-191 QA (independent)
+
+Branch `run8-audit-qa`, cut from `run8-audit` (1ffd753c, itself cut from ebfd9738). Independent second reader of the dev's claims: every waiver re-derived from `cargo tree` per target and from the source of the crates in the registry, `scripts/ci/baseline.py` read as a reviewer and attacked with 30 planted mutations, the `url` bump re-built and re-tested. Everything ran in Docker (`vezha165-live:1`, Rust 1.100.0, python 3.13, `cargo-audit` 0.23.0, network `vezha165-net`, registry `vezha-shared-cargo`, ONE target directory `/target/q8au` on `vezha165-target`, every container `--rm`). The RustSec database was fetched fresh for each run: commit b9b8a3c2c of 2026-11-25. No application code, `stack/`, ticket or file of the dev was changed; the only repository additions are `scripts/ci/test-audit-gate-qa.sh` and this section.
+
+**Verdict: PASS WITH NOTES.** The gate is green for the right reasons, no waiver covers a reachable path, the `url` fix is clean. Three notes should be settled before the waivers are relied on: F1 (scope claims not machine-checked), F2 (approval), F3 (carrier records and follow-up items missing).
+
+### 1. The gate, re-run
+
+`scripts/ci/audit-gate.sh all` against the fresh database: banned crates OK for both trees; backend `0 advisory entries now; baseline 0`, OK; agent `13 advisory entries now; baseline 13`, OK, "every accepted advisory has a valid waiver record". Same numbers as the dev's.
+
+### 2. Per-waiver re-derivation
+
+`cargo tree --locked --features enigo --target <t> -i <crate>` for eight targets (x86_64 and aarch64 linux gnu and musl, x86_64 and aarch64 macOS, x86_64 windows msvc and gnu; every target the release workflows build is among them: linux musl, macOS x2, windows msvc), plus `--target all`.
+
+| crate | windows msvc / gnu | linux (4) | macOS (2) | `--target all` |
+|---|---|---|---|---|
+| heapless 0.7.17 | present (heapless <- iso7816 0.1.4 <- winscard 0.4.0 <- sspi 0.23.0 <- ironrdp-connector 0.12.0 <- ironrdp-async / ironrdp-tokio / vezha-agent) | nothing to print | nothing to print | present |
+| rsa 0.10.0-rc.18 | present (picky rc.26, sspi, winscard) | nothing | nothing | present |
+| memmap2 0.8.0 | nothing | present (xkbcommon 0.7.0 <- enigo), all four | nothing | present |
+| atomic-polyfill 1.0.3 | nothing | nothing | nothing | present (under heapless) |
+| pin-utils 0.1.1 | nothing | nothing | nothing | present (under async-dnssd 0.5.1) |
+
+The ironrdp stack is in `[target.'cfg(windows)'.dependencies]` of `agent/Cargo.toml` and `vnc/mod.rs` gates `mod rdp` with `#[cfg(windows)]`. A grep of `agent/src` for heapless, memmap2, sspi, winscard, iso7816, xkbcommon is empty. "No compatible fix", independently: `cargo update --dry-run -p sspi@0.23.0 --precise 0.23.1` and `-p winscard@0.4.0 --precise 0.4.1` fail on `picky =7.0.0-rc.26` (the connector's exact pin); `-p iso7816 --precise 0.2.2` and `-p heapless --precise 0.9.4` are refused by winscard's `iso7816 ^0.1`; `-p rsa --precise 0.10.0` by picky's `rsa =0.10.0-rc.18`; `-p memmap2 --precise 0.9.11` by xkbcommon's `memmap2 ^0.8`; `-p ironrdp-connector` and `-p enigo`: "Locking 0 packages".
+
+| waiver | verdict | why |
+|---|---|---|
+| `W-VEZHA-224-HEAPLESS` (nine heapless advisories) | ACCEPTED | I read the nine advisory files: all are `unsound` and name functions (FindMutView::pop, Spsc::peek, IndexMap::truncate / insert / retain / clear, Deque::clear / try_from / make_contiguous, HistoryBuf::clear / write, `vec::IntoIter::drop`, the pools, SortedLinkedList::zeroize). Of the whole chain only `iso7816` names heapless, and only `heapless::Vec<u8, N>` (`Data`, the command writer, TLV length buffers; `Vec::try_from(slice)`, `Vec::new` and push are in no advisory). `vec::IntoIter::drop` needs an element type whose Drop can panic (u8 has none), and the `.into_iter()` calls (command.rs 795-892) are in iso7816's own tests. winscard, sspi and ironrdp-* have no heapless text. The agent has no reference to heapless, iso7816, winscard or sspi; `rdp.rs` builds `Credentials::UsernamePassword` and connects to `127.0.0.1:{port}`. Scope Windows only: shown above. |
+| `W-VEZHA-191-RSA` (rsa rc.18, Marvin) | ACCEPTED, with a precision note (F6) | Present on Windows only. The attack is on RSA PRIVATE-key operations. The agent holds no RSA private key in this flow: the peer is the host's own Remote Desktop service on `127.0.0.1` (`rdp.rs:356`, TLS server name 127.0.0.1 at `:374`) and the agent handles the server's public key. In sspi 0.23.0 the private-key signing sites are `kerberos/client/mod.rs:236` (`smart_card.sign`, PKINIT, smart-card credentials), the emulated smart card in winscard (`rsa_decrypt_and_check`) and PKU2U; ironrdp-connector reaches a smart card only through `Credentials::SmartCard`, which the agent never builds. |
+| `W-VEZHA-191-MEMMAP2` | ACCEPTED | xkbcommon 0.7.0 has exactly one use of memmap2, `MmapOptions::new()...map_copy_read_only` (`xkb/mod.rs:737`). The advisory lists only `advise_range`, `unchecked_advise_range`, `flush_range`, `flush_async_range`; a grep of xkbcommon 0.7.0 and enigo 0.2.1 for them is empty. memmap2 is absent without `--features enigo` ("did not match any packages") and present in all four Linux targets with it, as the Scope says. |
+| `W-VEZHA-191-PIN-UTILS`, `W-VEZHA-191-ATOMIC-POLYFILL` | ACCEPTED | `informational = "unmaintained"`, no patched version, absent for all eight targets (lockfile only, visible with `--target all`). Nothing to be reachable. |
+
+A waiver for a reachable path would have been REJECTED: none was found.
+
+### 3. The `url` bump
+
+Both lockfile diffs are exactly 8 lines: `url` 2.5.8 -> 2.5.9 and `form_urlencoded` 1.2.2 -> 1.2.3 (version and checksum only; no dependency list changed). `cargo tree -i url` of the backend before (the lockfile of ebfd9738) and after: the same five parents (async-nats, lettre, redis, reqwest, tower-http), 2.5.8 -> 2.5.9. The agent shows reqwest and tower-http on linux and macOS and the ironrdp / sspi parents on Windows, all at 2.5.9. `--locked` resolved and downloaded both from the registry against the committed checksums.
+
+Tests on the branch tip (container `vezha165-live:1`, target `/target/q8au/be` and `/target/q8au/ag`, mounted worktree): backend plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 2001 passed, 0 failed, 1417 ignored, floor 2001 (713 s, 3 test binaries); the snapshot-drift step that follows fails only for the reason the dev recorded (`git` inside the container cannot resolve the worktree's `.git` pointer, a Windows path); `git status` on the host after the run shows no snapshot file changed. `scripts/ci/agent-tests.sh` with `PROTOC_INCLUDE` = the vendored `protoc-bin-vendored-win32-3.3.0/include` of the registry: 216 passed, 0 failed, floor 216 (166 s). (A first agent run failed in the build script with "google/protobuf/timestamp.proto: File not found": my `PROTOC_INCLUDE` pointed one directory too deep, `.../include/google`; the corrected path is the one above. Not a repository problem.)
+
+### 4. `baseline.py` read as a reviewer, and the mutation run
+
+Reading notes. The checks are sound for what they claim: `today >= expires` expires AT the date, the eight fields are required per entry, a reported pair that carries only the `--refresh` TODO line is "incomplete", a record is not shared across a blank line, and `audit-gate.sh` has no channel to set the date.
+
+* A record is accepted when each of the eight fields is a non-empty line and no value contains the upper-case text `TODO`. `PENDING`, `x`, `tbd`, `n/a` pass as `Approval` (the architect's design said PENDING must fail).
+* `Expires` has no upper bound: `9999-12-31` is accepted.
+* Python 3.11+ `date.fromisoformat` also accepts `20990101` and `2099-W01-1`; harmless (a past date in any notation is read as a past date). `2020/01/01`, `2099-01-01 (renewed)` and timestamps fail closed.
+* A field name in another case (`# approval:`) is not the field (fails closed). The first occurrence of a field wins.
+* The key is `(RUSTSEC id, crate)`: version and target tree are not part of it. A line appended under an existing record (no blank line) joins that waiver. Documented in `ci/README.md`.
+* `date.today()` is the LOCAL date of the runner; the design says UTC, and the self-test's "expires today" case uses `date -u`. Equal on a CI runner (UTC).
+* Expiry is checked only for pairs that `cargo audit` still reports; an expired record of a fixed advisory is tolerated (by design, tested).
+
+Mutation run: the dev's `test-audit-gate.sh` against 30 planted weakenings of `baseline.py` and `audit-gate.sh` (a script outside the repository, exact-text replacement on a copy in a temporary directory; nothing in the repository touched): expiry `>=` to `>`, to `<=`, to never; TODO check removed (whole, and on the first value only); completeness list empty; empty value accepted; date-parse handler removed, parse replaced by a far date; `check_waivers` not called; `today` frozen in the past; `--today` ignored; new advisory tolerated; blank line / comment no longer end a shared block; each of the eight fields no longer required; warnings or vulnerabilities ignored by `audit_summary`; `--refresh` writing a complete fake record; `audit-gate.sh` always exiting 0 / ignoring the compare failure / ignoring a missing report / passing `--today`; only the first key of a shared block checked.
+
+**24 killed, 6 survived:** empty field value (M06), a bare comment or a record directly after an entry (M14), Scope / Controls / Rationale not required (M18, M19, M21), and `vulnerabilities` ignored (M23: the self-test only feeds `unsound` warnings, while the rsa entry of the real report is a vulnerability).
+
+`scripts/ci/test-audit-gate-qa.sh` (new; NOT wired into ci.yml; the dev's script is untouched) kills them: every field omitted and empty, vulnerability entries not in the baseline / valid / expired, record boundaries, a CRLF baseline, field-name case, malformed `Expires` forms, a duplicate entry, and the committed agent baseline (13 entries) in force on 2026-11-25 and 2027-02-22 and expired on 2027-02-23. 33 required cases pass; the six surviving mutations re-run against it: **6 of 6 killed**. It also prints five `GAP` lines (informational, exit 0): PENDING accepted, any Approval text accepted, no maximum horizon, key not bound to version or target, a new line under a record inherits it.
+
+### 5. ci.yml and pins
+
+`git diff ebfd9738..1ffd753c -- .github` is 6 added lines: a comment and one step `bash scripts/ci/test-audit-gate.sh` in `lint-rust`, `timeout-minutes: 3`, no `if:`, no `continue-on-error`, no `|| true`; the job has none either, and the step runs before the toolchain install (only bash and python3 of the runner). `check-ci-guards.sh`: OK (80 `uses:` pinned by SHA, 0 local). `verify-action-pins.sh` ran online: 14 distinct pins, 0 failed; no `uses:` line changed. The new step is not one of the three steps that `check-ci-guards.sh` protects (deleting or neutering it is not detected), the same as the other self-test steps.
+
+### 6. Expiry and approval against rulebook 5.3.3
+
+`Expires: 2027-02-23` is 90 days after 2026-11-25 (stricter than the architect's 2027-02-25 and 2027-05-25). 5.3.3.1 says a date-only value expires at the START of that date; the gate does exactly that (the committed baseline is in force on 2027-02-22 and fails on 2027-02-23).
+
+The approval text `owner delegated every decision to the orchestrator, 2026-11-25` gives a date and a source, so the field is not blank. 5.3.3 requires an EXPLICIT user approval reference (message/date) and calls a waiver without it invalid; a blanket delegation to an agent that names neither a message nor these five waivers nor their residual risk is the weakest form that can pass, and the architect's own handoff states that an agent cannot supply the approval. I would accept it only when the owner's delegating message is identifiable (time and words) in the work-item thread. Recommendation: the orchestrator quotes that message in the `WAIVER-RECORD` comments, and the owner ratifies the five waivers once at merge (one line). Until then: valid on the face of the text, soft on the approval.
+
+### Findings
+
+| # | severity | finding | recommendation |
+|---|---|---|---|
+| F1 | Medium | The waivers' scope claims ("Windows only", "no Linux or macOS target", "lockfile only") are checked by nobody: the key is `(id, crate)`. If another dependency pulled heapless (any version below 0.9.4), memmap2 or rsa into a Linux or macOS build, the gate would stay green under a record whose Scope says the opposite. The architect's optional slice CI-2 (`# Scope-absent:` directives, `cargo tree -i` per target) was not built. | Build CI-2, or at least put the version into the key so a version bump re-opens the decision. The `cargo tree` commands of section 2 are the checks. |
+| F2 | Medium | Approval is a blanket delegation (section 6). | Quote the owner's message (time, words) in the carrier comment; one explicit owner ratification at merge. |
+| F3 | Medium | The 5.3.3 / 10002.3.3 carrier is missing: no `WAIVER-RECORD v1 <WV-ID>` comment exists on VEZHA-224 or VEZHA-191 (the committed baseline is not the carrier: "Committed half: NONE"); the ids `W-VEZHA-...` differ from the architect's `WV-224`, `WV-191-1..4`; the ids are not stamped on the items (5.3.3.1: an in-force waiver without the stamp has an issuance defect). The `Follow-up:` lines name VEZHA-224 / VEZHA-191 "kept open", but those are the items that go terminal on merge; 5.3.3 wants follow-up backlog items with owner and due window (the architect's F1 and F2, due 2027-02-25, for the orchestrator to create, do not exist yet). | Orchestrator: write the five carrier comments with the ids used in the baseline (or rename the baseline ids to the carrier's), stamp the ids, create the two follow-up items and put their keys in the `Follow-up:` lines. Not done here (no tracker changes were asked). |
+| F4 | Low | `Approval` is not validated beyond non-empty and no upper-case `TODO` (PENDING, x, tbd accepted); `Expires` has no horizon cap. `ci/README.md` already says baseline edits have no guard. | Reject PENDING / TBD / N/A case-insensitively, require a date in `Approval`, cap `Expires` at today + 180 days; a CODEOWNERS entry for `/ci/` and `/scripts/ci/`. |
+| F5 | Low | `date.today()` is local, the design says UTC; the self-test uses `date -u`. | `datetime.datetime.now(datetime.timezone.utc).date()`. |
+| F6 | Low | `W-VEZHA-191-RSA` says a username/password login "never selects" the PKU2U path. Not strictly: `Negotiate` selects PKU2U for an Azure AD domain and `rdp.rs` passes the viewer's `login.domain`. On Windows the PKU2U key then comes from the certificate store and is used through CNG (`pku2u/cert_utils/win_extraction.rs`, NCrypt), not through the `rsa` crate, so the conclusion stands (no `rsa` private-key operation), but the stated reason is imprecise. | Reword the Rationale at the next review. |
+| F7 | Info | The self-test of the dev cannot see six of its own check classes (section 4). | Merge `test-audit-gate-qa.sh` or fold its cases into `test-audit-gate.sh`, and wire it into `lint-rust`. |
+
+### Cleanup
+
+Every container ran with `--rm` and none is left (`docker ps -a` shows no `q8au-*`); the one target subdirectory `/target/q8au` was removed with `cargo clean` (6.0 GiB for the backend, 2.2 GiB for the agent; `ls /target` no longer lists it), no volume or network was created, no image pulled. Side effect: the shared registry volume `vezha-shared-cargo` downloaded the Windows and macOS crates that `cargo tree --target all` needs (a cache, not a leftover to delete). Free disk on `C:`: 416 GB before, 393 GB after (the Docker Desktop disk image does not shrink by itself); the 30 GB stop line was never near. Containers and the four anonymous volumes of other sessions (`r8*`, `q23-*`, `vezha195-*`) were not touched. Leftovers a hook blocks: none; the temporary scripts and outputs of this session in its scratchpad directory were deleted file by file. The pre-existing uncommitted `.claude/settings.local.json` is not part of the commit.
+
+## VEZHA-224 / VEZHA-191 QA-fix batch
+
+Branch `run8-audit-fix`, cut from `run8-audit-qa` (75fe7951: the dev branch `run8-audit` 1ffd753c plus the independent QA's `scripts/ci/test-audit-gate-qa.sh`). It fixes the QA findings F1, F4, F5 and F6, records the tracker comment of each waiver (`Record:`) and rewrites the `Approval:` lines. Everything ran in Docker (`vezha165-live:1`, Rust 1.100.0, python 3.13, `cargo-audit` 0.23.0, network `vezha165-net`, registry `vezha-shared-cargo`, ONE target directory `/target/r8afix`, every container `--rm`, scratch on `--tmpfs`). No tracker item was created; `stack/` and application code are untouched.
+
+### What was fixed
+
+| Finding | Fix | Tests (fail before, pass after) |
+|---|---|---|
+| F1 scope claims not checked | New machine-readable `# Scope-targets:` line per waiver (triples where the crate is expected, or `none`; `; features=enigo`). New `scripts/ci/check-waiver-scope.sh` (plus `scope-plan` / `scope-compare` in `baseline.py`) runs `cargo tree --locked --features enigo --target <t> -i <crate>@<version> --manifest-path agent/Cargo.toml` for the 8 targets of `SHIPPED_TARGETS` and fails on an undeclared target, on a declared target without the crate (stale), on a missing / malformed / unknown-triple declaration, on a crate that is in `Cargo.lock` zero or two times, on a failing `cargo tree` (never read as "absent") and on a workflow that names a target outside the list. `cargo` comes from `PATH`, so the self-test injects canned `cargo tree` output. Wired into job `audit-rust` after the gate; real values for the five waivers below. | `scripts/ci/test-waiver-scope.sh` (33 checks: match, `none`, wrong triple, extra target, stale target, vanished crate, `none` with the crate present, no / malformed / unknown Scope-targets, missing and duplicate crate, cargo failure, workflow drift, cargo call shape, the committed claims, and the committed baseline against the real `Cargo.lock`) |
+| F4 Approval / Expires | `Approval` needs at least 20 characters, must not contain pending, tbd, todo, n/a, none, placeholder or unknown (case-insensitive) and must name a source (comment, record, message, thread, ticket, decision, a UUID or a ticket key). `Expires` more than 180 days after today (UTC) and in the past are refused. `Record` is required and must be a UUID. | `test-audit-gate.sh` (F4 block: 15 Approval cases, 6 Expires cases, 3 Record cases) and the three former GAP lines of `test-audit-gate-qa.sh`, now `gate 1` cases |
+| F5 local time | `baseline.py today()` is `datetime.now(timezone.utc).date()`; `WAIVER_TODAY` overrides it for tests only and is ignored when `CI=true` unless the test script also sets `WAIVER_TODAY_TEST_OK=1`. `--refresh` stamps UTC too. | `test-audit-gate.sh` F5 block: `TZ=UTC-14` against `TZ=UTC+12` (26 hours apart, so the local dates always differ) must both give the UTC date; `WAIVER_TODAY` honoured outside CI, ignored with `CI=true`, honoured with the test flag; end-to-end gate runs under a chosen UTC day |
+| F6 wording | `W-VEZHA-191-RSA` now says: Negotiate can select PKU2U for an Azure-AD-joined account, but the bridge connects only to 127.0.0.1 with username and password and the Windows PKU2U key is used through CNG, not the `rsa` crate; conclusion unchanged. | prose; no test |
+| `Record:` / `Approval:` | Each waiver names the tracker comment of its `WAIVER-RECORD v1` (heapless: 10a89e12-e9a2-4622-8f4a-ebc939fec1b0 on VEZHA-224; rsa fca7aeba-0a0b-4ba7-be49-dc737adb8372, memmap2 408de7d3-78b8-4168-b189-f676fc2604ce, pin-utils 3abc19d2-8336-4a55-876f-d88fb9abb3b1, atomic-polyfill c0ea7248-8101-476d-9655-59331e746a24 on VEZHA-191); `Approval:` reads "owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke". The gate requires the field. | `record without a Record field fails`, `Record that is not a comment id fails`, `Record with a truncated id fails`, the `Record` round of the QA file's required-field loop |
+
+`test-audit-gate-qa.sh` stays and is now run by the same `lint-rust` step as `test-audit-gate.sh` (and `test-waiver-scope.sh`). The fixtures of both audit self-tests moved from `Expires: 2099-01-01` to "today (UTC) + 90 days", because 2099 is now refused by the horizon; the committed-baseline structure check runs as of the baseline date 2026-11-25.
+
+Deviation from the task text: it said seven shipped targets. The workflows build four (x86_64 linux musl, both macOS, windows msvc); the waivers and the QA run use eight (the four plus linux gnu x86_64 / aarch64, linux musl aarch64, windows gnu), which is what `SHIPPED_TARGETS` holds. The PIN-UTILS prose said "all seven"; it now says eight. A waiver without `Scope-targets` fails the scope check (stricter than "every waiver that declares one": a waiver that skips the field would otherwise skip the check).
+
+### Real `cargo tree` output (agent/Cargo.lock, `--locked --features enigo`, fresh run)
+
+`cargo tree --locked --features enigo --target <t> -i <crate>@<version> --manifest-path agent/Cargo.toml`, 8 targets x 5 crates = 40 calls, all exit 0. "Nothing to print" is cargo's message when the crate is not in that target's graph.
+
+| crate | x86_64 / aarch64 linux gnu, x86_64 / aarch64 linux musl | x86_64-pc-windows-msvc, -gnu | x86_64 / aarch64 apple-darwin |
+|---|---|---|---|
+| heapless 0.7.17 | nothing to print (x4) | PRESENT (both) | nothing to print (x2) |
+| rsa 0.10.0-rc.18 | nothing to print (x4) | PRESENT (both) | nothing to print (x2) |
+| memmap2 0.8.0 | PRESENT (all four) | nothing to print (x2) | nothing to print (x2) |
+| pin-utils 0.1.1 | nothing to print (x4) | nothing to print (x2) | nothing to print (x2) |
+| atomic-polyfill 1.0.3 | nothing to print (x4) | nothing to print (x2) | nothing to print (x2) |
+
+The five claims were right, so only the checks and the declarations were added; no claim changed. The printed trees:
+
+```
+heapless v0.7.17                           (x86_64-pc-windows-msvc, same for -gnu)
+└── iso7816 v0.1.4
+    └── winscard v0.4.0
+        └── sspi v0.23.0
+            └── ironrdp-connector v0.12.0
+                ├── ironrdp-async v0.12.0
+                │   └── ironrdp-tokio v0.12.0
+                │       └── vezha-agent v0.8.35 (/work/agent)
+                ├── ironrdp-tokio v0.12.0 (*)
+                └── vezha-agent v0.8.35 (/work/agent)
+
+rsa v0.10.0-rc.18                          (windows msvc and gnu)
+├── picky v7.0.0-rc.26
+│   ├── ironrdp-connector v0.12.0 ... vezha-agent v0.8.35
+│   ├── sspi v0.23.0
+│   └── winscard v0.4.0
+├── sspi v0.23.0 (*)
+└── winscard v0.4.0 (*)
+
+memmap2 v0.8.0                             (all four linux targets)
+└── xkbcommon v0.7.0
+    └── enigo v0.2.1
+        └── vezha-agent v0.8.35 (/work/agent)
+```
+
+The committed baseline against the real tool: `scripts/ci/check-waiver-scope.sh` prints `OK: the scope of 5 waiver crate(s) matches cargo tree on 8 shipped targets.`
+
+### Gates
+
+| Gate | Result |
+|---|---|
+| `scripts/ci/test-audit-gate.sh` | all cases passed |
+| `scripts/ci/test-audit-gate-qa.sh` | all required cases passed (two informational GAP lines remain: the key is `(id, crate)`, not the version; an advisory appended under an existing record inherits it) |
+| `scripts/ci/test-waiver-scope.sh` | all cases passed |
+| `scripts/ci/audit-gate.sh all` (real `cargo audit` 0.23.0, fresh RustSec database) | backend `0 advisory entries now; baseline 0`, agent `13 now; baseline 13`, both OK, every record valid |
+| `scripts/ci/check-waiver-scope.sh` (real `cargo tree`) | OK, 5 waiver crates, 8 targets |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| `scripts/ci/verify-action-pins.sh` | NOT run: needs the `gh` CLI and `gh auth login`, absent in the image; no `uses:` line was changed |
+
+### Mutation checks
+
+Fresh copy of the tree per mutation, one edit, then the named check must go red; the unmutated tree is green (S0: the real check on the committed baseline, exit 0). S3 and S4 edit every line of the kind (two waivers each), so the first failure printed is the first waiver reported.
+
+| # | Planted failure | Check | Result |
+|---|---|---|---|
+| S1 | wrong triple: the heapless waiver declared for linux triples | real `check-waiver-scope.sh` | RED: `heapless@0.7.17 IS in the dependency graph of x86_64-pc-windows-gnu, which the Scope-targets do not declare` |
+| S2 | extra target: memmap2 declared without aarch64-unknown-linux-musl | real `check-waiver-scope.sh` | RED: `memmap2@0.8.0 IS in the dependency graph of aarch64-unknown-linux-musl ...` |
+| S3 | stale waiver: the two `none` waivers declared on x86_64-apple-darwin | real `check-waiver-scope.sh` | RED: `declares x86_64-apple-darwin, but atomic-polyfill@1.0.3 is NOT in its dependency graph: stale waiver` |
+| S4 | stale waiver: the two windows waivers also declared on aarch64-apple-darwin | real `check-waiver-scope.sh` | RED: `declares aarch64-apple-darwin, but heapless@0.7.17 is NOT in its dependency graph` |
+| D1 | placeholder approval (PENDING) in the committed baseline | `compare-audit` as of 2026-11-25 | RED: `Approval is a placeholder or too short (7 chars, at least 20)` |
+| D5 | approval `x` | same | RED: `Approval is a placeholder or too short (1 chars ...)` |
+| D2 | far expiry (2028-01-01) | same | RED: `more than 180 days after today (2026-11-25)` |
+| D3 | past expiry (2026-11-01) | same | RED: `EXPIRED on 2026-11-01` |
+| D4 | missing Record (line deleted) | same | RED: `waiver record incomplete, missing: Record` |
+| D6 | Record that is not a comment id (`fca7aeba`) | same | RED: `Record is not a tracker comment id (UUID)` |
+| C1 | placeholder check disabled in `baseline.py` | `test-audit-gate.sh` | RED (`Approval pending ... fails`) |
+| C2 | 20-character floor removed | `test-audit-gate.sh` | RED (`Approval x fails`) |
+| C3 | 180-day horizon removed | `test-audit-gate.sh` | RED (`Expires 181 days away fails`) |
+| C4 | expiry off by one (`today > expires`) | `test-audit-gate.sh` | RED (`waiver that expires TODAY fails`) |
+| C5 | Record dropped from the required fields | `test-audit-gate.sh` | RED (the tool crashes on the first record) |
+| C6 | local-time date (`datetime.date.today()`) | `test-audit-gate.sh` | RED (`baseline.py today uses the local date: 2026-11-26 in UTC+14, 2026-11-25 in UTC-12`) |
+| C7 | `WAIVER_TODAY` honoured when `CI=true` | `test-audit-gate.sh` | RED (`WAIVER_TODAY must be ignored when CI=true`) |
+| C8 | Record format not checked | `test-audit-gate.sh` | RED (`Record that is not a comment id fails`) |
+| C9 | Approval source check removed | `test-audit-gate.sh` | RED (`Approval of 20+ characters that names no source fails`) |
+| C10 | scope: extra targets ignored | `test-waiver-scope.sh` | RED |
+| C11 | scope: stale declarations ignored | `test-waiver-scope.sh` | RED |
+| C12 | scope: a failing `cargo tree` read as "absent" | `test-waiver-scope.sh` | RED (`cargo tree exits 101 on one target: fails closed`) |
+| C13 | scope: workflow drift guard removed | `test-waiver-scope.sh` | RED |
+| C14 | scope: `--locked` dropped from the call | `test-waiver-scope.sh` | RED (`cargo tree call shape`) |
+| C15 | scope: a crate that is in the lockfile twice accepted | `test-waiver-scope.sh` | RED |
+| C16 | scope: root-line version not compared | `test-waiver-scope.sh` | RED |
+
+26 planted failures, 26 red. The eight asked for are S1 (wrong triple), S2 (extra target), S3 / S4 (stale waiver), D1 (placeholder approval), D2 (far expiry), D3 (past expiry), D4 (missing Record) and C6 (local-time date).
+
+### What only GitHub can verify
+
+- The `lint-rust` step running the three self-tests under the runner's `CI=true`, `ubuntu-latest` bash, python and coreutils (here: Debian, python 3.13, GNU coreutils).
+- Job `audit-rust` running `check-waiver-scope.sh` on the runner: `cargo tree` fetches the crates of every target from crates.io there, with the pinned toolchain (here it ran against a warm shared registry).
+- The Windows and macOS build jobs are untouched; no `uses:` pin changed, so `verify-action-pins.sh` (needs `gh`) was not re-run.
+- That the `Record` comment ids exist on VEZHA-224 / VEZHA-191 and say what the baseline claims: the gate checks the shape (UUID), not the tracker. Nothing here read the tracker.
