@@ -39,6 +39,19 @@ pub(crate) const ERR_IDP_ROLE_HAS_NO_ID: u64 = 0x00010033;
 pub(crate) const ERR_IDP_ROLE_MAPPING_UNAVAILABLE: u64 = 0x00010034;
 /// 500: the identity provider answered the role grant or revoke with a failure status.
 pub(crate) const ERR_IDP_ROLE_MAPPING_FAILED: u64 = 0x00010035;
+/// 400: `POST /api/auth/register` with a password shorter than 8 characters (the second use of
+/// `0x00010012` in `register`, which is also the 403 "self-serve registration is disabled"; it
+/// has its own code since the VEZHA-22 fix batch).
+pub(crate) const ERR_REGISTER_PASSWORD_TOO_SHORT: u64 = 0x00010037;
+/// 429: the per-user (per-address when unauthenticated) limit on state-changing requests
+/// (`STATE_CHANGE_RATE_PER_MIN`, VEZHA-22 fix batch); the same envelope as `0x00010036`.
+pub(crate) const ERR_STATE_CHANGE_RATE_LIMITED: u64 = 0x00010038;
+/// 429: the per-user cap on concurrent WebSocket / SSE sessions (`STREAM_MAX_PER_USER`, VEZHA-22
+/// fix batch); the upgrade is refused with the envelope of `0x00010036`.
+pub(crate) const ERR_STREAM_LIMIT_REACHED: u64 = 0x00010039;
+/// 429: the per-address limit on the unauthenticated agent download
+/// (`AGENT_DOWNLOAD_RATE_PER_MIN`, VEZHA-22 fix batch).
+pub(crate) const ERR_DOWNLOAD_RATE_LIMITED: u64 = 0x0001003A;
 
 // ---------------------------------------------------------------------------------------------
 // 0x0002: clusters

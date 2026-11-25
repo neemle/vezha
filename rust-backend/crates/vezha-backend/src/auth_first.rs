@@ -134,9 +134,15 @@ impl Gate {
     /// A route whose handler checks the `Origin` of the upgrade before it reads the credential
     /// (VEZHA-144); the refusal of a foreign origin is what a well-formed anonymous upgrade gets.
     fn origin_first(self) -> bool {
+        // (VEZHA-22, QA-4: the two SSE streams check the Origin first too)
         matches!(
             self,
-            Gate::Dashboard | Gate::Terminal | Gate::Vnc | Gate::Exec
+            Gate::Dashboard
+                | Gate::Terminal
+                | Gate::Vnc
+                | Gate::Exec
+                | Gate::HistoricalStream
+                | Gate::LiveTelemetry
         )
     }
 

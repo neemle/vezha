@@ -53,14 +53,16 @@ use super::*;
 
 const MAIN_SOURCE: &str = include_str!("main.rs");
 
-/// The six handlers that hold a connection open after the credential was checked (D, E).
+/// The six handlers that hold a connection open after the credential was checked (D, E). The bool is
+/// "checks the Origin first": since the VEZHA-22 fix batch (QA-4) it is true for all six, the two SSE
+/// streams included (it was false for them: the "pinned defect" this table flipped).
 const WATCHED_STREAMS: [(&str, bool); 6] = [
     ("stream_admin_dashboard", true),
     ("ws_terminal", true),
     ("ws_vnc", true),
     ("ws_docker_exec", true),
-    ("stream_live_telemetry", false),
-    ("stream_historical_metrics", false),
+    ("stream_live_telemetry", true),
+    ("stream_historical_metrics", true),
 ];
 
 /// The text of the top-level `fn name` of `source`: from its `fn` to its closing brace at column 0.
@@ -181,7 +183,7 @@ fn code_of(text: &str) -> String {
 }
 
 /// Everything wrong with a streaming handler, as a list of sentences (empty = fine).
-fn audit_stream_handler(name: &str, text: &str, upgrades_a_websocket: bool) -> Vec<String> {
+fn audit_stream_handler(name: &str, text: &str, checks_origin: bool) -> Vec<String> {
     let mut problems = Vec::new();
     let mut code = code_of(text);
     if !code.contains("session_watchdog(") {
@@ -196,7 +198,7 @@ fn audit_stream_handler(name: &str, text: &str, upgrades_a_websocket: bool) -> V
     if credential.is_none() {
         problems.push(format!("{name}: reads no credential"));
     }
-    if upgrades_a_websocket {
+    if checks_origin {
         match (code.find("require_allowed_ws_origin("), credential) {
             (None, _) => problems.push(format!("{name}: no Origin check")),
             (Some(origin), Some(credential)) if origin > credential => problems.push(format!(
@@ -258,14 +260,14 @@ fn every_streaming_route_is_watched_ignores_the_query_token_and_checks_the_origi
     let routed = routed_handlers();
     assert!(routed.len() > 100, "the inventory looks empty");
     let mut problems = Vec::new();
-    for (name, websocket) in WATCHED_STREAMS {
+    for (name, checks_origin) in WATCHED_STREAMS {
         assert!(
             routed.iter().any(|(_, handler)| handler == name),
             "{name} is not a routed handler any more: the inventory of streams is stale"
         );
         let text = function_text(MAIN_SOURCE, name)
             .unwrap_or_else(|| panic!("{name}: the handler's source was not found in main.rs"));
-        problems.extend(audit_stream_handler(name, text, websocket));
+        problems.extend(audit_stream_handler(name, text, checks_origin));
     }
     // no OTHER routed handler streams: none holds the markers of a stream
     for (path, handler) in &routed {
@@ -349,7 +351,7 @@ fn the_audit_sees_a_handler_without_a_watchdog_an_origin_check_or_with_a_query_t
 
     let no_origin = good.replace("require_allowed_ws_origin(&state, &headers)?;", "");
     assert_eq!(audit_stream_handler("ws_x", &no_origin, true).len(), 1);
-    // an SSE handler needs none
+    // a handler declared as not checking the Origin needs none (no route is declared so any more)
     assert!(audit_stream_handler("ws_x", &no_origin, false).is_empty());
     let origin_late = good.replace("require_allowed_ws_origin(&state, &headers)?;\n", "")
         + "require_allowed_ws_origin(&state, &headers)?;\n";

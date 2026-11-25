@@ -1,0 +1,586 @@
+//! The two new bounds of an open WebSocket / SSE session (VEZHA-22 fix batch, finding E):
+//!
+//! * the identity provider is asked every tick whether the ACCOUNT is still enabled
+//!   (`idp_standing`): disabled or deleted there ends the session within one interval, every kind
+//!   of session; an identity provider that cannot answer keeps it (fail OPEN) and never counts toward
+//!   `SESSION_UNANSWERED_TICK_LIMIT`;
+//! * a remote-control session (terminal, VNC, docker exec) has a maximum age,
+//!   `WS_MAX_SESSION_SECS` (default 8 h, 0 = off); the dashboard and the SSE streams have none;
+//! * the access token's expiry is NOT a bound (owner decision, pinned below).
+//!
+//! Plain tier: the in-memory world, the real watchdog on a clock that is paused for each jump only
+//! (the identity-provider stub is real I/O), a fake identity provider that answers per user.
+
+use std::collections::HashMap;
+use std::time::Duration as StdDuration;
+
+use uuid::Uuid;
+
+use crate::cluster_fixture::{in_memory_cluster, in_memory_server};
+use crate::http_harness::TestApp;
+use crate::idp_standing::{ACCOUNT_TTL, IdpAccount, IdpStanding, account_of_body};
+use crate::oidc_stub::{AdminHoldPoint, AdminMode, IdpUser, OidcStub};
+use crate::*;
+
+struct World {
+    app: TestApp,
+    owner: Uuid,
+    manager: Uuid,
+    platform: Uuid,
+    server: Uuid,
+}
+
+impl World {
+    async fn new(config: &[(&str, &str)]) -> World {
+        let mut builder = TestApp::builder();
+        for (key, value) in config {
+            builder = builder.config_value(key, value);
+        }
+        let app = builder.build().await;
+        let (owner, manager, platform) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (cluster, server) = (Uuid::new_v4(), Uuid::new_v4());
+        {
+            let mut store = app.state.store.write().await;
+            store
+                .clusters
+                .insert(cluster, in_memory_cluster(cluster, owner));
+            store
+                .servers
+                .insert(server, in_memory_server(server, cluster));
+            let mut members = HashMap::new();
+            members.insert(manager, "Manager".to_string());
+            store.cluster_members.insert(cluster, members);
+            store.users.insert(
+                platform,
+                User {
+                    id: platform,
+                    email: "platform@idp.test".into(),
+                    password: "x".into(),
+                    name: "platform".into(),
+                    is_admin: true,
+                    created_at: datetime::now(),
+                    license_level: "Total".into(),
+                    license_expires_at: None,
+                    platform_paused: false,
+                    ip_mismatch_policy: "Allow".into(),
+                    blocked_at: None,
+                    deleted_at: None,
+                },
+            );
+        }
+        World {
+            app,
+            owner,
+            manager,
+            platform,
+            server,
+        }
+    }
+
+    fn auth(&self, user: Uuid, is_admin: bool) -> AuthContext {
+        AuthContext {
+            user_id: user,
+            is_admin,
+        }
+    }
+
+    /// The five kinds of session of the watchdog, each held by a user who passes its gate.
+    fn sessions(&self) -> Vec<(&'static str, Uuid, SessionRecheck)> {
+        vec![
+            (
+                "terminal / vnc / docker exec",
+                self.owner,
+                SessionRecheck::RemoteControl {
+                    server_id: self.server,
+                    auth: self.auth(self.owner, false),
+                },
+            ),
+            (
+                "historical metrics stream",
+                self.owner,
+                SessionRecheck::AdminHistory {
+                    server_id: self.server,
+                    auth: self.auth(self.owner, false),
+                },
+            ),
+            (
+                "live telemetry stream",
+                self.manager,
+                SessionRecheck::ServerAccess {
+                    server_id: self.server,
+                    auth: self.auth(self.manager, false),
+                    full_command_lines: None,
+                },
+            ),
+            ("dashboard", self.platform, SessionRecheck::PlatformAdmin),
+        ]
+    }
+
+    fn spawn(&self, user: Uuid, recheck: SessionRecheck) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(session_watchdog(self.app.state.clone(), user, recheck))
+    }
+}
+
+/// Moves the clock forward by `by` without waiting (paused for the jump only; the I/O of the
+/// watchdog and of the stub is real).
+async fn advance(by: StdDuration) {
+    // let every watchdog that was just spawned reach its first wait (the immediate tick, the timers)
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+async fn finished_within_a_second(task: &tokio::task::JoinHandle<()>) -> bool {
+    // (real time: up to a minute. The ticks of a clock jump are real I/O against the stub, and a
+    // loaded machine, 24 busy loops beside the suite, makes each of them slow; a session that does
+    // end does so as soon as its tick is through, a session that must not end is asserted after a
+    // fixed settle, so this bound costs nothing when the code is right)
+    for _ in 0..12_000 {
+        if task.is_finished() {
+            return true;
+        }
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    task.is_finished()
+}
+
+/// Lets the ticks that the last jump made due run to completion (they are real I/O).
+async fn settle() {
+    for _ in 0..40 {
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the identity provider's view of the account
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_account_disabled_at_the_identity_provider_ends_every_kind_of_session_at_the_next_tick()
+{
+    for status in [IdpUser::Disabled, IdpUser::Missing] {
+        let world = World::new(&[]).await;
+        let mut tasks = Vec::new();
+        for (name, user, recheck) in world.sessions() {
+            world.app.stub.set_idp_user(user, IdpUser::Enabled);
+            tasks.push((name, user, world.spawn(user, recheck)));
+        }
+        // an enabled account keeps every session for several ticks
+        for _ in 0..3 {
+            advance(StdDuration::from_secs(61)).await;
+            settle().await;
+        }
+        for (name, _, task) in &tasks {
+            assert!(
+                !task.is_finished(),
+                "{name}: ended while the account was enabled"
+            );
+        }
+        // the identity provider disables (or deletes) every account; the cache of a lookup lives
+        // 30 s, shorter than a tick, so the very next tick asks again
+        for (_, user, _) in &tasks {
+            world.app.stub.set_idp_user(*user, status);
+        }
+        advance(StdDuration::from_secs(61)).await;
+        for (name, _, task) in &tasks {
+            assert!(
+                finished_within_a_second(task).await,
+                "{name}: still open after the account was {status:?} at the identity provider"
+            );
+        }
+    }
+}
+
+/// An identity provider that cannot answer keeps every session, for more ticks than the
+/// unanswered-tick limit allows (5 by default): that limit is about OUR database.
+#[tokio::test]
+async fn an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_count_as_unanswered()
+ {
+    for failure in [
+        "token refused",
+        "user lookup fails",
+        "unreachable",
+        "no enabled field",
+    ] {
+        let world = World::new(&[]).await;
+        let manager = world.manager;
+        world.app.stub.set_idp_user(manager, IdpUser::Enabled);
+        match failure {
+            "token refused" => world.app.stub.set_admin_mode(AdminMode::TokenStatus(500)),
+            "user lookup fails" => world.app.stub.set_admin_mode(AdminMode::UsersStatus(500)),
+            "unreachable" => world.app.stub.drop_connections(),
+            _ => world
+                .app
+                .stub
+                .set_idp_user(manager, IdpUser::NoEnabledField),
+        }
+        // a non-administrator's membership stream: the kind the unanswered-tick limit applies to
+        let (_, _, recheck) = world.sessions().remove(2);
+        let task = world.spawn(manager, recheck);
+        for _ in 0..8 {
+            advance(StdDuration::from_secs(61)).await;
+            settle().await;
+        }
+        assert!(
+            !task.is_finished(),
+            "{failure}: a session was ended by an identity provider that gave no answer"
+        );
+        task.abort();
+    }
+}
+
+/// A lookup that never answers is given up on after its bound, the session is kept.
+#[tokio::test]
+async fn a_lookup_that_never_answers_is_given_up_on_and_keeps_the_session() {
+    let world = World::new(&[]).await;
+    let hold = world.app.stub.hold_admin_call(AdminHoldPoint::User);
+    world.app.stub.set_idp_user(world.owner, IdpUser::Disabled);
+    let (_, _, recheck) = world.sessions().remove(0);
+    let task = world.spawn(world.owner, recheck);
+    advance(StdDuration::from_secs(61)).await;
+    hold.reached().await;
+    // past the lookup bound with the answer still held back: kept
+    advance(crate::idp_standing::LOOKUP_TIMEOUT + StdDuration::from_secs(1)).await;
+    settle().await;
+    assert!(
+        !task.is_finished(),
+        "a lookup that never answered ended the session"
+    );
+    // released and asked again at the next tick: the disabled account ends it
+    hold.release();
+    advance(StdDuration::from_secs(61)).await;
+    assert!(finished_within_a_second(&task).await);
+}
+
+/// A session that OUR database already ends does not cost a lookup, and several sessions of one user
+/// share one lookup per tick (and one admin token).
+#[tokio::test]
+async fn one_lookup_per_user_per_tick_and_none_for_a_session_the_database_ended() {
+    let world = World::new(&[]).await;
+    world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
+    world.app.stub.set_idp_user(world.manager, IdpUser::Enabled);
+    let mut tasks = Vec::new();
+    for _ in 0..5 {
+        let (_, _, recheck) = world.sessions().remove(0);
+        tasks.push(world.spawn(world.owner, recheck));
+    }
+    // the manager's TUNNEL is below the Admin gate: ended by the first tick, by our database
+    let below_gate = world.spawn(
+        world.manager,
+        SessionRecheck::RemoteControl {
+            server_id: world.server,
+            auth: world.auth(world.manager, false),
+        },
+    );
+    advance(StdDuration::from_secs(61)).await;
+    assert!(finished_within_a_second(&below_gate).await);
+    settle().await;
+    let calls = world.app.stub.admin_calls();
+    let gets = |user: Uuid| {
+        calls
+            .iter()
+            .filter(|c| c.method == "GET" && c.path.ends_with(&format!("/users/{user}")))
+            .count()
+    };
+    assert_eq!(
+        gets(world.owner),
+        1,
+        "five sessions of one user: one lookup: {calls:?}"
+    );
+    assert_eq!(
+        gets(world.manager),
+        0,
+        "the database ended that session: no lookup"
+    );
+    let tokens = calls.iter().filter(|c| c.method == "POST").count();
+    assert_eq!(tokens, 1, "one admin token for the tick: {calls:?}");
+    for task in tasks {
+        task.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the maximum age
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do_not() {
+    let world = World::new(&[("WS_MAX_SESSION_SECS", "300")]).await;
+    for (_, user, _) in world.sessions() {
+        world.app.stub.set_idp_user(user, IdpUser::Enabled);
+    }
+    let mut tasks = Vec::new();
+    for (name, user, recheck) in world.sessions() {
+        let remote = matches!(recheck, SessionRecheck::RemoteControl { .. });
+        tasks.push((name, remote, world.spawn(user, recheck)));
+    }
+    advance(StdDuration::from_secs(299)).await;
+    settle().await;
+    for (name, _, task) in &tasks {
+        assert!(!task.is_finished(), "{name}: ended before the maximum age");
+    }
+    advance(StdDuration::from_secs(2)).await;
+    for (name, remote, task) in &tasks {
+        if *remote {
+            assert!(
+                finished_within_a_second(task).await,
+                "{name}: outlived its age"
+            );
+        }
+    }
+    settle().await;
+    for (name, remote, task) in &tasks {
+        assert_eq!(
+            task.is_finished(),
+            *remote,
+            "{name}: only the remote-control session has a maximum age"
+        );
+    }
+    // the others go on for hours
+    advance(StdDuration::from_secs(3 * 3600)).await;
+    settle().await;
+    for (name, remote, task) in &tasks {
+        assert_eq!(task.is_finished(), *remote, "{name}");
+        task.abort();
+    }
+}
+
+/// The default is eight hours and only the three tunnels have an age (the clock tests above use a
+/// short age: a jump of eight hours would be 480 missed ticks at once, which is no test of the age).
+#[tokio::test]
+async fn the_default_maximum_age_is_eight_hours_for_the_tunnels_only() {
+    let world = World::new(&[]).await;
+    for (name, _, recheck) in world.sessions() {
+        let expected = matches!(recheck, SessionRecheck::RemoteControl { .. })
+            .then(|| StdDuration::from_secs(8 * 3600));
+        assert_eq!(
+            session_max_age(&world.app.state, &recheck),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+/// `WS_MAX_SESSION_SECS=0` switches the age off: no tunnel is ended by it however long it runs
+/// (three hours here, in 20-minute jumps; the tick still asks the account every minute).
+#[tokio::test]
+async fn zero_switches_the_maximum_age_off() {
+    let world = World::new(&[("WS_MAX_SESSION_SECS", "0")]).await;
+    world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
+    for (name, _, recheck) in world.sessions() {
+        assert_eq!(session_max_age(&world.app.state, &recheck), None, "{name}");
+    }
+    let (_, _, recheck) = world.sessions().remove(0);
+    let task = world.spawn(world.owner, recheck);
+    for _ in 0..9 {
+        advance(StdDuration::from_secs(20 * 60)).await;
+        settle().await;
+        assert!(!task.is_finished(), "ended with no age limit");
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn the_maximum_age_does_not_wait_for_the_next_tick() {
+    // 90 s: not a multiple of the 60 s tick; the session ends at 90 s, not at 120 s
+    let world = World::new(&[("WS_MAX_SESSION_SECS", "90")]).await;
+    world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
+    let (_, _, recheck) = world.sessions().remove(0);
+    let task = world.spawn(world.owner, recheck);
+    advance(StdDuration::from_secs(89)).await;
+    settle().await;
+    assert!(!task.is_finished());
+    advance(StdDuration::from_secs(2)).await;
+    assert!(
+        finished_within_a_second(&task).await,
+        "outlived its age until the next tick; the identity provider saw {:?}",
+        world.app.stub.admin_calls()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the access token's expiry is NOT a bound
+// ---------------------------------------------------------------------------
+
+/// OWNER DECISION, pinned: a terminal outlives the 5-minute access token (the SPA refreshes the
+/// cookie out of band). A session whose user holds only an EXPIRED token is not ended: the
+/// watchdog never reads a token; what bounds it is the account (database + identity provider)
+/// and the maximum age.
+#[tokio::test]
+async fn a_session_is_not_ended_by_its_tokens_expiry() {
+    use crate::oidc_stub::TokenSpec;
+    let world = World::new(&[]).await;
+    world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
+    // the token the user opened the session with has long expired (the stub would refuse it)
+    let expired = world
+        .app
+        .stub
+        .mint(&TokenSpec::user("owner@idp.test").sub(world.owner).expired());
+    assert!(!expired.is_empty());
+    let (_, _, recheck) = world.sessions().remove(0);
+    let task = world.spawn(world.owner, recheck);
+    // 40 minutes: eight token lifetimes
+    for _ in 0..40 {
+        advance(StdDuration::from_secs(60)).await;
+        settle().await;
+    }
+    assert!(!task.is_finished(), "a session ended with its access token");
+    task.abort();
+
+    // and the code says so: the watchdog and its tick read no token, expiry or claim
+    let source = include_str!("main.rs");
+    for name in [
+        "async fn session_watchdog_within(",
+        "async fn ask_the_session_gates(",
+        "fn session_max_age(",
+    ] {
+        let body = source
+            .split(name)
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("{name} not found"));
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "expires_at",
+            ".exp",
+            "exp:",
+            "decode(",
+            "bearer",
+            "extract_streaming_token",
+        ] {
+            assert!(!code.contains(forbidden), "{name} reads `{forbidden}`");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IdpStanding on its own
+// ---------------------------------------------------------------------------
+
+#[test]
+fn only_an_explicit_boolean_decides_the_account() {
+    use serde_json::json;
+    assert_eq!(
+        account_of_body(&json!({"enabled": true})),
+        IdpAccount::Active
+    );
+    assert_eq!(
+        account_of_body(&json!({"enabled": false})),
+        IdpAccount::Disabled
+    );
+    for unknown in [
+        json!({}),
+        json!({"enabled": "false"}),
+        json!({"enabled": null}),
+        json!({"enabled": 0}),
+        json!([]),
+        json!("x"),
+    ] {
+        assert_eq!(account_of_body(&unknown), IdpAccount::Unknown, "{unknown}");
+    }
+    assert!(IdpAccount::Disabled.withdraws() && IdpAccount::Gone.withdraws());
+    assert!(!IdpAccount::Active.withdraws() && !IdpAccount::Unknown.withdraws());
+}
+
+#[tokio::test]
+async fn the_lookup_maps_each_answer_and_caches_only_a_real_one() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let standing = IdpStanding::new();
+    let (active, disabled, gone, unregistered) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    stub.set_idp_user(active, IdpUser::Enabled);
+    stub.set_idp_user(disabled, IdpUser::Disabled);
+    stub.set_idp_user(gone, IdpUser::Missing);
+    assert_eq!(standing.account(&oidc, active).await, IdpAccount::Active);
+    assert_eq!(
+        standing.account(&oidc, disabled).await,
+        IdpAccount::Disabled
+    );
+    assert_eq!(standing.account(&oidc, gone).await, IdpAccount::Gone);
+    // the stub answers 204 with no body for a user nobody registered: no verdict
+    assert_eq!(
+        standing.account(&oidc, unregistered).await,
+        IdpAccount::Unknown
+    );
+    let gets = |stub: &OidcStub| {
+        stub.admin_calls()
+            .iter()
+            .filter(|c| c.method == "GET")
+            .count()
+    };
+    assert_eq!(gets(&stub), 4);
+    // the three real answers are cached, the unknown one is asked again
+    assert_eq!(standing.account(&oidc, active).await, IdpAccount::Active);
+    assert_eq!(
+        standing.account(&oidc, disabled).await,
+        IdpAccount::Disabled
+    );
+    assert_eq!(standing.account(&oidc, gone).await, IdpAccount::Gone);
+    assert_eq!(gets(&stub), 4, "a cached answer was asked again");
+    // an `Unknown` answer is reused for a few seconds (the sessions of one tick share it) ...
+    assert_eq!(
+        standing.account(&oidc, unregistered).await,
+        IdpAccount::Unknown
+    );
+    assert_eq!(gets(&stub), 4, "an unknown answer was asked again at once");
+    // ... and asked again once forgotten (the real expiry, UNKNOWN_TTL, is shorter than a tick)
+    assert!(crate::idp_standing::UNKNOWN_TTL < WS_REAUTH_INTERVAL);
+    standing.forget(unregistered);
+    assert_eq!(
+        standing.account(&oidc, unregistered).await,
+        IdpAccount::Unknown
+    );
+    assert_eq!(gets(&stub), 5);
+    // one admin token for all of it, and it carries the stub's token
+    let tokens: Vec<_> = stub
+        .admin_calls()
+        .into_iter()
+        .filter(|c| c.method == "POST")
+        .collect();
+    assert_eq!(tokens.len(), 1);
+    assert!(
+        stub.admin_calls()
+            .iter()
+            .filter(|c| c.method == "GET")
+            .all(|c| c.authorization.as_deref()
+                == Some(&format!("Bearer {}", crate::oidc_stub::ADMIN_ACCESS_TOKEN)[..]))
+    );
+    // a cached answer is reused for less than a tick and not longer
+    assert!(ACCOUNT_TTL < WS_REAUTH_INTERVAL);
+    // forgotten: asked again, and a changed answer shows
+    standing.forget(active);
+    stub.set_idp_user(active, IdpUser::Disabled);
+    assert_eq!(standing.account(&oidc, active).await, IdpAccount::Disabled);
+}
+
+#[tokio::test]
+async fn a_failed_admin_token_is_not_asked_for_again_for_every_user_of_the_tick() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    stub.set_admin_mode(AdminMode::TokenStatus(500));
+    let standing = IdpStanding::new();
+    for _ in 0..10 {
+        assert_eq!(
+            standing.account(&oidc, Uuid::new_v4()).await,
+            IdpAccount::Unknown
+        );
+    }
+    let token_requests = stub
+        .admin_calls()
+        .iter()
+        .filter(|c| c.method == "POST")
+        .count();
+    assert_eq!(token_requests, 1, "one try, not one per user");
+}
