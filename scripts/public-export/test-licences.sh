@@ -141,6 +141,13 @@ run t12 "$tmp/weak.toml" "$tmp/m12.json" --all
 expect_row c-gpl UNKNOWN
 expect_rc "dropping GPL from the deny list still blocks it (not on the allow list)" 1
 
+# the deny list wins over the allow list: a GPL id added to `allow` by mistake is still refused
+sed -e 's/^    "ISC",$/    "ISC", "GPL-3.0-only",/' "$policy" >"$tmp/both.toml"
+grep -q '"GPL-3.0-only"' "$tmp/both.toml" || { bad "fixture policy was not built"; }
+run t12b "$tmp/both.toml" "$tmp/m12.json" --all
+expect_row c-gpl DENY
+expect_rc "a deny-listed licence that is also allow-listed is still refused" 1
+
 printf '[licences] outputs: TSV and NOTICE skeleton\n'
 run t13 "$policy" "$tmp/m6.json" --tsv "$tmp/out.tsv" --notice "$tmp/NOTICE" --manifest agent/Cargo.toml
 if [ -s "$tmp/out.tsv" ] && grep -q '^m-mpl'"$(printf '\t')" "$tmp/out.tsv"; then ok "TSV has one row per crate"; else bad "TSV"; fi
