@@ -88,6 +88,30 @@ fn each_of_the_six_streaming_handlers_takes_one_permit_for_the_verified_user_and
     );
 }
 
+/// The identity-provider lookup is bounded by an 8 s timeout and its answers are cached for less
+/// than one tick. Nothing pinned the numbers: with a timeout of a day (mutant M24 of the run-8 QA)
+/// every plain test stayed green, yet a Keycloak that accepts the connection and never answers
+/// would then hold the watchdog of that session inside the lookup for good, where the maximum age
+/// of `WS_MAX_SESSION_SECS` is not polled (it is only awaited in the `select!` at the top of the
+/// loop).
+#[test]
+fn the_identity_provider_lookup_is_bounded_and_its_cache_is_shorter_than_one_tick() {
+    use crate::idp_standing::{ACCOUNT_TTL, LOOKUP_TIMEOUT, UNKNOWN_TTL};
+    assert!(
+        LOOKUP_TIMEOUT <= std::time::Duration::from_secs(30)
+            && LOOKUP_TIMEOUT < crate::WS_REAUTH_INTERVAL,
+        "a lookup must end well inside one tick: {LOOKUP_TIMEOUT:?}"
+    );
+    assert!(
+        ACCOUNT_TTL < crate::WS_REAUTH_INTERVAL,
+        "an answer must not be reused by the next tick: {ACCOUNT_TTL:?}"
+    );
+    assert!(
+        UNKNOWN_TTL <= std::time::Duration::from_secs(10),
+        "a no-answer is retried within seconds, not minutes: {UNKNOWN_TTL:?}"
+    );
+}
+
 #[test]
 fn the_agent_download_is_charged_before_the_file_is_opened_and_every_user_check_charges_the_verified_user()
  {
