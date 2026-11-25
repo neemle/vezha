@@ -7,8 +7,12 @@
 # '<RUSTSEC id> <crate>' pairs: vulnerabilities and, since a new unmaintained / unsound / yanked
 # dependency is also worth a look, warnings (yanked crates have no id and show as YANKED).
 # Fails on a pair that is not in ci/baselines/audit-<target>.txt; a pair that is gone (fixed) is
-# tolerated and reported. The baseline files keep the reason for each accepted advisory as
-# comments; --refresh keeps the comment of every retained pair and adds a TODO for new ones.
+# tolerated and reported. The baseline files keep the WAIVER RECORD of each accepted advisory
+# (rulebook 5.3.3: Waiver, Scope, Rationale, Risk, Controls, Expires, Approval, Follow-up) as comment
+# lines. A reported pair whose record is incomplete (a --refresh TODO included) or whose Expires date
+# is today or past FAILS (the date is compared in scripts/ci/baseline.py, with no override here;
+# scripts/ci/test-audit-gate.sh is the self-test). --refresh keeps the comment of every retained
+# pair and adds a TODO for new ones.
 #
 # Before cargo audit, the lockfiles are checked against ci/baselines/banned-crates.txt (chrono):
 # a banned crate fails the gate whether or not an advisory is open for it.
@@ -73,8 +77,9 @@ for t in "${targets[@]}"; do
   hint="scripts/ci/audit-gate.sh --refresh ${t}"
   if [ "$refresh" -eq 1 ]; then
     python3 -I "$tool" refresh-audit "$baseline" "$work/${t}.tsv" \
-      "# cargo audit baseline of ${t} (VEZHA-50): advisories the owner has accepted. One '<RUSTSEC id> <crate>'
-# per entry, the reason in the comment lines above it. CI fails on any pair that is NOT listed here;
+      "# cargo audit baseline of ${t} (VEZHA-50): advisories accepted under a waiver (rulebook 5.3.3). One '<RUSTSEC id> <crate>'
+# per entry, the waiver record (Waiver, Scope, Rationale, Risk, Controls, Expires, Approval, Follow-up) in the comment lines
+# above it. CI fails on any pair that is NOT listed here, on an incomplete record and on an Expires date that is reached;
 # an entry that is no longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh ${t}"
   elif ! python3 -I "$tool" compare-audit "$baseline" "$work/${t}.tsv" "audit-gate: ${t}" "$hint"; then
     status=1

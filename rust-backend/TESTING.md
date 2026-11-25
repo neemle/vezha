@@ -18218,3 +18218,39 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-224 / VEZHA-191 advisory waivers
+
+Branch `run8-audit`, cut from `refactor/backend-hexagonal` ebfd9738. The `Rust security audit` job (`scripts/ci/audit-gate.sh all`) was red: backend 1 entry against a baseline of 0, agent 14 against 4. Run in Docker (`vezha165-live:1`, Rust 1.100.0, cargo-audit 0.23.0, RustSec database commit b9b8a3c2 of 2026-11-25, target `/target/r8au`). Owner decision (delegated to the orchestrator, 2026-11-25): honest waivers where the affected code is demonstrably not reachable, an upgrade where one exists.
+
+| Advisory | Crate, tree | Decision | Evidence |
+|---|---|---|---|
+| RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs) | `url` 2.5.8, backend and agent | FIX | `cargo update -p url@2.5.8 --precise 2.5.9` in both trees (plus `form_urlencoded` 1.2.2 -> 1.2.3, the only other lockfile change; 8 lines per lockfile). A plain `cargo update -p url` said "Locking 0 packages", the precise form works. |
+| RUSTSEC-2026-0574 .. 0582 (nine `unsound`) | `heapless` 0.7.17, agent, Windows only | WAIVER `W-VEZHA-224-HEAPLESS` | `cargo tree --features enigo --target <t> -i heapless`: present for x86_64-pc-windows-msvc and -gnu, "nothing to print" for linux gnu/musl (x86_64, aarch64) and macOS. Path: ironrdp-connector 0.12.0 -> sspi 0.23.0 (`scard`, a non-optional dependency of the connector) -> winscard 0.4.0 -> iso7816 0.1.4 -> heapless. No compatible fix: `cargo update --dry-run -p sspi@0.23.0 --precise 0.23.1` and `-p winscard@0.4.0 --precise 0.4.1` fail on `picky =7.0.0-rc.27` against the connector's `picky =7.0.0-rc.26`; winscard 0.4.1 still needs iso7816 ^0.1; iso7816 0.2.2 is refused. Affected items per the advisory files (FindMutView, SortedLinkedList, Spsc, IndexMap, Deque, HistoryBuf, the pools, `vec::IntoIter::drop`): grep of heapless over iso7816, winscard, sspi and the ironrdp crates finds it only in iso7816, which uses only `heapless::Vec<u8, N>` (its `.into_iter()` calls are slice iterators inside `#[cfg(test)]`); no reference in agent/src. |
+| RUSTSEC-2023-0071 (Marvin attack) | `rsa` 0.10.0-rc.18, agent, Windows only | WAIVER `W-VEZHA-191-RSA` | Only windows targets have it in `cargo tree`; fix needs picky past rc.26 (same pin); the RDP bridge targets 127.0.0.1 with `Credentials::UsernamePassword` (agent/src/vnc/rdp.rs:281, :356, :374); the RSA private-key operations in sspi are pku2u / Kerberos smart-card / `smartcard.rs` paths. |
+| RUSTSEC-2026-0186 (memmap2 unsound) | `memmap2` 0.8.0, Linux agent with `--features enigo` | WAIVER `W-VEZHA-191-MEMMAP2` | one hit for each of the four linux targets, none for windows or macOS; xkbcommon 0.7.0 uses only `MmapOptions::map_copy_read_only` (src/xkb/mod.rs:737-739); grep of xkbcommon 0.7.0 and enigo 0.2.1 for `advise_range` / `flush_range` / `flush_async_range` is empty. Fix is enigo 0.6 (branch `vezha52-p2-candidate-enigo06`, not adopted). |
+| RUSTSEC-2026-0441 (unmaintained) | `pin-utils` 0.1.1, agent, lockfile only | WAIVER `W-VEZHA-191-PIN-UTILS` | `cargo tree -i pin-utils` is empty for all seven targets, found only with `--target all` (async-dnssd, macOS-only, under sspi, which is cfg(windows)). |
+| RUSTSEC-2023-0089 (unmaintained) | `atomic-polyfill` 1.0.3, agent, lockfile only | WAIVER `W-VEZHA-191-ATOMIC-POLYFILL` | empty for all seven targets (heapless 0.7 uses it only without native CAS). |
+| RUSTSEC-2026-0543 (chrono) | backend, agent | already gone | chrono is not in either lockfile and is on `ci/baselines/banned-crates.txt` (VEZHA-52 phase 3); nothing to waive. |
+
+Every waiver record in `ci/baselines/audit-agent.txt` has the rulebook 5.3.3 fields (Waiver, Scope, Rationale, Risk, Controls, Expires 2027-02-23, Approval, Follow-up); the backend baseline stays empty. The follow-ups point at the existing items VEZHA-224 and VEZHA-191, which are meant to stay open until the upstream releases land; no ticket was created here.
+
+### Expiry enforcement (new)
+
+The gate had no expiry. `scripts/ci/baseline.py` now requires the eight fields for every baseline entry that `cargo audit` still reports, rejects a `TODO` (what `--refresh` writes), and fails when `Expires` is today or past (a waiver is expired AT its date, rulebook 5.3.3.1). Entries with no blank line between them share one record (nine heapless entries, one waiver). `audit-gate.sh` has no date override; only the self-test passes `--today` to `baseline.py`. `scripts/ci/test-audit-gate.sh` (a step of `lint-rust` in ci.yml, ci/README.md updated) runs the real gate against a fake `cargo`: valid waiver passes, a planted new advisory fails, an expired waiver and one expiring today fail, a missing Approval / Follow-up, a TODO and a bad date fail, shared records pass and fail together, a fixed-but-expired entry is tolerated, a missing report fails closed, `--refresh` keeps a shared record once; and every record in the committed baselines is complete (checked as of 2000-01-01, so it does not go red by itself on the expiry day: the gate does).
+
+### Results
+
+| gate | result |
+|---|---|
+| `audit-gate.sh all`, before | backend FAIL (1 new: RUSTSEC-2026-0592), agent FAIL (10 new: nine heapless and 0592) |
+| `audit-gate.sh all`, after, live database | backend OK (0 advisories, baseline 0); agent OK (13 advisories, baseline 13, every record valid) |
+| planted: heapless 0580 entry removed | agent FAIL, `+ RUSTSEC-2026-0580 heapless` |
+| planted: rsa waiver removed | agent FAIL, `+ RUSTSEC-2023-0071 rsa` |
+| planted: every `Expires` set to 2026-11-24 | agent FAIL, 13 entries `EXPIRED on 2026-11-24` |
+| planted: backend lockfile with `url` back at 2.5.8 | backend FAIL, `+ RUSTSEC-2026-0592 url` |
+| `test-audit-gate.sh` | all cases passed |
+| `check-ci-guards.sh`, `check-toolchain-pin.sh` | OK |
+| `cargo build --locked --workspace --all-targets` (backend) | OK |
+| `FLOOR_SLACK=25 backend-tests.sh plain` | 2001 passed, floor 2001, 0 failed; the snapshot-drift step then fails only because `git` inside the container cannot read the worktree's `.git` pointer (a Windows path): `git status` on the host shows no snapshot file changed |
+| `agent-tests.sh` (`PROTOC_INCLUDE` = the vendored protobuf include) | 216 passed, floor 216 |

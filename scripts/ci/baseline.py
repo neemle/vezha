@@ -7,9 +7,13 @@ Used by clippy-gate.sh, fmt-gate.sh and audit-gate.sh; not meant to be run by ha
 * counted entries (clippy, rustfmt of the agent): one line `<count> <lint> <file>`.
   A gate fails when an entry is new or its count went up; a vanished or lower entry
   is tolerated (and reported, so the baseline can be tightened).
-* advisory entries (cargo audit): `<ID> <crate>` lines, each optionally preceded by
-  `#` comment lines that carry the reason the advisory is accepted. A gate fails on
-  an (ID, crate) pair that is not in the baseline; a fixed one is tolerated.
+* advisory entries (cargo audit): `<ID> <crate>` lines preceded by `#` comment lines that carry
+  the WAIVER RECORD of the advisory (rulebook 5.3.3): Waiver, Scope, Rationale, Risk, Controls,
+  Expires, Approval and Follow-up, one `# Field: value` line each (AUDIT_WAIVER_FIELDS). Entry lines
+  that follow each other without a blank line share the comment block above them (one waiver for
+  a family of advisories). A gate fails on an (ID, crate) pair that is not in the baseline, on a
+  reported pair whose waiver record is incomplete, and on a reported pair whose `Expires` date is
+  reached (the waiver is expired AT that date, rulebook 5.3.3.1); a fixed one is tolerated.
 * banned crates (ci/baselines/banned-crates.txt): one crate name per line with its reason
   in the comment lines above it. A gate fails when a lockfile lists one of them, whether
   or not an advisory is open for it (an advisory can be withdrawn; the decision to leave
@@ -19,6 +23,7 @@ import collections
 import datetime
 import json
 import os
+import re
 import sys
 
 
@@ -195,15 +200,22 @@ def audit_summary(document):
 
 
 def read_audit_baseline(path):
-    """-> {(id, crate): [comment lines]} in file order."""
+    """-> {(id, crate): [comment lines]} in file order.
+
+    Entry lines with no blank line between them share the comment block above the first one."""
     entries = collections.OrderedDict()
     pending = []
+    after_entry = False
     with open_baseline(path) as handle:
         for number, raw in enumerate(handle, 1):
             line = raw.rstrip("\n")
             if not line.strip():
                 pending = []
+                after_entry = False
             elif line.startswith("#"):
+                if after_entry:
+                    pending = []
+                    after_entry = False
                 pending.append(line)
             else:
                 parts = line.split()
@@ -212,8 +224,46 @@ def read_audit_baseline(path):
                 if (parts[0], parts[1]) in entries:
                     die(f"{path}:{number}: duplicate entry '{parts[0]} {parts[1]}'")
                 entries[(parts[0], parts[1])] = pending
-                pending = []
+                after_entry = True
     return entries
+
+
+AUDIT_WAIVER_FIELDS = ("Waiver", "Scope", "Rationale", "Risk", "Controls", "Expires", "Approval", "Follow-up")
+
+
+def waiver_record(comments):
+    """The `# Field: value` lines of a comment block -> {field: value}."""
+    record = {}
+    for line in comments:
+        match = re.match(r"#\s*([A-Za-z][A-Za-z-]*):\s*(.*)$", line)
+        if match and match.group(1) in AUDIT_WAIVER_FIELDS and match.group(1) not in record:
+            record[match.group(1)] = match.group(2).strip()
+    return record
+
+
+def check_waivers(baseline, keys, today):
+    """Problems of the waiver records of `keys` (the accepted pairs that cargo audit still reports):
+    -> list of (key, problem). A missing or empty field, a TODO marker, an Expires that is not an ISO
+    date, or an Expires that is today or in the past (a waiver is expired AT its date) each fail."""
+    problems = []
+    for key in sorted(keys):
+        record = waiver_record(baseline[key])
+        missing = [f for f in AUDIT_WAIVER_FIELDS if not record.get(f)]
+        if missing:
+            problems.append((key, "waiver record incomplete, missing: " + ", ".join(missing)))
+            continue
+        if any("TODO" in v for v in record.values()):
+            problems.append((key, "waiver record still has a TODO"))
+            continue
+        try:
+            expires = datetime.date.fromisoformat(record["Expires"])
+        except ValueError:
+            problems.append((key, f"Expires is not a YYYY-MM-DD date: {record['Expires']!r}"))
+            continue
+        if today >= expires:
+            problems.append((key, f"waiver {record['Waiver']} EXPIRED on {expires.isoformat()} (today {today.isoformat()}): "
+                                  "renew with a fresh approval, or fix the advisory"))
+    return problems
 
 
 def read_audit_current(path):
@@ -225,7 +275,8 @@ def read_audit_current(path):
     return found
 
 
-def compare_audit(baseline, current, label, refresh_hint):
+def compare_audit(baseline, current, label, refresh_hint, today=None):
+    today = today or datetime.date.today()
     new = sorted(key for key in current if key not in baseline)
     fixed = sorted(key for key in baseline if key not in current)
     print(f"{label}: {len(current)} advisory entries now (id, crate); baseline {len(baseline)}")
@@ -244,7 +295,14 @@ def compare_audit(baseline, current, label, refresh_hint):
         print("Upgrade or remove the dependency. Only if the owner accepts the risk, add the entry WITH its reason:")
         print(f"  {refresh_hint}   (then replace the generated TODO comment with the reason and commit)")
         return 1
-    print("OK: no advisory outside the baseline.")
+    problems = check_waivers(baseline, [key for key in current if key in baseline], today)
+    if problems:
+        print(f"FAIL: {len(problems)} accepted advisory entr{'y has' if len(problems) == 1 else 'ies have'} no valid waiver record (rulebook 5.3.3):")
+        for key, problem in problems:
+            print(f"  !  {key[0]}  {key[1]}  {problem}")
+        print("Every accepted advisory needs these comment lines above it: " + ", ".join(f"'# {f}: ...'" for f in AUDIT_WAIVER_FIELDS) + ".")
+        return 1
+    print("OK: no advisory outside the baseline, every accepted advisory has a valid waiver record.")
     return 0
 
 
@@ -310,14 +368,19 @@ def write_audit_baseline(path, current, header):
     today = datetime.date.today().isoformat()
     out = list(header_of(path, header))
     out.append("")
+    previous = None
     for key in sorted(current, key=lambda k: (k[1], k[0])):
         kind, title = current[key]
         comments = old.get(key)
         if comments is None:
-            comments = [f"# TODO(owner): reason required. Added by --refresh on {today}: [{kind}] {title}"]
-        out.extend(comments)
+            comments = [f"# TODO(owner): waiver record required (rulebook 5.3.3). Added by --refresh on {today}: [{kind}] {title}"]
+        if previous is not None and comments == previous:
+            out.pop()  # no blank line: the entry joins the waiver block above it
+        else:
+            out.extend(comments)
         out.append(f"{key[0]} {key[1]}")
         out.append("")
+        previous = comments
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(out).rstrip("\n") + "\n")
@@ -350,8 +413,13 @@ def main(argv):
         document = json.load(sys.stdin)
         for (identity, crate), (kind, title) in sorted(audit_summary(document).items(), key=lambda kv: (kv[0][1], kv[0][0])):
             print(f"{identity}\t{crate}\t{kind}\t{title.replace(chr(9), ' ').replace(chr(10), ' ')}")
-    elif command == "compare-audit":  # <baseline> <current-tsv> <label> <refresh-hint>
-        sys.exit(compare_audit(read_audit_baseline(argv[2]), read_audit_current(argv[3]), argv[4], argv[5]))
+    elif command == "compare-audit":  # <baseline> <current-tsv> <label> <refresh-hint> [--today YYYY-MM-DD]
+        today = None
+        if len(argv) > 6:  # only the self-test (test-audit-gate.sh) passes a date; audit-gate.sh never does
+            if len(argv) != 8 or argv[6] != "--today":
+                die(f"unexpected arguments: {argv[6:]}")
+            today = datetime.date.fromisoformat(argv[7])
+        sys.exit(compare_audit(read_audit_baseline(argv[2]), read_audit_current(argv[3]), argv[4], argv[5], today))
     elif command == "check-banned":  # <banned-crates.txt> <Cargo.lock> <label>
         sys.exit(compare_banned(read_banned(argv[2]), read_lock_packages(argv[3]), argv[4]))
     elif command == "refresh-audit":  # <baseline> <current-tsv> <default-header>

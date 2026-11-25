@@ -140,6 +140,12 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-unused-deps.sh
 
+      # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted
+      # new advisory, an expired waiver, an incomplete waiver record and a missing report fail it. No network.
+      - name: Audit gate self-test (fake cargo, planted advisory and expired waiver)
+        timeout-minutes: 3
+        run: bash scripts/ci/test-audit-gate.sh
+
       # setup-rust.sh runs the pin guard first (VEZHA-243): on drift this step fails and the gates
       # below are skipped instead of running against the runner's default toolchain.
       - name: Install pinned Rust toolchain

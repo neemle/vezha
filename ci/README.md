@@ -8,7 +8,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | Job | What it does | Script |
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain (`setup-rust.sh` first runs the pin guard and the guard meta-check, so this job fails on drift too, VEZHA-243); **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh` (VEZHA-193, the floor check of `backend-tests.sh` against a fake `cargo`), `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `fmt-gate.sh`, `clippy-gate.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh` (VEZHA-193, the floor check of `backend-tests.sh` against a fake `cargo`), `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `test-audit-gate.sh` (VEZHA-224, the audit gate and its waiver expiry against a fake `cargo`), `fmt-gate.sh`, `clippy-gate.sh` |
 | `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
 | `unused-deps` | **report only** (VEZHA-244): pinned toolchain, `cargo-machete` 0.10.1 installed `--locked`, then a source-text scan of `rust-backend/` and `agent/`; findings go to the log and the step summary and never fail the workflow (see "Unused dependencies (report only)" below) | `setup-rust.sh`, `unused-deps.sh` |
@@ -432,7 +432,7 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 |------|---------|-----------|
 | `clippy-backend.txt`, `clippy-agent.txt` | `<count> <lint> <file>`: warnings of `cargo clippy --all-targets` on Linux (unique locations; line numbers dropped) | a (lint, file) group is new or has more warnings |
 | `fmt-agent.txt` | `<diff lines> rustfmt <file>`: the agent is not formatted yet | a file gets more diff lines in `cargo fmt --check`, or a clean file becomes unformatted |
-| `audit-backend.txt`, `audit-agent.txt` | `<RUSTSEC id> <crate>` plus the **reason** as comment lines above it; vulnerabilities, unmaintained, unsound and yanked | an (id, crate) pair is not listed |
+| `audit-backend.txt`, `audit-agent.txt` | `<RUSTSEC id> <crate>` plus the **waiver record** (rulebook 5.3.3: `# Waiver`, `# Scope`, `# Rationale`, `# Risk`, `# Controls`, `# Expires`, `# Approval`, `# Follow-up`, one line each; entries with no blank line between them share one record) as comment lines above it; vulnerabilities, unmaintained, unsound and yanked | an (id, crate) pair is not listed, a reported pair has an incomplete record, or its `Expires` date is today or past (VEZHA-224; `test-audit-gate.sh` is the self-test) |
 | `banned-crates.txt` | one crate name per line, the reason in the comment lines above it (required) | `Cargo.lock` of the backend or the agent lists the crate (checked by `audit-gate.sh` before `cargo audit`, no network needed) |
 | `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers) and `agent <n>` (the host agent): the passed tests of the tier, raised in the commit that adds tests | a backend tier ran fewer tests than the floor, or more than the floor plus `FLOOR_SLACK` (0 on main, 25 on a branch, VEZHA-193), none, or printed no `test result:` line; the agent tier fails only below its floor |
 
@@ -493,7 +493,7 @@ scripts/ci/audit-gate.sh --refresh backend     # or: agent / all
 git diff ci/baselines                           # review
 ```
 
-`audit-gate.sh --refresh` keeps the reason of every retained entry and writes a `TODO(owner)`
+`audit-gate.sh --refresh` keeps the waiver record of every retained entry and writes a `TODO(owner)`
 comment for each new one: replace it with the reason before committing. A toolchain bump
 (`ci/RUST_VERSION`) needs a refresh of the clippy and fmt baselines in the same commit.
 Refresh with the pinned toolchain (see "Running locally") so the result matches CI.
@@ -510,8 +510,9 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
 - **Equal count, different warnings.** A fix and a new warning of the same lint in the same
   file cancel out.
 - **No guard on baseline edits.** Nothing stops a PR from running `--refresh` to hide new
-  warnings or advisories (a new audit entry gets a `TODO(owner)` reason, which no check
-  rejects yet). Review every change under `ci/baselines/` by hand; a CODEOWNERS entry for
+  warnings or advisories (a new audit entry gets a `TODO(owner)` line, which the audit gate
+  rejects since VEZHA-224 as an incomplete waiver record; but nothing checks that the record is
+  true or that the owner approved it). Review every change under `ci/baselines/` by hand; a CODEOWNERS entry for
   `/ci/`, `/scripts/ci/` and `/.github/` plus a baseline-guard check is a follow-up.
 - **Audit key is `(RUSTSEC id, crate)`, not the version:** a second vulnerable version of an
   already accepted crate is invisible, and so is a second yanked version.
