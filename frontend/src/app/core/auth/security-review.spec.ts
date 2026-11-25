@@ -79,8 +79,8 @@ describe('VEZHA-23 QA: token storage (finding K) and the OIDC config (finding N)
     // the one-shot values are gone after the exchange
     expect(sessionStorage.getItem('vezha_pkce_verifier')).toBeNull();
     expect(sessionStorage.getItem('vezha_oidc_state')).toBeNull();
-    expect(service.getAccessToken()).toBeNull();
-    expect(service.getRefreshToken()).toBeNull();
+    expect(localStorage.getItem('vezha_access_token')).toBeNull();
+    expect(localStorage.getItem('vezha_refresh_token')).toBeNull();
   });
 
   // FLIPPED (VEZHA-23 N-F9, fixed in the run-8 frontend batch). Before this was

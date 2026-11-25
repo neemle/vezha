@@ -32,6 +32,7 @@ import { EmptyStateComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { AuthService } from '../../core/auth/auth.service';
+import { probeServerAccess, serverAccessProbeUrl } from '../../core/services/access-probe';
 import { ThemeService } from '../../core/services/theme.service';
 import { Server } from '../../core/models/server.model';
 import {
@@ -188,6 +189,8 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
 
   private charts = new Map<string, Chart>();
   private eventSource: EventSource | null = null;
+  private authRetried = false;
+  private destroyed = false;
   private accumulatedMetrics: HistoricalHostMetricDto[] = [];
   /** The range call in flight, cancelled when the server changes and when the view is destroyed. */
   private rangeRequest: Subscription | null = null;
@@ -301,13 +304,43 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.rangeRequest?.unsubscribe();
     this.rangeRequest = null;
     this.closeEventSource();
     this.destroyCharts();
   }
 
+  /** Loads the history; a stream refused for want of a session is retried once after a refresh. */
   loadData(): void {
+    this.authRetried = false;
+    this.openStream();
+  }
+
+  /**
+   * The stream ended before any data. The browser hides the status of a refused EventSource, so
+   * ask the server's detail route once: 401 means the access cookie is gone or expired. Then run
+   * the app's normal path: refresh the session cookie and reopen the stream ONCE; if the refresh
+   * is denied the session is over and the user goes to the login (the same as the HTTP
+   * interceptor does for a 401). Any other answer keeps the plain load error.
+   */
+  private async recoverFromAuthFailure(): Promise<void> {
+    if (this.authRetried || this.destroyed) return;
+    this.authRetried = true;
+    const verdict = await probeServerAccess(
+      serverAccessProbeUrl(this.clusterId(), this.serverId()),
+    );
+    if (verdict !== 'unauthenticated' || this.destroyed) return;
+    const outcome = await this.authService.refreshSession();
+    if (this.destroyed) return;
+    if (outcome === 'ok') {
+      this.openStream();
+    } else if (outcome === 'denied') {
+      void this.authService.login();
+    }
+  }
+
+  private openStream(): void {
     // a server with no history has nothing to load; a custom range that is not a range is refused
     if (this.noRange() || this.customInvalid()) return;
     this.closeEventSource();
@@ -319,16 +352,10 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     this.destroyCharts();
     this.accumulatedMetrics = [];
 
-    const token = this.authService.getAccessToken();
-    if (!token) {
-      this.errorMessage.set('Not authenticated');
-      this.fetching.set(false);
-      return;
-    }
-
+    // The session is the HttpOnly auth cookie: the stream route reads it (and ignores any
+    // query-string credential), so no credential is read, kept or put in the URL here.
     const params = new URLSearchParams({
       intervalMinutes: this.selectedInterval.toString(),
-      token,
     });
     const range = this.requestedRange();
     if (range) {
@@ -337,7 +364,7 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     }
     const url = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/historical-metrics-stream?${params.toString()}`;
 
-    this.eventSource = new EventSource(url);
+    this.eventSource = new EventSource(url, { withCredentials: true });
 
     this.eventSource.onmessage = (event: MessageEvent) => {
       try {
@@ -398,6 +425,7 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
       this.fetching.set(false);
       if (this.accumulatedMetrics.length === 0) {
         this.errorMessage.set('Failed to load historical metrics.');
+        void this.recoverFromAuthFailure();
       } else {
         // The stream closed with no `done` after data had arrived: the chart is partial. The
         // EventSource is closed above, so the browser does not reconnect and restart it.

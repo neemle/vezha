@@ -37,6 +37,8 @@ const PKCE_VERIFIER_KEY = 'vezha_pkce_verifier';
 const OIDC_STATE_KEY = 'vezha_oidc_state';
 const ID_TOKEN_KEY = 'vezha_id_token';
 const OIDC_CONFIG_KEY = 'vezha_oidc_config';
+/** Credentials an old SPA version kept in localStorage; purged at startup and at logout, never read. */
+const LEGACY_TOKEN_KEYS = [TOKEN_KEY, REFRESH_TOKEN_KEY, ID_TOKEN_KEY];
 
 @Injectable({ providedIn: 'root' })
 export class AuthService implements OnDestroy {
@@ -79,7 +81,9 @@ export class AuthService implements OnDestroy {
    */
   private purgeLegacyToken(): void {
     try {
-      localStorage.removeItem(TOKEN_KEY);
+      // The access, refresh and id tokens: all three are bearer credentials of the pre-cookie
+      // SPA (VEZHA-23 F-H2); none is read by anything any more.
+      for (const key of LEGACY_TOKEN_KEYS) localStorage.removeItem(key);
     } catch {
       /* storage unavailable: nothing to purge, and nothing can be read */
     }
@@ -377,7 +381,6 @@ export class AuthService implements OnDestroy {
     // not after the (possibly slow, during an outage) requests below.
     this.sessionEpoch += 1;
     const config = this.oidcConfig ?? await this.loadOidcConfig().catch(() => null);
-    const idToken = localStorage.getItem(ID_TOKEN_KEY);
     // Backend clears the HttpOnly auth_token + auth_refresh_token
     // cookies (we can't from JS). Best-effort — still redirect to
     // Keycloak even if this fails.
@@ -396,24 +399,12 @@ export class AuthService implements OnDestroy {
         client_id: config.clientId,
         post_logout_redirect_uri: window.location.origin + '/auth/login',
       });
-      if (idToken) {
-        params.set('id_token_hint', idToken);
-      }
+      // No id_token_hint: the id token is not kept client-side any more (client_id plus the
+      // registered post_logout_redirect_uri identify the client to the issuer).
       window.location.href = `${config.issuerUrl}/protocol/openid-connect/logout?${params.toString()}`;
     } else {
       window.location.href = '/auth/login';
     }
-  }
-
-  /** Legacy localStorage access token. Always null in practice: the key is
-   *  purged at startup and nothing writes it. Kept for the historical-view
-   *  SSE URL (see the VEZHA-23 frontend notes in TESTING.md). */
-  getAccessToken(): string | null {
-    return localStorage.getItem(TOKEN_KEY);
-  }
-
-  getRefreshToken(): string | null {
-    return localStorage.getItem(REFRESH_TOKEN_KEY);
   }
 
   // ---------------------------------------------------------------------------
@@ -545,9 +536,7 @@ export class AuthService implements OnDestroy {
       clearTimeout(this.refreshTimerId);
       this.refreshTimerId = null;
     }
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
-    localStorage.removeItem(ID_TOKEN_KEY);
+    for (const key of LEGACY_TOKEN_KEYS) localStorage.removeItem(key);
     localStorage.removeItem(PROFILE_KEY);
     this.currentUser.set(null);
   }

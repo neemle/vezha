@@ -14,7 +14,10 @@ class FakeEventSource {
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: (() => void) | null = null;
 
-  constructor(readonly url: string) {
+  constructor(
+    readonly url: string,
+    readonly init?: { withCredentials?: boolean },
+  ) {
     FakeEventSource.instances.push(this);
   }
 
@@ -90,7 +93,11 @@ describe('HistoricalViewComponent: the available range (VEZHA-20)', () => {
         },
         // No cluster answer: no chart group is active, so no canvas is needed.
         { provide: ClusterService, useValue: { getById: () => NEVER } },
-        { provide: AuthService, useValue: { getAccessToken: () => 'token' } },
+        // The session is the cookie: the view reads no token (F-H1), it only refreshes on a 401.
+        {
+          provide: AuthService,
+          useValue: { refreshSession: vi.fn().mockResolvedValue('denied'), login: vi.fn() },
+        },
       ],
     }).compileComponents();
     fixture = TestBed.createComponent(HistoricalViewComponent);
@@ -206,7 +213,7 @@ describe('HistoricalViewComponent: the available range (VEZHA-20)', () => {
     expect(query().get('from')).toBe(new Date(2026, 0, 5, 0, 0, 0, 0).toISOString());
     expect(query().get('to')).toBe(new Date(2026, 0, 7, 23, 59, 59, 999).toISOString());
     expect(query().get('intervalMinutes')).toBe('1');
-    expect(query().get('token')).toBe('token');
+    expect(query().get('token')).toBeNull(); // the cookie is the credential (F-H1)
   });
 
   it('cuts the custom range to the history at both ends', async () => {
@@ -269,7 +276,7 @@ describe('HistoricalViewComponent: the available range (VEZHA-20)', () => {
       .split('&')
       .map((pair) => pair.split('=')[0])
       .sort();
-    expect(names).toEqual(['from', 'intervalMinutes', 'to', 'token']);
+    expect(names).toEqual(['from', 'intervalMinutes', 'to']); // no token parameter (F-H1)
     expect(query().get('from')).toMatch(RFC3339_UTC);
     expect(query().get('to')).toMatch(RFC3339_UTC);
 

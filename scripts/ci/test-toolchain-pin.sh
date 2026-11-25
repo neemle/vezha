@@ -145,6 +145,23 @@ fresh; edit $ci 's|^      - name: Toolchain pin consistency.*$|&\n        if: fa
 fresh; edit $ci 's|^      - name: Toolchain pin guard self-test.*$|&\n        continue-on-error: true|'; meta "meta: the self-test step continue-on-error" 1
 fresh; edit $ci 's|^    name: Rust fmt + clippy$|&\n    if: false|';             meta "meta: lint-rust made conditional as a job" 1
 fresh; edit $ci 's|^  lint-rust:$|  lint-rust-moved:|';                    meta "meta: the guard job renamed away" 1
+# the frontend audit gate (check 5, VEZHA-23 QA-fix batch 2): job audit-node
+audit='^      - run: cd frontend [&][&] npm audit --omit=dev --audit-level=high$'
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --omit=dev --audit-level=critical|"; meta "audit gate: the level weakened to critical" 1
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --omit=dev --audit-level=moderate|"; meta "audit gate: the level moved to moderate (not the pinned high)" 1
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --omit=dev|";                    meta "audit gate: the level dropped" 1
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --audit-level=high|";             meta "audit gate: --omit=dev dropped" 1
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --omit=dev --audit-level=high \|\| true|"; meta "audit gate: made non-fatal with || true" 1
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --omit=dev --audit-level=high; true|"; meta "audit gate: made non-fatal with ; true" 1
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --omit=dev --audit-level=high \| tail -5|"; meta "audit gate: piped (the exit status is lost)" 1
+fresh; edit $ci "s|$audit|      - run: \"true\"|";                                                meta "audit gate: the step replaced by true" 1
+fresh; edit $ci "/$audit/d";                                                                      meta "audit gate: the step deleted" 1
+fresh; edit $ci "s|$audit|&\n        continue-on-error: true|";                                   meta "audit gate: continue-on-error on the step" 1
+fresh; edit $ci "s|$audit|&\n        if: false|";                                                 meta "audit gate: the step made conditional" 1
+fresh; edit $ci 's|^    name: Node security audit$|&\n    continue-on-error: true|';                   meta "audit gate: continue-on-error on the job" 1
+fresh; edit $ci 's|^    name: Node security audit$|&\n    if: false|';                                 meta "audit gate: the job made conditional" 1
+fresh; edit $ci "s|$audit|      - run: cd frontend \&\& npm audit --omit=dev --audit-level=high\n      - run: cd frontend \&\& npm audit|"; meta "audit gate: a second, weaker npm audit step" 1
+fresh; edit $ci "s|$audit|      - run: npm audit --omit=dev --audit-level=high|";                 meta "audit gate: the same flags without the cd pass" 0
 # setup-rust.sh, which every Rust job runs
 sr=scripts/ci/setup-rust.sh
 fresh; edit $sr '/^bash "$root\/scripts\/ci\/check-toolchain-pin.sh"$/d'; meta "meta: the pin guard call deleted from setup-rust.sh" 1

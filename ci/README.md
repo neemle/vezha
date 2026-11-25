@@ -103,7 +103,11 @@ in plain scripts so they can be run in a container:
   are checked the same way, and are required (`require_agent_canary=1` at the top of the script;
   the switch is kept so the self-test can show both states: 0 would let a tree without both pass).
   The two thresholds are each pinned to their own canary, not to each other. It also fails on any
-  `uses:` under `.github/` that is not pinned by a 40-hex commit SHA (VEZHA-245, "GitHub Actions pins").
+  `uses:` under `.github/` that is not pinned by a 40-hex commit SHA (VEZHA-245, "GitHub Actions pins"),
+  and when the frontend dependency audit gate is weakened (VEZHA-23 QA-fix batch 2, section 5 of its
+  header): `ci.yml` must hold exactly one `npm audit` step, a one-line `run: [cd DIR && ]npm audit`
+  with `--omit=dev` and `--audit-level=high`, nothing after the command that could make it pass
+  (`|| true`, `; true`, a pipe) and no `if` / `continue-on-error` on the step or its job.
 - `verify-action-pins.sh` (VEZHA-245, run by hand, **not** in CI) re-checks every pin against upstream
   with `gh`; `test-verify-action-pins.sh` is its self-test (the parsing and the judging of the API
   answers, with a fake `gh`: no network).

@@ -18,7 +18,6 @@ describe('authInterceptor', () => {
   let httpClient: HttpClient;
   let httpTesting: HttpTestingController;
   let authServiceSpy: {
-    getRefreshToken: ReturnType<typeof vi.fn>;
     refreshSession: ReturnType<typeof vi.fn>;
     login: ReturnType<typeof vi.fn>;
   };
@@ -27,7 +26,6 @@ describe('authInterceptor', () => {
     localStorage.clear();
 
     authServiceSpy = {
-      getRefreshToken: vi.fn().mockReturnValue(null),
       refreshSession: vi.fn().mockResolvedValue('denied' as RefreshOutcome),
       login: vi.fn().mockResolvedValue(undefined),
     };
