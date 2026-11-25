@@ -191,6 +191,19 @@ mod log_gate_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
+mod metrics_maintenance;
+#[cfg(test)]
+mod metrics_maintenance_tests;
+mod metrics_partition;
+#[cfg(test)]
+mod metrics_partition_tests;
+mod metrics_retention;
+#[cfg(test)]
+mod metrics_retention_tests;
+mod metrics_rollup;
+#[cfg(test)]
+mod metrics_rollup_tests;
+mod metrics_schema_partitioned;
 mod nats_auth;
 #[cfg(test)]
 mod nats_auth_tests;
