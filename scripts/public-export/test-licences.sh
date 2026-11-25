@@ -59,7 +59,7 @@ run() { # run NAME POLICY META [args] -> sets rc and out
   out=$(python3 "$report" --policy "$pol" --metadata "$m" "$@" 2>&1) || rc=$?
 }
 expect_row() { # expect_row CRATE VERDICT
-  if printf '%s\n' "$out" | grep -E "^$1 +[^ ]+ +(normal|build|dev) " | grep -qE " $2( |\$)"; then ok "$1 -> $2"; else bad "$1 should be $2"; printf '%s\n' "$out" | grep -E "^$1 " || true; fi
+  if { grep -E "^$1 +[^ ]+ +(normal|build|dev) " <<<"$out" || true; } | grep -qE " $2( |\$)"; then ok "$1 -> $2"; else bad "$1 should be $2"; printf '%s\n' "$out" | grep -E "^$1 " || true; fi
 }
 expect_rc() { if [ "$rc" = "$2" ]; then ok "$1 (exit $2)"; else bad "$1 (exit $rc, want $2)"; fi; }
 
@@ -100,7 +100,7 @@ expect_row b-dual ALLOW
 expect_row m-mpl OBLIGATION
 expect_row n-lgplor DENY
 expect_rc "a graph with an LGPL-only crate blocks" 1
-if printf '%s\n' "$out" | grep -E '^b-dual ' | grep -q 'choose MIT'; then ok "b-dual resolves to MIT and says the LGPL branch is not taken"; else bad "b-dual choice note"; fi
+if { grep -E '^b-dual ' <<<"$out" || true; } | grep -q 'choose MIT'; then ok "b-dual resolves to MIT and says the LGPL branch is not taken"; else bad "b-dual choice note"; fi
 
 printf '[licences] exceptions: scoped to one crate and one version\n'
 meta "$tmp/m7.json" 'webpki-roots|1.0.12|CDLA-Permissive-2.0|normal'
@@ -115,7 +115,7 @@ meta "$tmp/m9.json" 'other-cdla|1.0.0|CDLA-Permissive-2.0|normal'
 run t9 "$policy" "$tmp/m9.json" --all
 expect_row other-cdla UNKNOWN
 expect_rc "the same licence on another crate blocks (exceptions are per crate)" 1
-if printf '%s\n' "$out" | grep -q 'stale exception'; then ok "exceptions that match nothing are reported as stale"; else bad "stale exceptions are not reported"; fi
+if grep -q 'stale exception' <<<"$out"; then ok "exceptions that match nothing are reported as stale"; else bad "stale exceptions are not reported"; fi
 run t9s "$policy" "$tmp/m1.json" --strict
 expect_rc "--strict fails on stale exceptions" 1
 
@@ -123,12 +123,12 @@ printf '[licences] build-only and dev-only crates\n'
 meta "$tmp/m10.json" 'bld-tool|1.0.0|GPL-3.0-only|build' 'a-mit|1.0.0|MIT|normal'
 run t10 "$policy" "$tmp/m10.json" --all
 expect_row bld-tool DENY
-if printf '%s\n' "$out" | grep -E '^bld-tool ' | grep -q ' build '; then ok "bld-tool is classed build"; else bad "bld-tool class"; fi
+if { grep -E '^bld-tool ' <<<"$out" || true; } | grep -q ' build '; then ok "bld-tool is classed build"; else bad "bld-tool class"; fi
 expect_rc "a copyleft build dependency blocks" 1
 meta "$tmp/m11.json" 'dev-only|1.0.0|GPL-3.0-only|dev' 'a-mit|1.0.0|MIT|normal'
 run t11 "$policy" "$tmp/m11.json" --all
 expect_row dev-only DENY
-if printf '%s\n' "$out" | grep -E '^dev-only ' | grep -q ' dev '; then ok "dev-only is classed dev"; else bad "dev-only class"; fi
+if { grep -E '^dev-only ' <<<"$out" || true; } | grep -q ' dev '; then ok "dev-only is classed dev"; else bad "dev-only class"; fi
 expect_rc "a copyleft dev-only crate is reported but does not block" 0
 run t11s "$policy" "$tmp/m11.json" --strict
 expect_rc "--strict makes the dev-only crate block" 1

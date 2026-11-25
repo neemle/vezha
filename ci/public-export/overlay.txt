@@ -5,6 +5,7 @@
 # not list ci/public-export/), DESTINATION is where it lands in the public tree. These are the files that exist
 # only there: the workflows (DRAFTS here, nothing under .github/workflows of the private repository changes),
 # the code owners, the dependency-update policy, the security policy and the contribution rules.
+# A SOURCE must lie under ci/public-export/ (the overlay never bypasses the allow-list for other files).
 # A destination that the allow-list already exports is an error (nothing is overwritten); a source that is not
 # tracked at the exported revision is skipped with a warning. The exported .github/workflows is checked by
 # scripts/public-export/check-workflows.sh as the last step of the export.

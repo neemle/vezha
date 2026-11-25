@@ -88,10 +88,10 @@ run_selftest() {
   bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; }
   # expect RULE PATH: the report names that rule on that path
   expect() {
-    if printf '%s\n' "$out" | grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)"; then ok "$1 fires on $2"; else bad "$1 did NOT fire on $2"; fi
+    if grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)" <<<"$out"; then ok "$1 fires on $2"; else bad "$1 did NOT fire on $2"; fi
   }
   refute() {
-    if printf '%s\n' "$out" | grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)"; then bad "$1 fired on $2 (it must not)"; else ok "$1 stays quiet on $2"; fi
+    if grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)" <<<"$out"; then bad "$1 fired on $2 (it must not)"; else ok "$1 stays quiet on $2"; fi
   }
 
   # -- a clean tree passes (and a harmless doc, a placeholder e-mail, a test-only private IP stay quiet)
@@ -102,7 +102,7 @@ run_selftest() {
   printf '[package]\nname = "x"\n' >"$clean/Cargo.toml"
   rc=0
   out=$("$0" --denylist /nonexistent --exceptions /nonexistent "$clean" 2>&1) || rc=$?
-  if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^RESULT: PASS'; then ok "clean tree passes"; else bad "clean tree did not pass (rc=$rc)"; fi
+  if [ "$rc" = 0 ] && grep -q '^RESULT: PASS' <<<"$out"; then ok "clean tree passes"; else bad "clean tree did not pass (rc=$rc)"; fi
 
   # -- tokens are assembled from pieces so that this file never contains a full token shape
   local tg gh aws jwt slack goog
@@ -213,7 +213,7 @@ run_selftest() {
   local leaked=0 v
   for v in "$tg" "$gh" "$aws" "$jwt" "$slack" "$goog" 'Zq8wPzx41lKmnb' 'zebra-quokka' 'dev.person' 'acme-employer-fixture' \
     'owner.person' 'real.person' 'corp-employer' '192.168.4.17' 'BEGIN RSA'; do
-    if printf '%s\n' "$out" | grep -qF -- "$v"; then leaked=1; fi
+    if grep -qF -- "$v" <<<"$out"; then leaked=1; fi
   done
   if [ "$leaked" = 0 ]; then ok "no planted value appears in the output"; else bad "a planted value LEAKED into the output"; fi
 
@@ -221,7 +221,7 @@ run_selftest() {
   printf 'C02 src/c02.rs 1 fixture, reviewed\nI01 src/i01.yml 99 wrong line, must not apply\n' >"$tmp/exc"
   out=$("$0" -v --denylist "$tmp/denylist" --exceptions "$tmp/exc" --git-identities "$gr" "$t" 2>&1) || true
   refute C02 'src/c02.rs'; expect I01 'src/i01.yml:1'
-  if printf '%s\n' "$out" | grep -qE '^C02 +(FAIL|WARN) +[0-9]+ +[0-9]+ +1 *$'; then ok "excepted finding is counted in the summary"; else bad "summary does not show the exception"; fi
+  if grep -qE '^C02 +(FAIL|WARN) +[0-9]+ +[0-9]+ +1 *$' <<<"$out"; then ok "excepted finding is counted in the summary"; else bad "summary does not show the exception"; fi
 
   # --strict: warnings alone fail
   local warn="$tmp/warn"

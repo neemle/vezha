@@ -52,7 +52,7 @@ planted() {
   sed -i -e "$script" "$case/$file"
   if cmp -s "$wf/$file" "$case/$file"; then bad "$desc: the mutation changed nothing (the draft moved?)"; return; fi
   run "$case"
-  if [ "$rc" = 1 ] && printf '%s\n' "$out" | grep -qE "^FAIL +$rule +$file"; then ok "$desc -> $rule caught"; else bad "$desc -> $rule NOT caught (exit $rc)"; printf '%s\n' "$out" | tail -5; fi
+  if [ "$rc" = 1 ] && grep -qE "^FAIL +$rule +$file" <<<"$out"; then ok "$desc -> $rule caught"; else bad "$desc -> $rule NOT caught (exit $rc)"; printf '%s\n' "$out" | tail -5; fi
 }
 # quiet FILE DESCRIPTION SED-SCRIPT : a harmless variant must still pass
 quiet() {
@@ -79,8 +79,8 @@ base=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9][0-9]*\) owner-TODO marker.*/\
 base=${base:-0}
 printf '%s\n' "$out" | tail -2
 if [ "$rc" = 0 ]; then ok "ci.yml and release.yml pass with no FAIL"; else bad "the real workflows fail (exit $rc)"; printf '%s\n' "$out"; fi
-if printf '%s\n' "$out" | grep -q '^check-workflows: 2 file(s)'; then ok "both files were read"; else bad "file count is not 2"; fi
-if printf '%s\n' "$out" | grep -q '^WARN '; then bad "the real workflows have WARN findings"; printf '%s\n' "$out" | grep '^WARN '; else ok "no WARN finding"; fi
+if grep -q '^check-workflows: 2 file(s)' <<<"$out"; then ok "both files were read"; else bad "file count is not 2"; fi
+if grep -q '^WARN ' <<<"$out"; then bad "the real workflows have WARN findings"; printf '%s\n' "$out" | grep '^WARN '; else ok "no WARN finding"; fi
 
 printf '[3] planted failures (each must be caught by its rule)\n'
 planted ci.yml W01 "unpinned action (tag instead of SHA)" '0,/actions\/checkout@[0-9a-f]\{40\}/s//actions\/checkout@v4/'
@@ -111,6 +111,51 @@ planted release.yml W13 "tag guard without the numeric pattern" 's/if ! \[\[ "$G
 planted release.yml W04 "signing secret outside a protected environment" '/^    environment: release-signing$/d'
 planted release.yml W03 "release workflow with write at the top level" '0,/^  contents: read$/s//  contents: write/'
 
+printf '[3b] QA additions (VEZHA-62 QA): gaps the first 58 cases left open\n'
+planted ci.yml W01 "docker image by tag, not by digest" "$(step '        uses: docker://alpine:3\n')"
+planted ci.yml W02 "issue_comment trigger (not on the allow-list)" '0,/^  workflow_dispatch:$/s//  issue_comment:/'
+planted ci.yml W02 "pull_request_review trigger (not on the allow-list)" '0,/^  workflow_dispatch:$/s//  pull_request_review:/'
+planted ci.yml W04 "secret read through an index" "$(step "        env:\n          K: \${{ secrets['PUBLISH_TOKEN'] }}\n        run: echo hi\n")"
+planted ci.yml W04 "the whole secrets context" "$(step '        env:\n          K: ${{ toJSON(secrets) }}\n        run: echo hi\n')"
+planted ci.yml W05 "env value from an outsider text, used as an env.X expression in run:" "$(step '        env:\n          TITLE: ${{ github.event.pull_request.title }}\n        run: echo "${{ env.TITLE }}"\n')"
+planted ci.yml W09 "curl piped into sudo -E bash" "$(step '        run: curl -fsSL https://example.com/i.sh | sudo -E bash\n')"
+planted ci.yml W09 "bash <(curl ...)" "$(step '        run: bash <(curl -fsSL https://example.com/i.sh)\n')"
+planted ci.yml W14 "untrusted text written to GITHUB_ENV" "$(step '        env:\n          TITLE: ${{ github.event.pull_request.title }}\n        run: echo "T=$TITLE" >> "$GITHUB_ENV"\n')"
+planted ci.yml W14 "eval in a script" "$(step '        run: eval "echo hi"\n')"
+planted ci.yml W15 "rust-cache that a pull request may save" '0,/^          save-if: .*$/{//d}'
+planted release.yml W12 "publish without a protected environment" '/^    environment: release$/d'
+planted release.yml W12 "publish with if: always()" '/^  publish:$/,$ s/^    runs-on: ubuntu-latest$/&\n    if: ${{ always() }}/'
+planted release.yml W12 "continue-on-error in the chain of publish" '/^  assemble:$/,/^    runs-on/ s/^    runs-on: ubuntu-latest$/&\n    continue-on-error: true/'
+planted release.yml W13 "tag guard satisfied only by a comment" 's/if ! \[\[ "$GITHUB_REF_NAME" =~ .*\]\]; then/if ! [[ "$GITHUB_REF_NAME" =~ ^v ]]; then # [0-9]/'
+planted release.yml W15 "download of an artifact of another run" '/^  publish:$/,$ s/^          name: release-bundle$/&\n          run-id: 1/'
+planted release.yml W15 "tag workflow that writes the Docker build cache" 's/^          cache-from: type=gha,scope=agent-linux-amd64$/&\n          cache-to: type=gha,mode=max,scope=agent-linux-amd64/'
+# survivors of the mutation run (a validator with that rule weakened still passed the first 58 cases)
+planted ci.yml W02 "pull_request_target in the list form of on:" '/^on:$/,/^concurrency:$/{/^concurrency:$/!d}
+s/^concurrency:$/on: [pull_request_target]\nconcurrency:/'
+planted ci.yml W03 "top-level permissions without contents: read" '/^permissions:$/{n;s/.*/  packages: read/}'
+planted ci.yml W04 "secret in the workflow-level env" '0,/^name: CI$/s//name: CI\nenv:\n  K: ${{ secrets.X }}/'
+planted ci.yml W04 "secret in a job with an environment, in a pull_request workflow" '0,/^    runs-on: ubuntu-latest$/s//&\n    environment: e\n    env:\n      K: ${{ secrets.X }}/'
+planted ci.yml W04 "secrets: inherit on a reusable workflow" '$a\
+\
+  reuse:\
+    uses: o/r/.github/workflows/x.yml@0123456789012345678901234567890123456789 # v1.0.0\
+    secrets: inherit'
+planted ci.yml W05 "github.event.* inside a github-script script" "$(step '        uses: actions/github-script@0123456789012345678901234567890123456789 # v7.0.0\n        with:\n          script: |\n            console.log("${{ github.event.pull_request.title }}")\n')"
+planted ci.yml W06 "job timeout of 9999 minutes" '0,/^    timeout-minutes: [0-9]*$/s//    timeout-minutes: 9999/'
+planted ci.yml W08 "runs-on from a matrix value that is not defined" '0,/^    runs-on: ubuntu-latest$/s//    runs-on: ${{ matrix.nothing }}/'
+planted ci.yml W08 "runs-on as a list with self-hosted" '0,/^    runs-on: ubuntu-latest$/s//    runs-on: [self-hosted, linux]/'
+planted ci.yml W09 "curl piped into sh" "$(step '        run: curl -fsSL https://example.com/i.sh | sh\n')"
+planted ci.yml W11 "push with branches ** next to pull_request" '0,/^    branches: \[main\]$/s//    branches: ["**"]/'
+planted ci.yml W12 "job permissions: write-all" '0,/^    runs-on: ubuntu-latest$/s//&\n    permissions: write-all/'
+planted ci.yml Y00 "anchor in a sequence item" '0,/^      - uses: actions\/checkout@\(.*\)$/s//      - \&a uses: actions\/checkout@\1/'
+planted ci.yml Y00 "a workflow without jobs" '/^jobs:$/,$d'
+planted release.yml W13 "tag trigger that also lists branches" 's/^    tags:$/    branches: [main]\n    tags:/'
+fresh
+sed -i '/^  assemble:$/,/^    runs-on/ s/^    runs-on: ubuntu-latest$/&\n    permissions:\n      contents: write/' "$case/release.yml"
+run "$case"
+if grep -q 'more than one job with write permission' <<<"$out"; then ok "a second job with write permission -> W12 caught"; else bad "second writer NOT caught"; fi
+quiet ci.yml "an untrusted value in env and the shell variable in run:" "$(step '        env:\n          TITLE: ${{ github.event.pull_request.title }}\n        run: printf "%s\\n" "$TITLE" >> "$GITHUB_OUTPUT"\n')"
+
 printf '[4] the reader fails closed on YAML it cannot read (Y00)\n'
 planted ci.yml Y00 "anchor" '0,/^name: CI$/s//name: \&a CI/'
 planted ci.yml Y00 "duplicate key" '0,/^name: CI$/s//name: CI\nname: Other/'
@@ -131,7 +176,7 @@ mkdir -p "$tmp/known"
 printf 'jobs:\n  a:\n    steps:\n      - uses: actions/checkout@%s # v4\n' "$(printf '%040d' 1)" >"$tmp/known/k.yml"
 rc=0
 out=$(bash "$check" --workflows "$case" --known-pins "$tmp/known" 2>&1) || rc=$?
-if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^WARN  W01c'; then ok "a pin no known workflow uses is a WARN, not a FAIL"; else bad "W01c behaviour (exit $rc)"; fi
+if [ "$rc" = 0 ] && grep -q '^WARN  W01c' <<<"$out"; then ok "a pin no known workflow uses is a WARN, not a FAIL"; else bad "W01c behaviour (exit $rc)"; fi
 rc=0
 bash "$check" --workflows "$tmp/no-such-dir" >/dev/null 2>&1 || rc=$?
 if [ "$rc" = 2 ]; then ok "missing workflow directory exits 2"; else bad "missing directory exited $rc"; fi
@@ -146,7 +191,7 @@ fresh
 printf '# TO''DO(owner): x\n# TO''DO(owner): y\n' >>"$case/ci.yml"
 run "$case"
 want=$((base + 2))
-if printf '%s\n' "$out" | grep -q " $want owner-TODO marker"; then ok "owner markers are counted, not failed"; else bad "owner marker count"; fi
+if grep -q " $want owner-TODO marker" <<<"$out"; then ok "owner markers are counted, not failed"; else bad "owner marker count"; fi
 
 printf '[7] the export puts the overlay in the public tree and the validator gates it\n'
 if ! command -v git >/dev/null 2>&1; then
@@ -209,6 +254,11 @@ else
     rc=0
     exp "$r3" "$tmp/o3" >/dev/null 2>&1 || rc=$?
     if [ "$rc" = 2 ] && [ ! -e "$tmp/outside.md" ]; then ok "a destination with .. is refused (exit 2)"; else bad "destination with ..: exit $rc"; fi
+    printf 'agent/src/lib.rs  COPY.rs\n' >"$r3/ci/public-export/overlay.txt"
+    commit_all "$r3"
+    rc=0
+    exp "$r3" "$tmp/o3a" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" = 2 ] && [ ! -e "$tmp/o3a/COPY.rs" ]; then ok "an overlay source outside ci/public-export/ is refused (the allow-list is not bypassed)"; else bad "overlay source outside ci/public-export/: exit $rc"; fi
     printf 'ci/public-export/repo-files/SECURITY.md  agent/src/lib.rs\n' >"$r3/ci/public-export/overlay.txt"
     commit_all "$r3"
     rc=0

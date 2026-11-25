@@ -142,6 +142,8 @@ if [ -n "$overlay" ]; then
       case "${s:-}" in '' | '#'*) continue ;; esac
       [ -n "${d:-}" ] && [ -z "${extra:-}" ] || die "overlay line needs exactly 'SOURCE DESTINATION': $line"
       safe_path "$s" || die "overlay source is not a safe relative path: $s"
+      # QA F-09: the overlay is a way around the allow-list, so it may only name the files kept for it
+      case "$s" in ci/public-export/*) ;; *) die "overlay source must be under ci/public-export/ (the allow-list is not bypassed by the overlay): $s" ;; esac
       safe_path "$d" || die "overlay destination is not a safe relative path: $d"
       mode=$(git -C "$repo" ls-tree "$rev" -- "$s" | awk '{ print $1 }')
       if [ -z "$mode" ]; then

@@ -32,6 +32,17 @@ Rules (id: what). FAIL fails the run, WARN is reported only.
        need the job `check-tag`                                                                FAIL
   W13  a `push: tags` workflow without a job `check-tag` that tests $GITHUB_REF_NAME against a
        numeric v<MAJOR>.<MINOR>.<PATCH> pattern                                                FAIL
+  QA additions (VEZHA-62 QA, findings F-03..F-08):
+  W02  also: any trigger outside pull_request, push, schedule, workflow_dispatch (issue_comment ...)  FAIL
+  W04  also: secrets['X'] and toJSON(secrets)                                                  FAIL
+  W05  also: `${{ env.X }}` in a script when X is set from an outsider's text                  FAIL
+  W09  also: `sudo -E bash`, `env A=b sh`, `bash <(curl ...)`, `sh -c "$(curl ...)"`           FAIL
+  W12  also: the write job needs `environment:`, no always()/failure()/cancelled() in `if:`
+       of it or of a job it needs, no continue-on-error in its chain                           FAIL
+  W13  also: the guard holds the anchored pattern, two `exit 1` and a `--is-ancestor` test     FAIL
+  W14  a `run:` that writes GITHUB_ENV or GITHUB_PATH, or uses `eval`                          FAIL
+  W15  download-artifact with run-id/github-token/repository; rust-cache without a `save-if`
+       on a branch ref in a pull_request workflow; `cache-to` in a tag workflow                FAIL
   I01  number of owner-TODO markers (information)
 
 Output never repeats a secret: workflows hold none. Exit 0 = no FAIL, 1 = FAIL, 2 = usage error.
@@ -317,6 +328,20 @@ FREE_RUNNERS = re.compile(
     r"^(ubuntu-(latest|22\.04|24\.04)|windows-(latest|2022|2025)|macos-(latest|14|15|26|15-intel)|ubuntu-24\.04-arm|ubuntu-22\.04-arm|windows-11-arm)$"
 )
 WRITE_EVENTS = {"pull_request", "pull_request_target", "schedule", "workflow_dispatch"}
+# the only triggers a public workflow may have (QA F-04: issue_comment, pull_request_review*, issues, ...
+# run with the base repository's token and are the classic way to get outside text into a privileged run)
+ALLOWED_EVENTS = {"pull_request", "push", "schedule", "workflow_dispatch"}
+# a secret read as secrets.X, secrets['X'] or as the whole context (toJSON(secrets), (secrets))
+SECRET_REF = re.compile(r"""\bsecrets(?:\.([A-Za-z0-9_]+)|\s*\[\s*['"]([A-Za-z0-9_]+)['"]\s*\])""")
+SECRET_ALL = re.compile(r"\(\s*secrets\s*\)|\bsecrets\s*\[\s*[^'\"\s]")
+# a download of `curl | sh` shape: pipe into a shell (also `sudo -E bash`, `env X=1 sh`), or a process substitution
+CURL_PIPE = re.compile(r"\b(curl|wget)\b[^\n]*\|\s*(sudo(\s+-\S+)*\s+)?(env\s+(\S+=\S*\s+)*)?(ba|z|da|k)?sh\b")
+CURL_SUBST = re.compile(r"\b(ba|z|da|k)?sh\b[^\n]*(<\(\s*|\$\(\s*|`\s*)(curl|wget)\b")
+# writes that carry text into later steps: GITHUB_ENV, GITHUB_PATH; and eval of a variable
+ENV_WRITE = re.compile(r"GITHUB_(ENV|PATH)\b")
+EVAL_CMD = re.compile(r"(^|[;&|(]|\s)eval\s")
+GUARD_REGEX = r'^v[0-9]+\.[0-9]+\.[0-9]+$'
+NEVER_AFTER_FAILURE = re.compile(r"\b(always|failure|cancelled)\s*\(")
 
 
 class Findings:
@@ -360,6 +385,35 @@ def walk_strings(node):
             yield from walk_strings(v)
 
 
+def tainted_env(doc):
+    """Names of env variables (workflow, job or step level) whose value holds an expression that is not on the
+    short safe list: github.event.*, head_ref, inputs.* ... Two passes, so `A: ${{ env.B }}` follows B."""
+    pairs = []
+
+    def visit(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "env" and isinstance(v, dict):
+                    for ek, ev in v.items():
+                        if isinstance(ev, str):
+                            pairs.append((ek, ev))
+                visit(v)
+        elif isinstance(node, list):
+            for v in node:
+                visit(v)
+
+    visit(doc)
+    tainted = set()
+    for _ in range(2):
+        for ek, ev in pairs:
+            for m in EXPR.finditer(ev):
+                e = m.group(1).strip()
+                em = re.match(r"^env\.([A-Za-z_][A-Za-z0-9_]*)$", e)
+                if (em and em.group(1) in tainted) or (not em and not any(p.match(e) for p in SAFE_EXPR) and not re.match(r"^secrets\.", e) and not re.match(r"^github\.(token|event\.pull_request\.(base|head)\.sha)$", e)):
+                    tainted.add(ek)
+    return tainted
+
+
 def check_doc(name, text, doc, known_pins, out):
     triggers = triggers_of(doc)
     events = set(triggers)
@@ -369,6 +423,13 @@ def check_doc(name, text, doc, known_pins, out):
     for ev in ("pull_request_target", "workflow_run"):
         if ev in events:
             out.add("FAIL", "W02", name, "trigger %s is forbidden (it runs with the base repository's token and secrets on outside code)" % ev)
+
+    for ev in sorted(events - ALLOWED_EVENTS - {"pull_request_target", "workflow_run"}):
+        out.add("FAIL", "W02", name, "trigger %s is not on the allow-list (pull_request, push, schedule, workflow_dispatch): it runs with the base repository's token on text an outsider writes" % ev)
+
+    # env names that carry an outsider's text (github.event.*, head_ref, inputs ...): `${{ env.NAME }}` in a
+    # script is then an injection as well (QA F-03)
+    tainted = tainted_env(doc)
 
     # W03 top-level permissions
     perms = doc.get("permissions")
@@ -394,9 +455,11 @@ def check_doc(name, text, doc, known_pins, out):
         if key == "jobs":
             continue
         for s in walk_strings(val):
-            for m in re.finditer(r"secrets\.([A-Za-z0-9_]+)", s):
-                if m.group(1) != "GITHUB_TOKEN":
-                    out.add("FAIL", "W04", name, "secret %s referenced at workflow level (outside a job with an environment)" % m.group(1))
+            for m in SECRET_REF.finditer(s):
+                if (m.group(1) or m.group(2)) != "GITHUB_TOKEN":
+                    out.add("FAIL", "W04", name, "secret %s referenced at workflow level (outside a job with an environment)" % (m.group(1) or m.group(2)))
+            if SECRET_ALL.search(s):
+                out.add("FAIL", "W04", name, "the whole `secrets` context (toJSON(secrets), a dynamic index) is referenced at workflow level")
 
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
@@ -450,13 +513,16 @@ def check_doc(name, text, doc, known_pins, out):
         if str(job.get("environment") or "") == "" and "secrets" in job and job["secrets"] == "inherit":
             out.add("FAIL", "W04", where, "`secrets: inherit` is forbidden")
         for s in walk_strings(job):
-            for m in re.finditer(r"secrets\.([A-Za-z0-9_]+)", s):
-                if m.group(1) == "GITHUB_TOKEN":
+            for m in SECRET_REF.finditer(s):
+                sname = m.group(1) or m.group(2)
+                if sname == "GITHUB_TOKEN":
                     continue
                 if has_pr:
-                    out.add("FAIL", "W04", where, "secret %s referenced in a workflow with a pull_request trigger" % m.group(1))
+                    out.add("FAIL", "W04", where, "secret %s referenced in a workflow with a pull_request trigger" % sname)
                 elif not job.get("environment"):
-                    out.add("FAIL", "W04", where, "secret %s referenced in a job without `environment:` (use a protected environment)" % m.group(1))
+                    out.add("FAIL", "W04", where, "secret %s referenced in a job without `environment:` (use a protected environment)" % sname)
+            if SECRET_ALL.search(s):
+                out.add("FAIL", "W04", where, "the whole `secrets` context (toJSON(secrets), a dynamic index) is referenced: name each secret")
         # steps
         for idx, step in enumerate(as_list(job.get("steps"))):
             if not isinstance(step, dict):
@@ -476,8 +542,24 @@ def check_doc(name, text, doc, known_pins, out):
                 scripts.append(str(run))
                 if step.get("timeout-minutes") is None:
                     out.add("WARN", "W06s", sw, "run step without `timeout-minutes`")
-                if re.search(r"(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", str(run)):
+                if CURL_PIPE.search(str(run)) or CURL_SUBST.search(str(run)):
                     out.add("FAIL", "W09", sw, "downloads and pipes into a shell")
+                if ENV_WRITE.search(str(run)):
+                    out.add("FAIL", "W14", sw, "writes GITHUB_ENV or GITHUB_PATH: text from one step would steer every later step (use GITHUB_OUTPUT and read it through env:)")
+                if EVAL_CMD.search(str(run)):
+                    out.add("FAIL", "W14", sw, "`eval` in a script: an untrusted value passed through env: becomes code again")
+            if uses is not None and str(uses).startswith("actions/download-artifact@"):
+                w = step.get("with")
+                if isinstance(w, dict) and any(k in w for k in ("run-id", "github-token", "repository")):
+                    out.add("FAIL", "W15", sw, "download-artifact reads another run or repository (run-id, github-token, repository): artifacts cross the trust boundary only inside one run")
+            if uses is not None and str(uses).startswith("Swatinem/rust-cache@") and has_pr:
+                w = step.get("with")
+                if not isinstance(w, dict) or "refs/heads/" not in str(w.get("save-if", "")):
+                    out.add("FAIL", "W15", sw, "rust-cache in a pull_request workflow without `save-if` on a branch ref: a pull request would write the cache that main restores")
+            if uses is not None and str(uses).startswith("docker/build-push-action@") and isinstance(triggers.get("push"), dict) and triggers["push"].get("tags") is not None:
+                w = step.get("with")
+                if isinstance(w, dict) and w.get("cache-to"):
+                    out.add("FAIL", "W15", sw, "a tag workflow writes a build cache (cache-to): the release only reads it")
             if uses is not None and str(uses).startswith("actions/github-script@"):
                 w = step.get("with")
                 if isinstance(w, dict) and w.get("script"):
@@ -485,7 +567,10 @@ def check_doc(name, text, doc, known_pins, out):
             for sc in scripts:
                 for m in EXPR.finditer(sc):
                     e = m.group(1).strip()
-                    if not any(p.match(e) for p in SAFE_EXPR):
+                    em = re.match(r"^env\.([A-Za-z_][A-Za-z0-9_]*)$", e)
+                    if em and em.group(1) in tainted:
+                        out.add("FAIL", "W05", sw, "expression `${{ %s }}` inside a script: env %s is set from an outsider's text; read the shell variable $%s instead" % (e, em.group(1), em.group(1)))
+                    elif not any(p.match(e) for p in SAFE_EXPR):
                         out.add("FAIL", "W05", sw, "expression `${{ %s }}` inside a script: pass it through `env:` and read the shell variable" % e)
 
     # W12 single writer, needs check-tag; W13 tag guard
@@ -494,12 +579,27 @@ def check_doc(name, text, doc, known_pins, out):
     for w in writers:
         if "check-tag" not in closure(jobs, w):
             out.add("FAIL", "W12", "%s job %s" % (name, w), "a job with write permission must (transitively) need the job `check-tag`")
+        wj = jobs[w]
+        if not wj.get("environment"):
+            out.add("FAIL", "W12", "%s job %s" % (name, w), "a job with write permission must run in a protected `environment:` (required reviewer)")
+        if NEVER_AFTER_FAILURE.search(str(wj.get("if") or "")):
+            out.add("FAIL", "W12", "%s job %s" % (name, w), "the write job must not use always()/failure()/cancelled() in `if:`: it would run after a failed build")
+        for dep in sorted(closure(jobs, w) | {w}):
+            dj = jobs.get(dep)
+            if isinstance(dj, dict) and str(dj.get("continue-on-error")).lower() == "true":
+                out.add("FAIL", "W12", "%s job %s" % (name, dep), "continue-on-error in the chain of the write job: a failed build would not stop the release")
+            if dep != w and isinstance(dj, dict) and NEVER_AFTER_FAILURE.search(str(dj.get("if") or "")):
+                out.add("FAIL", "W12", "%s job %s" % (name, dep), "always()/failure()/cancelled() in `if:` of a job in the chain of the write job: it runs after a failed build")
     push = triggers.get("push")
     if isinstance(push, dict) and push.get("tags") is not None:
         ct = jobs.get("check-tag")
         body = "\n".join(str(s.get("run", "")) for s in as_list(ct.get("steps")) if isinstance(s, dict)) if isinstance(ct, dict) else ""
         if not (ct and "GITHUB_REF_NAME" in body and re.search(r"\[0-9\]", body)):
             out.add("FAIL", "W13", name, "a tag-triggered workflow needs job `check-tag` testing $GITHUB_REF_NAME against a numeric vMAJOR.MINOR.PATCH pattern")
+        elif GUARD_REGEX not in body or len(re.findall(r"(^|\n)\s*exit 1\b", body)) < 2 or "--is-ancestor" not in body:
+            # QA F-05: the text check above was satisfied by a comment; the guard must carry the full anchored
+            # pattern, must really exit 1, and must test that the tag is on the default branch
+            out.add("FAIL", "W13", name, "`check-tag` must contain the anchored pattern %s, an `exit 1`, and a `merge-base --is-ancestor` test against main" % GUARD_REGEX)
         if push.get("branches") is not None:
             out.add("FAIL", "W13", name, "a tag-triggered `push` must not also list branches")
     # W01c is raised in check_pin through known_pins
