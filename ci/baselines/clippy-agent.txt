@@ -1,6 +1,5 @@
 # clippy baseline of agent (VEZHA-50): '<count> <lint> <file>' = warnings of cargo clippy --all-targets.
 # Toolchain: see ci/RUST_VERSION (linux). Refresh: scripts/ci/clippy-gate.sh --refresh agent (see ci/README.md).
-1 clippy::manual_inspect src/grpc/client.rs
 1 clippy::doc_lazy_continuation src/grpc/stream.rs
 1 clippy::manual_is_multiple_of src/grpc/stream.rs
 4 clippy::doc_lazy_continuation src/integrity.rs
