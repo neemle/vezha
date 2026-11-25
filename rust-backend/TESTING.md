@@ -18218,3 +18218,91 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-58 S1/S2
+
+Public-client export tooling for the epic VEZHA-58 (slices S1 export allow-list and scan, S2 licence tooling). New files only, no Cargo, agent, backend or workflow file is touched, no test tier changes. Nothing was pushed or published; no secret value appears in this section (the scan prints rule ids and `file:line`, never a match).
+
+### What was added
+
+| Path | Purpose |
+|---|---|
+| `ci/public-export/allowlist.txt` | Deny-by-default allow-list of the public tree (git pathspec globs, `!` excludes win): `agent/**`, `proto/**`, toolchain pin, agent baselines, the agent subset of `scripts/ci`, the three agent Dockerfiles and build scripts, `.gitattributes`, `dependabot.yml`, and the licence tooling. The export tooling itself (this file, `export.sh`, `scan.sh`, the denylist, the exceptions) is NOT listed: it carries the patterns it hunts. |
+| `scripts/public-export/export.sh` | Builds the tree into an EMPTY directory from the COMMITTED files of a revision (`git archive` over a private index, never the working tree, never untracked files, no `.git`), refuses symlinks and submodules, then runs the scan and exits with its result. `--list`, `--rev`, `--strict`, `--no-scan`, `--no-identities`. |
+| `scripts/public-export/scan.sh` | The scan (rules below), `--selftest` with a planted fixture per rule. |
+| `ci/public-export/denylist.patterns` | PLACEHOLDER for the owner: `RULE-ID  ERE` lines (employer domain, personal names). No real value is committed. Besides it the scan derives, at run time and without printing them, the author and committer e-mail addresses of the history (and the domains of those that are not a public mail provider or placeholder): this covers the employer domain of the 2026-03-11 commits (VEZHA-60 F-04) without writing it down. |
+| `ci/public-export/scan-exceptions.txt` | Reviewed exceptions, `RULE PATH LINE reason`, line-pinned (5 entries, see below). |
+| `scripts/public-export/licences.sh`, `licence_report.py` | `cargo metadata --format-version 1 --locked --all-features` (all targets, all features) in the `vezha165-live:1` container (or locally), then an SPDX evaluator (AND / OR / WITH, legacy `/`) against the policy; TSV, report and a NOTICE skeleton. |
+| `ci/public-export/licence-policy.toml` | allow / deny / `unknown = "deny"`, duties (MPL-2.0), five per-crate exceptions (F-06). |
+| `scripts/public-export/test-public-export.sh`, `test-licences.sh` | Self-tests with planted failures (701). |
+
+### Scan rules (rule id: what; WARN unless FAIL)
+
+Names (FAIL): N01 env files, N02 key material, N03 `*.mmdb`, N04 `.claude/`, `.mcp.json`, N05 `claude.md`/`agents.md`/`task.md` (any case), N06 `docs/`, `stack/`, N07 internal trees (`rust-backend/`, `frontend/`, `docker/geoip|keycloak`, compose, `Dockerfile.{production,services,tests,assemble}`, `*.drawio`, realm json, `cleanup-ghcr`), S02 symlink, S03 `.git`; S01 file over 1 MB (WARN).
+Secrets by shape (FAIL): C01 private key header, C02 Telegram bot token, C03 GitHub tokens, C04 AWS key id, C05 Slack/Google/Stripe/AI-provider tokens, C07 `VEZHA_*PASSWORD|SECRET|TOKEN|KEY` assignment with a value; C06 JWT triple; WARN: C08 credential-like name with a long quoted literal, C09 URL with `user:password@`.
+Identity and infrastructure: I01 personal org and image names (FAIL), I02 any `vezha.io` mention (WARN: the documented default endpoint), I03 any other `*.vezha.io` host (FAIL), I04 corporate-proxy CA injection (`.docker-certs`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE`) (FAIL), I05 private IP outside test paths (FAIL), I06 e-mail address that is not a placeholder (FAIL), I07/I08 history author e-mail / domain (FAIL), I09 AI-assistant attribution (WARN), `DENY-*` owner denylist (FAIL), R01 reference to an internal path or process file (WARN), T01 tracker tags `VEZHA-n|TASK-n|BUG-n` (WARN; failure only with `--strict`).
+
+### Current scan result (real allow-list, HEAD `869d307e`, 100 files exported)
+
+`bash scripts/public-export/export.sh <empty dir>`: exit 1 (one real finding class). The tree is NOT publishable yet.
+
+| Rule | Sev | Findings | Files | Excepted | What |
+|---|---|---|---|---|---|
+| I04 | FAIL | 19 | 3 | 0 | `docker/Dockerfile.agent-linux` (5), `-macos` (9), `-windows` (5): `COPY .docker-certs/`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE=false` (VEZHA-60 F-14; needs a Dockerfile change, not part of this slice) |
+| C01 | FAIL | 0 | 0 | 1 | `agent/src/integrity/qa23_tests.rs:84`: test marker string, no key body (F-16), excepted by path and line |
+| I05 | FAIL | 0 | 0 | 4 | `agent/src/grpc/client.rs:676,677`, `agent/src/grpc/stream.rs:1158,1161`: `10.0.0.1` unit-test literals inside `#[cfg(test)]` modules, excepted by path and line |
+| I02 | WARN | 4 | 1 | 0 | `agent/src/main.rs`: the default endpoint `grpc.app.vezha.io` (F-10, intentional) |
+| R01 | WARN | 35 | 14 | 0 | internal path references: `scripts/ci` 24, `agent/src` 4, `ci/baselines` 2, `agent/clippy.toml` 2, `.gitattributes`, `agent/README.md`, `agent/tests` 1 each |
+| T01 | WARN | 206 | 60 | 0 | tracker tags: `agent/src` 120 lines, `scripts/ci` 52, `proto` 10, `ci/baselines` 9, `.gitattributes` 4, `agent/README.md` 3, `agent/clippy.toml` 3, `agent/tests` 3, `dependabot.yml` 1, `agent/Cargo.toml` 1 |
+
+No hit of C02..C09 (no token, key, JWT, URL credential, `VEZHA_*` secret), I01 (no personal org or image name), I03, I06 (no stray e-mail), I07/I08 (no author e-mail or domain of the history, 2 non-public domains derived) or `N*` (no forbidden path). `--strict` would add the 245 WARN lines (I02 4, R01 35, T01 206). The 19 I04 lines are what stops the export today.
+
+### Licence report of the agent (`agent/Cargo.lock`, `--all-features`, 2026-11-25)
+
+`bash scripts/public-export/licences.sh --docker` (container `vezha165-live:1`, cargo registry volume): 527 third-party crates (lock has 528 entries: the workspace crate is the 528th), 495 normal, 32 build-only, 0 dev-only. Result: PASS, 0 blocking, 0 stale exceptions. Verdicts: ALLOW 522, EXCEPTION 5; no DENY, no UNKNOWN; no GPL, AGPL, LGPL-only, SSPL or BUSL crate.
+
+| Chosen licence | Crates |
+|---|---|
+| MIT | 476 |
+| Unicode-3.0 | 18 |
+| Apache-2.0 | 12 |
+| BSD-3-Clause | 8 |
+| ISC | 4 |
+| Zlib | 2 |
+| MIT-0 | 1 |
+| MIT AND Unicode-3.0 (`unicode-ident`) | 1 |
+| Apache-2.0 AND ISC (`ring`) | 1 |
+| ISC AND Apache-2.0 (`aws-lc-rs`) | 1 |
+| ISC AND Apache-2.0 AND MIT AND BSD-3-Clause AND MIT-0 (`aws-lc-sys`) | 1 |
+| CDLA-Permissive-2.0 (`webpki-roots`) | 1 |
+| MPL-2.0 (`option-ext`) | 1 |
+
+Flagged crates (everything that is not a plain ALLOW):
+
+| Crate | Licence (metadata) | Verdict | Why |
+|---|---|---|---|
+| `option-ext` 0.2.0 | MPL-2.0 | EXCEPTION | only MPL crate; file-level copyleft is met by an unmodified dependency, licence text and source pointer in the notices |
+| `webpki-roots` 1.0.12 | CDLA-Permissive-2.0 | EXCEPTION | permissive data licence, not on the general allow list; ship its text with the root-store data |
+| `ring` 0.17.14 | Apache-2.0 AND ISC | EXCEPTION | SPDX is permissive, the LICENSE carries more notices than the identifier says |
+| `aws-lc-rs` 1.19.0 | ISC AND (Apache-2.0 OR ISC) | EXCEPTION | notices must travel with the binary |
+| `aws-lc-sys` 0.47.0 | ISC AND ... AND MIT AND BSD-3-Clause AND ... | EXCEPTION | vendored C derived from BoringSSL/OpenSSL; reproduce its LICENSE (OpenSSL/SSLeay texts) although the SPDX field omits OpenSSL |
+| `r-efi` 5.3.0 and 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | ALLOW | MIT is chosen, the LGPL alternative is not taken (listed so the choice is visible) |
+
+Corrections to the VEZHA-60 F-06 candidates (from this run, previously UNVERIFIED): `foldhash` is Zlib and `bytemuck`, `tinyvec` are Zlib OR Apache-2.0 OR MIT (MIT is chosen); `ironrdp-*`, `sspi`, `picky`, `curve25519-dalek`, `ed25519-dalek`, `icu_*`, `rsa` (0.10 rc), `neli` (BSD-3-Clause) resolve to allowed licences; two versions each of `curve25519-dalek` and `ed25519-dalek` are in the graph (BSD-3-Clause). `NOTICE` skeleton: `--out-dir DIR` writes `NOTICE` (copyright holder and year are placeholders for the owner), `licences.tsv` (one row per crate) and `licence-report.txt`; the full texts of THIRD_PARTY_NOTICES are generated at release time (cargo-about), the skeleton lists the duties.
+
+### Self-tests
+
+Run in the container (offline, git and python3 3.11): `docker run --rm -v <repo>:/work:ro vezha165-live:1 bash /work/scripts/public-export/test-public-export.sh`.
+
+| Suite | Result |
+|---|---|
+| `bash -n` of all five shell scripts | pass (shellcheck is not installed in the container or on the host: not run) |
+| `scan.sh --selftest` (a planted fixture per rule, clean tree passes, exceptions, `--strict`, fail-closed on a missing tree and an unreadable history, no planted value in the output, symlink case) | 61 passed, 0 failed (60 on a host that cannot create symlinks; S02 is then skipped) |
+| `export.sh` on synthetic repositories (allow-list refuses unlisted, excluded and tooling paths, untracked and uncommitted content not exported, non-empty output refused, empty or missing allow-list fails, token / forbidden names / author domain committed under an allow-listed path stop the export with exit 1 and the value is not printed, `--strict`, symlink refused, `--rev`) | 50 passed, 0 failed (same count on the Git Bash host; the host run takes about 5.5 minutes, the container about 70 s) |
+| `test-licences.sh` (canned metadata under the REAL policy: permissive graph passes; GPL-3.0-only, GPL-2.0-or-later, `GPL-2.0+`, LGPL-2.1-only, AGPL, SSPL, BUSL, CC-BY-NC, `MIT AND GPL`, LGPL OR GPL, no licence, unknown id, unparseable expression block; OR picks the permissive branch; MPL carries its duty; exceptions are per crate and per version; build-only copyleft blocks, dev-only copyleft does not unless `--strict`; deny wins over allow; TSV and NOTICE outputs; wrapper exit codes) | 68 passed, 0 failed |
+
+Mutation check (container, mutants applied to a scratch copy of the scripts): 15 mutants, 15 killed: broken C03 regex, deleted N05, I06, T01 and I08 rules, `--strict` ignored, FAIL findings not fatal (scan self-test); export excludes ignored, allow-list widened to everything, scan skipped (export tests); GPL allowed in the policy, deny list ignored, AND evaluated as OR, exception version pin ignored, report never failing (licence tests). One equivalent mutant survived the first round (deny list ignored) and exposed a missing case, the deny-wins-over-allow test, which now kills it.
+
+### Cleanup
+
+Every container of this work ran with `--rm` on `vezha165-live:1` (named `r8pub-*` or `licences-<pid>`; none is left); the first licence run populated the `vezha-shared-cargo` registry cache. The export trees and report files were written to a scratch directory outside the repository and deleted file by file afterwards; the self-tests clean their own `mktemp` directories on exit.
