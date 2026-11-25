@@ -119,6 +119,14 @@ test.describe('Windows viewer against the mock RDP agent', () => {
           return start.apply(this, args);
         };
       }
+      // every image the viewer paints on its canvas: [width, height] (an event log, not a state)
+      w['__draws'] = [] as number[][];
+      const draw = CanvasRenderingContext2D.prototype.drawImage;
+      CanvasRenderingContext2D.prototype.drawImage = function (this: CanvasRenderingContext2D, ...args: any[]) {
+        const img = args[0] as { width?: number; height?: number } | undefined;
+        w['__draws'].push([img?.width ?? 0, img?.height ?? 0]);
+        return (draw as (...a: any[]) => void).apply(this, args);
+      } as typeof CanvasRenderingContext2D.prototype.drawImage;
       w['__sockets'] = [];
       w['WebSocket'] = new Proxy(w['WebSocket'], {
         construct(target, args) {
@@ -436,12 +444,19 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     win.send('status {"type":"nonsense"}'); // a status the viewer does not know
     // the page is alive: a later frame still draws, and nothing was played
     win.send('frame 900 600');
+    // Not "the canvas is 900x600 now": that is a state, and the viewer legitimately asks for a new
+    // size when the card around the canvas changes (the simulator answers a resize with a frame),
+    // which paints over the test's frame within ~400 ms (QA: laptop-1440 red in 2 of 2 full runs under load). The
+    // draw log (`__draws`, see `instrument`) is an event: the frame WAS drawn.
     await expect
-      .poll(async () => {
-        const c = await canvas(page);
-        return `${c.w}x${c.h}`;
-      }, { message: 'a later, valid frame is still drawn' })
-      .toBe('900x600');
+      .poll(
+        () =>
+          page.evaluate(() =>
+            ((window as any).__draws as number[][]).some((d) => d[0] === 900 && d[1] === 600),
+          ),
+        { message: 'a later, valid frame is still drawn (a 900x600 draw happened)' },
+      )
+      .toBe(true);
     expect(await page.evaluate(() => (window as any).__audio.starts)).toBe(before);
     await expect(page.locator('.rdp-toolbar')).toBeVisible();
   });

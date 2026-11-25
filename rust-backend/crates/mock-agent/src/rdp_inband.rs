@@ -750,6 +750,40 @@ mod tests {
         assert_eq!(clamp_size(1281, 721), (1280, 720));
     }
 
+    /// QA (VEZHA-26 R3): mutating `w.clamp(640, 4096)` to `w.clamp(320, 4096)` survived the first
+    /// version of the suite (only the height's lower bound and the upper bounds were pinned).
+    #[test]
+    fn clamp_bounds_are_pinned_on_both_axes() {
+        // the agent's `clamp_size`: 640..=4096 wide, 480..=4096 high, both made even
+        assert_eq!(clamp_size(0, 0), (640, 480));
+        assert_eq!(clamp_size(10, 10), (640, 480));
+        assert_eq!(clamp_size(639, 479), (640, 480));
+        assert_eq!(clamp_size(641, 481), (640, 480));
+        assert_eq!(clamp_size(642, 482), (642, 482));
+        assert_eq!(clamp_size(4096, 4096), (4096, 4096));
+        assert_eq!(clamp_size(4097, 4097), (4096, 4096));
+        assert_eq!(clamp_size(u64::MAX, u64::MAX), (4096, 4096));
+        // a resize between the 200 guard and the clamp is raised to the minimum, not ignored
+        let mut s = SimSession::new(false);
+        s.on_input(&login_json("alice", "x", 1280, 720));
+        let (a, r) = s.on_input(br#"{"type":"resize","width":300,"height":250}"#);
+        assert_eq!(
+            (r["width"].as_u64(), r["height"].as_u64()),
+            (Some(640), Some(480))
+        );
+        let Viewer::Frame(jpeg) = demux(sent(&a)[0]) else {
+            panic!("frame")
+        };
+        assert_eq!(jpeg_dims(&jpeg), (640, 480));
+        // exactly 200 passes the guard, 199 does not
+        let (_, r) = s.on_input(br#"{"type":"resize","width":200,"height":200}"#);
+        assert_eq!(r["applied"], true);
+        let (_, r) = s.on_input(br#"{"type":"resize","width":199,"height":900}"#);
+        assert_eq!(r["applied"], false);
+        let (_, r) = s.on_input(br#"{"type":"resize","width":900,"height":199}"#);
+        assert_eq!(r["applied"], false);
+    }
+
     #[test]
     fn a_good_login_connects_and_draws_the_requested_size() {
         let mut s = SimSession::new(false);
