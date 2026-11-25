@@ -798,9 +798,9 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     await submitWithFakeTimers(page, 'mute');
     await expect.poll(() => winLog('rdp_login').length, { message: 'the login reached the agent' }).toBe(1);
     await eventually(page, 'waiting for the agent: connecting', submitDisabled(page));
-    await page.clock.fastForward(13_000);
-    await eventually(page, 'no message yet at 13 s', absent(page, '[data-testid="rdp-no-ack"]'));
-    await page.clock.fastForward(3_000);
+    await page.clock.fastForward(8_000);
+    await eventually(page, 'no message yet at 8 s', absent(page, '[data-testid="rdp-no-ack"]'));
+    await page.clock.fastForward(8_000);
     const sel = '[data-testid="rdp-no-ack"]';
     await eventually(page, 'the no-answer message after 15 s', shown(page, sel));
     const alert = page.locator(sel);
@@ -824,11 +824,12 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     await page.clock.fastForward(20_000);
     await eventually(page, 'no no-answer message', absent(page, '[data-testid="rdp-no-ack"]'));
     await eventually(page, 'no timeout yet', absent(page, '[data-testid="rdp-timeout"]'));
-    // 74 s in: still waiting (the agent has up to 20 s of host preparation and 30 s of connecting)
-    await page.clock.fastForward(54_000);
-    await eventually(page, 'no timeout at 74 s', absent(page, '[data-testid="rdp-timeout"]'));
+    // 55 s in: still waiting (the agent has up to 20 s of host preparation and 30 s of connecting). The
+    // margins are wide on purpose: the fake clock also runs in real time, so a loaded host adds seconds.
+    await page.clock.fastForward(35_000);
+    await eventually(page, 'no timeout at 55 s', absent(page, '[data-testid="rdp-timeout"]'));
     await eventually(page, 'still connecting', submitDisabled(page));
-    await page.clock.fastForward(2_000);
+    await page.clock.fastForward(25_000);
     const sel = '[data-testid="rdp-timeout"]';
     await eventually(page, 'the timeout message after 75 s', shown(page, sel));
     await expect(page.locator(sel)).toHaveAttribute('role', 'alert');

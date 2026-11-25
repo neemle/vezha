@@ -371,8 +371,8 @@ docker exec -w /work -e VEZHA_E2E_GRPC_ENDPOINT=http://localhost:5001 \
 * **The viewer's own deadlines** (R4v: 15 s for the login acknowledgement, 75 s for the desktop) are
   constants of the SPA with no test hook, so the specs do not wait for them: `page.clock` jumps the
   page's timers after the real `rdp_login` went out. The simulator side is `mute` (no answer: the
-  "no answer" message at 15 s, not at 13 s) and `stuck` (connecting, then nothing: the timeout at 75 s,
-  not at 74 s), and a late `rdp_connecting` after the "no answer" message re-arms the connect deadline.
+  "no answer" message at 15 s, not at 8 s) and `stuck` (connecting, then nothing: the timeout at 75 s,
+  not at 55 s), and a late `rdp_connecting` after the "no answer" message re-arms the connect deadline.
   The same deadlines are also pinned with fake timers in the SPA's vitest specs (`vnc.rdp.spec.ts`).
 * **Reconnect** (R4v): after a socket drop the viewer does NOT sign in again by itself (the password is
   not kept): the form returns with the user name filled in, the password empty and the polite "sign in
