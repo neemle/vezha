@@ -15357,11 +15357,22 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
     )
     .await;
     assert_eq!(answered.status, StatusCode::OK);
-    assert!(
-        !stuck_before.is_finished(),
-        "the request stuck on the dead connection cannot be answered"
-    );
-    stuck_before.abort();
+    // VEZHA-33 S1 (flipped on purpose, architect handoff comment 180b74d4, step (f) and 2.1): with
+    // the one shared connection the request was stuck on it for good. In the pool it holds a
+    // connection of its own only when it found one idle; when it found none it waits for a
+    // connection to be MADE into the hole, and the pool ends that wait at its acquire bound
+    // (`DB_POOL_ACQUIRE_TIMEOUT`, the 60 s of a test process, which the jumps of this test's clock
+    // have passed) with its own 503. What must never happen is the answer the replacement gives:
+    // a 200 for a request whose connection is dead.
+    if stuck_before.is_finished() {
+        let line = stuck_before.await.expect("the request task");
+        assert!(
+            line.contains(" 503"),
+            "a request that could not get a connection ends with the pool's 503, never a 200: {line}"
+        );
+    } else {
+        stuck_before.abort();
+    }
 }
 
 /// A statement that is IN FLIGHT on the shared connection when the tick gives up (a long

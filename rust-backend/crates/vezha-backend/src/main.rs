@@ -2422,16 +2422,19 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
     let Some(ref pool) = state.business_db else {
         return Ok(());
     };
-    let guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*guard;
-
-    let rows = client
-        .query(
-            "SELECT id, email FROM app_users WHERE deleted_at IS NULL",
-            &[],
-        )
-        .await
-        .map_err(|err| db_error("failed to list app_users for sync", err))?;
+    // VEZHA-33 S1, step (f): the connection is given back before the identity provider is asked
+    // (one admin call per user, minutes in all), it is not held for the whole sweep.
+    let rows = {
+        let guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &guard;
+        client
+            .query(
+                "SELECT id, email FROM app_users WHERE deleted_at IS NULL",
+                &[],
+            )
+            .await
+            .map_err(|err| db_error("failed to list app_users for sync", err))?
+    };
     if rows.is_empty() {
         return Ok(());
     }
@@ -5744,9 +5747,9 @@ async fn ensure_oidc_user_for_profile(
     let oidc = &state.oidc;
 
     let synced = if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        ensure_oidc_user_db(client, oidc, profile, token, acceptance).await?
+        // VEZHA-33 S1, step (f): no pooled connection is held across the identity provider's JWKS
+        // call (`ensure_oidc_user_db` takes and gives one back around each group of statements).
+        ensure_oidc_user_db(pool, oidc, profile, token, acceptance).await?
     } else {
         ensure_oidc_user_in_memory(state, profile, token).await?
     };
@@ -5840,14 +5843,41 @@ async fn fetch_oidc_profile(
     Ok(profile)
 }
 
+/// The answer of a write of `ensure_oidc_user_db` whose connection could not be taken again after
+/// the verdict: the 500 of the statement that failed on the old single connection (`db_error`),
+/// not the pool's 503 (the first lookup, before the verdict, keeps the 503).
+fn write_without_connection(message: &str, cause: ApiError) -> ApiError {
+    error!(code = cause.code, "{message}: no database connection");
+    ApiError::internal(0x00FF0002, message)
+}
+
+/// The user an OIDC token maps to, stored or provisioned.
+///
+/// VEZHA-33 S1, step (f) of the architecture handoff: `verify_admin_role` may call the identity
+/// provider (JWKS fetch, up to `OIDC_HTTP_TIMEOUT`), and a pooled connection is exclusive, so none
+/// is held across that call. The lookups run on one connection that is given back BEFORE the
+/// verdict is asked for; what the verdict decides (the admin-flag write, the provisioning insert,
+/// the invitations) takes a connection again, as late as possible. The order of the statements and
+/// of the verdict is the one of the single-connection code, and so is every answer.
 async fn ensure_oidc_user_db(
-    client: &tokio_postgres::Client,
+    pool: &PgPool,
     oidc: &OidcConfig,
     profile: &OidcUserInfoResponse,
     token: &str,
     acceptance: InvitationAcceptance,
 ) -> Result<OidcUserSync, ApiError> {
-    if let Some(mut user) = load_user_by_email(client, &profile.email).await? {
+    let (stored, legacy) = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        match load_user_by_email(client, &profile.email).await? {
+            Some(user) => (Some(user), None),
+            None => (
+                None,
+                load_legacy_user_by_email(client, &profile.email).await?,
+            ),
+        }
+    };
+    if let Some(mut user) = stored {
         // The token's admin claim is authoritative, but only when it was VERIFIED
         // (VEZHA-213): `Unknown` (the JWKS could not be fetched or parsed) writes
         // nothing, so an identity-provider hiccup never demotes (or promotes) anyone.
@@ -5855,6 +5885,11 @@ async fn ensure_oidc_user_db(
         if let Some(kc_admin) = verdict.decided()
             && user.is_admin != kc_admin
         {
+            let conn = pool
+                .get()
+                .await
+                .map_err(|err| write_without_connection("sync admin role", err))?;
+            let client: &tokio_postgres::Client = &conn;
             client
                 .execute(
                     "UPDATE app_users SET is_admin = $2 WHERE id = $1",
@@ -5865,7 +5900,7 @@ async fn ensure_oidc_user_db(
             user.is_admin = kc_admin;
         }
         let accepted_invitations = if acceptance == InvitationAcceptance::AtSignIn {
-            accept_pending_invitations(client, oidc, &user, profile).await
+            accept_pending_invitations(pool, oidc, &user, profile).await
         } else {
             Vec::new()
         };
@@ -5877,7 +5912,7 @@ async fn ensure_oidc_user_db(
     }
 
     let mut admin_unverified = false;
-    let user = if let Some(legacy_user) = load_legacy_user_by_email(client, &profile.email).await? {
+    let user = if let Some(legacy_user) = legacy {
         legacy_user
     } else {
         // Use the Keycloak `sub` as the app_users.id so the row is
@@ -5904,6 +5939,11 @@ async fn ensure_oidc_user_db(
         }
     };
 
+    let conn = pool
+        .get()
+        .await
+        .map_err(|err| write_without_connection("failed to upsert OIDC user", err))?;
+    let client: &tokio_postgres::Client = &conn;
     client
         .execute(
             "INSERT INTO app_users \
@@ -5931,7 +5971,8 @@ async fn ensure_oidc_user_db(
     let user = load_user_by_email(client, &profile.email)
         .await?
         .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
-    let accepted_invitations = accept_pending_invitations(client, oidc, &user, profile).await;
+    drop(conn);
+    let accepted_invitations = accept_pending_invitations(pool, oidc, &user, profile).await;
     Ok(OidcUserSync {
         user,
         admin_unverified,
@@ -5954,7 +5995,7 @@ async fn ensure_oidc_user_db(
 ///   SQLSTATE only (never the e-mail, never the server's message) and the answer is empty;
 ///   the invitation stays pending and the next request tries again.
 async fn accept_pending_invitations(
-    client: &tokio_postgres::Client,
+    pool: &PgPool,
     oidc: &OidcConfig,
     user: &User,
     profile: &OidcUserInfoResponse,
@@ -5962,10 +6003,16 @@ async fn accept_pending_invitations(
     if !profile.email_verified || user.blocked_at.is_some() || user.deleted_at.is_some() {
         return Vec::new();
     }
-    match client
-        .query(ACCEPT_PENDING_INVITATIONS_SQL, &[&user.id, &profile.email])
-        .await
-    {
+    // A connection of its own (VEZHA-33 S1, step (f): none is held across the JWKS call before
+    // this). A pool that cannot give one fails like the statement does: the sign-in goes on.
+    let result = match pool.get().await {
+        Ok(conn) => conn
+            .query(ACCEPT_PENDING_INVITATIONS_SQL, &[&user.id, &profile.email])
+            .await
+            .map_err(|err| err.code().map(|code| code.code().to_string())),
+        Err(_) => Err(None),
+    };
+    match result {
         Ok(rows) => rows
             .iter()
             .map(|row| {
@@ -5986,7 +6033,7 @@ async fn accept_pending_invitations(
             {
                 warn!(
                     user_id = %user.id,
-                    sqlstate = err.code().map(|code| code.code()).unwrap_or("none"),
+                    sqlstate = err.as_deref().unwrap_or("none"),
                     similar_warnings_held_back = held_back,
                     "accepting pending cluster invitations failed; the sign-in goes on"
                 );
@@ -6889,6 +6936,8 @@ async fn delete_cluster(
             .await
             .map_err(|err| db_error("failed to delete cluster", err))?;
         // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
+        // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
+        drop(_pool_guard);
         alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
         let mut store = state.store.write().await;
@@ -8396,6 +8445,8 @@ async fn create_alert_rule(
             .await
             .map_err(|err| db_error("failed to create alert rule", err))?;
         // the evaluator of this node sees the new rule at once (VEZHA-114)
+        // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
+        drop(_pool_guard);
         alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule.cluster_id).await;
 
         let mut store = state.store.write().await;
@@ -8780,6 +8831,8 @@ async fn delete_alert_rule(
             .await
             .map_err(|err| db_error("failed to delete alert rule", err))?;
         // the evaluator of this node stops using the rule at once (VEZHA-114)
+        // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
+        drop(_pool_guard);
         alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule_cluster).await;
 
         let mut store = state.store.write().await;
@@ -10563,11 +10616,16 @@ async fn send_channel_otp(
         "Your Vezha verification code is: {otp}\n\n\
          This code expires in 10 minutes."
     );
+    // VEZHA-33 S1, step (f): no pooled connection is held across the mail relay (up to its send
+    // timeout): the one used so far is given back, the store below takes one again.
+    drop(_pool_guard);
     send_verification_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
 
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
 
     // Persist OTP
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     client
         .execute(
             "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
@@ -22979,7 +23037,7 @@ async fn session_tick_outcome_within(
 ) -> TickOutcome {
     // the connection the tick asked last is the one to condemn, and one the tick's future drops
     // when the bound runs out is closed, not put back in the pool (see `TICK_CONNECTION`)
-    let scope = pg_pool::TickScope::within(limit);
+    let scope = pg_pool::TickScope::session_tick(limit);
     let tick = TICK_CONNECTION.scope(
         scope.clone(),
         ask_the_session_gates(state, user_id, recheck),

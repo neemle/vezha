@@ -750,6 +750,9 @@ impl Drop for Tx<'_> {
 pub(crate) struct TickScope {
     asked: AtomicU64,
     deadline: TokioInstant,
+    /// A session tick: a caller that waited for another caller's connect and saw it fail still makes
+    /// an attempt of its own (see `PgPool::get_as`).
+    own_attempt: bool,
 }
 
 impl TickScope {
@@ -758,6 +761,21 @@ impl TickScope {
         Arc::new(Self {
             asked: AtomicU64::new(0),
             deadline: TokioInstant::now() + limit,
+            own_attempt: false,
+        })
+    }
+
+    /// The scope of a session tick (the re-check of a revoked user's session): [`within`](Self::within),
+    /// and the tick does not adopt the failure of a connect another caller made (VEZHA-33 S1: one
+    /// caller's connect into a database that does not answer holds the single-flight lock for the
+    /// caller's whole bound, and a tick that queued behind it must not be turned away when the
+    /// database is back by the time the lock is free: it is the one question that ends a revoked
+    /// session).
+    pub(crate) fn session_tick(limit: StdDuration) -> Arc<Self> {
+        Arc::new(Self {
+            asked: AtomicU64::new(0),
+            deadline: TokioInstant::now() + limit,
+            own_attempt: true,
         })
     }
 
@@ -1119,7 +1137,12 @@ impl PgPool {
             Ok(conn) => return Ok(conn),
             Err(permit) => permit,
         };
-        if self.health.failures_for(class) != failures_before {
+        // a session tick does not adopt the failure (it makes an attempt of its own below, which the
+        // hold-off window still refuses right after a failed one): see `TickScope::session_tick`
+        let own_attempt = TICK_CONNECTION
+            .try_with(|scope| scope.own_attempt)
+            .unwrap_or(false);
+        if !own_attempt && self.health.failures_for(class) != failures_before {
             // the connect this caller waited for failed: that is its answer too (see
             // `PoolHealth::connect_failures`); the next caller after it tries again. (An
             // unauthenticated attempt that stopped at its short bound is not the answer of a
