@@ -325,6 +325,58 @@ fn the_allowlist_check_and_the_walk_no_longer_race() {
     );
 }
 
+/// The race, made deterministic through the test seam of `run_cycle`: the policy decides while the
+/// watch path points INSIDE the allowed tree, and the path is flipped to the OUTSIDE tree after the
+/// decision and before the walk. The cycle must be refused (the opened directory is outside the
+/// list), no snapshot or baseline is written, and the outside file is in none. Kills the mutant that
+/// does not hand the decision to the walk (`Confinement::open()` instead of the decided one).
+#[test]
+fn a_path_flipped_between_the_decision_and_the_walk_is_refused_deterministically() {
+    let root = TestRoot::new();
+    let base = tempfile::tempdir().unwrap();
+    let allowed = base.path().join("allowed");
+    let inside = allowed.join("inside");
+    let outside = base.path().join("outside");
+    fs::create_dir_all(&inside).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(inside.join("ok.txt"), b"in").unwrap();
+    fs::write(outside.join("secret.txt"), b"out").unwrap();
+    let link = allowed.join("w");
+    symlink(&inside, &link).unwrap();
+    root.write_agent_toml(&[allowed.to_str().unwrap()]);
+    let w = make_watch(&link);
+    let st = store();
+
+    let flip = {
+        let (link, outside) = (link.clone(), outside.clone());
+        move || {
+            let tmp = link.with_extension("flip");
+            let _ = fs::remove_file(&tmp);
+            symlink(&outside, &tmp).unwrap();
+            fs::rename(&tmp, &link).unwrap();
+        }
+    };
+    *AFTER_DECISION_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(flip));
+    let outcome = run_cycle(&w);
+    *AFTER_DECISION_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let err = outcome.expect_err("the flipped path must be refused");
+    assert!(err.contains("not permitted"), "{err}");
+    no_baseline_or_snapshot(&st);
+    // and without the flip the same watch is snapshotted (the experiment is not vacuous)
+    fs::remove_file(&link).unwrap();
+    symlink(&inside, &link).unwrap();
+    run_cycle(&w).unwrap();
+    let text = snapshot_text(&st.baseline_path());
+    assert!(
+        text.contains("ok.txt") && !text.contains("secret.txt"),
+        "{text}"
+    );
+}
+
 fn lines_of(files: &[&str]) -> std::collections::BTreeSet<String> {
     files.iter().map(|s| s.to_string()).collect()
 }

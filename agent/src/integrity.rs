@@ -232,6 +232,12 @@ fn run_cycle_best_effort() {
     }
 }
 
+/// Test seam: called by `run_cycle` between the allowlist decision and the walk.
+#[cfg(test)]
+type Hook = Box<dyn Fn() + Send>;
+#[cfg(test)]
+static AFTER_DECISION_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
 fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
     let store = Store::new(&watch.id);
     store.ensure_layout().map_err(|e| format!("ensure layout: {e}"))?;
@@ -248,6 +254,11 @@ fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
         }
     };
     store.clear_skip();
+    // test seam: lets a test change the file system between the decision and the walk (F3)
+    #[cfg(test)]
+    if let Some(hook) = AFTER_DECISION_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        hook();
+    }
     let baseline_path = store.baseline_path();
     let filter = watch.filter().map_err(|e| format!("bad patterns: {e}"))?;
     if !baseline_path.exists() {
