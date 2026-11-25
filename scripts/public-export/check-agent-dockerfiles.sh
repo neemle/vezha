@@ -24,6 +24,22 @@ root=${1:-$(cd "$here/../.." && pwd)}
 fails=0
 bad() { fails=$((fails + 1)); printf 'FAIL  %s  %s\n' "$1" "$2"; }
 
+# tls_off NAME PATH : flags any LOGICAL line (backslash continuations joined, whole-line comments dropped; QA
+# hardening, VEZHA-58 B1) that switches TLS verification or revocation checking off, wherever it sits: ENV, ARG,
+# RUN, `export`, a continuation line, a shell -c string. Words, not positions: no "ENV at the line start" and no
+# "curl before the flag" requirement (those let `curl -sSLk`, `export GIT_SSL_NO_VERIFY=1`, multi-variable ENV
+# continuations and `sh -c "curl -k ..."` through).
+tls_off() {
+  local f=$1 p=$2 lines
+  lines=$(awk '{ if (sub(/\\[ \t]*$/, "")) { buf = buf $0 " "; next } print buf $0; buf = "" } END { if (buf != "") print buf }' "$p" | grep -vE '^[[:space:]]*#' || true)
+  # long switches and variables that mean "do not verify"
+  if printf '%s\n' "$lines" | grep -qiE -e '--insecure|--no-check-certificate|--no-verify-ssl|SSL_NO_(VERIFY|REVOKE)|NODE_TLS_REJECT_UNAUTHORIZED[[:space:]=]+["'"'"']?0|PYTHONHTTPSVERIFY[[:space:]=]+["'"'"']?0|CARGO_HTTP_SSL_VERSION[[:space:]=]+["'"'"']?none|ssl-?verify[[:space:]=]+["'"'"']?(false|0|no|off)|check-revoke[[:space:]=]+["'"'"']?(false|0|no|off)|check-certificate[[:space:]]*=[[:space:]]*off|echo[[:space:]]+["'"'"']?insecure'; then bad "$f" "a line turns TLS verification or the revocation check off"; fi
+  # a trust-store variable pointed at nothing (/dev/null) or emptied
+  if printf '%s\n' "$lines" | grep -qE '(SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|CARGO_HTTP_CAINFO|GIT_SSL_CAINFO)[[:space:]=]+["'"'"']?(/dev/null|["'"'"']?([[:space:]]|$))'; then bad "$f" "a line empties or nulls the trust store (SSL_CERT_FILE, CURL_CA_BUNDLE, CARGO_HTTP_CAINFO, ...)"; fi
+  # curl's short -k, alone or inside a flag cluster (-sSLk), on a line that runs curl
+  if printf '%s\n' "$lines" | grep -E '(^|[^[:alnum:]_./-])curl([^[:alnum:]_-]|$)' | grep -qE '[[:space:]]-[A-Za-z]*k[A-Za-z]*([[:space:]"'"'"';&|)]|$)'; then bad "$f" "curl -k (flag cluster included) turns TLS verification off"; fi
+}
+
 for os in linux macos windows; do
   f="docker/Dockerfile.agent-$os"
   p="$root/$f"
@@ -34,8 +50,7 @@ for os in linux macos windows; do
   # every other mention of the variable must be the pass-through ENV
   stray=$(grep -n 'CARGO_HTTP_CHECK_REVOKE' "$p" | grep -vE '^[0-9]+:(ARG CARGO_HTTP_CHECK_REVOKE=true|ENV CARGO_HTTP_CHECK_REVOKE=\$\{CARGO_HTTP_CHECK_REVOKE\}|#.*)$' | cut -d: -f1 | tr '\n' ' ' || true)
   [ -z "$stray" ] || bad "$f" "CARGO_HTTP_CHECK_REVOKE is set in a way other than the safe ARG default and its pass-through (line $stray)"
-  if grep -qE '^[[:space:]]*(ENV|ARG)[[:space:]].*(CARGO_HTTP_SSL_VERSION=none|SSL_NO_VERIFY|NODE_TLS_REJECT_UNAUTHORIZED=0|sslVerify[ =]false)' "$p"; then bad "$f" "an ENV/ARG turns TLS verification off"; fi
-  if grep -qE '(^|[[:space:]])(curl|wget|git|cargo)[^#]*(--insecure|--no-check-certificate|[[:space:]]-k[[:space:]]|sslVerify=false|GIT_SSL_NO_VERIFY)' "$p"; then bad "$f" "a command turns TLS verification off"; fi
+  tls_off "$f" "$p"
 done
 
 for os in linux macos windows; do
@@ -43,6 +58,7 @@ for os in linux macos windows; do
   if [ ! -f "$root/$s" ]; then bad "$s" "missing"; continue; fi
   grep -qF -- '--build-context "certs=$EXTRA_CA_DIR"' "$root/$s" || bad "$s" "does not pass --build-context certs=\$EXTRA_CA_DIR"
   grep -qF 'extra_ca[@]' "$root/$s" || bad "$s" "does not expand the optional extra_ca argument on the buildx command"
+  tls_off "$s" "$root/$s"
 done
 
 if [ "$fails" = 0 ]; then printf 'agent Dockerfile contract: ok (3 Dockerfiles, 3 build scripts)\n'; exit 0; fi
