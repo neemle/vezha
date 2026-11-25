@@ -70,7 +70,10 @@ fi
 : >"$work/results.tsv"
 while IFS=$'\t' read -r waiver crate version features declared; do
   for target in "${SHIPPED_TARGETS[@]}"; do
-    args=(tree --locked)
+    # no-dev: only the dependencies of the SHIPPED binary count. The dev-dependencies of the root package (the IronRDP
+    # crates of the RDP tests, VEZHA-26 R1) are compiled for tests only and would otherwise put every RDP-stack crate
+    # (heapless, rsa, ...) into the graph of every target.
+    args=(tree --locked -e no-dev)
     [ "$features" != "-" ] && args+=(--features "$features")
     args+=(--target "$target" -i "${crate}@${version}" --manifest-path "$manifest")
     rc=0

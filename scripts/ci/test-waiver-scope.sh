@@ -202,8 +202,8 @@ scope 0 "workflows naming only listed targets (and a compiler name) pass" "OK: t
 fresh
 { record "none; features=enigo"; echo "RUSTSEC-2026-0001 demo"; } | setbase
 scope 0 "call-shape case" "OK"
-if grep -q -- '^tree --locked --features enigo --target x86_64-unknown-linux-gnu -i demo@1.0.0 --manifest-path .*/agent/Cargo.toml$' "$tmp/fake/calls"; then
-  pass "cargo tree is called with --locked --features enigo --target T -i demo@1.0.0 --manifest-path agent/Cargo.toml"
+if grep -q -- '^tree --locked -e no-dev --features enigo --target x86_64-unknown-linux-gnu -i demo@1.0.0 --manifest-path .*/agent/Cargo.toml$' "$tmp/fake/calls"; then
+  pass "cargo tree is called with --locked -e no-dev --features enigo --target T -i demo@1.0.0 --manifest-path agent/Cargo.toml"
 else
   fail "cargo tree call shape"; sed 's/^/     | /' "$tmp/fake/calls" >&2
 fi

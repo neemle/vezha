@@ -224,4 +224,7 @@ fn the_store_files_are_private() {
         assert_eq!(mode, 0o600, "{}", p.display());
     }
 }
+// the QA tests of this module use Unix-only APIs (symlinks, FIFOs, modes, the pinned-handle walk): the Windows
+// job of CI compiles the tests too, so the module is Unix-only
+#[cfg(unix)]
 mod qa8;
