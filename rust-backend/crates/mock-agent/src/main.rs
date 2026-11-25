@@ -16,6 +16,12 @@
 //!
 //! Stays running until killed; use `--duration-secs N` for a
 //! self-terminating run.
+//!
+//! `--rdp-sim` (VEZHA-26 R3) makes it a simulated Windows agent that serves the RDP bridge's
+//! in-band protocol to the browser viewer (login, frames, resize, audio, errors); `--rdp-legacy`
+//! makes it an old Windows agent (raw 0xFF JPEG frames, `rdp_login` ignored). See `rdp_inband.rs`
+//! for the protocol and the scenarios, `rdp_sim.rs` for the driver and the standard-input
+//! commands, and `tests/e2e/README.md` for how the Playwright specs use them.
 
 // VEZHA-253: tonic's generated client builds `Status::unknown(format!(..))` itself (4 sites): generated
 // code, not ours, and not an answer of the backend; the guard of `clippy.toml` is for the backend.
@@ -23,6 +29,9 @@
 mod proto {
     tonic::include_proto!("vezha.v1");
 }
+
+mod rdp_inband;
+mod rdp_sim;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
@@ -74,16 +83,56 @@ struct Cli {
     /// word. Default: no process entries.
     #[arg(long)]
     process_cmdline: Option<String>,
+    /// Operating system to report (Hello and join). Default `linux`; `--rdp-sim` makes it
+    /// `Windows 11 Pro`, which is what turns the viewer's Windows mode on (`os` contains "win").
+    #[arg(long)]
+    os: Option<String>,
+    /// Agent version to report. Default `mock-1.0`.
+    #[arg(long)]
+    agent_version: Option<String>,
+    /// Report a graphical session (`Hello.has_gui`): the UI hides Remote desktop without it.
+    /// `--rdp-sim` implies it.
+    #[arg(long)]
+    has_gui: bool,
+    /// Serve the Windows RDP bridge's in-band protocol over the VNC tunnel (see `rdp_inband.rs`).
+    #[arg(long)]
+    rdp_sim: bool,
+    /// With `--rdp-sim`: act as an agent from before the bridge: raw JPEG frames (first byte
+    /// 0xFF), `rdp_login` ignored, no status messages.
+    #[arg(long)]
+    rdp_legacy: bool,
+    /// With `--rdp-sim`: append what the viewer sent to this file, one JSON object per line.
+    #[arg(long)]
+    rdp_log: Option<std::path::PathBuf>,
+}
+
+impl Cli {
+    fn sim_on(&self) -> bool {
+        self.rdp_sim || self.rdp_legacy
+    }
+
+    fn os_name(&self) -> String {
+        match (&self.os, self.sim_on()) {
+            (Some(os), _) => os.clone(),
+            (None, true) => "Windows 11 Pro".to_owned(),
+            (None, false) => "linux".to_owned(),
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // one name for the join and the Hello (it used to be drawn twice)
+    cli.hostname
+        .get_or_insert_with(|| format!("mock-{}", random_hex(2)));
 
     // Phase 1 — enrollment.
     let mint = enrol_or_reconnect(&cli).await?;
     tracing::info!(server_id = %mint.server_id, "enrolment ok");
+    // machine-readable, for the E2E fixture (`tests/e2e/fixtures/mock-agent.ts`)
+    println!("MOCK_AGENT_SERVER_ID {}", mint.server_id);
 
     // Phase 2 — agent stream.
     run_stream(&cli, &mint).await
@@ -105,7 +154,7 @@ async fn enrol_or_reconnect(cli: &Cli) -> Result<EnrolResult> {
         .context("connect enrollment")?;
     let mut enrol = EnrollmentClient::new(channel.clone());
 
-    let bootstrap_token = if let Some(server_id) = &cli.server_id {
+    let (bootstrap_token, joined_server_id) = if let Some(server_id) = &cli.server_id {
         let resp = enrol
             .reconnect_with_otp(ReconnectWithOtpRequest {
                 server_id: server_id.clone(),
@@ -114,7 +163,7 @@ async fn enrol_or_reconnect(cli: &Cli) -> Result<EnrolResult> {
             .await
             .context("reconnect_with_otp")?
             .into_inner();
-        resp.bootstrap_token
+        (resp.bootstrap_token, server_id.clone())
     } else {
         let cluster_id = cli
             .cluster_id
@@ -129,19 +178,17 @@ async fn enrol_or_reconnect(cli: &Cli) -> Result<EnrolResult> {
                 otp: cli.otp.clone(),
                 cluster_id: cluster_id.clone(),
                 hostname,
-                os: "linux".into(),
+                os: cli.os_name(),
                 os_version: "mock".into(),
                 arch: "x86_64".into(),
             })
             .await
             .context("join_with_otp")?
             .into_inner();
-        // join_with_otp returns server_id alongside the bootstrap;
-        // keep both.
-        // (reconnect doesn't, but the caller already had server_id.)
-        // We'll plumb server_id back via the cert mint below.
-        (resp.bootstrap_token.clone(), resp.server_id);
-        resp.bootstrap_token
+        // join_with_otp returns the server_id alongside the bootstrap token (reconnect does
+        // not, but the caller already had it): the stream's Hello needs it (VEZHA-26 R3; it
+        // used to be dropped here and the Hello went out with an empty one).
+        (resp.bootstrap_token, resp.server_id)
     };
 
     let mut enrol = EnrollmentClient::new(channel);
@@ -155,15 +202,7 @@ async fn enrol_or_reconnect(cli: &Cli) -> Result<EnrolResult> {
         .into_inner();
 
     Ok(EnrolResult {
-        server_id: cli.server_id.clone().unwrap_or_else(|| {
-            // mock-agent doesn't track JoinWithOtp's response in
-            // this layout; in practice the backend logs the new
-            // server_id and the test harness will read it from
-            // there. We could also stuff it into a returned
-            // structure, but for the smoke test we accept the
-            // limitation.
-            String::new()
-        }),
+        server_id: joined_server_id,
         identity_secret_hex: mint_resp.identity_secret_hex,
     })
 }
@@ -193,12 +232,15 @@ async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
 
     let hello = Hello {
         server_id: server_id.clone(),
-        agent_version: "mock-1.0".into(),
+        agent_version: cli
+            .agent_version
+            .clone()
+            .unwrap_or_else(|| "mock-1.0".into()),
         hostname: cli
             .hostname
             .clone()
             .unwrap_or_else(|| format!("mock-{}", random_hex(2))),
-        os: "linux".into(),
+        os: cli.os_name(),
         os_version: "mock".into(),
         arch: "x86_64".into(),
         proxy_in_use: false,
@@ -206,7 +248,7 @@ async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
         agent_public_ip: String::new(),
         local_ips: vec!["10.0.0.1".into()],
         session_id: session_id.clone(),
-        has_gui: false,
+        has_gui: cli.has_gui || cli.sim_on(),
         identity_hmac_hex,
         identity_nonce_hex,
         identity_timestamp,
@@ -220,14 +262,35 @@ async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
     let welcome = response.message().await?;
     tracing::info!(?welcome, "welcome received");
 
-    // Drop server-bound messages on the floor — the mock just
-    // produces telemetry, doesn't react to commands. (The E2E suite
-    // doesn't drive command-response flows in this iteration.)
-    tokio::spawn(async move {
-        while let Ok(Some(_msg)) = response.message().await {
-            // ignore
-        }
-    });
+    println!("MOCK_AGENT_READY");
+
+    // Without `--rdp-sim` server-bound messages are dropped on the floor — the mock just
+    // produces telemetry, doesn't react to commands. With it, the VNC tunnel messages are
+    // served by the Windows RDP bridge simulator (`rdp_sim.rs`) and the standard input is the
+    // test's remote control of the live session.
+    if cli.sim_on() {
+        let sim = rdp_sim::Sim::new(cli.rdp_legacy, tx.clone(), cli.rdp_log.as_deref())
+            .context("open --rdp-log")?;
+        let on_stdin = sim.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut lines = BufReader::new(tokio::io::stdin()).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                on_stdin.command_all(&line);
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok(Some(msg)) = response.message().await {
+                sim.on_server_message(msg).await;
+            }
+        });
+    } else {
+        tokio::spawn(async move {
+            while let Ok(Some(_msg)) = response.message().await {
+                // ignore
+            }
+        });
+    }
 
     let mut tick: u64 = 0;
     let mut interval = tokio::time::interval(Duration::from_secs(1));

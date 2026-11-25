@@ -18218,3 +18218,92 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-26 R3
+
+Slice R3 of VEZHA-26 (Windows RDP bridge verification): a simulated Windows agent in the `mock-agent` and a Playwright spec that drives the SPA's Windows viewer against it. Branch `run8-r3` (base `ebfd9738`). Touched: `rust-backend/crates/mock-agent/` (Cargo.toml, Cargo.lock, `main.rs`, new `rdp_inband.rs`, `rdp_sim.rs`), `tests/e2e/` (README, `fixtures/mock-agent.ts`, new `fixtures/stack.ts`, new `tests/windows-viewer.spec.ts`) and this section. No component code, no `stack/`, no `docker/keycloak/vezha-realm.json`, no tracker item.
+
+### What proves what
+
+| Tier | Proves | Does NOT prove |
+|---|---|---|
+| `cargo test -p mock-agent` (14 tests, plain tier) | the in-band byte protocol of the simulator: tags and layouts pinned as literals, `parse_login` / `clamp_size` / the resize guard as the agent has them, the scenario table, the JPEG encoder against an independent bit-level decoder | that the REAL agent produces the same bytes (the agent crate is Windows-only and cannot be linked: R1 adds the golden fixtures on the agent side) |
+| `tests/windows-viewer.spec.ts` (18 tests per Chromium project) | the real SPA viewer, the real backend (WebSocket relay, gRPC agent stream, licence gate, audit rows), a real Keycloak sign-in, with a simulated agent: login form, `rdp_login` content, decode and paint of frames by the browser's JPEG decoder, resize, input, audio scheduling, microphone packets, every error surface, session end, reconnect with re-login, an old agent | RDP, NLA/CredSSP against Windows, TermService and the registry flip, headless sessions, real audio and microphone devices, Pro takeover, firewall exposure: the owner's runbook R0-R11 |
+
+### The simulator (`mock-agent --rdp-sim`, `--rdp-legacy`)
+
+* `--rdp-sim`: reports `Windows 11 Pro`, `has_gui`, answers `VNC_START` with `VncAction::Started`, runs one `SimSession` per tunnel session, ends on `VNC_STOP`. `--rdp-legacy`: an agent from before the bridge (raw JPEG frames, first byte 0xFF, every 500 ms; `rdp_login` ignored, no status messages: VEZHA-26 G4). `--os`, `--agent-version`, `--has-gui` exist for specs that need another identity (the R4v version gate). New also: the server id of the join is now carried into the `Hello` (it was dropped: the Hello went out with an empty id), one hostname for join and Hello, `MOCK_AGENT_SERVER_ID` / `MOCK_AGENT_READY` marker lines on stdout.
+* Viewer to agent, as `agent/src/vnc/rdp.rs`: `rdp_login` (user name trimmed, size clamped to 640..4096 by 480..4096 and made even, domain optional), `resize` (ignored below 200 either way, else clamped), `mousemove|mousedown|mouseup|wheel|keydown|keyup|ctrl_alt_del`, binary `[0x02]+PCM` microphone, the empty keepalive. Agent to viewer: `[0x01]+JPEG`, `[0x02]+u32le rate+u8 channels+PCM s16le`, `[0x03]+JSON` (`rdp_connecting`, `rdp_connected {width,height}`, `rdp_error {message}`, `mic_open {rate,channels,packet_size}`, `mic_close`).
+* Frames are grayscale baseline JPEGs of flat 8x8 blocks written by a 90-line encoder (no codec dependency, no new crate besides `serde_json` that the workspace already has): the background gray is the scene, the top row of blocks carries a 16-bit sequence number, so a browser test reads the size, scene and frame number back from canvas pixels. Typing or clicking switches the scene and sends a new frame; a resize sends a frame of the new size.
+* The login picks the outcome (table in `rdp_inband.rs`): `baduser` or password `wrong-password` (login failed), `nlafail` (CredSSP/NLA text), `hostoff` (RDP disabled, `rdp_auto_enable = false`), `timeout`, `slowhost` (2.5 s), `dropper` (connected, then "Remote Desktop connection closed" after 1.5 s), anything else connects.
+* `--rdp-log FILE`: one JSON object per message the viewer sent (kind, session, time, fields; the password only as SHA-256 and length). Standard input steers live sessions: `end`, `error <text>`, `status <json>`, `audio <ms> [rate [ch]]`, `mic-open [rate [ch [packet]]]`, `mic-close`, `frame <w> <h>`, `legacy-frame`, `raw <hex>`.
+
+### The spec and the authentication path
+
+The E2E stack seeds no user and the VEZHA-51 spec never logged in. What this spec does, with no database write and no realm edit (`fixtures/stack.ts`): creates a user in Keycloak through the admin REST API with the realm role `platform-admin` (unique per run), signs in through Keycloak's real login form (PKCE, the SPA's own flow), then with the session cookies and the `X-CSRF-Token` header creates a cluster, a join OTP per agent, lets the mock agent enrol and join, and issues the server a licence through `POST /api/platform-admin/servers/{id}/issue-license` (remote control needs a licence: `0x000B0010` otherwise). It needs, beyond the VEZHA-51 stack: a backend in `MODE=enrollment` (the join RPC is not served by business-api's embedded gRPC, which serves the agent stream only), the mock-agent binary in the Playwright container, and the Keycloak admin pair reachable at `localhost:8180`. README "The Windows viewer spec" and step 5b say how. Why this and not the others considered: `ALLOW_SELF_SERVE_REGISTRATION` plus `POST /api/auth/register` would also work but still needs the admin role for the licence; the password grant behind `POST /api/auth/login` depends on a realm client setting that the realm hardening may change, the browser form does not.
+
+18 tests per Chromium project (desktop-1920, laptop-1440, phone-pixel5; the two WebKit projects skip: the microphone test needs Chromium's fake device), serial inside a project, one user, cluster, licence and agent per project:
+
+| Area | Tests |
+|---|---|
+| login form | shown for a Windows server, canvas hidden, Connect disabled without a user name, nothing sent before submit; `rdp_login` carries the typed name, the password intact (SHA-256), the window size; the desktop appears at the logged-in size (JPEG decoded by the browser, scene and frame number read back) |
+| error surfaces | wrong password: message, user name kept, password cleared, never re-sent, retry connects; `nlafail`, `hostoff`, `timeout` messages shown; a slow host keeps the button loading; a drop after connect surfaces as an error and the form logs in again |
+| resize | a window resize sends one `resize` (the 400 ms debounce), the desktop is redrawn at the new size, no black canvas; the narrow extreme asks for 640, a very wide window follows the card (the page container has a maximum width: the viewer cannot ask for more than the card, so the 4096 clamp is not reachable from the window and is covered by the Rust test) |
+| input | click position mapped to desktop coordinates, key down and up with `code`, wheel, Ctrl+Alt+Del; typing changes the picture |
+| audio and microphone | ten 20 ms packets are decoded and scheduled (an `AudioContext` spy: 10 starts, 0.2 s, 44100 Hz, 2 channels); malformed frames (unknown tag, bad JPEG, audio out of range, cut short, bad status JSON) are ignored and the session carries on; the microphone toggle with Chromium's fake device sends 640-byte packets only after `mic_open` and stops after `mic_close` |
+| lifecycle | `end` (agent `Stopped`): the page shows disconnected and does not reconnect; a client socket drop reconnects and logs in again by itself with the credentials from memory on a NEW tunnel session, with the "new session" notice; the 20 s keepalive arrives as an empty message |
+| old agent (G4) | `--rdp-legacy`: the login is ignored and raw 0xFF frames stream; the spec pins TODAY's behaviour (8 s later: no desktop, no error, the button still spinning: the blank page). With `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT=1` the other test runs instead and expects a visible error and a usable form (what R4v must deliver); it is skipped otherwise |
+
+### Runs
+
+Stack: README option B in Docker (network `vezha-e2e-net`, `e2e-*`), `vezha-backend` and `mock-agent` built in `vezha165-live:1` (cargo 1.100, cold target dir `/target/r8r3`, 8 min on a shared machine), SPA built in `node:24`, Postgres, Redis, NATS, Keycloak 26.1, business-api, a second backend in `MODE=enrollment`, Playwright 1.65.1 in the API's network namespace.
+
+| Run | Result |
+|---|---|
+| first full run of the spec, desktop-1920 only | 8 passed, 1 failed (the 4096 clamp is unreachable from the viewer: fixed in the spec), 10 not run (serial mode) |
+| desktop-1920, fixed | 18 passed, 1 skipped by design, 1.9 min |
+| whole suite, 5 projects, CI mode (1 retry) | 65 passed, 1 flaky (phone-pixel5 reconnect test: a spec assumption, see Findings), 44 skipped, 7.8 min |
+| whole suite, no retries, 3 workers, after the first spec fixes | windows spec: 3 failed (a frame number assumed 0, a key-up read early, a half-written log line); fixed |
+| whole suite, no retries, 3 workers | 1 failed (frame number after a layout resize on laptop-1440); fixed (`<= 1`) |
+| **final: whole suite, no retries, 3 workers** | **66 passed, 0 failed, 0 flaky, 44 skipped, 5.5 min**: smoke 12 passed + 3 skipped as before (VEZHA-51 spec unchanged), windows viewer 18 passed on each of desktop-1920, laptop-1440, phone-pixel5, 3 + 38 skipped by design (the R4v test per project, and the two WebKit projects) |
+
+One clean no-retry run of the final spec is the evidence; it was not run 10 times (the budget). The suite shares one machine with other agents' builds, which is the likely source of the timing flakes above.
+
+### Planted failures (701)
+
+| Planted | Where | Caught by |
+|---|---|---|
+| `clamp_size` stops making the width even | simulator | 3 Rust tests (`a_good_login_...`, `parse_login_mirrors_the_agent`, `resize_follows_...`) |
+| resize guard `w < 200` becomes `w < 100` | simulator | `resize_follows_the_agent_guard_and_redraws` |
+| `TAG_AUDIO` 0x02 to 0x04 | simulator | `the_wire_bytes_are_pinned_as_literals` (it SURVIVED the first version of the suite: every test used the constant on both sides; the literal-pinning test was added because of it) |
+| the mic tag check compares with `TAG_STATUS` | simulator | 2 Rust tests |
+| JPEG padding bits 1 to 0 | simulator | 3 Rust tests (golden bytes, decoder round trip, typing) |
+| sequence-bit zero is gray 1 instead of 0 | simulator | 2 Rust tests |
+| resize answers a frame 2 pixels too wide | simulator, release binary | spec `resizing the window ...`: `Expected "842x600 bg scene0"`, `Received "844x600 bg scene0"` |
+| typing no longer changes the scene | simulator, release binary | spec `mouse, keyboard, wheel ...` |
+| the viewer sends width and height swapped in `resize` | `vnc.component.ts` in a copy built into the SPA (not committed) | spec `resizing the window ...`: `Received "600x842==842x600"` |
+
+All planted changes were reverted (source compared byte for byte, binary and SPA rebuilt or re-copied before the final run).
+
+### Findings while building it
+
+* The first full run (CI mode, one retry) had 1 flaky test on `phone-pixel5` and the second run (no retries) 3 failures; all were SPEC problems fixed here, none a viewer defect: a frame number assumed to be 0 after a reconnect (a layout resize on laptop and phone sends one more frame), a key-up read before it arrived, and the log file read while the agent was half way through a line. No test is retried to green.
+* The viewer cannot ask for a desktop wider than its card (the page container's maximum width), so the agent's 4096 clamp is unreachable from the browser.
+* G4 reproduced: with an old agent the viewer shows the login form with a spinning button for ever (no error, no timeout): pinned by the spec until R4v.
+
+### Blocked, and why
+
+* Anything that needs a real Windows host or a real RDP server (R2 xrdp container, R5 runbook).
+* The legacy-agent TIMEOUT behaviour: R4v is not in this base; the test exists and is switched by `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT=1`.
+* Version gate ("agent too old"): the simulator takes `--agent-version`, but no spec uses it until R4v defines the rule.
+* The password-not-logged proof (the ticket's open question) needs the backend logs; the spec shows the password reaches the agent intact and the simulator never writes it, it does not read the backend log. Left to R4a's planted-password test.
+* Not wired into CI (VEZHA-51 decision stands: no workflow touched). The spec adds about 2 minutes per Chromium project to a run (the keepalive test alone waits 20 s).
+
+### Gates
+
+* `cargo fmt --check -p mock-agent`: clean. `cargo test -p mock-agent --locked`: 14 passed. `cargo clippy -p mock-agent --all-targets --locked`: 1 warning (the existing `collapsible_if` of `main.rs`; the existing `unnecessary_operation` of the same file is gone with the dropped tuple), so the backend baseline does not grow (147 locations in 23 groups before; 146 in 22 by the baseline's own counting, the file's other groups unchanged). The workspace clippy gate script itself was not run (it compiles the whole backend, 8 minutes here); the mock-agent part was run alone and compared with its baseline lines.
+* No DB code touched: DB tier not run. `Cargo.lock`: one line (`serde_json` in the `mock-agent` entry; the crate is already locked).
+
+### Cleanup
+
+All `e2e-*` containers stopped (the `--rm` ones vanished) and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/r8r3` (6307 files, 1.8 GiB; `/target/r8r3` is gone from `vezha165-target`); the images pulled for this (`playwright:v1.65.1-noble`, `keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`) removed with `docker rmi`; the SPA tar, the stack script, mutation scripts and build logs deleted. Left, not mine: three anonymous volumes of other agents' running Postgres containers (`r8be-pg`, `r8s1-pg`, `r8v2-pg`), `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`, `q23-nm`, `vezha165-target`, `vezha-shared-cargo`.

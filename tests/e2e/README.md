@@ -1,9 +1,12 @@
 # Vezha E2E suite
 
-Playwright-driven end-to-end tests against a running stack. The only spec today
-(`tests/smoke.spec.ts`) drives the unauthenticated SPA shell on five device
-viewports; the `mock-agent` fixture (`fixtures/mock-agent.ts`) is wired for
-specs that need a populated cluster, but no spec uses it yet.
+Playwright-driven end-to-end tests against a running stack. Two specs:
+`tests/smoke.spec.ts` drives the unauthenticated SPA shell on five device
+viewports; `tests/windows-viewer.spec.ts` (VEZHA-26 R3) signs in, seeds a cluster
+and drives the Windows remote-desktop viewer against a SIMULATED Windows agent
+(`mock-agent --rdp-sim`): see "The Windows viewer spec" below. The `mock-agent`
+fixture (`fixtures/mock-agent.ts`) and the sign-in/seeding helpers
+(`fixtures/stack.ts`) are what a spec that needs a populated cluster uses.
 
 Verified in Docker on 2026-11-25 (VEZHA-51; the corrected steps with backend option B,
 option A last run under the earlier procedure); the measurements and the
@@ -40,8 +43,15 @@ The suite needs more than "the SPA answers on a port":
    business-api (and ingress) EXIT at startup if Postgres is not accepting
    connections yet (`failed to connect to business database`): start them only
    after Postgres is up.
-4. **No user and no agent is needed by the current spec.** The realm has no
-   users, and the spec never logs in.
+4. **No user and no agent is needed by `smoke.spec.ts`.** The realm has no
+   users, and that spec never logs in. `windows-viewer.spec.ts` needs more, and
+   creates it at run time (it never edits the realm file): Keycloak's bootstrap
+   admin (`VEZHA_E2E_KC_ADMIN` / `VEZHA_E2E_KC_ADMIN_PASSWORD`, default the
+   throwaway `e2e` / `e2e-test-only` of step 0) reachable from the test runner at
+   `VEZHA_E2E_KC_URL` (default `http://localhost:8180`), a **second backend
+   process in `MODE=enrollment`** (the agent's join RPC; business-api's embedded
+   gRPC on 5002 serves the agent stream only), the mock-agent binary, and
+   Postgres (the licence gate).
 
 ## Running locally
 
@@ -220,6 +230,27 @@ docker run -d --rm --name e2e-pw --network container:e2e-api --ipc=host \
 docker cp tests/e2e e2e-pw:/work
 ```
 
+**5b. For `windows-viewer.spec.ts` only: enrollment, and the mock agent in the Playwright container**
+
+The mock agent joins through `MODE=enrollment` (port 5001 here) and then streams to the gRPC server
+embedded in business-api (5002). Both processes share the API's network namespace, so the runner
+reaches them as `localhost`. The Playwright container also needs the mock-agent binary (option B
+leaves it in `$TARGET/e2e/release/mock-agent`; the image's glibc is newer than the Rust image's, so
+it runs). Mount the target directory read-only when you start `e2e-pw` in step 5 (add
+`-v "$TARGET:/target:ro" -e VEZHA_MOCK_AGENT_BIN=/target/e2e/release/mock-agent`), and start:
+
+```sh
+docker run -d --rm --name e2e-enroll --network container:e2e-api \
+  -e MODE=enrollment -e PORT=5001 \
+  -e 'ConnectionStrings__BusinessDb=Host=e2e-pg;Port=5432;Database=postgres;Username=postgres' \
+  -e REDIS_CONNECTION=e2e-redis:6379 -e NATS_URL=nats://e2e-nats:4222 \
+  "${API_IMAGE_ARGS[@]}"      # option B: -v "$TARGET:/target:ro" --entrypoint /target/e2e/release/vezha-backend
+```
+
+(use the same image arguments as step 4; `-e WWWROOT_PATH` is not needed). Run the spec with
+`VEZHA_E2E_GRPC_ENDPOINT=http://localhost:5001 VEZHA_E2E_GRPC_STREAM_ENDPOINT=http://localhost:5002`.
+Step 8 must also stop `e2e-enroll`.
+
 **6. Wait until the stack is ready**
 
 Ready means: `http://localhost:8080/auth/login` answers 200 and
@@ -251,7 +282,7 @@ The `--rm` containers disappear when stopped; the API was created without `--rm`
 its logs survive a crash (`docker logs e2e-api`).
 
 ```sh
-docker stop e2e-pw e2e-keycloak e2e-api e2e-nats e2e-redis e2e-pg
+docker stop e2e-pw e2e-keycloak e2e-api e2e-nats e2e-redis e2e-pg      # plus e2e-enroll when step 5b ran
 docker rm e2e-api
 docker network rm vezha-e2e-net
 docker ps -a --filter name=e2e-; docker volume ls    # nothing named e2e-, no anonymous volumes
@@ -262,6 +293,42 @@ Then delete `$SPA_TAR`, the image you built (`docker rmi e2e-services:1`) or
 pulled for this (`docker rmi mcr.microsoft.com/playwright:v1.65.1-noble
 quay.io/keycloak/keycloak:26.1 nats:2-alpine redis:7-alpine`).
 
+
+## The Windows viewer spec (VEZHA-26 R3)
+
+`tests/windows-viewer.spec.ts` runs the real SPA, backend and Keycloak against `mock-agent --rdp-sim`,
+a simulated Windows agent that serves the RDP bridge's in-band protocol over the VNC tunnel
+(`rust-backend/crates/mock-agent/src/rdp_inband.rs` is the protocol and the scenario table,
+`rdp_sim.rs` the driver). It proves the viewer (login form, frames, resize, input, audio, microphone,
+error surfaces, reconnect), the relay and the byte protocol. It does NOT prove RDP, NLA against a real
+host, audio devices, or the registry flip: those stay in the owner's runbook (VEZHA-26 R0-R11).
+
+```sh
+docker exec -w /work -e VEZHA_E2E_GRPC_ENDPOINT=http://localhost:5001 \
+  -e VEZHA_E2E_GRPC_STREAM_ENDPOINT=http://localhost:5002 e2e-pw \
+  npx playwright test tests/windows-viewer.spec.ts --project=desktop-1920
+```
+
+* **Projects:** Chromium only (the microphone test uses Chromium's fake media device); the two WebKit
+  projects skip. 18 tests run per project, 1 is skipped by design (see the legacy agent below).
+* **Authentication, with no realm edit and no database write** (`fixtures/stack.ts`): a user is created
+  in Keycloak through its admin REST API with the realm role `platform-admin` (the licence is issued
+  through a platform-admin route), unique per run (`r3-<project>-<hex>`, never deleted: the Keycloak of
+  the throwaway stack goes with the stack); the browser signs in through the real Keycloak form; the
+  cluster, a join OTP per agent and the licence go through the product's API with the session
+  cookies and the `X-CSRF-Token` header. Remote control needs a licence (the Free level has none).
+* **The simulator** logs what the viewer sent to a JSON-lines file (`--rdp-log`; the password only as
+  SHA-256 and length) and takes commands on its standard input (`end`, `error <text>`, `audio <ms>`,
+  `mic-open`, `mic-close`, `frame <w> <h>`, `raw <hex>`...): `MockAgentHandle.readLog()` and `.send()`.
+  The login picks the outcome (`baduser` or the password `wrong-password`: login failed; `nlafail`;
+  `hostoff`; `timeout`; `slowhost`: 2.5 s; `dropper`: a drop after connect). Frames are grayscale JPEGs
+  whose scene (background) and sequence number the spec reads back from the canvas pixels.
+* **An agent from before the bridge** (`--rdp-legacy`: raw 0xFF JPEG frames, `rdp_login` ignored): the
+  spec pins what the viewer does TODAY (blank page for ever, VEZHA-26 G4). When the viewer hardening
+  (R4v) is in, run with `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT=1`: that test then expects a visible error, and
+  the "current behaviour" test is skipped.
+* The microphone test and the audio test read what the page did (an `AudioContext` spy and the log),
+  not what a human hears.
 
 ## Device matrix
 
