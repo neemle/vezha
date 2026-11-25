@@ -154,6 +154,17 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(comp.rdpProblem()).toBe('none');
     });
 
+    it('the "sign in again" hint disappears once the user submits the form again', () => {
+      login();
+      deliver(status({ type: 'rdp_connected' }));
+      opts.onOpen?.({ reconnect: true, attempt: 1 });
+      fixture.detectChanges();
+      expect(q('[data-testid="rdp-relogin"]')).not.toBeNull();
+      login('alice', 'second');
+      expect(comp.reloginNeeded()).toBe(false);
+      expect(q('[data-testid="rdp-relogin"]')).toBeNull();
+    });
+
     it('the first onOpen (no login yet) neither shows the relogin hint nor arms anything', () => {
       expect(comp.reloginNeeded()).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
@@ -204,7 +215,15 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(comp.rdpState()).toBe('connected');
     });
 
-    it('any parseable bridge status frame is the ack (a mic status too), a garbage status frame is not', () => {
+    it('a status frame other than rdp_connecting (mic_open) is also the login ack: no no_ack afterwards', () => {
+      login();
+      deliver(status({ type: 'mic_open', rate: 44100, channels: 1, packet_size: 0 }));
+      vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS + 1000);
+      expect(comp.rdpProblem()).toBe('none');
+      expect(comp.rdpState()).toBe('connecting');
+    });
+
+    it('a garbage status frame is not an ack', () => {
       login();
       deliver(tagged(0x03, '{not json'));
       vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS);
