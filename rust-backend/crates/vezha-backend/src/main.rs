@@ -248,6 +248,8 @@ mod role_refusal_qa_tests;
 #[cfg(test)]
 mod route_inventory_tests;
 #[cfg(test)]
+mod security_review_qa22_tests;
+#[cfg(test)]
 mod server_role_gate_tests;
 #[cfg(test)]
 mod session_grace_tests;

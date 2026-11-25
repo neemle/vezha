@@ -17285,3 +17285,133 @@ Severity is my estimate; "conditional" means it depends on live state I could no
   beyond their ticket notes (VEZHA-210, 174); the cookie flags on live responses; whether the licence resolver neutralises the
   `Total` default of a new `app_users` row.
 * Exact line numbers are those of 173f88fc and shift with every edit.
+
+## VEZHA-22 QA (independent)
+
+Branch `run6-22-qa`, cut from `run6-22` (83568c61, base 173f88fc). The dev's section above was a read-only reconciliation; this one
+re-verifies each FIXED claim from the code (not from the dev's file:line), RUNS the pinning tests, adds the tests that were
+missing, and corrects the table. Everything ran in Docker image `vezha165-live:1` (Rust 1.100.0), one target directory
+`/target/q22`, a disposable `pg.lite` with `max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`,
+`FLOOR_SLACK=0`. No production code, `stack/` file or ticket was changed; the only edit outside the new test file is its `mod`
+line in `main.rs` and the plain floor.
+
+**Verdict: PASS WITH NOTES.** The dev's table is accurate: every line reference I spot-checked matched (`extract_streaming_token`,
+`verify_admin_role`, `serve_metrics`, `keycloak_exchange`, `deliver_command_result`, `deliver_tunnel_data_from`,
+`run_ws_with_session_watchdog`, `verify_hello_identity` and the `HelloIdentity::Legacy` return), and all 33 tests it cites exist
+and pass. Two rows need a changed wording or severity (E, I/New 2), one finding (F) was unpinned and now is, one more gap
+(the stream inventory of D/E) is now pinned, and there are five new observations.
+
+### Re-verification of the FIXED claims
+
+| # | Result | What I checked independently (and what I tried to break) |
+|---|---|---|
+| B | **confirmed** | `server_id` exists in `agent_control.proto` ONLY in the `Hello` (grep of `proto/`; `handle_agent_message` is called with the server id of the authenticated stream, no later frame carries one); command and session ids are `Uuid::new_v4()` made by the server (`grpc_modes.rs` command id; `main.rs` session ids at the five `Uuid::new_v4().to_string()` sites), never taken from a client. `deliver_command_result` / `deliver_tunnel_data_from` compare the server (and, for tunnels, the stream generation) on every frame. Spoofed id: a frame naming another server's command or session is counted and dropped (test below). The NATS relay is guarded on both sides (publisher: session must be opened for that agent, VEZHA-174; consumer: owner in the subject), see New QA-1 for the deployed switch. |
+| D | **confirmed, now also pinned by inventory** | The router inventory (`route_inventory.snap`, 104 routes) has exactly six routes whose handler streams: dashboard WS, terminal WS, vnc WS, docker-exec WS, live-telemetry SSE, historical-metrics SSE; the only other stream is the unauthenticated finite agent download. Only three query structs carry a `token` field and all are passed to `extract_streaming_token`, which ignores the argument; the dashboard reads header/cookie directly; `require_prometheus_auth`, `serve_metrics` and the layers (`auth_first`, `csrf_guard`, `stamp_client_ip`) read no query. Origin: absent header allowed on purpose (a browser always sends one on a handshake); `null`, two headers, non-ASCII, trailing slash, user info, path, `scheme:host` spellings, prefix/suffix hosts and a foreign sibling subdomain are refused; the check precedes the credential in all four upgrade handlers (now asserted). With `PUBLIC_BASE_URL` unset (the committed stack) the `Host` header is the reference: a browser of another site cannot forge it, and the cookie is host-bound, so DNS rebinding gives the attacker nothing. The two SSE GETs run no Origin check: there is no CORS layer, so a cross-origin page cannot read them (see New QA-4). |
+| E | **confirmed, wording corrected** | All six streams are wrapped by the same tick (`run_ws_with_session_watchdog` / `session_watchdog`, 60 s `WS_REAUTH_INTERVAL`, first immediate tick skipped); a stream moved into a helper, or a new one, now breaks the inventory test. The residual the dev states is real and larger than "FIXED" suggests: see Corrections (E). |
+| F | **confirmed from code, was UNPINNED, now pinned** | The three response-body reads (`keycloak_exchange`, userinfo, token exchange) all read and discard the body. A canary test over the three call sites now exists (below). |
+| H | **confirmed** | `verify_admin_role` pins `Algorithm::RS256`, requires `kid`, takes the issuer from the two configured URLs, validates `exp`; a JWKS fetch failure is `Unknown` = not elevated and nothing written (fail closed); a stale cache is not trusted when its refresh fails; unknown-`kid` refetches are budgeted. New tests: `alg: none` in 7 spellings, 13 swapped algorithms, a payload swapped under a valid signature, damaged/absent signatures, 10 hostile `kid` values: none is `Admin`. Notes: library default leeway is 60 s and `nbf` is not validated (immaterial: Keycloak authenticates the same token by userinfo); a key that is cached stays trusted up to the cache lifetime (default 5 min, ceiling 1 h) even if the JWKS endpoint is down or the key was withdrawn. |
+| J | **confirmed** | Grants count as membership (`has_cluster_membership_with`) and as rank Owner (`get_caller_cluster_role_db`). Two details the table does not say: a `cluster_members` row WINS over a grant (a Viewer member who also holds a grant is a Viewer; pinned by `a_grant_holder_mints_otps_unless_a_member_row_says_otherwise`) and the in-memory store mode ignores grants (test-only mode). |
+| K | **confirmed** | The only `serde_json::json!` build of the e-mail config is `channel_config.rs` `email_config`, after `is_mailable_address`; a posted `configJson` must parse as an object with a mailable `email`; no `format!`-built JSON exists outside tests (`alert_window::presence_beat` formats a UUID: safe). |
+| L | **confirmed** | `serve_metrics` requires an `Authorization: Bearer` header (cookie not read), then `require_prometheus_auth`, then `ctx.is_admin`; the static scrape token compare is constant time and an empty configured token never matches. |
+
+### Tests run (all PASS)
+
+* Plain, full: `cargo test --workspace` 1989 passed at the dev's tip (floor matched); after my tests 1999 passed, 0 failed, 1417 ignored,
+  `backend-tests.sh plain` OK with `FLOOR_SLACK=0`, snapshots unchanged.
+* The 33 tests the dev's table cites (plain and DB tier, one `--include-ignored` run, 95 tests incl. every test of `ws_origin_tests`,
+  `auth_admin_sync_tests`, `auth_audience_tests` matched by module): **all ok.** By finding: B `a_frame_for_another_servers_command_or_session_is_counted_and_never_delivered`,
+  `tunnel_terminal_drops_data_for_another_session_or_from_another_agent`, `a_frame_an_agent_names_for_another_agents_session_never_reaches_that_agents_browser`,
+  `every_waiter_of_the_ended_stream_fails_and_those_of_other_servers_stay`; D `the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard`,
+  `the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides`, `a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line`,
+  `a_token_in_the_query_string_is_no_credential_for_the_layer_either`, `routes_a_configured_base_gates_all_four_upgrade_routes`;
+  E `the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session`, `db_the_recheck_decides_every_case_of_the_table_with_the_grants_table`,
+  `db_a_blackhole_cannot_hold_a_removed_admins_tunnel_past_the_first_tick_that_can_ask`, `db_a_withdrawn_platform_flag_ends_the_sessions_it_alone_held_and_keeps_the_ones_the_cluster_holds`,
+  `tunnel_watchdog_ends_the_session_of_a_grant_holder_when_the_grant_is_deleted`; H the `auth_admin_sync_tests` and `auth_audience_tests` modules,
+  `verifier_stops_trusting_a_withdrawn_key_once_the_cache_lifetime_is_over`; J `role_gates_follow_the_ladder_on_the_database_with_the_grants_table`,
+  `a_grant_holder_mints_otps_unless_a_member_row_says_otherwise`, `a_grant_holder_of_a_deleted_owners_cluster_is_refused_like_an_outsider_over_http`;
+  K `every_accepted_address_is_one_the_sender_builds_a_message_for`, `a_nul_name_leaves_no_row_and_odd_names_round_trip_on_create_and_put`;
+  L `metrics_is_for_a_platform_admin_and_head_is_gated_the_same`, `metrics_ignores_the_cookie_and_takes_the_bearer_header`,
+  `child_metrics_with_the_static_scrape_token`, `child_metrics_with_an_empty_static_scrape_token`, `metrics_on_the_database_tier_is_for_the_platform_admin_row_only`;
+  A (pins of the open rows) `transport_security`, `handshake_identity_matrix`, `a_captured_hello_is_refused_after_the_first_connection_ended`,
+  `a_replay_made_on_another_replica_is_refused_through_redis`, `a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_proof`,
+  `a_legacy_server_id_alone_takes_over_the_commands`; G/I `rate_limit_allows_one_request_per_window_per_route_and_ip`,
+  `rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_fails_closed_without_an_address`, `behind_an_untrusted_proxy_the_cookie_routes_are_not_limited`,
+  `the_password_routes_keep_their_limit_behind_a_shared_proxy`, `the_registered_keycloak_user_has_an_unverified_email` (the snapshot `register_is_disabled_by_default`
+  is a case of `http_characterization_tests`, run in the plain tier).
+* Result for the table's "Pinned by" column: **no cited test is missing and none asserts less than claimed.** F was the only FIXED row with no pin; it has one now.
+
+### New tests (`src/security_review_qa22_tests.rs`, 10, all plain tier; floor plain 1989 -> 1999)
+
+| test | pins | planted failure (production mutated in the container copy only, test failed) |
+|---|---|---|
+| `every_streaming_route_is_watched_ignores_the_query_token_and_checks_the_origin` | D, E: for each of the six streaming handlers of the route inventory: session watchdog present, credential read, no `.token`/raw-query read except the ignored argument, Origin check BEFORE the credential for the four upgrades; no other routed handler holds a streaming marker | `ws_vnc` without the watchdog; `ws_terminal` without the Origin check; `stream_live_telemetry` reading `query.token`: each fails |
+| `the_streaming_constructs_of_the_router_are_exactly_the_audited_ones` | counts of upgrade handlers, `on_upgrade`, `Sse::new`, streamed bodies, query structs with a token | the live-telemetry plant above also fails it |
+| `the_audit_sees_a_handler_without_a_watchdog_an_origin_check_or_with_a_query_token` | the scanner itself, on synthetic bad handlers (watchdog only in a comment, Origin late, query token, raw query) | (permanent planted bad inputs) |
+| `the_streaming_token_reader_takes_the_header_or_the_cookie_and_never_the_query` | D: `extract_streaming_token` | `extract_bearer_token(headers).or(query_token)` fails |
+| `a_genuine_admin_token_is_admin_the_control_of_the_forgeries` | H control: the forging helpers are not what makes forgeries fail | n/a |
+| `alg_none_in_every_spelling_is_not_an_administrator` | H: 7 spellings x (empty, genuine signature) | (rejected before the key lookup: `decode_header`) |
+| `a_header_whose_algorithm_was_swapped_is_not_an_administrator` | H: 13 algorithms | `Err(_) => Admin` in `verify_admin_role` fails it |
+| `a_payload_swapped_under_a_valid_signature_or_a_damaged_signature_is_not_an_administrator` | H: swapped payload, stripped/cut/flipped/doubled/non-base64 signature, 2 and 4 segments | same plant fails it |
+| `a_hostile_kid_is_not_an_administrator_and_does_not_break_the_verifier` | H: 10 `kid` values (path, empty, 100 kB, NUL, case, trailing blank, number, null, array, object) | n/a |
+| `a_refused_identity_provider_answer_is_logged_by_status_and_never_by_body` | F: admin token, userinfo and token exchange answer 500 with a canary body: status logged, body and the posted password never | logging the body at each of the three sites: three plants, each fails it |
+
+### Corrections to the table
+
+1. **E: not plain "FIXED"; FIXED with a MEDIUM residual.** A terminal, VNC or docker-exec session (root-level control of a host) is
+   tied to nothing the user can revoke: it survives logout, the 5-minute token expiry and any identity-provider-only change (disable,
+   role removal) for as long as the browser tab is open, and for platform admins the stored flag is only rewritten by their own next
+   request. In a database outage an administrator's tunnel is exempt from the unanswered-tick limit (by design). The dev records all of
+   this in the code and the notes; the disposition should say "FIXED for revocations in OUR database (<= 60 s); residual MEDIUM for
+   logout, token expiry and IdP-only revocation: OWNER decision", not bare FIXED.
+2. **I and New observation 2 are one finding rated twice (MEDIUM and HIGH).** Rate them together: **HIGH if the live realm equals
+   `stack/vezha-realm.json`** (`registrationAllowed: true`, `sslRequired: none`, public client `vezha-api` with `redirectUris: ["*"]`,
+   `directAccessGrantsEnabled`, no `verifyEmail`, no brute-force protection; I read the file: all confirmed), MEDIUM otherwise. Two
+   facts the table leaves open: (a) a self-registered user's `app_users.license_level = 'Total'` is NOT an entitlement: the licence of
+   a server comes from `licenses` assignments (`licence_resolver`), so their servers stay unlicensed (ingest `Ignore`); the account
+   still gets a tenant, may create clusters and OTPs and set up e-mail notification channels (an outbound-mail lever, bounded by the
+   per-domain budget of VEZHA-235); (b) account takeover by e-mail mapping needs an `app_users` row whose e-mail has NO Keycloak
+   account (Keycloak refuses a duplicate e-mail, `duplicateEmailsAllowed: false`): an orphan row (Keycloak user deleted, legacy `users`
+   import, seed) is the precondition, so it is narrower than the open registration itself. `ensure_oidc_user_db` does not look at
+   `email_verified` (only the invitation acceptance does: grep confirmed).
+3. **A: confirmed unchanged by the run-5 identity work.** `verify_hello_identity` returns `HelloIdentity::Legacy` for a row with no
+   `identity_secret` and `last_seen_at` set (`grpc_modes.rs` 7148-7153): admitted on the UUID alone, no proof looked at; the pin
+   `a_legacy_server_id_alone_takes_over_the_commands` passes (it pins the hole). The only writer of `identity_secret` is MintCert
+   (`:4482`), so a legacy row stays legacy until its agent re-enrols with a reconnect OTP. Severity HIGH conditional on the owner's
+   production count (agree). It needs the UUID, which is random v4 but shown in URLs, audit rows and error toasts, the review's own
+   premise.
+4. **B/New 4: the deployed NATS switch.** `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` is commented out in `stack/stack.yml:179-181` and
+   `stack.env:93`, so the consumer relays owner-less `vezha.tunnel-out.*` subjects (legacy ones) in the deployed configuration. With
+   the unauthenticated NATS of New observation 4 that is the cross-agent path B closed at the agent stream, reopened for anything
+   that can publish on NATS: **MEDIUM (internal network)**, an owner item next to the signing key.
+5. **G / New 3: add the audit trail.** `TRUSTED_PROXY_COUNT` unset also makes `audit_log.ip` of every terminal-open, integrity and
+   acknowledgement row the proxy's address (`client_ip.rs` header: "the proxy in every audit row"): the forensic value of those rows
+   is lost in the committed stack (MEDIUM, same owner fix).
+6. **C, G, obs 1, 3, 5-10: confirmed** as written (stack.yml enrolment/ingress routers `h2c`, `DEPLOY.md:39` creates `traefik-net`
+   without `--opt encrypted`; `stack/stack.env` is tracked and holds non-empty `VEZHA_POSTGRES_PASSWORD`, `VEZHA_JWT_SECRET`,
+   `VEZHA_S3_SECRET_KEY`, `VEZHA_KEYCLOAK_SERVICE_CLIENT_SECRET`, `VEZHA_SMTP_PASS` and a 46-character `VEZHA_TELEGRAM_BOT_TOKEN`
+   (values not reproduced); `ALLOW_SELF_SERVE_REGISTRATION`, `OIDC_AUDIENCE`, `PROMETHEUS_BEARER_TOKEN`, `PUBLIC_BASE_URL`,
+   `TRUSTED_PROXY_COUNT` are absent from the committed `stack.yml`).
+
+### New observations (QA)
+
+| # | Sev | Observation |
+|---|---|---|
+| QA-1 | MEDIUM | see Correction 4 (owner-less tunnel-out subjects accepted in the committed stack). |
+| QA-2 | LOW | The committed clippy baseline (`ci/baselines/clippy-backend.txt`: 171 in 26 groups) is stale: the tree has 147 in 23 (8 groups improved). The gate tolerates "fewer", so 24 warnings of headroom exist before it fires. Refresh in the integrator's commit (not done here: instructed not to touch the baselines beyond the test floor). |
+| QA-3 | LOW | `Authorization: bearer <t>` (lower-case scheme, RFC 9110 says case-insensitive) is not read: 401, fail closed, only a client-compatibility note. |
+| QA-4 | LOW (latent) | The two SSE streams have no Origin check; safe today because the router has no CORS layer (a cross-origin page cannot read the response). Adding a credentialed CORS layer would open them: the new inventory test does not cover this; mention it where a CORS change is reviewed. |
+| QA-5 | LOW | `serve_agent_download` is unauthenticated and streams a ~190 MB file per request (chunked, bounded memory, VEZHA-225): a bandwidth lever for anyone; no per-address limit in the application (Traefik may add one). |
+
+### Gates (only for what I added)
+
+| gate | result |
+|---|---|
+| `cargo fmt --check` (backend workspace) | OK |
+| clippy gate backend | **147 in 23 groups, identical to before my change; "nothing new relative to the baseline"** (baseline file says 171 / 26, see QA-2) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **1999 passed**, 0 failed, 1417 ignored, floor 1999 (`ci/baselines/test-floor.txt` plain 1989 -> 1999), snapshots unchanged |
+| db tier / agent | unchanged: db floor 1417 (the 1417 ignored of the plain run), agent 199 (no agent file touched); the db tests cited above were run individually, the whole db tier was not repeated |
+
+### Not verified
+
+Live deployment state (realm, Traefik, environment, secrets, counts of NULL-secret servers) as in the dev's list; nothing here ran against
+production. The whole DB tier was not re-run (only the tests the table cites).
