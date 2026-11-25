@@ -53,7 +53,9 @@ impl HostGuard {
             reg_set_dword("fDenyTSConnections", 0)
                 .map_err(|e| format!("Could not enable Remote Desktop: {e}"))?;
             st.1 = true;
-            tracing::info!("RDP bridge: enabled Remote Desktop on the host (will restore afterwards)");
+            tracing::info!(
+                "RDP bridge: enabled Remote Desktop on the host (will restore afterwards)"
+            );
         }
         st.0 += 1;
         drop(st);
@@ -91,7 +93,9 @@ impl Drop for HostGuard {
             st.1 = false;
             match reg_set_dword("fDenyTSConnections", 1) {
                 Ok(()) => tracing::info!("RDP bridge: restored Remote Desktop to disabled"),
-                Err(e) => tracing::warn!("RDP bridge: could not restore Remote Desktop setting: {e}"),
+                Err(e) => {
+                    tracing::warn!("RDP bridge: could not restore Remote Desktop setting: {e}")
+                }
             }
         }
     }
@@ -119,14 +123,27 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
 /// `reg query KEY /v NAME` → the REG_DWORD value, if present.
 fn read_dword(key: &str, name: &str) -> Option<u32> {
     let text = run("reg", &["query", key, "/v", name]).ok()?;
-    let token = text.split_whitespace().skip_while(|t| *t != "REG_DWORD").nth(1)?;
+    let token = text
+        .split_whitespace()
+        .skip_while(|t| *t != "REG_DWORD")
+        .nth(1)?;
     u32::from_str_radix(token.trim_start_matches("0x"), 16).ok()
 }
 
 fn reg_set_dword(name: &str, value: u32) -> Result<(), String> {
     run(
         "reg",
-        &["add", TS_KEY, "/v", name, "/t", "REG_DWORD", "/d", &value.to_string(), "/f"],
+        &[
+            "add",
+            TS_KEY,
+            "/v",
+            name,
+            "/t",
+            "REG_DWORD",
+            "/d",
+            &value.to_string(),
+            "/f",
+        ],
     )
     .map(|_| ())
 }

@@ -91,7 +91,13 @@ pub fn parse_login(data: &[u8]) -> Option<Login> {
         .map(str::to_owned);
     let dim = |k: &str, default: u64| v.get(k).and_then(|x| x.as_u64()).unwrap_or(default);
     let (width, height) = clamp_size(dim("width", 1280), dim("height", 720));
-    Some(Login { username, password, domain, width, height })
+    Some(Login {
+        username,
+        password,
+        domain,
+        width,
+        height,
+    })
 }
 
 fn clamp_size(w: u64, h: u64) -> (u16, u16) {
@@ -258,8 +264,9 @@ impl RdpeaiCaptureHandler for MicIn {
             st.sink = None;
             st.pending.clear();
         }
-        self.out
-            .try_send(Out::status_bytes(serde_json::json!({ "type": "mic_close" })));
+        self.out.try_send(Out::status_bytes(
+            serde_json::json!({ "type": "mic_close" }),
+        ));
     }
 }
 
@@ -291,9 +298,16 @@ fn build_config(login: &Login) -> Result<Config, String> {
         keyboard_functional_keys_count: 12,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
-        desktop_size: DesktopSize { width: login.width, height: login.height },
+        desktop_size: DesktopSize {
+            width: login.width,
+            height: login.height,
+        },
         desktop_scale_factor: 0,
-        bitmap: Some(BitmapConfig { color_depth: 32, lossy_compression: true, codecs }),
+        bitmap: Some(BitmapConfig {
+            color_depth: 32,
+            lossy_compression: true,
+            codecs,
+        }),
         client_build: 0,
         client_name: "vezha-agent".to_owned(),
         client_dir: String::new(),
@@ -343,7 +357,11 @@ async fn connect(
     let config = build_config(login)?;
 
     let mic_client = RdpeaiClient::new(
-        Box::new(MicIn { formats: pcm_formats(), state: mic, out: out.clone() }),
+        Box::new(MicIn {
+            formats: pcm_formats(),
+            state: mic,
+            out: out.clone(),
+        }),
         Box::new(move |_channel_id, messages| {
             let _ = cmd_tx.send(Cmd::Dvc(messages));
             Ok(())
@@ -404,6 +422,7 @@ async fn connect(
 // ---------------------------------------------------------------------------
 
 /// DOM `KeyboardEvent.code` → PS/2 set-1 scancode (what RDP carries).
+#[rustfmt::skip]
 fn scancode_for(code: &str) -> Option<Scancode> {
     let (ext, sc): (bool, u8) = match code {
         "Escape" => (false, 0x01),
@@ -526,7 +545,11 @@ impl InputState {
                 let key = v.get("key").and_then(|k| k.as_str()).unwrap_or("");
                 let down = ty == "keydown";
                 if let Some(sc) = scancode_for(code) {
-                    vec![if down { Operation::KeyPressed(sc) } else { Operation::KeyReleased(sc) }]
+                    vec![if down {
+                        Operation::KeyPressed(sc)
+                    } else {
+                        Operation::KeyReleased(sc)
+                    }]
                 } else if key.chars().count() == 1 {
                     let c = key.chars().next().unwrap_or(' ');
                     vec![if down {
@@ -601,15 +624,20 @@ pub async fn run(
     cancel: CancellationToken,
     mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
-    let out = Out { tx, sid: sid.clone() };
-    out.status(serde_json::json!({ "type": "rdp_connecting" })).await;
+    let out = Out {
+        tx,
+        sid: sid.clone(),
+    };
+    out.status(serde_json::json!({ "type": "rdp_connecting" }))
+        .await;
 
     // Make sure the host's RDP service is on (and put it back afterwards).
     let host = super::rdp_host::HostGuard::acquire().await;
     let port = match &host {
         Ok(g) => g.port(),
         Err(e) => {
-            out.status(serde_json::json!({ "type": "rdp_error", "message": e })).await;
+            out.status(serde_json::json!({ "type": "rdp_error", "message": e }))
+                .await;
             return;
         }
     };
@@ -634,14 +662,18 @@ pub async fn run(
         Ok(c) => c,
         Err(message) => {
             tracing::warn!("RDP bridge {}: {}", sid, message);
-            out.status(serde_json::json!({ "type": "rdp_error", "message": message })).await;
+            out.status(serde_json::json!({ "type": "rdp_error", "message": message }))
+                .await;
             return;
         }
     };
 
     let (mut reader, mut writer) = split_tokio_framed(framed);
-    let mut image =
-        DecodedImage::new(PixelFormat::RgbA32, result.desktop_size.width, result.desktop_size.height);
+    let mut image = DecodedImage::new(
+        PixelFormat::RgbA32,
+        result.desktop_size.width,
+        result.desktop_size.height,
+    );
     let activation_factory = result.activation_factory;
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -661,7 +693,12 @@ pub async fn run(
         "height": image.height(),
     }))
     .await;
-    tracing::info!("RDP bridge {} connected ({}x{})", sid, image.width(), image.height());
+    tracing::info!(
+        "RDP bridge {} connected ({}x{})",
+        sid,
+        image.width(),
+        image.height()
+    );
 
     let mut input = InputState {
         db: Database::new(),
@@ -763,11 +800,18 @@ pub async fn run(
                     let mut act = activation_factory.create();
                     let mut buf = WriteBuf::new();
                     loop {
-                        let written = match single_sequence_step_read(&mut reader, &mut act, &mut buf).await {
+                        let written = match single_sequence_step_read(
+                            &mut reader,
+                            &mut act,
+                            &mut buf,
+                        )
+                        .await
+                        {
                             Ok(w) => w,
                             Err(_) => break 'session,
                         };
-                        if written.size().is_some() && writer.write_all(buf.filled()).await.is_err() {
+                        if written.size().is_some() && writer.write_all(buf.filled()).await.is_err()
+                        {
                             break 'session;
                         }
                         if let ConnectionActivationState::Finalized {
@@ -778,7 +822,11 @@ pub async fn run(
                             ..
                         } = act.connection_activation_state()
                         {
-                            image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+                            image = DecodedImage::new(
+                                PixelFormat::RgbA32,
+                                desktop_size.width,
+                                desktop_size.height,
+                            );
                             input.width = desktop_size.width;
                             input.height = desktop_size.height;
                             stage.set_fastpath_processor(
@@ -834,14 +882,24 @@ mod tests {
     #[test]
     fn maps_dom_codes_to_scancodes() {
         assert_eq!(scancode_for("KeyA"), Some(Scancode::from_u8(false, 0x1E)));
-        assert_eq!(scancode_for("ArrowLeft"), Some(Scancode::from_u8(true, 0x4B)));
-        assert_eq!(scancode_for("NumpadEnter"), Some(Scancode::from_u8(true, 0x1C)));
+        assert_eq!(
+            scancode_for("ArrowLeft"),
+            Some(Scancode::from_u8(true, 0x4B))
+        );
+        assert_eq!(
+            scancode_for("NumpadEnter"),
+            Some(Scancode::from_u8(true, 0x1C))
+        );
         assert_eq!(scancode_for("Nope"), None);
     }
 
     #[test]
     fn input_state_translates_viewer_events() {
-        let mut st = InputState { db: Database::new(), width: 100, height: 50 };
+        let mut st = InputState {
+            db: Database::new(),
+            width: 100,
+            height: 50,
+        };
         // coordinates are clamped to the desktop
         match st.handle(br#"{"type":"mousemove","x":5000,"y":-3}"#) {
             InputAction::Events(ev) => assert_eq!(ev.len(), 1),
