@@ -226,7 +226,15 @@ export async function signIn(user: TestUser): Promise<StorageState> {
     const page = await context.newPage();
     await page.goto('/auth/login');
     await page.locator('input[name="username"]').fill(user.username);
-    await page.locator('input[name="password"]').fill(user.password);
+    // NOT `.fill(password)`: the HTML report lists every Playwright action as a step whose title
+    // carries the value (`Fill "<password>"`), whatever browser ran it, and the report is uploaded.
+    // An `evaluate` step is titled without its arguments.
+    await page.locator('input[name="password"]').evaluate((el, value) => {
+      const input = el as HTMLInputElement;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, user.password);
     await page.locator('#kc-login').click();
     // back on the SPA origin, past /auth/callback
     await page.waitForURL(

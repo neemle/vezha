@@ -378,7 +378,9 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     // the desktop the server gave
     const target = page.locator('canvas.vnc-canvas');
     const box = (await target.boundingBox())!;
-    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    // relative to the element and taken at click time (after Playwright's stability wait), not
+    // an absolute position that a layout change between the two calls would move
+    await target.click({ position: { x: box.width / 2, y: box.height / 2 } });
     await expect.poll(() => winLog('mousedown').length).toBe(1);
     const down = winLog('mousedown')[0];
     expect(Math.abs((down.x as number) - want.width / 2)).toBeLessThanOrEqual(3);

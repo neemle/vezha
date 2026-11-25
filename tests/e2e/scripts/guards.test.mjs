@@ -38,6 +38,17 @@ test('no admin password literal in the sources, no fallback for the admin pair',
   assert.match(stack, /VEZHA_E2E_KC_ADMIN and VEZHA_E2E_KC_ADMIN_PASSWORD must be set/);
 });
 
+test('no Playwright action is given a password as its text (the report titles a step with the value)', () => {
+  for (const f of files(root)) {
+    if (!/\.(ts|mjs)$/.test(f) || f === fileURLToPath(import.meta.url)) continue;
+    const text = readFileSync(f, 'utf8');
+    assert.ok(
+      !/\.(fill|pressSequentially|type)\(\s*\w+\.password/i.test(text),
+      `${relative(root, f)} passes a test user's password to fill/type: it would be a step title in the HTML report`,
+    );
+  }
+});
+
 test('the test users get a random password of at least 16 bytes', () => {
   const m = /password = `Pw-\$\{randomBytes\((\d+)\)/.exec(read('fixtures/stack.ts'));
   assert.ok(m, 'stack.ts: the password is not built from randomBytes');

@@ -370,6 +370,9 @@ pub fn desktop_jpeg(width: u16, height: u16, scene: u8, seq: u16) -> Vec<u8> {
     })
 }
 
+/// The largest desktop of the `capped` scenario (a host whose display driver limits the size).
+pub const CAPPED_SIZE: (u16, u16) = (1280, 720);
+
 /// Size of a legacy frame (what an old agent's capture loop sent, a fixed desktop size here).
 pub const LEGACY_SIZE: (u16, u16) = (1024, 768);
 
@@ -412,6 +415,8 @@ pub struct SimSession {
     clock: Duration,
     last_sent: Option<Duration>,
     mic: Option<Mic>,
+    /// The largest desktop this host gives (the `capped` scenario), for the login and every resize.
+    cap: Option<(u16, u16)>,
 }
 
 impl SimSession {
@@ -428,6 +433,7 @@ impl SimSession {
             clock: Duration::ZERO,
             last_sent: None,
             mic: None,
+            cap: None,
         }
     }
 
@@ -585,7 +591,7 @@ impl SimSession {
         let (w, h) = (login.width, login.height);
         let (w, h) = if login.username == "capped" {
             // a host whose display driver caps the desktop at 1280x720
-            (w.min(1280), h.min(720))
+            (w.min(CAPPED_SIZE.0), h.min(CAPPED_SIZE.1))
         } else {
             (w, h)
         };
@@ -602,6 +608,7 @@ impl SimSession {
         };
         let raw: Value = serde_json::from_slice(data).unwrap_or(Value::Null);
         let (sw, sh) = Self::server_size(&login);
+        self.cap = (login.username == "capped").then_some(CAPPED_SIZE);
         let record = json!({
             "kind": "rdp_login",
             "username": login.username,
@@ -683,6 +690,9 @@ impl SimSession {
             return (vec![], record);
         }
         let (cw, ch) = clamp_size(w, h);
+        let (cw, ch) = self
+            .cap
+            .map_or((cw, ch), |(mw, mh)| (cw.min(mw), ch.min(mh)));
         let (aw, ah) = adjust_display_size(u32::from(cw), u32::from(ch));
         // the server re-creates the desktop (and a frame follows) only when the size is another
         // one: the same size asked for again changes nothing
@@ -1750,6 +1760,23 @@ mod tests {
         s.on_input(&login_json("capped", "x", 1920, 1080));
         let (a, _) = s.on_input(br#"{"type":"resize","width":1280,"height":720}"#);
         assert!(a.is_empty(), "already 1280x720");
+        // the cap holds for every resize, not just the login: a bigger window changes nothing...
+        let (a, r) = s.on_input(br#"{"type":"resize","width":1600,"height":900}"#);
+        assert!(a.is_empty(), "the host still gives 1280x720");
+        assert_eq!(
+            (r["width"].as_u64(), r["height"].as_u64()),
+            (Some(1280), Some(720))
+        );
+        // ...a smaller one is honoured, and growing back stops at the cap again
+        let (a, _) = s.on_input(br#"{"type":"resize","width":1000,"height":600}"#);
+        assert_eq!(frame_dims_of(&a), vec![(1000, 600)]);
+        let (a, _) = s.on_input(br#"{"type":"resize","width":1900,"height":1000}"#);
+        assert_eq!(frame_dims_of(&a), vec![(1280, 720)]);
+        // an ordinary host has no cap
+        let mut s = SimSession::new(false);
+        s.on_input(&login_json("alice", "x", 1920, 1080));
+        let (a, _) = s.on_input(br#"{"type":"resize","width":1600,"height":900}"#);
+        assert_eq!(frame_dims_of(&a), vec![(1600, 900)]);
     }
 
     #[test]
