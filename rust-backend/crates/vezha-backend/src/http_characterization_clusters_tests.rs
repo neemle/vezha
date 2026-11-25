@@ -2003,6 +2003,8 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
     // the whole file: `grpc_modes.rs` has `#[cfg(test)]` items before its production log sites, and
     // each site is found by its message, the first occurrence of which is the production one
     let grpc = GRPC_MODES_SOURCE;
+    // the connection task of every database connection lives in `pg_pool.rs` since VEZHA-33 S1
+    let pool = include_str!("pg_pool.rs");
     let sites: [(&str, &str); 8] = [
         (main, "\"db error looking up server\""),
         (main, "\"cluster membership lookup failed\""),
@@ -2010,7 +2012,7 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
             main,
             "\"account status lookup failed; refusing the request\"",
         ),
-        (main, "\"postgres connection task ended with error\""),
+        (pool, "\"postgres connection task ended with error\""),
         (grpc, "\"persist identity secret\""),
         (grpc, "\"grpc database operation failed\""),
         (grpc, "\"ensure_ca_credentials failed\""),
