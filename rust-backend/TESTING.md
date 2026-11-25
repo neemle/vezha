@@ -18218,3 +18218,66 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-184
+
+CI follow-ups from the VEZHA-50 TL review (CI tooling only: `ci/`, `scripts/ci/`, `.github/`; no product code, no
+`stack/`). Branch `run8-ci184` from `ebfd9738`. The policy and the reasoning are in `ci/README.md` ("Baseline
+governance", "cargo-audit cache and when the audit runs", "Path filter and the `Dockerfile.tests` decision", "The
+database tier").
+
+### What was done
+
+| Item | Result |
+|---|---|
+| F1 + F2 baseline governance | `scripts/ci/baseline-guard.sh` + `scripts/ci/baseline_guard.py` (a new file beside `baseline.py`, which is untouched): diffs `ci/baselines/*` against the merge base of `BASE_REF` (default `origin/main`) and fails on a per-(lint, crate) total that rises, a new advisory, a new `TODO(owner)`, a removed banned crate, a lowered or removed test floor, a deleted or unknown file; a refresh that only moves warnings between files of a crate passes; `BASELINE_ACCEPTED=true` (exact value) is the override. No slack: `clippy-gate.sh` and `fmt-gate.sh agent` also fail when a group is better than the baseline (`baseline_guard.py no-slack`; `BASELINE_NO_SLACK=0` for local runs). The `(lint, file)` key is kept. |
+| F3 | `.github/CODEOWNERS` (`/ci/`, `/scripts/ci/`, `/.github/`, owner `@OWNER-PLACEHOLDER`, documented as a placeholder; required code-owner review needs a paid plan on a private repository) and the `baseline-guard` job of `ci.yml` (pull requests only, `fetch-depth: 0`, the label `baseline-accepted` through `env:`, nothing interpolated into `run:`). |
+| F7 | `actions/cache` (the pin `release.yml` already uses) on `~/.cargo/bin/cargo-audit`, key `cargo-audit-<os>-<arch>-<version read from audit-gate.sh>`; gate and baselines untouched. Audit-on-lockfile-change / nightly was NOT implemented: it does not keep the gate semantics (the README gives the three reasons); decision documented. |
+| F9 | `start-postgres.sh`: 3 tries (`PG_TRIES`, `PG_RETRY_SLEEP`) around the pull (only when the image is not local) and the `docker run`; optional `PG_PORT=auto` (`127.0.0.1::5432` + `docker port`). Default behaviour and the `docker run` arguments are unchanged (pinned by a test). Mirroring the image to ghcr stays an owner step. |
+| F10 / F11 | `scripts/ci/check-rust-version.sh` (major.minor of `ci/RUST_VERSION` against every `FROM rust:` tag of `Dockerfile.production`, `docker/Dockerfile.agent-linux`, `Dockerfile.tests`, `ARG` resolved), called from `check-ci-guards.sh`. Today's tree agrees (all 1.100, 5 tags): no version was changed. |
+| F12 + cost | Decision recorded in `ci/README.md`: a nightly `docker build -f Dockerfile.tests` on `main` (not implemented: needs a `schedule:` workflow). Path filter: job `changes` + `scripts/ci/changed-paths.sh` (fails open); `build-agent-macos` and `build-agent-windows` `need` it and run only on `agent=true` pull requests. They were already pull-request-only, so a push to `main` skips them exactly as before (proven by `test-ci-paths.sh`); nothing runs that did not run before. |
+| Dependabot | `.github/dependabot.yml` for `github-actions` (weekly, grouped) ALREADY existed (VEZHA-245): left untouched, pins untouched. |
+| F4 | NOT in this slice (see below). |
+
+### What was tested (in the `vezha165-live:1` image unless noted; nothing ran on GitHub)
+
+Every new script has a self-test with planted failures that go red for the reason they name:
+
+| Script | Self-test | Cases (planted red) |
+|---|---|---|
+| `baseline-guard.sh`, `baseline_guard.py`, the no-slack check of `clippy-gate.sh` / `fmt-gate.sh` (fake `cargo`), CODEOWNERS, the job text of `ci.yml` | `scripts/ci/test-baseline-guard.sh` | 50 (30) |
+| `check-rust-version.sh` and its call in `check-ci-guards.sh` | `scripts/ci/test-check-rust-version.sh` | 14 (10) |
+| `start-postgres.sh` | `scripts/ci/test-start-postgres.sh` (fake `docker`; `START_POSTGRES_REAL=1` adds real containers `r8ci184-*` on the host Docker: two `PG_PORT=auto` containers at once on different ports, the Postgres handshake through `wait-for-tcp.sh --postgres`, an explicit port, a real run behind a docker that fails its first `run`) | 24 (6) fake; 34 (6) with the real part |
+| `changed-paths.sh`, the `if:` / `needs:` of the agent builds, the audit cache key | `scripts/ci/test-ci-paths.sh` | 42 (11) |
+
+Planted failures: a clippy lint total +1; a new lint in a crate; a move into another crate; a "move" that carries one extra warning; an
+agent fmt line +1; a new advisory (agent baseline, and the empty backend baseline); a `TODO(owner)`; a lowered and a removed floor; a
+removed banned crate; a deleted baseline; an unknown baseline file; `BASELINE_ACCEPTED` = `false`, `True`, `1`, `yes`, empty; an unknown and an
+unrelated `BASE_REF` (exit 2); a malformed line with the label (exit 2); a stale baseline after a fix (no slack: clippy and fmt);
+`rust:1.93` in `Dockerfile.tests`; a drifted and a deleted `ARG`; a removed `FROM rust`; a missing Dockerfile; a bumped `ci/RUST_VERSION`; `||`
+instead of `&&` in the build condition; a removed `if:`; `changes` missing from `needs:`; a `docker run` and a pull that fail 3 times;
+`PG_TRIES=0`; an unreadable `docker port`; a renamed and a quoted `CARGO_AUDIT_VERSION`; a fixed cache key.
+
+Gates run: `bash -n` on every `scripts/ci/*.sh` (clean); `check-ci-guards.sh` (OK, now including the Rust-tag check),
+`check-toolchain-pin.sh` (OK), `test-toolchain-pin.sh` (all cases, its copy of the tree runs the new check), `test-verify-action-pins.sh` (OK),
+`verify-action-pins.sh --parse` (14 pins, unchanged). `ci.yml` and `dependabot.yml` parse with PyYAML (an `alpine` container
+with `py3-yaml`; the image has no PyYAML); `actionlint` was not available, so the workflow was not linted by it.
+
+### What only GitHub can verify
+
+`fetch-depth: 0` giving `origin/<base>` and a merge base on the merge ref; the label list the event carries (add the label, then
+push or reopen; a re-run keeps the old list); a skipped `changes` job skipping both agent builds without blocking a required
+check; the cargo-audit cache hit and the restore after a runner image change; `docker port` and `PG_PORT=auto` on the runner's Docker;
+that GitHub reports `@OWNER-PLACEHOLDER` as an unknown owner until it is replaced and that a code-owner review can be made required
+(branch protection; a paid plan on a private repository); `baseline-guard` and `lint-rust` as required status checks.
+
+### Open points for the owner
+
+- **F4 deferred (owner-sequenced):** format `agent/` in ONE dedicated mechanical `cargo fmt` commit, then switch
+  `fmt-gate.sh agent` to strict and delete `ci/baselines/fmt-agent.txt`. It conflicts with every open agent branch
+  (`run8-agent`, `run8-r1`), so it goes after those merge, with the commit listed in `.git-blame-ignore-revs`.
+- Replace `@OWNER-PLACEHOLDER` in `.github/CODEOWNERS`; enable "Require review from Code Owners" and make `baseline-guard` a
+  required check.
+- Merge notes: the `ci.yml` hunks are small and separate (two `if:`/`needs:` pairs, the audit cache steps before the gate step, the two
+  new jobs before `audit-node`, one self-test step in `lint-rust`); `baseline.py` and the audit gate logic are untouched (`run8-audit`).
+  The no-slack check is on by default: whoever merges a clean-up second re-runs `--refresh`.

@@ -375,6 +375,14 @@ else
   fi
 fi
 
+# 5. the Rust image tags of Dockerfile.production, docker/Dockerfile.agent-linux and Dockerfile.tests
+# are major.minor-equal to ci/RUST_VERSION (VEZHA-184, F10/F11; scripts/ci/check-rust-version.sh).
+if [ ! -f scripts/ci/check-rust-version.sh ]; then
+  report "scripts/ci/check-rust-version.sh is missing (the Dockerfile Rust tags were not compared with ci/RUST_VERSION)"
+elif ! bash scripts/ci/check-rust-version.sh; then
+  report "check-rust-version.sh failed (listed above; the Dockerfile Rust tags must match ci/RUST_VERSION)"
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
