@@ -251,8 +251,13 @@ ad_run() { # ad_run NAME : prints "<checker rc> <scan rc>"
 }
 ad_fresh clean
 if [ "$(ad_run clean)" = "0 0" ]; then ok "the real agent Dockerfiles and build scripts pass the contract and the scan (FAIL rules)"; else bad "the real agent Dockerfiles: $(ad_run clean)"; fi
-if grep -qE '^docker/Dockerfile\.agent-(linux|macos|windows)$' "$tmp/real-list.txt" 2>/dev/null &&
-  [ "$(grep -cE '^docker/Dockerfile\.agent-(linux|macos|windows)$' "$tmp/real-list.txt")" = 3 ]; then ok "the real allow-list exports all three (so the contract above is what the public repository gets)"; else bad "the real allow-list does not export the three agent Dockerfiles"; fi
+if [ ! -s "$tmp/real-list.txt" ]; then
+  printf '  skip  no usable git checkout here: the allow-list selection of the Dockerfiles is not checked\n'
+elif [ "$(grep -cE '^docker/Dockerfile\.agent-(linux|macos|windows)$' "$tmp/real-list.txt")" = 3 ]; then
+  ok "the real allow-list exports all three (so the contract above is what the public repository gets)"
+else
+  bad "the real allow-list does not export the three agent Dockerfiles"
+fi
 # planted failures: each must turn red in the right place (checker rc, scan rc)
 ad_plant() { # ad_plant NAME EXPECTED "description" : EXPECTED is "<checker rc> <scan rc>"; the plant itself is done by the caller
   local got
