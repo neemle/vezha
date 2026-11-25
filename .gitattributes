@@ -18,3 +18,7 @@ ci/** text eol=lf
 Dockerfile text eol=lf
 Dockerfile.* text eol=lf
 *.Dockerfile text eol=lf
+
+# Operator SQL runbooks (VEZHA-195) are fed to psql on Linux hosts and in Linux containers: always LF
+# (a CR would print at the end of every \echo line).
+scripts/ops/** text eol=lf

@@ -34,9 +34,11 @@ nuget.config
 # Environment
 .env
 
-# Agent rule pointer files (local, not committed)
-AGENTS.md
-CLAUDE.md
+# The pointer files AGENTS.md and CLAUDE.md are COMMITTED (they carry the adoption pin, rulebook
+# 6.6): they are deliberately not ignored (VEZHA-28). A per-machine permission allow-list is not
+# shared configuration: it stays on the machine (the committed .claude/settings.json carries the
+# shared hook wiring).
+.claude/settings.local.json
 
 # agent-rules:begin
 # Built on the target machine from MCP-served contracts; never committed (rulebook 6 / 10005.1).
