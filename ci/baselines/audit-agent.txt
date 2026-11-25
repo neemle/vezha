@@ -1,11 +1,19 @@
 # cargo audit baseline of agent (VEZHA-50): advisories that are ACCEPTED under a waiver (rulebook 5.3.3). Every entry line
 # '<RUSTSEC id> <crate>' is preceded by its WAIVER RECORD as `# Field: value` comment lines, all required, one line each:
-# Waiver, Scope, Rationale, Risk, Controls, Expires (YYYY-MM-DD), Approval, Follow-up. Entry lines that follow each other with
-# no blank line share the record above them. scripts/ci/audit-gate.sh fails on a pair that is NOT listed here, on a listed pair
-# that cargo audit still reports and whose record is incomplete, and on a listed pair whose Expires date is today or in the
-# past (a waiver is expired AT its date, 5.3.3.1: renew it with a fresh approval, or fix the advisory). An entry that is no
-# longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh agent (a new entry gets a TODO
-# line that fails the gate until it is replaced by a record).
+# Waiver, Scope, Rationale, Risk, Controls, Expires (YYYY-MM-DD), Approval, Record, Follow-up. Entry lines that follow each
+# other with no blank line share the record above them. scripts/ci/audit-gate.sh fails on a pair that is NOT listed here, on a
+# listed pair that cargo audit still reports and whose record is incomplete, and on a listed pair whose Expires date is today
+# or in the past (a waiver is expired AT its date, 5.3.3.1: renew it with a fresh approval, or fix the advisory), more than 180
+# days away (UTC), whose Approval is a placeholder (pending, tbd, todo, x, n/a, none) or shorter than 20 characters or names
+# no source (a comment id or a message reference), or whose Record is not a tracker comment id (the UUID of the
+# `WAIVER-RECORD v1` comment on the work item that carries the waiver). An entry that is no longer reported can (and should)
+# be deleted. Refresh: scripts/ci/audit-gate.sh --refresh agent (a new entry gets a TODO line that fails the gate until it is
+# replaced by a record).
+# Scope-targets (machine-checked, scripts/ci/check-waiver-scope.sh, job audit-rust): one more line per record, the shipped
+# target triples where the crate is EXPECTED in `cargo tree --locked --features <f> --target <t> -i <crate>@<version>`
+# (comma list), or `none` for a crate that is in no shipped target; `; features=enigo` names the features of the shipped
+# builds. The check FAILS on a target the list omits (the reachability argument of the waiver does not cover it) and on a
+# listed target where the crate is gone (stale waiver).
 #
 # Baseline of 2026-11-25 (VEZHA-224 / VEZHA-191): agent/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database commit
 # b9b8a3c2 of 2026-11-25. History: the baseline of 2026-11-18 (VEZHA-52 phase 3) held four entries; chrono (RUSTSEC-2026-0543)
@@ -21,21 +29,25 @@
 
 # Waiver: W-VEZHA-191-ATOMIC-POLYFILL
 # Scope: RUSTSEC-2023-0089 [unmaintained] atomic-polyfill 1.0.3 in agent/Cargo.lock only; it is compiled for NO target the agent ships (cargo tree --features enigo --target <t> -i atomic-polyfill is empty for x86_64 and aarch64 linux gnu/musl, x86_64 windows msvc/gnu and x86_64/aarch64 macOS; it shows only with --target all).
+# Scope-targets: none; features=enigo
 # Rationale: it is the optional polyfill of heapless 0.7.17, used only on targets without native compare-and-swap atomics, which no shipped target is. Path (--target all): vezha-agent -> ironrdp-tokio 0.12 -> ironrdp-connector 0.12.0 -> sspi 0.23.0 (`scard` feature, hard-required by the connector) -> winscard 0.4.0 -> iso7816 0.1.4 -> heapless 0.7.17 -> atomic-polyfill. No semver-compatible fix: it is unmaintained (no patched version), and the heapless 0.9 that would drop it needs iso7816 0.2 which winscard 0.4.1 still does not use.
 # Risk: informational advisory (unmaintained), not compiled into any binary: none at run time; the residual risk is a supply-chain one in the lockfile only.
 # Controls: cargo tree evidence above is re-checked at every review; the audit gate still fails on any other new advisory; the entry disappears with the heapless waiver below (same chain).
 # Expires: 2027-02-23
-# Approval: owner delegated every decision to the orchestrator, 2026-11-25 (VEZHA-224 / VEZHA-191, run8-audit)
+# Approval: owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke
+# Record: c0ea7248-8101-476d-9655-59331e746a24
 # Follow-up: VEZHA-224 (kept open): drop this entry when an IronRDP / sspi release moves winscard and iso7816 off heapless 0.7; review by 2027-02-23.
 RUSTSEC-2023-0089 atomic-polyfill
 
 # Waiver: W-VEZHA-224-HEAPLESS
 # Scope: RUSTSEC-2026-0574 .. RUSTSEC-2026-0582 [unsound, all nine] heapless 0.7.17 in the WINDOWS agent only: the crate is in the dependency graph for x86_64-pc-windows-msvc and -gnu (cargo tree --features enigo --target <t> -i heapless) and for no Linux or macOS target ("nothing to print").
+# Scope-targets: x86_64-pc-windows-msvc, x86_64-pc-windows-gnu; features=enigo
 # Rationale: path vezha-agent -> ironrdp-tokio / ironrdp-async 0.12 -> ironrdp-connector 0.12.0 -> sspi 0.23.0 (`scard` feature, a non-optional dependency of the connector, so it cannot be switched off from agent/Cargo.toml) -> winscard 0.4.0 -> iso7816 0.1.4 -> heapless 0.7.17. The fix is heapless >= 0.9.4, but there is no compatible release: ironrdp-connector 0.12.0 is the newest and pins picky =7.0.0-rc.26; sspi 0.23.1 needs picky =7.0.0-rc.27 (cargo refuses); winscard 0.4.1 still requires iso7816 ^0.1 (heapless 0.7); iso7816 0.2.x is not accepted by winscard. A git or [patch] dependency was not taken (an unreviewed fork of the RDP stack is a larger risk than the advisories). The affected items are none that the chain uses: the advisories name FindMutView::pop (0574) and SortedLinkedList::zeroize (0578), Spsc::peek (0575), IndexMap::truncate / insert / retain / clear (0576, 0577, 0582), Deque::try_from / clear / make_contiguous (0579, 0577, 0581), the pools arc_pool / object_pool / box_pool / pool (0580), HistoryBuf::clear / write (0577) and vec::IntoIter::drop (0577). In the source of iso7816 0.1.4, the only crate of the chain that names heapless (grep heapless over iso7816, winscard, sspi, ironrdp-connector, ironrdp-async, ironrdp-tokio: winscard, sspi and the ironrdp crates have no match), the only type used is heapless::Vec<u8, N> (iso7816 `Data`, the command writer, TLV length buffers); Vec::push and friends are not in any advisory, vec::IntoIter::drop is reached only in iso7816's own #[cfg(test)] code (command.rs, the `.into_iter()` calls at lines 795-878 iterate slices, not a heapless Vec) and is panic-unsafe only for an element type whose Drop can panic, which u8 has not. The agent itself has no `heapless`, `iso7816`, `winscard` or `sspi` reference (grep over agent/src), and its RDP bridge (agent/src/vnc/rdp.rs) logs in with Credentials::UsernamePassword, so the smart-card (winscard) code is not selected at run time.
 # Risk: LOW. All nine are `unsound` (an API that can be misused from safe code), not exploitable vulnerabilities; none of the named functions is called by any code in the Windows build, so no memory-safety consequence for the agent; the advisories do not carry a CVSS vector and are not marked as vulnerabilities by RustSec.
 # Controls: the evidence above (cargo tree per target, grep of the affected items) is re-run at every review; no heapless item other than Vec is used in the chain, so a new iso7816 code path that starts using Deque, IndexMap, Spsc or a pool would only come with an upgrade of the lockfile, which re-runs this gate; the gate fails on any new advisory and on expiry of this waiver; agent/Cargo.lock is committed, so the dependency set cannot change without a diff.
 # Expires: 2027-02-23
-# Approval: owner delegated every decision to the orchestrator, 2026-11-25 (VEZHA-224, run8-audit)
+# Approval: owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke
+# Record: 10a89e12-e9a2-4622-8f4a-ebc939fec1b0
 # Follow-up: VEZHA-224 (kept open): remove these nine entries when ironrdp-connector / sspi publish a release that moves picky past 7.0.0-rc.26 and winscard / iso7816 to heapless >= 0.9.4; review by 2027-02-23.
 RUSTSEC-2026-0574 heapless
 RUSTSEC-2026-0575 heapless
@@ -49,30 +61,36 @@ RUSTSEC-2026-0582 heapless
 
 # Waiver: W-VEZHA-191-MEMMAP2
 # Scope: RUSTSEC-2026-0186 [unsound] memmap2 0.8.0, compiled into the LINUX agent (gnu and musl, x86_64 and aarch64) when it is built with `--features enigo`, as every release is; absent from the Windows and macOS builds (cargo tree --features enigo --target <t> -i memmap2: one hit for each of the four linux targets, none for windows msvc/gnu or macOS) and from a Linux build without the feature.
+# Scope-targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl; features=enigo
 # Rationale: path vezha-agent -> enigo 0.2.1 -> xkbcommon 0.7.0 -> memmap2 0.8.0 (enigo depends on xkbcommon unconditionally on cfg(all(unix, not(macos)))). The fix is memmap2 >= 0.9.11, which arrives with enigo 0.6 / xkbcommon 0.9; that bump compiles on Linux and Windows but was not adopted: enigo 0.6 rewrites the input-injection backends on Windows, macOS and Linux and nothing here can run them (kept on the local branch vezha52-p2-candidate-enigo06, commit 260dc91, for the owner). The unsound functions (Mmap::advise_range, unchecked_advise_range, flush_range, flush_async_range) are never called: xkbcommon 0.7.0 uses memmap2 once, `MmapOptions::new().len(size).map_copy_read_only(file)` in Keymap::new_from_fd (src/xkb/mod.rs, the Wayland keymap path), grep of xkbcommon 0.7.0 and enigo 0.2.1 for advise_range / flush_range / flush_async_range finds nothing, and the agent has no memmap2 reference.
 # Risk: LOW. `unsound` advisory about unchecked offsets in four functions that no code in the Linux agent calls, so there is no reachable memory-safety consequence; the one call that is made (map_copy_read_only of a compositor-provided keymap fd) is not affected.
 # Controls: the cargo tree and grep evidence is re-run at every review; the gate fails on any new advisory and on expiry; the enigo 0.6 candidate branch is the remediation path.
 # Expires: 2027-02-23
-# Approval: owner delegated every decision to the orchestrator, 2026-11-25 (VEZHA-191, run8-audit)
+# Approval: owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke
+# Record: 408de7d3-78b8-4168-b189-f676fc2604ce
 # Follow-up: VEZHA-191 (kept open): adopt enigo 0.6 when it can be exercised on all three platforms (the memmap2 >= 0.9.11 fix); review by 2027-02-23.
 RUSTSEC-2026-0186 memmap2
 
 # Waiver: W-VEZHA-191-PIN-UTILS
-# Scope: RUSTSEC-2026-0441 [unmaintained] pin-utils 0.1.1 in agent/Cargo.lock only; compiled for no target the agent ships (cargo tree --features enigo --target <t> -i pin-utils is empty for all seven targets listed above; it shows only with --target all).
+# Scope: RUSTSEC-2026-0441 [unmaintained] pin-utils 0.1.1 in agent/Cargo.lock only; compiled for no target the agent ships (cargo tree --features enigo --target <t> -i pin-utils is empty for all eight targets of scripts/ci/check-waiver-scope.sh; it shows only with --target all).
+# Scope-targets: none; features=enigo
 # Rationale: the only consumer is async-dnssd 0.5.1, a macOS / iOS-only dependency of sspi 0.23.0 (path --target all: vezha-agent -> ironrdp-tokio -> ironrdp-connector 0.12.0 -> sspi -> async-dnssd -> pin-utils), and the ironrdp stack is cfg(windows) in the agent, so async-dnssd and sspi are never built together on macOS. It has no patched version (unmaintained). portable-pty 0.8 was the other consumer and is gone since 0.9.
 # Risk: informational advisory (unmaintained macro crate), not compiled into any binary: none at run time.
 # Controls: the cargo tree evidence is re-checked at every review; the gate fails on any new advisory and on expiry.
 # Expires: 2027-02-23
-# Approval: owner delegated every decision to the orchestrator, 2026-11-25 (VEZHA-191, run8-audit)
+# Approval: owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke
+# Record: 3abc19d2-8336-4a55-876f-d88fb9abb3b1
 # Follow-up: VEZHA-191 (kept open): drop this entry when sspi drops async-dnssd or pin-utils; review by 2027-02-23.
 RUSTSEC-2026-0441 pin-utils
 
 # Waiver: W-VEZHA-191-RSA
 # Scope: RUSTSEC-2023-0071 [vulnerability: Marvin attack, timing side channel on RSA private-key operations] rsa 0.10.0-rc.18, compiled for WINDOWS only (cargo tree --features enigo --target <t> -i rsa: one hit for x86_64-pc-windows-msvc and -gnu, none for linux or macOS), used by the cfg(windows) RDP bridge (agent/src/vnc/rdp.rs).
-# Rationale: path vezha-agent -> ironrdp-connector 0.12.0 -> picky 7.0.0-rc.26 / sspi 0.23.0 / winscard 0.4.0 -> rsa. The fix is rsa >= 0.10.0, but ironrdp-connector 0.12.0 (the newest release) requires `picky = "=7.0.0-rc.26"` exactly and sspi 0.23.1 needs picky =7.0.0-rc.27, so cargo cannot move picky and the lockfile cannot move rsa; a git or patched dependency was not taken. Reachability: the attack needs an attacker who can time repeated RSA private-key operations (decryption / signing). The bridge connects only to the host's own Remote Desktop service on 127.0.0.1 (rdp.rs: `127.0.0.1:{port}`, TLS upgrade with server name 127.0.0.1) with Credentials::UsernamePassword (rdp.rs:281; NTLM / CredSSP over TLS), where the agent handles only the server's public key; the private-key operations in sspi 0.23.0 (grep: pku2u `private_key.sign`, kerberos smart-card `sign`, smartcard.rs `session.sign`) are in the PKU2U, Kerberos-PKINIT and smart-card paths, which a username/password login never selects; the peer is the loopback interface, so there is no remote timing oracle.
+# Scope-targets: x86_64-pc-windows-msvc, x86_64-pc-windows-gnu; features=enigo
+# Rationale: path vezha-agent -> ironrdp-connector 0.12.0 -> picky 7.0.0-rc.26 / sspi 0.23.0 / winscard 0.4.0 -> rsa. The fix is rsa >= 0.10.0, but ironrdp-connector 0.12.0 (the newest release) requires `picky = "=7.0.0-rc.26"` exactly and sspi 0.23.1 needs picky =7.0.0-rc.27, so cargo cannot move picky and the lockfile cannot move rsa; a git or patched dependency was not taken. Reachability: the attack needs an attacker who can time repeated RSA private-key operations (decryption / signing). The bridge connects only to the host's own Remote Desktop service on 127.0.0.1 (rdp.rs: `127.0.0.1:{port}`, TLS upgrade with server name 127.0.0.1) with Credentials::UsernamePassword (rdp.rs:281; NTLM / CredSSP over TLS), where the agent handles only the server's public key; the private-key operations in sspi 0.23.0 (grep: pku2u `private_key.sign`, kerberos smart-card `sign`, smartcard.rs `session.sign`) are in the PKU2U, Kerberos-PKINIT and smart-card paths. Negotiate CAN select PKU2U for an Azure-AD-joined account, but the RDP bridge connects only to 127.0.0.1 with a username and password, and on Windows the PKU2U private key comes from the certificate store and is used through CNG (NCrypt, pku2u/cert_utils/win_extraction.rs), not through the `rsa` crate, so this flow performs no `rsa` private-key operation; the peer is the loopback interface, so there is no remote timing oracle.
 # Risk: LOW for this use: the vulnerable operation is not performed, and the only possible observer is a local process of the host, which already holds more access than a timing side channel would give. RustSec rates the advisory itself medium (CVSS 3.1 AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N, 5.9) for general library use.
 # Controls: the bridge's target is the loopback address 127.0.0.1 and its credentials are UsernamePassword (code evidence above, re-checked at every review); the gate fails on any new advisory and on expiry.
 # Expires: 2027-02-23
-# Approval: owner delegated every decision to the orchestrator, 2026-11-25 (VEZHA-191, run8-audit)
+# Approval: owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke
+# Record: fca7aeba-0a0b-4ba7-be49-dc737adb8372
 # Follow-up: VEZHA-224 / VEZHA-191 (kept open): remove this entry when IronRDP publishes a release that moves picky past rc.26 (rsa >= 0.10.0); review by 2027-02-23.
 RUSTSEC-2023-0071 rsa

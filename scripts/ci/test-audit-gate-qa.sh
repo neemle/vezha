@@ -20,6 +20,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
+# The real clock (UTC); `near` is inside the 180-day horizon of the gate.
+unset WAIVER_TODAY WAIVER_TODAY_TEST_OK
+near=$(python3 -I -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).date() + d.timedelta(days=90))')
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1" >&2; failures=$((failures + 1)); }
 gap() { echo "GAP  $1"; }
@@ -60,10 +63,10 @@ report() {
   fi
 }
 
-# record EXPIRES [OMITTED-FIELD [EMPTY]]: all eight fields; the omitted one is left out, or (third argument) written empty
+# record EXPIRES [OMITTED-FIELD [EMPTY]]: all nine fields; the omitted one is left out, or (third argument) written empty
 record() {
   local f
-  for f in Waiver Scope Rationale Risk Controls Expires Approval Follow-up; do
+  for f in Waiver Scope Rationale Risk Controls Expires Approval Record Follow-up; do
     if [ "$f" = "${2:-}" ]; then
       [ -n "${3:-}" ] && echo "# $f:"
       continue
@@ -71,6 +74,8 @@ record() {
     case "$f" in
       Waiver) echo "# Waiver: W-QA-1" ;;
       Expires) echo "# Expires: $1" ;;
+      Approval) echo "# Approval: owner standing delegation, see the Record comment" ;;
+      Record) echo "# Record: 00000000-0000-4000-8000-000000000002" ;;
       *) echo "# $f: text of $f" ;;
     esac
   done
@@ -98,14 +103,14 @@ probe() {
 }
 
 # ---------------------------------------------------------------- every field is required, and non-empty (M06, M18, M19, M21)
-for f in Waiver Scope Rationale Risk Controls Expires Approval Follow-up; do
+for f in Waiver Scope Rationale Risk Controls Expires Approval Record Follow-up; do
   fresh
   report unsound 0.7.17 RUSTSEC-2026-0001:demo
-  { record 2099-01-01 "$f"; echo "RUSTSEC-2026-0001 demo"; } | setbase
+  { record "$near" "$f"; echo "RUSTSEC-2026-0001 demo"; } | setbase
   gate 1 "record without $f fails" "missing: .*$f"
   fresh
   report unsound 0.7.17 RUSTSEC-2026-0001:demo
-  { record 2099-01-01 "$f" empty; echo "RUSTSEC-2026-0001 demo"; } | setbase
+  { record "$near" "$f" empty; echo "RUSTSEC-2026-0001 demo"; } | setbase
   gate 1 "empty $f value fails" "(missing: .*$f|not a YYYY-MM-DD)"
 done
 
@@ -115,7 +120,7 @@ report vulnerability 0.10.0-rc.18 RUSTSEC-2023-0071:rsa
 gate 1 "a reported vulnerability that is not in the baseline fails" "RUSTSEC-2023-0071"
 fresh
 report vulnerability 0.10.0-rc.18 RUSTSEC-2023-0071:rsa
-{ record 2099-01-01; echo "RUSTSEC-2023-0071 rsa"; } | setbase
+{ record "$near"; echo "RUSTSEC-2023-0071 rsa"; } | setbase
 gate 0 "a reported vulnerability with a valid record passes" "valid waiver record"
 fresh
 report vulnerability 0.10.0-rc.18 RUSTSEC-2023-0071:rsa
@@ -125,17 +130,17 @@ gate 1 "a reported vulnerability with an expired record fails" "EXPIRED on 2020-
 # ---------------------------------------------------------------- record boundaries (M14)
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo RUSTSEC-2026-0002:demo
-{ record 2099-01-01; echo "RUSTSEC-2026-0001 demo"; record 2020-01-01; echo "RUSTSEC-2026-0002 demo"; } | setbase
+{ record "$near"; echo "RUSTSEC-2026-0001 demo"; record 2020-01-01; echo "RUSTSEC-2026-0002 demo"; } | setbase
 gate 1 "a new record directly after an entry (no blank line) replaces the one above: expired second record fails" "RUSTSEC-2026-0002 +demo +waiver W-QA-1 EXPIRED"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo RUSTSEC-2026-0002:demo
-{ record 2099-01-01; echo "RUSTSEC-2026-0001 demo"; echo "# note without a record"; echo "RUSTSEC-2026-0002 demo"; } | setbase
+{ record "$near"; echo "RUSTSEC-2026-0001 demo"; echo "# note without a record"; echo "RUSTSEC-2026-0002 demo"; } | setbase
 gate 1 "an entry after a bare comment (no blank line) does not inherit the record above" "RUSTSEC-2026-0002 +demo"
 
 # ---------------------------------------------------------------- input forms
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
-{ record 2099-01-01; echo "RUSTSEC-2026-0001 demo"; } | sed 's/$/\r/' | setbase
+{ record "$near"; echo "RUSTSEC-2026-0001 demo"; } | sed 's/$/\r/' | setbase
 gate 0 "a CRLF baseline (Windows checkout with autocrlf) with a valid record passes" "valid waiver record"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
@@ -143,15 +148,15 @@ report unsound 0.7.17 RUSTSEC-2026-0001:demo
 gate 1 "a CRLF baseline with an expired record fails" "EXPIRED"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
-{ record 2099-01-01 | sed 's/^# Approval:/# approval:/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
+{ record "$near" | sed 's/^# Approval:/# approval:/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
 gate 1 "a lower-case field name does not count as the field" "missing: Approval"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
-{ record "2099-01-01 (renewed)"; echo "RUSTSEC-2026-0001 demo"; } | setbase
+{ record "$near (renewed)"; echo "RUSTSEC-2026-0001 demo"; } | setbase
 gate 1 "Expires with trailing text fails" "not a YYYY-MM-DD"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
-{ record "2099-01-01T00:00:00Z"; echo "RUSTSEC-2026-0001 demo"; } | setbase
+{ record "${near}T00:00:00Z"; echo "RUSTSEC-2026-0001 demo"; } | setbase
 gate 1 "Expires as a timestamp fails" "not a YYYY-MM-DD"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
@@ -159,7 +164,7 @@ report unsound 0.7.17 RUSTSEC-2026-0001:demo
 gate 1 "a past date in another notation fails (not parsed as a far date)" "not a YYYY-MM-DD"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
-{ record 2099-01-01; echo "RUSTSEC-2026-0001 demo"; echo "RUSTSEC-2026-0001 demo"; } | setbase
+{ record "$near"; echo "RUSTSEC-2026-0001 demo"; echo "RUSTSEC-2026-0001 demo"; } | setbase
 gate 1 "a duplicate entry is a hard error" "duplicate entry"
 
 # ---------------------------------------------------------------- the committed baselines expire on the stated date
@@ -175,26 +180,30 @@ done
 n=$(wc -l <"$tmp/cur.tsv" | tr -d ' ')
 [ "$n" = 13 ] && pass "committed audit-agent.txt lists 13 entries" || fail "committed audit-agent.txt lists $n entries, wanted 13"
 
-# ---------------------------------------------------------------- KNOWN GAPS (informational)
+# ---------------------------------------------------------------- former GAPs, closed by the QA-fix batch (F4: Approval and Expires)
+# (the cases of the placeholders, the 20-character floor, the source check, the 180-day horizon and the Record field are in
+# test-audit-gate.sh; these three are the ones this file used to print as GAP lines)
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
-{ record 2099-01-01 | sed 's/^# Approval: .*/# Approval: PENDING/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
-[ "$(probe)" = 0 ] && gap "Approval: PENDING is accepted (only TODO is rejected; the architect's design said PENDING must fail)"
+{ record "$near" | sed 's/^# Approval: .*/# Approval: PENDING/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
+gate 1 "Approval: PENDING fails" "Approval is a placeholder"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
-{ record 2099-01-01 | sed 's/^# Approval: .*/# Approval: x/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
-[ "$(probe)" = 0 ] && gap "any non-empty Approval text is accepted (no date, no reference, no 'TBD/tbd/n/a' check)"
+{ record "$near" | sed 's/^# Approval: .*/# Approval: x/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
+gate 1 "Approval: x fails" "Approval is a placeholder or too short"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo
 { record 9999-12-31; echo "RUSTSEC-2026-0001 demo"; } | setbase
-[ "$(probe)" = 0 ] && gap "Expires 9999-12-31 is accepted (no maximum horizon: a waiver can be made immortal by editing one line)"
+gate 1 "Expires 9999-12-31 fails (180-day horizon)" "more than 180 days"
+
+# ---------------------------------------------------------------- KNOWN GAPS (informational)
 fresh
 report unsound 9.9.9 RUSTSEC-2026-0001:demo
-{ record 2099-01-01 | sed 's/^# Scope: .*/# Scope: demo 0.7.17 only/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
-[ "$(probe)" = 0 ] && gap "the waiver key is (id, crate): the same advisory on another VERSION or in another target tree stays waived, the Scope text is not checked"
+{ record "$near" | sed 's/^# Scope: .*/# Scope: demo 0.7.17 only/'; echo "RUSTSEC-2026-0001 demo"; } | setbase
+[ "$(probe)" = 0 ] && gap "the waiver key is (id, crate): the same advisory on another VERSION stays waived; the target scope is checked by check-waiver-scope.sh (Scope-targets), not by audit-gate.sh"
 fresh
 report unsound 0.7.17 RUSTSEC-2026-0001:demo RUSTSEC-2026-9999:demo
-{ record 2099-01-01; echo "RUSTSEC-2026-0001 demo"; echo "RUSTSEC-2026-9999 demo"; } | setbase
+{ record "$near"; echo "RUSTSEC-2026-0001 demo"; echo "RUSTSEC-2026-9999 demo"; } | setbase
 [ "$(probe)" = 0 ] && gap "a NEW advisory line appended under an existing record (no blank line) inherits that waiver without its own approval"
 
 if [ "$failures" -ne 0 ]; then
