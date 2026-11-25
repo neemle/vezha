@@ -8,7 +8,7 @@
 //! Tests named `pinned_*` document what the guard does today and is questionable (findings of
 //! `rust-backend/TESTING.md ## VEZHA-23 fix batch (agent) QA (independent)`).
 
-use super::exec_guard::host_config_danger;
+use super::exec_guard::danger_v2 as host_config_danger;
 use serde_json::{json, Value};
 
 fn fixtures() -> serde_json::Map<String, Value> {
@@ -72,33 +72,205 @@ fn real_dangerous_containers_are_refused_with_the_right_reason() {
     }
 }
 
-/// FINDING (medium, usability): an ordinary container that bind-mounts `/etc/localtime` or
-/// `/etc/hosts` read-only (two of the commonest options in compose files) is refused, because the
-/// deny-list takes everything UNDER `/etc` and ignores the `ro` option. Per the owner's list
-/// (`/etc`), not a bug of the batch; recorded so that the decision is made knowingly. Flip when
-/// the list is narrowed (`/etc/shadow`, `/etc/ssh`, ... or read-only sources allowed).
+/// FLIPPED (VEZHA-23 QA-fix batch 2, F2; it pinned the refusal before): an ordinary container that
+/// bind-mounts `/etc/localtime` or `/etc/hosts` read-only (two of the commonest compose options)
+/// is ALLOWED, as the daemon really reports them (`ok10_localtime`, `ok11_etc_hosts`).
 #[test]
-fn pinned_finding_a_read_only_etc_localtime_bind_makes_an_ordinary_container_unreachable() {
+fn a_read_only_etc_localtime_or_hosts_bind_is_allowed_for_an_ordinary_container() {
     let fx = fixtures();
     for name in ["ok10_localtime", "ok11_etc_hosts"] {
-        let why = host_config_danger(&fx[name]).expect("refused today");
-        assert!(why.contains("/etc"), "{why}");
+        assert_eq!(host_config_danger(&fx[name]), None, "{name}");
     }
 }
 
-/// FINDING (medium, platform dependent): on a cgroup v1 daemon `docker inspect` reports
-/// `CgroupnsMode: host` for a container created WITHOUT any cgroup flag, because the daemon's
-/// default there is `host` (Docker docs, `docker run --cgroupns`: "default: the daemon's
-/// default-cgroupns-mode; private on cgroup v2, host on cgroup v1"). The guard refuses `host`, so
-/// on such a daemon (RHEL/CentOS 8, Ubuntu 20.04, Debian 10, Amazon Linux 2 and anything booted
-/// with `systemd.unified_cgroup_hierarchy=0`) `docker exec` into EVERY container is refused.
-/// This test feeds the guard a v1-style HostConfig (an ordinary container whose `CgroupnsMode`
-/// reads `host`, the value that `--cgroupns host` really produces: `bad5_cgroupns_host`) and pins
-/// the refusal. Not reproducible with a real v1 daemon on this machine (Docker Desktop is v2).
+/// F2, the negative side, on the REAL `HostConfig` of those two containers: the same container with
+/// the bind made read-write, with the destination or the options changed, with a different
+/// spelling of the source, or with the dangerous things next to it, is refused.
 #[test]
-fn pinned_finding_cgroup_v1_default_makes_every_container_look_like_cgroupns_host() {
+fn the_real_localtime_container_stays_refused_when_it_is_anything_but_read_only_exact_and_alone() {
     let fx = fixtures();
-    // the real values on this (v2) daemon
+    let with_binds = |base: &str, binds: Value| {
+        let mut hc = fx[base].clone();
+        hc["Binds"] = binds;
+        hc
+    };
+    // read-write (explicit, implicit, opposite order, both flags)
+    for bind in [
+        "/etc/localtime:/etc/localtime",
+        "/etc/localtime:/etc/localtime:rw",
+        "/etc/localtime:/etc/localtime:rw,ro",
+        "/etc/localtime:/etc/localtime:ro,rw",
+        "/etc/localtime:/etc/localtime:z",
+        "/etc/localtime:/etc/localtime:",
+        "/etc/hosts:/etc/hosts",
+        "/etc/hosts:/etc/hosts:rw",
+    ] {
+        let hc = with_binds("ok10_localtime", json!([bind]));
+        let why = host_config_danger(&hc).unwrap_or_else(|| panic!("{bind} must be refused"));
+        assert!(why.contains("/etc"), "{bind}: {why}");
+    }
+    // anything that is not the exact string of one of the four files
+    for src in [
+        "/etc/localtime/",
+        "/etc/localtime/.",
+        "/etc/localtime/../shadow",
+        "/etc/localtime/../../etc/shadow",
+        "/etc/./localtime",
+        "/etc//localtime",
+        "//etc/localtime",
+        "/etc/../etc/localtime",
+        "/tmp/../etc/localtime",
+        "/etc/localtime2",
+        "/etc/localtime.d",
+        "/etc/LocalTime",
+        "/etc/Localtime",
+        "/ETC/localtime",
+        "/etc/localtime ",
+        " /etc/localtime",
+        "/etc/localtime\0",
+        "/etc/hosts/",
+        "/etc/hosts.allow",
+        "/etc/hosts/../shadow",
+        "/etc/resolv.conf/",
+        "/etc/resolv.conf.bak",
+        "/etc/timezone/..",
+        "/etc/timezone/../passwd",
+        "etc/localtime",
+        "./etc/localtime",
+        "/etc/shadow",
+        "/etc/passwd",
+        "/etc/sudoers",
+        "/etc/ssh",
+        "/etc/ssh/sshd_config",
+        "/etc",
+        "/etc/",
+        "/",
+    ] {
+        let hc = with_binds("ok10_localtime", json!([format!("{src}:/x:ro")]));
+        // `ETC` and the relative spellings are different (or malformed) paths: the point is that
+        // none of them is allowed BECAUSE it looks like a file of the list
+        let allowed_anyway = src.starts_with("/ETC/");
+        if allowed_anyway {
+            assert_eq!(
+                host_config_danger(&hc),
+                None,
+                "{src} is not under /etc on Linux"
+            );
+            continue;
+        }
+        assert!(
+            host_config_danger(&hc).is_some(),
+            "{src:?}:ro must be refused"
+        );
+    }
+    // the file next to something dangerous in the same container
+    for bind in [
+        "/etc/shadow:/s:ro",
+        "/var/run/docker.sock:/d.sock:ro",
+        "/:/host:ro",
+        "/etc:/etc:ro",
+    ] {
+        let hc = with_binds(
+            "ok10_localtime",
+            json!(["/etc/localtime:/etc/localtime:ro", bind]),
+        );
+        assert!(host_config_danger(&hc).is_some(), "{bind}");
+    }
+    // the unchanged refusals of the real fixtures
+    for name in [
+        "bad4_etc",
+        "bad9_nethost",
+        "bad3_docksock",
+        "bad10_rootmount",
+    ] {
+        assert!(host_config_danger(&fx[name]).is_some(), "{name}");
+    }
+    // --net host with the harmless binds is still refused
+    let mut hc = fx["ok10_localtime"].clone();
+    hc["NetworkMode"] = json!("host");
+    assert!(host_config_danger(&hc).unwrap().contains("NetworkMode"));
+    // the same through `Mounts`: read-only is required, as a boolean
+    for (ro, allowed) in [
+        (json!(true), true),
+        (json!(false), false),
+        (json!("true"), false),
+        (json!(1), false),
+        (Value::Null, false),
+    ] {
+        let mut hc = fx["ok1_plain"].clone();
+        hc["Mounts"] = json!([{ "Type": "bind", "Source": "/etc/hosts", "Target": "/etc/hosts", "ReadOnly": ro }]);
+        assert_eq!(host_config_danger(&hc).is_none(), allowed, "ReadOnly {ro}");
+    }
+    let mut hc = fx["ok1_plain"].clone();
+    hc["Mounts"] = json!([{ "Type": "bind", "Source": "/etc/hosts", "Target": "/etc/hosts" }]);
+    assert!(
+        host_config_danger(&hc).is_some(),
+        "no ReadOnly key is read-write"
+    );
+    let mut hc = fx["ok1_plain"].clone();
+    hc["Mounts"] = json!([{ "Type": "bind", "Source": "/etc/hosts/../shadow", "Target": "/x", "ReadOnly": true }]);
+    assert!(host_config_danger(&hc).is_some());
+}
+
+/// All four files, in `Binds` and in `Mounts`, with the usual harmless options: allowed.
+#[test]
+fn the_four_read_only_files_are_allowed_in_both_forms_with_harmless_options() {
+    for src in [
+        "/etc/localtime",
+        "/etc/timezone",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+    ] {
+        for opts in ["ro", "ro,z", "ro,Z", "z,ro", "ro,rprivate", "ro,nocopy"] {
+            assert_eq!(
+                host_config_danger(&json!({ "Binds": [format!("{src}:/x:{opts}")] })),
+                None,
+                "{src} {opts}"
+            );
+        }
+        assert_eq!(
+            host_config_danger(
+                &json!({ "Mounts": [{ "Type": "bind", "Source": src, "Target": "/x", "ReadOnly": true }] })
+            ),
+            None,
+            "{src} mount"
+        );
+        // shared propagation, an unknown option, an empty option, extra fields: refused
+        for opts in [
+            "ro,shared",
+            "ro,rshared",
+            "ro,bogus",
+            "ro,",
+            ",ro",
+            "RO",
+            "ro rw",
+        ] {
+            assert!(
+                host_config_danger(&json!({ "Binds": [format!("{src}:/x:{opts}")] })).is_some(),
+                "{src} {opts:?}"
+            );
+        }
+        assert!(host_config_danger(&json!({ "Binds": [format!("{src}:/x:ro:extra")] })).is_some());
+        assert!(host_config_danger(&json!({ "Binds": [format!("{src}:ro")] })).is_some());
+        assert!(host_config_danger(&json!({ "Binds": [format!("{src}")] })).is_some());
+        assert!(host_config_danger(&json!({ "Binds": [format!("{src}::ro")] })).is_some());
+        assert!(host_config_danger(&json!({
+            "Mounts": [{ "Type": "bind", "Source": src, "Target": "/x", "ReadOnly": true,
+                "BindOptions": { "Propagation": "shared" } }]
+        }))
+        .is_some());
+    }
+}
+
+/// FLIPPED (F1; it pinned the refusal on every daemon before): `CgroupnsMode: host` is judged by
+/// the cgroup version of the daemon. On a v2 daemon (here, Docker Desktop 29.9.3: the real
+/// `ok1_plain` reports `private`, the real `--cgroupns host` container reports `host`) it is
+/// refused; on a v1 daemon, where the engine default is `host` for every container, the same
+/// containers are allowed, and the detector is asked only when the mode is `host`.
+#[test]
+fn cgroupns_host_is_refused_on_a_v2_daemon_and_tolerated_on_a_v1_daemon() {
+    use super::exec_guard::{host_config_danger as judge, CgroupVersion};
+    let fx = fixtures();
     assert_eq!(fx["ok1_plain"]["CgroupnsMode"], "private");
     assert_eq!(fx["bad5_cgroupns_host"]["CgroupnsMode"], "host");
     // the v1 picture: any ordinary container, CgroupnsMode host
@@ -112,9 +284,194 @@ fn pinned_finding_cgroup_v1_default_makes_every_container_look_like_cgroupns_hos
     ] {
         let mut hc = fx[name].clone();
         hc["CgroupnsMode"] = json!("host");
-        let why = host_config_danger(&hc).expect("refused today");
+        assert_eq!(judge(&hc, || CgroupVersion::V1), None, "{name} on v1");
+        let why = judge(&hc, || CgroupVersion::V2).expect("refused on v2");
         assert!(why.contains("CgroupnsMode"), "{name}: {why}");
     }
+    // the real --cgroupns host container: allowed on a v1 daemon, refused on v2
+    assert_eq!(judge(&fx["bad5_cgroupns_host"], || CgroupVersion::V1), None);
+    assert!(judge(&fx["bad5_cgroupns_host"], || CgroupVersion::V2).is_some());
+    // on v1 EVERYTHING else is still refused
+    for name in [
+        "bad1_privileged",
+        "bad2_pidhost",
+        "bad3_docksock",
+        "bad4_etc",
+        "bad6_sysadmin",
+        "bad7_seccomp",
+        "bad8_device",
+        "bad9_nethost",
+        "bad10_rootmount",
+        "bad11_run_sock",
+        "bad12_ipchost",
+    ] {
+        assert!(
+            judge(&fx[name], || CgroupVersion::V1).is_some(),
+            "{name} on v1"
+        );
+    }
+    // a host cgroupns together with a dangerous capability or privileged stays refused on v1
+    let mut hc = fx["ok1_plain"].clone();
+    hc["CgroupnsMode"] = json!("host");
+    hc["CapAdd"] = json!(["CAP_SYS_ADMIN"]);
+    assert!(judge(&hc, || CgroupVersion::V1).unwrap().contains("CapAdd"));
+    hc["CapAdd"] = Value::Null;
+    hc["Privileged"] = json!(true);
+    assert!(judge(&hc, || CgroupVersion::V1).is_some());
+    // spellings of host on v1 are tolerated, a non-string is refused on both
+    for mode in ["HOST", " host "] {
+        let hc = json!({ "CgroupnsMode": mode });
+        assert_eq!(judge(&hc, || CgroupVersion::V1), None, "{mode:?}");
+        assert!(judge(&hc, || CgroupVersion::V2).is_some(), "{mode:?}");
+    }
+    for bad in [json!(1), json!(true), json!(["host"])] {
+        let hc = json!({ "CgroupnsMode": bad });
+        assert!(judge(&hc, || CgroupVersion::V1).is_some(), "{hc}");
+    }
+    // the detector runs only when the mode is host
+    for hc in [
+        json!({}),
+        json!({ "CgroupnsMode": "private" }),
+        json!({ "CgroupnsMode": "" }),
+        json!({ "CgroupnsMode": null }),
+    ] {
+        assert_eq!(
+            judge(&hc, || panic!("the daemon was asked without need")),
+            None
+        );
+    }
+    let asked = std::cell::Cell::new(0);
+    let _ = judge(&json!({ "CgroupnsMode": "host" }), || {
+        asked.set(asked.get() + 1);
+        CgroupVersion::V1
+    });
+    assert_eq!(asked.get(), 1);
+}
+
+/// The detection itself: the output of `docker info --format '{{.CgroupVersion}}'` is parsed
+/// strictly, and the command is run through a stand-in `docker` (a script that prints a version,
+/// fails, or prints garbage) so that "fails closed to v2" is a tested behaviour.
+#[cfg(unix)]
+#[test]
+fn the_daemon_cgroup_version_is_parsed_strictly_and_a_failed_detection_is_v2() {
+    use super::exec_guard::{detect_cgroup_version, parse_cgroup_version, CgroupVersion::*};
+    use std::os::unix::fs::PermissionsExt;
+    for (out, want) in [
+        ("1", Some(V1)),
+        ("1\n", Some(V1)),
+        ("2\n", Some(V2)),
+        (" 2 ", Some(V2)),
+        ("v1", Some(V1)),
+        ("v2\n", Some(V2)),
+        ("", None),
+        ("\n", None),
+        ("3", None),
+        ("12", None),
+        ("0", None),
+        ("<no value>", None),
+        ("cgroup2", None),
+        ("1 2", None),
+        ("one", None),
+    ] {
+        assert_eq!(parse_cgroup_version(out), want, "{out:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stand_in = |name: &str, script: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    // it is asked exactly `info --format {{.CgroupVersion}}`
+    let ask = stand_in(
+        "docker-v1",
+        r#"[ "$1" = info ] && [ "$2" = --format ] && [ "$3" = '{{.CgroupVersion}}' ] && echo 1 || exit 9"#,
+    );
+    // (a freshly written script can meet ETXTBSY while another test thread forks: retry)
+    let detect = |p: &str| {
+        for _ in 0..100 {
+            let r = detect_cgroup_version(p);
+            if r.is_some() {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    };
+    assert_eq!(detect(&ask), Some(V1));
+    let v2 = stand_in("docker-v2", "echo 2");
+    assert_eq!(detect(&v2), Some(V2));
+    let failing = stand_in("docker-fails", "echo 1; exit 1");
+    assert_eq!(
+        detect_cgroup_version(&failing),
+        None,
+        "a failing command says nothing"
+    );
+    let garbage = stand_in(
+        "docker-garbage",
+        "echo 'Cannot connect to the Docker daemon'",
+    );
+    assert_eq!(detect_cgroup_version(&garbage), None);
+    assert_eq!(detect_cgroup_version("/nonexistent/docker-binary"), None);
+}
+
+/// The daemon is asked ONCE and a good answer is kept; a failed detection is `V2` (fail closed),
+/// is not kept, and the next call asks again (the daemon may have been starting up).
+#[cfg(unix)]
+#[test]
+fn the_cgroup_version_is_cached_once_and_a_failure_is_not_cached_and_fails_closed() {
+    use super::exec_guard::{cached_cgroup_version, CgroupVersion::*};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::OnceLock;
+    let dir = tempfile::tempdir().unwrap();
+    let counter = dir.path().join("calls");
+    let stand_in = |name: &str, answer: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\necho x >> '{}'\n{answer}\n", counter.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let calls = || {
+        std::fs::read_to_string(&counter)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let v1 = stand_in("docker-v1", "echo 1");
+    let v2 = stand_in("docker-v2", "echo 2");
+    let broken = stand_in("docker-broken", "exit 1");
+
+    // a failure first: V2, not cached; then a good answer is asked for and kept
+    let cache = OnceLock::new();
+    assert_eq!(cached_cgroup_version(&cache, &broken), V2);
+    assert!(
+        cache.get().is_none(),
+        "a failed detection must not be cached"
+    );
+    let mut got = V2;
+    for _ in 0..100 {
+        // (ETXTBSY of a freshly written script while another thread forks: ask again)
+        got = cached_cgroup_version(&cache, &v1);
+        if cache.get().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(got, V1);
+    // kept: a later call does not run the command at all, whatever it would say now
+    let before = calls();
+    assert_eq!(cached_cgroup_version(&cache, &v2), V1);
+    assert_eq!(cached_cgroup_version(&cache, &broken), V1);
+    assert_eq!(calls(), before, "the cached answer ran the command again");
+    // a daemon that is not there at all: V2
+    let empty = OnceLock::new();
+    assert_eq!(
+        cached_cgroup_version(&empty, "/nonexistent/docker-binary"),
+        V2
+    );
 }
 
 /// The guard on the shapes a real daemon (or an older one) can send: `null` lists, missing keys,

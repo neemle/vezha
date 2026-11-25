@@ -98,21 +98,57 @@ pub fn scope_from_params(params: &std::collections::HashMap<String, String>) -> 
     }
 }
 
-/// A version as `(numeric core, pre-release part)`: `0.8.36`, `v0.8.36`, `1.2`, `0.9.0-rc.1`,
-/// `0.9.0+build5`. Build metadata is dropped. `None` for anything else (empty, a non-numeric core,
-/// an unexpected character): an update whose version cannot be read is refused.
-fn parse_version(v: &str) -> Option<(Vec<u64>, Option<String>)> {
+/// A version as `(numeric core, pre-release identifiers)`: `0.8.36`, `v0.8.36`, `1.2`,
+/// `0.9.0-rc.1`, `0.9.0+build5`. Rules (SemVer 2.0.0, with the leniency the agent's own tags
+/// need: an optional `v` prefix, one to six numeric core parts):
+///
+/// * the BUILD METADATA after the first `+` is one or more dot-separated identifiers of
+///   `[0-9A-Za-z-]`, none of them empty (VEZHA-23 QA-fix batch 2, F7; it used to be dropped before
+///   any check, so a version could carry a newline or an escape sequence into the log and into the
+///   signed message). It takes no part in the comparison.
+/// * the PRE-RELEASE after the first `-` of the rest is one or more dot-separated identifiers of
+///   `[0-9A-Za-z-]`, none empty, and a numeric identifier has no leading zero (`rc.01` is not a
+///   version).
+///
+/// `None` for anything else (empty, a non-numeric core, an unexpected character): an update whose
+/// version cannot be read is refused.
+fn parse_version(v: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+    fn identifiers_ok(s: &str) -> bool {
+        !s.is_empty()
+            && s.split('.').all(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
     let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
-    let v = v.split('+').next().unwrap_or("");
-    let (core, pre) = match v.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
+    let (v, build) = match v.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
         None => (v, None),
     };
-    if let Some(p) = &pre {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+    if let Some(b) = build {
+        if !identifiers_ok(b) {
             return None;
         }
     }
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let pre = match pre {
+        None => None,
+        Some(p) => {
+            if !identifiers_ok(p) {
+                return None;
+            }
+            let ids: Vec<String> = p.split('.').map(str::to_string).collect();
+            // SemVer: a numeric identifier must not have a leading zero
+            if ids.iter().any(|id| {
+                id.len() > 1 && id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return None;
+            }
+            Some(ids)
+        }
+    };
     let parts: Vec<&str> = core.split('.').collect();
     if parts.is_empty() || parts.len() > 6 {
         return None;
@@ -130,9 +166,32 @@ fn parse_version(v: &str) -> Option<(Vec<u64>, Option<String>)> {
     Some((nums, pre))
 }
 
+/// Compares two pre-release identifier lists by SemVer 2.0.0 precedence: identifiers are compared
+/// one by one from the left; two numeric identifiers by their NUMERIC value (`rc.2 < rc.10`; a
+/// length-then-text comparison, so that no identifier can overflow), two others as ASCII text, a
+/// numeric one is lower than a non-numeric one; if all common identifiers are equal, the longer
+/// list is the higher (`rc < rc.1`).
+fn cmp_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let numeric = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (numeric(x), numeric(y)) {
+            (true, true) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 /// Is `candidate` STRICTLY newer than `running`? A pre-release is older than its release
-/// (`0.9.0-rc.1 < 0.9.0`); two pre-releases of the same core compare as text. Equal is not newer.
-/// `Err` if either cannot be read.
+/// (`0.9.0-rc.1 < 0.9.0`); two pre-releases of the same core are compared by SemVer precedence
+/// (numeric identifiers numerically: `rc.2 < rc.10`; see [`cmp_prerelease`]). Build metadata is
+/// ignored. Equal is not newer. `Err` if either cannot be read.
 pub(crate) fn is_strictly_newer(candidate: &str, running: &str) -> Result<bool, String> {
     let (c_core, c_pre) = parse_version(candidate)
         .ok_or_else(|| "the update's version is not a version number".to_string())?;
@@ -145,7 +204,7 @@ pub(crate) fn is_strictly_newer(candidate: &str, running: &str) -> Result<bool, 
             (None, None) => false,
             (None, Some(_)) => true,
             (Some(_), None) => false,
-            (Some(c), Some(r)) => c > r,
+            (Some(c), Some(r)) => cmp_prerelease(c, r) == std::cmp::Ordering::Greater,
         },
     })
 }
@@ -326,6 +385,54 @@ pub async fn perform_upgrade_scoped(
     expected_size: Option<u64>,
     scope: &UpdateScope,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    perform_upgrade_with_key(
+        SIGNING_PUBKEY_HEX,
+        url,
+        expected_sha256,
+        target_version,
+        signature_b64,
+        expected_size,
+        scope,
+        restart_after_swap,
+    )
+    .await
+}
+
+/// What the agent does once the new binary is in place: keep the upgrade slot until the process is
+/// gone (no second upgrade in the meantime), return first so that the caller can send the success
+/// `CommandResult` over gRPC, then restart after a short grace period.
+fn restart_after_swap(slot: UpgradeSlot) {
+    // Keep the slot until the process is gone: no second upgrade in the meantime.
+    std::mem::forget(slot);
+    // Return first so the caller can send the success CommandResult over
+    // gRPC (previously the process exited before it was ever sent), then
+    // restart after a short grace period.
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        restart_service();
+        // If restart_service fails or returns (shouldn't), exit as fallback
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        std::process::exit(0);
+    });
+}
+
+/// The upgrade, with the verifying key and the post-install step as PARAMETERS (VEZHA-23 QA-fix
+/// batch 2, F9). The agent calls it with [`SIGNING_PUBKEY_HEX`] (the production default, `""`
+/// today: the legacy flow, unchanged) and [`restart_after_swap`]; the tests call it with a test key
+/// so that the KEYED path (scope before the download, the signature after it, the refusal, the
+/// swap only after a good signature) is executed by behavioural tests, and with an `after_swap`
+/// that does not restart the test process.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn perform_upgrade_with_key(
+    pubkey_hex: &str,
+    url: &str,
+    expected_sha256: &str,
+    target_version: &str,
+    signature_b64: &str,
+    expected_size: Option<u64>,
+    scope: &UpdateScope,
+    after_swap: impl FnOnce(UpgradeSlot),
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
         "Upgrade requested: {} (sha={}, url={}, signed={}, size={:?})",
         target_version,
@@ -349,11 +456,11 @@ pub async fn perform_upgrade_scoped(
     //   * pubkey empty + sig set   → refuse (operator hasn't deployed
     //                                 the pubkey yet; would silently
     //                                 succeed-without-verify otherwise).
-    signature_policy(SIGNING_PUBKEY_HEX, signature_b64)?;
+    signature_policy(pubkey_hex, signature_b64)?;
     // VEZHA-23 item 6: with a key, the scope the signature claims is enforced BEFORE the download
     // (downgrade, platform, expiry) and the signature is verified over it after.
     let claim = claim_for(
-        SIGNING_PUBKEY_HEX,
+        pubkey_hex,
         &RunningBuild::current(),
         target_version,
         scope,
@@ -386,9 +493,7 @@ pub async fn perform_upgrade_scoped(
 
     // 4. Verify the Ed25519 signature over (version, os, arch, sha256, expiry) when enforced.
     if let Some(claim) = &claim {
-        if let Err(e) =
-            verify_update_signature(SIGNING_PUBKEY_HEX, claim, &actual_sha, signature_b64)
-        {
+        if let Err(e) = verify_update_signature(pubkey_hex, claim, &actual_sha, signature_b64) {
             return Err(format!("signature verification failed: {e}").into());
         }
         tracing::info!("agent binary signature verified");
@@ -406,18 +511,7 @@ pub async fn perform_upgrade_scoped(
     tmp_guard.keep();
 
     tracing::info!("Binary swapped. Restarting service shortly...");
-    // Keep the slot until the process is gone: no second upgrade in the meantime.
-    std::mem::forget(slot);
-    // Return first so the caller can send the success CommandResult over
-    // gRPC (previously the process exited before it was ever sent), then
-    // restart after a short grace period.
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        restart_service();
-        // If restart_service fails or returns (shouldn't), exit as fallback
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        std::process::exit(0);
-    });
+    after_swap(slot);
     Ok(())
 }
 
@@ -704,7 +798,7 @@ static UPGRADE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 /// The right to upgrade; released when dropped (an error, a cancelled task). A successful upgrade
 /// keeps it until the process exits (a second command in the 2 s before the restart is refused).
-struct UpgradeSlot;
+pub(crate) struct UpgradeSlot;
 
 impl UpgradeSlot {
     fn take() -> Option<Self> {

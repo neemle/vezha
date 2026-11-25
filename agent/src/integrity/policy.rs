@@ -17,6 +17,12 @@
 //!   again at every snapshot and at every diff (see `run_cycle` and `cmd_diff_start`): a watch whose
 //!   path is no longer permitted is skipped, the reason is recorded in the watch's store
 //!   (`skipped.json`, shown as `lastSkip` in the watch detail) and nothing is read.
+//! * **Bound to the walk** (QA-fix batch 2, F3). Deciding on a canonicalised path and then walking
+//!   the path again let a swapped component escape the list. The decision now returns the
+//!   [`Confinement`] it was made against, and the snapshot walk (`walk.rs`) verifies the real path
+//!   of the directory it actually OPENED against it (Linux) and walks through that handle.
+//!   The error text of a configuration that cannot be loaded names the line and the class of the
+//!   problem only, never a byte of `agent.toml` (F5, `AgentConfig::load_active_redacted`).
 
 use std::fs;
 use std::path::Path;
@@ -49,25 +55,68 @@ impl Refusal {
 
 /// The decision, from an already loaded list (`Err` = the configuration could not be loaded).
 /// Pure apart from the canonicalisation of the paths, so the tests feed it every case.
+#[cfg(test)]
 pub(super) fn decide(allowed: &Result<Vec<String>, String>, p: &Path) -> Result<(), Refusal> {
+    decide_confined(allowed, p).map(|_| ())
+}
+
+/// What a decision was made against: no confinement (the open default, an empty list) or the
+/// CANONICAL allowed directories. The walk of a snapshot verifies the directory it really opens
+/// against this (VEZHA-23 QA-fix batch 2, F3, `walk.rs`), so that a path component swapped between
+/// the decision and the read cannot carry the read out of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Confinement(Option<Vec<std::path::PathBuf>>);
+
+impl Confinement {
+    /// No list is configured: nothing to verify.
+    pub(super) fn open() -> Self {
+        Confinement(None)
+    }
+
+    /// Only for tests: a confinement to exactly these canonical directories.
+    #[cfg(test)]
+    pub(super) fn to_dirs(dirs: Vec<std::path::PathBuf>) -> Self {
+        Confinement(Some(dirs))
+    }
+
+    pub(super) fn is_confined(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Is the canonical path `real` under one of the allowed directories (by component)?
+    pub(super) fn permits(&self, real: &Path) -> bool {
+        match &self.0 {
+            None => true,
+            Some(dirs) => dirs.iter().any(|d| real.starts_with(d)),
+        }
+    }
+}
+
+/// [`decide`] that returns the [`Confinement`] it decided against.
+pub(super) fn decide_confined(
+    allowed: &Result<Vec<String>, String>,
+    p: &Path,
+) -> Result<Confinement, Refusal> {
     let allowed = match allowed {
         Ok(list) => list,
         Err(e) => return Err(Refusal::ConfigError(e.clone())),
     };
     if allowed.is_empty() {
-        return Ok(());
+        return Ok(Confinement::open());
     }
     // Canonicalise: resolves `..`, symlinks, and gives an absolute path we can reliably
     // prefix-check by COMPONENT (`starts_with` of a `Path` does not match `/var/wwwx` for `/var/www`).
     // A path that fails to canonicalise (deleted, no permission to traverse) is refused, never
     // compared lexically.
     let target = fs::canonicalize(p).map_err(|_| Refusal::NotPermitted)?;
-    let ok = allowed.iter().any(|prefix| match fs::canonicalize(prefix) {
-        Ok(prefix) => target.starts_with(&prefix),
-        Err(_) => false,
-    });
-    if ok {
-        Ok(())
+    // only the entries that resolve count (one that does not exist permits nothing)
+    let roots: Vec<std::path::PathBuf> = allowed
+        .iter()
+        .filter_map(|prefix| fs::canonicalize(prefix).ok())
+        .collect();
+    let confinement = Confinement(Some(roots));
+    if confinement.permits(&target) {
+        Ok(confinement)
     } else {
         Err(Refusal::NotPermitted)
     }
@@ -75,9 +124,9 @@ pub(super) fn decide(allowed: &Result<Vec<String>, String>, p: &Path) -> Result<
 
 /// The list as the agent's active configuration has it right now.
 fn load_allowlist() -> Result<Vec<String>, String> {
-    crate::config::AgentConfig::load_active()
-        .map(|c| c.integrity_allowed_paths)
-        .map_err(|e| e.to_string())
+    // the redacted loader: the error text is logged, and the `toml` message quotes the file
+    // (VEZHA-23 QA-fix batch 2, F5)
+    crate::config::AgentConfig::load_active_redacted().map(|c| c.integrity_allowed_paths)
 }
 
 /// The error text last logged by [`check`]; a repeat is not logged again, and a success clears it.
@@ -110,6 +159,11 @@ fn log_config_error_once(error: Option<&str>) -> bool {
 /// Checks `p` against the configured policy: loads the configuration, decides, logs a
 /// configuration error once.
 pub(super) fn check(p: &Path) -> Result<(), Refusal> {
+    check_confined(p).map(|_| ())
+}
+
+/// [`check`] that returns the [`Confinement`] the decision was made against.
+pub(super) fn check_confined(p: &Path) -> Result<Confinement, Refusal> {
     let allowed = load_allowlist();
     match &allowed {
         Ok(_) => {
@@ -119,7 +173,7 @@ pub(super) fn check(p: &Path) -> Result<(), Refusal> {
             log_config_error_once(Some(e));
         }
     }
-    decide(&allowed, p)
+    decide_confined(&allowed, p)
 }
 
 #[cfg(test)]

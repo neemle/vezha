@@ -84,6 +84,39 @@ fn active_path_slot() -> &'static std::sync::Mutex<Option<PathBuf>> {
     &SLOT
 }
 
+/// What is said about a configuration file that does not parse: the line number and the class of
+/// the problem, from a fixed vocabulary. Nothing of the file, and nothing of the parser's message
+/// (it quotes the line and, for a type error, the value) is repeated.
+pub(crate) fn redacted_parse_error(content: &str, e: &toml::de::Error) -> String {
+    let m = e.message();
+    let class = if m.starts_with("missing field") {
+        "a required key is missing"
+    } else if m.starts_with("unknown field") {
+        "an unknown key"
+    } else if m.contains("duplicate key") {
+        "a duplicate key"
+    } else if m.starts_with("invalid type")
+        || m.starts_with("invalid value")
+        || m.starts_with("invalid length")
+    {
+        "a value of the wrong type or range"
+    } else {
+        "a syntax error"
+    };
+    match e.span() {
+        Some(span) => {
+            let upto = span.start.min(content.len());
+            let line = content.as_bytes()[..upto]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+                + 1;
+            format!("agent.toml is not valid: {class} at line {line}")
+        }
+        None => format!("agent.toml is not valid: {class}"),
+    }
+}
+
 #[cfg(unix)]
 fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
@@ -101,15 +134,32 @@ impl AgentConfig {
     /// policy that must follow the file the agent was really started with (the integrity
     /// allowlist, VEZHA-23 item 4), unlike [`AgentConfig::load_default`], which always reads the
     /// default path. A missing or unparseable file is an error here, never "no policy".
+    #[cfg(test)]
     pub fn load_active() -> Result<Self, Box<dyn std::error::Error>> {
-        let path = active_path_slot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_else(|| Self::config_dir().join("agent.toml"));
+        let path = Self::active_config_path();
         let content = std::fs::read_to_string(&path)?;
         let config: AgentConfig = toml::from_str(&content)?;
         Ok(config)
+    }
+
+    fn active_config_path() -> PathBuf {
+        active_path_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| Self::config_dir().join("agent.toml"))
+    }
+
+    /// [`AgentConfig::load_active`] whose error is safe to LOG (VEZHA-23 QA-fix batch 2, F5): the
+    /// `toml` parser quotes the offending line of the file in its message, and `agent.toml` holds
+    /// `server_id`. The error here is a fixed sentence: the line number and a coarse class of the
+    /// problem (see [`redacted_parse_error`]), never a byte of the file; a read failure names the
+    /// error kind only.
+    pub fn load_active_redacted() -> Result<Self, String> {
+        let path = Self::active_config_path();
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read agent.toml: {}", e.kind()))?;
+        toml::from_str(&content).map_err(|e| redacted_parse_error(&content, &e))
     }
 
     /// Records the configuration path of this process (`None` = the platform default again).

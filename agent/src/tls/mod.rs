@@ -37,26 +37,37 @@ pub(crate) fn temp_sibling(path: &Path) -> std::path::PathBuf {
 /// the temporary reports of the integrity diff and the web forensic scan. Windows: the file gets
 /// the ACL it inherits from its directory; the writer sets none (an owner item, see TESTING.md
 /// `## VEZHA-23 fix batch (agent)`).
+///
+/// The temporary file is created EXCLUSIVELY (VEZHA-23 QA-fix batch 2, F4): whatever sits at
+/// `<target>.tmp` (a crash's leftover, or a symbolic or hard link somebody planted) is unlinked
+/// first (`unlink` removes the name, never what a link points to), and the file is then opened
+/// with `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600. If something is created at that name between
+/// the unlink and the open, the open fails and so does the write: it is never followed. A write
+/// that fails after the file was created leaves it (0600), as before.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = temp_sibling(path);
-    {
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let written = (|| {
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        // `create_new` is O_CREAT | O_EXCL: it fails on ANY existing entry, a dangling symlink
+        // included
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // (a leftover temporary file keeps its mode through `mode` above; tighten it)
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         file.write_all(bytes)?;
-        file.sync_all()?;
-    }
+        file.sync_all()
+    })();
+    // (a failed write leaves its private temporary file, as before: the next write unlinks it, a
+    // caller that gives up removes it, and the tests that interrupt the write inspect it)
+    written?;
     std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
     {

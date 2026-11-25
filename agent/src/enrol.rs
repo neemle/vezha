@@ -11,8 +11,9 @@
 //!
 //! The endpoint is parsed strictly, not by a prefix test: the host that counts is the one the
 //! connection will go to, so userinfo (`http://localhost@evil.example/` connects to `evil.example`),
-//! backslashes, control characters, percent-encoding, a missing scheme and every scheme but
-//! `http` / `https` are refused outright. The scheme is case-insensitive (`HTTPS://` is https).
+//! backslashes, control characters, a percent-encoded host or port (a `%` in the PATH, as in
+//! `https://host/a%20b`, is accepted: it is never part of the connection target), a missing
+//! scheme and every scheme but `http` / `https` are refused outright. The scheme is case-insensitive (`HTTPS://` is https).
 //!
 //! # The OTP (item 3)
 //!
@@ -259,6 +260,17 @@ fn clean(raw: &str, source: &str) -> Result<Otp, String> {
     if v.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!(
             "the OTP from {source} contains whitespace or a control character"
+        ));
+    }
+    // VEZHA-23 QA F8: a one-time code is printable ASCII. A byte-order mark (Windows Notepad puts
+    // one at the start of a file), a zero-width space or joiner, a non-breaking space and any other
+    // non-ASCII character are invisible or look like a character they are not: refused here, with
+    // a clear message, instead of a server-side "invalid OTP" with no hint.
+    if !v.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "the OTP from {source} contains a character that is not printable ASCII (for \
+             example a byte-order mark or a zero-width character that a text editor added); \
+             retype it or save it as plain ASCII"
         ));
     }
     Ok(Otp(v.to_string()))

@@ -62,7 +62,6 @@ use flate2::write::GzEncoder;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 use crate::clock::{self, Timestamp};
 
@@ -160,6 +159,12 @@ fn path_policy(p: &Path) -> Result<(), policy::Refusal> {
     policy::check(p)
 }
 
+/// [`path_policy`] that also returns what the decision was made against (the canonical allowed
+/// directories), so that the walk can verify the directory it opens against the same list (F3).
+fn path_confinement(p: &Path) -> Result<policy::Confinement, policy::Refusal> {
+    policy::check_confined(p)
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Public API
 // ──────────────────────────────────────────────────────────────────────
@@ -233,12 +238,15 @@ fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
     // The policy is checked again here (VEZHA-23 item 4), not only when the watch was created:
     // a path that stopped being allowed is skipped, with the reason recorded, and nothing under it
     // is read; a configuration that cannot be loaded refuses too (fail closed).
-    if let Err(refusal) = path_policy(&watch.path) {
-        let reason = refusal.reason();
-        store.record_skip(&reason);
-        tracing::warn!(watch = %watch.id, %reason, "integrity: watch skipped by policy");
-        return Err(format!("skipped: {reason}"));
-    }
+    let confine = match path_confinement(&watch.path) {
+        Ok(c) => c,
+        Err(refusal) => {
+            let reason = refusal.reason();
+            store.record_skip(&reason);
+            tracing::warn!(watch = %watch.id, %reason, "integrity: watch skipped by policy");
+            return Err(format!("skipped: {reason}"));
+        }
+    };
     store.clear_skip();
     let baseline_path = store.baseline_path();
     let filter = watch.filter().map_err(|e| format!("bad patterns: {e}"))?;
@@ -247,7 +255,7 @@ fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
             watch = %watch.id, path = %watch.path.display(),
             "integrity: writing baseline",
         );
-        write_snapshot(&watch.path, &baseline_path, &filter)?;
+        write_snapshot_confined(&watch.path, &baseline_path, &filter, &confine)?;
     } else {
         let ts = format_snapshot_timestamp(SystemTime::now());
         let out = store.snapshot_path(&ts);
@@ -255,7 +263,7 @@ fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
             watch = %watch.id, path = %watch.path.display(), %ts,
             "integrity: writing snapshot",
         );
-        write_snapshot(&watch.path, &out, &filter)?;
+        write_snapshot_confined(&watch.path, &out, &filter, &confine)?;
     }
     store.retain(RETENTION_DAYS).map_err(|e| format!("retain: {e}"))?;
     Ok(())
@@ -558,6 +566,49 @@ fn sweep_diff_jobs(map: &mut HashMap<String, Arc<DiffJob>>) {
     }
 }
 
+/// Removes the diff reports (`vezha-integrity-diff-*.json`) and the `.json.tmp` a crash during
+/// their write left (VEZHA-23 QA-fix batch 2, F11) from `dir` when they are older than `max_age`.
+/// The in-memory job map is gone after a restart, so nothing else would ever remove them; they are
+/// 0600, but they hold file paths and hashes and would stay in the temporary directory. Returns
+/// how many were removed. Only plain files and links are touched, by name: a link is removed,
+/// never its target; other names in the directory are not the sweeper's business.
+fn sweep_stale_diff_reports(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !name.starts_with("vezha-integrity-diff-")
+            || !(name.ends_with(".json") || name.ends_with(".json.tmp"))
+        {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow a link
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if stale && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// At start-up (`run`, `service`) and when a diff starts: sweep what a crashed or abandoned diff
+/// left in the temporary directory (older than [`DIFF_JOB_TTL`]).
+pub fn cleanup_stale_diff_reports() {
+    let n = sweep_stale_diff_reports(&std::env::temp_dir(), DIFF_JOB_TTL);
+    if n > 0 {
+        tracing::info!(removed = n, "integrity: removed stale diff report files");
+    }
+}
+
 fn diff_jobs() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<DiffJob>>>> {
     let mut g = DIFF_JOBS.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
@@ -602,6 +653,7 @@ pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json:
         None => return serde_json::json!({ "error": format!("to snapshot not found: {to_ts}") }),
     };
 
+    cleanup_stale_diff_reports();
     let report_id = Uuid::new_v4().to_string();
     let temp_path = std::env::temp_dir().join(format!("vezha-integrity-diff-{report_id}.json"));
     let job = Arc::new(DiffJob {
@@ -1110,7 +1162,20 @@ fn migrate_legacy_layout() -> std::io::Result<()> {
 // Snapshot writer
 // ──────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn write_snapshot(root: &Path, out: &Path, filter: &PatternFilter) -> Result<(), String> {
+    write_snapshot_confined(root, out, filter, &policy::Confinement::open())
+}
+
+/// [`write_snapshot`] with the allowlist decision of `run_cycle` BOUND to the walk (VEZHA-23
+/// QA-fix batch 2, F3; see `walk.rs`): the confinement is verified against the directory the walk
+/// really opens, not against a path that was canonicalised a moment earlier.
+fn write_snapshot_confined(
+    root: &Path,
+    out: &Path,
+    filter: &PatternFilter,
+    confine: &policy::Confinement,
+) -> Result<(), String> {
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
@@ -1119,32 +1184,7 @@ fn write_snapshot(root: &Path, out: &Path, filter: &PatternFilter) -> Result<(),
     // (VEZHA-23 item 1; it used to be `File::create` with the default mode).
     let gz = {
         let mut w = BufWriter::new(GzEncoder::new(Vec::new(), Compression::default()));
-        let mut lines: Vec<String> = Vec::new();
-        let walker = WalkDir::new(root).follow_links(false).into_iter();
-        for entry in walker {
-            let entry = match entry { Ok(e) => e, Err(_) => continue };
-            let ft = entry.file_type();
-            if !ft.is_file() && !ft.is_symlink() {
-                continue;
-            }
-            let abs = entry.path();
-            let Ok(rel) = abs.strip_prefix(root) else { continue };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str.contains('\n') || rel_str.contains('\t') {
-                continue;
-            }
-            if !filter.matches(&rel_str) {
-                continue;
-            }
-            if ft.is_symlink() {
-                lines.push(format!("symlink\t0\t{rel_str}"));
-                continue;
-            }
-            match hash_file(abs) {
-                Ok((hash, size)) => { lines.push(format!("{hash}\t{size}\t{rel_str}")); }
-                Err(_) => {}
-            }
-        }
+        let mut lines: Vec<String> = walk::collect_lines(root, filter, confine)?;
         lines.sort_by(|a, b| path_of(a).cmp(path_of(b)));
         for line in lines {
             w.write_all(line.as_bytes()).map_err(|e| format!("write: {e}"))?;
@@ -1157,8 +1197,13 @@ fn write_snapshot(root: &Path, out: &Path, filter: &PatternFilter) -> Result<(),
     Ok(())
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // the Linux walk hashes the handle it opened
 fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
-    let mut f = File::open(path)?;
+    hash_reader(&mut File::open(path)?)
+}
+
+/// SHA-256 and length of what `f` yields (the walk hashes the handle it opened itself).
+fn hash_reader(f: &mut File) -> std::io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_READ_BUF];
     let mut total: u64 = 0;
@@ -1296,6 +1341,7 @@ fn parse_snapshot_timestamp(ts: &str) -> Option<Timestamp> {
 // ──────────────────────────────────────────────────────────────────────
 
 mod policy;
+mod walk;
 
 #[cfg(test)]
 pub(crate) mod qa23_tests;

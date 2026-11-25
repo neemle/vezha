@@ -13,8 +13,16 @@
 //! * `Privileged`.
 //! * `PidMode`, `IpcMode`, `UTSMode`, `NetworkMode`, `UsernsMode` and `CgroupnsMode` equal to
 //!   `host`. (`container:<id>` is not refused: it joins another container, not the host.)
-//!   Note for operators: on a cgroup v1 daemon `docker inspect` can report `CgroupnsMode: host` for
-//!   EVERY container (the daemon's default there); `docker exec` into such containers is refused.
+//!   **`CgroupnsMode: host` depends on the daemon** (VEZHA-23 QA-fix batch 2, F1): on a cgroup v1
+//!   daemon the engine's default is a host cgroup namespace, `docker inspect` then reports `host`
+//!   for EVERY container, and refusing it would break every `docker exec` there. The guard asks
+//!   the daemon once (`docker info --format '{{.CgroupVersion}}'`, see [`daemon_cgroup_version`]):
+//!   on a v1 daemon `CgroupnsMode: host` is tolerated (a host cgroup namespace alone is not a host
+//!   shell: using it needs `SYS_ADMIN` or `privileged`, both refused below), on a v2 daemon it is
+//!   refused (there it is an explicit `--cgroupns host`). When the version cannot be determined
+//!   (the command fails, podman, unexpected output) the guard fails closed to the v2 rule.
+//! * Bind mounts of the HOST: see below; the only exceptions under `/etc` are four files, read-only
+//!   (F2, [`READ_ONLY_ETC_FILES`]).
 //! * Host paths in `Binds` and in `Mounts` (type `bind`, and the `device` option of a `volume`
 //!   mount): the SOURCE is normalised (repeated and trailing slashes, `.`, `..`) and compared by
 //!   path COMPONENT against [`DENIED`]. A source is refused when it is one of the denied
@@ -22,6 +30,12 @@
 //!   contains the denied directory). The comparison is by component, never by string prefix, so
 //!   `/etc/`, `//etc`, `/etc/../etc`, `/etc/ssh` and `/etc/ssh/..` are the same as `/etc`, while
 //!   `/etcetera` and `/srv/etc` are not.
+//!   **Exception (F2):** `/etc/localtime`, `/etc/timezone`, `/etc/hosts` and `/etc/resolv.conf`
+//!   (two of the commonest compose options) may be bind-mounted READ-ONLY: the source must be
+//!   exactly that string (no `..`, no `.`, no trailing or repeated slash, no other spelling: those
+//!   are judged like any path under `/etc` and refused), and the bind must be read-only (`:ro`,
+//!   `ReadOnly: true`); a read-write mount of the same file is refused. Nothing else changes: `/etc`
+//!   itself, any other file under it, `/` and `/var/run/docker.sock` stay refused.
 //! * `SecurityOpt` that disables confinement: any value with `unconfined` (`seccomp=unconfined`,
 //!   `apparmor=unconfined`, `systempaths=unconfined`; `:` or `=` as the separator), `label=disable`
 //!   and the SELinux `spc_t` type.
@@ -37,6 +51,82 @@
 //! container re-created between the two is not covered (time of check).
 
 use serde_json::Value;
+use std::sync::OnceLock;
+
+/// The cgroup version of the container daemon, as far as the guard needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CgroupVersion {
+    V1,
+    V2,
+}
+
+/// `docker info --format '{{.CgroupVersion}}'` prints `1` or `2` (podman's own field reads `v1` /
+/// `v2`); anything else is `None`.
+pub(super) fn parse_cgroup_version(output: &str) -> Option<CgroupVersion> {
+    match output.trim() {
+        "1" | "v1" => Some(CgroupVersion::V1),
+        "2" | "v2" => Some(CgroupVersion::V2),
+        _ => None,
+    }
+}
+
+/// Asks the daemon (`<docker_cmd> info --format '{{.CgroupVersion}}'`). `None` if the command
+/// cannot be run, fails, or prints something unexpected.
+pub(super) fn detect_cgroup_version(docker_cmd: &str) -> Option<CgroupVersion> {
+    let out = std::process::Command::new(docker_cmd)
+        .args(["info", "--format", "{{.CgroupVersion}}"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_cgroup_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The daemon's cgroup version, detected ONCE per process and cached; fails closed to
+/// [`CgroupVersion::V2`] (the stricter rule: `CgroupnsMode: host` refused) when it cannot be
+/// determined. A failed detection is NOT cached (the daemon may be starting up): the next exec asks
+/// again, and only a successful answer is kept.
+pub(super) fn daemon_cgroup_version(docker_cmd: &str) -> CgroupVersion {
+    static DETECTED: OnceLock<CgroupVersion> = OnceLock::new();
+    cached_cgroup_version(&DETECTED, docker_cmd)
+}
+
+/// [`daemon_cgroup_version`] over an explicit cache (the tests give each case its own).
+pub(super) fn cached_cgroup_version(
+    cache: &OnceLock<CgroupVersion>,
+    docker_cmd: &str,
+) -> CgroupVersion {
+    if let Some(v) = cache.get() {
+        return *v;
+    }
+    match detect_cgroup_version(docker_cmd) {
+        Some(v) => *cache.get_or_init(|| v),
+        None => CgroupVersion::V2,
+    }
+}
+
+/// Host files that may be bind-mounted READ-ONLY although they lie under the denied `/etc`
+/// (compared as the EXACT string of the source).
+const READ_ONLY_ETC_FILES: &[&str] = &[
+    "/etc/localtime",
+    "/etc/timezone",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+];
+
+/// The comma-separated options of a `Binds` entry that a read-only file bind may carry besides
+/// `ro` (SELinux relabel and private propagation: nothing that widens access).
+const RO_BIND_OPTIONS: &[&str] = &[
+    "ro", "z", "Z", "private", "rprivate", "slave", "rslave", "nocopy",
+];
+
+/// Is `opts` (`ro,z`) a list of known harmless options that includes `ro` and not `rw`?
+fn read_only_bind_options(opts: &str) -> bool {
+    let list: Vec<&str> = opts.split(',').collect();
+    list.contains(&"ro") && list.iter().all(|o| RO_BIND_OPTIONS.contains(o))
+}
 
 /// Directories whose contents or control give a root shell or the credentials of the host, as
 /// path components of an absolute path.
@@ -114,9 +204,19 @@ fn denied_host_path(path: &str) -> Option<String> {
 /// The source of a `Binds` entry (`src:dst[:opts]`): a named volume is fine, an absolute path is
 /// judged, anything else is malformed and refused.
 fn denied_bind(bind: &str) -> Option<String> {
-    let source = bind.split(':').next().unwrap_or("");
+    let parts: Vec<&str> = bind.split(':').collect();
+    let source = parts[0];
     if source.is_empty() {
         return Some(format!("bind {bind:?} has no source"));
+    }
+    // F2: exactly `<file>:<absolute destination>:<options with ro>`; every other spelling (and a
+    // read-write one) falls through to the path judgement below, which refuses it
+    if READ_ONLY_ETC_FILES.contains(&source)
+        && parts.len() == 3
+        && parts[1].starts_with('/')
+        && read_only_bind_options(parts[2])
+    {
+        return None;
     }
     if source.starts_with('/') {
         return denied_host_path(source);
@@ -139,6 +239,25 @@ fn list<'a>(hc: &'a Value, key: &str) -> Result<&'a [Value], String> {
     }
 }
 
+/// The host SOURCE of a `bind` mount (or of an entry with no Type): the path judgement, except
+/// that one of [`READ_ONLY_ETC_FILES`] is allowed when the mount is read-only (`ReadOnly: true`,
+/// a boolean) and does not ask for a propagation other than a private or slave one.
+fn denied_mount_source(obj: &serde_json::Map<String, Value>, src: &str) -> Option<String> {
+    if READ_ONLY_ETC_FILES.contains(&src)
+        && obj.get("ReadOnly") == Some(&Value::Bool(true))
+        && match obj.get("BindOptions").and_then(|b| b.get("Propagation")) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(p)) => {
+                ["", "private", "rprivate", "slave", "rslave"].contains(&p.as_str())
+            }
+            Some(_) => false,
+        }
+    {
+        return None;
+    }
+    denied_host_path(src)
+}
+
 fn denied_mount(m: &Value) -> Option<String> {
     let Some(obj) = m.as_object() else {
         return Some("a HostConfig.Mounts entry is not an object".to_string());
@@ -150,7 +269,7 @@ fn denied_mount(m: &Value) -> Option<String> {
     };
     match kind {
         "bind" => match obj.get("Source").and_then(|v| v.as_str()) {
-            Some(src) if !src.is_empty() => denied_host_path(src),
+            Some(src) if !src.is_empty() => denied_mount_source(obj, src),
             _ => Some("a bind mount has no readable Source".to_string()),
         },
         "volume" => {
@@ -168,7 +287,7 @@ fn denied_mount(m: &Value) -> Option<String> {
         }
         // a Type missing from the entry: judge a host-looking Source anyway
         "" => match obj.get("Source").and_then(|v| v.as_str()) {
-            Some(src) if src.starts_with('/') => denied_host_path(src),
+            Some(src) if src.starts_with('/') => denied_mount_source(obj, src),
             _ => None,
         },
         "tmpfs" | "npipe" | "cluster" | "image" => None,
@@ -206,7 +325,14 @@ fn denied_security_opt(opt: &str) -> Option<String> {
 }
 
 /// Why `docker exec` into a container with this `HostConfig` is a host shell, or `None`.
-pub(super) fn host_config_danger(hc: &Value) -> Option<String> {
+///
+/// `cgroup` tells the cgroup version of the daemon; it is called at most once, and only when the
+/// `HostConfig` says `CgroupnsMode: host` (so an ordinary exec runs no extra command). See the
+/// module doc, F1.
+pub(super) fn host_config_danger(
+    hc: &Value,
+    cgroup: impl FnOnce() -> CgroupVersion,
+) -> Option<String> {
     if !hc.is_object() {
         return Some("HostConfig is not a JSON object".to_string());
     }
@@ -215,16 +341,23 @@ pub(super) fn host_config_danger(hc: &Value) -> Option<String> {
         Some(Value::Bool(true)) => return Some("the container is privileged".to_string()),
         Some(_) => return Some("HostConfig.Privileged is not a boolean".to_string()),
     }
-    for k in [
-        "PidMode",
-        "NetworkMode",
-        "IpcMode",
-        "UTSMode",
-        "UsernsMode",
-        "CgroupnsMode",
-    ] {
+    for k in ["PidMode", "NetworkMode", "IpcMode", "UTSMode", "UsernsMode"] {
         if let Some(why) = denied_mode(hc, k) {
             return Some(why);
+        }
+    }
+    // F1: a host cgroup namespace is the engine default on a cgroup v1 daemon, an explicit choice
+    // on v2. (A non-string value is refused on both.)
+    match hc.get("CgroupnsMode") {
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("host") => {
+            if cgroup() == CgroupVersion::V2 {
+                return Some("CgroupnsMode is host (cgroup v2 daemon)".to_string());
+            }
+        }
+        _ => {
+            if let Some(why) = denied_mode(hc, "CgroupnsMode") {
+                return Some(why);
+            }
         }
     }
 
@@ -306,10 +439,17 @@ pub(super) fn host_config_danger(hc: &Value) -> Option<String> {
     None
 }
 
-/// [`host_config_danger`] as a yes / no (the tests' form of the predicate).
+/// [`host_config_danger`] on a cgroup v2 daemon (the tests' form of the predicate: no command is
+/// run to ask the daemon).
+#[cfg(test)]
+pub(super) fn danger_v2(hc: &Value) -> Option<String> {
+    host_config_danger(hc, || CgroupVersion::V2)
+}
+
+/// [`danger_v2`] as a yes / no.
 #[cfg(test)]
 pub(super) fn host_config_is_dangerous(hc: &Value) -> bool {
-    host_config_danger(hc).is_some()
+    danger_v2(hc).is_some()
 }
 
 #[cfg(test)]
@@ -773,10 +913,10 @@ mod tests {
     /// The reason is given and names the field (it is what the log shows).
     #[test]
     fn the_reason_names_what_was_refused() {
-        let why = host_config_danger(&json!({ "Binds": ["/etc/ssh:/x"] })).unwrap();
+        let why = danger_v2(&json!({ "Binds": ["/etc/ssh:/x"] })).unwrap();
         assert!(why.contains("/etc"), "{why}");
-        let why = host_config_danger(&json!({ "CapAdd": ["SYS_MODULE"] })).unwrap();
+        let why = danger_v2(&json!({ "CapAdd": ["SYS_MODULE"] })).unwrap();
         assert!(why.contains("SYS_MODULE"), "{why}");
-        assert!(host_config_danger(&json!({})).is_none());
+        assert!(danger_v2(&json!({})).is_none());
     }
 }

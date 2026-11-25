@@ -251,6 +251,9 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
     upgrade::cleanup_old_binary();
     // A half-downloaded `<install>.new` of an interrupted upgrade (VEZHA-225).
     upgrade::cleanup_stale_download();
+    // Diff and forensic reports (and their `.json.tmp`) a crashed run left in the temp directory.
+    integrity::cleanup_stale_diff_reports();
+    metrics::webstats::cleanup_stale_forensic_files();
     // Windows: hold ES_SYSTEM_REQUIRED for the agent's lifetime so idle
     // sleep does not drop the monitoring stream (no-op elsewhere).
     wake_lock::set_baseline(cfg.prevent_sleep);

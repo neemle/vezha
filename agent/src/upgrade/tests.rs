@@ -364,6 +364,8 @@ async fn the_policy_refusals_come_before_any_download() {
     assert!(e.to_string().contains("no embedded signing pubkey"), "{e}");
 }
 
+#[cfg(unix)]
+mod keyed;
 mod qa;
 mod qa8;
 mod scope;

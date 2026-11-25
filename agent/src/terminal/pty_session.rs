@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalAction};
 use crate::process::docker_input::{docker_exec_args, validate_container_id};
-use super::exec_guard::host_config_danger;
+use super::exec_guard::{daemon_cgroup_version, host_config_danger};
 #[cfg(test)]
 use super::exec_guard::host_config_is_dangerous;
 
@@ -456,7 +456,7 @@ fn container_runs_with_dangerous_privs(container_id: &str) -> bool {
             return true;
         }
     };
-    match host_config_danger(&host_config) {
+    match host_config_danger(&host_config, || daemon_cgroup_version(docker_cmd)) {
         Some(why) => {
             tracing::warn!(
                 container_id,

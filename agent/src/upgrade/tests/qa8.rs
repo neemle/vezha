@@ -224,47 +224,135 @@ fn version_spellings() {
     }
 }
 
-/// FINDING (low): two pre-releases of the same core are compared as TEXT. `rc.2` is "newer" than
-/// `rc.10` and `rc.10` is not newer than `rc.9`. On a fleet that runs pre-releases, a validly
-/// signed `rc.2` replays over a running `rc.10` (the downgrade the scope check exists to
-/// refuse), and the genuine `rc.10` is refused over `rc.9`. Not reachable for release builds
-/// (no pre-release part). Flip when the pre-release identifiers are compared the SemVer way.
+/// FLIPPED (VEZHA-23 QA-fix batch 2, F6; it pinned the defect before): two pre-releases of the same
+/// core are compared by SemVer 2.0.0 precedence, numeric identifiers NUMERICALLY: `rc.2` is older
+/// than `rc.10`, `rc.10` is newer than `rc.9`. The whole precedence chain of the SemVer spec
+/// (section 11) is asserted, in order, so that no adjacent pair is the wrong way round, and the
+/// relation is a strict total order over it.
 #[test]
-fn pinned_defect_prereleases_are_compared_as_text() {
+fn prereleases_are_compared_by_semver_precedence() {
     assert_eq!(
         is_strictly_newer("0.9.0-rc.2", "0.9.0-rc.10"),
-        Ok(true),
-        "a downgrade accepted"
+        Ok(false),
+        "a downgrade"
     );
+    assert_eq!(is_strictly_newer("0.9.0-rc.10", "0.9.0-rc.2"), Ok(true));
     assert_eq!(
         is_strictly_newer("0.9.0-rc.10", "0.9.0-rc.9"),
-        Ok(false),
-        "an upgrade refused"
+        Ok(true),
+        "an upgrade"
+    );
+    // the chain of SemVer 2.0.0 section 11, lowest first
+    let chain = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+    ];
+    for (i, low) in chain.iter().enumerate() {
+        for (j, high) in chain.iter().enumerate() {
+            assert_eq!(
+                is_strictly_newer(high, low),
+                Ok(j > i),
+                "{high} newer than {low}"
+            );
+        }
+    }
+    // numeric identifiers are numbers however long (no overflow), numeric < alphanumeric, a longer
+    // list wins over its prefix, text is ASCII order (upper case before lower case)
+    for (high, low) in [
+        (
+            "1.0.0-rc.99999999999999999999999",
+            "1.0.0-rc.9999999999999999999999",
+        ),
+        ("1.0.0-rc.1a", "1.0.0-rc.99999"),
+        ("1.0.0-rc.1.1", "1.0.0-rc.1"),
+        ("1.0.0-rc.10.0", "1.0.0-rc.9.99"),
+        ("1.0.0-b", "1.0.0-B"),
+        ("1.0.0-1", "1.0.0-0"),
+        ("1.0.0-rc-2", "1.0.0-rc-10"), // `-` is part of the text identifier `rc-10`: text order
+        ("1.0.1-rc.1", "1.0.0"),
+        ("1.0.0", "1.0.0-rc.99"),
+    ] {
+        assert_eq!(is_strictly_newer(high, low), Ok(true), "{high} > {low}");
+        assert_eq!(is_strictly_newer(low, high), Ok(false), "{low} !> {high}");
+    }
+    // equal pre-releases are not newer, whatever the build metadata says
+    assert_eq!(is_strictly_newer("1.0.0-rc.1", "1.0.0-rc.1"), Ok(false));
+    assert_eq!(
+        is_strictly_newer("1.0.0-rc.1+b2", "1.0.0-rc.1+b1"),
+        Ok(false)
+    );
+    assert_eq!(is_strictly_newer("1.0.0-rc.1", "1.0.0-rc.1+b1"), Ok(false));
+    // an identifier that is numeric with a leading zero is not a version; a numeric zero is
+    for bad in [
+        "1.0.0-rc.01",
+        "1.0.0-01",
+        "1.0.0-rc..1",
+        "1.0.0-.rc",
+        "1.0.0-rc.",
+    ] {
+        assert!(is_strictly_newer(bad, "0.1.0").is_err(), "{bad:?}");
+    }
+    assert_eq!(is_strictly_newer("1.0.0-rc.0", "1.0.0-rc"), Ok(true));
+    assert_eq!(
+        is_strictly_newer("1.0.0-0a", "1.0.0-0"),
+        Ok(true),
+        "0a is text, 0 is a number"
     );
 }
 
-/// FINDING (info): the doc of `signed_message` says the version "is limited to `[0-9A-Za-z.+-]`" by
-/// `parse_version`, so that a field never contains `\n`. The BUILD METADATA after the first `+` is
-/// dropped before any check, so it is not limited: a version such as `1.0.1+x\ny` is readable and
-/// is signed as given, with a newline inside the signed message. No two tuples collide (os,
-/// arch, hash and expiry are fixed-shape fields at the END of the message, so the version is
-/// everything between the prefix and the last four lines) and the version reaches the log; the
-/// claim in the doc is just not what the code does. Flip if the metadata is validated.
+/// FLIPPED (F7; it pinned the defect before): the doc of `signed_message` says the version is
+/// limited to `[0-9A-Za-z.+-]`. The BUILD METADATA after the first `+` is now validated (dot
+/// separated identifiers of `[0-9A-Za-z-]`, none empty, a single `+`) and ignored in the
+/// comparison; a version with a newline, an escape sequence, a space, a second `+` or an empty
+/// metadata is not a version, so it never reaches the log or the signed message.
 #[test]
-fn pinned_note_build_metadata_is_not_validated_and_can_hold_a_newline() {
-    assert_eq!(is_strictly_newer("1.0.1+x\ny\u{1b}[2J", "1.0.0"), Ok(true));
-    let c = claim("1.0.1+x\ny", 2_000_000_000);
+fn build_metadata_is_validated_and_ignored() {
+    for bad in [
+        "1.0.1+x\ny",
+        "1.0.1+x\ny\u{1b}[2J",
+        "1.0.1+\n",
+        "1.0.1+",
+        "1.0.1+ ",
+        "1.0.1+a b",
+        "1.0.1+a..b",
+        "1.0.1+.a",
+        "1.0.1+a.",
+        "1.0.1+a+b",
+        "1.0.1+é",
+        "1.0.1+a_b",
+        "1.0.1-rc.1+x\n",
+        "1.0.1+a\0",
+        "1.0.1+/..",
+    ] {
+        assert!(is_strictly_newer(bad, "1.0.0").is_err(), "{bad:?}");
+        assert!(parse_version(bad).is_none(), "{bad:?}");
+    }
+    for good in [
+        "1.0.1+build5",
+        "1.0.1+20130313144700",
+        "1.0.1+exp.sha.5114f85",
+        "1.0.1+a-b",
+        "1.0.1-rc.1+build.5",
+        "v1.0.1+x",
+        "1.0.1+001",
+    ] {
+        assert_eq!(is_strictly_newer(good, "1.0.0"), Ok(true), "{good:?}");
+    }
+    // ignored in the comparison
+    assert_eq!(is_strictly_newer("1.0.0+b2", "1.0.0+b1"), Ok(false));
+    assert_eq!(is_strictly_newer("1.0.0+b1", "1.0.0"), Ok(false));
+    assert_eq!(is_strictly_newer("1.0.1", "1.0.0+zzz"), Ok(true));
+    // so the claimed version, as the update gave it, never holds a delimiter: the signed message
+    // has exactly the five newlines of its shape
+    let c = claim("1.0.1+build5", 2_000_000_000);
     let msg = String::from_utf8(signed_message(&c, &[0u8; 32])).unwrap();
-    assert_eq!(
-        msg.matches('\n').count(),
-        6,
-        "five delimiters and one inside the version"
-    );
-    // the message is still unambiguous: parse it from the end
-    let lines: Vec<&str> = msg.split('\n').collect();
-    assert_eq!(lines[lines.len() - 4], "linux");
-    assert_eq!(lines[lines.len() - 3], "x86_64");
-    assert_eq!(lines[lines.len() - 1], "2000000000");
+    assert_eq!(msg.matches('\n').count(), 5);
 }
 
 /// The expiry parameter: digits only, no sign, no whitespace, no overflow; the other parameters are
@@ -318,44 +406,56 @@ fn scope_params_parsing() {
     assert_eq!(p(&[]), UpdateScope::default());
 }
 
-/// TRIPWIRE (a source-text test, honestly weak): the shipped build embeds no key, so the keyed path
-/// of `perform_upgrade_scoped` (scope before the download, signature after it) cannot be executed
-/// by any test; mutation M-U27/M-U28 of the QA (drop the claim, ignore the verify result) survives
-/// every behavioural test. This test pins the ORDER and the shape of the wiring in the source of
-/// the function, so that a refactor that drops or reorders it is noticed. It fails, by design, as
-/// soon as the function is rewritten: update it together with the keyed end-to-end test that the
-/// day of the first embedded key must add (see the owner note on the rollout order).
+/// TRIPWIRE (a source-text test; since VEZHA-23 QA-fix batch 2, F9, it is NOT the only guard of the
+/// keyed wiring: `upgrade/tests/keyed.rs` runs the keyed function end to end. It stays because it
+/// is cheap and pins two things no behavioural test can): (1) the agent's entry point
+/// `perform_upgrade_scoped` hands the EMBEDDED constant and the real restart to the keyed function
+/// (a refactor that passes a literal or drops the constant would make every test green and the
+/// build keyless or key-trusting by accident); (2) the order of the steps inside the keyed
+/// function: policy and scope before the download, verify after it over the hash the download
+/// computed, refusal before the swap.
 #[test]
 fn tripwire_the_keyed_wiring_of_perform_upgrade_scoped() {
     let src = include_str!("../../upgrade.rs");
-    let start = src
-        .find("pub async fn perform_upgrade_scoped")
-        .expect("the function");
-    let body = &src[start..];
-    let end = body.find("\n}\n").expect("the end of the function");
-    let body = &body[..end];
+    let function = |signature: &str| -> String {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("the function {signature}"));
+        let body = &src[start..];
+        let end = body.find("\n}\n").expect("the end of the function");
+        body[..end].to_string()
+    };
+    // (1) the production entry point
+    let entry = function("pub async fn perform_upgrade_scoped");
+    assert!(
+        entry.contains("perform_upgrade_with_key(\n        SIGNING_PUBKEY_HEX,"),
+        "the entry point must hand the embedded key over: {entry}"
+    );
+    assert!(entry.contains("restart_after_swap,"), "{entry}");
+    // (2) the order of the steps
+    let body = function("pub(crate) async fn perform_upgrade_with_key");
     let at = |needle: &str| {
         body.find(needle)
             .unwrap_or_else(|| panic!("missing in the function: {needle}"))
     };
-    let policy = at("signature_policy(SIGNING_PUBKEY_HEX, signature_b64)?;");
-    let claim_for = at("claim_for(");
-    let key_in_claim = at("SIGNING_PUBKEY_HEX,\n        &RunningBuild::current(),");
+    let policy = at("signature_policy(pubkey_hex, signature_b64)?;");
+    let claim_for = at("claim_for(\n        pubkey_hex,\n        &RunningBuild::current(),");
     let download = at("download_verified(");
-    let verify =
-        at("verify_update_signature(SIGNING_PUBKEY_HEX, claim, &actual_sha, signature_b64)");
+    let verify = at("verify_update_signature(pubkey_hex, claim, &actual_sha, signature_b64)");
     let refuse = at("return Err(format!(\"signature verification failed: {e}\").into());");
     let swap = at("swap_binary(&install_path, &tmp_path)?;");
+    let after = at("after_swap(slot);");
     assert!(
         policy < claim_for && claim_for < download,
         "policy and scope come before the download"
     );
-    assert!(claim_for < key_in_claim && key_in_claim < download);
     assert!(
-        download < verify && verify < refuse && refuse < swap,
-        "verify, refuse, then swap"
+        download < verify && verify < refuse && refuse < swap && swap < after,
+        "verify, refuse, then swap, then the post-install step"
     );
     // the verified hash is the one the download computed, not the one the cloud claimed
     assert!(body.contains("let actual_sha = download_verified("));
-    assert!(!body.contains("verify_update_signature(SIGNING_PUBKEY_HEX, claim, expected_sha256"));
+    assert!(!body.contains("verify_update_signature(pubkey_hex, claim, expected_sha256"));
+    // no other mention of the embedded constant in the keyed function: the key is a parameter
+    assert!(!body.contains("SIGNING_PUBKEY_HEX"));
 }

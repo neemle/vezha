@@ -314,19 +314,52 @@ fn otp_edge_cases_from_the_environment_and_the_flag() {
     assert!(resolve_otp(&sources, &mut Cursor::new(Vec::new())).is_err());
 }
 
-/// FINDING (low): the OTP charset is "no whitespace, no control character", not ASCII
-/// alphanumerics. A byte-order mark (what Windows Notepad puts at the start of a UTF-8 file), a
-/// zero-width space and non-ASCII digits are accepted as part of the code; the server then
-/// rejects the code and the operator sees "invalid OTP" with nothing to explain it. Flip when
-/// the charset is restricted (or the BOM stripped).
+/// FLIPPED (VEZHA-23 QA-fix batch 2, F8; it pinned the defect before): the OTP is printable ASCII.
+/// A byte-order mark (what Windows Notepad puts at the start of a UTF-8 file), a zero-width space,
+/// a joiner, a left-to-right mark, non-ASCII digits and any other non-ASCII character are refused
+/// with a message that says what is wrong (and never echoes the code), from every source.
 #[test]
-fn pinned_defect_a_bom_or_a_zero_width_character_is_part_of_the_otp() {
-    let bom = from_stdin("\u{feff}123456\n".as_bytes()).expect("accepted today");
-    assert_eq!(bom.0.chars().count(), 7, "the BOM is part of the code");
-    assert!(from_stdin("123\u{200b}456\n".as_bytes()).is_ok());
-    assert!(from_stdin("١٢٣٤٥٦\n".as_bytes()).is_ok());
-    // the no-break space IS whitespace and is refused
-    assert!(from_stdin("123\u{a0}456\n".as_bytes()).is_err());
+fn a_bom_or_a_zero_width_or_any_non_ascii_character_in_the_otp_is_refused_with_a_clear_message() {
+    for bad in [
+        "\u{feff}123456",
+        "123456\u{feff}",
+        "123\u{feff}456",
+        "123\u{200b}456",
+        "123\u{200c}456",
+        "123\u{200d}456",
+        "123\u{2060}456",
+        "123\u{200e}456",
+        "123\u{202e}456",
+        "\u{ad}123456",
+        "١٢٣٤٥٦",
+        "12345é",
+        "１２３４５６",
+        "123456\u{1f600}",
+    ] {
+        let err = from_stdin(format!("{bad}\n").as_bytes()).expect_err(bad);
+        assert!(err.contains("not printable ASCII"), "{bad:?}: {err}");
+        assert!(err.contains("byte-order mark"), "{err}");
+        assert!(
+            !err.contains("123456"),
+            "the refusal never echoes the code: {err}"
+        );
+        assert!(from_env(bad).is_err(), "env {bad:?}");
+    }
+    // whitespace of every kind and control characters keep their own message
+    for bad in [
+        "123\u{a0}456",
+        "123 456",
+        "123\t456",
+        "123\u{0}456",
+        "123\u{85}456",
+    ] {
+        let err = from_stdin(format!("{bad}\n").as_bytes()).expect_err(bad);
+        assert!(err.contains("whitespace or a control character"), "{err}");
+    }
+    // printable ASCII, punctuation included, is fine
+    for good in ["123456", "AbC-12_34", "a.b/c+d=e~!"] {
+        assert_eq!(from_stdin(format!("{good}\n").as_bytes()).unwrap().0, good);
+    }
 }
 
 #[cfg(unix)]
@@ -444,6 +477,23 @@ mod unix {
         assert_eq!(from_file(&q), Ok(("123456".to_string(), OtpVia::File)));
     }
 
+    /// F8 from a file: a file saved by Windows Notepad starts with a UTF-8 byte-order mark; it is
+    /// refused with the clear message (and a file of plain ASCII, with CRLF line ends, is fine).
+    #[test]
+    fn a_bom_at_the_start_of_an_otp_file_is_refused_with_a_clear_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = file_with(dir.path(), "otp-bom", 0o600, b"\xef\xbb\xbf123456\r\n");
+        let err = from_file(&p).unwrap_err();
+        assert!(err.contains("not printable ASCII"), "{err}");
+        assert!(err.contains("byte-order mark"), "{err}");
+        assert!(!err.contains("123456"), "{err}");
+        let ok = file_with(dir.path(), "otp-ascii", 0o600, b"123456\r\n");
+        assert_eq!(from_file(&ok), Ok(("123456".to_string(), OtpVia::File)));
+        // a UTF-16 file (two bytes per character, a BOM first) is not an OTP either
+        let utf16 = file_with(dir.path(), "otp-utf16", 0o600, b"\xff\xfe1\x002\x003\x00");
+        assert!(from_file(&utf16).is_err());
+    }
+
     // ------------------------------------------------------------------------------------
     // tls::write_atomic against what a file system object can do to it
     // ------------------------------------------------------------------------------------
@@ -518,13 +568,11 @@ mod unix {
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
     }
 
-    /// FINDING (low; needs write access to the directory of the target, which every caller keeps
-    /// 0700 or names with a random UUID): the temporary file is opened with `create` + `truncate`
-    /// and neither `O_NOFOLLOW` nor `O_EXCL`. A symlink planted at `<target>.tmp` is FOLLOWED: the
-    /// bytes are written into the link's target and that file is chmod'ed to 0600. Flip when the
-    /// temporary file is created exclusively (or without following links).
+    /// FLIPPED (VEZHA-23 QA-fix batch 2, F4; it pinned the defect before): a symlink planted at
+    /// `<target>.tmp` is NOT followed: it is unlinked (never its target), the temporary file is
+    /// created exclusively, and the victim keeps its content and its mode.
     #[test]
-    fn pinned_defect_a_symlink_at_the_temporary_name_is_followed() {
+    fn a_symlink_at_the_temporary_name_is_not_followed() {
         let dir = tempfile::tempdir().unwrap();
         let victim = dir.path().join("victim");
         std::fs::write(&victim, "victim content that is long").unwrap();
@@ -532,27 +580,93 @@ mod unix {
         let target = dir.path().join("agent.toml");
         symlink(&victim, tmp_of(&target)).unwrap();
         crate::tls::write_atomic(&target, b"NEW").unwrap();
-        // today: the victim was truncated, overwritten and re-moded through the link
-        assert_eq!(std::fs::read(&victim).unwrap(), b"NEW");
-        assert_eq!(mode(&victim), 0o600);
-        // and the rename then moved the SYMLINK onto the target name
-        assert!(std::fs::symlink_metadata(&target)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"victim content that is long"
+        );
+        assert_eq!(mode(&victim), 0o644);
+        // the target is a regular file with the new content, 0600
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert!(meta.file_type().is_file(), "not a symlink");
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+        assert_eq!(mode(&target), 0o600);
+        assert!(!tmp_of(&target).exists());
+        // a DANGLING symlink at the temporary name (target not there) creates nothing at its target
+        let ghost = dir.path().join("created-through-the-link");
+        symlink(&ghost, tmp_of(&target)).unwrap();
+        crate::tls::write_atomic(&target, b"NEWER").unwrap();
+        assert!(!ghost.exists(), "a dangling link was followed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEWER");
     }
 
-    /// FINDING (low, same precondition): a hard link planted at `<target>.tmp` makes the new
-    /// content land in an inode another name still points to. After the rename the secret file
-    /// and the planted name are one file. Flip with the fix above.
+    /// FLIPPED (F4): a hard link planted at `<target>.tmp` shares nothing with the new file: the
+    /// name is unlinked and a new inode is created, so the planted name keeps its old content and
+    /// never sees the secret.
     #[test]
-    fn pinned_defect_a_hard_link_at_the_temporary_name_shares_the_new_content() {
+    fn a_hard_link_at_the_temporary_name_does_not_share_the_new_content() {
         let dir = tempfile::tempdir().unwrap();
         let attacker_name = dir.path().join("attacker-name");
         std::fs::write(&attacker_name, "").unwrap();
         let target = dir.path().join("identity.secret");
         std::fs::hard_link(&attacker_name, tmp_of(&target)).unwrap();
         crate::tls::write_atomic(&target, b"SECRET").unwrap();
-        assert_eq!(std::fs::read(&attacker_name).unwrap(), b"SECRET");
+        assert_eq!(std::fs::read(&target).unwrap(), b"SECRET");
+        assert_eq!(std::fs::read(&attacker_name).unwrap(), b"");
+        assert_eq!(mode(&target), 0o600);
+    }
+
+    /// The exclusive open itself refuses whatever turns up at the name between the unlink and the
+    /// open (the race of an attacker who can write to the directory): simulated by a directory at
+    /// the name (the unlink fails), and by the open call of the writer on an existing symlink (the
+    /// same options). Nothing is written through, no byte reaches the victim.
+    #[test]
+    fn an_object_at_the_temporary_name_that_cannot_be_unlinked_fails_the_write_and_leaves_the_victim(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("client.key");
+        std::fs::create_dir(tmp_of(&target)).unwrap();
+        assert!(crate::tls::write_atomic(&target, b"K").is_err());
+        assert!(!target.exists());
+        assert!(tmp_of(&target).is_dir(), "the obstacle is still there");
+        // the options of the writer, on a symlink that appeared after the unlink
+        use std::os::unix::fs::OpenOptionsExt;
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "victim").unwrap();
+        let link = dir.path().join("late-link");
+        symlink(&victim, &link).unwrap();
+        let err = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&link)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+    }
+
+    /// A failed write (the data cannot be renamed over a directory) leaves no attacker-readable
+    /// file with a loose mode and does not touch the old target; a successful one leaves no
+    /// temporary file. (The temporary file is 0600 from its first byte either way.)
+    #[test]
+    fn the_temporary_file_is_exclusive_private_and_gone_after_a_good_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.json");
+        crate::tls::write_atomic(&target, b"one").unwrap();
+        crate::tls::write_atomic(&target, b"two").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        // a target that is a directory: the rename fails, the error is returned, the old
+        // directory is untouched
+        let dir_target = dir.path().join("a-directory");
+        std::fs::create_dir(&dir_target).unwrap();
+        std::fs::write(dir_target.join("keep"), "x").unwrap();
+        assert!(crate::tls::write_atomic(&dir_target, b"nope").is_err());
+        assert!(dir_target.join("keep").exists());
     }
 }
