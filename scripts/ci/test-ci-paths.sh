@@ -136,6 +136,39 @@ rc=0
 out=$(cd "$tmp/g" && bash scripts/ci/changed-paths.sh frontend 2>&1) || rc=$?
 check "PLANTED an unknown filter name is a usage error" 2 'usage:'
 
+# QA of VEZHA-184 (run8-ci184-qa): `git diff --name-only` prints only the NEW name of a renamed file, and quotes a
+# non-ASCII name ("agent/\303\274.rs", leading quote): a branch that moves a file OUT of agent/, or touches only an
+# agent file with a non-ASCII name, would have read as agent=false and skipped the macOS / Windows builds.
+rm -rf "$tmp/g2"
+mkdir -p "$tmp/g2/scripts/ci" "$tmp/g2/agent/src" "$tmp/g2/shared"
+cp "$root/scripts/ci/changed-paths.sh" "$tmp/g2/scripts/ci/"
+(
+  cd "$tmp/g2"
+  git init -q -b main
+  git config user.name tester
+  git config user.email tester@example.invalid
+  printf 'fn main() {}\nline 2\nline 3\nline 4\nline 5\n' >agent/src/moved.rs
+  printf 'x\n' >"agent/src/ünï.rs"
+  git add -A
+  git commit -qm base
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b pr
+  git mv agent/src/moved.rs shared/moved.rs
+  git commit -qm "move a file out of agent/"
+)
+rc=0
+: >"$tmp/gh_output"
+out=$(cd "$tmp/g2" && env GITHUB_OUTPUT="$tmp/gh_output" bash scripts/ci/changed-paths.sh agent 2>&1) || rc=$?
+check "PASS a file moved OUT of agent/ (a rename) still counts: agent=true" 0 'agent/src/moved.rs is watched'
+git -C "$tmp/g2" checkout -q -b pr2 main
+printf 'y\n' >"$tmp/g2/agent/src/ünï.rs"
+git -C "$tmp/g2" add -A
+git -C "$tmp/g2" commit -qm "touch an agent file with a non-ASCII name"
+rc=0
+: >"$tmp/gh_output"
+out=$(cd "$tmp/g2" && env GITHUB_OUTPUT="$tmp/gh_output" bash scripts/ci/changed-paths.sh agent 2>&1) || rc=$?
+check "PASS a non-ASCII agent file name is not shown quoted: agent=true" 0 'agent=true'
+
 # ---------------------------------------------------------------- B. the if: / needs: of the agent builds
 workflow="$root/.github/workflows/ci.yml"
 job_field() { # job_field FILE JOB FIELD: the job-level one-line value of FIELD (if / needs), '' when absent

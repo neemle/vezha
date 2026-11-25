@@ -19,6 +19,21 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# The numbers of the real baselines move with every refresh (the refresh commit of VEZHA-184 itself moved
+# 94 -> 90 and 303 -> 250 and broke the first version of this test, which had them hard-coded): read them,
+# never write them down. QA of VEZHA-184 (run8-ci184-qa).
+bl() { awk -v l="$2" -v f="$3" '$1 ~ /^[0-9]+$/ && $2 == l && $3 == f { print $1 }' "$root/ci/baselines/$1"; }
+floor() { awk -v t="$1" '$1 == t { print $2 }' "$root/ci/baselines/test-floor.txt"; }
+N=$(bl clippy-backend.txt clippy::explicit_auto_deref crates/vezha-backend/src/main.rs)
+S=$(bl fmt-agent.txt rustfmt src/grpc/stream.rs)
+P=$(floor plain)
+D=$(floor db)
+nfiles=$(find "$root/ci/baselines" -maxdepth 1 -type f | wc -l | tr -d ' ')
+for v in "$N" "$S" "$P" "$D"; do
+  case "$v" in '' | *[!0-9]*) echo "test-baseline-guard: a value the cases need is missing from ci/baselines (the baselines changed shape): fix the test" >&2; exit 2 ;; esac
+done
+[ "$N" -gt 6 ] && [ "$P" -gt 1 ] && [ "$D" -gt 1 ] || { echo "test-baseline-guard: the baseline values are too small for the planted edits" >&2; exit 2; }
+
 failures=0
 cases=0
 planted=0
@@ -88,20 +103,20 @@ guard() { # guard [VAR=value...]: run the guard of the copy; sets $rc and $out
 # --- PASS cases
 fresh
 guard
-check "PASS unchanged baselines" 0 'OK: 7 baseline file\(s\) checked'
+check "PASS unchanged baselines" 0 "OK: ${nfiles} baseline file\\(s\\) checked"
 
 fresh
-edit clippy-backend.txt 's#^94 (clippy::explicit_auto_deref) (crates/vezha-backend/src/main.rs)#89 \1 \2#'
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref) (crates/vezha-backend/src/main.rs)#$((N - 5)) \\1 \\2#"
 echo "5 clippy::explicit_auto_deref crates/vezha-backend/src/main_split.rs" >>"$(b clippy-backend.txt)"
 commit
 guard
 check "PASS move-invariant refresh: 5 warnings move from main.rs to a new file of the same crate" 0 'a move, fine'
 
 fresh
-edit clippy-backend.txt 's#^94 (clippy::explicit_auto_deref)#90 \1#'
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 4)) \\1#"
 commit
 guard
-check "PASS an improvement that is refreshed (94 -> 90)" 0 'OK:'
+check "PASS an improvement that is refreshed (${N} -> $((N - 4)))" 0 'OK:'
 
 fresh
 edit fmt-agent.txt 's#src/grpc/stream.rs#src/grpc/stream_new.rs#'
@@ -110,7 +125,7 @@ guard
 check "PASS agent fmt baseline: a renamed file counts as a move, the total is equal" 0 'a move, fine'
 
 fresh
-edit test-floor.txt 's#^plain 2001#plain 2040#'
+edit test-floor.txt "s#^plain ${P}#plain $((P + 39))#"
 commit
 guard
 check "PASS a raised test floor" 0 'OK:'
@@ -140,10 +155,10 @@ check "PLANTED an uncommitted refresh is read from the working tree too" 1 'need
 
 # --- PLANTED failures
 fresh
-edit clippy-backend.txt 's#^94 (clippy::explicit_auto_deref)#95 \1#'
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N + 1)) \\1#"
 commit
 guard
-check "PLANTED clippy: one more explicit_auto_deref in main.rs (94 -> 95)" 1 'explicit_auto_deref in crate vezha-backend rose 94 -> 95'
+check "PLANTED clippy: one more explicit_auto_deref in main.rs (${N} -> $((N + 1)))" 1 "explicit_auto_deref in crate vezha-backend rose ${N} -> $((N + 1))"
 
 fresh
 printf '1 clippy::needless_return crates/vezha-backend/src/main.rs\n' >>"$(b clippy-backend.txt)"
@@ -152,21 +167,21 @@ guard
 check "PLANTED clippy: a new lint in a crate (new group, rise from 0)" 1 'needless_return in crate vezha-backend rose 0 -> 1'
 
 fresh
-edit clippy-backend.txt 's#^94 (clippy::explicit_auto_deref)#89 \1#'
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 5)) \\1#"
 echo "5 clippy::explicit_auto_deref crates/new-crate/src/lib.rs" >>"$(b clippy-backend.txt)"
 commit
 guard
 check "PLANTED clippy: a move into ANOTHER crate rises there (needs the label)" 1 'explicit_auto_deref in crate new-crate rose 0 -> 5'
 
 fresh
-edit clippy-backend.txt 's#^94 (clippy::explicit_auto_deref)#89 \1#'
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 5)) \\1#"
 echo "6 clippy::explicit_auto_deref crates/vezha-backend/src/main_split.rs" >>"$(b clippy-backend.txt)"
 commit
 guard
-check "PLANTED clippy: a 'move' that carries one extra warning (89 + 6 = 95 > 94)" 1 'rose 94 -> 95'
+check "PLANTED clippy: a 'move' that carries one extra warning ($((N - 5)) + 6 > ${N})" 1 "rose ${N} -> $((N + 1))"
 
 fresh
-edit fmt-agent.txt 's#^303 (rustfmt)#304 \1#'
+edit fmt-agent.txt "s#^${S} (rustfmt) (src/grpc/stream.rs)#$((S + 1)) \\1 \\2#"
 commit
 guard
 check "PLANTED fmt-agent: one more diff line in a file" 1 'fmt-agent.txt: rustfmt rose'
@@ -176,6 +191,12 @@ printf '# reason\nRUSTSEC-2099-0001 evilcrate\n' >>"$(b audit-agent.txt)"
 commit
 guard
 check "PLANTED audit: a new advisory in the agent baseline" 1 'new advisory RUSTSEC-2099-0001 evilcrate'
+
+fresh
+printf '# reason\nRUSTSEC-2023-0089 othercrate\n' >>"$(b audit-agent.txt)"
+commit
+guard
+check "PLANTED audit: an advisory id that is already accepted for ANOTHER crate is a new pair (QA mutant Q04)" 1 'new advisory RUSTSEC-2023-0089 othercrate'
 
 fresh
 printf '# reason\nRUSTSEC-2099-0002 evilcrate\n' >>"$(b audit-backend.txt)"
@@ -190,13 +211,23 @@ guard
 check "PLANTED audit: a TODO(owner) placeholder where a reason is required" 1 'new TODO\(owner\)'
 
 fresh
-edit test-floor.txt 's#^plain 2001#plain 2000#'
+printf '# TODO(owner): reason required\n' >>"$(b audit-agent.txt)"
+commit
+git -C "$tmp/r" update-ref refs/remotes/origin/main HEAD
+git -C "$tmp/r" checkout -q -b pr2
+printf '# TODO(owner): reason required\n' >>"$(b audit-agent.txt)"
 commit
 guard
-check "PLANTED test floor lowered (plain 2001 -> 2000)" 1 'floor plain lowered 2001 -> 2000'
+check "PLANTED audit: a SECOND identical TODO(owner) line is new even when the base has one (QA mutant Q09)" 1 'new TODO\(owner\)'
 
 fresh
-edit test-floor.txt '/^db 1417/d'
+edit test-floor.txt "s#^plain ${P}#plain $((P - 1))#"
+commit
+guard
+check "PLANTED test floor lowered (plain ${P} -> $((P - 1)))" 1 "floor plain lowered ${P} -> $((P - 1))"
+
+fresh
+edit test-floor.txt "/^db ${D}/d"
 commit
 guard
 check "PLANTED test floor removed (db)" 1 'floor db removed'
@@ -246,8 +277,32 @@ guard BASELINE_ACCEPTED=true
 check "PLANTED a malformed baseline line fails even with the label" 2 "expected '<count> <lint> <file>'"
 
 fresh
+edit clippy-agent.txt 's#^1 (clippy::manual_inspect)#abc \1#'
+commit
+guard BASELINE_ACCEPTED=true
+check "PLANTED a non-numeric count fails with the format message, even with the label (QA mutant Q21)" 2 "expected '<count> <lint> <file>'"
+
+fresh
+git -C "$tmp/r" rm -rq ci/baselines
+git -C "$tmp/r" commit -qm "no baselines at all"
+git -C "$tmp/r" update-ref refs/remotes/origin/main HEAD
+guard
+check "PLANTED no baseline file on either side is refused, not read as 'nothing weaker' (QA mutant Q19)" 2 'nothing was compared'
+
+fresh
 guard BASE_REF=
 check "PASS an empty BASE_REF still means origin/main" 0 'OK:'
+
+# the comparison is with the MERGE BASE, not with the tip of the base branch: main moved on (and lowered a count)
+# after the branch was cut; the branch, which still has the old count, is not "weaker" than what it was cut from
+fresh
+git -C "$tmp/r" checkout -q main
+edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 4)) \\1#"
+commit
+git -C "$tmp/r" update-ref refs/remotes/origin/main HEAD
+git -C "$tmp/r" checkout -q pr
+guard
+check "PASS the base is the merge base: main lowered a count after the branch was cut (QA mutant S02)" 0 'OK:'
 
 # ---------------------------------------------------------------- the gates: no slack (fake cargo)
 mkdir -p "$tmp/bin"

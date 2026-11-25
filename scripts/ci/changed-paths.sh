@@ -50,10 +50,12 @@ base_ref=${BASE_REF:-origin/main}
 if [ -n "${CHANGED_FILES+x}" ]; then
   files=$CHANGED_FILES
 else
+  # --no-renames: a moved file is a delete plus an add, so the OLD path (agent/...) is listed too;
+  # core.quotepath=false: a non-ASCII name is printed as is, not as "\303..." with a leading quote.
   if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null \
     || ! base=$(git merge-base "$base_ref" HEAD 2>/dev/null) \
-    || ! files=$(git diff --name-only "$base" HEAD 2>/dev/null); then
+    || ! files=$(git -c core.quotepath=false diff --name-only --no-renames "$base" HEAD 2>/dev/null); then
     echo "changed-paths: cannot list the changed files against '${base_ref}' (no git, no such ref, no merge base or a shallow checkout): failing open, the agent builds run" >&2
     emit agent=true
     exit 0
