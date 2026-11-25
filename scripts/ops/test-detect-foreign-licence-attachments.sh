@@ -4,10 +4,17 @@
 #   test-detect-foreign-licence-attachments.sh
 #
 # Part 1 (always, needs only bash, grep, sed, tr): a STATIC check that the SQL file is read-only: it opens
-# with BEGIN READ ONLY, ends with ROLLBACK, every statement starts with BEGIN, SET, SELECT or ROLLBACK, and
-# it names no write or DDL keyword (INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, COPY, ...).
-# The checker is itself tested on planted copies (an UPDATE, a missing READ ONLY, a COMMIT, a CREATE) that
-# it must reject.
+# with BEGIN READ ONLY, ends with ROLLBACK, and between them holds only SELECT and SET LOCAL statement_timeout
+# (any other SET, SET LOCAL transaction_read_only = off included, is rejected); the only psql meta-command it
+# accepts is a whole-line \echo; and it names no write, DDL, session or side-effect keyword (INSERT, UPDATE,
+# DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, COPY, set_config, INTO, pg_advisory_lock*, pg_sleep, any pg_*
+# function, ...). The checker is a denylist on top of an allowlist of statement shapes, not a SQL parser;
+# Postgres's own BEGIN READ ONLY is the guard that holds.
+# The checker is itself tested on planted copies (an UPDATE, a missing READ ONLY, a COMMIT, a CREATE, a SET
+# LOCAL transaction_read_only, SET SESSION, set_config, SELECT INTO, advisory locks, pg_sleep, COPY, and the
+# meta-commands \copy, \!, \set, \o, \i, \gexec) that it must reject, each for the expected reason, and on two
+# harmless extra lines (a SELECT, an \echo) that it must accept.
+# Section 5 of the SQL is also tested with an assignment that has TWO audit rows (it must print once).
 #
 # Part 2 (needs a working Docker): the file is RUN with `psql -v ON_ERROR_STOP=1` against a DISPOSABLE Postgres
 # (scripts/ci/start-postgres.sh) whose schema is the backend's own BUSINESS_SCHEMA_SQL, cut out of main.rs.
@@ -46,36 +53,50 @@ pass() { echo "ok: $*"; }
 
 # ---- Part 1: static read-only check -------------------------------------------------------------------
 
+# upper-case a string (bash 3.2 has no ${var^^})
+up() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+
 # check_readonly FILE: prints the reason and returns 1 when FILE is not a read-only detection script.
+# The accepted shape is exactly
+#     BEGIN READ ONLY;  [SET LOCAL statement_timeout ...;]  SELECT ...; ...  ROLLBACK;
+# plus `--` comment lines and whole-line `\echo` lines. It is an allowlist of statement shapes (the first
+# statement, the last statement, and every one in between) with a denylist of keywords on top of it, so that
+# a write hidden inside a SELECT (a data-modifying CTE, SELECT ... INTO, a side-effecting function) is also seen.
+# It is NOT a SQL parser: Postgres's own BEGIN READ ONLY is the guard that holds, this is the early warning.
 check_readonly() {
-  local f=$1 body first last stmt word
-  # drop `--` comment lines and psql meta-commands (\echo ...), keep the statements
-  body=$(sed -e '/^[[:space:]]*--/d' -e '/^[[:space:]]*\\/d' "$f")
-  [ -n "$body" ] || { echo "no statements"; return 1; }
-  first=$(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | sed 's/^ *//' | cut -d';' -f1)
-  [ "$(printf '%s' "$first" | tr '[:lower:]' '[:upper:]')" = "BEGIN READ ONLY" ] \
-    || { echo "does not open with BEGIN READ ONLY (opens with: $first)"; return 1; }
-  last=$(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | sed 's/ *$//' | tr ';' '\n' | sed '/^ *$/d' | tail -n 1 | sed 's/^ *//')
-  [ "$(printf '%s' "$last" | tr '[:lower:]' '[:upper:]')" = "ROLLBACK" ] \
-    || { echo "does not end with ROLLBACK (ends with: $last)"; return 1; }
-  # every statement starts with BEGIN, SET, SELECT or ROLLBACK
-  while IFS= read -r stmt; do
-    stmt=$(printf '%s' "$stmt" | sed 's/^ *//')
-    [ -n "$stmt" ] || continue
-    word=$(printf '%s' "${stmt%% *}" | tr '[:lower:]' '[:upper:]')
-    case "$word" in
-      BEGIN | SET | SELECT | ROLLBACK) ;;
-      *) echo "statement starts with $word (only BEGIN, SET, SELECT, ROLLBACK are allowed)"; return 1 ;;
+  local f=$1 nocomment bad body stmt u n i
+  local -a stmts=()
+  nocomment=$(sed -e '/^[[:space:]]*--/d' "$f")
+  # psql meta-commands: ONLY a whole-line `\echo` is accepted. Any other backslash (\!, \copy, \set, \o, \i, \gexec,
+  # \g, \c, ... also one after SQL on the same line, or a second one on an \echo line) is rejected.
+  bad=$(printf '%s\n' "$nocomment" | grep -n '\\' | grep -v -E '^[0-9]+:[[:space:]]*\\echo([[:space:]][^\\]*)?$' | head -n 1 || true)
+  [ -z "$bad" ] || { echo "a psql meta-command other than \\echo (or a backslash in SQL): $bad"; return 1; }
+  body=$(printf '%s\n' "$nocomment" | sed -e '/^[[:space:]]*\\echo/d')
+  # statements: whitespace collapsed, split on ';'
+  while IFS= read -r stmt; do stmts+=("$stmt"); done < <(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | tr ';' '\n' | sed -e 's/^ *//' -e 's/ *$//' -e '/^$/d')
+  n=${#stmts[@]}
+  [ "$n" -ge 2 ] || { echo "no statements"; return 1; }
+  [ "$(up "${stmts[0]}")" = "BEGIN READ ONLY" ] \
+    || { echo "does not open with BEGIN READ ONLY (opens with: ${stmts[0]})"; return 1; }
+  [ "$(up "${stmts[n-1]}")" = "ROLLBACK" ] \
+    || { echo "does not end with ROLLBACK (ends with: ${stmts[n-1]})"; return 1; }
+  # between them: SELECT, or SET LOCAL statement_timeout (any other SET, SET LOCAL transaction_read_only = off
+  # included, can lift the guard or outlive the transaction)
+  for ((i = 1; i < n - 1; i++)); do
+    stmt=${stmts[i]}
+    u=$(up "$stmt")
+    case "$u" in
+      "SET LOCAL STATEMENT_TIMEOUT "*) ;;
+      SET | "SET "*) echo "a SET other than SET LOCAL statement_timeout: $stmt"; return 1 ;;
+      SELECT | "SELECT "*) ;;
+      *) echo "statement starts with ${u%% *} (only SELECT and SET LOCAL statement_timeout are allowed between BEGIN READ ONLY and ROLLBACK)"; return 1 ;;
     esac
-  done < <(printf '%s\n' "$body" | tr -s '[:space:]' ' ' | tr ';' '\n')
-  # no write / DDL / transaction-ending keyword anywhere, not even inside a SELECT (a data-modifying CTE)
-  if printf '%s\n' "$body" | grep -n -i -w -E 'insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|call|do|vacuum|reindex|cluster|lock|merge|refresh|comment|commit|end|savepoint|prepare|execute|listen|notify|set_config|pg_terminate_backend|pg_cancel_backend|nextval|setval|lo_import|lo_export|dblink' >"$tmp/hit"; then
-    echo "write or session keyword found: $(head -n 1 "$tmp/hit")"
-    return 1
-  fi
-  # SET LOCAL only (a plain SET outlives the transaction)
-  if printf '%s\n' "$body" | grep -n -i -E '^[[:space:]]*set[[:space:]]+' | grep -v -i -E 'set[[:space:]]+local[[:space:]]' >"$tmp/hit"; then
-    echo "a SET without LOCAL: $(head -n 1 "$tmp/hit")"
+  done
+  # no write / DDL / session / transaction-ending keyword anywhere, not even inside a SELECT (a data-modifying CTE,
+  # SELECT ... INTO), and no pg_* or large-object function (pg_advisory_lock*, pg_sleep, pg_terminate_backend, ...):
+  # this file needs none of them
+  if printf '%s\n' "$body" | grep -n -i -w -E 'insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|call|do|vacuum|reindex|cluster|lock|merge|refresh|comment|commit|end|savepoint|prepare|execute|listen|notify|unlisten|set_config|nextval|setval|lo_[a-z0-9_]*|dblink[a-z0-9_]*|pg_[a-z0-9_]*|into|reset|discard|load|abort|declare|fetch|move|import|checkpoint|analyze|analyse' >"$tmp/hit"; then
+    echo "write, session or side-effect keyword found: $(head -n 1 "$tmp/hit")"
     return 1
   fi
   return 0
@@ -91,10 +112,29 @@ grep -q 'WHERE l.customer_id <> c.owner_id AND sla.deactivated_at IS NULL' "$sql
 pass "static: both variants of the ticket's query are present"
 
 # the checker rejects planted write statements (a checker that cannot fail proves nothing)
-plant() { # plant NAME SED-EXPRESSION
-  sed -e "$2" "$sql" >"$tmp/$1.sql"
+# reject_planted NAME [EXPECTED-TEXT]: the file $tmp/NAME.sql must be rejected, and (when EXPECTED-TEXT is given) for
+# that reason, so a case is not "rejected" by an unrelated rule
+reject_planted() {
   if reason=$(check_readonly "$tmp/$1.sql"); then fail "checker accepted a planted file: $1"; fi
+  case "$reason" in *"${2:-}"*) ;; *) fail "planted '$1' was rejected for another reason than '$2': $reason" ;; esac
   pass "static: planted '$1' is rejected ($reason)"
+}
+plant() { # plant NAME SED-EXPRESSION [EXPECTED-TEXT]
+  sed -e "$2" "$sql" >"$tmp/$1.sql"
+  reject_planted "$1" "${3:-}"
+}
+# a copy of the file with ONE extra line (verbatim, backslashes included) before the final ROLLBACK
+plant_line_file() { # plant_line_file NAME LINE
+  local l done=0
+  while IFS= read -r l || [ -n "$l" ]; do
+    if [ "$done" = 0 ] && [ "$l" = "ROLLBACK;" ]; then printf '%s\n' "$2"; done=1; fi
+    printf '%s\n' "$l"
+  done <"$sql" >"$tmp/$1.sql"
+  [ "$done" = 1 ] || fail "plant_line_file: no final ROLLBACK; line in $sql"
+}
+plant_line() { # plant_line NAME LINE EXPECTED-TEXT
+  plant_line_file "$1" "$2"
+  reject_planted "$1" "$3"
 }
 plant update 's/^ROLLBACK;/UPDATE licenses SET is_active = FALSE;\nROLLBACK;/'
 plant delete 's/^ROLLBACK;/DELETE FROM server_license_assignments;\nROLLBACK;/'
@@ -103,6 +143,34 @@ plant commit 's/^ROLLBACK;/COMMIT;/'
 plant create 's/^ROLLBACK;/CREATE TABLE t (i int);\nROLLBACK;/'
 plant plain-set 's/SET LOCAL statement_timeout/SET statement_timeout/'
 plant writable-cte 's/^FROM server_license_assignments sla$/FROM (WITH d AS (DELETE FROM licenses RETURNING 1) SELECT 1) x, server_license_assignments sla/'
+# the guard-lifting and side-effect shapes a QA run found accepted (verified on Postgres 18: `BEGIN READ ONLY;
+# SET LOCAL transaction_read_only = off; CREATE TABLE ...` succeeds as the first statements of the transaction)
+plant_line set-local-read-only-off "SET LOCAL transaction_read_only = off;" "a SET other than SET LOCAL statement_timeout"
+plant_line set-local-other "SET LOCAL search_path = pg_temp;" "a SET other than SET LOCAL statement_timeout"
+plant_line set-session "SET SESSION default_transaction_read_only = off;" "a SET other than SET LOCAL statement_timeout"
+plant_line set-session-characteristics "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;" "a SET other than SET LOCAL statement_timeout"
+plant_line set-config "SELECT set_config('transaction_read_only', 'off', true);" "keyword found"
+plant_line select-into "SELECT * INTO tmp_leak FROM licenses;" "keyword found"
+plant_line advisory-lock "SELECT pg_advisory_lock(1);" "keyword found"
+plant_line advisory-xact-lock "SELECT pg_advisory_xact_lock(1);" "keyword found"
+plant_line pg-sleep "SELECT pg_sleep(60);" "keyword found"
+plant_line terminate "SELECT pg_terminate_backend(pg_backend_pid());" "keyword found"
+plant_line copy "COPY licenses TO '/tmp/leak.csv';" "statement starts with COPY"
+# psql meta-commands: only a whole-line \echo is accepted (these are client-side effects Postgres never sees)
+plant_line meta-copy '\copy licenses to '"'"'/tmp/leak.csv'"'"'' "psql meta-command"
+plant_line meta-shell '\! touch /tmp/leak' "psql meta-command"
+plant_line meta-set '\set AUTOCOMMIT on' "psql meta-command"
+plant_line meta-output '\o /tmp/leak.txt' "psql meta-command"
+plant_line meta-include '\i /tmp/other.sql' "psql meta-command"
+plant_line meta-gexec 'SELECT 1 \gexec' "psql meta-command"
+plant_line echo-then-meta '\echo hi \! touch /tmp/leak' "psql meta-command"
+# controls: a harmless extra SELECT and a harmless extra \echo are ACCEPTED, so the rejections above are caused by
+# the planted text and not by the planting mechanism
+for ok in 'SELECT 1;' '\echo == a harmless extra echo'; do
+  plant_line_file control "$ok"
+  reason=$(check_readonly "$tmp/control.sql") || fail "checker rejected a harmless control line '$ok': $reason"
+done
+pass "static: harmless extra SELECT and \\echo lines are accepted (controls)"
 
 # ---- Part 2: run it against a disposable Postgres ------------------------------------------------------
 
@@ -176,6 +244,12 @@ INSERT INTO server_license_assignments (id, server_id, license_id, activates_at,
 INSERT INTO audit_log (cluster_id, actor_id, action, resource_type, resource_id, metadata) VALUES
   ('c0000000-0000-0000-0000-0000000000ca', 'a0000000-0000-0000-0000-00000000000a', 'LicenseAssign', 'Server', '51000000-0000-0000-0000-0000000000a1',
    jsonb_build_object('license_id', '10000000-0000-0000-0000-0000000000b2', 'assignment_id', 'a5000000-0000-0000-0000-000000000003'));
+-- a SECOND audit row for the same assignment (a later one, by customer B): section 5 must still print the assignment ONCE,
+-- with the earliest audit row (actor A)
+INSERT INTO audit_log (cluster_id, actor_id, action, resource_type, resource_id, metadata, created_at) VALUES
+  ('c0000000-0000-0000-0000-0000000000ca', 'b0000000-0000-0000-0000-00000000000b', 'LicenseAssign', 'Server', '51000000-0000-0000-0000-0000000000a1',
+   jsonb_build_object('license_id', '10000000-0000-0000-0000-0000000000b2', 'assignment_id', 'a5000000-0000-0000-0000-000000000003'),
+   NOW() + interval '1 hour');
 SQL
 psql_run -f - <"$tmp/fixture.sql" >/dev/null || fail "the fixture did not insert"
 
@@ -204,6 +278,10 @@ pass "db: sections 2-4 hold exactly the expected rows (deactivated only in 2; li
 # section 5: row 3 has its audit row (actor A, not a platform admin), row 4 has none (empty attached_at and actor); row 2 is deactivated and absent
 grep -q "^[^|][^|]*|a0000000-0000-0000-0000-00000000000a|f|a5000000-0000-0000-0000-000000000003|a0000000-0000-0000-0000-00000000000a|b0000000-0000-0000-0000-00000000000b$" "$tmp/out.txt" || { cat "$tmp/out.txt" >&2; fail "section 5 row 3 (audited attach) is wrong"; }
 grep -q "^|||a5000000-0000-0000-0000-000000000004|" "$tmp/out.txt" || fail "section 5 row 4 (no audit row) is wrong"
+# row 3 has TWO audit rows (the fixture): section 5 prints it once, with the earliest one (actor A, not the later actor B)
+s5=$(grep -c "|a5000000-0000-0000-0000-000000000003|a0000000-0000-0000-0000-00000000000a|b0000000-0000-0000-0000-00000000000b$" "$tmp/out.txt" || true)
+[ "$s5" = 1 ] || { cat "$tmp/out.txt" >&2; fail "section 5 prints the assignment with two audit rows $s5 times (expected once)"; }
+if grep -q "^[^|][^|]*|b0000000-0000-0000-0000-00000000000b|" "$tmp/out.txt"; then fail "section 5 shows the later audit row (actor B) instead of the earliest"; fi
 if grep -q "|a5000000-0000-0000-0000-000000000002|" "$tmp/out.txt"; then fail "section 5 lists a deactivated row"; fi
 pass "db: section 5 names the actor of the audited attach and leaves the unaudited one empty"
 

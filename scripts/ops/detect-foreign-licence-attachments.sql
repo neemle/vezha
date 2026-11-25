@@ -6,11 +6,14 @@
 -- and runbook" of rust-backend/TESTING.md.
 --
 -- Run it against the BUSINESS database, as the platform OWNER, on production:
---     psql "$BUSINESS_DB" -X -v ON_ERROR_STOP=1 --set default_transaction_read_only=on \
---          -f scripts/ops/detect-foreign-licence-attachments.sql
--- It is read-only twice over: the session default above, and the BEGIN READ ONLY below (Postgres
--- refuses any write in either), and it contains no statement but BEGIN / SET LOCAL / SELECT /
--- ROLLBACK (scripts/ops/test-detect-foreign-licence-attachments.sh checks that). No agent runs it
+--     PGOPTIONS='-c default_transaction_read_only=on' \
+--       psql "$BUSINESS_DB" -X -v ON_ERROR_STOP=1 -f scripts/ops/detect-foreign-licence-attachments.sql
+-- Two read-only guards apply. (1) PGOPTIONS reaches the SERVER and makes the session default read-only
+-- (the psql form `--set default_transaction_read_only=on` does NOT: it only sets a psql variable, verified
+-- on a disposable Postgres, where a CREATE TABLE still succeeded under it). (2) The BEGIN READ ONLY below is
+-- the guard that does NOT depend on how psql is invoked: Postgres refuses any write inside it. The file
+-- contains no statement but BEGIN / SET LOCAL statement_timeout / SELECT / ROLLBACK
+-- (scripts/ops/test-detect-foreign-licence-attachments.sh checks that). No agent runs it
 -- on production data: the owner does, and records the count and the triage on VEZHA-195.
 --
 -- Output: 1. the counts, 2. every foreign row (the exact query of the ticket), 3. the rows that are
@@ -68,14 +71,16 @@ WHERE l.customer_id <> c.owner_id
   AND l.start_date <= CURRENT_DATE AND l.end_date >= CURRENT_DATE
 ORDER BY sla.created_at, sla.id;
 
-\echo '== 5. who attached the not-deactivated foreign rows (audit_log LicenseAssign, written since VEZHA-82/194; an older attach, or one removed by the audit retention, has no row: attached_at is then empty)'
+\echo '== 5. who attached the not-deactivated foreign rows (audit_log LicenseAssign, written since VEZHA-82/194; an older attach, or one removed by the audit retention, has no row: attached_at is then empty; one row per assignment: the EARLIEST audit row)'
 SELECT al.created_at AS attached_at, al.actor_id, u.is_admin AS actor_is_platform_admin,
        sla.id AS assignment_id, c.owner_id AS cluster_owner, l.customer_id AS licence_customer
 FROM server_license_assignments sla
 JOIN licenses l ON l.id = sla.license_id
 JOIN servers s ON s.id = sla.server_id
 JOIN clusters c ON c.id = s.cluster_id
-LEFT JOIN audit_log al ON al.action = 'LicenseAssign' AND al.metadata->>'assignment_id' = sla.id::text
+LEFT JOIN LATERAL (SELECT a.created_at, a.actor_id FROM audit_log a
+                   WHERE a.action = 'LicenseAssign' AND a.metadata->>'assignment_id' = sla.id::text
+                   ORDER BY a.created_at, a.id LIMIT 1) al ON TRUE
 LEFT JOIN app_users u ON u.id = al.actor_id
 WHERE l.customer_id <> c.owner_id AND sla.deactivated_at IS NULL
 ORDER BY al.created_at, sla.id;
