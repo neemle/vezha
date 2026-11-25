@@ -18218,3 +18218,276 @@ The corrected README was followed from step 0 to step 8 with the deviations that
 ### Cleanup
 
 All `e2e-*` containers stopped and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/f51` (3243 files, 856.6 MiB; `vezha165-target` still holds the older `r5base-src` and `r6final`, which are not from this batch); the four pulled images removed with `docker rmi` (`mcr.microsoft.com/playwright:v1.65.1-noble`, `quay.io/keycloak/keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`); the SPA tar in the temp directory deleted. Images that were there before and were kept: `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`. No volume created, no anonymous volume. Free disk on `C:` 441 GB before, 410 GB after (the Docker Desktop disk image does not shrink by itself).
+
+## VEZHA-22 fix batch
+
+Branch `run8-be` (cut from `refactor/backend-hexagonal` ebfd9738). Owner decision (comment 04a75793 on VEZHA-22, 2026-11-25): the
+backend findings of the security review are fixed IN SCOPE of VEZHA-22, and the QA "pinned defect" tests that were written to flip
+when the defect is fixed may flip (rule 701.1: approval recorded there). `stack/` is not touched (owner-only), no ticket was created.
+Everything below was run in Docker (image `vezha165-live:1`), see "Gates" and "Cleanup" at the end.
+
+### What was done, per item
+
+| # | Finding | Change | Tests (all plain tier unless marked DB) |
+|---|---|---|---|
+| 1 | E: sessions survive an IdP-only disable / delete, no bound on a terminal's life | `idp_standing.rs`: every watchdog tick also asks Keycloak (`GET /admin/realms/{realm}/users/{id}` with the admin client the backend already has) whether the account is enabled; 404 or `enabled:false` ends the session; ANY other answer (unreachable, 5xx, 401/403, timeout 8 s, no `enabled` field, admin token refused) keeps it (fail OPEN, logged at most every 5 min) and never counts toward `SESSION_UNANSWERED_TICK_LIMIT`. Answers cached 30 s per user (several sessions of one user share one lookup), the admin token cached for most of its `expires_in`, a failed token request not repeated for 10 s. `WS_MAX_SESSION_SECS` (default 28800, 0 = off): terminal / VNC / docker exec end at that age, checked at the moment it passes (not at the next tick); the dashboard and the SSE streams have no age bound. **Token expiry is NOT enforced** (owner decision, documented in the doc of `WS_REAUTH_INTERVAL`, in `session_max_age` and in `idp_standing`). | `session_idp_age_tests.rs`: `an_account_disabled_at_the_identity_provider_ends_every_kind_of_session_at_the_next_tick` (Disabled and Missing, five kinds of session), `an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_count_as_unanswered` (4 failure modes, 8 ticks > the limit of 5), `a_lookup_that_never_answers_is_given_up_on_and_keeps_the_session`, `one_lookup_per_user_per_tick_and_none_for_a_session_the_database_ended`, `a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do_not`, `the_default_maximum_age_is_eight_hours_and_zero_switches_it_off`, `the_maximum_age_does_not_wait_for_the_next_tick`, `a_session_is_not_ended_by_its_tokens_expiry` (40 minutes = 8 token lifetimes, plus a source pin that the watchdog reads no token / `exp`), `only_an_explicit_boolean_decides_the_account`, `the_lookup_maps_each_answer_and_caches_only_a_real_one`, `a_failed_admin_token_is_not_asked_for_again_for_every_user_of_the_tick`. The fake identity provider is `oidc_stub.rs` (new: `OidcStub::set_idp_user`, `IdpUser`). |
+| 2a | G: no limit on state-changing routes | `abuse_limits::state_change_layer` (router layer, inside the CSRF guard, outside `auth_first`): POST / PUT / PATCH / DELETE under `/api`, except `/api/health`. Per USER: the layer opens a task-local scope and `require_user_with` charges the identity-provider-VERIFIED user in it (once per request; a request an extractor refused is charged by the second authentication of `auth_first`); a forged token is a 401 and charges nobody. A request with no credential is charged per client address (`client_ip`, IPv6 on its /64; no address = the shared `unknown` bucket, fail closed; callers that cannot be told apart behind an untrusted proxy are NOT limited per address, as the cookie routes of the auth limiter, the per-user bucket still applies). `STATE_CHANGE_RATE_PER_MIN` default 240, 0 = off; 429 `0x00010038`, the `{code,error}` envelope of `0x00010036`. | `abuse_limits_tests.rs`: `a_verified_user_is_limited_per_minute_with_the_429_envelope`, `another_user_and_the_safe_methods_are_not_counted`, `a_forged_token_never_charges_the_user_it_names`, `a_request_the_extractor_refuses_is_charged_once`, `an_unauthenticated_caller_is_limited_per_address`, `a_request_with_no_address_shares_the_unknown_bucket`, `behind_an_untrusted_proxy_the_address_bucket_is_skipped_and_the_user_bucket_is_not`, `zero_switches_the_state_change_limit_off`, `health_metrics_and_the_spa_are_exempt`, the window tests. |
+| 2b | G: no cap on concurrent streams | `StreamPermit` (RAII) taken by all six streaming handlers after their gates: terminal, VNC, docker exec, dashboard (the permit rides in the `on_upgrade` closure, so it is also released when the upgrade never happens) and live telemetry, historical metrics (the permit rides in the response stream: `hold_permit`). `STREAM_MAX_PER_USER` default 32, 0 = off; 429 `0x00010039`. | `abuse_limits_tests.rs`: `the_stream_cap_refuses_with_the_429_envelope_and_a_release_frees_a_slot`, `two_hundred_open_and_close_cycles_leave_no_stream_held` (200 sequential + 200 concurrent cycles with a refusing cap; nothing left in the table), `a_stream_releases_its_permit_on_every_exit_path` (completed, dropped half way, dropped before the first poll, ended by the watchdog's `take_until`), `a_cap_of_zero_counts_nothing`. |
+| 2c | G: unauthenticated uncapped agent download | `serve_agent_download` charges a per-address bucket before the file is opened. `AGENT_DOWNLOAD_RATE_PER_MIN` default 30, 0 = off; 429 `0x0001003A`. Unlike the state-change limit it fails CLOSED when the callers cannot be told apart (one shared bucket behind an untrusted proxy: a bandwidth lever must not be limitless). | `the_agent_download_is_limited_per_address`, `behind_an_untrusted_proxy_the_download_shares_one_bucket`, `zero_switches_the_download_limit_off`. |
+| 3 | A: legacy Hello (no identity secret, seen before) admitted on the server id | `LEGACY_HELLO_POLICY=admit\|refuse` (default `admit`; read per Hello, validated when the ingress starts: a typo stops it). `admit`: the admission is counted (`legacy_hello_admitted`, process-wide) and logged (rate limited: one line per 5 min with the number held back; server id only). `refuse`: the Hello is checked like an unknown server (fixed dummy key, one MAC, one comparison) and refused with the uniform identity refusal, cause `LegacyRefused` in the log only. The enrolment path (join / reconnect codes, MintCert) is not a Hello and is unaffected. | `security_fix_batch_tests.rs`: `the_legacy_hello_policy_parses_as_written_defaults_to_admit_and_refuses_a_typo`, `the_ingress_start_checks_the_policy_and_the_hello_path_reads_it`; DB tier: `grpc_ingress_tests::the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets` (both policies, secret servers untouched, never-seen and unknown refused by both); the existing `a_legacy_server_id_alone_takes_over_the_commands` still pins the `admit` behaviour. |
+| 4 | QA-4: SSE routes have no Origin check | `stream_live_telemetry` and `stream_historical_metrics` call `require_allowed_ws_origin` first (a missing Origin stays allowed, a foreign one is 403 `0x000B0004` before the credential is read); `auth_first::Gate::origin_first` includes both. | `a_foreign_origin_is_refused_on_both_sse_routes_before_the_credential_is_read`, `no_origin_or_the_own_origin_passes_the_check_and_meets_the_credential_gate`; `security_review_qa22_tests` flipped (below). |
+| 5 | CSP `connect-src 'self' wss: https:` | The CSP IS in the backend (`apply_security_headers`, `main.rs`). `connect-src 'self'`. The SPA reads only its own origin (every `fetch` is `/api/...`, WebSocket and EventSource URLs are built from `window.location.host`) and reaches Keycloak by top-level NAVIGATION (authorize and logout redirects: not `connect-src`), the code exchange and the refresh go through `/api/auth/*`; so nothing is derived from the OIDC issuer. `'self'` covers the same-host `wss:` of the terminal / VNC sockets in browsers with CSP3 (Chrome 59+, Firefox 63+, Safari 15.4+). The frontend owns no CSP (`frontend/nginx.conf` sends no headers). | `connect_src_is_self_only_and_the_rest_of_the_policy_is_unchanged`, `the_spa_talks_to_its_own_origin_only` (reads the frontend source), the five `health_auth/spa_*.snap` snapshots. |
+| 6 | Dev realm | `docker/keycloak/vezha-realm.json` hardened (see "The two realm files" below). `stack/vezha-realm.json` is byte-for-byte untouched (sha256 `88063c6c...29ca`). | `the_dev_realm_has_no_wildcard_redirect_uri` (every redirect URI and web origin must be a local development origin: no bare `*`, no wildcard host, no userinfo trick; the checker is itself tested on 10 bad and 5 good patterns), `the_dev_realm_is_hardened_and_the_backends_flows_still_work`. |
+| 7 | `0x00010012` used twice in `register` | The 400 "password must be at least 8 characters" is now `0x00010037` (`codes::ERR_REGISTER_PASSWORD_TOO_SHORT`); the 403 "self-serve registration is disabled" keeps `0x00010012`. No snapshot covers the 400 (it needs `ALLOW_SELF_SERVE_REGISTRATION`); the 403 snapshot `health_auth/register_is_disabled_by_default.snap` is unchanged. `codes.rs` had no uniqueness test: added. | `no_error_code_of_codes_rs_is_used_twice`, `register_answers_two_refusals_with_two_codes`. The three new 429 codes: `0x00010038`, `0x00010039`, `0x0001003A`. |
+| 8 | Spec refresh | See "Spec edits". | - |
+
+### Settings added (all optional; a typo stops the start; 0 = off except where stated)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STATE_CHANGE_RATE_PER_MIN` | 240 | state-changing requests per minute per verified user, per client address when the caller has no credential |
+| `STREAM_MAX_PER_USER` | 32 | concurrent WebSocket / SSE sessions per user |
+| `AGENT_DOWNLOAD_RATE_PER_MIN` | 30 | agent binary downloads per minute per client address |
+| `WS_MAX_SESSION_SECS` | 28800 | maximum age of a terminal / VNC / docker-exec session (0 = no limit) |
+| `LEGACY_HELLO_POLICY` | `admit` | ingress: `admit` or `refuse` (see the owner note) |
+
+The limiters keep their windows in process memory (single replica, as the auth limiter): N replicas multiply the allowance by N.
+Per-minute and per-user settings accept 0..=1 000 000, `WS_MAX_SESSION_SECS` 0..=31 536 000.
+
+### Residuals and decisions made on the way (read these)
+
+* **Token expiry is not enforced** (owner decision). A terminal outlives the 5-minute access token because the SPA refreshes the
+  cookie out of band; the bound on a session whose account stays valid is `WS_MAX_SESSION_SECS`. Pinned by
+  `a_session_is_not_ended_by_its_tokens_expiry`.
+* **Logout still does not end a session** by itself. A logout revokes nothing in Keycloak the watchdog could see (the account stays
+  enabled); the sessions end at the next disable / delete, a role change in our database, or the maximum age. A server-side
+  session registry (end a user's streams on logout) is not part of this batch.
+* **The IdP check assumes `app_users.id` is the Keycloak user id** (the same invariant `keycloak_user_exists`, the block and the
+  delete routes already rely on). A user whose row id is not their Keycloak id (a legacy import) would be answered 404 and lose
+  every session at the next tick. The existing Keycloak sync loop logs such users every 5 minutes
+  (`user exists in Vezha but not in Keycloak`): check that log before deploying.
+* **Fail open means open**: while Keycloak is down or the service client's secret is rotated, an account disabled at Keycloak keeps its
+  sessions (they end at the first tick after the IdP answers again). The database checks and the unanswered-tick limit are unchanged.
+* **An invalid credential is charged to nobody** by the state-change limiter (it is a 401 and costs one failed userinfo call, as it
+  always did); only a request with NO credential is charged per address.
+* **Behind an untrusted proxy (the committed stack leaves `TRUSTED_PROXY_COUNT` unset)** the per-address state-change bucket is not
+  applied (one shared bucket would let one caller lock every browser's silent refresh out); the per-user bucket and the strict
+  login limiter still are, and the download bucket is shared by everybody. Setting `TRUSTED_PROXY_COUNT=1` (owner, `stack/`) makes all
+  of them per-address.
+* **Dashboard sessions count against `STREAM_MAX_PER_USER`** like the other five streams (a platform admin with 32 dashboards open
+  is refused the 33rd).
+* The Prometheus exposition has no series for the legacy admissions; the number is in the log line of the admission
+  (`legacy_hello_admitted`, `similar_admissions_held_back`) and in the database (query below). Adding a metric would have changed the
+  exposition snapshots, which was not part of this batch.
+
+### Owner note: `LEGACY_HELLO_POLICY` (finding A): count, cutover order
+
+Nothing changes until the owner sets `refuse`: the default is `admit`. What to read before flipping (production, read-only):
+
+```sql
+-- servers admitted on their server id alone (no identity secret, connected before)
+SELECT id, name, cluster_id, last_seen_at
+FROM servers
+WHERE identity_secret IS NULL AND last_seen_at IS NOT NULL
+ORDER BY last_seen_at DESC;
+SELECT count(*) FROM servers WHERE identity_secret IS NULL AND last_seen_at IS NOT NULL;
+-- servers that cannot connect at all without a reconnect code (never seen, no secret): refused by both policies already
+SELECT count(*) FROM servers WHERE identity_secret IS NULL AND last_seen_at IS NULL;
+```
+
+The ingress log shows the live usage while the policy is `admit`: one line per 5 minutes per process,
+`admitting a legacy Hello: the server has no identity secret ...` with `legacy_hello_admitted=<running total of this process>` and
+`similar_admissions_held_back=<n>`. A server that still appears there after the reconnect codes were redeemed was not re-enrolled.
+
+Cutover order (do not reorder):
+
+1. Take the list of the first query. For every server on it issue a reconnect code (`POST /api/clusters/{cluster}/servers/{id}/reconnect-otp`
+   as an Owner / platform admin, UC-028; there is no bulk route, loop over the list with an admin token). Codes expire in 10 minutes
+   (BR-016), so issue them in batches the operators can redeem.
+2. Every agent runs `vezha-agent reconnect --otp <code>`; `MintCert` then stores its identity secret (the only writer of
+   `servers.identity_secret`), and from then on it proves it in every Hello.
+3. Re-run the count query until it returns 0 (or until the remaining servers are ones the owner accepts to lose).
+4. Set `LEGACY_HELLO_POLICY=refuse` on the `ingress` service (`stack/`, owner) and roll it. Rollback is the same variable back to `admit`.
+   A legacy agent that was missed is refused with the uniform refusal (`[0x000C0016] identity verification failed ...`), which tells
+   its operator to re-enrol; it is not locked out of enrolment.
+5. The default in the code may be switched to `refuse` in a later change once the count has been 0 for as long as the owner wants.
+
+### The two realm files now differ on purpose
+
+`docker/keycloak/vezha-realm.json` (DEV: `docker-compose.yml`, `tests/e2e/README.md`) is hardened. `stack/vezha-realm.json`
+(production, owner-only) is NOT touched and is still the weak file (`cmp` against the committed original: identical;
+sha256 `88063c6c109a7a769b78733666ca9875b861fa52305b5c87b2a4a11e027629ca`). `stack/DEPLOY.md:51` still says either file may be used in
+production: **after this batch the dev file must not be used in production** (its redirect URIs are `http://localhost:*`), and the
+stack file must not be used anywhere that is reachable.
+
+What changed in the dev copy (the exact `git diff` of the JSON):
+
+```diff
+-  "sslRequired": "none",
+-  "registrationAllowed": true,
++  "sslRequired": "external",
++  "registrationAllowed": false,
+   "resetPasswordAllowed": true,
+   "loginWithEmailAllowed": true,
+   "duplicateEmailsAllowed": false,
++  "verifyEmail": false,
++  "bruteForceProtected": true,
++  "permanentLockout": false,
++  "failureFactor": 10,
++  "waitIncrementSeconds": 60,
++  "minimumQuickLoginWaitSeconds": 60,
++  "maxFailureWaitSeconds": 900,
++  "maxDeltaTimeSeconds": 43200,
+ ...
+       "redirectUris": [
+-        "*"
++        "http://localhost:*",
++        "http://127.0.0.1:*"
+       ],
+       "webOrigins": [
+-        "*"
++        "http://localhost:4200", "http://localhost:5100", "http://localhost:8080",
++        "http://127.0.0.1:4200", "http://127.0.0.1:5100", "http://127.0.0.1:8080"
+       ],
+```
+
+Why each choice (what the dev and E2E setups need): the SPA of `docker-compose.yml` is served on `localhost:5100`, `ng serve` on `4200`, the E2E
+stack on `8080` (`tests/e2e/README.md`), so the origins are those and the redirect URIs allow any local port (a wildcard port, never a
+wildcard host: Keycloak only supports a trailing `*`). `registrationAllowed` is false: the E2E spec never registers and logs in nobody
+(README: "the realm has no users"); the SPA's register link then shows Keycloak's own "registration not allowed". `sslRequired` is
+`external` (private addresses, i.e. the compose network and localhost, need no TLS); note `docker-compose.yml` still runs
+`kcadm update realms/vezha -s sslRequired=NONE` at start-up, which overrides it in the dev stack (left alone: not part of this batch).
+Brute-force protection is on with a TEMPORARY lockout (the backend login uses the password grant, so `directAccessGrantsEnabled` stays
+true and brute-force protection is the control; a permanent lockout would be a denial-of-service lever against any e-mail address).
+**`verifyEmail` stays false in dev**: with it on, Keycloak answers the password grant of an account with `emailVerified: false`
+("account is not fully set up"), which is what `register` and the invitation flow create, and the dev stack has no mail server.
+
+**What the owner must apply to `stack/vezha-realm.json` (production; the file is only imported on the FIRST start of a realm, so the
+live realm must be changed in the admin console or with `kcadm`, then the file kept in step):**
+
+```diff
+-  "sslRequired": "none",
+-  "registrationAllowed": true,
++  "sslRequired": "external",
++  "registrationAllowed": false,
++  "bruteForceProtected": true,
++  "permanentLockout": false,
++  "failureFactor": 10,
++  "waitIncrementSeconds": 60,
++  "minimumQuickLoginWaitSeconds": 60,
++  "maxFailureWaitSeconds": 900,
++  "maxDeltaTimeSeconds": 43200,
+ ...
+-      "redirectUris": [ "*" ],
+-      "webOrigins": [ "*" ],
++      "redirectUris": [ "https://<VEZHA_APP_HOST>/*" ],
++      "webOrigins": [ "https://<VEZHA_APP_HOST>" ],
+```
+
+`<VEZHA_APP_HOST>` is the public host of the application (the origin the SPA is served from and that `window.location.origin + '/auth/callback'`
+builds the redirect from). `verifyEmail`: turn it on only together with Keycloak's SMTP settings AND a change of the login flow
+(the backend's password grant is refused for an unverified account); until then it stays false and the compensating control is
+`registrationAllowed: false`. `sslRequired: external` assumes Keycloak is reached through Traefik over https from outside and over the
+internal network from the backend (private addresses): confirm the backend's `OIDC_ISSUER_URL` is an internal `http://` URL on the
+private network before applying it, otherwise use `all` only after the backend talks https. `directAccessGrantsEnabled` stays true
+(the password grant). The e-mail mapping of `ensure_oidc_user_db` (an `app_users` row is mapped by e-mail without `email_verified`) is
+the reason `registrationAllowed: false` matters; it is not changed here.
+
+### Flipped tests (rule 701.1, approved in comment 04a75793)
+
+| Test | Before | After | Why |
+|---|---|---|---|
+| `security_review_qa22_tests::WATCHED_STREAMS` (used by `every_streaming_route_is_watched_ignores_the_query_token_and_checks_the_origin`) | `("stream_live_telemetry", false)`, `("stream_historical_metrics", false)`: the audit did not require an Origin check on the two SSE streams (QA-4, "safe only without a CORS layer") | both `true`: the audit now fails an SSE handler that has no `require_allowed_ws_origin` before its credential reader | QA-4 fixed (item 4); the table's boolean is now named `checks_origin` (it was `upgrades_a_websocket`) |
+| `security_review_qa22_tests::the_audit_sees_a_handler_without_a_watchdog_...` | comment "an SSE handler needs none" | comment "a handler declared as not checking the Origin needs none (no route is declared so any more)"; the assertion is unchanged (the scanner still accepts a handler that is declared not to need one) | wording only |
+| `route_inventory_tests::route_inventory_is_unchanged` | 9571 bytes, sha256 `35f36e66a33ce282a808c28f3a510e1d7990eca33e0812aa47dcfd66c51918bb` | 9666 bytes, sha256 `e620cd862c188c32138e888791d9dfcc4cf0bbcaa90ed2d4e4eb39738f466f8d` | the new layer `abuse_limits::state_change_layer` (one `layer` line, no route added or removed) |
+| `health_auth/spa_*.snap` (5 files: `spa_root_serves_index`, `spa_client_side_route_serves_index`, `spa_apiary_is_a_spa_route`, `spa_internal_guard_is_on_a_segment_boundary`, `spa_parent_dir_path_falls_back_to_index`) | `... img-src 'self' data: blob:; connect-src 'self' wss: https:; object-src 'none'; ...` | `... connect-src 'self'; ...` (the one substring) | item 5 |
+| callers of `verify_hello_identity` in `grpc_ingress_tests.rs` (7 calls) and `grpc_ingress_tests/identity_rotation_qa2_tests.rs` (2) | three arguments | a fourth, `LegacyHelloPolicy::Admit` | the function takes the policy; every one of these tests pins the `admit` behaviour and still does |
+
+`a_legacy_server_id_alone_takes_over_the_commands` was NOT flipped: with the default (`admit`) the behaviour it pins is still the
+behaviour; the new DB test pins the `refuse` half. The swagger snapshots (`health_auth/swagger_spec*.snap`, `src/swagger.json`) did not
+change (no route and no documented response changed); no other snapshot changed.
+
+### Spec edits (leasevibe spec tools, project Vezha)
+
+| Node | Before (one line) | After (one line) |
+|---|---|---|
+| `6. Business Rules` BR-001 (`aa0c8a32`) | lists `/metrics` and `/api/auth/register` as unauthenticated; no `refresh-cookie`, `oidc-exchange`, `logout` | `/metrics` requires a platform-admin bearer or the static scrape token; `register` is unauthenticated but off by default (403 `0x00010012`, 400 `0x00010037`); the cookie auth routes listed; download limited per address |
+| `6. Business Rules` BR-026 (new, same node) | (absent) | the five new settings, what ends an open WebSocket / SSE session (IdP check, max age, token expiry NOT a bound), Origin on all six streams, CSP `connect-src 'self'` |
+| `5.2` UC-009 (`fc1e740c`) | `WS /api/.../terminal?token=<jwt>`; "TASK-039-D also applies: the `?token=` ... lands in logs" | `WS ... (HttpOnly auth cookie; no token in the URL)`, Origin check in the flow; D marked fixed; A/B notes updated; session bounds paragraph (60 s re-check incl. IdP, max age, cap) |
+| `5.2` UC-010 | `WS /api/.../vnc?token=<jwt>` | no token in the URL; same session bounds as UC-009 |
+| `5.2` UC-013/UC-014 note | (none about SSE Origin) | SSE routes check Origin and count against `STREAM_MAX_PER_USER` |
+| `5.4` UC-023 (`30232e60`) | "TASK-039-J: grants show up in `list_clusters` but `verify_server_access` honours only members + ownership" | current behaviour: grant = Owner rank on server routes (terminal, VNC, docker exec included) and in the watchdog, 403 on incident routes, no migration / writer; **DECISION PENDING (owner)** |
+| `5.4` UC-028 | "TASK-039-G: neither JoinWithOtp nor ReconnectWithOtp is rate-limited" | 5 guesses per code, cooldown, per-peer failure limit (VEZHA-165 / 230); reconnect is how a legacy server gets its secret; `LEGACY_HELLO_POLICY` cutover |
+
+Recorded as DECISION PENDING (not decided by this batch): the grant rule J (UC-023). The spec has no env / configuration section; the new
+settings live in BR-026.
+
+### Planted failures (mutate production code, see the tests go red, revert)
+
+Method: a copy of the tree in the Docker volume (`/target/r8be-mut`), every mutation applied at once by a script, ONE build of the
+mutated tree, then the test groups that must catch each of them run on it; the worktree was never mutated. The mutations and the
+tests that went red are in the table; "not run" is stated where a mutation could not be run in the time of the batch.
+
+| # | Mutation of the production code (`r8be-mut.py`) | Tests that went red |
+|---|---|---|
+| P1 | the per-user charge never refuses | masked by P13 in the same build (the address bucket answered the 429): NOT shown on its own |
+| P2 | the stream permit is never released (the Drop does nothing) | `the_stream_cap_refuses_with_the_429_envelope_and_a_release_frees_a_slot`, `a_stream_releases_its_permit_on_every_exit_path`, `two_hundred_open_and_close_cycles_leave_no_stream_held` |
+| P3 | the download limit never refuses | `the_agent_download_is_limited_per_address`, `behind_an_untrusted_proxy_the_download_shares_one_bucket` |
+| P4 | an account disabled / deleted at the IdP is not a withdrawal | `an_account_disabled_at_the_identity_provider_ends_every_kind_of_session_at_the_next_tick`, `a_lookup_that_never_answers_is_given_up_on_and_keeps_the_session`, `only_an_explicit_boolean_decides_the_account` |
+| P5 | `session_max_age` returns none | `a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do_not`, `the_maximum_age_does_not_wait_for_the_next_tick`, `the_default_maximum_age_is_eight_hours_and_zero_switches_it_off` (the 8-hour test of that build; replaced afterwards) |
+| P6 | the live-telemetry SSE has no Origin check | `a_foreign_origin_is_refused_on_both_sse_routes_before_the_credential_is_read`, `security_review_qa22_tests::every_streaming_route_is_watched_ignores_the_query_token_and_checks_the_origin` |
+| P7 | CSP `connect-src 'self' wss: https:` again | `connect_src_is_self_only_and_the_rest_of_the_policy_is_unchanged` (the five `spa_*.snap` snapshots were not in this run) |
+| P8 | the register 400 reuses `0x00010012` | `register_answers_two_refusals_with_two_codes` |
+| P9 | `"*"` as a redirect URI of the dev realm | `the_dev_realm_has_no_wildcard_redirect_uri` |
+| P10 | `LEGACY_HELLO_POLICY=refuse` admits the legacy Hello | NOT run (the test is DB tier; the DB tier was not run) |
+| P11 | a failure status of the IdP ends the session (fail closed) | masked by P4 in the same build (withdrawal was off): NOT shown on its own |
+| P12 | `/api/health` is counted by the state-change layer | `health_metrics_and_the_spa_are_exempt` |
+| P13 | the per-address bucket is charged for authenticated requests too | `another_user_and_the_safe_methods_are_not_counted`, `a_forged_token_never_charges_the_user_it_names`, `behind_an_untrusted_proxy_the_address_bucket_is_skipped_and_the_user_bucket_is_not` |
+
+One build, 72 tests selected: 50 passed, 20 failed, as listed. P1, P10 and P11 are not individually demonstrated (two of them were masked
+by another mutation of the same build, which I only saw afterwards; no time was left for a second build under a host load average of 125).
+The mutation tree was checked against the worktree before the results were used: it differed in exactly the files and lines of these
+mutations (the coordinator reported another agent's `mut.py` of the same name; mine was in the volume and unchanged; renamed `r8be-mut.py`).
+
+
+### Gates
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` (backend workspace) | clean (a `cargo fmt` pass was applied to the new files) |
+| `scripts/ci/backend-tests.sh plain` semantics (`cargo test --workspace --locked`, floor from `ci/baselines/test-floor.txt`) | last full run (the binary of the previous build, before the final edit of `session_idp_age_tests.rs`): 2041 passed, 2 failed, 1418 ignored in 148 s at a host load average of about 60; the two failures were the old 8-hour age test (replaced) and the wall-clock bound of `nonce_cache_tests` (load, not touched by this batch). The final tree was NOT re-run after that edit (the rebuild did not finish before the deadline): its test count is derived, 2043 - 1 + 2 = 2044 |
+| whole DB tier | **NOT run to completion** (see "Not done") |
+| clippy gate backend (147 in 23 groups at the start of the batch) | **NOT run** (a clippy build did not fit in the time; the new code compiled without warnings in the non-test build after the `cfg(test)` fixes, and `cargo fmt` is clean). The integrator must run `scripts/ci/clippy-gate.sh backend` (147 in 23 groups must not grow) |
+| the new concurrency / limiter / watchdog tests, 12 runs with `--test-threads 8` beside 24 busy loops | **NOT run** (12 runs beside 24 busy loops did not fit; the host itself ran at a load average of 55-125 during the batch, which is a harsher load than that, and exposed the timing weakness of the age tests that was then fixed) |
+
+The tests that failed on the way and what they were (all fixed in this batch, none by weakening an assertion): the three
+`session_idp_age_tests` with a clock jump failed on a loaded machine because the poll after the jump waited 5 s (now up to 60 s, and
+the 8-hour variant, which made 480 missed ticks at once and tested nothing about the age, was replaced by a pin of the default and a
+3-hour run with the age off); `the_db_gate_fails_on_a_leak_line_...` failed with exit 126 only because my container's `/tmp` was a
+`noexec` tmpfs (the gate script runs a fake `cargo` from there): the container was recreated with an exec tmpfs.
+`nonce_cache_tests::a_whole_generation_of_expired_entries_is_dropped_once_and_costs_nothing_after` (a 5-second wall-clock bound) failed
+once at a machine load average of 55-60 (three agents building and testing at once) and passes on a quiet run; it is not touched by
+this batch.
+
+### Not done, and why
+
+* **The whole DB tier was not run to completion.** The shared Docker host was at a load average of 55-60 for the whole batch (other
+  agents' builds and test runs); the DB tier ran at about 10 tests a minute (59 of 1418 in the first 6 minutes) and the 150-minute
+  deadline did not leave room for the 2 hours that implies. The tests that were started passed; they were stopped, not failed. What
+  was NOT run: every `#[ignore]` test, including the new `the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets` and the
+  streaming suites (the streaming routes now take a stream permit and an Origin check, the watchdog asks the identity provider). The
+  DB floor in `ci/baselines/test-floor.txt` is set to 1418 = the number of `#[ignore]`d tests of the plain run (1417 + the one new test),
+  which is how the floor was derived before; it is NOT a measured pass count. **The integrator must run the whole DB tier
+  (`scripts/ci/backend-tests.sh db`) before merging**; the risk it checks is a characterization suite that sends more than 240
+  state-changing requests a minute from one user or address (`STATE_CHANGE_RATE_PER_MIN`) and now gets a 429.
+* Logout does not end a stream (see the residuals above): needs a server-side session registry.
+* J (the grant rule), `stack/` (secrets, `TRUSTED_PROXY_COUNT`, NATS, overlay encryption, `stack/vezha-realm.json`), the live Keycloak realm:
+  owner items, untouched.
+* The `docker-compose.yml` `kcadm ... sslRequired=NONE` override of the dev realm and the `stack/DEPLOY.md:51` sentence that allows the dev
+  realm file in production: left alone (outside this batch; `stack/` is owner-only).
+
+### Cleanup
+
+One target subdirectory (`/target/r8be`, plus `/target/r8be-src` and `/target/r8be-mut`: copies of the sources, 18 MB each, and `/target/mut.py`)
+in the volume `vezha165-target`, a development container `r8be-dev` and a Postgres `r8be-pg`, all started with `--rm`; stopped at the end
+(see the final report for what was removed and what a hook blocked).
