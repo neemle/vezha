@@ -1,0 +1,21 @@
+# Code owners of the CI surface (VEZHA-184, F3 of the VEZHA-50 TL review).
+#
+# What these paths hold decides what the pipeline lets through: the baselines (accepted warnings and
+# advisories), the scripts that enforce them and the workflows that run the scripts. A pull request
+# that edits them should be read by an owner, not only by the author's usual reviewer.
+#
+# OWNER-PLACEHOLDER IS NOT A REAL ACCOUNT. Replace it (this line and the three rules below) with the
+# GitHub user or `@org/team` that owns CI, in the same commit that enables the branch rule. Until
+# then GitHub lists the rules as having an unknown owner and nobody is requested.
+#
+# Requiring the review is a repository setting, not a file: Settings -> Branches -> branch protection
+# (or a ruleset) for main -> "Require review from Code Owners". On a PRIVATE repository that needs a
+# paid plan (GitHub Team or Enterprise); on a free private repository the file is read but nothing
+# can make the review required, and the baseline-guard check (scripts/ci/baseline-guard.sh, job
+# baseline-guard of ci.yml, made a required status check the same way) is the only automatic gate.
+# ci/README.md, "Baseline governance", has the steps.
+#
+# The last matching pattern wins; keep these three together and without a later broader pattern.
+/ci/ @OWNER-PLACEHOLDER
+/scripts/ci/ @OWNER-PLACEHOLDER
+/.github/ @OWNER-PLACEHOLDER

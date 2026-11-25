@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# Self-test of the call check in check-ci-guards.sh (VEZHA-184, coordinator item): ci.yml must CALL
+# scripts/ci/audit-gate.sh and check-waiver-scope.sh (job audit-rust) and test-waiver-scope.sh (job lint-rust),
+# unconditionally and fatally. The real tree passes; each PLANTED edit of a copy of ci.yml (continue-on-error, an
+# `if:`, `|| true`, a renamed script, a commented-out call, `set +e`, a `shell:` key, a job-level continue-on-error)
+# makes check-ci-guards.sh fail naming the script and the job.
+#
+#   test-ci-guard-calls.sh
+#
+# The copy lives in a mktemp directory; the tree is never touched. Needs bash, sed (GNU), grep, awk.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+failures=0
+cases=0
+planted=0
+rc=0
+out=""
+
+check() { # check NAME EXPECTED-RC PATTERN
+  local name=$1 want=$2 pattern=${3:-}
+  cases=$((cases + 1))
+  if [ "$rc" -ne "$want" ]; then
+    failures=$((failures + 1))
+    echo "FAIL: $name: exit $rc, expected $want"
+    printf '%s\n' "$out" | sed 's/^/    | /'
+  elif [ -n "$pattern" ] && ! printf '%s\n' "$out" | grep -Eq -- "$pattern"; then
+    failures=$((failures + 1))
+    echo "FAIL: $name: exit $rc as expected, but the output does not match /$pattern/"
+    printf '%s\n' "$out" | sed 's/^/    | /'
+  elif [ "$want" -ne 0 ]; then
+    planted=$((planted + 1))
+    echo "ok (red as planted, exit $rc): $name"
+  else
+    echo "ok (exit 0): $name"
+  fi
+}
+
+fresh() {
+  rm -rf "$tmp/g"
+  mkdir -p "$tmp/g/ci" "$tmp/g/scripts/ci" "$tmp/g/docker" "$tmp/g/.github" "$tmp/g/rust-backend/crates/vezha-backend/tests" "$tmp/g/agent/tests"
+  cp "$root/ci/RUST_VERSION" "$tmp/g/ci/"
+  cp "$root/scripts/ci/"*.sh "$tmp/g/scripts/ci/"
+  cp -R "$root/.github/." "$tmp/g/.github/"
+  cp "$root/Dockerfile.production" "$root/Dockerfile.tests" "$tmp/g/"
+  cp "$root/docker/Dockerfile.agent-linux" "$tmp/g/docker/"
+  cp "$root/rust-backend/clippy.toml" "$tmp/g/rust-backend/"
+  cp "$root/rust-backend/crates/vezha-backend/Cargo.toml" "$tmp/g/rust-backend/crates/vezha-backend/"
+  cp "$root/rust-backend/crates/vezha-backend/tests/clippy_threshold_canary.rs" "$tmp/g/rust-backend/crates/vezha-backend/tests/"
+  cp "$root/agent/clippy.toml" "$root/agent/Cargo.toml" "$tmp/g/agent/"
+  cp "$root/agent/tests/clippy_threshold_canary.rs" "$tmp/g/agent/tests/"
+}
+wf() { echo "$tmp/g/.github/workflows/ci.yml"; }
+edit() { # edit SED-EXPRESSION on the copy's ci.yml; fails loudly when nothing changed
+  local before after
+  before=$(cat "$(wf)")
+  sed -i -E "$1" "$(wf)"
+  after=$(cat "$(wf)")
+  if [ "$before" = "$after" ]; then
+    echo "FAIL: the test edit '$1' changed nothing in ci.yml (the workflow format moved?)"
+    exit 2
+  fi
+}
+guards() {
+  rc=0
+  out=$(cd "$tmp/g" && bash scripts/ci/check-ci-guards.sh 2>&1) || rc=$?
+}
+
+fresh; guards
+check "PASS the real tree: 3 audit / waiver-scope calls found" 0 '3 audit / waiver-scope calls'
+
+fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate.sh backend#'; guards
+check "PASS a call with another plain argument (backend) still counts" 0 'OK:'
+
+fresh; edit '/name: cargo audit against the committed baselines/a\        continue-on-error: true'; guards
+check "PLANTED continue-on-error on the audit-gate.sh step" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; edit 's#(run: bash scripts/ci/audit-gate\.sh all)#\1 || true#'; guards
+check "PLANTED '|| true' after audit-gate.sh" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate-x.sh all#'; guards
+check "PLANTED the audit-gate.sh call renamed away (the gate is not called any more)" 1 'no step of job audit-rust calls `bash scripts/ci/audit-gate\.sh`'
+
+fresh; edit '/name: Waiver scope against cargo tree/a\        if: always()'; guards
+check "PLANTED an if: on the check-waiver-scope.sh step" 1 'check-waiver-scope\.sh in job audit-rust'
+
+fresh; edit '/name: Waiver scope against cargo tree/a\        shell: bash {0}'; guards
+check "PLANTED a shell: key on the check-waiver-scope.sh step (errexit can be dropped)" 1 'check-waiver-scope\.sh in job audit-rust'
+
+fresh; edit 's#^(    timeout-minutes: 30)$#\1\n    continue-on-error: true#'; guards
+check "PLANTED continue-on-error on the whole audit-rust job" 1 'job audit-rust has a job-level continue-on-error'
+
+fresh; edit 's#^(    timeout-minutes: 30)$#\1\n    if: ${{ github.ref == '"'refs/heads/never'"' }}#'; guards
+check "PLANTED a job-level if: on the whole audit-rust job" 1 'job audit-rust has a job-level if'
+
+fresh; edit 's#^( +)bash scripts/ci/test-waiver-scope\.sh$#\1set +e\n\1bash scripts/ci/test-waiver-scope.sh#'; guards
+check "PLANTED 'set +e' before test-waiver-scope.sh in its run block" 1 'test-waiver-scope\.sh in job lint-rust'
+
+fresh; edit 's#^( +)bash scripts/ci/test-waiver-scope\.sh$#\1exit 0\n\1bash scripts/ci/test-waiver-scope.sh#'; guards
+check "PLANTED 'exit 0' before test-waiver-scope.sh in its run block (QA mutant K06)" 1 'test-waiver-scope\.sh in job lint-rust'
+
+fresh; edit 's#^( +)bash scripts/ci/test-waiver-scope\.sh$#\1\# bash scripts/ci/test-waiver-scope.sh#'; guards
+check "PLANTED the test-waiver-scope.sh line commented out" 1 'no step of job lint-rust calls `bash scripts/ci/test-waiver-scope\.sh`'
+
+fresh; edit 's#^( +)bash scripts/ci/test-waiver-scope\.sh$#\1bash scripts/ci/test-waiver-scope.sh || true#'; guards
+check "PLANTED '|| true' after test-waiver-scope.sh in a run block" 1 'test-waiver-scope\.sh in job lint-rust'
+
+fresh; edit '/name: Audit gate self-test/a\        continue-on-error: true'; guards
+check "PLANTED continue-on-error on the step that runs test-waiver-scope.sh" 1 'test-waiver-scope\.sh in job lint-rust'
+
+# ---------------------------------------------------------------- QA fix (finding 5): bypasses of the call requirement
+# Each of these keeps a line that LOOKS like the call but does not run it fatally (or runs it elsewhere).
+audit_line='run: bash scripts/ci/audit-gate.sh all'
+as_block() { # as_block REPLACEMENT-LINES...: replace the one-line audit-gate.sh run: by `run: |` and the given lines
+  local body="" l
+  for l in "$@"; do
+    l=${l//\\/\\\\} # a backslash and an & are special in a sed replacement
+    l=${l//&/\\&}
+    body="$body\\n\\1  $l"
+  done
+  edit "s#^( +)run: bash scripts/ci/audit-gate\\.sh all\$#\\1run: |$body#"
+}
+fresh; as_block 'cat <<EOF' 'bash scripts/ci/audit-gate.sh all' 'EOF'; guards
+check "PLANTED the call inside a heredoc (cat <<EOF ... EOF): it never runs" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block "cat <<'END'" 'bash scripts/ci/audit-gate.sh all' 'END'; guards
+check "PLANTED the call inside a quoted heredoc" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'if false; then' '  bash scripts/ci/audit-gate.sh all' 'fi'; guards
+check "PLANTED the call inside 'if false; then ... fi'" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'if :; then' '  bash scripts/ci/audit-gate.sh all' 'fi'; guards
+check "PLANTED the call inside 'if :; then ... fi'" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'if [ "$GITHUB_EVENT_NAME" = never ]; then' '  bash scripts/ci/audit-gate.sh all' 'fi'; guards
+check "PLANTED the call inside an 'if [ ... ]' that never holds" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'bash scripts/ci/audit-gate.sh all' '|| true'; guards
+check "PLANTED '|| true' on the line after the call in a literal block (the shell joins them)" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; edit 's#^( +)run: bash scripts/ci/audit-gate\.sh all$#\1run: >\n\1  bash scripts/ci/audit-gate.sh all\n\1  || true#'; guards
+check "PLANTED a folded 'run: >' scalar with '|| true' on the next line (folded into ONE command line)" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; edit 's#^( +)run: bash scripts/ci/audit-gate\.sh all$#\1run: >\n\1  bash scripts/ci/audit-gate.sh all#'; guards
+check "PLANTED any folded 'run: >' scalar around the call (the lines are joined; not read)" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'bash scripts/ci/audit-gate.sh all' 'exit    0'; guards
+check "PLANTED 'exit    0' (several spaces) after the call" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block ':; exit 0' 'bash scripts/ci/audit-gate.sh all'; guards
+check "PLANTED ':; exit 0' before the call" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'false || exit 0' 'bash scripts/ci/audit-gate.sh all'; guards
+check "PLANTED 'false || exit 0' before the call" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'exit "0"' 'bash scripts/ci/audit-gate.sh all'; guards
+check "PLANTED 'exit \"0\"' (quoted) before the call" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'bash scripts/ci/audit-gate.sh all' 'exit'; guards
+check "PLANTED a bare 'exit' after the call" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'bash scripts/ci/audit-gate.sh all \' '  || true'; guards
+check "PLANTED a trailing backslash joining '|| true' to the call" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'set +e' 'bash scripts/ci/audit-gate.sh all'; guards
+check "PLANTED 'set +e' in a block with the call (spelled as a block, not one line)" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'trap "" ERR' 'bash scripts/ci/audit-gate.sh all'; guards
+check "PLANTED a 'trap' line in the block with the call" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate.sh --refresh all#'; guards
+check "PLANTED the --refresh argument (the gate rewrites its baseline instead of checking it)" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate.sh all --refresh#'; guards
+check "PLANTED a trailing --refresh argument" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; as_block 'set -euo pipefail' 'bash scripts/ci/audit-gate.sh all'; guards
+check "PASS a block with 'set -euo pipefail' and the call is still the call" 0 'OK:'
+
+fresh; as_block 'bash scripts/ci/audit-gate.sh all' 'bash scripts/ci/check-ci-guards.sh'; guards
+check "PASS a block that also runs another plain scripts/ci call" 0 'OK:'
+
+# the decoy: a clean step next to a continue-on-error step that does the real run
+fresh; edit '/name: cargo audit against the committed baselines/i\      - name: decoy (clean call)\n        run: bash scripts/ci/audit-gate.sh all'
+edit '/name: cargo audit against the committed baselines/a\        continue-on-error: true'; guards
+check "PLANTED a clean decoy step next to a continue-on-error step that does the real run" 1 'audit-gate\.sh in job audit-rust'
+
+fresh; edit '/name: Waiver scope against cargo tree/a\        continue-on-error: true'
+edit '/name: Waiver scope against cargo tree/i\      - name: decoy (clean call)\n        run: bash scripts/ci/check-waiver-scope.sh'; guards
+check "PLANTED the same decoy for check-waiver-scope.sh" 1 'check-waiver-scope\.sh in job audit-rust'
+
+fresh; edit '/name: cargo audit against the committed baselines/i\      - name: second clean call\n        run: bash scripts/ci/audit-gate.sh all'; guards
+check "PLANTED a second clean call of the same script (not the only occurrence)" 1 'audit-gate\.sh in job audit-rust'
+
+# ---------------------------------------------------------------- QA fix (finding 3): the pull-request jobs
+fresh; edit '/^  baseline-guard:/,/^  [a-z-]*:$/{/^    if: github\.event_name/d}'; guards
+check "PLANTED the baseline-guard job loses its job-level if:" 1 'job baseline-guard must have the job-level if'
+
+fresh; edit 's#^(  baseline-guard:)$#  baseline-guard-renamed:#'; guards
+check "PLANTED the baseline-guard job renamed (the job is gone)" 1 'job baseline-guard not found'
+
+fresh; edit '/^  baseline-guard:/,/^  [a-z-]*:$/s#^(    timeout-minutes: 10)$#\1\n    continue-on-error: true#'; guards
+check "PLANTED continue-on-error on the baseline-guard job" 1 'job baseline-guard has a continue-on-error'
+
+fresh; edit '/name: Baselines against the base branch/a\        continue-on-error: true'; guards
+check "PLANTED continue-on-error on the step that runs the guard" 1 'job baseline-guard has a continue-on-error'
+
+fresh; edit '/name: Baselines against the base branch/a\        if: always()'; guards
+check "PLANTED a step-level if: in the baseline-guard job" 1 'a step of job baseline-guard has an if:'
+
+fresh; edit 's#^(      BASELINE_ACCEPTED: )\$\{\{.*$#\1true#'; guards
+check "PLANTED the label env replaced by a constant (the override always on is a loss of the lost line)" 1 'job baseline-guard lost the line: BASELINE_ACCEPTED'
+
+fresh; edit 's#^( +)bash base/scripts/ci/baseline-guard\.sh$#\1BASELINE_ACCEPTED=${{ contains(github.event.pull_request.labels.*.name, '"'"'baseline-accepted'"'"') }} bash base/scripts/ci/baseline-guard.sh#'; guards
+check "PLANTED the label read inside the run: text instead of env:" 1 'job baseline-guard interpolates a \$\{\{ \}\} expression into a run: text'
+
+fresh; edit 's#^(      BASELINE_TREE: .*)$#\1\n      LABELS_COPY: ${{ toJSON(github.event.pull_request.labels) }}#'; guards
+check "PASS an unrelated env value does not trip the label rule (control for the next case)" 0 'OK:'
+
+fresh; edit 's#^(    if: github\.event_name == .pull_request.)$#\1 \&\& contains(github.event.pull_request.labels.*.name, '"'"'x'"'"')#'; guards
+check "PLANTED the label read in an if: (outside env:)" 1 'must have the job-level if|outside an env'
+
+fresh; edit '/^  baseline-guard:/,/^  [a-z-]*:$/s#bash base/scripts/ci/baseline-guard\.sh#bash scripts/ci/baseline-guard.sh#'; guards
+check "PLANTED the guard run from the pull request's own tree again (base/ no longer used)" 1 'job baseline-guard lost the line: bash base/scripts/ci/baseline-guard\.sh'
+
+fresh; edit 's#^( +)path: base$#\1path: other#'; guards
+check "PLANTED the base checkout moved to another path" 1 'job baseline-guard lost the line: path: base'
+
+fresh; edit 's#ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}#ref: ${{ github.event.pull_request.head.sha }}#'; guards
+check "PLANTED the second checkout takes the PR head instead of the base commit" 1 'job baseline-guard lost the line: ref:'
+
+fresh; edit '/^  changes:/,/^  [a-z-]*:$/s#^(    timeout-minutes: 5)$#\1\n    continue-on-error: true#'; guards
+check "PLANTED continue-on-error on the changes job" 1 'job changes has a continue-on-error'
+
+fresh; edit 's#^(  changes:)$#  changes-renamed:#'; guards
+check "PLANTED the changes job renamed (the path filter is gone)" 1 'job changes not found'
+
+fresh; edit '/^  agent-builds-ok:/,/^  [a-z-]*:$/{/^    if: /d}'; guards
+check "PLANTED the aggregate job loses its always(): a failed need would skip it (and a skipped required check passes)" 1 'job agent-builds-ok must have the job-level if'
+
+fresh; edit '/^  agent-builds-ok:/,/^  [a-z-]*:$/s#^(    needs: .*), build-agent-windows\]$#\1]#'; guards
+check "PLANTED the aggregate job no longer needs the Windows build" 1 'job agent-builds-ok does not need build-agent-windows'
+
+fresh; edit '/^  agent-builds-ok:/,/^  [a-z-]*:$/s#^(    timeout-minutes: 5)$#\1\n    continue-on-error: true#'; guards
+check "PLANTED continue-on-error on the aggregate job" 1 'job agent-builds-ok has a continue-on-error'
+
+fresh; edit 's#^(  agent-builds-ok:)$#  agent-builds-ok-x:#'; guards
+check "PLANTED the aggregate job renamed (the required check would never report)" 1 'job agent-builds-ok not found'
+
+echo
+echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
+if [ "$failures" -ne 0 ]; then
+  echo "test-ci-guard-calls: FAILED" >&2
+  exit 1
+fi
+echo "test-ci-guard-calls: OK"

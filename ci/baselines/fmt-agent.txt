@@ -3,8 +3,8 @@
 6 rustfmt src/events/login.rs
 36 rustfmt src/events/mod.rs
 26 rustfmt src/events/storage.rs
-22 rustfmt src/grpc/client.rs
-303 rustfmt src/grpc/stream.rs
+16 rustfmt src/grpc/client.rs
+250 rustfmt src/grpc/stream.rs
 149 rustfmt src/integrity.rs
 49 rustfmt src/main.rs
 4 rustfmt src/metrics/cpu.rs
@@ -25,7 +25,7 @@
 23 rustfmt src/upgrade.rs
 120 rustfmt src/vnc/capture.rs
 2 rustfmt src/vnc/input.rs
-68 rustfmt src/vnc/mod.rs
+51 rustfmt src/vnc/mod.rs
 231 rustfmt src/vnc/rdp.rs
 25 rustfmt src/vnc/rdp_host.rs
 5 rustfmt src/vnc/win_desktop.rs

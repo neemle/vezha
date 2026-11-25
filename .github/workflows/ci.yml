@@ -140,6 +140,18 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-unused-deps.sh
 
+      # VEZHA-184: the self-tests of the baseline guard (and of the gates' no-slack check), of the Dockerfile
+      # Rust-tag check, of the start-postgres retry / random-port logic (a fake docker) and of the
+      # agent-build path filter. No compile, no Docker daemon.
+      - name: Baseline governance self-tests (planted failures)
+        timeout-minutes: 5
+        run: |
+          bash scripts/ci/test-baseline-guard.sh
+          bash scripts/ci/test-check-rust-version.sh
+          bash scripts/ci/test-start-postgres.sh
+          bash scripts/ci/test-ci-paths.sh
+          bash scripts/ci/test-ci-guard-calls.sh
+
       # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted
       # new advisory, an expired waiver, an incomplete waiver record and a missing report fail it. No network.
       # The same step runs the independent QA cases (test-audit-gate-qa.sh) and the self-test of the waiver scope
@@ -321,8 +333,9 @@ jobs:
   # genuinely needed.
   build-agent-macos:
     name: Agent macOS ${{ matrix.suffix }}
-    if: github.event_name == 'pull_request'
-    needs: [test-backend]
+    # VEZHA-184: only when the pull request touches what the agent builds depend on (job `changes`)
+    if: github.event_name == 'pull_request' && needs.changes.outputs.agent == 'true'
+    needs: [test-backend, changes]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -379,8 +392,9 @@ jobs:
   # 2× against the quota; `release.yml` builds the artifact on tag.
   build-agent-windows:
     name: Agent Windows x86_64
-    if: github.event_name == 'pull_request'
-    needs: [test-backend]
+    # VEZHA-184: same path filter as the macOS builds
+    if: github.event_name == 'pull_request' && needs.changes.outputs.agent == 'true'
+    needs: [test-backend, changes]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
@@ -502,6 +516,23 @@ jobs:
       - name: Install pinned Rust toolchain
         timeout-minutes: 10
         run: bash scripts/ci/setup-rust.sh
+      # VEZHA-184 (F7): cargo-audit was compiled from source on every run (3-6 min on a hosted runner).
+      # The binary is cached under a key that holds the version audit-gate.sh pins; on a miss the gate
+      # installs it as before, and a restored binary that does not run makes the gate reinstall it
+      # (`cargo audit --version` is its check). The gate semantics are unchanged. Audit on a lockfile
+      # change or nightly only: not done, see ci/README.md ("cargo-audit cache and when the audit runs").
+      - name: Read the pinned cargo-audit version
+        id: audit-version
+        timeout-minutes: 1
+        run: |
+          version=$(sed -n 's/^CARGO_AUDIT_VERSION=//p' scripts/ci/audit-gate.sh)
+          [ -n "$version" ] || { echo "no CARGO_AUDIT_VERSION= line in scripts/ci/audit-gate.sh" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache the cargo-audit binary
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (v4), 2025-09-24
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-${{ steps.audit-version.outputs.version }}
       - name: cargo audit against the committed baselines
         timeout-minutes: 20
         run: bash scripts/ci/audit-gate.sh all
@@ -547,6 +578,126 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
         run: bash scripts/ci/unused-deps.sh
+
+  # ── Baseline guard (pull requests only, VEZHA-184) ──────────────────
+  # A baseline may only get stricter, or move warnings between files: this job diffs ci/baselines/
+  # against the base branch (scripts/ci/baseline-guard.sh) and fails on a per-(lint, crate) rise, a new
+  # advisory, a TODO(owner), a lowered floor or a removed banned crate. The owner overrides it with the
+  # PR label `baseline-accepted`; the label reaches the script as an environment variable (never
+  # interpolated into the run: text, where a label name would be code). The labels are those of the event
+  # that started the run: add the label, then push or close and reopen the PR (a re-run keeps the old
+  # list); the label then stays on the PR and also covers every LATER push (the event payload has no label
+  # timestamps, so "newer than the last push" cannot be checked: remove the label once the change is
+  # accepted). Full history (fetch-depth: 0) because the merge base is needed. ci/README.md, "Baseline governance".
+  #
+  # Self-protection (VEZHA-184 QA fix): this job runs from the merge ref, so a pull request could edit
+  # baseline-guard.sh / baseline_guard.py together with the baselines. The guard CODE therefore comes from a
+  # second checkout of the BASE commit (path: base) and is run against the pull request's tree
+  # (BASELINE_TREE). check-ci-guards.sh requires this job, the base checkout and the call below to stay.
+  # Editing this job (ci.yml) itself is what CODEOWNERS is for. Bootstrap: while the base has no guard
+  # script yet (the pull request that introduces it) the pull request's own copy is used, and says so.
+  baseline-guard:
+    name: Baseline guard (ci/baselines)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_REF: origin/${{ github.base_ref }}
+      BASELINE_ACCEPTED: ${{ contains(github.event.pull_request.labels.*.name, 'baseline-accepted') }}
+      BASELINE_TREE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the guard code from the base commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Baselines against the base branch (guard code of the base)
+        timeout-minutes: 5
+        run: |
+          if [ -f base/scripts/ci/baseline-guard.sh ]; then
+            bash base/scripts/ci/baseline-guard.sh
+          else
+            echo "baseline-guard: the base commit has no scripts/ci/baseline-guard.sh yet (this pull request introduces it): using the pull request's own copy"
+            bash scripts/ci/baseline-guard.sh
+          fi
+
+  # ── Changed paths (pull requests only, VEZHA-184) ───────────────────
+  # The macOS and Windows agent builds (build-agent-macos, build-agent-windows) need this job's output:
+  # they run only when the pull request touches agent/, proto/, ci/RUST_VERSION, the rust-version reader,
+  # this workflow or an agent Dockerfile (scripts/ci/changed-paths.sh, which fails open). It never runs on
+  # a push; neither do those builds (they were pull-request-only before this filter, release.yml
+  # rebuilds them on every tag), so a push to main skips them exactly as it did.
+  changes:
+    name: Changed paths (agent builds)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      agent: ${{ steps.filter.outputs.agent }}
+    env:
+      BASE_REF: origin/${{ github.base_ref }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Which paths changed
+        id: filter
+        timeout-minutes: 2
+        run: bash scripts/ci/changed-paths.sh agent
+
+  # ── Agent builds: the ONE check to require (VEZHA-184 QA fix) ───────
+  # A matrix job that is skipped at job level reports its UNEXPANDED name (`Agent macOS ${{ matrix.suffix }}`):
+  # a branch protection that requires `Agent macOS x86_64` would wait for a check that never comes. So the three
+  # build checks are NOT required; this job is. It runs always() and is green when the builds ran green, or were
+  # skipped because `changes` said no agent file changed (or because the event is a push, where they never ran),
+  # and red when a build failed or was cancelled, when `changes` did not succeed, or when the agent files changed
+  # and a build did not run green (for example skipped because test-backend failed). Self-test: test-ci-paths.sh
+  # runs THIS run: text for every event type. Inline on purpose: no checkout, no script of the pull request.
+  agent-builds-ok:
+    name: Agent builds (aggregate)
+    if: ${{ always() }}
+    needs: [changes, build-agent-macos, build-agent-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      AGENT_CHANGED: ${{ needs.changes.outputs.agent }}
+      MACOS_RESULT: ${{ needs.build-agent-macos.result }}
+      WINDOWS_RESULT: ${{ needs.build-agent-windows.result }}
+    steps:
+      - name: Agent builds green or not needed
+        run: |
+          fail() { echo "agent-builds-ok: FAIL: $*" >&2; exit 1; }
+          echo "agent-builds-ok: event=${EVENT_NAME} changes=${CHANGES_RESULT} agent=${AGENT_CHANGED:-} macOS=${MACOS_RESULT} windows=${WINDOWS_RESULT}"
+          if [ "${EVENT_NAME}" = pull_request ]; then
+            [ "${CHANGES_RESULT}" = success ] || fail "job changes is ${CHANGES_RESULT}, not success: it is unknown whether the agent builds were needed"
+            case "${AGENT_CHANGED:-}" in
+              true)
+                [ "${MACOS_RESULT}" = success ] || fail "agent files changed and the macOS builds are ${MACOS_RESULT}, not success"
+                [ "${WINDOWS_RESULT}" = success ] || fail "agent files changed and the Windows build is ${WINDOWS_RESULT}, not success"
+                ;;
+              false)
+                case "${MACOS_RESULT}" in success | skipped) ;; *) fail "the macOS builds are ${MACOS_RESULT}" ;; esac
+                case "${WINDOWS_RESULT}" in success | skipped) ;; *) fail "the Windows build is ${WINDOWS_RESULT}" ;; esac
+                ;;
+              *) fail "job changes gave agent='${AGENT_CHANGED:-}', neither true nor false" ;;
+            esac
+          else
+            case "${CHANGES_RESULT}" in skipped) ;; *) fail "job changes is ${CHANGES_RESULT} on a ${EVENT_NAME}, expected skipped" ;; esac
+            case "${MACOS_RESULT}" in success | skipped) ;; *) fail "the macOS builds are ${MACOS_RESULT}" ;; esac
+            case "${WINDOWS_RESULT}" in success | skipped) ;; *) fail "the Windows build is ${WINDOWS_RESULT}" ;; esac
+          fi
+          echo "agent-builds-ok: OK"
 
   audit-node:
     name: Node security audit

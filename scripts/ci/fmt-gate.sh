@@ -61,6 +61,11 @@ case "$target" in
 # Toolchain: see ci/RUST_VERSION. Refresh: scripts/ci/fmt-gate.sh --refresh agent (see ci/README.md)."
     else
       python3 -I "$tool" compare-counted "$baseline" "$current" "fmt-gate: agent" "$hint"
+      # VEZHA-184 (F2, no slack): formatting more of the agent must refresh the baseline in the same
+      # change (see clippy-gate.sh); BASELINE_NO_SLACK=0 turns it off (local runs).
+      if [ "${BASELINE_NO_SLACK:-1}" != 0 ]; then
+        python3 -I "$root/scripts/ci/baseline_guard.py" no-slack "$baseline" "$current" "fmt-gate: agent" "$hint"
+      fi
     fi
     ;;
   *)

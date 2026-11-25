@@ -8,12 +8,16 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | Job | What it does | Script |
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain (`setup-rust.sh` first runs the pin guard and the guard meta-check, so this job fails on drift too, VEZHA-243); **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh` (VEZHA-193, the floor check of `backend-tests.sh` against a fake `cargo`), `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `test-audit-gate.sh` and `test-audit-gate-qa.sh` (VEZHA-224, the audit gate, its waiver expiry, Approval, horizon and Record checks against a fake `cargo`), `test-waiver-scope.sh` (the waiver scope check against a fake `cargo tree`), `fmt-gate.sh`, `clippy-gate.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh` (VEZHA-193, the floor check of `backend-tests.sh` against a fake `cargo`), `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `test-audit-gate.sh` and `test-audit-gate-qa.sh` (VEZHA-224, the audit gate, its waiver expiry, Approval, horizon and Record checks against a fake `cargo`), `test-waiver-scope.sh` (the waiver scope check against a fake `cargo tree`), `test-baseline-guard.sh`, `test-check-rust-version.sh`, `test-start-postgres.sh`, `test-ci-paths.sh`, `test-ci-guard-calls.sh` (VEZHA-184, one step: the planted-failure self-tests of the baseline guard and the no-slack check, the Dockerfile Rust-tag check, the start-postgres retry / random port with a fake `docker`, the agent-build path filter with the audit cache key, and the check that `ci.yml` still calls `audit-gate.sh`, `check-waiver-scope.sh` and `test-waiver-scope.sh` without `continue-on-error`), `fmt-gate.sh`, `clippy-gate.sh` |
 | `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
 | `Agent tests (Windows)` (`test-agent-windows`, VEZHA-26 R1) | `cargo test --locked` for the agent on `windows-latest` (default features, not `enigo`), then the checks of the log: a `test result:` line, no failure, a passing test of `vnc::rdp::wire_tests::` and of `vnc::rdp_host::tests::`, and a floor on the number of passing `vnc::rdp::` plus `vnc::rdp_host::` tests (the `agent-windows-rdp` line of `test-floor.txt`). **Guarded by `if: github.event_name != 'pull_request'`**: it has never run on a Windows runner (it could not be run where it was written), so it is skipped on pull requests and cannot block one; it runs on pushes to branches and on main. **Not a required check until it has been green once on `windows-latest`**; then delete the `if:` line and add it to the required checks (see "Owner decisions" below). Windows runners count 2x against the quota | `windows-agent-tests-check.sh` (self-test: `test-agent-tests.sh`, in `lint-rust`) |
-| `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
+| `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines; the `cargo-audit` binary is cached by its pinned version (VEZHA-184, see "cargo-audit cache and when the audit runs") | `audit-gate.sh` |
 | `unused-deps` | **report only** (VEZHA-244): pinned toolchain, `cargo-machete` 0.10.1 installed `--locked`, then a source-text scan of `rust-backend/` and `agent/`; findings go to the log and the step summary and never fail the workflow (see "Unused dependencies (report only)" below) | `setup-rust.sh`, `unused-deps.sh` |
-| `test-frontend`, `audit-node`, `build*`, `build-agent-*` | unchanged | |
+| `baseline-guard` | **pull requests only** (VEZHA-184): diffs `ci/baselines/*` against the base branch and fails when any baseline got weaker (see "Baseline governance" below); the PR label `baseline-accepted` is the owner's override | `baseline-guard.sh`, `baseline_guard.py` |
+| `changes` | **pull requests only** (VEZHA-184): says whether the PR touches what the macOS / Windows agent builds depend on; both builds `need` it and run only on `agent=true` (see "Path filter and the `Dockerfile.tests` decision" below) | `changed-paths.sh` |
+| `build-agent-macos`, `build-agent-windows` | pull requests that touch `agent/`, `proto/`, `ci/RUST_VERSION`, the `rust-version.sh` reader, `ci.yml` or an agent Dockerfile (VEZHA-184); never on a push, as before | `changed-paths.sh` (via `changes`), `rust-version.sh` |
+| `agent-builds-ok` | **always runs** (VEZHA-184 QA fix): the ONE check to require for the macOS / Windows builds. Green when the builds ran green or were skipped because `changes` said no agent file changed (or on a push, where they never run); red when a build failed or was cancelled, when `changes` did not succeed, or when agent files changed and a build did not run green (see "Required checks and skipped matrix jobs" below) | inline `run:` of the job (no script of the pull request) |
+| `test-frontend`, `audit-node`, `build`, `build-agent-linux`, `build-production` | unchanged | |
 
 VEZHA-54 (no backend test ever ran in CI): the old job built `Dockerfile.tests`, but BuildKit skipped
 its `test` stage (nothing in the final stage depended on it), and the context needed `.docker-certs/`.
@@ -109,6 +113,20 @@ in plain scripts so they can be run in a container:
   header): `ci.yml` must hold exactly one `npm audit` step, a one-line `run: [cd DIR && ]npm audit`
   with `--omit=dev` and `--audit-level=high`, nothing after the command that could make it pass
   (`|| true`, `; true`, a pipe) and no `if` / `continue-on-error` on the step or its job.
+  **Call requirement (VEZHA-184 and its QA fix).** `audit-gate.sh` and `check-waiver-scope.sh` (job `audit-rust`)
+  and `test-waiver-scope.sh` (job `lint-rust`) must be CALLED, and the check is a whitelist, not a list of known
+  bypasses: every line of the `run:` text of the step that holds the call must be `set -e` / `set -eu` /
+  `set -euo pipefail` / `set -o pipefail` or `bash scripts/ci/<name>.sh [plain words]` (words are `[A-Za-z0-9_.]+`,
+  so no `--refresh`); the step has no key besides `name` / `id` / `timeout-minutes` / `run`, exactly one `run:`, no
+  folded `run: >` scalar, and no `exit` in any spelling (`exit  0`, `exit "0"`, `:; exit 0`, `false || exit 0`),
+  `trap`, `set +e`, trailing backslash or a line that starts with `||` / `&&` / `|`; an `if false; then`, `if :`,
+  heredoc or any other construct fails the whole step. The job has no job-level `continue-on-error` or `if`, and the
+  script is INVOKED exactly once in the job (`bash` / `sh` / `source` / `. ` / a command position; reading it with
+  `sed` does not count), so a clean decoy step next to a `continue-on-error` step that does the real run is red.
+  `test-ci-guard-calls.sh` plants each of these. **The three pull-request jobs** (`baseline-guard`, `changes`,
+  `agent-builds-ok`) must exist once, without `continue-on-error`, with their job-level `if:`, with `needs:` that
+  keep the aggregate wired, with no `${{ }}` in a `run:` text and the labels read only through `env:` (see
+  "Baseline governance" and "Required checks and skipped matrix jobs").
 - `verify-action-pins.sh` (VEZHA-245, run by hand, **not** in CI) re-checks every pin against upstream
   with `gh`; `test-verify-action-pins.sh` is its self-test (the parsing and the judging of the API
   answers, with a fake `gh`: no network).
@@ -255,6 +273,21 @@ a child test process (the leak line reaches the raw stderr of a passing test);
 `scripts/ci/test-db-capacity.sh [CAP]` runs the whole tier against a real pg.lite started with a low
 `max_connections` (default 20) and checks one message, no bare `FATAL: sorry, too many clients` (one without the harness's pointer), no leak
 and no database left (not in the workflow: it needs a second Postgres).
+**Retry and random port (VEZHA-184, F9).** The pull of the image from Docker Hub (anonymous, so rate-limited)
+and the `docker run` are tried up to 3 times (`PG_TRIES`, `PG_RETRY_SLEEP` seconds apart, default 5); the pull
+happens only when the image is not already local, so a cached image still starts offline; a failed `run` first removes
+its never-started container (a plain `docker rm`, never `-f`) so the next attempt does not stop on "name in
+use". When all tries fail the script exits with DOCKER'S OWN exit code (125 daemon error, 126 / 127 command not
+executable or not found, 1), not a flat 1 (QA fix; `test-start-postgres.sh` pins 125, 7, 126 and a pull failing with 3,
+including a real `docker run` that collides on a published port, and that `PG_RETRY_SLEEP` is honoured by a fake
+`sleep`, with a mutant that drops the sleep). The default is unchanged: port 54330, the same `docker run` arguments (a test pins them). The optional
+`PG_PORT=auto` publishes `127.0.0.1::5432` and reads the port Docker picked with `docker port`, so concurrent jobs
+on one self-hosted runner cannot collide; the port is then not known beforehand, so take it from the URL that
+the script prints (`url=$(bash scripts/ci/start-postgres.sh)`), the workflow keeps the fixed port. Before the
+repository goes public the image still has to move to ghcr under the org or to the official `postgres` image pinned
+by digest (an owner step: it changes `IMAGE` here, in `scripts/test-db.sh`, `scripts/test-db.ps1` and `TESTING.md`
+together). `scripts/ci/test-start-postgres.sh` is the self-test (a fake `docker`; `START_POSTGRES_REAL=1` adds
+real containers).
 The image has no `pg_isready`, so `wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres` waits by TCP
 and then performs a Postgres protocol handshake (the port can be open while the server is still
 starting); it fails with a clear message after the timeout and never hangs.
@@ -516,20 +549,25 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
 
 ### Known limits of the baselines (TL review of VEZHA-50)
 
-- **Churn during refactors.** The clippy and agent-fmt baselines are keyed by file path. When
-  code moves to another file (VEZHA-33..39) its warnings become new groups in the new file:
-  refresh the baseline in the same commit. A move-invariant key or a check that the PR's
-  per-lint totals do not rise against the base branch is tracked as a follow-up.
-- **Slack.** An improvement is tolerated and printed but not locked in: a file that drops from
-  10 warnings to 0 leaves room for 10 new ones until the baseline is refreshed. Refresh
-  after a clean-up.
+- **Churn during refactors** (VEZHA-184: handled). The clippy and agent-fmt baselines are still keyed by
+  `(lint, file)`. When code moves to another file (VEZHA-33..39) its warnings become new groups in the new
+  file: refresh the baseline in the same commit; `baseline-guard` accepts such a refresh because it compares
+  per-(lint, crate) totals, which a pure move leaves unchanged ("Baseline governance" below). A move into a
+  NEW crate is a rise there and needs the label.
+- **Slack** (VEZHA-184: closed). An improvement used to be tolerated and printed only. `clippy-gate.sh` and
+  `fmt-gate.sh` now also FAIL when a group is better than the baseline records (`baseline_guard.py no-slack`),
+  so the baseline is refreshed in the same change and no room is left for a later regression.
+  `BASELINE_NO_SLACK=0` switches it off for local runs. Where several branches merge, whoever merges
+  second re-runs `--refresh` (the same as the floors of `test-floor.txt`).
 - **Equal count, different warnings.** A fix and a new warning of the same lint in the same
   file cancel out.
-- **No guard on baseline edits.** Nothing stops a PR from running `--refresh` to hide new
-  warnings or advisories (a new audit entry gets a `TODO(owner)` line, which the audit gate
-  rejects since VEZHA-224 as an incomplete waiver record; but nothing checks that the record is
-  true or that the owner approved it). Review every change under `ci/baselines/` by hand; a CODEOWNERS entry for
-  `/ci/`, `/scripts/ci/` and `/.github/` plus a baseline-guard check is a follow-up.
+- **No guard on baseline edits** (VEZHA-184: the `baseline-guard` job and `.github/CODEOWNERS` are the guard; see
+  "Baseline governance"). A new audit entry gets a `TODO(owner)` line, which the audit gate rejects since VEZHA-224
+  as an incomplete waiver record, and `baseline-guard` rejects a new `TODO(owner)` and a new advisory pair on its
+  own. What remains: nothing checks that a waiver record is true, that the owner approved it, or that a later
+  `Expires` date is justified (the guard reads the pairs, not the record fields); and the guard only sees the diff
+  against the base branch, so one commit that weakens a baseline AND carries the label, or that edits
+  `baseline_guard.py` and `ci.yml` together, passes it; only a code-owner review (CODEOWNERS, below) reads that.
 - **Audit key is `(RUSTSEC id, crate)`, not the version:** a second vulnerable version of an
   already accepted crate is invisible, and so is a second yanked version.
 - **Test floors** (`test-floor.txt`, `agent` included) sum every `test result:` line (doc-tests and multiple
@@ -617,6 +655,151 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   in-flight branch can be replayed with
   `git rebase -x "cargo fmt --all && git commit -a --amend --no-edit"`.
 
+## Baseline governance (VEZHA-184)
+
+Findings F1, F2 and F3 of the TL review of VEZHA-50. Three pieces, none of them re-keys a baseline.
+
+**1. `baseline-guard` (job of `ci.yml`, pull requests only; `scripts/ci/baseline-guard.sh` + `baseline_guard.py`).**
+It compares every file of `ci/baselines/` in the working tree with the same file at the merge base of
+`BASE_REF` (default `origin/main`; the job sets `origin/<base branch>`; it needs the history: `fetch-depth: 0`)
+and fails when a baseline got WEAKER:
+
+| File | Weaker means | Passes |
+|------|--------------|--------|
+| `clippy-*.txt`, `fmt-agent.txt` | the total of a lint in a crate rose (`crates/<name>/...` is a crate, the agent is one crate; a lint that is new in a crate rises from 0) | any change that leaves every (lint, crate) total equal or lower: a MOVE of warnings between files (new groups, higher and lower counts), a clean-up, a renamed file |
+| `audit-*.txt` | a new `(RUSTSEC id, crate)` pair | removing a pair |
+| `banned-crates.txt` | a removed crate (the policy above wants the owner's decision) | a new crate |
+| `test-floor.txt` | a lowered or removed floor | a raised floor (the normal edit) |
+| any file | a `TODO(owner)` line that the base does not have (an advisory accepted without its reason), a deleted file, a file of an unknown kind | comment and header edits |
+
+An unreadable or malformed file, an unknown `BASE_REF` and a missing merge base (a shallow checkout) exit 2 and fail
+the job: the guard never passes blind. The working tree is read, so a local run
+(`bash scripts/ci/baseline-guard.sh`, after a `--refresh`) shows what the job will say.
+
+**The override.** `BASELINE_ACCEPTED=true` turns every finding into a printed `ACCEPTED` line and exit 0. In the
+workflow it is the PR label `baseline-accepted`, passed through `env:` (a label name is attacker-chosen text and
+must never be interpolated into a `run:` script; the self-test checks that no `${{ }}` sits in that job's `run:`).
+Only the exact value `true` counts. The job sees the labels of the event that started the run: add the label,
+then push or close and reopen the PR (a re-run of the job keeps the old label list). Only users with triage or
+write access can label; on a fork PR nobody outside the repository can. **Limitation: the label persists across
+pushes.** The workflow does not run on the `labeled` event and the event payload carries label NAMES only (no
+time stamps), so "the label is newer than the last push" cannot be checked: once applied, `baseline-accepted` also
+accepts every LATER push of the same PR, including a later, worse one. Remove the label as soon as the accepted
+push is in (the job prints every accepted change as an `ACCEPTED` line in its log, which is what a reviewer
+reads), and treat a label that is still there when the PR merges as part of the review.
+
+**Self-protection (the guard runs from the BASE).** The job runs from the merge ref, so a pull request could edit
+`baseline-guard.sh`, `baseline_guard.py` or the job together with the baselines and be judged by its own rules. The
+job therefore checks out the BASE commit a second time (`actions/checkout`, `ref:
+${{ github.event.pull_request.base.sha }}`, `path: base`, the same pin as the first checkout) and runs
+`base/scripts/ci/baseline-guard.sh` with `BASELINE_TREE` set to the pull request's workspace: the code and the rules
+are the base branch's, the baselines and the history are the pull request's. While the base has no guard script
+(the PR that introduces it) the job says so and uses the PR's own copy. `check-ci-guards.sh` fails when the
+`baseline-guard`, `changes` or `agent-builds-ok` job is missing or renamed, when any of them (job or step) has
+`continue-on-error`, when `baseline-guard` loses its `pull_request` condition, the base checkout, the
+`base/scripts/ci/baseline-guard.sh` call or the `BASELINE_TREE` / `BASELINE_ACCEPTED` env lines, when a `${{ }}`
+expression is interpolated into any `run:` text of these jobs, or when the labels are read anywhere but an `env:`
+entry. What this does NOT cover: a PR that edits `ci.yml` itself (it can change the job, and `check-ci-guards.sh`
+with it): CODEOWNERS review of `/.github/` and `/scripts/ci/` is the control for that, and the guard code of the base
+is only as good as the base. `test-baseline-guard.sh` plants both holes (a neutered `baseline_guard.py` and a
+replaced `baseline-guard.sh` in the same commit as a weakened baseline: the PR's own copy passes, the base's code
+fails it).
+
+**2. No slack (F2).** `clippy-gate.sh` and `fmt-gate.sh agent` fail when a group is BETTER than the baseline
+records (they used to print it as tolerated). The fix and its `--refresh` go in one change, which the guard then
+accepts (the totals did not rise). Together with 1 this closes the room that a clean-up used to leave for a later
+regression. `BASELINE_NO_SLACK=0` disables it locally. The first run after merging this change fails if a
+baseline is already stale (better than the tree) on that branch: refresh it once with the pinned toolchain
+(`clippy-gate.sh --refresh`, `fmt-gate.sh --refresh agent`) and commit it. The change that introduced the check
+refreshed `clippy-backend.txt` (171 -> 147) and `fmt-agent.txt` (2017 -> 1941), which were stale on its base; the agent
+clippy baseline could not be run where that was done (no `libprotobuf-dev`), so it is the one that may still be stale.
+
+**3. `.github/CODEOWNERS`** names an owner for `/ci/`, `/scripts/ci/` and `/.github/`. The owner is the
+placeholder `@OWNER-PLACEHOLDER`: replace it with the real user or team. The file only REQUESTS the review; making it
+required is the repository setting "Require review from Code Owners" in the branch protection or ruleset of `main`,
+and on a PRIVATE repository that needs a paid plan (GitHub Team or Enterprise). Without it the `baseline-guard`
+check is the only automatic gate; make it (and `lint-rust`) a required status check in the same place.
+
+**What this does not do.** It does not re-key the baselines (`(lint, file)` stays: equal count with a different
+warning in the same file is still invisible), it does not read the justification of a `baseline-accepted` label,
+and it does not stop one commit that rewrites the guard and the baseline together (CODEOWNERS review is for that).
+
+**Deferred: F4 (format the agent).** One mechanical `cargo fmt` commit of `agent/`, after which `fmt-gate.sh agent`
+switches to strict and `fmt-agent.txt` goes away, conflicts with every open agent branch; it is an owner-sequenced
+step (after the agent branches merge), recorded in `rust-backend/TESTING.md`.
+
+## cargo-audit cache and when the audit runs (VEZHA-184, F7)
+
+`cargo install cargo-audit` took about 70 s locally and 3-6 minutes on a hosted runner, on every run. The
+`audit-rust` job now reads the version that `audit-gate.sh` pins (`CARGO_AUDIT_VERSION=`, the one place to bump it)
+and restores `~/.cargo/bin/cargo-audit` from `actions/cache` under the key
+`cargo-audit-<os>-<arch>-<version>`. On a miss the gate installs it as before and the job saves it. A restored
+binary that does not run (a runner image with an older glibc) fails `cargo audit --version`, which makes the
+gate reinstall it: the cache can only save time, never change a verdict. `test-ci-paths.sh` checks that the
+version sed and the key agree with `audit-gate.sh`.
+
+**Not done, on purpose: running the audit only when a `Cargo.lock` changes, plus a nightly schedule.** The point
+(a freshly published advisory must not turn unrelated PRs red) is real, but it does not keep the gate semantics:
+(a) the nightly needs a `schedule:` trigger, which in `ci.yml` starts EVERY job each night unless every job gets
+an `if:` (a dozen hunks in a file other branches edit), or a second workflow that repeats the audit job; (b) the
+filter has to cover the lockfiles, `ci/baselines/audit-*.txt`, `banned-crates.txt`, `audit-gate.sh` and
+`baseline.py`, or a baseline edit would go unchecked; (c) a new advisory would then surface on `main` the next night
+and notify nobody who is looking at a PR. Decision: keep `audit-rust` on every push and pull request (cheap now
+that the binary is cached). Revisit with the owner when the
+repository is on a paid plan with a scheduled-workflow owner; the shape would be a separate `audit-nightly.yml`
+that runs `audit-gate.sh all` on `schedule` and a path filter on the PR job built like the `changes` job below.
+
+## Path filter and the `Dockerfile.tests` decision (VEZHA-184, F12 and cost)
+
+**Agent builds.** `build-agent-macos` and `build-agent-windows` (10x and 2x on the quota) ran on every PR. The job
+`changes` runs `scripts/ci/changed-paths.sh agent`: `agent=true` when the PR touches `agent/`, `proto/`,
+`ci/RUST_VERSION`, `scripts/ci/rust-version.sh`, `.github/workflows/ci.yml` or `docker/Dockerfile.agent-*`; both builds
+`need` it and run on `agent=true`. The script FAILS OPEN: if the changed files cannot be listed (no merge base,
+shallow checkout) the answer is `true`. A push to `main` is not affected: these builds were already pull-request-only
+(`if: github.event_name == 'pull_request'`, the comment above them gives the reason; `release.yml` rebuilds them on
+every tag) and `changes` is pull-request-only too, so a push skips both exactly as before. `test-ci-paths.sh`
+evaluates the two `if:` lines for a push to `main`, a push to a branch and a pull request, against `agent=true` and
+`agent=false`, and fails when a push behaves differently from before or when anything runs that did not before.
+The other cost items of the ticket (path filter for `build` / `build-production`, restricting push to `main`,
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only`, `arduino/setup-protoc`) are not done here.
+
+**Decision for `docker build -f Dockerfile.tests` (F12).** `release.yml`'s `test-backend` builds it (plain tier on
+Alpine/musl: +6-10 ubuntu minutes cold, because `type=gha` `cache-to` does not export `RUN --mount=type=cache`
+targets), and PR CI tests glibc, so a musl-only failure would first show on a tag. Decision: a NIGHTLY build of
+`Dockerfile.tests` on `main` (about 10 ubuntu minutes a night, the cheapest way to see a musl failure within a day),
+not a per-PR build, with the path-filtered PR build (trigger: `Dockerfile.tests`, a `Cargo.lock`, a crate manifest)
+as the alternative if a musl-only break ever slips past the nightly. It is NOT implemented in this item: a nightly
+needs a `schedule:` workflow (which `ci.yml` must not get, see above), and an owner decision on who watches it.
+
+### Required checks and skipped matrix jobs (VEZHA-184 QA fix)
+
+A job that is skipped at job level (`if:` false, or a `needs:` that was skipped) reports a check called by its
+UNEXPANDED `name:`. For the matrix job `build-agent-macos` that is the literal text `Agent macOS ${{ matrix.suffix }}`:
+the checks `Agent macOS x86_64` and `Agent macOS aarch64` are never reported on a pull request without agent changes,
+so a branch protection that REQUIRES either of them waits for a check that never comes and the PR hangs as Pending.
+
+| Check name (as GitHub shows it) | Require it? |
+|---------------------------------|-------------|
+| `Agent builds (aggregate)` (job `agent-builds-ok`) | **YES: this is the check to require for the agent builds** |
+| `Baseline guard (ci/baselines)` (job `baseline-guard`) | yes (pull requests; a push to a branch skips it, which a required check does not see: only PRs are gated) |
+| `Agent macOS x86_64`, `Agent macOS aarch64`, `Agent macOS ${{ matrix.suffix }}` | **NO: never required.** The first two exist only when the build ran; the third is what a skipped run reports and never completes |
+| `Agent Windows x86_64` | **NO** (a skipped job with a plain name counts as passing, but it is covered by the aggregate and must not become the only gate) |
+| `Changed paths (agent builds)` (job `changes`) | no: the aggregate fails when `changes` did not succeed |
+
+`agent-builds-ok` has `if: ${{ always() }}` and `needs: [changes, build-agent-macos, build-agent-windows]`. Its verdict,
+per event: on a pull request `changes` must have succeeded and `agent` must be `true` or `false`; with `agent=true` both
+builds must be `success` (a build that was skipped because `test-backend` failed is red here too); with `agent=false`
+each build must be `success` or `skipped`; on a push `changes` is skipped and the builds are `success` or `skipped`
+(they never run). Anything else (a failed or cancelled build, an unknown value) is red. `test-ci-paths.sh` extracts the
+job's `run:` text from `ci.yml` and runs it for every combination of event, `changes` result, agent flag, `test-backend`
+result and build outcome, deriving the builds' results from their real `if:` / `needs:`, plus every raw combination of
+the five inputs; `check-ci-guards.sh` fails when the job is renamed, loses `always()` or one of its needs, or gets a
+`continue-on-error`. What only GitHub can show: how the check list looks in the branch-protection picker and that a
+skipped matrix job really reports the unexpanded name (the reasoning above is GitHub's documented behaviour).
+
+**Dependabot** for `github-actions` (weekly, one grouped PR) already exists (`.github/dependabot.yml`, VEZHA-245);
+nothing to add, the pins are untouched.
+
 ## Running the scripts locally
 
 They need bash, `cargo` (pinned toolchain), `python3` (standard library only) and, for the
@@ -674,10 +857,19 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   Windows jobs pass `secrets.GITHUB_TOKEN` to `arduino/setup-protoc`; read access to releases of
   a public repo needs no extra scope).
 - **Caches**: `Swatinem/rust-cache@v2` keys and hit rates (`workspaces`, `key`), the effect of
-  the cache on timing. `cargo install cargo-audit` runs uncached on every `audit-rust` run (about
-  70 s on the 24-core development machine, unmeasured on a 4-core runner); it could be cached
-  (`actions/cache` on `~/.cargo/bin/cargo-audit`, keyed by the pinned version in `audit-gate.sh`),
-  which was not done to avoid an unproven cache.
+  the cache on timing. `cargo install cargo-audit` used to run uncached on every `audit-rust` run (about
+  70 s on the 24-core development machine, unmeasured on a 4-core runner); since VEZHA-184 the binary is
+  cached with `actions/cache` (see "cargo-audit cache and when the audit runs"): the hit, the saved minutes and
+  the restore on a runner image change are GitHub's to show.
+- **VEZHA-184 jobs and files**: the `baseline-guard` and `changes` jobs, the `needs:` / `if:` of the macOS and Windows
+  builds, the `actions/cache` step, the label read (`github.event.pull_request.labels`) and the CODEOWNERS file (and
+  that a code-owner review can be required at all) were parsed (PyYAML in an `alpine` container) and their scripts
+  and `if:` logic were run in containers and against a real Docker daemon (`test-baseline-guard.sh`,
+  `test-ci-paths.sh`, `test-start-postgres.sh`), but never ran on GitHub. Only GitHub shows: that
+  `actions/checkout` `fetch-depth: 0` gives `origin/<base>` and a merge base on the merge ref, that the label
+  list is what the event carries, that the skipped `changes` job skips both agent builds and that a skipped build does
+  not block a required check, that the cache key hits, that `docker port` works on the runner's Docker, and
+  that `@OWNER-PLACEHOLDER` is accepted by GitHub as an owner until it is replaced (it is reported as unknown).
 - **Runner timing**: the DB tier took about 90 s of test time (86-96 s over five runs, plain
   tier 5-10 s warm) in the container on a 24-core machine; a hosted runner has fewer cores.
   Job limits: `test-backend` 50 minutes, `lint-rust` 40, `audit-rust` 30, each long step has its

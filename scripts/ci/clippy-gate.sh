@@ -65,4 +65,10 @@ if [ "$refresh" -eq 1 ]; then
 # Toolchain: see ci/RUST_VERSION (linux). Refresh: scripts/ci/clippy-gate.sh --refresh ${target} (see ci/README.md)."
 else
   python3 -I "$tool" compare-counted "$baseline" "$work/current.txt" "clippy-gate: ${target}" "$hint"
+  # VEZHA-184 (F2, no slack): a group that got BETTER than the baseline fails too, so the baseline is
+  # refreshed in the same change and the freed room cannot hide a later regression. The check is in
+  # baseline_guard.py (baseline.py is not touched). BASELINE_NO_SLACK=0 turns it off (local runs).
+  if [ "${BASELINE_NO_SLACK:-1}" != 0 ]; then
+    python3 -I "$root/scripts/ci/baseline_guard.py" no-slack "$baseline" "$work/current.txt" "clippy-gate: ${target}" "$hint"
+  fi
 fi
