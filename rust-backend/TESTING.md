@@ -22440,11 +22440,19 @@ A guesser who knows only the id gets 1000 compared guesses per stored code, and 
 `1000 / 2^60 = 8.7e-16` (about 2^-50) per mint. Against the old format: 5 / 900 000 = 5.6e-6 per mint with the permanent lock of VEZHA-165,
 about 5.6e-5 per code life with the 60 s cooldown of VEZHA-230 (VEZHA-230 section above): the new format is about 6 billion times
 harder per mint than the old one at its best. The rate limits are unchanged: the per-peer failure limit (20 per 10 minutes per client address
-or /64, VEZHA-230) means one address cannot even reach the 1000 of one code in a code's life; it takes 50 addresses acting together for the
-whole 10 minutes to spend them, and then the cost is the cost of the 1000 requests only (the code is dead, an Admin mints another). The
-denial lever (burning the guesses of a code someone is about to use) therefore costs 1000 requests spread over at least 50 addresses
-instead of five requests from one. What is NOT changed: the code is not bound to a requester; the lock is per code and not
-distinguishable from a wrong code; a dead code is also refused for the right code (the same answer as any refusal).
+or /64, VEZHA-230) applies ONLY when the callers can be told apart. **Correction (VEZHA-233 QA-fix; an earlier text here said one address
+cannot reach the 1000 of one code, which is true only where that limit is in force).** The limit is skipped when `TRUSTED_PROXY_COUNT` is 0
+(the default) and the request carries `X-Forwarded-For` (`client_ip.rs`: a proxy is in front, so the TCP peer is the proxy and every caller
+would share one key). The default stack is exactly that: the `TRUSTED_PROXY_COUNT` line of `stack/stack.env` is commented out and Traefik
+is in front, and a caller can add the header itself. There an anonymous caller who knows a cluster or server id spends the 1000 guesses of
+the current code with 1000 wrong requests (seconds) and the code is dead until the next mint (an Admin mints another; the code expires
+after 10 minutes anyway): **a denial of enrolment for that code**, at the price of the requests only. This is a DECIDED, kept behaviour
+(the old 6-digit code had the same denial with 5 attempts and was no better): the dead-code semantics stay. The mitigation is the OWNER's:
+set `TRUSTED_PROXY_COUNT` to the number of proxy hops of the enrollment service so that the per-peer limit applies (then the cost is 1000
+requests spread over at least 50 addresses acting for the whole 10 minutes); it stays an owner item with the other VEZHA-22 owner items
+(by reference; `stack/` is not edited here). The guessing itself is not made easier by any of this: 1000 guesses per code in 2^60. What is NOT
+changed: the code is not bound to a requester; the lock is per code and not distinguishable from a wrong code; a dead code is also refused
+for the right code (the same answer as any refusal).
 
 ### Tests
 
@@ -22552,3 +22560,103 @@ the join matrix (wrong, empty, leading zero, another cluster's, expired, unknown
 * `ENROLMENT_OTP_MAX_ATTEMPTS` (5) is unchanged and still awaits the owner's confirmation; `NEW_FORMAT_MAX_ATTEMPTS` (1000) is the
   orchestrator-approved number, one constant in `enrolment_code.rs`.
 * No tracker ticket was created.
+
+## VEZHA-233 QA-fix batch and OIDC upsert race
+
+Branch `run8-e233fix`, cut from `run8-e233-qa` 7b45fa45 (the dev `run8-e233` de995a54 plus the QA tests). Built and run in the Docker image
+`vezha165-live:1` from a container-local copy (`git archive`), target directory `/target/r8e233f`, a disposable `pg.lite`
+(`max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`). No tracker ticket was created.
+
+### The defect (found on main fc5eff39 by the VEZHA-233 QA, not a VEZHA-233 defect)
+
+`vezha70::parallel_first_sign_ins_accept_once` failed intermittently with `500 failed to upsert OIDC user`. The statement of
+`ensure_oidc_user_db` (`main.rs`) is
+
+```sql
+INSERT INTO app_users (id, email, ...) VALUES (...) ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
+```
+
+`ON CONFLICT (email)` arbitrates only the `email` unique index. Two first requests of one new person carry the same `sub`, which is the
+row's primary key (`id`); when both statements pass the speculative check before either has inserted, the loser collides on
+`app_users_pkey` (SQLSTATE 23505), a non-arbiter index, and the request answers 500. Before VEZHA-33 S1 the process had one shared
+connection, so the database session serialised the statements and the race could not happen inside one process; the pool runs them in
+parallel, which a browser that fires several API calls with its first token does at once. Evidence reported by the QA (not re-measured
+here): 1 failure in 20 runs on main, 0 in 30 runs before the pool. Evidence measured here on the pre-fix statement (the retry switched
+off, plant P1 below): `vezha70::parallel_first_sign_ins_accept_once` alone, 20 runs: **18 passed, 2 failed**; the QA barrier test fails at
+once.
+
+### The fix
+
+The statement is unchanged (its text moved to the constant `UPSERT_OIDC_USER_SQL`). When it fails with SQLSTATE 23505
+(`is_unique_violation`, the SQLSTATE only) it is run ONCE more on the same connection: the winner's row is committed by the time the
+loser's primary-key check fails, so the second run finds the row by e-mail and takes the `DO UPDATE` arm (the name), exactly what the
+statement does for an existing person. Any other error, and a second 23505 (a `sub` that already belongs to a row of ANOTHER e-mail: not
+a race, a person who changed e-mail at the identity provider), is the same `db_error("failed to upsert OIDC user")` 500 as before. The
+HTTP behaviour is otherwise identical (the first request creates, the second finds; same codes and messages), and the step (f) discipline
+of VEZHA-33 (no connection held across the `verify_admin_role` call, one taken again as late as possible) is untouched: the retry
+reuses the connection the statement already holds. A retry was chosen over `ON CONFLICT DO NOTHING` followed by an `UPDATE` because it
+keeps every answer, including the changed-e-mail 500, byte for byte.
+
+### Sibling upserts (every `ON CONFLICT` and every insert into a table with more than one unique index in the production code)
+
+| statement | unique indexes of the table | verdict |
+|---|---|---|
+| `app_users` provisioning (`ensure_oidc_user_db`) | PK `id` + `email` | **the defect, fixed** |
+| `app_users` legacy import (`import_missing_legacy_users`) | PK `id` + `email` | `ON CONFLICT DO NOTHING` without a target: arbitrates both; safe |
+| `customers`, `users` legacy mirror (`ensure_legacy_user_row`) | PK `id` (the legacy `users` table is not defined in this repository; its tests create the PK only) | `ON CONFLICT (id) DO UPDATE` arbitrates the only index known here; two parallel mirrors of one id are safe. If the legacy `users.email` is unique in a real database, a mirror of a row whose e-mail belongs to another id fails: a data conflict, not a race. No barrier test: no second index exists in any schema this repository defines |
+| `cluster_members` (accept invitations, remap) | PK `(cluster_id, user_id)` | one index, arbitrated |
+| `cluster_join_otps`, `server_reconnect_otps`, `otps`, `email_verification_*`, `metrics_*`, `incident_metric_snapshots` | one key each (the others are generated ids) | one index, arbitrated |
+| `geo_blocks`, `process_favorites`, `ca`, bootstrap tokens and trial licences | PK + a business unique index | `ON CONFLICT DO NOTHING` without a target: arbitrates all |
+| `cluster_invitations`, `licenses`, `telegram_link_tokens` plain `INSERT` | PK (a generated v4 id) + a business index | no upsert; the unique violation is read as a 409 (`is_unique_violation`) by design |
+
+So `app_users` provisioning is the only upsert whose arbiter does not cover all of the unique indexes of its table; the barrier test of the
+QA is its test and no further barrier test was needed.
+
+### FIX 2 (documentation): the per-peer limit of the enrolment code
+
+`## VEZHA-233 enrolment codes`, "Brute-force arithmetic", said one address cannot reach the 1000 attempts of one code. That holds only
+where the per-peer limit is in force: it is SKIPPED when `TRUSTED_PROXY_COUNT` is 0 (the default) and the request carries
+`X-Forwarded-For` (`client_ip.rs`). The default stack is that case (the count line of `stack/stack.env` is commented out, Traefik is in
+front, and a caller can add the header itself): 1000 wrong requests (seconds) kill the current code until the next mint (the code
+expires after 10 minutes anyway). The text now says so: an anonymous caller who knows a cluster or server id can deny enrolment for a
+code. Decision (orchestrator, the owner delegated): the dead-code semantics are KEPT (the old 6-digit code had the same denial with 5
+attempts); the mitigation is the owner's, `TRUSTED_PROXY_COUNT` set to the number of proxy hops of the enrollment service, by reference
+to the VEZHA-22 owner items. `stack/` is not edited.
+
+### FIX 3 (LOW): the used-up warning
+
+The warning of a code used up by wrong guesses said "locked until the cooldown ends" for every code; a code of the new format has no
+cooldown. `grpc_modes::used_up_warning(stored)` now picks the text by the format of the stored code: 6 digits keep "it is locked until
+the cooldown ends or a new code is made"; the new format says "it is dead until a new code is made or it expires". Tests
+(`enrolment_otp_tests.rs`): plain `the_used_up_warning_says_what_ends_the_lock_for_each_format` (both formats, no "cooldown" in the new
+text, and the validation logs through the function: a source pin), DB `the_warning_for_a_used_up_new_format_code_promises_no_cooldown`
+(a new-format code at 999 guesses, one wrong guess, join and reconnect: one warning with the new text, never the code), and the existing
+6-digit warning test now also pins the old text.
+
+### Gates (MEASURED in the container copy; `FLOOR_SLACK=0`)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | clean |
+| `clippy-gate.sh backend` | **145 in 22 groups, equal to the baseline** |
+| `backend-tests.sh plain` | **2319 passed**, 0 failed (floor 2318 -> 2319: +1 plain test, the used-up warning; the 2318 already held the 6 plain QA tests) |
+| `backend-tests.sh db` (whole tier, own Postgres `max_connections=100`, 1145 s) | **1536 passed**, 0 failed, floor 1535 -> 1536 (+1: the new-format warning test; the QA barrier test was already counted). One whole run, fully green |
+| snapshot drift | not meaningful in the container (no `.git`; the script's own check fails there on that); the snapshot directory was copied back to the host tree and `git status` there is clean |
+| agent | not run, `agent/` not touched (floor 445) |
+
+Repeat runs (the test binary copied out of the target directory first, a second Postgres, so the tier was not disturbed):
+
+| run | result |
+|---|---|
+| QA barrier test `qa_first_sign_in_race::parallel_first_requests_of_one_new_person_all_succeed_even_when_their_upserts_start_together`, 20 runs | **20 of 20** |
+| `vezha70::parallel_first_sign_ins_accept_once` alone, 20 runs | **20 of 20** |
+| the `vezha70::` group (15 tests), 20 runs, `--test-threads 8` | **20 of 20** |
+
+### Planted failures (in a second copy, one per run, restored after each)
+
+| # | plant | result |
+|---|---|---|
+| P1 | the retry switched off (`&& false`: the statement is back to `ON CONFLICT (email)` only) | RED: the QA barrier test fails (a 500 on the first request of a new person). The pre-fix `vezha70::parallel_first_sign_ins_accept_once` alone: 18 of 20 passed, 2 failed |
+| P2 | the retry fires on the wrong SQLSTATE (`is_foreign_key_violation`) | RED: the QA barrier test fails |
+| P3 | the new-format warning text back to the old one ("locked until the cooldown ends") | RED: the plain pin fails, and the DB test (P3b) fails |
+| P4 | the barrier test never releases the barrier (the unlock names another key) | RED as a HANG: the parked statements never run, the test did not finish and was killed by the 240 s `timeout` (exit 124); the barrier is what makes the test an instrument |
