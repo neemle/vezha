@@ -19492,3 +19492,68 @@ NOT done: the full Windows and macOS builds (the macOS one needs an SDK tarball 
 | `certs` stage no longer `FROM scratch` (not empty by default) | 1 | 0 | checker |
 
 The fourth requested plant (the file added back to the allow-list) belongs to the replacement-file option and does not exist here: the allow-list keeps listing the three Dockerfiles, and the test checks (in a git checkout) that the real allow-list selects all three. Its analogue, the old unconditional `COPY` coming back, is the fourth row.
+
+## VEZHA-58 integration
+
+Branch `run8-pub-int`, cut from main `498a0082`. It brings together the S1/S2 export tooling with its QA-fix batch (`run8-pub-fix` `dfb322bf`, which carries `run8-pub` `b5520f25` and the independent QA tests) and the B1 public-safe agent Dockerfiles with their QA (`run8-pub-b1-qa` `bde930e7`), and fixes the two open B1 QA notes. Nothing was pushed or published. No stack, workflow, agent source or backend file is touched. `run8-p62fix` (workflows, repo-files, `check-workflows.sh`, overlay) is NOT in this branch; it is merged later.
+
+### Merge order and conflict resolutions
+
+1. `git merge --no-ff run8-pub-fix`: one conflict, `rust-backend/TESTING.md` (both sides appended after the same line); both appends kept, in order. No code conflict: the S1/S2 files are all new on main.
+2. `git merge --no-ff run8-pub-b1-qa`: two conflicts.
+   - `rust-backend/TESTING.md`: again two appended sections; both kept.
+   - `scripts/public-export/scan.sh`, the identity block: the QA-fix batch rewrote I01 to I05 (new argument layout, per-match I03, `match_rule`, I05 test-path directories) while B1 narrowed I04 on the OLD layout. Resolved as: the QA-fix block stays whole; only the I04 pattern is taken from B1 (flagging `CARGO_HTTP_CHECK_REVOKE` only when it is assigned false, 0, no or off, case-insensitive through the existing flag), in the new argument layout. `test-public-export.sh`, `check-agent-dockerfiles.sh` (the B1 QA rewrite, 36 of 36 mutants) and the three selftest fixtures of B1 merged without a conflict.
+3. The I04 narrowing coexists with the hash-bound exceptions: the four reviewed I05/C01 entries keep their hashes; the scan has no I04 exception at all. I04 on the three Dockerfiles is 0 (checker and scan).
+
+### The two B1 QA notes, fixed in `docker/Dockerfile.agent-{linux,macos,windows}`
+
+| Note | Before | After |
+|---|---|---|
+| 1. a `.crt` without a trailing newline fuses with the next appended certificate | Linux: one `cat` onto the bundle per file | `cat` onto the bundle, then `echo >>` the bundle, per file; the Debian files (macOS, both stages, and Windows) write `echo >>` onto the installed `extra-N.crt` after the `cp` |
+| 2. `done; rm -r /tmp/certs` and `fi; rm -r /tmp/certs` make the exit status that of `rm` and mask a failed `cat`, `cp` or `update-ca-certificates` | no `set -e` | the RUN starts with `set -eu;` and ends with `rm -r /tmp/certs` as its last command; a failure anywhere stops the shell, so the build fails (the layer of a failed RUN is discarded, so no `/tmp/certs` stays behind) |
+
+Proof by slice builds: `docker build` of ONLY the CA step, cut verbatim out of the real Dockerfile (the `COPY --from=certs` line and its RUN) on a throwaway base (`alpine:3` for Linux, `node:24`, which is Debian, for macOS and Windows; the rust bases are not needed for this step), with a throwaway certificate pair made by `openssl` inside a container (`a.crt` without trailing newline, `b.crt`). "Before" is the file at the merge commit `a215a1f5`; images `vezha-r8pubint-*`, removed afterwards.
+
+| Case | Linux before | Linux after | Debian after (Windows, macOS stage 1 and stage 2) |
+|---|---|---|---|
+| no `certs` context | 118 certificates, `/tmp/certs` removed | the same | 148, removed |
+| two certificates, first without trailing newline | 120 markers, **1 fused line**, build exit 0 | 120, **0 fused lines**, `/tmp/certs` removed | 150, 0 fused, removed |
+| the bundle cannot be appended to (a directory in its place), or `update-ca-certificates` exits 1 (stub) | **build exit 0** (masked) | **build exit 1** | **build exit 1** (all three slices); the Debian "before" with the stub also built with exit 0 |
+
+Findings on the way: (a) the Debian `update-ca-certificates` already normalises a missing trailing newline (the "before" Debian slice showed no fusion), so for macOS and Windows the added `echo` is defence in depth, pinned by the checker so that it cannot silently go; the Linux fusion is real and is fixed. (b) A file that is not a certificate at all is appended or installed without complaint by both tools (`cat` and Debian's bundle build do not parse): it is NOT rejected, before or after; validating would need `openssl` in the base image. Left as it was. `docker build --check` on the three real files: "Check complete, no warnings found." (3 of 3).
+
+Static pin and planted regressions: `check-agent-dockerfiles.sh` gained `ca_step`: every RUN over `/tmp/certs/*.crt` (one per Dockerfile, two in macOS) must start with `set -e...`, contain no `|| true` or `|| :`, end with `rm -r /tmp/certs` as its last command, and carry the newline write after the `cat` (Linux) or the `cp` (Debian). `test-public-export.sh` section [6] gained nine planted regressions (all red, each reported with its reason) and one green guard: `set -eu` replaced (Linux: the `; rm -r` masking is back; Windows: the `fi; rm -r` masking; macOS: both stages), `set -u` alone, the newline write removed (Linux, Windows, macOS stage 1), `update-ca-certificates || true`, a command after the final `rm`; and an unrelated `RUN ... || true` outside the CA step stays green.
+
+### Real export after the integration (container `vezha165-live:1`, `bash -c`)
+
+The tree is main plus the agent hardening of VEZHA-23 that landed after the S1/S2 baseline (146 exported files, was 100), so the scan found new content that is not a result of the merge. Handled in the policy files only (`ci/public-export/`), each delta documented there:
+
+- `scan-exceptions.txt`: the two `stream.rs` I05 entries only moved (same line bytes, same hash, new line numbers 1163 and 1166); three new I05 unit-test literals in `enrol.rs` and ten I06 userinfo-URL test inputs (`x@host.example` shapes, reserved placeholder host) in `enrol.rs` and `qa8_tests.rs` were reviewed line by line and excepted with their hashes. A rule change was rejected: the self-test uses a `.example` address as the positive I06 case.
+- `known-findings.txt` (ratchet): D01 24 to 17. Lowered: `integrity/qa23_tests.rs` 9 to 3, `webstats/qa23_tests.rs` 4 to 1, `pty_session.rs` 7 to 5. Added (new on main): `integrity/fix23_tests/qa8.rs` 1, `integrity/policy.rs` 1, `terminal/exec_guard.rs` 2 (names and comments that still say "pinned_defect" or "finding C"). D02 and D03 unchanged. No D, R or T line lives in a Dockerfile, so the Dockerfile changes alter no count.
+
+Scan result of the real export: `scan.sh` exit 0, `RESULT: PASS (0 FAIL, 343 WARN, 18 excepted, 38 known)`; `export.sh` exits 1 because the owner denylist is unfilled (the `DENY-*` rules did not run), by design. By rule: C01 0 (1 excepted), C09 4 WARN, D01 0 (17 known), D02 0 (19 known), D03 0 (2 known), I02 14 WARN, **I04 0**, I05 0 (7 excepted), I06 0 (10 excepted), R01 39 WARN, T01 286 WARN. WARN total 14 + 4 + 39 + 286 = 343.
+
+### Suites
+
+Container `vezha165-live:1` (`bash -c`, tracked tree of the branch tip, Python 3.11):
+
+| Suite | Result | 10 consecutive runs |
+|---|---|---|
+| `scan.sh --selftest` | 151 passed, 0 failed (148 of the QA-fix batch + the 3 I04 fixtures of B1) | 10 of 10 green, 0 flakes |
+| `test-public-export.sh` | 128 passed, 0 failed (includes the B1 section [6] and the new `ca_step` pins and planted regressions) | 10 of 10 green, 0 flakes |
+| `test-licences.sh` | 76 passed, 0 failed | 10 of 10 green, 0 flakes |
+| `bash -n`, all nine scripts of `scripts/public-export/` and `scripts/build-agent-*.sh` | ok | |
+| `docker build --check`, the three Dockerfiles | "Check complete, no warnings found." (3 of 3) | |
+
+Host Git Bash run of `test-public-export.sh` (the host cannot create a symlink, so S02 is skipped there and the self-test counts 150): 126 passed, 0 failed (55 minutes wall time on the shared host; the host skips shellcheck (not installed), the colon-in-path case and the licence suite (no Python 3.11) that the container runs).
+
+### What remains
+
+- Merge `run8-p62fix` (workflows, repo-files, `check-workflows.sh`, overlay) after this branch; the shared files (`scan.sh`, `export.sh`, `test-public-export.sh`, the allow-list, this file) were kept minimal for that.
+- The owner denylist is unfilled: the `DENY-*` rules did not run and `export.sh` stays red until the owner fills `ci/public-export/denylist.patterns`.
+- Content cleanup (VEZHA-60): the 17 D01, 19 D02 and 2 D03 known lines, the 18 excepted lines (review again when the text is rewritten), and the WARN families I02, R01, T01, C09.
+- Noted, not changed: the `mkdir -p .docker-certs` steps in the workflows are dead since B1 (workflows were out of scope).
+
+### Cleanup
+
+Containers all `--rm`; images `vezha-r8pubint-*` removed by exact name. Scratch under the session scratchpad subfolder `r8pubint`; two partial local clones there (`clone`, `clone2`) could not be removed because recursive deletion is hook-blocked.
