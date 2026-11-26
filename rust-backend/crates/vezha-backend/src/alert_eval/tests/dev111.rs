@@ -59,7 +59,15 @@ pub(super) async fn fire_groups(w: &World, rules: &[AlertRule]) {
     triggers.insert(rules[0].id, trigger(&rules[0], Severity::Crit, 99.0));
     triggers.insert(rules[1].id, trigger(&rules[1], Severity::Warn, 85.0));
     let telemetry = w.telemetry("server_id", 1, &[]);
-    evaluate_groups(&w.biz, &w.met, &w.client, rules, &triggers, &telemetry).await;
+    evaluate_groups(
+        &w.biz_pool,
+        &w.met_pool,
+        &w.client,
+        rules,
+        &triggers,
+        &telemetry,
+    )
+    .await;
 }
 
 pub(super) async fn age_all(w: &World, secs: i32) {
@@ -80,7 +88,7 @@ pub(super) async fn resolve_with(w: &World, verdicts_of: &[(&AlertRule, bool)]) 
         verdicts.record(rule.id, "default", *breached);
     }
     let telemetry = w.telemetry("server_id", 2, &[]);
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
 }
 
 pub(super) async fn open_incidents(w: &World) -> i64 {
@@ -196,8 +204,8 @@ async fn a_group_incident_publishes_incident_started_once_in_the_shape_of_a_rule
         .await;
 
     fire_incident(
-        &w.biz,
-        &w.met,
+        &w.biz_pool,
+        &w.met_pool,
         &w.client,
         &standalone,
         w.id("server_id"),

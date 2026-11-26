@@ -200,10 +200,10 @@ async fn stored(w: &World, ago_secs: i64, metadata: Option<&str>) {
         .unwrap();
 }
 
-async fn fire_on(w: &World, db: &tokio_postgres::Client, rule: &AlertRule, dim: &str) {
+async fn fire_on(w: &World, db: &PgPool, rule: &AlertRule, dim: &str) {
     fire_incident(
         db,
-        &w.met,
+        &w.met_pool,
         &w.client,
         rule,
         w.id("server_id"),
@@ -302,7 +302,7 @@ async fn one_incident_with_unreadable_metadata_no_longer_stops_the_auto_resolve_
     stored(&w, 3600, Some("not json")).await;
     let telemetry = w.telemetry("server_id", 1, &[]);
     let clear = all_rules_clear(&w).await;
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
     // before: 0 (the query failed on the unreadable row, so the readable stale incident stayed
     // open too); now both are closed: the readable one by its rule, the unreadable one as an
     // orphan (an hour old, past `ORPHAN_GRACE_SECS`)
@@ -417,7 +417,7 @@ async fn the_window_query_scales_with_many_incidents_and_still_finds_a_holder_in
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn rules_firing_at_the_same_moment_on_two_connections_do_not_hide_each_other() {
     let w = world().await;
-    let second = connect_postgres(w._db.url(), "qa110-second").await.unwrap();
+    let second = PgPool::new(w._db.url(), "qa110-second").await.unwrap();
     let cpu = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
@@ -431,7 +431,7 @@ async fn rules_firing_at_the_same_moment_on_two_connections_do_not_hide_each_oth
         w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
         // two different rules at once: two incidents, every round
         tokio::join!(
-            fire_on(&w, &w.biz, &cpu, "default"),
+            fire_on(&w, &w.biz_pool, &cpu, "default"),
             fire_on(&w, &second, &mem, "default"),
         );
         assert_eq!(
@@ -442,7 +442,7 @@ async fn rules_firing_at_the_same_moment_on_two_connections_do_not_hide_each_oth
         w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
         // two dimensions of one rule at once: two incidents, every round
         tokio::join!(
-            fire_on(&w, &w.biz, &cpu, &mount_a),
+            fire_on(&w, &w.biz_pool, &cpu, &mount_a),
             fire_on(&w, &second, &cpu, &mount_b),
         );
         assert_eq!(
@@ -455,7 +455,7 @@ async fn rules_firing_at_the_same_moment_on_two_connections_do_not_hide_each_oth
         // check and the insert makes it exactly one incident every round (before the lock of
         // the VEZHA-110 TL review it was two in 30 of 30 rounds)
         tokio::join!(
-            fire_on(&w, &w.biz, &cpu, "default"),
+            fire_on(&w, &w.biz_pool, &cpu, "default"),
             fire_on(&w, &second, &cpu, "default"),
         );
         assert_eq!(
@@ -521,13 +521,29 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     triggers.insert(member.id, trigger(&member, Severity::Warn, 90.0));
     let all = [member.clone(), alone.clone(), other.clone()];
     let telemetry = w.telemetry("server_id", 1, &[]);
-    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(
+        &w.biz_pool,
+        &w.met_pool,
+        &w.client,
+        &all,
+        &triggers,
+        &telemetry,
+    )
+    .await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         4,
         "the legacy group incident (no group id) does not hold the group: one extra, by design"
     );
-    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(
+        &w.biz_pool,
+        &w.met_pool,
+        &w.client,
+        &all,
+        &triggers,
+        &telemetry,
+    )
+    .await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         4,

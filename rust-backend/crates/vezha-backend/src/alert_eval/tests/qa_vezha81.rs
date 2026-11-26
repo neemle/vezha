@@ -32,8 +32,8 @@ async fn fire(w: &World, group: &AlertRuleGroup) {
     let rule = rule_with("Above", Some(1), None);
     let breach = trigger(&rule, Severity::Warn, 2.0);
     fire_group_incident(
-        &w.biz,
-        &w.met,
+        &w.biz_pool,
+        &w.met_pool,
         &w.client,
         group,
         &[&breach],

@@ -283,8 +283,8 @@ async fn a_group_incident_that_could_not_be_stored_publishes_and_notifies_nothin
     let breach = trigger(&rules[0], Severity::Crit, 99.0);
     // a cluster that does not exist: the foreign key refuses the row
     fire_group_incident(
-        &w.biz,
-        &w.met,
+        &w.biz_pool,
+        &w.met_pool,
         &w.client,
         &group,
         &[&breach],

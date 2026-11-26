@@ -137,6 +137,7 @@ async fn an_edit_that_bypasses_the_hook_is_seen_when_the_ttl_expires_and_not_bef
 struct Routes {
     app: TestApp,
     biz: tokio_postgres::Client,
+    biz_pool: PgPool,
     token: String,
     cluster: Uuid,
 }
@@ -147,11 +148,15 @@ async fn routes() -> Routes {
     let biz = connect_postgres(db.url(), "rule-cache-routes")
         .await
         .expect("connect to the test database");
+    let biz_pool = PgPool::new(db.url(), "rule-cache-routes-pool")
+        .await
+        .expect("a pool on the test database");
     let app = TestApp::with_database(db).await;
     let token = app.stub.mint(&fx.owner.token_spec());
     Routes {
         app,
         biz,
+        biz_pool,
         token,
         cluster: fx.cluster_id,
     }
@@ -212,7 +217,7 @@ impl Routes {
 
     /// What the evaluator of this process sees now (and caches).
     async fn seen(&self, cluster: Uuid) -> Vec<AlertRule> {
-        load_rules_cached(&self.biz, cluster).await
+        load_rules_cached(&self.biz_pool, cluster).await
     }
 
     fn cached(cluster: Uuid) -> bool {
@@ -377,11 +382,18 @@ async fn the_evaluator_uses_an_edited_rule_at_once_after_the_hook_and_not_before
     let windows = ClusterWindows::new();
     // one message of 60 % CPU, evaluated against the rules the cache gives now
     async fn step(w: &World, windows: &ClusterWindows, cluster: Uuid, seq: u64) -> Vec<AlertRule> {
-        let rules = load_rules_cached(&w.biz, cluster).await;
+        let rules = load_rules_cached(&w.biz_pool, cluster).await;
         let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 60.0)]);
-        evaluate(&w.biz, &w.met, windows, &w.client, &telemetry, &rules)
-            .await
-            .unwrap();
+        evaluate(
+            &w.biz_pool,
+            &w.met_pool,
+            windows,
+            &w.client,
+            &telemetry,
+            &rules,
+        )
+        .await
+        .unwrap();
         rules
     }
 

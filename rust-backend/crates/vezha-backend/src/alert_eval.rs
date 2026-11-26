@@ -20,6 +20,18 @@
 //! advisory lock named after the key (`lock_cooldown`), so two replicas that evaluate the same
 //! telemetry open one incident, not two; a lock that cannot be had within five seconds is skipped
 //! (a duplicate is then possible, a missed alert never).
+//!
+//! The database (VEZHA-33, the pooled connections of `pg_pool`): the evaluator takes a connection
+//! for ONE step and gives it back before the next, and never holds one across a NATS publish or
+//! another wait that is not the database's: the business and the metrics connection are never held
+//! together (the metrics pool is small, and a step that held a business connection while it waited
+//! for a metrics one could starve both). The state changes are transactions on one business
+//! connection: an incident, its first event and the cooldown lock (a transaction lock, released by
+//! the commit or the rollback and never left behind on a pooled connection) are one unit, and so
+//! are the closing of an incident and its `AutoResolved` event. Everything that goes out (the
+//! `vezha.incident.*` events and the notification requests) is sent AFTER the commit, so a stored
+//! incident is announced and an announced one is stored. A step that is cancelled (the task is
+//! dropped) rolls back and closes its connection (`pg_pool::Tx`).
 //! Per message only one dimension of a rule fires (`triggers` is keyed by rule id). When several
 //! label sets of one rule breach in the same message, the WORST breach decides the incident's
 //! level, value and dimension (VEZHA-112), never the iteration order: see `is_worse_breach`
@@ -37,14 +49,15 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tokio_postgres::Client as PgClient;
+use tokio_postgres::GenericClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::PgPool;
 use crate::alert_window::{
     AbortOnDrop, ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef,
     spawn_presence_watch,
 };
+use crate::{PgConn, PgPool};
 
 /// Telemetry payload published by Ingress after accepting agent data.
 #[derive(Deserialize, Clone)]
@@ -410,7 +423,7 @@ fn is_past_resolve_window(age_secs: f64, rule_cooldown: Option<i32>) -> bool {
 /// Is there a MetricAlert incident of this (cluster, server) started inside the last
 /// `cooldown_secs` that holds the cooldown of `key`? A failed query counts as "no" (as before).
 async fn in_cooldown(
-    db: &PgClient,
+    db: &impl GenericClient,
     cluster_id: Uuid,
     server_id: Uuid,
     cooldown_secs: i32,
@@ -453,22 +466,25 @@ fn cooldown_lock_name(cluster_id: Uuid, server_id: Uuid, key: &CooldownKey<'_>) 
 const COOLDOWN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const COOLDOWN_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Takes the advisory lock of a cooldown key, so that the cooldown check and the incident insert
-/// of two replicas (two connections) cannot both pass the check for the same rule and dimension
-/// (VEZHA-110 TL review: without it the same rule fired twice in 30 of 30 concurrent rounds).
+/// Takes the advisory lock of a cooldown key INSIDE the transaction `db` belongs to, so that the
+/// cooldown check and the incident insert of two replicas (two connections) cannot both pass the
+/// check for the same rule and dimension (VEZHA-110 TL review: without it the same rule fired
+/// twice in 30 of 30 concurrent rounds).
 ///
-/// It is a SESSION lock, because the database connection of the pool is shared by every task
-/// of the process, so a transaction (and a transaction-scoped lock) cannot be opened on it
-/// without capturing the statements of other tasks. The caller must call `unlock_cooldown` on
-/// every path after a `true`. It never blocks the evaluator for long: a holder that does not let
-/// go within five seconds (a stalled connection) or a failed query returns `false` and the caller
-/// goes on without the lock, as before this fix (a duplicate is possible, never a missed alert).
-async fn lock_cooldown(db: &PgClient, name: &str) -> bool {
+/// It is a TRANSACTION lock (`pg_try_advisory_xact_lock`, VEZHA-33): the commit or the rollback of
+/// the transaction releases it, so no path can leave it behind on a connection that goes back to
+/// the pool (the session lock this replaces was correct only while lock and unlock ran on the same
+/// connection, and a step cancelled between the two left it held). The key is the same
+/// `hashtextextended(name, 0)` as before, so a holder that takes the lock the other way still
+/// excludes this one. It never blocks the evaluator for long: a holder that does not let go within
+/// five seconds (a stalled connection) or a failed query returns `false` and the caller goes on
+/// without the lock, as before (a duplicate is possible, never a missed alert).
+async fn lock_cooldown(db: &impl GenericClient, name: &str) -> bool {
     let give_up_at = std::time::Instant::now() + COOLDOWN_LOCK_WAIT;
     loop {
         match db
             .query_one(
-                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
                 &[&name],
             )
             .await
@@ -482,14 +498,18 @@ async fn lock_cooldown(db: &PgClient, name: &str) -> bool {
     }
 }
 
-/// Releases a lock taken by `lock_cooldown` (a failed release is left to the end of the session).
-async fn unlock_cooldown(db: &PgClient, name: &str) {
-    let _ = db
-        .query_one(
-            "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
-            &[&name],
-        )
-        .await;
+/// A connection of `pool` for ONE step of the evaluator. A pool that cannot give one (the database
+/// is down, or the pool is exhausted and the acquire bound ran out) is logged and answers `None`:
+/// the step is skipped, as a failed statement of it was. The caller drops the connection at the end
+/// of the step, before anything that is not the database's (a NATS publish, the other pool).
+async fn step_conn(pool: &PgPool, step: &str) -> Option<PgConn> {
+    match pool.get().await {
+        Ok(conn) => Some(conn),
+        Err(e) => {
+            warn!(?e, step, "alert_eval: database unavailable, step skipped");
+            None
+        }
+    }
 }
 
 /// Main entry point — runs forever, processing telemetry from NATS.
@@ -563,18 +583,13 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: async_nats::
                 }
             };
 
-            // Acquire DB clients for this iteration (auto-reconnects if needed)
+            // The business connection of the first steps (the cluster lookup and the licence
+            // metric) is given back BEFORE the metrics connection is asked for, and neither is
+            // held across anything else: the two are never held together (VEZHA-33).
             let business_db = match business_pool.get().await {
                 Ok(g) => g,
                 Err(e) => {
                     warn!(?e, "alert_eval: business DB unavailable, skipping");
-                    continue;
-                }
-            };
-            let metrics_db = match metrics_pool.get().await {
-                Ok(g) => g,
-                Err(e) => {
-                    warn!(?e, "alert_eval: metrics DB unavailable, skipping");
                     continue;
                 }
             };
@@ -611,27 +626,36 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: async_nats::
 
             // Inject synthetic license metric (computed server-side)
             inject_license_metric(&business_db, &mut telemetry).await;
+            drop(business_db);
 
             // Write metrics to metrics DB (including synthetic ones)
+            let metrics_db = match metrics_pool.get().await {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(?e, "alert_eval: metrics DB unavailable, skipping");
+                    continue;
+                }
+            };
             if let Err(e) = write_metrics(&metrics_db, &telemetry).await {
                 warn!(%e, "failed to write metrics");
             }
+            drop(metrics_db);
 
             // Idle series of silent servers age out of the windows (also swept by pushes per shard)
             window_sweeper.tick(&windows);
 
             // Load alert rules (per-cluster cache: invalidated by the rule/group writers of
-            // this process, 30 s TTL as the upper bound; VEZHA-114)
-            let rules = load_rules_cached(&business_db, cluster_id).await;
+            // this process, 30 s TTL as the upper bound; VEZHA-114). A hit takes no connection.
+            let rules = load_rules_cached(&business_pool, cluster_id).await;
 
             if rules.is_empty() {
                 continue;
             }
 
-            // Evaluate
+            // Evaluate: every step of it takes a connection of its own (see `evaluate`)
             if let Err(e) = evaluate(
-                &business_db,
-                &metrics_db,
+                &business_pool,
+                &metrics_pool,
                 &windows,
                 &nats,
                 &telemetry,
@@ -773,18 +797,20 @@ async fn write_metrics(
 }
 
 /// The rules of a cluster through the cache of this process (see `rule_cache`).
-async fn load_rules_cached(db: &PgClient, cluster_id: Uuid) -> Vec<AlertRule> {
-    load_rules_cached_in(rule_cache::global(), db, cluster_id).await
+/// A cache hit takes no connection; a miss takes one for the one statement and gives it back.
+async fn load_rules_cached(pool: &PgPool, cluster_id: Uuid) -> Vec<AlertRule> {
+    load_rules_cached_through(rule_cache::global(), pool, cluster_id).await
 }
 
-/// [`load_rules_cached`] on a given cache (the tests use their own).
-async fn load_rules_cached_in(
+/// [`load_rules_cached`] on a given cache, the connection taken only when the cache misses.
+async fn load_rules_cached_through(
     cache: &rule_cache::RuleCache,
-    db: &PgClient,
+    pool: &PgPool,
     cluster_id: Uuid,
 ) -> Vec<AlertRule> {
-    match rule_cache::rules_through(cache, cluster_id, datetime::now, || {
-        load_rules(db, cluster_id)
+    match rule_cache::rules_through(cache, cluster_id, datetime::now, || async {
+        let db = pool.get().await.map_err(|e| format!("{e:?}"))?;
+        load_rules(&db, cluster_id).await.map_err(|e| e.to_string())
     })
     .await
     {
@@ -902,9 +928,14 @@ async fn load_rules(
         .collect())
 }
 
+/// Judges one message and acts on the verdict. It takes the POOLS, not connections: each step
+/// (the cooldown check and the incident transaction, the notification lookup, the sample copy, the
+/// closing of an incident) takes a connection for its own statements and gives it back before the
+/// next step or any NATS publish, so a stalled publish holds no connection and the small metrics
+/// pool is never waited on while a business connection is held.
 async fn evaluate(
-    db: &PgClient,
-    metrics_db: &PgClient,
+    db: &PgPool,
+    metrics_db: &PgPool,
     windows: &ClusterWindows,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
@@ -1124,7 +1155,10 @@ async fn publish_incident_started(nats: &async_nats::Client, started: &IncidentS
 /// row is gone) the id. The same canonical name as the incident DTO's `serverName`
 /// (`INCIDENT_WITH_SERVER_NAME_SQL`, VEZHA-120). One function for the alert, the group alert and
 /// the resolved notice (VEZHA-111: the group alert named the server by id).
-async fn server_display_name(db: &PgClient, server_id: Uuid) -> String {
+async fn server_display_name(pool: &PgPool, server_id: Uuid) -> String {
+    let Some(db) = step_conn(pool, "the server name").await else {
+        return server_id.to_string();
+    };
     db.query_opt(
         "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
          FROM servers WHERE id = $1",
@@ -1138,8 +1172,8 @@ async fn server_display_name(db: &PgClient, server_id: Uuid) -> String {
 }
 
 async fn fire_incident(
-    db: &PgClient,
-    metrics_db: &PgClient,
+    db: &PgPool,
+    metrics_db: &PgPool,
     nats: &async_nats::Client,
     rule: &AlertRule,
     server_id: Uuid,
@@ -1158,11 +1192,14 @@ async fn fire_incident(
     // The lock covers the check and the insert, so two replicas cannot both open the incident
     // of one rule and dimension (VEZHA-110 TL review).
     let lock_name = cooldown_lock_name(cluster_id, server_id, &key);
-    let locked = lock_cooldown(db, &lock_name).await;
-    if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
-        if locked {
-            unlock_cooldown(db, &lock_name).await;
-        }
+    let Some(mut conn) = step_conn(db, "the incident").await else {
+        return;
+    };
+    // The common case, a breach inside the cooldown, is answered without a transaction: an incident
+    // that holds the cooldown still holds it when the lock is taken (time only runs out its
+    // window), so the check under the lock below is the one that decides, and this one only spares
+    // the transaction its round trips.
+    if in_cooldown(&*conn, cluster_id, server_id, cooldown_secs, &key).await {
         return;
     }
 
@@ -1179,44 +1216,70 @@ async fn fire_incident(
     .unwrap_or_default();
 
     let severity_str = severity.to_string();
-    let result = db
-        .execute(
-            "INSERT INTO incidents \
-             (id, cluster_id, server_id, title, type, severity, \
-              is_global, started_at, metadata_json) \
-             VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW(), $6)",
-            &[
-                &incident_id,
-                &cluster_id,
-                &server_id,
-                &format!("{} {} threshold breached", rule.metric_key, severity_str),
-                &severity_str,
-                &metadata,
-            ],
-        )
-        .await;
-    if locked {
-        unlock_cooldown(db, &lock_name).await;
-    }
-
-    if let Err(e) = result {
-        error!(%e, "[0x00050002] failed to create incident");
-        return;
-    }
-
-    // Create incident event
+    let title = format!("{} {} threshold breached", rule.metric_key, severity_str);
     let event_id = Uuid::new_v4();
     let event_msg = format!(
         "Metric {} {} threshold breached: avg={:.2}, threshold={}",
         rule.metric_key, severity_str, avg_value, threshold
     );
-    let _ = db
-        .execute(
-            "INSERT INTO incident_events (id, incident_id, event_type, message) \
-             VALUES ($1, $2, 'AlertTriggered', $3)",
-            &[&event_id, &incident_id, &event_msg],
-        )
-        .await;
+    // The check, the incident and its first event are ONE transaction (VEZHA-33): the incident is
+    // never stored without its event, a failed event leaves no incident and no cooldown behind, and
+    // the next message fires again. The lock of the key is held to the commit.
+    {
+        let tx = match conn.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                error!(%e, "[0x00050002] failed to create incident");
+                return;
+            }
+        };
+        let _locked = lock_cooldown(&*tx, &lock_name).await;
+        if in_cooldown(&*tx, cluster_id, server_id, cooldown_secs, &key).await {
+            let _ = tx.rollback().await;
+            return;
+        }
+        let result = tx
+            .execute(
+                "INSERT INTO incidents \
+                 (id, cluster_id, server_id, title, type, severity, \
+                  is_global, started_at, metadata_json) \
+                 VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW(), $6)",
+                &[
+                    &incident_id,
+                    &cluster_id,
+                    &server_id,
+                    &title,
+                    &severity_str,
+                    &metadata,
+                ],
+            )
+            .await;
+        if let Err(e) = result {
+            error!(%e, "[0x00050002] failed to create incident");
+            let _ = tx.rollback().await;
+            return;
+        }
+
+        // Create incident event
+        let result = tx
+            .execute(
+                "INSERT INTO incident_events (id, incident_id, event_type, message) \
+                 VALUES ($1, $2, 'AlertTriggered', $3)",
+                &[&event_id, &incident_id, &event_msg],
+            )
+            .await;
+        if let Err(e) = result {
+            error!(%e, "[0x00050002] failed to create incident");
+            let _ = tx.rollback().await;
+            return;
+        }
+        if let Err(e) = tx.commit().await {
+            error!(%e, "[0x00050002] failed to create incident");
+            return;
+        }
+    }
+    // stored: nothing below holds a connection while it publishes (each step takes its own)
+    drop(conn);
 
     info!(
         %incident_id, %cluster_id, %server_id,
@@ -1267,9 +1330,12 @@ async fn fire_incident(
     .await;
 }
 
+/// The samples of the metric go from the metrics database to the business one in two steps, the
+/// metrics connection given back BEFORE the business one is asked for: the two are never held
+/// together (a pool of four metrics connections is shared by every sample copy and the ingest).
 async fn copy_metric_snapshots(
-    biz_db: &PgClient,
-    metrics_db: &PgClient,
+    biz_db: &PgPool,
+    metrics_db: &PgPool,
     incident_id: Uuid,
     server_id: Uuid,
     metric_key: &str,
@@ -1278,7 +1344,10 @@ async fn copy_metric_snapshots(
     // Copy cooldown worth of data (covers before + after incident)
     let secs = f64::from(effective_cooldown_secs(cooldown_seconds));
     let sid = server_id.to_string();
-    let rows = metrics_db
+    let Some(metrics_conn) = step_conn(metrics_db, "the metric snapshots").await else {
+        return;
+    };
+    let rows = metrics_conn
         .query(
             "SELECT server_id, metric_key, labels_json, \
                     metric_value, recorded_at \
@@ -1289,6 +1358,7 @@ async fn copy_metric_snapshots(
             &[&sid, &metric_key, &secs],
         )
         .await;
+    drop(metrics_conn);
     let rows = match rows {
         Ok(r) => r,
         Err(e) => {
@@ -1296,11 +1366,17 @@ async fn copy_metric_snapshots(
             return;
         }
     };
+    if rows.is_empty() {
+        return;
+    }
+    let Some(biz_conn) = step_conn(biz_db, "the metric snapshots").await else {
+        return;
+    };
     for row in &rows {
         let labels: String = row.try_get("labels_json").unwrap_or_default();
         let value: f64 = row.get("metric_value");
         let recorded: Timestamp = row.get("recorded_at");
-        let _ = biz_db
+        let _ = biz_conn
             .execute(
                 "INSERT INTO incident_metric_snapshots \
                  (incident_id, server_id, metric_key, \
@@ -1322,8 +1398,8 @@ async fn copy_metric_snapshots(
 }
 
 async fn evaluate_groups(
-    db: &PgClient,
-    metrics_db: &PgClient,
+    db: &PgPool,
+    metrics_db: &PgPool,
     nats: &async_nats::Client,
     all_rules: &[AlertRule],
     triggers: &HashMap<Uuid, RuleTrigger>,
@@ -1369,7 +1445,8 @@ async fn evaluate_groups(
     }
 }
 
-async fn load_rule_group(db: &PgClient, group_id: Uuid) -> Option<AlertRuleGroup> {
+async fn load_rule_group(pool: &PgPool, group_id: Uuid) -> Option<AlertRuleGroup> {
+    let db = step_conn(pool, "the rule group").await?;
     let row = db
         .query_opt(
             "SELECT id, user_id, name, cooldown_seconds, channels_json \
@@ -1400,8 +1477,8 @@ fn threshold_of(rule: &AlertRule, severity: Severity) -> i32 {
 /// the other, through the same function as a rule incident (`copy_metric_snapshots`, VEZHA-111:
 /// the metrics route reads them; before, a group incident had none and the route answered `[]`).
 async fn copy_group_snapshots(
-    biz_db: &PgClient,
-    metrics_db: &PgClient,
+    biz_db: &PgPool,
+    metrics_db: &PgPool,
     incident_id: Uuid,
     server_id: Uuid,
     metric_keys: &[String],
@@ -1425,8 +1502,8 @@ async fn copy_group_snapshots(
 /// `vezha.incident.started`, server name and metric snapshots; the severity, and the metric,
 /// average and threshold of the event, are those of the worst breach (`is_worse_breach`).
 async fn fire_group_incident(
-    db: &PgClient,
-    metrics_db: &PgClient,
+    db: &PgPool,
+    metrics_db: &PgPool,
     nats: &async_nats::Client,
     group: &AlertRuleGroup,
     breaching: &[&RuleTrigger],
@@ -1448,11 +1525,11 @@ async fn fire_group_incident(
     let cooldown_secs = effective_cooldown_secs(group.cooldown_seconds);
     let key = CooldownKey::Group { group_id: group.id };
     let lock_name = cooldown_lock_name(cluster_id, server_id, &key);
-    let locked = lock_cooldown(db, &lock_name).await;
-    if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
-        if locked {
-            unlock_cooldown(db, &lock_name).await;
-        }
+    let Some(mut conn) = step_conn(db, "the group incident").await else {
+        return;
+    };
+    // answered without a transaction when the group is inside its cooldown (see `fire_incident`)
+    if in_cooldown(&*conn, cluster_id, server_id, cooldown_secs, &key).await {
         return;
     }
 
@@ -1474,41 +1551,62 @@ async fn fire_group_incident(
     })
     .unwrap_or_default();
 
-    let result = db
-        .execute(
-            "INSERT INTO incidents \
-             (id, cluster_id, server_id, title, type, severity, \
-              is_global, started_at, metadata_json) \
-             VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW(), $6)",
-            &[
-                &incident_id,
-                &cluster_id,
-                &server_id,
-                &title,
-                &severity_str,
-                &metadata,
-            ],
-        )
-        .await;
-    if locked {
-        unlock_cooldown(db, &lock_name).await;
-    }
-
-    // As a rule incident: no event, notice or `incident.started` for an incident that was not
-    // stored (VEZHA-111; the group path used to go on).
-    if let Err(e) = result {
-        error!(%e, "[0x00050002] failed to create incident");
-        return;
-    }
-
     let event_id = Uuid::new_v4();
-    let _ = db
-        .execute(
-            "INSERT INTO incident_events (id, incident_id, event_type, message) \
-             VALUES ($1, $2, 'GroupAlertTriggered', $3)",
-            &[&event_id, &incident_id, &title],
-        )
-        .await;
+    // As a rule incident (`fire_incident`): the check under the lock, the incident and its event
+    // are one transaction, and no event, notice or `incident.started` goes out for an incident
+    // that was not stored (VEZHA-111; the group path used to go on).
+    {
+        let tx = match conn.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                error!(%e, "[0x00050002] failed to create incident");
+                return;
+            }
+        };
+        let _locked = lock_cooldown(&*tx, &lock_name).await;
+        if in_cooldown(&*tx, cluster_id, server_id, cooldown_secs, &key).await {
+            let _ = tx.rollback().await;
+            return;
+        }
+        let result = tx
+            .execute(
+                "INSERT INTO incidents \
+                 (id, cluster_id, server_id, title, type, severity, \
+                  is_global, started_at, metadata_json) \
+                 VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW(), $6)",
+                &[
+                    &incident_id,
+                    &cluster_id,
+                    &server_id,
+                    &title,
+                    &severity_str,
+                    &metadata,
+                ],
+            )
+            .await;
+        if let Err(e) = result {
+            error!(%e, "[0x00050002] failed to create incident");
+            let _ = tx.rollback().await;
+            return;
+        }
+        let result = tx
+            .execute(
+                "INSERT INTO incident_events (id, incident_id, event_type, message) \
+                 VALUES ($1, $2, 'GroupAlertTriggered', $3)",
+                &[&event_id, &incident_id, &title],
+            )
+            .await;
+        if let Err(e) = result {
+            error!(%e, "[0x00050002] failed to create incident");
+            let _ = tx.rollback().await;
+            return;
+        }
+        if let Err(e) = tx.commit().await {
+            error!(%e, "[0x00050002] failed to create incident");
+            return;
+        }
+    }
+    drop(conn);
 
     info!(%incident_id, group = %group.name, "group incident created");
 
@@ -1564,10 +1662,14 @@ async fn fire_group_incident(
 ///
 /// A failed query keeps it open.
 async fn group_condition_is_clear(
-    db: &PgClient,
+    pool: &PgPool,
     group: &GroupIncidentRef,
     verdicts: &Verdicts,
 ) -> bool {
+    // no connection: nothing is established, so it stays open (as a failed query does)
+    let Some(db) = step_conn(pool, "the rules of a group incident").await else {
+        return false;
+    };
     let members = db
         .query(
             "SELECT id FROM alert_rules WHERE group_id = $1 AND id = ANY($2)",
@@ -1587,9 +1689,13 @@ async fn group_condition_is_clear(
     }
 }
 
+/// Closes the incidents of the server that this message found clear. Each closing is ONE
+/// transaction (the `ended_at` and the `AutoResolved` event, VEZHA-33), and the samples, the
+/// `vezha.incident.resolved` event and the notification are sent after its commit, every step on a
+/// connection of its own that is given back before the next (see `evaluate`).
 async fn resolve_stale_incidents(
-    db: &PgClient,
-    metrics_db: &PgClient,
+    db: &PgPool,
+    metrics_db: &PgPool,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
     verdicts: &Verdicts,
@@ -1604,7 +1710,10 @@ async fn resolve_stale_incidents(
     // can carry any text; a bare cast failed the whole query, so ONE such row stopped the
     // auto-resolve of every incident of the server. An unreadable row joins nothing: it is an
     // orphan (`ORPHAN_GRACE_SECS`).
-    let active = db
+    let Some(conn) = step_conn(db, "the auto-resolve").await else {
+        return;
+    };
+    let active = conn
         .query(
             "SELECT i.id, i.metadata_json, i.started_at, \
                     ar.cooldown_seconds AS rule_cooldown_seconds, \
@@ -1626,6 +1735,7 @@ async fn resolve_stale_incidents(
             &[&cluster_id, &telemetry.server_id],
         )
         .await;
+    drop(conn);
 
     let active = match active {
         Ok(rows) => rows,
@@ -1666,23 +1776,50 @@ async fn resolve_stale_incidents(
             continue;
         }
 
-        let _ = db
-            .execute(
-                "UPDATE incidents SET ended_at = NOW() WHERE id = $1",
-                &[&incident_id],
-            )
-            .await;
-
+        // The closing and its event are one transaction: an incident is never closed without the
+        // event that says so, and one that could not be closed stays open for the next message.
         let event_id = Uuid::new_v4();
-        let _ = db
-            .execute(
-                "INSERT INTO incident_events \
-                 (id, incident_id, event_type, message) \
-                 VALUES ($1, $2, 'AutoResolved', \
-                 'Metric returned to normal range')",
-                &[&event_id, &incident_id],
-            )
-            .await;
+        {
+            let Some(mut conn) = step_conn(db, "the auto-resolve").await else {
+                return;
+            };
+            let tx = match conn.begin().await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    warn!(%e, %incident_id, "failed to close an incident");
+                    continue;
+                }
+            };
+            let closed = tx
+                .execute(
+                    "UPDATE incidents SET ended_at = NOW() WHERE id = $1",
+                    &[&incident_id],
+                )
+                .await;
+            if let Err(e) = closed {
+                warn!(%e, %incident_id, "failed to close an incident");
+                let _ = tx.rollback().await;
+                continue;
+            }
+            let event = tx
+                .execute(
+                    "INSERT INTO incident_events \
+                     (id, incident_id, event_type, message) \
+                     VALUES ($1, $2, 'AutoResolved', \
+                     'Metric returned to normal range')",
+                    &[&event_id, &incident_id],
+                )
+                .await;
+            if let Err(e) = event {
+                warn!(%e, %incident_id, "failed to close an incident");
+                let _ = tx.rollback().await;
+                continue;
+            }
+            if let Err(e) = tx.commit().await {
+                warn!(%e, %incident_id, "failed to close an incident");
+                continue;
+            }
+        }
 
         info!(%incident_id, "incident auto-resolved");
 
@@ -1701,13 +1838,17 @@ async fn resolve_stale_incidents(
 
         // Copy post-incident metric snapshots (COOLDOWN/2 after resolution)
         if let Some(rule_id) = rule_id {
-            if let Ok(Some(rr)) = db
-                .query_opt(
-                    "SELECT metric_key, cooldown_seconds FROM alert_rules WHERE id = $1",
-                    &[&rule_id],
-                )
-                .await
-            {
+            let rule_snapshot = match step_conn(db, "the rule of a closed incident").await {
+                Some(conn) => {
+                    conn.query_opt(
+                        "SELECT metric_key, cooldown_seconds FROM alert_rules WHERE id = $1",
+                        &[&rule_id],
+                    )
+                    .await
+                }
+                None => Ok(None),
+            };
+            if let Ok(Some(rr)) = rule_snapshot {
                 let mk: String = rr.get("metric_key");
                 let cd: i32 = rr.try_get("cooldown_seconds").unwrap_or(300);
                 copy_metric_snapshots(db, metrics_db, incident_id, telemetry.server_id, &mk, cd)
@@ -1728,14 +1869,18 @@ async fn resolve_stale_incidents(
             .await;
 
         if let Some(rule_id) = rule_id {
-            if let Ok(Some(rule_row)) = db
-                .query_opt(
-                    "SELECT user_id, metric_key, channels_json, target_user_id \
-                     FROM alert_rules WHERE id = $1",
-                    &[&rule_id],
-                )
-                .await
-            {
+            let rule_notice = match step_conn(db, "the rule of a closed incident").await {
+                Some(conn) => {
+                    conn.query_opt(
+                        "SELECT user_id, metric_key, channels_json, target_user_id \
+                         FROM alert_rules WHERE id = $1",
+                        &[&rule_id],
+                    )
+                    .await
+                }
+                None => Ok(None),
+            };
+            if let Ok(Some(rule_row)) = rule_notice {
                 let user_id: Uuid = rule_row.get("user_id");
                 let metric_key: String = rule_row.get("metric_key");
                 // The resolved notice goes where the alert went (VEZHA-132).
@@ -2057,13 +2202,20 @@ pub(crate) async fn target_may_be_notified(
     }
 }
 
+/// The lookups (the recipient's standing and channels) run on one connection that is given back
+/// BEFORE the first publish: a publish that waits for room in the NATS client's queue holds no
+/// connection (VEZHA-33).
 async fn send_notification_requests(
-    db: &PgClient,
+    pool: &PgPool,
     nats: &async_nats::Client,
     to: &NotifyTo<'_>,
     subject: &str,
     body: &str,
 ) {
+    let Some(conn) = step_conn(pool, "the notification lookup").await else {
+        return;
+    };
+    let db: &PgClient = &conn;
     let recipient = to.recipient();
     // An explicit target must still be of the cluster (the routes check it when a rule is written,
     // VEZHA-108, with this same function; a member removed since, and a rule stored before that
@@ -2107,6 +2259,7 @@ async fn send_notification_requests(
     let rows = db
         .query(RECIPIENT_CHANNELS_SQL, &[&recipient, &listed])
         .await;
+    drop(conn);
 
     let rows = match rows {
         Ok(rows) => rows,
