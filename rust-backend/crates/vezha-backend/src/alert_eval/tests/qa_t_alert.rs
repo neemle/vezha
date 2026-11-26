@@ -55,10 +55,12 @@ async fn advisory_locks(w: &World) -> i64 {
     .await
 }
 
-/// Waits (bounded, 5 s) until no other session is busy and no advisory lock is held; `true` when it
-/// got there. A connection that went back to its pool with a transaction open would keep both.
+/// Waits (bounded, 15 s: an abandoned backend finishes its statement before it notices the closed
+/// socket, and a starved runner can take seconds for that) until no other session is busy and no
+/// advisory lock is held; `true` when it got there. A connection that went back to its pool with a
+/// transaction open would keep both.
 async fn settled(w: &World) -> bool {
-    for _ in 0..250 {
+    for _ in 0..750 {
         if busy_sessions(w).await == 0 && advisory_locks(w).await == 0 {
             return true;
         }

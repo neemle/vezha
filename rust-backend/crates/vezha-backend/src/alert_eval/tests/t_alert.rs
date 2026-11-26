@@ -235,15 +235,30 @@ async fn stalled_nats() -> (async_nats::Client, tokio::task::JoinHandle<()>) {
     (client, server)
 }
 
-/// Publishes until one publish no longer completes (the queue and the socket are full), and
-/// returns how many went through.
+/// Publishes until publishing no longer completes (the queue and the socket are full), and returns
+/// how many went through. A publish that is slow is not a blocked one (TL review finding 3: a
+/// starved runner can take more than a short cap for one publish that would have completed): the
+/// fill stops only when TWO publishes in a row stay pending for the whole generous cap, and a
+/// publish that completes after a miss goes on filling. The server never reads, so a really full
+/// queue never lets either of the two through.
 async fn fill_until_a_publish_blocks(client: &async_nats::Client) -> usize {
+    const CAP: Duration = Duration::from_secs(2);
     let payload = bytes::Bytes::from(vec![b'x'; 256 * 1024]);
-    for n in 0..20_000 {
+    let mut misses = 0;
+    let mut sent = 0;
+    for _ in 0..20_000 {
         let publish = client.publish("fill", payload.clone());
-        match tokio::time::timeout(Duration::from_millis(400), publish).await {
-            Ok(Ok(())) => {}
-            _ => return n,
+        match tokio::time::timeout(CAP, publish).await {
+            Ok(Ok(())) => {
+                sent += 1;
+                misses = 0;
+            }
+            _ => {
+                misses += 1;
+                if misses == 2 {
+                    return sent;
+                }
+            }
         }
     }
     panic!("a publish never blocked");
@@ -350,7 +365,7 @@ async fn a_step_that_waits_for_the_metrics_pool_holds_no_business_connection() {
     let biz = one_place(w._db.url(), "t-alert-biz").await;
     let met = one_place(w._metrics.url(), "t-alert-met")
         .await
-        .with_acquire_limit(Duration::from_millis(1500));
+        .with_acquire_limit(Duration::from_secs(5));
     // somebody else (the ingest, a handler) holds the only metrics connection
     let held = met.get().await.expect("the metrics connection");
     let copy = {
@@ -361,24 +376,24 @@ async fn a_step_that_waits_for_the_metrics_pool_holds_no_business_connection() {
             copy_metric_snapshots(&biz, &met, incident, server, "cpu.total", 300).await;
         })
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        met.stats().waiters,
-        1,
-        "the copy is waiting for the metrics pool"
-    );
+    // a poll, not a sleep (TL review finding 3): the copy is waiting for the metrics pool as soon as
+    // its waiter is counted, however slow the runner is (the waiter stays for the 5 s bound)
+    crate::alert_pipeline::wait_for("the copy to wait for the metrics pool", || async {
+        met.stats().waiters == 1
+    })
+    .await;
     assert_eq!(
         biz.stats().in_use,
         0,
         "and holds no business connection while it waits"
     );
-    let conn = tokio::time::timeout(Duration::from_secs(1), biz.get())
+    let conn = tokio::time::timeout(Duration::from_secs(4), biz.get())
         .await
         .expect("the business pool is free for others")
         .expect("a business connection");
     drop(conn);
     // the wait ends at the pool's bound, the step is skipped, nothing hangs
-    tokio::time::timeout(Duration::from_secs(10), copy)
+    tokio::time::timeout(Duration::from_secs(20), copy)
         .await
         .expect("the copy ends at the acquire bound")
         .unwrap();
