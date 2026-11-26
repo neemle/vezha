@@ -1,166 +1,13 @@
-//! VEZHA-23 agent fix batch, independent QA round (branch `run8-agent-qa`), item 6: the self-update
-//! scope. What the dev's batch says it could not test (`verify_strict`, the keyed wiring of
-//! `perform_upgrade_scoped`, whose key is a `const ""`) is attacked here, and the version parser
-//! is attacked with spellings the dev's matrix does not have.
+//! VEZHA-23 agent fix batch, independent QA round (branch `run8-agent-qa`), item 6: the version
+//! parser is attacked with spellings the dev's matrix does not have, and the scope parameters of
+//! the command are parsed strictly. (The v1 tests of this file that attacked `verify_strict`, the
+//! scope boundaries and the keyed wiring were migrated to scheme v2 by VEZHA-61 slice A: see
+//! `bundle.rs` for the weak key, the strict verification and the expiry and version boundaries,
+//! and `keyed.rs` for the wiring tripwire.)
 //!
 //! Tests named `pinned_*` document the behaviour of the code as it is (findings of
 //! `rust-backend/TESTING.md ## VEZHA-23 fix batch (agent) QA (independent)`).
 use super::*;
-use ed25519_dalek::{Signer, SigningKey, Verifier};
-
-fn claim(version: &str, expiry: u64) -> Claim {
-    Claim {
-        version: version.to_string(),
-        os: "linux".to_string(),
-        arch: "x86_64".to_string(),
-        expiry_unix: expiry,
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn b64(bytes: &[u8]) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-/// `verify_strict` against `verify`: the dev's note says a malleable signature "cannot be built
-/// without low-level curve code". A WEAK KEY can: the identity point as the public key and the
-/// signature (R = identity, S = 0) satisfy the ordinary Ed25519 equation for EVERY message, so
-/// `verify` accepts it; `verify_strict` rejects a small-order key. Kills U26 (`verify_strict` ->
-/// `verify`). The accepted-by-`verify` half is asserted too (the experiment is not vacuous).
-#[test]
-fn a_weak_public_key_with_a_universal_signature_is_refused() {
-    let mut identity = [0u8; 32];
-    identity[0] = 1; // the compressed identity point (y = 1)
-    let mut sig = [0u8; 64];
-    sig[0] = 1; // R = identity, S = 0
-    let c = claim("0.9.0", 2_000_000_000);
-    let sha = [7u8; 32];
-
-    // the non-strict check (what the mutant would call) accepts it
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&identity).expect("the identity decompresses");
-    let signature = ed25519_dalek::Signature::from_bytes(&sig);
-    assert!(
-        vk.verify(&signed_message(&c, &sha), &signature).is_ok(),
-        "the experiment: the plain verify accepts the weak-key signature"
-    );
-    // the agent's function must not
-    let err = verify_update_signature(&hex(&identity), &c, &hex(&sha), &b64(&sig))
-        .expect_err("a weak key must be refused");
-    assert!(err.starts_with("verify"), "{err}");
-}
-
-/// The honest signature still verifies (the strict check does not reject real keys), and the
-/// malformed pieces are errors, never panics: short hash, long hash, upper-case hash (accepted:
-/// hex decoding is case-insensitive), non-hex, short key, bad base64, 63-byte signature, empty.
-#[test]
-fn strict_verification_accepts_a_real_signature_and_malformed_input_is_an_error() {
-    let sk = SigningKey::from_bytes(&[9u8; 32]);
-    let pk = hex(&sk.verifying_key().to_bytes());
-    let c = claim("0.9.0", 2_000_000_000);
-    let sha = [0xabu8; 32];
-    let sig = b64(&sk.sign(&signed_message(&c, &sha)).to_bytes());
-    assert!(verify_update_signature(&pk, &c, &hex(&sha), &sig).is_ok());
-    assert!(verify_update_signature(&pk, &c, &hex(&sha).to_uppercase(), &sig).is_ok());
-    assert!(verify_update_signature(&pk, &c, &hex(&sha), &format!("  {sig}\n")).is_ok());
-    for (pk_hex, sha_hex, sig_b64) in [
-        (pk.as_str(), "ab", sig.as_str()),
-        (pk.as_str(), &"ab".repeat(33), sig.as_str()),
-        (pk.as_str(), "zz", sig.as_str()),
-        (pk.as_str(), "", sig.as_str()),
-        ("abcd", &hex(&sha), sig.as_str()),
-        ("", &hex(&sha), sig.as_str()),
-        (pk.as_str(), &hex(&sha), "!!!not base64"),
-        (pk.as_str(), &hex(&sha), &b64(&[1u8; 63])),
-        (pk.as_str(), &hex(&sha), ""),
-    ] {
-        assert!(
-            verify_update_signature(pk_hex, &c, sha_hex, sig_b64).is_err(),
-            "{pk_hex:?} {sha_hex:?} {sig_b64:?}"
-        );
-    }
-    // a signature over a different expiry, version, os, arch or hash does not verify
-    for other in [
-        claim("0.9.1", 2_000_000_000),
-        claim("0.9.0", 2_000_000_001),
-        Claim {
-            os: "macos".to_string(),
-            ..claim("0.9.0", 2_000_000_000)
-        },
-        Claim {
-            arch: "aarch64".to_string(),
-            ..claim("0.9.0", 2_000_000_000)
-        },
-    ] {
-        assert!(
-            verify_update_signature(&pk, &other, &hex(&sha), &sig).is_err(),
-            "{other:?}"
-        );
-    }
-    assert!(verify_update_signature(&pk, &c, &hex(&[0xacu8; 32]), &sig).is_err());
-}
-
-/// The exact boundary of the expiry and of the version check, through `check_update_scope`.
-#[test]
-fn scope_boundaries() {
-    let running = RunningBuild {
-        version: "1.2.3".to_string(),
-        os: "linux".to_string(),
-        arch: "x86_64".to_string(),
-    };
-    let now = 1_800_000_000;
-    let scope = |e: Option<u64>| UpdateScope {
-        os: None,
-        arch: None,
-        expiry_unix: e,
-    };
-    assert!(check_update_scope(&running, "1.2.4", &scope(Some(now + 1)), now).is_ok());
-    assert!(
-        check_update_scope(&running, "1.2.4", &scope(Some(now)), now).is_err(),
-        "expires now"
-    );
-    assert!(check_update_scope(&running, "1.2.4", &scope(Some(now - 1)), now).is_err());
-    assert!(check_update_scope(&running, "1.2.4", &scope(Some(u64::MAX)), now).is_ok());
-    assert!(check_update_scope(&running, "1.2.4", &scope(Some(0)), now).is_err());
-    assert!(check_update_scope(&running, "1.2.4", &scope(None), now).is_err());
-    assert!(
-        check_update_scope(&running, "1.2.3", &scope(Some(now + 1)), now).is_err(),
-        "repeat"
-    );
-    assert!(
-        check_update_scope(&running, "1.2.2", &scope(Some(now + 1)), now).is_err(),
-        "downgrade"
-    );
-    assert!(
-        check_update_scope(&running, "1.10.0", &scope(Some(now + 1)), now).is_ok(),
-        "1.10 > 1.2"
-    );
-    assert!(check_update_scope(&running, "0.99.99", &scope(Some(now + 1)), now).is_err());
-    assert!(check_update_scope(&running, "", &scope(Some(now + 1)), now).is_err());
-    // the platform
-    let os = |o: &str| UpdateScope {
-        os: Some(o.to_string()),
-        arch: None,
-        expiry_unix: Some(now + 1),
-    };
-    assert!(check_update_scope(&running, "1.2.4", &os("linux"), now).is_ok());
-    assert!(check_update_scope(&running, "1.2.4", &os("windows"), now).is_err());
-    assert!(
-        check_update_scope(&running, "1.2.4", &os("Linux"), now).is_err(),
-        "case-sensitive"
-    );
-    let arch = |a: &str| UpdateScope {
-        os: None,
-        arch: Some(a.to_string()),
-        expiry_unix: Some(now + 1),
-    };
-    assert!(check_update_scope(&running, "1.2.4", &arch("x86_64"), now).is_ok());
-    assert!(check_update_scope(&running, "1.2.4", &arch("aarch64"), now).is_err());
-}
-
 /// The version parser with the spellings an attacker (or a typo) can send.
 #[test]
 fn version_spellings() {
@@ -348,11 +195,11 @@ fn build_metadata_is_validated_and_ignored() {
     assert_eq!(is_strictly_newer("1.0.0+b2", "1.0.0+b1"), Ok(false));
     assert_eq!(is_strictly_newer("1.0.0+b1", "1.0.0"), Ok(false));
     assert_eq!(is_strictly_newer("1.0.1", "1.0.0+zzz"), Ok(true));
-    // so the claimed version, as the update gave it, never holds a delimiter: the signed message
-    // has exactly the five newlines of its shape
-    let c = claim("1.0.1+build5", 2_000_000_000);
-    let msg = String::from_utf8(signed_message(&c, &[0u8; 32])).unwrap();
-    assert_eq!(msg.matches('\n').count(), 5);
+    // so the version a bundle signs is printable and delimiter-free text: it is length-prefixed in
+    // the canonical message of scheme v2 and appears there byte for byte
+    let msg =
+        signing::canonical_message("k", "1.0.1+build5", "linux", "x86_64", &[0u8; 32], 7).unwrap();
+    assert!(msg.windows(12).any(|w| w == b"1.0.1+build5"));
 }
 
 /// The expiry parameter: digits only, no sign, no whitespace, no overflow; the other parameters are
@@ -404,58 +251,4 @@ fn scope_params_parsing() {
         UpdateScope::default()
     );
     assert_eq!(p(&[]), UpdateScope::default());
-}
-
-/// TRIPWIRE (a source-text test; since VEZHA-23 QA-fix batch 2, F9, it is NOT the only guard of the
-/// keyed wiring: `upgrade/tests/keyed.rs` runs the keyed function end to end. It stays because it
-/// is cheap and pins two things no behavioural test can): (1) the agent's entry point
-/// `perform_upgrade_scoped` hands the EMBEDDED constant and the real restart to the keyed function
-/// (a refactor that passes a literal or drops the constant would make every test green and the
-/// build keyless or key-trusting by accident); (2) the order of the steps inside the keyed
-/// function: policy and scope before the download, verify after it over the hash the download
-/// computed, refusal before the swap.
-#[test]
-fn tripwire_the_keyed_wiring_of_perform_upgrade_scoped() {
-    let src = include_str!("../../upgrade.rs");
-    let function = |signature: &str| -> String {
-        let start = src
-            .find(signature)
-            .unwrap_or_else(|| panic!("the function {signature}"));
-        let body = &src[start..];
-        let end = body.find("\n}\n").expect("the end of the function");
-        body[..end].to_string()
-    };
-    // (1) the production entry point
-    let entry = function("pub async fn perform_upgrade_scoped");
-    assert!(
-        entry.contains("perform_upgrade_with_key(\n        SIGNING_PUBKEY_HEX,"),
-        "the entry point must hand the embedded key over: {entry}"
-    );
-    assert!(entry.contains("restart_after_swap,"), "{entry}");
-    // (2) the order of the steps
-    let body = function("pub(crate) async fn perform_upgrade_with_key");
-    let at = |needle: &str| {
-        body.find(needle)
-            .unwrap_or_else(|| panic!("missing in the function: {needle}"))
-    };
-    let policy = at("signature_policy(pubkey_hex, signature_b64)?;");
-    let claim_for = at("claim_for(\n        pubkey_hex,\n        &RunningBuild::current(),");
-    let download = at("download_verified(");
-    let verify = at("verify_update_signature(pubkey_hex, claim, &actual_sha, signature_b64)");
-    let refuse = at("return Err(format!(\"signature verification failed: {e}\").into());");
-    let swap = at("swap_binary(&install_path, &tmp_path)?;");
-    let after = at("after_swap(slot);");
-    assert!(
-        policy < claim_for && claim_for < download,
-        "policy and scope come before the download"
-    );
-    assert!(
-        download < verify && verify < refuse && refuse < swap && swap < after,
-        "verify, refuse, then swap, then the post-install step"
-    );
-    // the verified hash is the one the download computed, not the one the cloud claimed
-    assert!(body.contains("let actual_sha = download_verified("));
-    assert!(!body.contains("verify_update_signature(pubkey_hex, claim, expected_sha256"));
-    // no other mention of the embedded constant in the keyed function: the key is a parameter
-    assert!(!body.contains("SIGNING_PUBKEY_HEX"));
 }

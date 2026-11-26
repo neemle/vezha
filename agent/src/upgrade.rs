@@ -2,51 +2,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Build-time-embedded Ed25519 signing public key (hex-encoded, 64
-/// chars = 32 bytes). Generated once by the operator on a workstation
-/// (`openssl genpkey -algorithm Ed25519` → extract pubkey), committed
-/// here. The matching private key lives outside this repo entirely
-/// (1Password / hardware key) and is mirrored to a GitHub Actions
-/// secret used at release time to sign each agent binary's update
-/// message: NOT the SHA-256 alone but `version || os || arch || sha256
-/// || expiry` (see [`signed_message`]; VEZHA-23 item 6), so that a
-/// compromised cloud cannot replay an older signed binary (a downgrade)
-/// or one of another platform, and a signature does not live forever.
-///
-/// When this constant is empty (current default during rollout),
-/// the agent accepts unsigned updates — preserves the legacy flow
-/// for fleets that haven't completed the signing-key setup yet.
-/// When non-empty, every upgrade MUST carry a valid signature or
-/// the update is refused. This is the kill-switch path the audit
-/// (TASK-040-B, CRITICAL) wanted: a compromised cloud can no longer
-/// hand the agent any binary it likes by pairing it with a matching
-/// SHA256.
-pub const SIGNING_PUBKEY_HEX: &str = "";
+pub(crate) mod signing;
 
-/// The signature policy of [`perform_upgrade`], as a function of the embedded key and the signature
-/// the cloud sent (TASK-040-B; VEZHA-23 item 6 keeps it exactly, so that it can be pinned for both
-/// states of the key):
+use signing::{Offer, UpdatePolicy};
+
+/// The signature policy of [`perform_upgrade`], as a function of whether this build embeds a key
+/// set (`enforcing`, see [`signing::KeySet::is_enforcing`]) and the signature the cloud sent
+/// (TASK-040-B; VEZHA-23 item 6 and VEZHA-61 slice A keep it, so that it can be pinned for both
+/// states of the key set):
 ///
-/// | embedded key | signature sent | result |
+/// | key set embedded | signature sent | result |
 /// |---|---|---|
-/// | set | set | Ok: verify after the download (scope and signature) |
-/// | set | empty | refused: signed updates required |
-/// | empty | empty | Ok: the legacy, unsigned flow |
-/// | empty | set | refused: **the ordering trap**: a build WITHOUT the key refuses an update that carries a signature, so the first release that ships a `.sig` stops every keyless agent from self-updating (see TESTING.md `## VEZHA-23 fix batch (agent)`, owner note on the rollout order) |
-fn signature_policy(pubkey_hex: &str, signature_b64: &str) -> Result<(), String> {
-    if !pubkey_hex.is_empty() && signature_b64.is_empty() {
-        return Err(
-            "signed updates required but cloud sent no signature; \
+/// | yes | yes | Ok: verify the bundle before the download ([`signing::verify_offer`]) |
+/// | yes | no | refused: signed updates required |
+/// | no | no | Ok: the legacy, unsigned flow (a WARN is logged at update time) |
+/// | no | yes | refused: **the ordering trap**: a build WITHOUT a key set refuses an update that carries a signature, so the first release that ships a signature stops every keyless agent from self-updating (see TESTING.md `## VEZHA-23 fix batch (agent)`, owner note on the rollout order) |
+fn signature_policy(enforcing: bool, signature: &str) -> Result<(), String> {
+    if enforcing && signature.is_empty() {
+        return Err("signed updates required but cloud sent no signature; \
              refusing to upgrade"
-                .to_string(),
-        );
+            .to_string());
     }
-    if pubkey_hex.is_empty() && !signature_b64.is_empty() {
-        return Err(
-            "agent has no embedded signing pubkey but cloud supplied a \
-             signature; refusing to upgrade until the pubkey is deployed"
-                .to_string(),
-        );
+    if !enforcing && !signature.is_empty() {
+        return Err("agent has no embedded update key set but cloud supplied a \
+             signature; refusing to upgrade until the key set is deployed"
+            .to_string());
     }
     Ok(())
 }
@@ -71,9 +51,9 @@ impl RunningBuild {
 
 /// What an `UpgradeAgent` command says about the scope of the signature, besides the version
 /// (`target_version`): the platform the binary is for and when the signature stops being valid.
-/// All three are optional on the wire (no backend sends them yet); with a key embedded, a missing
-/// expiry refuses the update, and a missing platform means "the running one" (a signature made for
-/// another platform then fails to verify).
+/// All three are optional on the wire. They are NOT the authority (since VEZHA-61 slice A the
+/// signed bundle carries the platform and the expiry): with a key set embedded, one that is
+/// present must AGREE with the bundle, or the update is refused ([`signing::verify_offer`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateScope {
     /// `target_os` (`linux`, `macos`, `windows`: Rust's `std::env::consts::OS`)
@@ -209,138 +189,6 @@ pub(crate) fn is_strictly_newer(candidate: &str, running: &str) -> Result<bool, 
     })
 }
 
-/// What the signature of an update covers, once the scope has been checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Claim {
-    pub version: String,
-    pub os: String,
-    pub arch: String,
-    pub expiry_unix: u64,
-}
-
-/// The cheap refusals of a SIGNED update, made before anything is downloaded: the version must be
-/// strictly newer than the running one (no downgrade, no replay of the same release), the platform
-/// must be the running one, the signature must carry an expiry and it must not have passed.
-/// Returns the claim the signature is then verified over.
-pub(crate) fn check_update_scope(
-    running: &RunningBuild,
-    target_version: &str,
-    scope: &UpdateScope,
-    now_unix: u64,
-) -> Result<Claim, String> {
-    if !is_strictly_newer(target_version, &running.version)? {
-        return Err(format!(
-            "refusing a downgrade or a repeat: the update is version {target_version}, this \
-             agent is {}",
-            running.version
-        ));
-    }
-    let os = match &scope.os {
-        Some(o) if *o != running.os => {
-            return Err(format!(
-                "the update is for the operating system {o}, this agent runs on {}",
-                running.os
-            ))
-        }
-        _ => running.os.clone(),
-    };
-    let arch = match &scope.arch {
-        Some(a) if *a != running.arch => {
-            return Err(format!(
-                "the update is for the architecture {a}, this agent runs on {}",
-                running.arch
-            ))
-        }
-        _ => running.arch.clone(),
-    };
-    let Some(expiry_unix) = scope.expiry_unix else {
-        return Err("the signed update carries no expiry".to_string());
-    };
-    if expiry_unix <= now_unix {
-        return Err(format!(
-            "the signature expired (at {expiry_unix}, it is now {now_unix})"
-        ));
-    }
-    Ok(Claim {
-        version: target_version.to_string(),
-        os,
-        arch,
-        expiry_unix,
-    })
-}
-
-/// The claim a signature will be verified over, or `None` when no key is embedded (the legacy
-/// flow: no scope is enforced, an unsigned update is accepted, exactly as before VEZHA-23 item 6).
-fn claim_for(
-    pubkey_hex: &str,
-    running: &RunningBuild,
-    target_version: &str,
-    scope: &UpdateScope,
-    now_unix: u64,
-) -> Result<Option<Claim>, String> {
-    if pubkey_hex.is_empty() {
-        return Ok(None);
-    }
-    check_update_scope(running, target_version, scope, now_unix).map(Some)
-}
-
-/// The exact bytes an update signature is made over:
-///
-/// ```text
-/// "vezha-agent-update/v1\n" version "\n" os "\n" arch "\n" sha256_hex_lowercase "\n" expiry_unix_decimal
-/// ```
-///
-/// that is `version || os || arch || sha256 || expiry` with a domain-separation prefix and `\n`
-/// between the fields (a field never contains one: [`parse_version`] limits the version to
-/// `[0-9A-Za-z.+-]`, the platform names are compared with the running build's, the hash is hex and
-/// the expiry digits), so two different tuples can never give the same message. A release signer
-/// must produce exactly this message (Ed25519 over these bytes, the signature base64 as before).
-pub(crate) fn signed_message(claim: &Claim, sha256: &[u8; 32]) -> Vec<u8> {
-    let hex: String = sha256.iter().map(|b| format!("{b:02x}")).collect();
-    format!(
-        "vezha-agent-update/v1\n{}\n{}\n{}\n{}\n{}",
-        claim.version, claim.os, claim.arch, hex, claim.expiry_unix
-    )
-    .into_bytes()
-}
-
-/// Verifies the Ed25519 signature of an update (see [`signed_message`]) against `pubkey_hex`.
-/// `verify_strict` rejects malleable signatures and weak keys. The scope (version, platform,
-/// expiry) is checked by [`check_update_scope`]; this checks that the signature covers exactly it.
-pub(crate) fn verify_update_signature(
-    pubkey_hex: &str,
-    claim: &Claim,
-    sha_hex: &str,
-    sig_b64: &str,
-) -> Result<(), String> {
-    use base64::Engine;
-    use ed25519_dalek::{Signature, VerifyingKey};
-
-    let sha_bytes = hex_decode(sha_hex.trim()).ok_or_else(|| "invalid sha256 hex".to_string())?;
-    let sha: [u8; 32] = sha_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| format!("sha256 must be 32 bytes, got {}", sha_bytes.len()))?;
-    let pub_bytes = hex_decode(pubkey_hex)
-        .ok_or_else(|| "embedded SIGNING_PUBKEY_HEX is malformed".to_string())?;
-    let pub_arr: [u8; 32] = pub_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| "pubkey must be 32 bytes")?;
-    let verifying_key = VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("pubkey: {e}"))?;
-    let sig_bytes = base64::engine::general_purpose::STANDARD
-        .decode(sig_b64.trim())
-        .map_err(|e| format!("signature base64: {e}"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| "signature must be 64 bytes")?;
-    let signature = Signature::from_bytes(&sig_arr);
-    verifying_key
-        .verify_strict(&signed_message(claim, &sha), &signature)
-        .map_err(|e| format!("verify: {e}"))
-}
-
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -373,10 +221,10 @@ pub async fn perform_upgrade(
     .await
 }
 
-/// [`perform_upgrade`] with the scope of the signature (platform, expiry) the command carried.
-/// With no key embedded the scope is not used (the legacy flow is unchanged); with a key, the
-/// update is refused unless it is strictly newer, for this platform, unexpired and signed over
-/// `version || os || arch || sha256 || expiry` (see [`signed_message`]).
+/// [`perform_upgrade`] with the scope (platform, expiry) the command carried. With no key set
+/// embedded the scope is not used (the legacy flow is unchanged: unsigned, with a warning); with
+/// one, `signature_b64` must be a v2 bundle and the update is refused unless the bundle verifies
+/// and covers exactly this update for this build (see [`signing`]); the download must be `https`.
 pub async fn perform_upgrade_scoped(
     url: &str,
     expected_sha256: &str,
@@ -385,8 +233,12 @@ pub async fn perform_upgrade_scoped(
     expected_size: Option<u64>,
     scope: &UpdateScope,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    perform_upgrade_with_key(
-        SIGNING_PUBKEY_HEX,
+    // A key set that does not parse must never read as "no key set": refuse every update.
+    let policy = UpdatePolicy::embedded().map_err(|e| {
+        format!("the embedded update key set is unusable ({e}); refusing to upgrade")
+    })?;
+    perform_upgrade_with_policy(
+        &policy,
         url,
         expected_sha256,
         target_version,
@@ -416,15 +268,15 @@ fn restart_after_swap(slot: UpgradeSlot) {
     });
 }
 
-/// The upgrade, with the verifying key and the post-install step as PARAMETERS (VEZHA-23 QA-fix
-/// batch 2, F9). The agent calls it with [`SIGNING_PUBKEY_HEX`] (the production default, `""`
-/// today: the legacy flow, unchanged) and [`restart_after_swap`]; the tests call it with a test key
-/// so that the KEYED path (scope before the download, the signature after it, the refusal, the
-/// swap only after a good signature) is executed by behavioural tests, and with an `after_swap`
-/// that does not restart the test process.
+/// The upgrade, with the key set and the post-install step as PARAMETERS (VEZHA-23 QA-fix batch 2,
+/// F9; VEZHA-61 slice A). The agent calls it with [`UpdatePolicy::embedded`] (the production
+/// default: an empty key set, the legacy flow, unchanged) and [`restart_after_swap`]; the tests
+/// call it with a test key set so that the ENFORCING path (the bundle verified before the
+/// download, the refusal, the swap only after a good bundle and a matching hash) is executed by
+/// behavioural tests, and with an `after_swap` that does not restart the test process.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn perform_upgrade_with_key(
-    pubkey_hex: &str,
+pub(crate) async fn perform_upgrade_with_policy(
+    policy: &UpdatePolicy,
     url: &str,
     expected_sha256: &str,
     target_version: &str,
@@ -435,9 +287,9 @@ pub(crate) async fn perform_upgrade_with_key(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
         "Upgrade requested: {} (sha={}, url={}, signed={}, size={:?})",
-        target_version,
-        expected_sha256,
-        url,
+        signing::echo(target_version, signing::MAX_ECHO_CHARS),
+        signing::echo(expected_sha256, signing::MAX_ECHO_CHARS),
+        signing::echo(url, 256),
         !signature_b64.is_empty(),
         expected_size,
     );
@@ -449,23 +301,43 @@ pub(crate) async fn perform_upgrade_with_key(
         return Err("empty expected_sha256".into());
     }
 
-    // TASK-040-B — signature policy.
-    //   * pubkey set + sig set     → verify; refuse on mismatch.
-    //   * pubkey set + sig empty   → refuse (caller misconfigured).
-    //   * pubkey empty + sig empty → legacy mode, accept.
-    //   * pubkey empty + sig set   → refuse (operator hasn't deployed
-    //                                 the pubkey yet; would silently
-    //                                 succeed-without-verify otherwise).
-    signature_policy(pubkey_hex, signature_b64)?;
-    // VEZHA-23 item 6: with a key, the scope the signature claims is enforced BEFORE the download
-    // (downgrade, platform, expiry) and the signature is verified over it after.
-    let claim = claim_for(
-        pubkey_hex,
-        &RunningBuild::current(),
-        target_version,
-        scope,
-        now_unix(),
-    )?;
+    // TASK-040-B — signature policy (see `signature_policy` for the four cells).
+    let enforcing = policy.keys.is_enforcing();
+    signature_policy(enforcing, signature_b64)?;
+    // VEZHA-61 slice A: with a key set, everything the bundle claims is checked BEFORE the
+    // download (https, kid, signature, version, downgrade, platform, hash, deny list, expiry);
+    // after it, the hash of what arrived must be the signed one.
+    let verified = if enforcing {
+        if policy.https_only {
+            signing::require_https(url)?;
+        }
+        let verified = signing::verify_offer(
+            &policy.keys,
+            signature_b64,
+            &Offer {
+                target_version,
+                expected_sha256,
+                command_scope: scope,
+            },
+            &RunningBuild::current(),
+            now_unix(),
+        )?;
+        tracing::info!(
+            "update bundle verified: key {}, version {}, expires {}",
+            verified.kid,
+            verified.version,
+            verified.expiry
+        );
+        Some(verified)
+    } else {
+        tracing::warn!(
+            "accepting an UNSIGNED agent update to {} (sha256 {}): \
+             this build embeds no update key set, so the update is judged by its checksum alone",
+            signing::echo(target_version, signing::MAX_ECHO_CHARS),
+            signing::echo(expected_sha256, signing::MAX_ECHO_CHARS)
+        );
+        None
+    };
 
     // One upgrade at a time (see UPGRADE_RUNNING).
     let slot = UpgradeSlot::take().ok_or("another upgrade is already running")?;
@@ -491,12 +363,14 @@ pub(crate) async fn perform_upgrade_with_key(
     )
     .await?;
 
-    // 4. Verify the Ed25519 signature over (version, os, arch, sha256, expiry) when enforced.
-    if let Some(claim) = &claim {
-        if let Err(e) = verify_update_signature(pubkey_hex, claim, &actual_sha, signature_b64) {
-            return Err(format!("signature verification failed: {e}").into());
+    // 4. The hash of what arrived must be the SIGNED one (the download already matched it against
+    //    the offered one, which the bundle check made equal to the signed one: asserted again here,
+    //    on the hash the download computed, so that no reordering of the steps above can skip it).
+    if let Some(verified) = &verified {
+        if !actual_sha.eq_ignore_ascii_case(&verified.sha256_hex) {
+            return Err("the downloaded binary is not the one the signature covers".into());
         }
-        tracing::info!("agent binary signature verified");
+        tracing::info!("agent binary matches the signed bundle");
     }
 
     // 5. Make executable (unix)
@@ -941,7 +815,8 @@ async fn download_verified(
         let _ = fs::remove_file(dest);
         return Err(format!(
             "checksum mismatch: expected {}, got {}",
-            expected_sha256, actual_sha
+            signing::echo(expected_sha256, signing::MAX_ECHO_CHARS),
+            actual_sha
         )
         .into());
     }
