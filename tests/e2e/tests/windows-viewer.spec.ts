@@ -770,6 +770,11 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     await expect(button, 'Connect enabled: the socket is open').toBeEnabled();
     await page.clock.install();
     await button.click();
+    // Freeze the page's time right after the submit armed the deadlines: from here it moves only
+    // by `fastForward` / `runFor`. A clock that also ran in real time made the "not yet" checks
+    // depend on how slow the host was (r5 and r8 of the QA-fix run had one flaky each, on a
+    // loaded host). `pauseAt` jumps to its target, so it is a little ahead of now (2 s).
+    await page.clock.pauseAt(new Date(Date.now() + 2000));
   }
 
   /** A retrying check that lets the fake page clock run 100 ms per attempt. */
