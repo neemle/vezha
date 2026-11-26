@@ -29,9 +29,10 @@ use futures_util::future::join_all;
 const ADMIN_ROUTE: &str = "/api/platform-admin/users";
 /// A route any authenticated user may call (`require_user`).
 const USER_ROUTE: &str = "/api/clusters";
-/// An ordinary authenticated route that answers without a business database (the in-memory tests;
-/// `/api/clusters` answers the pool's 503 there since VEZHA-33 D2).
-const MEMORY_USER_ROUTE: &str = "/api/alert-rules";
+/// An authenticated route that answers from memory without a business database (the in-memory
+/// tests): `/api/clusters` answers the pool's 503 there since VEZHA-33 D2 and `/api/alert-rules`
+/// since VEZHA-33 D1, `/api/auth/me` in both worlds.
+const MEMORY_USER_ROUTE: &str = "/api/auth/me";
 const ME_ROUTE: &str = "/api/auth/me";
 
 const ERR_NOT_ADMIN: &str = "0x00080038";

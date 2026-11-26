@@ -1,7 +1,8 @@
 //! VEZHA-33 wave A, slice D2: independent QA tests (database tier). They attack what the dev's
 //! tests of `vezha33_d2.rs` leave open: the savepoint of the legacy cleanup inside the server
-//! delete, the delete racing a reconnect mint, the advisory lock of `add_cluster_member` (leaks,
-//! deadlocks with the other lock families), parallel member changes, the cluster delete leaving a
+//! delete, the delete racing a reconnect mint, parallel member adds beside the licence locks (no
+//! leak, no deadlock; the advisory lock of `add_cluster_member` itself is gone, QA-fix finding 4),
+//! parallel member changes, the cluster delete leaving a
 //! row in ANY table, the mint contract (a new code invalidates the old one, attempts reset, the raw
 //! form only, parallel mints), and a seeded 2000-request storm over the converted routes on the
 //! four-place pool of the test app.
@@ -125,25 +126,43 @@ async fn a_failure_inside_the_delete_statement_leaves_every_row_of_the_server() 
     )
     .await;
     assert_eq!(after, before, "nothing changed");
-    assert_eq!(scalar(&built, IDLE_IN_TX).await, "0", "no transaction left open");
+    assert_eq!(
+        scalar(&built, IDLE_IN_TX).await,
+        "0",
+        "no transaction left open"
+    );
     planted.remove(&client).await;
     let deleted = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
 }
 
-/// PINNED (QA finding, not introduced by D2: the same three steps ran before it): a reconnect mint
-/// that has written its legacy row and is about to write the unified `otps` row, overtaken by the
-/// delete of the server, still writes the unified row afterwards. `otps` is polymorphic (no foreign
-/// key), the delete's CTE has already run, and the row stays for a server that no longer exists.
-/// The legacy row cannot (its foreign key cascades). The mint answers 200 with a code nobody can
-/// redeem. Nothing reads the unified row of this type after D2 (the Store that was hydrated from it
-/// is no longer consulted), so the cost is one orphan row per such race. A fix flips the last assert.
+/// QA finding 3, FIXED (it was pinned: a reconnect mint that had written its legacy row and was
+/// about to write the unified `otps` row, overtaken by the delete of the server, wrote the unified
+/// row afterwards; `otps` is polymorphic, has no foreign key, and the mint answered 200 with a code
+/// nobody can redeem). Now the unified upsert is conditional on the server row (`FOR KEY SHARE`)
+/// and the delete locks the server row first: the planted 1.5 s delay on the unified insert makes
+/// the delete wait for the mint's statement and then sweep its row. The mint answers 200, the
+/// delete 204, and no `otps` row of the dead server is left.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn pinned_a_reconnect_mint_overtaken_by_the_server_delete_leaves_an_orphan_unified_row() {
+async fn a_reconnect_mint_overtaken_by_the_server_delete_leaves_no_orphan_unified_row() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let client = probe_client(&built, "vezha33-d2-qa-orphan").await;
+    // the server has no unified row yet, so the mint INSERTS a new one (an existing row would be
+    // UPDATED, and the delete's statement follows an update chain and deletes the new version too,
+    // which hides what the lock-first order of the delete is for)
+    client
+        .execute(
+            "DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1",
+            &[&built
+                .fixture
+                .as_ref()
+                .expect("a database app")
+                .id("server_id")],
+        )
+        .await
+        .expect("remove the unified row of the server");
     // widen the gap between the legacy upsert and the unified upsert: the unified INSERT waits 1.5 s
     client
         .batch_execute(
@@ -178,9 +197,69 @@ async fn pinned_a_reconnect_mint_overtaken_by_the_server_delete_leaves_an_orphan
             "SELECT count(*)::text FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'"
         )
         .await,
-        "1",
-        "PINNED: the unified row of a deleted server is orphaned (flip to 0 when fixed)"
+        "0",
+        "no unified row of a deleted server is left (VEZHA-33 D2 QA-fix, finding 3)"
     );
+}
+
+/// The two arms of the conditional unified upsert of the mints, on the statements the handlers
+/// run (finding 3): a subject that exists gets its row (and a second mint replaces it, attempts
+/// reset); a subject that does not exist (the delete finished first) gets NOTHING, no error.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_unified_upsert_of_a_mint_writes_only_for_a_subject_that_exists() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha33-d2-qa-upsert").await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let ghost = uuid::Uuid::new_v4();
+    for (sql, kind, existing) in [
+        (
+            crate::RECONNECT_OTP_UNIFIED_UPSERT_SQL,
+            "server_reconnect",
+            fixture.id("server_id"),
+        ),
+        (
+            crate::JOIN_OTP_UNIFIED_UPSERT_SQL,
+            "cluster_join",
+            fixture.id("cluster_id"),
+        ),
+    ] {
+        let expires = crate::datetime::plus_minutes(crate::datetime::now(), 10);
+        for code in ["QAFIX0000001", "QAFIX0000002"] {
+            let n = client
+                .execute(sql, &[&existing, &code.to_string(), &expires])
+                .await
+                .expect("the upsert of an existing subject");
+            assert_eq!(n, 1, "{kind}: an existing subject gets its row");
+        }
+        let held = client
+            .query_one(
+                "SELECT otp, attempts FROM otps WHERE otp_type = $1 AND subject_id = $2",
+                &[&kind, &existing],
+            )
+            .await
+            .expect("the row");
+        assert_eq!(
+            held.get::<_, String>(0),
+            "QAFIX0000002",
+            "{kind}: the second mint replaced it"
+        );
+        assert_eq!(held.get::<_, i32>(1), 0);
+        let n = client
+            .execute(sql, &[&ghost, &"QAFIX0000003".to_string(), &expires])
+            .await
+            .expect("a subject that does not exist is no error");
+        assert_eq!(n, 0, "{kind}: a deleted subject gets no row");
+        let rows = client
+            .query_one(
+                "SELECT count(*) FROM otps WHERE otp_type = $1 AND subject_id = $2",
+                &[&kind, &ghost],
+            )
+            .await
+            .expect("count");
+        assert_eq!(rows.get::<_, i64>(0), 0, "{kind}");
+    }
 }
 
 /// A delete of a server while its row is being updated by other connections (the agent's
@@ -237,19 +316,18 @@ async fn a_server_delete_racing_writes_of_its_row_ends_clean() {
     let (_, pauses, deleted) = tokio::join!(writers, pauses, delete);
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
     for p in &pauses {
-        // QA finding (not introduced by D2: `pause_server` / `update_server` take the row with
-        // `query_one` on `UPDATE .. RETURNING`): a pause that passed the role check and then lost the
-        // row to the delete gets "no rows" and answers 500 `failed to pause server` where the sibling
-        // routes answer 404. Seen in 1 of 3 runs of this test; tolerated here, listed in TESTING.md.
-        let lost_the_row = p.status == StatusCode::INTERNAL_SERVER_ERROR
-            && code_of(p).as_deref() == Some("0x00FF0002")
-            && p.text().contains("failed to pause server");
+        // QA finding 5, FIXED: a pause that passed the role check and then lost the row to the
+        // delete used to get "no rows" and answer 500 `failed to pause server`; it now answers the
+        // uniform 404 `0x00FF0003` of the role gate (`update_server` is the same, see below).
         assert!(
-            matches!(p.status, StatusCode::OK | StatusCode::NOT_FOUND) || lost_the_row,
-            "a pause answers 200 or 404 (or the known 500 of a lost row): {} {}",
+            matches!(p.status, StatusCode::OK | StatusCode::NOT_FOUND),
+            "a pause answers exactly 200 or 404, never a 500: {} {}",
             p.status,
             p.text()
         );
+        if p.status == StatusCode::NOT_FOUND {
+            assert_eq!(code_of(p).as_deref(), Some("0x00FF0003"), "{}", p.text());
+        }
     }
     assert_eq!(
         scalar(
@@ -263,13 +341,82 @@ async fn a_server_delete_racing_writes_of_its_row_ends_clean() {
     assert_eq!(scalar(&built, IDLE_IN_TX).await, "0");
 }
 
-/// Adds of distinct and repeated addresses, member removals, role changes and a licence attach
-/// (the other family of advisory locks) all at once on the four places of the test pool: every
-/// request is answered (no 5xx, no timeout of a lock), no advisory lock and no open transaction
-/// outlives the storm, and each address ends as one member or one invitation.
+/// QA finding 5, FIXED, deterministic: a pause or an update whose row is deleted AFTER the role
+/// check and BEFORE its `UPDATE .. RETURNING` answers the uniform 404 `0x00FF0003` (it answered a
+/// 500 `0x00FF0002` "no rows"). The interleaving is forced: a session holds the server's row lock,
+/// the request passes the role check (a plain read) and parks on its UPDATE (the test waits until
+/// `pg_stat_activity` shows it parked), then the session deletes the server with the very
+/// statement of the delete route and commits.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_member_lock_does_not_leak_or_deadlock_with_the_other_writes() {
+async fn a_pause_or_an_update_that_loses_its_row_to_the_delete_answers_the_uniform_404() {
+    assert_clean_environment();
+    for (method, route, body) in [
+        ("PUT", PAUSE, r#"{"platformPaused":true}"#),
+        ("PUT", SERVER, r#"{"name":"renamed"}"#),
+    ] {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let holder = probe_client(&built, "vezha33-d2-qa-lost-row").await;
+        let server_id = built
+            .fixture
+            .as_ref()
+            .expect("a database app")
+            .id("server_id");
+        holder
+            .batch_execute(&format!(
+                "BEGIN; SELECT 1 FROM servers WHERE id = '{server_id}' FOR UPDATE"
+            ))
+            .await
+            .expect("hold the row");
+        let request = call(&built, Some(Who::Owner), method, route, Some(body));
+        let release = async {
+            let mut parked = false;
+            for _ in 0..400 {
+                let n = scalar(
+                    &built,
+                    "SELECT count(*)::text FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                       AND query ILIKE 'UPDATE servers SET%'",
+                )
+                .await;
+                if n.parse::<u32>().unwrap_or(0) >= 1 {
+                    parked = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            holder
+                .execute(crate::DELETE_SERVER_SQL, &[&server_id])
+                .await
+                .expect("delete the row under the lock");
+            holder.batch_execute("COMMIT").await.expect("commit");
+            parked
+        };
+        let (answer, parked) = tokio::join!(request, release);
+        assert!(parked, "{route}: the request parked on its UPDATE");
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{route}: {}",
+            answer.text()
+        );
+        assert_eq!(
+            code_of(&answer).as_deref(),
+            Some("0x00FF0003"),
+            "{route}: {}",
+            answer.text()
+        );
+    }
+}
+
+/// Adds of distinct and repeated addresses and a licence attach (which takes advisory locks of its
+/// own) all at once on the four places of the test pool: every request is answered (no 5xx, no
+/// timeout of a lock), no advisory lock and no open transaction outlives the storm, and each
+/// address ends as one member or one invitation. (The member add itself takes no lock since the QA
+/// fix, finding 4: the unique constraints decide, and this test is what shows they do.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_member_adds_and_licence_attaches_leave_no_lock_or_open_transaction() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let mut calls = Vec::new();
@@ -305,7 +452,10 @@ async fn the_member_lock_does_not_leak_or_deadlock_with_the_other_writes() {
             a.text()
         );
     }
-    let accepted = answers.iter().filter(|a| a.status == StatusCode::OK).count();
+    let accepted = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
     let conflicts = answers
         .iter()
         .filter(|a| a.status == StatusCode::CONFLICT)
@@ -320,7 +470,11 @@ async fn the_member_lock_does_not_leak_or_deadlock_with_the_other_writes() {
         .await,
         "12"
     );
-    assert_eq!(scalar(&built, ADVISORY_LOCKS).await, "0", "no lock outlives its transaction");
+    assert_eq!(
+        scalar(&built, ADVISORY_LOCKS).await,
+        "0",
+        "no lock outlives its transaction"
+    );
     assert_eq!(scalar(&built, IDLE_IN_TX).await, "0");
 }
 
@@ -340,7 +494,12 @@ async fn parallel_member_changes_keep_the_owner_out_of_the_member_table_and_answ
     for i in 0..30 {
         let (who, method, path, body): (Who, &str, &str, Option<&str>) = match i % 6 {
             0 => (Who::Owner, "PUT", &member, Some(r#"{"role":"Manager"}"#)),
-            1 => (Who::ClusterAdmin, "PUT", &member, Some(r#"{"role":"Viewer"}"#)),
+            1 => (
+                Who::ClusterAdmin,
+                "PUT",
+                &member,
+                Some(r#"{"role":"Viewer"}"#),
+            ),
             2 => (Who::Owner, "DELETE", &member, None),
             3 => (
                 Who::ClusterAdmin,
@@ -348,7 +507,12 @@ async fn parallel_member_changes_keep_the_owner_out_of_the_member_table_and_answ
                 "/api/clusters/{cluster_id}/members",
                 Some(r#"{"email":"viewer@vezha.test","role":"Viewer"}"#),
             ),
-            4 => (Who::ClusterAdmin, "PUT", &owner_member, Some(r#"{"role":"Viewer"}"#)),
+            4 => (
+                Who::ClusterAdmin,
+                "PUT",
+                &owner_member,
+                Some(r#"{"role":"Viewer"}"#),
+            ),
             _ => (Who::ClusterAdmin, "DELETE", &owner_member, None),
         };
         let built = &built;
@@ -412,7 +576,11 @@ async fn a_deleted_cluster_leaves_no_row_in_any_table_but_its_audit_trail() {
         )
         .await
         .expect("tables with a cluster_id");
-    assert!(tables.len() >= 8, "the sweep sees the schema: {}", tables.len());
+    assert!(
+        tables.len() >= 8,
+        "the sweep sees the schema: {}",
+        tables.len()
+    );
     let fixture = built.fixture.as_ref().expect("a database app");
     let cluster = fixture.id("cluster_id");
     let mut left = Vec::new();
@@ -438,8 +606,14 @@ async fn a_deleted_cluster_leaves_no_row_in_any_table_but_its_audit_trail() {
         .await
         .expect("otps")
         .get(0);
-    assert!(left.is_empty(), "rows of the deleted cluster remain: {left:?}");
-    assert_eq!(otps, 0, "the join code of the unified table went with the cluster");
+    assert!(
+        left.is_empty(),
+        "rows of the deleted cluster remain: {left:?}"
+    );
+    assert_eq!(
+        otps, 0,
+        "the join code of the unified table went with the cluster"
+    );
 }
 
 /// The mint contract on the database alone (no Store exists any more to repeat it): a new code
@@ -532,8 +706,18 @@ async fn parallel_mints_leave_one_legacy_row_holding_one_of_the_answered_codes()
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     for (route, legacy, key, subject) in [
-        (GENERATE_OTP, "cluster_join_otps", "cluster_id", "{cluster_id}"),
-        (RECONNECT_OTP, "server_reconnect_otps", "server_id", "{server_id}"),
+        (
+            GENERATE_OTP,
+            "cluster_join_otps",
+            "cluster_id",
+            "{cluster_id}",
+        ),
+        (
+            RECONNECT_OTP,
+            "server_reconnect_otps",
+            "server_id",
+            "{server_id}",
+        ),
     ] {
         let answers = futures_util::future::join_all(
             (0..8).map(|_| call(&built, Some(Who::Owner), "POST", route, None)),
@@ -549,7 +733,10 @@ async fn parallel_mints_leave_one_legacy_row_holding_one_of_the_answered_codes()
             &format!("SELECT otp FROM {legacy} WHERE {key} = '{subject}'"),
         )
         .await;
-        assert!(codes.contains(&stored), "{legacy}: the stored code was answered");
+        assert!(
+            codes.contains(&stored),
+            "{legacy}: the stored code was answered"
+        );
         assert_eq!(
             scalar(
                 &built,
@@ -581,7 +768,7 @@ async fn parallel_mints_leave_one_legacy_row_holding_one_of_the_answered_codes()
 async fn two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_small_pool() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let mut seed: u64 = 0x5EED_D2_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut seed: u64 = 0x005E_EDD2_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut next = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -609,12 +796,22 @@ async fn two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_sma
             0 => (Who::Owner, "GET", CLUSTER, None),
             1 => (Who::Owner, "GET", "/api/clusters", None),
             2 => (Who::Viewer, "GET", MEMBERS, None),
-            3 => (Who::Viewer, "GET", "/api/clusters/{cluster_id}/my-role", None),
+            3 => (
+                Who::Viewer,
+                "GET",
+                "/api/clusters/{cluster_id}/my-role",
+                None,
+            ),
             4 => (Who::Owner, "GET", SERVER, None),
             5 => (Who::Owner, "GET", SERVERS, None),
             6 => (Who::Owner, "PUT", SERVER, Some(r#"{"name":"storm-name"}"#)),
             7 => (Who::Owner, "PUT", PAUSE, Some(r#"{"platformPaused":true}"#)),
-            8 => (Who::Owner, "PUT", PAUSE, Some(r#"{"platformPaused":false}"#)),
+            8 => (
+                Who::Owner,
+                "PUT",
+                PAUSE,
+                Some(r#"{"platformPaused":false}"#),
+            ),
             9 => (Who::Owner, "POST", GENERATE_OTP, None),
             10 => (Who::Owner, "POST", RECONNECT_OTP, None),
             11 => (
@@ -654,18 +851,18 @@ async fn two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_sma
     assert_eq!(scalar(&built, ADVISORY_LOCKS).await, "0");
 }
 
-/// PINNED (QA finding, not introduced by D2: the same code ran at 5b8a415a; the S1 step (f) audit of
-/// "no pooled connection held across external I/O" missed it, and D2 re-touched these handlers):
-/// `get_server`, `update_server` and `pause_server` build their answer with `server_response_db`
-/// while still holding the business connection, and that reads the telemetry sample from Redis
-/// (`enrich_web_discovery`) when the agent hub has none. A Redis that accepts and never answers
-/// (redis 0.27.6: `ConnectionManager` has NO response timeout by default) therefore pins one pool
-/// place per request: with the four places of the test pool, four such reads exhaust it and an
-/// unrelated route (the cluster read) is not answered. A fix (give the connection back before the
-/// Redis call, or bound the call) flips the last assertion.
+/// QA finding 1, FIXED (it was pinned: `get_server`, `update_server` and `pause_server` built their
+/// answer while still holding the business connection, and that reads the telemetry sample from
+/// Redis when the agent hub has none; redis 0.27.6 `ConnectionManager` has NO response timeout, so
+/// a Redis that accepts and never answers pinned one pool place per request and four reads
+/// exhausted the four places of the test pool). Now the connection goes back BEFORE the Redis read
+/// and the read is bounded (2 s, answering as an error of the command: no sample). With a Redis
+/// that never answers a `GET`: an unrelated route (the cluster read) is answered while the server
+/// reads are parked on Redis, and every server read (get, put, pause) answers 200 without the
+/// web-discovery flags once the bound is over.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn pinned_a_redis_that_never_answers_pins_the_business_pool_through_the_server_reads() {
+async fn a_redis_that_never_answers_no_longer_pins_the_business_pool_through_the_server_reads() {
     use crate::characterization::token_spec;
     use crate::http_harness::{TestApp, TestRequest, next_client_ip};
     use crate::pg_test_harness::TestDb;
@@ -678,9 +875,13 @@ async fn pinned_a_redis_that_never_answers_pins_the_business_pool_through_the_se
     let port = listener.local_addr().unwrap().port();
     // answers the connection check (PING) once and then nothing: the client is connected and every
     // later command (the telemetry GET) waits for ever
+    // (it counts the GET commands it receives: the test's own counter, not a process-global one)
+    let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = gets.clone();
     let silent = tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = seen.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = socket.read(&mut buf).await {
@@ -693,6 +894,11 @@ async fn pinned_a_redis_that_never_answers_pins_the_business_pool_through_the_se
                         let _ = socket.write_all(b"+OK\r\n+OK\r\n").await;
                     } else if text.contains("PING") {
                         let _ = socket.write_all(b"+PONG\r\n").await;
+                    } else {
+                        seen.fetch_add(
+                            text.matches("GET").count(),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                     }
                 }
             });
@@ -712,38 +918,95 @@ async fn pinned_a_redis_that_never_answers_pins_the_business_pool_through_the_se
     let server = fixture.resolve("/api/clusters/{cluster_id}/servers/{server_id}");
     let cluster = fixture.resolve("/api/clusters/{cluster_id}");
     let app = std::sync::Arc::new(app);
-    let get = |app: std::sync::Arc<TestApp>, path: String| {
-        let token = token.clone();
-        async move {
-            app.fetch(
-                TestRequest::new("GET", &path)
+    let send =
+        |app: std::sync::Arc<TestApp>, method: &'static str, path: String, body: &'static str| {
+            let token = token.clone();
+            async move {
+                let request = TestRequest::new(method, &path)
                     .client_ip(&next_client_ip())
-                    .bearer(&token),
-            )
-            .await
-        }
-    };
-    // six reads of the server run as tasks: four take the four places and wait on Redis for ever
-    let stuck: Vec<_> = (0..6)
-        .map(|_| tokio::spawn(get(app.clone(), server.clone())))
+                    .bearer(&token);
+                let request = if body.is_empty() {
+                    request
+                } else {
+                    request.json_body(body)
+                };
+                app.fetch(request).await
+            }
+        };
+    // twelve requests on the server (get, put, pause, four each): each of them reaches the Redis
+    // read; before the fix four of them held the four places of the pool for ever
+    let started = std::time::Instant::now();
+    let parked: Vec<_> = (0..12)
+        .map(|i| {
+            let (method, path, body) = match i % 3 {
+                0 => ("GET", server.clone(), ""),
+                1 => ("PUT", server.clone(), r#"{"name":"qa-redis"}"#),
+                _ => (
+                    "PUT",
+                    format!("{server}/pause"),
+                    r#"{"platformPaused":false}"#,
+                ),
+            };
+            tokio::spawn(send(app.clone(), method, path, body))
+        })
         .collect();
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    assert!(
-        stuck.iter().all(|t| !t.is_finished()),
-        "PINNED: no read of the server is answered while Redis is silent"
-    );
-    // ... and the cluster read (no Redis in it) waits behind them
-    let other = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        get(app.clone(), cluster),
-    )
-    .await;
-    assert!(
-        other.is_err(),
-        "PINNED: the pool is exhausted by the stuck reads (flip this when the connection is released before Redis)"
-    );
-    for task in &stuck {
-        task.abort();
+    // MORE requests than the pool has places reach Redis within the Redis bound of the first one:
+    // a handler that holds its connection across the read lets only four of them (the places of
+    // the test pool) get there, and the fifth only after the 2 s bound has freed a place. The
+    // window is 1.8 s from the first GET the stub sees, under the 2 s of the bound.
+    let mut first_get: Option<std::time::Instant> = None;
+    loop {
+        let n = gets.load(std::sync::atomic::Ordering::SeqCst);
+        if n >= 1 && first_get.is_none() {
+            first_get = Some(std::time::Instant::now());
+        }
+        if n >= 5 {
+            break;
+        }
+        if let Some(t) = first_get {
+            assert!(
+                t.elapsed() < std::time::Duration::from_millis(1800),
+                "only {n} of the server requests reached Redis within 1.8 s of the first: the others wait for a pool place that the parked ones hold"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "no GET reached the stub Redis"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    // the cluster read (no Redis in it) is answered although the server requests are parked on
+    // Redis (the old code did not answer it until a place was freed by the bound)
+    let other = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        send(app.clone(), "GET", cluster, ""),
+    )
+    .await
+    .expect("the cluster read is answered while the server requests wait on Redis");
+    assert_eq!(other.status, axum::http::StatusCode::OK, "{}", other.text());
+    // every server request answers 200 once the bound of the Redis read is over, and carries no
+    // web-discovery flag (no sample is the answer of a Redis that does not answer)
+    for task in parked {
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("a server request is answered within the Redis bound")
+            .expect("the task");
+        assert_eq!(
+            answer.status,
+            axum::http::StatusCode::OK,
+            "{}",
+            answer.text()
+        );
+        let json = answer.json();
+        assert!(
+            json.get("webNativeDetected").is_none_or(|v| v.is_null()),
+            "no web-discovery flag without a sample: {json}"
+        );
+    }
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(1500),
+        "the requests did wait for the bound of the Redis read (the stub never answers a GET): {:?}",
+        started.elapsed()
+    );
     silent.abort();
 }

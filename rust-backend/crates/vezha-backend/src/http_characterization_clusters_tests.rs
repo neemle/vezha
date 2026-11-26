@@ -1908,9 +1908,23 @@ fn handler_source_until(name: &str, next: &str) -> &'static str {
 /// that is a code. A statement that is `let _ =`-ed away is the defect of VEZHA-229.
 #[test]
 fn the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_never_swallowed() {
-    for (name, next, subject) in [
-        ("generate_join_otp", "generate_reconnect_otp", "cluster_id"),
-        ("generate_reconnect_otp", "create_alert_rule", "server_id"),
+    // VEZHA-33 D2 QA-fix: the unified statement is a constant of its own (a conditional upsert,
+    // `INSERT .. SELECT .. WHERE EXISTS`); the handler names it once, inside the `if let Err(`.
+    for (name, next, subject, statement, text) in [
+        (
+            "generate_join_otp",
+            "generate_reconnect_otp",
+            "cluster_id",
+            "JOIN_OTP_UNIFIED_UPSERT_SQL",
+            crate::JOIN_OTP_UNIFIED_UPSERT_SQL,
+        ),
+        (
+            "generate_reconnect_otp",
+            "create_alert_rule",
+            "server_id",
+            "RECONNECT_OTP_UNIFIED_UPSERT_SQL",
+            crate::RECONNECT_OTP_UNIFIED_UPSERT_SQL,
+        ),
     ] {
         let source = handler_source_until(name, next);
         assert!(
@@ -1918,11 +1932,20 @@ fn the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_
             "{name} drops a result with `let _ =`"
         );
         assert_eq!(
-            source.matches("INTO otps").count(),
+            text.matches("INSERT INTO otps").count(),
+            1,
+            "{statement} writes the unified row once"
+        );
+        assert_eq!(
+            source.matches(statement).count(),
             1,
             "{name} writes the unified row once"
         );
-        let at = source.find("INTO otps").unwrap();
+        assert!(
+            !source.contains("INTO otps"),
+            "{name}: the statement lives in {statement}, not inline"
+        );
+        let at = source.find(statement).unwrap();
         let guard = source[..at]
             .rfind("if let Err(")
             .unwrap_or_else(|| panic!("{name}: the unified write is not inside an `if let Err(`"));

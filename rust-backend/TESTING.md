@@ -23270,6 +23270,61 @@ constraints without it; the lock only makes the loser wait instead of abort), so
   DEPLOY.md pool-size rule are S1 follow-ups: none is in D2's regions and none was changed here. `admin_clear_server_metrics` still holds its business connection
   only for the one lookup (it is dropped before the metrics connection is taken), so it is not an N2 site.
 
+### QA-fix batch
+
+Branch `run8-d33d2fix`, cut from `run8-d33d2-qa` b599a28c (dev D2 cb51a0c6 + the QA tests; the QA section is the one that follows this one in the file). It fixes
+the findings of `## VEZHA-33 D2 QA` that the orchestrator approved, each with a test; the QA's `pinned_*` defect tests were flipped into assertions of the FIXED
+behaviour. Docker `vezha165-live:1` (Rust 1.100.0, container copy by `git archive` plus the changed files, target `/target/r8d33d2f`, `PROTOC_INCLUDE` = the vendored
+protobuf include), Postgres `pg.lite` `max_connections=100` (`r8d33d2f-pg`; `-pg2` for the planted failures), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`.
+`ci/baselines/*`, `stack/`, `agent/`, `frontend/`, `proto/` were NOT touched; no ticket was created. `main.rs` edits are local (the server reads, the mints, `delete_server`,
+`add_cluster_member`, `read_telemetry_from_redis`, two constants) so the merge with D1 (`run8-d33d1fix`, same crate) has nothing of D1's regions to meet.
+
+| QA finding | status | what changed | test |
+|---|---|---|---|
+| 1 pool pinned across Redis (`get_server`, `update_server`, `pause_server`) | FIXED | `server_response_db` is now the database half only (row fields and licence level, with the caller's connection); the three handlers `drop(_pool_guard)` and THEN call `enrich_web_discovery` (the Redis read). `read_telemetry_from_redis` bounds its `GET` with `tokio::time::timeout` (`TELEMETRY_REDIS_TIMEOUT` = 2 s) and a timeout answers like an error of the command (`None`: no sample, the flags stay unset): the same as a Redis that is absent or errors. The bound also covers the other callers of `get_telemetry_sample` (services, containers, SSE tick; not audited for connection holds here, they were outside the converted set). A grep of the 22 converted handlers for Redis, NATS, HTTP, hub, sleep found no other hold across I/O (`delete_cluster` already drops before its NATS publish; `upgrade_agent` scopes its connection in a block that ends before the hub and NATS calls) | `vezha33_d2_qa::a_redis_that_never_answers_no_longer_pins_the_business_pool_through_the_server_reads` (was `pinned_...`): twelve get / put / pause requests against a stub Redis that never answers a `GET`; MORE than the four places of the pool must reach Redis within 1.8 s of the first GET (the stub counts its own GETs, a test-local counter), the cluster read is answered meanwhile, and every request answers 200 without web flags after the bound |
+| 3 reconnect mint overtaken by the server delete leaves an orphan `otps` row | FIXED | the unified upsert is conditional: `RECONNECT_OTP_UNIFIED_UPSERT_SQL` = `INSERT .. SELECT .. WHERE EXISTS (SELECT 1 FROM servers WHERE id = $1 FOR KEY SHARE) ON CONFLICT ..` (one statement; a failure of it is still only logged, so the VEZHA-226 / 229 pins hold); `delete_server` takes the server row FIRST (`LOCK_SERVER_ROW_SQL`, `SELECT .. FOR UPDATE`, first statement after the legacy cleanup, inside its transaction): a mint that holds the row finishes before the delete's statement reads, so its row is swept; a mint after the delete finds no row and writes nothing. No lock order is reversed (the mint takes the server row, then its `otps` row; the delete takes the server row before any `otps` row). The join mint got the same conditional upsert on `clusters` WITHOUT a lock (`JOIN_OTP_UNIFIED_UPSERT_SQL`; `delete_cluster` is one statement and a lock there could meet it in the opposite order): it closes the case "the delete finished first" only, the simultaneous join-code case keeps the old, harmless window (one unread row; documented, not claimed closed). The source pin `the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_never_swallowed` now reads the handler for the constant's name inside the `if let Err(` and the constant for `INSERT INTO otps` | `a_reconnect_mint_overtaken_by_the_server_delete_leaves_no_orphan_unified_row` (was `pinned_...`: the planted 1.5 s delay now makes the delete wait for the mint and sweep its row: 200, 204, 0 rows; the test first removes the server's unified row so the mint INSERTS (an UPDATE would be followed by the delete's statement along the update chain and hide the lock-first order)) and the new `the_unified_upsert_of_a_mint_writes_only_for_a_subject_that_exists` (both constants: an existing subject gets its row, a second mint replaces it with `attempts` 0, a missing subject gets 0 rows and no error) |
+| 4 dead-weight advisory lock in `add_cluster_member` | FIXED (removed) | the `pg_advisory_xact_lock` statement is gone, the transaction stays (lookup of the person and the insert are one transaction; the unique constraints make the second insert wait on the first and lose with the usual 409); comments and test docs that named the lock were rewritten | `parallel_adds_of_one_address_make_one_member_or_one_invitation` (8 parallel adds) is kept; `the_member_lock_does_not_leak_or_deadlock_with_the_other_writes` was renamed `parallel_member_adds_and_licence_attaches_leave_no_lock_or_open_transaction` (its assertions are unchanged: 24 adds + 4 licence attaches, one winner per address, no advisory lock or open transaction left) |
+| 5 a pause or an update that loses its row to the delete answers 500 | FIXED | `pause_server` and `update_server` read the `UPDATE .. RETURNING` with `query_opt`; no row answers the uniform 404 `0x00FF0003` "server not found" (the code of the role gate) | `a_pause_or_an_update_that_loses_its_row_to_the_delete_answers_the_uniform_404` (new, deterministic: a session holds the row lock, the request parks on its UPDATE, the session runs the delete route's statement and commits: 404 `0x00FF0003` for the pause and for the PUT) and `a_server_delete_racing_writes_of_its_row_ends_clean` (the tolerance of the 500 is gone: every pause answers exactly 200 or 404) |
+| 2 `MEMORY_USER_ROUTE` of the auth tests | DONE (for the D1 merge) | the constants of `auth_tests`, `auth_admin_sync_tests`, `auth_audience_tests` point at `/api/auth/me`, which answers from memory without a business database on this branch and after D1 (checked: all pass here). The sixth test, `auth_db_outage_tests::in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router`, no longer needs a second in-memory route: it keeps `/api/auth/me` (paused allowed) and takes `/api/clusters` as the ordinary route, which answers the pool's 503 `0x00090001` AFTER the extractor in both worlds: a refused user (blocked, deleted, paused) gets the 403 with the standing code and never reaches the 503, an active one reaches it (the intent, "refused in memory mode through the router", is kept). D1 was NOT merged here | the five and the sixth test themselves |
+| 6 the mints stay non-transactional | DOCUMENTED, unchanged | VEZHA-226 / 229 pins: a failed audit or unified write must not fail the mint | `a_failing_audit_table_never_stops_an_otp_mint_and_the_failure_is_counted_and_logged` stays green |
+
+`qa_vezha33_d2.rs`, `vezha33_d2_qa.rs` and the other touched files went through `cargo fmt --all` (the QA's files were not formatted); one literal in the QA storm test
+(`0x5EED_D2` to `0x005E_EDD2`, same value) was changed because it was the one clippy finding the QA tip carried over the baseline.
+
+**Gates on the final tree (measured).**
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | **142 in 21** (lint, file) groups against the baseline 145 in 22 (`explicit_auto_deref` main.rs 89 to 87, `single_match` main.rs 1 to 0): nothing new; the gate prints FAIL only because no slack allows the improvement: the integrator refreshes the baseline |
+| `backend-tests.sh plain` | **2351 passed**, 0 failed, 1565 ignored (2348 of the dev tip + the 3 QA plain tests; this batch adds none); the gate prints FAIL on the floor only (2355 committed) |
+| `backend-tests.sh db` (whole tier, `--test-threads 8`) | **1565 passed**, 0 failed (1552 of the dev tip + 11 QA + 2 here: the two new tests above; the flipped ones keep their count). A first whole-tier run on the tree before the last test strengthening gave the same 1565; the final-tree run is in the repeat table below. The gate prints FAIL on the floor only (1551 committed): the integrator sets plain 2351 and db 1565 on this branch alone, and re-measures after D1 |
+| the D2 groups (`http_characterization_clusters_tests::vezha33_d2`, 16 tests) | 5 repeats: see the repeat note below |
+
+@@REPEATS@@
+
+**Planted failures of my own (copy `/w2`, `main.rs` restored byte for byte after each, `cmp` identical; the named tests run).** Five plants, **5 killed**; two of them survived
+the FIRST version of their test and made it stronger (honest record):
+
+| # | planted failure | result |
+|---|---|---|
+| M1 | the three server handlers hold the pooled connection across the Redis read again (`let _ = &_pool_guard;` after the enrich in place of the `drop`) | first version of the test (10 s for the cluster read): SURVIVED (12 requests on four places finish in three waves of 2 s, under 10 s). Strengthened (more than four GETs must reach Redis within 1.8 s of the first): killed by `a_redis_that_never_answers_no_longer_pins_the_business_pool_through_the_server_reads` |
+| M2 | the Redis `GET` is not bounded (`TELEMETRY_REDIS_TIMEOUT` = 3600 s) | killed by the same test (a request is not answered within 30 s) |
+| M3 | the unified upsert of the reconnect mint is unconditional again (the `WHERE EXISTS .. FOR KEY SHARE` removed): the orphan row | killed by `a_reconnect_mint_overtaken_by_the_server_delete_leaves_no_orphan_unified_row` and `the_unified_upsert_of_a_mint_writes_only_for_a_subject_that_exists` |
+| M4 | `delete_server` does not lock the server row first (`LOCK_SERVER_ROW_SQL` call removed) | first version of the race test: SURVIVED (the fixture already holds a unified row, so the mint UPDATED it and the delete's statement followed the update chain and removed the new version). The test now removes the unified row first so the mint inserts: killed by `a_reconnect_mint_overtaken_by_the_server_delete_leaves_no_orphan_unified_row` |
+| M5 | a pause that loses its row answers a 500 again (`bad_request(0x00FF0002, "failed to pause server")` in place of the 404) | killed by `a_pause_or_an_update_that_loses_its_row_to_the_delete_answers_the_uniform_404` |
+
+(Not planted: re-adding the advisory lock, as agreed.)
+
+**Owner and integrator notes.** (1) The Redis bound is 2 s for every telemetry read; a slow but alive Redis that needs longer now shows "no sample" instead of a late answer
+(the flags are absent, the same as a Redis that errors). (2) The reconnect mint and the server delete now share a row lock for a few milliseconds; the lock order is the same
+in both; no other writer of a `servers` row that waits on an `otps` row was found by reading the converted handlers (not proved for the whole crate). (3) The join-code mint is closed only for
+"delete finished first" (finding 3 note above). (4) TESTING.md of D1 will also have a section near the end of the file: this section sits inside the D2 section on purpose, so the
+two merges do not append at the same place.
+
+**Leftovers.** Containers `r8d33d2f-work`, `r8d33d2f-pg`, `r8d33d2f-pg2` stopped and removed; `/target/r8d33d2f` and `/target/r8d33d2f-p` removed with `cargo clean`; scratchpad files
+named `r8d33d2f_*` listed in the hand-back.
+
 ## VEZHA-33 D2 QA
 
 Branch `run8-d33d2-qa`, cut from `run8-d33d2` cb51a0c6 (4 commits on main 5b8a415a; main has since moved to 4bd240a5, scripts/ops and this file only). Independent second reader: the diff `5b8a415a..cb51a0c6` was read in full (not the dev's

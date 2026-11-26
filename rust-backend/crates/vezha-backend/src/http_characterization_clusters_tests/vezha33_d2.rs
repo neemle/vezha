@@ -6,9 +6,9 @@
 //!   shows: nothing is served from a mirror that could be older);
 //! * the server delete is ONE transaction with its best-effort legacy cleanup: a failing statement
 //!   gives the legacy `enrollment_otps` rows back (handoff item 8);
-//! * adding a member or an invitation is one transaction under an advisory lock on the pair: two
-//!   requests for the same address make one member or one invitation and one 409 each (handoff
-//!   item 12).
+//! * adding a member or an invitation is one transaction (no advisory lock: the unique
+//!   constraints make the second request wait and lose, VEZHA-33 D2 QA-fix): two requests for the
+//!   same address make one member or one invitation and one 409 each (handoff item 12).
 //!
 //! The mints (handoff item 7) stay as they are: the audit row of a mint never fails it
 //! (VEZHA-214 / 226, `a_failing_audit_table_never_stops_an_otp_mint...`), so the only mandatory
@@ -87,8 +87,8 @@ async fn a_failing_server_delete_gives_the_legacy_enrollment_rows_back() {
 /// Eight requests add the same address to the same cluster at once. For an address of a user
 /// that exists there is one member row, one 200 and seven 409 `0x00020015`; for an address nobody
 /// holds there is one invitation, one `{"invited":true}` and seven 409 `0x00020016`. The pool of
-/// the test app has four places: the requests that wait for the lock hold one each, and all of
-/// them are answered.
+/// the test app has four places: the requests that wait on the unique index hold one each, and all
+/// of them are answered.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn parallel_adds_of_one_address_make_one_member_or_one_invitation() {

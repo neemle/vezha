@@ -58,9 +58,7 @@ async fn handshake(addr: std::net::SocketAddr, path: &str, token: &str) -> Strin
 async fn without_a_business_database_every_route_of_the_remote_gate_answers_the_pools_503() {
     let app = TestApp::in_memory().await;
     assert!(app.state.business_db.is_none());
-    let token = app
-        .stub
-        .mint(&TokenSpec::user("owner@gate.test").admin());
+    let token = app.stub.mint(&TokenSpec::user("owner@gate.test").admin());
     let cluster = crate::cluster_fixture::seed_memory_cluster(&app, &token, "gate").await;
     let cluster_id: Uuid = cluster.parse().unwrap();
     let server = Uuid::new_v4();
@@ -69,11 +67,7 @@ async fn without_a_business_database_every_route_of_the_remote_gate_answers_the_
         crate::cluster_fixture::in_memory_server(server, cluster_id),
     );
     let socket = SocketServer::start(app.router.clone()).await;
-    for route in [
-        "terminal",
-        "vnc",
-        "docker/containers/abc123/exec",
-    ] {
+    for route in ["terminal", "vnc", "docker/containers/abc123/exec"] {
         let path = format!("/api/clusters/{cluster}/servers/{server}/{route}");
         let answer = handshake(socket.addr(), &path, &token).await;
         assert!(
@@ -115,7 +109,10 @@ async fn without_a_business_database_the_admin_server_writes_answer_the_pools_50
         }
         let answer = app.fetch(request).await;
         assert_eq!(
-            (answer.status.as_u16(), answer.json()["code"].as_str().map(str::to_string)),
+            (
+                answer.status.as_u16(),
+                answer.json()["code"].as_str().map(str::to_string)
+            ),
             (503, Some("0x00090001".to_string())),
             "{route}: {}",
             answer.text()
@@ -142,9 +139,14 @@ fn delete_cluster_gives_the_connection_back_before_the_nats_publish() {
         .expect("the handler is in main.rs");
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").expect("the end of the handler")];
-    let dropped = body.find("drop(_pool_guard)").expect("the guard is dropped");
+    let dropped = body
+        .find("drop(_pool_guard)")
+        .expect("the guard is dropped");
     let published = body
         .find("announce_rules_changed")
         .expect("the announcement is published");
-    assert!(dropped < published, "the connection goes back before the publish");
+    assert!(
+        dropped < published,
+        "the connection goes back before the publish"
+    );
 }

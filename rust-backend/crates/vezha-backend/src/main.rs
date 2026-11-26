@@ -7081,19 +7081,15 @@ async fn add_cluster_member(
 
     let email = payload.email.trim().to_lowercase();
     // VEZHA-33 D2 (handoff item 12): the lookup of the person and the insert of the member or the
-    // invitation are one transaction, and two requests that add the same address to the same
-    // cluster take turns (an advisory lock on the pair, released by the commit or the rollback):
-    // the second one reads what the first one wrote and answers the usual conflict.
+    // invitation are one transaction. Two requests that add the same address to the same
+    // cluster need no lock of their own (VEZHA-33 D2 QA-fix: the advisory lock that was here
+    // closed nothing): the unique constraints of `cluster_members` and of
+    // `idx_cluster_invitations_cluster_email` make the second insert wait for the first
+    // transaction and then lose with the usual conflict.
     let tx = conn
         .begin()
         .await
         .map_err(|e| db_error("failed to add cluster member", e))?;
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&format!("cluster_member:{cluster_id}:{email}")],
-    )
-    .await
-    .map_err(|e| db_error("failed to add cluster member", e))?;
     let member_row = tx
         .query_opt("SELECT id FROM app_users WHERE email = $1", &[&email])
         .await
@@ -7425,8 +7421,35 @@ async fn get_server(
         return Err(ApiError::forbidden(0x00030007, "server access denied"));
     }
 
-    Ok(Json(server_response_db(client, &state, &server).await))
+    let mut resp = server_response_db(client, &server).await;
+    // VEZHA-33 D2 QA-fix: the connection goes back BEFORE the Redis read of the telemetry sample.
+    drop(_pool_guard);
+    enrich_web_discovery(&mut resp, &state, server.id).await;
+    Ok(Json(resp))
 }
+
+/// The unified `otps` row of a reconnect code (VEZHA-33 D2 QA-fix, finding 3). It is written only
+/// while the server row still exists: `otps` is polymorphic and has no foreign key, so a mint
+/// overtaken by the server delete would leave an orphan row. `FOR KEY SHARE` is the lock a foreign
+/// key takes; `delete_server` locks the server row first (`LOCK_SERVER_ROW_SQL`), so the delete
+/// either finished before this statement (nothing is written) or waits for it and then sweeps the
+/// row it wrote. One statement, so a failure of it (VEZHA-229) is still logged and never fails the
+/// mint.
+const RECONNECT_OTP_UNIFIED_UPSERT_SQL: &str = "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+     SELECT 'server_reconnect', $1::uuid, $2::text, $3::timestamptz \
+     WHERE EXISTS (SELECT 1 FROM servers WHERE id = $1::uuid FOR KEY SHARE) \
+     ON CONFLICT (otp_type, subject_id) DO UPDATE \
+     SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0";
+
+/// The unified `otps` row of a join code, written only while the cluster row exists (finding 3).
+/// No row lock: the cluster delete is one statement without a transaction, and a lock here could
+/// meet it in the opposite order (the delete holds the join row of `otps`, waits for the cluster
+/// row), so this closes the "delete finished first" case only.
+const JOIN_OTP_UNIFIED_UPSERT_SQL: &str = "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+     SELECT 'cluster_join', $1::uuid, $2::text, $3::timestamptz \
+     WHERE EXISTS (SELECT 1 FROM clusters WHERE id = $1::uuid) \
+     ON CONFLICT (otp_type, subject_id) DO UPDATE \
+     SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0";
 
 async fn generate_join_otp(
     State(state): State<Arc<AppState>>,
@@ -7492,10 +7515,7 @@ async fn generate_join_otp(
     // cluster and the database's error, never the code.
     if let Err(e) = client
         .execute(
-            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
-             VALUES ('cluster_join', $1, $2, $3) \
-             ON CONFLICT (otp_type, subject_id) DO UPDATE \
-             SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+            JOIN_OTP_UNIFIED_UPSERT_SQL,
             &[&cluster_id, &otp, &expires_at],
         )
         .await
@@ -7598,10 +7618,7 @@ async fn generate_reconnect_otp(
     // Write to unified otps table (see the join route, VEZHA-229: logged, never swallowed)
     if let Err(e) = client
         .execute(
-            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
-             VALUES ('server_reconnect', $1, $2, $3) \
-             ON CONFLICT (otp_type, subject_id) DO UPDATE \
-             SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+            RECONNECT_OTP_UNIFIED_UPSERT_SQL,
             &[&server_id, &otp, &expires_at],
         )
         .await
@@ -14100,11 +14117,11 @@ async fn update_server(
     // (VEZHA-169), so an empty alias never cleared.
     let updated = if set_alias_null {
         client
-            .query_one(sql, &[&server_id, &payload.name, &payload.ingest_mode])
+            .query_opt(sql, &[&server_id, &payload.name, &payload.ingest_mode])
             .await
     } else {
         client
-            .query_one(
+            .query_opt(
                 sql,
                 &[
                     &server_id,
@@ -14116,9 +14133,17 @@ async fn update_server(
             .await
     }
     .map_err(|e| db_error("failed to update server", e))?;
+    // VEZHA-33 D2 QA-fix (finding 5): a row deleted between the role check and the update is the
+    // same uniform not-found the role check gives, not a 500 ("no rows").
+    let Some(updated) = updated else {
+        return Err(ApiError::not_found(0x00FF0003, "server not found"));
+    };
     let server = server_from_row(&updated);
-    // VEZHA-71: the answer is the one `get_server` gives.
-    let resp = server_response_db(client, &state, &server).await;
+    // VEZHA-71: the answer is the one `get_server` gives (the connection goes back before the
+    // Redis read of the telemetry sample, VEZHA-33 D2 QA-fix).
+    let mut resp = server_response_db(client, &server).await;
+    drop(_pool_guard);
+    enrich_web_discovery(&mut resp, &state, server.id).await;
     Ok(Json(resp))
 }
 
@@ -14139,7 +14164,7 @@ async fn pause_server(
     let client: &tokio_postgres::Client = &*_pool_guard;
     require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
     let row = client
-        .query_one(
+        .query_opt(
             "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                        platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
@@ -14148,9 +14173,17 @@ async fn pause_server(
         )
         .await
         .map_err(|e| db_error("failed to pause server", e))?;
+    // VEZHA-33 D2 QA-fix (finding 5): a row deleted between the role check and the update is the
+    // same uniform not-found the role check gives, not a 500 ("no rows").
+    let Some(row) = row else {
+        return Err(ApiError::not_found(0x00FF0003, "server not found"));
+    };
     let server = server_from_row(&row);
-    // VEZHA-71: the answer is the one `get_server` gives.
-    let resp = server_response_db(client, &state, &server).await;
+    // VEZHA-71: the answer is the one `get_server` gives (the connection goes back before the
+    // Redis read of the telemetry sample, VEZHA-33 D2 QA-fix).
+    let mut resp = server_response_db(client, &server).await;
+    drop(_pool_guard);
+    enrich_web_discovery(&mut resp, &state, server.id).await;
     Ok(Json(resp))
 }
 
@@ -14170,6 +14203,10 @@ const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
        DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1 RETURNING 1 \
      ) \
      DELETE FROM servers WHERE id = $1";
+
+/// The first statement of the server delete's transaction (VEZHA-33 D2 QA-fix): takes the row lock
+/// that a reconnect mint's `FOR KEY SHARE` waits on (see `generate_reconnect_otp`).
+const LOCK_SERVER_ROW_SQL: &str = "SELECT 1 FROM servers WHERE id = $1 FOR UPDATE";
 
 /// Is the legacy `enrollment_otps` table there? Only a database created by the retired .NET
 /// migrations (`InitialCreate`) has it: this repository's schema script never creates it. The
@@ -14228,6 +14265,17 @@ async fn delete_server(
     // blocks the server's row (best effort, before the one statement, as it always was; inside
     // the transaction, so a failing statement below gives the row back: VEZHA-33 D2)
     delete_legacy_enrollment_otps(&mut tx, server_id).await;
+
+    // VEZHA-33 D2 QA-fix (finding 3): lock the server's row FIRST (the lock a reconnect mint's
+    // `FOR KEY SHARE` conflicts with). A mint that holds the row finishes before the statement
+    // below takes its snapshot, so its unified `otps` row is swept with the server; a mint that
+    // comes after finds no row and writes nothing. No lock order is reversed: the mint takes
+    // the server row, then its own `otps` row; this transaction takes the server row before any
+    // `otps` row. A missing row (a concurrent delete won) is not an error here: the statement
+    // below deletes nothing and the answer stays 204, as it always was.
+    tx.query(LOCK_SERVER_ROW_SQL, &[&server_id])
+        .await
+        .map_err(|e| db_error("failed to delete server", e))?;
 
     // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
     tx.execute(DELETE_SERVER_SQL, &[&server_id])
@@ -18245,14 +18293,15 @@ fn server_to_response(server: &Server) -> ServerResponse {
 /// `hasGui`, ...), the effective licence level (the one resolver of the agent handshake) and
 /// the web-discovery flags of the latest telemetry sample. Must be called WITHOUT the store
 /// lock held (the telemetry read takes it).
-async fn server_response_db(
-    client: &tokio_postgres::Client,
-    state: &AppState,
-    server: &Server,
-) -> ServerResponse {
+///
+/// VEZHA-33 D2 QA-fix: in TWO steps so that no pooled business connection is held across the
+/// Redis read of the telemetry sample. `server_response_db` is the database half (the row's
+/// fields and the licence level, with the caller's connection); the caller then gives its
+/// connection back (`drop`) and calls `enrich_web_discovery`, whose Redis `GET` is bounded by
+/// [`TELEMETRY_REDIS_TIMEOUT`].
+async fn server_response_db(client: &tokio_postgres::Client, server: &Server) -> ServerResponse {
     let mut resp = server_to_response(server);
     resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
-    enrich_web_discovery(&mut resp, state, server.id).await;
     resp
 }
 
@@ -18859,6 +18908,12 @@ async fn build_sse_event(
     SseEvent::default().data(json)
 }
 
+/// The longest the telemetry `GET` of [`read_telemetry_from_redis`] may take (VEZHA-33 D2
+/// QA-fix). The `ConnectionManager` of the redis crate has no response timeout of its own, so a
+/// Redis that accepts and never answers would hold the caller for ever. A timeout answers like
+/// an error of the command: no sample.
+const TELEMETRY_REDIS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn read_telemetry_from_redis(
     redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
@@ -18867,11 +18922,13 @@ async fn read_telemetry_from_redis(
     let conn = redis.as_ref()?;
     let key = format!("vezha:telemetry:{server_id}");
     let mut conn = conn.clone();
-    let bytes: Vec<u8> = redis::cmd("GET")
-        .arg(&key)
-        .query_async(&mut conn)
-        .await
-        .ok()?;
+    let bytes: Vec<u8> = tokio::time::timeout(
+        TELEMETRY_REDIS_TIMEOUT,
+        redis::cmd("GET").arg(&key).query_async(&mut conn),
+    )
+    .await
+    .ok()?
+    .ok()?;
     proto::v1::TelemetrySample::decode(&bytes[..]).ok()
 }
 
