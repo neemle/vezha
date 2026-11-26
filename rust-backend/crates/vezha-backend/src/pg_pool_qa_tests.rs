@@ -279,8 +279,8 @@ async fn storm(condemn: bool) -> [u64; 8] {
         },
     )
     .await;
-    let counts = *done.lock().unwrap();
-    counts
+    // the guard is consumed inside the closure: no temporary outlives `done`
+    done.lock().map(|counts| *counts).unwrap()
 }
 
 /// 2000 tasks, a seeded plan of acquire / release / cancel while waiting / cancel while holding /
