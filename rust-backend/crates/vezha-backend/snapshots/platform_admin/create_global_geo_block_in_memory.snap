@@ -2,13 +2,11 @@ POST /api/platform-admin/global-geo-blocks
 > auth: bearer token of a valid platform admin
 > body: {"blockType":"Ingress","code":"KP","level":"Country"}
 
-201 Created
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "blockType": "Ingress",
-  "code": "KP",
-  "createdAt": "<ts>",
-  "id": "<uuid-1>",
-  "level": "Country"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

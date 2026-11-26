@@ -3708,7 +3708,10 @@ type JoinResult = Result<grpc::JoinWithOtpResponse, tonic::Status>;
 /// own `INSERT INTO servers`, all of them after reading the still-valid code; in the one-statement
 /// redeem the first holds the claimed code and waits at the `servers` insert while the others
 /// wait for the code's row. Either way every join has passed the code check (and taken its
-/// attempt) before the lock is released: the race is forced, not hoped for.
+/// attempt) before the lock is released: the race is forced, not hoped for. Since VEZHA-33 D3 the
+/// joins of one owner take the owner's trial lock first, so the joins that come second wait for
+/// THAT (`pg_advisory_xact_lock`) behind the first one, which waits at the write; they refuse the
+/// spent code when the first one is done.
 async fn joins_held_at_the_write(
     world: &World,
     joins: Vec<(EnrollmentClient, Option<&'static str>)>,
@@ -3748,7 +3751,8 @@ async fn joins_held_at_the_write(
                 .count(
                     "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
                      AND wait_event_type = 'Lock' \
-                     AND (query LIKE 'INSERT INTO servers%' OR query LIKE 'WITH claimed AS%')",
+                     AND (query LIKE 'INSERT INTO servers%' OR query LIKE 'WITH claimed AS%' \
+                          OR query LIKE 'SELECT pg_advisory_xact_lock(%')",
                 )
                 .await;
             if waiting == total {

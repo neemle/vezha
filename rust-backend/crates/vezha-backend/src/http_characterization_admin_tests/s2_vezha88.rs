@@ -71,8 +71,8 @@ fn answer(response: &crate::http_harness::HttpResponse) -> (StatusCode, Option<S
 #[tokio::test]
 async fn in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_reaches_keycloak() {
     // VEZHA-88, the in-memory path: the guard answers from the store's mirror. A non-admin target
-    // keeps the answers it always had (the role change goes through, block and delete say
-    // "DB required"); the self-actions keep their 400s.
+    // keeps the answers it always had (the role change goes through, block and delete say the
+    // pool's 503 since VEZHA-33 D3); the self-actions keep their 400s.
     let app = TestApp::in_memory().await;
     let (root, root_id) = memory_user(&app, "root@vezha.test", true).await;
     let (_, peer) = memory_user(&app, "root2@vezha.test", true).await;
@@ -137,7 +137,7 @@ async fn in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_
     );
     // the peer is untouched in the store
     assert!(app.state.store.read().await.users[&peer].is_admin);
-    // a non-admin target: the guard lets it by (block / delete answer their own "DB required")
+    // a non-admin target: the guard lets it by (block / delete answer the pool's 503)
     let block = memory_call(
         &app,
         &root,
@@ -148,27 +148,23 @@ async fn in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_
     .await;
     assert_eq!(
         answer(&block),
-        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00080021".into())),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("0x00090001".into())),
         "{}",
         block.text()
     );
-    // (VEZHA-80) unblock and delete answer their own "DB required" in this mode, after the guards
-    for (method, path, code) in [
+    // (VEZHA-80) unblock and delete answer the pool's 503 in this mode (VEZHA-33 D3: it was their
+    // own 500 "DB required"), after the guards
+    for (method, path) in [
         (
             "POST",
             format!("/api/platform-admin/customers/{plain}/unblock"),
-            "0x00080023",
         ),
-        (
-            "DELETE",
-            format!("/api/platform-admin/customers/{plain}"),
-            "0x00080026",
-        ),
+        ("DELETE", format!("/api/platform-admin/customers/{plain}")),
     ] {
         let response = memory_call(&app, &root, method, &path, None).await;
         assert_eq!(
             answer(&response),
-            (StatusCode::INTERNAL_SERVER_ERROR, Some(code.into())),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("0x00090001".into())),
             "{method} {path}: {}",
             response.text()
         );

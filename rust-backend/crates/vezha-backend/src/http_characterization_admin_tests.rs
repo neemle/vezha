@@ -117,6 +117,7 @@ mod s2_vezha84;
 mod s2_vezha88;
 mod s2_vezha91;
 mod vezha1_sort;
+mod vezha33_d3;
 mod vezha82;
 
 const SUITE_NAME: &str = "platform_admin";
@@ -161,7 +162,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "in-memory authorisation of the platform admin routes beyond the sweeps",
-        "without a business database `require_admin` trusts the token claim only; the sweeps pin anonymous 401 and plain-user 403 for every route and a few in-memory successes, the many 'DB required' answers are listed as one group in PINNED_QUESTIONABLE",
+        "without a business database `require_admin` trusts the token claim only; the sweeps pin anonymous 401 and plain-user 403 for every route and the pool's 503 answers of the routes that need the database are listed as one group in PINNED_QUESTIONABLE",
     ),
     (
         "pool exhaustion / database errors (500 0x00FF0002)",
@@ -245,7 +246,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "matrix_memory_plain_user_every_route / block_customer_in_memory_needs_a_database / create_license_in_memory_needs_a_database / cancel_license_in_memory_needs_a_database",
-        "without a business database (a dev fallback) 'DB required' is a 500 for block / unblock / delete / licence create / pause / unpause / delete / issue and a 400 for cancel; the user and customer lists show only the caller (the one row the store holds); server and geo-block routes act on the in-memory store (unknown ids: 404 / 400) (VEZHA-95)",
+        "without a business database every platform-admin route that reads or writes business data answers the pool's 503 `0x00090001` (VEZHA-33 D3; VEZHA-95, whose 500 'DB required' of block / unblock / delete / licence create / pause / unpause / delete / issue, 400 of cancel, caller-only user and customer lists and in-memory server and geo-block routes are all unreachable now, is NOT closed by this slice); what still answers without one: the metrics routes (no metrics database: empty or 500), the role change (F1) and the checks that come before the database (validation, extractors, the admin gate)",
     ),
 ];
 
@@ -356,34 +357,6 @@ const CUSTOMER_PAGE_WINDOWS: &[(&str, u64, u64)] = &[
     ("page=4294967295&pageSize=200", 4294967295, 200),
     ("page=4294967295&pageSize=4294967295", 4294967295, 200),
 ];
-
-#[tokio::test]
-async fn the_customer_list_without_a_database_does_not_overflow_the_skip() {
-    // Without a database the page is cut with `skip((page - 1) * page_size)`: two u32s, which
-    // overflowed (a panic in a debug build, a wrapped skip in a release build) for
-    // `page=4294967295&pageSize=200`. Now the same window as the database path.
-    assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
-    let token = built.app.stub.mint(&token_spec(Who::Admin, None));
-    for (query, page, size) in CUSTOMER_PAGE_WINDOWS {
-        let request = TestRequest::new("GET", &format!("{CUSTOMERS}?{query}"))
-            .client_ip(&next_client_ip())
-            .bearer(&token);
-        let response = built.app.fetch(request).await;
-        assert_eq!(
-            response.status,
-            StatusCode::OK,
-            "{query}: {}",
-            response.text()
-        );
-        let body = response.json();
-        assert_eq!(body["page"].as_u64(), Some(*page), "{query}");
-        assert_eq!(body["pageSize"].as_u64(), Some(*size), "{query}");
-        if *page > 2 {
-            assert_eq!(body["items"], serde_json::json!([]), "{query}");
-        }
-    }
-}
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
@@ -739,7 +712,7 @@ fn cases() -> Vec<Case> {
 fn memory_cases() -> Vec<Case> {
     let admin = Who::Admin;
     vec![
-        case("list_users_in_memory_lists_the_caller_only", "GET", USERS).bearer_of(admin),
+        case("list_users_in_memory_answers_the_pools_503", "GET", USERS).bearer_of(admin),
         case("list_clusters_in_memory", "GET", CLUSTERS).bearer_of(admin),
         case(
             "list_clusters_in_memory_invalid_owner_id",
@@ -749,19 +722,19 @@ fn memory_cases() -> Vec<Case> {
         .bearer_of(admin),
         case("list_servers_in_memory", "GET", SERVERS).bearer_of(admin),
         case(
-            "list_customers_in_memory_lists_the_caller_only",
+            "list_customers_in_memory_answers_the_pools_503",
             "GET",
             CUSTOMERS,
         )
         .bearer_of(admin),
         case(
-            "customer_licenses_in_memory_are_empty",
+            "customer_licenses_in_memory_answer_the_pools_503",
             "GET",
             CUSTOMER_LICENSES,
         )
         .bearer_of(admin),
         case(
-            "server_license_assignments_in_memory_are_empty",
+            "server_license_assignments_in_memory_answer_the_pools_503",
             "GET",
             ASSIGNMENTS,
         )
@@ -7416,11 +7389,14 @@ async fn put_held_at_the_row_lock(
 }
 
 /// A blocked account: each of the four PUTs answers its real `blockedAt` (the instant the customer
-/// list shows, formatted by the same helper) and a null `deletedAt`, and the user cache entry
-/// carries the same two values, not the defaults of a row that was never asked for them.
+/// list shows, formatted by the same helper) and a null `deletedAt`. The role PUT (F1) still
+/// mirrors the row into the user cache and the entry carries the same two values, not the defaults
+/// of a row that was never asked for them; the license, pause and ip-policy PUTs write no cache
+/// entry any more (VEZHA-33 D3).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_cache_it() {
+async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_only_the_role_caches_it()
+ {
     assert_clean_environment();
     for (suffix, body, _, _) in USER_PUTS {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -7429,6 +7405,9 @@ async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_
             .await
             .expect("the fixture user is listed as blocked");
         assert!(listed.starts_with("2025-01-01T00:00:00"), "{listed}");
+        // the entry the start-up hydrated (or none): what the license, pause and ip-policy PUTs
+        // must leave exactly as it is
+        let cache_before = cached_json(&cached_user(&built, blocked).await);
 
         let answer = call(
             &built,
@@ -7448,20 +7427,28 @@ async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_
         assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
         assert_eq!(json["id"].as_str(), Some(blocked.to_string().as_str()));
 
-        let cached = cached_user(&built, blocked)
-            .await
-            .unwrap_or_else(|| panic!("{suffix}: no cache entry"));
-        assert_eq!(
-            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
-            Some(listed.as_str()),
-            "{suffix}: the cache entry carries the real blocked_at"
-        );
-        assert!(cached.deleted_at.is_none(), "{suffix}");
-        assert_eq!(
-            cached_json(&Some(cached)).unwrap(),
-            json,
-            "{suffix}: the cache entry is the row the answer was built from"
-        );
+        if suffix != "role" {
+            assert_eq!(
+                cached_json(&cached_user(&built, blocked).await),
+                cache_before,
+                "{suffix}: the route writes no cache entry (VEZHA-33 D3)"
+            );
+        } else {
+            let cached = cached_user(&built, blocked)
+                .await
+                .unwrap_or_else(|| panic!("{suffix}: no cache entry"));
+            assert_eq!(
+                cached.blocked_at.map(crate::to_rfc3339).as_deref(),
+                Some(listed.as_str()),
+                "{suffix}: the cache entry carries the real blocked_at"
+            );
+            assert!(cached.deleted_at.is_none(), "{suffix}");
+            assert_eq!(
+                cached_json(&Some(cached)).unwrap(),
+                json,
+                "{suffix}: the cache entry is the row the answer was built from"
+            );
+        }
         assert!(
             blocked_at_is_first_block(&built, blocked).await,
             "{suffix}: the write left the stored time alone"
@@ -7529,10 +7516,11 @@ async fn a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the
 }
 
 /// An active account is updated as before: the answer shows the new value with null blockedAt and
-/// deletedAt, the row has it, and the cache entry is the answer.
+/// deletedAt, the row has it, and the cache entry is the answer for the role PUT (the other three
+/// write none since VEZHA-33 D3).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_is_the_row() {
+async fn an_active_account_is_updated_by_the_four_user_puts_and_only_the_role_caches_its_row() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
@@ -7543,6 +7531,8 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_
         ("isPlatformAdmin", serde_json::json!(true)),
     ];
     for ((suffix, body, _, _), (field, value)) in USER_PUTS.into_iter().zip(expected) {
+        // the entry the start-up hydrated: the license, pause and ip-policy PUTs leave it alone
+        let cache_before = cached_json(&cached_user(&built, outsider).await);
         let answer = call(
             &built,
             Some(Who::Admin),
@@ -7556,10 +7546,16 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_
         assert_eq!(json[field], value, "{suffix}");
         assert!(json["blockedAt"].is_null(), "{suffix}: {json}");
         assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
+        // the role PUT (F1) mirrors; the other three write no cache entry (VEZHA-33 D3)
+        let expected_cache = if suffix == "role" {
+            Some(json)
+        } else {
+            cache_before
+        };
         assert_eq!(
             cached_json(&cached_user(&built, outsider).await),
-            Some(json),
-            "{suffix}: the cache entry is the answer"
+            expected_cache,
+            "{suffix}: the cache entry"
         );
     }
     let columns = user_columns(&built, outsider).await;
@@ -7571,17 +7567,20 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_
 }
 
 /// The race, without luck: each PUT's UPDATE is held at the row lock while another session BLOCKS
-/// the account and commits. The held statement must then answer, and the cache must hold, the
-/// blocked_at that session wrote (an UPDATE that returned no such column, or a cache entry made
-/// from a row read before the lock, shows no block).
+/// the account and commits. The held statement must then answer, and (the role PUT, the one that
+/// still mirrors) the cache must hold, the blocked_at that session wrote (an UPDATE that returned
+/// no such column, or a cache entry made from a row read before the lock, shows no block); the
+/// other three write no cache entry since VEZHA-33 D3.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_user_put_held_at_the_row_lock_answers_and_caches_the_block_committed_meanwhile() {
+async fn a_user_put_held_at_the_row_lock_answers_the_block_committed_meanwhile_and_the_role_caches_it()
+ {
     assert_clean_environment();
     for (suffix, body, waiting, _) in USER_PUTS {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
         let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
         assert_eq!(listed_blocked_at(&built, outsider).await, None);
+        let cache_before = cached_json(&cached_user(&built, outsider).await);
         let answer = put_held_at_the_row_lock(
             &built,
             outsider,
@@ -7603,12 +7602,20 @@ async fn a_user_put_held_at_the_row_lock_answers_and_caches_the_block_committed_
             Some(listed.as_str()),
             "{suffix}: the answer shows the block that committed first"
         );
-        let cached = cached_user(&built, outsider).await.expect("cache entry");
-        assert_eq!(
-            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
-            Some(listed.as_str()),
-            "{suffix}: the cache entry shows it too"
-        );
+        if suffix == "role" {
+            let cached = cached_user(&built, outsider).await.expect("cache entry");
+            assert_eq!(
+                cached.blocked_at.map(crate::to_rfc3339).as_deref(),
+                Some(listed.as_str()),
+                "{suffix}: the cache entry shows it too"
+            );
+        } else {
+            assert_eq!(
+                cached_json(&cached_user(&built, outsider).await),
+                cache_before,
+                "{suffix}: the cache entry is not written (VEZHA-33 D3)"
+            );
+        }
         assert!(
             blocked_at_is_first_block(&built, outsider).await,
             "{suffix}: the PUT did not move the block time"
@@ -7660,10 +7667,35 @@ async fn a_user_put_held_at_the_row_lock_does_not_touch_an_account_deleted_meanw
     }
 }
 
-/// Without a database (the dev fallback) the same rules hold for the in-memory store: a blocked
-/// user's answer shows its blockedAt, a deleted one is the route's own 404 and is left as it was.
+/// Without a database the license, pause and ip-policy PUTs answer the pool's 503 `0x00090001`
+/// (VEZHA-33 D3: their in-memory twins are gone; the in-memory half of the four-PUT rules they
+/// shared with the role PUT is pinned for the role alone below, until F1 removes that one too).
+/// The extractor's and the validation refusals still come first.
 #[tokio::test]
-async fn the_four_user_puts_without_a_database_show_blocked_at_and_skip_a_deleted_user() {
+async fn the_license_pause_and_ip_policy_puts_without_a_database_answer_the_pools_503() {
+    assert_clean_environment();
+    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let token = built.app.stub.mint(&token_spec(Who::Admin, None));
+    for (suffix, body, _, _) in USER_PUTS.into_iter().take(3) {
+        let request = TestRequest::new("PUT", &user_put_path(Uuid::new_v4(), suffix))
+            .client_ip(&next_client_ip())
+            .bearer(&token)
+            .json_body(body);
+        let answer = built.app.fetch(request).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{suffix}: {}",
+            answer.text()
+        );
+        assert_eq!(answer.json()["code"], "0x00090001", "{suffix}");
+    }
+}
+
+/// Without a database the role PUT (F1: its in-memory path is still there) shows a blocked user's
+/// blockedAt, and a deleted one is the route's own 404 and is left as it was.
+#[tokio::test]
+async fn the_role_put_without_a_database_shows_blocked_at_and_skips_a_deleted_user() {
     assert_clean_environment();
     let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
     let token = built.app.stub.mint(&token_spec(Who::Admin, None));
@@ -7697,7 +7729,7 @@ async fn the_four_user_puts_without_a_database_show_blocked_at_and_skip_a_delete
             .json_body(body);
         built.app.fetch(request)
     };
-    for (suffix, body, _, _) in USER_PUTS {
+    for (suffix, body, _, _) in USER_PUTS.into_iter().skip(3) {
         let answer = put(blocked_id, suffix, body).await;
         assert_eq!(answer.status, StatusCode::OK, "{suffix}: {}", answer.text());
         assert_eq!(
@@ -7707,14 +7739,9 @@ async fn the_four_user_puts_without_a_database_show_blocked_at_and_skip_a_delete
         );
         assert!(answer.json()["deletedAt"].is_null(), "{suffix}");
     }
-    let in_memory_code = |suffix: &str| match suffix {
-        "license" => "0x00080017",
-        "pause" => "0x00080019",
-        "ip-policy" => "0x0008001C",
-        _ => "0x0008001F",
-    };
+    let in_memory_code = |_suffix: &str| "0x0008001F";
     let before = cached_json(&cached_user(&built, deleted_id).await);
-    for (suffix, body, _, _) in USER_PUTS {
+    for (suffix, body, _, _) in USER_PUTS.into_iter().skip(3) {
         let answer = put(deleted_id, suffix, body).await;
         assert_eq!(
             answer.status,

@@ -2,12 +2,13 @@ POST /api/platform-admin/customers/{outsider_user_id}/block
 > auth: bearer token of a valid platform admin
 > keycloak admin API: answers normally (token 200, user calls 204)
 
-500 Internal Server Error
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x00080021",
-  "error": "DB required"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }
 
 keycloak admin API calls the backend made:

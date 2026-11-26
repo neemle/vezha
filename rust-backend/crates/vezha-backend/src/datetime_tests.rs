@@ -1673,10 +1673,11 @@ async fn the_customer_list_filters_read_strict_rfc3339_and_refuse_the_rest_with_
     assert_eq!(body["error"], FROM_REFUSED);
 }
 
-/// The same contract on the in-memory store (no database; the handler checks the bounds before it
-/// picks a store): a strict instant filters, an empty one does not, anything else is the 400.
+/// The same contract without a database (the handler checks the bounds before it asks for the
+/// pool, VEZHA-33 D3 removed the in-memory list): a strict instant or an empty bound passes the
+/// check and gets the pool's 503, anything else is the 400.
 #[tokio::test]
-async fn the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_in_the_in_memory_store() {
+async fn the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_before_the_pool_is_asked() {
     use super::http_harness::{TestApp, TestRequest, next_client_ip};
     use super::oidc_stub::TokenSpec;
     let app = TestApp::in_memory().await;
@@ -1695,7 +1696,13 @@ async fn the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_in_the_i
         "from=2025-01-01t03:00:00z&to=2999-01-01%2003:00:00Z",
     ] {
         let answer = app.fetch(get(query)).await;
-        assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.text());
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{query}: {}",
+            answer.text()
+        );
+        assert_eq!(answer.json()["code"], "0x00090001", "{query}");
     }
     for (query, message) in [
         ("from=yesterday", FROM_REFUSED),

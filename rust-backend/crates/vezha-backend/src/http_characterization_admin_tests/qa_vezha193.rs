@@ -1,7 +1,10 @@
 //! VEZHA-193 QA (independent): the customer list's `from` / `to` (strict RFC 3339, a 400 for the
-//! rest) tried on the values the developer's tests do not name, on BOTH stores.
+//! rest) tried on the values the developer's tests do not name. The in-memory store these tests
+//! also covered is gone (VEZHA-33 D3): an app without a business database still refuses a bad
+//! bound with the 400 (the check comes before the pool) and answers a good one with the pool's
+//! 503.
 //!
-//! * the in-memory store: the bounds are applied (not only accepted): inclusive on both ends, an
+//! * the database: the bounds are applied (not only accepted): inclusive on both ends, an
 //!   inverted window is an empty 200, every spelling the strict reader takes selects the canonical
 //!   instant, a leap second is the next second, year 0000 and 9999 are instants;
 //! * what is refused (zero-digit fraction, `+24:00`, a one-digit offset, a bare year, an unencoded
@@ -10,7 +13,7 @@
 //! * authentication and authorisation come first: a bad bound never reaches a caller who is not
 //!   the platform admin;
 //! * which bound is named when both are bad (`from` first, an empty `from` is no bound);
-//! * the DATABASE store answers every one of those values like the in-memory store (status, code,
+//! * the database refuses every one of those values like an app without one (status, code,
 //!   text), and for every value the strict reader takes, the count the API gives equals what
 //!   Postgres itself counts for `created_at >= value::timestamptz` / `<=` (Postgres as the
 //!   oracle for what the instant is).
@@ -19,7 +22,6 @@ use axum::http::StatusCode;
 
 use super::{Env, SUITE, TestDirs, assert_clean_environment, build_database_app, call, scalar};
 use crate::characterization::Who;
-use crate::datetime::test_support::utc;
 use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use crate::oidc_stub::TokenSpec;
 
@@ -133,38 +135,12 @@ fn assert_refusal(r: &HttpResponse, param: &str, what: &str) {
     assert!(r.text().len() < 200, "{what}: {}", r.text());
 }
 
-/// An in-memory app with five customers created at 01:00 .. 05:00 UTC on 2025-01-01 (emails
-/// `qa193-N@vezha.test`, found with `search=qa193`) and the platform admin's token.
-async fn memory_app_with_five_customers() -> (TestApp, String) {
+/// An app with no business database and the platform admin's token. The customer list checks its
+/// bounds BEFORE it asks for the database (VEZHA-193), so a bad bound is still the 400 here and a
+/// good one reaches the pool's 503 (VEZHA-33 D3: there is no in-memory list any more).
+async fn no_database_app() -> (TestApp, String) {
     let app = TestApp::in_memory().await;
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
-    // the first authenticated call provisions the admin's own row, the template of the five
-    let first = app
-        .fetch(
-            TestRequest::new("GET", "/api/platform-admin/customers")
-                .bearer(&admin)
-                .client_ip(&next_client_ip()),
-        )
-        .await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
-    {
-        let mut store = app.state.store.write().await;
-        let template = store
-            .users
-            .values()
-            .find(|u| u.email == "admin@vezha.test")
-            .expect("the admin's own row")
-            .clone();
-        for n in 1..=5u32 {
-            let mut u = template.clone();
-            u.id = uuid::Uuid::new_v4();
-            u.email = format!("qa193-{n}@vezha.test");
-            u.name = format!("qa193-{n}");
-            u.is_admin = false;
-            u.created_at = utc(2025, 1, 1, n, 0, 0);
-            store.users.insert(u.id, u);
-        }
-    }
     (app, admin)
 }
 
@@ -180,74 +156,129 @@ async fn list(app: &TestApp, admin: &str, query: &str) -> HttpResponse {
     .await
 }
 
-async fn total(app: &TestApp, admin: &str, query: &str) -> u64 {
-    let r = list(app, admin, query).await;
+/// The rows of the database app dated one hour apart from 2025-01-01 01:00 UTC (the even ones half
+/// a second late), so the instants of the rows themselves can be bounds; returns the app and the
+/// total of the customer list under `query` (every account, the fixture users included).
+async fn dated_database_app() -> super::Built {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    super::s2_vezha91::sql(
+        &built,
+        "UPDATE app_users u SET created_at = TIMESTAMPTZ '2025-01-01 00:00:00+00' \
+                + (r.n || ' hours')::interval \
+                + (CASE WHEN r.n % 2 = 0 THEN '500 milliseconds' ELSE '0' END)::interval \
+           FROM (SELECT id, row_number() OVER (ORDER BY email) AS n FROM app_users) r \
+          WHERE u.id = r.id",
+    )
+    .await;
+    built
+}
+
+async fn database_total(built: &super::Built, query: &str) -> u64 {
+    let r = call(
+        built,
+        Some(Who::Admin),
+        "GET",
+        &format!("/api/platform-admin/customers?pageSize=200&{query}"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{query}: {}", r.text());
     r.json()["total"].as_u64().unwrap()
 }
 
+/// The twin of the deleted in-memory test (`qa193_the_in_memory_store_applies_the_bounds_inclusively_
+/// in_every_strict_spelling`, VEZHA-33 D3): the bounds are applied, not only accepted, on the
+/// DATABASE: inclusive on both ends, every spelling the strict reader takes selects what the
+/// canonical instant selects (for both bounds), year 0000 and 9999 are instants, an inverted window
+/// is an empty list, an empty bound next to a real one is no bound. The canonical counts are
+/// Postgres' own (`created_at >= / <= '2025-01-01T03:00:00Z'`).
 #[tokio::test]
-async fn qa193_the_in_memory_store_applies_the_bounds_inclusively_in_every_strict_spelling() {
-    let (app, admin) = memory_app_with_five_customers().await;
-    assert_eq!(total(&app, &admin, "").await, 5);
-    // the boundary instant belongs to the window on both ends (>= and <=, as the SQL)
-    assert_eq!(total(&app, &admin, "from=2025-01-01T03:00:00Z").await, 3);
-    assert_eq!(total(&app, &admin, "to=2025-01-01T03:00:00Z").await, 3);
-    assert_eq!(total(&app, &admin, "from=2025-01-01T03:00:01Z").await, 2);
-    assert_eq!(total(&app, &admin, "to=2025-01-01T02:59:59Z").await, 2);
-    assert_eq!(
-        total(
-            &app,
-            &admin,
-            "from=2025-01-01T02:00:00Z&to=2025-01-01T04:00:00Z"
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa193_the_database_applies_the_bounds_inclusively_in_every_strict_spelling() {
+    let built = dated_database_app().await;
+    let everyone = database_total(&built, "").await;
+    let canonical_from = database_total(&built, "from=2025-01-01T03:00:00Z").await;
+    let canonical_to = database_total(&built, "to=2025-01-01T03:00:00Z").await;
+    for (op, got) in [(">=", canonical_from), ("<=", canonical_to)] {
+        let oracle: u64 = scalar(
+            &built,
+            &format!(
+                "SELECT COUNT(*)::text FROM app_users WHERE deleted_at IS NULL \
+                 AND created_at {op} TIMESTAMPTZ '2025-01-01 03:00:00+00'"
+            ),
         )
-        .await,
-        3
+        .await
+        .parse()
+        .unwrap();
+        assert_eq!(got, oracle, "the canonical {op} count is Postgres' own");
+    }
+    // the boundary instant belongs to the window on both ends (>= and <=): the rows exactly on it
+    // (the world's 03:00:00 row, when that account is not deleted) are in both counts, so the two
+    // counts overlap by exactly their number
+    let on_the_boundary: u64 = scalar(
+        &built,
+        "SELECT COUNT(*)::text FROM app_users WHERE deleted_at IS NULL \
+         AND created_at = TIMESTAMPTZ '2025-01-01 03:00:00+00'",
+    )
+    .await
+    .parse()
+    .unwrap();
+    assert_eq!(canonical_from + canonical_to, everyone + on_the_boundary);
+    // a second either side moves exactly the rows on the boundary
+    assert_eq!(
+        database_total(&built, "from=2025-01-01T03:00:01Z").await,
+        canonical_from - on_the_boundary
+    );
+    assert_eq!(
+        database_total(&built, "to=2025-01-01T02:59:59Z").await,
+        canonical_to - on_the_boundary
     );
     // every spelling of 03:00:00Z selects exactly what the canonical one selects, for both bounds
     for spelling in CANONICAL_SPELLINGS {
         let v = enc(spelling);
         assert_eq!(
-            total(&app, &admin, &format!("from={v}")).await,
-            3,
+            database_total(&built, &format!("from={v}")).await,
+            canonical_from,
             "from={spelling}"
         );
         assert_eq!(
-            total(&app, &admin, &format!("to={v}")).await,
-            3,
+            database_total(&built, &format!("to={v}")).await,
+            canonical_to,
             "to={spelling}"
         );
     }
     // year 0000 and 9999 are instants, not errors
-    assert_eq!(total(&app, &admin, "from=0000-01-01T00:00:00Z").await, 5);
-    assert_eq!(total(&app, &admin, "to=9999-12-31T23:59:59Z").await, 5);
-    assert_eq!(total(&app, &admin, "from=9999-12-31T23:59:59Z").await, 0);
-    assert_eq!(total(&app, &admin, "to=0000-01-01T00:00:00Z").await, 0);
-    // an inverted window is an empty list, not a refusal (nothing in the contract makes it an error)
     assert_eq!(
-        total(
-            &app,
-            &admin,
-            "from=2025-01-01T05:00:00Z&to=2025-01-01T01:00:00Z"
-        )
-        .await,
+        database_total(&built, "from=0000-01-01T00:00:00Z").await,
+        everyone
+    );
+    assert_eq!(
+        database_total(&built, "to=9999-12-31T23:59:59Z").await,
+        everyone
+    );
+    assert_eq!(database_total(&built, "from=9999-12-31T23:59:59Z").await, 0);
+    assert_eq!(database_total(&built, "to=0000-01-01T00:00:00Z").await, 0);
+    // an inverted window is an empty list, not a refusal
+    assert_eq!(
+        database_total(&built, "from=2025-01-01T05:00:00Z&to=2025-01-01T01:00:00Z").await,
         0
     );
     // empty bounds next to real ones are no bound
     assert_eq!(
-        total(&app, &admin, "from=&to=2025-01-01T03:00:00Z").await,
-        3
+        database_total(&built, "from=&to=2025-01-01T03:00:00Z").await,
+        canonical_to
     );
     assert_eq!(
-        total(&app, &admin, "from=2025-01-01T03:00:00Z&to=").await,
-        3
+        database_total(&built, "from=2025-01-01T03:00:00Z&to=").await,
+        canonical_from
     );
 }
 
 #[tokio::test]
-async fn qa193_the_in_memory_store_refuses_every_value_the_strict_reader_refuses_with_the_fixed_text()
+async fn qa193_without_a_database_every_value_the_strict_reader_refuses_is_refused_with_the_fixed_text()
  {
-    let (app, admin) = memory_app_with_five_customers().await;
+    let (app, admin) = no_database_app().await;
     for param in ["from", "to"] {
         for value in REFUSED {
             let r = list(&app, &admin, &format!("{param}={}", enc(value))).await;
@@ -276,7 +307,7 @@ async fn qa193_the_in_memory_store_refuses_every_value_the_strict_reader_refuses
 
 #[tokio::test]
 async fn qa193_both_bounds_bad_names_from_and_an_empty_from_is_no_bound() {
-    let (app, admin) = memory_app_with_five_customers().await;
+    let (app, admin) = no_database_app().await;
     assert_refusal(&list(&app, &admin, "from=a&to=b").await, "from", "both bad");
     assert_refusal(
         &list(&app, &admin, "to=b&from=a").await,
@@ -302,7 +333,7 @@ async fn qa193_both_bounds_bad_names_from_and_an_empty_from_is_no_bound() {
 
 #[tokio::test]
 async fn qa193_a_bad_bound_is_answered_after_authentication_and_authorisation() {
-    let (app, _admin) = memory_app_with_five_customers().await;
+    let (app, _admin) = no_database_app().await;
     let unauthenticated = app
         .fetch(
             TestRequest::new("GET", "/api/platform-admin/customers?from=yesterday")
@@ -368,7 +399,7 @@ const POSTGRES_READS: &[&str] = &[
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa193_the_database_store_answers_every_bound_like_the_memory_store_and_postgres_agrees_on_the_instant()
+async fn qa193_the_database_answers_every_bound_like_the_checked_first_refusal_and_postgres_agrees_on_the_instant()
  {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -381,7 +412,7 @@ async fn qa193_the_database_store_answers_every_bound_like_the_memory_store_and_
           WHERE u.id = r.id",
     )
     .await;
-    let (mem, mem_admin) = memory_app_with_five_customers().await;
+    let (mem, mem_admin) = no_database_app().await;
     let db_list = |query: String| {
         let built = &built;
         async move {
@@ -401,7 +432,7 @@ async fn qa193_the_database_store_answers_every_bound_like_the_memory_store_and_
         r.json()["total"].as_u64().unwrap()
     };
     assert!(everyone >= 5, "{everyone}");
-    // 1. refused values: the same answer from both stores, the fixed text, JSON
+    // 1. refused values: the same answer with and without a database, the fixed text, JSON
     for param in ["from", "to"] {
         let mut queries: Vec<(String, String)> = REFUSED
             .iter()
@@ -416,11 +447,15 @@ async fn qa193_the_database_store_answers_every_bound_like_the_memory_store_and_
             let db = db_list(query.clone()).await;
             assert_refusal(&db, param, &format!("database store, {what}"));
             let m = list(&mem, &mem_admin, &query).await;
-            assert_refusal(&m, param, &format!("memory store, {what}"));
-            assert_eq!(db.text(), m.text(), "{what}: the two stores answer alike");
+            assert_refusal(&m, param, &format!("no database, {what}"));
+            assert_eq!(
+                db.text(),
+                m.text(),
+                "{what}: with and without a database alike"
+            );
         }
     }
-    // 2. accepted values: 200 on both stores, and the API's total is Postgres' own count
+    // 2. accepted values: 200 on the database (503 without one), and the API total is Postgres own count
     // offsets beyond +-15:59 are RFC 3339 and read by the strict reader, but Postgres refuses them as text
     // ("time zone displacement out of range"): the API applies them as instants, Postgres is asked for the same instant
     let beyond_postgres = [
@@ -451,11 +486,17 @@ async fn qa193_the_database_store_answers_every_bound_like_the_memory_store_and_
                 oracle,
                 "{param}={value}: the API and Postgres count the same rows"
             );
+            // the same value without a database passes the bound check and reaches the pool: 503
             let m = list(&mem, &mem_admin, &format!("{param}={encoded}")).await;
-            assert_eq!(m.status, StatusCode::OK, "memory store, {param}={value}");
+            assert_eq!(
+                m.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no database, {param}={value}: {}",
+                m.text()
+            );
         }
     }
-    // 3. year 0000 is not a Postgres literal but is an instant here: 200 on both stores, every row after it
+    // 3. year 0000 is not a Postgres literal but is an instant here: 200, every row after it
     for param in ["from", "to"] {
         let r = db_list(format!("{param}=0000-01-01T00:00:00Z")).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());

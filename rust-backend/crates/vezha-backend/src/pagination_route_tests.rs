@@ -117,32 +117,3 @@ async fn the_page_parameters_the_extractor_refuses_never_reach_the_window() {
         );
     }
 }
-
-#[tokio::test]
-async fn the_customer_list_without_a_database_cuts_pages_that_wrapped_before() {
-    // In a release build `(page - 1) * page_size` on two u32s wrapped: `page=536870913&pageSize=200`
-    // is 2^29 * 200 = 25 * 2^32, which is 0, so the base answered the FIRST page for a page far
-    // past the end (observed on the release binary of 0e64e03). The users here are the plain
-    // user and the platform admin that signed in.
-    let (built, user_token, _cluster) = app_with_a_cluster().await;
-    let admin_token = built.app.stub.mint(&token_spec(Who::Admin, None));
-    // both users exist in the store once they have made a request
-    let signed_in = get(&built, &admin_token, "/api/auth/me").await;
-    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.text());
-    let all = get(&built, &admin_token, CUSTOMERS).await.json();
-    let total = all["total"].as_u64().expect("a total");
-    assert!(total >= 2, "{all}");
-    for query in [
-        "page=536870913&pageSize=200",
-        "page=2147483649&pageSize=2",
-        "page=1073741825&pageSize=4",
-        "page=4294967295&pageSize=200",
-    ] {
-        let body = get(&built, &admin_token, &format!("{CUSTOMERS}?{query}"))
-            .await
-            .json();
-        assert_eq!(body["items"], serde_json::json!([]), "{query}");
-        assert_eq!(body["total"].as_u64(), Some(total), "{query}");
-    }
-    let _ = user_token;
-}

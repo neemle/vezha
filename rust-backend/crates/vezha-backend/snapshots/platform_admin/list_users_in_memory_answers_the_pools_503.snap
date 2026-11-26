@@ -1,0 +1,11 @@
+GET /api/platform-admin/users
+> auth: bearer token of a valid platform admin
+
+503 Service Unavailable
+content-type: application/json
+retry-after: 5
+
+{
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
+}

@@ -21,8 +21,10 @@ use axum::http::StatusCode;
 use std::time::Duration as StdDuration;
 use uuid::Uuid;
 
-/// A platform-admin-only route (`require_admin`).
-const ADMIN_ROUTE: &str = "/api/platform-admin/users";
+/// A platform-admin-only route (`require_admin`) that answers 200 without a business database (it
+/// has no database part: the metrics database is absent too), since the list routes answer the
+/// pool's 503 there from VEZHA-33 D3.
+const ADMIN_ROUTE: &str = "/api/platform-admin/servers/disk-usage";
 /// A route any authenticated user may call (`require_user`).
 const USER_ROUTE: &str = "/api/clusters";
 /// An authenticated route that answers from memory without a business database (the in-memory
@@ -580,13 +582,8 @@ async fn app_admin_token_reaches_the_admin_route() {
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let emails: Vec<&str> = body
-        .as_array()
-        .expect("a JSON array")
-        .iter()
-        .filter_map(|u| u["email"].as_str())
-        .collect();
-    assert_eq!(emails, vec!["root@vezha.test"]);
+    // the route has no metrics database either: an empty list, past the admin gate
+    assert_eq!(body, serde_json::json!([]));
 
     let (status, me) = app.request("GET", "/api/auth/me", Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
@@ -770,7 +767,9 @@ async fn db_platform_admin_reaches_the_admin_route() {
     let (app, fx) = seeded_app().await;
     assert!(app.state.business_db.is_some(), "database-backed mode");
     let token = app.stub.mint(&fx.platform_admin.token_spec().admin());
-    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    let (status, body) = app
+        .request("GET", "/api/platform-admin/users", Some(&token))
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let mut emails: Vec<String> = body
         .as_array()

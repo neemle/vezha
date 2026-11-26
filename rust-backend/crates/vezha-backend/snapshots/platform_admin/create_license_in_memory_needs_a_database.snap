@@ -2,10 +2,11 @@ POST /api/platform-admin/licenses
 > auth: bearer token of a valid platform admin
 > body: {"customerId":"{owner_user_id}","durationMonths":1200,"level":"Level360","startDate":"<date>"}
 
-500 Internal Server Error
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x0008002B",
-  "error": "DB required"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

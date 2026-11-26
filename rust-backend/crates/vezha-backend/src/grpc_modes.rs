@@ -4451,7 +4451,7 @@ impl EnrollmentGrpcService {
             return Err(fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP"));
         }
 
-        let db = self.state.db().await?;
+        let mut db = self.state.db().await?;
         let (cluster_name, owner_id) = fetch_cluster_info(&db, cluster_id).await?;
         // The client's text is bounded and cleaned only now, once the code is accepted, and never
         // logged (VEZHA-169): a hostname with nothing left takes the default name.
@@ -4471,7 +4471,7 @@ impl EnrollmentGrpcService {
         // and spaces are accepted by the check and would never match the stored raw code).
         let otp = crate::enrolment_code::normalize(&payload.otp);
         let redeemed = redeem_join_otp(
-            &db,
+            &mut db,
             JoinRedeem {
                 cluster_id,
                 otp: &otp,
@@ -7353,29 +7353,90 @@ fn redeem_join_otp_sql(full_columns: bool) -> String {
 /// server may have committed it before the answer was lost): like every step after the code
 /// check it is NOT run again (VEZHA-231), the caller gets the failure and the agent's own retry
 /// finds either the server's code spent or still stored.
-async fn redeem_join_otp(client: &Client, join: JoinRedeem<'_>) -> Result<bool, Status> {
+///
+/// VEZHA-33 D3 (the S1 licence protocol, QA N9): the statement runs in a transaction that first takes
+/// the OWNER's trial lock ([`JOIN_TRIAL_LOCK_SQL`]), so two joins of one owner on two pooled
+/// connections (or two replicas) take the statement's snapshot one after the other: the second one's
+/// `NOT EXISTS` sees the first one's trial and mints none, whether or not the partial unique index
+/// `idx_licenses_one_trial_per_customer` exists (its start-up build can fail and only warns). The
+/// statement itself, its cluster-first row lock order and its answers are unchanged; the lock is
+/// taken before any row lock of it and nothing else takes it, so no cycle can form.
+async fn redeem_join_otp(db: &mut crate::PgConn, join: JoinRedeem<'_>) -> Result<bool, Status> {
     let license_id = Uuid::new_v4();
     let assignment_id = Uuid::new_v4();
-    let full = client
-        .query_opt(
-            redeem_join_otp_sql(true).as_str(),
-            &[
-                &join.cluster_id,
-                &join.otp,
-                &join.now,
-                &join.server_id,
-                &join.hostname,
-                &join.owner_id,
-                &license_id,
-                &assignment_id,
-                &join.os,
-            ],
-        )
-        .await;
-    let row = match full {
+    let mut tx = db.begin().await.map_err(db_status)?;
+    let outcome = redeem_join_in(&mut tx, &join, license_id, assignment_id).await;
+    let row = match outcome {
         Ok(row) => row,
-        Err(err) if is_undefined_column(&err) => client
+        Err(err) => {
+            // nothing of the statement is kept; a connection that is gone fails this too
+            let _ = tx.rollback().await;
+            return Err(db_status(err));
+        }
+    };
+    tx.commit().await.map_err(db_status)?;
+    if let Some(row) = &row {
+        // the licence id comes back only when this join minted the owner's one trial
+        if row.get::<_, Option<Uuid>>("license_id").is_some() {
+            info!(server_id = %join.server_id, %license_id, "issued 30-day trial license");
+        } else {
+            info!(server_id = %join.server_id, "joined without a trial license (the owner's trial was minted before)");
+        }
+    }
+    Ok(row.is_some())
+}
+
+/// The owner's trial lock (VEZHA-33 D3), transaction-scoped like the licence locks of `main.rs`
+/// (`pg_advisory_xact_lock`: released by the commit or the rollback, never by a connection that goes
+/// back to the pool); `$1` the owner (the customer of the trial). Its own family of names
+/// (`vezha:license-trial:`), apart from the server's and the licence's.
+const JOIN_TRIAL_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
+     hashtextextended('vezha:license-trial:' || $1::uuid::text, 0))";
+
+/// The steps of [`redeem_join_otp`] inside its transaction: the owner's lock, then the statement
+/// (the one with the columns the schema script adds; on a database from before them, the one without
+/// them, after the savepoint of the first one was rolled back: an error aborts a transaction).
+async fn redeem_join_in(
+    tx: &mut crate::pg_pool::Tx<'_>,
+    join: &JoinRedeem<'_>,
+    license_id: Uuid,
+    assignment_id: Uuid,
+) -> Result<Option<tokio_postgres::Row>, tokio_postgres::Error> {
+    tx.execute(JOIN_TRIAL_LOCK_SQL, &[&join.owner_id]).await?;
+    let attempt = {
+        let savepoint = tx.savepoint("vezha_join_full").await?;
+        let attempt = savepoint
             .query_opt(
+                redeem_join_otp_sql(true).as_str(),
+                &[
+                    &join.cluster_id,
+                    &join.otp,
+                    &join.now,
+                    &join.server_id,
+                    &join.hostname,
+                    &join.owner_id,
+                    &license_id,
+                    &assignment_id,
+                    &join.os,
+                ],
+            )
+            .await;
+        match attempt {
+            Ok(row) => {
+                savepoint.commit().await?;
+                Ok(row)
+            }
+            Err(err) => {
+                // the server may have aborted the connection with it: the first error is the one
+                let _ = savepoint.rollback().await;
+                Err(err)
+            }
+        }
+    };
+    match attempt {
+        Ok(row) => Ok(row),
+        Err(err) if is_undefined_column(&err) => {
+            tx.query_opt(
                 redeem_join_otp_sql(false).as_str(),
                 &[
                     &join.cluster_id,
@@ -7389,18 +7450,9 @@ async fn redeem_join_otp(client: &Client, join: JoinRedeem<'_>) -> Result<bool, 
                 ],
             )
             .await
-            .map_err(db_status)?,
-        Err(err) => return Err(db_status(err)),
-    };
-    if let Some(row) = &row {
-        // the licence id comes back only when this join minted the owner's one trial
-        if row.get::<_, Option<Uuid>>("license_id").is_some() {
-            info!(server_id = %join.server_id, %license_id, "issued 30-day trial license");
-        } else {
-            info!(server_id = %join.server_id, "joined without a trial license (the owner's trial was minted before)");
         }
+        Err(err) => Err(err),
     }
-    Ok(row.is_some())
 }
 
 /// The reconnect redemption (VEZHA-167): ONE statement that spends the stored code of the

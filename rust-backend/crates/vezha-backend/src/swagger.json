@@ -946,7 +946,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssignLicenseRequest"}}}},
         "responses": {
           "201": {"description": "Assignment created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerLicenseAssignmentResponse"}}}},
-          "400": {"description": "0x00FF0006 invalid server id or licence id (not a uuid); 0x00080037 license assignments require a database; a body that is not valid JSON is refused by the body parser without a code", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "400": {"description": "0x00FF0006 invalid server id or licence id (not a uuid); a body that is not valid JSON is refused by the body parser without a code", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "401": {"description": "Missing or invalid bearer token", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "403": {"description": "The caller's role in the cluster is too low or the caller is not a member: 0x00FF0005 a member below Admin (Manager, Viewer); 0x00FF0004 no access to the cluster's server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "0x00080039 licence not found: the licence does not exist, or (for an owner or an Admin) it belongs to another customer than the cluster's owner, the same answer for both, and nothing is changed; 0x00FF0003 server not found, or not in the cluster of the path", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},

@@ -4,9 +4,9 @@
 //! The two query values are never spliced into SQL. [`AdminServerSort::parse`] turns them into a
 //! pair of enums (anything else is the 400 `codes::ERR_ADMIN_SERVER_SORT_INVALID`, whose text
 //! names the parameter and never echoes the value), and [`AdminServerSort::order_by_sql`] maps
-//! the pair to one of six fixed `ORDER BY` clauses. The in-memory store sorts with
-//! [`AdminServerSort::compare`], which is the same order: the same primary key, then the same
-//! tie breakers.
+//! the pair to one of six fixed `ORDER BY` clauses. The tests check them against
+//! [`AdminServerSort::compare`] (test-only since VEZHA-33 D3 removed the in-memory store that
+//! sorted with it), which is the same order: the same primary key, then the same tie breakers.
 //!
 //! * `customer` is the owner of the server's cluster, by e-mail (the only name of a customer the
 //!   row carries, `ownerEmail`); `cluster` is the cluster's name; `name` is the name the table
@@ -18,12 +18,15 @@
 //!   data and the same sort give the same list, which a table that re-sorts on a click needs.
 //!   With neither parameter the order is `name` ascending (for a server with no alias that is
 //!   the order the route always had; the id only breaks ties of equal names).
-//! * Text compares as the database compares it (`ORDER BY` of the column); the in-memory store
-//!   compares bytes, as it always did for the name.
+//! * Text compares as the database compares it (`ORDER BY` of the column); the test comparator
+//!   compares bytes.
 
+#[cfg(test)]
 use std::cmp::Ordering;
 
-use crate::{AdminServerRow, ApiError, codes};
+#[cfg(test)]
+use crate::AdminServerRow;
+use crate::{ApiError, codes};
 
 /// What the list is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,7 +108,9 @@ impl AdminServerSort {
         }
     }
 
-    /// The same order for the in-memory store.
+    /// The same order as a comparator. The in-memory store that used it is gone (VEZHA-33 D3); the
+    /// tests keep it as the reference the six `ORDER BY` clauses are checked against.
+    #[cfg(test)]
     pub(crate) fn compare(self, a: &AdminServerRow, b: &AdminServerRow) -> Ordering {
         let primary = match self.key {
             SortKey::Name => display_name(a).cmp(display_name(b)),
@@ -131,6 +136,7 @@ impl AdminServerSort {
 
 /// The name the table shows in its first column, `alias ?? name` (VEZHA-1 TL review F9): what
 /// `sort=name` orders by, `COALESCE(s.alias, s.name)` in the SQL.
+#[cfg(test)]
 fn display_name(row: &AdminServerRow) -> &str {
     row.alias.as_deref().unwrap_or(&row.name)
 }

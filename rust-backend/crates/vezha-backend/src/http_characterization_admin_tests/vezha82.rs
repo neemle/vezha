@@ -1127,10 +1127,20 @@ fn swagger_documents_the_routed_license_assignments_path_and_its_answers() {
             .to_string()
     };
     // the codes the handler itself answers with, each under its status
-    for (status, code) in [("400", "0x00080037"), ("404", "0x00080039")] {
+    for (status, code) in [("404", "0x00080039")] {
         assert!(body.contains(code), "the handler answers {code}");
         assert!(describe(status).contains(code), "{status} documents {code}");
     }
+    // VEZHA-33 D3: the 400 "license assignments require a database" (0x00080037) is gone: without
+    // a business database the route answers the pool's 503 like every converted route
+    assert!(
+        !body.contains("0x00080037"),
+        "the handler no longer answers 0x00080037"
+    );
+    assert!(
+        !describe("400").contains("0x00080037"),
+        "the 400 no longer documents 0x00080037"
+    );
     // the role gate and the uuid parse (helpers): 403 for a member below Admin or a non-member,
     // 404 for an unknown server, 400 for a malformed id
     for (status, code) in [
