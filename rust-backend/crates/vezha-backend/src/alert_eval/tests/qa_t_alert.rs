@@ -506,6 +506,131 @@ async fn qa_the_cooldown_keys_of_a_rule_and_a_group_do_not_block_each_other() {
 /// is NOT a skip of the firing: the evaluator goes on without the lock and opens the incident (a
 /// duplicate is possible, a missed alert never), and says nothing about it (`lock_cooldown` has no
 /// log line). This pins the outcome so a change of it is a decision.
+/// The order of a lost race, forced and not timed: the evaluator has passed its first cooldown
+/// check and sits in its transaction waiting for the lock of the key (a session holds it); while it
+/// waits, another replica's incident of the same key is committed; when the lock is let go the check
+/// UNDER the lock sees that incident, the evaluator opens nothing, announces nothing, and its
+/// connection goes back to the pool clean (rolled back, not closed: the same backend serves the next
+/// caller).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_check_under_the_lock_decides_when_another_replica_committed_first() {
+    let w = world().await;
+    w.channels().await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), Some(95), 300, None)
+        .await;
+    let (web, cluster) = (w.id("server_id"), w.id("cluster_id"));
+    let name = cooldown_lock_name(
+        cluster,
+        web,
+        &CooldownKey::Rule {
+            rule_id: rule.id,
+            dim_hash: "default",
+        },
+    );
+    let holder = connect_postgres(w._db.url(), "qa-holder").await.unwrap();
+    let held: bool = holder
+        .query_one(
+            "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+            &[&name],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(held);
+    let biz = pool_of(w._db.url(), "qa-t-alert-biz", 1).await;
+    let pid_before: i32 = {
+        let conn = biz.get().await.unwrap();
+        conn.query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let task = {
+        let (biz, met, nats, rule) = (
+            biz.clone(),
+            w.met_pool.clone(),
+            w.client.clone(),
+            rule.clone(),
+        );
+        tokio::spawn(async move {
+            fire_incident(
+                &biz,
+                &met,
+                &nats,
+                &rule,
+                web,
+                cluster,
+                Severity::Warn,
+                90.0,
+                "default",
+            )
+            .await;
+        })
+    };
+    // in the transaction, in the try-lock loop: its statements name the lock function
+    crate::alert_pipeline::wait_for(
+        "the evaluator to wait for the lock inside its transaction",
+        || async {
+            w.count(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+             AND pid <> pg_backend_pid() AND query LIKE '%pg_try_advisory_xact_lock%'",
+            )
+            .await
+                == 1
+        },
+    )
+    .await;
+    assert!(!task.is_finished());
+    // the other replica wins: its incident of the same key is committed
+    w.biz
+        .execute(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, \
+                started_at, metadata_json) \
+             VALUES (gen_random_uuid(), $1, $2, 'the other replica', 'MetricAlert', 'Warning', \
+                false, NOW(), $3)",
+            &[
+                &cluster,
+                &web,
+                &format!(r#"{{"rule_id":"{}","dim_hash":"default"}}"#, rule.id),
+            ],
+        )
+        .await
+        .unwrap();
+    holder
+        .query_one(
+            "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+            &[&name],
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the evaluator ends once the lock is let go")
+        .unwrap();
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        1,
+        "the check under the lock saw the other replica's incident"
+    );
+    assert_eq!(w.count("SELECT count(*) FROM incident_events").await, 0);
+    assert_eq!(started_count(&w).await, 0);
+    assert_eq!(w.published("vezha.notification.request").await.len(), 0);
+    let conn = biz.get().await.unwrap();
+    let pid_after: i32 = conn
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        pid_after, pid_before,
+        "a lost race rolls back and gives the connection back; it does not close it"
+    );
+    drop(conn);
+    assert!(settled(&w).await);
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a_lock_not_had_in_five_seconds_still_opens_the_incident() {
