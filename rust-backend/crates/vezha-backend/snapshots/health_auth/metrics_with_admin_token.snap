@@ -23,5 +23,19 @@ vezha_db_up 1
 # TYPE vezha_telemetry_ingest_mode_dropped counter
 # HELP vezha_terminal_audit_unknown_mode_rows Terminal command rows recorded as typed while the echo mode of the session was unknown (echo-aware policy).
 # TYPE vezha_terminal_audit_unknown_mode_rows counter
+# HELP vezha_metrics_storage_up 1 when the last read of the metrics database's storage views worked, 0 when it failed or timed out (absent: no metrics database).
+# TYPE vezha_metrics_storage_up gauge
+# HELP vezha_metrics_database_bytes Size of the metrics database (pg_database_size).
+# TYPE vezha_metrics_database_bytes gauge
+# HELP vezha_metrics_job_last_success_age_seconds Seconds since a TimescaleDB background job of the metrics database last finished successfully (absent without TimescaleDB or for a job that never did).
+# TYPE vezha_metrics_job_last_success_age_seconds gauge
+# HELP vezha_metrics_job_overdue_seconds Seconds a scheduled TimescaleDB background job is past its next start, 0 when it is not late (absent without TimescaleDB).
+# TYPE vezha_metrics_job_overdue_seconds gauge
+# HELP vezha_metrics_uncompressed_chunks_overdue Chunks of metric_samples still uncompressed more than 2 days after their range ended (absent without TimescaleDB).
+# TYPE vezha_metrics_uncompressed_chunks_overdue gauge
+# HELP vezha_metrics_uncompressed_overdue_bytes Total size of the chunks counted by vezha_metrics_uncompressed_chunks_overdue (absent without TimescaleDB).
+# TYPE vezha_metrics_uncompressed_overdue_bytes gauge
+# HELP vezha_metrics_hypertable_bytes Total size of the metric_samples hypertable and of the hypertable of its continuous aggregate, by name (absent without TimescaleDB).
+# TYPE vezha_metrics_hypertable_bytes gauge
 # EOF
 <ends with a newline>

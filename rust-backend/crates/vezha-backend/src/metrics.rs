@@ -17,6 +17,8 @@ pub struct VezhaMetrics {
     /// (and in the in-memory dev mode there is no database to fail).
     pub db_up: Gauge<i64, AtomicI64>,
     pub unknown_mode_rows: UnknownModeRows,
+    /// The storage-health gauges of the metrics database and their cache (VEZHA-2 S1).
+    pub storage: crate::storage_health::StorageGauges,
 }
 
 /// Audit rows that could NOT be written (VEZHA-214): the pool had no connection or the insert
@@ -171,6 +173,9 @@ impl VezhaMetrics {
             unknown_mode_rows.0.clone(),
         );
 
+        let storage = crate::storage_health::StorageGauges::default();
+        storage.register(&mut registry);
+
         Arc::new(Self {
             unknown_mode_rows,
             registry,
@@ -179,6 +184,7 @@ impl VezhaMetrics {
             total_clusters,
             total_users,
             db_up,
+            storage,
         })
     }
 

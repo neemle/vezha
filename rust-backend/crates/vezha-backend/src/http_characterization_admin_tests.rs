@@ -67,9 +67,10 @@
 //! are normalised (`snapshot::Normalizer`); every case that writes has its own
 //! database. Bodies of licence creation always give `startDate`: without it the
 //! start is "tomorrow" (still normalised to `<date>`, but the case would
-//! describe a moving target). `VEZHA_TIMESCALE_RETENTION_DAYS` is read by the
-//! disk-usage handler at request time; `assert_clean_environment` fails the
-//! run when it is set.
+//! describe a moving target). `VEZHA_TIMESCALE_RETENTION_DAYS` is NOT read by the
+//! disk-usage handler any more (VEZHA-2 S3: it shows the 7 days the schema
+//! applies, `disk_usage::RAW_RETENTION_DAYS`); `assert_clean_environment` still
+//! fails the run when it is set, so a stale shell variable is noticed.
 //!
 //! # TimescaleDB
 //!
