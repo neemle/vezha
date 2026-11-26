@@ -77,7 +77,6 @@ use super::characterization::{
 };
 use super::cluster_fixture;
 use super::http_harness::{TestRequest, next_client_ip};
-use super::oidc_stub::TokenSpec;
 
 mod keyed_upgrade;
 mod qa_first_sign_in_race;
@@ -5062,30 +5061,9 @@ const OTP_TABLES: &str = "SELECT COALESCE(string_agg(t, ' | ' ORDER BY t), '') F
        UNION ALL SELECT 'unified ' || otp_type || ' ' || subject_id || ' ' || otp || ' ' || expires_at FROM otps \
      ) o";
 
-/// The in-process OTP store, as sorted text (the database path fills it as well).
-async fn memory_otps(state: &crate::AppState) -> Vec<String> {
-    let store = state.store.read().await;
-    let mut rows: Vec<String> = store
-        .otps
-        .iter()
-        .map(|((kind, subject), record)| {
-            format!(
-                "{kind} {subject} {} {}",
-                record.otp,
-                crate::to_rfc3339(record.expires_at)
-            )
-        })
-        .collect();
-    rows.sort();
-    rows
-}
-
-/// The OTP tables of the database and the in-process store, together.
-async fn all_otps(built: &super::characterization::Built) -> (String, Vec<String>) {
-    (
-        scalar(built, OTP_TABLES).await,
-        memory_otps(&built.app.state).await,
-    )
+/// The OTP tables of the database (the in-process store holds no code since VEZHA-33 D1 + D2).
+async fn all_otps(built: &super::characterization::Built) -> String {
+    scalar(built, OTP_TABLES).await
 }
 
 fn is_enrolment_code(otp: &str) -> bool {
@@ -5135,10 +5113,7 @@ async fn the_join_and_reconnect_otp_routes_need_the_admin_role_on_the_database()
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     for route in OtpRoute::ALL {
         let before = all_otps(&built).await;
-        assert!(
-            !before.0.is_empty() && !before.1.is_empty(),
-            "the fixture has OTPs"
-        );
+        assert!(!before.is_empty(), "the fixture has OTPs");
         for actor in DB_ACTORS {
             let Some((status, code, text)) = database_otp_refusal(*actor, route) else {
                 continue;
@@ -5255,13 +5230,6 @@ async fn a_refused_otp_call_creates_no_row_where_there_was_none() {
                 scalar(&built, &rows_of(subject)).await,
                 "0",
                 "{path} as {who:?}: the refusal created a row"
-            );
-            assert!(
-                memory_otps(&built.app.state)
-                    .await
-                    .iter()
-                    .all(|row| !row.contains(&fixture.resolve(subject))),
-                "{path} as {who:?}: the refusal created an in-process entry"
             );
         }
         // the Admin (of A, and of B through the member row added above) mints

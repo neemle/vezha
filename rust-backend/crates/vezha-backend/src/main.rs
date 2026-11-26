@@ -771,7 +771,6 @@ struct RefreshSession {
     expires_at: Timestamp,
 }
 
-
 struct ApiError {
     status: StatusCode,
     code: u64,
@@ -17001,6 +17000,9 @@ fn cluster_owner_hidden_in_store(store: &Store, cluster: &Cluster, auth: &AuthCo
         })
 }
 
+// No handler calls the in-memory access check since VEZHA-33 D1 + D2 (every route reads the
+// database); the owner-standing test still compares it with the database resolver, F2 deletes it.
+#[cfg(test)]
 fn has_cluster_access(store: &Store, cluster: &Cluster, auth: &AuthContext) -> bool {
     if cluster_owner_hidden_in_store(store, cluster, auth) {
         return false;
