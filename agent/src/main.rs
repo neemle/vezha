@@ -81,16 +81,22 @@ enum Commands {
         cluster_id: String,
         #[command(flatten)]
         otp: OtpArgs,
-        /// Enrollment service endpoint (https://host; http:// only for localhost)
+        /// Enrollment service endpoint (https://host; http:// is accepted at enrolment only for
+        /// localhost, or for any host with --allow-insecure-transport, and `run` then also needs
+        /// that option)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         endpoint: String,
-        /// Ingress service endpoint (https://host; http:// only for localhost)
+        /// Ingress service endpoint (https://host; http:// is accepted at enrolment only for
+        /// localhost, or for any host with --allow-insecure-transport, and `run` then also needs
+        /// that option)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
-        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost, and
-        /// persist `allow_insecure_transport = true` in agent.toml, without which `run` refuses
-        /// an http:// endpoint (any host). The OTP, the bootstrap token and the private key,
-        /// and later every message of the agent, then cross the network in clear.
+        /// DEVELOPMENT ONLY (alias --insecure-http): allow plain http:// endpoints to hosts other
+        /// than localhost, and persist `allow_insecure_transport = true` at the top of agent.toml.
+        /// `run` refuses an http:// endpoint (localhost too) unless that key is true, and then
+        /// warns at every start. An agent.toml written before the key existed (no key) keeps
+        /// running on http:// with a warning for one release only. The OTP, the bootstrap token
+        /// and the private key, and later every message of the agent, cross the network in clear.
         #[arg(long, visible_alias = "insecure-http")]
         allow_insecure_transport: bool,
     },
@@ -101,16 +107,22 @@ enum Commands {
         server_id: String,
         #[command(flatten)]
         otp: OtpArgs,
-        /// Enrollment service endpoint (https://host; http:// only for localhost)
+        /// Enrollment service endpoint (https://host; http:// is accepted at enrolment only for
+        /// localhost, or for any host with --allow-insecure-transport, and `run` then also needs
+        /// that option)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         endpoint: String,
-        /// Ingress service endpoint (https://host; http:// only for localhost)
+        /// Ingress service endpoint (https://host; http:// is accepted at enrolment only for
+        /// localhost, or for any host with --allow-insecure-transport, and `run` then also needs
+        /// that option)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
-        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost, and
-        /// persist `allow_insecure_transport = true` in agent.toml, without which `run` refuses
-        /// an http:// endpoint (any host). The OTP, the bootstrap token and the private key,
-        /// and later every message of the agent, then cross the network in clear.
+        /// DEVELOPMENT ONLY (alias --insecure-http): allow plain http:// endpoints to hosts other
+        /// than localhost, and persist `allow_insecure_transport = true` at the top of agent.toml.
+        /// `run` refuses an http:// endpoint (localhost too) unless that key is true, and then
+        /// warns at every start. An agent.toml written before the key existed (no key) keeps
+        /// running on http:// with a warning for one release only. The OTP, the bootstrap token
+        /// and the private key, and later every message of the agent, cross the network in clear.
         #[arg(long, visible_alias = "insecure-http")]
         allow_insecure_transport: bool,
     },

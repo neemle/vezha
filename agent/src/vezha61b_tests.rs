@@ -44,6 +44,38 @@ fn the_enrol_flag_has_one_name_and_an_alias_and_run_has_none() {
     assert!(parse(&["run", "--insecure-http"]).is_err());
 }
 
+/// The `--help` of `join` and `reconnect` describes the merged behaviour (VEZHA-61 integration
+/// item 3): the old text said `http:// only for localhost`, which stopped being the whole story
+/// when `run` began to refuse every `http://` endpoint without the persisted key. Planted failure:
+/// put the old text back.
+#[test]
+fn the_help_of_join_and_reconnect_describes_the_plaintext_rules_of_the_merged_code() {
+    use clap::CommandFactory;
+    for sub in ["join", "reconnect"] {
+        let mut cli = Cli::command();
+        let cmd = cli.find_subcommand_mut(sub).expect("subcommand");
+        let help = cmd.render_long_help().to_string();
+        // clap wraps lines: compare on single-spaced text
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "--allow-insecure-transport",
+            "(alias --insecure-http)",
+            "allow_insecure_transport = true",
+            "at the top of agent.toml",
+            "`run` refuses an http:// endpoint (localhost too) unless that key is true",
+            "warns at every start",
+            "(no key) keeps running on http:// with a warning for one release only",
+            "and `run` then also needs that option",
+        ] {
+            assert!(help.contains(needle), "{sub} --help lost: {needle}\n{help}");
+        }
+        assert!(
+            !help.contains("http:// only for localhost)"),
+            "{sub} --help still has the old text"
+        );
+    }
+}
+
 /// `join` / `reconnect` write the persisted value (`enrol::persisted_flag`, tested in
 /// `enrol/run_tests.rs`) into the saved config. They need a live enrolment server to run, so this
 /// is a source tripwire: both saved configs take the value computed from the operator's flag and
