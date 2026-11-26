@@ -175,8 +175,29 @@ async fn a_reconnect_mint_overtaken_by_the_server_delete_leaves_no_orphan_unifie
         .expect("plant the delay");
     let mint = call(&built, Some(Who::Owner), "POST", RECONNECT_OTP, None);
     let delete = async {
-        // the legacy row is in after a few ms; the delete lands inside the 1.5 s gap
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // The delete is sent once the unified INSERT sleeps in the planted trigger (the legacy row
+        // is in by then, the delete lands inside the 1.5 s gap): the order is forced, not a sleep
+        // that a slow runner can overrun (the INSERT parks only after the mint's earlier
+        // statements, however long they take).
+        let mut parked = false;
+        for _ in 0..600 {
+            let n = scalar(
+                &built,
+                "SELECT count(*)::text FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event = 'PgSleep' \
+                   AND query LIKE '%INSERT INTO otps%'",
+            )
+            .await;
+            if n.parse::<u32>().unwrap_or(0) >= 1 {
+                parked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            parked,
+            "the unified INSERT never reached the planted trigger"
+        );
         call(&built, Some(Who::Owner), "DELETE", SERVER, None).await
     };
     let (minted, deleted) = tokio::join!(mint, delete);
