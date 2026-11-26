@@ -308,6 +308,8 @@ mod snapshot;
 mod socket_harness;
 mod startup;
 #[cfg(test)]
+mod startup_qa_tests;
+#[cfg(test)]
 mod startup_tests;
 mod storage_health;
 #[cfg(test)]
