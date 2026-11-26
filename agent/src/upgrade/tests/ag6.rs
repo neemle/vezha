@@ -23,7 +23,10 @@ fn a_hostile_version_is_not_echoed_raw_into_the_success_result() {
         assert!(out.len() < 13 + 6 * signing::MAX_ECHO_CHARS + 3, "{out:?}");
     }
     // an ordinary version reads as before
-    assert_eq!(upgrade_started_output("0.9.0-rc.1"), "Upgrading to 0.9.0-rc.1");
+    assert_eq!(
+        upgrade_started_output("0.9.0-rc.1"),
+        "Upgrading to 0.9.0-rc.1"
+    );
 }
 
 #[test]
