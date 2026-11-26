@@ -24477,3 +24477,128 @@ Checked on the D2 tip and on the D1 tip (`run8-d33d1tlfix`; a reading of both, n
 ### Leftovers
 
 Containers `r8d33d2t-work` and `r8d33d2t-pg` stopped and removed; `/target/r8d33d2t`, `/target/r8d33d2t-arch` and `/target/r8d33d2t-clip` removed with `cargo clean`; scratchpad files named `r8d33d2t_*` listed in the hand-back.
+
+## Backend integration 4 (VEZHA-33 wave A: D1 and D2)
+
+Branch `run8-be-int4`, cut from main `d9b684ff`. Two merges, each `git merge --no-ff`, in this order: `run8-d33d1tlfix` (74f8e348: D1 alerts, incidents, rule groups, channels,
+Telegram link token, with its QA, QA-fix and TL-notes batches) and `run8-d33d2-tl` (f9274bfd: D2 clusters, members, servers, join and reconnect codes, remote gate, with its QA, QA-fix and
+TL review); then one commit of integration work (items 1 and 2 below), one commit of compile fixes with the floors and the clippy baseline, and `ci/arch/baseline.txt` as its own commit
+starting `baseline:`. Everything was built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy (`git archive HEAD | tar -x`), `CARGO_HOME=/cargo-home`, target `/target/r8be4`
+(`/target/r8be4-arch` for the arch gate), an own Postgres `r8be4-pg` (`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`),
+`FLOOR_SLACK=0`, `PROTOC_INCLUDE` = the vendored protobuf include of the cargo registry. The numbers below are counts of this tree. No tracker ticket was created. `stack/`, `agent/`,
+`frontend/` and `proto/` are untouched. The Owner deploy notes of the two branches are NOT repeated: see "Owner deploy notes" in `### TL-notes batch` of `## VEZHA-33 wave A D1` (deploy
+`notifications` BEFORE `business-api`; the additive `idx_telegram_link_tokens_expires`), the "Owner and integrator notes" of `### QA-fix batch` of `## VEZHA-33 wave A D2` (the 2 s Redis bound, the shared server-row
+lock of the reconnect mint and the server delete, the join-code window) and finding 6 of `## VEZHA-33 D2 TL review` (a `business-api` without a business database answers 503 for ever: F2 makes
+it fail at start); the rolling-deploy order of the two releases is `notifications`, then `business-api` (one rolling replacement; Redis and NATS are unchanged by both).
+
+### Merge conflicts and their resolution
+
+| merge | conflicts | resolution |
+|---|---|---|
+| `run8-d33d1tlfix` | `rust-backend/TESTING.md` (both sides append at the end) | both kept: the main-side sections, then D1 |
+| `run8-d33d2-tl` | `TESTING.md`; `alert_rule_clear_tests.rs`, `alert_rule_reference_tests.rs`, `berserk_s2g2_tests.rs` (2 hunks), `http_characterization_alerts_tests.rs`, `http_characterization_alerts_tests/vezha105_qa.rs`, `http_characterization_alerts_tests/vezha121.rs`, `http_characterization_clusters_tests.rs`, `role_refusal_log_tests.rs` (2 hunks). `main.rs`, `cluster_owner_deleted_tests.rs`, `pagination_route_tests.rs`, `swagger.json`, the snapshots and the auth test files merged WITHOUT a textual conflict | `TESTING.md`: D1 sections, then D2 sections. In the seven test files D1 had deleted the in-memory twins that D2 had only edited (to seed the store through `seed_memory_cluster`): D1's deletion was taken (the block is gone; a `database_*` twin of each is named in the D1 QA section, section 3). `role_refusal_log_tests.rs`: the twin arrays of the two branches summed: `ROLE_SITES` 46 -> 24 (D1 -2, D2 -20 entries), and `IN_MEMORY_TWINS` (22 on main, 20 on D1, 2 on D2) is EMPTY after both, so the constant and its one use are deleted (a role code of the inventory must be probed or explained, no twin exception). The auth test constants (`MEMORY_USER_ROUTE`) were already `/api/auth/me` on D2 and untouched by D1: nothing to take. `ci/baselines`: neither branch edited them: set from measurement below |
+
+Semantic check of what merged cleanly: `main.rs` carries the D1 handlers (one pool path each, the cluster and group locks, the channel transactions) and the D2 handlers (the 22 converted routes,
+`delete_server` transaction with `LOCK_SERVER_ROW_SQL`, the conditional unified upserts, the bounded Redis read); the two sets touch different functions. The compile of the merged tree found exactly
+three places that the two branches could not see in each other: the OTP helper of `http_characterization_clusters_tests` read `Store.otps` (below), `has_cluster_access` lost its last production
+caller (below) and `use TokenSpec` was left unused by a deleted D2 test. The swagger snapshot of D1 (`health_auth/swagger_spec.snap`) holds on the merged tree: D2 did not touch `swagger.json`, so it was NOT re-recorded again, and the file stays CRLF (`git diff d9b684ff` of `swagger.json`: 6 lines).
+
+### Integration items
+
+| # | item | status |
+|---|---|---|
+| 1 | group delete locks the cluster first | DONE. `delete_alert_rule_group` takes `SELECT 1 FROM clusters WHERE id = $1 FOR KEY SHARE` (on the group's own cluster id) right after `begin`, BEFORE the group `FOR UPDATE`; the answer is ignored, so a cluster that is gone gives what a missing group gave before (the statements change nothing, 204). Order of every writer is now cluster, group, rules (the cascade's order); the one handler the D1 TL review left with the opposite order is closed. Tests (`d33_d1_tl.rs`): `twenty_forced_rounds_of_a_group_delete_against_its_clusters_delete_never_deadlock` (20 rounds through the real routes: a cluster of its own with a group and a rule, the detach of the rule parked 60 ms in a planted trigger, the cluster's delete route sent 0 to 57 ms later; the cluster delete answers 204 every round, the group delete 204 or the 404 `0x0005001D`, nothing is left, `pg_stat_database.deadlocks` stays 0) and the plain source-order pin `the_group_delete_locks_the_cluster_row_before_the_group_row`. Planted failure: the cluster lock without `FOR KEY SHARE` (the old order's cycle): the 20-round test goes red; restored byte for byte (`cmp`) |
+| 2 | dead Store state | DONE for `otps`, `OtpRecord`, `alert_rules`, `incidents`; the rest listed below. See "Store fields" |
+| 3 | floors, baselines | DONE from measurement (below); the arch refresh is its own commit |
+| 4 | cross-branch behaviour | DONE: the 5 x 3 flake runs and the 503 matrices below, no flake |
+
+Item 2 in detail. `Store.otps` and `OtpRecord` had no reader after D1 + D2 (the compile proves it: removing them needed no production line besides the hydrate): both are deleted, with the
+three hydrate queries (`cluster_join_otps`, `server_reconnect_otps`, `otps`) and the `store.otps.clear()`; the start-up of a `business-api` no longer reads those three tables (a failing read of
+one of them used to stop the start-up: it cannot any more). `Store.alert_rules` and `Store.incidents` had exactly one reader left, the no-database tail of `list_admin_clusters_in_memory`
+(`alert_count` and the latest incident of a cluster), and no production writer (the only writer was a test helper of `pagination_route_tests`). That tail is NOT deleted: it is the D3 list twin and it still
+reads `clusters`, `servers` and `users`; the two reads of the empty maps were replaced by the value they always gave (`alert_count` 0, no latest incident), so the no-database answer is byte for byte
+the same, and the maps are gone. The pagination test helper lost its incident seeding (`app_with_a_cluster`; the incident list answers the pool's 503 without a database since D1, the 503 is what
+the test asserts). The in-memory twins of the production code that remain are all in the D3 / F1 / F2 tails and are listed below, none is provably unreachable by this item alone (a `business-api` without
+a business database starts, warns and answers 503 on the converted routes; `stack/stack.yml` gives all seven database modes their connection, so no production process reaches them: D3 deletes the
+twins and F2 makes the start fail). `has_cluster_access(&Store, ..)` has no production caller any more (D1 and D2 together removed the last two): it is `#[cfg(test)]` now (a plain dead-code
+warning otherwise; the owner-standing test still compares it with the database resolver); F2 deletes it with the test.
+
+### Store fields
+
+| field | on d9b684ff | now | readers left (all in `business_db == None` tails or the hydrate) | goes with |
+|---|---|---|---|---|
+| `users`, `users_by_email` | yes | yes | auth (`auth_me`, sign-in mirror, `target_is_platform_admin`), `list_admin_*_in_memory`, `build_admin_dashboard_snapshot`, the hydrate | F1 |
+| `refresh_tokens` | yes | yes | token refresh in memory mode, the hydrate | F1 |
+| `clusters`, `cluster_members`, `servers` | yes | yes | the gate helpers (`get_caller_cluster_role_mem`, `cluster_owner_hidden_in_store`, `lookup_server_cluster`, `server_role_rank_with`, `has_cluster_membership_with` tails), `list_admin_clusters_in_memory`, `list_admin_servers_in_memory`, `build_admin_dashboard_snapshot`, the hydrate (written with a database, read by nobody that has one), the sign-in mirror of accepted invitations | F2 (D3 for the two admin lists) |
+| `geo_blocks`, `global_geo_blocks` | yes | yes | the geo block routes and the enrolment geo check in memory mode | D3 |
+| `otps` (+ `OtpRecord`) | yes | DELETED | none | this branch |
+| `alert_rules` | yes | DELETED | none | this branch |
+| `incidents` | yes | DELETED | none | this branch |
+| `notification_channels` | yes | DELETED | none | D1 |
+
+Fields: **12 on d9b684ff, 8 now** (D1 -1, this branch -3). `store.read()` / `store.write()` sites in `main.rs` (counted by `grep` over the text, multi-line calls included): **90 on d9b684ff, 33 now**
+(D2 alone left 55; D1 and the dead-state deletion took the rest). `Store` has no methods.
+
+### Measured gates (the merged tree, tip of the integration commit; `FLOOR_SLACK=0`)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `clippy-gate.sh backend` | **139 in 20 (lint, file) groups**, baseline refreshed from 145 in 22 (`scripts/ci/clippy-gate.sh --refresh backend`): `explicit_auto_deref` main.rs 89 -> 85, `redundant_closure` main.rs 1 -> 0, `single_match` main.rs 1 -> 0; nothing new, nothing grown (never higher than the 142 in 21 the two branches measured each; the further 3 are lints of code deleted here; the build has no warning) |
+| `backend-tests.sh plain` | **2321 passed**, 0 failed, 1606 ignored (45 s with the build cached). Floor 2355 -> 2321. The sum of the branch deltas (D1 -33, D2 -4, here +1) would be 2319; the measured count is 2 higher (most likely tests both branches deleted, counted once in the merge); the difference is not attributed to individual tests, the measured number is the floor |
+| `backend-tests.sh db` (the WHOLE tier, `--test-threads 8`) | **1606 passed**, 0 failed, 621 s. Floor 1551 -> 1606 |
+| floors in `ci/baselines/test-floor.txt` | plain 2321, db 1606; agent 445 and agent-windows-rdp 81 untouched (`agent/` not touched, not re-run) |
+| `test-backend-tests.sh` | all cases behave as expected (plain reads as 2321, db as 1606) |
+| `check-ci-guards.sh` | OK |
+| `test-baseline-guard.sh` (in the container) | 128 cases, 76 planted failures went red as expected, 0 unexpected, OK |
+| `arch-gate.sh` (ratchet, the CI mode) | before the baseline commit: FAIL on the two raised groups below; after `--refresh --allow-increase` (own commit): `OK: nothing new relative to the baseline`, exit 0, no slack |
+| snapshots | no `.snap` was re-recorded on the merged tree (1070 files, none newer than the build in the container; D1 re-recorded `health_auth/swagger_spec.snap`, 7 memory snapshots are D2's; both are in the merge). The drift step of `backend-tests.sh` cannot run in the container (no repository metadata) and was replaced by that check |
+
+### Architecture baseline (`ci/arch/baseline.txt`, commit `baseline: ...`)
+
+Total **37256 in 119 groups -> 36417 in 119** (no group added or removed). By rule and file:
+
+| rule | file | before | after | delta |
+|---|---|---|---|---|
+| `raw-sql-call` | `main.rs` | 230 | 232 | **+2 (accepted)** |
+| `raw-sql-literal` | `main.rs` | 231 | 234 | **+3 (accepted)** |
+| `raw-sql-call` | `notify.rs` | 3 | 1 | -2 |
+| `raw-sql-literal` | `notify.rs` | 3 | 1 | -2 |
+| `db-handle-outside-adapter` | `main.rs` | 160 | 158 | -2 |
+| `sql-interpolated` | `main.rs` | 25 | 24 | -1 |
+| `file-size` | `main.rs` | 25551 | 24714 | -837 |
+
+The accepted increase (net +1 literal over both files, +0 calls) is the statements the two slices add by design: `LOCK_SERVER_ROW_SQL` (D2: `delete_server` takes the server row first, it cannot be folded into
+`DELETE_SERVER_SQL` because the delete must read its snapshot after the lock), the cluster `FOR KEY SHARE` and the group `FOR KEY SHARE` / `FOR UPDATE` lock statements of the rule writes and the group
+delete (D1, and the one of item 1 here), the per-user advisory lock and the `otps` read of the resend guard (D1), and the link-token sweep (D1); less the recount and the compensating delete of the
+channel insert, the hydrate queries of this branch and the `notify.rs` redemption that became one statement (the SHA-256 hash of the token is a bound parameter, not a statement). The bootstrap of
+`ci/arch/baseline.txt` is protected on a pull request by `scripts/ci/baseline-guard.sh`, but THIS commit is checked by nothing (it is the first one after the guard): the numbers above are the full record
+and a reviewer reads `git diff d9b684ff -- ci/arch/baseline.txt` (7 lines in, 7 out).
+
+### Flake runs (after the merge; `--ignored --test-threads 8` unless stated)
+
+| group | tests | runs | result |
+|---|---|---|---|
+| D1 groups (`d33_d1*`, `vezha105/106/121/125`, `channel_config`, `alert_rule_`, `berserk_s2g2`, `pagination_route`, `notify::tests`) | 150 | 5 | 5 x 150 passed (33 to 36 s) |
+| D2 groups (`http_characterization_clusters_tests`, `enrolment`, `cluster_owner_deleted`, `server_role_gate`, `role_refusal`, `vezha33_d2`, `s2_vezha146`) | 189 | 5 | 5 x 189 passed (120 to 124 s) |
+| deadlock and lock tests (`d33_d1_tl` incl. the new group-delete rounds, `d33_d1_qa_fix`, `vezha33_d2`, every `twenty_forced_rounds*`) | 29 | 5 | 5 x 29 passed (49 to 53 s) |
+| 503-without-database matrices and in-memory cases (plain: `in_memory`, `matrix_memory`, `without_a_business_database`, `without_a_database`) | 34 (+3 ignored) | 5 | 5 x 34 passed |
+
+No flake; nothing asserts a process-global counter (the deadlock count is the counter of the private test database).
+
+### What wave B inherits
+
+* **D3** (platform admin lists, users, licences, geo blocks): the in-memory twins `list_admin_clusters_in_memory`, `list_admin_servers_in_memory`, `build_admin_dashboard_snapshot`, `update_user_*`, the geo block routes and
+  their `Store` maps; the unlocked licence writes (`cancel_license`, `delete_license`, the enrolment trial grant); `get_incident_metric_snapshots` holds a business connection while it takes a metrics connection
+  (no slice owns it).
+* **T-ALERT**: the evaluator holds connections across NATS publishes (`alert_eval.rs`); the 2 s publish bound of the converted routes is D1's, not the evaluator's.
+* **T-START / F2**: `business_db` stays an `Option` (every converted route has `ok_or_else(ApiError::pool_unavailable)`); `build_app_state` still starts without a business database; the gate helpers on `Store`
+  (`get_caller_cluster_role_mem`, `cluster_owner_hidden_in_store`, the tails of `lookup_server_cluster`, `server_role_rank_with`, `has_cluster_membership_with`), `has_cluster_access` (test-only now),
+  `hydrate_store_from_business_db` and the sign-in mirror of accepted invitations, `TestApp::in_memory()` and `build_memory_app`; the "No BEGIN: the pool's one connection is shared" comments (false since S1).
+* **F1**: `users`, `users_by_email`, `refresh_tokens` and the auth tests that use `/api/auth/me` as the in-memory route (`MEMORY_USER_ROUTE`).
+* Carried residuals, unchanged: the join-code mint leaves one unread `otps` row when it races the cluster delete (D2 TL finding 2); the unified `otps` rows of the mints have no reader (handoff open point (b));
+  the orphan `alert_rules.group_id` rows of the live database are untouched (run the detect query of the D1 QA-fix batch on production); the `Retry-After` / swagger text of the 503 is documented only for send-otp and verify-otp.
+
+### Leftovers
+
+Containers `r8be4-work` and `r8be4-pg` stopped and removed by name; `cargo clean` of `/target/r8be4` and `/target/r8be4-arch`; scratchpad files named `r8be4_*` removed by name (listed in the hand-back).
