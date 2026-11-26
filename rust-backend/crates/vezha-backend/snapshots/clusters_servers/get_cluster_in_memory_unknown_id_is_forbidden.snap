@@ -1,10 +1,11 @@
 GET /api/clusters/{cluster_id}
 > auth: bearer token of a valid user
 
-403 Forbidden
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x00020002",
-  "error": "cluster access denied"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

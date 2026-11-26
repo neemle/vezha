@@ -30,54 +30,21 @@ fn the_unavailable_code_is_the_documented_one() {
 }
 
 #[tokio::test]
-async fn in_memory_a_paused_server_is_refused_an_unpaused_one_passes_and_an_unknown_one_is_404() {
-    // VEZHA-146, no business database: the licence is not enforced (as `require_total_license`),
-    // the in-memory paused flag still is.
+async fn without_a_business_database_the_gate_answers_the_pools_503_for_every_server() {
+    // VEZHA-33 D2: the in-memory store no longer holds servers, so a gate with no business database
+    // has nothing to read the paused flag from: it fails closed with the pool's 503 (the fail-closed
+    // rule of VEZHA-146), whatever the server id.
     let app = TestApp::in_memory().await;
-    let state = &app.state;
-    let (paused, open) = (Uuid::new_v4(), Uuid::new_v4());
-    {
-        let mut store = state.store.write().await;
-        for (id, platform_paused) in [(paused, true), (open, false)] {
-            store.servers.insert(
-                id,
-                crate::Server {
-                    id,
-                    cluster_id: Uuid::new_v4(),
-                    name: "s".into(),
-                    hostname: None,
-                    os: None,
-                    pinned_ip: None,
-                    platform_paused,
-                    ingest_mode: "Active".into(),
-                    alias: None,
-                    ip_stick_mode: false,
-                    created_at: crate::datetime::now(),
-                    agent_version: None,
-                    arch: None,
-                    last_ip: None,
-                    last_seen_at: None,
-                    has_gui: None,
-                },
-            );
-        }
+    for server in [Uuid::new_v4(), Uuid::new_v4()] {
+        assert_eq!(
+            verdict(require_remote_session_allowed(&app.state, server).await),
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                0x0009_0001,
+                "database temporarily unavailable".into()
+            ))
+        );
     }
-    assert_eq!(
-        verdict(require_remote_session_allowed(state, paused).await),
-        Err((StatusCode::FORBIDDEN, 0x000B_000F, PAUSED_TEXT.into()))
-    );
-    assert_eq!(
-        verdict(require_remote_session_allowed(state, open).await),
-        Ok(())
-    );
-    assert_eq!(
-        verdict(require_remote_session_allowed(state, Uuid::new_v4()).await),
-        Err((
-            StatusCode::NOT_FOUND,
-            0x0003_0025,
-            "Server not found".into()
-        ))
-    );
 }
 
 #[tokio::test]

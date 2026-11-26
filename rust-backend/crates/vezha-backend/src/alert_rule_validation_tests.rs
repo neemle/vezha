@@ -332,16 +332,22 @@ impl World {
         let token = app
             .stub
             .mint(&TokenSpec::user("rules-owner@validation.test"));
-        let created = app
-            .fetch(
-                TestRequest::new("POST", "/api/clusters")
-                    .client_ip(&next_client_ip())
-                    .bearer(&token)
-                    .json_body(r#"{"name":"validation","offlineThresholdSeconds":300}"#),
-            )
-            .await;
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-        let cluster = created.json()["id"].as_str().unwrap().to_string();
+        // the database app creates its cluster through the route; the in-memory app has no such route
+        // since VEZHA-33 D2 and gets the cluster in its store
+        let cluster = if app.state.business_db.is_some() {
+            let created = app
+                .fetch(
+                    TestRequest::new("POST", "/api/clusters")
+                        .client_ip(&next_client_ip())
+                        .bearer(&token)
+                        .json_body(r#"{"name":"validation","offlineThresholdSeconds":300}"#),
+                )
+                .await;
+            assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+            created.json()["id"].as_str().unwrap().to_string()
+        } else {
+            crate::cluster_fixture::seed_memory_cluster(&app, &token, "validation").await
+        };
         World {
             app,
             token,

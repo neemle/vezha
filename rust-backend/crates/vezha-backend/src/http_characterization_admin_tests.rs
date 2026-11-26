@@ -105,6 +105,7 @@ mod qa_vezha1;
 mod qa_vezha146;
 mod qa_vezha193;
 mod qa_vezha33;
+mod qa_vezha33_d2;
 mod qa_vezha80;
 mod qa_vezha84;
 mod qa_vezha88;
@@ -5650,7 +5651,7 @@ async fn a_failing_audit_write_does_not_fail_the_clear_and_is_counted() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn clear_metrics_without_a_business_database_checks_the_id_and_the_store() {
+async fn clear_metrics_without_a_business_database_checks_the_id_and_answers_the_pools_503() {
     assert_clean_environment();
     let metrics_db = TestDb::create_empty()
         .await
@@ -5679,7 +5680,13 @@ async fn clear_metrics_without_a_business_database_checks_the_id_and_the_store()
     let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     for (id, status, code) in [
         ("not-a-uuid", StatusCode::BAD_REQUEST, "0x00FF0006"),
-        (unknown.as_str(), StatusCode::NOT_FOUND, "0x0008003F"),
+        // VEZHA-33 D2: the server is looked up in the business database only; without one the
+        // pool's 503 (the in-memory store no longer holds servers)
+        (
+            unknown.as_str(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "0x00090001",
+        ),
     ] {
         let response = app
             .fetch(
@@ -5841,92 +5848,6 @@ async fn a_clear_by_a_platform_admin_outside_the_cluster_shows_in_the_clusters_a
         .await,
         "1"
     );
-}
-
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn clear_metrics_without_a_business_database_clears_a_store_server_and_only_it() {
-    assert_clean_environment();
-    let metrics_db = TestDb::create_empty()
-        .await
-        .expect("create the metrics stand-in database");
-    let probe = connect_postgres(metrics_db.url(), "vezha90-memory-success")
-        .await
-        .expect("connect the metrics stand-in");
-    probe
-        .batch_execute(
-            "CREATE TABLE metric_samples (
-                 server_id TEXT NOT NULL, metric_key TEXT NOT NULL,
-                 metric_value DOUBLE PRECISION NOT NULL,
-                 recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                 labels_json TEXT NOT NULL DEFAULT '')",
-        )
-        .await
-        .expect("create the stand-in table");
-    let app = TestApp::builder()
-        .metrics_database(metrics_db)
-        .build()
-        .await;
-    let known = Uuid::new_v4();
-    let other = Uuid::new_v4().to_string();
-    {
-        let mut store = app.state.store.write().await;
-        store.servers.insert(
-            known,
-            crate::Server {
-                id: known,
-                cluster_id: Uuid::new_v4(),
-                name: "store-web".into(),
-                hostname: None,
-                os: None,
-                pinned_ip: None,
-                platform_paused: false,
-                ingest_mode: "Active".into(),
-                alias: None,
-                ip_stick_mode: false,
-                created_at: crate::datetime::now(),
-                agent_version: None,
-                arch: None,
-                last_ip: None,
-                last_seen_at: None,
-                has_gui: None,
-            },
-        );
-    }
-    let canonical = known.to_string();
-    plant_sentinel(&probe, &other).await;
-    let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
-    for spelling in [canonical.clone(), canonical.to_uppercase()] {
-        plant_sentinel(&probe, &canonical).await;
-        plant_sentinel(&probe, &canonical).await;
-        let cleared = app
-            .fetch(
-                TestRequest::new(
-                    "POST",
-                    &format!("/api/platform-admin/servers/{spelling}/clear-metrics"),
-                )
-                .bearer(&token)
-                .client_ip(&next_client_ip()),
-            )
-            .await;
-        assert_eq!(
-            cleared.status,
-            StatusCode::NO_CONTENT,
-            "{spelling}: {}",
-            cleared.text()
-        );
-        assert!(cleared.body.is_empty(), "{spelling}");
-        assert_eq!(
-            sample_count(&probe, Some(&canonical)).await,
-            0,
-            "{spelling}: the store server's samples are gone"
-        );
-        assert_eq!(
-            sample_count(&probe, Some(&other)).await,
-            1,
-            "{spelling}: another id's samples stay"
-        );
-    }
 }
 
 // ---- VEZHA-98: cancelling a cancelled licence keeps the first cancellation ----

@@ -39,16 +39,8 @@ async fn app_with_incidents(count: usize) -> (super::characterization::Built, St
     assert_clean_environment();
     let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
     let token = built.app.stub.mint(&token_spec(Who::User, None));
-    let request = TestRequest::new("POST", "/api/clusters")
-        .client_ip(&next_client_ip())
-        .bearer(&token)
-        .json_body(r#"{"name":"page-window"}"#);
-    let created = built.app.fetch(request).await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"]
-        .as_str()
-        .expect("a cluster id")
-        .to_string();
+    let cluster =
+        super::cluster_fixture::seed_memory_cluster(&built.app, &token, "page-window").await;
     let cluster_id = uuid::Uuid::parse_str(&cluster).unwrap();
     {
         let mut store = built.app.state.store.write().await;

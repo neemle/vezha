@@ -236,6 +236,36 @@ pub(crate) fn in_memory_cluster(id: Uuid, owner_id: Uuid) -> crate::Cluster {
     }
 }
 
+/// Seeds a cluster named `name` into the in-memory store of `app`, owned by the user `token`
+/// belongs to, and answers its id. VEZHA-33 D2 removed the in-memory twin of `POST /api/clusters`
+/// (a cluster is created in the database only), so the tests of the other domains that still run
+/// without a database (alert rules, incidents, the audit list, until their own slices) put the
+/// cluster in the store themselves. The user is provisioned by a first authenticated request, as
+/// at any sign-in.
+pub(crate) async fn seed_memory_cluster(
+    app: &crate::http_harness::TestApp,
+    token: &str,
+    name: &str,
+) -> String {
+    let me = app
+        .fetch(
+            crate::http_harness::TestRequest::new("GET", "/api/auth/me")
+                .client_ip(&crate::http_harness::next_client_ip())
+                .bearer(token),
+        )
+        .await;
+    assert_eq!(me.status, axum::http::StatusCode::OK, "{}", me.text());
+    let owner: Uuid = me.json()["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the id of the user");
+    let id = Uuid::new_v4();
+    let mut cluster = in_memory_cluster(id, owner);
+    cluster.name = name.to_string();
+    app.state.store.write().await.clusters.insert(id, cluster);
+    id.to_string()
+}
+
 /// The in-memory twin of a server row: named `s`, active, not paused, never seen.
 pub(crate) fn in_memory_server(id: Uuid, cluster_id: Uuid) -> crate::Server {
     crate::Server {

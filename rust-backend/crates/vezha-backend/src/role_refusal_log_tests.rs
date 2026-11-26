@@ -639,7 +639,7 @@ async fn every_cluster_role_gate_logs_its_refusal_without_changing_the_answer() 
 
 /// The routes above are listed by code: every role code the inventory says the database path
 /// can reach is probed here or named below with the reason it is not (the hierarchy rules whose
-/// condition the validated request can never meet, and the in-memory twins).
+/// condition the validated request can never meet).
 #[test]
 fn the_probes_cover_every_database_reachable_role_code_of_the_inventory() {
     let probed: Vec<u64> = cluster_probes().iter().map(|p| p.code).collect();
@@ -658,9 +658,8 @@ fn the_probes_cover_every_database_reachable_role_code_of_the_inventory() {
     let mut covered: Vec<u64> = probed;
     covered.extend(unreachable.iter().map(|(code, _)| *code));
     for (code, _, _) in ROLE_SITES {
-        let in_memory_twin = IN_MEMORY_TWINS.contains(&code);
         assert!(
-            in_memory_twin || covered.contains(&code) || SERVER_GATE_CODES.contains(&code),
+            covered.contains(&code) || SERVER_GATE_CODES.contains(&code),
             "role code 0x{code:08X} of the inventory is neither probed nor explained"
         );
     }
@@ -910,29 +909,19 @@ fn a_full_limiter_forgets_expired_keys_and_never_drops_a_line_for_lack_of_room()
 /// `(code, the function that holds the refusal, group)` of every role refusal built through the
 /// helper: the inventory of TESTING.md ("Role refusals"). The six server gates and their
 /// outsider branch are one site, `verify_server_role_with` (its codes are the gates' own).
-const ROLE_SITES: [(u64, &str, &str); 44] = [
+const ROLE_SITES: [(u64, &str, &str); 24] = [
     // cluster configuration
     (0x00020008, "update_cluster", "cluster-config"),
-    (0x0002000A, "update_cluster", "cluster-config"),
     (0x0002000C, "delete_cluster", "cluster-config"),
-    (0x0002000F, "delete_cluster", "cluster-config"),
     // members
     (0x00020013, "add_cluster_member", "cluster-members"),
     (0x00020014, "add_cluster_member", "cluster-members"),
-    (0x00020018, "add_cluster_member", "cluster-members"),
-    (0x00020019, "add_cluster_member", "cluster-members"),
     (0x0002001D, "remove_cluster_member", "cluster-members"),
     (0x0002001E, "remove_cluster_member", "cluster-members"),
     (0x00020020, "remove_cluster_member", "cluster-members"),
-    (0x00020022, "remove_cluster_member", "cluster-members"),
-    (0x00020024, "remove_cluster_member", "cluster-members"),
-    (0x00020026, "remove_cluster_member", "cluster-members"),
     (0x00020029, "update_member_role", "cluster-members"),
     (0x0002002A, "update_member_role", "cluster-members"),
     (0x0002002B, "update_member_role", "cluster-members"),
-    (0x0002002F, "update_member_role", "cluster-members"),
-    (0x00020031, "update_member_role", "cluster-members"),
-    (0x00020032, "update_member_role", "cluster-members"),
     // invitations
     (0x0002003E, "list_cluster_invitations", "invitations"),
     (0x00020042, "update_cluster_invitation", "invitations"),
@@ -942,26 +931,16 @@ const ROLE_SITES: [(u64, &str, &str); 44] = [
     (0x00070005, "get_audit_by_cluster", "audit-log"),
     // OTP mint
     (0x0003002A, "generate_join_otp", "otp-mint"),
-    (0x0003002B, "generate_join_otp", "otp-mint"),
     (0x0003002C, "generate_reconnect_otp", "otp-mint"),
-    (0x0003002D, "generate_reconnect_otp", "otp-mint"),
     // incidents
     (0x00040019, "acknowledge_incident", "incidents"),
     (0x0004001A, "acknowledge_incident", "incidents"),
     // server routes that need the cluster Admin role
-    (0x00030017, "update_server", "server-admin"),
-    (0x00030018, "update_server", "server-admin"),
-    (0x0003001A, "pause_server", "server-admin"),
-    (0x0003001B, "pause_server", "server-admin"),
-    (0x0003001D, "delete_server", "server-admin"),
-    (0x0003001E, "delete_server", "server-admin"),
     // creating an alert rule, a rule group or a process favorite: Manager or higher (VEZHA-105);
     // an outsider is refused with the same code and a line with the caller role `none`
     (0x00050002, "create_alert_rule", "alert-create"),
     (0x00050018, "create_alert_rule_group", "alert-create"),
     (0x000F0005, "create_process_favorite", "alert-create"),
-    (0x000D0003, "upgrade_agent", "server-admin"),
-    (0x000D0004, "upgrade_agent", "server-admin"),
     (
         0x00FF0004,
         "require_server_cluster_admin_db",
@@ -988,14 +967,6 @@ pub(crate) fn is_role_code(code: u64) -> bool {
         || ROLE_SITES.iter().any(|(listed, _, _)| *listed == code)
 }
 
-/// Role refusals of the in-memory twins (no business database): the same rule, a different
-/// storage path that the HTTP matrices of the database tier cannot reach.
-const IN_MEMORY_TWINS: [u64; 20] = [
-    0x0002000A, 0x0002000F, 0x00020018, 0x00020019, 0x00020022, 0x00020024, 0x00020026, 0x0002002F,
-    0x00020031, 0x00020032, 0x0003002B, 0x0003002D, 0x00030017, 0x00030018, 0x0003001A, 0x0003001B,
-    0x0003001D, 0x0003001E, 0x000D0003, 0x000D0004,
-];
-
 /// Every other `ApiError::forbidden` code of main.rs, with why it is not a ROLE refusal. A new
 /// 403 must be added here (it is not a role decision) or built through `refuse_role` (it is).
 const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
@@ -1011,24 +982,13 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     ),
     // no membership at all: "access denied" for an outsider, not a role below a minimum
     (0x00020001, "membership"),
-    (0x00020002, "membership"),
-    (0x00020003, "membership"),
     (0x00020036, "membership"),
-    (0x00020038, "membership"),
     (0x0002003A, "membership"),
-    (0x0002003C, "membership"),
     (0x00030002, "membership"),
-    (0x00030004, "membership"),
     (0x00030007, "membership"),
-    (0x0003000A, "membership"),
     (0x0003000C, "membership: the outsider of the join OTP route"),
-    (0x0003000E, "membership: the outsider of the join OTP route"),
     (
         0x00030011,
-        "membership: the outsider of the reconnect OTP route",
-    ),
-    (
-        0x00030014,
         "membership: the outsider of the reconnect OTP route",
     ),
     (

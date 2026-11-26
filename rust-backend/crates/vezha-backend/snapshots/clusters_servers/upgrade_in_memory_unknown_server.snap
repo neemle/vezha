@@ -1,10 +1,11 @@
 POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
 > auth: bearer token of a valid user
 
-404 Not Found
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x000D0002",
-  "error": "server not found"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

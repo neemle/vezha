@@ -351,11 +351,14 @@ async fn the_csrf_skip_and_the_authentication_read_the_authorization_header_the_
         let refused = app.fetch(post(Some(value.clone()), false)).await;
         assert_eq!(refused.status, StatusCode::FORBIDDEN, "{value}");
         assert_eq!(code(&refused), CSRF_REFUSED, "{value}");
+        // (the request is authenticated by the cookie and reaches the handler, which has no business
+        // database to write to in this app: the pool's 503, since VEZHA-33 D2 the in-memory twin of
+        // the cluster create is gone)
         let passed = app.fetch(post(Some(value.clone()), true)).await;
-        assert!(
-            passed.status.is_success(),
-            "{value} with the synchroniser is cookie authentication: {} {}",
-            passed.status,
+        assert_eq!(
+            (passed.status, code(&passed)),
+            (StatusCode::SERVICE_UNAVAILABLE, "0x00090001".to_string()),
+            "{value} with the synchroniser is cookie authentication: {}",
             passed.text()
         );
     }

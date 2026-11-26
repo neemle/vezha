@@ -63,8 +63,6 @@ pub(crate) const ERR_DOWNLOAD_CONCURRENCY_LIMITED: u64 = 0x0001003B;
 
 /// 403: `GET /api/clusters/{id}/my-role` for a caller with no access (database store; VEZHA-81).
 pub(crate) const ERR_CLUSTER_ACCESS_DENIED: u64 = 0x00020036;
-/// 403: the same refusal answered from the in-memory store.
-pub(crate) const ERR_CLUSTER_ACCESS_DENIED_IN_STORE: u64 = 0x00020038;
 
 // ---------------------------------------------------------------------------------------------
 // 0x0003: servers

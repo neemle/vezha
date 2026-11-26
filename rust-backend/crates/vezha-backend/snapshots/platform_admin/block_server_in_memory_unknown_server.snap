@@ -1,10 +1,11 @@
 PUT /api/platform-admin/servers/{server_id}/block
 > auth: bearer token of a valid platform admin
 
-404 Not Found
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x00080004",
-  "error": "server not found"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

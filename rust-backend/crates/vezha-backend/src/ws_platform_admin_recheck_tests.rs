@@ -974,11 +974,6 @@ async fn run_the_tick_reports_a_withdrawn_flag<W: World>(world: W) {
 }
 
 #[tokio::test]
-async fn memory_the_tick_reports_a_withdrawn_flag() {
-    run_the_tick_reports_a_withdrawn_flag(MemoryWorld::new().await).await;
-}
-
-#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_the_tick_reports_a_withdrawn_flag() {
     run_the_tick_reports_a_withdrawn_flag(DatabaseWorld::new().await).await;

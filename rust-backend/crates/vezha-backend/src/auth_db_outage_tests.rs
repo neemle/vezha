@@ -200,7 +200,10 @@ async fn in_memory_standing_comes_from_the_store_and_fails_closed_without_it() {
 /// Through the router in the in-memory mode: a user the IdP vouches for who is marked
 /// blocked, deleted or paused in the store is refused as the database mode refuses them
 /// (it used to pass: the in-memory mode failed open), on the login-time route
-/// (`/api/auth/me`, paused allowed) and on an ordinary one.
+/// (`/api/auth/me`, paused allowed) and on an ordinary one. The ordinary one is `/api/clusters`:
+/// without a business database its handler answers the pool's 503 (VEZHA-33 D2), AFTER the
+/// extractor, so a user the standing check lets through reaches that 503 and one it refuses never
+/// does (403 with the standing code). The test needs no second in-memory route.
 #[tokio::test]
 async fn in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router() {
     let app = TestApp::in_memory().await;
@@ -218,14 +221,17 @@ async fn in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_rou
         .get("standing@vezha.test")
         .expect("provisioned in the store");
 
-    for (label, blocked, deleted, paused, me_code, route_code) in [
+    // the answer of the ordinary route of a user the standing check lets through: the pool's 503
+    const THROUGH: (StatusCode, Option<&str>) =
+        (StatusCode::SERVICE_UNAVAILABLE, Some("0x00090001"));
+    for (label, blocked, deleted, paused, me_code, route_want) in [
         (
             "blocked",
             true,
             false,
             false,
             Some(ERR_BLOCKED),
-            Some(ERR_BLOCKED),
+            (StatusCode::FORBIDDEN, Some(ERR_BLOCKED)),
         ),
         (
             "deleted",
@@ -233,10 +239,17 @@ async fn in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_rou
             true,
             false,
             Some(ERR_DELETED),
-            Some(ERR_DELETED),
+            (StatusCode::FORBIDDEN, Some(ERR_DELETED)),
         ),
-        ("paused", false, false, true, None, Some("0x00010029")),
-        ("active again", false, false, false, None, None),
+        (
+            "paused",
+            false,
+            false,
+            true,
+            None,
+            (StatusCode::FORBIDDEN, Some("0x00010029")),
+        ),
+        ("active again", false, false, false, None, THROUGH),
     ] {
         {
             let mut store = app.state.store.write().await;
@@ -245,18 +258,29 @@ async fn in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_rou
             user.deleted_at = deleted.then(datetime::now);
             user.platform_paused = paused;
         }
-        for (route, want) in [(ME_ROUTE, me_code), (USER_ROUTE, route_code)] {
+        for (route, want) in [
+            (
+                ME_ROUTE,
+                match me_code {
+                    Some(code) => (StatusCode::FORBIDDEN, Some(code)),
+                    None => (StatusCode::OK, None),
+                },
+            ),
+            (USER_ROUTE, route_want),
+        ] {
             let response = app
                 .fetch(TestRequest::new("GET", route).bearer(&token))
                 .await;
             let code = response.json()["code"].as_str().map(str::to_string);
             match want {
-                Some(code_want) => assert_eq!(
+                (StatusCode::OK, _) => {
+                    assert_eq!(response.status, StatusCode::OK, "{label} {route}")
+                }
+                (status, code_want) => assert_eq!(
                     (response.status, code.as_deref()),
-                    (StatusCode::FORBIDDEN, Some(code_want)),
+                    (status, code_want),
                     "{label} {route}"
                 ),
-                None => assert_eq!(response.status, StatusCode::OK, "{label} {route}"),
             }
         }
     }
