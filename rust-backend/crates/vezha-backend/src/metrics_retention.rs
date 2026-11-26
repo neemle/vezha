@@ -67,7 +67,7 @@ pub(crate) const ENV_RAW_DAYS_LEGACY: [&str; 2] =
 pub(crate) const ENV_ROLLUP_DAYS: &str = "METRICS_ROLLUP_RETENTION_DAYS";
 pub(crate) const ENV_DRY_RUN: &str = "METRICS_RETENTION_DRY_RUN";
 /// 7 days: what the TimescaleDB schema keeps today (`RAW_RETENTION_DAYS` in `disk_usage.rs`, which
-/// lives on another branch: KEEP THE TWO EQUAL until the Timescale code is gone). A shorter
+/// KEEP THE TWO EQUAL until the Timescale code is gone: pinned by a test in `disk_usage_tests`). A shorter
 /// default would silently shorten the raw history of every database that switches storage.
 pub(crate) const DEFAULT_RAW_DAYS: u32 = 7;
 pub(crate) const DEFAULT_ROLLUP_DAYS: u32 = 90;

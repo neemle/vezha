@@ -140,10 +140,15 @@ fn no_production_code_reads_the_retention_variable() {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        // the test files and the environment guard of the snapshot suites name the variable on purpose
+        // the test files and the environment guard of the snapshot suites name the variable on purpose;
+        // `metrics_retention.rs` (VEZHA-31, integration of run8-t31fix with run8-v2fix) is the one
+        // library module that names it as the LEGACY fallback of `METRICS_RAW_RETENTION_DAYS`: it is
+        // not wired into the service (pinned by the test below the retention-variable test), so no
+        // running code reads the variable
         if path.extension().is_none_or(|e| e != "rs")
             || file.ends_with("_tests.rs")
             || file == "characterization.rs"
+            || file == "metrics_retention.rs"
         {
             continue;
         }
@@ -159,6 +164,29 @@ fn no_production_code_reads_the_retention_variable() {
     let old = format!("    let retention_days: i64 = env::var(\"{variable}\")\n        .ok()");
     assert_eq!(code_mentions(&old, &variable).len(), 1);
     assert!(code_mentions(&format!("// a comment about {variable}"), &variable).is_empty());
+}
+
+/// Integration pin (VEZHA-2 x VEZHA-31): the exemption above holds only while the partition
+/// retention library is not called from the service, and its default raw retention equals the
+/// constant the TimescaleDB schema and the admin disk-usage handler use. Wiring it is a decision:
+/// the legacy variable then comes back as a production read, and this test must be revisited.
+#[test]
+fn the_t31_retention_module_is_not_wired_and_agrees_with_the_storage_health_constant() {
+    assert_eq!(
+        i64::from(crate::metrics_retention::DEFAULT_RAW_DAYS),
+        RAW_RETENTION_DAYS,
+        "keep the two equal until the Timescale code is gone"
+    );
+    let main = include_str!("main.rs");
+    let calls: Vec<&str> = main
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| line.contains("metrics_retention::"))
+        .collect();
+    assert!(
+        calls.is_empty(),
+        "main.rs calls the retention library: {calls:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
