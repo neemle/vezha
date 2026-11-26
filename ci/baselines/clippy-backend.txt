@@ -1,7 +1,6 @@
 # clippy baseline of backend (VEZHA-50): '<count> <lint> <file>' = warnings of cargo clippy --all-targets.
 # Toolchain: see ci/RUST_VERSION (linux). Refresh: scripts/ci/clippy-gate.sh --refresh backend (see ci/README.md).
 1 clippy::collapsible_if crates/mock-agent/src/main.rs
-2 clippy::collapsible_if crates/vezha-backend/src/alert_eval.rs
 1 clippy::too_many_arguments crates/vezha-backend/src/alert_eval.rs
 1 clippy::type_complexity crates/vezha-backend/src/alert_eval/tests.rs
 1 clippy::type_complexity crates/vezha-backend/src/alert_pipeline.rs
@@ -11,12 +10,11 @@
 1 clippy::type_complexity crates/vezha-backend/src/grpc_ingress_tests.rs
 4 clippy::unnecessary_map_or crates/vezha-backend/src/grpc_modes.rs
 1 clippy::while_let_loop crates/vezha-backend/src/grpc_modes.rs
-19 clippy::collapsible_if crates/vezha-backend/src/main.rs
+17 clippy::collapsible_if crates/vezha-backend/src/main.rs
 10 clippy::doc_overindented_list_items crates/vezha-backend/src/main.rs
-85 clippy::explicit_auto_deref crates/vezha-backend/src/main.rs
+82 clippy::explicit_auto_deref crates/vezha-backend/src/main.rs
 1 clippy::manual_range_contains crates/vezha-backend/src/main.rs
 1 clippy::needless_borrow crates/vezha-backend/src/main.rs
 1 clippy::redundant_locals crates/vezha-backend/src/main.rs
 3 clippy::too_many_arguments crates/vezha-backend/src/main.rs
-2 clippy::unnecessary_map_or crates/vezha-backend/src/main.rs
 1 clippy::manual_is_multiple_of crates/vezha-backend/src/redis_stub.rs
