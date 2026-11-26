@@ -1,0 +1,44 @@
+# cargo-about configuration of the public client repository: produces THIRD_PARTY_NOTICES.md
+#
+#   cargo about generate --manifest-path agent/Cargo.toml --config ci/public-export/about.toml \
+#       --all-features --locked ci/public-export/about.hbs -o ci/public-export/THIRD_PARTY_NOTICES.md
+#
+# `accepted` is the allow list of ci/public-export/deny.toml (which is the projection of licence-policy.toml)
+# plus the identifier granted to a single crate there (webpki-roots: CDLA-Permissive-2.0).
+# The consistency test of the export tooling fails when the two lists differ. A crate whose
+# licence is not in this list stops the generation: that is the same gate as `cargo deny check licenses`.
+#
+# The text of every licence file of every crate is taken from the crate itself (copyright lines included);
+# a crate that ships no licence file falls back to the generic text of its SPDX id (cargo-about warns).
+
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "0BSD",
+    "Unlicense",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+
+# every target: the Windows and macOS crates are shipped in the Windows and macOS release assets
+# (empty = all targets, like the all-features cargo metadata of licences.sh)
+targets = []
+
+# build-time crates are listed too (conservative: some link C code, e.g. cc-built sources); dev-only crates are not shipped
+ignore-build-dependencies = false
+ignore-dev-dependencies = true
+
+# the workspace crate itself carries no `license` field yet (the project licence is not chosen yet: the owner picks the
+# licence; Apache-2.0 is the recommendation). It is clarified here so that the generation does not stop on
+# the project's own crate; its own licence text is the LICENSE file of the repository, not this notice.
+[vezha-agent]
+accepted = ["Apache-2.0"]

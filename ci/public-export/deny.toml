@@ -1,0 +1,90 @@
+# cargo-deny policy of the public client repository (licences, bans, sources).
+#
+#   cargo deny --manifest-path agent/Cargo.toml check licenses bans sources
+#
+# ADVISORIES are NOT configured here: the RustSec gate already exists (scripts/ci/audit-gate.sh with the
+# baseline ci/baselines/audit-agent.txt) and a second advisory policy would diverge from it.
+#
+# ONE SOURCE OF TRUTH for licences: ci/public-export/licence-policy.toml (read by licences.sh). The `allow`
+# list and the per-crate exceptions below are a verbatim projection of it; the consistency test of the export
+# tooling compares them and fails when they drift (allow list, exception crates, versions,
+# extra identifiers), and fails when a crate of ci/baselines/banned-crates.txt is missing from [bans].
+# Change the policy first, then this file.
+#
+# cargo-deny denies everything that is not allowed, so the deny list of the policy (GPL*, AGPL*, LGPL*,
+# SSPL*, BUSL*, EUPL*, CC-BY-NC*, Commons-Clause*) needs no entries here: an expression whose only
+# alternatives are copyleft is rejected, and `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (r-efi) is accepted
+# through its permissive alternative, exactly as licences.sh resolves it.
+
+[graph]
+# every target and every feature: the Windows and macOS crates (ironrdp, objc2, ...) count too, like
+# `cargo metadata --all-features` in licences.sh.
+all-features = true
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "0BSD",
+    "Unlicense",
+    "BSL-1.0",
+]
+
+# Reviewed crates (same entries, same version pins and reasons as [[exceptions]] of licence-policy.toml).
+# `allow` adds identifiers accepted for THAT crate only; a new version is reviewed again.
+exceptions = [
+    # only MPL-2.0 crate (dependency of dirs-sys): file-level copyleft, met by an unmodified dependency,
+    # the MPL-2.0 text and the source pointer are in THIRD_PARTY_NOTICES.
+    { crate = "option-ext@0.2.0", allow = ["MPL-2.0"] },
+    # permissive DATA licence of the embedded Mozilla root certificates; not on the general allow list.
+    { crate = "webpki-roots@1.0.12", allow = ["CDLA-Permissive-2.0"] },
+    # TLS primitives: Apache-2.0 AND ISC, attribution in three files of the crate (see THIRD_PARTY_NOTICES).
+    { crate = "ring@0.17.14", allow = ["Apache-2.0", "ISC"] },
+    # TLS provider (rustls): Apache-2.0 and ISC, texts must travel with every binary.
+    # NOTE aws-lc-rs and aws-lc-sys are in agent/Cargo.lock but NOT in the compiled graph
+    # (the agent uses tonic/reqwest with the `ring` provider; `cargo tree -i aws-lc-rs --all-features
+    # --target all` is empty), so cargo-deny reports these two entries as "not encountered" (a warning).
+    # They stay so that a future switch of the TLS provider is already reviewed.
+    { crate = "aws-lc-rs@1.19.0", allow = ["Apache-2.0", "ISC"] },
+    # vendored C of AWS-LC: ISC, Apache-2.0, MIT, BSD-3-Clause; texts in several files.
+    { crate = "aws-lc-sys@0.47.0", allow = ["Apache-2.0", "ISC", "MIT", "BSD-3-Clause"] },
+]
+
+# Project licence not chosen yet: agent/Cargo.toml has no `license` field yet, so cargo-deny reports the
+# workspace crate itself as unlicensed. Until the content wave adds `license = "<SPDX>"` to it, this
+# clarification stands in for it and RECORDS THE RECOMMENDED CHOICE (Apache-2.0), not a decision: the
+# owner picks the licence. Delete this entry when the manifest carries the field.
+[[licenses.clarify]]
+crate = "vezha-agent"
+expression = "Apache-2.0"
+license-files = []
+
+[bans]
+# duplicate versions are normal in a graph of 500 crates (curve25519-dalek, r-efi, ...); not a policy matter
+multiple-versions = "allow"
+# a `*` version requirement on a dependency of the workspace crate is refused (cargo-deny 0.22.1 passes with
+# this on agent/: no wildcard requirement, no path dependency without a version; the check that the line stays
+# is in test-audit-artefacts.sh)
+wildcards = "deny"
+# ci/baselines/banned-crates.txt (one entry per line there): chrono is unmaintained (RUSTSEC-2026-0543),
+# replaced by `time`; a dependency that pulls it back in has to go.
+deny = [
+    { crate = "chrono" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
