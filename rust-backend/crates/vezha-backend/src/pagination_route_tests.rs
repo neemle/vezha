@@ -78,109 +78,6 @@ async fn app_with_incidents(count: usize) -> (super::characterization::Built, St
 }
 
 #[tokio::test]
-async fn the_incident_list_without_a_database_cuts_pages_and_clamps_the_window() {
-    let (built, token, cluster) = app_with_incidents(5).await;
-    // (query, page served, page size served, items on the page); five incidents in the cluster
-    for (query, page, size, items) in [
-        ("", 1i64, 20i64, 5usize),
-        ("page=1&pageSize=2", 1, 2, 2),
-        ("page=2&pageSize=2", 2, 2, 2),
-        ("page=3&pageSize=2", 3, 2, 1),
-        ("page=4&pageSize=2", 4, 2, 0),
-        ("page=0&pageSize=2", 1, 2, 2),
-        ("page=-5&pageSize=-5", 1, 1, 1),
-        ("page=-9223372036854775808", 1, 20, 5),
-        ("pageSize=0", 1, 1, 1),
-        ("pageSize=1000000", 1, 100, 5),
-        ("pageSize=9223372036854775807", 1, 100, 5),
-        // the ticket: the offset used to overflow (debug panic, release wraparound)
-        ("page=9223372036854775807&pageSize=2", i64::MAX, 2, 0),
-        ("page=9223372036854775807", i64::MAX, 20, 0),
-        (
-            "page=4611686018427387905&pageSize=2",
-            4611686018427387905,
-            2,
-            0,
-        ),
-        // the product that wrapped to a small offset in a release build, served page one again
-        (
-            "page=4611686018427387905&pageSize=100",
-            4611686018427387905,
-            100,
-            0,
-        ),
-        ("page=4294967296&pageSize=100", 4294967296, 100, 0),
-    ] {
-        let path = format!("/api/clusters/{cluster}/incidents?{query}");
-        let response = get(&built, &token, &path).await;
-        assert_eq!(
-            response.status,
-            StatusCode::OK,
-            "{query}: {}",
-            response.text()
-        );
-        let body = response.json();
-        assert_eq!(body["page"].as_i64(), Some(page), "{query}");
-        assert_eq!(body["pageSize"].as_i64(), Some(size), "{query}");
-        assert_eq!(body["total"].as_i64(), Some(5), "{query}");
-        assert_eq!(
-            body["items"].as_array().map(Vec::len),
-            Some(items),
-            "{query}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn the_incident_pages_without_a_database_add_up_to_the_list() {
-    let (built, token, cluster) = app_with_incidents(7).await;
-    for size in [1, 2, 3, 7, 8] {
-        let mut seen = Vec::new();
-        for page in 1..=9 {
-            let path = format!("/api/clusters/{cluster}/incidents?page={page}&pageSize={size}");
-            let body = get(&built, &token, &path).await.json();
-            let items = body["items"].as_array().expect("items").clone();
-            assert!(items.len() <= size, "size {size} page {page}");
-            seen.extend(items.iter().map(|i| i["id"].as_str().unwrap().to_string()));
-        }
-        let mut distinct = seen.clone();
-        distinct.sort();
-        distinct.dedup();
-        assert_eq!(seen.len(), 7, "size {size}: every incident once, none lost");
-        assert_eq!(distinct.len(), 7, "size {size}: no incident twice");
-    }
-}
-
-#[tokio::test]
-async fn the_audit_list_without_a_database_echoes_the_clamped_window() {
-    let (built, token, cluster) = app_with_incidents(0).await;
-    // (query, page served, page size served): the database path answers the same numbers
-    for (query, page, size) in [
-        ("", 1u64, 50u64),
-        ("page=0", 1, 50),
-        ("page=3&pageSize=7", 3, 7),
-        ("pageSize=0", 1, 1),
-        ("pageSize=200", 1, 200),
-        ("pageSize=201", 1, 200),
-        ("pageSize=4294967295", 1, 200),
-        ("page=4294967295&pageSize=4294967295", 4294967295, 200),
-    ] {
-        let path = format!("/api/clusters/{cluster}/audit?{query}");
-        let response = get(&built, &token, &path).await;
-        assert_eq!(
-            response.status,
-            StatusCode::OK,
-            "{query}: {}",
-            response.text()
-        );
-        let body = response.json();
-        assert_eq!(body["page"].as_u64(), Some(page), "{query}");
-        assert_eq!(body["pageSize"].as_u64(), Some(size), "{query}");
-        assert_eq!(body["items"], serde_json::json!([]), "{query}");
-    }
-}
-
-#[tokio::test]
 async fn the_page_parameters_the_extractor_refuses_never_reach_the_window() {
     let (built, user_token, cluster) = app_with_incidents(1).await;
     let admin_token = built.app.stub.mint(&token_spec(Who::Admin, None));
@@ -242,11 +139,13 @@ async fn the_page_parameters_the_extractor_refuses_never_reach_the_window() {
             );
         }
     }
+    // VEZHA-33 D1: the incident list needs the database, so what the extractor accepts is answered
+    // by the pool's 503 here (never the extractor's 400)
     for query in ["page=-1", "pageSize=-1", "page=4294967296"] {
         let response = get(&built, &user_token, &format!("{incidents}?{query}")).await;
         assert_eq!(
             response.status,
-            StatusCode::OK,
+            StatusCode::SERVICE_UNAVAILABLE,
             "{query}: {}",
             response.text()
         );

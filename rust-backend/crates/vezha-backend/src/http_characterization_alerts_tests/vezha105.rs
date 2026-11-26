@@ -149,8 +149,9 @@ async fn a_viewer_still_reads_rules_groups_and_favorites_and_its_own_rules_stay_
     assert_eq!(delete.status, StatusCode::NO_CONTENT, "{}", delete.text());
 }
 
-/// The gate is one comparison, one constant and one call in each of the three handlers (and the
-/// in-memory twin of the rule's), refusing through the helper that logs the refusal.
+/// The gate is one comparison, one constant and one call in each of the three handlers (the
+/// in-memory twin of the rule's is gone, VEZHA-33 D1), refusing through the helper that logs the
+/// refusal.
 #[test]
 fn the_ladder_of_the_gate_and_its_three_handlers_are_pinned() {
     use crate::{CLUSTER_OBJECT_CREATE_MIN_ROLE, caller_may_create_cluster_objects};
@@ -175,11 +176,7 @@ fn the_ladder_of_the_gate_and_its_three_handlers_are_pinned() {
         source[start..end].to_string()
     };
     for (handler, gates, codes) in [
-        (
-            "create_alert_rule",
-            2,
-            ["0x00050002", "0x00050004"].as_slice(),
-        ),
+        ("create_alert_rule", 1, ["0x00050002"].as_slice()),
         ("create_alert_rule_group", 1, ["0x00050018"].as_slice()),
         ("create_process_favorite", 1, ["0x000F0005"].as_slice()),
     ] {

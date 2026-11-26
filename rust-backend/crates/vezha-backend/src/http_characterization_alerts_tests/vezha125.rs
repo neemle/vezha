@@ -59,18 +59,8 @@ fn every_update_and_delete_route_decides_through_the_one_helper() {
     };
     // (handler, calls of the database helper, calls of the in-memory comparison, the 403 codes)
     for (handler, db, memory, codes) in [
-        (
-            "update_alert_rule",
-            1,
-            1,
-            ["0x00050006", "0x00050008"].as_slice(),
-        ),
-        (
-            "delete_alert_rule",
-            1,
-            1,
-            ["0x0005000A", "0x0005000C"].as_slice(),
-        ),
+        ("update_alert_rule", 1, 0, ["0x00050006"].as_slice()),
+        ("delete_alert_rule", 1, 0, ["0x0005000A"].as_slice()),
         ("update_alert_rule_group", 1, 0, ["0x0005001B"].as_slice()),
         ("delete_alert_rule_group", 1, 0, ["0x0005001E"].as_slice()),
         ("delete_process_favorite", 1, 0, ["0x000F0009"].as_slice()),

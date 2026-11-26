@@ -948,6 +948,14 @@ mod tests;
 #[cfg(test)]
 mod retry_tests;
 
+/// What `telegram_link_tokens.token` holds for a link token (VEZHA-33 D1 QA, finding 3): the
+/// lower-case hex SHA-256 of the token, so a read of the table does not hand out a redeemable
+/// token. The token is 122 random bits, so an unsalted hash is enough.
+pub(crate) fn link_token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
 async fn handle_telegram_update(
     db: &PgClient,
     update: &serde_json::Value,
@@ -972,42 +980,41 @@ async fn handle_telegram_update(
         return Ok(());
     }
 
-    // Look up token in telegram_link_tokens
-    let row = db
+    // VEZHA-33 D1 QA fix (finding 3): the redemption is ONE statement. The token is consumed
+    // (`used_at IS NULL` is part of the UPDATE's own WHERE, so two overlapping redemptions of one
+    // token serialise on the row and the second re-checks it and finds nothing) and the channel
+    // is inserted FROM what the UPDATE returned, in the same statement: a failed insert leaves the
+    // token unused, and a consumed token always has its channel. The table holds the SHA-256 of
+    // the token (`link_token_hash`). A row minted by the previous release holds the token itself
+    // (32 hex characters, 15 minutes of life), so the lookup also accepts that spelling, and only
+    // at that length: the stored hash is 64 characters long and must not be redeemable by
+    // sending it.
+    let channel_id = Uuid::new_v4();
+    let config_json = serde_json::json!({ "chat_id": chat_id }).to_string();
+    let mut spellings = vec![link_token_hash(token)];
+    if token.len() == 32 {
+        spellings.push(token.to_string());
+    }
+    let linked = db
         .query_opt(
-            "SELECT id, user_id, token, expires_at, used_at \
-             FROM telegram_link_tokens \
-             WHERE token = $1 AND used_at IS NULL AND expires_at > NOW()",
-            &[&token.to_string()],
+            "WITH used AS ( \
+               UPDATE telegram_link_tokens SET used_at = NOW() \
+               WHERE token = ANY($1::text[]) AND used_at IS NULL AND expires_at > NOW() \
+               RETURNING user_id \
+             ) \
+             INSERT INTO notification_channels \
+               (id, user_id, type, config_json, verified, created_at) \
+             SELECT $2::uuid, user_id, 'Telegram', $3::text, true, NOW() FROM used \
+             RETURNING user_id",
+            &[&spellings, &channel_id, &config_json],
         )
         .await?;
 
-    let Some(row) = row else {
+    let Some(linked) = linked else {
         info!(%chat_id, "invalid telegram link token");
         return Ok(());
     };
-
-    let token_id: Uuid = row.get("id");
-    let user_id: Uuid = row.get("user_id");
-
-    // Mark token as used
-    db.execute(
-        "UPDATE telegram_link_tokens SET used_at = NOW() WHERE id = $1",
-        &[&token_id],
-    )
-    .await?;
-
-    // Create verified Telegram channel
-    let channel_id = Uuid::new_v4();
-    let config_json = serde_json::json!({ "chat_id": chat_id }).to_string();
-
-    db.execute(
-        "INSERT INTO notification_channels \
-         (id, user_id, type, config_json, verified, created_at) \
-         VALUES ($1, $2, 'Telegram', $3, true, NOW())",
-        &[&channel_id, &user_id, &config_json],
-    )
-    .await?;
+    let user_id: Uuid = linked.get("user_id");
 
     info!(
         %user_id, %chat_id, %channel_id,

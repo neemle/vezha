@@ -1204,7 +1204,8 @@
           "400": {"description": "0x0006000D channel is not an Email channel; 0x0006000E channel already verified; 0x0006000F a code was sent less than 2 minutes ago, retry later; 0x00060010 no email address in the channel config; 0x00FF0006 invalid channel id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "0x0006000B channel not found, or a channel of another user (the same answer for both)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "429": {"description": "0x0006001B verification is locked for this channel for 24 h after 25 failed attempts (a new code does not clear it); 0x00060019 too many codes requested for this address (3 an hour, 10 a day); 0x0006001C too many codes requested for this user in a day; 0x0006001D too many codes requested from this client address in an hour; 0x0006001E too many codes requested for this address domain in a day; 0x0006001F the platform-wide daily ceiling on verification mails is used up (until 00:00 UTC). 0x00060019 and 0x0006001C carry a Retry-After header too (seconds until the oldest counted send leaves the window that tripped, at least 1; the larger wait when both windows are full); the last three carry a Retry-After header (seconds) and no count", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "500": {"description": "0x00060009 SMTP not configured; 0x0006000A database not available; 0x00090001 database temporarily unavailable (the connection could not be re-established); 0x00FF0002 database error; 0x00FF0008..0x00FF000C the mail could not be built or sent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "500": {"description": "0x00060009 SMTP not configured; 0x00FF0002 database error; 0x00FF0008..0x00FF000C the mail could not be built or sent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       }
     },
@@ -1220,7 +1221,8 @@
           "400": {"description": "0x00060014 invalid or expired verification code; 0x00FF0006 invalid channel id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "0x00060012 channel not found, or a channel of another user (the same answer for both)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "429": {"description": "0x00060018 the code's 5 attempts are used up, request a new code (send-otp); 0x0006001B verification is locked for this channel for 24 h after 25 failed attempts, a new code does not clear it", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "500": {"description": "0x00060011 database not available; 0x00090001 database temporarily unavailable (the connection could not be re-established); 0x00FF0002 database error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "500": {"description": "0x00FF0002 database error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       }
     },

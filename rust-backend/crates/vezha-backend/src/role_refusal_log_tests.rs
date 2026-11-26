@@ -644,7 +644,7 @@ async fn every_cluster_role_gate_logs_its_refusal_without_changing_the_answer() 
 fn the_probes_cover_every_database_reachable_role_code_of_the_inventory() {
     let probed: Vec<u64> = cluster_probes().iter().map(|p| p.code).collect();
     // not reachable over HTTP on the database path, with the reason
-    let unreachable: [(u64, &str); 4] = [
+    let unreachable: [(u64, &str); 3] = [
         (
             0x00020014,
             "add member: the requested role is validated to Viewer / Manager / Admin, never above an Admin caller",
@@ -654,10 +654,6 @@ fn the_probes_cover_every_database_reachable_role_code_of_the_inventory() {
             "update member role: the same, a caller who passed the Admin gate cannot request a higher rank",
         ),
         (0x00020043, "update invitation: the same"),
-        (
-            0x00070006,
-            "the in-memory twin of the audit gate (no business database)",
-        ),
     ];
     let mut covered: Vec<u64> = probed;
     covered.extend(unreachable.iter().map(|(code, _)| *code));
@@ -914,7 +910,7 @@ fn a_full_limiter_forgets_expired_keys_and_never_drops_a_line_for_lack_of_room()
 /// `(code, the function that holds the refusal, group)` of every role refusal built through the
 /// helper: the inventory of TESTING.md ("Role refusals"). The six server gates and their
 /// outsider branch are one site, `verify_server_role_with` (its codes are the gates' own).
-const ROLE_SITES: [(u64, &str, &str); 46] = [
+const ROLE_SITES: [(u64, &str, &str); 44] = [
     // cluster configuration
     (0x00020008, "update_cluster", "cluster-config"),
     (0x0002000A, "update_cluster", "cluster-config"),
@@ -944,7 +940,6 @@ const ROLE_SITES: [(u64, &str, &str); 46] = [
     (0x00020047, "cancel_cluster_invitation", "invitations"),
     // the audit log
     (0x00070005, "get_audit_by_cluster", "audit-log"),
-    (0x00070006, "get_audit_by_cluster", "audit-log"),
     // OTP mint
     (0x0003002A, "generate_join_otp", "otp-mint"),
     (0x0003002B, "generate_join_otp", "otp-mint"),
@@ -963,7 +958,6 @@ const ROLE_SITES: [(u64, &str, &str); 46] = [
     // creating an alert rule, a rule group or a process favorite: Manager or higher (VEZHA-105);
     // an outsider is refused with the same code and a line with the caller role `none`
     (0x00050002, "create_alert_rule", "alert-create"),
-    (0x00050004, "create_alert_rule", "alert-create"),
     (0x00050018, "create_alert_rule_group", "alert-create"),
     (0x000F0005, "create_process_favorite", "alert-create"),
     (0x000D0003, "upgrade_agent", "server-admin"),
@@ -996,10 +990,10 @@ pub(crate) fn is_role_code(code: u64) -> bool {
 
 /// Role refusals of the in-memory twins (no business database): the same rule, a different
 /// storage path that the HTTP matrices of the database tier cannot reach.
-const IN_MEMORY_TWINS: [u64; 22] = [
+const IN_MEMORY_TWINS: [u64; 20] = [
     0x0002000A, 0x0002000F, 0x00020018, 0x00020019, 0x00020022, 0x00020024, 0x00020026, 0x0002002F,
-    0x00020031, 0x00020032, 0x00070006, 0x0003002B, 0x0003002D, 0x00030017, 0x00030018, 0x0003001A,
-    0x0003001B, 0x0003001D, 0x0003001E, 0x000D0003, 0x000D0004, 0x00050004,
+    0x00020031, 0x00020032, 0x0003002B, 0x0003002D, 0x00030017, 0x00030018, 0x0003001A, 0x0003001B,
+    0x0003001D, 0x0003001E, 0x000D0003, 0x000D0004,
 ];
 
 /// Every other `ApiError::forbidden` code of main.rs, with why it is not a ROLE refusal. A new
@@ -1042,20 +1036,15 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
         "membership: the answer of every server route; a role gate logs it too",
     ),
     (0x00040002, "membership"),
-    (0x00040004, "membership"),
     (0x00040007, "membership"),
-    (0x0004000A, "membership"),
     (0x0004000D, "membership"),
-    (0x00040010, "membership"),
     (0x00040014, "membership"),
     (0x00040017, "membership"),
     (0x0004001D, "membership"),
     (0x0005000E, "membership"),
-    (0x00050010, "membership"),
     (0x00050012, "membership"),
     (0x00050015, "membership"),
     (0x00070002, "membership: the outsider of the audit route"),
-    (0x00070004, "membership: the outsider of the audit route"),
     (0x000A0002, "membership"),
     (
         0x000A0004,
@@ -1064,9 +1053,7 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x000F0002, "membership"),
     // the object belongs to another user (the creator, the cluster owner or a platform admin)
     (0x00050006, "ownership of an alert rule"),
-    (0x00050008, "ownership of an alert rule"),
     (0x0005000A, "ownership of an alert rule"),
-    (0x0005000C, "ownership of an alert rule"),
     (0x0005001B, "ownership of an alert rule group"),
     (0x0005001E, "ownership of an alert rule group"),
     (0x000F0009, "ownership of a process favorite"),
@@ -1371,18 +1358,10 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
 
 /// Handlers that look at the caller's cluster role and refuse nobody for it: they decide what an
 /// answer contains, not whether it is given.
-const READS_THE_ROLE_ONLY: [(&str, &str); 5] = [
+const READS_THE_ROLE_ONLY: [(&str, &str); 3] = [
     (
         "require_may_modify_cluster_object_db",
         "the ownership gate of VEZHA-125: the creator or a cluster Admin / Owner; it refuses with the family's own ownership 403 (listed under NOT_A_ROLE_GATE as ownership), not as a role refusal",
-    ),
-    (
-        "update_alert_rule",
-        "the in-memory twin of the ownership gate of VEZHA-125 (`0x00050008`, ownership, see NOT_A_ROLE_GATE)",
-    ),
-    (
-        "delete_alert_rule",
-        "the in-memory twin of the ownership gate of VEZHA-125 (`0x0005000C`, ownership, see NOT_A_ROLE_GATE)",
     ),
     (
         "list_process_favorites",

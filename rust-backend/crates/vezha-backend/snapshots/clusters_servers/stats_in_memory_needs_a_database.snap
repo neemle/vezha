@@ -1,10 +1,11 @@
 GET /api/clusters/{cluster_id}/stats
 > auth: bearer token of a valid user
 
-500 Internal Server Error
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x0004001B",
-  "error": "no database"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

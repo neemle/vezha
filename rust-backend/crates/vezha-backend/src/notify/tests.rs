@@ -1001,12 +1001,18 @@ async fn link_world() -> (TestDb, tokio_postgres::Client, Uuid) {
     (db, client, user)
 }
 
+/// A token as the mint route stores it: the SHA-256 of the text the user is handed.
 async fn insert_token(client: &tokio_postgres::Client, user: Uuid, token: &str, minutes: i32) {
+    insert_token_row(client, user, &link_token_hash(token), minutes).await;
+}
+
+/// A row of `telegram_link_tokens` with exactly this `token` column value.
+async fn insert_token_row(client: &tokio_postgres::Client, user: Uuid, stored: &str, minutes: i32) {
     client
         .execute(
             "INSERT INTO telegram_link_tokens (id, user_id, token, expires_at)
              VALUES (gen_random_uuid(), $1, $2, NOW() + make_interval(mins => $3))",
-            &[&user, &token, &minutes],
+            &[&user, &stored, &minutes],
         )
         .await
         .unwrap();
@@ -1811,4 +1817,167 @@ fn what_the_create_route_accepts_is_what_the_worker_reads() {
         assert_eq!(Some(to.clone()), resolve_email(config), "{config}");
         assert!(crate::channel_config::is_mailable_address(&to), "{to}");
     }
+}
+
+/// QA of VEZHA-33 D1 (the VEZHA-131 token), finding 3, FIXED (it was a pinned defect: the bot read
+/// the unused token, marked it used with no `used_at IS NULL` guard, then inserted the channel, so two
+/// overlapping redemptions of one token created two channels). The redemption is one statement now.
+/// Two redemptions of ONE token that overlap (two `/link` messages, or two notification processes
+/// polling the same update) are certain to both be waiting on the token row (a third session holds
+/// its lock) when it is released: exactly one channel results, and the loser is not an error.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_overlapping_redemptions_of_one_token_create_exactly_one_channel() {
+    let (db, client, user) = link_world().await;
+    insert_token(&client, user, "tok-race", 15).await;
+    let second = connect_postgres(db.url(), "notify-link-race-second")
+        .await
+        .unwrap();
+    let holder = connect_postgres(db.url(), "notify-link-race-holder")
+        .await
+        .unwrap();
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder
+        .query(
+            "SELECT id FROM telegram_link_tokens WHERE token = $1 FOR UPDATE",
+            &[&link_token_hash("tok-race")],
+        )
+        .await
+        .unwrap();
+    let (first_update, second_update) = (
+        link_update("/link tok-race", 1),
+        link_update("/link tok-race", 2),
+    );
+    let (a, b, _) = tokio::join!(
+        handle_telegram_update(&client, &first_update),
+        handle_telegram_update(&second, &second_update),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            holder.batch_execute("COMMIT").await.unwrap();
+        }
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        channels(&client).await.len(),
+        1,
+        "one token links exactly one chat, however the redemptions overlap"
+    );
+}
+
+/// Twenty rounds of eight redemptions of one fresh token each, through eight connections and no
+/// holder: never more than one channel per token, and the token is used.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn eight_parallel_redemptions_of_one_token_link_one_chat_in_every_round() {
+    let (db, client, user) = link_world().await;
+    let mut connections = Vec::new();
+    for n in 0..8 {
+        connections.push(
+            connect_postgres(db.url(), &format!("notify-link-parallel-{n}"))
+                .await
+                .unwrap(),
+        );
+    }
+    for round in 0..20 {
+        let token = format!("tok-parallel-{round}");
+        insert_token(&client, user, &token, 15).await;
+        let updates: Vec<_> = (0..8)
+            .map(|n| link_update(&format!("/link {token}"), 1000 * round + n))
+            .collect();
+        let results = futures_util::future::join_all(
+            connections
+                .iter()
+                .zip(&updates)
+                .map(|(connection, update)| handle_telegram_update(connection, update)),
+        )
+        .await;
+        for result in results {
+            result.unwrap();
+        }
+        assert_eq!(
+            channels(&client).await.len(),
+            (round + 1) as usize,
+            "round {round}: exactly one more channel"
+        );
+    }
+}
+
+/// The redemption is all-or-nothing: when the channel cannot be inserted the token stays unused (a
+/// planted trigger refuses the insert), and the retry after the trigger is gone links the chat.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_redemption_whose_channel_cannot_be_inserted_leaves_the_token_unused() {
+    let (_db, client, user) = link_world().await;
+    insert_token(&client, user, "tok-atomic", 15).await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION qa_refuse_channel() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted failure'; END $f$; \
+             CREATE TRIGGER qa_refuse_channel BEFORE INSERT ON notification_channels \
+             FOR EACH ROW EXECUTE FUNCTION qa_refuse_channel()",
+        )
+        .await
+        .unwrap();
+    handle_telegram_update(&client, &link_update("/link tok-atomic", 7))
+        .await
+        .unwrap_err();
+    let unused: i64 = client
+        .query_one(
+            "SELECT count(*) FROM telegram_link_tokens WHERE used_at IS NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        unused, 1,
+        "a failed channel insert does not consume the token"
+    );
+    assert!(channels(&client).await.is_empty());
+
+    client
+        .batch_execute("DROP TRIGGER qa_refuse_channel ON notification_channels")
+        .await
+        .unwrap();
+    handle_telegram_update(&client, &link_update("/link tok-atomic", 7))
+        .await
+        .unwrap();
+    assert_eq!(channels(&client).await.len(), 1);
+}
+
+/// The stored value is a hash and cannot be redeemed by sending it; a row of the previous release
+/// (the token itself, 32 characters) is still redeemed once; neither spelling works twice.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_stored_hash_is_not_a_token_and_a_previous_release_row_is_redeemed_once() {
+    let (_db, client, user) = link_world().await;
+    insert_token(&client, user, "tok-hashed", 15).await;
+    let stored: String = client
+        .query_one("SELECT token FROM telegram_link_tokens", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, link_token_hash("tok-hashed"));
+    assert_eq!(stored.len(), 64);
+    handle_telegram_update(&client, &link_update(&format!("/link {stored}"), 1))
+        .await
+        .unwrap();
+    assert!(
+        channels(&client).await.is_empty(),
+        "what a read of the table shows is not redeemable"
+    );
+
+    let legacy = "0123456789abcdef0123456789abcdef";
+    insert_token_row(&client, user, legacy, 15).await;
+    handle_telegram_update(&client, &link_update(&format!("/link {legacy}"), 2))
+        .await
+        .unwrap();
+    handle_telegram_update(&client, &link_update(&format!("/link {legacy}"), 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        channels(&client).await,
+        [("Telegram".to_string(), r#"{"chat_id":2}"#.to_string(), true)]
+    );
 }

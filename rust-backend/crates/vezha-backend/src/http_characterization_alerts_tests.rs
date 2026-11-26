@@ -73,18 +73,21 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, build_memory_app,
-    call, case, code_of, matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case, code_of,
+    matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
     write_matrix as own_write_matrix,
 };
 use super::cluster_fixture;
 use super::connect_postgres;
-use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
+use super::http_harness::{HttpResponse, TestRequest};
 use super::mail_stub::MailMode;
-use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
 mod berserk_s2g2;
+mod d33_d1;
+mod d33_d1_qa;
+mod d33_d1_qa_fix;
+mod d33_d1_tl;
 mod qa_vezha125;
 mod qa_vezha33;
 mod vezha105;
@@ -125,7 +128,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "send-otp / verify-otp across a restart or a second backend replica",
-        "the code is stored in `otps` and in the in-memory store. `send-otp` reads the MEMORY for its resend guard (hydrated from `otps` at start-up, which the fixture's stored code relies on), so a second replica does not see a code another replica sent; `verify-otp` has read the table since VEZHA-102 (the attempt count has to be taken in one statement on the row, which `forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times` runs from forty connections at once), so the limit holds across replicas, but two replicas are not modelled end to end by the snapshot suites and neither is a restart: the count survives one only because it lives in the table. The VEZHA-201 caps (per address, per user, lifetime failures) live in the database as well: their statements are run from forty separate connections by the dedicated tests, and a two-replica live run (not part of this suite) showed three of forty parallel sends and ten of sixty parallel creates going through",
+        "the code is stored in `otps` only (VEZHA-33 D1 removed the in-memory copy: `send-otp` used to read the MEMORY for its resend guard, hydrated from `otps` at start-up, so a second replica did not see a code another replica sent; it reads the row now, and the dedicated tests `the_resend_guard_sees_a_code_another_replica_stored_and_one_stored_before_a_restart` prove both); `verify-otp` has read the table since VEZHA-102 (the attempt count has to be taken in one statement on the row, which `forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times` runs from forty connections at once), so the limit holds across replicas, but two replicas are not modelled end to end by the snapshot suites and neither is a restart: the count survives one only because it lives in the table. The VEZHA-201 caps (per address, per user, lifetime failures) live in the database as well: their statements are run from forty separate connections by the dedicated tests, and a two-replica live run (not part of this suite) showed three of forty parallel sends and ten of sixty parallel creates going through",
     ),
     (
         "Telegram: the real Bot API (rate limit 429 with retry_after, messages over 4096 characters, a revoked token)",
@@ -167,11 +170,11 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody / the_eleventh_unverified_email_channel_of_a_user_is_refused / twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day (dedicated tests; was a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard)",
-        "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, and any other alias a mail provider offers (the Unicode and the punycode spelling of a domain are ONE address since VEZHA-236: `fold_domain` takes the Unicode spelling to its punycode form in the key); one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity was usable as a spam relay by anyone who can register accounts (VEZHA-235 bounds the total: a global daily ceiling, a per-source and a per-recipient-domain budget in `verification_mail_guard`; registration itself is still the owner's to harden); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
+        "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, and any other alias a mail provider offers (the Unicode and the punycode spelling of a domain are ONE address since VEZHA-236: `fold_domain` takes the Unicode spelling to its punycode form in the key); one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard reads the `otps` row since VEZHA-33 D1 (it was the in-memory one of VEZHA-102, per replica); the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity was usable as a spam relay by anyone who can register accounts (VEZHA-235 bounds the total: a global daily ceiling, a per-source and a per-recipient-domain budget in `verification_mail_guard`; registration itself is still the owner's to harden); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
         "a_refused_mail_leaves_no_code_and_does_not_block_the_next_send (dedicated test, was a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_stores_no_code (was send_otp_to_an_address_that_does_not_parse_still_stores_the_code)",
-        "FIXED by VEZHA-103 (the five snapshots were re-recorded: two lines each, the answer's text and the stored-code row count 2 -> 3 became 2 -> 2): send-otp wrote the code (otps table and memory) and started the 2-minute resend guard BEFORE it sent the mail, so a mail the SMTP server refused (550, 554, 535), a dropped connection or a stored address that does not parse left a valid code nobody received, blocked the next try for two minutes ('verification code already sent, please wait') and answered with the SMTP server's own reply text (`failed to send email: permanent error (550): 5.1.1 no such mailbox`). Now the mail goes first and the code is stored after the relay accepted it: a failed delivery stores nothing and starts no guard, the retry is allowed at once, and the 500 keeps its code (0x00FF000C, 0x00FF0009 for an address that does not parse) with the fixed text `failed to send the verification email, try again later` (the reply goes to the server log only, scrubbed of the address, with the recipient's domain). A failed delivery still COUNTS against the VEZHA-201/235 caps (decision: a send counts when it is attempted; the retry is paid for like any other). STILL TRUE, the window the other way round: a mail the relay accepted whose code is then not stored (the database fails, or the client goes away between the two steps) leaves the user a code that does not verify, and asking again mails a new one; the unsafe direction (a valid code nobody received) cannot happen. The resend guard is memory-only and per replica, so a send in flight on one replica is not seen by another (the caps are in the database and still bound it). Proven by the dedicated tests of VEZHA-103 and the snapshots (VEZHA-103)",
+        "FIXED by VEZHA-103 (the five snapshots were re-recorded: two lines each, the answer's text and the stored-code row count 2 -> 3 became 2 -> 2): send-otp wrote the code (otps table and memory) and started the 2-minute resend guard BEFORE it sent the mail, so a mail the SMTP server refused (550, 554, 535), a dropped connection or a stored address that does not parse left a valid code nobody received, blocked the next try for two minutes ('verification code already sent, please wait') and answered with the SMTP server's own reply text (`failed to send email: permanent error (550): 5.1.1 no such mailbox`). Now the mail goes first and the code is stored after the relay accepted it: a failed delivery stores nothing and starts no guard, the retry is allowed at once, and the 500 keeps its code (0x00FF000C, 0x00FF0009 for an address that does not parse) with the fixed text `failed to send the verification email, try again later` (the reply goes to the server log only, scrubbed of the address, with the recipient's domain). A failed delivery still COUNTS against the VEZHA-201/235 caps (decision: a send counts when it is attempted; the retry is paid for like any other). STILL TRUE, the window the other way round: a mail the relay accepted whose code is then not stored (the database fails, or the client goes away between the two steps) leaves the user a code that does not verify, and asking again mails a new one; the unsafe direction (a valid code nobody received) cannot happen. The resend guard reads the `otps` row since VEZHA-33 D1, so a code another replica stored is seen; a send still in flight on one replica (the code is stored after the mail) is not seen by another (the caps are in the database and still bound it). Proven by the dedicated tests of VEZHA-103 and the snapshots (VEZHA-103)",
     ),
     (
         "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report",
@@ -274,8 +277,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "for a caller WITH a credential the refusals of the body and query extractors are text/plain, not the `{code,error}` envelope; FIXED for the anonymous caller by VEZHA-94 (layer auth_first.rs: the *_before_authentication snapshots are 401 now); a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots (VEZHA-94)",
     ),
     (
-        "matrix_memory_plain_user_every_route / create_group_in_memory_needs_a_database / create_favorite_in_memory_needs_a_database / acknowledge_incident_in_memory_needs_a_database / get_incident_metrics_in_memory_needs_a_database / verify_otp_in_memory_needs_a_database / send_otp_without_smtp_is_refused_before_anything_else / telegram_link_in_memory_hands_out_a_token_it_never_stores / create_channel_in_memory_works_without_a_database",
-        "without a business database (a development fallback) groups, favorites, acknowledge, incident metrics and the code check answer 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answer [] , channel creation WORKS in memory only, and the Telegram link route hands out a token that is stored nowhere (it can never be redeemed). Send-otp checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the snapshots (VEZHA-131)",
+        "matrix_memory_plain_user_every_route / send_otp_without_smtp_is_refused_before_anything_else",
+        "FIXED by VEZHA-33 D1 (the VEZHA-131 entry: without a business database the group / favorite / incident-write routes answered 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answered [], channel creation WORKED in memory only, and the Telegram link route handed out a token that was stored nowhere and could never be redeemed; the in-memory twins of the alert rule, incident and notification channel routes are deleted, and so are their case snapshots, see TESTING.md): every alert, incident, rule group, favourite and notification channel route now needs the database and answers the pool's 503 (`0x00090001`) without one, the Telegram link token included (it is stored in `telegram_link_tokens` or the route fails: the database tests `the_telegram_link_token_is_stored_in_the_database_and_survives_a_restart` and `the_state_of_the_alert_and_channel_routes_survives_a_restart` prove it). Send-otp still checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the matrix snapshot and the database tests (VEZHA-33 D1)",
     ),
     (
         "alert_eval::tests::a_still_breaching_incident_stays_open_while_the_window_is_warming_up_after_a_reconnect",
@@ -777,108 +780,20 @@ fn cases() -> Vec<Case> {
     all
 }
 
-/// Cases that need no database: they run in every `cargo test`. Without a
-/// business database the stores are in memory; most routes then answer "not
-/// found" because no cluster exists, and the group / favorite / incident-write
-/// routes say a database is required.
+/// Cases that need no database: they run in every `cargo test`. VEZHA-33 D1: the alert, incident,
+/// group, favourite and notification channel routes have no in-memory twin any more (their cases
+/// are gone; `matrix_memory_plain_user_every_route` records their 503 without a database); what is
+/// left is the SMTP check that comes first, the extractor refusals and the server proxies.
 fn memory_cases() -> Vec<Case> {
     let user = Who::User;
     vec![
-        case("list_my_alert_rules_in_memory", "GET", MY_RULES).bearer_of(user),
         case("list_my_alert_rules_without_token", "GET", MY_RULES),
-        case("create_alert_rule_in_memory_unknown_cluster", "POST", RULES)
-            .bearer_of(user)
-            .json(RULE_BODY),
-        // VEZHA-109: on create the filter is checked before any lookup, so the answer is 400 even
-        // here; on update it runs after the 404 / 403 gates (VEZHA-107 TL): see the update case below
-        case(
-            "create_alert_rule_in_memory_malformed_dimension_filter_is_rejected",
-            "POST",
-            RULES,
-        )
-        .bearer_of(user)
-        .json(MALFORMED_FILTER_RULE_BODY),
-        case(
-            "list_cluster_alert_rules_in_memory_unknown_cluster",
-            "GET",
-            RULES,
-        )
-        .bearer_of(user),
-        case("update_alert_rule_in_memory_unknown_rule", "PUT", RULE)
-            .bearer_of(user)
-            .json(UPDATE_RULE_BODY),
-        case(
-            "update_alert_rule_in_memory_malformed_dimension_filter_unknown_rule_is_not_found",
-            "PUT",
-            RULE,
-        )
-        .bearer_of(user)
-        .json(MALFORMED_FILTER_UPDATE_BODY),
-        case("delete_alert_rule_in_memory_unknown_rule", "DELETE", RULE).bearer_of(user),
-        case("list_groups_in_memory_is_empty", "GET", GROUPS).bearer_of(user),
-        case("get_group_in_memory_is_not_found", "GET", GROUP).bearer_of(user),
-        case("create_group_in_memory_needs_a_database", "POST", GROUPS)
-            .bearer_of(user)
-            .json(GROUP_BODY),
-        case("update_group_in_memory_is_not_found", "PUT", GROUP)
-            .bearer_of(user)
-            .json(UPDATE_GROUP_BODY),
-        case("delete_group_in_memory_is_not_found", "DELETE", GROUP).bearer_of(user),
-        case("list_favorites_in_memory_is_empty", "GET", FAVORITES).bearer_of(user),
-        case(
-            "create_favorite_in_memory_needs_a_database",
-            "POST",
-            FAVORITES,
-        )
-        .bearer_of(user)
-        .json(FAVORITE_BODY),
-        case("delete_favorite_in_memory_is_not_found", "DELETE", FAVORITE).bearer_of(user),
-        case("list_incidents_in_memory_unknown_cluster", "GET", INCIDENTS).bearer_of(user),
-        case("get_incident_in_memory_is_not_found", "GET", INCIDENT).bearer_of(user),
-        case("get_incident_events_in_memory_is_not_found", "GET", EVENTS).bearer_of(user),
-        case(
-            "get_incident_metrics_in_memory_needs_a_database",
-            "GET",
-            METRICS,
-        )
-        .bearer_of(user),
-        case(
-            "acknowledge_incident_in_memory_needs_a_database",
-            "POST",
-            ACKNOWLEDGE,
-        )
-        .bearer_of(user),
-        case(
-            "create_channel_in_memory_works_without_a_database",
-            "POST",
-            CHANNELS,
-        )
-        .bearer_of(user)
-        .json(EMAIL_CHANNEL_BODY),
-        case("list_channels_in_memory_is_empty", "GET", CHANNELS).bearer_of(user),
-        case("delete_channel_in_memory_is_not_found", "DELETE", CHANNEL).bearer_of(user),
-        case(
-            "update_display_name_in_memory_is_not_found",
-            "PUT",
-            DISPLAY_NAME,
-        )
-        .bearer_of(user)
-        .json(DISPLAY_NAME_BODY),
-        case(
-            "telegram_link_in_memory_hands_out_a_token_it_never_stores",
-            "POST",
-            TELEGRAM_LINK,
-        )
-        .bearer_of(user),
         case(
             "send_otp_without_smtp_is_refused_before_anything_else",
             "POST",
             SEND_OTP,
         )
         .bearer_of(user),
-        case("verify_otp_in_memory_needs_a_database", "POST", VERIFY_OTP)
-            .bearer_of(user)
-            .json(VERIFY_BODY),
         case(
             "forensic_start_in_memory_server_not_found",
             "POST",
@@ -2699,24 +2614,14 @@ const MAIL_FAILURE_ANSWER: &str = "failed to send the verification email, try ag
 const OWNER_VERIFY_OTP: &str =
     "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp";
 
-/// Rows of the owner's unverified channel in `otps`, and whether the in-memory copy (the resend
-/// guard reads it) holds a code for it.
-async fn stored_codes_of_the_owner_channel(built: &Built) -> (String, bool) {
-    let rows = scalar(
+/// Rows of the owner's unverified channel in `otps` (VEZHA-33 D1: the one copy of the code; the
+/// resend guard reads this row too, there is no in-memory copy any more).
+async fn stored_codes_of_the_owner_channel(built: &Built) -> String {
+    scalar(
         built,
         "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'",
     )
-    .await;
-    let channel = fid(built, "owner_unverified_channel_id");
-    let in_memory = built
-        .app
-        .state
-        .store
-        .read()
-        .await
-        .otps
-        .contains_key(&("email_verify".to_string(), channel));
-    (rows, in_memory)
+    .await
 }
 
 /// A send-otp of the owner's channel that has reached the SMTP stub and is still waiting for it
@@ -2797,7 +2702,7 @@ async fn a_refused_mail_leaves_no_code_and_does_not_block_the_next_send() {
         );
         assert_eq!(
             stored_codes_of_the_owner_channel(&built).await,
-            ("0".to_string(), false),
+            "0",
             "{mode:?}: a code nobody received is stored"
         );
         if mode == MailMode::RefuseMessage {
@@ -2839,7 +2744,7 @@ async fn a_refused_mail_leaves_no_code_and_does_not_block_the_next_send() {
         assert_eq!(mail.messages().len(), 1, "{mode:?}");
         assert_eq!(
             stored_codes_of_the_owner_channel(&built).await,
-            ("1".to_string(), true),
+            "1",
             "{mode:?}"
         );
         assert_eq!(
@@ -2904,10 +2809,7 @@ async fn a_mail_accepted_but_not_stored_leaves_a_code_that_verifies_nothing_and_
     let mail = built.mail.as_ref().unwrap();
     assert_eq!(mail.messages().len(), 1, "the relay accepted the mail");
     let unstored = emailed_code(&built);
-    assert_eq!(
-        stored_codes_of_the_owner_channel(&built).await,
-        ("0".to_string(), false)
-    );
+    assert_eq!(stored_codes_of_the_owner_channel(&built).await, "0");
     let answer = call(
         &built,
         Some(Who::Owner),
@@ -2999,17 +2901,11 @@ async fn a_send_that_is_still_in_the_mail_blocks_a_second_one_and_a_dropped_one_
             .is_empty(),
         "a dropped request keeps its slot"
     );
-    assert_eq!(
-        stored_codes_of_the_owner_channel(&built).await,
-        ("0".to_string(), false)
-    );
+    assert_eq!(stored_codes_of_the_owner_channel(&built).await, "0");
     mail.set_mode(MailMode::Accept);
     let again = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
-    assert_eq!(
-        stored_codes_of_the_owner_channel(&built).await,
-        ("1".to_string(), true)
-    );
+    assert_eq!(stored_codes_of_the_owner_channel(&built).await, "1");
 }
 
 /// VEZHA-103: the caps are not weakened by the retry that is no longer blocked. A relay that
@@ -3043,10 +2939,7 @@ async fn failed_deliveries_retried_at_once_run_into_the_address_cap() {
         connections,
         "the capped send never reached the relay"
     );
-    assert_eq!(
-        stored_codes_of_the_owner_channel(&built).await,
-        ("0".to_string(), false)
-    );
+    assert_eq!(stored_codes_of_the_owner_channel(&built).await, "0");
 }
 
 /// Every header of a response, names and values, as one lower-case text.
@@ -3147,7 +3040,7 @@ async fn qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_fre
         );
         assert_eq!(
             stored_codes_of_the_owner_channel(&built).await,
-            ("0".to_string(), false),
+            "0",
             "{mode:?}"
         );
         // the log: one line for this failure, naming the domain only
@@ -3230,18 +3123,6 @@ async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() 
         format!("{earlier} 2"),
         "the failed send replaced the stored code or reset its guesses"
     );
-    assert_eq!(
-        built
-            .app
-            .state
-            .store
-            .read()
-            .await
-            .otps
-            .get(&("email_verify".to_string(), channel))
-            .map(|record| record.otp.clone()),
-        Some(earlier.clone())
-    );
     // a good send replaces it: one row, new code, guesses reset, the earlier code verifies nothing
     mail.set_mode(MailMode::Accept);
     let good = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
@@ -3266,10 +3147,9 @@ async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() 
 }
 
 /// VEZHA-103 (QA): the slot is held until the code is STORED, not only until the relay answered:
-/// the INSERT is slowed by a trigger and, with the in-memory store held by the test (the write of
-/// the in-memory copy, the last step, cannot run), the channel is still in flight once the row is
-/// there; it is free again when the request is done. (A second request cannot be used to see
-/// this: the pool's one connection answers it only after the INSERT.)
+/// the INSERT is slowed by a trigger and the channel is still in flight while it sleeps; it is free
+/// again when the request is done. (VEZHA-33 D1: the in-memory copy, which this test used to hold
+/// back to see the slot held after the row, is gone.)
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_the_slot_is_held_until_the_code_is_stored() {
@@ -3295,8 +3175,7 @@ async fn qa_the_slot_is_held_until_the_code_is_stored() {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        // the mail is accepted; the INSERT is sleeping: take the in-memory store before it ends
-        let held = built.app.state.store.write().await;
+        // the mail is accepted; the INSERT is sleeping: the slot is still held
         assert!(
             built
                 .app
@@ -3323,17 +3202,6 @@ async fn qa_the_slot_is_held_until_the_code_is_stored() {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(
-            built
-                .app
-                .state
-                .otp_sends_in_flight
-                .lock()
-                .unwrap()
-                .contains(&channel),
-            "the slot was given back after the row but before the in-memory copy"
-        );
-        drop(held);
     };
     let (sent, ()) = tokio::join!(send, probe);
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
@@ -3346,10 +3214,7 @@ async fn qa_the_slot_is_held_until_the_code_is_stored() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
-        stored_codes_of_the_owner_channel(&built).await,
-        ("1".to_string(), true)
-    );
+    assert_eq!(stored_codes_of_the_owner_channel(&built).await, "1");
 }
 
 /// (VEZHA-102) The number of guesses a stored code has taken (a probe on its row).
@@ -3512,17 +3377,8 @@ async fn a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_
     );
     assert_eq!(built.mail.as_ref().unwrap().messages().len(), 1);
 
-    // two minutes later (the guard reads the in-memory expiry, `now < expiry - 8 min`)
-    built
-        .app
-        .state
-        .store
-        .write()
-        .await
-        .otps
-        .get_mut(&("email_verify".to_string(), channel))
-        .expect("the code is in memory")
-        .expires_at = crate::datetime::plus_seconds(crate::datetime::now(), 450);
+    // two minutes later (the guard reads the stored expiry, `now < expiry - 8 min`)
+    skip_resend_guard(&built, channel).await;
     let resend = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
     assert_eq!(resend.status, StatusCode::OK, "{}", resend.text());
     assert_eq!(built.mail.as_ref().unwrap().messages().len(), 2);
@@ -3870,8 +3726,8 @@ fn is_locked_out(response: &HttpResponse) -> bool {
 /// The viewer's channel and its stored code `TEST-CODE` (not expired) are in the fixture.
 const VIEWER_CODE_ROW: &str = "otp_type = 'email_verify' AND subject_id = '{viewer_channel_id}'";
 
-/// Lets the viewer channel's stored code run out of time, in the table and in the in-memory
-/// store (the unfixed handler reads the store, which is hydrated once at start-up).
+/// Lets the viewer channel's stored code run out of time (in the table, the one copy since
+/// VEZHA-33 D1; the unfixed handler of VEZHA-102 read an in-memory copy hydrated at start-up).
 async fn expire_viewer_code(built: &Built) {
     run_sql(
         built,
@@ -3880,13 +3736,6 @@ async fn expire_viewer_code(built: &Built) {
         ),
     )
     .await;
-    let channel = built.fixture.as_ref().unwrap().id("viewer_channel_id");
-    let mut store = built.app.state.store.write().await;
-    let record = store
-        .otps
-        .get_mut(&("email_verify".to_string(), channel))
-        .expect("the fixture's code is in memory");
-    record.expires_at = crate::datetime::plus_seconds(crate::datetime::now(), -1);
 }
 
 /// (VEZHA-102) The limit must not get in the way of a user who mistypes: a few wrong codes
@@ -3974,34 +3823,6 @@ async fn a_code_that_expires_between_guesses_no_longer_verifies() {
     );
 }
 
-/// Without a business database verify-otp has no code to compare with and no way to count
-/// attempts: every attempt gets the same refusal, however often it is repeated, so the
-/// in-memory fallback offers no path that a guesser could walk. (A plain-tier test.)
-#[tokio::test]
-async fn without_a_database_no_verify_attempt_is_ever_accepted() {
-    assert_clean_environment();
-    let app = TestApp::in_memory().await;
-    let token = app.stub.mint(&TokenSpec::user("user@vezha.test"));
-    let path = "/api/notifications/channels/00000000-0000-4000-8000-000000000001/verify-otp";
-    for guess in 0..12u32 {
-        let body = format!(r#"{{"otp":"{:06}"}}"#, 100_000 + guess);
-        let response = app
-            .fetch(
-                TestRequest::new("POST", path)
-                    .bearer(&token)
-                    .client_ip(&next_client_ip())
-                    .json_body(&body),
-            )
-            .await;
-        assert_eq!(
-            (response.status, code_of(&response).as_deref()),
-            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00060011")),
-            "attempt {guess}: {}",
-            response.text()
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // VEZHA-201: caps on the abuse of email verification (per destination address, per user's
 // unverified channels, lifetime failures per channel)
@@ -4054,14 +3875,19 @@ fn mails(built: &Built) -> usize {
     built.mail.as_ref().expect("a mail env").messages().len()
 }
 
-/// Lets the 2-minute resend guard of `channel` pass: the guard reads the in-memory expiry of the
-/// stored code (`now < expiry - 8 min`), so a code that expires in 450 s was sent 2.5 minutes ago.
-/// A channel that was never sent a code has no entry and needs nothing.
+/// Lets the 2-minute resend guard of `channel` pass: the guard reads the expiry of the stored code
+/// (`now < expiry - 8 min`; the `otps` row since VEZHA-33 D1, it was the in-memory copy), so a code
+/// that expires in 450 s was sent 2.5 minutes ago. A channel that was never sent a code has no row
+/// and needs nothing.
 async fn skip_resend_guard(built: &Built, channel: Uuid) {
-    let mut store = built.app.state.store.write().await;
-    if let Some(record) = store.otps.get_mut(&("email_verify".to_string(), channel)) {
-        record.expires_at = crate::datetime::plus_seconds(crate::datetime::now(), 450);
-    }
+    run_sql(
+        built,
+        &format!(
+            "UPDATE otps SET expires_at = NOW() + interval '450 seconds' \
+             WHERE otp_type = 'email_verify' AND subject_id = '{channel}'"
+        ),
+    )
+    .await;
 }
 
 async fn send_to(built: &Built, who: Who, channel: &str) -> HttpResponse {
@@ -4307,6 +4133,24 @@ async fn raw_client(db: &TestDb, label: &str) -> tokio_postgres::Client {
     connect_postgres(db.url(), label)
         .await
         .expect("connect a probe")
+}
+
+/// A pool of `size` places on the test database (VEZHA-33 D1: the insert of a notification channel
+/// runs in a transaction, so it takes a pooled connection, not a bare client).
+async fn channel_pool(db: &TestDb, label: &str, size: usize) -> crate::PgPool {
+    crate::PgPool::new(db.url(), label)
+        .await
+        .expect("a pool on the test database")
+        .with_max_size(size)
+}
+
+/// `insert_notification_channel` on a connection of `pool`, given back at once.
+async fn insert_via(
+    pool: &crate::PgPool,
+    channel: &super::NotificationChannel,
+) -> Result<super::ChannelInsert, super::ApiError> {
+    let mut conn = pool.get().await?;
+    super::insert_notification_channel(&mut conn, channel).await
 }
 
 /// `true` when the send was recorded.
@@ -5274,9 +5118,10 @@ fn email_channel_of(user: Uuid, n: u32) -> super::NotificationChannel {
 }
 
 /// Forty separate connections create channels for one user at once (what two replicas would do):
-/// the statement can let several through at the same moment, but a second statement counts again and
-/// takes the new rows back, so the user never keeps more than ten, every `Created` is a row that is
-/// still there, and the member who was turned away can simply retry up to the cap.
+/// VEZHA-33 D1: the creates of one user serialise on the user's advisory lock, so exactly the two
+/// that fit are admitted, the user never keeps more than ten, every `Created` is a row that is still
+/// there (and none was ever withdrawn again), and the member who was turned away can simply retry up
+/// to the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn forty_connections_creating_channels_never_leave_more_than_ten() {
@@ -5293,11 +5138,12 @@ async fn forty_connections_creating_channels_never_leave_more_than_ten() {
         )
         .await
         .expect("a user");
+    let pool = channel_pool(&db, "create-race-pool", 40).await;
     // eight already exist (a verified one and a Telegram one are not counted)
     for n in 0..8 {
         let channel = email_channel_of(user, 100 + n);
         assert!(matches!(
-            super::insert_notification_channel(&admin, &channel).await,
+            insert_via(&pool, &channel).await,
             Ok(super::ChannelInsert::Created)
         ));
     }
@@ -5310,20 +5156,17 @@ async fn forty_connections_creating_channels_never_leave_more_than_ten() {
         .await
         .expect("a verified and a Telegram channel");
 
-    let mut clients = Vec::new();
-    for n in 0..40 {
-        clients.push(raw_client(&db, &format!("create-race-{n}")).await);
-    }
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
-    let tasks: Vec<_> = clients
-        .into_iter()
-        .enumerate()
-        .map(|(n, client)| {
+    // forty callers, each holding a connection of the pool of forty before the barrier opens
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(40));
+    let tasks: Vec<_> = (0..40)
+        .map(|n| {
             let barrier = barrier.clone();
+            let pool = pool.clone();
             tokio::spawn(async move {
+                let mut conn = pool.get().await.expect("a connection");
                 barrier.wait().await;
                 let channel = email_channel_of(user, n as u32);
-                let outcome = super::insert_notification_channel(&client, &channel)
+                let outcome = super::insert_notification_channel(&mut conn, &channel)
                     .await
                     .map_err(|err| format!("{err:?}"))
                     .expect("the statements run");
@@ -5360,12 +5203,12 @@ async fn forty_connections_creating_channels_never_leave_more_than_ten() {
         let channel = email_channel_of(user, n);
         n += 1;
         assert!(matches!(
-            super::insert_notification_channel(&admin, &channel).await,
+            insert_via(&pool, &channel).await,
             Ok(super::ChannelInsert::Created)
         ));
     }
     assert!(matches!(
-        super::insert_notification_channel(&admin, &email_channel_of(user, n)).await,
+        insert_via(&pool, &email_channel_of(user, n)).await,
         Ok(super::ChannelInsert::CapReached)
     ));
 }
@@ -7127,19 +6970,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
     let owner_channel = fid(&built, "owner_unverified_channel_id");
     let viewer_channel = fid(&built, "viewer_channel_id");
-    let in_memory = |channel: Uuid| {
-        let built = &built;
-        async move {
-            built
-                .app
-                .state
-                .store
-                .read()
-                .await
-                .otps
-                .contains_key(&("email_verify".to_string(), channel))
-        }
-    };
     let rows = |channel: &'static str| {
         let built = &built;
         async move {
@@ -7158,7 +6988,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
     assert_eq!(rows("owner_unverified_channel_id").await, "1");
     assert_eq!(rows("viewer_channel_id").await, "1");
-    assert!(in_memory(owner_channel).await && in_memory(viewer_channel).await);
 
     // a foreign channel is refused and nothing is removed
     let refused = call(
@@ -7171,7 +7000,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     .await;
     assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text());
     assert_eq!(rows("owner_unverified_channel_id").await, "1");
-    assert!(in_memory(owner_channel).await);
 
     // the owner deletes: the channel and its code are gone, another channel's code stays
     let deleted = call(
@@ -7184,9 +7012,7 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
     assert_eq!(rows("owner_unverified_channel_id").await, "0");
-    assert!(!in_memory(owner_channel).await);
     assert_eq!(rows("viewer_channel_id").await, "1");
-    assert!(in_memory(viewer_channel).await);
 
     // a platform admin may delete any channel, and the code goes too
     let by_admin = call(
@@ -7204,7 +7030,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
         by_admin.text()
     );
     assert_eq!(rows("viewer_channel_id").await, "0");
-    assert!(!in_memory(viewer_channel).await);
 }
 
 /// QA: the edges of the sliding windows are exact (a send exactly an hour or a day old no longer
@@ -7299,6 +7124,7 @@ async fn every_table_shape_the_insert_has_always_accepted_still_takes_a_channel(
     assert_clean_environment();
     let db = TestDb::create().await.expect("create the test database");
     let client = raw_client(&db, "table-shapes").await;
+    let pool = channel_pool(&db, "table-shapes-pool", 4).await;
     for (config_column, config_type) in [("config_json", "TEXT"), ("config", "JSONB")] {
         for has_created_at in [true, false] {
             for has_verified in [true, false] {
@@ -7319,19 +7145,17 @@ async fn every_table_shape_the_insert_has_always_accepted_still_takes_a_channel(
                 client.batch_execute(&ddl).await.expect(&shape);
                 let user = Uuid::new_v4();
                 for n in 0..10 {
-                    let outcome =
-                        super::insert_notification_channel(&client, &email_channel_of(user, n))
-                            .await
-                            .map_err(|err| format!("{err:?}"));
+                    let outcome = insert_via(&pool, &email_channel_of(user, n))
+                        .await
+                        .map_err(|err| format!("{err:?}"));
                     assert!(
                         matches!(outcome, Ok(super::ChannelInsert::Created)),
                         "{shape}: email {n}"
                     );
                 }
-                let eleventh =
-                    super::insert_notification_channel(&client, &email_channel_of(user, 10))
-                        .await
-                        .map_err(|err| format!("{err:?}"));
+                let eleventh = insert_via(&pool, &email_channel_of(user, 10))
+                    .await
+                    .map_err(|err| format!("{err:?}"));
                 assert!(
                     matches!(eleventh, Ok(super::ChannelInsert::CapReached)),
                     "{shape}: the eleventh"
@@ -7339,7 +7163,7 @@ async fn every_table_shape_the_insert_has_always_accepted_still_takes_a_channel(
                 let mut telegram = email_channel_of(user, 99);
                 telegram.channel_type = "Telegram".to_string();
                 telegram.config_json = r#"{"chat_id":1}"#.to_string();
-                let outcome = super::insert_notification_channel(&client, &telegram)
+                let outcome = insert_via(&pool, &telegram)
                     .await
                     .map_err(|err| format!("{err:?}"));
                 assert!(
@@ -7381,6 +7205,7 @@ async fn the_display_name_is_stored_in_every_table_shape_that_has_the_column() {
     assert_clean_environment();
     let db = TestDb::create().await.expect("create the test database");
     let client = raw_client(&db, "table-shapes-name").await;
+    let pool = channel_pool(&db, "table-shapes-name-pool", 4).await;
     for (config_column, config_type) in [("config_json", "TEXT"), ("config", "JSONB")] {
         for has_created_at in [true, false] {
             for has_verified in [true, false] {
@@ -7410,7 +7235,7 @@ async fn the_display_name_is_stored_in_every_table_shape_that_has_the_column() {
                     for n in 0..10 {
                         let mut channel = email_channel_of(user, n);
                         channel.display_name = Some(format!("name-{n}"));
-                        let outcome = super::insert_notification_channel(&client, &channel)
+                        let outcome = insert_via(&pool, &channel)
                             .await
                             .map_err(|err| format!("{err:?}"));
                         assert!(
@@ -7431,7 +7256,7 @@ async fn the_display_name_is_stored_in_every_table_shape_that_has_the_column() {
                     }
                     let mut eleventh = email_channel_of(user, 10);
                     eleventh.display_name = Some("name-turned-away".to_string());
-                    let outcome = super::insert_notification_channel(&client, &eleventh)
+                    let outcome = insert_via(&pool, &eleventh)
                         .await
                         .map_err(|err| format!("{err:?}"));
                     assert!(
@@ -7472,6 +7297,7 @@ async fn the_per_user_cap_counts_only_the_users_own_channels_even_at_the_same_ad
     assert_clean_environment();
     let db = TestDb::create().await.expect("create the test database");
     let client = raw_client(&db, "cap-two-users").await;
+    let pool = channel_pool(&db, "cap-two-users-pool", 4).await;
     let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
     for (id, name) in [(first, "first"), (second, "second")] {
         client
@@ -7489,7 +7315,7 @@ async fn the_per_user_cap_counts_only_the_users_own_channels_even_at_the_same_ad
         channel
     };
     for n in 0..10 {
-        let outcome = super::insert_notification_channel(&client, &same_address(first))
+        let outcome = insert_via(&pool, &same_address(first))
             .await
             .map_err(|err| format!("{err:?}"));
         assert!(
@@ -7498,11 +7324,11 @@ async fn the_per_user_cap_counts_only_the_users_own_channels_even_at_the_same_ad
         );
     }
     assert!(matches!(
-        super::insert_notification_channel(&client, &same_address(first)).await,
+        insert_via(&pool, &same_address(first)).await,
         Ok(super::ChannelInsert::CapReached)
     ));
     for n in 0..10 {
-        let outcome = super::insert_notification_channel(&client, &same_address(second))
+        let outcome = insert_via(&pool, &same_address(second))
             .await
             .map_err(|err| format!("{err:?}"));
         assert!(
@@ -7511,24 +7337,25 @@ async fn the_per_user_cap_counts_only_the_users_own_channels_even_at_the_same_ad
         );
     }
     assert!(matches!(
-        super::insert_notification_channel(&client, &same_address(second)).await,
+        insert_via(&pool, &same_address(second)).await,
         Ok(super::ChannelInsert::CapReached)
     ));
 }
 
-/// QA: the REPAIR step of the per-user cap, forced. A slow trigger on the insert makes two creates
-/// (two connections, as two replicas would be) both read nine channels before either has stored its
-/// row, so the guard of the INSERT lets both through and only the recount afterwards can keep the user
-/// at ten. It must take back its OWN new row (never an older channel of the user, which may be in use),
-/// leave at most ten, and every answer must match the table: `Created` is a row that is there,
-/// `CapReached` is a row that is not. (The 40-connection test cannot promise that the repair runs at
-/// all: its statements are too short to overlap reliably.)
+/// QA, rewritten by VEZHA-33 D1: the cap of the per-user channels with two creates racing. A slow
+/// trigger on the insert makes two creates (two connections, as two replicas would be) overlap
+/// while the user has nine channels. Before D1 both statements read nine and a recount afterwards
+/// took the loser's own row back (a fourth, tenth-plus-one row was visible for a moment). Now the
+/// two serialise on the user's advisory lock: exactly one is admitted, the other is turned away
+/// WITHOUT ever having a row (the delete trigger saw nothing), the user keeps ten, an older channel
+/// of the user is never touched, and every answer matches the table.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_own_rows() {
+async fn two_creates_that_overlap_at_nine_channels_admit_one_and_never_show_an_eleventh_row() {
     assert_clean_environment();
     let db = TestDb::create().await.expect("create the test database");
     let admin = raw_client(&db, "repair-setup").await;
+    let pool = channel_pool(&db, "repair-pool", 4).await;
     let user = Uuid::new_v4();
     admin
         .execute(
@@ -7543,7 +7370,7 @@ async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_
         let channel = email_channel_of(user, n);
         old.push(channel.id);
         assert!(matches!(
-            super::insert_notification_channel(&admin, &channel).await,
+            insert_via(&pool, &channel).await,
             Ok(super::ChannelInsert::Created)
         ));
     }
@@ -7568,21 +7395,14 @@ async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_
         channel
     };
     let (first, second) = (slow(1), slow(2));
-    let (a, b) = (
-        raw_client(&db, "repair-a").await,
-        raw_client(&db, "repair-b").await,
-    );
-    let (ra, rb) = tokio::join!(
-        super::insert_notification_channel(&a, &first),
-        super::insert_notification_channel(&b, &second)
-    );
+    let (ra, rb) = tokio::join!(insert_via(&pool, &first), insert_via(&pool, &second));
     let created = |outcome: Result<super::ChannelInsert, super::ApiError>| {
         matches!(outcome, Ok(super::ChannelInsert::Created))
     };
     let (a_created, b_created) = (created(ra), created(rb));
     assert!(
-        !(a_created && b_created),
-        "the user would be left with eleven channels"
+        a_created ^ b_created,
+        "exactly one of the two fits under the cap: {a_created} {b_created}"
     );
 
     let rows: Vec<Uuid> = admin
@@ -7595,7 +7415,7 @@ async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert!(rows.len() <= 10, "{} unverified channels", rows.len());
+    assert_eq!(rows.len(), 10, "{} unverified channels", rows.len());
     for id in &old {
         assert!(
             rows.contains(id),
@@ -7612,20 +7432,14 @@ async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_
         b_created,
         "answer and row differ (second)"
     );
-    let deleted: Vec<Uuid> = admin
-        .query("SELECT id FROM qa_deleted", &[])
+    let deleted: i64 = admin
+        .query_one("SELECT count(*) FROM qa_deleted", &[])
         .await
         .expect("deleted")
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert!(
-        !deleted.is_empty(),
-        "the race did not happen: the repair never ran"
-    );
-    assert!(
-        deleted.iter().all(|id| *id == first.id || *id == second.id),
-        "the repair took back a row that was not its own: {deleted:?}"
+        .get(0);
+    assert_eq!(
+        deleted, 0,
+        "no row was ever inserted and taken back again: the loser never had one"
     );
 }
 
@@ -7937,97 +7751,6 @@ async fn the_owner_is_answered_as_before_and_only_delete_keeps_the_platform_admi
     assert_eq!(
         scalar(&built, "SELECT count(*)::text FROM notification_channels").await,
         "6"
-    );
-}
-
-/// (VEZHA-126) The development fallback without a database goes through the same helper: someone
-/// else's channel answers like an unknown id (display-name 404 `0x00060016`, delete 404
-/// `0x00060007`; the delete used to be 403 `0x00060008`), the platform admin still deletes
-/// anybody's.
-#[tokio::test]
-async fn without_a_database_a_channel_of_someone_else_answers_like_an_unknown_id() {
-    assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
-    async fn call_as(
-        built: &Built,
-        who: Who,
-        method: &str,
-        path: &str,
-        body: Option<&str>,
-    ) -> HttpResponse {
-        let token = built.app.stub.mint(&token_spec(who, None));
-        let mut request = TestRequest::new(method, path)
-            .client_ip(&next_client_ip())
-            .bearer(&token);
-        if let Some(body) = body {
-            request = request.json_body(body);
-        }
-        built.app.fetch(request).await
-    }
-    async fn create(built: &Built, who: Who) -> String {
-        let created = call_as(
-            built,
-            who,
-            "POST",
-            "/api/notifications/channels",
-            Some(EMAIL_CHANNEL_BODY),
-        )
-        .await;
-        assert_eq!(created.status, StatusCode::OK, "{}", created.text());
-        created.json()["id"].as_str().expect("an id").to_string()
-    }
-    let unknown_path = format!("/api/notifications/channels/{NO_SUCH_CHANNEL}");
-
-    // a plain user's channel, as the platform admin
-    let id = create(&built, Who::User).await;
-    let path = format!("/api/notifications/channels/{id}");
-    let foreign = call_as(
-        &built,
-        Who::Admin,
-        "PUT",
-        &format!("{path}/display-name"),
-        Some(DISPLAY_NAME_BODY),
-    )
-    .await;
-    let unknown = call_as(
-        &built,
-        Who::Admin,
-        "PUT",
-        &format!("{unknown_path}/display-name"),
-        Some(DISPLAY_NAME_BODY),
-    )
-    .await;
-    assert_eq!(full_answer(&foreign), full_answer(&unknown));
-    assert_eq!(
-        (foreign.status, code_of(&foreign).as_deref()),
-        (StatusCode::NOT_FOUND, Some("0x00060016"))
-    );
-    let deleted = call_as(&built, Who::Admin, "DELETE", &path, None).await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
-
-    // the platform admin's channel, as the plain user: delete is the unknown-id answer
-    let id = create(&built, Who::Admin).await;
-    let path = format!("/api/notifications/channels/{id}");
-    let foreign = call_as(&built, Who::User, "DELETE", &path, None).await;
-    let unknown = call_as(&built, Who::User, "DELETE", &unknown_path, None).await;
-    assert_eq!(full_answer(&foreign), full_answer(&unknown));
-    assert_eq!(
-        (foreign.status, code_of(&foreign).as_deref()),
-        (StatusCode::NOT_FOUND, Some("0x00060007"))
-    );
-    let listed = call_as(
-        &built,
-        Who::Admin,
-        "GET",
-        "/api/notifications/channels",
-        None,
-    )
-    .await;
-    assert_eq!(
-        listed.json().as_array().map(Vec::len),
-        Some(1),
-        "the refused delete removed nothing: {}",
-        listed.text()
     );
 }
 
@@ -9909,16 +9632,20 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
         .as_ref()
         .unwrap()
         .id("owner_unverified_channel_id");
+    // VEZHA-33 D1: the guard reads the stored row (it read an in-memory copy before)
     let set_expiry = |seconds: i64| {
-        let state = built.app.state.clone();
+        let built = &built;
         async move {
-            state.store.write().await.otps.insert(
-                ("email_verify".to_string(), channel),
-                super::OtpRecord {
-                    otp: "111111".to_string(),
-                    expires_at: crate::datetime::plus_seconds(crate::datetime::now(), seconds),
-                },
-            );
+            run_sql(
+                built,
+                &format!(
+                    "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+                     VALUES ('email_verify', '{channel}', '111111', NOW() + interval '{seconds} seconds') \
+                     ON CONFLICT (otp_type, subject_id) DO UPDATE \
+                     SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0"
+                ),
+            )
+            .await;
         }
     };
     // the guard is `now < expires_at - 8 min`: a code that expires in 8.5 minutes
@@ -9937,7 +9664,7 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
     assert_eq!(built.mail.as_ref().unwrap().messages().len(), 1);
 
-    // a fresh code lives ten minutes, in the database and in memory
+    // a fresh code lives ten minutes
     assert_eq!(
         scalar(
             &built,
@@ -9947,20 +9674,6 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
         )
         .await,
         "true"
-    );
-    let remaining = built
-        .app
-        .state
-        .store
-        .read()
-        .await
-        .otps
-        .get(&("email_verify".to_string(), channel))
-        .map(|record| crate::datetime::millis_between(record.expires_at, crate::datetime::now()))
-        .expect("the code is in memory");
-    assert!(
-        remaining > 590_000 && remaining <= 600_000,
-        "{remaining} ms"
     );
 }
 
@@ -10753,94 +10466,6 @@ async fn a_holder_of_a_legacy_access_grant_is_refused_by_the_incident_reads_as_b
             before,
             "{route} of {id}: the holder is refused as a caller without access, whatever the incident"
         );
-    }
-}
-
-async fn get_in_memory(built: &Built, token: &str, path: &str) -> HttpResponse {
-    built
-        .app
-        .fetch(
-            TestRequest::new("GET", path)
-                .client_ip(&next_client_ip())
-                .bearer(token),
-        )
-        .await
-}
-
-#[tokio::test]
-async fn without_a_database_the_incident_list_and_the_by_id_reads_are_unfiltered_alike() {
-    // The in-memory mode has no member roles: access is the owner or a platform admin, and the
-    // list shows every incident of the cluster. The by-id reads show the same incidents (the
-    // visibility predicate is a database-mode rule and must not leak into this path); the
-    // metrics read exists only with a database (500, as before).
-    assert_clean_environment();
-    let built = super::characterization::build_memory_app(Env::Plain, &TestDirs::create()).await;
-    let owner = built
-        .app
-        .stub
-        .mint(&super::characterization::token_spec(Who::User, None));
-    let admin = built
-        .app
-        .stub
-        .mint(&super::characterization::token_spec(Who::Admin, None));
-    let created = built
-        .app
-        .fetch(
-            TestRequest::new("POST", "/api/clusters")
-                .client_ip(&next_client_ip())
-                .bearer(&owner)
-                .json_body(r#"{"name":"in-memory"}"#),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"].as_str().unwrap().to_string();
-    let cluster_id = Uuid::parse_str(&cluster).unwrap();
-    let (not_global, global) = (Uuid::new_v4(), Uuid::new_v4());
-    {
-        let mut store = built.app.state.store.write().await;
-        for (id, is_global) in [(not_global, false), (global, true)] {
-            store.incidents.insert(
-                id,
-                super::Incident {
-                    id,
-                    cluster_id,
-                    server_id: None,
-                    title: "in memory".to_string(),
-                    incident_type: "MetricAlert".to_string(),
-                    severity: "Warning".to_string(),
-                    is_global,
-                    started_at: Some(super::datetime::now()),
-                    ended_at: None,
-                    metadata_json: None,
-                    acknowledged_at: None,
-                    acknowledged_by: None,
-                    created_at: super::datetime::now(),
-                },
-            );
-        }
-    }
-    for token in [&owner, &admin] {
-        let list =
-            get_in_memory(&built, token, &format!("/api/clusters/{cluster}/incidents")).await;
-        assert_eq!(list.status, StatusCode::OK, "{}", list.text());
-        assert_eq!(
-            list.json()["total"].as_i64(),
-            Some(2),
-            "both incidents are listed"
-        );
-        for id in [not_global, global] {
-            let base = format!("/api/clusters/{cluster}/incidents/{id}");
-            let one = get_in_memory(&built, token, &base).await;
-            assert_eq!(one.status, StatusCode::OK, "{id}: {}", one.text());
-            let events = get_in_memory(&built, token, &format!("{base}/events")).await;
-            assert_eq!(events.status, StatusCode::OK, "{id}: {}", events.text());
-            let metrics = get_in_memory(&built, token, &format!("{base}/metrics")).await;
-            assert_eq!(
-                metrics.status,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "{id}: the metrics read needs a database"
-            );
-        }
     }
 }
 

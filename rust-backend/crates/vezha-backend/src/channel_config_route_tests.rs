@@ -34,6 +34,12 @@ async fn memory_post(built: &Built, body: &str) -> HttpResponse {
     built.app.fetch(request).await
 }
 
+/// POST of a channel as the fixture's plain user on a database app (VEZHA-33 D1: a created channel
+/// is stored, so the tests that read a 200 answer run on the database tier).
+async fn db_post(built: &Built, body: &str) -> HttpResponse {
+    call(built, Some(Who::User), "POST", CHANNELS, Some(body)).await
+}
+
 fn body(channel_type: &str, email: Option<&str>, config: Option<&str>) -> String {
     let mut object = serde_json::json!({ "type": channel_type });
     if let Some(email) = email {
@@ -48,16 +54,17 @@ fn body(channel_type: &str, email: Option<&str>, config: Option<&str>) -> String
 /// A mixed-case type is accepted and answered, and stored, as `Email` / `Telegram`; everything else
 /// in the answer is what it always was.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_mixed_case_type_is_accepted_and_answered_in_the_canonical_spelling() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     for (sent, config_email, expected) in [
         ("Email", "a@vezha.test", "Email"),
         ("email", "b@vezha.test", "Email"),
         ("EMAIL", "c@vezha.test", "Email"),
         ("eMaIl", "d@vezha.test", "Email"),
     ] {
-        let response = memory_post(&built, &body(sent, Some(config_email), None)).await;
+        let response = db_post(&built, &body(sent, Some(config_email), None)).await;
         assert_eq!(
             response.status,
             StatusCode::OK,
@@ -94,7 +101,7 @@ async fn a_mixed_case_type_is_accepted_and_answered_in_the_canonical_spelling() 
         );
     }
     for sent in ["Telegram", "telegram", "TELEGRAM", "tElEgRaM"] {
-        let response = memory_post(&built, &body(sent, None, Some(r#"{"chat_id":-1001}"#))).await;
+        let response = db_post(&built, &body(sent, None, Some(r#"{"chat_id":-1001}"#))).await;
         assert_eq!(
             response.status,
             StatusCode::OK,
@@ -109,9 +116,10 @@ async fn a_mixed_case_type_is_accepted_and_answered_in_the_canonical_spelling() 
 /// The configs the consumers can use are answered exactly as before: an Email config built from
 /// the address, a raw Email config and a Telegram config echoed as submitted.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn valid_inputs_are_answered_as_before() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let raw_email = "{ \"email\" : \"raw@vezha.test\", \"label\": \"x\" }";
     let raw_telegram = "{\"chat_id\": 42, \"note\": [1]}";
     for (request, config) in [
@@ -123,7 +131,7 @@ async fn valid_inputs_are_answered_as_before() {
         (body("Email", None, Some(raw_email)), raw_email),
         (body("Telegram", None, Some(raw_telegram)), raw_telegram),
     ] {
-        let response = memory_post(&built, &request).await;
+        let response = db_post(&built, &request).await;
         assert_eq!(
             response.status,
             StatusCode::OK,
@@ -271,9 +279,10 @@ async fn refusals_have_stable_codes_and_echo_nothing_in_the_answer_or_the_logs()
 
 /// The cap at the route: exactly 8 KiB passes, one byte more is refused with the new code.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_size_cap_is_exact_at_the_route() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let padded = |total: usize| {
         let head = r#"{"chat_id":5,"pad":""#;
         let tail = r#""}"#;
@@ -282,13 +291,13 @@ async fn the_size_cap_is_exact_at_the_route() {
             "a".repeat(total - head.len() - tail.len())
         )
     };
-    let at_cap = memory_post(
+    let at_cap = db_post(
         &built,
         &body("Telegram", None, Some(&padded(MAX_CONFIG_JSON_BYTES))),
     )
     .await;
     assert_eq!(at_cap.status, StatusCode::OK, "{:.300}", at_cap.text());
-    let over = memory_post(
+    let over = db_post(
         &built,
         &body("Telegram", None, Some(&padded(MAX_CONFIG_JSON_BYTES + 1))),
     )
@@ -715,43 +724,6 @@ async fn an_invalid_display_name_is_refused_like_put_and_nothing_is_stored() {
         "1",
         "the last admitted channel kept its name"
     );
-}
-
-/// The in-memory store (no database) keeps the display name of a created channel and lists it, as
-/// the database path now does.
-#[tokio::test]
-async fn the_in_memory_store_lists_the_display_name_given_at_create() {
-    assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
-    let created = memory_post(
-        &built,
-        r#"{"type":"Email","email":"mem@vezha.test","displayName":"Ops mailbox"}"#,
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
-    let id = created.json()["id"].as_str().unwrap().to_string();
-    assert_eq!(created.json()["displayName"], "Ops mailbox");
-    let token = built.app.stub.mint(&token_spec(Who::User, None));
-    let list = built
-        .app
-        .fetch(
-            TestRequest::new("GET", CHANNELS)
-                .client_ip(&next_client_ip())
-                .bearer(&token),
-        )
-        .await;
-    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
-    let listed = list
-        .json()
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|channel| channel["id"] == id.as_str())
-        .cloned()
-        .expect("the new channel is listed");
-    assert_eq!(listed["displayName"], "Ops mailbox");
-    let nameless = memory_post(&built, r#"{"type":"Email","email":"mem2@vezha.test"}"#).await;
-    assert!(nameless.json()["displayName"].is_null());
 }
 
 /// QA (VEZHA-117): the odd names. A NUL character cannot be stored by Postgres TEXT: create and PUT

@@ -333,7 +333,10 @@ use super::characterization::{
 use super::http_harness::{HttpResponse, TestRequest, next_client_ip};
 
 async fn post_raw(built: &super::characterization::Built, raw: Vec<u8>) -> HttpResponse {
-    let token = built.app.stub.mint(&token_spec(Who::User, None));
+    let token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::User, built.fixture.as_ref()));
     let request = TestRequest::new("POST", "/api/notifications/channels")
         .client_ip(&next_client_ip())
         .bearer(&token)
@@ -436,9 +439,10 @@ async fn a_mistyped_field_is_a_422_that_never_repeats_a_string_or_a_structure() 
 /// (`-1001234567890`), the i64 limits are accepted, and what the consumer cannot read as a
 /// non-zero i64 (0, an exponent or a fraction, past i64) is refused with the stable code.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn telegram_chat_ids_at_the_route_are_exactly_what_the_consumer_reads() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let post = |config: &str| {
         let body = serde_json::json!({ "type": "tElEgRaM", "configJson": config }).to_string();
         let built = &built;
@@ -499,68 +503,6 @@ async fn telegram_chat_ids_at_the_route_are_exactly_what_the_consumer_reads() {
 use super::characterization::{build_database_app, call, code_of};
 use super::http_characterization_alerts_tests::SUITE;
 use super::mail_stub::MailMode;
-
-/// The in-memory path and the database path give the same answer to the same body (the validation
-/// runs before the route chooses): the refusals byte for byte, the acceptances in status, type and
-/// stored config.
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_memory_path_and_the_database_path_answer_alike() {
-    assert_clean_environment();
-    let memory = build_memory_app(Env::Plain, &TestDirs::create()).await;
-    let database = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let big = serde_json::json!({
-        "type": "Telegram",
-        "configJson": format!(r#"{{"chat_id":5,"pad":"{}"}}"#, "a".repeat(9000)),
-    })
-    .to_string();
-    let bodies = [
-        r#"{"type":"Webhook","configJson":"{}"}"#.to_string(),
-        r#"{"type":"email","email":"not-an-address"}"#.to_string(),
-        r#"{"type":"EMAIL","email":"ops@localhost"}"#.to_string(),
-        r#"{"type":"Email","email":"a@x.test\r\nBcc: v@y.test"}"#.to_string(),
-        r#"{"type":"Email"}"#.to_string(),
-        r#"{"type":"Email","configJson":"{\"email\":\"nope\"}"}"#.to_string(),
-        r#"{"type":"Email","configJson":"[]"}"#.to_string(),
-        r#"{"type":"telegram","configJson":"{\"chat_id\":0}"}"#.to_string(),
-        r#"{"type":"telegram","configJson":"{\"chat_id\":1e3}"}"#.to_string(),
-        r#"{"type":"telegram"}"#.to_string(),
-        big,
-        r#"{"type":"eMaIl","email":"Name <ops@vezha.test>","displayName":"d"}"#.to_string(),
-        r#"{"type":"tElEgRaM","configJson":"{\"chat_id\":-1001234567890}"}"#.to_string(),
-    ];
-    for body in &bodies {
-        let from_memory = post_raw(&memory, body.clone().into_bytes()).await;
-        let from_database = call(
-            &database,
-            Some(Who::Owner),
-            "POST",
-            "/api/notifications/channels",
-            Some(body),
-        )
-        .await;
-        assert_eq!(
-            from_memory.status,
-            from_database.status,
-            "{:.120}: {} / {}",
-            body,
-            from_memory.text(),
-            from_database.text()
-        );
-        if from_memory.status == axum::http::StatusCode::OK {
-            for field in ["type", "configJson", "displayName", "verified"] {
-                assert_eq!(
-                    from_memory.json()[field],
-                    from_database.json()[field],
-                    "{field} of {:.120}",
-                    body
-                );
-            }
-        } else {
-            assert_eq!(from_memory.text(), from_database.text(), "{:.120}", body);
-        }
-    }
-}
 
 /// Channels stored before the validation (a type in another letter case, a config it would
 /// refuse) are listed exactly as stored and met by send-otp the way they always were: no panic, no

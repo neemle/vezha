@@ -830,29 +830,6 @@ async fn update_accepts_the_valid_inputs(w: &World) {
     assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.text());
 }
 
-#[tokio::test]
-async fn in_memory_create_refuses_each_invalid_class() {
-    create_refuses_each_invalid_class(&World::new(TestApp::in_memory().await).await).await;
-}
-
-#[tokio::test]
-async fn in_memory_create_accepts_the_valid_inputs() {
-    create_accepts_the_valid_inputs(&World::new(TestApp::in_memory().await).await).await;
-}
-
-#[tokio::test]
-async fn in_memory_update_refuses_each_invalid_class_and_changes_nothing() {
-    update_refuses_each_invalid_class_and_changes_nothing(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_update_accepts_the_valid_inputs() {
-    update_accepts_the_valid_inputs(&World::new(TestApp::in_memory().await).await).await;
-}
-
 async fn database_world() -> World {
     let db = TestDb::create().await.expect("a test database");
     World::new(TestApp::with_database(db).await).await
@@ -880,37 +857,6 @@ async fn database_update_refuses_each_invalid_class_and_changes_nothing() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_update_accepts_the_valid_inputs() {
     update_accepts_the_valid_inputs(&database_world().await).await;
-}
-
-/// Rules stored before the fix keep working: the evaluator is unchanged and the stored rows are
-/// not validated again, so an old rule with a legacy comparator can still be listed (and a PUT
-/// that does not touch the bad field is not blocked by it).
-#[tokio::test]
-async fn a_stored_rule_with_a_legacy_value_is_not_blocked_by_an_update_that_leaves_it_alone() {
-    let w = World::new(TestApp::in_memory().await).await;
-    let id = w.create_ok(&body(|_| {})).await;
-    {
-        let mut store = w.app.state.store.write().await;
-        let rule = store
-            .alert_rules
-            .values_mut()
-            .next()
-            .expect("the rule is stored");
-        rule.comparator = ">".to_string();
-        rule.cooldown_seconds = 0;
-    }
-    let renamed = w.update(&id, &json!({"metricKey": "mem.used"})).await;
-    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
-    assert_eq!(renamed.json()["comparator"], ">");
-    assert_eq!(renamed.json()["cooldownSeconds"], 0);
-    // naming the bad field again is validated
-    let again = w.update(&id, &json!({"comparator": ">"})).await;
-    refusal(
-        &again,
-        BAD_COMPARATOR,
-        "comparator",
-        "legacy comparator sent again",
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1399,20 +1345,6 @@ async fn a_bad_group_id_applies_none_of_the_other_fields(w: &World) {
 }
 
 #[tokio::test]
-async fn in_memory_the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership() {
-    the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_a_bad_group_id_applies_none_of_the_other_fields() {
-    a_bad_group_id_applies_none_of_the_other_fields(&World::new(TestApp::in_memory().await).await)
-        .await;
-}
-
-#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership() {
     the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership(
@@ -1425,38 +1357,6 @@ async fn database_the_dimension_filter_check_of_an_update_runs_after_existence_a
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_a_bad_group_id_applies_none_of_the_other_fields() {
     a_bad_group_id_applies_none_of_the_other_fields(&database_world().await).await;
-}
-
-#[tokio::test]
-async fn in_memory_create_checks_run_after_authentication_and_before_every_lookup() {
-    create_checks_run_after_authentication_and_before_every_lookup(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_update_checks_run_after_authentication_existence_and_ownership() {
-    update_checks_run_after_authentication_existence_and_ownership(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_a_refused_update_applies_none_of_its_other_fields() {
-    a_refused_update_applies_none_of_its_other_fields(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_odd_json_is_refused_without_a_write_and_null_means_not_sent() {
-    odd_json_is_refused_without_a_write_and_null_means_not_sent(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
 }
 
 #[tokio::test]

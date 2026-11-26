@@ -338,6 +338,14 @@ impl TestAppBuilder {
         self
     }
 
+    /// (VEZHA-33 D1) Start ANOTHER instance on the database another app of the test already owns
+    /// (`url` is that app's `db.url()`): a restart, or a second replica. The new app does not own
+    /// the database, so the first one must outlive it.
+    pub(crate) fn database_url_of(mut self, url: &str) -> Self {
+        self.business_db_url = Some(url.to_string());
+        self
+    }
+
     /// (VEZHA-45) Point the metrics pool at `db`. Production uses TimescaleDB
     /// there; the tests use a plain Postgres database that holds tables of the
     /// same names and columns (hypertable and continuous aggregate are

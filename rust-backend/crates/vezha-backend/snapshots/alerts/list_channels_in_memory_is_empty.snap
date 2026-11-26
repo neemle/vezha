@@ -1,7 +1,0 @@
-GET /api/notifications/channels
-> auth: bearer token of a valid user
-
-200 OK
-content-type: application/json
-
-[]
