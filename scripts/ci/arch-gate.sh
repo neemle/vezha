@@ -8,8 +8,12 @@
 # '<count> <rule> <file>' (line numbers dropped, the grammar of ci/baselines/clippy-backend.txt) and compared
 # with ci/arch/baseline.txt.
 #
-# Mode (ARCH_GATE_MODE): report (the default, slice A1: prints everything, exits 0), ratchet (fails on a NEW
-# (rule, file) group or a larger count; armed by slice A2), strict (fails on any finding; slice A4).
+# Mode (ARCH_GATE_MODE): ratchet (the default since slice A2, the mode of the CI job: fails on a NEW (rule, file)
+# group or a larger count and, with no slack, on a group that got BETTER than the baseline records: the baseline
+# is refreshed in the same change), report (prints everything, exits 0; local use), strict (fails on any finding;
+# slice A4, when the baseline is empty). The workflow calls the script without arguments (check-ci-guards.sh
+# allows no option and no env: on that step), so the default IS the CI mode. BASELINE_NO_SLACK=0 turns the
+# no-slack part off (local runs; clippy-gate.sh has the same switch).
 # Raw SQL in test code is counted and printed but never part of the baseline (informational rules).
 #
 # --refresh rewrites ci/arch/baseline.txt from the current tree: review the diff and commit it. It REFUSES to
@@ -38,7 +42,7 @@ if [ "$allow_increase" -eq 1 ] && [ "$refresh" -eq 0 ]; then
   exit 2
 fi
 
-mode=${ARCH_GATE_MODE:-report}
+mode=${ARCH_GATE_MODE:-ratchet}
 case "$mode" in
   report | ratchet | strict) ;;
   *) echo "arch-gate: ARCH_GATE_MODE must be report, ratchet or strict (got '$mode')" >&2; exit 2 ;;
@@ -107,4 +111,13 @@ elif [ "$mode" != "report" ]; then
   exit 1
 fi
 echo "arch-gate: mode=$mode"
-"$bin" "${args[@]}" --mode "$mode"
+rc=0
+"$bin" "${args[@]}" --mode "$mode" || rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+# no slack (VEZHA-39 A2, the rule of clippy-gate.sh / VEZHA-184 F2): a group that got better than the baseline fails
+# too, so the baseline shrinks in the same change as the migration and the freed room cannot hide a later regression
+# (a violation moved to another file would otherwise pass against the room the old one left).
+if [ "$mode" = ratchet ] && [ -f "$baseline" ] && [ "${BASELINE_NO_SLACK:-1}" != 0 ]; then
+  hint="scripts/ci/arch-gate.sh --refresh   # then review 'git diff ci/arch' and commit"
+  python3 -I "$here/scripts/ci/baseline_guard.py" no-slack "$baseline" "$work/current.txt" "arch-gate" "$hint"
+fi

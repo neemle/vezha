@@ -485,11 +485,104 @@ expect_rc 2 "ratchet: a baseline line without a file is refused"
 if [ -z "${ARCH_TEST_SKIP_REAL:-}" ] && [ -f "$root/ci/arch/architecture.toml" ] && [ -d "$root/rust-backend/crates" ]; then
   run --root "$root" --config "$root/ci/arch/architecture.toml" --mode report
   expect_rc 0 "ci/arch/architecture.toml parses and the repository scans in report mode"
-  expect_out '^unmapped-file +0 +0 ' "every production file of the repository is in the layer map"
+  # A2: a module that lands before its [[module]] entry is a baseline group of the ratchet (the gate fails on a NEW
+  # one), so this check does not insist on 0 any more: the scan may not hold MORE unmapped files than the baseline.
+  unmapped_now=$(printf '%s\n' "$out" | awk '$1 == "unmapped-file" { print $2; exit }')
+  unmapped_base=$(awk '$2 == "unmapped-file" { n += $1 } END { print n + 0 }' "$root/ci/arch/baseline.txt")
+  if [ -n "$unmapped_now" ] && [ "$unmapped_now" -le "$unmapped_base" ]; then pass "the repository holds $unmapped_now unmapped file(s), the baseline allows $unmapped_base (map new modules in ci/arch/architecture.toml)"; else fail "unmapped files: scan '$unmapped_now' against baseline $unmapped_base"; fi
   expect_out '^unmapped-crate +0 +0 ' "every workspace member of the repository is a [[crate]] of the map"
   expect_out '^waiver-expired +0 +0 ' "no waiver of the repository is expired"
   expect_out '^parse-error +0 +0 ' "syn parses every file of the repository"
 fi
+
+# ---- 14. slice A2 (VEZHA-39 acceptance criteria 1 and 2): the gate AS CI RUNS IT (no ARCH_GATE_MODE, no flag) against
+# the compliant fixture and against copies with ONE planted violation each; no slack; the allowlist needs its approval
+a2() { # a2 <name>: arch-gate.sh in its default mode (CI) on $work/<name> with the empty baseline
+  run_gate ARCH_GATE_MODE= ARCH_GATE_ROOT="$work/$1" ARCH_GATE_CONFIG="$work/$1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" --
+}
+fresh a2ok ok
+a2 a2ok
+expect_rc 0 "A2: the compliant tree is green in the default (CI) mode"
+expect_out 'arch-gate: mode=ratchet' "A2: the default mode of the gate is ratchet"
+expect_out 'OK: nothing new relative to the baseline' "A2: the compliant tree says nothing is new"
+# (a) dependency-direction violations (criterion 1)
+fresh a2a1 ok
+printf 'core-adapter = { path = "../core-adapter" }\n' >>"$work/a2a1/crates/core-domain/Cargo.toml"
+a2 a2a1
+expect_rc 1 "A2 (a1) planted: a domain crate depends on an adapter crate"
+expect_out '\+1  crate-edge  crates/core-domain/Cargo.toml' "A2 (a1): the Cargo edge is named"
+fresh a2a2 ok
+printf 'tokio-postgres = "0.7"\n' >>"$work/a2a2/crates/core-domain/Cargo.toml"
+a2 a2a2
+expect_rc 1 "A2 (a2) planted: a domain crate depends on a database driver"
+expect_out '\+1  forbidden-crate  crates/core-domain/Cargo.toml' "A2 (a2): the forbidden dependency is named"
+fresh a2a3 ok
+printf 'use tokio_postgres::Client;\n\npub fn bad(_c: &Client) {}\n' >>"$work/a2a3/crates/core-domain/src/pure.rs"
+a2 a2a3
+expect_rc 1 "A2 (a3) planted: a domain module imports a driver"
+expect_out '\+1  forbidden-crate-use  crates/core-domain/src/pure.rs' "A2 (a3): the forbidden import is named"
+fresh a2a4 ok
+printf 'use super::store::get;\n\npub fn bad() -> u32 {\n    get()\n}\n' >>"$work/a2a4/crates/core-app/src/rules.rs"
+a2 a2a4
+expect_rc 1 "A2 (a4) planted: a domain module reaches into an adapter module (a layer edge the map does not allow)"
+expect_out '\+1  layer-edge  crates/core-app/src/rules.rs' "A2 (a4): the layer edge is named"
+# (b) a planted SQL string literal and (c) a planted raw-query call, outside the adapter (criterion 2)
+fresh a2b ok
+printf 'pub fn text() -> &'"'"'static str {\n    "SELECT id FROM users WHERE id = 1"\n}\n' >>"$work/a2b/crates/core-domain/src/pure.rs"
+a2 a2b
+expect_rc 1 "A2 (b) planted: a SQL string literal outside the adapter"
+expect_out '\+1  raw-sql-literal  crates/core-domain/src/pure.rs' "A2 (b): the literal is named"
+expect_no_out '\+[0-9]+  raw-sql-call  ' "A2 (b): a literal alone is not a call"
+fresh a2c ok
+printf 'pub fn run(client: &Client, sql: &str) {\n    let _ = client.batch_execute(sql);\n}\n' >>"$work/a2c/crates/core-domain/src/pure.rs"
+a2 a2c
+expect_rc 1 "A2 (c) planted: a raw-query call outside the adapter (no literal in sight)"
+expect_out '\+1  raw-sql-call  crates/core-domain/src/pure.rs' "A2 (c): the call is named"
+expect_no_out '\+[0-9]+  raw-sql-literal  ' "A2 (c): a call alone is not a literal"
+# the same literal and call INSIDE the adapter fail too unless the file is on the allowlist (maintenance.rs is)
+fresh a2d ok
+printf 'pub fn also(client: &Client) {\n    let _ = client.batch_execute("VACUUM t");\n}\n' >>"$work/a2d/crates/core-adapter/src/lib.rs"
+a2 a2d
+expect_rc 1 "A2 (d) planted: raw SQL in an adapter file that is not on the allowlist"
+expect_out '\+[0-9]+  raw-sql-in-adapter  crates/core-adapter/src/lib.rs' "A2 (d): raw-sql-in-adapter is named"
+# the allowlist: an entry without its approval is refused (exit 2, never silently accepted), and one with it silences
+# exactly its file (criterion 2: each entry names its approval)
+fresh a2e ok
+printf '\n[[allow_sql]]\nfile = "crates/core-domain/src/pure.rs"\nreason = "maintenance statements without an ORM form"\nowner = "team-core"\nexpires = "2026-08-01"\n' >>"$work/a2e/architecture.toml"
+a2 a2e
+expect_rc 2 "A2 (e) planted: an allowlist entry with no approval field is refused"
+expect_out 'approval' "A2 (e): the refusal names the missing approval"
+fresh a2f ok
+printf '\n[[allow_sql]]\nfile = "crates/core-domain/src/pure.rs"\nreason = "maintenance statements without an ORM form"\napproval = "   "\nowner = "team-core"\nexpires = "2026-08-01"\n' >>"$work/a2f/architecture.toml"
+a2 a2f
+expect_rc 2 "A2 (f) planted: an allowlist entry with a blank approval is refused"
+# the real allowlist: empty or every entry carries an approval (the checker refuses the file otherwise: section 13 loads it)
+if [ -f "$root/ci/arch/architecture.toml" ]; then
+  nallow=$(grep -c '^\[\[allow_sql\]\]' "$root/ci/arch/architecture.toml" || true)
+  napproval_allow=$(awk '/^\[\[/ { t = $0 } t == "[[allow_sql]]" && /^approval = "/ { n++ } END { print n + 0 }' "$root/ci/arch/architecture.toml")
+  if [ "$nallow" -eq "$napproval_allow" ]; then pass "A2: the committed allowlist has $nallow entries, each with an approval field"; else fail "A2: $nallow [[allow_sql]] entries but $napproval_allow approval fields"; fi
+fi
+# no slack: a group that got BETTER than the baseline fails the gate until the baseline is refreshed in the same change
+fresh a2s
+cp "$fixtures/bad/expected.txt" "$work/a2s-baseline.txt"
+run_gate ARCH_GATE_MODE= ARCH_GATE_ROOT="$work/a2s" ARCH_GATE_CONFIG="$work/a2s/architecture.toml" ARCH_GATE_BASELINE="$work/a2s-baseline.txt" --
+expect_rc 0 "A2: the bad fixture is green against its own baseline (nothing new, nothing better)"
+expect_out 'no slack' "A2: the no-slack check ran"
+grep -v '_url' "$work/a2s/crates/core-domain/src/leaky.rs" >"$work/a2s-leaky.rs"
+cp "$work/a2s-leaky.rs" "$work/a2s/crates/core-domain/src/leaky.rs"
+run_gate ARCH_GATE_MODE= ARCH_GATE_ROOT="$work/a2s" ARCH_GATE_CONFIG="$work/a2s/architecture.toml" ARCH_GATE_BASELINE="$work/a2s-baseline.txt" --
+expect_rc 1 "A2 planted: a violation fixed without refreshing the baseline (slack) fails"
+expect_out 'better than the baseline records' "A2: the slack is named"
+expect_out '-1  infra-literal-url  crates/core-domain/src/leaky.rs' "A2: the improved group is listed"
+run_gate ARCH_GATE_MODE= BASELINE_NO_SLACK=0 ARCH_GATE_ROOT="$work/a2s" ARCH_GATE_CONFIG="$work/a2s/architecture.toml" ARCH_GATE_BASELINE="$work/a2s-baseline.txt" --
+expect_rc 0 "A2: BASELINE_NO_SLACK=0 switches the slack check off (local runs)"
+run_gate ARCH_GATE_ROOT="$work/a2s" ARCH_GATE_CONFIG="$work/a2s/architecture.toml" ARCH_GATE_BASELINE="$work/a2s-baseline.txt" -- --refresh
+expect_rc 0 "A2: --refresh locks the improvement in"
+run_gate ARCH_GATE_MODE= ARCH_GATE_ROOT="$work/a2s" ARCH_GATE_CONFIG="$work/a2s/architecture.toml" ARCH_GATE_BASELINE="$work/a2s-baseline.txt" --
+expect_rc 0 "A2: green again after the refresh"
+# report mode stays the explicit local choice and never fails; strict is still the A4 switch
+run_gate ARCH_GATE_ROOT="$work/a2a3" ARCH_GATE_CONFIG="$work/a2a3/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" ARCH_GATE_MODE=report --
+expect_rc 0 "A2: report mode (explicit) does not fail on a planted violation"
 
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2

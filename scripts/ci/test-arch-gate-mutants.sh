@@ -83,12 +83,24 @@ add 15 "ratchet tolerates a NEW group" tool/src/main.rs \
 add 16 "macro token scanner switched off (QA finding 2)" tool/src/visit.rs \
   'Err(_) => self.scan_tokens(node.tokens.clone()),' \
   'Err(_) => {}'
+add 17 "the default mode of arch-gate.sh is report again (the CI step would never fail; VEZHA-39 A2)" gate \
+  'mode=${ARCH_GATE_MODE:-ratchet}' \
+  'mode=${ARCH_GATE_MODE:-report}'
+add 18 "the no-slack check is switched off (an improvement without a refresh passes; VEZHA-39 A2)" gate \
+  'if [ "$mode" = ratchet ] && [ -f "$baseline" ] && [ "${BASELINE_NO_SLACK:-1}" != 0 ]; then' \
+  'if false; then'
+add 19 "the no-slack failure is swallowed (VEZHA-39 A2)" gate \
+  '"arch-gate" "$hint"' \
+  '"arch-gate" "$hint" || true'
+add 20 "the no-slack check compares with the wrong file (the baseline with itself; VEZHA-39 A2)" gate \
+  '"$baseline" "$work/current.txt" "arch-gate"' \
+  '"$baseline" "$baseline" "arch-gate"'
 
 copy_tree() { # copy_tree <dir>: a throwaway copy of the tool sources and the gate scripts
   local d=$1
   mkdir -p "$d/tool" "$d/scripts/ci"
   cp -R "$tool_dir/src" "$tool_dir/Cargo.toml" "$tool_dir/Cargo.lock" "$d/tool/"
-  cp "$root/scripts/ci/arch-gate.sh" "$root/scripts/ci/baseline.py" "$d/scripts/ci/"
+  cp "$root/scripts/ci/arch-gate.sh" "$root/scripts/ci/baseline.py" "$root/scripts/ci/baseline_guard.py" "$d/scripts/ci/"
 }
 
 build() { # build <dir>: debug build of the copy

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of the call check in check-ci-guards.sh (VEZHA-184, coordinator item): ci.yml must CALL
-# scripts/ci/audit-gate.sh and check-waiver-scope.sh (job audit-rust) and test-waiver-scope.sh (job lint-rust),
+# scripts/ci/audit-gate.sh and check-waiver-scope.sh (job audit-rust), test-waiver-scope.sh (job lint-rust) and
+# arch-gate.sh and test-arch-gate.sh (job arch-gate, VEZHA-39 A2),
 # unconditionally and fatally. The real tree passes; each PLANTED edit of a copy of ci.yml (continue-on-error, an
 # `if:`, `|| true`, a renamed script, a commented-out call, `set +e`, a `shell:` key, a job-level continue-on-error)
 # makes check-ci-guards.sh fail naming the script and the job.
@@ -71,7 +72,7 @@ guards() {
 }
 
 fresh; guards
-check "PASS the real tree: 3 audit / waiver-scope calls found" 0 '3 audit / waiver-scope calls'
+check "PASS the real tree: 5 audit / waiver-scope / architecture-gate calls found" 0 '5 audit / waiver-scope / architecture-gate calls'
 
 fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate.sh backend#'; guards
 check "PASS a call with another plain argument (backend) still counts" 0 'OK:'
@@ -250,6 +251,34 @@ check "PLANTED continue-on-error on the aggregate job" 1 'job agent-builds-ok ha
 
 fresh; edit 's#^(  agent-builds-ok:)$#  agent-builds-ok-x:#'; guards
 check "PLANTED the aggregate job renamed (the required check would never report)" 1 'job agent-builds-ok not found'
+
+# ---------------------------------------------------------------- VEZHA-39 A2: the architecture gate job (arch-gate)
+fresh; edit '/name: Architecture gate \(ratchet/a\        continue-on-error: true'; guards
+check "PLANTED continue-on-error on the arch-gate.sh step" 1 '\[arch-gate\.sh in job arch-gate'
+
+fresh; edit 's#(run: bash scripts/ci/arch-gate\.sh)$#\1 || true#'; guards
+check "PLANTED '|| true' after arch-gate.sh" 1 '\[arch-gate\.sh in job arch-gate'
+
+fresh; edit 's#(run: bash scripts/ci/arch-gate\.sh)$#\1 --refresh#'; guards
+check "PLANTED an option on the arch-gate.sh call (--refresh would rewrite the baseline and pass)" 1 '\[arch-gate\.sh in job arch-gate'
+
+fresh; edit 's#(run: bash scripts/ci/)arch-gate\.sh$#\1arch-gate-x.sh#'; guards
+check "PLANTED the arch-gate.sh call renamed away (the gate is not called any more)" 1 'no step of job arch-gate calls `bash scripts/ci/arch-gate\.sh`'
+
+fresh; edit '/name: Architecture gate self-test/a\        if: always()'; guards
+check "PLANTED an if: on the test-arch-gate.sh step" 1 '\[test-arch-gate\.sh in job arch-gate'
+
+fresh; edit '/name: Architecture gate self-test/a\        continue-on-error: true'; guards
+check "PLANTED continue-on-error on the test-arch-gate.sh step" 1 '\[test-arch-gate\.sh in job arch-gate'
+
+fresh; edit '/^  arch-gate:$/,/^  test-frontend:$/s#^    steps:$#    if: false\n    steps:#'; guards
+check "PLANTED a job-level if: on the whole arch-gate job" 1 'job arch-gate has a job-level if'
+
+fresh; edit '/^  arch-gate:$/,/^  test-frontend:$/{/- name: Install pinned Rust toolchain/,/run: bash scripts\/ci\/setup-rust\.sh/d}'; guards
+check "PLANTED the setup-rust.sh step deleted from arch-gate (the pin guard would not run there)" 1 'setup-rust\.sh in job arch-gate'
+
+fresh; edit 's#^(  arch-gate:)$#  arch-gate-x:#'; guards
+check "PLANTED the arch-gate job renamed (neither call is found)" 1 'job arch-gate not found'
 
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"

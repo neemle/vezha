@@ -12,8 +12,9 @@
 #   1. .github/workflows/ci.yml, job lint-rust: a step `run: bash scripts/ci/<name>` (one line, no
 #      trailing `|| true` or comment, no continuation line) for each of check-toolchain-pin.sh,
 #      test-toolchain-pin.sh and check-ci-guards.sh, and in each of test-backend, lint-rust,
-#      test-agent and audit-rust a step `run: bash scripts/ci/setup-rust.sh` (the step that runs the
-#      guards). Such a step may carry only the keys name, id and timeout-minutes: any other key
+#      test-agent, audit-rust and arch-gate a step `run: bash scripts/ci/setup-rust.sh` (the step
+#      that runs the guards). The architecture gate (VEZHA-39 A2) is called the same way as the audit
+#      gate below: arch-gate.sh and test-arch-gate.sh in job arch-gate, plain calls, no option. Such a step may carry only the keys name, id and timeout-minutes: any other key
 #      (if, continue-on-error, shell, working-directory, env, with, a duplicate run, whatever the
 #      spelling or quoting) makes it count as missing, because it could be skipped, made non-fatal or
 #      run something else. The job may have no job-level if / continue-on-error / needs /
@@ -426,8 +427,9 @@ else
     fi
   done
   # the audit gate and the waiver-scope checks (VEZHA-224 / VEZHA-191, merged 7eb455dc) are only as good as the
-  # step that calls them: job:script pairs
-  for pair in audit-rust:audit-gate.sh audit-rust:check-waiver-scope.sh lint-rust:test-waiver-scope.sh; do
+  # step that calls them: job:script pairs (+ the architecture gate and its self-test, VEZHA-39 A2: arch-gate.sh is
+  # called without an option, its default mode IS the ratchet, so the one-line call cannot be weakened by an env or flag)
+  for pair in audit-rust:audit-gate.sh audit-rust:check-waiver-scope.sh lint-rust:test-waiver-scope.sh arch-gate:arch-gate.sh arch-gate:test-arch-gate.sh; do
     if call_ok "${pair%%:*}" "${pair#*:}"; then
       audit_calls=$((audit_calls + 1))
     else
@@ -461,7 +463,7 @@ WINDOWS_RESULT: ${{ needs.build-agent-windows.result }}'
   pr_job_ok agent-builds-ok '${{ always() }}' "changes build-agent-macos build-agent-windows" "$must_aggregate"
   # every job that installs the toolchain runs setup-rust.sh, which runs the guards: that step is
   # part of the guarantee, so a job that stops calling it (a new or edited Rust job) is flagged too
-  for job in test-backend lint-rust test-agent audit-rust; do
+  for job in test-backend lint-rust test-agent audit-rust arch-gate; do
     if step_ok "$job" setup-rust.sh; then
       setups=$((setups + 1))
     else
@@ -731,4 +733,4 @@ if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope calls unconditional and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
+echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
