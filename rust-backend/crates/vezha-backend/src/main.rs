@@ -14233,7 +14233,7 @@ async fn create_alert_rule_group(
     tx.commit()
         .await
         .map_err(|e| db_error("failed to commit the group create", e))?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    let client: &tokio_postgres::Client = &_pool_guard;
     // a new group answers what GET would: its rules, none of which exist yet (VEZHA-118)
     let rules = load_alert_rule_group_rules(client, id).await?;
     // VEZHA-33 D1 QA fix (finding 2): the read-backs are done, the connection goes back to the
