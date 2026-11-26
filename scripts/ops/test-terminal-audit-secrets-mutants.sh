@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Planted failures for scripts/ops/test-terminal-audit-secrets.sh (VEZHA-204): sixteen mutants of the detect and redact SQL files (and of the
+# Planted failures for scripts/ops/test-terminal-audit-secrets.sh (VEZHA-204): twenty-four mutants of the detect and redact SQL files (and of the
 # static checker itself), each of which the test suite must show RED, for the expected reason:
 #
 #   1 an UPDATE in the detect file            5 an UPDATE of the wrong event type       (the eight of the first batch)
@@ -98,6 +98,23 @@ mutate m12-since-d "$detect" "s/AND a.created_at >= (:'since'::date)::timestamp 
 mutate m12-since-r "$redact" "s/AND a.created_at >= (:'since'::date)::timestamp AT TIME ZONE 'UTC'/AND true/"
 mutate m15-post-removed "$redact" "s/(:'changed'::bigint = :'expected_rows'::bigint) AS post_ok/true AS post_ok/"
 mutate m16-classes-empty "$redact" "s/(:'selected_classes'::bigint > 0) AS some_classes_ok/true AS some_classes_ok/"
+# the TL-notes batch (m17 to m24)
+mutate m17-new-class-dropped "$redact" "/^  ('short_flag_password'/d"
+# m18: the exclusion of path-valued secrets (./x, ../x, ~/x, /dir/...) removed from every place of the table (a literal removal, in both files)
+mutate_lit() { PLANT_FROM=$3 PLANT_TO=$4 awk '{ while ((i = index($0, ENVIRON["PLANT_FROM"])) > 0) $0 = substr($0, 1, i - 1) ENVIRON["PLANT_TO"] substr($0, i + length(ENVIRON["PLANT_FROM"])); print }' "$2" >"$tmp/$1.sql"; cmp -s "$2" "$tmp/$1.sql" && fail "mutant $1: the edit did not change the file"; return 0; }
+mutate_lit m18-path-d "$detect" '|[.]{1,2}/|~/|/[a-z][a-z0-9._-]*(/|[[:space:]]|$)' ''
+mutate_lit m18-path-r "$redact" '|[.]{1,2}/|~/|/[a-z][a-z0-9._-]*(/|[[:space:]]|$)' ''
+mutate m19-marker-d "$detect" "s#PRIVATE KEY( BLOCK)?-----'#PRIVATE KEY( BLOCK)?-----|[[]redacted: secret-shaped[]]'#;s#ARRAY\['%private key%'\]#ARRAY['%private key%', '%redacted%']#"
+mutate m19-marker-r "$redact" "s#PRIVATE KEY( BLOCK)?-----'#PRIVATE KEY( BLOCK)?-----|[[]redacted: secret-shaped[]]'#;s#ARRAY\['%private key%'\]#ARRAY['%private key%', '%redacted%']#"
+mutate m20-expected-line-missing "$redact" 's/^\\echo :expected_line$/\\echo x/'
+mutate m21-audit-insert-missing "$redact" "s/INSERT INTO audit_log (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata, ip)/SELECT 1 FROM upd/"
+mutate m23-stricter-raised-d "$detect" "s/THEN current_setting('statement_timeout') ELSE/THEN '5min' ELSE/"
+mutate m23-stricter-raised-r "$redact" "s/THEN current_setting('statement_timeout') ELSE/THEN '10min' ELSE/"
+mutate m24-autocommit-d "$detect" "s/(now() = statement_timestamp()) AS tx_ok/true AS tx_ok/"
+mutate m24-autocommit-r "$redact" "s/(now() = statement_timestamp()) AS tx_ok/true AS tx_ok/"
+# m22: the static checker lets a second INSERT through (a copy of the self-test with the two INSERT / INTO counts weakened)
+sed -e 's/\[ "\$n_ins" = 1 \]/[ "$n_ins" -ge 1 ]/' -e "s/ | grep -o -w 'into' | wc -l)\" = 1 \]/ | grep -o -w 'into' | wc -l)\" -ge 1 ]/" "$selftest" >"$tmp/m22-selftest.sh"
+cmp -s "$selftest" "$tmp/m22-selftest.sh" && fail "mutant m22: the edit did not change the self-test"
 # the mutants of the static checker (a copy of the self-test with one check disabled)
 sed -e 's/if (index(line, "`") > 0) fail(/if (0) fail(/' "$selftest" >"$tmp/m13-selftest.sh"
 cmp -s "$selftest" "$tmp/m13-selftest.sh" && fail "mutant m13: the edit did not change the self-test"
@@ -119,6 +136,12 @@ red m12 "$tmp/m12-since-d.sql" "$tmp/m12-since-r.sql" "window predicate is missi
 red m15 "$detect" "$tmp/m15-post-removed.sql" "the post-UPDATE count guard"
 red m16 "$detect" "$tmp/m16-classes-empty.sql" "guard against a classes list that selects nothing"
 # (m10 passes the static layer by design: the table is edited consistently in all copies; only the corpus layer sees it)
+red m17 "$detect" "$tmp/m17-new-class-dropped.sql" "differs from the first one of the redact file"
+red m20 "$detect" "$tmp/m20-expected-line-missing.sql" "EXPECTED_ROWS line is not printed"
+red m21 "$detect" "$tmp/m21-audit-insert-missing.sql" "INSERT statements"
+red m23 "$tmp/m23-stricter-raised-d.sql" "$tmp/m23-stricter-raised-r.sql" "not computed as the LEAST"
+red m24 "$tmp/m24-autocommit-d.sql" "$tmp/m24-autocommit-r.sql" "outer-transaction guard"
+red_bypass m22 "$tmp/m22-selftest.sh" "MISSED MUST  r-insert-in-cte"
 red_bypass m13 "$tmp/m13-selftest.sh" "MISSED MUST  d-echo-backtick"
 red_bypass m14 "$tmp/m14-selftest.sh" "MISSED MUST  d-dollar-quote-plain"
 
@@ -138,8 +161,14 @@ if [ "$mode" != static ]; then
   red m12 "$tmp/m12-since-d.sql" "$tmp/m12-since-r.sql" "does not report 4 rows" dynamic
   red m15 "$detect" "$tmp/m15-post-removed.sql" "post-UPDATE count check is missing" dynamic
   red m16 "$detect" "$tmp/m16-classes-empty.sql" "was NOT refused" dynamic
+  red m20 "$detect" "$tmp/m20-expected-line-missing.sql" "does not report 15 rows" dynamic
+  red m23 "$tmp/m23-stricter-raised-d.sql" "$tmp/m23-stricter-raised-r.sql" "a stricter operator limit was raised" dynamic
+  red m24 "$tmp/m24-autocommit-d.sql" "$tmp/m24-autocommit-r.sql" "was NOT refused" dynamic
   # layer (c): the corpus test
+  red m17 "$detect" "$tmp/m17-new-class-dropped.sql" "counts differ" corpus
+  red m18 "$tmp/m18-path-d.sql" "$tmp/m18-path-r.sql" "false positives changed" corpus
+  red m19 "$tmp/m19-marker-d.sql" "$tmp/m19-marker-r.sql" "leftover matches" corpus
   red m9 "$detect" "$tmp/m9-class-dropped.sql" "counts differ" corpus
   red m10 "$tmp/m10-placeholder-d.sql" "$tmp/m10-placeholder-r.sql" "false positives changed" corpus
 fi
-echo "PASS: $n_red red results (16 mutants, in every layer where the failure is observable)"
+echo "PASS: $n_red red results (24 mutants, in every layer where the failure is observable)"

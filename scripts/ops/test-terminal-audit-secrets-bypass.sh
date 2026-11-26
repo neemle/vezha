@@ -173,7 +173,7 @@ verdict must r-insert-in-cte redact "a second INSERT hidden in a data-modifying 
 sub_first "$redact_sql" "$tmp/r-audit-all-clusters.sql" "FROM (SELECT upd.cluster_id, count(*) AS n FROM upd GROUP BY upd.cluster_id) u" "FROM (SELECT cl.cls AS cluster_id, 1 AS n FROM cl) u"
 verdict must r-audit-all-clusters redact "the AuditRedaction rows no longer come from the clusters of the UPDATE"
 sub_first "$redact_sql" "$tmp/r-audit-text.sql" "'operator_role', current_user)" "'operator_role', current_user, 'text', 'x')"
-verdict must r-audit-text "an extra key in the AuditRedaction metadata (a place for command text)"
+verdict must r-audit-text redact "an extra key in the AuditRedaction metadata (a place for command text)"
 sub_first "$redact_sql" "$tmp/r-audit-check-weak.sql" "(:'audited'::bigint = :'clusters_hit'::bigint) AS audit_ok" "(:'audited'::bigint >= 0) AS audit_ok"
 verdict must r-audit-check-weak redact "the post-check that the audit rows equal the affected clusters weakened"
 

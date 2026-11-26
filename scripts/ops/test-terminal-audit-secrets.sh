@@ -710,6 +710,7 @@ doc="$tmp/section.md"
 sed -n '/^## VEZHA-204 terminal audit secrets$/,/^## /p' "$tests_md" | sed -e '1!{/^## /d}' >"$doc"
 [ "$(wc -l <"$doc")" -gt 30 ] || fail "could not cut the section '## VEZHA-204 terminal audit secrets' out of rust-backend/TESTING.md"
 sed -n '/^## VEZHA-204 QA-fix batch$/,/^## /p' "$tests_md" | sed -e '1!{/^## /d}' >>"$doc"
+sed -n '/^## VEZHA-204 TL notes batch$/,/^## /p' "$tests_md" | sed -e '1!{/^## /d}' >>"$doc"
 
 # check_docs FILE: the runbook must carry the order of operations, the privacy rules, the immutability finding and the blind spot
 check_docs() {
@@ -732,6 +733,9 @@ check_docs() {
   for p in 'psql 13' 'ON_ERROR_STOP=1' 'tee' 'trigger' 'pgaudit' 'publication' 'since' 'maintenance window' 'recovery conflict' 'multi-line' '4096' 'recurring'; do
     grep -q -F -- "$p" "$f" || { echo "the QA-fix runbook additions lack '$p'"; return 1; }
   done
+  for p in 'EXPECTED_ROWS' 'pipefail' 'AuditRedaction' 'out-of-sample' 'does NOT mean' 'weekly' 'unwindowed' 'AUTOCOMMIT' 'LEAST'; do
+    grep -q -F -- "$p" "$f" || { echo "the TL-notes runbook additions lack '$p'"; return 1; }
+  done
   if grep -q -E 'CANARY[A-Za-z0-9]|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{20}' "$f"; then echo "the section holds a secret-shaped value"; return 1; fi
   return 0
 }
@@ -748,6 +752,8 @@ plant_doc doc-no-immutable 's/NOT immutable/immutable/g' "lacks 'NOT immutable'"
 plant_doc doc-no-sha256 's/SHA-256/hash/g' "lacks 'SHA-256'"
 plant_doc doc-no-expected 's/expected_rows/the count/g' "lacks 'expected_rows'"
 plant_doc doc-no-psql13 's/psql 13/psql 12/g' "lack 'psql 13'"
+plant_doc doc-no-pipefail 's/pipefail/pipe-fail/g' "lack 'pipefail'"
+plant_doc doc-zero-is-clean 's/does NOT mean/means/g' "lack 'does NOT mean'"
 plant_doc doc-secret-value 's/^## VEZHA-204 terminal audit secrets$/&\nCANARYfake/' "holds a secret-shaped value"
 
 doc_counts=$(grep -o -E 'prints [0-9]+ `ok:` lines \([0-9]+ static, [0-9]+ database\)' "$doc" | head -n 1 | grep -o -E '[0-9]+' | tr '\n' ' ') || true
