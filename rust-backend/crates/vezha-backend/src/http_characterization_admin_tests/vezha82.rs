@@ -809,9 +809,11 @@ async fn while_another_session_holds_the_lock<F: std::future::Future>(
         .await
         .unwrap();
     let release = async {
-        let waited =
-            crate::pg_test_harness::wait_for_a_queued_statement(&probe, "SELECT pg_advisory_xact_lock(")
-                .await;
+        let waited = crate::pg_test_harness::wait_for_a_queued_statement(
+            &probe,
+            "SELECT pg_advisory_xact_lock(",
+        )
+        .await;
         let during = state_of(built).await;
         holder.batch_execute("COMMIT").await.unwrap();
         (waited, during)
@@ -841,7 +843,11 @@ async fn the_licence_issue_waits_for_the_advisory_lock_of_its_server() {
     .await;
     assert_eq!(during, before, "nothing is written while the lock is held");
     assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
-    assert_ne!(state_of(&built).await, before, "the issue ran after the release");
+    assert_ne!(
+        state_of(&built).await,
+        before,
+        "the issue ran after the release"
+    );
     assert_eq!(rows_of(&built, "LicenseIssue").await, 1);
 }
 
@@ -1025,7 +1031,11 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
         if statement == "ISSUE_LICENSE_SQL" || statement == "ASSIGN_LICENSE_SQL" {
             assert_eq!(body.matches(".begin()").count(), 1, "{handler}");
             assert_eq!(body.matches(".commit()").count(), 1, "{handler}");
-            assert_eq!(body.matches("lock_server_licenses(&tx,").count(), 1, "{handler}");
+            assert_eq!(
+                body.matches("lock_server_licenses(&tx,").count(),
+                1,
+                "{handler}"
+            );
             assert!(
                 body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
                     && body.find("lock_server_licenses(").unwrap() < body.find(statement).unwrap(),

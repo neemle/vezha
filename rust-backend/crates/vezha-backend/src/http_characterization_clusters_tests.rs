@@ -3977,7 +3977,8 @@ fn the_assignment_is_one_statement_and_the_handler_has_no_second_write() {
     );
     assert!(
         body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
-            && body.find("lock_server_licenses(").unwrap() < body.find("ASSIGN_LICENSE_SQL").unwrap()
+            && body.find("lock_server_licenses(").unwrap()
+                < body.find("ASSIGN_LICENSE_SQL").unwrap()
             && body.find("ASSIGN_LICENSE_SQL").unwrap() < body.find(".commit()").unwrap(),
         "BEGIN, then the locks, then the statement, then COMMIT"
     );

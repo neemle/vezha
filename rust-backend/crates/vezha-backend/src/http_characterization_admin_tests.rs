@@ -7085,9 +7085,9 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
         "the server's advisory lock, taken in the transaction"
     );
     assert!(
-        body.find(".begin()").unwrap()
-            < body.find("lock_server_licenses(").unwrap()
-            && body.find("lock_server_licenses(").unwrap() < body.find("ISSUE_LICENSE_SQL").unwrap()
+        body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
+            && body.find("lock_server_licenses(").unwrap()
+                < body.find("ISSUE_LICENSE_SQL").unwrap()
             && body.find("ISSUE_LICENSE_SQL").unwrap() < body.find(".commit()").unwrap(),
         "BEGIN, then the lock, then the statement, then COMMIT"
     );
