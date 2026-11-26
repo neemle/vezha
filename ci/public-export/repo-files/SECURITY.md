@@ -93,24 +93,32 @@ server's operator runs. The agent adds that authority as a trust anchor for its 
 roots. Protect the authority's private key like the database it is stored in; encrypting it at rest and
 limiting where the agent trusts it are planned improvements.
 
-**Updates.** The server tells the agent where to download a new binary and which checksum to expect. Today
-this protects against a damaged download, not against a malicious sender, because the address and the checksum
-come from the same place. The download address comes from the server, not from the agent's configuration, and
-the agent currently accepts an `http://` address for it: the `allow_insecure_transport` setting does not apply
-to downloads, and a signed-update key (below) is what turns on the requirement for `https://`, so until a key
-is set a download can be plain `http://`. The agent contains verification code for **signed** updates (an Ed25519 signature
-over the version, platform, binary hash and an expiry, checked against a public key compiled into the agent),
-but the key is empty in current builds, so the agent accepts **unsigned** updates and no release has been
-signed. The planned design (owner to confirm): a signed bundle per release carrying a key identifier, the
-version, platform, hash and an expiry; a small set of public keys compiled into the agent so a key can be
-rotated; the private key kept offline and never in CI; a transition release that accepts both forms, followed
-by a release that accepts signed updates only. Until that has shipped, do not describe any release as signed.
+**Updates.** The server tells the agent where to download a new binary and which checksum to expect. The
+download address comes from the server, not from the agent's configuration. **Today no release embeds an
+update key set**, and an agent built that way accepts an update on the checksum alone (it logs a warning).
+That protects against a damaged download, not against a malicious sender, because the address and the
+checksum come from the same place. Such an agent also accepts an `http://` download address (redirects are
+followed only within the same host and never from `https://` to `http://`): the `allow_insecure_transport`
+setting does not apply to downloads, so an unsigned download can be plain `http://`.
+
+The agent does contain the verification for **signed** updates (scheme version 2). An agent built with an
+update key set (one or two Ed25519 public keys, and optional lists of revoked key identifiers and revoked binary
+hashes, all chosen when the agent is built and never read at run time) accepts signed updates only, with no
+unsigned fallback. It refuses an update unless a signature bundle covers exactly that update for that build: the
+key identifier, version, platform, architecture, SHA-256 of the binary and an expiry. It also refuses a version
+that is not strictly newer than the running one, a revoked key or binary, an expired bundle, a system clock that
+is evidently not set, and any download address that is not `https://`. A key set that cannot be read makes the
+agent refuse every update. A revocation list only protects the agents that install a build carrying it. No
+release carries a key set yet and none has been signed. The rest of the plan is a proposal (owner to confirm):
+the private key kept offline and never in CI, a second key kept offline and tested, a rotation release signed
+with a key that the installed agents already hold, and the current release signed again before its expiry.
+Until a release is published with a key set, do not describe any release as signed.
 
 **Known limitations.** These are understood and scheduled, and are listed so that nobody has to rediscover
 them:
 
 - the agent obeys an authenticated server fully (see "What an agent is");
-- updates are unsigned until the signing rollout above is finished;
+- updates are unsigned until a release is published with an update key set (see "Updates");
 - the agent's trust set includes the public roots and the internal authority, and is not pinned;
 - the client certificate is not yet a required factor for admission;
 - the one-time enrolment code is not bound to the requester, so a leaked unexpired code can be used by whoever

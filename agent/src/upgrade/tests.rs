@@ -365,6 +365,7 @@ async fn the_policy_refusals_come_before_any_download() {
 }
 
 mod ag6;
+mod ag6_docs;
 mod bundle;
 mod fix61;
 #[cfg(unix)]
