@@ -32,6 +32,9 @@ use uuid::Uuid;
 
 const CA_COMMON_NAME: &str = "Vezha Internal Agent CA";
 const AGENT_CERT_TTL_DAYS: i64 = 30;
+/// How far an agent certificate's `notBefore` is set back from the minting second (VEZHA-177: the
+/// verifier of `client_cert_header.rs` also tolerates the same skew, see `CLOCK_SKEW_SECS` there).
+pub(crate) const AGENT_CERT_BACKDATE_SECS: i64 = 60;
 
 /// Loaded CA material, kept in `GrpcRuntimeState` for the life of the
 /// process. Both the cert and key are PEM-encoded for easy
@@ -187,7 +190,12 @@ pub fn mint_agent_cert(ca: &CaMaterial, server_id: Uuid) -> Result<MintedCert> {
         KeyUsagePurpose::KeyEncipherment,
     ];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let now = time::OffsetDateTime::now_utc();
+    // VEZHA-177: `notBefore` is BACKDATED by `AGENT_CERT_BACKDATE_SECS`: rcgen writes the minting
+    // second, and a replica whose clock is a second behind the minting one would read a fresh
+    // certificate as "not valid yet". The life stays exactly 30 days, counted from that start (the
+    // certificate ends that much earlier than `now + 30 days`), so the validity the agent sees
+    // (`not_after - not_before`) is unchanged.
+    let now = time::OffsetDateTime::now_utc() - time::Duration::seconds(AGENT_CERT_BACKDATE_SECS);
     let not_after = now + time::Duration::days(AGENT_CERT_TTL_DAYS);
     params.not_before = now;
     params.not_after = not_after;
@@ -210,6 +218,13 @@ pub fn mint_agent_cert(ca: &CaMaterial, server_id: Uuid) -> Result<MintedCert> {
         not_before: now,
         not_after,
     })
+}
+
+/// TEST-ONLY (VEZHA-177): a fresh CA exactly as the backend loads it, without a database.
+#[cfg(test)]
+pub(crate) fn test_material() -> CaMaterial {
+    let (cert_pem, key_pem) = generate_ca().expect("generate a test CA");
+    parse_ca_pem(&cert_pem, &key_pem).expect("parse the test CA")
 }
 
 #[cfg(test)]

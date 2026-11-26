@@ -45,6 +45,12 @@ idna = "1"
 prometheus-client = { workspace = true }
 rcgen = { workspace = true }
 time = { workspace = true }
+# VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
+# crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
+# rustls-webpki 0.103.17 (as Cargo.lock has it) with its `ring` backend, rustls-pki-types), the same versions and features
+# that the VEZHA-49 test already named as dev-dependencies; only the edge moves from dev to normal.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
+rustls-pki-types = "1"
 
 [build-dependencies]
 protoc-bin-vendored = "3.1.0"
@@ -70,13 +76,5 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 # tryhard / async-nats), so this line changes nothing for non-test builds either;
 # it only states that the tests rely on it.
 tokio = { workspace = true, features = ["test-util"] }
-# TEST ONLY (VEZHA-49): verifies the agent certificate the Enrollment service
-# mints against the internal CA (chain, extended key usage, validity; webpki does
-# not check keyUsage, the test's DER reader does). Both crates are ALREADY in the
-# NORMAL dependency graph, but only transitively (through async-nats, reqwest and
-# lettre: rustls-webpki 0.103.13 with its `ring` backend and rustls-pki-types, the
-# same versions and features), so no crate is added to the tree; the DIRECT edge
-# from this package is dev-only and only this package's dependency list in
-# Cargo.lock grows.
-rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
-rustls-pki-types = "1"
+# (rustls-webpki and rustls-pki-types, which the VEZHA-49 test used from here, are normal
+# dependencies since VEZHA-177: see above.)

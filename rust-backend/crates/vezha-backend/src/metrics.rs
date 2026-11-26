@@ -17,6 +17,8 @@ pub struct VezhaMetrics {
     /// (and in the in-memory dev mode there is no database to fail).
     pub db_up: Gauge<i64, AtomicI64>,
     pub unknown_mode_rows: UnknownModeRows,
+    /// The verdicts of the forwarded agent client certificate (VEZHA-177).
+    pub client_cert: ClientCertOutcomes,
     /// The storage-health gauges of the metrics database and their cache (VEZHA-2 S1).
     pub storage: crate::storage_health::StorageGauges,
 }
@@ -129,6 +131,42 @@ impl UnknownModeRows {
     }
 }
 
+/// `vezha_agent_client_cert_total{outcome}`: the verdicts of the forwarded client certificate of
+/// the agent hellos and renewals (VEZHA-177). The label values are the closed set of
+/// `client_cert_header::Outcome`. One handle per [`VezhaMetrics`], shared with its registry; only
+/// a process that runs the gRPC servers in `CLIENT_CERT_MODE` other than `off` ever moves it.
+/// The second family, `vezha_agent_client_cert_mode{mode}`, is the EFFECTIVE mode of that process
+/// (1 for the mode in force, 0 for the other two), so an `enforce` that fell back to `off` is
+/// visible; it has no series until a runtime is built on this handle.
+#[derive(Clone, Default)]
+pub struct ClientCertOutcomes(
+    Family<Vec<(&'static str, &'static str)>, Counter<u64, AtomicU64>>,
+    Family<Vec<(&'static str, &'static str)>, Gauge<i64, AtomicI64>>,
+);
+
+impl ClientCertOutcomes {
+    pub fn record(&self, outcome: &'static str) {
+        self.0.get_or_create(&vec![("outcome", outcome)]).inc();
+    }
+
+    /// Publishes the effective mode: `effective` is 1 and the other two labels are 0.
+    pub fn set_mode(&self, effective: &'static str) {
+        for mode in ["off", "observe", "enforce"] {
+            self.1
+                .get_or_create(&vec![("mode", mode)])
+                .set(i64::from(mode == effective));
+        }
+    }
+
+    /// The calls counted for `outcome` so far.
+    #[cfg(test)]
+    pub fn get(&self, outcome: &'static str) -> u64 {
+        self.0
+            .get(&vec![("outcome", outcome)])
+            .map_or(0, |counter| counter.get())
+    }
+}
+
 impl VezhaMetrics {
     pub fn new(ingest_mode_drops: IngestModeDrops) -> Arc<Self> {
         let mut registry = Registry::default();
@@ -173,10 +211,23 @@ impl VezhaMetrics {
             unknown_mode_rows.0.clone(),
         );
 
+        let client_cert = ClientCertOutcomes::default();
+        registry.register(
+            "vezha_agent_client_cert",
+            "Verdicts of the client certificate the proxy forwarded for an agent hello or renewal, by outcome (VEZHA-177)",
+            client_cert.0.clone(),
+        );
+        registry.register(
+            "vezha_agent_client_cert_mode",
+            "The effective CLIENT_CERT_MODE of the process that runs the agent gRPC servers: 1 for the mode in force, 0 for the others (VEZHA-177)",
+            client_cert.1.clone(),
+        );
+
         let storage = crate::storage_health::StorageGauges::default();
         storage.register(&mut registry);
 
         Arc::new(Self {
+            client_cert,
             unknown_mode_rows,
             registry,
             connected_agents,

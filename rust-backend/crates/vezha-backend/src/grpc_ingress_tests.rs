@@ -2331,7 +2331,13 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
         .is_err(),
         "not valid before its window (and before the CA's)"
     );
-    assert!(ca.not_before <= leaf.not_before, "the CA is the older one");
+    // VEZHA-177: the leaf's `notBefore` is backdated by `AGENT_CERT_BACKDATE_SECS`, so a leaf minted
+    // right after the CA that the same mint created may start up to that much before the CA (nothing
+    // checks the time of a trust anchor); the CA is still the older one by more than that otherwise
+    assert!(
+        ca.not_before - crate::ca::AGENT_CERT_BACKDATE_SECS <= leaf.not_before,
+        "the CA is the older one (within the backdate)"
+    );
     assert!(
         leaf.not_after + 3600 > ca.not_before && leaf.not_after + 3600 < ca.not_after,
         "the after-window time is inside the CA's validity"
