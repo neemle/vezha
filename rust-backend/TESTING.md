@@ -18281,3 +18281,94 @@ Planted-failure log of the development run, for the record: the first plan test 
 ### Cleanup
 
 Container `r8v2` (dev) and `r8v2-pg` (Postgres, started with `--rm`) stopped; `/target/r8v2` of the volume `vezha165-target` removed with `cargo clean`; temp files (the schema extracts, the stress script) deleted. No volume or network was created.
+
+## VEZHA-2 independent QA (run8-v2-qa)
+
+Branch `run8-v2-qa`, cut from `run8-v2` tip 2d50c969 (the two commits on ebfd9738). Independent re-derivation: the diff `ebfd9738..2d50c969` was read as a reviewer, every gate of the CI backend job was re-run on the dev tip in Docker (`vezha165-live:1`, Rust 1.100.0, Postgres `neemle/pg.lite` 18, `max_connections=100`, `FLOOR_SLACK=0`, `--test-threads 8`), and, because S4 and S1 are claims about TimescaleDB that no CI tier can check, the statements were run on a REAL TimescaleDB (`timescale/timescaledb:latest-pg18`, extension 2.32.1, the production image tag, schema = the exact `METRICS_SCHEMA_SQL`, `materialized_only = t`). No production code was changed; the tests added are in `storage_health_qa_tests.rs` (child module of `storage_health_tests`) and `disk_usage_qa_tests.rs` (child of `disk_usage_tests`).
+
+### Verdict
+
+S1, S2, S3: PASS WITH NOTES. **S4: FAIL** (the statement is slower than the one it replaces on a real compressed hypertable; the stated saving does not exist). Merge S1-S3, withdraw or rework S4.
+
+### Gates of the dev tip (2d50c969), measured
+
+| Gate | Result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | 147 warnings in 23 groups, "nothing new relative to the baseline" (the baseline file says 171 / 26: stale, 8 groups improved) |
+| plain tier (`backend-tests.sh plain`, 98 s) | **2018 passed, 0 failed**, floor 2018 exact |
+| db tier (`backend-tests.sh db`, 2042 s) | **1434 passed, 0 failed**, floor 1434 exact |
+| snapshot drift | after the plain tier: no `*.snap` differs from the tree (1096 files compared by `cmp`; the gate's own `git diff` step cannot run in the container, the `.git` pointer is not mounted). After the db tier: not compared separately (the container was gone); the tests compare every snapshot and the update switches are refused by the gate, and all 1434 passed. The two re-recorded snapshots add only HELP/TYPE lines (+14 each), no series |
+| floor | the dev floors (plain 2018, db 1434) are exactly right; no correction needed |
+| `nonce_cache_tests` | the two failures the dev saw (`one_server_at_its_cap_pays_a_bounded_scan_per_insert`, `a_whole_generation_of_expired_entries_is_dropped_once_and_costs_nothing_after`) passed in the full plain run (load average 30-40) and the module passed 29 of 29 three times in a row beside three builds. They are wall-clock bounds of code that the diff does not touch (`git diff ebfd9738..2d50c969` has no line of `nonce_cache*.rs`; main 498a0082 has the same backend sources, only `Cargo.lock` differs): load-dependent flakes, not caused by VEZHA-2. Not run on a separate build of main (a 30 CPU-minute build of the crate on this host) |
+
+### Findings, ranked
+
+| # | Slice | Severity | Finding |
+|---|---|---|---|
+| 1 | S4 | HIGH | **`PER_SERVER_USAGE_SQL` decompresses the whole raw hypertable AND reads the whole 90-day aggregate; it is 3 to 10 times slower than the statement it replaces.** Measured on a real TimescaleDB 2.32.1 with the real schema, 24 compressed chunks. The edge and the lower bound are joined (`FROM metric_samples r, edge WHERE r.recorded_at >= edge.at`, `FROM metric_samples_1m a, since WHERE a.bucket >= since.at`), so they are `Join Filter`s of a nested loop, not parameters the planner can use for chunk exclusion or batch filters: the plan shows `Rows Removed by Join Filter: 648670` on the raw side (every compressed row of 7 days, decompressed to be discarded) and `449280` / `2188750` on the aggregate side (buckets older than the raw window). The plain-table stand-ins of the dev tests cannot show this (a plain table gets a parameterised index scan). Data set A: 6 servers x 5 metrics, one sample / 30 s, 7 days (648k raw rows, 24 compressed chunks), aggregate 773k buckets of which 450k are older than 7 days: old 197-307 ms, new 711-911 ms. Data set B: 2 servers x 5 metrics, one sample / 5 s (1.21M raw rows), 100k aggregate buckets in the window plus 2.28M older: old 147-150 ms, new 1.38-1.48 s. (The old statement is parallel and cheap per row; at production volume it is seconds, the new one is that plus the aggregate.) A variant with scalar subqueries (`r.recorded_at >= (SELECT at FROM edge)`, `a.bucket >= (SELECT at FROM since)`, both CTEs `MATERIALIZED`) removes the raw decompression (24 chunks `never executed`) and the old buckets (`Rows Removed by Join Filter` gone), and gives 295-435 ms on B and 605-900 ms on A: still not faster than the old statement at these ratios (the aggregate has 12:1 and 2:1 rows per raw row here, the dev's 60:1 assumes one sample a second). The slice should be dropped, or redesigned and measured on the real hypertable at production ratios (the owner check the dev left open). |
+| 2 | S4 | MEDIUM (display only) | **Two differences from the old answer that `TESTING.md` does not list**, pinned as differences by `qa_pinned_difference_a_hole_in_the_aggregate_is_not_counted` and `..._late_rows_in_a_materialised_minute_...`: (a) a HOLE in the aggregate is not counted: the refresh policy re-materialises only the last 12 hours (`start_offset`), so a scheduler stall longer than that (BUG-004 was 20 days) leaves the stalled window unmaterialised for good, and the statement misses exactly the raw rows of the hole while `edge` (the newest bucket) is past it; (b) raw rows that arrive late into an already materialised minute are missing from that bucket's `sample_count` until the next refresh. |
+| 3 | S1 | LOW-MEDIUM | **Label values are not escaped by `prometheus-client` 0.23.1**: a `"` or a newline in a job's `proc_name` or in a hypertable name (the catalog, i.e. an administrator) breaks the exposition line and a scraper rejects the WHOLE scrape (`qa_pinned_defect_hostile_label_values_are_written_unescaped`). Fix: drop or replace such characters before they become label values. |
+| 4 | S1 | LOW | The read uses the single shared connection of the metrics pool: up to four statements of 2 s each, once a minute, are head-of-line blockers for the other users of that connection (ingest, charts); a scrape is delayed by at most the 8 s deadline (`qa_scrapes_queued_behind_a_hung_read_...`: eight queued scrapes wait one deadline, not eight). Prometheus' default 10 s scrape timeout leaves 2 s. |
+| 5 | S1 | LOW | The series cover every scheduled job, system ones included (`policy_telemetry`, `policy_job_stat_history_retention`; with `telemetry_level = off` the telemetry job showed +1299 s overdue). An alert on `vezha_metrics_job_overdue_seconds` must select `proc_name` (the architect's rules do: compression, refresh). |
+| 6 | S4 | LOW | The `LIMIT 1` probe of a server that has aggregate buckets but NO raw row (a cleared server inside the 7 days) can plan as `Seq Scan ... LIMIT 1` and read the whole raw table once per such server (18 servers over 900k rows: 18 x 209 ms on plain Postgres). Rare in production. |
+| 7 | S2 | INFO | The comment stripper cuts a line at the first `--`, so a `--` inside a string literal would hide the rest of its line from the fingerprint. The schema has none (pinned by `qa_the_schema_has_no_code_before_a_line_comment_and_no_block_comment`); every policy, interval and option change, including the real-time flip written three ways, changes the hash (`qa_the_fingerprint_sees_each_policy_and_option_change`). |
+| 8 | S3 | INFO | `VEZHA_TIMESCALE_RETENTION_DAYS` is read nowhere in production code any more (only the test guards and `backend-tests.sh` name it). `stack/stack.yml` passes `TIMESCALE_RETENTION_DAYS` (no `VEZHA_` prefix) to two services and `stack.env` / `DEPLOY.md` / `ci/README.md` mention the variable; the old handler read the `VEZHA_`-prefixed name, which the stack never set into the container, so production always showed 7. |
+
+### S1 on a real TimescaleDB 2.32.1, and the privileges
+
+All four statements run unchanged on the real views and functions and return what the gauges promise: the jobs (7 on a fresh schema: telemetry, job-stat history retention, and compression / retention / refresh of both hypertables, the aggregate's jobs named by `metric_samples_1m`), the job that never ran has age `Infinity` (the parse gives "no value"), 2 deliberately decompressed old chunks are counted by the overdue statement with their size (4.25 MB), `hypertable_size` of the raw table and of the aggregate. In production the metrics database user is `POSTGRES_USER` of the `timescaledb` image (`stack/stack.yml`, `vezha`), the bootstrap SUPERUSER, so every statement is allowed; a role with only `CONNECT` and `USAGE ON SCHEMA public` also ran all four here. A role that could not run them would give one `warn` line at the transition and `vezha_metrics_storage_up 0` and no other series (the failure path is tested). `/metrics` is authenticated (bearer token, platform admin) and, with a warm cache, costs one mutex lock and a clock comparison. Label cardinality is bounded by the jobs and hypertables that exist now: the series are replaced by every read (`qa_series_of_vanished_jobs_and_hypertables_do_not_accumulate`). The statements are constants, the only interpolated value is the `u32` timeout; they only read (a read-only session runs all of them, a writing statement is refused: `qa_the_whole_read_runs_in_a_read_only_session_and_a_writing_statement_would_not`). The bound does not leak: 100 statements pipelined by another task on the same connection while bounded batches (cut and not cut) run all see `statement_timeout = 0`, and a read dropped by the deadline in the middle of a statement leaves the connection unbounded and usable.
+
+### S4 against the old statement on adversarial data
+
+`qa_the_new_statement_equals_the_old_one_on_random_deployments` (fixed seed, 24 deployments of 5 servers: long-running, stopped, started after the edge, two ranges with a hole, cleared, a random materialisation lag, a retention trim of the raw table, samples on the minute boundary, six session time zones including +05:30, -03:30, +10:30 and +12:45): equal to the old answer (counts exactly, oldest and newest to the minute) in every one, for the documented kinds of server. `qa_samples_on_the_edge_and_one_second_around_it_are_counted_once` (six edges), `qa_huge_bucket_counts_add_up_without_overflow_or_narrowing` (3e12 per bucket). The only differences beyond the documented two are findings 2 (a) and (b).
+
+### Mutation testing of the new production code
+
+One mutant per build (incremental build of the crate, then the `storage_health` and `disk_usage` filters, plain and database tier). KILLED = a test fails (or hangs, M04).
+
+| Mutant (production code) | Result | Killed by |
+|---|---|---|
+| M01 cache time ignored (`*due = None` after a read) | KILLED | `a_scrape_inside_the_cache_time_...`, `concurrent_scrapes_share_one_read`, the route test (db) |
+| M02 retry delay ignored after a failure | KILLED | `a_failed_read_is_retried_after_the_short_time_...`, `qa_scrapes_queued_behind_a_hung_read_...` |
+| M03 retry delay = cache time | KILLED | `a_failed_read_is_retried_after_the_short_time_...`, `a_failed_read_removes_every_series_...` |
+| M04 deadline removed | KILLED (hang: both hung-read tests never end; the run was stopped after 5 minutes) | `a_read_that_never_answers_...`, `qa_scrapes_queued_behind_a_hung_read_...` |
+| M05 `storage_up` stays 1 on failure | KILLED | three plain tests, `a_broken_view_makes_the_scrape_report_down_...` (db) |
+| M06 failure keeps the series | KILLED | `a_failed_read_removes_every_series_...` |
+| M07 labels `job_id` / `proc_name` swapped | KILLED | `a_full_reading_becomes_the_documented_series`, the route test (db) |
+| M08 `SET statement_timeout` (session level, leaks) | KILLED | `a_statement_over_its_bound_...` (db), `qa_the_bound_does_not_reach_statements_pipelined_...`, `qa_a_read_dropped_mid_statement_...` |
+| M09 `SET LOCAL` in a separate message | KILLED | `a_statement_over_its_bound_...` (db), `qa_the_bound_does_not_reach_statements_pipelined_...` |
+| M10 a write appended to a statement (`; DELETE ... WHERE false`) | KILLED | `every_statement_of_a_read_is_one_read_only_statement` (plain), `qa_the_whole_read_runs_in_a_read_only_session_...` (db) |
+| M11 `RAW_RETENTION_DAYS` 7 -> 30 | KILLED | `the_retention_shown_is_the_retention_the_schema_applies` |
+| M12 S4 edge without `+ 1 minute` | KILLED | six dev db tests |
+| M13 S4 `bucket >= since` -> `>` | KILLED | dev db tests, `qa_pinned_difference_a_hole_...` |
+| M14 S4 probe removed | KILLED | `a_server_whose_raw_rows_were_cleared_...`, `every_part_of_the_statement_is_needed_...`, `qa_the_new_statement_equals_the_old_one_on_random_deployments` |
+| M15 S4 probe `LIMIT 1` removed | KILLED | dev and QA db tests |
+| M16 overdue chunks: `NOT c.is_compressed` -> `c.is_compressed` | KILLED | `the_sql_names_what_the_gauges_promise`, the stand-in tests (db) |
+| M17 jobs: `WHERE j.scheduled` -> `WHERE true` | KILLED | `the_sql_names_what_the_gauges_promise`, the stand-in tests (db) |
+| M18 stale series not cleared by a read | KILLED | `a_database_that_loses_timescaledb_...`, `qa_series_of_vanished_jobs_...` |
+| M19 cache boundary `now < until` -> `<=` | KILLED | the cache and retry tests |
+| M20 `serve_metrics` does not call the refresh | KILLED | the route tests (db) |
+| M21 non-finite floats kept as values | KILLED | the stand-in tests (db) |
+| M22 overdue chunk age 2 days -> 1 day | KILLED | `the_sql_names_what_the_gauges_promise` |
+| M23 overdue seconds not clamped at 0 | KILLED | `a_full_reading_becomes_the_documented_series` |
+| M24 S4 `SUM(sample_count)` -> `COUNT(*)` | KILLED | dev and QA db tests |
+
+24 mutants, 0 survivors. The dev's tests killed every one of them on their own; the reviewer's tests add a second kill for M02, M08, M09, M10, M14, M18 and M24 (a live read-only session for M10, statements pipelined on the shared connection for M08 and M09) and cover what no mutant of the code can express: findings 2 and 3 as pinned behaviour (the real-TimescaleDB measurements of finding 1 are not a test: no CI tier has the extension).
+
+### Tests added (floor: plain 2018 -> 2025, db 1434 -> 1443)
+
+Plain (7): `qa_scrapes_queued_behind_a_hung_read_wait_for_one_deadline_not_one_each`, `qa_series_of_vanished_jobs_and_hypertables_do_not_accumulate`, `qa_pinned_defect_hostile_label_values_are_written_unescaped`, `qa_postgres_spellings_of_non_finite_floats_parse_and_are_not_values`, `qa_the_schema_has_no_code_before_a_line_comment_and_no_block_comment`, `qa_the_stripper_cuts_inside_a_literal_which_is_why_the_schema_must_have_none`, `qa_the_fingerprint_sees_each_policy_and_option_change`. Database (9): `qa_the_whole_read_runs_in_a_read_only_session_and_a_writing_statement_would_not`, `qa_the_bound_does_not_reach_statements_pipelined_on_the_same_connection`, `qa_a_read_dropped_mid_statement_leaves_the_connection_usable_and_unbounded`, `qa_the_new_statement_equals_the_old_one_on_random_deployments`, `qa_samples_on_the_edge_and_one_second_around_it_are_counted_once`, `qa_huge_bucket_counts_add_up_without_overflow_or_narrowing`, `qa_pinned_difference_a_hole_in_the_aggregate_is_not_counted`, `qa_pinned_difference_late_rows_in_a_materialised_minute_are_counted_after_the_refresh`, `qa_the_plan_on_a_million_raw_rows_discards_no_rows_in_the_raw_table`. Run of the final tree: the 7 plain and the 9 database tests pass, the 26 database tests of the `storage_health` and `disk_usage` filters pass (the whole db tier of the QA tree, 1443 tests, was not re-run: the dev tip's 1434 are the full run above).
+
+### For the integrator (run8-be, run8-s1, run8-t31)
+
+* `ci/baselines/test-floor.txt`: this branch sets plain 2025 and db 1443; on the merge the integrator adds the +7 / +9 of this branch and the +17 / +17 of the dev's commit to the other branches' totals (do not take either file whole).
+* `metrics.rs`: one new field `storage` in `VezhaMetrics` and three lines in `new()`; `main.rs`: two `mod` lines, the `serve_metrics` line `storage_health::refresh_gauges(&state).await;` after `refresh_db_gauges`, the three lines of `admin_server_disk_usage` and the S2 comment block. A branch that edits `serve_metrics` or `VezhaMetrics::new` conflicts there.
+* snapshots: `health_auth/metrics_with_admin_token` and `health_auth/db_metrics_counts_the_seeded_rows` gain 14 HELP/TYPE lines each; any other branch that adds a metric family or re-records these two must re-record them on the merged tree (the order of the families is the registration order).
+* `characterization.rs`: `STAND_IN_FILES` lists two more files; the environment guard keeps rejecting `VEZHA_TIMESCALE_RETENTION_DAYS`.
+* `TESTING.md`: sections are appended at the end; keep both of this ticket's sections.
+* S4: do not merge `PER_SERVER_USAGE_SQL` as it stands (finding 1); S1-S3 are independent of it (`disk_usage.rs` holds `RAW_RETENTION_DAYS` for S3 as well, so keep the file and drop only the statement and its db tests).
+
+### Cleanup
+
+Containers `r8v2qa-gate`, `r8v2qa-lint`, `r8v2qa-mut`, `r8v2qa-mut2`, `r8v2qa-mut3`, `r8v2qa-fin`, `r8v2qa-pg`, `r8v2qa-pg2`, `r8v2qa-ts` stopped and removed; the pulled image `timescale/timescaledb:latest-pg18` removed; `/target/r8v2qa` cleaned with `cargo clean`; scratch files in the session's `r8v2qa` folder (a recursive delete is hook-blocked) are listed in the report.
