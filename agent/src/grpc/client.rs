@@ -150,6 +150,10 @@ pub struct EnrollmentApi<'a> {
 
 impl super::renewal::RenewalApi for EnrollmentApi<'_> {
     async fn mint_cert(&self, request: MintCertRequest) -> Result<MintCertResponse, tonic::Status> {
+        // VEZHA-61 slice B: the running agent never dials a plaintext endpoint without the opt-in.
+        self.config
+            .check_run_transport()
+            .map_err(tonic::Status::failed_precondition)?;
         let channel = build_enrollment_channel(self.config)
             .await
             .map_err(|e| tonic::Status::unavailable(format!("enrollment channel: {e}")))?;
@@ -161,6 +165,9 @@ impl super::renewal::RenewalApi for EnrollmentApi<'_> {
         &self,
         request: AcknowledgeIdentityRotationRequest,
     ) -> Result<AcknowledgeIdentityRotationResponse, tonic::Status> {
+        self.config
+            .check_run_transport()
+            .map_err(tonic::Status::failed_precondition)?;
         let channel = build_enrollment_channel(self.config)
             .await
             .map_err(|e| tonic::Status::unavailable(format!("enrollment channel: {e}")))?;
@@ -218,7 +225,7 @@ fn enrollment_tls(
     let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
     match custom_ca {
         Some(pem) => Some(tls.ca_certificate(tonic::transport::Certificate::from_pem(pem))),
-        None if endpoint.starts_with("https://") => {
+        None if crate::enrol::is_https(endpoint) => {
             tracing::debug!("Using default TLS with the bundled webpki root CAs");
             Some(tls)
         }

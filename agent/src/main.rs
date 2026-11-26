@@ -11,6 +11,8 @@ mod vnc;
 mod terminal;
 mod tls;
 mod upgrade;
+#[cfg(test)]
+mod vezha61b_tests;
 mod wake_lock;
 #[cfg(test)]
 mod qa8_tests;
@@ -83,10 +85,12 @@ enum Commands {
         /// Ingress service endpoint (https://host; http:// only for localhost)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
-        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost. The OTP,
-        /// the bootstrap token and the private key then cross the network in clear.
-        #[arg(long)]
-        insecure_http: bool,
+        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost, and
+        /// persist `allow_insecure_transport = true` in agent.toml, without which `run` refuses
+        /// an http:// endpoint (any host). The OTP, the bootstrap token and the private key,
+        /// and later every message of the agent, then cross the network in clear.
+        #[arg(long, visible_alias = "insecure-http")]
+        allow_insecure_transport: bool,
     },
     /// Reconnect an existing server using reconnect OTP
     Reconnect {
@@ -101,10 +105,12 @@ enum Commands {
         /// Ingress service endpoint (https://host; http:// only for localhost)
         #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
-        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost. The OTP,
-        /// the bootstrap token and the private key then cross the network in clear.
-        #[arg(long)]
-        insecure_http: bool,
+        /// DEVELOPMENT ONLY: allow plain http:// endpoints to hosts other than localhost, and
+        /// persist `allow_insecure_transport = true` in agent.toml, without which `run` refuses
+        /// an http:// endpoint (any host). The OTP, the bootstrap token and the private key,
+        /// and later every message of the agent, then cross the network in clear.
+        #[arg(long, visible_alias = "insecure-http")]
+        allow_insecure_transport: bool,
     },
     /// Run the agent (normal service mode)
     Run {
@@ -146,13 +152,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             otp,
             endpoint,
             ingress_endpoint,
-            insecure_http,
+            allow_insecure_transport,
         } => {
             // Endpoints and OTP source are checked before anything goes out (VEZHA-23 items 2, 3).
             let otp = enrol::prepare(
                 &endpoint,
                 &ingress_endpoint,
-                insecure_http,
+                allow_insecure_transport,
                 &otp.sources(),
                 &mut std::io::stdin().lock(),
             )?;
@@ -170,10 +176,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("Certificate minted and stored");
 
             // Save config
+            let persist_insecure =
+                enrol::persisted_flag(&endpoint, &ingress_endpoint, allow_insecure_transport);
             let agent_config = config::AgentConfig {
                 server_id: result.server_id,
                 endpoint,
                 ingress_endpoint,
+                allow_insecure_transport: persist_insecure,
                 ..cfg
             };
             agent_config.save_default()?;
@@ -184,12 +193,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             otp,
             endpoint,
             ingress_endpoint,
-            insecure_http,
+            allow_insecure_transport,
         } => {
             let otp = enrol::prepare(
                 &endpoint,
                 &ingress_endpoint,
-                insecure_http,
+                allow_insecure_transport,
                 &otp.sources(),
                 &mut std::io::stdin().lock(),
             )?;
@@ -204,10 +213,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("New certificate minted and stored for reconnect");
 
             // Save config
+            let persist_insecure =
+                enrol::persisted_flag(&endpoint, &ingress_endpoint, allow_insecure_transport);
             let agent_config = config::AgentConfig {
                 server_id,
                 endpoint,
                 ingress_endpoint,
+                allow_insecure_transport: persist_insecure,
                 ..cfg
             };
             agent_config.save_default()?;
@@ -243,10 +255,12 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
             .to_string()
     });
     let cfg = config::AgentConfig::load(&path)?;
+    // VEZHA-61 slice B: fail closed on a plaintext endpoint before anything else starts (no
+    // socket, no background loop); with the persisted opt-in, a WARN at every start.
+    start_transport_gate(&cfg)?;
     // Policy read at run time (the integrity allowlist) follows the file this process started with.
     config::AgentConfig::set_active_path(Some(std::path::PathBuf::from(&path)));
     tracing::info!("Starting agent for server_id={}", cfg.server_id);
-    enrol::warn_if_plaintext(&cfg.endpoint, &cfg.ingress_endpoint);
     #[cfg(windows)]
     upgrade::cleanup_old_binary();
     // A half-downloaded `<install>.new` of an interrupted upgrade (VEZHA-225).
@@ -299,6 +313,17 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// The start-up transport gate of `run` / `service` (see `enrol::gate_run_transport`): an error
+/// stops the start with a non-zero exit before any connection or background loop.
+fn start_transport_gate(cfg: &config::AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
+    enrol::gate_run_transport(
+        &cfg.endpoint,
+        &cfg.ingress_endpoint,
+        cfg.allow_insecure_transport,
+    )?;
+    Ok(())
+}
+
 /// Open (append) `agent.log` in the data dir, rotating it once past 5 MiB.
 fn open_service_log() -> std::io::Result<std::fs::File> {
     let dir = config::AgentConfig::data_dir();
@@ -334,18 +359,18 @@ mod cli_tests {
             match cli.command {
                 Commands::Join {
                     otp,
-                    insecure_http,
+                    allow_insecure_transport,
                     endpoint,
                     ..
                 }
                 | Commands::Reconnect {
                     otp,
-                    insecure_http,
+                    allow_insecure_transport,
                     endpoint,
                     ..
                 } => {
                     assert!(otp.otp.is_none() && !otp.otp_stdin && otp.otp_file.is_none());
-                    assert!(!insecure_http);
+                    assert!(!allow_insecure_transport);
                     assert!(
                         endpoint.starts_with("https://"),
                         "the default endpoint is https"
@@ -366,9 +391,15 @@ mod cli_tests {
             let mut insecure = cmd.to_vec();
             insecure.extend(["--insecure-http", "--endpoint", "http://dev.example"]);
             match parse(&insecure).unwrap().command {
-                Commands::Join { insecure_http, .. }
-                | Commands::Reconnect { insecure_http, .. } => {
-                    assert!(insecure_http)
+                Commands::Join {
+                    allow_insecure_transport,
+                    ..
+                }
+                | Commands::Reconnect {
+                    allow_insecure_transport,
+                    ..
+                } => {
+                    assert!(allow_insecure_transport)
                 }
                 _ => panic!("wrong command"),
             }

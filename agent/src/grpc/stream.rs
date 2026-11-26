@@ -97,7 +97,7 @@ fn stream_tls(
             )
         }
         // No mTLS creds yet but the endpoint requires TLS (e.g. behind Traefik)
-        None if url.starts_with("https://") => Some(tls),
+        None if crate::enrol::is_https(url) => Some(tls),
         None => None,
     }
 }
@@ -106,6 +106,9 @@ async fn build_channel(
     config: &AgentConfig,
     url: &str,
 ) -> Result<Channel, Box<dyn std::error::Error>> {
+    // VEZHA-61 slice B: the running agent never dials a plaintext endpoint without the persisted
+    // opt-in (`allow_insecure_transport`); refused here before any socket is opened.
+    config.check_run_transport()?;
     let mut endpoint = Channel::from_shared(url.to_string())?
         // h2 flow-control windows. Defaults (64 KiB) cause stalls on
         // the agent's bidirectional stream because VNC frames
@@ -1294,3 +1297,6 @@ mod serve_tests {
 
 #[cfg(test)]
 mod welcome_tests;
+
+#[cfg(test)]
+mod transport_tests;

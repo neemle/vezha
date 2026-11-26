@@ -9,6 +9,11 @@
 //! (development only, with a loud warning). `http://` stays allowed without the flag for the three
 //! loopback hosts `localhost`, `127.0.0.1` and `[::1]`, where nothing leaves the machine.
 //!
+//! VEZHA-61 slice B: the flag is now `--allow-insecure-transport` (`--insecure-http` stays as an
+//! alias, one flag, not two), it is PERSISTED as `allow_insecure_transport` in `agent.toml`
+//! ([`persisted_flag`]), and `run` refuses a plaintext endpoint unless it is set
+//! ([`gate_run_transport`]), with no loopback exception there.
+//!
 //! The endpoint is parsed strictly, not by a prefix test: the host that counts is the one the
 //! connection will go to, so userinfo (`http://localhost@evil.example/` connects to `evil.example`),
 //! backslashes, control characters, a percent-encoded host or port (a `%` in the PATH, as in
@@ -71,7 +76,11 @@ fn parse(endpoint: &str) -> Result<Parsed, String> {
     let https = match scheme.to_ascii_lowercase().as_str() {
         "https" => true,
         "http" => false,
-        _ => return Err("must start with https:// (or http:// with --insecure-http)".to_string()),
+        _ => {
+            return Err(
+                "must start with https:// (or http:// with --allow-insecure-transport)".to_string(),
+            )
+        }
     };
     // `@` ANYWHERE is refused, not only in the authority: it is user information, or an attempt
     // to make a reader (or a weaker parser) see another host (`http://evil#@localhost`).
@@ -154,7 +163,7 @@ pub fn check_endpoint(
     Err(format!(
         "refusing the {what}: it is plain http://, so the OTP, the bootstrap token and the \
          private key of this agent would cross the network in clear. Use an https:// endpoint \
-         (or, for a development setup only, pass --insecure-http)."
+         (or, for a development setup only, pass --allow-insecure-transport, alias --insecure-http)."
     ))
 }
 
@@ -180,28 +189,120 @@ pub fn check_endpoints(
     Ok(out)
 }
 
-/// The loud warning of `--insecure-http`, logged when an endpoint is plaintext only because of it.
-pub const INSECURE_WARNING: &str = "--insecure-http: this agent talks to its server over plain \
-    http://. The OTP, the bootstrap token and the private key travel in clear. Development only; \
-    never use it on a real network.";
+/// The loud warning of `--allow-insecure-transport` (alias `--insecure-http`), logged when an
+/// endpoint is plaintext only because of it.
+pub const INSECURE_WARNING: &str = "--allow-insecure-transport (--insecure-http): this agent \
+    talks to its server over plain http://. The OTP, the bootstrap token and the private key \
+    travel in clear. Development only; never use it on a real network.";
 
-/// At `run`: a plaintext non-loopback endpoint in `agent.toml` is warned about, not refused (an
-/// existing installation must keep running; the refusal is at enrolment).
-pub fn warn_if_plaintext(endpoint: &str, ingress_endpoint: &str) {
-    for (what, e) in [
-        ("endpoint", endpoint),
-        ("ingress_endpoint", ingress_endpoint),
-    ] {
-        if e.is_empty() {
-            continue;
-        }
-        if let Ok(Transport::PlaintextByFlag) = check_endpoint(what, e, true) {
-            tracing::warn!(
-                "agent.toml {what} is plain http://: everything this agent exchanges with its server \
-                 (identity, terminal sessions, commands) crosses the network in clear; use https://"
-            );
+/// Logged by `join` / `reconnect` when an endpoint is plain `http://` to a loopback host without
+/// the flag: enrolment goes through (nothing leaves the machine), but the flag is not persisted,
+/// so `run` will refuse the same endpoint (VEZHA-61 slice B).
+pub const LOOPBACK_NOT_PERSISTED_WARNING: &str = "the endpoint is plain http:// (loopback): \
+    enrolment proceeds, but `run` refuses plaintext transport unless allow_insecure_transport is \
+    set. Re-run with --allow-insecure-transport, or set allow_insecure_transport = true in \
+    agent.toml.";
+
+/// `https://` in any letter case (the scheme is case-insensitive). The TLS decisions of the
+/// channel builders use this instead of a case-sensitive prefix test: `HTTPS://host` is https.
+pub fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+// -- `run` (VEZHA-61 slice B) -------------------------------------------------------------------
+//
+// At `run` the agent exchanges its identity proof, commands, terminal keystrokes and files with
+// the server. Over plaintext `http://` all of it crosses the network in clear. So `run` FAILS
+// CLOSED: a plain `http://` endpoint (`endpoint` or `ingress_endpoint` of `agent.toml`) is refused
+// before any connection is made, unless the persisted `allow_insecure_transport` flag is true.
+// There is no loopback special case at `run` (the flag is the explicit opt-in, for any host); the
+// flag is written by `join` / `reconnect --allow-insecure-transport` or by editing `agent.toml`.
+// An old `agent.toml` without the key means `false`; an `https://` configuration is unaffected.
+// The parse is the strict one of enrolment: a malformed endpoint (userinfo, no scheme, `ws://`,
+// whitespace, ...) is refused too, flag or not.
+
+/// Checks one endpoint of `agent.toml` for `run`. The message never repeats the endpoint (it may
+/// carry user information).
+pub fn check_run_endpoint(
+    what: &str,
+    endpoint: &str,
+    allow_insecure_transport: bool,
+) -> Result<Transport, String> {
+    let parsed = parse(endpoint).map_err(|e| format!("the {what} in agent.toml {e}"))?;
+    if parsed.https {
+        return Ok(Transport::Secure);
+    }
+    if allow_insecure_transport {
+        return Ok(Transport::PlaintextByFlag);
+    }
+    Err(format!(
+        "refusing to start: the {what} in agent.toml is plain http://, so the identity proof, the \
+         commands and the terminal sessions of this agent would cross the network in clear. Use an \
+         https:// endpoint, or opt in explicitly with allow_insecure_transport = true in agent.toml \
+         (enrol with --allow-insecure-transport to have it written). Nothing was sent."
+    ))
+}
+
+/// Checks the endpoints `run` dials (`endpoint`, for the certificate renewal, and the ingress
+/// endpoint, for the stream; the latter may be empty: the stream then uses `endpoint`). Pure: no
+/// log, no I/O. Returns the transports in that order.
+pub fn check_run_endpoints(
+    endpoint: &str,
+    ingress_endpoint: &str,
+    allow_insecure_transport: bool,
+) -> Result<Vec<Transport>, String> {
+    let mut out = vec![check_run_endpoint(
+        "endpoint",
+        endpoint,
+        allow_insecure_transport,
+    )?];
+    if !ingress_endpoint.is_empty() {
+        out.push(check_run_endpoint(
+            "ingress_endpoint",
+            ingress_endpoint,
+            allow_insecure_transport,
+        )?);
+    }
+    Ok(out)
+}
+
+/// What `run` logs at EVERY start when `allow_insecure_transport` is set and an endpoint is plain
+/// `http://`.
+pub const RUN_INSECURE_WARNING: &str = "allow_insecure_transport is set and an endpoint in \
+    agent.toml is plain http://: everything this agent exchanges with its server (identity proof, \
+    commands, terminal sessions) crosses the network in clear. This transport is INSECURE; use \
+    https:// and remove allow_insecure_transport.";
+
+/// What `run` logs at every start when the flag is set but every endpoint is `https://`.
+pub const RUN_STALE_FLAG_WARNING: &str = "allow_insecure_transport is set in agent.toml but every \
+    endpoint is https://, so it has no effect; remove it so that a later http:// edit is refused.";
+
+/// The start-up gate of `run`: refuses a plaintext endpoint without the flag (see above) and, with
+/// the flag, logs the WARN, at every start.
+pub fn gate_run_transport(
+    endpoint: &str,
+    ingress_endpoint: &str,
+    allow_insecure_transport: bool,
+) -> Result<(), String> {
+    let transports = check_run_endpoints(endpoint, ingress_endpoint, allow_insecure_transport)?;
+    if allow_insecure_transport {
+        if transports.contains(&Transport::PlaintextByFlag) {
+            tracing::warn!("{RUN_INSECURE_WARNING}");
+        } else {
+            tracing::warn!("{RUN_STALE_FLAG_WARNING}");
         }
     }
+    Ok(())
+}
+
+/// The value `join` / `reconnect` persist as `allow_insecure_transport`: the operator's flag, and
+/// only when an endpoint really is plain `http://` (an `https://` enrolment never writes a standing
+/// opt-in). A loopback `http://` accepted without the flag does not persist it either.
+pub fn persisted_flag(endpoint: &str, ingress_endpoint: &str, flag: bool) -> bool {
+    flag && [endpoint, ingress_endpoint]
+        .iter()
+        .any(|e| !e.is_empty() && parse(e).is_ok_and(|p| !p.https))
 }
 
 /// The OTP. `Debug` never prints the value.
@@ -364,6 +465,8 @@ pub fn prepare(
     let transports = check_endpoints(endpoint, ingress_endpoint, insecure_http)?;
     if transports.contains(&Transport::PlaintextByFlag) {
         tracing::warn!("{INSECURE_WARNING}");
+    } else if transports.contains(&Transport::LoopbackPlaintext) && !insecure_http {
+        tracing::warn!("{LOOPBACK_NOT_PERSISTED_WARNING}");
     }
     let (otp, via) = resolve_otp(sources, stdin)?;
     if via == OtpVia::Flag {
@@ -371,6 +474,9 @@ pub fn prepare(
     }
     Ok(otp)
 }
+
+#[cfg(test)]
+mod run_tests;
 
 #[cfg(test)]
 mod tests {

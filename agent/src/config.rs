@@ -45,6 +45,13 @@ pub struct AgentConfig {
     /// loopback only. Set to `false` to require RDP to be enabled by hand.
     #[serde(default = "default_rdp_auto_enable")]
     pub rdp_auto_enable: bool,
+    /// VEZHA-61 slice B — explicit opt-in to a plaintext `http://` server URL. `run` refuses an
+    /// `http://` `endpoint` / `ingress_endpoint` unless this is true (any host, loopback
+    /// included), and logs a WARN at every start when it is. Written by
+    /// `join` / `reconnect --allow-insecure-transport`, or by hand. A config without the key (an
+    /// old one) means `false`.
+    #[serde(default)]
+    pub allow_insecure_transport: bool,
 }
 
 fn default_rdp_auto_enable() -> bool {
@@ -189,7 +196,21 @@ impl AgentConfig {
             kill_terminal_process_group: false,
             prevent_sleep: default_prevent_sleep(),
             rdp_auto_enable: default_rdp_auto_enable(),
+            allow_insecure_transport: false,
         }
+    }
+
+    /// The per-dial guard of `run` (VEZHA-61 slice B): every channel the running agent builds
+    /// calls this first, so that no code path dials a plaintext endpoint without the persisted
+    /// opt-in even if the start-up gate were bypassed. Pure: no log (the WARN is the start-up
+    /// gate's, once per start).
+    pub fn check_run_transport(&self) -> Result<(), String> {
+        crate::enrol::check_run_endpoints(
+            &self.endpoint,
+            &self.ingress_endpoint,
+            self.allow_insecure_transport,
+        )
+        .map(|_| ())
     }
 
     pub fn save_default(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -383,5 +404,75 @@ mod tests {
         assert!(AgentConfig::load_active().is_err(), "broken file");
         sample().save_to(&path).unwrap();
         assert_eq!(AgentConfig::load_active().unwrap().server_id, "srv-1");
+    }
+
+    // -- VEZHA-61 slice B: `allow_insecure_transport` ------------------------------------------
+    //
+    // Planted failures: `#[serde(default = "...true")]` on the field (the old-config test is red);
+    // `check_run_transport` passing `false` instead of the field (the flag-on test is red);
+    // `new_for_join` setting it true (the default test is red).
+
+    /// A configuration as an agent installed before this change has it: no such key.
+    const OLD_HTTP: &str = "server_id = \"srv-1\"\nendpoint = \"http://203.0.113.5:50051\"\n";
+    const OLD_HTTPS: &str = "server_id = \"srv-1\"\nendpoint = \"https://grpc.app.vezha.io\"\n\
+         ingress_endpoint = \"https://grpc.app.vezha.io\"\n";
+
+    fn parse(toml_text: &str) -> AgentConfig {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn an_old_config_without_the_key_means_false() {
+        assert!(!parse(OLD_HTTP).allow_insecure_transport);
+        assert!(!parse(OLD_HTTPS).allow_insecure_transport);
+        assert!(!AgentConfig::new_for_join("https://enrol.test").allow_insecure_transport);
+        // every other setting keeps its own default next to it
+        let old = parse(OLD_HTTPS);
+        assert!(old.prevent_sleep && old.rdp_auto_enable && old.topn_size == 50);
+    }
+
+    /// An old config that points at http:// stops at `run`; one that points at https:// is
+    /// unaffected; the explicit key in the file opts in.
+    #[test]
+    fn the_old_http_config_is_refused_the_https_one_is_not_and_the_key_opts_in() {
+        let err = parse(OLD_HTTP).check_run_transport().unwrap_err();
+        assert!(err.contains("allow_insecure_transport"), "{err}");
+        assert_eq!(parse(OLD_HTTPS).check_run_transport(), Ok(()));
+        let opted = format!("{OLD_HTTP}allow_insecure_transport = true\n");
+        assert_eq!(parse(&opted).check_run_transport(), Ok(()));
+        let off = format!("{OLD_HTTP}allow_insecure_transport = false\n");
+        assert!(parse(&off).check_run_transport().is_err());
+        // the ingress endpoint is judged too
+        let ingress = "server_id = \"s\"\nendpoint = \"https://e.example\"\n\
+             ingress_endpoint = \"http://i.example\"\n";
+        assert!(parse(ingress).check_run_transport().is_err());
+    }
+
+    /// A value that is not a boolean is a parse error, never a silent `false` that would later
+    /// look like an opt-out or an opt-in.
+    #[test]
+    fn a_non_boolean_value_is_a_parse_error() {
+        for bad in ["\"yes\"", "1", "\"true\"", "[]"] {
+            let text = format!("{OLD_HTTPS}allow_insecure_transport = {bad}\n");
+            assert!(toml::from_str::<AgentConfig>(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_flag_round_trips_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for flag in [false, true] {
+            let path = dir.path().join(format!("agent-{flag}.toml"));
+            let mut cfg = sample();
+            cfg.allow_insecure_transport = flag;
+            cfg.save_to(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("allow_insecure_transport = {flag}")),
+                "{text}"
+            );
+            let back = AgentConfig::load(path.to_str().unwrap()).unwrap();
+            assert_eq!(back.allow_insecure_transport, flag);
+        }
     }
 }
