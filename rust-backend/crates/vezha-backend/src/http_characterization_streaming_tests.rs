@@ -9927,6 +9927,161 @@ async fn send_and_wait(ws: &mut WsClient, built: &Built, frame: &[u8], expected:
     .await;
 }
 
+/// The metadata of the TerminalCommand rows, oldest first, parsed.
+async fn typed_metadata(built: &Built) -> Vec<serde_json::Value> {
+    let joined = scalar(
+        built,
+        "SELECT COALESCE(string_agg(metadata::text, chr(1) ORDER BY created_at), '') FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await;
+    joined
+        .split('\u{1}')
+        .filter(|row| !row.is_empty())
+        .map(|row| serde_json::from_str(row).expect("a JSON metadata"))
+        .collect()
+}
+
+/// VEZHA-205 slice 1, the whole path of the local relay: the agent reports the echo mode of its
+/// PTY (`TerminalData.input_mode`) on ordinary data frames, the hub records it for the session
+/// (only from the owning stream), and the audit parser keeps what is typed at a secret-style
+/// prompt out of the log. The bytes the browser receives are exactly the agent's (the field is
+/// never relayed), and no byte of the password is in ANY audit row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_echo_mode_keeps_a_secret_typed_at_a_prompt_out_of_the_log() {
+    const ECHO: i32 = 1;
+    const NO_ECHO: i32 = 2;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    // a shell prompt, echo on: a command is recorded as typed
+    agent.send_terminal_with_mode(&session, b"$ ", ECHO).await;
+    assert_eq!(expect_binary(&mut ws, "the prompt").await, b"$ ");
+    ws.send_binary(b"sudo -k true\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "1").await;
+    // sudo asks for a password: ECHO off. The browser got the prompt, nothing else
+    agent
+        .send_terminal_with_mode(&session, b"[sudo] password for op: ", NO_ECHO)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "the password prompt").await,
+        b"[sudo] password for op: "
+    );
+    ws.send_binary(b"correct-horse-battery\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    // the mode goes back on a frame with no data (the mode-change frame of the design)
+    agent.send_terminal_with_mode(&session, b"", ECHO).await;
+    assert!(
+        expect_binary(&mut ws, "the mode-change frame")
+            .await
+            .is_empty(),
+        "an empty frame is the keepalive it always was"
+    );
+    ws.send_binary(b"ls\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "3").await;
+    assert_eq!(
+        typed_rows(&built).await,
+        ["sudo -k true", "[input not recorded: echo off]", "ls"]
+    );
+    let meta = typed_metadata(&built).await;
+    assert_eq!(meta[0]["input_mode"], "echo");
+    assert_eq!(
+        meta[1],
+        serde_json::json!({
+            "command": "[input not recorded: echo off]",
+            "redacted": "echo_off",
+            "len_class": "17-32",
+            "input_mode": "no_echo",
+            "user_email": meta[1]["user_email"],
+        })
+    );
+    // no byte of the secret is stored anywhere in the audit log
+    for needle in ["correct", "horse", "battery"] {
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM audit_log WHERE metadata::text LIKE '%{needle}%'"
+                )
+            )
+            .await,
+            "0",
+            "{needle}"
+        );
+    }
+}
+
+/// VEZHA-205 slice 1, the compatibility half: an agent that reports no mode (every fielded agent)
+/// gets the audit of before. The rows are recorded as typed and have the shape of before, exactly
+/// `{command, user_email}`: while no agent reports a mode nothing a reader of the audit log sees
+/// has changed.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_an_agent_that_reports_no_mode_is_audited_as_before() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    agent
+        .send_terminal(&session, b"[sudo] password for op: ", 1)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "the password prompt").await,
+        b"[sudo] password for op: "
+    );
+    ws.send_binary(b"sudo -k true\rhunter2\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    assert_eq!(typed_rows(&built).await, ["sudo -k true", "hunter2"]);
+    for row in typed_metadata(&built).await {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["command", "user_email"], "the row of before");
+    }
+}
+
+/// VEZHA-205: a browser cannot set the mode. What the agent reported stays whatever the browser
+/// sends, input that looks like a mode included: the password typed after an agent-reported
+/// echo-off prompt is still redacted.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_what_a_browser_sends_cannot_change_the_reported_mode() {
+    const NO_ECHO: i32 = 2;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    agent
+        .send_terminal_with_mode(&session, b"Password: ", NO_ECHO)
+        .await;
+    assert_eq!(expect_binary(&mut ws, "the prompt").await, b"Password: ");
+    // the browser tries every way it has to say "echo is on" (binary, text, resize JSON)
+    ws.send_binary(b"input_mode=1\r").await;
+    ws.send_binary(b"\x1b[?12h\x1b[8;24;80t\r").await; // ends an empty line: no row
+    ws.send_binary(b"{\"input_mode\":1,\"echo\":true}\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    ws.send_binary(b"s3cret-typed-by-the-user\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "3").await;
+    assert_eq!(
+        typed_rows(&built).await,
+        [
+            "[input not recorded: echo off]",
+            "[input not recorded: echo off]",
+            "[input not recorded: echo off]"
+        ]
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE metadata::text LIKE '%s3cret%' OR metadata::text LIKE '%input_mode=1%'"
+        )
+        .await,
+        "0"
+    );
+}
+
 /// VEZHA-156 QA: a line over the hard cap (memory safety, 4096 since VEZHA-206; it was 8 KiB) is
 /// cut into rows of at most the cap, each but the last one marked, the pending tail of a frame
 /// without a newline never grows past the cap, and no typed byte is lost. VEZHA-206: the line has

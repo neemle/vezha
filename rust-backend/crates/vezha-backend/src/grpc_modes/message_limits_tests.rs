@@ -67,6 +67,7 @@ fn a_tunnel_frame_at_the_cap_fits_the_encode_limit_with_its_envelope() {
                 session_id,
                 data,
                 action: 2,
+                ..Default::default()
             })
         };
         let size = grpc::ServerToAgent {

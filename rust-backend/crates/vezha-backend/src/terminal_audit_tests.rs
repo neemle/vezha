@@ -28,6 +28,7 @@ fn ctx() -> TerminalAuditCtx {
         cmd_over: Default::default(),
         in_escape: false,
         writer: None,
+        input: Default::default(),
     }
 }
 

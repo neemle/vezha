@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
@@ -289,6 +289,11 @@ struct TunnelEntry {
     /// sessions per kind from this registry, so a session is counted exactly while its entry is
     /// here (a close removes only its own entry, a sweep removes the entries it closes).
     kind: TunnelKind,
+    /// The echo mode of the session's PTY as its AGENT last reported it (VEZHA-205,
+    /// `terminal_audit_mode::InputMode` as a byte: 0 unknown, 1 echo, 2 no echo). Written only by
+    /// [`AgentHub::note_input_mode`], which applies the same server and stream-generation checks
+    /// as the bytes of the session; read by the relay's audit parser.
+    input_mode: Arc<AtomicU8>,
 }
 
 /// The kind of a browser tunnel session, as far as the dashboard counters tell them apart
@@ -381,7 +386,15 @@ struct NatsSession {
     server_id: Uuid,
     /// The generation of the stream the session was started on (swept with it).
     generation: StreamGeneration,
+    /// The echo mode of the session's PTY last reported by that agent (VEZHA-205,
+    /// `terminal_audit_mode::InputMode` as a byte): the last value published on
+    /// `vezha.tunnel-mode.*`, so that only a CHANGE is published.
+    input_mode: AtomicU8,
 }
+
+/// The value of [`NatsSession::input_mode`] after a publish that was dropped: no mode byte equals
+/// it, so the next reported mode is a change and is published.
+const INPUT_MODE_UNPUBLISHED: u8 = u8::MAX;
 
 /// What [`AgentHub::record_nats_session`] decided about a start message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2275,6 +2288,7 @@ impl AgentHub {
             session_id: session_id.to_string(),
             data,
             action,
+            ..Default::default()
         };
         let payload = grpc::server_to_agent::Payload::TerminalData(td);
         self.send_payload(server_id, payload).await
@@ -2345,6 +2359,7 @@ impl AgentHub {
     ) -> TunnelGuard {
         let stream_ended = Arc::new(AtomicBool::new(false));
         let stall = Arc::new(StallSignal::default());
+        let input_mode = Arc::new(AtomicU8::new(0));
         let recorded;
         {
             // order: tunnel_senders, then connections
@@ -2380,6 +2395,7 @@ impl AgentHub {
                             stall: stall.clone(),
                             stop_cmd,
                             kind: TunnelKind::from_stop_cmd(stop_cmd),
+                            input_mode: input_mode.clone(),
                         },
                     );
                 }
@@ -2399,6 +2415,7 @@ impl AgentHub {
             stall,
             server_id,
             generation: recorded,
+            input_mode,
         }
     }
 
@@ -2455,6 +2472,7 @@ impl AgentHub {
             NatsSession {
                 server_id,
                 generation,
+                input_mode: AtomicU8::new(0),
             },
         );
         NatsSessionRecord::Recorded
@@ -3144,6 +3162,57 @@ impl AgentHub {
         }
     }
 
+    /// Records the echo mode of the PTY of `session_id` that the agent reported in a `TerminalData`
+    /// frame (VEZHA-205). The mode is the AGENT's: it is recorded only when the frame comes from
+    /// the server the session was opened for AND from the stream the session was started on (the
+    /// checks of [`AgentHub::deliver_tunnel_data_from`] and
+    /// [`AgentHub::route_agent_tunnel_frame`]); a refused, stale or foreign stream records
+    /// nothing (those frames are counted and logged by the byte path). Nothing a browser sends
+    /// reaches here.
+    ///
+    /// A local session's entry is written (the relay's audit parser reads that cell); a
+    /// NATS-relayed session of this agent is written in its record, and `Some(mode)` comes back
+    /// when it CHANGED, so that the caller publishes it on `vezha.tunnel-mode.*` (only a change is
+    /// published; an agent that never reports a mode never causes a message).
+    pub(crate) async fn note_input_mode(
+        &self,
+        session_id: &str,
+        from_server_id: Uuid,
+        from_generation: StreamGeneration,
+        mode: crate::terminal_audit_mode::InputMode,
+    ) -> Option<crate::terminal_audit_mode::InputMode> {
+        let value = mode.as_u8();
+        {
+            let sessions = self.nats_sessions.read().await;
+            if let Some(session) = sessions.get(session_id) {
+                let owns =
+                    session.server_id == from_server_id && session.generation == from_generation;
+                return (owns && session.input_mode.swap(value, Ordering::SeqCst) != value)
+                    .then_some(mode);
+            }
+        }
+        let tunnels = self.tunnel_senders.read().await;
+        if let Some(tunnel) = tunnels.get(session_id)
+            && tunnel.server_id == from_server_id
+            && tunnel.generation == from_generation
+        {
+            tunnel.input_mode.store(value, Ordering::SeqCst);
+        }
+        None
+    }
+
+    /// The mode of a NATS-relayed session was not published (the bounded publish gave up): forget
+    /// it, so that the next frame that carries a mode is a change again and is published.
+    pub(crate) async fn forget_published_input_mode(&self, session_id: &str, server_id: Uuid) {
+        if let Some(session) = self.nats_sessions.read().await.get(session_id)
+            && session.server_id == server_id
+        {
+            session
+                .input_mode
+                .store(INPUT_MODE_UNPUBLISHED, Ordering::SeqCst);
+        }
+    }
+
     /// TEST ONLY: [`AgentHub::deliver_tunnel_data_from`] as the stream that CURRENTLY owns
     /// `from_server_id` (the generation the tests' tunnels are registered with). The streams'
     /// read loops never use it: they pass their own generation.
@@ -3505,9 +3574,18 @@ pub struct TunnelGuard {
     /// The generation of the stream the tunnel was recorded on (`None`: no stream was
     /// registered, nothing was recorded).
     generation: Option<StreamGeneration>,
+    /// The cell of the entry's echo mode (VEZHA-205): the relay's audit parser reads it.
+    input_mode: Arc<AtomicU8>,
 }
 
 impl TunnelGuard {
+    /// The echo mode of the session's PTY as the agent last reported it
+    /// ([`AgentHub::note_input_mode`]); the audit parser of the relay reads it. Nothing else
+    /// writes it: not the browser's frames, not a stream that does not own the session.
+    pub(crate) fn input_mode(&self) -> Arc<AtomicU8> {
+        self.input_mode.clone()
+    }
+
     /// True when the hub closed this tunnel because the agent stream that owned it ended,
     /// or because no stream was registered when it was opened (VEZHA-199), or because its
     /// consumer stayed stalled for the whole bound (VEZHA-241: the hub then queued the stop of
@@ -5366,6 +5444,19 @@ async fn handle_agent_message(
         // closes. A VNC `Error` is only a notice (the agent keeps the session), so it is traffic.
         grpc::agent_to_server::Payload::TerminalData(td) => {
             let over = td.action == grpc::TerminalAction::Exited as i32;
+            // the echo mode the agent reports (VEZHA-205) is recorded BEFORE the frame's bytes
+            // are relayed: the prompt and the mode that goes with it reach the browser side
+            // in that order. The field is never relayed as bytes.
+            if !over {
+                note_terminal_input_mode(
+                    hub,
+                    nats,
+                    (server_id, generation),
+                    &td.session_id,
+                    td.input_mode,
+                )
+                .await;
+            }
             relay_agent_tunnel_frame(
                 hub,
                 nats,
@@ -5436,6 +5527,44 @@ async fn relay_agent_tunnel_frame(
         && silent_end
     {
         hub.agent_frames.note_unrouted_tunnel_frame();
+    }
+}
+
+/// Records the echo mode a `TerminalData` frame carries ([`AgentHub::note_input_mode`]) and, when
+/// the session is relayed over NATS and the mode CHANGED, publishes it for the browser node on
+/// `vezha.tunnel-mode.<session>.<server id>` (a 1-byte body: 0 unknown, 1 echo, 2 no echo). The
+/// subject is NOT under `vezha.tunnel-out.*`: an older browser node relays everything there to
+/// the browser as terminal output. The server id is the authenticated identity of the stream,
+/// never a field of the frame. An agent that never reports a mode (absent field = unknown, no
+/// change) publishes nothing.
+async fn note_terminal_input_mode(
+    hub: &AgentHub,
+    nats: &Option<async_nats::Client>,
+    (server_id, generation): (Uuid, StreamGeneration),
+    session_id: &str,
+    input_mode: i32,
+) {
+    let mode = crate::terminal_audit_mode::InputMode::from_wire(input_mode);
+    let Some(changed) = hub
+        .note_input_mode(session_id, server_id, generation, mode)
+        .await
+    else {
+        return;
+    };
+    let Some(nats) = nats else { return };
+    let subject = crate::terminal_audit_mode::mode_subject(session_id, server_id);
+    // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop
+    let published = hub
+        .publish_to_nats_bounded("tunnel input mode", async {
+            crate::nats_auth::publish(nats, subject, vec![changed.as_u8()])
+                .await
+                .is_ok()
+        })
+        .await;
+    if !published {
+        // dropped (wedged or paused NATS): the record forgets what it published, so that the
+        // next frame of the agent (every output frame carries the mode) publishes it again
+        hub.forget_published_input_mode(session_id, server_id).await;
     }
 }
 
@@ -7683,6 +7812,9 @@ mod tunnel_end_tests;
 
 #[cfg(test)]
 mod tunnel_generation_tests;
+
+#[cfg(test)]
+mod input_mode_tests;
 
 #[cfg(test)]
 mod tunnel_out_ownership_tests;

@@ -27,6 +27,7 @@ fn frame_of(kind: &str, session: &str, data: &[u8], action: i32) -> grpc::AgentT
             session_id: session.to_string(),
             data: data.to_vec(),
             action,
+            ..Default::default()
         })
     };
     grpc::AgentToServer {

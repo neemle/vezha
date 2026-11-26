@@ -9279,6 +9279,7 @@ async fn frames_matrix() {
             session_id: "nobody".to_string(),
             data: b"x".to_vec(),
             action: 1,
+            ..Default::default()
         }))),
     ));
     frames.push((

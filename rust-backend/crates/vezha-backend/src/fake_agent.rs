@@ -1367,6 +1367,27 @@ impl FakeAgent {
                 session_id: session_id.to_string(),
                 data: data.to_vec(),
                 action,
+                ..Default::default()
+            },
+        ))
+        .await;
+    }
+
+    /// Terminal bytes (`action` 1 = data) with the echo mode of the PTY the agent reports in
+    /// `TerminalData.input_mode` (VEZHA-205): 0 unspecified, 1 echo, 2 no echo. Empty `data` is
+    /// the mode-change frame of the design (an ordinary data frame with nothing in it).
+    pub(crate) async fn send_terminal_with_mode(
+        &self,
+        session_id: &str,
+        data: &[u8],
+        input_mode: i32,
+    ) {
+        self.send(grpc::agent_to_server::Payload::TerminalData(
+            grpc::TerminalData {
+                session_id: session_id.to_string(),
+                data: data.to_vec(),
+                action: 1,
+                input_mode,
             },
         ))
         .await;
