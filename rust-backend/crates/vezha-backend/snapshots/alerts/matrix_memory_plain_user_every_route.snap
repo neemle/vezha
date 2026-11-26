@@ -2,87 +2,87 @@ matrix: memory_plain_user_every_route
 > every cell runs on a fresh in-memory app (no database)
 
 GET /api/alert-rules
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/alert-rules
 > body: {"clusterId":"{cluster_id}","metricKey":"cpu.total","dimensionFilterJson":"{\"core\":\"all\"}","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":true,"critThreshold":90,"cooldownSeconds":600,"channelsJson":"[\"email\"]"}
-  plain user      404 0x00050003 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/alert-rules
-  plain user      404 0x0005000F cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
 > body: {"warnThreshold":65,"critEnabled":false,"cooldownSeconds":900,"comparator":"Below"}
-  plain user      404 0x00050007 alert rule not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 DELETE /api/clusters/{cluster_id}/alert-rules/{rule_id}
-  plain user      404 0x0005000B alert rule not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/alert-rule-groups
 > body: {"clusterId":"{cluster_id}","name":"disk and load","cooldownSeconds":120,"channelsJson":"[\"email\"]"}
-  plain user      500 0x00050016 DB required for groups
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/alert-rule-groups
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
-  plain user      404 0x00050013 group not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 PUT /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
 > body: {"name":"renamed group","cooldownSeconds":45}
-  plain user      404 0x00050019 group not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 DELETE /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
-  plain user      404 0x0005001C group not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/process-favorites
 > body: {"clusterId":"{cluster_id}","cmdlinePattern":"redis-server","displayName":"redis"}
-  plain user      500 0x000F0003 DB required for favorites
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/process-favorites
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 DELETE /api/clusters/{cluster_id}/process-favorites/{viewer_favorite_id}
-  plain user      404 0x000F0007 favorite not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/incidents
-  plain user      404 0x00040003 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/incidents/{incident_id}
-  plain user      404 0x00040008 incident not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge
-  plain user      500 0x00040015 no database
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/incidents/{incident_id}/events
-  plain user      404 0x0004000E incident not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/incidents/{meta_incident_id}/metrics
-  plain user      500 0x00040011 no database
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/notifications/channels
 > body: {"type":"Email","email":"new-address@vezha.test","displayName":"Night shift"}
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/notifications/channels
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 DELETE /api/notifications/channels/{owner_channel_id}
-  plain user      404 0x00060007 channel not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 PUT /api/notifications/channels/{owner_channel_id}/display-name
 > body: {"displayName":"Renamed"}
-  plain user      404 0x00060016 channel not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/notifications/telegram/link
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/notifications/channels/{owner_unverified_channel_id}/send-otp
   plain user      500 0x00060009 SMTP not configured
 
 POST /api/notifications/channels/{viewer_channel_id}/verify-otp
 > body: {"otp":"TEST-CODE"}
-  plain user      500 0x00060011 database not available
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report
 > body: {"days":14}

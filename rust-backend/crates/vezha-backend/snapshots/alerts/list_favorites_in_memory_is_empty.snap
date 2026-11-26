@@ -1,7 +1,0 @@
-GET /api/clusters/{cluster_id}/process-favorites
-> auth: bearer token of a valid user
-
-200 OK
-content-type: application/json
-
-[]

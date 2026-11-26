@@ -6,15 +6,13 @@
 //! (`the_warning_level_is_unreachable_when_it_is_not_strictly_inside_the_critical_one` in the
 //! evaluator tests sweeps the averages).
 //!
-//! Every case runs against the in-memory store (every `cargo test`) and a database (`#[ignore]`d).
+//! Every case runs against a database (`#[ignore]`d; VEZHA-33 D1 removed the in-memory twins).
 //! A child module of `alert_rule_validation_tests` (shares its `World` and request helpers).
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::{
-    BAD_COOLDOWN, MARKER, TestApp, TokenSpec, World, body, database_world, refusal, send_as,
-};
+use super::{BAD_COOLDOWN, MARKER, TokenSpec, World, body, database_world, refusal, send_as};
 use crate::alert_eval::Comparator;
 use crate::{AlertThresholds, validate_alert_rule_threshold_order};
 
@@ -573,81 +571,21 @@ async fn a_rule_stored_misordered_is_untouched_and_stays_editable(w: &World) {
 impl World {
     /// Writes the stored row of the rule the way a rule stored before the check looks.
     async fn store_row(&self, id: &str, comparator: &str, warn: i32, crit: i32) {
-        if let Some(db) = self.app.db.as_ref() {
-            let client = crate::connect_postgres(db.url(), "threshold-order-probe")
-                .await
-                .expect("connect the probe");
-            client
-                .batch_execute(&format!(
-                    "UPDATE alert_rules SET comparator = '{comparator}', \
-                     warn_threshold = {warn}, crit_threshold = {crit} WHERE id = '{id}'"
-                ))
-                .await
-                .expect("write the stored row");
-        } else {
-            let mut store = self.app.state.store.write().await;
-            let rule = store
-                .alert_rules
-                .values_mut()
-                .find(|rule| rule.id.to_string() == id)
-                .expect("the rule is stored");
-            rule.comparator = comparator.to_string();
-            rule.warn_threshold = warn;
-            rule.crit_threshold = crit;
-        }
+        let db = self.app.db.as_ref().expect("a database world");
+        let client = crate::connect_postgres(db.url(), "threshold-order-probe")
+            .await
+            .expect("connect the probe");
+        client
+            .batch_execute(&format!(
+                "UPDATE alert_rules SET comparator = '{comparator}', \
+                 warn_threshold = {warn}, crit_threshold = {crit} WHERE id = '{id}'"
+            ))
+            .await
+            .expect("write the stored row");
     }
 }
 
 // in memory: every `cargo test`
-
-#[tokio::test]
-async fn in_memory_create_refuses_a_warning_level_that_can_never_be_reported() {
-    create_refuses_a_warning_level_that_can_never_be_reported(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_create_accepts_every_pair_the_evaluator_can_report() {
-    create_accepts_every_pair_the_evaluator_can_report(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_create_runs_the_order_check_after_the_older_body_checks_and_before_every_lookup()
-{
-    create_runs_the_order_check_after_the_older_body_checks_and_before_every_lookup(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_update_refuses_the_same_pairs_on_the_merged_rule_and_changes_nothing() {
-    update_refuses_the_same_pairs_on_the_merged_rule_and_changes_nothing(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_update_runs_the_order_check_after_the_gates_and_the_older_checks() {
-    update_runs_the_order_check_after_the_gates_and_the_older_checks(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn in_memory_a_rule_stored_misordered_is_untouched_and_stays_editable() {
-    a_rule_stored_misordered_is_untouched_and_stays_editable(
-        &World::new(TestApp::in_memory().await).await,
-    )
-    .await;
-}
 
 // the database: `--ignored`
 

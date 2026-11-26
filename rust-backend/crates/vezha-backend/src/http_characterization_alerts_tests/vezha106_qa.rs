@@ -215,11 +215,16 @@ async fn a_creator_who_left_the_cluster_is_refused_and_leaves_no_row() {
 /// The group delete is two statements: the detach of its rules (not audited: the rules are
 /// changed by the group's own delete, whose row stands for both) and the audited delete. One row
 /// for the delete and none for the detached rules; and when the audit insert of the second
-/// statement fails, the rules stay detached while the group, and the row, do not exist (a retry
-/// is safe and completes the delete with one row).
+/// statement fails, NOTHING changes: the group, its rules' attachment and the audit log stay as
+/// they were (a retry completes the delete with one row).
+///
+/// FLIPPED by VEZHA-33 D1 (owner-approved, 2026-11-25): this test used to be named
+/// `the_group_delete_audits_once_and_a_failed_audit_leaves_the_detach_behind` and pinned that the
+/// rules stayed DETACHED after the failure (two autocommits). The two statements are now one
+/// transaction (a defect fixed: all-or-nothing).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_group_delete_audits_once_and_a_failed_audit_leaves_the_detach_behind() {
+async fn the_group_delete_audits_once_and_a_failed_audit_rolls_the_detach_back() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let group_body = r#"{"clusterId":"{cluster_id}","name":"two rules","cooldownSeconds":60}"#;
@@ -236,7 +241,7 @@ async fn the_group_delete_audits_once_and_a_failed_audit_leaves_the_detach_behin
     assert_eq!(grouped(&built, &group).await, "2");
     let rows_before = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
 
-    // the audit insert fails: 500, the group stays, its rules are detached, no row
+    // the audit insert fails: 500, the group stays, its rules stay attached, no row
     run_sql(
         &built,
         "CREATE FUNCTION vezha106qa_fail() RETURNS trigger LANGUAGE plpgsql AS \
@@ -270,8 +275,8 @@ async fn the_group_delete_audits_once_and_a_failed_audit_leaves_the_detach_behin
     );
     assert_eq!(
         grouped(&built, &group).await,
-        "0",
-        "the detach of the first statement stays"
+        "2",
+        "the detach of the first statement is rolled back with the failed delete"
     );
     assert_eq!(
         scalar(&built, "SELECT count(*)::text FROM audit_log").await,

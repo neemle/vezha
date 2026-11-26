@@ -264,10 +264,6 @@ const NOT_DECIDERS: &[(&str, &str)] = &[
         "ensure_oidc_user_for_profile",
         "sign-in sync of accepted invitations",
     ),
-    (
-        "check_alert_rule_references_in_memory",
-        "is the TARGET of a rule a member, not the caller",
-    ),
 ];
 
 /// The functions of `source`: `(name, code)` with the comment lines removed. A function starts at

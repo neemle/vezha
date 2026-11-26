@@ -22,10 +22,10 @@ GET /api/clusters/{cluster_id}/my-role
   plain user      404 0x00020037 cluster not found
 
 GET /api/clusters/{cluster_id}/stats
-  plain user      500 0x0004001B no database
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/audit
-  plain user      404 0x00070003 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/members
   plain user      404 0x0002003B cluster not found

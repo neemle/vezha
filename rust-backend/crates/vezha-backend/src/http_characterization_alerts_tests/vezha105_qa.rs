@@ -1,18 +1,15 @@
-//! VEZHA-105 QA: what the dev's tests leave open. The ladder run on the in-memory twin of the rule
-//! create (`0x00050004`, a RUN and not only a source scan), a member whose role text no rung of the
+//! VEZHA-105 QA: what the dev's tests leave open. (The ladder run on the in-memory twin of the rule
+//! create, `0x00050004`, is gone with the twin, VEZHA-33 D1.) A member whose role text no rung of the
 //! ladder knows (refused, as an outsider is), a legacy access-grant holder (ranked as Owner: still
 //! creates), and the order of the answers (the 400 of a malformed body and the 404 of an unknown
 //! cluster come before the 403 of a Viewer).
 
 use axum::http::StatusCode;
-use uuid::Uuid;
 
 use super::{
     Env, FAVORITES, GROUPS, RULES, SUITE, TestDirs, Who, assert_clean_environment,
     build_database_app, call, code_of, run_sql, scalar,
 };
-use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
-use crate::oidc_stub::TokenSpec;
 
 const RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":71,"critEnabled":false}"#;
 
@@ -166,146 +163,4 @@ async fn the_400_and_the_404_come_before_the_viewers_403() {
         assert_eq!(viewer.text(), outsider.text(), "{label}");
     }
     assert_eq!(footprint(&built).await, before, "a refused create wrote");
-}
-
-// ---------------------------------------------------------------------------------------------
-// the in-memory twin of the rule create (no database): a RUN of the ladder on 0x00050004
-// ---------------------------------------------------------------------------------------------
-
-async fn memory_call(app: &TestApp, token: &str, path: &str, body: &str) -> HttpResponse {
-    app.fetch(
-        TestRequest::new("POST", path)
-            .client_ip(&next_client_ip())
-            .json_body(body)
-            .bearer(token),
-    )
-    .await
-}
-
-fn memory_code(response: &HttpResponse) -> String {
-    response.json()["code"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-#[tokio::test]
-async fn in_memory_the_rule_create_needs_manager_and_answers_0x00050004() {
-    let app = TestApp::in_memory().await;
-    let owner = Uuid::new_v4();
-    let owner_token = app
-        .stub
-        .mint(&TokenSpec::user("owner@vezha105.test").sub(owner));
-    let created = memory_call(
-        &app,
-        &owner_token,
-        "/api/clusters",
-        r#"{"name":"vezha105","offlineThresholdSeconds":300}"#,
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"].as_str().unwrap().to_string();
-    let cluster_id = Uuid::parse_str(&cluster).unwrap();
-    let path = format!("/api/clusters/{cluster}/alert-rules");
-    let body = r#"{"clusterId":"x","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":71,"critEnabled":false}"#;
-
-    // each caller: (label, token, platform admin, the stored member role if any, creates)
-    let mut tokens = Vec::new();
-    for (label, role, admin, creates) in [
-        ("viewer", Some("Viewer"), false, false),
-        ("manager", Some("Manager"), false, true),
-        ("admin member", Some("Admin"), false, true),
-        ("unrecognised", Some("Superuser"), false, false),
-        ("lower-case", Some("manager"), false, false),
-        ("outsider", None, false, false),
-        ("platform admin", None, true, true),
-    ] {
-        let id = Uuid::new_v4();
-        let mut spec =
-            TokenSpec::user(&format!("{}@vezha105.test", label.replace(' ', "-"))).sub(id);
-        if admin {
-            spec = spec.admin();
-        }
-        let token = app.stub.mint(&spec);
-        // provisioned by a request of their own
-        let me = app
-            .fetch(
-                TestRequest::new("GET", "/api/clusters")
-                    .client_ip(&next_client_ip())
-                    .bearer(&token),
-            )
-            .await;
-        assert_eq!(me.status, StatusCode::OK, "{label}: {}", me.text());
-        if let Some(role) = role {
-            app.state
-                .store
-                .write()
-                .await
-                .cluster_members
-                .entry(cluster_id)
-                .or_default()
-                .insert(id, role.to_string());
-        }
-        tokens.push((label, token, creates));
-    }
-
-    let mut refusals: Vec<(String, String)> = Vec::new();
-    for (label, token, creates) in &tokens {
-        let before = app.state.store.read().await.alert_rules.len();
-        let response = memory_call(&app, token, &path, body).await;
-        let after = app.state.store.read().await.alert_rules.len();
-        if *creates {
-            assert_eq!(
-                response.status,
-                StatusCode::CREATED,
-                "{label}: {}",
-                response.text()
-            );
-            assert_eq!(after, before + 1, "{label}");
-        } else {
-            assert_eq!(
-                response.status,
-                StatusCode::FORBIDDEN,
-                "{label}: {}",
-                response.text()
-            );
-            assert_eq!(memory_code(&response), "0x00050004", "{label}");
-            assert_eq!(response.json()["error"], "cluster access denied", "{label}");
-            assert_eq!(after, before, "{label}: a refusal stores nothing");
-            refusals.push(((*label).to_string(), response.text()));
-        }
-    }
-    // the owner of the cluster creates too, and every refusal is the same bytes
-    let owner_response = memory_call(&app, &owner_token, &path, body).await;
-    assert_eq!(
-        owner_response.status,
-        StatusCode::CREATED,
-        "{}",
-        owner_response.text()
-    );
-    assert!(refusals.len() >= 4);
-    assert!(
-        refusals.windows(2).all(|w| w[0].1 == w[1].1),
-        "{refusals:?}"
-    );
-
-    // the 400 of a malformed filter and the 404 of an unknown cluster come first
-    let viewer_token = &tokens[0].1;
-    let malformed = r#"{"clusterId":"x","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":71,"critEnabled":false,"dimensionFilterJson":"{not json"}"#;
-    let response = memory_call(&app, viewer_token, &path, malformed).await;
-    assert_eq!(
-        response.status,
-        StatusCode::BAD_REQUEST,
-        "{}",
-        response.text()
-    );
-    let unknown = format!("/api/clusters/{}/alert-rules", Uuid::new_v4());
-    let response = memory_call(&app, viewer_token, &unknown, body).await;
-    assert_eq!(
-        response.status,
-        StatusCode::NOT_FOUND,
-        "{}",
-        response.text()
-    );
-    assert_eq!(memory_code(&response), "0x00050003");
 }

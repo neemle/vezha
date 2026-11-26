@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::connect_postgres;
 use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
-use super::oidc_stub::{AuthFixture, TokenSpec};
+use super::oidc_stub::AuthFixture;
 use super::pg_test_harness::TestDb;
 use super::{UpdateAlertRuleGroupRequest, UpdateAlertRuleRequest, channels_json_change};
 
@@ -826,120 +826,6 @@ async fn database_put_group_has_no_target_user_id_and_one_in_the_body_changes_no
 // ---------------------------------------------------------------------------------------------
 // the in-memory store
 // ---------------------------------------------------------------------------------------------
-
-/// The store has no groups, so the in-memory update has no group to clear; `channelsJson` and the
-/// target follow the same rule as the database path.
-#[tokio::test]
-async fn in_memory_put_rule_absent_keeps_null_clears_channels_and_target() {
-    let app = TestApp::in_memory().await;
-    let owner = Uuid::new_v4();
-    let token = app
-        .stub
-        .mint(&TokenSpec::user("owner@clear.test").sub(owner));
-    let cluster = call(
-        &app,
-        &token,
-        "POST",
-        "/api/clusters",
-        &json!({"name": "clear", "offlineThresholdSeconds": 300}),
-    )
-    .await
-    .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let created = call(
-        &app,
-        &token,
-        "POST",
-        &format!("/api/clusters/{cluster}/alert-rules"),
-        &rule_body(&[
-            ("channelsJson", json!(CHANNELS)),
-            ("targetUserId", json!(owner.to_string())),
-        ]),
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let rule = created.json()["id"].as_str().unwrap().to_string();
-    let path = format!("/api/clusters/{cluster}/alert-rules/{rule}");
-
-    for body in ["{}", r#"{"metricKey":"mem.used"}"#] {
-        let response = call_raw(&app, &token, "PUT", &path, body).await;
-        assert_ok(&response, body);
-        assert_eq!(response.json()["channelsJson"], json!(CHANNELS), "{body}");
-        assert_eq!(
-            response.json()["targetUserId"],
-            json!(owner.to_string()),
-            "{body}"
-        );
-    }
-    let nulls = call_raw(
-        &app,
-        &token,
-        "PUT",
-        &path,
-        r#"{"channelsJson":null,"targetUserId":null,"groupId":null}"#,
-    )
-    .await;
-    assert_ok(&nulls, "nulls");
-    assert_eq!(nulls.json()["channelsJson"], Value::Null);
-    assert_eq!(nulls.json()["targetUserId"], Value::Null);
-    assert_eq!(nulls.json()["groupId"], Value::Null);
-    let stored = app
-        .state
-        .store
-        .read()
-        .await
-        .alert_rules
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    assert_eq!(
-        (stored.channels_json, stored.target_user_id, stored.group_id),
-        (None, None, None)
-    );
-
-    // blank text clears too; a new value is stored; a non-member target is refused (create's rule)
-    let set = call_raw(
-        &app,
-        &token,
-        "PUT",
-        &path,
-        &json!({"channelsJson": CHANNELS, "targetUserId": owner.to_string()}).to_string(),
-    )
-    .await;
-    assert_ok(&set, "set");
-    assert_eq!(set.json()["targetUserId"], json!(owner.to_string()));
-    let blank = call_raw(&app, &token, "PUT", &path, r#"{"channelsJson":"  "}"#).await;
-    assert_ok(&blank, "blank");
-    assert_eq!(blank.json()["channelsJson"], Value::Null);
-    assert_eq!(blank.json()["targetUserId"], json!(owner.to_string()));
-    let refused = call_raw(
-        &app,
-        &token,
-        "PUT",
-        &path,
-        &json!({"targetUserId": Uuid::new_v4().to_string(), "channelsJson": CHANNELS}).to_string(),
-    )
-    .await;
-    assert_refused(&refused, TARGET_REFUSAL, "a stranger");
-    let stored = app
-        .state
-        .store
-        .read()
-        .await
-        .alert_rules
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    assert_eq!(
-        stored.channels_json, None,
-        "the refused request applied nothing"
-    );
-    let _ = GROUP_REFUSAL;
-}
 
 // ---------------------------------------------------------------------------------------------
 // QA (VEZHA-119): bodies that are not a clear, a refused caller, the NOT NULL fields
