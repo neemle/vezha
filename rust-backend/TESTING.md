@@ -26145,7 +26145,7 @@ Planted failures (a mutation of the container copy of `signing.rs`, `cargo test 
 ### Residuals and decisions that stay open
 
 1. **Dormant until the owner embeds a key set, and a keyed agent will refuse every update today's backend offers**: the backend sends only the v1-style base64 `.sig` (or nothing), no bundle. A build with a key set is therefore not shippable before slice D (the backend forwards the bundle) and slice E (`tools/vezha-sign`, the key ceremony). The shipped build embeds nothing (pinned by `scope::the_shipped_build_embeds_no_key_set_so_the_legacy_flow_is_unchanged`).
-2. **No transition mode in the agent.** A build with a key set enforces from its first run (as decided): the transition build T is delivered UNSIGNED to the keyless agents of the field (the accepted trust-on-first-update gap) and enforces from then on. The unsigned path of a keyless build is unchanged: no downgrade guard (the "unsigned-path downgrade guard" of Q6 is a one-line `is_strictly_newer` check in the legacy branch; it would change behaviour of today's flow, so it is NOT applied here: orchestrator decision).
+2. **No transition mode in the agent.** A build with a key set enforces from its first run (as decided): the transition build T is delivered UNSIGNED to the keyless agents of the field (the accepted trust-on-first-update gap) and enforces from then on. The unsigned path of a keyless build is unchanged: no downgrade guard (the "unsigned-path downgrade guard" of Q6 is a one-line `is_strictly_newer` check in the legacy branch; it would change behaviour of today's flow, so it is NOT applied here: orchestrator decision). **Clarified by the orchestrator after QA (VEZHA-61 comment 7144a0ca; this closes QA finding N1 as documentation):** the "unsigned-path downgrade guard" of Q6 IS the strictly-newer guard that applies when a key set is embedded (shipped); a keyless build keeps today's behaviour, operator-driven rollbacks included, until slice G (the rollback marker) defines how an authorised rollback is signed.
 3. **Key set configuration is build-time and checked at test and run time, not at compile time** (`build.rs` is not part of this slice). A malformed `VEZHA_UPDATE_KEYS` fails closed at run time (every update refused) and fails `bundle::the_embedded_key_set_parses` in a `cargo test` of the same build: the release job should run the agent tests with the same environment. Verified by running the suite with the variable set: with a valid key the tests `scope::the_shipped_build_embeds_no_key_set_so_the_legacy_flow_is_unchanged` FAILS on purpose (the pin that must be moved in the commit that first embeds a key) and `the_embedded_key_set_parses` passes; with `VEZHA_UPDATE_KEYS=garbage` the parse test fails; with the variable removed again cargo rebuilt and all three passed (`option_env!` is tracked by cargo).
 4. No rollback after a bad swap (slice G). A downgrade is refused, so a bad release is replaced by a NEW higher version.
 5. Clock: an agent whose clock reads before 2026-01-01 refuses every signed update (logged with the reason); no skew tolerance (expiry is compared exactly; the default expiry is 365 days, signer-chosen).
@@ -26158,6 +26158,12 @@ Planted failures (a mutation of the container copy of `signing.rs`, `cargo test 
 2. Embed at build time of the transition build T: `VEZHA_UPDATE_KEYS=2026a:<hex>,2027a:<hex>`; revocation = a new build with `VEZHA_UPDATE_REVOKED_KIDS` / `VEZHA_UPDATE_REVOKED_SHA256`.
 3. Order: slice D and slice E merged first; ship T (unsigned, to keyless agents; the backend chooses the form by the agent's reported version only to pick between two accepted forms), then every later release signed with `tools/vezha-sign` (expiry 365 days by default), the release job only publishing the bundle.
 4. Record the sunset date of unsigned updates in the release notes of T.
+
+### Requirements recorded by the TL review (details in `## VEZHA-61 slice A TL review`)
+
+* **Slice E (release job) MUST assert the embedded key count and fail the release otherwise** (QA finding N2, decided by the orchestrator in comment 7144a0ca): a build meant to be keyed is built keyless when `VEZHA_UPDATE_KEYS` is blank, misspelled or an empty CI secret expansion, and such a build silently accepts unsigned updates (the shipped pin `scope::the_shipped_build_embeds_no_key_set_so_the_legacy_flow_is_unchanged` is green exactly for it). The release job must therefore (a) require `VEZHA_UPDATE_KEYS` to hold the expected number of keys (2 for a production release), (b) refuse `VEZHA_UPDATE_REVOKED_*` without `VEZHA_UPDATE_KEYS`, (c) run the agent tests with the same environment (`the_embedded_key_set_parses`), and (d) check the built binary, not the variable (for instance a startup log line `update key set: N keys` or a `--print-update-keys` probe that the job compares with the expected kids). Nothing in `agent/` does this in slice A.
+* **The signer (slice E) uses Rust's platform names**: `os` in `linux`, `macos`, `windows`; `arch` in `x86_64`, `aarch64` (`std::env::consts`); `amd64`, `arm64`, `darwin` make a bundle that every agent refuses for ever.
+* QA findings N3 (control characters from a hostile bundle quoted into the log and the CommandResult) and N4 (the length limit is not the first operation on a long blank bundle) are fixed before merge by the patch recorded in the TL review section.
 
 ### Leftovers
 
@@ -26246,3 +26252,344 @@ Node 24 `crypto` (OpenSSL 3.5.9), the message built from the SPECIFICATION TEXT 
 ### Leftovers
 
 Container `r8v61aq-work` stopped and removed by name, `cargo clean` of `/target/r8v61aq`, the scratchpad files named `r8v61aq-*` removed by explicit name.
+
+## VEZHA-61 slice A TL review
+
+Tech-lead review of slice A (branch `run8-v61a`, dev tip `550ea669`, QA tip `976a8943`, cut from main `4ee7e7f3`), on branch `run8-v61a-tl` (cut from `976a8943`). Method: the diff `4ee7e7f3..976a8943` read in full (`agent/src/upgrade.rs`, `agent/src/upgrade/signing.rs`, the tests), the VEZHA-61 comments (architect handoff 33ddd030, BA abe1135e, orchestrator decisions cc01e2ce and the clarification 7144a0ca), the installer code of the agent (`agent/src/service/linux.rs`, `grpc/stream.rs`), and every claim re-measured in `vezha165-live:1` (Rust 1.100.0) from a `git archive` copy (`CARGO_HOME=/cargo-home`, target `/target/r8v61at`). Neither the dev nor the QA text was taken as proof. Added by this review: `agent/src/upgrade/tests/tl61.rs` (4 tests, one `mod tl61;` line in `tests.rs`) and this section, plus two short additions to the slice A section above (the N1 clarification and the slice E requirements). No production code was changed: the N3 and N4 fixes below are a patch TEXT that was built and tested on a scratch copy.
+
+**Verdict: APPROVE WITH NOTES.** No defect lets an unsigned, expired, revoked, downgraded, wrong-scope, wrong-platform or wrong-hash binary through an agent that embeds a key set; the bundle format, the canonical message and the checks match the orchestrator decisions. Merge conditions: (1) the N3/N4 patch below is applied (orchestrator decision 7144a0ca: "fixed before merge in a small TL-notes batch"); (2) the integrator refreshes `ci/baselines/fmt-agent.txt` (the fmt gate FAILS on the improvement, re-measured) and raises the agent floor; (3) slice E carries the requirements listed in the slice A section.
+
+### (a) Conformance to the handoff and the decisions
+
+| Requirement | Result | Evidence |
+|---|---|---|
+| Key set from build time, up to two keys, kid, deny list by kid and by sha256 (Q5) | conforms | `option_env!` x3; nothing reads `VEZHA_UPDATE_*` at run time (grep: the only `std::env::var` of `upgrade.rs` is `VEZHA_AGENT_INSTALL_PATH`), so no run-time switch can turn enforcement off; a malformed set refuses every update (`UpdatePolicy::embedded` error in `perform_upgrade_scoped`) |
+| Bundle `{v:2,kid,scope{version,os,arch,sha256},expiry,signature}` (Q1/Q2) | conforms | `WireBundle`/`WireScope`, `deny_unknown_fields`, 4096-byte cap before parsing |
+| Domain-separated canonical message, length-prefixed | conforms | see (b); golden vector rebuilt independently below |
+| Strict Ed25519 | conforms | `verify_strict`; weak keys refused at key-set parse |
+| https only | conforms | `require_https` before the bundle is looked at; redirects keep the same-host rule, never https to http |
+| Downgrade guard with a key set | conforms | `is_strictly_newer`, equal refused, pre-release below release |
+| Expiry per signed offer (Q3) | conforms | `expiry <= now` refused; default 365 days is the signer's choice |
+| Keyless build unchanged (Q6) | conforms | policy table pinned; N1 closed as documentation (orchestrator 7144a0ca) |
+
+Differences from the ARCHITECT handoff that the orchestrator decisions made, recorded here so that nobody re-discovers them: the handoff proposed a transition build that accepts a signed update AND an unsigned one (Q6 chose "a build with a key enforces"), a 24 h clock-skew tolerance (none implemented), a 90-day signature window (365), the signed fields in separate command parameters (one bundle in `signature_b64`), and machine-readable vectors in `proto/conformance/signing-vectors.json` (only the TESTING.md vector and the test source exist: slice E should add the JSON file so that the agent tests and `vezha-sign verify` read the same data).
+
+### (b) Protocol design as a long-lived public protocol
+
+| Question | Finding |
+|---|---|
+| Extensibility, the `v` field | `v` must be exactly 2. A bundle with `"v":3`, 0, 1 or 4294967295 on this agent is REFUSED ("this agent reads 2"); `v` missing, a string or a float is refused (pinned by `tl61::a_bundle_format_this_agent_does_not_read_is_refused_never_guessed`). The signature of a v2 bundle cannot be reused for another `v`: the format number is in the domain tag (`vezha-agent-update/v2` NUL), so a v3 message is a different byte string. **Weakness (diagnostics, not safety):** a v3 bundle that ADDS a field is refused with "unknown field `channel`" (serde runs before the `v` check), not "format 3". Recommended (not needed for merge): parse `v` first with a probe struct that tolerates other fields (`#[derive(Deserialize)] struct FormatProbe { v: u32 }`, no `deny_unknown_fields`) and refuse a foreign format with the clear message. Procedure for a future v3: the signer emits one sidecar per bundle format that is still supported and the backend chooses by the agent's reported version (a choice between two forms that are both verified by the agent, never a security decision). |
+| Scope sufficiency | The signed tuple binds kid, version, os, arch, the SHA-256 of the file and the expiry. The SHA-256 is what binds the artefact: a signature for a linux x86_64 0.9.0 binary cannot be replayed for another file, nor for a binary of another platform, nor under another version label, nor under another kid (kid is in the message, so a signature of key A under the kid of key B fails). Product is bound by the domain tag. Not bound, and not needed: a channel (stable or beta: the version's pre-release part and the hash identify the build) and the libc flavour (musl or gnu both are `linux`/`x86_64`: the hash identifies the file). A signer that labels an old binary with a newer version is a signer error that no agent can detect: the version in the bundle is a LABEL of the signer, not a property of the file. **Recommendation: freeze v2 as it is; nothing here justifies a field before the first release.** |
+| Is `sha256` the hash of the exact installed file | Yes. `download_stream` hashes the bytes it writes to `<install>.new`; after the hash matches, only `chmod 0755` (unix) and `rename` follow. No transformation after the check (the xsfx packing happens at the signer, the hash is "as served"). Windows: `rename` only. |
+| Key rotation | An agent verifies every offer with the key set EMBEDDED IN ITS OWN BUILD. A release that carries a new key set is itself an update, so it is accepted only if signed with a kid of the old set: yes by construction (pinned by `tl61::rotation_an_agent_accepts_only_bundles_signed_by_a_kid_of_its_own_key_set`). **Limit:** a bundle holds ONE signature, so a release signed only with the new kid `c` is refused by every agent that still has `{a, b}` (stranded until reinstall). Procedure: sign the rotation release with a kid every supported agent has; sign later releases with the new kid only when the fleet has moved; the backend picks the sidecar by the agent's version. Order of a rotation: build N has `{a, b}`; build N+1 has `{b, c}` and is signed by `a` or `b`; build N+2 has `{c, d}`. |
+| Revocation | The deny lists are part of the BUILD. A compromised kid `a` is revoked by a new build that carries `VEZHA_UPDATE_REVOKED_KIDS=a`, signed with the other key `b` (accepted by every agent that still has `b`). Limits, pinned by `tl61::revocation_a_deny_list_only_protects_agents_that_have_the_build_carrying_it`: (1) an agent that has not installed the revocation build still accepts bundles of `a`; (2) a compromised key can sign any version number up to 18 digits (`999999999999999999.0.0` parses), and an agent that installs it can never take an honest release again (strictly-newer) while it holds a build that old agents accept: the revocation build must be shipped BEFORE the key is used by anybody else, and its version must be above anything the attacker could have signed, which cannot be guaranteed. A host that installed an attacker's binary is lost anyway (root, terminal, VNC): the revocation protects the hosts that have not yet updated. Write this in SECURITY.md (slice F). A revoked sha256 (a bad release) works the same way and is also only effective in a new build; the backstop of a bad release is its expiry. |
+| Expiry and clock | The expiry is the replay window of a legitimate old release: until it passes, any agent that is older than that release can be pushed to it (a vulnerable release stays installable for up to 365 days unless a new build lists its hash). It is NOT a revocation channel. Consequence for slice E: the CURRENT release must be re-signed (same hash, new expiry) before its bundle expires, otherwise a fleet that is behind cannot update and a new install cannot self-update; the signer needs a `resign` mode and the release checklist a date. Shorter than 365 days (the architect's 90) is a tradeoff the owner can take at signing time, no code change. Clock: an agent with no RTC (reads 1970) refuses every signed update with the reason logged (good: it fails closed); a clock that is wrong but after the floor and in the PAST makes an expired bundle look valid (bounded by how far back the clock is, and whoever sets the clock of a root-run agent has other options); a clock in the FUTURE refuses (the safe direction). **The 2026-01-01 floor (`CLOCK_FLOOR_UNIX = 1_767_225_600`) is a magic date: recommended to derive it from the build time** (`option_env!("VEZHA_BUILD_UNIX")`, set by the release job from `SOURCE_DATE_EPOCH` or the commit time, with the constant as the fallback), and use `max(constant, build time)`: a build cannot be older than itself, the floor then rises with every release without a code change, and it is the one clock rule that needs no signer cooperation. Not needed for merge; the constant is correct today. (An `issued` field in the bundle would serve the same purpose per release, but costs a format change: not recommended.) |
+| Unambiguity of the signed encoding | Domain tag ends in NUL; kid, version, os, arch each `u16be` length then bytes; sha256 32 raw bytes; expiry `u64` big endian: fixed-width tail, length-prefixed head, so no two tuples share a byte string (QA tested 14 641 tuples over an alphabet with NUL and the prefix bytes; I re-read `canonical_message`: the only variable-length parts are prefixed and the last two are fixed width). Field limits (kid 32, version 64, platform 16 bytes) keep every `u16` far from overflow; a longer field would be an `Err`, not a truncation. `v` is not in the message but in the tag. |
+| Error handling, information leakage | Refusal strings go to the agent log and to the backend in the `CommandResult`: they name the kid, the signed and offered versions, the platforms, the clock reading (an agent's own clock reading is sent to the backend: harmless), never a key, never the bundle. The kid is validated before it is printed. Not clean: quoted text from a hostile bundle or command (N3, below). |
+
+### (c) QA findings, decided
+
+| # | Decision |
+|---|---|
+| N1 | Documentation only (orchestrator 7144a0ca). Written into the slice A section, residual 2. |
+| N2 | Deferred to slice E (orchestrator 7144a0ca). The requirement (assert the embedded key count in the release job, refuse a deny list without keys, check the built binary) is written in the slice A section ("Requirements recorded by the TL review") and in this section. Nothing in `agent/` can detect a build that was meant to be keyed. (By the QA's measurement, env run B: a blank key set builds, reads as no key set, and `the_embedded_key_set_parses` is green.) |
+| N3 | **Fix before merge.** Wider than the QA's pin: three sinks, not one. (1) `parse_bundle`: the serde message quotes the field name AND values (`invalid type: string "\u{1b}..."`). (2) `verify_offer`: on a version mismatch it prints `offer.target_version` raw, and that text is NOT validated (it is the command's own parameter, the hostile case is the one where it differs from the signed one). (3) `perform_upgrade_with_policy` logs `target_version`, `expected_sha256` and the whole `url` raw in the "Upgrade requested" line, and in the unsigned WARN, and `download_verified` prints the offered hash in "checksum mismatch" (both in the keyless path). Patch below: one function `echo` (escape everything that is not printable ASCII, cap the length, `...`), applied at all of them. Out of scope of slice A and listed for slice B: `grpc/stream.rs` writes `Upgrading to {ver}` with the raw version into the success `CommandResult` on the keyless path. |
+| N4 | **Fix before merge.** `verify_offer` ran `trim().is_empty()` before the length check, a scan of all of a blank input (64 MiB of blanks: 3.3 to 4.3 s in a debug build). The patch makes the length check the first statement. |
+| N5 TOCTOU | Info, not an issue in the standard installs. Reading the installer: the unit runs `User=root` (`service/linux.rs`), `VEZHA_AGENT_INSTALL_PATH` and `ExecStart` are the path of the executable at `install` time (the install does not force a directory unless the binary runs from memfd, then `/usr/local/bin/vezha-agent`); the documented install moves the binary with `sudo mv` to `/usr/local/bin` (`frontend/.../agent.component.ts`), a root-owned directory, so nobody but root can write the install directory and the window between closing `<install>.new` and `rename` cannot be used. If an operator runs the agent from a user-writable directory, that user already owns the binary that root executes: nothing the window adds. Windows: the install directory comes from `current_exe()`, and the default Program Files ACL is administrators-only. Recommendation for slice D/E documentation: say that the install directory must be root/administrator-owned. |
+| N6 | M01 (`verify` instead of `verify_strict`) is equivalent while weak keys cannot enter the key set: agreed, left as defence in depth. M22 (a malformed embedded set reads as empty) is invisible in the shipped build: a seam (`fn policy_from(Result<KeySet,String>)`) would let the shipped suite test it; not needed, the QA's env runs F and A show it is caught in the one build where it matters. M10 (the post-download hash re-check): see (e). |
+| N7 | os/arch names are Rust's. Written in the slice A section (requirements) and in the signer contract below. |
+| N8 | Clock trust: see (b). |
+
+### (d) Code quality
+
+* `unsafe`: none added. Panics: none on attacker data in `signing.rs` (no `unwrap`, `expect`, slice indexing or arithmetic on bundle contents; every conversion is `try_into().ok()` or `u16::try_from`); the dev's 8 000 and the QA's 20 000 mutations and 200+ hostile texts found none. Allocations are bounded: the bundle is cut at 4096 bytes before it is parsed (and, after the N4 patch, before it is trimmed), the key-set lists at 2, 64 and 256 entries; serde_json's own depth limit applies (4096 bytes cannot nest deeper than 4096 anyway, QA tested 4000). Constant-time comparison is not needed (public data). Secrets in logs: none (the bundle is never logged). `Upgrade requested` logs the whole `url`, which may carry a token or user info (pre-existing, the keyed path refuses user info but only after the line is logged); the patch caps and escapes it but does not redact it.
+* Module layout: `upgrade.rs` (flow) and `upgrade/signing.rs` (everything a signer must agree with) is the right cut; `UpdatePolicy.https_only` is vestigial in production (always equal to `is_enforcing`, it exists for the tests): harmless, could become a `cfg(test)` parameter.
+* Dependency list: `git diff 4ee7e7f3..976a8943 -- agent/Cargo.toml agent/Cargo.lock` is EMPTY, and the stat of the whole range lists only `agent/src/upgrade*` and `rust-backend/TESTING.md`: `cargo deny` and the audit gate cannot be affected (no new crate, no new feature).
+* Windows compile reading: `signing.rs` has no `cfg`; `upgrade.rs` changed only in cross-platform code (the `cfg(unix)` `set_permissions` and the two `swap_binary` variants are untouched); `plaintext_for_tests` is `cfg(test)` with `allow(dead_code)` for the unix-only `keyed` module; `bundle.rs`, `qa61.rs` and `tl61.rs` use no unix-only item. The QA's compile-out of `keyed` (same two baseline warnings) is consistent with this reading. The Windows target itself cannot be built in the image.
+
+### (e) Tests
+
+| Check | Result |
+|---|---|
+| Whole agent suite, `cargo test --locked`, `976a8943` (re-run) | **477 passed**, 0 failed (dev 457 + QA 20) |
+| Upgrade tests, 5 runs in a row | 88 passed in each, 0 failures (5.3 to 6.4 s per run) |
+| clippy agent | 26 in 20 groups, baseline 26 in 20, nothing new (and the same with the patch and `tl61.rs`) |
+| fmt agent | the gate FAILS: `-12 rustfmt src/upgrade.rs (17 -> 5)`, "no slack: the baseline must be refreshed in the same change". The integrator runs `scripts/ci/fmt-gate.sh --refresh agent` (1623 in 28) in the merge commit. `tl61.rs` is rustfmt-clean; the QA test patch below is formatted. |
+| After this review | **481 passed** with `tl61.rs` on the unpatched code; **483 passed** with the N3/N4 patch (the patch replaces the QA's N3 pin by 3 tests and tightens one assertion of another): the agent floor to set is 481 without the patch, 483 with it |
+| Upgrade tests with the patch | 94 passed |
+| Golden vector, independent | I rebuilt message, public key and signature FROM THE TEXT of the slice A section with a third path (Node 24 `crypto` over a script that reads this file, not the Rust): the concatenated message hex of the text equals the message built from the layout; public key equal; signature equal (88 characters, ends in `==`); the text's signature verifies. The text is sufficient to build a signer, with the additions of the signer contract below. |
+| M14 (command `target_arch` agreement skipped), single witness | A second witness exists now: `tl61::the_commands_platform_and_expiry_must_agree_with_the_bundle_one_field_at_a_time` (os, arch, later and earlier expiry, each alone). Verified: the mutant `cmd.arch...` replaced by `false` turns it RED |
+| M10 (post-download hash re-check), single witness (a source tripwire) | No behavioural witness is possible and none is cheap: the download compares the hash with the offered one, and `verify_offer` has already made the offered one equal to the signed one, so the re-check cannot fail by construction. Options: leave it as defence in depth with its tripwire (current), or extract `fn matches_signed(actual: &str, v: &Verified) -> bool` and test it directly (a 5-line change for the dev). Recommendation: leave. |
+| Mutations of the N3/N4 patch (each planted in the patched copy) | serde echo raw: `a_hostile_bundle_or_offer_is_never_echoed_raw_into_a_refusal` RED; length check not first: `a_long_blank_bundle_is_refused_by_its_length_not_by_scanning_it` and `a_huge_input_is_refused_in_constant_time_and_memory` RED; offer echo raw: the hostile test RED; `echo` without escaping: the hostile test and `echo_escapes_and_caps_text_from_outside` RED |
+
+Tests added to the repository on this branch pass on the code as it is: `tl61.rs` (4 tests: the command-scope agreement per field; a bundle format the agent does not read; key rotation; revocation and the burnt version space). The three tests of the patch are NOT committed (they fail on the unpatched code; the dev applies the patch with them).
+
+### Signer contract: what the text of the slice A section must also say (slice E)
+
+The golden vector text is enough to build the message and the signature. To build a bundle that every agent accepts the signer also needs, and the QA and this review confirmed, each of these (measured: all else is refused): the signature is base64 of the STANDARD alphabet WITH padding (88 characters for 64 bytes; URL-safe, unpadded, spaced and non-canonical encodings are refused); `v` is the JSON integer 2; `expiry` is a JSON integer of unix seconds (no float, exponent, sign or string); `sha256` is 64 LOWERCASE hex characters; `version` is the string of the backend's `target_version`, byte for byte (the agent compares the string, `v0.9.0` is not `0.9.0`); `kid` is `[A-Za-z0-9._-]{1,32}`; `os` and `arch` are `[a-z0-9_]{1,16}` and Rust's names; no other field at any level, no repeated field, at most 4096 bytes in all; the whole sidecar is one JSON object (whitespace around it is trimmed). The machine-readable vector file asked for by the handoff should be added in slice E.
+
+### The N3/N4 patch (exact text; `git apply --check` passes on this branch's tree)
+
+Behaviour after the patch: every refusal that quotes outside text is printable ASCII, at most 64 characters per quoted value (160 for a parser message, 256 for the URL), with `\n`, `\u{1b}`, `\u{202e}` and any non-ASCII character written as escapes; an over-long bundle is refused by its length before anything scans it. The production part is `upgrade.rs` (3 hunks) and `signing.rs` (5 hunks); the test part replaces the QA's N3 pin (the other pin, `qa_finding_pin_a_deny_list_without_keys_does_not_enforce_anything`, STAYS: N2 is slice E) and tightens the N4 test.
+
+```diff
+diff --git a/agent/src/upgrade.rs b/agent/src/upgrade.rs
+index 36cfe70..299daad 100644
+--- a/agent/src/upgrade.rs
++++ b/agent/src/upgrade.rs
+@@ -287,9 +287,9 @@ pub(crate) async fn perform_upgrade_with_policy(
+ ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     tracing::info!(
+         "Upgrade requested: {} (sha={}, url={}, signed={}, size={:?})",
+-        target_version,
+-        expected_sha256,
+-        url,
++        signing::echo(target_version, signing::MAX_ECHO_CHARS),
++        signing::echo(expected_sha256, signing::MAX_ECHO_CHARS),
++        signing::echo(url, 256),
+         !signature_b64.is_empty(),
+         expected_size,
+     );
+@@ -331,8 +331,10 @@ pub(crate) async fn perform_upgrade_with_policy(
+         Some(verified)
+     } else {
+         tracing::warn!(
+-            "accepting an UNSIGNED agent update to {target_version} (sha256 {expected_sha256}): \
+-             this build embeds no update key set, so the update is judged by its checksum alone"
++            "accepting an UNSIGNED agent update to {} (sha256 {}): \
++             this build embeds no update key set, so the update is judged by its checksum alone",
++            signing::echo(target_version, signing::MAX_ECHO_CHARS),
++            signing::echo(expected_sha256, signing::MAX_ECHO_CHARS)
+         );
+         None
+     };
+@@ -813,7 +815,8 @@ async fn download_verified(
+         let _ = fs::remove_file(dest);
+         return Err(format!(
+             "checksum mismatch: expected {}, got {}",
+-            expected_sha256, actual_sha
++            signing::echo(expected_sha256, signing::MAX_ECHO_CHARS),
++            actual_sha
+         )
+         .into());
+     }
+diff --git a/agent/src/upgrade/signing.rs b/agent/src/upgrade/signing.rs
+index 9bf1e37..defb45f 100644
+--- a/agent/src/upgrade/signing.rs
++++ b/agent/src/upgrade/signing.rs
+@@ -58,6 +58,10 @@ const MAX_REVOKED_SHA256: usize = 256;
+ const MAX_KID_LEN: usize = 32;
+ const MAX_VERSION_LEN: usize = 64;
+ const MAX_PLATFORM_LEN: usize = 16;
++/// Longest stretch of text from a bundle or a command that is quoted in a log line or a refusal.
++pub(crate) const MAX_ECHO_CHARS: usize = 64;
++/// Longest quoted parser message (it names a field and a position).
++pub(crate) const MAX_ECHO_PARSER_CHARS: usize = 160;
+ /// The bundle format version the agent reads.
+ pub(crate) const BUNDLE_FORMAT: u32 = 2;
+ /// The domain-separation prefix of the signed message.
+@@ -88,6 +92,22 @@ pub(crate) struct KeySet {
+     revoked_sha256: Vec<[u8; 32]>,
+ }
+ 
++/// Text that came from a bundle or from a command, made safe to put in a log line or in the
++/// `CommandResult` of a refusal: at most `max` characters (then `...`), every character that is
++/// not printable ASCII (a control character, an escape sequence, a newline, a bidi override, any
++/// non-ASCII text) written as an escape (`\n`, `\u{1b}`). Log forging needs a raw newline or ESC.
++pub(crate) fn echo(text: &str, max: usize) -> String {
++    let mut out = String::new();
++    for (i, c) in text.chars().enumerate() {
++        if i == max {
++            out.push_str("...");
++            break;
++        }
++        out.extend(c.escape_default());
++    }
++    out
++}
++
+ fn kid_ok(kid: &str) -> bool {
+     !kid.is_empty()
+         && kid.len() <= MAX_KID_LEN
+@@ -302,8 +322,12 @@ pub(crate) fn parse_bundle(text: &str) -> Result<Bundle, String> {
+                 .to_string(),
+         );
+     }
+-    let wire: WireBundle = serde_json::from_str(text)
+-        .map_err(|e| format!("the signature bundle is malformed: {e}"))?;
++    let wire: WireBundle = serde_json::from_str(text).map_err(|e| {
++        format!(
++            "the signature bundle is malformed: {}",
++            echo(&e.to_string(), MAX_ECHO_PARSER_CHARS)
++        )
++    })?;
+     if wire.v != BUNDLE_FORMAT {
+         return Err(format!(
+             "the signature bundle has format {}, this agent reads {BUNDLE_FORMAT}",
+@@ -406,6 +430,12 @@ pub(crate) fn verify_offer(
+     running: &RunningBuild,
+     now_unix: u64,
+ ) -> Result<Verified, String> {
++    // The length comes first: `trim` of a long blank text is a scan of all of it.
++    if bundle_text.len() > MAX_BUNDLE_BYTES {
++        return Err(format!(
++            "the signature bundle is longer than {MAX_BUNDLE_BYTES} bytes"
++        ));
++    }
+     if bundle_text.trim().is_empty() {
+         return Err(
+             "signed updates required but cloud sent no signature; refusing to upgrade".into(),
+@@ -442,7 +472,8 @@ pub(crate) fn verify_offer(
+     if bundle.version != offer.target_version {
+         return Err(format!(
+             "the signature is for version {}, the update offered is {}",
+-            bundle.version, offer.target_version
++            bundle.version,
++            echo(offer.target_version, MAX_ECHO_CHARS)
+         ));
+     }
+     if !is_strictly_newer(&bundle.version, &running.version)? {
+diff --git a/agent/src/upgrade/tests/qa61.rs b/agent/src/upgrade/tests/qa61.rs
+index 97a736f..ee5db0d 100644
+--- a/agent/src/upgrade/tests/qa61.rs
++++ b/agent/src/upgrade/tests/qa61.rs
+@@ -4,7 +4,7 @@
+ //! on the Windows job.
+ use super::bundle::{b64, hex, keyset, running, sk, Spec, NOW};
+ use super::signing::{
+-    canonical_message, parse_bundle, require_https, verify_offer, KeySet, Offer, Verified,
++    canonical_message, echo, parse_bundle, require_https, verify_offer, KeySet, Offer, Verified,
+     CLOCK_FLOOR_UNIX, MAX_BUNDLE_BYTES,
+ };
+ use super::*;
+@@ -358,9 +358,10 @@ fn a_huge_input_is_refused_in_constant_time_and_memory() {
+     assert!(took < Duration::from_secs(2), "took {took:?}");
+     let blanks = " ".repeat(64 * 1024 * 1024);
+     let t = std::time::Instant::now();
+-    assert!(check(&keys, &blanks, &spec, NOW).is_err());
++    let e = check(&keys, &blanks, &spec, NOW).unwrap_err();
+     let took = t.elapsed();
+     eprintln!("QA61 64 MiB blank bundle refused in {took:?}");
++    assert!(e.contains("longer than"), "{e}");
+     assert!(took < Duration::from_secs(20), "took {took:?}");
+ }
+ 
+@@ -870,12 +871,90 @@ fn qa_fuzz_20000_structure_aware_mutations_never_panic_and_never_verify_as_anoth
+     assert_eq!(oks + errs, rounds);
+ }
+ 
++/// Printable ASCII only: what may be put in a log line or a CommandResult.
++fn is_log_safe(s: &str) -> bool {
++    s.chars().all(|c| c == ' ' || c.is_ascii_graphic())
++}
++
+ #[test]
+-fn qa_finding_pin_a_parse_error_echoes_bundle_text_with_control_characters_into_the_refusal() {
+-    // PIN of current behaviour (TESTING.md, VEZHA-61 slice A QA, finding N3): the serde error of an
+-    // unknown field quotes the field NAME as decoded, so an escape sequence or a newline in a
+-    // hostile bundle reaches the agent's log (`Upgrade refused or failed: {e}`) and the
+-    // CommandResult sent back. The source is the authenticated backend only (low severity).
+-    let e = parse_bundle("{\"a\\u001b[31m\\nFORGED LOG LINE\":1}").unwrap_err();
+-    assert!(e.contains('\u{1b}') && e.contains('\n'), "{e:?}");
++fn echo_escapes_and_caps_text_from_outside() {
++    // FLIPPED from `qa_finding_pin_a_parse_error_echoes_bundle_text_with_control_characters_...`
++    // (QA finding N3, fixed by the TL review)
++    assert_eq!(echo("plain 0.9.0-rc.1", 64), "plain 0.9.0-rc.1");
++    assert_eq!(
++        echo("a\nb\u{1b}[31m\r\0\u{202e}\u{e9}\u{7f}", 64),
++        "a\\nb\\u{1b}[31m\\r\\u{0}\\u{202e}\\u{e9}\\u{7f}"
++    );
++    assert_eq!(echo(&"x".repeat(100), 64), format!("{}...", "x".repeat(64)));
++    assert_eq!(echo(&"x".repeat(64), 64), "x".repeat(64));
++    assert_eq!(echo("", 64), "");
++    // multi-byte characters count as characters, not bytes, and are cut on a boundary
++    assert_eq!(
++        echo(&"\u{e9}".repeat(70), 64).matches("\\u{e9}").count(),
++        64
++    );
++}
++
++#[test]
++fn a_hostile_bundle_or_offer_is_never_echoed_raw_into_a_refusal() {
++    // FLIPPED pin (QA finding N3): every refusal of a hostile bundle or offer is printable ASCII
++    // and of bounded length, so it can neither forge a log line nor flood one.
++    let long_name = format!("{{\"{}\":1}}", "A".repeat(3000));
++    let hostile = [
++        "{\"a\\u001b[31m\\nFORGED LOG LINE\":1}".to_string(),
++        "{\"v\":\"\\u001b[2J\\r\\nforged\"}".to_string(),
++        "{\"v\":2,\"kid\":\"k\\n1\",\"scope\":{\"version\":\"1\",\"os\":\"linux\",\"arch\":\"x\",\"sha256\":\"\"},\"expiry\":1,\"signature\":\"\"}".to_string(),
++        "{\"v\":2,\"kid\":\"k1\",\"kid\":\"\\u001b\"}".to_string(),
++        "{\"v\":2,\"kid\":\"k1\",\"scope\":{\"\\u202e\\u0007\":1}}".to_string(),
++        long_name,
++    ];
++    for text in &hostile {
++        let e = parse_bundle(text).unwrap_err();
++        assert!(is_log_safe(&e), "{e:?}");
++        assert!(e.len() < 400, "{} bytes: {e:?}", e.len());
++    }
++    // the OFFER side: a target_version that is not the signed one is quoted, escaped and capped
++    let key = sk(1);
++    let keys = keyset(&[("k1", &key)]);
++    let spec = Spec::good();
++    let bundle = spec.bundle(&key);
++    for offered in [
++        "9.9.9\n\u{1b}[31mFORGED".to_string(),
++        "\u{202e}0.9.0".to_string(),
++        "v".repeat(5000),
++    ] {
++        let e = verify_offer(
++            &keys,
++            &bundle,
++            &Offer {
++                target_version: &offered,
++                expected_sha256: &spec.sha_hex(),
++                command_scope: &UpdateScope::default(),
++            },
++            &running(),
++            NOW,
++        )
++        .unwrap_err();
++        assert!(is_log_safe(&e), "{e:?}");
++        assert!(e.len() < 400, "{} bytes: {e:?}", e.len());
++    }
++}
++
++#[test]
++fn a_long_blank_bundle_is_refused_by_its_length_not_by_scanning_it() {
++    // FLIPPED (QA finding N4): the length limit is the FIRST operation of `verify_offer`; before the
++    // fix 64 MiB of blanks was "no signature" after a 3 to 4 s `trim` scan in a debug build.
++    let key = sk(1);
++    let keys = keyset(&[("k1", &key)]);
++    let spec = Spec::good();
++    for len in [MAX_BUNDLE_BYTES + 1, 64 * 1024 * 1024] {
++        let blanks = " ".repeat(len);
++        let e = check(&keys, &blanks, &spec, NOW).unwrap_err();
++        assert!(e.contains("longer than"), "{len}: {e}");
++    }
++    // at the limit, blanks are still "no signature" (the empty-bundle refusal is unchanged)
++    let at_limit = " ".repeat(MAX_BUNDLE_BYTES);
++    assert!(check(&keys, &at_limit, &spec, NOW)
++        .unwrap_err()
++        .contains("no signature"));
+ }
+```
+
+Apply with `git apply` from the repository root, then `cargo test --locked` in `agent/` (483 expected with `tl61.rs`), and move the agent floor line to that number.
+
+### Findings, ranked
+
+1. **Medium, release process (N2), slice E**: a build meant to be keyed but built keyless silently accepts unsigned updates. Repro (QA env runs B and E): `VEZHA_UPDATE_KEYS=" "` or only `VEZHA_UPDATE_REVOKED_SHA256` set: the build is non-enforcing and every test is green. Requirement written (slice A section).
+2. **Medium, operations (owner), transition risk**: Q6 makes build T enforce from its first run. If the signer, the key or the sidecar path is wrong when the first signed release is pushed, the whole keyed fleet refuses updates until reinstall (the architect's softer T accepted both forms). Recommendation: a signed dry run against one canary host that runs T before the fleet is offered T+1; keep the second key offline and tested.
+3. **Low, N3 (wider than QA's pin)**: hostile text reaches the log and the `CommandResult` through three sinks (serde message, the unvalidated offered version in the mismatch refusal, the "Upgrade requested" line and the keyless paths). Repro: the `qa_finding_pin_*` test, plus `verify_offer` with `target_version = "9.9.9\n\u{1b}[31mFORGED"` and a valid bundle. Fixed by the patch.
+4. **Low, N4**: 64 MiB of blanks is scanned by `trim` before the length check. Fixed by the patch.
+5. **Low, protocol diagnostics**: a v3 bundle that adds a field is refused as "unknown field", not "format 3" (still refused). Recommendation above, not required.
+6. **Low, process**: the fmt gate fails on the improvement until `fmt-gate.sh --refresh agent` is committed; the agent floor line is to be raised (481 or 483).
+7. **Info**: clock floor as a magic date (derive from build time); expiry is a replay window and not a revocation channel (re-sign the current release before it expires); key rotation needs a kid common to the oldest supported agent (one signature per bundle); revocation protects only hosts that have not yet installed the compromised key's bundle and a compromised key can burn the version space (SECURITY.md, slice F); TOCTOU irrelevant in a root-owned install directory (document that requirement); `Upgrading to {ver}` in `grpc/stream.rs` (slice B) echoes the raw version on the keyless path; the machine-readable signing vectors of the handoff are not created yet (slice E).
+
+### Hygiene
+
+`git log --format=%B 4ee7e7f3..976a8943`: two commits, both authored Pavlo Ratushnyi `<p.ratushnyi@umber.tech>`, no attribution or `Co-Authored-By` line. `git diff --stat 4ee7e7f3..976a8943` touches only `agent/src/upgrade.rs`, `agent/src/upgrade/signing.rs`, `agent/src/upgrade/tests*` and `rust-backend/TESTING.md`: nothing in `rust-backend/` code, `stack/`, `frontend/`, `proto/`, `ci/`, `agent/Cargo.*`. This review adds `agent/src/upgrade/tests/tl61.rs`, one line in `agent/src/upgrade/tests.rs` and this file's text only.
+
+### Leftovers
+
+Containers `r8v61at-base`, `r8v61at-p2`, `r8v61at-p3` removed by name; `cargo clean` of `/target/r8v61at`; the scratchpad files and directories named `r8v61at_*` removed by explicit name (see the report).
