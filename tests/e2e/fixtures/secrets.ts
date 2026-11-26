@@ -13,9 +13,15 @@ import { join } from 'node:path';
  *
  * Where: `VEZHA_E2E_STATE_DIR` (default `<tmpdir>/vezha-e2e-state`), mode 0700, never inside the
  * repository checkout and never inside an artifact directory:
- *   secrets.txt   one registered secret per line (workers of all projects append to it)
+ *   secrets.txt   one registered secret per line, PLAINTEXT (workers of all projects append to it);
+ *                 created with mode 0600 (owner only; chmod is a no-op on Windows file systems,
+ *                 where the per-user temp directory's ACL is the protection). It is deleted by
+ *                 global teardown (pass or fail), or, for `npm run test:checked`, by the
+ *                 artifact scan that needs it (`scan-artifacts --cleanup`), and at the start of
+ *                 the next run
  *   users.txt     the id of every Keycloak user the run created (global teardown deletes them)
- *   started.json  the start time of the run (the sweeper deletes older leftovers)
+ *   started.json  the start time and the id of the run (the id is the `vezha_e2e_run` attribute
+ *                 of the users it creates)
  */
 
 export function stateDir(): string {
@@ -49,12 +55,17 @@ function append(file: string, line: string): void {
   }
 }
 
-/** Remember a secret: it is masked in thrown errors and searched for by the artifact scan. */
-export function registerSecret(value: string | undefined | null): void {
+/**
+ * Remember a secret: it is masked in thrown errors and searched for by the artifact scan, which
+ * reads `secrets.txt`. `persist: false` keeps it in this process only (the Keycloak admin
+ * password: the scan and `knownSecrets()` read it from the environment, so it never needs to be
+ * written to disk).
+ */
+export function registerSecret(value: string | undefined | null, persist = true): void {
   // short values would mask ordinary words and make a scan of `ok` meaningless
   if (!value || value.length < 8 || known.has(value)) return;
   known.add(value);
-  append('secrets.txt', value.replace(/\r?\n/g, ' '));
+  if (persist) append('secrets.txt', value.replace(/\r?\n/g, ' '));
 }
 
 /** The secrets of the run (this process's, plus what other workers registered). */
@@ -89,13 +100,23 @@ export function createdUserIds(): string[] {
     .filter(Boolean);
 }
 
-export function writeRunStart(ms: number): void {
+/** Start of the run: its time and its id (the marker attribute of the users it creates). */
+export function writeRunStart(ms: number, runId: string): void {
   const dir = ensureStateDir();
-  writeFileSync(join(dir, 'started.json'), JSON.stringify({ startedAt: ms }), { mode: 0o600 });
+  writeFileSync(join(dir, 'started.json'), JSON.stringify({ startedAt: ms, runId }), { mode: 0o600 });
+}
+
+function readStarted(): { startedAt?: number; runId?: string } {
+  const path = join(stateDir(), 'started.json');
+  if (!existsSync(path)) return {};
+  return JSON.parse(readFileSync(path, 'utf8')) as { startedAt?: number; runId?: string };
 }
 
 export function readRunStart(): number | undefined {
-  const path = join(stateDir(), 'started.json');
-  if (!existsSync(path)) return undefined;
-  return (JSON.parse(readFileSync(path, 'utf8')) as { startedAt: number }).startedAt;
+  return readStarted().startedAt;
+}
+
+/** The id of this run, written by global setup; workers read it to mark the users they create. */
+export function readRunId(): string | undefined {
+  return readStarted().runId;
 }

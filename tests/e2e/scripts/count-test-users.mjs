@@ -3,7 +3,8 @@
 // users in the realm through the Keycloak admin API and exits 1 when there are any. The admin
 // pair comes from the environment only (VEZHA_E2E_KC_ADMIN / VEZHA_E2E_KC_ADMIN_PASSWORD, no
 // default); VEZHA_E2E_KC_URL and VEZHA_E2E_KC_REALM as in fixtures/stack.ts. `--delete` removes
-// the users it finds (the manual version of the sweeper). Run it after `playwright test`: global
+// the users the sweeper would (marker attribute, older than the grace period), `--delete-all`
+// every one of them. Run it after `playwright test`: global
 // teardown has already run by then. Plain JavaScript on purpose: it runs without a TypeScript
 // loader.
 
@@ -31,7 +32,7 @@ const auth = { Authorization: `Bearer ${(await tokenRes.json()).access_token}` }
 const users = [];
 for (let first = 0; ; first += 100) {
   const res = await fetch(
-    `${KC_URL}/admin/realms/${REALM}/users?search=${encodeURIComponent(PREFIX)}&first=${first}&max=100`,
+    `${KC_URL}/admin/realms/${REALM}/users?search=${encodeURIComponent(PREFIX)}&briefRepresentation=false&first=${first}&max=100`,
     { headers: auth },
   );
   if (!res.ok) {
@@ -45,12 +46,27 @@ for (let first = 0; ; first += 100) {
 
 console.log(`count-test-users: ${users.length} ${PREFIX}* user(s) in realm ${REALM}`);
 for (const u of users) console.log(`  ${u.username}`);
-if (process.argv.includes('--delete')) {
-  for (const u of users) {
+const all = process.argv.includes('--delete-all');
+if (process.argv.includes('--delete') || all) {
+  // `--delete` is the sweeper's rule (fixtures/lifecycle.ts): only users that carry a
+  // `vezha_e2e_run` attribute and are older than the grace period (VEZHA_E2E_SWEEP_GRACE_MIN,
+  // default 30 minutes, at least 1), so a concurrent run's users stay. `--delete-all` deletes every
+  // `r3-*` user, which is only right on a Keycloak nobody else runs the suite against.
+  const graceMin = Number(process.env.VEZHA_E2E_SWEEP_GRACE_MIN || '30');
+  if (!all && (!Number.isFinite(graceMin) || graceMin < 1)) {
+    console.error('count-test-users: VEZHA_E2E_SWEEP_GRACE_MIN must be a number of minutes of at least 1');
+    process.exit(2);
+  }
+  const old = (u) =>
+    !!u.attributes?.vezha_e2e_run?.[0] &&
+    typeof u.createdTimestamp === 'number' &&
+    Date.now() - u.createdTimestamp > graceMin * 60_000;
+  const victims = all ? users : users.filter(old);
+  for (const u of victims) {
     const res = await fetch(`${KC_URL}/admin/realms/${REALM}/users/${u.id}`, { method: 'DELETE', headers: auth });
     if (res.status !== 204 && res.status !== 404) console.error(`delete ${u.username}: HTTP ${res.status}`);
   }
-  console.log(`deleted ${users.length}`);
+  console.log(`deleted ${victims.length} of ${users.length}`);
   process.exit(0);
 }
 process.exit(users.length > 0 ? 1 : 0);

@@ -20278,3 +20278,44 @@ All planted changes were reverted (sources compared with `cmp` against a backup,
 ### Cleanup
 
 Containers `r3fix-*` stopped and removed, network `vezha-r3fix-net` removed, `cargo clean` on `/target/r8r3fix`, images pulled for this (`keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`, `playwright:v1.65.1-noble`) removed with `docker rmi`, `test-results/` and `playwright-report/` of the container gone with it, scratchpad files in `scratchpad/r8r3fix` deleted by exact name.
+
+## VEZHA-26 R3/R4v TL notes
+
+Branch `run8-r3notes` (base `d043edab`). Touched: `tests/e2e/` (scan, lifecycle, teardown, setup, fixtures, config, guards, README), `frontend/src/app/features/vnc/` (viewer, QA spec), `frontend/public/assets/i18n/{en,uk}.json` and this file. No `stack/`, backend, agent or mock-agent code, no tracker ticket.
+
+| # | Note | Status | Where / spec |
+|---|---|---|---|
+| 1a | the scan missed the form-encoded `%21` and base64 at offsets 1 and 2 | forms: plain, `encodeURIComponent`, form-encoded (`!` is `%21`), each also in lower-case hex; base64 (standard and URL-safe) of each at offsets 0, 1, 2 of the raw bytes with the characters that depend on neighbours cut off (the old offset-0 needle also missed a secret whose last base64 character was shared with the next byte) | guards: `a form-encoded body ... is found, and so is its base64`, `base64 of a secret is found at every alignment ...` (49 payloads in one scan), `base64 of an unrelated text is not a finding` |
+| 1b | zero files scanned passed | exit 3 `NOTHING SCANNED` for an empty or missing default directory and for a missing directory named on the command line; `--allow-empty` is the explicit switch (zero files only); the default directories resolve next to the script (`VEZHA_E2E_ARTIFACT_ROOT` overrides), not the cwd; the config now always writes the HTML report, so `playwright-report/` exists after every run and `test:checked` needs no switch; `--cleanup` also runs on exits 2 and 3 | guards: `a scan of zero files fails ...` (incl. a script copy started from a directory with a decoy `test-results/`), `--cleanup removes the state directory on every outcome ...` |
+| 2 | admin password stays in `secrets.txt` | global teardown removes `secrets.txt` (and `users.txt`, `started.json`, the empty directory) in a `finally`, also when deleting a user failed (the error is rethrown afterwards); plain `npm test` is covered because it is the Playwright `globalTeardown`; `npm run test:checked` sets `VEZHA_E2E_DEFER_SECRETS_CLEANUP=1` so only `secrets.txt` waits for the scan, which removes it with `--cleanup` on every outcome (the teardown cannot delete it first: the scan needs it, and the HTML report is written after the teardown); a failed setup removes it too; the file is created 0600 in a 0700 directory (no-op on Windows file systems, documented), the admin password is no longer written to it at all (`registerSecret(value, false)`: the scan reads it from the environment); location and lifetime in the README | guards: `teardown deletes ... and removes secrets.txt`, `teardown removes secrets.txt even when a deletion fails`, `teardown with the scan pending ... keeps only secrets.txt`, `secrets.txt is created owner-only (0600) ...` |
+| 3 | sweeper and teardown scope | `fixtures/lifecycle.ts` (no imports but Node's, takes the admin API as a parameter, so the guards run it against a fake): the fixture sets the attribute `vezha_e2e_run=<run id>` (id from global setup); teardown deletes the recorded ids plus users of the CURRENT run; the sweeper deletes only users with name `r3-`, e-mail `@example.test`, an attribute of ANOTHER run and an age over the grace (`VEZHA_E2E_SWEEP_GRACE_MIN`, default 30; `0`, negatives and text are refused); `cleanUpRun` and the sweeper attempt all deletes and fail at the end listing the ids; `check:users --delete` follows the sweeper's rule, `--delete-all` is the old behaviour. Keycloak 24+ drops attributes the realm profile does not declare, so global setup declares `vezha_e2e_run` once (admin-only; `withRunAttribute`) and the fixture fails loudly when it is not kept | guards: `the sweeper deletes only marked users ...` (12 users), `the grace period is 30 minutes by default and never 0`, `the sweeper keeps going after a failed delete`, `cleanUpRun deletes the recorded ids and the users of THIS run ...`, `cleanUpRun does not stop at the first failed delete ...`, `cleanUpRun still deletes the recorded ids when the listing fails`, `the realm profile gets the run attribute declared once ...` |
+| 4 | viewer: `mic_open` numbers | `validMicFormat`: integers only, `rate` 8000..192000, `channels` 1 or 2, `packet_size` 64..65536; anything else is ignored (state unchanged, nothing shown); an ignored message is still the login acknowledgement | `mic_open numbers are validated before use` (accepted case, inclusive bounds, 22 rejected values incl. `1e9`, negative, fractional, string, null, missing, plus NaN and Infinity, a bad one does not replace a good one) |
+| 5 | viewer: `rdp_error` text | also U+061C, U+2061-2064, U+206A-206F, U+00AD, U+E0000-E007F are removed (neighbours U+00AE, U+061B, U+2070 kept); the 300 cap never splits a surrogate pair (it cuts one unit earlier) | `invisible characters and the cap in agent text` (12 characters, neighbours, a tag-smuggled message, the pair at 299/300/301 units) |
+| 6 | viewer: retry after a hung bridge | `RdpProblem` gains `no_ack_retry`: a login with no acknowledgement on a connection whose bridge already sent a status shows `vnc.noLoginAckRetry` (`data-testid="rdp-no-ack-retry"`, `role=alert`, en and uk, no placeholders, no "too old" or install text); the first login keeps `vnc.noLoginAck`; the flag resets on every socket open (a new tunnel session); the too-old alert stays for the raw 0xFF case only | `a retry on a connection whose bridge answered` (6 tests) |
+| 7 | stale e2e comment | rewritten at `windows-viewer.spec.ts` (the clock is paused with `pauseAt` and moves only with `fastForward` / `runFor`); the wiring guards stay regex, the teardown has the behavioural guards above | |
+
+### Gates
+
+* `npm run test:guards` (node:24, `--rm`-style throwaway container, tmpfs, `npm ci`): **22 passed** (was 6). The Playwright image was not needed: the one test that starts `playwright test` stops in global setup, before any browser. Needs Node 22.18+ or 24 (type stripping of `fixtures/lifecycle.ts`).
+* Frontend vitest, node:24, source copied to a tmpfs (`docker cp` does not reach a tmpfs: a tar stream into `docker exec -i`): the four vnc spec files **109 passed** (60 before, 49 new). The full `ng test --no-watch` once: **91 files passed, 1345 passed, 1 skipped, 0 failed** (no failing file, so nothing to classify or compare with main).
+* Live Keycloak 26.1.5 (`start-dev`, master realm, a throwaway container on a private network): a temporary spec ran `ensureRunAttribute` twice (the second is a no-op), `createPlatformAdmin` (stopped at the role lookup, the master realm has no `platform-admin`, which comes after the attribute check), `listTestUsers` (attribute and `createdTimestamp` present with `briefRepresentation=false`), `sweepStaleUsers('another-run')` (0 deleted: young), `cleanUpRun('liverun')` (1 deleted, 0 left): passed. The spec was not kept. **Not run:** the full e2e stack (Postgres, NATS, Redis, API, mock agent, Playwright) and so `test:checked` end to end; the user-profile declaration was checked on the master realm only, not on `vezha-realm.json` (not touched).
+* `cargo test -p mock-agent`: not run, not touched.
+
+### Planted failures
+
+| # | Planted | Caught by |
+|---|---|---|
+| 1 | form-encoded form dropped from the needles (encoded password not scanned) | `test:guards`: 2 failed (the `%21` test, the base64 alignment test) |
+| 2 | zero-file scan passes (`if (files === 0)` disabled) | `test:guards`: 2 failed (zero files, `--cleanup` on exit 3) |
+| 3 | teardown leaves `secrets.txt` | `test:guards`: 2 failed |
+| 4 | sweeper without the marker requirement | `test:guards`: 1 failed (the 12-user sweep) |
+| 5 | `cleanUpRun` throws on the first failed delete | `test:guards`: 2 failed |
+| 6 | `mic_open` rate bound raised to 1e12 (1e9 accepted) | vnc specs: 3 failed of 109 |
+| 7 | U+061C no longer stripped | vnc specs: 1 failed |
+| 8 | retry still shows the too-old text (`no_ack` always) | vnc specs: 2 failed |
+
+Each plant was applied to the container's copy only and restored from the working tree; the baseline run after each batch was green (22 of 22; 109 of 109). A first attempt at 8 (dropping the only use of the new flag) failed to compile (unused private member) and was redone as a condition that is always false.
+
+### Cleanup
+
+Containers `r3n-guards`, `r3n-fe`, `r3n-kc` and the network `r3n-net` removed, the pulled `quay.io/keycloak/keycloak:26.1` image removed, scratchpad files in `scratchpad/r8r3notes` deleted by name.
