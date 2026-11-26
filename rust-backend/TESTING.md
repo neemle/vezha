@@ -22394,3 +22394,107 @@ The merged tree was re-recorded with `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vez
 ### Owner items (by reference only)
 
 The decision on the legacy retention variable when VEZHA-31 is wired (above). The owner items of the sections `VEZHA-205 QA-fix batch and slice 2` (the alerting recommendation for F3, rollout of slice 3), `VEZHA-33 S1 completion`, `VEZHA-2 QA-fix batch` (S4 withdrawn, `stack.yml` still passes the retention variable), `VEZHA-31 QA-fix batch` (the switch stays OFF) and `VEZHA-22 TL notes batch` (`AGENT_DOWNLOAD_MAX_CONCURRENT`, the dev realm redirect ports) are unchanged by this integration and are not repeated. No tracker ticket was created.
+
+## VEZHA-177 forwarded client certificate (M1)
+
+Branch `run8-c177`, cut from main `fc5eff39`. Slice M1 of the approved approach for VEZHA-177 ("the certificate `MintCert` issues authenticates
+nothing"): the APP verifies the client certificate that the reverse proxy forwards in a header, as a SECOND factor beside the HMAC identity
+proof, `CLIENT_CERT_MODE` default `off`, `observe` before `enforce`. Backend only: `agent/`, `frontend/`, `proto/` and `stack/` are untouched
+(the agent still presents no certificate: slice M3; `stack/` is owner-only: the proxy settings are the owner steps below).
+
+### What it is
+
+| piece | where |
+|---|---|
+| the pure parser and verifier, the settings, the outcome counter and log gate, the revocation lookup | `client_cert_header.rs` (new) |
+| the Hello admission hook (`resolve_admission`, one new parameter) and the renewal hook (`identity_rotation::renew`, one new parameter), `GrpcRuntimeState.client_cert`, `with_client_cert`, `client_cert_headers`, `client_cert_admits`, `IdentityCause::ClientCertRefused` | `grpc_modes.rs`, `grpc_modes/identity_rotation.rs` (small hunks) |
+| the counter family `vezha_agent_client_cert_total{outcome}` (one registration) | `metrics.rs` |
+| the revocation table `revoked_agent_certs` (serial PK, optional server id, reason, time; no foreign key) | `BUSINESS_SCHEMA_SQL` in `main.rs` |
+| no new crate: `rustls-webpki` 0.103 (`ring`) and `rustls-pki-types` move from dev-dependencies to dependencies (both were already in the normal graph through async-nats, reqwest and lettre; `Cargo.lock` is unchanged: `--locked` builds). No `x509-parser`: webpki does the chain, the validity window, the CA-as-end-entity refusal and the REQUIRED client-auth usage; a 150-line bounds-checked DER reader reads the serial, the validity, the common name and the URI SAN | `Cargo.toml` |
+
+### Contract
+
+* `CLIENT_CERT_MODE` = `off` (default, also unset or blank) | `observe` | `enforce` (any case). A value that is none of them is `off` with an
+  `ERROR` (it never stops the start and never becomes `enforce`; this is the opposite choice to `LEGACY_HELLO_POLICY`, which stops the start,
+  because refusing every agent on a typo is the worse failure here). `enforce` without a usable `CLIENT_CERT_PROXY_SECRET` (shorter than 16
+  bytes counts as not set) would refuse every agent, so it is `off` with an `ERROR` too. `observe` without a secret runs and counts `not_forwarded`, with a `WARN`.
+  Both `MODE=enrollment` and `MODE=ingress` (and the embedded ingress) read them once, in `grpc_runtime_from_parts`.
+* `off`: the headers of the call are not even copied (`client_cert_headers` is `None`), the CA and the revocation table are never touched, nothing is
+  counted. Pinned by `in_off_nothing_is_read_counted_or_looked_up_and_the_answer_is_unchanged` (the revocation table is dropped and the whole `Welcome` is equal to the one of a runtime that never heard of the feature).
+* The header (Traefik `passTLSClientCert`, `pem: true`): `X-Forwarded-Tls-Client-Cert` = the base64 of the leaf's DER (armour and newlines removed), URL-escaped; several
+  certificates are joined with a literal `,`. The parser accepts that, the same unescaped, and the armoured PEM (escaped or not, newlines or spaces); it REFUSES (`invalid_chain`) more than one certificate (comma, two armoured blocks, two header lines),
+  a bad `%` escape, a non-`CERTIFICATE` armour, anything that is not base64 of exactly one DER certificate with nothing after it, a header over 8 KiB (refused before it is decoded) and a certificate over 4 KiB.
+  `X-Forwarded-Tls-Client-Cert-Info` is never read (it is derived from the certificate and a verifier needs nothing from it).
+* The shared secret: `X-Vezha-Proxy-Secret` must equal `CLIENT_CERT_PROXY_SECRET` (SHA-256 of both, then `constant_time_eq`: equal lengths, no early exit). Without a configured secret, or without the header, the certificate header is
+  IGNORED ENTIRELY (`not_forwarded`); a wrong secret, or the header twice, is `bad_secret`. A forged certificate header from anyone who reaches the backend is therefore never read.
+* The check (`inspect`): the leaf chains straight to the CA this backend mints with (`ca_credentials`, loaded by `GrpcRuntimeState::ca()`; a CA with the same subject and another key is `invalid_chain`), valid now,
+  not a CA itself, extended key usage `clientAuth` PRESENT, exactly one common name and exactly one `spiffe://vezha/server/<uuid>` URI that name the SAME server, and that server equals the one the call names (the Hello's `server_id`, the renewal's `server_id`): else `wrong_server`.
+  Then the serial is looked up in `revoked_agent_certs` (only for a certificate that passed everything above): `revoked`. No clock skew is allowed (the CA and the verifier are the same backend).
+* Outcome labels (closed set): `ok`, `missing` (the proxy vouched and forwarded no certificate: the client presented none), `invalid_chain` (unreadable, other CA, wrong usage, not valid yet, a CA certificate, names disagree, more than one certificate), `expired`
+  (only for a certificate that is otherwise good: the same check in the middle of its own window must pass; webpki looks at validity before the issuer, so a forged out-of-date certificate would otherwise read `expired`),
+  `wrong_server`, `revoked`, `bad_secret`, `not_forwarded`.
+* `observe`: the outcome is counted (`vezha_agent_client_cert_total{outcome}`, per runtime instance) and logged once per server AND outcome per hour (`info` for `ok`, `warn` for the rest; the server id and fixed words only: no header value, no secret); the call is NEVER refused (a failing CA or revocation lookup counts nothing).
+* `enforce`: a Hello or a renewal whose outcome is not `ok` is refused with the one uniform answer of every identity failure (the `Welcome` of `identity_refusal()`; for a renewal the `Unauthenticated` refusal of a wrong proof, to the word, counted as a failure of its peer). The check runs after the proof is verified and BEFORE the nonce is remembered, so a refused call burns no proof.
+  A CA or revocation lookup that fails refuses (fail closed). Enrolment with a code or a bootstrap token, and the acknowledgement of a rotation, never look at the certificate (no certificate exists yet / out of M1).
+* The metric is per process. `MODE=enrollment` and `MODE=ingress` have no `/metrics`; only the ingress embedded in the API process counts into the scraped registry (`with_client_cert_outcomes`). In the standalone processes the evidence is the hourly log line (`ok` included). Persisting a last-seen outcome per server for the owner's query is M2.
+* Revocation: `client_cert_header::revoke(db, serial_hex, server_id, reason)` (idempotent, the first reason stays). Serials are stored lower-case without leading zeros (the DER INTEGER pads a high first byte with `00`; `MintCertResponse.serial` is the raw bytes: both name one serial). The Admin route is M4; until then the only writer is that function. The lookup is one keyed statement per verified call, no cache (no staleness window).
+
+### Owner steps (proxy side; `stack/` is not edited here; check each option against the owner's Traefik version)
+
+1. Backend first, mode `off`: deploy this build. Nothing changes.
+2. Generate a random secret of at least 16 bytes (for example `openssl rand -hex 32`); put it in `stack/stack.env` as `CLIENT_CERT_PROXY_SECRET`, for the `ingress` AND the `enrollment` services.
+3. A file-provider TLS option (Docker labels cannot define TLS options): `tls.options.vezha-agents.clientAuth.clientAuthType: RequestClientCert` (no `caFiles`: the handshake REQUESTS a certificate and checks possession of its private key, but does not verify the chain, and does not reject a client without a certificate or with an expired one, so no agent is cut off). Attach it to the routers of `-ingress` and `-enrollment` (`traefik.http.routers.<name>.tls.options=vezha-agents@file`; both routers are on the same host, so the one option serves both).
+4. A `headers` middleware FIRST on both routers: `customRequestHeaders: { X-Forwarded-Tls-Client-Cert: "", X-Forwarded-Tls-Client-Cert-Info: "", X-Vezha-Proxy-Secret: "<the secret>" }` (an empty value removes a client-supplied copy; the secret header always carries the proxy's value, whatever the client sent; the secret may be templated from the environment in the file provider if the owner's Traefik has templating on, else written literally in the dynamic file, which must not be world-readable).
+5. THEN the `passTLSClientCert` middleware (`pem: true`) on both routers (the order of the `middlewares` list is the order of execution). When the client presents no certificate Traefik sets no header.
+6. Verify the proxy with three TLS clients that all complete the handshake (for example `grpcurl` with `-cert/-key`, or `openssl s_client` plus a hand-made request): no certificate, the agent's real `client.crt`/`client.key`, a self-signed certificate. Expected from the app, in `observe`: `missing`, `ok`, `invalid_chain`; a request sent straight to the backend with a forged `X-Forwarded-Tls-Client-Cert` and no secret: `not_forwarded`; with a wrong secret: `bad_secret`.
+7. Set `CLIENT_CERT_MODE=observe` on `ingress` and `enrollment`, redeploy, and watch for N days (the owner picks N; one certificate life is 30 days: the agents only renew at about the end of it): the counter where there is a scrape, else the hourly log lines (`grep "forwarded client certificate"`, field `outcome`). Until slice M3 ships the agent presents NO certificate, so every real agent is `missing`: step 7 then proves only the plumbing (`ok` for the hand-made client of step 6).
+8. Enforce only when no active server is `missing`/`invalid_chain`/`expired` for a full certificate life: deploy the agents of M3 first, give every server with a NULL identity secret an admin reconnect code (a legacy server cannot renew: see `## VEZHA-178 / VEZHA-181`), then `CLIENT_CERT_MODE=enforce`. Rollback is the one variable (`off` or `observe`), no data change.
+
+### Residuals and what M2 / M3 / M4 are
+
+* Agents behind other proxies, or an operator who terminates TLS elsewhere: they simply stay `missing` (nothing is refused in `off`/`observe`). The backend trusts the header only with the secret, but it cannot tell whether the proxy really stripped a client copy: the secret makes that moot, a leaked secret does not (rotate it: it is one variable on both sides).
+* The ingress and the enrollment servers are still plain h2c: this adds a factor, it does not make the transport authenticate by itself. A direct connection that bypasses the proxy gets `not_forwarded` (and is refused only in `enforce`).
+* Revocation distribution: a revoked serial takes effect on the next call (a DB read, no cache). An already open stream is not cut (the certificate is checked at the Hello). Revoking all certificates of a server at once (a per-server floor) and the automatic revocation on a redeemed reconnect code are M2.
+* The renewal in `enforce` accepts only a currently valid certificate; the 7-day expiry grace of the design for a renewal is M2 (an agent offline longer than the certificate life needs a reconnect code, as the design states).
+* M2: persisted per-server evidence (last outcome, last seen), the issuance record at mint, the revocation cache refresh and the per-server floor, `enforce` default decision. M3: the agent presents `client.crt`/`client.key` (and the CA from `ca.crt`) at the TLS layer when the pair is valid and unexpired. M4: the Admin revoke route (audited, swagger, route inventory). In-app mTLS termination instead of a proxy is outside these slices.
+
+### Tests
+
+Plain tier, `client_cert_header_tests.rs` (17) and `grpc_modes/client_cert_tests.rs` (2): the certificate of `ca::mint_agent_cert` verifies and its serial is the one `MintCert` reports; every spelling of the header; expired and not yet valid; the same subject with another key (also when out of date: not `expired`); no / server-auth-only / code-signing EKU, a CA certificate as a leaf; the names (another server, CN and URI disagree, no URI, no CN, another scheme, not a UUID); revoked and the lookup only for a certificate that would pass; serial padding; malformed, truncated, trailing byte, two certificates (comma, armoured, two header lines), non-ASCII, 9 KiB and 1 MiB headers; the proxy secret (none configured, none sent, wrong, a prefix, longer, twice, too short to be configured); the constant-time shape (a source check of `secret_matches` and `inspect`); the mode and settings parsing (a typo and `enforce` without a secret are `off`); the closed label set; the counter family in the scrape (one registration, no series before the first outcome, per-instance counts); the log statement names no header or secret and keys on server AND outcome; the wiring order on both paths (source check) and the `off`-aware header function.
+DB tier, `grpc_modes/client_cert_tests.rs` (6, real Postgres): `off` (nothing read, counted or looked up; the whole `Welcome` equal to a runtime without the feature), `observe` (all eight outcomes counted exactly once on the test's own counter, no hello refused, the `Welcome` equal to `off`), `enforce` (only `ok` admitted, the rest get `identity_refusal()`, a second certificate of the same server is admitted), a failing revocation lookup (`enforce` refuses, `observe` admits and counts nothing, a call that fails before the lookup needs no table), the revocation store (idempotent, first reason stays, padding and case, a prefix is another serial, outlives the server row), and the renewal (`off`, `observe` counts three outcomes and renews, `enforce` refuses the absent and the foreign certificate with the very text of a wrong proof and renews with the right one, the proof is still checked first). No test reads a process-wide counter.
+
+### Measured gates
+
+Docker `vezha165-live:1` (Rust 1.100.0) from a container-local copy of the tree (`git archive HEAD` plus the changed files; the bind mounts of this host fail with "Cannot allocate memory"), `CARGO_HOME=/cargo-home`, target `/target/r8c177`, `--locked`, Postgres `r8c177-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, host load 7 to 18. Every number was printed by the gate script.
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | OK: **145 in 22** (baseline 145 in 22, no slack; run again after the last code edit) |
+| `backend-tests.sh plain` | 2313 passed, 0 failed, 1525 ignored (floor 2313: 2294 + the 19 new plain tests) |
+| `backend-tests.sh db`, the WHOLE tier | 1525 passed, 0 failed (floor 1525: 1519 + the 6 new), 1153 s |
+| `check-ci-guards.sh` | OK |
+| `arch-gate.sh` (report mode) | exit 0; one more `unmapped-file` finding, `client_cert_header.rs`, the same finding the other recent new modules have (the layer map and its baseline are not refreshed here) |
+| snapshot drift check of `backend-tests.sh` | prints FAIL in the container (no `.git` in the copy, as recorded in earlier sections); the drift was checked on the host, below |
+| agent gates | not run: `agent/` is unchanged (floor `agent 445` and the agent baselines untouched) |
+
+Snapshots: the two `health_auth` `/metrics` snapshots were re-recorded on purpose (`VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vezha-backend http_characterization`, then `-- --ignored`: 136 and 672 passed), and the diff against main is exactly +2 lines in each of `metrics_with_admin_token.snap` and `db_metrics_counts_the_seeded_rows.snap`: the `# HELP` and `# TYPE` lines of `vezha_agent_client_cert`; no series line, no other file. The whole tiers above then passed with the recorded files. `route_inventory.snap` and `swagger.json` are untouched (no route, no layer changed).
+
+### Planted failures
+
+Ten, each applied alone to the production file of a second copy of the tree (exact-text replacement that must match once; the file restored after the run), then the plain and the DB tests of this slice (`cargo test -p vezha-backend client_cert`, then `-- --ignored`). All ten went red:
+
+| # | planted failure | red |
+|---|---|---|
+| M1 | any CA accepted (an unknown issuer or a bad signature passes the chain) | plain `a_certificate_of_another_ca_is_refused_even_when_the_names_agree_and_it_is_also_expired` |
+| M2 | the server id is not compared | plain `the_certificate_must_name_the_server_of_the_call_and_both_names_must_agree`, `a_revoked_serial_is_revoked_...`; DB `in_observe_...`, `in_enforce_...`, `a_renewal_is_counted_...` |
+| M3 | expiry ignored (the chain is checked inside the certificate's own window) | plain `a_certificate_past_its_not_after_is_expired_and_one_not_yet_valid_is_not_valid`; DB `in_observe_...`, `in_enforce_...` |
+| M4 | the proxy secret is optional (no secret header counts as a match) | plain `the_certificate_header_is_read_only_with_the_proxy_secret`; DB `in_observe_...`, `in_enforce_...` |
+| M5 | the secret compare is `==` | plain `the_secret_comparison_is_the_constant_time_one_over_equal_length_digests` |
+| M6 | `enforce` logic active in `observe` | DB `in_observe_every_outcome_is_counted_and_no_hello_is_refused`, `a_revocation_lookup_that_fails_...`, `a_renewal_is_counted_...` |
+| M7 | `off` copies the headers of the call | plain `a_runtime_is_off_until_the_process_says_otherwise`; DB `in_off_nothing_is_read_...`, `a_renewal_is_counted_...` |
+| M8 | a revoked serial is accepted | plain `a_revoked_serial_is_revoked_and_only_a_certificate_that_would_pass_is_looked_up`; DB `in_observe_...`, `in_enforce_...` |
+| M9 | the client-auth usage need not be present (`required_if_present`) | plain `a_certificate_without_the_client_auth_usage_is_refused` |
+| M10 | two certificates accepted (the first of a comma list is taken) | plain `a_header_that_is_not_one_certificate_is_invalid_and_never_a_panic` |
+
+A mutation that did not match exactly once would have stopped the run ("MUTATION NOT APPLIED"); none did. The runner scripts lived in the scratchpad outside the repository.

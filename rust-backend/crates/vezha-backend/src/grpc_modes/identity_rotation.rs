@@ -292,6 +292,7 @@ pub(super) async fn renew(
     state: &Arc<GrpcRuntimeState>,
     request: &grpc::MintCertRequest,
     peer: Option<&str>,
+    cert_headers: Option<&axum::http::HeaderMap>,
 ) -> Result<grpc::MintCertResponse, Status> {
     const CALL: &str = "MintCert";
     let server_id = parse_uuid(&request.server_id, "[0x000C000C] invalid server_id")?;
@@ -320,6 +321,23 @@ pub(super) async fn renew(
             (Some(_), cause) => (cause.as_log(), false),
         };
         return Err(refuse(state, peer, CALL, server_id, word, outsider));
+    }
+    // VEZHA-177: the forwarded client certificate (`CLIENT_CERT_MODE`; `None` when `off`), counted
+    // in `observe`, refused in `enforce` with the answer of a wrong proof; before the nonce is
+    // remembered, so a refused renewal burns no proof
+    if let Some(headers) = cert_headers
+        && !state
+            .client_cert_admits(&db, headers, server_id, CALL)
+            .await
+    {
+        return Err(refuse(
+            state,
+            peer,
+            CALL,
+            server_id,
+            "forwarded client certificate not verified and CLIENT_CERT_MODE=enforce",
+            false,
+        ));
     }
     // a proof is good once (the Hello's memory of nonces; only a VERIFIED proof is remembered;
     // the shared layer fails CLOSED here)

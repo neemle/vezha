@@ -3738,6 +3738,9 @@ pub struct GrpcRuntimeState {
     /// address a hello comes from (`TRUSTED_PROXY_CIDRS`, VEZHA-161). The default set until
     /// `with_trusted_proxies`.
     trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
+    /// The forwarded client certificate as a second factor (`CLIENT_CERT_MODE`, VEZHA-177): `off`
+    /// until `with_client_cert`.
+    client_cert: Arc<crate::client_cert_header::ClientCertRuntime>,
 }
 
 /// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
@@ -3822,7 +3825,82 @@ impl GrpcRuntimeState {
             db_call_limit: ENROLMENT_DB_CALL_TIMEOUT,
             hello_replay,
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
+            client_cert: Arc::new(crate::client_cert_header::ClientCertRuntime::off()),
         }
+    }
+
+    /// This runtime with the given forwarded-certificate settings (`CLIENT_CERT_MODE`,
+    /// VEZHA-177): the processes build it from the environment once at start, the tests give
+    /// literals and a counter of their own.
+    pub(crate) fn with_client_cert(
+        mut self,
+        client_cert: Arc<crate::client_cert_header::ClientCertRuntime>,
+    ) -> Self {
+        self.client_cert = client_cert;
+        self
+    }
+
+    /// The same settings counting into the counter of the scrape registry (the ingress embedded in
+    /// the API process: the standalone `MODE=ingress` and `MODE=enrollment` have no scrape).
+    pub(crate) fn with_client_cert_outcomes(
+        mut self,
+        outcomes: crate::metrics::ClientCertOutcomes,
+    ) -> Self {
+        let config = self.client_cert.config().clone();
+        self.client_cert = Arc::new(crate::client_cert_header::ClientCertRuntime::new(
+            config, outcomes,
+        ));
+        self
+    }
+
+    /// The headers of a call, when the forwarded certificate is to be looked at (`observe` or
+    /// `enforce`); `None` in `off`: nothing is read, nothing is copied.
+    fn client_cert_headers(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Option<axum::http::HeaderMap> {
+        (self.client_cert.mode() != crate::client_cert_header::ClientCertMode::Off)
+            .then(|| metadata.clone().into_headers())
+    }
+
+    /// The forwarded-certificate check of one call that names `server_id` (VEZHA-177): the outcome
+    /// is counted and logged; `false` only in `enforce` for an outcome that is not `ok` (the caller
+    /// answers with the uniform refusal). A failing database or CA lookup is `false` in `enforce`
+    /// (fail closed) and counts nothing in `observe`.
+    async fn client_cert_admits(
+        &self,
+        db: &tokio_postgres::Client,
+        headers: &axum::http::HeaderMap,
+        server_id: Uuid,
+        call: &str,
+    ) -> bool {
+        use crate::client_cert_header as cch;
+        let enforcing = self.client_cert.enforcing();
+        let Ok(ca) = self.ca().await else {
+            return !enforcing;
+        };
+        let verified = cch::inspect(
+            headers,
+            self.client_cert.config(),
+            &ca.cert_pem,
+            server_id,
+            datetime::unix_now(),
+        );
+        let revoked = match &verified {
+            Ok(found) => match cch::is_revoked(db, &found.serial_hex).await {
+                Ok(revoked) => revoked,
+                Err(err) => {
+                    error!(%server_id, error = %crate::error_chain(&err), "client certificate: revocation lookup failed");
+                    return !enforcing;
+                }
+            },
+            Err(_) => false,
+        };
+        let reason = verified.as_ref().err().map_or("", |(_, word)| *word);
+        let reason = if revoked { "serial is revoked" } else { reason };
+        let outcome = cch::finish(verified, revoked);
+        self.client_cert.record(server_id, outcome, reason, call);
+        !(enforcing && !outcome.is_ok())
     }
 
     /// This runtime with the given trusted-proxy set (`TRUSTED_PROXY_CIDRS`, VEZHA-161): the
@@ -4493,13 +4571,17 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         request: Request<grpc::MintCertRequest>,
     ) -> Result<Response<grpc::MintCertResponse>, Status> {
         let peer = self.peer_key(&request);
+        // VEZHA-177: the forwarded certificate is looked at for a renewal only (`None` in `off`)
+        let cert_headers = self.state.client_cert_headers(request.metadata());
         let payload = request.into_inner();
         // VEZHA-178: a request without a bootstrap token that carries the fields of a proof is a
         // RENEWAL (authorised by the agent's current identity secret). Every other request,
         // including every request of a deployed agent (which sets the token and nothing else) and
         // an empty one, takes the unchanged path below.
         if identity_rotation::is_renewal_request(&payload) {
-            return self.do_renew_mint(&payload, peer.as_deref()).await;
+            return self
+                .do_renew_mint(&payload, peer.as_deref(), cert_headers.as_ref())
+                .await;
         }
         let token = payload.bootstrap_token.as_str();
         // The token is TAKEN here (single use under concurrency: one taker, whatever the number
@@ -4693,9 +4775,15 @@ impl EnrollmentGrpcService {
         &self,
         payload: &grpc::MintCertRequest,
         peer: Option<&str>,
+        cert_headers: Option<&axum::http::HeaderMap>,
     ) -> Result<Response<grpc::MintCertResponse>, Status> {
         self.state
-            .within_db_bound(identity_rotation::renew(&self.state, payload, peer))
+            .within_db_bound(identity_rotation::renew(
+                &self.state,
+                payload,
+                peer,
+                cert_headers,
+            ))
             .await
             .map(Response::new)
     }
@@ -4732,6 +4820,8 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // by tonic) releases it, and the two paths that outlive the handler (the registered
         // stream's task, the linger of a rejected one) take it with them.
         let ingress = self.state.ingress_guard.clone();
+        // VEZHA-177: only in `observe` / `enforce` is the forwarded certificate looked at
+        let cert_headers = self.state.client_cert_headers(request.metadata());
         let peer_key = ingress.peer_key(request.metadata(), request.remote_addr());
         let mut permit = ingress
             .admit(peer_key.clone())
@@ -4794,6 +4884,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 client_ip,
                 self.state.geoip_reader.as_deref(),
                 &self.state.hello_replay,
+                cert_headers.as_ref().map(|headers| (&*self.state, headers)),
             )
             .await
         };
@@ -5124,6 +5215,7 @@ async fn resolve_admission(
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     replay: &crate::nonce_cache::ReplayGuard,
+    client_cert: Option<(&GrpcRuntimeState, &axum::http::HeaderMap)>,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
         return Ok((None, rejected_welcome("Invalid server_id")));
@@ -5149,6 +5241,23 @@ async fn resolve_admission(
             UNKNOWN_SERVER_HELLO_WARN_WINDOW,
             server_id,
             cause,
+        );
+        return Ok((None, identity_refusal()));
+    }
+    // VEZHA-177: the forwarded client certificate, a second factor (`CLIENT_CERT_MODE`; `None`
+    // when it is `off`). Counted in `observe`, refused in `enforce` with the answer of every
+    // identity failure; before the nonce is remembered, so a refused hello burns no proof.
+    if let Some((state, headers)) = client_cert
+        && !state
+            .client_cert_admits(db, headers, server_id, "Hello")
+            .await
+    {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            IdentityCause::ClientCertRefused,
         );
         return Ok((None, identity_refusal()));
     }
@@ -7640,6 +7749,9 @@ pub(crate) enum IdentityCause {
     /// (VEZHA-178 TL F4), whatever the MAC says.
     ProofMalformed,
     ProofMismatch,
+    /// `CLIENT_CERT_MODE=enforce` and the forwarded client certificate did not verify (VEZHA-177).
+    /// Answered as every other identity failure.
+    ClientCertRefused,
 }
 
 impl IdentityCause {
@@ -7662,6 +7774,9 @@ impl IdentityCause {
                 "session id has a separator or the nonce is not 32 hex characters"
             }
             Self::ProofMismatch => "proof does not match",
+            Self::ClientCertRefused => {
+                "forwarded client certificate not verified and CLIENT_CERT_MODE=enforce"
+            }
         }
     }
 }
@@ -8059,3 +8174,6 @@ mod ingest_gate_binding_tests;
 
 #[cfg(test)]
 mod stream_cleanup_order_tests;
+
+#[cfg(test)]
+mod client_cert_tests;

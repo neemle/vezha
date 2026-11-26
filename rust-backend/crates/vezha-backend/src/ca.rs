@@ -212,6 +212,13 @@ pub fn mint_agent_cert(ca: &CaMaterial, server_id: Uuid) -> Result<MintedCert> {
     })
 }
 
+/// TEST-ONLY (VEZHA-177): a fresh CA exactly as the backend loads it, without a database.
+#[cfg(test)]
+pub(crate) fn test_material() -> CaMaterial {
+    let (cert_pem, key_pem) = generate_ca().expect("generate a test CA");
+    parse_ca_pem(&cert_pem, &key_pem).expect("parse the test CA")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

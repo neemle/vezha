@@ -24,6 +24,8 @@ vezha_db_up 1
 # TYPE vezha_telemetry_ingest_mode_dropped counter
 # HELP vezha_terminal_audit_unknown_mode_rows Terminal command rows recorded as typed while the echo mode of the session was unknown (echo-aware policy).
 # TYPE vezha_terminal_audit_unknown_mode_rows counter
+# HELP vezha_agent_client_cert Verdicts of the client certificate the proxy forwarded for an agent hello or renewal, by outcome (VEZHA-177).
+# TYPE vezha_agent_client_cert counter
 # HELP vezha_metrics_storage_up 1 when the last read of the metrics database's storage views worked, 0 when it failed or timed out (absent: no metrics database).
 # TYPE vezha_metrics_storage_up gauge
 # HELP vezha_metrics_database_bytes Size of the metrics database (pg_database_size).

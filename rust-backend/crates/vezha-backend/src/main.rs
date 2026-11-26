@@ -114,6 +114,9 @@ mod channel_config_route_tests;
 mod channel_config_tests;
 #[cfg(test)]
 mod characterization;
+mod client_cert_header;
+#[cfg(test)]
+mod client_cert_header_tests;
 mod client_ip;
 #[cfg(test)]
 mod client_ip_tests;
@@ -1946,8 +1949,14 @@ fn grpc_runtime_from_parts(
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<grpc_modes::GrpcRuntimeState, String> {
+    // VEZHA-177: both gRPC modes read the forwarded-certificate settings (CLIENT_CERT_MODE,
+    // CLIENT_CERT_PROXY_SECRET); an unreadable value is `off` with an ERROR, never a refusal
     let mut state =
-        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
+        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client)
+            .with_client_cert(Arc::new(client_cert_header::ClientCertRuntime::new(
+                client_cert_header::ClientCertConfig::from_lookup(lookup),
+                Default::default(),
+            )));
     if let Some(guard) = enrolment_guard {
         state = state.with_enrolment_guard(guard);
     }
@@ -2018,7 +2027,9 @@ async fn start_embedded_grpc(
             Some(ingress_guard),
             &env_lookup,
         )
-        .map_err(|message| anyhow!(message))?,
+        .map_err(|message| anyhow!(message))?
+        // VEZHA-177: the embedded ingress counts into this process's scrape registry
+        .with_client_cert_outcomes(state.metrics.client_cert.clone()),
     );
     tokio::spawn(async move {
         if let Err(e) =
@@ -3407,6 +3418,17 @@ CREATE TABLE IF NOT EXISTS ca_credentials (
     key_pem TEXT NOT NULL,
     serial_counter BIGINT NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- VEZHA-177 — the revoked agent certificates (by serial, lower-case hex of the DER serial). Read by
+-- the forwarded-client-certificate check (CLIENT_CERT_MODE observe / enforce); with the mode off
+-- nothing reads it. No foreign key: the serial of a certificate stays revoked when its server is
+-- deleted, and the revoker may name a serial no server row knows any more.
+CREATE TABLE IF NOT EXISTS revoked_agent_certs (
+    serial_hex TEXT PRIMARY KEY,
+    server_id UUID,
+    reason TEXT NOT NULL DEFAULT '',
+    revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 "#;
 
