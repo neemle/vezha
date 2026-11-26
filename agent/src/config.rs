@@ -45,13 +45,51 @@ pub struct AgentConfig {
     /// loopback only. Set to `false` to require RDP to be enabled by hand.
     #[serde(default = "default_rdp_auto_enable")]
     pub rdp_auto_enable: bool,
-    /// VEZHA-61 slice B — explicit opt-in to a plaintext `http://` server URL. `run` refuses an
-    /// `http://` `endpoint` / `ingress_endpoint` unless this is true (any host, loopback
-    /// included), and logs a WARN at every start when it is. Written by
-    /// `join` / `reconnect --allow-insecure-transport`, or by hand. A config without the key (an
-    /// old one) means `false`.
-    #[serde(default)]
-    pub allow_insecure_transport: bool,
+    /// VEZHA-61 slice B — explicit opt-in to a plaintext `http://` server URL. Three states:
+    /// `Some(true)` runs an `http://` `endpoint` / `ingress_endpoint` with a WARN at every start;
+    /// `Some(false)` makes `run` refuse it (any host, loopback included); `None` = the key is
+    /// ABSENT, a legacy config written before the key existed: the `http://` endpoint runs with a
+    /// loud WARN at every start for ONE release (the grace is removed in the next release, absent
+    /// then means `false`). `join` / `reconnect` always write the key (`Some(..)`); the agent
+    /// writes it only when set, so a re-saved legacy file stays without it. The key must be at the
+    /// top level of the file, before the first `[section]` ([`insecure_key_misplaced`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_insecure_transport: Option<bool>,
+}
+
+/// The key of [`AgentConfig::allow_insecure_transport`], for the misplacement check.
+const INSECURE_KEY: &str = "allow_insecure_transport";
+
+/// Logged (WARN, not an error) when `allow_insecure_transport` sits inside a table such as `[tls]`
+/// or `[proxy]`: serde ignores it there, so the file does not opt in although it looks like it.
+pub const MISPLACED_KEY_WARNING: &str = "allow_insecure_transport appears inside a [section] of \
+    agent.toml and is IGNORED there; it must be at the top level, BEFORE the first [section] \
+    header (a line appended at the end of the file lands inside [tls] or [proxy]).";
+
+/// True when `content` (a TOML document) has `allow_insecure_transport` inside any table (nested
+/// or an array of tables), not at the top level. An unparseable document is `false` (the real
+/// parse reports it).
+pub fn insecure_key_misplaced(content: &str) -> bool {
+    fn nested(v: &toml::Value) -> bool {
+        match v {
+            toml::Value::Table(t) => t.contains_key(INSECURE_KEY) || t.values().any(nested),
+            toml::Value::Array(a) => a.iter().any(nested),
+            _ => false,
+        }
+    }
+    match content.parse::<toml::Table>() {
+        Ok(top) => top.values().any(nested),
+        Err(_) => false,
+    }
+}
+
+/// Parses `agent.toml` text and WARNs about a misplaced `allow_insecure_transport`.
+fn parse_with_placement_check(content: &str) -> Result<AgentConfig, toml::de::Error> {
+    let config: AgentConfig = toml::from_str(content)?;
+    if insecure_key_misplaced(content) {
+        tracing::warn!("{MISPLACED_KEY_WARNING}");
+    }
+    Ok(config)
 }
 
 fn default_rdp_auto_enable() -> bool {
@@ -132,8 +170,7 @@ fn is_root() -> bool {
 impl AgentConfig {
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
-        let config: AgentConfig = toml::from_str(&content)?;
-        Ok(config)
+        Ok(parse_with_placement_check(&content)?)
     }
 
     /// Load the configuration file this agent process runs with: the path given to
@@ -196,7 +233,8 @@ impl AgentConfig {
             kill_terminal_process_group: false,
             prevent_sleep: default_prevent_sleep(),
             rdp_auto_enable: default_rdp_auto_enable(),
-            allow_insecure_transport: false,
+            // enrolment always writes the key explicitly: only a pre-existing file lacks it
+            allow_insecure_transport: Some(false),
         }
     }
 
@@ -208,7 +246,8 @@ impl AgentConfig {
         crate::enrol::check_run_endpoints(
             &self.endpoint,
             &self.ingress_endpoint,
-            self.allow_insecure_transport,
+            // an absent key is the legacy grace (see `enrol`): only an explicit `false` refuses
+            self.allow_insecure_transport != Some(false),
         )
         .map(|_| ())
     }
@@ -421,31 +460,128 @@ mod tests {
         toml::from_str(toml_text).unwrap()
     }
 
+    /// QA-fix finding 1: an old config WITHOUT the key is `None` (absent, the legacy grace), not
+    /// `false`; the config `join` / `reconnect` build always carries the key.
     #[test]
-    fn an_old_config_without_the_key_means_false() {
-        assert!(!parse(OLD_HTTP).allow_insecure_transport);
-        assert!(!parse(OLD_HTTPS).allow_insecure_transport);
-        assert!(!AgentConfig::new_for_join("https://enrol.test").allow_insecure_transport);
+    fn an_old_config_without_the_key_is_absent_and_a_new_enrolment_always_writes_it() {
+        assert_eq!(parse(OLD_HTTP).allow_insecure_transport, None);
+        assert_eq!(parse(OLD_HTTPS).allow_insecure_transport, None);
+        assert_eq!(
+            AgentConfig::new_for_join("https://enrol.test").allow_insecure_transport,
+            Some(false)
+        );
         // every other setting keeps its own default next to it
         let old = parse(OLD_HTTPS);
         assert!(old.prevent_sleep && old.rdp_auto_enable && old.topn_size == 50);
     }
 
-    /// An old config that points at http:// stops at `run`; one that points at https:// is
-    /// unaffected; the explicit key in the file opts in.
+    /// An old config that points at http:// RUNS (legacy grace: the WARN is the start gate's); an
+    /// explicit `false` stops at `run`; one that points at https:// is unaffected; `true` opts in.
     #[test]
-    fn the_old_http_config_is_refused_the_https_one_is_not_and_the_key_opts_in() {
-        let err = parse(OLD_HTTP).check_run_transport().unwrap_err();
-        assert!(err.contains("allow_insecure_transport"), "{err}");
+    fn the_old_http_config_runs_on_grace_false_refuses_true_opts_in() {
+        assert_eq!(parse(OLD_HTTP).check_run_transport(), Ok(()));
         assert_eq!(parse(OLD_HTTPS).check_run_transport(), Ok(()));
-        let opted = format!("{OLD_HTTP}allow_insecure_transport = true\n");
+        let opted = format!("allow_insecure_transport = true\n{OLD_HTTP}");
         assert_eq!(parse(&opted).check_run_transport(), Ok(()));
-        let off = format!("{OLD_HTTP}allow_insecure_transport = false\n");
-        assert!(parse(&off).check_run_transport().is_err());
-        // the ingress endpoint is judged too
+        let off = format!("allow_insecure_transport = false\n{OLD_HTTP}");
+        let err = parse(&off).check_run_transport().unwrap_err();
+        assert!(err.contains("allow_insecure_transport"), "{err}");
+        assert!(err.contains("BEFORE the first [section] header"), "{err}");
+        // the ingress endpoint is judged too (the grace covers it, `false` refuses it)
         let ingress = "server_id = \"s\"\nendpoint = \"https://e.example\"\n\
              ingress_endpoint = \"http://i.example\"\n";
-        assert!(parse(ingress).check_run_transport().is_err());
+        assert_eq!(parse(ingress).check_run_transport(), Ok(()));
+        let ingress_off = format!("allow_insecure_transport = false\n{ingress}");
+        assert!(parse(&ingress_off).check_run_transport().is_err());
+        // a malformed scheme is refused whatever the key says
+        let bad = "server_id = \"s\"\nendpoint = \"ws://e.example\"\n";
+        assert!(parse(bad).check_run_transport().is_err());
+    }
+
+    /// An agent that re-saves its config keeps the key absent (not written when `None`).
+    #[test]
+    fn a_saved_legacy_config_keeps_the_key_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        parse(OLD_HTTP).save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("allow_insecure_transport"), "{text}");
+        let back = AgentConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(back.allow_insecure_transport, None);
+        assert_eq!(back.check_run_transport(), Ok(()));
+    }
+
+    #[derive(Clone)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// QA-fix finding 3: the key inside a table (what `echo ... >> agent.toml` does: the file ends
+    /// with `[proxy]` / `[tls]`) is ignored by serde; the loader WARNs about it, it does not fail,
+    /// and the effective value stays what the top level says (here: absent).
+    /// Planted failure: remove the WARN from `parse_with_placement_check`.
+    #[test]
+    fn a_key_inside_a_table_is_warned_about_not_rejected() {
+        let buf = LogBuf(Default::default());
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let appended = format!(
+            "{OLD_HTTP}\n[proxy]\nenabled = false\n\n[tls]\ncustom_ca_path = \"\"\n\
+             allow_insecure_transport = true\n"
+        );
+        std::fs::write(&path, &appended).unwrap();
+        let cfg = AgentConfig::load(path.to_str().unwrap()).expect("a WARN, not an error");
+        // the misplaced key did not opt in: still the legacy absent state
+        assert_eq!(cfg.allow_insecure_transport, None);
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("IGNORED"), "{text}");
+        assert!(text.contains("BEFORE the first [section] header"), "{text}");
+        // a correctly placed key: no WARN
+        let before = text.len();
+        let good =
+            format!("allow_insecure_transport = true\n{OLD_HTTP}\n[proxy]\nenabled = false\n");
+        std::fs::write(&path, &good).unwrap();
+        let cfg = AgentConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(cfg.allow_insecure_transport, Some(true));
+        let after = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(after.len(), before, "no WARN for a top-level key: {after}");
+    }
+
+    #[test]
+    fn the_misplacement_detector_looks_in_every_table_and_only_there() {
+        for yes in [
+            "endpoint = \"x\"\n[tls]\nallow_insecure_transport = true\n",
+            "endpoint = \"x\"\n[proxy]\nallow_insecure_transport = false\n",
+            "endpoint = \"x\"\n[a.b.c]\nallow_insecure_transport = true\n",
+            "endpoint = \"x\"\n[[arr]]\nallow_insecure_transport = true\n",
+            "endpoint = \"x\"\n[tls]\nsub = { allow_insecure_transport = true }\n",
+        ] {
+            assert!(insecure_key_misplaced(yes), "{yes}");
+        }
+        for no in [
+            "allow_insecure_transport = true\nendpoint = \"x\"\n[tls]\nx = 1\n",
+            "endpoint = \"x\"\n",
+            "[tls]\nother_allow_insecure_transport = true\n",
+            "this is not toml [[[",
+            "",
+        ] {
+            assert!(!insecure_key_misplaced(no), "{no}");
+        }
     }
 
     /// A value that is not a boolean is a parse error, never a silent `false` that would later
@@ -464,7 +600,7 @@ mod tests {
         for flag in [false, true] {
             let path = dir.path().join(format!("agent-{flag}.toml"));
             let mut cfg = sample();
-            cfg.allow_insecure_transport = flag;
+            cfg.allow_insecure_transport = Some(flag);
             cfg.save_to(&path).unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(
@@ -472,7 +608,7 @@ mod tests {
                 "{text}"
             );
             let back = AgentConfig::load(path.to_str().unwrap()).unwrap();
-            assert_eq!(back.allow_insecure_transport, flag);
+            assert_eq!(back.allow_insecure_transport, Some(flag));
         }
     }
 }

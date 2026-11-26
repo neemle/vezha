@@ -55,7 +55,7 @@ fn join_and_reconnect_persist_the_computed_flag_into_the_saved_config() {
     let production = &src[..end];
     assert_eq!(
         production
-            .matches("allow_insecure_transport: persist_insecure,")
+            .matches("allow_insecure_transport: Some(persist_insecure),")
             .count(),
         2,
         "join and reconnect"
@@ -96,26 +96,27 @@ fn capture_logs() -> (tracing::subscriber::DefaultGuard, LogBuf) {
     (tracing::subscriber::set_default(subscriber), buf)
 }
 
-fn cfg_with(endpoint: &str, ingress: &str, flag: bool) -> config::AgentConfig {
+fn cfg_with(endpoint: &str, ingress: &str, key: Option<bool>) -> config::AgentConfig {
     let mut cfg = config::AgentConfig::new_for_join(endpoint);
     cfg.server_id = "srv-1".to_string();
     cfg.ingress_endpoint = ingress.to_string();
-    cfg.allow_insecure_transport = flag;
+    cfg.allow_insecure_transport = key;
     cfg
 }
 
-/// The gate `run_agent` calls first: refuses without the flag, passes with it and logs the WARN
-/// at every start (three starts, three WARNs).
+/// The gate `run_agent` calls first: refuses on an explicit `false`, passes with `true` and logs
+/// the WARN at every start (three starts, three WARNs); an ABSENT key (a legacy config) passes
+/// with the LOUD legacy WARN at every start (QA-fix batch, finding 1).
 #[test]
-fn the_start_gate_refuses_without_the_flag_and_warns_at_every_start_with_it() {
-    let err = start_transport_gate(&cfg_with("http://203.0.113.5:50051", "", false))
+fn the_start_gate_refuses_on_false_and_warns_at_every_start_on_true_and_on_an_absent_key() {
+    let err = start_transport_gate(&cfg_with("http://203.0.113.5:50051", "", Some(false)))
         .unwrap_err()
         .to_string();
     assert!(err.contains("allow_insecure_transport"), "{err}");
-    assert!(start_transport_gate(&cfg_with("https://e.example", "", false)).is_ok());
+    assert!(start_transport_gate(&cfg_with("https://e.example", "", Some(false))).is_ok());
     let (_guard, log) = capture_logs();
     for start in 1..=3 {
-        start_transport_gate(&cfg_with("http://203.0.113.5:50051", "", true)).unwrap();
+        start_transport_gate(&cfg_with("http://203.0.113.5:50051", "", Some(true))).unwrap();
         let text = log.text();
         assert_eq!(
             text.matches("This transport is INSECURE").count(),
@@ -123,6 +124,22 @@ fn the_start_gate_refuses_without_the_flag_and_warns_at_every_start_with_it() {
             "{text}"
         );
     }
+    for start in 1..=3 {
+        start_transport_gate(&cfg_with("http://203.0.113.5:50051", "", None)).unwrap();
+        let text = log.text();
+        // the structured field and the message text both carry the marker
+        assert_eq!(
+            text.matches(crate::enrol::LEGACY_HTTP_MARKER).count(),
+            start * 2,
+            "{text}"
+        );
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("refused in a future release"), "{text}");
+    }
+    // an absent key over https: nothing to say
+    let before = log.text().len();
+    start_transport_gate(&cfg_with("https://e.example", "", None)).unwrap();
+    assert_eq!(log.text().len(), before);
 }
 
 fn quiet_listener() -> (std::net::TcpListener, u16) {
@@ -159,8 +176,8 @@ async fn run_agent_refuses_plaintext_http_before_any_connection() {
     let path = dir.path().join("agent.toml");
     let p = path.to_string_lossy().to_string();
     let files = [
-        // an old config: no key at all
-        format!("server_id = \"srv-1\"\nendpoint = \"http://127.0.0.1:{port}\"\n"),
+        // (an old config with no key at all is NOT refused any more: the legacy grace, see
+        // `the_start_gate_...` and the real-binary test)
         // the key present and false
         format!(
             "server_id = \"srv-1\"\nendpoint = \"http://127.0.0.1:{port}\"\n\
@@ -169,10 +186,13 @@ async fn run_agent_refuses_plaintext_http_before_any_connection() {
         // https enrolment endpoint, plaintext ingress
         format!(
             "server_id = \"srv-1\"\nendpoint = \"https://e.example\"\n\
-             ingress_endpoint = \"http://127.0.0.1:{port}\"\n"
+             ingress_endpoint = \"http://127.0.0.1:{port}\"\nallow_insecure_transport = false\n"
         ),
         // the scheme in another case is the same scheme
-        format!("server_id = \"srv-1\"\nendpoint = \"HTTP://127.0.0.1:{port}\"\n"),
+        format!(
+            "server_id = \"srv-1\"\nendpoint = \"HTTP://127.0.0.1:{port}\"\n\
+             allow_insecure_transport = false\n"
+        ),
     ];
     for text in files {
         std::fs::write(&path, &text).unwrap();

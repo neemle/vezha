@@ -60,17 +60,27 @@ and its attempts are limited, but anyone who holds a valid code can enrol a host
 like a password. A command-line argument is visible to every local user, so the agent reads the code from an
 environment variable, standard input or a private file (the `--otp` argument still works, is deprecated and
 warns). Enrolment
-returns a client certificate and a secret that the agent keeps in its data directory (readable by the account
-that runs the agent only). Re-enrolling an existing host needs a fresh code issued by an administrator.
+returns a client certificate and a secret that the agent keeps in its data directory. On Linux and macOS the
+agent creates those files readable by the account that runs it only. On Windows the installer restricts the
+directory to SYSTEM and Administrators on a best-effort basis (the step can fail without stopping the
+installation), so check the permissions of the data directory after installing. Re-enrolling an existing
+host needs a fresh code issued by an administrator.
 
 **Transport and TLS.** The agent connects with TLS (rustls) and trusts the bundled public root certificates,
-plus a custom CA when the operator configures one, plus the CA chain it received at enrolment. There is no
-certificate pinning. The agent refuses a plain `http://` server address: `join` and `reconnect` refuse it
-(except for the loopback host names, for development), and `run` refuses it **unless the operator has opted in
-explicitly** with `--allow-insecure-transport` at enrolment (stored as `allow_insecure_transport = true` in the
-agent's configuration file), in which case the agent logs a warning at every start. Never use that option on
-a real network: the identity proof, the commands and the terminal traffic would then cross the network in
-clear. The agent never retries an `https://` address as `http://`.
+plus exactly one private trust anchor: the custom CA when the operator configures one (and it can be read),
+otherwise the CA chain it received at enrolment. There is no certificate pinning. The agent refuses a plain
+`http://` server address: `join` and `reconnect` refuse it (except for the loopback host names, for
+development), and `run` refuses it **unless the operator has opted in explicitly** with
+`--allow-insecure-transport` at enrolment (stored as `allow_insecure_transport = true` in the agent's
+configuration file, at the top level of the file, before the first `[section]` header), in which case the
+agent logs a warning at every start. `join` and `reconnect` always write the key, `true` or `false`. A
+configuration file written before the key existed has no key: for one release only, such an agent keeps
+running with a warning at every start (and refuses once that grace ends, so set the key or move to `https://`
+before then); an explicit `allow_insecure_transport = false` is refused straight away. Never use that option
+on a real network: the identity proof, the commands and the terminal traffic would then cross the network in
+clear. The agent never retries an `https://` address as `http://`. This setting covers the connection to the
+server only: the address from which the agent downloads an update is sent by the server and may currently be
+`http://` whatever this setting says (see "Updates").
 
 **Who is talking to the server.** The server identifies an agent by a keyed proof (HMAC with the secret above)
 inside its first message, with a timestamp window and a one-time nonce, not by the TLS client certificate. A
@@ -85,7 +95,10 @@ limiting where the agent trusts it are planned improvements.
 
 **Updates.** The server tells the agent where to download a new binary and which checksum to expect. Today
 this protects against a damaged download, not against a malicious sender, because the address and the checksum
-come from the same place. The agent contains verification code for **signed** updates (an Ed25519 signature
+come from the same place. The download address comes from the server, not from the agent's configuration, and
+the agent currently accepts an `http://` address for it: the `allow_insecure_transport` setting does not apply
+to downloads, and a signed-update key (below) is what turns on the requirement for `https://`, so until a key
+is set a download can be plain `http://`. The agent contains verification code for **signed** updates (an Ed25519 signature
 over the version, platform, binary hash and an expiry, checked against a public key compiled into the agent),
 but the key is empty in current builds, so the agent accepts **unsigned** updates and no release has been
 signed. The planned design (owner to confirm): a signed bundle per release carrying a key identifier, the

@@ -184,7 +184,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 server_id: result.server_id,
                 endpoint,
                 ingress_endpoint,
-                allow_insecure_transport: persist_insecure,
+                // always written, true or false: only a pre-existing file lacks the key
+                allow_insecure_transport: Some(persist_insecure),
                 ..cfg
             };
             agent_config.save_default()?;
@@ -221,7 +222,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 server_id,
                 endpoint,
                 ingress_endpoint,
-                allow_insecure_transport: persist_insecure,
+                // always written, true or false: only a pre-existing file lacks the key
+                allow_insecure_transport: Some(persist_insecure),
                 ..cfg
             };
             agent_config.save_default()?;

@@ -57,7 +57,7 @@ fn config(endpoint: &str, ingress: &str, flag: bool) -> AgentConfig {
     let mut cfg = AgentConfig::new_for_join(endpoint);
     cfg.server_id = "srv-1".to_string();
     cfg.ingress_endpoint = ingress.to_string();
-    cfg.allow_insecure_transport = flag;
+    cfg.allow_insecure_transport = Some(flag);
     cfg
 }
 
@@ -119,7 +119,7 @@ async fn the_stream_channel_refuses_plain_http_without_the_flag_before_any_conne
     assert_eq!(probe.accepted(), 0, "a plaintext endpoint was dialled");
 }
 
-/// Not a usable URL (a foreign scheme, no scheme, whitespace, user information): refused with and
+/// Not a usable URL (a foreign scheme, no scheme, a leading space, empty): refused with and
 /// without the flag, zero connections.
 #[tokio::test]
 async fn weird_urls_are_refused_even_with_the_flag() {
@@ -132,11 +132,6 @@ async fn weird_urls_are_refused_even_with_the_flag() {
         host.clone(),
         format!("//{host}"),
         format!(" http://{host}"),
-        format!("http://{host} "),
-        format!("http://user:pw@{host}"),
-        format!("http://localhost@{host}"),
-        format!("https://user@{host}"),
-        format!("http://{host}#frag"),
         String::new(),
     ];
     for flag in [false, true] {
@@ -171,6 +166,28 @@ async fn with_the_flag_the_plain_http_endpoint_is_dialled() {
             probe.first_connection().await > 0,
             "{url}: nothing was dialled"
         );
+    }
+}
+
+/// QA-fix finding 1: a legacy config (the key ABSENT) keeps dialling its `http://` endpoint (the
+/// grace), both dial paths; an explicit `false` does not (`plain_http_is_not_dialled_...` above).
+#[tokio::test]
+async fn an_absent_key_is_the_legacy_grace_and_still_dials_plain_http() {
+    let probe = Probe::new();
+    let url = format!("http://127.0.0.1:{}", probe.port);
+    let mut cfg = config(&url, "", false);
+    cfg.allow_insecure_transport = None;
+    assert_eq!(cfg.check_run_transport(), Ok(()));
+    let _ = tokio::time::timeout(Duration::from_millis(1500), build_channel(&cfg, &url)).await;
+    assert!(probe.first_connection().await > 0, "nothing was dialled");
+    let api = EnrollmentApi { config: &cfg };
+    let status = tokio::time::timeout(
+        Duration::from_millis(1500),
+        api.mint_cert(MintCertRequest::default()),
+    )
+    .await;
+    if let Ok(Err(status)) = status {
+        assert_ne!(status.code(), tonic::Code::FailedPrecondition, "{status}");
     }
 }
 

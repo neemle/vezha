@@ -80,8 +80,11 @@ const SECURE: [&str; 9] = [
     "https://[::1]",
 ];
 
-/// What is not a usable server URL at all: refused whatever the flag says.
-const MALFORMED: [&str; 28] = [
+/// What is not a usable server URL at all: refused whatever the flag says. At `run` the SCHEME
+/// alone decides (QA-fix batch, finding 2): no scheme, a foreign scheme, a scheme with nothing
+/// after it, or leading space. The host rules (userinfo, whitespace inside, `%`, ...) are the
+/// enrolment parser's and are in [`SCHEME_ONLY`].
+const MALFORMED: [&str; 18] = [
     "",
     "grpc.example:50051",
     "grpc.example",
@@ -100,17 +103,70 @@ const MALFORMED: [&str; 28] = [
     "http://",
     "https://",
     " https://grpc.example",
-    "https://grpc.example ",
-    "http://grpc.example\n",
-    "https://grpc.exa mple",
-    "https://grpc.example\t",
-    "https://user@grpc.example",
-    "https://user:secret@grpc.example",
-    "http://localhost@evil.example",
-    "http://evil.example#@localhost",
-    r"http://evil.example\@localhost",
-    "http://%6c%6fcalhost",
 ];
+
+/// What the strict ENROLMENT parser refuses (trailing dot, non-ASCII host, `@` or `#` anywhere,
+/// overlong host or label, whitespace, `%` in the host) but `run` judges by the scheme alone: an
+/// `https://` one keeps working at `run` (it worked before the slice B check), an `http://` one
+/// needs the permission (explicit `true`, or the legacy grace of an absent key).
+fn scheme_only() -> Vec<(String, bool)> {
+    let mut v: Vec<(String, bool)> = [
+        "https://h.example.",
+        "https://h.example.:50051",
+        "https://пример.example",
+        "https://h.example/p@q",
+        "https://h.example/#frag",
+        "https://h.example\t",
+        "https://grpc.example ",
+        "https://grpc.exa mple",
+        "https://user@grpc.example",
+        "https://user:secret@grpc.example",
+        "HTTPS://H.EXAMPLE.",
+    ]
+    .iter()
+    .map(|s| (s.to_string(), true))
+    .collect();
+    v.push((format!("https://{}.example", "a".repeat(64)), true));
+    v.push((format!("https://{}", "a".repeat(300)), true));
+    for s in [
+        "http://h.example.",
+        "http://пример.example",
+        "http://h.example/p@q",
+        "http://grpc.example\n",
+        "http://localhost@evil.example",
+        "http://evil.example#@localhost",
+        r"http://evil.example\@localhost",
+        "http://%6c%6fcalhost",
+    ] {
+        v.push((s.to_string(), false));
+    }
+    v
+}
+
+/// QA-fix finding 2: at `run` the scheme alone decides. The https spellings the enrolment parser
+/// refuses are accepted (with either value of the permission), the http ones need it; the same
+/// strings are still refused by the enrolment parser (`check_endpoint`).
+#[test]
+fn at_run_the_scheme_alone_decides_and_the_host_rules_stay_at_enrolment() {
+    for (e, https) in scheme_only() {
+        for allow in [false, true] {
+            let got = check_run_endpoint("endpoint", &e, allow);
+            if https {
+                assert_eq!(got, Ok(Transport::Secure), "{e:?} allow={allow}");
+            } else if allow {
+                assert_eq!(got, Ok(Transport::PlaintextByFlag), "{e:?}");
+            } else {
+                assert!(got.is_err(), "{e:?} must need the permission");
+            }
+        }
+        // enrolment is as strict as it was: the strict parser still refuses every one of them
+        // (with the flag, so that only the parse can be the reason)
+        assert!(
+            check_endpoint("enrolment endpoint", &e, true).is_err(),
+            "{e:?} must still be refused at enrolment"
+        );
+    }
+}
 
 #[test]
 fn run_refuses_every_plain_http_spelling_without_the_flag() {
@@ -203,7 +259,7 @@ fn both_endpoints_are_checked_and_named_in_the_refusal() {
 fn the_gate_logs_the_insecure_warning_at_every_start_when_the_flag_is_set() {
     let (_guard, log) = capture_logs();
     for start in 1..=3 {
-        gate_run_transport("http://203.0.113.5:50051", "", true).unwrap();
+        gate_run_transport("http://203.0.113.5:50051", "", Some(true)).unwrap();
         let n = log.text().matches("This transport is INSECURE").count();
         assert_eq!(n, start, "one WARN per start: {}", log.text());
     }
@@ -219,7 +275,7 @@ fn the_gate_logs_the_insecure_warning_at_every_start_when_the_flag_is_set() {
 #[test]
 fn the_gate_warns_for_a_loopback_http_too() {
     let (_guard, log) = capture_logs();
-    gate_run_transport("http://127.0.0.1:50051", "", true).unwrap();
+    gate_run_transport("http://127.0.0.1:50051", "", Some(true)).unwrap();
     assert!(
         log.text().contains("This transport is INSECURE"),
         "{}",
@@ -231,14 +287,14 @@ fn the_gate_warns_for_a_loopback_http_too() {
 fn the_gate_warns_about_a_stale_flag_over_https_and_is_silent_without_the_flag() {
     {
         let (_guard, log) = capture_logs();
-        gate_run_transport("https://e.example", "https://i.example", true).unwrap();
+        gate_run_transport("https://e.example", "https://i.example", Some(true)).unwrap();
         let text = log.text();
         assert!(text.contains("has no effect"), "{text}");
         assert!(!text.contains("INSECURE"), "{text}");
     }
     {
         let (_guard, log) = capture_logs();
-        gate_run_transport("https://e.example", "", false).unwrap();
+        gate_run_transport("https://e.example", "", Some(false)).unwrap();
         assert_eq!(
             log.text(),
             "",
@@ -250,9 +306,68 @@ fn the_gate_warns_about_a_stale_flag_over_https_and_is_silent_without_the_flag()
 #[test]
 fn a_refusal_logs_no_insecure_warning_and_returns_the_error() {
     let (_guard, log) = capture_logs();
-    let err = gate_run_transport("http://203.0.113.5:50051", "", false).unwrap_err();
+    let err = gate_run_transport("http://203.0.113.5:50051", "", Some(false)).unwrap_err();
     assert!(err.contains("allow_insecure_transport"), "{err}");
     assert!(!log.text().contains("INSECURE"), "{}", log.text());
+}
+
+/// QA-fix finding 3: the refusal tells where the key goes (top level, BEFORE the first
+/// `[section]`; appended at the end it lands in `[tls]` / `[proxy]` and is ignored).
+#[test]
+fn the_refusal_says_where_the_key_goes() {
+    for e in ["http://203.0.113.5:50051", "HTTP://h.example"] {
+        let err = check_run_endpoint("endpoint", e, false).unwrap_err();
+        assert!(err.contains("top level of agent.toml"), "{err}");
+        assert!(err.contains("BEFORE the first [section] header"), "{err}");
+        assert!(err.contains("[tls]"), "{err}");
+    }
+    let err = gate_run_transport("http://h.example", "", Some(false)).unwrap_err();
+    assert!(err.contains("BEFORE the first [section] header"), "{err}");
+    // the legacy WARN says it too
+    assert!(RUN_LEGACY_HTTP_WARNING.contains("BEFORE the first [section] header"));
+}
+
+/// QA-fix finding 1: a legacy config (the key ABSENT) with an `http://` endpoint runs, with the
+/// loud WARN at every start; an explicit `false` refuses; `true` runs with its WARN. Whatever the
+/// key, a malformed scheme is refused.
+#[test]
+fn an_absent_key_is_a_one_release_grace_with_a_loud_warn_at_every_start() {
+    let (_guard, log) = capture_logs();
+    for start in 1..=3 {
+        gate_run_transport("http://203.0.113.5:50051", "", None).unwrap();
+        let text = log.text();
+        assert_eq!(text.matches("WARN").count(), start, "{text}");
+        assert_eq!(
+            text.matches(LEGACY_HTTP_MARKER).count(),
+            2 * start,
+            "{text}"
+        );
+    }
+    let text = log.text();
+    assert!(text.contains("plain http://"), "{text}");
+    assert!(text.contains("in clear"), "{text}");
+    assert!(
+        text.contains(
+            "This will be refused in a future release (the next one); set \
+             allow_insecure_transport = true to keep it, or move to https"
+        ),
+        "{text}"
+    );
+    // the ingress alone plain is enough for the grace and the WARN
+    gate_run_transport("https://e.example", "http://i.example", None).unwrap();
+    // never the URL
+    assert!(!text.contains("203.0.113.5"), "{text}");
+    // the same file with an explicit false is refused, with true it is the ordinary WARN
+    assert!(gate_run_transport("http://203.0.113.5:50051", "", Some(false)).is_err());
+    assert!(gate_run_transport("http://203.0.113.5:50051", "", Some(true)).is_ok());
+    // the grace is for http only
+    for bad in ["ws://h.example", "", "h.example", "http://"] {
+        assert!(gate_run_transport(bad, "", None).is_err(), "{bad:?}");
+    }
+    // https with an absent key: silent
+    let (_g2, quiet) = capture_logs();
+    gate_run_transport("https://e.example", "https://i.example", None).unwrap();
+    assert_eq!(quiet.text(), "");
 }
 
 #[test]

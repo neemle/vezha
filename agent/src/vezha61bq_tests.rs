@@ -100,10 +100,113 @@ fn table() -> Vec<(String, bool, bool)> {
     out
 }
 
+/// QA-fix finding 2: the rows of [`table`] whose verdict at `run` is NOT the strict host parser's
+/// any more (the table is the ENROLMENT verdict; at `run` the scheme alone decides). (endpoint,
+/// accepted at `run` without the permission, with it). The 100 000-character and the 300/64
+/// character rows are handled in [`run_verdict`].
+const RUN_DIFFERS: [(&str, bool, bool); 36] = [
+    ("https://h.example ", true, true),
+    ("https://h.example\n", true, true),
+    ("https://h.example\r\n", true, true),
+    ("http://h.example\n", false, true),
+    ("https://h .example", true, true),
+    ("https://h.example\u{a0}", true, true),
+    ("https://a@h.example", true, true),
+    ("http://a@h.example", false, true),
+    ("https://a:b@h.example", true, true),
+    ("http://a:b@h.example", false, true),
+    ("https://h.example/p@q", true, true),
+    ("https://h.example#f", true, true),
+    ("http://[::1", false, true),
+    ("https://[::1]x", true, true),
+    ("https://[zz]", true, true),
+    ("https://h.example:0", true, true),
+    ("https://h.example:65536", true, true),
+    ("https://h.example:", true, true),
+    ("https://h.example:-1", true, true),
+    ("https://h\u{ff0e}example", true, true),
+    ("https://h.example.", true, true),
+    ("http://h.example.", false, true),
+    ("https://gr\u{fc}n.example", true, true),
+    // the rows that stay the same are listed again on purpose: a scheme mismatch is refused
+    (" https://h.example", false, false),
+    ("\thttps://h.example", false, false),
+    (" http://h.example", false, false),
+    ("\u{4b9}ttp://h.example", false, false),
+    ("\u{ff48}ttp://h.example", false, false),
+    ("http\u{200b}://h.example", false, false),
+    ("https://", false, false),
+    ("http://", false, false),
+    ("", false, false),
+    ("ws://h.example", false, false),
+    ("h.example", false, false),
+    ("//h.example", false, false),
+    ("https:h.example", false, false),
+];
+
+/// The verdict at `run` of a row of [`table`]: the override if there is one, the table's own
+/// otherwise; the over-long hosts are accepted for https now.
+fn run_verdict(endpoint: &str, without: bool, with: bool) -> (bool, bool) {
+    if let Some((_, a, b)) = RUN_DIFFERS.iter().find(|(e, _, _)| *e == endpoint) {
+        return (*a, *b);
+    }
+    // https://aaaa...a.example (an over-long host or label): enrolment refuses, `run` does not
+    let long_host = endpoint
+        .strip_prefix("https://")
+        .and_then(|r| r.strip_suffix(".example"))
+        .is_some_and(|r| r.len() >= 64 && r.bytes().all(|b| b == b'a'));
+    if long_host {
+        return (true, true);
+    }
+    (without, with)
+}
+
+/// The ENROLMENT verdict (the strict parser plus the loopback rule) of a row of [`table`]: the
+/// table's own, except the three loopback hosts, which `join` accepts over `http://` without the
+/// flag.
+fn enrol_verdict(endpoint: &str, without: bool, with: bool) -> (bool, bool) {
+    match endpoint {
+        "http://localhost" | "http://127.0.0.1:50051" | "http://[::1]" => (true, with),
+        _ => (without, with),
+    }
+}
+
+/// At `enrol` (join/reconnect) the strict host parser still judges every spelling.
 #[test]
-fn every_spelling_has_the_expected_verdict_with_and_without_the_flag() {
+fn at_enrolment_the_strict_host_parser_still_decides_every_spelling() {
+    use crate::enrol::check_endpoint;
     let mut wrong = Vec::new();
     for (endpoint, without, with) in table() {
+        let (without, with) = enrol_verdict(&endpoint, without, with);
+        for (flag, want) in [(false, without), (true, with)] {
+            let got = check_endpoint("enrolment endpoint", &endpoint, flag).is_ok();
+            if got != want {
+                let shown: String = endpoint.chars().take(60).collect();
+                wrong.push(format!("{shown:?} flag={flag}: got {got}, want {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn every_spelling_has_the_expected_run_verdict_with_and_without_the_permission() {
+    let mut wrong = Vec::new();
+    for (endpoint, without, with) in table() {
+        let (without, with) = run_verdict(&endpoint, without, with);
+        // the legacy grace (an absent key) is the same verdict as the permission
+        {
+            let mut cfg = AgentConfig::new_for_join("https://ok.example");
+            cfg.ingress_endpoint = endpoint.clone();
+            cfg.allow_insecure_transport = None;
+            if !endpoint.is_empty() {
+                assert_eq!(
+                    cfg.check_run_transport().is_ok(),
+                    with,
+                    "absent key: {endpoint:.60}"
+                );
+            }
+        }
         for (flag, want) in [(false, without), (true, with)] {
             let got = check_run_endpoint("endpoint", &endpoint, flag).is_ok();
             if got != want {
@@ -116,7 +219,7 @@ fn every_spelling_has_the_expected_verdict_with_and_without_the_flag() {
             let in_config = {
                 let mut cfg = AgentConfig::new_for_join("https://ok.example");
                 cfg.ingress_endpoint = endpoint.clone();
-                cfg.allow_insecure_transport = flag;
+                cfg.allow_insecure_transport = Some(flag);
                 cfg.check_run_transport().is_ok()
             };
             assert_eq!(as_endpoint, got, "pair, endpoint slot");
@@ -140,7 +243,13 @@ fn a_refusal_never_echoes_the_endpoint_or_its_user_information() {
         "ws://very-distinct-host-4711.example/path-secret",
         "very-distinct-host-4711.example/path-secret",
     ] {
-        let err = check_run_endpoint("endpoint", endpoint, false).unwrap_err();
+        let err = check_run_endpoint("endpoint", endpoint, false)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            err.is_empty() == endpoint.starts_with("https://"),
+            "{endpoint}: {err}"
+        );
         for leak in ["secret", "very-distinct-host-4711", "tok3n"] {
             assert!(!err.contains(leak), "{endpoint}: {err}");
         }
@@ -219,23 +328,23 @@ fn the_flag_in_the_file() {
     );
     std::fs::write(&path, &flipped).unwrap();
     let loaded = AgentConfig::load(path.to_str().unwrap()).unwrap();
-    assert!(loaded.allow_insecure_transport);
+    assert_eq!(loaded.allow_insecure_transport, Some(true));
     loaded.save_to(&path).unwrap();
     let again = AgentConfig::load(path.to_str().unwrap()).unwrap();
-    assert!(again.allow_insecure_transport);
+    assert_eq!(again.allow_insecure_transport, Some(true));
     // The key is written at the root, above the first table header of the file.
     let key_at = text.find("allow_insecure_transport").unwrap();
     let first_table = text.find("\n[").unwrap_or(text.len());
     assert!(key_at < first_table, "the key is inside a table: {text}");
-    // Characterization (a note in TESTING.md): the refusal message tells an operator to put
-    // `allow_insecure_transport = true` in agent.toml; the file ends with tables, so a line APPENDED
-    // to it (`echo ... >> agent.toml`) lands inside the last table and is silently ignored. It fails
-    // closed (the agent keeps refusing) but the operator is not told why.
+    // QA-fix finding 3: the refusal message tells an operator where the key goes (top level,
+    // before the first section); a line APPENDED to the file (`echo ... >> agent.toml`) lands
+    // inside the last table and is ignored by serde (the loader WARNs: see the config tests).
+    // The agent keeps what the top level says.
     let appended = format!("{text}\nallow_insecure_transport = true\n");
     std::fs::write(&path, &appended).unwrap();
     let c = AgentConfig::load(path.to_str().unwrap()).expect("an appended key is not an error");
     assert!(
-        !c.allow_insecure_transport,
+        c.allow_insecure_transport == Some(false),
         "an appended key must not opt in"
     );
     // A second root-level key is a parse error, never a silent last-wins opt-in.

@@ -12,7 +12,10 @@
 //! VEZHA-61 slice B: the flag is now `--allow-insecure-transport` (`--insecure-http` stays as an
 //! alias, one flag, not two), it is PERSISTED as `allow_insecure_transport` in `agent.toml`
 //! ([`persisted_flag`]), and `run` refuses a plaintext endpoint unless it is set
-//! ([`gate_run_transport`]), with no loopback exception there.
+//! ([`gate_run_transport`]), with no loopback exception there. QA-fix batch: at `run` the SCHEME
+//! alone decides (the strict host parser below is for enrolment only), and an old `agent.toml`
+//! with an `http://` endpoint and NO `allow_insecure_transport` key runs, with a loud WARN, for
+//! one release (see the `run` section).
 //!
 //! The endpoint is parsed strictly, not by a prefix test: the host that counts is the one the
 //! connection will go to, so userinfo (`http://localhost@evil.example/` connects to `evil.example`),
@@ -214,23 +217,67 @@ pub fn is_https(url: &str) -> bool {
 //
 // At `run` the agent exchanges its identity proof, commands, terminal keystrokes and files with
 // the server. Over plaintext `http://` all of it crosses the network in clear. So `run` FAILS
-// CLOSED: a plain `http://` endpoint (`endpoint` or `ingress_endpoint` of `agent.toml`) is refused
-// before any connection is made, unless the persisted `allow_insecure_transport` flag is true.
+// CLOSED on an explicit `allow_insecure_transport = false`: a plain `http://` endpoint
+// (`endpoint` or `ingress_endpoint` of `agent.toml`) is refused before any connection is made.
 // There is no loopback special case at `run` (the flag is the explicit opt-in, for any host); the
-// flag is written by `join` / `reconnect --allow-insecure-transport` or by editing `agent.toml`.
-// An old `agent.toml` without the key means `false`; an `https://` configuration is unaffected.
-// The parse is the strict one of enrolment: a malformed endpoint (userinfo, no scheme, `ws://`,
-// whitespace, ...) is refused too, flag or not.
+// flag is written by `join` / `reconnect` (always, `true` or `false`) or by editing `agent.toml`.
+//
+// The three states of the key (`AgentConfig.allow_insecure_transport: Option<bool>`):
+//   * `Some(true)`  - opted in: runs, with a WARN at every start (`RUN_INSECURE_WARNING`);
+//   * `Some(false)` - explicit refusal: an `http://` endpoint is refused;
+//   * `None`        - the key is ABSENT: a legacy `agent.toml`, written before the key existed.
+//     Grace for ONE release (the agent must not drop off the fleet after a server-driven upgrade):
+//     an `http://` endpoint runs with the LOUD `RUN_LEGACY_HTTP_WARNING` at every start, carrying
+//     the log marker `LEGACY_HTTP_MARKER`. The grace is REMOVED in the next release: `None` then
+//     means `false`. `join` / `reconnect` never leave the key absent, so only a pre-existing file
+//     gets the grace; an agent that re-saves its config keeps the key absent (it is not written
+//     when `None`).
+//
+// The strict host parser of enrolment is NOT applied at `run`: the scheme alone decides (`http`,
+// `https`, anything else is refused), so a trailing-dot, IDN or otherwise odd `https://` endpoint
+// that worked before keeps working. An empty endpoint, a non-http(s) scheme and a URL with
+// nothing after `scheme://` are refused (with and without the key).
 
-/// Checks one endpoint of `agent.toml` for `run`. The message never repeats the endpoint (it may
-/// carry user information).
+/// Where the key goes. Part of every refusal: appended at the END of the file it would land inside
+/// the `[tls]` or `[proxy]` table and be silently ignored.
+pub const KEY_PLACEMENT_HINT: &str =
+    "Put the key at the top level of agent.toml, BEFORE the first \
+    [section] header (a line added at the end of the file lands inside [tls] or [proxy] and is \
+    ignored).";
+
+/// The log marker (a stable token, greppable, also a structured field) of the legacy grace WARN.
+pub const LEGACY_HTTP_MARKER: &str = "legacy_http_transport_grace";
+
+/// Scheme of an endpoint at `run`: `Some(true)` = https, `Some(false)` = http (both any letter
+/// case), `None` = anything else.
+fn run_scheme(endpoint: &str) -> Option<bool> {
+    if is_https(endpoint) {
+        return Some(true);
+    }
+    endpoint
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        .then_some(false)
+}
+
+/// Checks one endpoint of `agent.toml` for `run`: the scheme alone decides (QA-fix batch). The
+/// message never repeats the endpoint (it may carry user information). `allow_insecure_transport`
+/// is the effective permission (explicit `true`, or the legacy grace of an absent key).
 pub fn check_run_endpoint(
     what: &str,
     endpoint: &str,
     allow_insecure_transport: bool,
 ) -> Result<Transport, String> {
-    let parsed = parse(endpoint).map_err(|e| format!("the {what} in agent.toml {e}"))?;
-    if parsed.https {
+    let https = run_scheme(endpoint).ok_or_else(|| {
+        format!("the {what} in agent.toml is empty or does not start with https:// or http://")
+    })?;
+    let rest = &endpoint[if https { 8 } else { 7 }..];
+    if rest.is_empty() {
+        return Err(format!(
+            "the {what} in agent.toml has nothing after the scheme"
+        ));
+    }
+    if https {
         return Ok(Transport::Secure);
     }
     if allow_insecure_transport {
@@ -240,7 +287,8 @@ pub fn check_run_endpoint(
         "refusing to start: the {what} in agent.toml is plain http://, so the identity proof, the \
          commands and the terminal sessions of this agent would cross the network in clear. Use an \
          https:// endpoint, or opt in explicitly with allow_insecure_transport = true in agent.toml \
-         (enrol with --allow-insecure-transport to have it written). Nothing was sent."
+         (enrol with --allow-insecure-transport to have it written). {KEY_PLACEMENT_HINT} \
+         Nothing was sent."
     ))
 }
 
@@ -267,31 +315,43 @@ pub fn check_run_endpoints(
     Ok(out)
 }
 
-/// What `run` logs at EVERY start when `allow_insecure_transport` is set and an endpoint is plain
+/// What `run` logs at EVERY start when `allow_insecure_transport` is true and an endpoint is plain
 /// `http://`.
 pub const RUN_INSECURE_WARNING: &str = "allow_insecure_transport is set and an endpoint in \
     agent.toml is plain http://: everything this agent exchanges with its server (identity proof, \
     commands, terminal sessions) crosses the network in clear. This transport is INSECURE; use \
     https:// and remove allow_insecure_transport.";
 
-/// What `run` logs at every start when the flag is set but every endpoint is `https://`.
+/// What `run` logs at every start when the flag is true but every endpoint is `https://`.
 pub const RUN_STALE_FLAG_WARNING: &str = "allow_insecure_transport is set in agent.toml but every \
     endpoint is https://, so it has no effect; remove it so that a later http:// edit is refused.";
 
-/// The start-up gate of `run`: refuses a plaintext endpoint without the flag (see above) and, with
-/// the flag, logs the WARN, at every start.
+/// What `run` logs at EVERY start for a legacy `agent.toml` (the key is absent) with an `http://`
+/// endpoint: it runs, for one release, and says what will happen.
+pub const RUN_LEGACY_HTTP_WARNING: &str = "legacy_http_transport_grace: agent.toml has a plain \
+    http:// endpoint and no allow_insecure_transport key, so this agent talks to its server in \
+    clear (identity proof, commands, terminal sessions) and is allowed to run only as a grace for \
+    configurations written before the key existed. This will be refused in a future release (the \
+    next one); set allow_insecure_transport = true to keep it, or move to https. The key goes at \
+    the top level of agent.toml, BEFORE the first [section] header.";
+
+/// The start-up gate of `run`: refuses a plaintext endpoint on an explicit `false`, and logs the
+/// WARN at every start for `Some(true)` (the opt-in) and for `None` (the legacy grace). `key` is
+/// the value of `allow_insecure_transport` as the file states it.
 pub fn gate_run_transport(
     endpoint: &str,
     ingress_endpoint: &str,
-    allow_insecure_transport: bool,
+    key: Option<bool>,
 ) -> Result<(), String> {
-    let transports = check_run_endpoints(endpoint, ingress_endpoint, allow_insecure_transport)?;
-    if allow_insecure_transport {
-        if transports.contains(&Transport::PlaintextByFlag) {
-            tracing::warn!("{RUN_INSECURE_WARNING}");
-        } else {
-            tracing::warn!("{RUN_STALE_FLAG_WARNING}");
+    let transports = check_run_endpoints(endpoint, ingress_endpoint, key != Some(false))?;
+    let plain = transports.contains(&Transport::PlaintextByFlag);
+    match key {
+        Some(true) if plain => tracing::warn!("{RUN_INSECURE_WARNING}"),
+        Some(true) => tracing::warn!("{RUN_STALE_FLAG_WARNING}"),
+        None if plain => {
+            tracing::warn!(marker = LEGACY_HTTP_MARKER, "{RUN_LEGACY_HTTP_WARNING}")
         }
+        _ => {}
     }
     Ok(())
 }
