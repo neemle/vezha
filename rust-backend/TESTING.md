@@ -23148,3 +23148,124 @@ groups). The arch gate is NOT wired into CI (report mode only), so no CI job rea
 * VEZHA-177 Traefik steps (the header-stripping `headers` middleware first, then `passTLSClientCert`, the proxy secret) and `CLIENT_CERT_STRICT_START`:
   `## VEZHA-177 forwarded client certificate (M1)`, "Owner steps".
 * VEZHA-204: the ops files are tools run by the owner; see `## VEZHA-204 terminal audit secrets`.
+
+## VEZHA-33 wave A D2
+
+Branch `run8-d33d2`, cut from main 5b8a415a. Slice D2 of the architecture handoff (VEZHA-33 comment 180b74d4): clusters, cluster members, servers, the join and
+reconnect codes and the remote-session gate leave the in-memory `Store` and answer from the database only. Built and run in the Docker image `vezha165-live:1`
+from a container-local copy (`git archive`), target directory `/target/r8d33d2`, a disposable `pg.lite` (`max_connections=100`,
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`). Slice D1 (alerts, incidents, channels) was done in parallel by another developer; the files of its domains were not touched
+except the test set-ups listed below. `ci/baselines/*` were NOT edited: the integrator sets the floors.
+
+### What moved
+
+* **Production (`main.rs`, `codes.rs`).** The in-memory twin (the branch after the database `return`, and every write-through or eviction block after a
+  database write) is deleted from: `create_cluster`, `list_clusters`, `get_cluster`, `update_cluster`, `delete_cluster`, `add_cluster_member`,
+  `remove_cluster_member`, `update_member_role`, `get_cluster_my_role`, `list_cluster_members`, `list_servers_by_cluster`, `get_server`, `update_server`,
+  `pause_server`, `delete_server`, `generate_join_otp`, `generate_reconnect_otp`, `set_server_platform_paused`, `admin_set_ip_stick_mode` (19 handlers) and
+  from the inline branches of `upgrade_agent`, `admin_clear_server_metrics` and `require_remote_session_allowed` (3). Each answers `ApiError::pool_unavailable()`
+  (503 `0x00090001`) when there is no business database (`let pool = state.business_db.as_ref().ok_or_else(ApiError::pool_unavailable)?`; the `Option` stays
+  until F2). `store.read()/write()` sites in `main.rs`: 90 -> 55. `ERR_CLUSTER_ACCESS_DENIED_IN_STORE` (`codes.rs`) lost its last user and is deleted.
+  Database-mode answers (codes, bodies, order) are unchanged: zero diff in the DB-tier snapshots of `clusters_servers` and `platform_admin`.
+* **Transactions (S1 `PgConn::begin()` / `Tx`).** `delete_server` (handoff item 8): the best-effort legacy `enrollment_otps` cleanup (probe, then the delete in a
+  savepoint via `Tx::best_effort`) and `DELETE_SERVER_SQL` are one transaction; a failing statement gives the legacy rows back (`a_failing_server_delete_gives_the_legacy_enrollment_rows_back`).
+  `add_cluster_member` (item 12): the e-mail lookup and the insert of the member or of the invitation are one transaction under
+  `pg_advisory_xact_lock(hashtextextended('cluster_member:<cluster>:<email>', 0))`; a unique violation is answered with the same 409 as before after an explicit
+  rollback (the connection is kept).
+* **Item 7 (`generate_join_otp` / `generate_reconnect_otp`) is NOT converted: a deliberate deviation from the handoff.** The only mandatory write of a mint is the
+  legacy-table upsert, one statement. The unified `otps` upsert (VEZHA-229) and the audit row (VEZHA-214 / 226) are best-effort BY DECISION and pinned
+  (`a_failing_audit_table_never_stops_an_otp_mint_and_the_failure_is_counted_and_logged`: a failing `audit_log` does not stop the mint). Putting them in one
+  transaction with the legacy row would make an audit failure roll the code back (the handoff test plan says "mint 500"), i.e. reverse that pinned decision;
+  a transaction around one mandatory statement buys nothing. Left to the TL / owner: if a failed audit row SHOULD refuse the mint, it is a policy change (VEZHA-214),
+  not a persistence one.
+* **The Store itself.** No `Store` field is deleted in this slice: `clusters`, `cluster_members`, `servers` and `otps` are still read by the shared gate helpers
+  (`get_caller_cluster_role_mem`, `has_cluster_access`, `cluster_owner_hidden_in_store`, `lookup_server_cluster`, `server_role_rank_with`,
+  `has_cluster_membership_with`: the handoff leaves them to F2) and by the in-memory halves of D1 / D3 / F1 (`list_admin_*_in_memory`,
+  `build_admin_dashboard_snapshot`, the alert and incident twins, `target_is_platform_admin`), and are written by `hydrate_store_from_business_db` and the sign-in
+  mirror (`ensure_oidc_user_for_profile`, accepted invitations -> `cluster_members`, F1). `Store` has no methods. `validate_enrolment_otp` (`grpc_modes.rs`) has
+  no in-memory branch in this tree (it was database-only); the in-memory OTP twin was the branch of the two mint handlers above, which is gone, together with the
+  `store.otps` writes of the mints and of the cluster / server deletes.
+
+### Tests
+
+Plain tier deleted (each has a database-tier twin asserting the same, named):
+
+| deleted | twin |
+|---|---|
+| `http_characterization_clusters_tests::the_alias_of_a_server_put_follows_the_same_rule_in_the_in_memory_twin` | `the_alias_of_a_server_put_follows_one_rule_for_every_value_and_every_role_that_may_write` |
+| `...::the_join_and_reconnect_otp_routes_need_the_admin_role_without_a_business_database` | `...::the_join_and_reconnect_otp_routes_need_the_admin_role_on_the_database` |
+| `...::the_in_memory_otp_role_check_comes_after_authentication_and_existence` | `...::the_otp_role_check_comes_after_authentication_existence_and_membership` |
+| `http_characterization_streaming_tests::in_memory_server_routes_refuse_the_path_of_another_cluster_like_an_unknown_server` | `every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server` |
+| `berserk_s2g2_tests::in_memory_the_rule_routes_and_my_role_follow_the_ownership_and_deleted_owner_rules` | `berserk_s2g2b_tests::a_deleted_owners_cluster_answers_my_role_and_the_cluster_update_of_members_like_an_outsider`, `berserk_s2g2_tests::a_deleted_owners_cluster_refuses_the_write_routes_of_its_members_and_writes_nothing`, `cluster_owner_deleted_tests::on_the_database_every_resolver_helper_refuses_members_of_a_deleted_owners_cluster`; the in-memory alert-rule ownership table of that file (D1) stays in `in_memory_the_ownership_table_of_rule_update_and_delete_is_complete` |
+| `berserk_s2g2b_tests::in_memory_a_deleted_owners_cluster_refuses_its_members_the_reads_and_the_writes` | the same three database tests, and `a_grant_holder_mints_a_join_code_as_an_owner_until_the_grant_or_the_owner_goes` |
+| `ws_platform_admin_recheck_tests::memory_the_tick_reports_a_withdrawn_flag` | `db_the_tick_reports_a_withdrawn_flag` (the tunnel tick now runs the remote gate, which has no in-memory answer) |
+
+Plain tier rewritten: `s2_vezha146::in_memory_a_paused_server_is_refused_...` -> `without_a_business_database_the_gate_answers_the_pools_503_for_every_server`
+(the gate fails closed). Database tier deleted: `clear_metrics_without_a_business_database_clears_a_store_server_and_only_it` (the database clear is
+`clear_metrics_takes_every_uuid_spelling_and_deletes_and_audits_the_canonical_id` and `clear_metrics_of_an_unknown_server_is_a_404_and_issues_no_delete` of the same file), `the_cached_server_row_keeps_last_ip_has_gui_and_last_seen_after_a_put_or_a_pause` (the cache is gone; the answers of
+a PUT / pause equal the GET: `the_put_and_pause_answers_carry_the_server_exactly_as_the_get_does`); rewritten:
+`clear_metrics_without_a_business_database_checks_the_id_and_answers_the_pools_503`.
+
+Seven memory-tier snapshots were re-recorded (the only `.snap` change; reviewed in git): `clusters_servers/{create_cluster_in_memory,
+get_cluster_in_memory_unknown_id_is_forbidden, list_clusters_in_memory, members_in_memory_unknown_cluster, upgrade_in_memory_unknown_server,
+matrix_memory_plain_user_every_route}` and `platform_admin/block_server_in_memory_unknown_server`: each D2 route now records `503 0x00090001`. The
+`matrix_memory_plain_user_every_route` diff touches only D2 routes (the invitation, stats and licence routes keep their no-database answers).
+
+Updated, not relaxed: the source pins `server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write` (the mirror codes of `delete_server`
+are gone; the server delete now REQUIRES `.begin()` / `.commit()`, the cluster delete still forbids them), `role_refusal_log_tests` (`ROLE_SITES` 46 -> 26,
+`IN_MEMORY_TWINS` 22 -> 2, the membership entries of the deleted mirror codes), `cluster_owner_deleted_tests` (`add_cluster_member`, `update_member_role`,
+`delete_cluster` no longer read membership by text), `enrolment_code_tests::the_two_mint_routes_make_new_codes_in_both_stores...` (4 -> 2 `generate()` sites).
+
+Tests of OTHER domains that only used the deleted routes as a set-up or a probe were kept: `cluster_fixture::seed_memory_cluster` puts a cluster in the in-memory
+store (alert-rule, incident, audit and pagination tests), and `/api/auth/me` or `/api/alert-rules` replaces `/api/clusters` as the "ordinary authenticated
+route" of the in-memory auth tests (`MEMORY_USER_ROUTE` in `auth_tests`, `auth_admin_sync_tests`, `auth_audience_tests`, `auth_db_outage_tests`;
+`berserk2_qa64_tests` expects the 503 as the proof that the cookie authenticated). D1 and F1 will delete or move these; if D1 turns `/api/alert-rules` into a
+503 as well, `MEMORY_USER_ROUTE` is the one constant per file to change. The shared `alert_rule_validation_tests::World` creates its cluster through the route on
+a database app (a first version seeded the store for both and broke 17 database tests: found by the whole DB tier, fixed).
+
+Added (database tier, `http_characterization_clusters_tests/vezha33_d2.rs`): `a_failing_server_delete_gives_the_legacy_enrollment_rows_back`,
+`parallel_adds_of_one_address_make_one_member_or_one_invitation` (8 parallel adds of an existing address and of an unknown one: exactly one 200 and seven 409, one row),
+`the_reads_of_the_slice_follow_the_database_and_no_mirror` (a cluster and a server renamed, a member removed and a join code deleted by SQL are what the next
+request shows). Plain: `without_a_business_database_the_gate_answers_the_pools_503_for_every_server` (replaces a deleted one).
+
+### Measured (container above)
+
+| gate | result |
+|---|---|
+| plain tier (`FLOOR_SLACK=99 scripts/ci/backend-tests.sh plain`, 327 s) | 2348 passed, 0 failed, 1552 ignored (floor 2355: 7 plain tests deleted, 0 net added; the gate's own FAIL is the floor, to be lowered by the integrator; its snapshot-drift step needs `git`, which the container tree does not have, and was replaced by `git status` on the host: only the 7 intended `.snap` files changed) |
+| whole DB tier (`cargo test -p vezha-backend -- --ignored --test-threads 8`) | 1552 passed, 0 failed (floor 1551: 2 deleted, 3 added). First full run: 1534 passed, 20 failed (the 17 validation-world tests above, 2 in-memory metrics-clear tests, 1 cached-row test); all fixed or deleted and re-run |
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | 142 in 21 groups against the baseline 145 in 22 (`explicit_auto_deref` main.rs 89 -> 87, `single_match` main.rs 1 -> 0); nothing new. The gate wants the baseline refreshed in the same change: left to the integrator |
+| flakes: `http_characterization_clusters_tests`, `enrolment*`, `cluster_owner_deleted`, `server_role_gate`, `role_refusal` (174 DB tests) | 5 runs, 5 x 174 passed, 0 failed |
+
+### Planted failures (production file mutated in the container, restored afterwards, the named test run)
+
+Five planted failures, 5 killed (red), 0 survived; `main.rs` was restored byte for byte after each (checked with `cmp`):
+
+| # | planted failure | red test |
+|---|---|---|
+| P1 | `delete_server` commits the legacy cleanup before the statement and begins a second transaction (not atomic) | `vezha33_d2::a_failing_server_delete_gives_the_legacy_enrollment_rows_back` |
+| P2 | `add_cluster_member` drops the transaction of the invitation instead of committing it | `vezha33_d2::parallel_adds_of_one_address_make_one_member_or_one_invitation` |
+| P3 | `require_remote_session_allowed` answers `Ok(())` (fails open) without a business database | `s2_vezha146::without_a_business_database_the_gate_answers_the_pools_503_for_every_server` |
+| P4 | `create_cluster` answers a 404 instead of the pool's 503 without a business database | `http_characterization_clusters_tests::in_memory_cases_match_their_snapshots` |
+| P5 | `delete_server` never commits | `vezha33_d2::a_failing_server_delete_gives_the_legacy_enrollment_rows_back` (the retry must delete) |
+
+Not mutation-killed, honestly: the advisory lock of `add_cluster_member` (two parallel adds of one address also end in one row and a 409 through the unique
+constraints without it; the lock only makes the loser wait instead of abort), so no test fails when it is removed.
+
+### Residuals and what the integrator has to know
+
+* Floors: plain 2355 -> 2348, db 1551 -> 1552, clippy baseline 145 in 22 -> 142 in 21 (all measured above; not edited here). D1 lowers plain by its own deletions.
+* Merge hot spots with D1: `main.rs` (my regions: 6679-7990, 11824-11900, 13222-13260, 14166-14320, 14512-14840, 20134-20200, 20578-20600 of this tree; D1 owns the
+  alert / incident / channel handlers between them), `cluster_fixture.rs` (one added fn), the auth test constants above, `alert_rule_*_tests` (set-up only).
+  `delete_cluster` / `delete_server` no longer prune `store.alert_rules` / `store.incidents` (a mirror that no database-mode reader consults); D1 removes the
+  fields.
+* Unreachable statements (VEZHA-95, NOT closed): the in-memory twins of the platform-admin server block / unblock (`set_server_platform_paused`, 0x00080004),
+  ip-stick (`admin_set_ip_stick_mode`, 0x00080006) and clear-metrics (0x0008003F) are gone; without a database these routes now answer the pool's 503 instead of
+  succeeding on the store. The platform-admin LISTS (`list_admin_*_in_memory`, `build_admin_dashboard_snapshot`), `update_user_*` and the geo-block routes are D3 / F1.
+* Still on the Store after D2 (for F2): the gate helpers above, `hydrate_store_from_business_db` (clusters, members, servers, otps), the sign-in mirror of
+  accepted invitations, `list_admin_clusters_in_memory` / `list_admin_servers_in_memory` (D3), `TestApp::in_memory()` and `build_memory_app` (F2).
+* QA-carried open items of the S1 progress comment: the unlocked licence writes (cancel, delete, trial grant) are D3 (`cancel_license`, `delete_license`) and the
+  enrolment path (`redeem` trial grant), the evaluator's connection holds are T-ALERT, N2 (business connection held while waiting on a metrics connection) and the
+  DEPLOY.md pool-size rule are S1 follow-ups: none is in D2's regions and none was changed here. `admin_clear_server_metrics` still holds its business connection
+  only for the one lookup (it is dropped before the metrics connection is taken), so it is not an N2 site.
