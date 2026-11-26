@@ -227,13 +227,13 @@ pub(crate) enum RollupGuard {
 /// The partitions to drop now, oldest first, at most `max`: upper bound at or before the cutoff,
 /// never the partition that holds `now`, the guard satisfied. The second answer is how many more
 /// were due but held back by the guard.
-pub(crate) fn due_partitions<'a>(
-    parts: &'a [PartitionInfo],
+pub(crate) fn due_partitions(
+    parts: &[PartitionInfo],
     now: Timestamp,
     days: u32,
     guard: RollupGuard,
     max: usize,
-) -> (Vec<&'a PartitionInfo>, usize, usize) {
+) -> (Vec<&PartitionInfo>, usize, usize) {
     let cut = cutoff(now, days);
     let mut expired: Vec<&PartitionInfo> = parts
         .iter()
@@ -524,18 +524,18 @@ async fn cycle_locked(
     }
     // a pending detach that is not itself due still has to be finished (it is attached and waits)
     for p in pending {
-        if !outcome.chosen.contains(&p.name) {
-            if let Err(err) = finalize(client, spec, p).await {
-                if lock_or_timeout(&err) {
-                    outcome
-                        .skipped
-                        .push((p.name.clone(), crate::vacuum_error_text(&err)));
-                    retention_skips().inc();
-                    return Ok(()); // one pending detach at a time: nothing else can start
-                }
-                fail(outcome, &p.name, &err);
-                return Ok(());
+        if !outcome.chosen.contains(&p.name)
+            && let Err(err) = finalize(client, spec, p).await
+        {
+            if lock_or_timeout(&err) {
+                outcome
+                    .skipped
+                    .push((p.name.clone(), crate::vacuum_error_text(&err)));
+                retention_skips().inc();
+                return Ok(()); // one pending detach at a time: nothing else can start
             }
+            fail(outcome, &p.name, &err);
+            return Ok(());
         }
     }
     for p in &batch {

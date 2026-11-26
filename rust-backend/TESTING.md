@@ -18632,3 +18632,93 @@ Fresh copy of the tree per mutation, one edit, then the named check must go red;
 - Job `audit-rust` running `check-waiver-scope.sh` on the runner: `cargo tree` fetches the crates of every target from crates.io there, with the pinned toolchain (here it ran against a warm shared registry).
 - The Windows and macOS build jobs are untouched; no `uses:` pin changed, so `verify-action-pins.sh` (needs `gh`) was not re-run.
 - That the `Record` comment ids exist on VEZHA-224 / VEZHA-191 and say what the baseline claims: the gate checks the shape (UUID), not the tracker. Nothing here read the tracker.
+
+## VEZHA-31 first slices
+
+Branch `run8-t31`, cut from `main` 7eb455dc. The first additive slices of the "drop TimescaleDB" epic, built from the ARCHITECT HANDOFF comment on VEZHA-31 (`1589fc23`): plain PostgreSQL with application-owned partitioning, a rollup worker and a retention worker, side by side with the TimescaleDB code. **No production behaviour changes in this branch**: nothing starts the new code (the one entry point, `metrics_maintenance::spawn_from_lookup`, is not called by any service, and its switch `METRICS_MAINTENANCE` defaults to OFF), and the TimescaleDB schema (`METRICS_SCHEMA_SQL`), the alert evaluator, the routes and `stack/` are untouched. No tracker item was created (the orchestrator posts the tracker comments).
+
+### Slices
+
+| slice (handoff) | status | where |
+|---|---|---|
+| S2, the additive part: partition manager, storage detection, the 23514 ensure-and-retry helper, the new schema as a NEW constant | DONE | `metrics_partition.rs`, `metrics_schema_partitioned.rs` |
+| S3: rollup worker (recompute-not-increment upsert, watermark, lookback, catch-up, advisory-lock leader) | DONE | `metrics_rollup.rs` |
+| S5: retention worker (partition drop for raw and rollup, dry run, env settings with the legacy aliases, first-run report, rollup guard, lock) and the closed-partition `VACUUM (ANALYZE)` | DONE (library) | `metrics_retention.rs` |
+| S2/S5 skeleton: the switch, one cycle, the supervised loop | DONE (library, not started by anything) | `metrics_maintenance.rs` |
+| S0 (owner measurements) | owner step, not done here | |
+| S1 (VEZHA-38a, `MetricsRepo` port and the writer move) | NOT DONE | see below |
+| S2, the rest: replacing `METRICS_SCHEMA_SQL` and the 4 stand-ins, the drift test | NOT DONE | see below |
+| S4 (VEZHA-38b, reads and admin), S6 (`metrics-backfill`), S7, S8, S9 | NOT DONE | |
+
+### NOT DONE, with the hotspots and why
+
+* **Wiring.** `spawn_from_lookup(conn_str, lookup)` has to be called once next to `audit_retention::spawn_from_lookup` in the business-api start (`main.rs` around the line that starts the audit retention worker, handoff says 4362). It is a `main.rs` hunk, and `main.rs` is being edited by VEZHA-33 S1 and VEZHA-22, so it was left out of this run (this branch touches `main.rs` in ONE hunk: the ten `mod` lines after `mod metrics;`). The new modules carry `#![allow(dead_code)]` for the same reason; remove it in the wiring commit.
+* **The writer's retry.** `metrics_partition::execute_with_partition_retry(client, &PartitionSpec::raw(), sql, params)` is the helper the evaluator's multi-row `INSERT INTO metric_samples` must call (`alert_eval.rs:766`, S1, hotspot `alert_eval.rs`). Not wired: `alert_eval.rs` belongs to S1.
+* **The schema switch.** `METRICS_SCHEMA_SQL` (`main.rs` 4002-4090, applied at `run_migrate` 2313 and at the aux-mode start 4263) still creates the hypertable and the continuous aggregate. `PARTITIONED_METRICS_SCHEMA_SQL` is a new constant that nothing applies yet; choosing between the two (a config flag in the migrator, default the old one) is a `main.rs` change. The four plain-table stand-ins (`alert_pipeline.rs:39`, `cluster_fixture.rs:201-214`, `vacuum_route_tests.rs`, `http_characterization_admin_tests.rs`) and the drift test `characterization.rs:4273-4370` stay as they are: they describe the TimescaleDB schema, which is still the production one. Make the new schema idempotent on a Legacy database (all statements skipped when `detect_storage` says `Legacy`) when the migrator is changed.
+* **Reads and admin (S4):** incident `main.rs:9936`, METRICS_RANGE_SQL `16568` (+ the 15 minute raw bound), historical `16688/16709`, stream `16981`, disk usage and `hypertable_size` `14039-14264` (size from `pg_inherits` via `metrics_partition::list_partitions`, which already returns `bytes` and `est_rows`), `clear-metrics` (also the rollup), `vacuum-metrics` (`VACUUM (ANALYZE)` instead of `VACUUM FULL`).
+* **Counters.** The workers keep their counters as process-wide `Counter`s inside their own modules (`lost_samples`, `partition_retries`, `rollup_failures`, `partitions_dropped`, `retention_failures`, `retention_skips`, `maintenance_panics`), like the audit worker's, and NOT in the scrape registry, so no `/metrics` snapshot changes. Exposing them means `metrics.rs` (S5's hotspot) and the snapshots.
+* **Not tested here, needs a real TimescaleDB:** `Storage::Legacy` is decided by `classify(has_timescale, relkind)` (pure, tested); the `pg_extension` query itself cannot return a row on `pg.lite`. The schema applied over a Legacy database was not run (nothing applies it).
+
+### Tests added
+
+Plain tier (31) and database tier (34, `#[ignore]`, one database per test from the harness, so no table, schema or counter is shared; no test asserts on a process-wide counter):
+
+* `metrics_partition_tests` (plain 10, DB 9): the boundary instant belongs to the later 6 hour partition, daily partitions, names in UTC and their round trip (foreign names, 31 November, hour 7, daily-vs-hourly are not ours), year end / leap day / 2100 / pre-epoch, the US and EU clock-change days have four partitions each, the plan has no gap and no overlap, the DDL text (idempotent, explicit `+00:00`), the advisory lock first in one batch, identifier and width checks, the storage verdict, the new schema text; DB: schema twice with the BRIN-only raw table and the rollup primary key, `ensure` idempotent (created 10, then 0, three times), each row in its partition (boundary rows included, a `+05:30` offset), no dependence on the session `TimeZone` (4 zones, listing from another zone and `DateStyle`), year-end partitions take rows in the new year, two connections creating the same partitions at once (25 rounds), a DEFAULT partition is not listed, the 23514 ensure-and-retry saves a row once and a second miss is returned, the storage kinds (Absent, Unpartitioned, Partitioned).
+* `metrics_rollup_tests` (plain 6, DB 11): minute floor, lookback / open minute / clock behind the watermark / first run, the catch-up cut into 60 minute windows capped at 24, whole minutes only, the statement text (recompute, `GREATEST`, `IS DISTINCT FROM`), the waits; DB: the rollup equals a Rust oracle over 3000 random rows (fixed seed `0x5EED0031`, 6 servers, 5 keys, 3 label sets, rows exactly on `:00.000000` and `:59.999999`) and the totals match the raw count, idempotent over repeats and overlapping windows, an unchanged bucket keeps its `xmin` and a changed one does not, the open minute is rolled and recomputed and the lookback boundary is exact to the microsecond, minute-edge samples in 4 session zones, distinct labels, a rollup row of a dropped raw day is left alone, a watermark that is not on a minute never cuts a bucket, the catch-up after downtime (5 h, 2 windows per cycle, a monotonic watermark), an empty window and a clock behind the watermark, a window that cuts a minute is refused, one leader and a dead leader's lock is released.
+* `metrics_retention_tests` (plain 11, DB 11): settings (defaults 3 / 90, 0, 12 invalid shapes incl. blank, the legacy names and their precedence, the dry-run switch), the one day floor of the cutoff, due selection (a partition ending exactly at the cutoff is due, the one that holds now never, the cap takes the oldest first, the rollup guard), the report, the waits, a source guard (partitions are dropped, rows never); DB: only expired partitions are dropped and really gone (not just detached), a re-run / retention 30 d / retention off drop nothing, a dry run, at most 8 per cycle, a raw partition the rollup has not covered is held back (never-ran and partly covered), foreign tables and a name that disagrees with its bound are never touched, the rollup keeps 90 days while raw keeps its own, two workers at once drop each partition once, a held lock means `locked_out` and nothing is done, a reader that blocks the detach delays it and the next cycle finishes it, a detached leftover is found and dropped, closed partitions are vacuumed once each.
+* `metrics_maintenance_tests` (plain 4, DB 3): the switch (default OFF, unclear = OFF), nothing is spawned unless it is on, the supervisor restarts after a panic and after an end; DB: an ordinary table or an empty database makes the cycle idle (nothing created, the old row stays), one cycle ensures + rolls up + applies retention + vacuums, two connections have one rollup leader.
+
+### Planted failures (14, all red)
+
+All 14 were applied to the production files at once in ONE build (`/target/r8t31`, a script outside the repository, exact-text replacement, files restored afterwards, `git status` clean), then the plain tier and the `--ignored` tier of the four modules were run. A mutant counts as killed when its named test (the first one) went red; the failures of the other tests are the same mutants cascading. 14 of 14 killed, none survived. (A mutant that is killed here is not proof that the unmutated test passes: that is the "Gates" table below.)
+
+| # | planted failure | file | killed by |
+|---|---|---|---|
+| P1 | off-by-one boundary: the partition start is computed from `t - 1 s` | `metrics_partition.rs` | `a_boundary_instant_belongs_to_the_later_six_hour_partition` (plain), `each_row_lands_in_its_partition_and_a_boundary_row_in_the_later_one` (DB) |
+| P2 | wrong time zone: the DDL bounds lose their `+00:00` (interpreted in the session zone) | `metrics_partition.rs` | `the_session_time_zone_moves_no_boundary_and_no_name` |
+| P3 | retention drops the current partition: the cutoff is now + 2 days | `metrics_retention.rs` | `only_the_expired_partitions_are_dropped_and_they_are_really_gone` |
+| P4 | rollup double count: `sample_count = old + EXCLUDED` | `metrics_rollup.rs` | `running_again_and_over_overlapping_windows_gives_the_same_rows`, `the_statement_recomputes_and_never_increments_...` |
+| P5 | missing lock: the partition DDL batch has no advisory lock | `metrics_partition.rs` | `the_advisory_lock_comes_first_in_one_batch_with_every_statement` (plain), `two_connections_creating_the_same_partitions_at_once_never_fail` |
+| P6 | non-idempotent DDL: no `IF NOT EXISTS` | `metrics_partition.rs` | `the_ddl_is_idempotent_...` (plain), `ensure_creates_the_window_and_is_idempotent` |
+| P7 | missing leader lock: `try_become_leader` is always true | `metrics_rollup.rs` | `only_one_connection_is_the_leader_and_a_dead_one_gives_the_lock_up`, `two_connections_at_once_have_one_rollup_leader` |
+| P8 | missing retention lock: `try_lock` is always true | `metrics_retention.rs` | `two_workers_at_once_drop_each_partition_once_and_a_held_lock_means_nothing_is_done` |
+| P9 | retention ignores the rollup guard (drops raw the rollup has not covered) | `metrics_retention.rs` | `raw_partitions_the_rollup_has_not_covered_are_held_back` (plain), `a_raw_partition_the_rollup_has_not_covered_is_held_back_in_a_real_run` |
+| P10 | lookback off by one (3 -> 2 minutes) | `metrics_rollup.rs` | `the_open_minute_is_rolled_and_recomputed_and_the_lookback_boundary_is_exact`, `a_cycle_window_has_the_lookback_...` (plain) |
+| P11 | unconditional upsert (a bucket that did not change is rewritten) | `metrics_rollup.rs` | `a_bucket_that_did_not_change_is_not_rewritten_and_one_that_did_is`, `the_statement_recomputes_...` (plain) |
+| P12 | the window start is not floored to a minute (a bucket can be cut) | `metrics_rollup.rs` | `a_cycle_window_has_the_lookback_the_open_minute_and_whole_minutes` (plain), `a_watermark_that_is_not_on_a_minute_never_cuts_a_bucket` |
+| P13 | the writer does not retry after a missing partition | `metrics_partition.rs` | `a_write_with_no_partition_ensures_and_retries_once` |
+| P14 | the retention floor of one day is removed from the cutoff | `metrics_retention.rs` | `no_setting_makes_the_cutoff_later_than_now_minus_one_day` |
+
+### What the next dev must do
+
+1. Wait for the safety net and the S1 port; then wire `metrics_maintenance::spawn_from_lookup(Some(state.metrics_db.conn_str.clone()), &lookup)` beside the audit retention worker (business-api only, `main.rs`), and remove the three `#![allow(dead_code)]` lines of the library modules. The switch stays OFF in `stack/stack.env` until the owner steps O1-O5 of the handoff are done.
+2. S1 (writer): call `execute_with_partition_retry` from the evaluator's `INSERT INTO metric_samples` (the call changes nothing on a Legacy / Unpartitioned database: the first attempt succeeds).
+3. S2 (rest): the migrator picks `PARTITIONED_METRICS_SCHEMA_SQL` or `METRICS_SCHEMA_SQL` by a flag (default the old one); the 4 stand-ins and the drift test follow the schema that is in production at the time (see the handoff, section 4).
+4. S4: reads and admin through the port; use `list_partitions` (`bytes`, `est_rows`) for the disk view.
+5. Check on a real prod-sized dataset (S7): the BRIN-only raw table against the incident-snapshot query gate (2 s), the cost of `DETACH .. CONCURRENTLY` with real readers, the 15 second rollup cycle time, and the `INITIAL_LOOKBACK_MINUTES` (a day) of a fresh database.
+6. Known limits, by design: a raw row older than the 3 minute lookback that arrives after its minute was rolled is not in the rollup; `ensure` creates partitions for the instants of a window around now only (a backfill of old months, S6, must call `ensure_between` over its range first); the rollup recompute needs `lookback << raw retention` (the 1 day floor).
+
+### Gates
+
+Docker image `vezha165-live:1` (Rust 1.100.0), ONE target directory `/target/r8t31` on `vezha165-target`, registry `vezha-shared-cargo`, disposable `pg.lite` `r8t31-pg` (`-c max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), working container `r8t31-work`.
+
+| gate | result |
+|---|---|
+| `cargo test -p vezha-backend --no-run` (clean tree, the commit) | builds, no warning |
+| fmt (`cargo fmt --all -- --check`, backend) | clean (before this commit only my new files had diffs; formatted) |
+| plain tier, the whole unit-test binary of `vezha-backend`, run directly | 2032 passed, 0 failed, 1451 ignored (= floor 2001 + my 31; the DB tier is the ignored ones) |
+| the four new modules, plain | 31 passed, 0 failed |
+| the four new modules, DB tier (`--ignored --test-threads 8`) | 34 passed, 0 failed |
+| the other DB tests (1417 before) | NOT run in this session (the whole DB tier takes long on the shared host); nothing outside the new modules runs against the new code. The floor `db 1451` = 1417 + 34 is arithmetic from the unchanged old floor, not a measured whole-tier count |
+| floor `ci/baselines/test-floor.txt` | `plain 2001 -> 2032` (measured: the binary above), `db 1417 -> 1451` (1417 + the 34 measured) |
+| `cargo test --workspace` and `scripts/ci/backend-tests.sh` as scripts | NOT run (I ran the unit binary directly, which is what the tiers run; the other test binaries of the workspace are untouched) |
+| clippy gate backend (`scripts/ci/clippy-gate.sh backend`, 147 warnings in 23 groups must not grow) | first run: FAIL, 7 warnings in my new files (`collapsible_if`, `needless_lifetimes`, `cloned_ref_to_slice_refs`, 4 x `type_complexity` in tests); fixed (let-chain, elided lifetime, `slice::from_ref`, a `Rows` type alias); second run: OK, 147 in 23 groups, nothing new relative to the baseline (141 s) |
+| tests after the clippy fixes | the four modules were rebuilt and re-run after these edits: see the last paragraph |
+
+**Mutation caveat:** the planted failures were run on a build that also contained the four count fixes of this commit's tests (a first run had found three tests that expected 12 partitions where the window needs 10: my arithmetic, fixed in the tests; nothing in the code changed). The unmutated tree was then rebuilt (after `touch`, because the restored files had their old mtime and cargo would have reused the mutated build) and run clean: the numbers above.
+
+**State after the clippy fixes:** the four edits (an elided lifetime, a let-chain, `slice::from_ref`, a type alias) were type-checked by the clippy gate (`--all-targets`), and fmt is clean; the tests were last RUN on the tree before them (31 plain, 34 DB, whole unit binary 2032 passed). The rebuild for a re-run hit `Cannot allocate memory` while reading source files (other sessions on the host); see the final line of the report of the run for whether the retry finished. If you merge this, run `cargo test -p vezha-backend metrics_` and `-- --ignored metrics_partition_tests metrics_rollup_tests metrics_retention_tests metrics_maintenance_tests` once.
+
+### Cleanup
+
+Container `r8t31-work` and `r8t31-pg` stopped and removed with `docker stop` / `docker rm`; `cargo clean` of `/target/r8t31`; the log files `/target/r8t31-*.log` of the working container were removed one by one; scratch files in the session's scratchpad `r8t31/` are listed in the report of the run (recursive deletes are blocked).

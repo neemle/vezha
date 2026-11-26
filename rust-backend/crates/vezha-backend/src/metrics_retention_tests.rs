@@ -252,7 +252,7 @@ fn a_partition_is_due_when_it_ends_at_or_before_the_cutoff_and_never_the_one_tha
     );
     assert_eq!(
         due_partitions(
-            &[ends_exactly.clone()],
+            std::slice::from_ref(&ends_exactly),
             exact_now,
             3,
             RollupGuard::NotRequired,
@@ -265,7 +265,7 @@ fn a_partition_is_due_when_it_ends_at_or_before_the_cutoff_and_never_the_one_tha
     let one_second_early = datetime::plus_seconds(exact_now, -1);
     assert_eq!(
         due_partitions(
-            &[ends_exactly],
+            std::slice::from_ref(&ends_exactly),
             one_second_early,
             3,
             RollupGuard::NotRequired,

@@ -9,6 +9,9 @@
 //!   bounded and monotonic, the leader lock admits one connection at a time.
 
 use std::collections::BTreeMap;
+
+/// `(server, key, labels, bucket seconds) -> (avg, min, max, count)`
+type Rows = BTreeMap<(String, String, String, i64), (f64, f64, f64, i64)>;
 use std::time::Duration;
 
 use super::datetime::test_support::utc;
@@ -239,9 +242,7 @@ async fn insert_samples(client: &tokio_postgres::Client, samples: &[Sample]) {
 }
 
 /// The rows of the rollup table as `(server, key, labels, bucket seconds) -> (avg, min, max, count)`.
-async fn rollup_rows(
-    client: &tokio_postgres::Client,
-) -> BTreeMap<(String, String, String, i64), (f64, f64, f64, i64)> {
+async fn rollup_rows(client: &tokio_postgres::Client) -> Rows {
     client
         .query(
             "SELECT server_id, metric_key, labels_json, bucket, avg_val, min_val, max_val, sample_count \
@@ -262,8 +263,8 @@ async fn rollup_rows(
 }
 
 /// The oracle: the same grouping done by hand in Rust.
-fn oracle(samples: &[Sample]) -> BTreeMap<(String, String, String, i64), (f64, f64, f64, i64)> {
-    let mut groups: BTreeMap<(String, String, String, i64), (f64, f64, f64, i64)> = BTreeMap::new();
+fn oracle(samples: &[Sample]) -> Rows {
+    let mut groups: Rows = BTreeMap::new();
     for s in samples {
         let bucket = s.at.div_euclid(60_000_000) * 60;
         let e = groups
@@ -280,10 +281,7 @@ fn oracle(samples: &[Sample]) -> BTreeMap<(String, String, String, i64), (f64, f
         .collect()
 }
 
-fn same(
-    got: &BTreeMap<(String, String, String, i64), (f64, f64, f64, i64)>,
-    want: &BTreeMap<(String, String, String, i64), (f64, f64, f64, i64)>,
-) {
+fn same(got: &Rows, want: &Rows) {
     assert_eq!(got.len(), want.len(), "number of buckets");
     for (key, w) in want {
         let g = got
