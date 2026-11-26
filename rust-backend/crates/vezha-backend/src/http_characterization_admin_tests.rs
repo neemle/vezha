@@ -7070,7 +7070,37 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
     let body = &body[..body.find("\n}\n").unwrap()];
     assert_eq!(body.matches("ISSUE_LICENSE_SQL").count(), 1);
     assert_eq!(body.matches(".execute(").count(), 0, "no second write");
-    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    // FLIPPED (VEZHA-33 S1, D3, the owner-delegated decision): this pin said "no transaction"
+    // because the pool shared ONE connection. With a pool of its own connections the one statement
+    // is not enough for two issues on two connections (the known-gap test below, and
+    // `four_concurrent_issues_leave_one_active_assignment_...`), so the handler runs the statement
+    // inside a transaction that first takes the server's advisory lock. The statement itself is
+    // still ONE statement (asserted above); the transaction is the handler's.
+    assert_eq!(body.matches(".begin()").count(), 1, "one transaction");
+    assert_eq!(body.matches(".commit()").count(), 1, "committed once");
+    assert_eq!(
+        body.matches("lock_server_licenses(&tx, server_id, None)")
+            .count(),
+        1,
+        "the server's advisory lock, taken in the transaction"
+    );
+    assert!(
+        body.find(".begin()").unwrap()
+            < body.find("lock_server_licenses(").unwrap()
+            && body.find("lock_server_licenses(").unwrap() < body.find("ISSUE_LICENSE_SQL").unwrap()
+            && body.find("ISSUE_LICENSE_SQL").unwrap() < body.find(".commit()").unwrap(),
+        "BEGIN, then the lock, then the statement, then COMMIT"
+    );
+    let lock_sql = crate::LICENSE_SERVER_LOCK_SQL;
+    assert!(lock_sql.contains("pg_advisory_xact_lock("), "{lock_sql}");
+    assert!(
+        !lock_sql.contains("pg_advisory_lock("),
+        "transaction-scoped, never a session lock: {lock_sql}"
+    );
+    assert!(
+        lock_sql.contains("'vezha:license-server:' || $1::uuid::text"),
+        "keyed on the server: {lock_sql}"
+    );
     let run = body.find("ISSUE_LICENSE_SQL").unwrap();
     for refusal in [
         "is_valid_license_level(&payload.level)",

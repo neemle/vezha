@@ -907,10 +907,26 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
             !body.contains("audit_server_write"),
             "{handler}: no second, best-effort write of the row"
         );
-        assert!(
-            !body.contains("BEGIN") && !body.contains("transaction"),
-            "{handler}"
-        );
+        // FLIPPED for the two licence handlers (VEZHA-33 S1, D3, the owner-delegated decision):
+        // the statement is still ONE statement with its audit row in it (asserted above for all
+        // four), but a licence issue / attach runs it inside a transaction that first takes an
+        // advisory lock (two on two pooled connections left two active assignments). The two
+        // server-flag writes keep "no transaction".
+        if statement == "ISSUE_LICENSE_SQL" || statement == "ASSIGN_LICENSE_SQL" {
+            assert_eq!(body.matches(".begin()").count(), 1, "{handler}");
+            assert_eq!(body.matches(".commit()").count(), 1, "{handler}");
+            assert_eq!(body.matches("lock_server_licenses(&tx,").count(), 1, "{handler}");
+            assert!(
+                body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
+                    && body.find("lock_server_licenses(").unwrap() < body.find(statement).unwrap(),
+                "{handler}: BEGIN, the advisory lock, then the statement"
+            );
+        } else {
+            assert!(
+                !body.contains("BEGIN") && !body.contains("transaction"),
+                "{handler}"
+            );
+        }
     }
 }
 

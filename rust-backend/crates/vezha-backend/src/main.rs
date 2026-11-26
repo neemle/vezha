@@ -15569,9 +15569,10 @@ const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
 /// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
 /// date, `$8` the admin, `$9` assignment id, `$10` the client address of the audit row (or NULL).
 ///
-/// ONE statement, so the issue is one atomic unit without a transaction (the pool's single
-/// connection is shared by every task, a `BEGIN` on it would capture their statements; the
-/// precedent is `redeem_join_otp_sql`, VEZHA-166):
+/// ONE statement, so the issue is one atomic unit (it was written without a transaction because the
+/// pool's single connection was shared by every task; since VEZHA-33 S1 the handler runs it inside
+/// a transaction that first takes the server's advisory lock, `lock_server_licenses`, which is what
+/// makes two issues for one server serialise: the statement alone cannot, see the known-gap test):
 ///
 /// * `locked` is the activation of ingestion (`ingest_mode = 'Active'`, what the issue always
 ///   did) and, being an UPDATE of the server's row, also takes that row's lock and proves the
@@ -15631,6 +15632,35 @@ const ISSUE_LICENSE_SQL: &str = concat!(
     " FROM new_license WHERE EXISTS (SELECT 1 FROM new_assignment)"
 );
 
+/// The advisory lock keys of the licence writes (VEZHA-33 S1, D3): the name of the lock, hashed by
+/// the database to the 64-bit key (`hashtextextended`, the way `alert_eval::lock_cooldown` names its
+/// keys; the prefixes keep the families of keys apart). Transaction-scoped
+/// (`pg_advisory_xact_lock`): released by the commit or the rollback, never by a connection that
+/// goes back to the pool.
+const LICENSE_SERVER_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
+     hashtextextended('vezha:license-server:' || $1::uuid::text, 0))";
+const LICENSE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
+     hashtextextended('vezha:license:' || $1::uuid::text, 0))";
+
+/// Serialises the licence writes of one server: the issue (`ISSUE_LICENSE_SQL`) and the attach
+/// (`ASSIGN_LICENSE_SQL`) are each one statement, but a statement takes its snapshot when it starts
+/// and only then waits for the server's row, so two of them on two connections both leave their new
+/// assignment active. Taken INSIDE the caller's transaction and BEFORE the statement, the second
+/// writer waits here and its statement starts after the first one committed. The licence's lock
+/// (the attach only; always taken after the server's, so there is no cycle) serialises two attaches
+/// of one licence to two servers (the trial rule reads the assignments held elsewhere).
+async fn lock_server_licenses(
+    tx: &pg_pool::Tx<'_>,
+    server_id: Uuid,
+    license_id: Option<Uuid>,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute(LICENSE_SERVER_LOCK_SQL, &[&server_id]).await?;
+    if let Some(license_id) = license_id {
+        tx.execute(LICENSE_LOCK_SQL, &[&license_id]).await?;
+    }
+    Ok(())
+}
+
 async fn issue_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -15644,7 +15674,7 @@ async fn issue_license_to_server(
         return Err(ApiError::internal(0x00080033, "DB required"));
     };
 
-    let _pool_guard = pool.get().await?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let server_meta = client
         .query_opt(
@@ -15680,8 +15710,19 @@ async fn issue_license_to_server(
 
     let license_id = Uuid::new_v4();
     let assignment_id = Uuid::new_v4();
+    // VEZHA-33 S1 (D3, the owner-delegated decision): the statement runs in a transaction that
+    // first takes the server's advisory lock, so two issues for one server on two pooled
+    // connections serialise and the second one's statement (whose snapshot is taken AFTER the lock)
+    // sees and deactivates the first one's assignment
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the license issue", e))?;
+    lock_server_licenses(&tx, server_id, None)
+        .await
+        .map_err(|e| db_error("failed to lock the server for the license issue", e))?;
     let ip = extract_client_ip(&headers);
-    let row = client
+    let row = tx
         .query_opt(
             ISSUE_LICENSE_SQL,
             &[
@@ -15698,9 +15739,12 @@ async fn issue_license_to_server(
             ],
         )
         .await
-        .map_err(issue_license_error)?
-        // the server was deleted between the lookup and the statement: nothing was written
-        .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
+        .map_err(issue_license_error)?;
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the license issue", e))?;
+    // the server was deleted between the lookup and the statement: nothing was written
+    let row = row.ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
 
     Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
 }
@@ -15750,9 +15794,9 @@ async fn list_server_license_assignments(
 /// cluster or a platform admin: always bound, the actor of the audit row), `$5` the client address
 /// of the audit row (or NULL).
 ///
-/// ONE statement, so closing the current assignment and creating the new one are one atomic unit
-/// without a transaction (the pool's single connection is shared by every task, a `BEGIN` on it
-/// would capture their statements; the precedent is `ISSUE_LICENSE_SQL`):
+/// ONE statement, so closing the current assignment and creating the new one are one atomic unit;
+/// since VEZHA-33 S1 the handler runs it inside a transaction that first takes the server's and the
+/// licence's advisory locks (`lock_server_licenses`, as `ISSUE_LICENSE_SQL`'s handler does):
 ///
 /// * `new_assignment` inserts the assignment FROM the licence's row, so a licence id that does
 ///   not exist inserts nothing (the check of the licence's existence lives in the statement; a
@@ -15837,7 +15881,7 @@ async fn assign_license_to_server(
         ));
     };
 
-    let _pool_guard = pool.get().await?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
     // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
@@ -15850,14 +15894,27 @@ async fn assign_license_to_server(
     // VEZHA-194: every successful attach leaves one audit row, the caller (owner, cluster Admin
     // or platform admin) as the actor.
     let ip = extract_client_ip(&headers);
-    let row = client
+    // VEZHA-33 S1 (D3): the same transaction and advisory locks as the issue (the server's, then
+    // the licence's: a trial is bound to one server, and two attaches of it to two servers must
+    // not both pass its "held elsewhere" check), then the one statement
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the license assignment", e))?;
+    lock_server_licenses(&tx, server_id, Some(license_id))
+        .await
+        .map_err(|e| db_error("failed to lock the server for the license assignment", e))?;
+    let row = tx
         .query_opt(
             ASSIGN_LICENSE_SQL,
             &[&server_id, &license_id, &assignment_id, &auth.user_id, &ip],
         )
         .await
-        .map_err(|e| db_error("failed to create license assignment", e))?
-        .ok_or_else(|| ApiError::not_found(0x00080039, "license not found"))?;
+        .map_err(|e| db_error("failed to create license assignment", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the license assignment", e))?;
+    let row = row.ok_or_else(|| ApiError::not_found(0x00080039, "license not found"))?;
 
     Ok((
         StatusCode::CREATED,
