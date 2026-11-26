@@ -24602,3 +24602,126 @@ No flake; nothing asserts a process-global counter (the deadlock count is the co
 ### Leftovers
 
 Containers `r8be4-work` and `r8be4-pg` stopped and removed by name; `cargo clean` of `/target/r8be4` and `/target/r8be4-arch`; scratchpad files named `r8be4_*` removed by name (listed in the hand-back).
+
+## VEZHA-33 wave B T-START
+
+Branch `run8-d33tstart`, cut from main `57785f71` (wave A D1 + D2 integrated). Slice T-START of the architecture handoff (comment 180b74d4): the start-up of the business database
+(schema script, legacy-user sync, load of the in-memory mirror, the other modes' schema step) runs on the pool or on one private connection inside transactions, behind one advisory
+lock, bounded, and fails closed. New module `startup.rs`, new test file `startup_tests.rs`; `main.rs` edits are localised (the start-up block of `build_app_state_from`, the legacy-user
+functions, `hydrate_store_from_business_db`, `ensure_legacy_user_row`, `spawn_aux_workers`, the four schema call sites, the `mod` lines, the dead `RefreshSession`). Everything was built
+and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy of the tree (tar stream, no bind mount), `CARGO_HOME=/cargo-home`, target `/target/r8d33tst` (`/target/r8d33tst-arch` for the arch
+gate), an own Postgres `r8d33tst-pg` (`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `PROTOC_INCLUDE` = the vendored protobuf
+include of the cargo registry. No tracker ticket was created. `stack/`, `agent/`, `frontend/`, `proto/` and `ci/baselines` are untouched (the floors and baselines are NOT edited: the measured numbers below are
+for the integrator to set). The drift step of `backend-tests.sh` (`git diff` over the snapshots) cannot run in the container (no repository metadata); replaced by "no `.snap` file is newer than the build" (none).
+
+### What moved
+
+| item | before | now |
+|---|---|---|
+| schema script of `business-api` | `batch_execute` of the script on the pool connection, no transaction of its own, no lock | one transaction (`PgConn::begin_with`, start-up limits) that first takes `pg_advisory_xact_lock(hashtextextended('vezha:startup:business-database', 0))`, then runs the script, then commits; `report_missing_trial_index` after the commit |
+| schema step of the other modes and `migrate` / `seed` (`apply_migration(.., BUSINESS_SCHEMA_SQL, ..)` in `run_migrate`, `run_seed`, `build_grpc_runtime_state`, `build_aux_mode_state`) | one private connection, `batch_execute` (an implicit transaction, no lock) | `startup::apply_business_schema_at_start`: the same private connection, bounded connect, one explicit transaction, the same lock; `apply_migration` itself stays for the metrics script (TimescaleDB continuous aggregates cannot run in a transaction) and the test harness template |
+| legacy-user sync (`sync_legacy_users_into_app_users`, handoff 1.2 item 1) | a loop of autocommits (`remap_app_user_id`: SELECT members, DELETE tokens, DELETE members, UPDATE the row, N inserts), no lock; a crash after the member DELETE lost the memberships; concurrent starts interleaved | ONE transaction for the whole sync (all remaps and the import) behind the same lock: it happened completely or not at all; two overlapping starts run one after the other |
+| `ensure_legacy_user_row` (handoff 1.2 item 2) | two autocommits (customers upsert, users upsert) | one data-modifying CTE statement: the customer and the user are written together or not at all (no signature change: its 6 callers, among them D3's licence and pause routes, are untouched) |
+| load of the in-memory mirror | `hydrate_store_from_business_db` read users, refresh tokens, clusters, members, servers and global geo blocks on the schema connection | in its own read-only transaction; reads only `app_users` and `global_geo_blocks` (see "Store fields") |
+| database not reachable | `PgPool::new(..)?` with the text `failed to connect to business database`; an aux worker (`AlertEvaluator`, `Notifications`) that could not connect LOGGED the error and left a process answering `ready` that did nothing | every such start fails with `the <label> database is unreachable at start-up; the service does not start without it (it ends and is restarted by its supervisor)` and the cause underneath; `spawn_aux_workers` returns `Result` and the start ends |
+| a database that accepts the connection and never answers, or a lock another session holds | the start waits for ever | server side (`SET LOCAL`): lock wait 120 s, one statement 300 s, idle in transaction 60 s; client side: 10 s connect, 600 s per phase (schema, sync, load); the error names what it waited for |
+
+Start-up limits live in `StartupLimits::production()`; the production values are pinned by a source test (the test process uses long ones, like the pool's connect bound), the tests pass their own.
+
+### Store fields (what the start still hydrates, and who owns the rest)
+
+| field | hydrated at start | readers with a database | goes with |
+|---|---|---|---|
+| `users`, `users_by_email` | YES (unchanged) | `auth_me`, `target_is_platform_admin` (second authority) | F1 |
+| `global_geo_blocks` | YES (unchanged) | none with a database (D3 owns the routes and the enrolment check) | D3 |
+| `clusters`, `cluster_members`, `servers` | NO (removed) | none (every reader is a tail of a `business_db == None` twin: checked by reading all 33 `store.read()` sites; the characterization and the whole DB tier are green without the load) | F2 (the fields and the twins) |
+| `refresh_tokens` + `RefreshSession` | NO, and the FIELD AND THE STRUCT ARE DELETED | none: nothing in the code base ever read the map (the D2 table said "token refresh in memory mode": there is no such reader); it was a dead field loaded at every start | this branch |
+
+A `business-api` start no longer reads `refresh_tokens`, `clusters`, `cluster_members` and `servers` into memory (on a production-size database that was the whole of those tables at every start and every replica).
+The sign-in mirror of accepted invitations still writes `Store.cluster_members` / `users` (F1 / F2). `cluster_owner_deleted_tests` lost the `hydrate_store_from_business_db` entry of its `NOT_DECIDERS` list (the load no longer reads membership; the test asserts every listed function does).
+
+### Tests (`startup_tests.rs`, `startup.rs`)
+
+| tier | test | what it proves |
+|---|---|---|
+| plain | `a_database_that_refuses_the_connection_ends_the_schema_step_with_a_clear_error` | refused port: error names the database and the consequence, at once |
+| plain | `a_database_that_accepts_the_connection_and_never_speaks_ends_the_step_at_the_connect_bound` | a listener that never speaks (blackhole): the connect bound ends it |
+| plain | `a_database_that_answers_the_handshake_and_then_nothing_ends_the_step_at_the_phase_bound` | `FaultyPostgres::never_answering_a_query`: the phase bound ends it, "did not finish the schema script" |
+| plain | `the_business_api_does_not_start_against_a_database_that_is_not_there` | `build_app_state_from` with a refused business URL: `Err`, clear text, no hang |
+| plain | `the_auxiliary_workers_end_the_start_when_their_database_is_gone`, `the_start_up_load_reads_only_the_users_and_the_global_geo_blocks` | source pins of the two shapes |
+| plain | `startup::tests::*` (2) | the production limits are the documented ones (source pin); the error text |
+| db | `the_schema_goes_onto_an_empty_database_and_every_further_start_changes_nothing` | repeated start idempotence: private path and pool path, schema fingerprint (columns, indexes, constraints) equal, no rows added |
+| db | `eight_starts_racing_the_schema_script_on_an_empty_database_all_succeed` | 8 concurrent starts on an EMPTY database all succeed and leave a schema a further start does not change |
+| db | `a_start_waits_for_the_start_that_holds_the_lock_and_then_runs`, `a_start_behind_a_lock_that_never_goes_gives_up_at_the_lock_timeout_and_the_next_one_runs` | the lock is real: a start waits for its holder (deterministic, not timing luck: the schema is absent while it waits), gives up at the lock timeout with a clear error and changes nothing, and the next start runs |
+| db | `a_table_lock_another_session_holds_stops_the_schema_script_at_the_lock_timeout` | a slow database (a table lock held): the script ends at the lock timeout, the schema is as it was, the next start runs |
+| db | `the_legacy_sync_remaps_...`, `a_failure_after_the_memberships_were_deleted_...`, `a_failure_of_the_row_update_...`, `a_failure_of_the_import_takes_the_remaps_before_it_back_too` | the sync result; a planted failure (`assert_atomic_under_planted_failure`) on the membership re-insert, on the row update and on the import: memberships, refresh tokens and the user ids are exactly as before, the retry succeeds |
+| db | `six_syncs_at_once_end_with_one_set_of_rows_and_no_failure`, `a_sync_waits_for_the_start_that_holds_the_lock_and_gives_up_at_the_lock_timeout`, `a_sync_on_a_database_without_the_legacy_tables_does_nothing_and_succeeds` | concurrent syncs; the sync takes the lock; the no-legacy-tables branch |
+| db | `the_load_takes_the_users_and_the_global_geo_blocks_and_nothing_else`, `four_business_apis_starting_at_once_on_an_empty_database_all_come_up_with_the_same_state` | the mirror; four real `build_app_state_from` starts at once on an empty database |
+| db | `the_legacy_mirror_writes_the_customer_and_the_user_together_or_not_at_all` | `ensure_legacy_user_row`: a planted failure on the `users` insert leaves no customer row; the conflict branch follows an account change |
+| db | `eight_first_calls_for_the_ca_on_an_empty_table_end_with_one_ca_everybody_has` | the CA / identity bootstrap race (`ensure_ca_credentials`, `ON CONFLICT DO NOTHING` plus re-select, one statement: no change needed): 8 first callers get one CA, one row (the claim of `grpc_ingress_tests.rs:121` was "by code reading") |
+
+Nothing asserts a process-global counter; every DB test has a database of its own (`TestDb::create_empty`).
+
+### Findings and deviations
+
+1. The CA / identity bootstrap (`ensure_ca_credentials`) is not a start-up step: it runs at the first mint, is one statement per half with `ON CONFLICT DO NOTHING` and a re-select, and is race-safe; it was tested, not changed. There is no bootstrap admin any more (`run_seed` says so).
+2. `hydrate_store_from_business_db` keeps its name (the `cluster_owner_deleted_tests` guard and F2's grep use it); F2 deletes it with the Store.
+3. The whole start-up DB phase of the API is TWO transactions (schema; sync), each behind the lock, not one: a failing sync must not undo the schema script, and every statement of both is idempotent, so another replica running between them is harmless.
+4. `apply_migration` is unchanged for the metrics script and for `pg_test_harness` (it builds the template with a label that is not `business`).
+5. The aux modes' NATS failure still logs and leaves the worker unspawned (not a database; out of this slice).
+6. `business-api` WITHOUT a business database URL still starts in memory (F2 makes it fail; not touched).
+
+### Owner notes
+
+* **DEPLOY.md pool-size rule (QA S1 follow-up; `stack/` is not edited here, this is the text to add):** the sum of `max_size` over ALL replicas of ALL modes, both pools of a mode counted (business-api 10 + metrics 4, ingress 6 + 4, enrollment 4, notifications 3,
+  alert-evaluator 2 + 2, live-view 2, audit-export 2: 39 for one replica of each) must stay at 70 or below under Postgres's default `max_connections = 100`. The remaining 30 are the audit retention and the metrics vacuum (private connections of their own), the
+  start-up schema step of each process (one private connection, closed before it serves; with the rolling deploy of every mode at once that is up to 8), `migrate`, and the operators. `DB_POOL_MAX_SIZE` overrides the per-mode default of a whole process, so raise it only with the sum in view.
+* **Rolling deploy:** the start-up lock serialises the schema script of replicas that start together; a replica waits for up to 120 s for it, then ends with `failed to take the start-up lock ...: lock timeout` and is restarted by its supervisor.
+  `AlertEvaluator` and `Notifications` now END when their database is unreachable at the worker start instead of idling; a supervisor that does not restart them leaves them down (the stack's `restart` policy does; check it).
+* A start against a database that stays silent now ends after at most 10 minutes per phase with a clear error (before: never).
+
+### Measured gates
+
+Measured on the tip of the code commit (`FLOOR_SLACK` only to let the script print the counts; no floor or baseline file was edited):
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `clippy-gate.sh backend` | **139 in 20 (lint, file) groups**, baseline 139 in 20: nothing new, no group moved |
+| plain tier (`cargo test --workspace --locked`) | **2329 passed** (24 in the other crates + 2305 in `vezha-backend`), 0 failed, 1622 ignored, 32 s. Floor 2321 -> **2329 (+8)**: 6 plain tests of `startup_tests.rs` and 2 of `startup.rs` |
+| DB tier (WHOLE, `-p vezha-backend -- --ignored --test-threads 8`) | **1622 passed**, 0 failed, 955 s. Floor 1606 -> **1622 (+16)**. A FIRST whole-tier run (host load average 60) had one failure, `d33_d1_tl::twenty_forced_rounds_of_a_rule_create_against_its_clusters_delete_never_deadlock` (`round 1: 400 ... groupId must be a group of this cluster`): D1's timing test (a trigger parks the detach for 60 ms while the cluster delete is sent) on a starved host; it passed 5 x 10 in isolation and the second whole-tier run was green. It does not touch start-up; recorded as a load-dependent flake of that test, not diagnosed further |
+| start-up groups, 5 runs (`-- startup --include-ignored --test-threads 8`: my 24 tests and the 15 existing tests whose name has `startup`) | 5 x 39 passed (9.6 to 15.6 s) |
+| arch gate, report mode (`ARCH_GATE_MODE=report scripts/ci/arch-gate.sh`) | total **36417 in 119 groups -> 36339 in 123** (-78); the ratchet would FAIL on the four new groups of `startup.rs` until the integrator refreshes the baseline with `--allow-increase`: see below |
+| snapshots | no `.snap` file newer than the build; the drift step of `backend-tests.sh` cannot run in the container (no repository metadata) |
+
+Arch delta by rule (against `ci/arch/baseline.txt`, not edited):
+
+| rule | file | before | after | delta |
+|---|---|---|---|---|
+| `db-handle-outside-adapter` | `main.rs` | 158 | 157 | -1 |
+| `raw-sql-call` | `main.rs` | 232 | 226 | -6 |
+| `raw-sql-literal` | `main.rs` | 234 | 229 | -5 |
+| `file-size` | `main.rs` | 24714 | 24637 | -77 |
+| `db-handle-outside-adapter` | `startup.rs` (new) | - | 5 | +5 (new group) |
+| `raw-sql-call` | `startup.rs` (new) | - | 4 | +4 (new group) |
+| `raw-sql-literal` | `startup.rs` (new) | - | 1 | +1 (new group) |
+| `unmapped-file` | `startup.rs` (new) | - | 1 | +1 (new group; every module not yet in `ci/arch/architecture.toml` has one) |
+
+Net by rule: `raw-sql-call` -2, `raw-sql-literal` -4, `db-handle-outside-adapter` +4, `unmapped-file` +1, `file-size` -77. The four groups of `startup.rs` are the lock statement, the schema batch and the `SET LOCAL` of the new phases (they replace
+the inline `batch_execute` and the sync calls that left `main.rs`); to refresh: `scripts/ci/arch-gate.sh --refresh --allow-increase` as its own `baseline:` commit (not done here: the baselines are the integrator's).
+
+Planted failures (each in the container copy, restored byte for byte, `cmp`):
+
+| # | planted | red |
+|---|---|---|
+| 1 | the start-up lock statement is `SELECT 1` | 6: both "waits for the holder" tests, the sync lock test, and the three race tests; the race tests fail with the real `duplicate key value violates unique constraint "pg_type_typname_nsp_index"` of concurrent `CREATE TABLE IF NOT EXISTS` (8 and 4 starts, 6 syncs) |
+| 2 | the load reads `clusters` again | `the_start_up_load_reads_only_the_users_and_the_global_geo_blocks` |
+| 3 | the client-side phase bound ignores its limit (15 s) | `a_database_that_answers_the_handshake_and_then_nothing_ends_the_step_at_the_phase_bound` |
+| 4 | the unreachable error loses its consequence text | `startup::tests::the_error_of_a_database_that_is_not_there_...` and `a_database_that_refuses_the_connection_...` |
+| 5 | `spawn_aux_workers` result swallowed again (`let _ =`) | `the_auxiliary_workers_end_the_start_when_their_database_is_gone` |
+
+The atomicity tests use the S1 helper `assert_atomic_under_planted_failure` (its negative control is S1's; here the same trigger technique fails the second statement of the sync and of the mirror).
+
+### Leftovers
+
+Containers `r8d33tst-work` and `r8d33tst-pg` stopped and removed by name; `cargo clean` of `/target/r8d33tst` and `/target/r8d33tst-arch` (both directories are gone); the scratchpad files `r8d33tst_*` (scripts, file list, this section's draft) removed by explicit name. Disk: C: had 339 GB free at the start.
