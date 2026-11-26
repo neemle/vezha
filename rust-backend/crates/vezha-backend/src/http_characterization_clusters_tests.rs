@@ -85,6 +85,7 @@ mod qa_vezha75;
 mod qa_vezha76;
 mod tl_upsert_retry_bounds;
 mod vezha33_d2;
+mod vezha33_d2_qa;
 mod vezha70;
 mod vezha70_qa;
 mod vezha77;
