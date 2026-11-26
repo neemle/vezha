@@ -69,6 +69,7 @@ mod berserk_s2_g1;
 mod berserk_s2g2b;
 mod qa151;
 mod qa198;
+mod qa205;
 mod qa206;
 mod qa_vezha146;
 mod qa_vezha189;

@@ -270,6 +270,8 @@ mod terminal_audit_mode;
 #[cfg(test)]
 mod terminal_audit_mode_tests;
 #[cfg(test)]
+mod terminal_audit_mode_qa_tests;
+#[cfg(test)]
 mod terminal_audit_tests;
 #[cfg(test)]
 mod trusted_proxies_wiring_tests;
