@@ -673,6 +673,9 @@ struct Cluster {
     owner_id: Uuid,
     name: String,
     offline_threshold_seconds: i32,
+    // The column is stored and returned by the SQL; no response carries it (the only code that
+    // used the field was the in-memory `update_cluster` twin, removed with VEZHA-33 D2)
+    #[allow(dead_code)]
     metric_window_config_json: Option<String>,
     selected_charts_json: Option<String>,
     enabled_collectors_json: Option<String>,
@@ -6683,44 +6686,12 @@ async fn create_cluster(
 ) -> Result<(StatusCode, Json<ClusterResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster = Cluster {
-            id: Uuid::new_v4(),
-            owner_id: auth.user_id,
-            name: payload.name,
-            offline_threshold_seconds: payload.offline_threshold_seconds.unwrap_or(120),
-            metric_window_config_json: None,
-            selected_charts_json: None,
-            enabled_collectors_json: None,
-            created_at: datetime::now(),
-        };
-
-        ensure_legacy_user_row(client, auth.user_id).await?;
-        client
-            .execute(
-                "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds, created_at) \
-                 VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &cluster.id,
-                    &cluster.owner_id,
-                    &cluster.name,
-                    &cluster.offline_threshold_seconds,
-                    &cluster.created_at,
-                ],
-            )
-            .await
-            .map_err(|err| db_error("failed to create cluster", err))?;
-
-        let mut store = state.store.write().await;
-        store.clusters.insert(cluster.id, cluster.clone());
-        drop(store);
-
-        let response = cluster_to_response(&cluster);
-        return Ok((StatusCode::CREATED, Json(response)));
-    }
-
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let cluster = Cluster {
         id: Uuid::new_v4(),
         owner_id: auth.user_id,
@@ -6732,9 +6703,23 @@ async fn create_cluster(
         created_at: datetime::now(),
     };
 
+    ensure_legacy_user_row(client, auth.user_id).await?;
+    client
+        .execute(
+            "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+            &[
+                &cluster.id,
+                &cluster.owner_id,
+                &cluster.name,
+                &cluster.offline_threshold_seconds,
+                &cluster.created_at,
+            ],
+        )
+        .await
+        .map_err(|err| db_error("failed to create cluster", err))?;
+
     let response = cluster_to_response(&cluster);
-    let mut store = state.store.write().await;
-    store.clusters.insert(cluster.id, cluster);
     Ok((StatusCode::CREATED, Json(response)))
 }
 
@@ -6751,70 +6736,57 @@ async fn list_clusters(
         .filter(|value| !value.is_empty())
         .map(escape_like);
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let rows = match client
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let rows = match client
+        .query(
+            concat!(
+                "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                    c.metric_window_config_json, c.selected_charts_json, c.created_at \
+             FROM clusters c \
+             LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
+             LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $1 \
+             WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL \
+                OR cag.user_id IS NOT NULL) \
+                AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
+                AND ",
+                owner_standing::cluster_visible_to_members_sql!("$3"),
+                " ORDER BY c.created_at ASC"
+            ),
+            &[&auth.user_id, &search_term, &auth.is_admin],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if is_undefined_table(&err) => client
             .query(
                 concat!(
                     "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
                         c.metric_window_config_json, c.selected_charts_json, c.created_at \
                  FROM clusters c \
                  LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
-                 LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $1 \
-                 WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL \
-                    OR cag.user_id IS NOT NULL) \
-                    AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
-                    AND ",
+                 WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL) \
+                 AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
+                 AND ",
                     owner_standing::cluster_visible_to_members_sql!("$3"),
                     " ORDER BY c.created_at ASC"
                 ),
                 &[&auth.user_id, &search_term, &auth.is_admin],
             )
             .await
-        {
-            Ok(rows) => rows,
-            Err(err) if is_undefined_table(&err) => client
-                .query(
-                    concat!(
-                        "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
-                            c.metric_window_config_json, c.selected_charts_json, c.created_at \
-                     FROM clusters c \
-                     LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
-                     WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL) \
-                     AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
-                     AND ",
-                        owner_standing::cluster_visible_to_members_sql!("$3"),
-                        " ORDER BY c.created_at ASC"
-                    ),
-                    &[&auth.user_id, &search_term, &auth.is_admin],
-                )
-                .await
-                .map_err(|fallback_err| db_error("failed to list clusters", fallback_err))?,
-            Err(err) => return Err(db_error("failed to list clusters", err)),
-        };
+            .map_err(|fallback_err| db_error("failed to list clusters", fallback_err))?,
+        Err(err) => return Err(db_error("failed to list clusters", err)),
+    };
 
-        let clusters = rows
-            .iter()
-            .map(cluster_from_row)
-            .map(|cluster| cluster_to_response(&cluster))
-            .collect();
-        return Ok(Json(clusters));
-    }
-
-    let store = state.store.read().await;
-    let lowered_search = search_term.as_ref().map(|value| value.to_ascii_lowercase());
-
-    let mut clusters = Vec::new();
-    for cluster in store.clusters.values() {
-        let matches_search = lowered_search
-            .as_ref()
-            .is_none_or(|term| cluster.name.to_ascii_lowercase().contains(term));
-        if has_cluster_access(&store, cluster, &auth) && matches_search {
-            clusters.push(cluster_to_response(cluster));
-        }
-    }
-
+    let clusters = rows
+        .iter()
+        .map(cluster_from_row)
+        .map(|cluster| cluster_to_response(&cluster))
+        .collect();
     Ok(Json(clusters))
 }
 
@@ -6826,62 +6798,51 @@ async fn get_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let row = match client
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let row = match client
+        .query_opt(
+            concat!(
+                "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                    c.metric_window_config_json, c.selected_charts_json, c.created_at \
+             FROM clusters c \
+             LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $2 \
+             LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $2 \
+             WHERE c.id = $1 AND \
+                 ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL OR cag.user_id IS NOT NULL) \
+                 AND ",
+                owner_standing::cluster_visible_to_members_sql!("$3")
+            ),
+            &[&cluster_id, &auth.user_id, &auth.is_admin],
+        )
+        .await
+    {
+        Ok(row) => row,
+        Err(err) if is_undefined_table(&err) => client
             .query_opt(
                 concat!(
                     "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
                         c.metric_window_config_json, c.selected_charts_json, c.created_at \
                  FROM clusters c \
                  LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $2 \
-                 LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $2 \
-                 WHERE c.id = $1 AND \
-                     ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL OR cag.user_id IS NOT NULL) \
-                     AND ",
+                 WHERE c.id = $1 AND ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL) \
+                 AND ",
                     owner_standing::cluster_visible_to_members_sql!("$3")
                 ),
                 &[&cluster_id, &auth.user_id, &auth.is_admin],
             )
             .await
-        {
-            Ok(row) => row,
-            Err(err) if is_undefined_table(&err) => client
-                .query_opt(
-                    concat!(
-                        "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
-                            c.metric_window_config_json, c.selected_charts_json, c.created_at \
-                     FROM clusters c \
-                     LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $2 \
-                     WHERE c.id = $1 AND ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL) \
-                     AND ",
-                        owner_standing::cluster_visible_to_members_sql!("$3")
-                    ),
-                    &[&cluster_id, &auth.user_id, &auth.is_admin],
-                )
-                .await
-                .map_err(|fallback_err| db_error("failed to load cluster", fallback_err))?,
-            Err(err) => return Err(db_error("failed to load cluster", err)),
-        };
+            .map_err(|fallback_err| db_error("failed to load cluster", fallback_err))?,
+        Err(err) => return Err(db_error("failed to load cluster", err)),
+    };
 
-        let cluster =
-            row.ok_or_else(|| ApiError::forbidden(0x00020001, "cluster access denied"))?;
-        let cluster = cluster_from_row(&cluster);
-        return Ok(Json(cluster_to_response(&cluster)));
-    }
-
-    let store = state.store.read().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::forbidden(0x00020002, "cluster access denied"))?;
-
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00020003, "cluster access denied"));
-    }
-
-    Ok(Json(cluster_to_response(cluster)))
+    let cluster = row.ok_or_else(|| ApiError::forbidden(0x00020001, "cluster access denied"))?;
+    let cluster = cluster_from_row(&cluster);
+    Ok(Json(cluster_to_response(&cluster)))
 }
 
 async fn update_cluster(
@@ -6930,112 +6891,74 @@ async fn update_cluster(
             )
         })?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let owner_row = client
-            .query_opt(
-                "SELECT owner_id FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster owner", err))?;
-        let owner_id = owner_row
-            .map(|row| row.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found(0x00020007, "cluster not found"))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let owner_row = client
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster owner", err))?;
+    let owner_id = owner_row
+        .map(|row| row.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found(0x00020007, "cluster not found"))?;
 
-        if owner_id != auth.user_id && !auth.is_admin {
-            // Check if user is a cluster-level Admin member (VEZHA-81: not of a deleted
-            // owner's cluster: the answer below is the non-member's)
-            let owner_hides_cluster =
-                cluster_hidden_from_caller_db(client, cluster_id, &auth).await?;
-            let is_cluster_admin = !owner_hides_cluster
-                && client
-                    .query_opt(
-                        "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 AND role = 'Admin'",
-                        &[&cluster_id, &auth.user_id],
-                    )
-                    .await
-                    .map_err(|e| db_error("failed to check cluster membership", e))?
-                    .is_some();
-            if !is_cluster_admin {
-                return Err(refuse_role(
-                    &auth,
-                    GateResource::Cluster(cluster_id),
-                    "Admin",
-                    "unknown",
-                    0x00020008,
-                    "cluster update denied",
-                ));
-            }
+    if owner_id != auth.user_id && !auth.is_admin {
+        // Check if user is a cluster-level Admin member (VEZHA-81: not of a deleted
+        // owner's cluster: the answer below is the non-member's)
+        let owner_hides_cluster = cluster_hidden_from_caller_db(client, cluster_id, &auth).await?;
+        let is_cluster_admin = !owner_hides_cluster
+            && client
+                .query_opt(
+                    "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 AND role = 'Admin'",
+                    &[&cluster_id, &auth.user_id],
+                )
+                .await
+                .map_err(|e| db_error("failed to check cluster membership", e))?
+                .is_some();
+        if !is_cluster_admin {
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                "unknown",
+                0x00020008,
+                "cluster update denied",
+            ));
         }
-
-        let row = client
-            .query_one(
-                "UPDATE clusters \
-                 SET name = COALESCE($2, name), \
-                     offline_threshold_seconds = COALESCE($3, offline_threshold_seconds), \
-                     metric_window_config_json = COALESCE($4, metric_window_config_json), \
-                     selected_charts_json = COALESCE($5, selected_charts_json), \
-                     enabled_collectors_json = COALESCE($6, enabled_collectors_json) \
-                 WHERE id = $1 \
-                 RETURNING id, owner_id, name, offline_threshold_seconds, \
-                           metric_window_config_json, selected_charts_json, \
-                           enabled_collectors_json, created_at",
-                &[
-                    &cluster_id,
-                    &name,
-                    &offline_threshold_seconds,
-                    &metric_window_config_json,
-                    &selected_charts_json,
-                    &enabled_collectors_json,
-                ],
-            )
-            .await
-            .map_err(|err| db_error("failed to update cluster", err))?;
-
-        let cluster = cluster_from_row(&row);
-        let mut store = state.store.write().await;
-        store.clusters.insert(cluster.id, cluster.clone());
-        drop(store);
-
-        return Ok(Json(cluster_to_response(&cluster)));
     }
 
-    let mut store = state.store.write().await;
-    let cluster = store
-        .clusters
-        .get_mut(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00020009, "cluster not found"))?;
+    let row = client
+        .query_one(
+            "UPDATE clusters \
+             SET name = COALESCE($2, name), \
+                 offline_threshold_seconds = COALESCE($3, offline_threshold_seconds), \
+                 metric_window_config_json = COALESCE($4, metric_window_config_json), \
+                 selected_charts_json = COALESCE($5, selected_charts_json), \
+                 enabled_collectors_json = COALESCE($6, enabled_collectors_json) \
+             WHERE id = $1 \
+             RETURNING id, owner_id, name, offline_threshold_seconds, \
+                       metric_window_config_json, selected_charts_json, \
+                       enabled_collectors_json, created_at",
+            &[
+                &cluster_id,
+                &name,
+                &offline_threshold_seconds,
+                &metric_window_config_json,
+                &selected_charts_json,
+                &enabled_collectors_json,
+            ],
+        )
+        .await
+        .map_err(|err| db_error("failed to update cluster", err))?;
 
-    if cluster.owner_id != auth.user_id && !auth.is_admin {
-        return Err(refuse_role(
-            &auth,
-            GateResource::Cluster(cluster_id),
-            "Owner",
-            "unknown",
-            0x0002000A,
-            "cluster update denied",
-        ));
-    }
-
-    if let Some(name) = name {
-        cluster.name = name;
-    }
-
-    if let Some(value) = offline_threshold_seconds {
-        cluster.offline_threshold_seconds = value;
-    }
-
-    if let Some(metric_window_config_json) = metric_window_config_json {
-        cluster.metric_window_config_json = Some(metric_window_config_json);
-    }
-
-    if let Some(selected_charts_json) = selected_charts_json {
-        cluster.selected_charts_json = Some(selected_charts_json);
-    }
-
-    Ok(Json(cluster_to_response(cluster)))
+    let cluster = cluster_from_row(&row);
+    Ok(Json(cluster_to_response(&cluster)))
 }
 
 /// The one statement of `delete_cluster` (VEZHA-68). `otps` is polymorphic (`otp_type`,
@@ -7057,106 +6980,58 @@ async fn delete_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let owner_row = client
-            .query_opt(
-                "SELECT owner_id FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster owner for delete", err))?;
-        let owner_id = owner_row
-            .map(|row| row.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
-        if owner_id != auth.user_id {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "Owner",
-                "unknown",
-                0x0002000C,
-                "cluster delete denied",
-            ));
-        }
-
-        let has_server = client
-            .query_opt(
-                "SELECT 1 FROM servers WHERE cluster_id = $1 LIMIT 1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to check cluster servers for delete", err))?
-            .is_some();
-        if has_server {
-            return Err(ApiError::conflict(
-                0x0002000D,
-                "Cannot delete cluster with existing servers. Remove all servers first.",
-            ));
-        }
-
-        // ONE statement: the cluster's join code of the unified `otps` table goes with its row
-        // (VEZHA-68), all or nothing (see `DELETE_CLUSTER_SQL`)
-        client
-            .execute(DELETE_CLUSTER_SQL, &[&cluster_id])
-            .await
-            .map_err(|err| db_error("failed to delete cluster", err))?;
-        // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
-        // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
-        drop(_pool_guard);
-        alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
-
-        let mut store = state.store.write().await;
-        store.clusters.remove(&cluster_id);
-        store.cluster_members.remove(&cluster_id);
-        store.otps.remove(&("cluster_join".to_string(), cluster_id));
-        store
-            .alert_rules
-            .retain(|_, rule| rule.cluster_id != cluster_id);
-        store
-            .incidents
-            .retain(|_, incident| incident.cluster_id != cluster_id);
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let mut store = state.store.write().await;
-    let owner_id = store
-        .clusters
-        .get(&cluster_id)
-        .map(|cluster| cluster.owner_id)
-        .ok_or_else(|| ApiError::not_found(0x0002000E, "cluster not found"))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let owner_row = client
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster owner for delete", err))?;
+    let owner_id = owner_row
+        .map(|row| row.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
     if owner_id != auth.user_id {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "Owner",
             "unknown",
-            0x0002000F,
+            0x0002000C,
             "cluster delete denied",
         ));
     }
 
-    let has_server = store
-        .servers
-        .values()
-        .any(|server| server.cluster_id == cluster_id);
+    let has_server = client
+        .query_opt(
+            "SELECT 1 FROM servers WHERE cluster_id = $1 LIMIT 1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to check cluster servers for delete", err))?
+        .is_some();
     if has_server {
         return Err(ApiError::conflict(
-            0x00020010,
+            0x0002000D,
             "Cannot delete cluster with existing servers. Remove all servers first.",
         ));
     }
 
-    store.clusters.remove(&cluster_id);
-    store.cluster_members.remove(&cluster_id);
-    store.otps.remove(&("cluster_join".to_string(), cluster_id));
-    store
-        .alert_rules
-        .retain(|_, rule| rule.cluster_id != cluster_id);
-    store
-        .incidents
-        .retain(|_, incident| incident.cluster_id != cluster_id);
+    // ONE statement: the cluster's join code of the unified `otps` table goes with its row
+    // (VEZHA-68), all or nothing (see `DELETE_CLUSTER_SQL`)
+    client
+        .execute(DELETE_CLUSTER_SQL, &[&cluster_id])
+        .await
+        .map_err(|err| db_error("failed to delete cluster", err))?;
+    // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
+    // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
+    drop(_pool_guard);
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7175,104 +7050,21 @@ async fn add_cluster_member(
 
     let requested_rank = cluster_role_rank(&payload.role);
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
-            .await?
-            .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
-        if caller_rank > cluster_role_rank("Admin") {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "Admin",
-                role_label(Some(caller_rank)),
-                0x00020013,
-                "cluster membership change denied",
-            ));
-        }
-        if requested_rank < caller_rank {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "rule:grant_not_above_own",
-                role_label(Some(caller_rank)),
-                0x00020014,
-                "cannot grant role higher than own",
-            ));
-        }
-
-        let email = payload.email.trim().to_lowercase();
-        let member_row = client
-            .query_opt("SELECT id FROM app_users WHERE email = $1", &[&email])
-            .await
-            .map_err(|e| db_error("failed to load member user", e))?;
-
-        if let Some(row) = member_row {
-            let member_id: Uuid = row.get("id");
-            let insert = client
-                .execute(
-                    "INSERT INTO cluster_members \
-                     (cluster_id, user_id, role) VALUES ($1, $2, $3)",
-                    &[&cluster_id, &member_id, &payload.role],
-                )
-                .await;
-            match insert {
-                Ok(_) => {
-                    let mut store = state.store.write().await;
-                    store
-                        .cluster_members
-                        .entry(cluster_id)
-                        .or_default()
-                        .insert(member_id, payload.role);
-                    return Ok(StatusCode::OK.into_response());
-                }
-                Err(err) if is_unique_violation(&err) => {
-                    return Err(ApiError::conflict(0x00020015, "member already exists"));
-                }
-                Err(err) => {
-                    return Err(db_error("failed to add cluster member", err));
-                }
-            }
-        }
-
-        // User doesn't exist — create invitation
-        let inv_id = Uuid::new_v4();
-        let insert = client
-            .execute(
-                "INSERT INTO cluster_invitations \
-                 (id, cluster_id, email, role, invited_by_user_id) \
-                 VALUES ($1, $2, $3, $4, $5)",
-                &[&inv_id, &cluster_id, &email, &payload.role, &auth.user_id],
-            )
-            .await;
-        match insert {
-            Ok(_) => {
-                return Ok(Json(serde_json::json!({ "invited": true })).into_response());
-            }
-            Err(err) if is_unique_violation(&err) => {
-                return Err(ApiError::conflict(
-                    0x00020016,
-                    "invitation already pending for this email",
-                ));
-            }
-            Err(err) => {
-                return Err(db_error("failed to create invitation", err));
-            }
-        }
-    }
-
-    // In-memory fallback path
-    let mut store = state.store.write().await;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::not_found(0x00020017, "cluster not found"))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let mut conn = pool.get().await?;
+    let caller_rank = get_caller_cluster_role_db(&conn, cluster_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "Admin",
             role_label(Some(caller_rank)),
-            0x00020018,
+            0x00020013,
             "cluster membership change denied",
         ));
     }
@@ -7282,25 +7074,81 @@ async fn add_cluster_member(
             GateResource::Cluster(cluster_id),
             "rule:grant_not_above_own",
             role_label(Some(caller_rank)),
-            0x00020019,
+            0x00020014,
             "cannot grant role higher than own",
         ));
     }
 
     let email = payload.email.trim().to_lowercase();
-    let member_id = store
-        .users_by_email
-        .get(&email)
-        .copied()
-        .ok_or_else(|| ApiError::not_found(0x0002001A, "user not found"))?;
+    // VEZHA-33 D2 (handoff item 12): the lookup of the person and the insert of the member or the
+    // invitation are one transaction, and two requests that add the same address to the same
+    // cluster take turns (an advisory lock on the pair, released by the commit or the rollback):
+    // the second one reads what the first one wrote and answers the usual conflict.
+    let tx = conn
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to add cluster member", e))?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&format!("cluster_member:{cluster_id}:{email}")],
+    )
+    .await
+    .map_err(|e| db_error("failed to add cluster member", e))?;
+    let member_row = tx
+        .query_opt("SELECT id FROM app_users WHERE email = $1", &[&email])
+        .await
+        .map_err(|e| db_error("failed to load member user", e))?;
 
-    let members = store.cluster_members.entry(cluster_id).or_default();
-    if members.contains_key(&member_id) {
-        return Err(ApiError::conflict(0x0002001B, "member already exists"));
+    if let Some(row) = member_row {
+        let member_id: Uuid = row.get("id");
+        let insert = tx
+            .execute(
+                "INSERT INTO cluster_members \
+                 (cluster_id, user_id, role) VALUES ($1, $2, $3)",
+                &[&cluster_id, &member_id, &payload.role],
+            )
+            .await;
+        return match insert {
+            Ok(_) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| db_error("failed to add cluster member", e))?;
+                Ok(StatusCode::OK.into_response())
+            }
+            Err(err) if is_unique_violation(&err) => {
+                let _ = tx.rollback().await;
+                Err(ApiError::conflict(0x00020015, "member already exists"))
+            }
+            Err(err) => Err(db_error("failed to add cluster member", err)),
+        };
     }
 
-    members.insert(member_id, payload.role);
-    Ok(StatusCode::OK.into_response())
+    // User doesn't exist — create invitation
+    let inv_id = Uuid::new_v4();
+    let insert = tx
+        .execute(
+            "INSERT INTO cluster_invitations \
+             (id, cluster_id, email, role, invited_by_user_id) \
+             VALUES ($1, $2, $3, $4, $5)",
+            &[&inv_id, &cluster_id, &email, &payload.role, &auth.user_id],
+        )
+        .await;
+    match insert {
+        Ok(_) => {
+            tx.commit()
+                .await
+                .map_err(|e| db_error("failed to create invitation", e))?;
+            Ok(Json(serde_json::json!({ "invited": true })).into_response())
+        }
+        Err(err) if is_unique_violation(&err) => {
+            let _ = tx.rollback().await;
+            Err(ApiError::conflict(
+                0x00020016,
+                "invitation already pending for this email",
+            ))
+        }
+        Err(err) => Err(db_error("failed to create invitation", err)),
+    }
 }
 
 async fn remove_cluster_member(
@@ -7312,130 +7160,79 @@ async fn remove_cluster_member(
     let cluster_id = parse_uuid(&cluster_id)?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
-            .await?
-            .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
-        if caller_rank > cluster_role_rank("Admin") {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "Admin",
-                role_label(Some(caller_rank)),
-                0x0002001D,
-                "cluster membership change denied",
-            ));
-        }
-
-        // Check if target is the owner
-        let owner_id: Uuid = client
-            .query_one(
-                "SELECT owner_id FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to load cluster owner", e))?
-            .get("owner_id");
-        if user_id == owner_id {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "rule:owner_is_not_removable",
-                role_label(Some(caller_rank)),
-                0x0002001E,
-                "owner cannot be removed",
-            ));
-        }
-
-        // Check target role — cannot remove equal or higher role
-        let target_row = client
-            .query_opt(
-                "SELECT role FROM cluster_members \
-                 WHERE cluster_id = $1 AND user_id = $2",
-                &[&cluster_id, &user_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to load target member role", e))?;
-        let target_row = target_row
-            .ok_or_else(|| ApiError::not_found(0x0002001F, "cluster member not found"))?;
-        let target_role: String = target_row.get("role");
-        let target_rank = cluster_role_rank(&target_role);
-        if target_rank <= caller_rank && user_id != auth.user_id {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "rule:target_below_caller",
-                role_label(Some(caller_rank)),
-                0x00020020,
-                "cannot remove member with equal or higher role",
-            ));
-        }
-
-        client
-            .execute(
-                "DELETE FROM cluster_members \
-                 WHERE cluster_id = $1 AND user_id = $2",
-                &[&cluster_id, &user_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to remove cluster member", e))?;
-
-        let mut store = state.store.write().await;
-        if let Some(members) = store.cluster_members.get_mut(&cluster_id) {
-            members.remove(&user_id);
-        }
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    // In-memory fallback
-    let mut store = state.store.write().await;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::not_found(0x00020021, "cluster not found"))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "Admin",
             role_label(Some(caller_rank)),
-            0x00020022,
+            0x0002001D,
             "cluster membership change denied",
         ));
     }
 
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00020023, "cluster not found"))?;
-    if user_id == cluster.owner_id {
+    // Check if target is the owner
+    let owner_id: Uuid = client
+        .query_one(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load cluster owner", e))?
+        .get("owner_id");
+    if user_id == owner_id {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "rule:owner_is_not_removable",
             role_label(Some(caller_rank)),
-            0x00020024,
+            0x0002001E,
             "owner cannot be removed",
         ));
     }
 
-    let members = store.cluster_members.entry(cluster_id).or_default();
-    let target_role = members
-        .get(&user_id)
-        .ok_or_else(|| ApiError::not_found(0x00020025, "cluster member not found"))?;
-    let target_rank = cluster_role_rank(target_role);
+    // Check target role — cannot remove equal or higher role
+    let target_row = client
+        .query_opt(
+            "SELECT role FROM cluster_members \
+             WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &user_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load target member role", e))?;
+    let target_row =
+        target_row.ok_or_else(|| ApiError::not_found(0x0002001F, "cluster member not found"))?;
+    let target_role: String = target_row.get("role");
+    let target_rank = cluster_role_rank(&target_role);
     if target_rank <= caller_rank && user_id != auth.user_id {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "rule:target_below_caller",
             role_label(Some(caller_rank)),
-            0x00020026,
+            0x00020020,
             "cannot remove member with equal or higher role",
         ));
     }
 
-    members.remove(&user_id);
+    client
+        .execute(
+            "DELETE FROM cluster_members \
+             WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &user_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to remove cluster member", e))?;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7456,138 +7253,78 @@ async fn update_member_role(
     }
     let new_rank = cluster_role_rank(&payload.role);
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
-            .await?
-            .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
-        if caller_rank > cluster_role_rank("Admin") {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "Admin",
-                role_label(Some(caller_rank)),
-                0x00020029,
-                "cluster membership change denied",
-            ));
-        }
-
-        // Cannot change the owner's role
-        let owner_id: Uuid = client
-            .query_one(
-                "SELECT owner_id FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to load cluster owner", e))?
-            .get("owner_id");
-        if user_id == owner_id {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "rule:owner_role_is_fixed",
-                role_label(Some(caller_rank)),
-                0x0002002A,
-                "cannot change owner role",
-            ));
-        }
-
-        // Cannot assign role higher than own
-        if new_rank < caller_rank {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "rule:grant_not_above_own",
-                role_label(Some(caller_rank)),
-                0x0002002B,
-                "cannot assign role higher than own",
-            ));
-        }
-
-        let row = client
-            .query_opt(
-                "UPDATE cluster_members SET role = $3 \
-                 WHERE cluster_id = $1 AND user_id = $2 \
-                 RETURNING user_id",
-                &[&cluster_id, &user_id, &payload.role],
-            )
-            .await
-            .map_err(|e| db_error("failed to update member role", e))?
-            .ok_or_else(|| ApiError::not_found(0x0002002C, "cluster member not found"))?;
-        let member_id: Uuid = row.get("user_id");
-
-        let user = load_user_by_id(client, member_id)
-            .await?
-            .ok_or_else(|| ApiError::internal(0x0002002D, "member user missing"))?;
-
-        let mut store = state.store.write().await;
-        if let Some(members) = store.cluster_members.get_mut(&cluster_id) {
-            members.insert(member_id, payload.role.clone());
-        }
-
-        return Ok(Json(ClusterMemberResponse {
-            user_id: user.id.to_string(),
-            email: user.email,
-            name: user.name,
-            role: payload.role,
-            created_at: to_rfc3339(user.created_at),
-        }));
-    }
-
-    // In-memory fallback
-    let mut store = state.store.write().await;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::not_found(0x0002002E, "cluster not found"))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "Admin",
             role_label(Some(caller_rank)),
-            0x0002002F,
+            0x00020029,
             "cluster membership change denied",
         ));
     }
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00020030, "cluster not found"))?;
-    if user_id == cluster.owner_id {
+
+    // Cannot change the owner's role
+    let owner_id: Uuid = client
+        .query_one(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load cluster owner", e))?
+        .get("owner_id");
+    if user_id == owner_id {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "rule:owner_role_is_fixed",
             role_label(Some(caller_rank)),
-            0x00020031,
+            0x0002002A,
             "cannot change owner role",
         ));
     }
+
+    // Cannot assign role higher than own
     if new_rank < caller_rank {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "rule:grant_not_above_own",
             role_label(Some(caller_rank)),
-            0x00020032,
+            0x0002002B,
             "cannot assign role higher than own",
         ));
     }
 
-    let members = store.cluster_members.entry(cluster_id).or_default();
-    if !members.contains_key(&user_id) {
-        return Err(ApiError::not_found(0x00020033, "cluster member not found"));
-    }
-    members.insert(user_id, payload.role.clone());
+    let row = client
+        .query_opt(
+            "UPDATE cluster_members SET role = $3 \
+             WHERE cluster_id = $1 AND user_id = $2 \
+             RETURNING user_id",
+            &[&cluster_id, &user_id, &payload.role],
+        )
+        .await
+        .map_err(|e| db_error("failed to update member role", e))?
+        .ok_or_else(|| ApiError::not_found(0x0002002C, "cluster member not found"))?;
+    let member_id: Uuid = row.get("user_id");
 
-    let user = store
-        .users
-        .get(&user_id)
-        .ok_or_else(|| ApiError::internal(0x00020034, "member user missing"))?;
+    let user = load_user_by_id(client, member_id)
+        .await?
+        .ok_or_else(|| ApiError::internal(0x0002002D, "member user missing"))?;
+
     Ok(Json(ClusterMemberResponse {
         user_id: user.id.to_string(),
-        email: user.email.clone(),
-        name: user.name.clone(),
+        email: user.email,
+        name: user.name,
         role: payload.role,
         created_at: to_rfc3339(user.created_at),
     }))
@@ -7601,62 +7338,45 @@ async fn list_servers_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster for server list", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x00030001, "cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster for server list", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x00030001, "cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x00030002, "cluster access denied"));
-        }
-
-        let rows = client
-            .query(
-                "SELECT * FROM servers WHERE cluster_id = $1 ORDER BY created_at ASC",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list servers", err))?;
-
-        let mut servers = Vec::new();
-        for row in &rows {
-            let server = server_from_row(row);
-            let mut resp = server_to_response(&server);
-            resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
-            servers.push(resp);
-        }
-        return Ok(Json(servers));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x00030002, "cluster access denied"));
     }
 
-    let store = state.store.read().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00030003, "cluster not found"))?;
-
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00030004, "cluster access denied"));
-    }
+    let rows = client
+        .query(
+            "SELECT * FROM servers WHERE cluster_id = $1 ORDER BY created_at ASC",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list servers", err))?;
 
     let mut servers = Vec::new();
-    for server in store.servers.values() {
-        if server.cluster_id == cluster_id {
-            servers.push(server_to_response(server));
-        }
+    for row in &rows {
+        let server = server_from_row(row);
+        let mut resp = server_to_response(&server);
+        resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+        servers.push(resp);
     }
-
     Ok(Json(servers))
 }
 
@@ -7668,62 +7388,44 @@ async fn get_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let server_row = client
-            .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
-            .await
-            .map_err(|err| db_error("failed to load server", err))?;
-        let Some(server_row) = server_row else {
-            return Err(ApiError::not_found(0x00030005, "server not found"));
-        };
-        let server = server_from_row(&server_row);
-        // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
-        if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-            return Err(ApiError::not_found(0x00030005, "server not found"));
-        }
-
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&server.cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load server cluster", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x00030006, "server cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
-
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x00030007, "server access denied"));
-        }
-
-        return Ok(Json(server_response_db(client, &state, &server).await));
-    }
-
-    let store = state.store.read().await;
-    let server = store
-        .servers
-        .get(&server_id)
-        .ok_or_else(|| ApiError::not_found(0x00030008, "server not found"))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let server_row = client
+        .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
+        .await
+        .map_err(|err| db_error("failed to load server", err))?;
+    let Some(server_row) = server_row else {
+        return Err(ApiError::not_found(0x00030005, "server not found"));
+    };
+    let server = server_from_row(&server_row);
+    // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
     if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-        return Err(ApiError::not_found(0x00030008, "server not found"));
+        return Err(ApiError::not_found(0x00030005, "server not found"));
     }
 
-    let cluster = store
-        .clusters
-        .get(&server.cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00030009, "server cluster not found"))?;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&server.cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load server cluster", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x00030006, "server cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x0003000A, "server access denied"));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x00030007, "server access denied"));
     }
 
-    Ok(Json(server_to_response(server)))
+    Ok(Json(server_response_db(client, &state, &server).await))
 }
 
 async fn generate_join_otp(
@@ -7734,130 +7436,87 @@ async fn generate_join_otp(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster for join OTP", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x0003000B, "cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
-
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x0003000C, "cluster access denied"));
-        }
-        // VEZHA-197: membership is not enough to enrol a server (see `OTP_MINT_MIN_ROLE`);
-        // checked before any code is generated or stored.
-        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
-        if !caller_may_mint_otp(caller_rank) {
-            return Err(otp_role_denied(
-                &auth,
-                GateResource::Cluster(cluster.id),
-                caller_rank,
-                0x0003002A,
-                "generate a server join OTP",
-            ));
-        }
-
-        let otp = enrolment_code::generate();
-        let expires_at = datetime::plus_minutes(datetime::now(), 10);
-        // Write to legacy table for backwards compat with grpc_modes.rs. A new code starts
-        // with no guesses taken (VEZHA-165): without `attempts = 0` a code minted over a
-        // locked one would stay locked.
-        client
-            .execute(
-                "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
-                &[&cluster_id, &otp, &expires_at],
-            )
-            .await
-            .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
-        // Write to unified otps table (enrolment reads only the legacy table; the count is
-        // reset here too so the two rows never disagree). VEZHA-229: the row is only read back
-        // by the start-up hydration, so a failure does not fail the mint (the legacy row, which
-        // enrolment reads, is stored), but it is no longer swallowed: the warning names the
-        // cluster and the database's error, never the code.
-        if let Err(e) = client
-            .execute(
-                "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
-                 VALUES ('cluster_join', $1, $2, $3) \
-                 ON CONFLICT (otp_type, subject_id) DO UPDATE \
-                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
-                &[&cluster_id, &otp, &expires_at],
-            )
-            .await
-        {
-            warn!(error = %error_chain(&e), %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
-        }
-
-        // VEZHA-226: a SUCCESSFUL mint of a code that enrols a server is a sensitive allowed
-        // action like the exec / VNC / container / integrity rows (VEZHA-211, VEZHA-217): one
-        // row with the ids and never the code. A refusal is only logged (`refuse_role`).
-        write_audit_log(
-            client,
-            cluster.id,
-            auth.user_id,
-            "JoinOtpGenerate",
-            "Cluster",
-            Some(cluster.id),
-            None,
-            extract_client_ip(&headers).as_deref(),
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
         )
-        .await;
+        .await
+        .map_err(|err| db_error("failed to load cluster for join OTP", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x0003000B, "cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-        let mut store = state.store.write().await;
-        store.otps.insert(
-            ("cluster_join".to_string(), cluster_id),
-            OtpRecord {
-                otp: otp.clone(),
-                expires_at,
-            },
-        );
-
-        return Ok(Json(OtpResponse {
-            otp,
-            expires_at: to_rfc3339(expires_at),
-        }));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x0003000C, "cluster access denied"));
     }
-
-    let mut store = state.store.write().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x0003000D, "cluster not found"))?;
-
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x0003000E, "cluster access denied"));
-    }
-    // VEZHA-197, as on the database path, with its own code.
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth);
+    // VEZHA-197: membership is not enough to enrol a server (see `OTP_MINT_MIN_ROLE`);
+    // checked before any code is generated or stored.
+    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
             &auth,
-            GateResource::Cluster(cluster_id),
+            GateResource::Cluster(cluster.id),
             caller_rank,
-            0x0003002B,
+            0x0003002A,
             "generate a server join OTP",
         ));
     }
 
     let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
-    store.otps.insert(
-        ("cluster_join".to_string(), cluster_id),
-        OtpRecord {
-            otp: otp.clone(),
-            expires_at,
-        },
-    );
+    // Write to legacy table for backwards compat with grpc_modes.rs. A new code starts
+    // with no guesses taken (VEZHA-165): without `attempts = 0` a code minted over a
+    // locked one would stay locked.
+    client
+        .execute(
+            "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
+            &[&cluster_id, &otp, &expires_at],
+        )
+        .await
+        .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
+    // Write to unified otps table (enrolment reads only the legacy table; the count is
+    // reset here too so the two rows never disagree). VEZHA-229: the row is only read back
+    // by the start-up hydration, so a failure does not fail the mint (the legacy row, which
+    // enrolment reads, is stored), but it is no longer swallowed: the warning names the
+    // cluster and the database's error, never the code.
+    if let Err(e) = client
+        .execute(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+             VALUES ('cluster_join', $1, $2, $3) \
+             ON CONFLICT (otp_type, subject_id) DO UPDATE \
+             SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+            &[&cluster_id, &otp, &expires_at],
+        )
+        .await
+    {
+        warn!(error = %error_chain(&e), %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
+    }
+
+    // VEZHA-226: a SUCCESSFUL mint of a code that enrols a server is a sensitive allowed
+    // action like the exec / VNC / container / integrity rows (VEZHA-211, VEZHA-217): one
+    // row with the ids and never the code. A refusal is only logged (`refuse_role`).
+    write_audit_log(
+        client,
+        cluster.id,
+        auth.user_id,
+        "JoinOtpGenerate",
+        "Cluster",
+        Some(cluster.id),
+        None,
+        extract_client_ip(&headers).as_deref(),
+    )
+    .await;
 
     Ok(Json(OtpResponse {
         otp,
@@ -7873,147 +7532,95 @@ async fn generate_reconnect_otp(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let server_row = client
-            .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
-            .await
-            .map_err(|err| db_error("failed to load server for reconnect OTP", err))?;
-        let Some(server_row) = server_row else {
-            return Err(ApiError::not_found(0x0003000F, "server not found"));
-        };
-        let server = server_from_row(&server_row);
-        // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
-        if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-            return Err(ApiError::not_found(0x0003000F, "server not found"));
-        }
-
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&server.cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster for reconnect OTP", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x00030010, "cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
-
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x00030011, "server access denied"));
-        }
-        // VEZHA-197: a reconnect code lets an agent take the server record over and rotate
-        // its identity secret (see `OTP_MINT_MIN_ROLE`). The role is the caller's role in the
-        // cluster of the SERVER (`cluster`, loaded from the server row), never the path's
-        // {cluster_id}, which must be the server's own (VEZHA-145). Checked before any code is generated.
-        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
-        if !caller_may_mint_otp(caller_rank) {
-            return Err(otp_role_denied(
-                &auth,
-                GateResource::Server(server_id),
-                caller_rank,
-                0x0003002C,
-                "generate a server reconnect OTP",
-            ));
-        }
-
-        let otp = enrolment_code::generate();
-        let expires_at = datetime::plus_minutes(datetime::now(), 10);
-        // Write to legacy table for backwards compat with grpc_modes.rs; a new code starts
-        // with no guesses taken (VEZHA-165), as on the join route.
-        client
-            .execute(
-                "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
-                &[&server_id, &otp, &expires_at],
-            )
-            .await
-            .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
-        // Write to unified otps table (see the join route, VEZHA-229: logged, never swallowed)
-        if let Err(e) = client
-            .execute(
-                "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
-                 VALUES ('server_reconnect', $1, $2, $3) \
-                 ON CONFLICT (otp_type, subject_id) DO UPDATE \
-                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
-                &[&server_id, &otp, &expires_at],
-            )
-            .await
-        {
-            warn!(error = %error_chain(&e), %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
-        }
-
-        // VEZHA-226: see `generate_join_otp`; the row is under the cluster of the SERVER.
-        write_audit_log(
-            client,
-            cluster.id,
-            auth.user_id,
-            "ReconnectOtpGenerate",
-            "Server",
-            Some(server_id),
-            None,
-            extract_client_ip(&headers).as_deref(),
-        )
-        .await;
-
-        let mut store = state.store.write().await;
-        store.otps.insert(
-            ("server_reconnect".to_string(), server_id),
-            OtpRecord {
-                otp: otp.clone(),
-                expires_at,
-            },
-        );
-
-        return Ok(Json(OtpResponse {
-            otp,
-            expires_at: to_rfc3339(expires_at),
-        }));
-    }
-
-    let mut store = state.store.write().await;
-    let server = store
-        .servers
-        .get(&server_id)
-        .ok_or_else(|| ApiError::not_found(0x00030012, "server not found"))?
-        .clone();
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let server_row = client
+        .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
+        .await
+        .map_err(|err| db_error("failed to load server for reconnect OTP", err))?;
+    let Some(server_row) = server_row else {
+        return Err(ApiError::not_found(0x0003000F, "server not found"));
+    };
+    let server = server_from_row(&server_row);
+    // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
     if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-        return Err(ApiError::not_found(0x00030012, "server not found"));
+        return Err(ApiError::not_found(0x0003000F, "server not found"));
     }
 
-    let cluster = store
-        .clusters
-        .get(&server.cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00030013, "cluster not found"))?;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&server.cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster for reconnect OTP", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x00030010, "cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00030014, "server access denied"));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x00030011, "server access denied"));
     }
-    // VEZHA-197, as on the database path (the role in the SERVER's cluster), with its own code.
-    let caller_rank = get_caller_cluster_role_mem(&store, server.cluster_id, &auth);
+    // VEZHA-197: a reconnect code lets an agent take the server record over and rotate
+    // its identity secret (see `OTP_MINT_MIN_ROLE`). The role is the caller's role in the
+    // cluster of the SERVER (`cluster`, loaded from the server row), never the path's
+    // {cluster_id}, which must be the server's own (VEZHA-145). Checked before any code is generated.
+    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
             &auth,
             GateResource::Server(server_id),
             caller_rank,
-            0x0003002D,
+            0x0003002C,
             "generate a server reconnect OTP",
         ));
     }
 
     let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
-    store.otps.insert(
-        ("server_reconnect".to_string(), server_id),
-        OtpRecord {
-            otp: otp.clone(),
-            expires_at,
-        },
-    );
+    // Write to legacy table for backwards compat with grpc_modes.rs; a new code starts
+    // with no guesses taken (VEZHA-165), as on the join route.
+    client
+        .execute(
+            "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
+            &[&server_id, &otp, &expires_at],
+        )
+        .await
+        .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
+    // Write to unified otps table (see the join route, VEZHA-229: logged, never swallowed)
+    if let Err(e) = client
+        .execute(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+             VALUES ('server_reconnect', $1, $2, $3) \
+             ON CONFLICT (otp_type, subject_id) DO UPDATE \
+             SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+            &[&server_id, &otp, &expires_at],
+        )
+        .await
+    {
+        warn!(error = %error_chain(&e), %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
+    }
+
+    // VEZHA-226: see `generate_join_otp`; the row is under the cluster of the SERVER.
+    write_audit_log(
+        client,
+        cluster.id,
+        auth.user_id,
+        "ReconnectOtpGenerate",
+        "Server",
+        Some(server_id),
+        None,
+        extract_client_ip(&headers).as_deref(),
+    )
+    .await;
 
     Ok(Json(OtpResponse {
         otp,
@@ -11828,33 +11435,23 @@ async fn set_server_platform_paused(
     server_id: Uuid,
     paused: bool,
 ) -> Result<(), ApiError> {
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let ip = extract_client_ip(headers);
-        let row = client
-            .query_opt(
-                SET_SERVER_PLATFORM_PAUSED_SQL,
-                &[&server_id, &paused, &auth.user_id, &ip],
-            )
-            .await
-            .map_err(|e| db_error("failed to update server", e))?;
-        if row.is_none() {
-            return Err(ApiError::not_found(0x00080003, "server not found"));
-        }
-        let mut store = state.store.write().await;
-        if let Some(s) = store.servers.get_mut(&server_id) {
-            s.platform_paused = paused;
-        }
-        return Ok(());
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let ip = extract_client_ip(headers);
+    let row = client
+        .query_opt(
+            SET_SERVER_PLATFORM_PAUSED_SQL,
+            &[&server_id, &paused, &auth.user_id, &ip],
+        )
+        .await
+        .map_err(|e| db_error("failed to update server", e))?;
+    if row.is_none() {
+        return Err(ApiError::not_found(0x00080003, "server not found"));
     }
-
-    let mut store = state.store.write().await;
-    let server = store
-        .servers
-        .get_mut(&server_id)
-        .ok_or_else(|| ApiError::not_found(0x00080004, "server not found"))?;
-    server.platform_paused = paused;
     Ok(())
 }
 
@@ -11867,33 +11464,23 @@ async fn admin_set_ip_stick_mode(
     let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let ip = extract_client_ip(&headers);
-        let row = client
-            .query_opt(
-                SET_SERVER_IP_STICK_MODE_SQL,
-                &[&server_id, &payload.enabled, &auth.user_id, &ip],
-            )
-            .await
-            .map_err(|e| db_error("failed to set ip stick mode", e))?;
-        if row.is_none() {
-            return Err(ApiError::not_found(0x00080005, "server not found"));
-        }
-        let mut store = state.store.write().await;
-        if let Some(s) = store.servers.get_mut(&server_id) {
-            s.ip_stick_mode = payload.enabled;
-        }
-        return Ok(StatusCode::NO_CONTENT);
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let ip = extract_client_ip(&headers);
+    let row = client
+        .query_opt(
+            SET_SERVER_IP_STICK_MODE_SQL,
+            &[&server_id, &payload.enabled, &auth.user_id, &ip],
+        )
+        .await
+        .map_err(|e| db_error("failed to set ip stick mode", e))?;
+    if row.is_none() {
+        return Err(ApiError::not_found(0x00080005, "server not found"));
     }
-
-    let mut store = state.store.write().await;
-    let server = store
-        .servers
-        .get_mut(&server_id)
-        .ok_or_else(|| ApiError::not_found(0x00080006, "server not found"))?;
-    server.ip_stick_mode = payload.enabled;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -13715,7 +13302,11 @@ async fn admin_clear_server_metrics(
         .ok_or_else(|| ApiError::internal(0x00080028, "metrics DB not available"))?;
 
     // The server's cluster is the scope of the audit row below.
-    let cluster_id = if let Some(ref pool) = state.business_db {
+    let cluster_id = {
+        let pool = state
+            .business_db
+            .as_ref()
+            .ok_or_else(ApiError::pool_unavailable)?;
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &_pool_guard;
         let row = client
@@ -13727,13 +13318,6 @@ async fn admin_clear_server_metrics(
             .map_err(|e| db_error("failed to look up server", e))?
             .ok_or_else(|| ApiError::not_found(0x0008003E, "server not found"))?;
         row.get::<_, Uuid>("cluster_id")
-    } else {
-        let store = state.store.read().await;
-        store
-            .servers
-            .get(&server_id)
-            .map(|s| s.cluster_id)
-            .ok_or_else(|| ApiError::not_found(0x0008003F, "server not found"))?
     };
 
     let met_client = met_pool.get().await?;
@@ -14171,79 +13755,48 @@ async fn get_cluster_my_role(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT owner_id FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to load cluster", e))?;
-        let owner_id = cluster_row
-            .map(|r| r.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load cluster", e))?;
+    let owner_id = cluster_row
+        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
 
-        // VEZHA-81: a deleted owner's cluster answers as to a non-member
-        if cluster_hidden_from_caller_db(client, cluster_id, &auth).await? {
-            return Err(ApiError::forbidden(
-                codes::ERR_CLUSTER_ACCESS_DENIED,
-                "cluster access denied",
-            ));
-        }
-        if owner_id == auth.user_id {
-            return Ok(Json(ClusterMyRoleResponse {
-                role: Some("Owner".to_string()),
-                is_platform_admin: auth.is_admin,
-            }));
-        }
-        let member_row = client
-            .query_opt(
-                "SELECT role FROM cluster_members \
-                 WHERE cluster_id = $1 AND user_id = $2",
-                &[&cluster_id, &auth.user_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to load member role", e))?;
-        let role = member_row.map(|r| r.get::<_, String>("role"));
-        if role.is_none() && !auth.is_admin {
-            return Err(ApiError::forbidden(
-                codes::ERR_CLUSTER_ACCESS_DENIED,
-                "cluster access denied",
-            ));
-        }
-        return Ok(Json(ClusterMyRoleResponse {
-            role,
-            is_platform_admin: auth.is_admin,
-        }));
-    }
-
-    let store = state.store.read().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00020037, "cluster not found"))?;
-    if cluster_owner_hidden_in_store(&store, cluster, &auth) {
+    // VEZHA-81: a deleted owner's cluster answers as to a non-member
+    if cluster_hidden_from_caller_db(client, cluster_id, &auth).await? {
         return Err(ApiError::forbidden(
-            codes::ERR_CLUSTER_ACCESS_DENIED_IN_STORE,
+            codes::ERR_CLUSTER_ACCESS_DENIED,
             "cluster access denied",
         ));
     }
-    if cluster.owner_id == auth.user_id {
+    if owner_id == auth.user_id {
         return Ok(Json(ClusterMyRoleResponse {
             role: Some("Owner".to_string()),
             is_platform_admin: auth.is_admin,
         }));
     }
-    let role = store
-        .cluster_members
-        .get(&cluster_id)
-        .and_then(|m| m.get(&auth.user_id))
-        .cloned();
+    let member_row = client
+        .query_opt(
+            "SELECT role FROM cluster_members \
+             WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load member role", e))?;
+    let role = member_row.map(|r| r.get::<_, String>("role"));
     if role.is_none() && !auth.is_admin {
         return Err(ApiError::forbidden(
-            codes::ERR_CLUSTER_ACCESS_DENIED_IN_STORE,
+            codes::ERR_CLUSTER_ACCESS_DENIED,
             "cluster access denied",
         ));
     }
@@ -14261,88 +13814,57 @@ async fn list_cluster_members(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT owner_id FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to load cluster", e))?;
-        let owner_id = cluster_row
-            .map(|r| r.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found(0x00020039, "cluster not found"))?;
-        let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x0002003A, "cluster access denied"));
-        }
-
-        let mut members = Vec::new();
-        let owner = load_user_by_id(client, owner_id).await?;
-        if let Some(owner) = owner {
-            members.push(ClusterMemberResponse {
-                user_id: owner.id.to_string(),
-                email: owner.email,
-                name: owner.name,
-                role: "Owner".to_string(),
-                created_at: to_rfc3339(owner.created_at),
-            });
-        }
-        let rows = client
-            .query(
-                "SELECT cm.user_id, cm.role, u.email, u.name, u.created_at \
-                 FROM cluster_members cm \
-                 JOIN app_users u ON u.id = cm.user_id \
-                 WHERE cm.cluster_id = $1 \
-                 ORDER BY u.name ASC",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to list cluster members", e))?;
-        for row in &rows {
-            members.push(ClusterMemberResponse {
-                user_id: row.get::<_, Uuid>("user_id").to_string(),
-                email: row.get("email"),
-                name: row.get("name"),
-                role: row.get("role"),
-                created_at: to_rfc3339(row.get("created_at")),
-            });
-        }
-        return Ok(Json(members));
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load cluster", e))?;
+    let owner_id = cluster_row
+        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found(0x00020039, "cluster not found"))?;
+    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x0002003A, "cluster access denied"));
     }
 
-    let store = state.store.read().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x0002003B, "cluster not found"))?;
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x0002003C, "cluster access denied"));
-    }
     let mut members = Vec::new();
-    if let Some(owner) = store.users.get(&cluster.owner_id) {
+    let owner = load_user_by_id(client, owner_id).await?;
+    if let Some(owner) = owner {
         members.push(ClusterMemberResponse {
             user_id: owner.id.to_string(),
-            email: owner.email.clone(),
-            name: owner.name.clone(),
+            email: owner.email,
+            name: owner.name,
             role: "Owner".to_string(),
             created_at: to_rfc3339(owner.created_at),
         });
     }
-    if let Some(cluster_members) = store.cluster_members.get(&cluster_id) {
-        for (uid, role) in cluster_members {
-            if let Some(user) = store.users.get(uid) {
-                members.push(ClusterMemberResponse {
-                    user_id: user.id.to_string(),
-                    email: user.email.clone(),
-                    name: user.name.clone(),
-                    role: role.clone(),
-                    created_at: to_rfc3339(user.created_at),
-                });
-            }
-        }
+    let rows = client
+        .query(
+            "SELECT cm.user_id, cm.role, u.email, u.name, u.created_at \
+             FROM cluster_members cm \
+             JOIN app_users u ON u.id = cm.user_id \
+             WHERE cm.cluster_id = $1 \
+             ORDER BY u.name ASC",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list cluster members", e))?;
+    for row in &rows {
+        members.push(ClusterMemberResponse {
+            user_id: row.get::<_, Uuid>("user_id").to_string(),
+            email: row.get("email"),
+            name: row.get("name"),
+            role: row.get("role"),
+            created_at: to_rfc3339(row.get("created_at")),
+        });
     }
     Ok(Json(members))
 }
@@ -14537,110 +14059,67 @@ async fn update_server(
         if clean.is_empty() { None } else { Some(clean) }
     });
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
-        // Build nullable alias for SQL
-        let alias_param: Option<&str> = match &alias_value {
-            Some(Some(a)) => Some(a.as_str()),
-            Some(None) => None, // explicit null
-            None => None,       // no change
-        };
-        let set_alias_null = matches!(&alias_value, Some(None));
+    // Build nullable alias for SQL
+    let alias_param: Option<&str> = match &alias_value {
+        Some(Some(a)) => Some(a.as_str()),
+        Some(None) => None, // explicit null
+        None => None,       // no change
+    };
+    let set_alias_null = matches!(&alias_value, Some(None));
 
-        let sql = if set_alias_null {
-            "UPDATE servers SET \
-                 name = COALESCE($2, name), \
-                 ingest_mode = COALESCE($3, ingest_mode), \
-                 alias = NULL \
-             WHERE id = $1 \
-             RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch, last_ip, last_seen_at, has_gui"
-        } else {
-            "UPDATE servers SET \
-                 name = COALESCE($2, name), \
-                 ingest_mode = COALESCE($3, ingest_mode), \
-                 alias = COALESCE($4, alias) \
-             WHERE id = $1 \
-             RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch, last_ip, last_seen_at, has_gui"
-        };
+    let sql = if set_alias_null {
+        "UPDATE servers SET \
+             name = COALESCE($2, name), \
+             ingest_mode = COALESCE($3, ingest_mode), \
+             alias = NULL \
+         WHERE id = $1 \
+         RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
+                   platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
+                   agent_version, arch, last_ip, last_seen_at, has_gui"
+    } else {
+        "UPDATE servers SET \
+             name = COALESCE($2, name), \
+             ingest_mode = COALESCE($3, ingest_mode), \
+             alias = COALESCE($4, alias) \
+         WHERE id = $1 \
+         RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
+                   platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
+                   agent_version, arch, last_ip, last_seen_at, has_gui"
+    };
 
-        // The set-null statement has three placeholders (id, name, ingest_mode): passing the
-        // alias as a fourth parameter made the driver refuse it and the call answered 500
-        // (VEZHA-169), so an empty alias never cleared.
-        let updated = if set_alias_null {
-            client
-                .query_one(sql, &[&server_id, &payload.name, &payload.ingest_mode])
-                .await
-        } else {
-            client
-                .query_one(
-                    sql,
-                    &[
-                        &server_id,
-                        &payload.name,
-                        &payload.ingest_mode,
-                        &alias_param,
-                    ],
-                )
-                .await
-        }
-        .map_err(|e| db_error("failed to update server", e))?;
-        let server = server_from_row(&updated);
-        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
-        let resp = server_response_db(client, &state, &server).await;
-        let mut store = state.store.write().await;
-        store.servers.insert(server.id, server);
-        return Ok(Json(resp));
+    // The set-null statement has three placeholders (id, name, ingest_mode): passing the
+    // alias as a fourth parameter made the driver refuse it and the call answered 500
+    // (VEZHA-169), so an empty alias never cleared.
+    let updated = if set_alias_null {
+        client
+            .query_one(sql, &[&server_id, &payload.name, &payload.ingest_mode])
+            .await
+    } else {
+        client
+            .query_one(
+                sql,
+                &[
+                    &server_id,
+                    &payload.name,
+                    &payload.ingest_mode,
+                    &alias_param,
+                ],
+            )
+            .await
     }
-
-    // In-memory fallback
-    let mut store = state.store.write().await;
-    let server = store
-        .servers
-        .get(&server_id)
-        .ok_or_else(|| ApiError::not_found(0x00030016, "server not found"))?;
-    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-        return Err(ApiError::not_found(0x00030016, "server not found"));
-    }
-    let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
-        refuse_role(
-            &auth,
-            GateResource::Server(server_id),
-            "Admin",
-            role_label(None),
-            0x00030017,
-            "server access denied",
-        )
-    })?;
-    if caller_rank > cluster_role_rank("Admin") {
-        return Err(refuse_role(
-            &auth,
-            GateResource::Server(server_id),
-            "Admin",
-            role_label(Some(caller_rank)),
-            0x00030018,
-            "server access denied",
-        ));
-    }
-    let server = store.servers.get_mut(&server_id).unwrap();
-    if let Some(name) = payload.name {
-        server.name = name;
-    }
-    if let Some(mode) = payload.ingest_mode {
-        server.ingest_mode = mode;
-    }
-    match alias_value {
-        Some(v) => server.alias = v,
-        None => {}
-    }
-    Ok(Json(server_to_response(server)))
+    .map_err(|e| db_error("failed to update server", e))?;
+    let server = server_from_row(&updated);
+    // VEZHA-71: the answer is the one `get_server` gives.
+    let resp = server_response_db(client, &state, &server).await;
+    Ok(Json(resp))
 }
 
 async fn pause_server(
@@ -14652,60 +14131,27 @@ async fn pause_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
-        let row = client
-            .query_one(
-                "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
-                 RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                           platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                           agent_version, arch, last_ip, last_seen_at, has_gui",
-                &[&server_id, &payload.platform_paused],
-            )
-            .await
-            .map_err(|e| db_error("failed to pause server", e))?;
-        let server = server_from_row(&row);
-        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
-        let resp = server_response_db(client, &state, &server).await;
-        let mut store = state.store.write().await;
-        store.servers.insert(server.id, server);
-        return Ok(Json(resp));
-    }
-
-    let mut store = state.store.write().await;
-    let server = store
-        .servers
-        .get(&server_id)
-        .ok_or_else(|| ApiError::not_found(0x00030019, "server not found"))?;
-    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-        return Err(ApiError::not_found(0x00030019, "server not found"));
-    }
-    let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
-        refuse_role(
-            &auth,
-            GateResource::Server(server_id),
-            "Admin",
-            role_label(None),
-            0x0003001A,
-            "server access denied",
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    let row = client
+        .query_one(
+            "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
+             RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
+                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
+                       agent_version, arch, last_ip, last_seen_at, has_gui",
+            &[&server_id, &payload.platform_paused],
         )
-    })?;
-    if caller_rank > cluster_role_rank("Admin") {
-        return Err(refuse_role(
-            &auth,
-            GateResource::Server(server_id),
-            "Admin",
-            role_label(Some(caller_rank)),
-            0x0003001B,
-            "server access denied",
-        ));
-    }
-    let server = store.servers.get_mut(&server_id).unwrap();
-    server.platform_paused = payload.platform_paused;
-    Ok(Json(server_to_response(server)))
+        .await
+        .map_err(|e| db_error("failed to pause server", e))?;
+    let server = server_from_row(&row);
+    // VEZHA-71: the answer is the one `get_server` gives.
+    let resp = server_response_db(client, &state, &server).await;
+    Ok(Json(resp))
 }
 
 /// The one statement of `delete_server` (VEZHA-68), the dependents in the order the handler
@@ -14735,13 +14181,13 @@ const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str = "SELECT to_regclass('enrollment_o
 const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHERE server_id = $1";
 
 /// Best effort and OUTSIDE the one statement of `DELETE_SERVER_SQL` (a missing table cannot be
-/// part of it): on a database without the legacy table nothing runs but the probe; an error of
-/// either query is logged and ignored, like the old handler's ignored deletes.
-async fn delete_legacy_enrollment_otps(client: &tokio_postgres::Client, server_id: Uuid) {
-    let present = match client
-        .query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[])
-        .await
-    {
+/// part of it), but INSIDE the transaction of the server delete (VEZHA-33 D2, handoff item 8): when
+/// the statement that follows fails, the legacy row it removed comes back with the rollback. On a
+/// database without the legacy table nothing runs but the probe; an error of the delete is
+/// logged and ignored (it runs in a savepoint, so it does not end the transaction), like the old
+/// handler's ignored deletes.
+async fn delete_legacy_enrollment_otps(tx: &mut pg_pool::Tx<'_>, server_id: Uuid) {
+    let present = match tx.query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[]).await {
         Ok(row) => row.get::<_, bool>(0),
         Err(err) => {
             warn!(error = %err, "legacy enrollment_otps probe failed; skipping its cleanup");
@@ -14751,8 +14197,8 @@ async fn delete_legacy_enrollment_otps(client: &tokio_postgres::Client, server_i
     if !present {
         return;
     }
-    if let Err(err) = client
-        .execute(LEGACY_ENROLLMENT_OTPS_DELETE_SQL, &[&server_id])
+    if let Err(err) = tx
+        .best_effort(LEGACY_ENROLLMENT_OTPS_DELETE_SQL, &[&server_id])
         .await
     {
         warn!(error = %err, %server_id, "legacy enrollment_otps cleanup failed");
@@ -14767,69 +14213,30 @@ async fn delete_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let mut conn = pool.get().await?;
+    require_server_cluster_admin_db(&conn, Some(&cluster_id), server_id, &auth).await?;
 
-        // a database built by the retired .NET migrations may still hold the legacy table that
-        // blocks the server's row (best effort, before the one statement, as it always was)
-        delete_legacy_enrollment_otps(client, server_id).await;
+    let mut tx = conn
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to delete server", e))?;
+    // a database built by the retired .NET migrations may still hold the legacy table that
+    // blocks the server's row (best effort, before the one statement, as it always was; inside
+    // the transaction, so a failing statement below gives the row back: VEZHA-33 D2)
+    delete_legacy_enrollment_otps(&mut tx, server_id).await;
 
-        // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
-        client
-            .execute(DELETE_SERVER_SQL, &[&server_id])
-            .await
-            .map_err(|e| db_error("failed to delete server", e))?;
+    // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
+    tx.execute(DELETE_SERVER_SQL, &[&server_id])
+        .await
+        .map_err(|e| db_error("failed to delete server", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to delete server", e))?;
 
-        let mut store = state.store.write().await;
-        store.servers.remove(&server_id);
-        store
-            .otps
-            .remove(&("server_reconnect".to_string(), server_id));
-        store
-            .incidents
-            .retain(|_, inc| inc.server_id != Some(server_id));
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    // In-memory fallback
-    let mut store = state.store.write().await;
-    let server = store
-        .servers
-        .get(&server_id)
-        .ok_or_else(|| ApiError::not_found(0x0003001C, "server not found"))?;
-    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-        return Err(ApiError::not_found(0x0003001C, "server not found"));
-    }
-    let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
-        refuse_role(
-            &auth,
-            GateResource::Server(server_id),
-            "Admin",
-            role_label(None),
-            0x0003001D,
-            "server access denied",
-        )
-    })?;
-    if caller_rank > cluster_role_rank("Admin") {
-        return Err(refuse_role(
-            &auth,
-            GateResource::Server(server_id),
-            "Admin",
-            role_label(Some(caller_rank)),
-            0x0003001E,
-            "server access denied",
-        ));
-    }
-    store.servers.remove(&server_id);
-    store
-        .otps
-        .remove(&("server_reconnect".to_string(), server_id));
-    store
-        .incidents
-        .retain(|_, inc| inc.server_id != Some(server_id));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -20818,52 +20225,20 @@ async fn upgrade_agent(
 
     // Load server (need os + arch to pick the right binary).
     let server = {
-        if let Some(ref pool) = state.business_db {
-            let client_guard = pool.get().await?;
-            let client: &tokio_postgres::Client = &*client_guard;
-            require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
-            let row_opt = client
-                .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
-                .await
-                .map_err(|e| db_error("failed to load server", e))?;
-            match row_opt {
-                Some(row) => server_from_row(&row),
-                None => return Err(ApiError::not_found(0x000D0001, "server not found")),
-            }
-        } else {
-            let store = state.store.read().await;
-            let server = store
-                .servers
-                .get(&server_id)
-                .ok_or_else(|| ApiError::not_found(0x000D0002, "server not found"))?
-                .clone();
-            if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-                return Err(ApiError::not_found(0x000D0002, "server not found"));
-            }
-            // Cluster-admin check via in-memory store
-            let cluster_id = server.cluster_id;
-            let caller_rank =
-                get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
-                    refuse_role(
-                        &auth,
-                        GateResource::Server(server_id),
-                        "Admin",
-                        role_label(None),
-                        0x000D0003,
-                        "server access denied",
-                    )
-                })?;
-            if caller_rank > cluster_role_rank("Admin") {
-                return Err(refuse_role(
-                    &auth,
-                    GateResource::Server(server_id),
-                    "Admin",
-                    role_label(Some(caller_rank)),
-                    0x000D0004,
-                    "server access denied",
-                ));
-            }
-            server
+        let pool = state
+            .business_db
+            .as_ref()
+            .ok_or_else(ApiError::pool_unavailable)?;
+        let client_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*client_guard;
+        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+        let row_opt = client
+            .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
+            .await
+            .map_err(|e| db_error("failed to load server", e))?;
+        match row_opt {
+            Some(row) => server_from_row(&row),
+            None => return Err(ApiError::not_found(0x000D0001, "server not found")),
         }
     };
 
@@ -21282,23 +20657,15 @@ use codes::ERR_REMOTE_SESSION_GATE_UNAVAILABLE;
 /// (`try_effective_license_level`) and the stored `servers.platform_paused`; a lookup that FAILS
 /// is a 503 (`ERR_REMOTE_SESSION_GATE_UNAVAILABLE`), never an open session. No account is exempt
 /// (a platform admin passes the role gate as before, not this one: the Total gate of the
-/// forensics routes has no exemption either). With no database (dev and tests only) the licence
-/// is not enforced, as in `require_total_license`; the in-memory store's paused flag still is.
+/// forensics routes has no exemption either). With no business database the gate answers the
+/// pool's 503 (`pool_unavailable`): the in-memory store no longer holds servers (VEZHA-33 D2).
 async fn require_remote_session_allowed(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
-    let Some(ref pool) = state.business_db else {
-        let store = state.store.read().await;
-        return match store.servers.get(&server_id) {
-            Some(server) if server.platform_paused => Err(ApiError::forbidden(
-                codes::ERR_REMOTE_SESSION_SERVER_PAUSED,
-                "Remote-control sessions are not available on a paused server",
-            )),
-            Some(_) => Ok(()),
-            None => Err(ApiError::not_found(
-                codes::ERR_SERVER_NOT_FOUND_IN_STORE,
-                "Server not found",
-            )),
-        };
-    };
+    // No business database: the gate answers the pool's 503 (VEZHA-33 D2: there is no in-memory
+    // copy of the server to read the paused flag from).
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
     let client_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*client_guard;
     let unavailable = || {
