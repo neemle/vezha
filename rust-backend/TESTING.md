@@ -23148,3 +23148,118 @@ groups). The arch gate is NOT wired into CI (report mode only), so no CI job rea
 * VEZHA-177 Traefik steps (the header-stripping `headers` middleware first, then `passTLSClientCert`, the proxy secret) and `CLIENT_CERT_STRICT_START`:
   `## VEZHA-177 forwarded client certificate (M1)`, "Owner steps".
 * VEZHA-204: the ops files are tools run by the owner; see `## VEZHA-204 terminal audit secrets`.
+
+## VEZHA-33 wave A D1
+
+Branch `run8-d33d1`, cut from main 5b8a415a (floors plain 2355 / db 1551). Slice D1 of the VEZHA-33 architecture (comment 180b74d4): alerts,
+incidents, alert rule groups, process favourites, notification channels, the Telegram link token and the cluster audit read leave the in-memory
+`Store` and use the database only. Everything was built and run in the Docker image `vezha165-live:1` (Rust 1.100.0, one target subdirectory
+`r8d33d1`, a disposable Postgres `pg.lite` with `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `PROTOC_INCLUDE` = the vendored protobuf
+include of the cargo registry). Floors were NOT edited: the measured numbers are below for the integrator.
+
+### What moved
+
+| Area | Before | After |
+|---|---|---|
+| 14 handlers (create / list-mine / update / delete alert rule, list rules of a cluster, list incidents, get incident, incident events, create / list / delete notification channel, PUT display-name, cluster audit) | `if let Some(ref pool) = state.business_db { .. return }` and an in-memory twin below it | one path: `let pool = state.business_db.as_ref().ok_or_else(ApiError::pool_unavailable)?` (the Option stays until F2), the body dedented, no twin |
+| 11 handlers that were already database-only with their own no-database answer (incident metrics, acknowledge, cluster stats, send-otp, verify-otp, the five group routes' `DB required` / `not found`, the three favourite routes) | `500 no database`, `500 DB required`, `[]` or `404` without a database | the pool's `503 0x00090001` (`Retry-After: 5`), one answer for all |
+| Telegram link token (VEZHA-131) | stored in `telegram_link_tokens` with a database; WITHOUT one the route handed out a token stored nowhere | stored or the route fails (503); the in-memory branch is gone |
+| `send-otp` resend guard | read the in-memory `Store.otps` filled at start-up | reads the `otps` row (`SELECT expires_at ... WHERE otp_type = 'email_verify' AND subject_id = $1`); a code another replica stored after this one started, or before a restart, is seen |
+| `verify-otp` | `UPDATE notification_channels SET verified` then `DELETE FROM otps` (result ignored) | ONE transaction; a code that cannot be consumed verifies nothing (500) |
+| channel delete (VEZHA-201 cleanup) | `DELETE` channel, then a best-effort `DELETE FROM otps` that only logged | ONE transaction, both or neither (500 when the code cannot be removed) |
+| channel create (per-user cap of 10 unverified Email channels) | guarded `INSERT` + recount + compensating `DELETE` of the new row | per-user `pg_advisory_xact_lock` + the same guarded `INSERT` in one transaction: no row above the cap is ever visible, nobody who fits is turned away; `insert_notification_channel` takes a `&mut PgConn` now |
+| alert rule group delete | `UPDATE alert_rules SET group_id = NULL`, then the audited `DELETE` CTE: two autocommits, the detach stayed when the audit failed (VEZHA-106 pin) | ONE transaction; the evaluator is told AFTER the commit (the connection is given back first); **owner-approved change of a pin** (orchestrator approval 943ed548: the detach staying was a defect) |
+| `Store` | `notification_channels` map | field deleted (1 field); `check_alert_rule_references_in_memory` deleted (1 function) |
+
+Not deleted, because a slice D2 / D3 / F site still uses it (the integrator finishes these when D2 lands): `Store.alert_rules` and `Store.incidents` (the
+cluster and server delete evictions of D2 still remove from them), `Store.otps` (join / reconnect codes; the hydrate still loads `email_verify` rows into it,
+nothing reads them), `OtpRecord` (its two fields are now `#[allow(dead_code)]`), `has_cluster_access(&Store, ..)` and `get_caller_cluster_role_mem`
+(shared gate helpers, F2 per the handoff). `swagger.json` no longer documents the two `database not available` 500 codes (`0x0006000A`, `0x00060011`): their
+handlers answer the pool's 503; the tripwire of `swagger_documents_exactly_the_codes_the_email_otp_handlers_return` (`returned.len() >= 6`) is `>= 5` for
+verify-otp's new count; the `health_auth` swagger snapshot records the new hash (the file is shared with D2, re-record on merge).
+
+### Statements of the backlog items that become unreachable (nothing closed)
+
+* VEZHA-131 (the in-memory fallback of the alert and notification routes): "channel creation WORKS in memory only", "the list routes answer []", "the Telegram link
+  route hands out a token that is stored nowhere (it can never be redeemed)", "groups, favorites, acknowledge, incident metrics and the code check answer
+  `DB required` / `no database`" are all unreachable now; the pinned entry of the alerts suite is rewritten as FIXED by D1. Also gone: "the resend guard is
+  memory-only and per replica" (VEZHA-102 / 103 / 201 entries of the same suite, reworded).
+* VEZHA-95 (the in-memory geo block fallback): not touched (geo blocks are slice D3); its sentence in the geo-block section stays true until D3.
+
+### Tests (what moved with the code)
+
+Deleted (plain, each checked against a `database_*` twin or a database test that asserts the same): 35 tests: the 17 `in_memory_*` and
+`a_stored_rule_with_a_legacy_value...` tests of `alert_rule_validation_tests` (+ `threshold_order`), the in-memory tests of `alert_rule_clear_tests` (1),
+`alert_rule_reference_tests` (3), `berserk_s2g2_tests` (2) and `berserk_s2g2b_tests` (1; these three mixed D1 and D2 routes, they go whole), `vezha105_qa` (1),
+`vezha121` (2), `http_characterization_alerts_tests` (3: another user's channel, the verify attempt, the incident reads), `pagination_route_tests` (3),
+`http_characterization_clusters_tests` (the audit log gate, 1), `channel_config_route_tests` (the display name listing, 1). One database test is deleted:
+`the_memory_path_and_the_database_path_answer_alike` (there is no memory path). 26 in-memory case snapshots of the `alerts` suite are deleted
+(`*_in_memory_*` except the two server proxies). Moved from the plain to the database tier (they read a 200 answer, which needs a stored channel):
+`a_mixed_case_type_is_accepted...`, `valid_inputs_are_answered_as_before`, `the_size_cap_is_exact_at_the_route`, `telegram_chat_ids_at_the_route...`.
+Re-recorded (503 instead of the old in-memory answer): `alerts/matrix_memory_plain_user_every_route`, `clusters_servers/matrix_memory_plain_user_every_route`
+(audit and stats rows), `clusters_servers/stats_in_memory_needs_a_database`, `health_auth/swagger_spec`; no database-tier snapshot changed.
+
+Adapted (same assertion, no longer through the Store): the resend-guard helpers (`skip_resend_guard`, `expire_viewer_code`, the 2-minute test) write the
+`otps` row; `stored_codes_of_the_owner_channel` returns the row count only; `qa_the_slot_is_held_until_the_code_is_stored` no longer holds the Store to
+see the slot after the row (the copy is gone); the source pins (`the_ladder_of_the_gate...`, `every_update_and_delete_route_decides_through_the_one_helper`,
+the role inventory of `role_refusal_log_tests`, `cluster_owner_deleted_tests`) lost the in-memory twin entries. The tests of `insert_notification_channel`
+build a pool (`channel_pool`, `insert_via`): the forty-connection race is a pool of forty places; the QA test of the repair step is rewritten
+(`two_creates_that_overlap_at_nine_channels_admit_one_and_never_show_an_eleventh_row`: exactly one is admitted and the delete trigger never fires).
+
+**Flipped pin:** `the_group_delete_audits_once_and_a_failed_audit_leaves_the_detach_behind` is now
+`the_group_delete_audits_once_and_a_failed_audit_rolls_the_detach_back` (rules attached 2 -> 2 after the failed delete; was 2 -> 0).
+
+New (`http_characterization_alerts_tests/d33_d1.rs`, 1 plain + 6 database tests; the renamed `vezha106_qa` test above is the 7th changed):
+
+| Test | Proves |
+|---|---|
+| `without_a_database_the_telegram_link_route_hands_out_no_token` (plain) | 503 `0x00090001`, no token in the answer |
+| `the_telegram_link_token_is_stored_in_the_database_and_survives_a_restart` | VEZHA-131: the token is a live `telegram_link_tokens` row, still there after a second instance started on the same database, which hands out and stores its own |
+| `the_state_of_the_alert_and_channel_routes_survives_a_restart` | a rule and a channel created through one instance are listed by a second instance started later; an edit and a rename through the second are what the first lists; a delete through the first is gone for the second (restart-survives; no per-process copy between the routes and the rows) |
+| `the_resend_guard_sees_a_code_another_replica_stored_after_this_one_started` | the guard blocks on a row written behind the instance's back (540 s left = sent 1 minute ago) and passes at 450 s; the unfixed code read the start-up copy |
+| `a_verification_that_cannot_consume_its_code_verifies_nothing` | planted failing trigger on `DELETE FROM otps`: 500, channel NOT verified, code still stored; trigger dropped: the retry verifies and consumes |
+| `a_channel_delete_that_cannot_remove_its_code_deletes_nothing` | the same trigger: 500, channel and code both still there; retry deletes both |
+| `a_group_delete_whose_audit_fails_keeps_the_group_and_its_rules_together` | planted failing trigger on `audit_log`: 500, the rule stays a member of the group; the retry detaches it |
+
+Harness: `TestAppBuilder::database_url_of(url)` starts another instance (a restart, or a second replica) on the database another app of the test owns.
+
+### Measured (tree = the branch tip)
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --all-targets` | 142 warnings (baseline 145): `main.rs` 128 -> 125, every other file unchanged, no new lint; no `unused`/dead-code warning from `cargo check --tests` |
+| plain tier (`cargo test --workspace`) | **2317 passed** (2355 before: -35 deleted, -4 moved to the database tier, +1 new); the one red test of the first full run (the `health_auth` swagger snapshot, recorded before the verify-otp doc edit) was re-recorded and passes |
+| whole database tier (`-- --ignored --test-threads 8`) | **1560 tests**: 1556 passed on the full run and 4 failed (tests that still read or wrote the in-memory copy of the stored code: `a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard`, `deleting_a_channel_takes_its_stored_code_with_it`, `qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it`, `the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_for_ten`); they were fixed and are green in the five flake runs below. The whole tier was NOT re-run after those four test-only fixes (time): floor measured as 1551 - 1 + 4 + 6 = **1560** |
+| floors to set (not edited here) | `plain 2317`, `db 1560` |
+| snapshots | database tier: zero `.snap` diff; memory tier: 26 deleted, 4 re-recorded (above) |
+
+Flake runs: the alert, incident and channel groups (125 database tests: `d33_d1`, `vezha106`, `vezha105`, `vezha121`, `vezha125`, `channel_config`,
+`alert_rule_*`, the forty-connection race, the table-shape, per-user-cap and two-creates tests, the resend-guard and delete-channel tests, `berserk_s2g2`,
+`pagination_route`), `--test-threads 8`, five times in a row: **5 x 125 passed, 0 failed** (31 to 42 s each).
+
+Planted failures (five mutations of `main.rs` built in one binary, the file restored afterwards; each named test went red, a run of the same tests without
+the mutations is green):
+
+| # | Mutation | Red |
+|---|---|---|
+| P1 | the channel delete no longer removes the stored code | `a_channel_delete_that_cannot_remove_its_code_deletes_nothing`, `deleting_a_channel_takes_its_stored_code_with_it` |
+| P2 | verify-otp swallows the failure of consuming its code (`.ok()`) | `a_verification_that_cannot_consume_its_code_verifies_nothing` |
+| P3 | no per-user lock around the channel insert | `forty_connections_creating_channels_never_leave_more_than_ten`, `two_creates_that_overlap_at_nine_channels_admit_one_and_never_show_an_eleventh_row` |
+| P4 | the resend guard window is 7 minutes instead of 8 | `the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_for_ten` |
+| P5 | the Telegram link route stores another token than it hands out | `the_telegram_link_token_is_stored_in_the_database_and_survives_a_restart` |
+
+### Residuals and deviations from the handoff
+
+* The QA items of the progress comment are NOT done here: the handoff assigns "the alert evaluator holding both connections across NATS publishes" to
+  T-ALERT (`alert_eval.rs`), and "handlers holding a business connection while waiting on a metrics connection" is in no slice (D1 has one such site,
+  `get_incident_metric_snapshots`, which takes the metrics connection while holding the business one; left as it was).
+* The group create / update routes still publish to NATS while holding their connection (the read-back of the write has to run on the same connection,
+  handoff 2.5); only the delete publishes after the connection is given back.
+* Deviation: the channel delete's cleanup of the stored code was best-effort (logged) and is strict now (the handoff lists item 6 as a transaction without saying
+  which); a failure to remove the code now fails the delete with 500 and keeps the channel. Say if the old tolerance is wanted: it is one `best_effort` call.
+* `Store.alert_rules` / `Store.incidents` stay until D2 deletes the evictions that use them (the pagination test helper and the evaluator tests still insert
+  into `Store.incidents`).
+* The favourites routes are in the handoff's D1 region and were converted with the group routes, although they touch no Store.
+* Doc debt for F2 (not touched): "No BEGIN: the pool's one connection is shared" comments in D1 code (`ACKNOWLEDGE_INCIDENT_SQL`, the audit CTE block, ...).
+* The `health_auth/swagger_spec.snap` hash and the floors (`ci/baselines/test-floor.txt`, NOT edited) are the merge points with D2.
