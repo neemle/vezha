@@ -1127,10 +1127,14 @@ fn swagger_documents_the_routed_license_assignments_path_and_its_answers() {
             .to_string()
     };
     // the codes the handler itself answers with, each under its status
-    for (status, code) in [("404", "0x00080039")] {
-        assert!(body.contains(code), "the handler answers {code}");
-        assert!(describe(status).contains(code), "{status} documents {code}");
-    }
+    assert!(
+        body.contains("0x00080039"),
+        "the handler answers 0x00080039"
+    );
+    assert!(
+        describe("404").contains("0x00080039"),
+        "404 documents 0x00080039"
+    );
     // VEZHA-33 D3: the 400 "license assignments require a database" (0x00080037) is gone: without
     // a business database the route answers the pool's 503 like every converted route
     assert!(

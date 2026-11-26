@@ -549,8 +549,14 @@ fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock()
             body.contains("ok_or_else(ApiError::pool_unavailable)"),
             "`{name}` answers the pool's 503 without a business database"
         );
+        // the comments say what the old answers were; the code must not answer them again
+        let code_only: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !body.contains("DB required") && !body.contains("require database"),
+            !code_only.contains("DB required") && !code_only.contains("require database"),
             "`{name}` has a no-database answer of its own again"
         );
     }
