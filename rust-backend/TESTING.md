@@ -22095,3 +22095,60 @@ All six were applied TOGETHER (one build, by an exact-text script outside the re
 ### Not run
 
 The agent build and tests (no `agent/` or `proto/` change), the e2e login against the changed dev realm, `scripts/ci/check-ci-guards.sh`, a second full DB run on the mutated tree (only the one DB test the mutant concerns). Owner follow-ups: the live stack sets no `AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN` (it was never in `stack/`), so nothing in `stack/` changes; `agent/src/upgrade.rs` still ignores `Retry-After` (an agent that meets the cap fails that upgrade until the cloud sends the command again).
+
+## Backend integration 2 (VEZHA-205, 33, 2, 31)
+
+Branch `run8-be-int2`, cut from main `97cf948f` (run8-be-int, VEZHA-22 backend). Five merges, each `git merge --no-ff`, in this order: `run8-i205-tl` (VEZHA-205 slices 1 and 2 with the TL review), `run8-s1g-qa` (VEZHA-33 S1), `run8-v2fix` (VEZHA-2 storage health), `run8-t31fix` (VEZHA-31 library modules), and, added by the orchestrator while the measurement was being prepared, `run8-be-tl-notes` (a446ed21, the VEZHA-22 TL notes batch). Everything below was built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy of the committed tree (`git archive HEAD`, the bind mounts of this host fail with "Cannot allocate memory"), `CARGO_HOME=/cargo-home`, targets under `/target/r8beint2/{fmt,clippy,agent,gate,win}`, `--locked`, Postgres `r8beint2-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` (network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0` for the final runs, host load 7 to 60. The numbers are MEASURED on the final tree (each was printed by the gate script, none is derived). The measurement was restarted twice: when `run8-be-tl-notes` arrived, and after the test fixes below; the last full run (plain, whole DB tier, fmt, clippy, snapshots) is on the final tree.
+
+### Merge conflicts and their resolution
+
+| merge | conflicts | resolution |
+|---|---|---|
+| `run8-i205-tl` | `ci/baselines/test-floor.txt`, `rust-backend/TESTING.md` | floors: main's lines kept as a placeholder (recomputed at the end, below); TESTING.md: both sides kept. The TL notes were applied in the merge commit: a plain-tier guard `bind_mode_is_called_exactly_twice_in_main_rs` (`terminal_audit_mode_tests.rs`), and `#[cfg_attr(not(unix), allow(dead_code))]` on `LocalFlags`, `classify` and the `Echo` / `NoEcho` variants of `agent/src/terminal/echo_mode.rs` |
+| `run8-s1g-qa` | the same two files; `main.rs` merged without a textual conflict | semantic check of the stream handlers VEZHA-22 touched (`acquire_stream`): only `stream_historical_metrics` held a business connection (`_biz_guard`, an exclusive checkout since S1) from its gate to the end of the handler, while it took the stream slot and ran the metrics queries. The connection now lives in a block that covers the gate only, so it is back in the pool before the slot is taken (no order change: the gate still runs first, so a non-member still gets its 404 before any 429). The other stream handlers take the slot before they hold a connection or after a call that returns it |
+| `run8-v2fix` | floors, TESTING.md, both `health_auth` metrics snapshots, `metrics.rs` | `metrics.rs`: both sides kept (the `unknown_mode_rows` field and registration of VEZHA-205, the `storage` gauges and `storage.register(..)` of VEZHA-2); snapshots: union of the HELP/TYPE lines, confirmed by a re-record on the merged tree (below) |
+| `run8-t31fix` | floors, TESTING.md; the `mod` block of `main.rs` merged cleanly | none beyond the usual two |
+| `run8-be-tl-notes` | TESTING.md (the floor file merged cleanly, then was recomputed) | both sides kept |
+
+No error code collided: `no_error_code_of_codes_rs_is_used_twice` passes (the 0x00010037-3B of VEZHA-22 included).
+
+### Fixes made on the merged tree (test or baseline side; the only production edit is the handler block above)
+
+| file | what | why |
+|---|---|---|
+| `pg_pool_qa_tests.rs` | the storm helper ended in `let counts = *done.lock().unwrap(); counts` | the one NEW clippy group of the merge (`let_and_return`, 0 -> 1); rewritten as `done.lock().map(|counts| *counts).unwrap()` (no temporary outlives `done`) |
+| `disk_usage_tests.rs`, `metrics_retention.rs` | `no_production_code_reads_the_retention_variable` (VEZHA-2: "the variable is read nowhere") failed on the merged tree: `metrics_retention.rs` (VEZHA-31) names `VEZHA_TIMESCALE_RETENTION_DAYS` as the legacy fallback of `METRICS_RAW_RETENTION_DAYS`. The two branches made opposite decisions and neither knew of the other | the module is library code that nothing calls, so no running code reads the variable: the test exempts that one file, and a new test `the_t31_retention_module_is_not_wired_and_agrees_with_the_storage_health_constant` pins both halves of the exemption (no `metrics_retention::` call in `main.rs`; `DEFAULT_RAW_DAYS == disk_usage::RAW_RETENTION_DAYS`, the "keep the two equal" note of the T31 code). Owner decision, by reference: when VEZHA-31 wires the module, whether the legacy variable comes back as a production read (VEZHA-2 withdrew it) has to be decided and the exemption removed or kept on purpose |
+| `pg_pool_qa_tests.rs` | `qa_a_begin_cancelled_in_flight_never_recycles_a_connection_inside_a_transaction` failed in the first whole DB run (1518 passed, 1 failed: "the plan cancels begin() calls (12)") and 3 of 3 times alone (4, 6, 6 of 300 cancelled) | a LOAD-SENSITIVE PRECONDITION in the other direction: the plan cancelled `begin()` with `tokio::time::timeout` at 0 to 1.5 ms, and the tokio timer rounds every bound up to its 1 ms tick, so on a quiet host a whole `begin()` (about 0.1 ms) was nearly always finished before the bound; it passed in the QA run only because that host was loaded. The test is now a multi-thread test that spin-polls `begin()` on the test thread and drops it at a bound scaled to the median latency of nine uncancelled `begin()` calls of the same host (0 to 1.5 times that latency): the cancellation lands inside the exchange at any speed. 3 of 3 green alone after the change, green in the final whole run. Its assertions (more than 20 cancelled, zero connections recycled inside a transaction) are unchanged. Not re-mutated: the planted failure of the QA section (a begin that leaves its transaction open) was not re-run against the new cancellation plan |
+| `ci/baselines/fmt-agent.txt` | refreshed: 1699 -> 1635 in 28 groups | `src/terminal/mod.rs` 79 -> 55 and `src/terminal/pty_session.rs` 80 -> 40 (the VEZHA-205 agent changes are formatted); the gate has no slack, so the baseline must be refreshed (the script fails otherwise) |
+| `ci/baselines/clippy-backend.txt` | refreshed: 146 -> 145 in 22 groups | `clippy::explicit_auto_deref` in `main.rs` 90 -> 89; no group grew, none is new |
+| `ci/baselines/test-floor.txt` | plain 2294, db 1519, agent 445 | the measured counts below |
+
+### Measured gates (final tree)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `fmt-gate.sh agent` | 1635 in 28 groups, equal to the refreshed baseline, no slack |
+| `clippy-gate.sh backend` | 145 in 22 (the committed baseline was 146 in 22): equal or better in every group |
+| `clippy-gate.sh agent` | 26 in 20, equal to the baseline, no slack |
+| `agent-tests.sh` | 445 passed, 0 failed (floor 445, the `agent` line equals the measured count) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | 2294 passed, 0 failed, 1519 ignored (floor 2294) |
+| `backend-tests.sh db` (`FLOOR_SLACK=0`, the WHOLE tier) | 1519 passed, 0 failed (floor 1519), 572 s |
+| `check-ci-guards.sh`, `test-baseline-guard.sh` (71 cases, 41 planted failures red), `test-backend-tests.sh`, `test-agent-tests.sh` | all OK |
+| Windows compile of the agent tests (`cargo check --locked --target x86_64-pc-windows-gnu --tests` in `agent/`, `gcc-mingw-w64-x86-64`) | exit 0; 4 warnings, all in files this merge did not touch (`integrity/policy.rs`, `integrity/walk.rs`, `metrics/webstats.rs`, `vnc/capture.rs`); none in `terminal/echo_mode.rs` (the `cfg_attr` allows work) |
+
+The plain count is 24 (a second test binary) plus 2270 (the backend binary). The first whole DB run, before the cancelled-begin fix, had 1518 passed and 1 failed; the final run has all 1519. The derived estimates of the branch notes were not used: the branches were measured on different bases, and the real sum differs. `baseline-guard.sh` itself was not run (it needs the git history and python3, neither is in the container copy or on this host); every baseline change of this merge is stricter (floors raised to the measured count, fmt and clippy counts lower).
+
+The `snapshot drift check` step of `backend-tests.sh` printed FAIL after both tiers in the container because the copy has no `.git` (as recorded in earlier sections); it is not meaningful there. The drift was checked as below.
+
+### Snapshots
+
+The merged tree was re-recorded with `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vezha-backend http_characterization` and again with `-- --ignored`: the snapshot directory after the run is identical to the one before it (`diff -r` empty), i.e. the hand-merged union of the two branches IS what the merged code records. The snapshot diff of the branch against main is exactly two files, +16 lines each: `health_auth/metrics_with_admin_token.snap` and `health_auth/db_metrics_counts_the_seeded_rows.snap`, every added line a `# HELP` or `# TYPE` line (2 for `vezha_terminal_audit_unknown_mode_rows`, 14 for the seven `vezha_metrics_*` families of VEZHA-2), no series line added or changed. `route_inventory.snap` was not touched: no route or layer changed and the route-inventory test is green. `git status` on the host shows no snapshot drift (the tests ran in the container copy).
+
+### Connections of the DB tier (the pool sizing claim)
+
+`pg_stat_activity` (`backend_type = 'client backend'`) was sampled every second during the whole tier. Peak: 71 in the final run and in the earlier whole run, each including the sampler's own connection, so **70 backends of the tests**, below `max_connections = 100` (S1 alone peaks about 61, the tests of the other branches bring it to 70). The margin is 30.
+
+### Owner items (by reference only)
+
+The decision on the legacy retention variable when VEZHA-31 is wired (above). The owner items of the sections `VEZHA-205 QA-fix batch and slice 2` (the alerting recommendation for F3, rollout of slice 3), `VEZHA-33 S1 completion`, `VEZHA-2 QA-fix batch` (S4 withdrawn, `stack.yml` still passes the retention variable), `VEZHA-31 QA-fix batch` (the switch stays OFF) and `VEZHA-22 TL notes batch` (`AGENT_DOWNLOAD_MAX_CONCURRENT`, the dev realm redirect ports) are unchanged by this integration and are not repeated. No tracker ticket was created.
