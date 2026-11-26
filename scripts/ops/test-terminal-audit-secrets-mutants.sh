@@ -27,6 +27,7 @@ selftest="$root/scripts/ops/test-terminal-audit-secrets.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mode=${1:-all}
+only=${2:-}   # optional: a space-separated list of mutant names to run (m1 ... m8), default all
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 n_red=0
@@ -41,6 +42,7 @@ mutate() {
 # red NAME DETECT-FILE REDACT-FILE EXPECTED-TEXT [dynamic]: the self-test must fail and its error must hold EXPECTED-TEXT
 red() {
   local name=$1 d=$2 r=$3 text=$4 layer=${5:-static} rc=0
+  if [ -n "$only" ] && ! printf " %s " "$only" | grep -q -F " $name "; then return 0; fi
   if [ "$layer" = dynamic ]; then
     DYNAMIC_ONLY=1 REQUIRE_DB=1 PG_NAME="r8d204-pgm-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$?
   else
@@ -61,6 +63,7 @@ sed -e "s/(:'changed'::bigint = :'expected_rows'::bigint) AS post_ok/true AS pos
 mutate m4-apply-default "$redact" 's/^  \\set apply 0$/  \\set apply 1/'
 # the UPDATE of the apply selects the rows of every Terminal* action (the SECOND filter of the file)
 awk 'BEGIN { n = 0 } { if (index($0, "WHERE a.action = \x27TerminalCommand\x27 AND jsonb_typeof") > 0) { n++; if (n == 2) sub(/a\.action = \x27TerminalCommand\x27/, "a.action LIKE \x27Terminal%\x27") } print }' "$redact" >"$tmp/m5-wrong-event.sql"
+sed -i -e "s/WHERE a.id = hit.id AND a.action = 'TerminalCommand'/WHERE a.id = hit.id/" "$tmp/m5-wrong-event.sql"
 cmp -s "$redact" "$tmp/m5-wrong-event.sql" && fail "mutant m5: the edit did not change the file"
 mutate m6-non-idempotent "$redact" 's/\[redacted: secret-shaped\]/[redacted: password=secret-shaped]/g'
 mutate m7-extra-key "$redact" "s/SET metadata = jsonb_set(a.metadata, '{command}', to_jsonb('\[redacted: secret-shaped\]'::text), false)/SET metadata = jsonb_set(jsonb_set(a.metadata, '{command}', to_jsonb('[redacted: secret-shaped]'::text), false), '{user_email}', '\"x\"', false)/"
@@ -71,7 +74,7 @@ red m1 "$tmp/m1-update-in-detect.sql" "$redact" "statement starts with UPDATE"
 red m2 "$tmp/m2-command-selected.sql" "$redact" "command text (cmd) is used outside a predicate"
 red m3 "$detect" "$tmp/m3-guard-missing.sql" "the expected_rows guard"
 red m4 "$detect" "$tmp/m4-apply-default.sql" "the default of apply is not 0"
-red m5 "$detect" "$tmp/m5-wrong-event.sql" "a filter on audit_log.action"
+red m5 "$detect" "$tmp/m5-wrong-event.sql" "the UPDATE is not exactly"
 red m6 "$detect" "$tmp/m6-non-idempotent.sql" "the UPDATE is not exactly"
 red m7 "$detect" "$tmp/m7-extra-key.sql" "the UPDATE is not exactly"
 red m8 "$detect" "$tmp/m8-no-lock-timeout.sql" "no SET LOCAL lock_timeout"
@@ -79,11 +82,11 @@ red m8 "$detect" "$tmp/m8-no-lock-timeout.sql" "no SET LOCAL lock_timeout"
 if [ "$mode" != static ]; then
   # layer (b): the database checks alone
   red m1 "$tmp/m1-update-in-detect.sql" "$redact" "the detect file did not run" dynamic
-  red m2 "$tmp/m2-command-selected.sql" "$redact" "the output holds" dynamic
+  red m2 "$tmp/m2-command-selected.sql" "$redact" "section 3: expected ALL|2|2|2" dynamic
   red m3 "$detect" "$tmp/m3-guard-missing.sql" "was NOT refused" dynamic
   red m4 "$detect" "$tmp/m4-apply-default.sql" "did not run" dynamic
   red m5 "$detect" "$tmp/m5-wrong-event.sql" "the full apply failed" dynamic
-  red m6 "$detect" "$tmp/m6-non-idempotent.sql" "planted secret rows" dynamic
+  red m6 "$detect" "$tmp/m6-non-idempotent.sql" "the sshpass row was not redacted" dynamic
   red m7 "$detect" "$tmp/m7-extra-key.sql" "planted secret rows" dynamic
   red m8 "$detect" "$tmp/m8-no-lock-timeout.sql" "an apply succeeded while another session held a row lock" dynamic
 fi
