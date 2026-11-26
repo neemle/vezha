@@ -24602,3 +24602,165 @@ No flake; nothing asserts a process-global counter (the deadlock count is the co
 ### Leftovers
 
 Containers `r8be4-work` and `r8be4-pg` stopped and removed by name; `cargo clean` of `/target/r8be4` and `/target/r8be4-arch`; scratchpad files named `r8be4_*` removed by name (listed in the hand-back).
+
+## VEZHA-33 wave B D3
+
+Branch `run8-d33d3`, cut from main `57785f71` (wave A D1 + D2 merged, `Store` of 8 fields). Slice D3 of the architecture handoff (VEZHA-33 comment 180b74d4): the platform-admin
+lists, the licence routes and the geo block routes leave the in-memory `Store` and answer from the database only; the licence writes that had no lock (QA note N9 of the S1 completion)
+get the S1 licence advisory-lock protocol. Built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy (`git archive` plus the changed files), `CARGO_HOME=/cargo-home`,
+target `/target/r8d33d3b` (`/target/r8d33d3b-arch` for the arch gate), an own Postgres `r8d33d3b-pg` (`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`,
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `PROTOC_INCLUDE` = the vendored protobuf include of the cargo registry. `ci/baselines/*`, `ci/arch/baseline.txt`, `stack/`, `agent/`, `frontend/`
+and `proto/` were NOT touched; no ticket was created. The host was heavily loaded during the runs (load average 20 to 60), so wall times are not comparable with other sections.
+
+### What moved (production)
+
+* **Database only, the pool's 503 `0x00090001` without a business database** (`let pool = state.business_db.as_ref().ok_or_else(ApiError::pool_unavailable)?`; the `Option` stays until F2):
+  `list_admin_users`, `list_admin_clusters`, `list_admin_servers`, `list_admin_customers`, `list_customer_licenses`, `build_admin_dashboard_snapshot` (the dashboard socket then ends like it does on
+  a failing snapshot), the seven geo block handlers (`get_geo_blocks_by_user`, `create_geo_block_by_user`, `delete_geo_block`, `list_global_geo_blocks`, `create_global_geo_block`,
+  `delete_global_geo_block`), `update_user_license`, `update_user_pause`, `update_user_ip_policy`, and the licence routes `admin_list_server_license_assignments`, `create_license`, `pause_license`,
+  `unpause_license`, `delete_license`, `cancel_license`, `issue_license_to_server`, `list_server_license_assignments`, `assign_license_to_server`, `get_server_license_log`. `customer_action`
+  (block / unblock / delete of a customer) answers the pool's 503 too instead of its three `DB required` 500s. The order of the answers is the one of the database mode: the extractor, the admin gate,
+  the validation that does not need the database, then the pool (so `GET clusters?ownerId=nope` is 503 without a database, as it was 400 only because the twin parsed first).
+* **Deleted**: `list_admin_clusters_in_memory`, `list_admin_servers_in_memory`, `list_admin_customers_mem`, the no-database half of `build_admin_dashboard_snapshot`, `usize_to_i64`, the in-memory halves of the
+  seven geo handlers and of the three user PUTs, the write-through of the three user PUTs (`store.users.insert`), `PageWindow::skip` / `take` (their only caller was the in-memory customer list),
+  `CustomerActionTexts::db_required_code`, the hydrate of `global_geo_blocks`. `AdminServerSort::compare` / `display_name` are `#[cfg(test)]` now (the tests keep them as the oracle of the six `ORDER BY` clauses).
+  The 400 `0x00080037` of the assignment route is gone from `swagger.json` (one line; the CRLF of the file is kept) and `health_auth/swagger_spec.snap` carries the new hash.
+* **Store fields deleted: 2** (`geo_blocks`, `global_geo_blocks`): **8 -> 6** (`users`, `users_by_email`, `refresh_tokens`, `clusters`, `cluster_members`, `servers`). `store.read()` / `store.write()` sites in `main.rs`
+  (`grep` over the text): **33 -> 12** (`auth_me`, `in_memory_account_standing`, `ensure_oidc_user_for_profile`, `ensure_oidc_user_in_memory`, `change_user_role` x3, `target_is_platform_admin`, the
+  eviction of `customer_action`, and the three gate helpers `server_role_rank_with`, `lookup_server_cluster`, `has_cluster_membership_with`): all F1 or F2.
+* **Licence protocol (QA N9, handoff item 3).** `lock_license(&tx, license_id)` is the licence's transaction-scoped advisory lock (`vezha:license:<id>`, the key the attach takes after the server's).
+  `cancel_license`, `delete_license`, `pause_license` and `unpause_license` run `begin`, the lock, their statement(s), `commit` (the refusals end the transaction with `rollback`, so the connection goes
+  back); the cancel and the release of its assignments are ONE transaction now (before, the second statement could fail with the licence already cancelled). The statements are unchanged. Lock order:
+  these four writers take no server lock, so the order "server, then licence" of the issue and the attach is the only order there is. `pause` and `unpause` are NOT in the task text (it names cancel, delete
+  and the trial grant); they are in the N9 note ("the pause") and share the shape of the race, so they take the same lock (a deliberate addition).
+  **The join's trial grant** (`redeem_join_otp`, `grpc_modes.rs`) runs in a transaction that first takes the OWNER's trial lock (`vezha:license-trial:<owner>`, `JOIN_TRIAL_LOCK_SQL`), then the one statement
+  (the full-column variant in a savepoint, so the legacy variant can follow it after an undefined-column error; an aborted transaction cannot run a second statement). Effect: the statement's snapshot is
+  taken after a join of the same owner that is running committed, so one trial is minted whether or not `idx_licenses_one_trial_per_customer` exists (its start-up build only warns). Cost: the joins of
+  ONE owner are serialised (milliseconds each; `lock_timeout` 5 s of the transaction bounds a wait), and `redeem_join_otp` takes `&mut PgConn`. The harness helper `joins_held_at_the_write` counts a join
+  waiting at the owner's lock as waiting (see Tests).
+* **Not done, with the reason (the handoff or the wave A table puts them elsewhere).** `change_user_role`, `target_is_platform_admin`, `refuse_if_target_is_platform_admin` and the eviction in `customer_action`
+  mutate or read `users` as a SECOND authority (F1); `update_user_role` is the fourth user PUT and keeps its in-memory path and its cache write (its tests are kept, narrowed to the role). The seven handlers
+  of the S1 QA note N2 (a business connection held while waiting for a metrics connection; the dashboard is one of them) are untouched: no slice owns them and the fix is a separate change.
+  The cluster invitation routes and the metrics routes keep their `let Some(ref pool) ... else { empty }` answers (they have no `Store` site; they are not platform-admin routes of this slice).
+
+### VEZHA-95 (NOT closed): which statements are unreachable now
+
+"In-memory mode: platform-admin routes answer `DB required` as 500 (400 for cancel); lists show only the caller". After D2 and D3 none of these can be answered any more (a `business-api` without a business
+database answers the pool's 503 on every one of them; `stack/stack.yml` gives all seven database modes their connection, so no production process reached them either):
+`DB required` 500 of `create_license` `0x0008002B`, `pause_license` `0x0008002D`, `unpause_license` `0x0008002F`, `delete_license` `0x00080031`, `issue_license_to_server` `0x00080033`, of block / unblock / delete
+of a customer `0x00080021` / `0x00080023` / `0x00080026`; the 400 of `cancel_license` `0x00080007` and of `assign_license_to_server` `0x00080037`; the caller-only user and customer lists, the in-memory cluster and server lists, the
+200 `[]` of the customer licences, the assignment list and the licence log; the in-memory geo block routes (`0x0008000E`, `0x00080010`, `0x00080014`) and the in-memory halves of the three user PUTs
+(`0x00080017`, `0x00080019`, `0x0008001C`); the server block / unblock / ip-stick / clear-metrics twins were D2's. Still reachable without a database: the in-memory half of `update_user_role` (F1) and the
+metrics routes (`disk-usage` answers an empty list without a metrics database; the admin routes of `auth_*_tests` use it as their "admin route that needs no database"). The ticket is left open for the
+owner / TL (its title and summary are now history).
+
+### Tests
+
+Plain tier deleted (each has a database-tier twin asserting the same, named):
+
+| deleted | twin |
+|---|---|
+| `vezha1_sort::the_in_memory_store_sorts_the_same_way` | `every_key_and_direction_sorts_with_stable_tie_breakers`, `sort_by_name_orders_by_the_displayed_alias_or_name` (the six `ORDER BY` clauses are also checked against the test-only comparator in `admin_server_sort`) |
+| `http_characterization_admin_tests::the_customer_list_without_a_database_does_not_overflow_the_skip` | `the_customer_list_page_window_is_clamped_and_never_overflows` (same `CUSTOMER_PAGE_WINDOWS`) |
+| `pagination_route_tests::the_customer_list_without_a_database_cuts_pages_that_wrapped_before` | the same database test (a page far past the end is an empty list with the total) |
+| `qa_vezha193::qa193_the_in_memory_store_applies_the_bounds_inclusively_in_every_strict_spelling` | NEW `qa193_the_database_applies_the_bounds_inclusively_in_every_strict_spelling` (the same bounds, spellings, years 0000 / 9999, inverted window, empty bounds, on the database with Postgres as the oracle of the canonical counts) and `qa193_the_database_answers_every_bound_like_the_checked_first_refusal_and_postgres_agrees_on_the_instant` (renamed) |
+| `pagination_tests::skip_and_take_follow_the_window` | none: it tested `PageWindow::skip` / `take`, deleted with their only caller (`the_u32_routes_cannot_overflow_even_at_the_largest_page` keeps the offset assertions) |
+
+Plain tier rewritten (same count, intent kept): `datetime_tests::the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_before_the_pool_is_asked` (the 400 cases are unchanged; the good bounds
+answer the 503); `qa_vezha193`: the three other plain tests use `no_database_app()` (a bad bound is still the 400 before the pool; the accepted values reach the pool: 503); `s2_vezha88::in_memory_a_peer_admin_is_refused...`
+(block / unblock / delete of a non-admin answer the pool's 503 after the guards); `live_session_count_tests::the_dashboard_reads_the_registry...` (one hub read, the builder ends at `query_count`);
+`vezha82::swagger_documents_the_routed_license_assignments_path_and_its_answers` (the 400 `0x00080037` is no longer answered nor documented); `the_four_user_puts_without_a_database_show_blocked_at_and_skip_a_deleted_user`
+split: NEW `the_license_pause_and_ip_policy_puts_without_a_database_answer_the_pools_503` and `the_role_put_without_a_database_shows_blocked_at_and_skips_a_deleted_user` (the role half). The probes of the
+auth tests (`auth_tests`, `auth_admin_sync_tests`, `auth_audience_tests`: `ADMIN_ROUTE`) moved from `GET platform-admin/users` to `GET platform-admin/servers/disk-usage` (still `require_admin`, answers 200 `[]`
+with no database); `auth_tests::app_admin_token_reaches_the_admin_route` asserts the empty list; the database test that reads the user list keeps `/users`.
+Database tier: the cache assertions of the four-user-PUT tests (`..._and_only_the_role_caches_...`, three tests renamed) now say: the role PUT mirrors, the license / pause / ip-policy PUTs leave the entry exactly
+as it was (the start-up hydrates an entry for a live user; it is stale after those PUTs: only `auth_me` reads it, and only the name and e-mail, which they do not change).
+`grpc_ingress_tests::joins_held_at_the_write` counts a join waiting for `SELECT pg_advisory_xact_lock(` as waiting (the second join of an owner waits for the first one's lock, not at the write).
+
+Added, database tier (`http_characterization_admin_tests/vezha33_d3.rs`, `grpc_ingress_tests/berserk_s2g2_tests.rs`, `qa_vezha193.rs`):
+
+| test | what it proves |
+|---|---|
+| `a_failing_deactivation_leaves_the_licence_not_cancelled` | a planted failure on the assignments' UPDATE: 500, the licence is NOT cancelled and its assignment is active; retry cancels and deactivates; no lock, no open transaction left (handoff item 3) |
+| `the_cancel_waits_for_an_attach_in_flight_and_releases_its_assignment` | another session holds the licence's lock and an uncommitted assignment (an attach in flight): the cancel is SEEN waiting for that lock, wrote nothing meanwhile, and then released the assignment the attach committed too (a cancel that did not wait leaves it active) |
+| `the_delete_waits_for_an_attach_in_flight_and_releases_its_assignment` | the same for the delete |
+| `the_pause_waits_for_the_licences_advisory_lock`, `the_unpause_waits_for_the_licences_advisory_lock` | the lock is the licence's (named by its id) and nothing is written while it is held |
+| `the_refusals_of_the_licence_writes_leave_no_lock_and_no_open_transaction` | the 404 / 409 answers of cancel, delete, pause, unpause end their transaction at once: codes unchanged, no advisory lock, no idle-in-transaction session |
+| `a_storm_of_licence_writes_on_one_licence_and_server_never_deadlocks` (lock-order test) | 8 rounds of attaches (platform admin and owner), cancel, pause, unpause, delete and an issue all at once on a fresh licence and the world's server, more requests than the places of the test pool: every answer is one of its own statuses (no 5xx), the PRIVATE database counted no deadlock, no advisory lock or open transaction outlives the storm |
+| `the_geo_block_routes_follow_the_database_and_no_mirror` | rows written / removed by SQL are what the lists show and the delete of a removed row is the 404 (the maps are gone) |
+| `the_join_waits_for_the_owners_trial_lock_and_then_sees_the_trial_committed_meanwhile` | the unique index dropped; another session holds the owner's trial lock and an uncommitted trial: the join is SEEN waiting for that lock, wrote nothing and spent no code meanwhile, then enrols WITHOUT a second trial; no lock left (deterministic; a join that did not wait would mint a second trial) |
+| `parallel_first_joins_of_one_customer_mint_one_trial_even_without_the_unique_index` | eight clusters of one owner, four replicas, index dropped, 3 rounds: one trial, eight servers, nobody fails (the timing twin) |
+| `qa193_the_database_applies_the_bounds_inclusively_in_every_strict_spelling` | see above |
+
+Added, plain tier: `vezha33_d3::the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock` (25 handlers: no `state.store`, the pool's 503, no `DB required` answer in code; the four licence writers:
+one `begin`, one `commit`, `lock_license` before the first statement), `berserk_s2g2_tests::the_join_statement_runs_in_one_transaction_that_takes_the_owners_trial_lock_first` (source pin: one `begin`, one `commit`,
+the owner's lock before the statement, the savepoint of the full-column attempt), `the_license_pause_and_ip_policy_puts_without_a_database_answer_the_pools_503`.
+
+Eighteen snapshot files changed (17 memory-tier cases and the swagger hash) (the only `.snap` changes, reviewed in git, all to `503 0x00090001` except the dashboard frame): `platform_admin/{block_customer_in_memory_needs_a_database, cancel_license_in_memory_needs_a_database,
+create_geo_block_in_memory_unknown_user, create_global_geo_block_in_memory, create_license_in_memory_needs_a_database, delete_global_geo_block_in_memory_unknown, list_clusters_in_memory,
+list_clusters_in_memory_invalid_owner_id, list_servers_in_memory, update_user_license_in_memory_unknown_user}`, four renamed to say what they now record (`list_users_in_memory_answers_the_pools_503`,
+`list_customers_in_memory_answers_the_pools_503`, `customer_licenses_in_memory_answer_the_pools_503`, `server_license_assignments_in_memory_answer_the_pools_503`), `clusters_servers/{license_assignment_in_memory_needs_a_database,
+matrix_memory_plain_user_every_route}`, `streaming/dashboard_as_a_platform_admin_without_a_database_ends_after_the_upgrade` (renamed; the socket is dropped after the upgrade, no frame) and
+`health_auth/swagger_spec.snap` (the new body hash). No database-tier snapshot changed.
+
+### Measured (container above)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK (final tree) |
+| `clippy-gate.sh backend` | **132 in 19 (lint, file) groups**, baseline 139 in 20: nothing new. Improved: `collapsible_if` main.rs 19 -> 17, `explicit_auto_deref` main.rs 85 -> 82, `unnecessary_map_or` main.rs 2 -> 0 (the baseline is the integrator's to refresh; a first run found one new `single_element_loop` in `vezha82.rs`, fixed in `ab54e8a5`) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=99`, `cargo test --workspace`) | **2319 passed**, 0 failed, 1617 ignored (175 s). Floor 2321: **-2** (5 deleted, 3 added). The gate's own FAIL is the floor, to be lowered by the integrator; its snapshot-drift step needs repository metadata (none in the container) and was replaced by `git status` on the host: only the intended `.snap` files changed |
+| `backend-tests.sh db` (the WHOLE tier, `cargo test -p vezha-backend -- --ignored --test-threads 8`) | **1617 passed**, 0 failed, 988 s. Floor 1606: **+11** (0 deleted, 11 added: 8 in `vezha33_d3`, 2 in `berserk_s2g2_tests`, 1 in `qa_vezha193`). A first whole run (before the fixes listed under Tests) had 8 failures, all in tests of this slice's own edits (the harness predicate of `joins_held_at_the_write`, three cache assertions, the new qa193 arithmetic, a probe constant), fixed and re-run |
+| arch gate (`ARCH_GATE_MODE=report`, nothing written) | total **36417 -> 36167 in 119 groups** (no group added or removed); by rule and file below |
+| D3 groups, 5 runs (`vezha33_d3`, `berserk_s2g2_tests`, `parallel_first_joins`, `qa193`, `four_user_puts`, `a_user_put_held`, `vezha82::`, the three forced-race join tests, `trial`; `--ignored --test-threads 8`) | 59 tests, **5 x 59 passed** (19 to 23 s each) |
+
+Arch delta by rule (report mode; the integrator refreshes `ci/arch/baseline.txt`; this slice is NOT a net raise of the file, but it raises four groups of `grpc_modes.rs`, to be accepted with `--refresh --allow-increase`):
+
+| rule | file | before | after | delta |
+|---|---|---|---|---|
+| `db-handle-outside-adapter` | `main.rs` | 158 | 155 | -3 |
+| `file-size` | `main.rs` | 24714 | 24414 | -300 |
+| `raw-sql-literal` | `main.rs` | 234 | 233 | -1 |
+| `layer-edge` | `admin_server_sort.rs` | 2 | 1 | -1 |
+| `db-handle-outside-adapter` | `grpc_modes.rs` | 9 | 10 | **+1 (raise)** |
+| `raw-sql-call` | `grpc_modes.rs` | 19 | 20 | **+1 (raise)** |
+| `raw-sql-literal` | `grpc_modes.rs` | 19 | 20 | **+1 (raise)** |
+| `file-size` | `grpc_modes.rs` | 8217 | 8269 | **+52 (raise)** |
+
+The four raises are the owner's trial lock (`JOIN_TRIAL_LOCK_SQL`, one statement, one call) and the transaction around the join (`&mut PgConn`, the savepoint helper `redeem_join_in`); the 300 lines and three database
+handles that `main.rs` loses are the in-memory twins and the `Option` branches of the slice. Total -250.
+
+### Planted failures (production file mutated in the container, restored afterwards, the named tests run)
+
+Five planted failures, **5 killed** (red), 0 survived. They were applied together in ONE build of the container copy (`main.rs`, `grpc_modes.rs`; each touches code that no other planted test reads), then
+`main.rs` and `grpc_modes.rs` were restored byte for byte (`cmp` against the copies taken before; also equal to the host files by `md5sum`):
+
+| # | planted failure | red test |
+|---|---|---|
+| M1 | `cancel_license` does not take the licence lock | `vezha33_d3::the_cancel_waits_for_an_attach_in_flight_and_releases_its_assignment` (the route is not seen waiting), `the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock` (plain pin) |
+| M2 | `cancel_license` commits before the release of the assignments and runs it on the connection afterwards (two units again) | `vezha33_d3::a_failing_deactivation_leaves_the_licence_not_cancelled` |
+| M3 | the join does not take the owner's trial lock | `berserk_s2g2_tests::the_join_waits_for_the_owners_trial_lock_and_then_sees_the_trial_committed_meanwhile` |
+| M4 | `list_admin_users` answers an empty 200 without a business database | `http_characterization_admin_tests::in_memory_cases_match_their_snapshots` (the memory-tier case `list_users_in_memory_answers_the_pools_503`) |
+| M5 | `delete_license` does not take the licence lock | `vezha33_d3::the_delete_waits_for_an_attach_in_flight_and_releases_its_assignment`, the plain pin of M1 |
+
+Not mutation-tested (honestly): the pause and unpause locks (their two wait tests are the same technique as M1 / M5 and were green, not mutated); the geo routes' mirror removal (the geo test would only go
+red if a mirror made a stale row visible, which no code path can do any more: the maps are gone, which the compiler proves).
+
+### Residuals and what the integrator has to know
+
+* Floors / baselines are NOT edited here: plain and db floors, the clippy baseline and `ci/arch/baseline.txt` are the integrator's (numbers above).
+* Merge hot spots: `main.rs` (my regions: the admin lists and licence block 10438-11990, 14395-15330 of this tree; `grpc_modes.rs` only `redeem_join_otp`); `swagger.json` and `health_auth/swagger_spec.snap`
+  (re-record the hash after any other swagger change: `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vezha-backend in_memory_cases_match_their_snapshots`); `grpc_ingress_tests.rs` (`joins_held_at_the_write`);
+  the memory-tier case tables of `http_characterization_admin_tests.rs`, `..._streaming_tests.rs` (one renamed case).
+* Owner note: the joins of one owner are serialised by the trial lock; the waiter holds an enrolment connection for at most the transaction's `lock_timeout` (5 s) and the 15 s enrolment bound.
+* Owner note: the licence writers wait for the licence's lock (milliseconds; an attach holds it for one statement). `cancel` / `delete` of a licence that an attach is writing now see the attach's
+  assignment and release it (they ran past it before).
+* The stale mirror: the license / pause / ip-policy PUTs no longer refresh `store.users`; the entry the start-up hydrated keeps its old `license_level`, `platform_paused`, `ip_mismatch_policy`. Nothing that has a
+  database reads those three fields from the store (`auth_me` answers id, e-mail, name; the standing checks read the row); F1 deletes the map.
+* QA-carried items of the S1 progress comment: the unlocked licence writes: DONE here (cancel, delete, trial grant, and pause / unpause); N2 (business connection held across a metrics connection) NOT done (seven
+  handlers, no slice); the evaluator's connection holds are T-ALERT; the DEPLOY.md pool-size rule is an S1 follow-up.
+
+### Leftovers
+
+Containers `r8d33d3b-work` and `r8d33d3b-pg` stopped and removed by name; `cargo clean` of `/target/r8d33d3b` (10.3 GiB) and `/target/r8d33d3b-arch`; the scratchpad files named `r8d33d3b_*` removed by name.
+Nothing is pushed; `.claude/` is not staged.
