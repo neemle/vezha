@@ -204,6 +204,8 @@ mod metrics_rollup;
 #[cfg(test)]
 mod metrics_rollup_tests;
 mod metrics_schema_partitioned;
+#[cfg(test)]
+mod metrics_t31_qa_tests;
 mod nats_auth;
 #[cfg(test)]
 mod nats_auth_tests;
