@@ -187,14 +187,28 @@ async fn an_absent_key_is_the_legacy_grace_and_still_dials_plain_http() {
     let _ = tokio::time::timeout(Duration::from_millis(1500), build_channel(&cfg, &url)).await;
     assert!(probe.first_connection().await > 0, "nothing was dialled");
     let api = EnrollmentApi { config: &cfg };
+    // The renewal half. What is asserted, whichever way the call ends (the listener never answers,
+    // so it normally hangs until the timeout): (1) it is NOT the guard's refusal
+    // (`FailedPrecondition`), and (2) the listener SAW a new connection. A call that neither
+    // dials nor refuses (it returns early for another reason, or times out without a socket)
+    // fails the second assertion: before, the test asserted nothing when the call timed out.
+    let _ = probe.accepted(); // what the first half dialled is not the renewal's
     let status = tokio::time::timeout(
         Duration::from_millis(1500),
         api.mint_cert(MintCertRequest::default()),
     )
     .await;
-    if let Ok(Err(status)) = status {
-        assert_ne!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+    match &status {
+        Ok(Err(status)) => {
+            assert_ne!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+        }
+        Ok(Ok(_)) => panic!("a listener that nobody serves answered mint_cert"),
+        Err(_elapsed) => {} // hanging on the unanswered listener: it dialled; checked below
     }
+    assert!(
+        probe.first_connection().await > 0,
+        "mint_cert neither dialled the legacy http:// endpoint nor was refused: {status:?}"
+    );
 }
 
 /// An https endpoint is not the guard's business: the dial goes on (and fails on the closed port,

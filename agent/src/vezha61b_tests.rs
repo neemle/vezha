@@ -82,7 +82,8 @@ fn the_help_of_join_and_reconnect_describes_the_plaintext_rules_of_the_merged_co
 /// the endpoints. Planted failure: delete one of the two lines.
 #[test]
 fn join_and_reconnect_persist_the_computed_flag_into_the_saved_config() {
-    let src = include_str!("main.rs");
+    // A checkout with CRLF line endings must not defeat the multi-line needle: compare on LF.
+    let src = include_str!("main.rs").replace("\r\n", "\n");
     let end = src.find("#[cfg(test)]\nmod cli_tests").unwrap();
     let production = &src[..end];
     assert_eq!(
