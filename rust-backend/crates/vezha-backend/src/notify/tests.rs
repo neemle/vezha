@@ -1812,3 +1812,50 @@ fn what_the_create_route_accepts_is_what_the_worker_reads() {
         assert!(crate::channel_config::is_mailable_address(&to), "{to}");
     }
 }
+
+/// QA of VEZHA-33 D1 (the VEZHA-131 token), PINNED DEFECT (not introduced by D1, found while reading the
+/// redemption): the bot reads the unused token, then marks it used, then inserts the channel, three
+/// statements with no lock and a `used_at` update that does not check `used_at IS NULL`. Two redemptions
+/// of ONE token that overlap (two `/link` messages, or two notification processes polling the same
+/// update) both pass the read and each create a channel. A third session holds the token row's lock so
+/// that both are certain to be past the read before either marks it used. Flip the assertion to one
+/// channel when the redemption is one guarded statement.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_pinned_defect_two_overlapping_redemptions_of_one_token_create_two_channels() {
+    let (db, client, user) = link_world().await;
+    insert_token(&client, user, "tok-race", 15).await;
+    let second = connect_postgres(db.url(), "notify-link-race-second")
+        .await
+        .unwrap();
+    let holder = connect_postgres(db.url(), "notify-link-race-holder")
+        .await
+        .unwrap();
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder
+        .query(
+            "SELECT id FROM telegram_link_tokens WHERE token = 'tok-race' FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (first_update, second_update) = (
+        link_update("/link tok-race", 1),
+        link_update("/link tok-race", 2),
+    );
+    let (a, b, _) = tokio::join!(
+        handle_telegram_update(&client, &first_update),
+        handle_telegram_update(&second, &second_update),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            holder.batch_execute("COMMIT").await.unwrap();
+        }
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        channels(&client).await.len(),
+        2,
+        "pinned defect: one token linked two chats (the single-use rule holds only for sequential messages)"
+    );
+}
