@@ -355,8 +355,8 @@ async fn qa_eight_evaluators_open_one_incident_per_round_for_a_rule() {
     let mut pools = Vec::new();
     for n in 0..REPLICAS {
         pools.push((
-            pool_of(w._db.url(), &format!("qa-replica-biz-{n}"), 2).await,
-            pool_of(w._metrics.url(), &format!("qa-replica-met-{n}"), 2).await,
+            pool_of(w._db.url(), &format!("qa-replica-biz-{n}"), 1).await,
+            pool_of(w._metrics.url(), &format!("qa-replica-met-{n}"), 1).await,
         ));
     }
     for round in 0..12 {
@@ -419,8 +419,8 @@ async fn qa_eight_evaluators_open_one_incident_per_round_for_a_group() {
     let mut pools = Vec::new();
     for n in 0..REPLICAS {
         pools.push((
-            pool_of(w._db.url(), &format!("qa-replica-biz-{n}"), 2).await,
-            pool_of(w._metrics.url(), &format!("qa-replica-met-{n}"), 2).await,
+            pool_of(w._db.url(), &format!("qa-replica-biz-{n}"), 1).await,
+            pool_of(w._metrics.url(), &format!("qa-replica-met-{n}"), 1).await,
         ));
     }
     for round in 0..12 {
