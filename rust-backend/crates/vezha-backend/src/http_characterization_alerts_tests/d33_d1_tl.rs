@@ -563,3 +563,116 @@ fn the_cluster_row_is_locked_before_the_group_row_in_both_rule_writes() {
         "the sweep of the link tokens skips rows another sweep holds"
     );
 }
+
+/// VEZHA-33 integration 4 (item 1, the handler the TL notes left with the opposite order): the group
+/// DELETE route against the cluster DELETE route, twenty forced rounds. Each round has a cluster of
+/// its own with one group and one rule in it; a planted trigger parks the detach of the rule (`UPDATE
+/// alert_rules`, the statement that comes right after the group lock) for 60 ms, and the cluster's
+/// delete route is sent 0 to 57 ms later. With the group locked first the cluster delete (cluster
+/// row exclusive, then its cascade needing the group row) and the audit insert of the group delete
+/// (needing the cluster row) formed a cycle that the database broke after a second; with the cluster
+/// locked first the cluster delete waits for the group delete's commit. Whichever wins: the cluster
+/// delete answers 204, the group delete 204 or, when the cluster (and with it the group) was already
+/// gone, the one 404 `0x0005001D`; the database counts no deadlock; nothing is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn twenty_forced_rounds_of_a_group_delete_against_its_clusters_delete_never_deadlock() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "CREATE FUNCTION int4_park() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN PERFORM pg_sleep(0.06); RETURN NEW; END $f$; \
+         CREATE TRIGGER int4_park BEFORE UPDATE ON alert_rules \
+         FOR EACH ROW EXECUTE FUNCTION int4_park()",
+    )
+    .await;
+    let probe = probe_of(&built, "int4-rounds-probe").await;
+    let (mut group_deleted, mut group_gone) = (0, 0);
+    for round in 0..20u64 {
+        let (cluster, group) = cluster_with_group(&built).await;
+        let rules_path = format!("/api/clusters/{cluster}/alert-rules");
+        let made = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            &rules_path,
+            Some(&rule_body(&cluster, &group)),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+        let group_path = format!("/api/clusters/{cluster}/alert-rule-groups/{group}");
+        let cluster_path = format!("/api/clusters/{cluster}");
+        let group_delete = call(&built, Some(Who::Owner), "DELETE", &group_path, None);
+        let cluster_delete = async {
+            tokio::time::sleep(Duration::from_millis(round * 3)).await;
+            call(&built, Some(Who::Owner), "DELETE", &cluster_path, None).await
+        };
+        let (group_answer, cluster_answer) =
+            futures_util::future::join(group_delete, cluster_delete).await;
+        assert_eq!(
+            cluster_answer.status,
+            StatusCode::NO_CONTENT,
+            "round {round}: {}",
+            cluster_answer.text()
+        );
+        match group_answer.status {
+            StatusCode::NO_CONTENT => group_deleted += 1,
+            StatusCode::NOT_FOUND => {
+                group_gone += 1;
+                assert_eq!(
+                    code_of(&group_answer).as_deref(),
+                    Some("0x0005001D"),
+                    "{}",
+                    group_answer.text()
+                );
+            }
+            other => panic!("round {round}: {other}: {}", group_answer.text()),
+        }
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT (SELECT count(*) FROM clusters WHERE id = '{cluster}') \
+                     || '/' || (SELECT count(*) FROM alert_rule_groups WHERE id = '{group}') \
+                     || '/' || (SELECT count(*) FROM alert_rules WHERE cluster_id = '{cluster}')"
+                )
+            )
+            .await,
+            "0/0/0",
+            "round {round}: the cluster, its group or its rule is still there"
+        );
+    }
+    assert_eq!(group_deleted + group_gone, 20);
+    assert_eq!(
+        deadlocks_of(&probe).await,
+        0,
+        "the database reported a deadlock"
+    );
+}
+
+/// Source order of the group delete: the cluster row is locked `FOR KEY SHARE` right after `begin`,
+/// before the group row is locked `FOR UPDATE`, before the detach and the audited delete.
+#[test]
+fn the_group_delete_locks_the_cluster_row_before_the_group_row() {
+    let source = include_str!("../main.rs");
+    let start = source
+        .find("\nasync fn delete_alert_rule_group(")
+        .expect("the group delete handler");
+    let rest = &source[start + 1..];
+    let body = &rest[..rest[1..].find("\n}\n").map(|n| n + 4).unwrap_or(rest.len())];
+    let position = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("delete_alert_rule_group: no `{needle}`"))
+    };
+    let begin = position(".begin()");
+    let cluster = position("SELECT 1 FROM clusters WHERE id = $1 FOR KEY SHARE");
+    let group = position("SELECT id FROM alert_rule_groups WHERE id = $1 FOR UPDATE");
+    let detach = position("UPDATE alert_rules SET group_id = NULL");
+    let delete = position("DELETE_ALERT_RULE_GROUP_SQL");
+    let commit = position(".commit()");
+    assert!(
+        begin < cluster && cluster < group && group < detach && detach < delete && delete < commit,
+        "the order is begin, cluster key share, group for update, detach, audited delete, commit"
+    );
+}

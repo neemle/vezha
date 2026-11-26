@@ -19,8 +19,6 @@ use super::characterization::{
     Env, TestDirs, Who, assert_clean_environment, build_memory_app, token_spec,
 };
 use super::http_harness::{TestRequest, next_client_ip};
-use super::{Incident, datetime};
-
 const CUSTOMERS: &str = "/api/platform-admin/customers";
 
 async fn get(
@@ -34,44 +32,20 @@ async fn get(
     built.app.fetch(request).await
 }
 
-/// An in-memory app with one cluster owned by the plain user and `count` incidents in it.
-async fn app_with_incidents(count: usize) -> (super::characterization::Built, String, String) {
+/// An in-memory app with one cluster owned by the plain user. (The incident list answers the pool's
+/// 503 without a database since VEZHA-33 D1: no incident is seeded, the store holds none.)
+async fn app_with_a_cluster() -> (super::characterization::Built, String, String) {
     assert_clean_environment();
     let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
     let token = built.app.stub.mint(&token_spec(Who::User, None));
     let cluster =
         super::cluster_fixture::seed_memory_cluster(&built.app, &token, "page-window").await;
-    let cluster_id = uuid::Uuid::parse_str(&cluster).unwrap();
-    {
-        let mut store = built.app.state.store.write().await;
-        for n in 0..count {
-            let id = uuid::Uuid::new_v4();
-            store.incidents.insert(
-                id,
-                Incident {
-                    id,
-                    cluster_id,
-                    server_id: None,
-                    title: format!("incident {n}"),
-                    incident_type: "MetricAlert".to_string(),
-                    severity: "Warning".to_string(),
-                    is_global: true,
-                    started_at: Some(datetime::now()),
-                    ended_at: None,
-                    metadata_json: None,
-                    acknowledged_at: None,
-                    acknowledged_by: None,
-                    created_at: datetime::now(),
-                },
-            );
-        }
-    }
     (built, token, cluster)
 }
 
 #[tokio::test]
 async fn the_page_parameters_the_extractor_refuses_never_reach_the_window() {
-    let (built, user_token, cluster) = app_with_incidents(1).await;
+    let (built, user_token, cluster) = app_with_a_cluster().await;
     let admin_token = built.app.stub.mint(&token_spec(Who::Admin, None));
     let incidents = format!("/api/clusters/{cluster}/incidents");
     let audit = format!("/api/clusters/{cluster}/audit");
@@ -150,7 +124,7 @@ async fn the_customer_list_without_a_database_cuts_pages_that_wrapped_before() {
     // is 2^29 * 200 = 25 * 2^32, which is 0, so the base answered the FIRST page for a page far
     // past the end (observed on the release binary of 0e64e03). The users here are the plain
     // user and the platform admin that signed in.
-    let (built, user_token, _cluster) = app_with_incidents(0).await;
+    let (built, user_token, _cluster) = app_with_a_cluster().await;
     let admin_token = built.app.stub.mint(&token_spec(Who::Admin, None));
     // both users exist in the store once they have made a request
     let signed_in = get(&built, &admin_token, "/api/auth/me").await;

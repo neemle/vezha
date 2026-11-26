@@ -642,10 +642,6 @@ struct Store {
     clusters: HashMap<Uuid, Cluster>,
     cluster_members: HashMap<Uuid, HashMap<Uuid, String>>,
     servers: HashMap<Uuid, Server>,
-    /// Unified OTP store: (otp_type, subject_id) -> OtpRecord
-    otps: HashMap<(String, Uuid), OtpRecord>,
-    alert_rules: HashMap<Uuid, AlertRule>,
-    incidents: HashMap<Uuid, Incident>,
     geo_blocks: HashMap<Uuid, GeoBlock>,
     global_geo_blocks: HashMap<Uuid, GlobalGeoBlock>,
 }
@@ -775,19 +771,6 @@ struct RefreshSession {
     expires_at: Timestamp,
 }
 
-#[derive(Clone)]
-struct OtpRecord {
-    // Nothing reads the code from memory since VEZHA-102: `verify-otp` takes its attempt and reads
-    // the code in one statement on the `otps` row (see `take_email_verify_attempt`), and since
-    // VEZHA-33 D1 the resend guard of `send-otp` reads the expiry from the row too. The record
-    // stays for the join and reconnect codes the Store still holds (slice D2).
-    #[allow(dead_code)]
-    otp: String,
-    // Read by nothing since VEZHA-33 D1 (the resend guard was its only reader); it goes with the
-    // Store (F2).
-    #[allow(dead_code)]
-    expires_at: Timestamp,
-}
 
 struct ApiError {
     status: StatusCode,
@@ -4799,7 +4782,6 @@ async fn hydrate_store_from_business_db(
     store.clusters.clear();
     store.cluster_members.clear();
     store.servers.clear();
-    store.otps.clear();
 
     let users = client
         .query(
@@ -4882,63 +4864,6 @@ async fn hydrate_store_from_business_db(
     for row in servers {
         let server = server_from_row(&row);
         store.servers.insert(server.id, server);
-    }
-
-    // Backwards-compat: hydrate from legacy cluster_join_otps table
-    let cluster_otps = client
-        .query(
-            "SELECT cluster_id, otp, expires_at FROM cluster_join_otps",
-            &[],
-        )
-        .await
-        .context("failed to load cluster OTPs from database")?;
-    for row in cluster_otps {
-        let cluster_id: Uuid = row.get("cluster_id");
-        let record = OtpRecord {
-            otp: row.get("otp"),
-            expires_at: row.get("expires_at"),
-        };
-        store
-            .otps
-            .insert(("cluster_join".to_string(), cluster_id), record);
-    }
-
-    // Backwards-compat: hydrate from legacy server_reconnect_otps table
-    let reconnect_otps = client
-        .query(
-            "SELECT server_id, otp, expires_at FROM server_reconnect_otps",
-            &[],
-        )
-        .await
-        .context("failed to load reconnect OTPs from database")?;
-    for row in reconnect_otps {
-        let server_id: Uuid = row.get("server_id");
-        let record = OtpRecord {
-            otp: row.get("otp"),
-            expires_at: row.get("expires_at"),
-        };
-        store
-            .otps
-            .insert(("server_reconnect".to_string(), server_id), record);
-    }
-
-    // Hydrate from unified otps table (overwrites legacy if present)
-    if let Ok(unified_otps) = client
-        .query(
-            "SELECT otp_type, subject_id, otp, expires_at FROM otps",
-            &[],
-        )
-        .await
-    {
-        for row in unified_otps {
-            let otp_type: String = row.get("otp_type");
-            let subject_id: Uuid = row.get("subject_id");
-            let record = OtpRecord {
-                otp: row.get("otp"),
-                expires_at: row.get("expires_at"),
-            };
-            store.otps.insert((otp_type, subject_id), record);
-        }
     }
 
     let global_blocks = client
@@ -10788,29 +10713,16 @@ async fn list_admin_clusters_in_memory(
         servers.sort_by(|a, b| a.name.cmp(&b.name));
 
         let server_count = servers.len() as i64;
-        let alert_count = store
-            .alert_rules
-            .values()
-            .filter(|r| r.cluster_id == cluster.id)
-            .count() as i64;
+        // The store holds no alert rule and no incident (VEZHA-33 D1: both live in the database
+        // only and nothing wrote the in-memory maps in production), so the in-memory list has
+        // none to count or to show: the answer is what the empty maps gave.
+        let alert_count = 0_i64;
 
         let charts = deserialize_selected_charts(cluster.selected_charts_json.as_deref())
             .unwrap_or_default();
 
-        let latest_incident = store
-            .incidents
-            .values()
-            .filter(|i| i.cluster_id == cluster.id)
-            .max_by_key(|i| i.created_at);
-
-        let (inc_title, inc_started, inc_ended) = match latest_incident {
-            Some(inc) => (
-                Some(inc.title.clone()),
-                inc.started_at.map(to_rfc3339),
-                inc.ended_at.map(to_rfc3339),
-            ),
-            None => (None, None, None),
-        };
+        let (inc_title, inc_started, inc_ended): (Option<String>, Option<String>, Option<String>) =
+            (None, None, None);
 
         clusters.push(AdminClusterDetailResponse {
             id: cluster.id.to_string(),
@@ -14453,6 +14365,20 @@ async fn delete_alert_rule_group(
         .begin()
         .await
         .map_err(|e| db_error("failed to begin the group delete", e))?;
+    // VEZHA-33 integration 4 (D1 TL review finding 1, the one handler left with the opposite
+    // order): the CLUSTER row is locked FOR KEY SHARE first, as the rule writes do
+    // (`lock_alert_rule_cluster`) and as the cascade of a cluster delete takes its rows: cluster,
+    // then group, then rules. The audit insert of the delete below needs a key share on the cluster
+    // row at its end; taken after the group lock that was the cycle against a cluster delete
+    // (cluster exclusive, then its cascade over the groups). A cluster that is already gone has no
+    // row and the answer is ignored: its groups went with it, the statements below then change
+    // nothing and the answer stays the 204 it was.
+    tx.query_opt(
+        "SELECT 1 FROM clusters WHERE id = $1 FOR KEY SHARE",
+        &[&group_cluster],
+    )
+    .await
+    .map_err(|e| db_error("failed to lock the cluster of the group for its delete", e))?;
     // VEZHA-33 D1 QA fix (finding 1): the group row is locked FOR UPDATE BEFORE the rules are
     // detached. A rule write that holds its FOR KEY SHARE lock (`lock_alert_rule_group`) commits
     // first and this detach sees its row; one that comes later finds the group gone and is
