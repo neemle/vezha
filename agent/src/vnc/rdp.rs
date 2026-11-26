@@ -1880,6 +1880,10 @@ mod wire_tests {
         assert_eq!(*s.host.sets.lock().unwrap(), vec![0, 1]);
     }
 
+    // Unix semantics (a bound, never-listening socket refuses and nobody else can bind its port): the first run on
+    // windows-latest (CI, 2026-11-26) failed this one test of 82; Windows treats a bound-only socket differently
+    // (no SO_REUSEADDR exclusivity, connect may time out), so it is checked on Linux/macOS only.
+    #[cfg(unix)]
     #[test]
     fn the_closed_port_is_held_and_refuses_connections() {
         let (held, port) = closed_port();
