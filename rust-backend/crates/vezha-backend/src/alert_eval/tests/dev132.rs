@@ -709,8 +709,8 @@ async fn a_group_incident_follows_the_same_selection() {
             let rule = rule_with("Above", Some(1), None);
             let breach = trigger(&rule, Severity::Warn, 2.0);
             fire_group_incident(
-                &w.biz,
-                &w.met,
+                &w.biz_pool,
+                &w.met_pool,
                 &w.client,
                 &group,
                 &[&breach],
@@ -924,7 +924,7 @@ async fn the_resolved_notice_follows_the_rules_recipient_and_selection() {
 
     let telemetry = w.telemetry("server_id", 1, &[]);
     let clear = all_rules_clear(&w).await;
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
 
     assert_eq!(
         sent(&w).await,

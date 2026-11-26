@@ -23,8 +23,8 @@ async fn a_configured_link_host_is_in_the_message_of_every_channel_of_an_alert()
         .scope(
             "https://alerts.example.org".to_string(),
             fire_incident(
-                &w.biz,
-                &w.met,
+                &w.biz_pool,
+                &w.met_pool,
                 &w.client,
                 &rule,
                 web,

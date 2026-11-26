@@ -24667,3 +24667,389 @@ Two tests of D1 NOT touched by this change failed once each on the starved host,
 ### Follow-up 1 leftovers
 
 Containers `r8d33fu1-work`, `r8d33fu1-work2`, `r8d33fu1-burn`, `r8d33fu1-pg`, `r8d33fu1-pg2` stopped and removed by name; `cargo clean` of `/target/r8d33fu1`, `/target/r8d33fu1-lint`, `/target/r8d33fu1-arch`; scratchpad files `r8d33fu1_*.sh`, `r8d33fu1_section.md`, `r8d33fu1_changed.txt`, `r8d33fu1_main_fmt.rs` (listed in the hand-back).
+
+
+## VEZHA-33 wave B T-ALERT
+
+Branch `run8-d33talert`, cut from main `57785f71` (wave A D1 + D2 merged). Slice T-ALERT of the architecture handoff (comment 180b74d4): the alert evaluator (`alert_eval.rs` and what it
+calls) on the pooled database, with the S1 discipline. Built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy (tar pipe, no bind mount), `CARGO_HOME=/cargo-home`,
+target `/target/r8d33tab`, an own Postgres `r8d33tab-pg` (`start-postgres.sh`, `max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `PROTOC_INCLUDE` = the
+vendored protobuf include. The tiers were run with the cargo commands of `backend-tests.sh` directly (the floor file is not used, see "Floors and baselines"). No tracker ticket was created.
+`stack/`, `agent/`, `frontend/`, `proto/` are untouched; `main.rs` has ONE localised edit (`get_incident_metric_snapshots`).
+
+### What moved
+
+| site | before | now |
+|---|---|---|
+| `run` (per telemetry message) | took one business AND one metrics connection first and held both for the whole message, the NATS publishes of the incident events included | takes a business connection for the cluster lookup and the licence metric, gives it back, takes a metrics connection for `write_metrics`, gives it back; the evaluation takes the POOLS: every step takes a connection of its own and gives it back before the next step or any publish. A hit of the rule cache takes no connection (`load_rules_cached(pool, ..)`) |
+| `fire_incident`, `fire_group_incident` | session advisory lock (`pg_try_advisory_lock` / `pg_advisory_unlock`), check, incident insert, unlock, then the event insert with its result ignored | the cooldown is first asked WITHOUT a transaction (the common case, a breach inside the cooldown, costs no `BEGIN`: an incident that holds the cooldown still holds it when the lock is taken); then ONE transaction on one business connection: `pg_try_advisory_xact_lock(hashtextextended(name, 0))` (the same key, the same 20 ms / 5 s try loop, a lock not had in 5 s is still skipped), the cooldown check again under the lock, the incident insert and its first event, commit. Commit or rollback releases the lock: no path leaves it on a pooled connection (a step cancelled between lock and unlock used to). `unlock_cooldown` is deleted |
+| after the commit | `vezha.incident.started`, server name, notification lookup and requests, sample copy, in that order, with the connection held | the same order and the same texts, AFTER the commit, the connection already given back (`drop(conn)`) |
+| `send_notification_requests` | one connection held across the lookups AND the publishes of the requests | the lookups (recipient standing, channels) on one connection that is dropped before the first publish |
+| `copy_metric_snapshots` / `copy_group_snapshots` | business and metrics connection held together | the metrics connection reads the samples and is dropped; the business connection is taken only then (and only when there are samples) |
+| `resolve_stale_incidents` | `UPDATE incidents SET ended_at` and the `AutoResolved` event as two autocommits (results ignored), the rest with the connections held across the publishes | the closing and its event are ONE transaction (a failure of either: warning, the incident stays open, the next message tries again, nothing is announced); the samples, `vezha.incident.resolved`, the rule lookups and the notice follow the commit, each lookup on a connection of its own |
+| `server_display_name`, `load_rule_group`, `group_condition_is_clear`, `load_rules_cached` | took a `&PgClient` | take the pool (`step_conn`: a pool that cannot give a connection is logged and the step is skipped, as a failed statement was) |
+| `get_incident_metric_snapshots` (`main.rs`) | held the business connection while it waited for the metrics pool (the N2 item of the S1 QA) | `drop(_pool_guard)` before the metrics pool is asked; the fallback to `incident_metric_snapshots` takes a business connection again, only when needed |
+
+Unchanged (pinned by the existing 120 plain and 129 db tests of `alert_eval::`, all green with only their call sites edited: the evaluator functions take `&PgPool` instead of `&PgClient`,
+the test world holds `biz_pool` / `met_pool` next to its clients): the rule semantics, cooldown keys and windows, the incident lifecycle, the metadata JSON, the event types, the subjects and
+the TEXT of every message. Changed, on purpose and by the handoff (item 10 of 1.2): an incident whose first event cannot be written is NOT stored (it was stored without its event, the failure
+ignored), so the next message fires it again; an incident whose `AutoResolved` event cannot be written stays open. Under a database error the cooldown query inside the transaction aborts the
+transaction (it counted as "no" and the insert then failed on its own before: the outcome, no incident and the error line `[0x00050002]`, is the same).
+
+### Tests added (`alert_eval/tests/t_alert.rs`: 9 db, 3 plain)
+
+| test | tier | pins |
+|---|---|---|
+| `a_failed_first_event_leaves_no_incident_no_cooldown_and_no_message` | db | a trigger on `incident_events` (INSERT): no incident, no event, no snapshot, no `incident.started`, no notification request; with the trigger gone the next message fires once (the cooldown was not started) with the 2 requests of the fixture's two verified channels, and the third is held back by the cooldown |
+| `a_failed_incident_insert_stores_nothing_and_announces_nothing` | db | a trigger on `incidents`: nothing stored or announced; the connection the failure aborted is not poisoned |
+| `a_group_incident_and_its_event_are_all_or_nothing` | db | `assert_atomic_under_planted_failure` on `incident_events` for the group path; announced once, by the retry |
+| `the_closing_of_an_incident_and_its_event_are_all_or_nothing` | db | a trigger on `incident_events`: the aged incident stays open, no `AutoResolved` event, no `incident.resolved`; the next message closes it once and the notice goes out after the commit |
+| `an_evaluator_parked_in_a_nats_publish_holds_no_connection_and_the_pools_serve_others` (STARVATION) | db | a NATS client whose server never reads is filled until a publish blocks; the evaluator, on business and metrics pools of ONE place each, commits its incident and parks in the publish: `in_use` is 0 on both pools, another caller gets a business and a metrics connection at once, and a second evaluation commits its incident while the first is still parked |
+| `a_step_that_waits_for_the_metrics_pool_holds_no_business_connection` | db | the metrics pool of one place is held by somebody else: the sample copy waits (`waiters == 1`) with 0 business connections in use, the business pool serves others, the copy ends at the acquire bound |
+| `the_samples_of_an_incident_are_copied_with_both_pools_of_one_place` | db | a whole firing with both pools of one place (a connection held across the copy would deadlock it) copies the 2 samples |
+| `a_firing_cancelled_while_it_holds_the_cooldown_lock_leaves_no_lock_and_no_incident` (CANCEL SAFETY) | db | the incident insert is parked 3 s in a planted trigger, the firing is aborted inside its transaction: the pool of one place gives its place back at once with a NEW backend (the connection is closed, not recycled), the advisory lock is gone when the server ends the abandoned session, no incident, nothing published, and the next message fires |
+| `a_firing_cancelled_while_it_waits_for_the_lock_of_a_holder_leaves_the_holders_lock_alone` | db | cancelled in the try-lock loop: the place is back, no incident, only the holder's lock is left and it is still the holder's |
+| `the_evaluator_takes_pools_and_uses_no_session_lock`, `a_connection_is_given_back_before_every_publish_of_the_evaluator`, `the_incident_metrics_handler_gives_its_business_connection_back_before_the_metrics_pool` | plain | source pins: no session advisory lock, the pool signatures, `commit < drop(conn) < publish` in both fire functions, the notification and the closing, the two pools never held together in `run` and the copy, the handler's order (release, metrics, fallback re-acquire) |
+
+Existing source pins kept green WITHOUT relaxing: `dev111_parts`, `qa113`, `qa110` (only the two fire functions insert incidents, each behind `in_cooldown(`), `tl111`, `cluster_owner_deleted_tests`
+(the dispatch asks the standing of the recipient and of the target) and `alert_window` (the wiring of `run`). The handoff expected `dev111_parts.rs:147` and `qa113.rs:170` to need an update:
+they did not (the strings they look for are still in the bodies). The two concurrency pins on the cooldown lock (`qa110` 30 rounds on two pools, `tl110`: a holder that takes the lock the other
+way still excludes the evaluator for 5 s, the lock is free after an opened and after a held-back incident) pass unchanged on the transaction lock.
+
+### Measured gates (tip of the branch; `FLOOR_SLACK` not applied)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `clippy-gate.sh backend` | **137 in 19 (lint, file) groups**, baseline 139 in 20: nothing new, nothing grown; improved: `collapsible_if` `alert_eval.rs` 2 -> 0. The gate itself reports FAIL "better than the baseline" (no slack): the baseline was NOT refreshed (not mine to edit) |
+| plain tier (`cargo test --workspace`) | **2324 passed**, 0 failed, 1615 ignored (floor file says 2321: +3 plain tests of `t_alert`) |
+| WHOLE db tier (`cargo test -p vezha-backend -- --ignored --test-threads 8`) | **1615 passed**, 0 failed, 1425 s (floor file says 1606: +9 db tests of `t_alert`). Nothing asserts a process-global counter in the new tests |
+| flake runs: `alert_eval::` + `alert_window::` db groups (129 tests), `--ignored --test-threads 8` | 5 runs, 5 x 129 passed (111 to 140 s), no flake |
+| snapshots | no `.snap` file touched (`git status` shows only `alert_eval*`, `main.rs`, this file) |
+
+### Architecture gate (`arch-gate.sh`, report mode, baseline NOT edited), by rule and file
+
+| rule | file | baseline | now | delta |
+|---|---|---|---|---|
+| `db-handle-outside-adapter` | `alert_eval.rs` | 4 | 27 | +23 (the pool and connection types in the step signatures and blocks; the evaluator is not behind a port yet) |
+| `db-handle-outside-adapter` | `main.rs` | 158 | 159 | +1 (the fallback re-acquire of the metrics handler) |
+| `file-size` | `alert_eval.rs` | 2367 | 2520 | +153 (transaction blocks, comments, the `t_alert` is a separate file) |
+| `file-size` | `main.rs` | 24714 | 24722 | +8 |
+| `forbidden-crate-use` | `alert_eval.rs` | 17 | 18 | +1 (`tokio_postgres::GenericClient` for `in_cooldown` / `lock_cooldown`) |
+| `layer-edge` | `alert_eval.rs` | 5 | 6 | +1 (`crate::PgConn`) |
+| `raw-sql-call` | `alert_eval.rs` | 23 | 22 | -1 (lock and unlock were two statements, now one) |
+| `raw-sql-literal` | `alert_eval.rs` | 23 | 22 | -1 |
+
+Total 36417 in 119 groups -> 36602 in 119 (the gate in ratchet mode would FAIL on the six raised groups until the owner accepts them with `--refresh --allow-increase`; no group added or removed).
+
+### Floors and baselines (NOT edited: no slack)
+
+`ci/baselines/test-floor.txt` must become plain 2324 and db 1615 when this branch is integrated (2321 / 1606 on main `57785f71`); `ci/baselines/clippy-backend.txt` would lock in 137 in 19
+(`scripts/ci/clippy-gate.sh --refresh backend`); `ci/arch/baseline.txt` needs the accepted raises above (`--refresh --allow-increase`). All three are the integrator's, in the merge.
+
+### Planted failures (5, each one exact-text change of `alert_eval.rs`, one build, the named tests; the file restored from a copy after each)
+
+| # | planted failure | result |
+|---|---|---|
+| 1 | a failed event insert is ignored (the transaction is committed after it, rule and group incident) | RED: `a_failed_first_event_leaves_no_incident_no_cooldown_and_no_message`, `a_group_incident_and_its_event_are_all_or_nothing` (the incident is announced although it was rolled back) |
+| 2 | the connection is kept across the publishes of `fire_incident` (`drop(conn)` replaced by a binding that lives to the end of the function) | RED: the starvation test (`an_evaluator_parked_in_a_nats_publish_...`) and the plain pin `a_connection_is_given_back_before_every_publish_of_the_evaluator` |
+| 3 | the cooldown lock is a session lock again (`pg_try_advisory_lock`) | RED: `tl110::the_cooldown_lock_is_released_after_an_opened_and_after_a_held_back_incident` (the lock stays on the pooled connection) and the plain pin `the_evaluator_takes_pools_and_uses_no_session_lock` |
+| 4 | a failed `AutoResolved` event is ignored in `resolve_stale_incidents` | RED: `the_closing_of_an_incident_and_its_event_are_all_or_nothing` (`incident.resolved` published for an incident that stayed open) |
+| 5 | the business connection is taken before the metrics pool is waited for in `copy_metric_snapshots` | RED: `a_step_that_waits_for_the_metrics_pool_holds_no_business_connection` and the plain pin `a_connection_is_given_back_before_every_publish_of_the_evaluator` |
+
+### Not done / for the integrator
+
+* Other handlers that hold a business connection while they take a metrics one (the server metrics routes around `load_metrics_range`, and the admin dashboards that read `state.metrics_db`) belong to
+  D2/D3 and were NOT touched; only the incident metrics handler (alerts domain) was.
+* The evaluator still publishes without a bound (`nats.publish(..).await`; only `announce_rules_changed` has the 2 s cap): a blocked publish parks that message's evaluation, now without holding a
+  connection. A bound would be a behaviour change and is not part of this slice.
+* The pool sizes of the `alert-evaluator` mode (2 business, 2 metrics) are enough for the new shape: one connection per step, never two at once.
+
+### Leftovers
+
+Containers `r8d33tab-work` and `r8d33tab-pg` stopped and removed by name; `cargo clean` of `/target/r8d33tab`; the log files `/target/r8d33tab-*.log` and `/target/r8d33tab-orig.rs`; scratchpad folder `r8d33tab`
+(scripts, listed in the hand-back).
+
+
+## VEZHA-33 T-ALERT QA
+
+Independent QA of slice T-ALERT (branch `run8-d33talert`, tip `58be71ee`, three commits on main `57785f71`). Branch `run8-d33talert-qa`, cut from `58be71ee`; production code is untouched (report only), the QA adds
+tests (`alert_eval/tests/qa_t_alert.rs`, `qa_diff_transcript.rs`) and this section. Built and run in `vezha165-live:1` (Rust 1.100.0), the tree copied in by `git archive | tar` (no bind mount),
+`CARGO_HOME=/cargo-home`, targets `/target/r8d33tabq*`, two own Postgres containers (`start-postgres.sh`, `max_connections=100`, network `vezha165-net`), `PROTOC_INCLUDE` = the vendored include.
+No tracker ticket was created.
+
+**Verdict: PASS WITH NOTES.** No defect in the transaction, lock or connection code was found: the rule semantics, incident lifecycle, message texts, event order and NATS payloads are byte-identical
+to `57785f71` on a scenario set; the cooldown holds under 8 concurrent evaluators; every cancellation point of a firing and of a closing leaves the pool and the database clean; the planted
+defects are all caught. The notes are below (nothing of them blocks the integration); the one open question is unexplained (finding 4).
+
+### Gates on the tip `58be71ee` (`FLOOR_SLACK=0`, nothing applied from the floor file)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `clippy-gate.sh backend` (`BASELINE_NO_SLACK=0`) | **137 in 19 (lint, file) groups**, baseline 139 in 20: confirmed; only improvement (`collapsible_if` `alert_eval.rs` 2 -> 0) |
+| `backend-tests.sh plain` | **2324 passed**, 0 failed, 1615 ignored (322 s). The gate itself FAILS at `FLOOR_SLACK=0` ("floor lags": the floor file says 2321): the integrator sets `plain 2324` |
+| `backend-tests.sh db` (`FLOOR_SLACK=9` only because the floor file lags by the 9 new tests) | **1615 passed**, 0 failed, 22 min 45 s, "snapshots unchanged" |
+| `arch-gate.sh` (report mode) | 36602 in 119 groups against 36417 in 119: the dev's table is exact (db-handle-outside-adapter `alert_eval.rs` 4 -> 27 and `main.rs` 158 -> 159, file-size +153 / +8, forbidden-crate-use +1, layer-edge +1; raw-sql-call and -literal -1 each) |
+
+The QA adds 15 DB tests (14 in `qa_t_alert.rs`, 1 transcript), no plain test: the db floor of the integrated tree is therefore 1615 + 15 = **1630** (plain unchanged, 2324). The QA tests were run
+as groups (`alert_eval::tests::qa_t_alert` + `qa_diff_transcript`, `--test-threads 8`, 25 to 29 s, 3 runs green; the three added last, 2 s) and not inside a whole-tier run; each test creates its
+own databases and the 8-way race uses pools of ONE place per replica (16 connections), inside the tier's connection budget (peak ~60 of 100).
+
+### (2) Behaviour against `57785f71`: the same scenario set on both trees
+
+`qa_diff_transcript.rs` uses only `world()`, `evaluate` (one adapter line: the pools of the branch, the clients before) and the world helpers, so the SAME file ran on `57785f71` and on the tip
+(the base tree got the file and the one-line adapter change; no other edit). The scenario: five channels of the owner (a verified e-mail, an unverified e-mail, a verified Telegram, an e-mail whose
+config is not JSON, a Telegram chat id of the wrong type = the "channel that fails"), a standalone rule with two levels, a rule under the 60 s floor, an AND-group of two rules, ~35 messages:
+quiet, window fill, breach, critical inside the cooldown, group fire, recovery inside the cooldown, an orphan incident (rule gone) aged 1000 s, resolve of everything, a new breach after the resolve.
+After each step the transcript dumps the incident rows, the events (sorted) and EVERY NATS message in the order it was published (the existing golden of `qa133_lifecycle` sorts its lines, so it
+does not pin the order), ids numbered by first appearance. **The two transcripts are identical** (`diff`: no output; 85 lines, 52 messages: 7 `incident.started`, 5 `incident.resolved`, 40 notification requests
+in the same order, the failing channels included). The 129 + 120 existing tests pass with only their call sites edited: `git diff 57785f71..58be71ee` of `alert_eval/tests*` has no changed assertion,
+no changed expected text, and `qa133_lifecycle.golden.txt` is untouched.
+
+The declared change, confirmed by `t_alert` and by `qa_a_persistent_event_failure_...` (40 messages with the `incident_events` insert failing: 0 incidents, 0 announcements, 0 requests, no lock, no
+session, the place back; with the failure removed the next message opens it once) and `qa_an_incident_that_cannot_be_closed_...` (the closing of one of two incidents fails for 5 messages: it stays
+open, the other is closed, once, and the stuck one is closed when the failure is gone). Consequences judged:
+
+* a first event that cannot be written: NO duplicate firing (nothing was stored, so the retry is the first firing), the cooldown is not started, nothing is announced; the cost is one rolled-back
+  transaction and one `[0x00050002]` error line PER MESSAGE of the server for as long as the failure lasts (before: one stored incident without an event, silence). No notification storm: the
+  notifications are published only after a commit.
+* a closing event that cannot be written: the incident stays open and is retried by every message of the server (one `warn` per message per stuck incident, was silent). It is never auto-resolved
+  while the failure lasts (stuck open), but it was equally unannounced before; the other incidents of the message are unaffected (`continue`). The only way both failures last is a database-side
+  fault on `incident_events` (a trigger, a full disk, a constraint), which fails every other write of the product too.
+* the cooldown semantics are unchanged (the incident that holds it is the stored one); see finding 2 for the one timing shift.
+
+### (3) The cooldown under concurrency, and the keys
+
+* `qa_eight_evaluators_open_one_incident_per_round_for_a_rule` / `_for_a_group`: 8 evaluators (8 business + 8 metrics pools of one place, a barrier, `multi_thread`), 12 rounds each: **exactly one
+  incident, one event, one `incident.started` and one set of notification requests per round** (96 evaluator races, rule and group). `qa_the_cooldown_keys_of_a_rule_and_a_group_...`: a rule and a group
+  of one server, 4 pools each, race in parallel: 2 incidents. The dev's 30-round two-pool `qa110` and `tl110` stay green.
+* `qa_the_check_under_the_lock_decides_when_another_replica_committed_first`: the order of a lost race is FORCED, not timed: a session holds the key's lock, the evaluator passes its first cooldown
+  check and waits in its transaction (seen in `pg_stat_activity`), another replica's incident is committed, the lock is let go: nothing is opened or announced and the connection goes back to the pool
+  clean (the same backend serves the next caller: a rollback, not a close).
+* Lock key space (every advisory lock of the tree, `grep hashtextextended|pg_advisory|pg_try_advisory`): the evaluator `vezha:alert-cooldown:<cluster>:<server>:rule|group:...` (xact, try, 20 ms / 5 s),
+  D1 `vezha:notification-channels:<user>` (xact), S1/D3 `vezha:license-server:<server>` and `vezha:license:<licence>` (xact), all `hashtextextended(text, 0)` (64 bit) with distinct prefixes: a
+  collision is a 2^-64 event. The 32-bit `hashtext` locks (`metrics_retention`, `metrics_rollup`, session; `metrics_partition`, xact) live in the metrics database and share no database with the
+  business keys that matter; a 64-bit key equal to a sign-extended 32-bit one is a 2^-32 per pair and would only delay (never block: the evaluator loop gives up after 5 s). The test harness lock and
+  the test-only keys (72330) are test code. No collision with the S1 licence locks or the D1/D2 row locks.
+* The 5 s try loop at its end (`qa_a_lock_not_had_in_five_seconds_still_opens_the_incident`): a holder that never lets go makes the evaluator wait the whole 5 s (`elapsed >= 5 s`), then it opens the
+  incident WITHOUT the lock (a duplicate is then possible, a miss never) and says nothing: there is no log line at the timeout (finding 1). The commit message and the lock's doc say "skipped": it is the
+  LOCK that is skipped, not the firing. The wait holds one business connection of the evaluator's pool (2 places; the loop is sequential, so nothing else wants one).
+
+### (4) Connection discipline and cancel safety
+
+* Cancel at every poll (`qa_a_firing_cancelled_after_any_number_of_polls_leaves_nothing_behind`, `qa_a_closing_cancelled_after_any_number_of_polls_is_all_or_nothing`): the whole future of `fire_incident`
+  (and `resolve_stale_incidents`) is polled `k` times with the real waker (between polls a `yield_now` or a 1 ms sleep, so the I/O driver runs) and DROPPED, for every `k` from 0 to completion (first
+  60 `k`, then every 13th in the yield mode, to 6000/20000; then 0..200 in the sleep mode), pools of ONE place each, the real database. After every drop: `in_use == 0` on both pools at once; no other
+  session busy or idle in a transaction and no advisory lock within 5 s; the next `get()` hands out a connection with NO transaction open (probed with `SAVEPOINT`, refused outside a transaction
+  block); an incident never without its event (`incidents == events`), a closing never without its event; never more announced than stored; the retry always ends with exactly one incident. The pool
+  of one place also shows that the closing of the connection is real (the next caller is served at once). Measured (4 runs of the firing sweep): 138 to 189 cancelled runs per run, 45 to 94 of them
+  had already committed, **22 to 60 of those lost their `incident.started` and the notifications** (the cancel fell between the commit and the publish): the same window a process kill has, same as
+  before the slice (it too published after the insert). No leaked lock, session or place in any run but the one of finding 4.
+* Saturated pools (`qa_the_evaluator_against_saturated_pools_ends_at_the_bound_and_recovers`): both pools of one place held by somebody else, 400 ms acquire bound: 4 messages through `evaluate`
+  end at the bound (no hang, nothing stored), and after the holders let go the same pools serve the next 4 and open the incident; `in_use` back to 0.
+* A blocked NATS publish: `run` takes the messages one by one and awaits `evaluate` inline, so a publish that blocks parks the WHOLE consumer loop (no task per message, no unbounded growth of tasks);
+  the backlog then builds in the subscription's buffer of the client (and is dropped by it when full: unchanged by the slice). What the slice changed is that the parked loop holds no connection (the
+  dev's starvation test, run here too). A bound on the publish (the `announce_rules_changed` 2 s cap is the pattern) would be a behaviour decision; recommended, not part of this slice (finding 5).
+* The business and the metrics connection are never held together in `run` and `copy_metric_snapshots` (plain pins plus the one-place tests above); the same holds for every step of the evaluator.
+
+### (5) Notifications strictly after the commit
+
+`commit < drop(conn) < publish` in both fire functions (plain pin, mutant M7 below for the notification lookup) and the behaviour tests: nothing is announced for an incident that was rolled back (planted
+failure), nothing for an unclosed incident. Process kill or cancel between the commit and the publish: the incident is stored and unannounced, and the cooldown keeps the next messages from opening
+another: a LOST notification, never a duplicate, as before (measured in the sweep above). A rule with 100 verified channels (`qa_a_rule_with_a_hundred_channels_...`): `incident.started` first, then exactly
+100 requests, each address once, a pool of one place holds nothing afterwards.
+
+### (6) The one `main.rs` edit and the remaining N2 holders
+
+`get_incident_metric_snapshots`: `drop(_pool_guard)` before the metrics pool, the fallback takes `pool.get().await?` again only when the metrics read returned nothing. On the DB path the behaviour is
+identical (the alerts suite, including `get_incident_metrics_without_metadata_uses_the_stored_snapshots`, is green and its snapshots are unchanged); the only new failure mode is that the fallback can answer
+503 when the pool is exhausted at that instant (it used to keep its connection). Handlers that STILL hold a business connection while they take a metrics one (all outside this slice; `git diff` of
+`main.rs` is the one hunk): the admin dashboard (`build_admin_dashboard_snapshot_db`, caller's `_pool_guard` held while `met_pool.get()` counts the online servers, ~11856/11871), the two Prometheus
+routes (`_biz_guard` then `_met_guard`, held together by design, ~13205 and ~13340), `metrics-range` (`_biz_guard` kept through `met_pool.get()`, ~15400/15410) and `historical-metrics` (~15445/15455).
+The metrics stream (`~15700`) releases its business guard before taking the metrics connection (S1). These belong to D2/D3 and were not touched: confirmed.
+
+### (7) Mutation: 12 planted defects in the new transaction / lock code
+
+Each: one exact-text change of `alert_eval.rs` in a copy, one build, the QA group + `t_alert` + `tl110` + `qa110` + `dev111` (`--include-ignored`, 45 to 49 tests; the unmutated copy: 45 passed), the file
+restored from the pristine copy after each (script outside the repository).
+
+| # | planted defect (`alert_eval.rs`) | killed by (a named test went red) |
+|---|---|---|
+| M1 | the cooldown lock is a session lock again (`pg_try_advisory_lock`) | 8 or more (the run was cut short once these were red): `t_alert::the_evaluator_takes_pools_and_uses_no_session_lock`, `tl110::the_cooldown_lock_is_released_after_an_opened_and_after_a_held_back_incident`, `qa_eight_..._for_a_rule` and `_for_a_group`, `qa_the_check_...`, `qa_a_persistent_event_failure_...`, `qa_an_incident_that_cannot_be_closed_...`, `qa_the_evaluator_against_saturated_pools_...` (a lock left on the pooled connection starves the next firing) |
+| M2 | the recheck under the lock of `fire_incident` is dropped (`if false && in_cooldown(..)`) | `qa110::rules_firing_at_the_same_moment_on_two_connections_...`, `qa_eight_evaluators_..._for_a_rule`, `qa_the_cooldown_keys_...`, `qa_the_check_under_the_lock_decides_...` |
+| M3 | the lock is not taken at all (`let _locked = true`) | 7 tests: `qa110::rules_firing_at_the_same_moment_...`, `tl110::a_lock_held_by_another_connection_delays_...`, `t_alert::a_firing_cancelled_while_it_waits_for_the_lock_...`, `t_alert::a_firing_cancelled_while_it_holds_the_cooldown_lock_...`, `qa_eight_..._for_a_rule`, `qa_the_cooldown_keys_...`, `qa_the_check_...` |
+| M4 | the group incident rolls back instead of committing | 13 tests (`dev111::*` group lifecycle, `t_alert::a_group_incident_and_its_event_are_all_or_nothing`, `qa_eight_..._for_a_group`, the source pin) |
+| M5 | the group's first-event failure is ignored (commit goes on) | `t_alert::a_group_incident_and_its_event_are_all_or_nothing` (the only one; the QA adds no second witness) |
+| M6 | the closing of an incident rolls back instead of committing | 9 tests (`dev111*` closings, `qa110::one_incident_with_unreadable_metadata_...`, `t_alert::the_closing_of_an_incident_and_its_event_are_all_or_nothing`, `qa_an_incident_that_cannot_be_closed_...`, the source pin) |
+| M7 | the business connection of the notification lookup is held across its publishes (`drop(conn)` removed) | first round: the plain source pin ONLY (`a_connection_is_given_back_before_every_publish_of_the_evaluator`): a gap; closed by the QA test `qa_the_notification_step_parked_in_a_publish_holds_no_connection` (second round: red) |
+| M8 | a lost race does not roll back (`tx.rollback()` removed on the in-cooldown path: the connection is closed, not recycled) | `qa_the_check_under_the_lock_decides_...` ONLY (new in the QA: nothing of the dev's tests saw the churn) |
+| M9 | the lock wait is 0 s instead of 5 s | `qa110::rules_firing_at_the_same_moment_...`, `qa_eight_..._for_a_group`, `qa_eight_..._for_a_rule`, `qa_the_check_...`, `t_alert::a_firing_cancelled_while_it_waits_...`, `tl110::a_lock_held_by_another_connection_delays_the_incident_by_five_seconds_...` |
+| M10 | `copy_metric_snapshots` keeps the metrics connection while it waits for the business one (`drop(metrics_conn)` removed) | first round: the plain source pin ONLY: a gap; closed by `qa_a_copy_that_waits_for_the_business_pool_holds_no_metrics_connection` (red) |
+| M11 | `group_condition_is_clear` answers "clear" when it has no connection | first round: SURVIVED (46 passed); killed by the QA test `qa_a_group_incident_whose_rules_cannot_be_read_stays_open` |
+| M12 | `run` keeps the business connection while it asks for the metrics one (`drop(business_db)` removed) | the plain source pin ONLY (`a_connection_is_given_back_before_every_publish_of_the_evaluator`); a behavioural witness would run the whole `alert_pipeline` against pools of one place (`qa110_real_run` is the nearest test); not added in the time |
+
+Survivors after the QA tests: none (M11, M7, M10 were survivors or pin-only before them). M12 is killed only by a source pin; M5 has one witness.
+
+### (8) Architecture delta: acceptable
+
+Accept the raise, with a condition. `db-handle-outside-adapter` +23 in `alert_eval.rs` is mostly a counting artefact: the evaluator already did all its SQL itself and reached the database through the
+alias `PgClient` (the baseline counts 4); the slice names `PgPool` / `PgConn` in the step signatures, which the rule sees. It adds no new kind of coupling and no new SQL (raw-sql call and literal counts
+fell by one each), and "the pool in the signature" is the shape a later port needs (one connection per step, nothing held across a publish). `file-size` +153 on a 2367-line file is the transaction
+blocks and their comments (the tests are in their own files); acceptable once, but `alert_eval.rs` is the next file to split (the two fire functions and the closing are the natural seams) and a further
+raise should not be accepted. `forbidden-crate-use` +1 (`tokio_postgres::GenericClient`) and `layer-edge` +1 (`crate::PgConn`) are the same two types. Condition: the integrator refreshes with
+`--refresh --allow-increase` and the note names the persistence-port story as the place the 23 go away.
+
+### Findings (severity-ranked; none HIGH or MEDIUM)
+
+1. LOW, behaviour pinned, doc wording: when the 5 s lock wait ends the evaluator opens the incident without the lock and logs nothing. Repro: `qa_a_lock_not_had_in_five_seconds_still_opens_the_incident`.
+   A `warn` at the timeout (rule key, waited time) would make the "duplicate is possible" window visible; the text "skipped" in the commit message and doc is about the lock.
+2. LOW, timing shift: the cooldown check and the insert now run inside a transaction, where `NOW()` is the START of the transaction. The incident's `started_at` (the instant its cooldown is counted
+   from) is the time of the `BEGIN`, i.e. the whole lock wait (up to 5 s, normally milliseconds) EARLIER than the commit; before it was the insert statement's time. Repro: the same test
+   (`started_at` 4 s older than `clock_timestamp()`). Against the 60 s minimum window this is at most ~8 %, and only under lock contention; it shortens the cooldown, it never lengthens it.
+3. LOW, declared change: a persistent failure to write an event costs an error/warn line and a rolled-back transaction per message (no state, no notification storm); a stuck-open incident is not
+   auto-resolved while it lasts. Repro: `qa_a_persistent_event_failure_...`, `qa_an_incident_that_cannot_be_closed_...`.
+4. LOW, UNEXPLAINED: once, in the first run of the firing sweep (cancel after 2093 polls in the yield mode, the host loaded by a full db tier and a clippy build at the same time), "a session is left busy
+   or an advisory lock is held" was still true 5 s after the drop. It was NOT reproduced in the 8 later runs of the same sweep (138 to 189 cancelled runs each; all with the diagnostics that name the session and
+   its wait), so a slow server-side rollback on a starved host is the likely cause, but a leak at one specific poll is not excluded. The test now prints what the busy session is doing (`diagnose`);
+   a red run of `qa_a_firing_cancelled_after_any_number_of_polls_...` in CI is worth reading before it is retried.
+5. INFO, carried over: the publish has no bound and the consumer loop is sequential (section 4); a lost notification between commit and publish (section 5): an outbox would close it; out of scope.
+6. INFO, carried over: the four handlers of section 6 that hold both pools.
+7. INFO, for the integrator: `ci/baselines/test-floor.txt` plain 2324, db 1615 (1630 with the 15 QA tests); `clippy-backend.txt` 137 in 19 (`--refresh`); `ci/arch/baseline.txt` the six raised groups.
+
+### Leftovers
+
+Containers `r8d33tabq-work`, `r8d33tabq-pg`, `r8d33tabq-pg2` stopped and removed by name; `/target/r8d33tabq*` (all six subdirectories and the logs) cleaned; scratchpad folder `r8d33tabq` removed file by file.
+
+
+## VEZHA-33 T-ALERT TL review
+
+Tech-lead review of slice T-ALERT: branch `run8-d33talert-tl`, cut from `b6eb76a1` (dev `58be71ee` + the independent QA tests), base main `57785f71` (main is now `881319b8`, test-only fixes
+on top; nothing here depends on them). Reviewed from the code (`git diff 57785f71..b6eb76a1`: `alert_eval.rs`, its tests, the one `main.rs` hunk), not from the dev or QA text; every claim below was
+re-run or re-read. Built and run in `vezha165-live:1` (Rust 1.100.0), the tree copied in with `git archive | tar`, `CARGO_HOME=/cargo-home`, targets `/target/r8d33talt*`, Postgres `pg.lite`
+`max_connections=100` (`r8d33talt-pg`, `r8d33talt-pg2`, network `vezha165-net`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `PROTOC_INCLUDE` = the vendored include. Production code is NOT changed
+(the one patch proposed below was applied to a container copy only, to prove it builds and keeps the pins green). One test file is added (`alert_eval/tests/tl_t_alert.rs`, 1 db test). No tracker ticket.
+
+**Verdict: APPROVE WITH NOTES.** No defect in the transaction, lock or connection code. Nothing blocks the merge. One three-line production patch is recommended before it (F1, a log line; the
+integrator may also take it as a follow-up), the rest is documented residual. Ranked findings first, then the decision per QA finding, then the evidence.
+
+### Findings (ranked)
+
+1. **LOW, recommended before merge (3 lines): the timeout of the cooldown lock is silent** (QA F1, confirmed by reading `lock_cooldown`). After 5 s the loop returns `false`; `fire_incident` and
+   `fire_group_incident` bind it as `_locked` and go on: the cooldown guarantee is then exactly as weak as before the slice (a duplicate is possible), but nobody can see that it happened. Is the
+   guarantee broken for two replicas? Only for a holder that keeps the lock more than 5 s (a stalled connection, a session lock taken the other way): the `alert_window` design allows ONE evaluator
+   (VEZHA-21: the windows live in the process; a presence beat logs a second one), so a second replica is already an unsupported topology, and the race the lock closes (qa110, 8 evaluators x 12
+   rounds, forced order) is closed. The patch below makes the window visible (it also names the error branch, which was folded into the same `_ => false`). Proven on a container copy: fmt clean,
+   builds, `qa_a_lock_not_had_in_five_seconds_still_opens_the_incident`, `tl110`, `qa110` (10 db tests) and the plain pins (`t_alert`, `dev111_parts`, `qa113`: 10 tests) green.
+
+   ```rust
+   // alert_eval.rs, lock_cooldown: replace the last arm `_ => return false,` by
+               Ok(_) => {
+                   warn!(
+                       lock = name,
+                       waited_secs = COOLDOWN_LOCK_WAIT.as_secs(),
+                       "alert_eval: cooldown lock not obtained in time, opening without it (a duplicate incident is possible)"
+                   );
+                   return false;
+               }
+               Err(e) => {
+                   warn!(%e, lock = name, "alert_eval: cooldown lock query failed, going on without it");
+                   return false;
+               }
+   ```
+   (The lock name holds ids only; no address or secret.) Also correct the doc of `lock_cooldown` and the commit text: the LOCK is skipped after 5 s, not the firing.
+2. **LOW, test-only: the settle budget of the cancel sweeps is a fixed 5 s** (QA F4). See the decision below; `settled()` in `qa_t_alert.rs` loops `0..250` x 20 ms: change to `0..750` (15 s). Not a code race.
+3. **LOW, test timing: `a_step_that_waits_for_the_metrics_pool_holds_no_business_connection`** (`t_alert.rs`) sleeps 500 ms and then asserts `waiters == 1` while the acquire bound is 1500 ms: a
+   runner that stalls the test thread for more than 1 s between the spawn and the assertion sees `waiters == 0` (the waiter timed out: a legitimate outcome that the test does not accept). It
+   held in 6 runs including 3 under a 20-CPU burner. Replace the sleep by `wait_for(.. waiters == 1)` and give the pool a 5 s bound. Same file, `fill_until_a_publish_blocks`: a 400 ms cap per
+   publish decides "blocked": a starved runner can stop the fill early, the publish then completes and `first.is_finished()` is true at the assert (not seen in 6 runs; fix: a second probe publish).
+   The other sleeps (`t_alert.rs` 700 ms before `!task.is_finished()` against a 5 s try loop; `qa` 700 ms and 20 ms polls) have a 4 s margin or are `wait_for` polls: fine.
+4. **INFO, integrator**: the floor file lags (`ci/baselines/test-floor.txt` says plain 2321 / db 1606: with `FLOOR_SLACK=0` both tiers FAIL "floor lags"; set plain 2324, db 1630, or 1631 with
+   the test added here), `clippy-backend.txt` must be refreshed to 137 in 19 (the gate FAILS "better than the baseline" otherwise), `ci/arch/baseline.txt` takes the six raised groups
+   (`--refresh --allow-increase`).
+5. **INFO, not new, not touched**: `UPDATE incidents SET ended_at = NOW() WHERE id = $1` in the closing has no `AND ended_at IS NULL`: two evaluators closing the same incident would write two
+   `AutoResolved` events (unsupported topology, identical before the slice). `copy_metric_snapshots` inserts the samples one autocommit statement at a time (partial copy possible, as before).
+   The fallback re-acquire in `get_incident_metric_snapshots` can answer 503 when the pool is exhausted at that instant (it kept its connection before): accepted, the pool bound is the contract.
+
+### Decision per QA finding
+
+| QA finding | decision |
+|---|---|
+| **F1** silent lock timeout | **Fix now** (the patch above; log only, no behaviour change). Not blocking if the integrator prefers a follow-up. |
+| **F2** `NOW()` is the BEGIN time | **Documented residual.** `started_at` is the instant the cooldown is counted from (`in_cooldown`: `started_at > NOW() - window`, and the auto-resolve age), so it is up to the lock wait EARLIER than the commit: the cooldown ends that much earlier relative to the commit and the auto-resolve may close that much earlier. With one evaluator nobody holds the lock, so the wait is the two round trips (ms); the 5 s bound is reached only with a stalled holder (then F1 logs it); against a window of at least 60 s it is at most 8 %. Exact recommendation if the owner wants the old instant: change ONLY the `NOW()` in the VALUES of the two incident INSERTs (`fire_incident`, `fire_group_incident`) to `clock_timestamp()`, leave `in_cooldown` and the closing on `NOW()`, and flip the QA pin (`qa_a_lock_not_had_in_five_seconds_...` asserts `started_at < clock_timestamp() - 4 s`; it would assert the opposite). Behavioural change: none observable except under a lock wait; the column is `timestamptz` either way. Not worth a pin flip in this slice. |
+| **F3** a stuck-open incident never auto-resolves while event writes fail | **Documented residual; do NOT close without the event.** The closing and its event are one transaction by the handoff (item 10: an incident is never closed without the event that says so); closing after N failures needs a per-incident counter across messages (state in the evaluator) and breaks that invariant to cover a fault (`incident_events` unwritable: a trigger, a full disk, a constraint) that fails every other write of the product too; nothing in the evaluator can make ONE incident's event fail deterministically (`incident_events` has no length or check constraint, the message is a constant). The cost is one `warn` per stuck incident per message (bounded by the telemetry rate). Backlog (optional): log once per incident per minute. |
+| **F4** one leaked session/lock at poll 2093 | **Not a harness race of the immediate-check kind; documented residual plus a test-only hardening.** `settled()` is already "poll until the server session ends" (20 ms cadence, 5 s), not an immediate check. I read the pool for a real leak at an unusual cancel point and found none: `Client::transaction()` of tokio-postgres 0.7.18 (the locked version; `RollbackIfNotDone` in `transaction_builder.rs`) queues its own ROLLBACK when it is dropped after `BEGIN` was sent (so a drop between BEGIN and the `Tx` leaves no open transaction), a drop during `SET LOCAL` drops the driver's `Transaction` (ROLLBACK queued ahead of the next statement), a drop during `COMMIT`/`ROLLBACK` leaves a connection whose transaction ends either way; and the sweep probes `SAVEPOINT` on the next connection at EVERY poll count. Remaining cause: a backend cannot notice a closed socket while it runs a statement (`client_connection_check_interval` = 0), so an abandoned backend finishes its statement first, and on a host that was also compiling clippy and running a whole tier that took more than 5 s once. Evidence now: 3 fresh runs + 3 runs under the 20-CPU burner (work 2 CPU, Postgres 1 CPU), 6 runs of the sweep (counts printed in the three loaded ones: 167, 168 and 128 cancelled runs): no leak. Make `settled` 15 s (finding 2); a red run of that test is read with its `diagnose` text before it is retried. |
+| **F5** publish unbounded, the loop sequential | **Not new, not blocking; follow-up.** Before the slice the parked publish held BOTH connections (a 2-place pool of the mode could be exhausted by one parked message); now it holds none (the starvation test proves it, run here 6 times). The consumer loop awaits `evaluate` inline, so a blocked publish parks every cluster's evaluation, as before. A timeout is not warranted IN this slice: it converts a delay into a silent loss of the announcement of a stored incident and it is a behaviour decision. Recommended follow-up (own item): one helper `publish_bounded` (5 s, `warn`, a counter) used by the six evaluator publishes, modelled on `announce_rules_changed` (2 s); with an outbox the lost-notification window of (c) closes too. |
+| **QA 6** (the other holders of both pools) | Out of slice (D2/D3 handlers); not re-verified here beyond the one `main.rs` hunk, which is correct (`drop(_pool_guard)` before the metrics pool, the fallback re-acquires). |
+
+### (a) The declared behaviour change: judged right
+
+An incident whose first event cannot be written is not stored; one whose `AutoResolved` event cannot be written stays open. This is the handoff's item 10 and its acceptance line ("failing trigger on
+`incident_events` -> no incident row, cooldown not started, next evaluation fires"), and it is what the S1 pattern asks (all-or-nothing, announce after the commit). Checked in the code: the
+first event insert, the incident insert and the commit are one `Tx`; every failing arm rolls back and returns before any publish; a failed `BEGIN` returns. A persistent failure costs one rolled-back
+transaction and one `[0x00050002]` line per message, no state, no storm (notifications only after a commit). Conformance to D1/S1 patterns: `begin()` with the server-side `SET LOCAL` timeouts
+(lock 5 s, statement 15 s, idle-in-tx 30 s: the lock loop never sits idle for more than 20 ms), `xact` advisory lock as the handoff 2.3 prescribes, `commit < drop(conn) < publish` in both fire
+functions, the resolve path, `send_notification_requests` and `copy_metric_snapshots` (read in full), no nested `get` while a connection is held (`step_conn` per step).
+
+### (b) Lock correctness
+
+* **Key.** `hashtextextended(<name>, 0)` over `vezha:alert-cooldown:<cluster>:<server>:rule:<rule>:<dim_hash>` or `...:group:<group>`: distinct literal prefix, `dim_hash` is hex or `default`
+  (no `:`), a rule and a group key cannot be equal text. The key space is `bigint`, shared with the other `hashtextextended(...,0)` users (`vezha:notification-channels:`, `vezha:license-server:`,
+  `vezha:license:`: different prefixes). A 64-bit collision (2^-64 per pair) could only serialise two keys that did not need it; the decision is made by the cooldown query, never by the lock,
+  so a collision cannot produce a wrong answer. The 32-bit `hashtext` locks live in the metrics database.
+* **Try loop.** `pg_try_advisory_xact_lock` every 20 ms for 5 s, one statement per try. Cancel-safe: the sleep is an await in a future that owns a `Tx`; dropping it drops the `Tx` (connection
+  closed, rollback by the server, lock released with the session): `t_alert::a_firing_cancelled_while_it_waits_for_the_lock_of_a_holder_...` and `..._holds_the_cooldown_lock_...` run 6 times here.
+  The lock is a TRANSACTION lock, so a recycled connection can never carry it (the old session lock could be left on a pooled connection by a step cancelled between lock and unlock).
+* **Order against the other writers, no cycle.** The evaluator's transaction takes (1) the advisory lock (a try, never a wait in the lock manager, and nobody else asks for that key), (2) the
+  FOR KEY SHARE that the foreign key `incidents.cluster_id -> clusters` takes on the cluster row at the INSERT (`incidents.server_id` has no foreign key), (3) rows it created itself. It reads
+  `alert_rules` / `alert_rule_groups` WITHOUT locks and takes no licence lock. D1 rule/group writes and group delete lock the cluster row `FOR KEY SHARE` (compatible) and the group row;
+  D3/S1 licence locks (`vezha:license*`) are not touched; cluster delete takes the cluster row exclusively and cascades to incidents. The evaluator waits only for the delete's exclusive row
+  lock (bounded by `lock_timeout` 5 s, then it errors and rolls back); the delete waits only for the evaluator's key share (ends at its commit); neither holds anything the other needs after
+  that. New test `tl_t_alert::tl_a_firing_racing_the_delete_of_its_cluster_never_deadlocks_and_leaves_nothing`: 10 fresh worlds, the `DELETE FROM clusters` started 0 to 24 ms after the firing,
+  pools of one place: both end every time, no deadlock error to either, no incident or event left, no lock or busy session, the places back (2 to 3 of 10 rounds announced the incident: the firing
+  committed first; the rest lost the cluster row to the delete). Group delete and rule update have no row in common with the evaluator's writes.
+
+### (c) Transaction boundaries and the lost announcement
+
+Notifications are strictly after the commit (read; plus the plain pin and the behaviour tests). The cancel sweeps lose the announcement of an incident that had committed in 6 of 24 to 20 of 48
+committed-then-cancelled runs here (QA: 22 to 60 of 138 to 189 cancelled runs): that is the window between the commit and the first publish, a LOST notification never a duplicate (the cooldown
+holds the next messages back), the same window the old code had between its insert and its publish. A normal tick never cancels: `run` awaits `evaluate` inline with no `timeout` around it
+(`grep timeout alert_eval.rs`: only `announce_rules_changed`), the task is spawned once (`main.rs` `tokio::spawn(alert_eval::run(..))`) and never aborted; the only cancels are a runtime
+shutdown (process stop) and a panic, i.e. the same window as a process kill. Acceptable. The sweep's cancel at "every poll" is a synthetic stress, not a path of the service. Closing the window
+needs an outbox (not this slice).
+
+### (d) Test runs (all on the unmodified tip `b6eb76a1`, plus the one TL test where stated)
+
+* `t_alert` (9), `qa_t_alert` (14), `qa_diff_transcript` (1): 3 runs on a fresh Postgres (`r8d33talt-pg2`, while the whole db tier ran on the other one: the load of a full tier), all green; then 3 runs
+  under load (burner container `--cpus 20` at about 1970 % CPU, work `--cpus 2`, Postgres `--cpus 1`): all green; the cancel sweeps 128 to 168 cancelled runs, 24 to 48 committed, 6 to 20 lost
+  their announcement; `saturated pools: 4 messages in 2.41 s` (the 400 ms bound, as designed). `tl_t_alert` (1): 6 runs green.
+* Fixed-sleep review: see finding 3 (one real timing assumption in `t_alert`, one in the fill helper; the others have wide margins or are polls). Every other legitimate outcome is accepted: the
+  race tests accept both orders (`qa_the_check_under_the_lock...` forces the order), the sweeps accept every cancel point.
+
+### Gates (tip `b6eb76a1`, `FLOOR_SLACK=24` only because the floor file lags; nothing else relaxed)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | **137 in 19** groups, baseline 139 in 20: nothing new; `collapsible_if` `alert_eval.rs` 2 -> 0; the gate itself FAILS "better than the baseline" until `--refresh` (integrator) |
+| `backend-tests.sh plain` | **2324 passed**, 0 failed, 1630 ignored, 252 s (floor file 2321) |
+| `backend-tests.sh db` | **1630 passed**, 0 failed, 1398 s, "snapshots unchanged" (floor file 1606); 1631 with the TL test |
+| `arch-gate.sh` (report) | 36602 in 119 groups against 36417 in 119; the six raised groups of the dev table, exact: `db-handle-outside-adapter` `alert_eval.rs` 4 -> 27 and `main.rs` 158 -> 159, `file-size` `alert_eval.rs` 2367 -> 2520 and `main.rs` 24714 -> 24722, `forbidden-crate-use` +1, `layer-edge` +1; `raw-sql-call` / `raw-sql-literal` -1 each |
+
+### (e) Hygiene
+
+`git log --format=%B 57785f71..b6eb76a1`: no `Co-Authored-By`, no attribution line (0 matches for co-authored / claude / generated / anthropic); all 10 commits authored and committed by Pavlo
+Ratushnyi <p.ratushnyi@umber.tech>; `git diff --name-only` outside `alert_eval*`, `main.rs`, `TESTING.md`: empty (nothing in `stack/`, `agent/`, `frontend/`, `proto/`, `ci/`); no `.snap` file touched.
+
+### (f) Architecture delta: acceptable, with a note for the backlog
+
+Accept the raise (`--refresh --allow-increase`, integrator). `db-handle-outside-adapter` +23 is the pool and connection TYPES now named in the step signatures (the evaluator reached the database
+through the `PgClient` alias before, which the rule did not count): no new SQL (raw-sql call and literal each -1), no new coupling, and it is the shape a persistence port needs; the note must
+name the persistence-port story as the place the 23 go away. **Backlog:** `alert_eval.rs` is 2520 lines; the two fire functions, the closing and the notification step (`send_notification_requests`,
+`NotifyTo`, the channel selection) are the natural seams for the next split; a further raise of `file-size` for this file should not be accepted. Also for the backlog: `publish_bounded` (F5), the
+`ended_at IS NULL` guard of the closing (finding 5), and a `wait_for` for the two timing assumptions of finding 3.
+
+### Leftovers
+
+Containers `r8d33talt-work`, `r8d33talt-pg`, `r8d33talt-pg2` stopped and removed by name (`r8d33talt-burn` already removed); `cargo clean` of `/target/r8d33talt`, `/target/r8d33talt2`,
+`/target/r8d33talt-clip`, `/target/r8d33talt-arch`; the log files `/target/r8d33talt-*.log` and the source copies `/w`, `/w2` live in the removed container; scratchpad folder `r8d33talt` (scripts).

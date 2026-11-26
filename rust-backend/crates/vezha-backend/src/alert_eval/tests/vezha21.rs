@@ -509,8 +509,8 @@ async fn evaluate_gives_windows_only_to_the_metrics_the_rules_of_its_cluster_nam
     };
     for seq in 1..=4 {
         evaluate(
-            &w.biz,
-            &w.met,
+            &w.biz_pool,
+            &w.met_pool,
             &windows,
             &w.client,
             &tel(seq),
@@ -523,7 +523,7 @@ async fn evaluate_gives_windows_only_to_the_metrics_the_rules_of_its_cluster_nam
     assert_eq!(windows.cluster_stats(cluster), (1, 0));
     // with no rule at all, no window
     let windows = ClusterWindows::new();
-    evaluate(&w.biz, &w.met, &windows, &w.client, &tel(5), &[])
+    evaluate(&w.biz_pool, &w.met_pool, &windows, &w.client, &tel(5), &[])
         .await
         .unwrap();
     assert_eq!(windows.stats().series, 0);

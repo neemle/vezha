@@ -11,9 +11,16 @@ use super::*;
 async fn send(w: &World, windows: &ClusterWindows, rules: &[AlertRule], seq: &mut u64, value: f64) {
     *seq += 1;
     let telemetry = w.telemetry("server_id", *seq, &[("cpu.total", &[], value)]);
-    evaluate(&w.biz, &w.met, windows, &w.client, &telemetry, rules)
-        .await
-        .unwrap();
+    evaluate(
+        &w.biz_pool,
+        &w.met_pool,
+        windows,
+        &w.client,
+        &telemetry,
+        rules,
+    )
+    .await
+    .unwrap();
 }
 
 /// The rows, events and messages so far, one line each, sorted, ids replaced.

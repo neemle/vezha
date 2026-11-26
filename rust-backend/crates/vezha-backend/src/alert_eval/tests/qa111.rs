@@ -251,8 +251,8 @@ async fn a_group_fired_with_no_breaching_rule_opens_nothing() {
         channels_json: None,
     };
     fire_group_incident(
-        &w.biz,
-        &w.met,
+        &w.biz_pool,
+        &w.met_pool,
         &w.client,
         &group,
         &[],
@@ -285,7 +285,15 @@ async fn a_hostile_server_name_and_a_non_finite_average_are_only_text_and_a_null
     triggers.insert(rules[0].id, trigger(&rules[0], Severity::Crit, f64::NAN));
     triggers.insert(rules[1].id, trigger(&rules[1], Severity::Crit, 99.0));
     let telemetry = w.telemetry("server_id", 1, &[]);
-    evaluate_groups(&w.biz, &w.met, &w.client, &rules, &triggers, &telemetry).await;
+    evaluate_groups(
+        &w.biz_pool,
+        &w.met_pool,
+        &w.client,
+        &rules,
+        &triggers,
+        &telemetry,
+    )
+    .await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
     let requests = w.published("vezha.notification.request").await;
     let body = requests[0].json()["body"].as_str().unwrap().to_string();

@@ -71,8 +71,8 @@ impl<'a> Feed<'a> {
         let mut telemetry = self.w.telemetry(self.server, self.seq, points);
         telemetry.session_id = format!("session-{}", self.session);
         evaluate(
-            &self.w.biz,
-            &self.w.met,
+            &self.w.biz_pool,
+            &self.w.met_pool,
             &self.windows,
             &self.w.client,
             &telemetry,

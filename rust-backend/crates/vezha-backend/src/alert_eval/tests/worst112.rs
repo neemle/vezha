@@ -202,8 +202,8 @@ async fn evaluate_disk(w: &World, points: &[Point]) -> AlertRule {
         let message: &Message = &message;
         let telemetry = w.telemetry("server_id", seq, message);
         evaluate(
-            &w.biz,
-            &w.met,
+            &w.biz_pool,
+            &w.met_pool,
             &windows,
             &w.client,
             &telemetry,
@@ -367,9 +367,16 @@ async fn a_group_reports_the_worst_breach_of_a_rule_with_several_label_sets() {
                 ("cpu.total", &[], 85.0),
             ],
         );
-        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
-            .await
-            .unwrap();
+        evaluate(
+            &w.biz_pool,
+            &w.met_pool,
+            &windows,
+            &w.client,
+            &telemetry,
+            &rules,
+        )
+        .await
+        .unwrap();
     }
     let severity: String = w
         .biz

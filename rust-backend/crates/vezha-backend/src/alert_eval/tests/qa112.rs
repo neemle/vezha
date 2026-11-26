@@ -360,8 +360,8 @@ impl<'a> Driver<'a> {
                 .collect();
             let telemetry = self.w.telemetry("server_id", n as u64, &message);
             evaluate(
-                &self.w.biz,
-                &self.w.met,
+                &self.w.biz_pool,
+                &self.w.met_pool,
                 &self.windows,
                 &self.w.client,
                 &telemetry,
@@ -560,9 +560,16 @@ async fn a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_l
                 .collect();
             message.push(("cpu.total", &[], 85.0));
             let telemetry = w.telemetry("server_id", seq, &message);
-            evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
-                .await
-                .unwrap();
+            evaluate(
+                &w.biz_pool,
+                &w.met_pool,
+                &windows,
+                &w.client,
+                &telemetry,
+                &rules,
+            )
+            .await
+            .unwrap();
         }
         let row = w
             .biz

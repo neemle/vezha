@@ -8865,6 +8865,12 @@ async fn get_incident_metric_snapshots(
         .map(|t| datetime::plus_seconds(t, half_cooldown_seconds))
         .unwrap_or_else(datetime::now);
 
+    // VEZHA-33 (T-ALERT): the business connection is given back BEFORE the metrics pool is asked
+    // for one (a pool of four, shared with the ingest): a handler that held a business connection
+    // while it waited for a metrics one could starve both pools. The fallback below takes a
+    // business connection again, only when it is needed.
+    drop(_pool_guard);
+
     // Try querying metrics_db for the expanded time range
     let server_id_str = incident.server_id.map(|id| id.to_string());
     let mut snapshots: Vec<IncidentMetricSnapshotResponse> = Vec::new();
@@ -8909,6 +8915,8 @@ async fn get_incident_metric_snapshots(
 
     // Fallback to incident_metric_snapshots if metrics_db query returned nothing
     if snapshots.is_empty() {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &_pool_guard;
         let rows = client
             .query(
                 "SELECT metric_key, labels_json, metric_value, \

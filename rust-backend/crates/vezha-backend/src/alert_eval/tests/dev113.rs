@@ -31,8 +31,8 @@ async fn age_all(w: &World, secs: i32) {
 
 async fn fire_rule(w: &World, rule: &AlertRule) {
     fire_incident(
-        &w.biz,
-        &w.met,
+        &w.biz_pool,
+        &w.met_pool,
         &w.client,
         rule,
         w.id("server_id"),
@@ -49,7 +49,7 @@ async fn resolve_clear(w: &World, rule: &AlertRule) {
     let mut verdicts = Verdicts::default();
     verdicts.record(rule.id, "default", false);
     let telemetry = w.telemetry("server_id", 1, &[]);
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
 }
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn an_incident_with_no_rule_closes_after_the_orphan_grace_whatever_the_met
         let verdicts = Verdicts::default();
 
         age_all(&w, 300 - MARGIN_SECS).await;
-        resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
+        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
         assert_eq!(
             w.count("SELECT count(*) FROM incidents WHERE ended_at IS NULL")
                 .await,
@@ -154,7 +154,7 @@ async fn an_incident_with_no_rule_closes_after_the_orphan_grace_whatever_the_met
             "{name}: 280 s old stays open"
         );
         age_all(&w, 300 + MARGIN_SECS).await;
-        resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
+        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
         assert_eq!(
             w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
                 .await,

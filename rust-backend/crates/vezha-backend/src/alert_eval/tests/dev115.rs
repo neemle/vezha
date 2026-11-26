@@ -11,9 +11,16 @@ use super::*;
 /// One message of the standalone `cpu.total` metric with sequence `seq`, session `session-1`.
 async fn send(w: &World, windows: &ClusterWindows, rules: &[AlertRule], seq: u64, value: f64) {
     let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], value)]);
-    evaluate(&w.biz, &w.met, windows, &w.client, &telemetry, rules)
-        .await
-        .unwrap();
+    evaluate(
+        &w.biz_pool,
+        &w.met_pool,
+        windows,
+        &w.client,
+        &telemetry,
+        rules,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
