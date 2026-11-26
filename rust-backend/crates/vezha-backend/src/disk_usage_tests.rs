@@ -47,6 +47,35 @@ fn the_comment_fix_changed_no_sql_of_the_metrics_schema() {
     );
 }
 
+/// VEZHA-14 round 1: the comment above the composite index names VEZHA-31 as the owner of the end
+/// state, and the script holds no `CREATE INDEX CONCURRENTLY` (it runs as one `batch_execute`, where
+/// that statement cannot run). A future edit of the index or of its comment has to notice both.
+#[test]
+fn the_metrics_schema_comment_names_vezha_31_and_no_concurrent_index_is_in_the_script() {
+    let sql = crate::METRICS_SCHEMA_SQL;
+    assert!(
+        !executable_text(sql)
+            .to_uppercase()
+            .contains("INDEX CONCURRENTLY"),
+        "CREATE INDEX CONCURRENTLY cannot run in the one-batch metrics script: use an explicit migrate step or an owner-run runbook (VEZHA-14)"
+    );
+    let comment_line = sql
+        .lines()
+        .find(|line| line.trim_start().starts_with("--") && line.contains("VEZHA-31"));
+    assert!(
+        comment_line.is_some(),
+        "the comment above idx_metric_samples_server_metric_time must name VEZHA-31, which decides the end state of the index (VEZHA-14)"
+    );
+    let index_at = sql
+        .find("CREATE INDEX IF NOT EXISTS idx_metric_samples_server_metric_time")
+        .expect("the composite index stays until the VEZHA-31 cutover");
+    let comment_at = sql.find("VEZHA-31").expect("checked above");
+    assert!(
+        comment_at < index_at,
+        "the VEZHA-31 note belongs above the composite index it is about"
+    );
+}
+
 #[test]
 fn the_fingerprint_sees_a_changed_statement_but_not_a_changed_comment() {
     let real = executable_text(crate::METRICS_SCHEMA_SQL);

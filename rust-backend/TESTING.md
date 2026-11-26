@@ -26081,3 +26081,174 @@ the 120 s lock wait of a held key (T-START F3: the rolling-deploy procedure in `
 
 Containers `r8be5-work`, `r8be5-work2`, `r8be5-pg`, `r8be5-pg2`, `r8be5-burn` stopped and removed by name; `cargo clean` of `/target/r8be5`, `/target/r8be5f`, `/target/r8be5-clippy`, `/target/r8be5-arch`; the `r8be5-*` logs
 of the shared target volume and the scratchpad files named `r8be5_*` removed by explicit name.
+
+## VEZHA-14 index decision and measurement recipe
+
+Branch `run8-v14`, cut from `refactor/backend-hexagonal` 4ee7e7f3. Round 1 of VEZHA-14 (reconsider or narrow the composite index
+`idx_metric_samples_server_metric_time` on `metric_samples`) is the zero-risk default: the comment above the index in `METRICS_SCHEMA_SQL`
+(`main.rs`) is corrected, the index is kept, and the measurement recipe below is written down for the OWNER. Nothing was measured and nothing
+was run against production or against a real TimescaleDB by this round: the recipe is the BA analysis of the ticket (comment `c91a09ba`)
+copied, and the decision is the orchestrator's (comment `0c3e4b5f`).
+
+### Decision
+
+* **No production DDL on the `metric_samples` index in this ticket.** Both earlier records (the architect's option (a), a narrow
+  `(server_id, recorded_at DESC)`, comment `0bc01cf1`; the VEZHA-31 decision D9) were derived from the code alone, the recorded sizing numbers
+  do not reconcile (940 MB per 1-day chunk, 430 rows/s and 100 to 110 B per row, 3 servers: at least one figure is wrong), and the end state
+  is decided by VEZHA-31: after TimescaleDB is dropped the raw table is BRIN-only (D9) and VEZHA-14 closes as the drop of this index. Until the
+  VEZHA-31 production cutover the composite index stays.
+* The conflict between (a) and D9 is resolved in favour of D9. Option (a) stays the interim candidate only if the owner's measurements
+  (R0 to R4) show a problem before the cutover.
+* Round 1 changes comments only: the text above the index now says what it is for (exact for the incident snapshot and the incident detail
+  only), which query shapes use its server prefix only (Prometheus per server and per user, DELETE by server), which cannot use it (the
+  MIN/MAX probe of the range query, the time-only queries), that the end state belongs to VEZHA-31 D9, and that a change needs an explicit
+  migrate step or an owner-run CONCURRENTLY runbook. The old text ("dominant access pattern") was not what the query table shows.
+* **The schema-hash pin needs no re-pin.** `disk_usage_tests::the_comment_fix_changed_no_sql_of_the_metrics_schema` pins the SHA-256 of the
+  EXECUTABLE text of `METRICS_SCHEMA_SQL`: `executable_text` drops everything after `--` on each line and collapses whitespace, so a comment
+  edit leaves the fingerprint (`4aad6d48...`) unchanged and the pin stays as it is. Any edit of a SQL statement of the constant (an index
+  added or removed included) turns it red and must re-pin it, consciously, in the same commit. `characterization.rs` (the stand-in drift
+  check) compares columns only and stays green on an index change; no test names the index except the new source pin below.
+* One source pin was added (`the_metrics_schema_comment_names_vezha_31_and_no_concurrent_index_is_in_the_script`, plain tier): the
+  executable text of the script holds no `INDEX CONCURRENTLY`, and a comment line above the composite index names VEZHA-31, so a future edit of
+  the index or of its comment notices both.
+
+### What the BA found that changes the work
+
+1. **The metrics script is one batch with no transaction and no lock, applied by two paths only.** The "one transaction behind an advisory
+   lock" start-up belongs to the BUSINESS schema; `apply_migration` for the metrics script is one `batch_execute` on its own connection, no
+   BEGIN, no lock. The script is applied ONLY by `migrate` / `db-migrator` and by the alert-evaluator start (the only profile with
+   `requires_metrics_db: true`); business-api and the other modes only open a pool. Consequences: a multi-statement simple query is one implicit
+   transaction in PostgreSQL, so `CREATE INDEX CONCURRENTLY` cannot be in that script (and TimescaleDB offers no CONCURRENTLY on hypertables
+   anyway); **no index DDL may be added to `METRICS_SCHEMA_SQL`**: a new `CREATE INDEX IF NOT EXISTS` added before the index exists on
+   production would be built synchronously by the evaluator's next start (SHARE lock, writes blocked, nothing ingested meanwhile, NATS core has
+   no replay: a telemetry gap of the build time). An index change belongs to an explicit step of the migrate path (statements one by one in
+   autocommit on a dedicated connection with timeouts, idempotent through `pg_indexes`, run by the owner as a one-off `MODE=db-migrator`) or to an
+   owner-run CONCURRENTLY runbook, decided together with VEZHA-31. The house rule is "no direct database mutation outside migrations".
+2. **The schema-hash pin** (`disk_usage_tests.rs`, see above): any SQL edit of the constant must re-pin it in the same commit.
+3. **The dedup inference is UNVERIFIED.** All rows of one telemetry message get the same `NOW()` (`recorded_at` is not in the INSERT column
+   list), so in `(server_id, recorded_at)` the ~30 rows of one message are equal keys and PostgreSQL 13+ btree deduplication can store them as
+   one posting list: a narrow index could be several times smaller than the ~60 B per row of the entry arithmetic, while in the composite only
+   rows that differ solely by `labels_json` collapse. If true the saving of (a) is more than "a third of the composite" and the architect's
+   M1 threshold understates it; if false (a) saves about a third. R2 (rows_per_message) and R5 (the variants on the same rows) decide it. Do
+   not size anything from the recorded numbers.
+4. **Plan evidence needs a real TimescaleDB.** The one real-TimescaleDB measurement in the repo (VEZHA-2 QA, 2.32.1 in Docker) showed that
+   plain-table stand-ins cannot predict compressed-chunk plans (an index scan where the real plan decompressed 7 days), and CI (pg.lite, no
+   extensions) can prove none of the TimescaleDB behaviour. Line numbers in the BA comment are for 4ee7e7f3 and move with the VEZHA-30 / VEZHA-33
+   work; re-check the sites by name (`copy_metric_snapshots`, the incident detail, the Prometheus handlers, `METRICS_RANGE_SQL`).
+
+### Statements on the raw table (the BA table, Q1 to Q10)
+
+| # | site | predicate / order | the composite | narrow `(server_id, recorded_at DESC)` |
+|---|---|---|---|---|
+| Q1 | `alert_eval.rs` `write_metrics` | multi-row INSERT, one message per server per tick | +1 entry per row | +1 entry per row (maybe deduplicated, see 3 above) |
+| Q2 | `alert_eval.rs` `copy_metric_snapshots`, per incident | server =, key =, `recorded_at` > NOW() - cooldown, ORDER BY `recorded_at` | exact, ordered | server + time range, key as filter, sort |
+| Q3 | incident detail in `main.rs` | server =, key =, time BETWEEN, ORDER BY time | exact | as Q2, a wider window, may reach compressed chunks |
+| Q4 | admin online count | `COUNT(DISTINCT server_id)` WHERE time > NOW() - 120 s | not usable | not usable; the default time index |
+| Q5 | admin disk usage | `hypertable_size`; GROUP BY `server_id` over the whole table | none (full scan, decompresses 7 days) | none |
+| Q6 | clear server metrics | DELETE WHERE `server_id` = (then VACUUM, VACUUM FULL) | prefix | prefix |
+| Q7 | Prometheus per user | server = ANY(..) AND time >= now - N min (1 to 60, default 5) ORDER BY server, key, labels_json, time DESC | server prefix only, no sort help | equality + range |
+| Q8 | Prometheus per server | as Q7, one server | as Q7 | equality + range |
+| Q9 | `METRICS_RANGE_SQL` raw leg | MIN/MAX(`recorded_at`) WHERE `server_id` = $1, no time bound | cannot answer (key before time) | end-point probe possible |
+| Q10 | policy jobs (refresh, compression) | time range, all servers | not usable | not usable |
+
+Caller frequency decides the value and is unmeasured: Q7 and Q8 are hit by every customer Prometheus scrape, Q9 by every chart range lookup,
+Q2 and Q3 by incidents (the ticket's "under 10 per day" covers only Q2).
+
+### Measurement recipe (OWNER actions: no agent touches production data, and nothing here has been run)
+
+R0 to R4 are READ-ONLY on production and are run by the OWNER. R5 to R8 run on a throwaway container (dev or QA) with the production image tag
+and the exact `extversion`. Thresholds that would change the decision are the architect's M1 to M4 (comment `0bc01cf1`): M1 composite below
+about 300 MB means keep and document; M2 zero `idx_scan` over 7 days and no Q6/Q8 calls means drop; M3 Q2 on the narrow-only variant above
+about 100 ms or 20k buffers means keep; M4 Q8 not using the composite today strengthens (a).
+
+**R0 facts** (production, read-only):
+
+```sql
+SELECT extversion FROM pg_extension WHERE extname='timescaledb';
+SELECT version(), current_setting('shared_buffers'), current_setting('max_worker_processes'), current_setting('wal_compression');
+-- psql:
+\d+ metric_samples          -- every index name and definition
+SELECT job_id, proc_name, hypertable_name, schedule_interval, next_start FROM timescaledb_information.jobs ORDER BY 1;  -- the quiet window for any DDL
+```
+
+**R1 sizes** (production, read-only):
+
+```sql
+SELECT * FROM hypertable_detailed_size('metric_samples');   -- table / index / toast / total bytes
+SELECT pg_size_pretty(hypertable_index_size('idx_metric_samples_server_metric_time'));
+-- and the same for the default time index (its name from \d+)
+SELECT * FROM chunks_detailed_size('metric_samples') ORDER BY chunk_name;
+SELECT chunk_name, is_compressed, range_start, range_end FROM timescaledb_information.chunks WHERE hypertable_name='metric_samples' ORDER BY range_start;
+SELECT * FROM hypertable_compression_stats('metric_samples');
+SELECT approximate_row_count('metric_samples');
+```
+
+**R2 shape, one sealed uncompressed chunk** (a copy is preferred: it is a full scan of about 1 GB). `<chunk>` is a sealed, uncompressed chunk
+from R1. rows/s = `rows` / the chunk's seconds.
+
+```sql
+SELECT count(*) rows,
+       count(DISTINCT server_id) servers,
+       count(DISTINCT (server_id, metric_key, labels_json)) series,
+       round(count(*)::numeric/count(DISTINCT (server_id, recorded_at)),2) rows_per_message,
+       round(avg(length(metric_key)),1) key_len,
+       round(avg(length(labels_json)),1) labels_len,
+       round(avg(pg_column_size(t.*)),1) row_bytes
+FROM <chunk> t;
+-- optional, if pgstattuple exists:  pgstatindex('<chunk index>')
+```
+
+**R3 usage, daily for 7 or more days** (production, read-only). Counters reset when chunks drop: add up the positive deltas.
+
+```sql
+SELECT now(), indexrelname, idx_scan, idx_tup_read, idx_tup_fetch
+FROM pg_stat_user_indexes
+WHERE indexrelname LIKE '%idx_metric_samples_server_metric_time' OR indexrelname LIKE '%recorded_at_idx';
+SELECT stats_reset FROM pg_stat_database WHERE datname=current_database();
+```
+
+Also the call frequency of Q2, Q3, Q7, Q8 and Q9: request counts per route from the proxy or the backend log over the same 7 days
+(`pg_stat_statements` is not preloaded on production; VEZHA-2 S5 needs an owner restart).
+
+**R4 plans, production, SELECT only.** `EXPLAIN (ANALYZE, BUFFERS)` of Q2, Q3, Q4, Q7, Q8 and Q9 with literal values: S = the busiest server;
+S0 = a server with no raw row in the last day; S-none = a random uuid (Q9 on S0 and S-none is the worst case: nothing stops an index walk);
+K = a `metric_key` from `SELECT DISTINCT metric_key FROM alert_rules` (business database); the cooldown from `alert_rules.cooldown_seconds`;
+Q7 with the server list of the largest cluster; minutes 5 and 60. Run each three times; record Execution Time, shared hit / read, the index each
+chunk scan used, rows removed by filter, the sort method. **NEVER `ANALYZE` Q1, Q5 or Q6 on production** (Q5 decompresses 7 days, Q6 deletes).
+
+**R5 variants on the same data** (throwaway container; restore the `timescale-data` volume, or `pg_dump` with
+`timescaledb_pre_restore()` / `timescaledb_post_restore()`). Variants: V0 composite + time index (today), V1 narrow + time, V2 time only,
+V3 all three. Per variant: the index bytes (`pg_relation_size` per chunk index), then the R4 shapes on the same rows after a container restart
+(cold) and twice warm.
+
+**R6 insert throughput** (throwaway container). A pgbench custom script replaying `write_metrics`: one INSERT per message, `rows_per_message`
+rows from R2, 36 character server ids (`md5(:sid::text)::uuid::text`), key length and labels share from R2, `recorded_at` left to the default so
+the rows of one message share one timestamp (the dedup effect depends on it); `-c <servers> -R <servers> -T 900 -P 30`; `shared_buffers`
+256MB and `wal_compression=on` as in `docker-compose.yml`. Pre-load one chunk worth of rows first so the btrees have production depth. Per
+variant, 3 runs, the median of: tps, latency average and p95/p99, `pg_stat_wal` `wal_bytes` and `wal_fpi` per row, `pg_stat_database`
+`blks_written` / `blk_write_time` (`track_io_timing` on), the final index bytes, CPU.
+
+**R7 DDL rehearsal under the R6 load** (throwaway container):
+
+```sql
+CREATE INDEX idx_metric_samples_server_time ON metric_samples (server_id, recorded_at DESC) WITH (timescaledb.transaction_per_chunk);
+-- the option and its behaviour are NOT verified anywhere in the repo
+```
+
+Record: the time per chunk, the maximum INSERT stall, ungranted locks (`pg_locks`), the behaviour with the compression job (`CALL run_job(<id>)`),
+what a cancel leaves (`pg_index.indisvalid`); then
+
+```sql
+SET lock_timeout='10s';
+DROP INDEX idx_metric_samples_server_metric_time;   -- time, stall
+```
+
+and the rollback: rebuild the old index (time). State the cleanup of a cancelled build from R7, not from guesswork.
+
+**R8 plain PostgreSQL 18** (the VEZHA-31 target; can share the S7 rehearsal). The same rows into `PARTITIONED_METRICS_SCHEMA_SQL` partitions for
+3 and for 7 days; variants BRIN only, BRIN + btree(`server_id`, `recorded_at`) on the newest 2 partitions, BRIN + btree on all; the plans of Q2,
+Q7, Q8 and Q9 and the index bytes per partition (the D9 gate is 2 s for Q2). A parent-level index propagates to EVERY new partition, so a btree
+"on the newest partitions only" must be created per partition by `ensure_partitions`, not on the parent.
+
+**Owner actions:** R0 to R4 on production (read-only); the quiet window and the approval of any DDL; a volume copy or the R2 shape for R5 to
+R7; optionally the `pg_stat_statements` preload (VEZHA-2 S5); the raw retention number (VEZHA-31 S0).

@@ -3447,13 +3447,31 @@ SELECT create_hypertable('metric_samples', 'recorded_at',
 -- to 2 days (~6 GB) raw at all times.
 SELECT set_chunk_time_interval('metric_samples', INTERVAL '6 hours');
 
--- Compound index for the dominant access pattern: filter by server +
--- (often) metric, return rows ordered by time DESC. Without this,
--- per-server queries scan whole uncompressed chunks for the time
--- predicate. Compressed chunks already have effective filtering via
--- compress_segmentby = (server_id, metric_key) below, so this index
--- only materialises on uncompressed chunks where it matters most.
--- Added in TASK-042-B.
+-- Compound index (server_id, metric_key, recorded_at DESC), added in
+-- TASK-042-B. It is exact for only two queries on the raw table: the
+-- incident snapshot (alert_eval.rs, copy_metric_snapshots: server and
+-- key equal, recorded_at inside the cooldown, ORDER BY recorded_at) and
+-- the incident detail (server and key equal, recorded_at BETWEEN). It is
+-- NOT the dominant access pattern: every historical chart reads the
+-- metric_samples_1m aggregate, not this table. The per-server Prometheus
+-- reads and the DELETE by server use only its server_id prefix (the time
+-- is its third column), and the MIN/MAX(recorded_at) probe of the range
+-- query cannot use it at all. The default recorded_at index that
+-- create_hypertable adds serves the time-only predicates. Compressed
+-- chunks are served by compress_segmentby = (server_id, metric_key)
+-- below, so the index costs space only on the uncompressed chunks.
+-- Its size and use have not been measured: see the section
+-- "VEZHA-14 index decision and measurement recipe" in
+-- rust-backend/TESTING.md.
+-- End state: decided by VEZHA-31 (decision D9: after TimescaleDB is
+-- dropped the raw table keeps a BRIN index on recorded_at only, and
+-- VEZHA-14 closes as the drop of this index). Until the VEZHA-31
+-- production cutover this index stays.
+-- Do NOT add or change an index in this script. It is applied by one
+-- batch_execute with no BEGIN and no lock, only by migrate and by the
+-- alert-evaluator start, and CREATE INDEX CONCURRENTLY cannot run inside
+-- it. A change needs an explicit migrate step or an owner-run
+-- CONCURRENTLY runbook, decided together with VEZHA-31.
 CREATE INDEX IF NOT EXISTS idx_metric_samples_server_metric_time
     ON metric_samples (server_id, metric_key, recorded_at DESC);
 
