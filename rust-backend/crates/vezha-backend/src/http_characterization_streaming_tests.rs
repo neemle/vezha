@@ -525,32 +525,8 @@ fn memory_cases() -> Vec<Case> {
         case("dashboard_with_a_garbage_token", "GET", DASHBOARD)
             .creds(super::characterization::Creds::BadBearer)
             .websocket(0),
-        // a plain (non-admin) user against the admin dashboard
-        case("dashboard_as_a_plain_user_is_denied", "GET", DASHBOARD)
-            .bearer_of(Who::User)
-            .websocket(0),
-        case(
-            "dashboard_as_a_platform_admin_without_a_database_ends_after_the_upgrade",
-            "GET",
-            DASHBOARD,
-        )
-        .bearer_of(Who::Admin)
-        .websocket(1),
-        // no business database: the stream refuses, the tunnels cannot find the server
-        case(
-            "historical_stream_in_memory_has_no_database",
-            "GET",
-            HISTORY,
-        )
-        .bearer_of(Who::User)
-        .over_socket(),
-        case("terminal_in_memory_unknown_server", "GET", TERMINAL)
-            .bearer_of(Who::User)
-            .websocket(0),
-        case("live_telemetry_in_memory_unknown_server", "GET", LIVE)
-            .bearer_of(Who::User)
-            .over_socket(),
-        case("services_in_memory_unknown_server", "GET", SERVICES).bearer_of(Who::User),
+        // (VEZHA-33 F1: the cases of a signed-in user against a router with no business database
+        // are gone: there is no user store to sign in to; the database tier has the same routes)
         // a handshake is required first: the in-process router answers 426
         case("terminal_without_an_upgrade_is_refused", "GET", TERMINAL).bearer_of(Who::User),
     ]

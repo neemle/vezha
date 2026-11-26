@@ -236,9 +236,10 @@ async fn behind_an_untrusted_proxy_login_keeps_its_limit() {
 /// Only `Authorization: Bearer <token>` (exactly that spelling, one space) is a credential on
 /// `/metrics`; every other shape is refused with 401 whatever the cookie says, for GET and HEAD.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn metrics_takes_the_exact_bearer_spelling_and_the_first_authorization_line() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let admin = app
         .stub
         .mint(&TokenSpec::user("qa64-metrics-admin@vezha.test").admin());
@@ -314,9 +315,10 @@ async fn metrics_takes_the_exact_bearer_spelling_and_the_first_authorization_lin
 /// by the cookie behind a skipped CSRF check. And a header authentication ignores (another
 /// scheme) leaves the cookie as the credential WITH the CSRF check.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_csrf_skip_and_the_authentication_read_the_authorization_header_the_same_way() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let valid = app.stub.mint(&TokenSpec::user("qa64-diverge@vezha.test"));
     let post = |authorization: Option<String>, csrf: bool| {
         let mut request = TestRequest::new("POST", "/api/clusters")
@@ -357,7 +359,7 @@ async fn the_csrf_skip_and_the_authentication_read_the_authorization_header_the_
         let passed = app.fetch(post(Some(value.clone()), true)).await;
         assert_eq!(
             (passed.status, code(&passed)),
-            (StatusCode::SERVICE_UNAVAILABLE, "0x00090001".to_string()),
+            (StatusCode::CREATED, String::new()),
             "{value} with the synchroniser is cookie authentication: {}",
             passed.text()
         );
@@ -561,9 +563,10 @@ async fn login(app: &TestApp, typed: &str, idp_email: &str) -> HttpResponse {
 /// $1` on the lower-cased profile e-mail). Probes: Kelvin sign, dotted capital I, capital sharp S,
 /// a capital umlaut, a trailing dot, plus addressing, a blank-only IdP e-mail.
 #[tokio::test]
-async fn the_login_comparison_agrees_with_the_normalisation_the_user_is_stored_under() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_login_comparison_agrees_with_the_normalisation_the_user_is_stored_under() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     // (typed, the IdP's e-mail, accepted)
     let cases: [(&str, &str, bool); 16] = [
         // the Kelvin sign lower-cases to the ASCII k: the typed name IS k@..., the IdP is asked
@@ -600,11 +603,10 @@ async fn the_login_comparison_agrees_with_the_normalisation_the_user_is_stored_u
                 r.text()
             );
             // what is stored is the lower-cased IdP identity: the lookup key of the next login
-            let store = app.state.store.read().await;
-            let stored: Vec<&String> = store.users_by_email.keys().collect();
+            let stored = app.stored_user_emails().await;
             let expected = idp.trim().to_lowercase();
             assert!(
-                stored.iter().any(|email| **email == expected),
+                stored.contains(&expected),
                 "{typed:?} vs {idp:?}: stored {stored:?}, expected {expected:?}"
             );
         } else {

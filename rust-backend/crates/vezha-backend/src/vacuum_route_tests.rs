@@ -53,8 +53,9 @@ fn with_gate(app: &mut TestApp, gate: &Arc<VacuumGate>) {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn authorisation_is_unchanged_and_nothing_is_spawned_without_it() {
-    let mut app = TestApp::in_memory().await;
+    let mut app = TestApp::on_database().await;
     let clock = ManualClock::new();
     let gate = VacuumGate::new(test_limits(), clock.clock());
     with_gate(&mut app, &gate);
@@ -78,8 +79,9 @@ async fn authorisation_is_unchanged_and_nothing_is_spawned_without_it() {
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn without_a_metrics_database_the_answer_is_still_500_and_the_gate_is_untouched() {
-    let mut app = TestApp::in_memory().await;
+    let mut app = TestApp::on_database().await;
     let gate = VacuumGate::new(test_limits(), ManualClock::new().clock());
     with_gate(&mut app, &gate);
     let token = admin_token(&app);
@@ -123,7 +125,15 @@ async fn rig(limits: VacuumLimits) -> Rig {
         )
         .await
         .expect("seed the stand-in");
-    let mut app = TestApp::builder().metrics_database(db).build().await;
+    let mut app = TestApp::builder()
+        .database(
+            crate::pg_test_harness::TestDb::create()
+                .await
+                .expect("create the business database"),
+        )
+        .metrics_database(db)
+        .build()
+        .await;
     let clock = ManualClock::new();
     let gate = VacuumGate::new(limits, clock.clock());
     with_gate(&mut app, &gate);
@@ -393,8 +403,9 @@ async fn db_the_wait_for_the_lock_is_bounded_separately() {
 /// who reaches a deployment without a metrics database gets the 500 of before, not the gate's
 /// state.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_caller_who_is_not_an_admin_never_learns_what_the_gate_is_doing() {
-    let mut app = TestApp::in_memory().await;
+    let mut app = TestApp::on_database().await;
     let clock = ManualClock::new();
     let gate = VacuumGate::new(test_limits(), clock.clock());
     with_gate(&mut app, &gate);
@@ -503,6 +514,7 @@ async fn a_failed_connect_is_logged_without_the_password_or_the_connection_strin
 /// interval; the pool is not asked and makes no attempt. A second call is the gate's 429 and
 /// spawns no further attempt.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_cooling_metrics_pool_is_answered_as_before_and_the_failed_run_is_one_attempt() {
     capture_warnings();
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
@@ -529,7 +541,7 @@ async fn a_cooling_metrics_pool_is_answered_as_before_and_the_failed_run_is_one_
     assert!(pool.get().await.is_err(), "and now the pool holds off");
     let attempts = fake.accepted();
 
-    let mut app = TestApp::in_memory().await;
+    let mut app = TestApp::on_database().await;
     let gate = VacuumGate::new(test_limits(), ManualClock::new().clock());
     let mut state = (*app.state).clone();
     state.metrics_vacuum = gate.clone();

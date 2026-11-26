@@ -97,8 +97,6 @@ pub(crate) const ERR_FAVORITE_DELETE_DENIED: u64 = 0x000F0009;
 
 /// 404: the platform-admin role change names a user that does not exist (database store).
 pub(crate) const ERR_ROLE_CHANGE_USER_NOT_FOUND: u64 = 0x0008001E;
-/// 404: the same answer from the in-memory store.
-pub(crate) const ERR_ROLE_CHANGE_USER_NOT_FOUND_IN_STORE: u64 = 0x0008001F;
 /// 404: block customer: no such customer (absent, or promoted since).
 pub(crate) const ERR_BLOCK_CUSTOMER_NOT_FOUND: u64 = 0x00080022;
 /// 404: unblock customer: no such customer.

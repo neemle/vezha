@@ -328,7 +328,8 @@ fn the_cap_is_exact_on_the_config_built_from_the_address_field() {
 // ---- route probes -----------------------------------------------------------------------------
 
 use super::characterization::{
-    Env, TestDirs, Who, assert_clean_environment, build_memory_app, token_spec,
+    Env, TestDirs, Who, assert_clean_environment, build_memory_app, build_unseeded_database_app,
+    token_spec,
 };
 use super::http_harness::{HttpResponse, TestRequest, next_client_ip};
 
@@ -349,9 +350,10 @@ async fn post_raw(built: &super::characterization::Built, raw: Vec<u8>) -> HttpR
 /// JSON parse, no channel work, nothing echoed), while a body just under 2 MiB reaches the
 /// handler, is parsed and meets the 8 KiB cap as a fixed 400 0x00060021.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_huge_body_is_refused_by_the_body_limit_and_a_big_one_by_the_cap() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     let five = format!(
         r#"{{"type":"Telegram","configJson":"{}"}}"#,
         "needle".repeat(5 * 1024 * 1024 / 6)

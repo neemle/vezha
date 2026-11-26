@@ -1,7 +1,0 @@
-GET /api/platform-admin/servers/disk-usage
-> auth: bearer token of a valid platform admin
-
-200 OK
-content-type: application/json
-
-[]

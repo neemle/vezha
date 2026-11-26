@@ -10,9 +10,8 @@
 //!   (QA's measurement of the dashboard with a 50 ms metrics count: ordinary p50 2.48 s against
 //!   2.2 ms). Nothing sleeps to order anything: the test waits until every caller is parked at a
 //!   pool (the pools' own gauges), and a request that is not answered within `ANSWER_BOUND` fails.
-//! * F5: the license, pause and ip-policy PUTs write the row they got back into the in-memory user
-//!   entry again (the pre-D3 write-through), so the peer-admin guard of the F1 paths (it reads the
-//!   entry after the database said "not an admin") answers as it did on `57785f71`.
+//! * F5: the peer-admin guard answers as it did on `57785f71` for a user demoted in SQL (since
+//!   VEZHA-33 F1 by reading the row; the in-memory entry the PUTs used to refresh is gone).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -274,30 +273,18 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// F5: a platform admin demoted by SQL (what a second replica does) while the in-memory entry, made
-/// at start-up, still says admin. A license, pause or ip-policy PUT on that user writes the row it
-/// got back into the entry (as it did before D3), so the peer-admin guard of the block (which reads
-/// the entry after the database said "not an admin") lets the block through: 204, the answer of
-/// `57785f71` (QA's differential: the branch answered 403 `0x00080042`).
+/// F5, after VEZHA-33 F1: a platform admin demoted by SQL (what a second replica does). The stale
+/// in-memory entry that made the peer-admin guard of the block answer from the old flag is gone, so
+/// whatever a license, pause or ip-policy PUT did to the user before, the block of the demoted user
+/// is the 204 of `57785f71` (QA's differential: the branch answered 403 `0x00080042` when the
+/// entry was not refreshed). The guard reads the row, now.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_user_put_refreshes_the_entry_the_peer_admin_guard_reads() {
+async fn a_user_demoted_in_sql_can_be_blocked_after_a_user_put_as_before() {
     assert_clean_environment();
     for (suffix, body, _, _) in super::USER_PUTS.into_iter().take(3) {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
         let second = built.fixture.as_ref().unwrap().id("second_admin_user_id");
-        assert!(
-            built
-                .app
-                .state
-                .store
-                .read()
-                .await
-                .users
-                .get(&second)
-                .is_some_and(|user| user.is_admin),
-            "{suffix}: the entry made at start-up says admin"
-        );
         built
             .exec_sql(
                 "d3fix-demote",
@@ -313,18 +300,6 @@ async fn a_user_put_refreshes_the_entry_the_peer_admin_guard_reads() {
         )
         .await;
         assert_eq!(put.status, StatusCode::OK, "{suffix}: {}", put.text());
-        assert!(
-            built
-                .app
-                .state
-                .store
-                .read()
-                .await
-                .users
-                .get(&second)
-                .is_some_and(|user| !user.is_admin),
-            "{suffix}: the entry is the row the PUT got back (no longer an admin)"
-        );
         let block = call(
             &built,
             Some(Who::Admin),

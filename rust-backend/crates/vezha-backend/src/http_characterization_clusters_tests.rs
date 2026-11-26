@@ -233,7 +233,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "the audit item field `actorId` carries the actor's EMAIL (falling back to the id, then to an em dash) while `resourceId` carries an id",
     ),
     (
-        "matrix_memory_plain_user_every_route / stats_in_memory_needs_a_database",
+        "stats_in_memory_needs_a_database",
         "without a business database (a dev fallback) several routes skip authorisation entirely (invitations, licence assignments, licence log, metrics answer 200 empty to any signed-in user), stats answers 500 'no database', invitation updates answer 404 'not supported'",
     ),
     (
@@ -527,7 +527,6 @@ const MEMBER_BY_RANK: [&str; 5] = [
 ];
 
 const ANONYMOUS_ONLY: &[Actor] = &[Actor::Anonymous];
-const MEMORY_USER_ONLY: &[Actor] = &[Actor::As(Who::User)];
 
 /// Every in-scope route with a body that gets past the extractor, for the two
 /// in-memory sweeps.
@@ -597,23 +596,7 @@ fn memory_cases() -> Vec<Case> {
             CLUSTER,
         )
         .bearer_of(user),
-        case(
-            "get_cluster_invalid_uuid",
-            "GET",
-            "/api/clusters/not-a-uuid",
-        )
-        .bearer_of(user),
-        case("update_cluster_invalid_chart_ids", "PUT", CLUSTER)
-            .bearer_of(user)
-            .json(r#"{"selectedCharts":["cpu","no-such-chart"]}"#),
         case("members_in_memory_unknown_cluster", "GET", MEMBERS).bearer_of(user),
-        case("add_member_invalid_role", "POST", MEMBERS)
-            .bearer_of(user)
-            .json(r#"{"email":"x@vezha.test","role":"Owner"}"#),
-        case("invitations_in_memory_list_is_empty", "GET", INVITATIONS).bearer_of(user),
-        case("invitations_in_memory_are_not_supported", "PUT", INVITATION)
-            .bearer_of(user)
-            .json(ROLE_MANAGER),
         case("stats_in_memory_needs_a_database", "GET", STATS).bearer_of(user),
         case(
             "license_assignment_in_memory_needs_a_database",
@@ -1598,20 +1581,17 @@ fn read_model_cases() -> Vec<Case> {
 
 fn matrices() -> Vec<Matrix> {
     let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
-    let mut sweep_user = matrix("memory_plain_user_every_route", MEMORY_USER_ONLY, Db::None);
     for (method, path, body) in ALL_ROUTES {
         match body {
             Some(body) => {
                 sweep_anonymous = sweep_anonymous.route_with(method, path, body);
-                sweep_user = sweep_user.route_with(method, path, body);
             }
             None => {
                 sweep_anonymous = sweep_anonymous.route(method, path);
-                sweep_user = sweep_user.route(method, path);
             }
         }
     }
-    let mut all = vec![sweep_anonymous, sweep_user];
+    let mut all = vec![sweep_anonymous];
     all.extend(read_matrices());
     all.extend(write_matrices());
     all

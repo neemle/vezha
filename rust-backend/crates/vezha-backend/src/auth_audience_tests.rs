@@ -10,19 +10,22 @@
 use super::http_harness::TestApp;
 use super::oidc_stub::*;
 use crate::auth_db_outage_tests::capture_warnings;
-use crate::{build_oidc_config_from, reject_if_blocked_or_deleted};
+use crate::build_oidc_config_from;
 use axum::http::StatusCode;
-use uuid::Uuid;
 
 const ADMIN_ROUTE: &str = "/api/platform-admin/servers/disk-usage";
-/// An authenticated route that answers from memory without a business database (this suite runs
-/// in memory): `/api/clusters` answers the pool's 503 there since VEZHA-33 D2 and
-/// `/api/alert-rules` since VEZHA-33 D1, `/api/auth/me` in both worlds.
+/// An authenticated route that needs nothing but the user.
 const MEMORY_USER_ROUTE: &str = "/api/auth/me";
 const ERR_NOT_ADMIN: &str = "0x00080038";
 
+/// A router over a disposable database (VEZHA-33 F1: the in-memory world these tests ran on is
+/// gone; a first request provisions its user).
 async fn app_with_audience(audience: &str) -> TestApp {
+    let db = super::pg_test_harness::TestDb::create()
+        .await
+        .expect("create the test database");
     TestApp::builder()
+        .database(db)
         .config_value("OIDC_AUDIENCE", audience)
         .build()
         .await
@@ -36,6 +39,7 @@ fn admin(email: &str) -> TokenSpec {
 /// matching `azp` alone, and stays shut (403, not elevated) for a token that carries another
 /// audience, none, or a list without it; `/api/auth/me` says the same.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_admin_route_follows_the_configured_audience() {
     let app = app_with_audience("vezha-backend, account2").await;
     let cases: Vec<(&str, TokenSpec, bool)> = vec![
@@ -100,6 +104,7 @@ async fn the_admin_route_follows_the_configured_audience() {
 /// demotion: the stored administrator is an administrator again with the next token for the
 /// configured audience.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_token_of_another_client_never_demotes_a_stored_administrator() {
     let app = app_with_audience("vezha-backend").await;
     let right = app
@@ -128,10 +133,18 @@ async fn a_token_of_another_client_never_demotes_a_stored_administrator() {
     // NOTHING was written: the stored flag is still an administrator's right after the wrong
     // tokens (before any right token could write it again)
     {
-        let store = app.state.store.read().await;
-        let id = store.users_by_email["root@vezha.test"];
+        let db = app.db.as_ref().expect("database-backed app");
+        let client = crate::connect_postgres(db.url(), "probe").await.unwrap();
+        let stored: bool = client
+            .query_one(
+                "SELECT is_admin FROM app_users WHERE email = 'root@vezha.test'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert!(
-            store.users[&id].is_admin,
+            stored,
             "a token of another client demoted the stored administrator"
         );
     }
@@ -220,23 +233,4 @@ async fn an_unparsable_jwks_lifetime_is_the_default_and_is_logged() {
         "{}",
         log.text()
     );
-}
-
-/// The in-memory standing check that cannot answer says so in the log (the user id, no more) and
-/// refuses with the fixed 503.
-#[tokio::test]
-async fn the_in_memory_standing_that_cannot_answer_is_logged_and_refused() {
-    let app = TestApp::in_memory().await;
-    let unknown = Uuid::new_v4();
-    let (log, _guard) = capture_warnings();
-    let err = reject_if_blocked_or_deleted(&app.state, &unknown)
-        .await
-        .expect_err("fails closed");
-    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
-    let logged = log.text();
-    assert!(
-        logged.contains("the in-memory store holds no such user"),
-        "{logged}"
-    );
-    assert!(logged.contains(&unknown.to_string()), "{logged}");
 }

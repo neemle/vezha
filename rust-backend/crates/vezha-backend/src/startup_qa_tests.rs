@@ -167,7 +167,10 @@ fn every_start_up_path_applies_the_business_schema_through_the_locked_start() {
         "migrate, seed, the gRPC modes and the auxiliary modes each take the locked start"
     );
     assert!(main.contains("startup::prepare_business_database(&mut conn"));
-    assert!(main.contains("startup::load_mirror(&mut conn"));
+    assert!(
+        !main.contains("startup::load_mirror("),
+        "the start loads nothing into memory since VEZHA-33 F1"
+    );
 }
 
 /// Plain tier: the server-side limits of the production start are the documented ones. The dev's

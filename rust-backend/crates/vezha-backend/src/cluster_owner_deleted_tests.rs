@@ -10,7 +10,7 @@
 //! deleted, and the access returns the moment `deleted_at` is cleared. Nothing is written.
 //!
 //! What this module proves:
-//! * plain tier: the rule (only `Deleted`), the in-memory path, and the SOURCE GUARD: a function
+//! * plain tier: the rule (only `Deleted`) and the SOURCE GUARD: a function
 //!   that reads membership or grants must be on the list below, every one of those must ask the
 //!   owner's standing, and every cluster route's handler must reach a helper that does;
 //! * database tier: every helper of the resolver, with member roles, a grant holder, a platform
@@ -22,7 +22,6 @@
 //! in `http_characterization_admin_tests.rs`.
 
 use super::*;
-use crate::cluster_fixture::{in_memory_cluster, in_memory_server};
 use crate::http_harness::TestApp;
 use crate::owner_standing::OwnerState;
 use crate::pg_test_harness::TestDb;
@@ -70,146 +69,23 @@ fn the_sql_form_of_the_rule_names_the_same_mark_and_takes_the_admin_exemption() 
 }
 
 // ---------------------------------------------------------------------------
-// plain tier: the in-memory path
+// helpers
 // ---------------------------------------------------------------------------
 
 fn caller(user_id: Uuid, is_admin: bool) -> AuthContext {
     AuthContext { user_id, is_admin }
 }
 
-fn user(id: Uuid, deleted: bool, blocked: bool) -> User {
-    User {
-        id,
-        email: format!("{id}@owner.test"),
-        password: "x".into(),
-        name: "u".into(),
-        is_admin: false,
-        created_at: datetime::now(),
-        license_level: "Free".into(),
-        license_expires_at: None,
-        platform_paused: false,
-        ip_mismatch_policy: "Allow".into(),
-        blocked_at: blocked.then(datetime::now),
-        deleted_at: deleted.then(datetime::now),
-    }
-}
-
 const OWNER_RANK: u8 = 1;
-
-#[tokio::test]
-async fn in_memory_a_deleted_owners_cluster_has_no_role_for_a_member_and_a_platform_admin_keeps_it()
-{
-    let app = TestApp::in_memory().await;
-    let state = app.state.clone();
-    assert!(state.business_db.is_none());
-    let (owner, cluster, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let (admin, manager, viewer, outsider, platform) = (
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    );
-    {
-        let mut store = state.store.write().await;
-        store.users.insert(owner, user(owner, false, false));
-        store
-            .clusters
-            .insert(cluster, in_memory_cluster(cluster, owner));
-        store
-            .servers
-            .insert(server, in_memory_server(server, cluster));
-        store.cluster_members.insert(
-            cluster,
-            HashMap::from([
-                (admin, "Admin".to_string()),
-                (manager, "Manager".to_string()),
-                (viewer, "Viewer".to_string()),
-            ]),
-        );
-    }
-    // (who, rank while the owner is fine, rank while the owner is deleted)
-    let table: [(&str, AuthContext, Option<u8>, Option<u8>); 6] = [
-        ("Admin member", caller(admin, false), Some(2), None),
-        ("Manager member", caller(manager, false), Some(3), None),
-        ("Viewer member", caller(viewer, false), Some(4), None),
-        ("outsider", caller(outsider, false), None, None),
-        (
-            "platform admin",
-            caller(platform, true),
-            Some(OWNER_RANK),
-            Some(OWNER_RANK),
-        ),
-        // the owner cannot sign in once deleted, but the resolver does not rely on that
-        (
-            "the deleted owner itself",
-            caller(owner, false),
-            Some(OWNER_RANK),
-            None,
-        ),
-    ];
-    // owner standing: (deleted, blocked) -> use the "fine" column or the "deleted" column
-    for (label, deleted, blocked) in [
-        ("active", false, false),
-        ("blocked", false, true),
-        ("deleted", true, false),
-        ("deleted and blocked", true, true),
-        ("restored", false, false),
-    ] {
-        {
-            let mut store = state.store.write().await;
-            store.users.insert(owner, user(owner, deleted, blocked));
-        }
-        let store = state.store.read().await;
-        let cluster_row = store.clusters.get(&cluster).expect("cluster").clone();
-        for (who, auth, fine, hidden) in &table {
-            let want = if deleted { *hidden } else { *fine };
-            assert_eq!(
-                get_caller_cluster_role_mem(&store, cluster, auth),
-                want,
-                "{who}, owner {label}: role"
-            );
-            assert_eq!(
-                has_cluster_access(&store, &cluster_row, auth),
-                want.is_some(),
-                "{who}, owner {label}: access"
-            );
-            assert_eq!(
-                has_cluster_membership_with(&state, cluster, auth, LookupFailure::Deny)
-                    .await
-                    .expect("deny never fails"),
-                want.is_some() && !auth.is_admin,
-                "{who}, owner {label}: membership"
-            );
-            assert_eq!(
-                verify_server_access(&state, server, auth).await.is_ok(),
-                want.is_some(),
-                "{who}, owner {label}: server access"
-            );
-        }
-    }
-    // a deleted owner's outsider-and-member answers are THE SAME error (no oracle)
-    {
-        let mut store = state.store.write().await;
-        store.users.insert(owner, user(owner, true, false));
-    }
-    let answer =
-        |r: Result<Uuid, ApiError>| r.map(|_| ()).map_err(|e| (e.status, e.code, e.message));
-    let as_member = answer(verify_server_access(&state, server, &caller(viewer, false)).await);
-    let as_stranger = answer(verify_server_access(&state, server, &caller(outsider, false)).await);
-    assert_eq!(as_member, as_stranger);
-    assert!(as_member.is_err());
-}
 
 // ---------------------------------------------------------------------------
 // plain tier: the source guard
 // ---------------------------------------------------------------------------
 
 /// The tokens that show a function asks the owner's standing (the one rule, in its three forms).
-const STANDING_TOKENS: [&str; 4] = [
+const STANDING_TOKENS: [&str; 3] = [
     "hides_cluster_from_members",
     "cluster_hidden_from_caller",
-    "cluster_owner_hidden_in_store",
     "cluster_visible_to_members_sql!",
 ];
 
@@ -220,9 +96,7 @@ const STANDING_TOKENS: [&str; 4] = [
 /// group first, or is not a caller's access at all).
 const DECIDERS: &[&str] = &[
     "get_caller_cluster_role_db",
-    "get_caller_cluster_role_mem",
     "has_cluster_access_db",
-    "has_cluster_access",
     "get_member_role_db",
     "has_cluster_membership_with",
     "list_clusters",
@@ -232,6 +106,10 @@ const DECIDERS: &[&str] = &[
     "get_prometheus_user_metrics",
 ];
 const NOT_DECIDERS: &[(&str, &str)] = &[
+    (
+        "get_caller_cluster_role_mem",
+        "the no-database tail (VEZHA-33 F1: the Store holds no users, so it cannot ask the owner's standing; no request reaches it, F2 deletes it)",
+    ),
     (
         "list_cluster_members",
         "lists after has_cluster_access_db answered",
@@ -243,10 +121,6 @@ const NOT_DECIDERS: &[(&str, &str)] = &[
     (
         "remap_app_user_id",
         "identity remap at sign-in, not a request's access",
-    ),
-    (
-        "ensure_oidc_user_for_profile",
-        "sign-in sync of accepted invitations",
     ),
 ];
 
@@ -389,7 +263,7 @@ fn cluster_access_is_decided_only_by_the_central_helpers() {
             assert!(
                 STANDING_TOKENS.iter().any(|t| code.contains(t)),
                 "`{name}` decides a caller's cluster access but does not ask the owner's standing \
-                 (VEZHA-81): use `cluster_hidden_from_caller`, `cluster_owner_hidden_in_store` or \
+                 (VEZHA-81): use `cluster_hidden_from_caller` or \
                  `cluster_visible_to_members_sql!`"
             );
         }
@@ -520,9 +394,7 @@ const RESOLVER_NAMES: &[&str] = &[
     "require_may_modify_cluster_object_db",
     "caller_sees_full_command_lines",
     "get_caller_cluster_role_db",
-    "get_caller_cluster_role_mem",
     "has_cluster_access_db",
-    "has_cluster_access",
     "get_member_role_db",
     "has_cluster_membership_with",
     "verify_server_access",

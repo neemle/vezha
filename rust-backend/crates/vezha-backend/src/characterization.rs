@@ -1125,6 +1125,48 @@ pub(crate) async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
     }
 }
 
+/// An app on a database that has the schema and NO seed (VEZHA-33 F1): the home of the tests that
+/// need a signed-in user and nothing else, which used to run on the in-memory store. A user is
+/// provisioned by its first request, as in production.
+pub(crate) async fn build_unseeded_database_app(env: Env, dirs: &TestDirs) -> Built {
+    assert!(
+        !matches!(env, Env::Agent(_)),
+        "Env::Agent needs the seeded database tier"
+    );
+    let db = TestDb::create().await.expect("create the test database");
+    let stubs = start_stubs(env).await;
+    Built {
+        app: builder_for(env, dirs, &stubs).database(db).build().await,
+        fixture: None,
+        agent_rx: None,
+        mail: stubs.mail,
+        nats: stubs.nats,
+        agent: None,
+        ingress: None,
+        socket: Default::default(),
+    }
+}
+
+/// The e-mails of the `app_users` rows of a database app, sorted (a probe connection; works on an
+/// unseeded app too).
+pub(crate) async fn stored_user_emails(built: &Built) -> Vec<String> {
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "characterization-users-probe",
+    )
+    .await
+    .expect("connect the probe");
+    let mut emails: Vec<String> = client
+        .query("SELECT email FROM app_users", &[])
+        .await
+        .expect("probe query")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    emails.sort();
+    emails
+}
+
 /// A fresh `TestDb` seeded by the suite, an app on top of it, and whatever
 /// the env adds (agent binary and connection, metrics stand-in).
 pub(crate) async fn build_database_app(suite: &Suite, env: Env, dirs: &TestDirs) -> Built {
@@ -4358,7 +4400,8 @@ GET /api/other
         }
         // a rename of the statement must not turn this guard into a no-op
         assert!(
-            raw_copies >= 5 && minute_copies >= 1,
+            // (5 before VEZHA-33 F1 deleted the one in `clear_metrics_without_a_business_database...`)
+            raw_copies >= 4 && minute_copies >= 1,
             "found {raw_copies} raw and {minute_copies} 1-minute stand-ins"
         );
     }

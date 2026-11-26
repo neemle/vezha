@@ -26081,3 +26081,140 @@ the 120 s lock wait of a held key (T-START F3: the rolling-deploy procedure in `
 
 Containers `r8be5-work`, `r8be5-work2`, `r8be5-pg`, `r8be5-pg2`, `r8be5-burn` stopped and removed by name; `cargo clean` of `/target/r8be5`, `/target/r8be5f`, `/target/r8be5-clippy`, `/target/r8be5-arch`; the `r8be5-*` logs
 of the shared target volume and the scratchpad files named `r8be5_*` removed by explicit name.
+
+## VEZHA-33 wave C F1
+
+Branch `run8-d33f1`, cut from main `4ee7e7f3` (waves A and B merged). Users, authentication and sessions leave the in-memory `Store`: the database is the only user store. Built and run in `vezha165-live:1`
+(Rust 1.100.0) from a container-local copy (`git archive HEAD | tar -x`, then the changed files synced into the container), `CARGO_HOME=/cargo-home`, target `/target/r8d33f1` (tiers, flake runs), `-clippy`, `-arch`;
+Postgres `pg.lite` (`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`, container `r8d33f1-pg`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`. No tracker ticket was created. `stack/`, `agent/`,
+`frontend/`, `proto/`, `ci/baselines` and `ci/arch` are untouched (floors and baselines are the integrator's: the measured numbers are below).
+
+### What moved (production code)
+
+| what | before | after |
+|---|---|---|
+| `Store` | 5 maps (`users`, `users_by_email`, `clusters`, `cluster_members`, `servers`) | **3** (`clusters`, `cluster_members`, `servers`: F2's no-database tails); `store.read()/write()` sites in `main.rs`: 13 -> **3** |
+| start-up | `startup::load_mirror` + `hydrate_store_from_business_db` read `app_users` into the Store | both deleted: the start loads **nothing** into memory (`prepare_business_database` only) |
+| `auth_me` | read `store.users` (a second authority, mirrored by the previous request) | answers from the row the request's own authentication read (`require_user_with` now returns `(AuthContext, User)`; **no extra database round trip**) |
+| `ensure_oidc_user_for_profile` | upserted the user and the accepted invitations into the Store | no mirror write; no business pool = the pool's 503 `0x00090001` (after the identity provider vouched for the token); `accept_pending_invitations` returns `()` |
+| `ensure_oidc_user_in_memory`, `in_memory_account_standing`, `require_an_answer`, `refresh_store_user` | the in-memory auth path | deleted; `read_account_standing` without a pool = 503 `0x00090001` |
+| `change_user_role`, `target_is_platform_admin`, `customer_action` | the Store fallback after the database said "not admin"; the eviction after a delete | database only (`pool_unavailable` without a pool); no eviction (the tombstone `deleted_at` is read by the next request). `change_user_role` also gives its connection back before the peer re-check on the no-row branch |
+| `require_total_license_or_refuse` | skipped the check without a pool | 503 `0x00090001` |
+| no-database tails of the cluster gates | `cluster_owner_hidden_in_store` read `store.users` | the function and the test-only `has_cluster_access` are deleted; `get_caller_cluster_role_mem` / `has_cluster_membership_with` keep reading `clusters` / `cluster_members` (F2 deletes them) without the owner clause |
+| `codes::ERR_ROLE_CHANGE_USER_NOT_FOUND_IN_STORE` (`0x0008001F`) | the in-memory 404 of the role change | deleted (unreachable) |
+
+**Declared behaviour changes (database mode: none besides these).** (1) A user blocked, deleted, paused or demoted out of band in SQL is seen by the VERY NEXT request on every route, `/api/auth/me`
+included (the stale-Store class of D3 QA F5 cannot occur: nothing to go stale); the peer-admin guard no longer falls through to a mirror after the row said "not an admin". (2) `auth_me` no longer has the
+404 `0x00010013` "user not found" (it was reachable only when the mirror was missing the user). (3) Without a business database every authenticated route is the pool's 503 `0x00090001` at the first
+user lookup, before the route's own gate (a non-admin on an admin route is 503, not 403, in that mode; unreachable in production, where every mode has its database). (4) `update_user_role` without a database answers
+503 like its three siblings (it used to answer 200 from the Store: D3 TL F6).
+
+### Authenticated hot path: cost
+
+The per-request cost of authentication was not changed by this slice and is not made higher: a request already read the user by e-mail (`load_user_by_email`) and the standing by id (`read_account_standing`) from
+the pool, and wrote a blind copy into the Store; the copy is gone, nothing is added. Each connection is taken for one group of statements and given back BEFORE the identity provider's userinfo / JWKS call (S1
+step (f)); the pool is bounded (a test app: 4). Measured by `auth_f1_tests::f1_bench_authenticated_request_latency_with_a_seeded_database` (debug build, a shared host, the OIDC stub in the same process,
+seeded database of the VEZHA-43 fixture, 20 warm-up requests, `--test-threads 1`): 1000 sequential then 200 parallel requests (`join_all` over the router, so bounded by the pool of 4), `GET /api/auth/me` (a viewer)
+and `GET /api/platform-admin/servers/disk-usage` (an admin, no database part beyond the authentication).
+
+| route | run | sequential p50 / p99 / max | parallel x200 p50 / p99 / max (whole run) |
+|---|---|---|---|
+| `/api/auth/me` | BEFORE, first measurement (base `4ee7e7f3`, 3 rounds, quiet host) | 2.70 to 3.05 ms / 4.4 to 5.6 ms / 8.3 ms | 358 to 459 ms / 370 to 490 ms (whole run 391 to 530 ms) |
+| `/api/auth/me` | BEFORE, same window as AFTER (base rebuilt in `/wb`, 3 runs x 3 rounds) | 4.3 to 6.6 ms / 6.9 to 15.3 ms | 555 to 869 ms / 569 to 882 ms |
+| `/api/auth/me` | AFTER (this branch, 3 runs: 5.3, 5.5, 4.2 ms p50) | 4.2 to 5.5 ms / 6.9 to 9.6 ms | 491 to 749 ms / 519 to 763 ms |
+| `.../servers/disk-usage` | BEFORE, first measurement | 2.90 to 3.12 ms / 5.2 to 5.3 ms / 8.4 ms | 377 to 390 ms / 387 to 400 ms |
+| `.../servers/disk-usage` | BEFORE, same window | 4.2 to 6.6 ms / 7.2 to 12.3 ms | 498 to 714 ms / 517 to 760 ms |
+| `.../servers/disk-usage` | AFTER (3 runs) | 5.0 to 5.8 ms / 8.7 to 10.6 ms | 533 to 682 ms / 544 to 698 ms |
+
+The host is shared and was about 1.7 times slower for the whole second half of the session than during the first measurement (the base tree itself measured 4 to 6 ms in the later window), so the two BEFORE rows are
+the honest pair: **no difference between base and this branch beyond the noise of the window** (p50 within 1 ms, p99 not higher). The parallel x200 figure is the queue behind the pool of 4 (every request holds a
+connection for its two groups of statements and none across the identity-provider call), identical before and after. To reproduce: `cargo test -p vezha-backend f1_bench -- --ignored --nocapture --test-threads 1`
+(the base tree needs the same test copied in: it uses only the harness).
+
+### Tests
+
+**Deleted tests, each with its database twin** (plain tests that ran on the in-memory user store; "moved" = the same test, same assertions, now on a database, see below):
+
+| deleted | twin |
+|---|---|
+| `cluster_owner_deleted_tests::in_memory_a_deleted_owners_cluster_has_no_role_for_a_member_and_a_platform_admin_keeps_it` | `on_the_database_every_resolver_helper_refuses_members_of_a_deleted_owners_cluster` (and `_without_the_grants_table_the_same_holds`) |
+| `auth_admin_sync_tests::app_in_memory_an_unknown_verdict_denies_the_request_and_keeps_the_stored_flag` | `db_a_jwks_failure_never_demotes_a_stored_admin`, `db_a_jwks_failure_leaves_the_flag_whatever_the_token_claims` |
+| `auth_admin_sync_tests::app_in_memory_only_verified_answers_change_the_stored_flag` | `db_the_stored_flag_follows_verified_answers_only` |
+| `auth_admin_sync_tests::app_a_userinfo_failure_refuses_the_request_before_the_verifier` | `db_a_userinfo_failure_refuses_the_request_and_touches_nothing` |
+| `auth_admin_sync_tests::app_in_memory_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes` | `db_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes` |
+| `auth_audience_tests::the_in_memory_standing_that_cannot_answer_is_logged_and_refused` | `auth_db_outage_tests::without_a_business_database_the_standing_is_the_pools_503` (new, plain) and the `db_*` outage tests of `auth_db_outage_tests` |
+| `auth_db_outage_tests::in_memory_standing_comes_from_the_store_and_fails_closed_without_it` | the table is the database's: `db_with_a_healthy_database_the_decisions_are_unchanged`, `db_a_missing_row_passes_and_the_seeded_rows_get_their_own_codes`, `the_database_standing_follows_the_decision_table_of_the_paused_rule`; the no-database half is `without_a_business_database_the_standing_is_the_pools_503` |
+| `auth_db_outage_tests::in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router` | `db_with_a_healthy_database_the_decisions_are_unchanged` and the new `auth_f1_tests::db_a_user_changed_in_sql_is_refused_on_the_very_next_request` (blocked, deleted, paused, restored: stronger: out of band, same token) |
+| `auth_db_outage_tests::in_memory_mode_authenticates_as_before` | `without_a_business_database_a_token_gets_the_pools_503_and_the_anonymous_routes_answer_as_before` (new, plain; the anonymous half) and `auth_f1_tests::db_auth_me_answers_the_row_and_sees_a_change_made_in_sql` (the authenticated half) |
+| `http_characterization_admin_tests::s2_vezha84::in_memory_the_role_is_changed_in_keycloak_first_and_a_failure_stores_nothing` | the role-change tests of the suite on the database (`http_characterization_admin_tests.rs` `RoleMappingStatus(500)` cases, `qa_vezha84.rs`) |
+| `http_characterization_admin_tests::s2_vezha88::in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_reaches_keycloak` | `a_promotion_through_the_role_api_holds_block_and_delete_back_and_keycloak_is_never_ahead`, `a_refused_admin_carries_on_and_a_stale_admin_flag_decides_until_the_next_sync` and the new `auth_f1_tests::db_a_role_change_is_visible_to_the_peer_admin_guard_at_once` |
+| `http_characterization_admin_tests::the_role_put_without_a_database_shows_blocked_at_and_skips_a_deleted_user` | `the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account` and `a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the_unknown_user_404` (the role PUT is one of the four) |
+| `http_characterization_admin_tests::deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keycloak_agrees` | rewritten on the database: `deleting_a_customer_refuses_it_on_the_next_request_only_when_keycloak_agrees` (same four Keycloak modes; asserts the tombstone and the very next request) |
+| `ws_platform_admin_recheck_tests::memory_a_withdrawn_platform_flag_ends_the_sessions_it_alone_held_and_keeps_the_ones_the_cluster_holds`, `memory_a_session_captured_without_the_platform_flag_never_reads_it`, `memory_a_user_the_store_does_not_know_holds_no_platform_authority`, `memory_a_demotion_undone_before_the_tick_ends_nothing`, `memory_every_session_of_one_demoted_admin_ends_at_the_same_tick`, `memory_the_watchdog_ends_a_demoted_platform_admins_sessions_at_the_first_tick_after_the_demotion` | the `db_*` runs of the same `World` functions: `db_a_withdrawn_platform_flag_...`, `db_a_session_captured_without_...`, `db_a_user_without_a_row_holds_no_platform_authority`, `db_a_demotion_undone_before_the_tick_ends_nothing`, `db_every_session_of_one_demoted_admin_ends_at_the_same_tick` (the last also covers the paused-clock test: nobody closed by a tick that found them authorised, everybody of the demoted ends at one tick, the cluster-held ones stay). Lost: "the demotion is NOT noticed before the tick" (30 s after) of the deleted watchdog test |
+| `ws_session_recheck_tests::the_recheck_decides_from_the_store_without_a_business_database`, `the_tick_lowers_the_command_line_flag_of_a_demoted_caller_from_the_store` | `db_the_recheck_decides_every_case_of_the_table_with_the_grants_table` / `..._without_the_grants_table`, `db_the_tick_lowers_the_command_line_flag_of_a_demoted_caller_with_the_grants_table` / `..._without_...` |
+| `session_grace_tests::in_memory_a_user_the_store_does_not_hold_has_no_authority_at_the_watchdog` | `ws_platform_admin_recheck_tests::db_a_user_without_a_row_holds_no_platform_authority` |
+| `qa_vezha33_d2::without_a_business_database_every_route_of_the_remote_gate_answers_the_pools_503`, `..._the_admin_server_writes_answer_the_pools_503` (D2 QA, plain sockets with an in-memory user) | `without_a_business_database_a_token_gets_the_pools_503_...` (every authenticated route is 503 at the user lookup now); the gate itself is pinned on the database tier. NO twin for the 403-before-503 ordering of the second: unreachable without a user store |
+| `pagination_route_tests` (the file: one test of the in-memory page windows of the incident, audit and customer lists) | the page window of the database routes: `pagination_tests` and the three suites' database cases (the file's own header says so) |
+| `http_characterization_admin_tests::clear_metrics_without_a_business_database_checks_the_id_and_answers_the_pools_503` | none needed: with no business database the route is the 503 at the user lookup; the id check and the delete are in `clear_metrics_takes_every_uuid_spelling_...` |
+| `startup_tests::the_load_takes_the_users_and_nothing_else` | renamed and inverted: `a_start_on_a_database_with_rows_loads_nothing_into_memory`; `the_start_up_load_reads_only_the_users` -> `the_start_up_loads_nothing_into_memory` (plain source pin) |
+| 22 characterization snapshot cases of the memory tier (a signed-in user against an app with no database: the three `matrix_memory_plain_user_every_route`, 6 `platform_admin`, 6 `clusters_servers`, 4 `alerts`, 6 `streaming` cases) | their routes' database cases and matrices; the memory tier keeps the anonymous matrices and the cases that need no user |
+| 11 `health_auth` memory-tier cases (`login_ok`, `login_ok_admin`, `me_with_{user,admin,cookie}_token`, `metrics_with_{user,admin}_token`, `oidc_exchange_ok`, `refresh_ok`, `refresh_snake_case_field_is_accepted`, `refresh_cookie_ok`) | **no snapshot twin** (see Residuals): the wire behaviour is held by the converted `login_*`, `cookies_from_login_authenticate_and_satisfy_the_csrf_guard` and the `db_*` tests below; the `covers` of the three routes moved to the neighbouring cases `login_invalid_credentials`, `refresh_empty_token`, `oidc_exchange_empty_code` |
+
+Also deleted, not tests: `Store` helpers `cluster_owner_hidden_in_store`, `has_cluster_access`; test helpers `memory_user` (`auth_db_outage_tests`), `handshake` (`qa_vezha33_d2`), `MemoryWorld` x2.
+
+**Moved to the database tier** (same name unless noted, `#[ignore]`d, now on `TestApp::on_database()` / `build_unseeded_database_app` / a seeded `World`; assertions on the Store replaced by SQL probes): `abuse_limits_tests` x4
+(`a_valid_user_is_not_charged_by_address`, `another_user_and_the_safe_methods_are_not_counted`, `behind_an_untrusted_proxy_...`, `only_what_nobody_vouched_for_...`), `auth_qa64b_tests` x2 (`refresh_reads_the_*_spelling_...`),
+`auth_tests` x4 (`app_*`), `auth_audience_tests` x2, `berserk2_fix64_tests` x2, `berserk2_qa64_tests` x3 (`db_the_login_comparison_agrees_...` renamed), `berserk2_s2a_tests` x6 (`db_metrics_*`, `db_a_login_*`),
+`channel_config_*` x2, `datetime_tests` x1 (a valid bound is now served: 200), `qa_vezha193` x3, `s2_round2` x1, `http_characterization_tests` x4 (`login_*`, `the_idp_is_called_exactly_once_...`, `cookies_from_login_...`),
+`path_rejection_qa_tests` x1, `storage_health_tests` x3 (a business database was added to the app: the metrics-only apps could not sign in), `vacuum_route_tests` x10, `session_idp_age_tests` x12 (the world is seeded in Postgres),
+`ws_session_recheck_tests::db_the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session` (the paused-clock test of the in-memory world, on real I/O with 9 s margins; its interval constant is the plain test
+`the_watchdog_reauthenticates_every_60_seconds`), `auth_admin_sync_tests` x3 (`db_the_dashboard_socket_...`, `db_every_bodyless_platform_admin_route_...`, `db_the_exchange_and_refresh_answers_...`), `s2_vezha84` x2
+(`db_role_changes_are_serialised_one_after_the_other`, `db_a_request_dropped_after_the_keycloak_call_started_still_stores_the_role`).
+
+**Rewritten around the removed mirror**: `the_peer_admin_check_reads_the_row_and_fails_closed` (no mirror section; demoted and promoted out of band, deleted), `a_user_put_refreshes_the_entry_the_peer_admin_guard_reads` ->
+`a_user_demoted_in_sql_can_be_blocked_after_a_user_put_as_before` (the same 204), the three cache assertions of the user-PUT tests (blocked / deleted / active / held at the row lock) dropped, `cluster_owner_deleted_tests`
+lists (the in-memory tails are `NOT_DECIDERS` with the reason), `startup_qa_tests` (no `load_mirror`).
+
+**New** (`auth_f1_tests.rs`): `the_store_holds_no_users_and_main_has_no_user_mirror` (plain), `db_a_user_changed_in_sql_is_refused_on_the_very_next_request`, `db_auth_me_answers_the_row_and_sees_a_change_made_in_sql`,
+`db_a_first_sign_in_that_races_itself_ends_in_one_row_and_no_failure` (12 parallel first requests x 3 rounds; the VEZHA-233 retry), `db_a_token_for_a_user_deleted_elsewhere_is_refused_and_writes_nothing`,
+`db_a_role_change_is_visible_to_the_peer_admin_guard_at_once`, `f1_bench_authenticated_request_latency_with_a_seeded_database`; `auth_db_outage_tests::without_a_business_database_*` x2 (plain);
+`ws_session_recheck_tests::the_watchdog_reauthenticates_every_60_seconds` (plain); `startup_tests` x2 (renamed).
+
+### Measured (`FLOOR_SLACK=0` semantics; the floors are NOT edited: the integrator sets them)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` | clean (rustfmt applied to the touched files) |
+| `clippy-gate.sh backend` | **129 in 18** (lint, file) groups against the baseline 130 in 18: nothing new (a `type_complexity` of the new test file was fixed with a type alias); `clippy::collapsible_if` `main.rs` 17 -> 16 (the baseline needs `--refresh`, no-slack) |
+| plain tier (`cargo test --workspace`) | **2258 passed** (24 + 2234), 0 failed, 1746 ignored; floor is 2336: **plain -78** (the deleted and moved tests above, +4 new plain tests) |
+| DB tier (`cargo test -p vezha-backend -- --ignored --test-threads 8`) | **1746 tests**; whole-tier run on the tree before the last fixes: 1723 passed, 25 failed, 696 s (the 25 were the in-memory-to-database conversions that needed more than a builder swap: fixed one by one, see the test sections); the groups that touched them were re-run on the final tree: 113 passed, 0 failed; the final tree's WHOLE DB tier was **not** re-run. Floor is 1683: **db +63** (1746 - 2 deleted + moved + new, counted as listed) |
+| `arch-gate.sh` (report mode) | no raise, no new group (the two `unmapped-file` lines of the container are stale copies there, not in the repository); `db-handle-outside-adapter` `main.rs` 156 -> 155, `startup.rs` 5 -> 4; `file-size` `main.rs` 24428 -> 24171 (-257); `raw-sql-call` `main.rs` 227 -> 226; `raw-sql-literal` `main.rs` 229 -> 228; total 36371 -> 36110 in 122 groups. The integrator refreshes the baseline (lowered only) |
+| snapshots | 33 `.snap` files deleted (22 memory-tier cases of the other suites, 11 `health_auth` sign-in cases); no snapshot changed; `swagger.json` / route inventory unchanged |
+
+**Flake runs** (the groups the slice touches: `auth_`, `session_`, `ws_session_recheck`, `ws_platform_admin_recheck`, `startup`, `berserk2`, `s2_vezha8`, `vezha33_d3`, `abuse_limits`: 546 tests, plain and
+database, `--include-ignored --test-threads 8`): **5 / 5 green normal** (86 to 163 s), **3 / 3 green loaded** (work container `--cpus 2`, Postgres `--cpus 1`, a 40-process busy-loop container `--cpus 20`: 163 to 219 s).
+No fixed sleep was added to order anything: the new race test accepts every legitimate outcome (the winner is not asserted), the 60 s watchdog test moves the clock by jumps with 9 s margins and `wait_until`
+for every positive assertion (the negative ones, "not closed yet", are 400 ms looks inside those margins).
+
+**Planted failures** (mutants of `main.rs` in the container, `auth_f1_tests` run each time, the file restored after): P1 the peer-admin guard never sees an admin -> `db_a_role_change_is_visible_to_the_peer_admin_guard_at_once`
+RED; P2 a blocked account passes the standing check -> `db_a_user_changed_in_sql_is_refused_on_the_very_next_request` RED; P3 `/api/auth/me` answers a constant name -> `db_auth_me_answers_the_row_and_sees_a_change_made_in_sql` RED;
+P5 a `users` map put back into `Store` -> `the_store_holds_no_users_and_main_has_no_user_mirror` RED; **P4 the first sign-in upsert not retried on 23505 survived `auth_f1_tests`**: a race that needs the loser to
+pass the e-mail check together with the winner is not forced by 12 parallel requests every time. The retry is held by `vezha70::parallel_first_sign_ins_accept_once` and the QA barrier test of
+`## VEZHA-233 QA-fix batch and OIDC upsert race` (it failed 2 in 20 there with the retry off); they were not re-run for this plant. `db_a_first_sign_in_that_races_itself_...` pins the outcome (one row, no failure), not the interleaving.
+
+### Residuals and deviations from the handoff
+
+* **Item 11 (`ensure_oidc_user_db`) is not a transaction.** After S1 step (f) the function holds no connection across the identity provider's call, so the upsert, the admin-flag UPDATE and the invitation CTE are three
+  separate groups of statements by design (a transaction cannot span the verdict); each is a single statement (the upsert retried once on 23505, VEZHA-233), so there is no multi-statement write left to make atomic.
+* **The 11 `health_auth` sign-in snapshot cases are gone, not moved.** Recorded on the database tier they differ from the memory-tier snapshots (the fixture's user and admin e-mails are not the ones the cases type, 401 for the
+  login ones), and re-recording a different answer is not a "byte-for-byte" move. Owed: database-tier cases with the fixture's own identities for login / refresh / exchange / me (a follow-up for the suite owner).
+* **Lost coverage, named:** the plain "the watchdog notices a demotion at the NEXT tick and not 30 s before" assertion for the dashboard / tunnel sessions (kept for the role-removal tunnel in the new
+  `db_the_watchdog_ticks_every_60_seconds_...`); the 403-before-503 ordering of the remote gate and admin server writes without a database (unreachable).
+* `Store.clusters`, `cluster_members`, `servers`, the three no-database gate tails and `AppState.business_db: Option` stay for F2, as planned. `TestApp::in_memory()`, `build_memory_app` and `Tier::Memory` stay
+  (the anonymous cases and the "state shell" tests use them); F2 removes them.
+* The whole DB tier ran ONCE on the tree before the last fixes (below); the groups touched afterwards were re-run (113 tests), and the plain tier re-run whole. The final tree's whole DB tier was NOT re-run.
+
+### Leftovers
+
+Containers `r8d33f1-work`, `r8d33f1-pg`, `r8d33f1-burn` stopped and removed by name; `cargo clean` of `/target/r8d33f1`, `/target/r8d33f1b`, `/target/r8d33f1-clippy`, `/target/r8d33f1-arch`; the scratchpad
+files named `r8d33f1_*` removed by explicit name.

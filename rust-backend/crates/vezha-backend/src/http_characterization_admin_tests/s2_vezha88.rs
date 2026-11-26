@@ -69,141 +69,9 @@ fn answer(response: &crate::http_harness::HttpResponse) -> (StatusCode, Option<S
 }
 
 #[tokio::test]
-async fn in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_reaches_keycloak() {
-    // VEZHA-88, the in-memory path: the guard answers from the store's mirror. A non-admin target
-    // keeps the answers it always had (the role change goes through, block and delete say the
-    // pool's 503 since VEZHA-33 D3); the self-actions keep their 400s.
-    let app = TestApp::in_memory().await;
-    let (root, root_id) = memory_user(&app, "root@vezha.test", true).await;
-    let (_, peer) = memory_user(&app, "root2@vezha.test", true).await;
-    let (_, plain) = memory_user(&app, "plain@vezha.test", false).await;
-    let refused = |what: &str, response: crate::http_harness::HttpResponse| {
-        assert_eq!(
-            (response.status, code_of(&response).as_deref()),
-            REFUSED,
-            "{what}: {}",
-            response.text()
-        );
-        assert!(
-            response
-                .text()
-                .contains("cannot block, delete or change the role of another platform admin"),
-            "{what}: {}",
-            response.text()
-        );
-    };
-    for body in [
-        r#"{"isPlatformAdmin":false}"#,
-        r#"{"isPlatformAdmin":true}"#,
-    ] {
-        refused(
-            body,
-            memory_call(
-                &app,
-                &root,
-                "PUT",
-                &format!("/api/platform-admin/users/{peer}/role"),
-                Some(body),
-            )
-            .await,
-        );
-    }
-    refused(
-        "block",
-        memory_call(
-            &app,
-            &root,
-            "POST",
-            &format!("/api/platform-admin/customers/{peer}/block"),
-            None,
-        )
-        .await,
-    );
-    refused(
-        "delete",
-        memory_call(
-            &app,
-            &root,
-            "DELETE",
-            &format!("/api/platform-admin/customers/{peer}"),
-            None,
-        )
-        .await,
-    );
-    assert!(
-        app.stub.admin_calls().is_empty(),
-        "a refusal makes no Keycloak call: {:?}",
-        app.stub.admin_calls()
-    );
-    // the peer is untouched in the store
-    assert!(app.state.store.read().await.users[&peer].is_admin);
-    // a non-admin target: the guard lets it by (block / delete answer the pool's 503)
-    let block = memory_call(
-        &app,
-        &root,
-        "POST",
-        &format!("/api/platform-admin/customers/{plain}/block"),
-        None,
-    )
-    .await;
-    assert_eq!(
-        answer(&block),
-        (StatusCode::SERVICE_UNAVAILABLE, Some("0x00090001".into())),
-        "{}",
-        block.text()
-    );
-    // (VEZHA-80) unblock and delete answer the pool's 503 in this mode (VEZHA-33 D3: it was their
-    // own 500 "DB required"), after the guards
-    for (method, path) in [
-        (
-            "POST",
-            format!("/api/platform-admin/customers/{plain}/unblock"),
-        ),
-        ("DELETE", format!("/api/platform-admin/customers/{plain}")),
-    ] {
-        let response = memory_call(&app, &root, method, &path, None).await;
-        assert_eq!(
-            answer(&response),
-            (StatusCode::SERVICE_UNAVAILABLE, Some("0x00090001".into())),
-            "{method} {path}: {}",
-            response.text()
-        );
-    }
-    // the self-actions keep their answers
-    for (method, path, body, code) in [
-        (
-            "PUT",
-            format!("/api/platform-admin/users/{root_id}/role"),
-            Some(r#"{"isPlatformAdmin":false}"#),
-            "0x0008001D",
-        ),
-        (
-            "POST",
-            format!("/api/platform-admin/customers/{root_id}/block"),
-            None,
-            "0x00080020",
-        ),
-        (
-            "DELETE",
-            format!("/api/platform-admin/customers/{root_id}"),
-            None,
-            "0x00080025",
-        ),
-    ] {
-        let response = memory_call(&app, &root, method, &path, body).await;
-        assert_eq!(
-            answer(&response),
-            (StatusCode::BAD_REQUEST, Some(code.to_string())),
-            "{method} {path}: {}",
-            response.text()
-        );
-    }
-}
-
-#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_peer_admin_check_reads_the_row_and_the_mirror_and_fails_closed() {
-    // VEZHA-88: "is admin" is the stored `app_users.is_admin` OR its in-memory mirror; a target
+async fn the_peer_admin_check_reads_the_row_and_fails_closed() {
+    // VEZHA-88: "is admin" is the stored `app_users.is_admin` (F1: read now, no mirror); a target
     // that is not there is no admin; a database that cannot answer is an ERROR, never "no".
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -230,63 +98,32 @@ async fn the_peer_admin_check_reads_the_row_and_the_mirror_and_fails_closed() {
         (StatusCode::FORBIDDEN, 0x0008_0042)
     );
 
-    // the stored flag and its mirror disagree: either one says "admin"
+    // demoted out of band, in SQL: the very next question says "not an admin" (VEZHA-33 F1: there
+    // is no in-memory mirror that could still say "admin" after the row said "not")
     sql(
         &built,
         "UPDATE app_users SET is_admin = FALSE WHERE id = '{second_admin_user_id}'",
     )
     .await;
-    let mut mirror = state
-        .store
-        .read()
-        .await
-        .users
-        .get(&admin)
-        .cloned()
-        .unwrap_or_else(|| crate::User {
-            id: admin,
-            email: "root2@vezha.test".into(),
-            password: "x".into(),
-            name: "root2".into(),
-            is_admin: true,
-            created_at: crate::datetime::now(),
-            license_level: "Total".into(),
-            license_expires_at: None,
-            platform_paused: false,
-            ip_mismatch_policy: "Allow".into(),
-            blocked_at: None,
-            deleted_at: None,
-        });
-    mirror.is_admin = false;
-    state
-        .store
-        .write()
-        .await
-        .users
-        .insert(admin, mirror.clone());
     assert!(
         !target_is_platform_admin(state, admin).await.unwrap(),
-        "neither the row nor the mirror says admin"
+        "the row says not admin"
     );
-    mirror.is_admin = true;
-    state
-        .store
-        .write()
-        .await
-        .users
-        .insert(admin, mirror.clone());
+    sql(
+        &built,
+        "UPDATE app_users SET is_admin = TRUE WHERE id = '{second_admin_user_id}'",
+    )
+    .await;
     assert!(
         target_is_platform_admin(state, admin).await.unwrap(),
-        "the mirror says admin, the row does not"
+        "promoted out of band: admin again"
     );
-    // a deleted user is nobody's peer, in the row or in the mirror
+    // a deleted user is nobody's peer
     sql(
         &built,
         "UPDATE app_users SET is_admin = TRUE, deleted_at = NOW() WHERE id = '{second_admin_user_id}'",
     )
     .await;
-    mirror.deleted_at = Some(crate::datetime::now());
-    state.store.write().await.users.insert(admin, mirror);
     assert!(!target_is_platform_admin(state, admin).await.unwrap());
 
     // the database cannot answer: an error, not "not an admin" (fail closed)

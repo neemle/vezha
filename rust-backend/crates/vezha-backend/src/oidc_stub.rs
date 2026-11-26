@@ -21,7 +21,7 @@
 //!    unparsable body -> 401 0x00010020; an empty `email` -> 401 0x00010021.
 //!    The backend itself does NOT verify signature, expiry or issuer at this
 //!    step - it trusts the userinfo answer. (reads: the IdP's response)
-//! 3. `ensure_oidc_user_db` / `ensure_oidc_user_in_memory` - finds the
+//! 3. `ensure_oidc_user_db` - finds the
 //!    `app_users` row by **email** (DB; created on first login with
 //!    `id = sub` when it parses as a UUID) and calls `verify_admin_role`.
 //!    (reads: DB row by email; and the token claims through step 4)

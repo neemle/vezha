@@ -441,6 +441,33 @@ impl TestApp {
         Self::builder().database(db).build().await
     }
 
+    /// An app on a fresh database that has the schema and no rows (VEZHA-33 F1): where the tests
+    /// that only need a signed-in user live, now that there is no in-memory user store. The first
+    /// request of a token provisions its user, as in production. Database tier (`#[ignore]`).
+    pub(crate) async fn on_database() -> TestApp {
+        let db = TestDb::create().await.expect("create the test database");
+        Self::with_database(db).await
+    }
+
+    /// The e-mails of the `app_users` rows, sorted (a probe connection).
+    pub(crate) async fn stored_user_emails(&self) -> Vec<String> {
+        let client = crate::connect_postgres(
+            self.db.as_ref().expect("a database-backed app").url(),
+            "harness-users-probe",
+        )
+        .await
+        .expect("connect the probe");
+        let mut emails: Vec<String> = client
+            .query("SELECT email FROM app_users", &[])
+            .await
+            .expect("probe query")
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+        emails.sort();
+        emails
+    }
+
     /// Sends `request` as it is (no client-IP header is added) and collects
     /// the whole response.
     pub(crate) async fn send(&self, request: Request<Body>) -> HttpResponse {

@@ -78,6 +78,8 @@ mod auth_admin_sync_tests;
 mod auth_audience_tests;
 #[cfg(test)]
 mod auth_db_outage_tests;
+#[cfg(test)]
+mod auth_f1_tests;
 mod auth_first;
 #[cfg(test)]
 mod auth_first_qa_tests;
@@ -243,8 +245,6 @@ mod oidc_stub;
 mod owner_gate_tests;
 mod owner_standing;
 mod pagination;
-#[cfg(test)]
-mod pagination_route_tests;
 #[cfg(test)]
 mod pagination_tests;
 mod path_rejection;
@@ -641,8 +641,6 @@ const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
 #[derive(Default)]
 struct Store {
-    users: HashMap<Uuid, User>,
-    users_by_email: HashMap<String, Uuid>,
     clusters: HashMap<Uuid, Cluster>,
     cluster_members: HashMap<Uuid, HashMap<Uuid, String>>,
     servers: HashMap<Uuid, Server>,
@@ -4442,11 +4440,13 @@ async fn build_app_state_from(
         "OIDC authentication enabled (local auth disabled)"
     );
 
-    let mut store = Store::default();
+    let store = Store::default();
     let business_db = if let Some(ref connection) = business_db_url {
-        // VEZHA-33 T-START: the pool, then the phases of `startup` (schema, legacy-user sync, the
-        // load of the in-memory mirror) in transactions behind one advisory lock and bounded; a
-        // database that is not there ends the start with a clear error
+        // VEZHA-33 T-START: the pool, then the phases of `startup` (schema, legacy-user sync) in
+        // transactions behind one advisory lock and bounded; a database that is not there ends
+        // the start with a clear error. Nothing is loaded into memory any more (VEZHA-33 F1: the
+        // users, the last thing the start read into the Store, are read from the database by
+        // every request that needs them)
         let pool = PgPool::new(connection, "business")
             .await
             .map_err(|e| startup::unreachable_at_start("business", e))?;
@@ -4458,7 +4458,6 @@ async fn build_app_state_from(
                 .map_err(|_| anyhow!("could not take a connection from the new business pool"))?;
             let limits = startup::StartupLimits::production();
             startup::prepare_business_database(&mut conn, "business", &limits).await?;
-            startup::load_mirror(&mut conn, &mut store, "business", &limits).await?;
         }
         Some(pool)
     } else {
@@ -4750,51 +4749,6 @@ async fn import_missing_legacy_users(client: &tokio_postgres::Transaction<'_>) -
         )
         .await
         .context("failed to import missing legacy users into app_users")
-}
-
-/// Loads what is still mirrored in memory (VEZHA-33 T-START): the users (read by `auth_me` and the
-/// platform-admin gate: slice F1). The clusters, the members and the servers are NOT loaded: since
-/// D2 nothing reads them while a business database exists (their readers are the tails of the
-/// no-database twins), so a start no longer reads those tables into memory. The refresh tokens are
-/// not loaded either: nothing ever read them. The global geo blocks left the Store in slice D3.
-async fn hydrate_store_from_business_db(
-    client: &tokio_postgres::Transaction<'_>,
-    store: &mut Store,
-) -> Result<()> {
-    store.users.clear();
-    store.users_by_email.clear();
-
-    let users = client
-        .query(
-            "SELECT id, email, password, name, is_admin, created_at, license_level, \
-             license_expires_at, platform_paused, ip_mismatch_policy, blocked_at, deleted_at \
-             FROM app_users WHERE deleted_at IS NULL",
-            &[],
-        )
-        .await
-        .context("failed to load users from database")?;
-
-    for row in users {
-        let user = User {
-            id: row.get("id"),
-            email: row.get("email"),
-            password: row.get("password"),
-            name: row.get("name"),
-            is_admin: row.get("is_admin"),
-            created_at: row.get("created_at"),
-            license_level: row.get("license_level"),
-            license_expires_at: row.get("license_expires_at"),
-            platform_paused: row.get("platform_paused"),
-            ip_mismatch_policy: row.get("ip_mismatch_policy"),
-            blocked_at: row.get("blocked_at"),
-            deleted_at: row.get("deleted_at"),
-        };
-
-        store.users_by_email.insert(user.email.clone(), user.id);
-        store.users.insert(user.id, user);
-    }
-
-    Ok(())
 }
 
 fn resolve_web_root() -> PathBuf {
@@ -5276,19 +5230,17 @@ async fn auth_me(
 ) -> Result<Json<AuthMeResponse>, ApiError> {
     // The one authenticated route a platform-paused user is let into (VEZHA-91): the frontend
     // reads the identity to show the paused state. Blocked and deleted are refused as ever.
-    let auth = require_user_allowing_paused(&headers, &state).await?;
-    let store = state.store.read().await;
-    let user = store
-        .users
-        .get(&auth.user_id)
-        .ok_or_else(|| ApiError::not_found(0x00010013, "user not found"))?;
+    // VEZHA-33 F1: the identity is the row the request's own authentication read (one lookup by
+    // e-mail, as for every route), not a second authority: a user changed in the database is
+    // changed here by the very next request.
+    let (auth, user) = require_user_allowing_paused(&headers, &state).await?;
     Ok(Json(AuthMeResponse {
         id: user.id.to_string(),
-        email: user.email.clone(),
-        name: user.name.clone(),
-        // What THIS request was authorised as (`auth.is_admin`), not the stored flag
-        // the store mirrors: when the admin role could not be verified the two differ
-        // (VEZHA-213) and the answer must not claim an elevation the request lacks.
+        email: user.email,
+        name: user.name,
+        // What THIS request was authorised as (`auth.is_admin`), not the stored flag: when the
+        // admin role could not be verified the two differ (VEZHA-213) and the answer must not
+        // claim an elevation the request lacks.
         is_platform_admin: auth.is_admin,
     }))
 }
@@ -5487,10 +5439,8 @@ enum PausedRule {
 ///
 /// Three situations, told apart on purpose (VEZHA-96):
 ///
-/// * no business database (`state.business_db` is `None`, the in-memory mode of
-///   the dev and test builds): the in-memory store is asked instead and answers with the
-///   same codes (`in_memory_account_standing`, VEZHA-55); a user the store does not
-///   hold is refused with the same 503 (it used to pass);
+/// * no business database (`state.business_db` is `None`; VEZHA-33 F1 removed the in-memory
+///   store that used to answer): the request is refused with the pool's 503 `0x00090001`;
 /// * a pool, but the status cannot be read (`pool.get()` fails: the connection is
 ///   gone and the reconnect failed; or the query fails): the request is REFUSED
 ///   with 503 `0x00010028`, for everybody (a healthy user as well: that account
@@ -5509,31 +5459,17 @@ async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Resul
     reject_by_standing(state, user_id, PausedRule::Allow).await
 }
 
-/// The one standing check of a request (VEZHA-91, VEZHA-55): the row under `paused`, then the
-/// fixed 503 when the store cannot answer. `reject_if_blocked_or_deleted` is `Allow`, the
-/// authenticated request (`require_user_with`) passes its own rule.
+/// The one standing check of a request (VEZHA-91): the row under `paused`; a row that is not
+/// there passes (nothing marks the account blocked, and `ensure_oidc_user_db` has just created or
+/// loaded it). `reject_if_blocked_or_deleted` is `Allow`, the authenticated request
+/// (`require_user_with`) passes its own rule. (The session watchdog reads `read_account_standing`
+/// itself and treats a missing row as "no platform authority".)
 async fn reject_by_standing(
     state: &AppState,
     user_id: &Uuid,
     paused: PausedRule,
 ) -> Result<(), ApiError> {
-    let row = read_account_standing(state, user_id, paused).await?;
-    require_an_answer(state, user_id, row)
-}
-
-/// A REQUEST is let through only on an answer (VEZHA-55): in the in-memory mode a user the
-/// store does not hold is `AccountRow::Missing`, and that is not "nothing marks it blocked"
-/// as it is for a database row (which `ensure_oidc_user_db` has just created or loaded): the
-/// store cannot answer, so the request is refused with the fixed 503. (The session watchdog
-/// reads `read_account_standing` itself and treats the same row as "no platform authority".)
-fn require_an_answer(state: &AppState, user_id: &Uuid, row: AccountRow) -> Result<(), ApiError> {
-    if row == AccountRow::Missing && state.business_db.is_none() {
-        warn!(
-            %user_id,
-            "account status lookup: the in-memory store holds no such user; refusing the request"
-        );
-        return Err(account_status_unavailable());
-    }
+    read_account_standing(state, user_id, paused).await?;
     Ok(())
 }
 
@@ -5552,8 +5488,7 @@ async fn reject_if_blocked_deleted_or_paused(
 /// (VEZHA-219): the STORED platform-admin flag, read with the status in the same statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccountRow {
-    /// No `app_users` row for the id (or, in the in-memory mode, no user in the store: a request
-    /// then gets the 503, see `require_an_answer`).
+    /// No `app_users` row for the id.
     Missing,
     /// The row: `app_users.is_admin`.
     Stored { is_admin: bool },
@@ -5565,12 +5500,13 @@ async fn read_account_standing(
     user_id: &Uuid,
     paused: PausedRule,
 ) -> Result<AccountRow, ApiError> {
-    let Some(ref pool) = state.business_db else {
-        // No business database (the in-memory mode of the dev and test builds): the store
-        // is the account record and answers with the same codes as the database does
-        // (VEZHA-55). It fails CLOSED when it cannot answer: it no longer passes.
-        return in_memory_account_standing(state, user_id, paused).await;
-    };
+    // No business database: there is no account record to read (VEZHA-33 F1 removed the in-memory
+    // one), so the request fails CLOSED with the pool's 503 `0x00090001`, as every route that
+    // needs the database does.
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
     let guard = pool.get().await.map_err(|err| {
         warn!(
             %user_id,
@@ -5599,8 +5535,7 @@ async fn read_account_standing(
 }
 
 /// What an account's standing means for a request: the ONE mapping of [`owner_standing::OwnerState`]
-/// to the answer, shared by the database read (`read_account_standing`) and the in-memory twin
-/// (`in_memory_account_standing`), so the two cannot drift. Deleted -> 403 `0x00010016`,
+/// to the answer, made of the database row (`read_account_standing`). Deleted -> 403 `0x00010016`,
 /// blocked -> 403 `0x00010017`, platform-paused under `PausedRule::Refuse` and not an admin ->
 /// 403 `0x00010029` (the code is spelled as a literal HERE, once: the role-refusal source scan
 /// classifies by it); `Missing` is `AccountRow::Missing`.
@@ -5627,33 +5562,6 @@ fn account_row_for(
             Ok(AccountRow::Stored { is_admin })
         }
     }
-}
-
-/// The account standing in the in-memory mode (VEZHA-55): the classification
-/// `read_account_standing` makes of a database row, made of the store's `User`.
-/// Deleted -> 403 `0x00010016`, blocked -> 403 `0x00010017`, platform-paused under
-/// `PausedRule::Refuse` and not an admin -> 403 `0x00010029`. A user the store does not
-/// hold is not "no row": every flow that authenticates a user puts it in the store first,
-/// so its absence means the store cannot answer: `AccountRow::Missing`, which a request
-/// answers with the fixed 503 (`require_an_answer`).
-async fn in_memory_account_standing(
-    state: &AppState,
-    user_id: &Uuid,
-    paused: PausedRule,
-) -> Result<AccountRow, ApiError> {
-    let store = state.store.read().await;
-    let Some(user) = store.users.get(user_id) else {
-        return Ok(AccountRow::Missing);
-    };
-    // the shared classification and the shared mapping to the answer (`OwnerState::classify`,
-    // `account_row_for`): the same as a database row's
-    let standing = owner_standing::OwnerState::classify(
-        true,
-        user.deleted_at,
-        user.blocked_at,
-        user.platform_paused,
-    );
-    account_row_for(standing, user.is_admin, paused)
 }
 
 async fn exchange_oidc_token(
@@ -5755,32 +5663,18 @@ async fn ensure_oidc_user_for_profile(
 ) -> Result<User, ApiError> {
     let oidc = &state.oidc;
 
-    let synced = if let Some(ref pool) = state.business_db {
-        // VEZHA-33 S1, step (f): no pooled connection is held across the identity provider's JWKS
-        // call (`ensure_oidc_user_db` takes and gives one back around each group of statements).
-        ensure_oidc_user_db(pool, oidc, profile, token, acceptance).await?
-    } else {
-        ensure_oidc_user_in_memory(state, profile, token).await?
-    };
+    // No business database, no user store (VEZHA-33 F1 removed the in-memory one): the pool's 503
+    // `0x00090001`, after the identity provider vouched for the token (the profile is read first).
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    // VEZHA-33 S1, step (f): no pooled connection is held across the identity provider's JWKS
+    // call (`ensure_oidc_user_db` takes and gives one back around each group of statements).
     let OidcUserSync {
         user: stored,
         admin_unverified,
-        accepted_invitations,
-    } = synced;
-
-    // The mirror in the store holds the STORED flag: when the admin role could not be
-    // verified (VEZHA-213) the stored flag was left alone, and the mirror follows it.
-    let mut store = state.store.write().await;
-    store.users_by_email.insert(stored.email.clone(), stored.id);
-    store.users.insert(stored.id, stored.clone());
-    for (cluster_id, role) in accepted_invitations {
-        store
-            .cluster_members
-            .entry(cluster_id)
-            .or_default()
-            .insert(stored.id, role);
-    }
-    drop(store);
+    } = ensure_oidc_user_db(pool, oidc, profile, token, acceptance).await?;
 
     // What THIS request may do: an unverified admin claim grants no elevation, whatever
     // the stored flag says (the answer is for this request only; nothing is written).
@@ -5800,9 +5694,6 @@ struct OidcUserSync {
     /// `verify_admin_role` gave no decision (`AdminVerdict::Unknown` or `NoClaim`): the request is not
     /// elevated and the stored flag was not written.
     admin_unverified: bool,
-    /// The memberships a pending invitation just became at this sign-in (VEZHA-70):
-    /// `(cluster_id, role)`, to mirror into the store. Empty almost always.
-    accepted_invitations: Vec<(Uuid, String)>,
 }
 
 async fn fetch_oidc_profile(
@@ -5916,15 +5807,12 @@ async fn ensure_oidc_user_db(
                 .map_err(|e| db_error("sync admin role", e))?;
             user.is_admin = kc_admin;
         }
-        let accepted_invitations = if acceptance == InvitationAcceptance::AtSignIn {
-            accept_pending_invitations(pool, oidc, &user, profile).await
-        } else {
-            Vec::new()
-        };
+        if acceptance == InvitationAcceptance::AtSignIn {
+            accept_pending_invitations(pool, oidc, &user, profile).await;
+        }
         return Ok(OidcUserSync {
             user,
             admin_unverified: verdict.decided().is_none(),
-            accepted_invitations,
         });
     }
 
@@ -5989,11 +5877,10 @@ async fn ensure_oidc_user_db(
         .await?
         .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
     drop(conn);
-    let accepted_invitations = accept_pending_invitations(pool, oidc, &user, profile).await;
+    accept_pending_invitations(pool, oidc, &user, profile).await;
     Ok(OidcUserSync {
         user,
         admin_unverified,
-        accepted_invitations,
     })
 }
 
@@ -6009,16 +5896,16 @@ async fn ensure_oidc_user_db(
 ///   an invitation whose role is not a grantable one (`Viewer`, `Manager`, `Admin`) is left
 ///   alone, so no invitation can ever make an Owner.
 /// * It never fails the sign-in: any database error is logged at warn with the user id and the
-///   SQLSTATE only (never the e-mail, never the server's message) and the answer is empty;
-///   the invitation stays pending and the next request tries again.
+///   SQLSTATE only (never the e-mail, never the server's message); the invitation stays pending
+///   and the next request tries again.
 async fn accept_pending_invitations(
     pool: &PgPool,
     oidc: &OidcConfig,
     user: &User,
     profile: &OidcUserInfoResponse,
-) -> Vec<(Uuid, String)> {
+) {
     if !profile.email_verified || user.blocked_at.is_some() || user.deleted_at.is_some() {
-        return Vec::new();
+        return;
     }
     // A connection of its own (VEZHA-33 S1, step (f): none is held across the JWKS call before
     // this). A pool that cannot give one fails like the statement does: the sign-in goes on.
@@ -6030,15 +5917,8 @@ async fn accept_pending_invitations(
         Err(_) => Err(None),
     };
     match result {
-        Ok(rows) => rows
-            .iter()
-            .map(|row| {
-                (
-                    row.get::<_, Uuid>("cluster_id"),
-                    row.get::<_, String>("role"),
-                )
-            })
-            .collect(),
+        // the memberships are rows of `cluster_members` now: nothing mirrors them in memory
+        Ok(_) => {}
         Err(err) => {
             // One line per window (VEZHA-70 batch 4): while the statement fails (a table
             // problem, an outage) EVERY sign-in and every first request of a user fails it, so
@@ -6055,7 +5935,6 @@ async fn accept_pending_invitations(
                     "accepting pending cluster invitations failed; the sign-in goes on"
                 );
             }
-            Vec::new()
         }
     }
 }
@@ -6113,53 +5992,6 @@ async fn load_legacy_user_by_email(
     };
 
     Ok(row.map(|value| user_from_row(&value)))
-}
-
-async fn ensure_oidc_user_in_memory(
-    state: &AppState,
-    profile: &OidcUserInfoResponse,
-    token: &str,
-) -> Result<OidcUserSync, ApiError> {
-    let verdict = verify_admin_role(&state.oidc, token).await;
-    let admin_unverified = verdict.decided().is_none();
-    let mut store = state.store.write().await;
-    if let Some(user_id) = store.users_by_email.get(&profile.email).copied() {
-        if let Some(user) = store.users.get_mut(&user_id) {
-            // `Unknown` leaves the stored flag alone (VEZHA-213), as the database
-            // path does.
-            if let Some(kc_admin) = verdict.decided() {
-                user.is_admin = kc_admin;
-            }
-            return Ok(OidcUserSync {
-                user: user.clone(),
-                admin_unverified,
-                accepted_invitations: Vec::new(),
-            });
-        }
-    }
-
-    let kc_id = Uuid::parse_str(&profile.sub).unwrap_or_else(|_| Uuid::new_v4());
-    let user = User {
-        id: kc_id,
-        email: profile.email.clone(),
-        password: format!("oidc:{}", profile.sub),
-        name: oidc_display_name(profile),
-        is_admin: verdict.is_admin(),
-        created_at: datetime::now(),
-        license_level: "Total".to_string(),
-        license_expires_at: None,
-        platform_paused: false,
-        ip_mismatch_policy: "Allow".to_string(),
-        blocked_at: None,
-        deleted_at: None,
-    };
-    store.users_by_email.insert(user.email.clone(), user.id);
-    store.users.insert(user.id, user.clone());
-    Ok(OidcUserSync {
-        user,
-        admin_unverified,
-        accepted_invitations: Vec::new(),
-    })
 }
 
 fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
@@ -11852,26 +11684,14 @@ async fn delete_global_geo_block(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The returned row of a user PUT into the in-memory user entry (the pre-D3 write-through; see the
-/// comment of `update_user_license`). The store lock is held for the insert only.
-async fn refresh_store_user(state: &AppState, user: &User) {
-    let mut store = state.store.write().await;
-    store.users.insert(user.id, user.clone());
-}
-
 /// The four user PUTs (license, pause, ip-policy, role; VEZHA-87) share one shape: ONE UPDATE that
 /// skips a deleted account (`AND deleted_at IS NULL`, so a deleted or unknown id is the route's own
 /// 404 and nothing is written) and RETURNS the whole row with `blocked_at` / `deleted_at`. The
 /// answer is built from that row, so a blocked account shows its real `blockedAt`. The row lock the
-/// UPDATE takes makes a block or a delete that commits first visible to it. The first three write
-/// the returned row into the in-memory user entry (`refresh_store_user`) AFTER the UPDATE's commit
-/// and after the pooled connection went back, as they did before VEZHA-33 D3 (QA F5: the peer-admin
-/// guard `target_is_platform_admin` of the F1 slice still reads `is_admin` from that entry, so
-/// dropping the refresh changed which answer a block gave after an out-of-band demotion). The cache
-/// write is a blind insert on purpose: re-reading the row under the store write lock would hold that
-/// lock across a database round trip, so the two out-of-order cache writes this leaves open are an
-/// OWNER NOTE in `TESTING.md` (VEZHA-87 TL review), not a fix. The role change mirrors in
-/// `change_user_role` (F1). F1 deletes the map and this helper with it.
+/// UPDATE takes makes a block or a delete that commits first visible to it. Nothing is written
+/// anywhere else: the in-memory user entry these PUTs used to refresh (a blind insert whose
+/// out-of-order writes were an owner note of the VEZHA-87 TL review) is gone with the Store's user
+/// maps (VEZHA-33 F1), and the peer-admin guard `target_is_platform_admin` reads the row.
 async fn update_user_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11910,7 +11730,6 @@ async fn update_user_license(
     let user = user_from_row(&row);
     ensure_legacy_user_row(client, user_id).await?;
     drop(_pool_guard);
-    refresh_store_user(&state, &user).await;
 
     Ok(Json(admin_user_to_response(&user)))
 }
@@ -11948,7 +11767,6 @@ async fn update_user_pause(
     let user = user_from_row(&row);
     ensure_legacy_user_row(client, user_id).await?;
     drop(_pool_guard);
-    refresh_store_user(&state, &user).await;
 
     Ok(Json(admin_user_to_response(&user)))
 }
@@ -11993,7 +11811,6 @@ async fn update_user_ip_policy(
     let user = user_from_row(&row);
     ensure_legacy_user_row(client, user_id).await?;
     drop(_pool_guard);
-    refresh_store_user(&state, &user).await;
 
     Ok(Json(admin_user_to_response(&user)))
 }
@@ -12061,32 +11878,22 @@ async fn change_user_role(
 
     // The user must exist before the identity provider is asked anything. The connection is
     // given back before the Keycloak calls (VEZHA-97).
-    if let Some(ref pool) = state.business_db {
-        let found = {
-            let conn = pool.get().await?;
-            let client: &tokio_postgres::Client = &conn;
-            owner_standing::read_user(client, &user_id)
-                .await
-                .map_err(|e| db_error("failed to read user for role change", e))?
-        };
-        if !found.is_live() {
-            return Err(ApiError::not_found(
-                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
-                "user not found",
-            ));
-        }
-    } else {
-        let store = state.store.read().await;
-        if !store
-            .users
-            .get(&user_id)
-            .is_some_and(|user| user.deleted_at.is_none())
-        {
-            return Err(ApiError::not_found(
-                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND_IN_STORE,
-                "user not found",
-            ));
-        }
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let found = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        owner_standing::read_user(client, &user_id)
+            .await
+            .map_err(|e| db_error("failed to read user for role change", e))?
+    };
+    if !found.is_live() {
+        return Err(ApiError::not_found(
+            codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
+            "user not found",
+        ));
     }
 
     // The role is changed in Keycloak FIRST; nothing is stored unless that succeeded.
@@ -12094,54 +11901,33 @@ async fn change_user_role(
     keycloak_set_platform_admin_role(&state.oidc, &admin_token, &user_id.to_string(), make_admin)
         .await?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        // The statement itself leaves another admin's row alone (the check above and the
-        // write are two steps; a promotion between them must not be undone here).
-        let row = client
-            .query_opt(
-                "UPDATE app_users SET is_admin = $2 \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                   AND (is_admin = FALSE OR id = $3) \
-                 RETURNING id, email, password, name, is_admin, \
-                           created_at, license_level, \
-                           license_expires_at, platform_paused, \
-                           ip_mismatch_policy, blocked_at, deleted_at",
-                &[&user_id, &make_admin, &admin_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to update user role", e))?;
-        let Some(row) = row else {
-            refuse_if_target_is_platform_admin(state, user_id).await?;
-            return Err(ApiError::not_found(
-                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
-                "user not found",
-            ));
-        };
-        let user = user_from_row(&row);
-
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
-
-        return Ok(Json(admin_user_to_response(&user)));
-    }
-
-    let mut store = state.store.write().await;
-    let user = store
-        .users
-        .get_mut(&user_id)
-        .filter(|user| user.deleted_at.is_none())
-        .ok_or_else(|| {
-            ApiError::not_found(
-                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND_IN_STORE,
-                "user not found",
-            )
-        })?;
-
-    user.is_admin = make_admin;
-    Ok(Json(admin_user_to_response(user)))
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    // The statement itself leaves another admin's row alone (the check above and the
+    // write are two steps; a promotion between them must not be undone here).
+    let row = client
+        .query_opt(
+            "UPDATE app_users SET is_admin = $2 \
+             WHERE id = $1 AND deleted_at IS NULL \
+               AND (is_admin = FALSE OR id = $3) \
+             RETURNING id, email, password, name, is_admin, \
+                       created_at, license_level, \
+                       license_expires_at, platform_paused, \
+                       ip_mismatch_policy, blocked_at, deleted_at",
+            &[&user_id, &make_admin, &admin_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to update user role", e))?;
+    let Some(row) = row else {
+        drop(_pool_guard);
+        refuse_if_target_is_platform_admin(state, user_id).await?;
+        return Err(ApiError::not_found(
+            codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
+            "user not found",
+        ));
+    };
+    let user = user_from_row(&row);
+    Ok(Json(admin_user_to_response(&user)))
 }
 
 /// The one answer of the platform-admin peer guard (VEZHA-88): block, delete and role change
@@ -12151,25 +11937,22 @@ const PEER_ADMIN_REFUSED_TEXT: &str =
     "cannot block, delete or change the role of another platform admin";
 
 /// Whether `target` is a platform admin: the STORED flag (`app_users.is_admin`, which the
-/// token's verified admin claim syncs at the target's own requests) or its in-memory mirror
-/// says so. A target that does not exist is not an admin (the handler answers its own 404).
-/// A database that cannot answer is an error, never "not an admin" (fail closed).
+/// token's verified admin claim syncs at the target's own requests), read now. A target that
+/// does not exist is not an admin (the handler answers its own 404). A database that cannot
+/// answer is an error, never "not an admin" (fail closed), and so is no database at all (503
+/// `0x00090001`). VEZHA-33 F1: there is no in-memory copy to ask after the database said "not an
+/// admin", so a user demoted out of band is not an admin here either.
 async fn target_is_platform_admin(state: &AppState, target: Uuid) -> Result<bool, ApiError> {
-    if let Some(ref pool) = state.business_db {
-        let conn = pool.get().await?;
-        let client: &tokio_postgres::Client = &conn;
-        let standing = owner_standing::read_user(client, &target)
-            .await
-            .map_err(|e| db_error("failed to read user role", e))?;
-        if standing.is_live() && standing.is_admin {
-            return Ok(true);
-        }
-    }
-    let store = state.store.read().await;
-    Ok(store
-        .users
-        .get(&target)
-        .is_some_and(|user| user.deleted_at.is_none() && user.is_admin))
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let conn = pool.get().await?;
+    let client: &tokio_postgres::Client = &conn;
+    let standing = owner_standing::read_user(client, &target)
+        .await
+        .map_err(|e| db_error("failed to read user role", e))?;
+    Ok(standing.is_live() && standing.is_admin)
 }
 
 /// `403 0x00080042` when `target` is a platform admin (see
@@ -12467,15 +12250,8 @@ async fn customer_action(
         ));
     }
 
-    if action == CustomerAction::Delete {
-        // Evict from the in-memory store so subsequent reads reflect the tombstone.
-        let mut store = state.store.write().await;
-        if let Some(user) = store.users.remove(&customer_id) {
-            store.users_by_email.remove(&user.email);
-        }
-        drop(store);
-    }
-
+    // Nothing is evicted from memory after a delete: the tombstone (`deleted_at`) is what every
+    // later request reads (VEZHA-33 F1 removed the in-memory user cache).
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -15599,35 +15375,40 @@ async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthConte
 }
 
 async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
-    require_user_with(state, token, PausedRule::Refuse).await
+    require_user_with(state, token, PausedRule::Refuse)
+        .await
+        .map(|(auth, _)| auth)
 }
 
 /// The one authenticated-request entry point (VEZHA-91): the user of the access token, then the
 /// standing check under `paused` (`PausedRule::Refuse` for every request, `Allow` for
-/// `GET /api/auth/me` alone).
+/// `GET /api/auth/me` alone). It answers the context AND the row it read (VEZHA-33 F1: `auth_me`
+/// names the identity from it instead of asking a second authority).
 async fn require_user_with(
     state: &AppState,
     token: &str,
     paused: PausedRule,
-) -> Result<AuthContext, ApiError> {
+) -> Result<(AuthContext, User), ApiError> {
     let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
     // VEZHA-22 (G): the identity provider has vouched for the token, so this is the verified user:
     // the per-user limit on state-changing requests is charged here (inside the scope the router
     // layer opened for a POST / PUT / PATCH / DELETE; a no-op for any other request).
     abuse_limits::charge_user(user.id)?;
     reject_by_standing(state, &user.id, paused).await?;
-    Ok(AuthContext {
+    let auth = AuthContext {
         user_id: user.id,
         is_admin: user.is_admin,
-    })
+    };
+    Ok((auth, user))
 }
 
 /// `require_user` for `GET /api/auth/me` alone: a platform-paused user passes (VEZHA-91);
-/// blocked, deleted and a database that cannot answer are refused as in `require_user`.
+/// blocked, deleted and a database that cannot answer are refused as in `require_user`. It also
+/// answers the row the authentication read.
 async fn require_user_allowing_paused(
     headers: &HeaderMap,
     state: &AppState,
-) -> Result<AuthContext, ApiError> {
+) -> Result<(AuthContext, User), ApiError> {
     let token = extract_bearer_token(headers).ok_or_else(|| {
         ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
     })?;
@@ -16698,40 +16479,6 @@ fn parse_rfc3339_to_max_age(s: &str) -> Option<i64> {
     if secs <= 0 { None } else { Some(secs) }
 }
 
-/// VEZHA-81, in-memory store: the same question as [`owner_standing::cluster_hidden_from_caller`]
-/// (a platform admin is never refused; an owner the store does not hold is not "deleted"), the
-/// classification being the shared [`owner_standing::OwnerState`] one.
-fn cluster_owner_hidden_in_store(store: &Store, cluster: &Cluster, auth: &AuthContext) -> bool {
-    !auth.is_admin
-        && store.users.get(&cluster.owner_id).is_some_and(|owner| {
-            owner_standing::OwnerState::classify(
-                true,
-                owner.deleted_at,
-                owner.blocked_at,
-                owner.platform_paused,
-            )
-            .hides_cluster_from_members()
-        })
-}
-
-// No handler calls the in-memory access check since VEZHA-33 D1 + D2 (every route reads the
-// database); the owner-standing test still compares it with the database resolver, F2 deletes it.
-#[cfg(test)]
-fn has_cluster_access(store: &Store, cluster: &Cluster, auth: &AuthContext) -> bool {
-    if cluster_owner_hidden_in_store(store, cluster, auth) {
-        return false;
-    }
-    if auth.is_admin || cluster.owner_id == auth.user_id {
-        return true;
-    }
-
-    store
-        .cluster_members
-        .get(&cluster.id)
-        .and_then(|members| members.get(&auth.user_id))
-        .is_some()
-}
-
 fn is_valid_cluster_role(role: &str) -> bool {
     matches!(role, "Viewer" | "Manager" | "Admin")
 }
@@ -17099,7 +16846,7 @@ async fn cluster_hidden_from_caller_db(
 /// cluster's OWNER is a deleted customer, everybody but a platform admin has no access (`None`,
 /// the non-member answer of every route; nothing says why), whatever the member, grant or owner
 /// rows say. This is the central place of the rule for the role-based routes; the other
-/// membership helpers ask [`cluster_hidden_from_caller`] / [`cluster_owner_hidden_in_store`]
+/// membership helpers ask [`cluster_hidden_from_caller`]
 /// (the guard `cluster_access_is_decided_only_by_the_central_helpers` lists them all).
 async fn get_caller_cluster_role_db(
     client: &tokio_postgres::Client,
@@ -17174,9 +16921,6 @@ async fn get_caller_cluster_role_db(
 /// Returns the caller's cluster role rank from the in-memory store.
 fn get_caller_cluster_role_mem(store: &Store, cluster_id: Uuid, auth: &AuthContext) -> Option<u8> {
     let cluster = store.clusters.get(&cluster_id)?;
-    if cluster_owner_hidden_in_store(store, cluster, auth) {
-        return None;
-    }
     if auth.is_admin || cluster.owner_id == auth.user_id {
         return Some(cluster_role_rank("Owner"));
     }
@@ -19623,10 +19367,12 @@ async fn require_total_license_or_refuse(
     server_id: Uuid,
     refusal: &'static str,
 ) -> Result<(), ApiError> {
-    let Some(ref pool) = state.business_db else {
-        // In-memory store is used in dev/tests only; skip enforcement.
-        return Ok(());
-    };
+    // No business database: no licence to read, so no enforcement is skipped either (VEZHA-33 F1:
+    // the in-memory mode that skipped it is gone); the pool's 503.
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
     let client_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*client_guard;
     // "no active license" is Free; a lookup that FAILED is not (VEZHA-214): it answers the 503 of
@@ -22054,7 +21800,7 @@ fn require_allowed_ws_origin(state: &AppState, headers: &HeaderMap) -> Result<()
 /// anyone else is refused and the session ends. A session captured without the flag never
 /// reads it: a cluster role is not the platform's to withdraw. The BOUND, stated plainly: the
 /// stored flag is written by `update_user_role` (the demotion route, at once) and by
-/// `ensure_oidc_user_db` / `ensure_oidc_user_in_memory` when THAT user makes a request with a
+/// `ensure_oidc_user_db` when THAT user makes a request with a
 /// token whose admin verdict is a decision (VEZHA-213: `Unknown` writes nothing; VEZHA-219:
 /// neither does `NoClaim`, a token with no `realm_access.roles`, so a narrower-scope client of
 /// the same user cannot demote them), so a platform
@@ -23459,13 +23205,10 @@ async fn has_cluster_membership_with(
         };
     }
     let store = state.store.read().await;
-    if let Some(c) = store.clusters.get(&cluster_id) {
-        if cluster_owner_hidden_in_store(&store, c, auth) {
-            return Ok(false);
-        }
-        if c.owner_id == auth.user_id {
-            return Ok(true);
-        }
+    if let Some(c) = store.clusters.get(&cluster_id)
+        && c.owner_id == auth.user_id
+    {
+        return Ok(true);
     }
     Ok(store
         .cluster_members

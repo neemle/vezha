@@ -576,9 +576,9 @@ async fn verifier_fails_closed_when_the_jwks_endpoint_is_unreachable() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn app_admin_token_reaches_the_admin_route() {
-    let app = TestApp::in_memory().await;
-    assert!(app.state.business_db.is_none(), "in-memory mode");
+    let app = TestApp::on_database().await;
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -591,8 +591,9 @@ async fn app_admin_token_reaches_the_admin_route() {
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn app_non_admin_token_is_forbidden_on_the_admin_route() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let token = app.stub.mint(&TokenSpec::user("user@vezha.test"));
     let response = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
     assert_error(&response, StatusCode::FORBIDDEN, ERR_NOT_ADMIN);
@@ -623,8 +624,9 @@ async fn app_without_a_token_is_unauthorized() {
 /// Every bad token, with the stub behaving like Keycloak (userinfo verifies
 /// the token), is rejected with 401 on both an admin and an ordinary route.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn app_rejects_bad_tokens_the_idp_refuses() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let stub = &app.stub;
     let tokens: Vec<(&str, String)> = vec![
         (
@@ -686,8 +688,9 @@ async fn app_rejects_bad_tokens_the_idp_refuses() {
 /// adds the local check only for the admin claim). Tracked as VEZHA-55: if
 /// authentication moves to local validation, this test is meant to flip.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn app_verifier_denies_admin_even_if_the_idp_vouches_for_a_forged_token() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     app.stub.set_userinfo_mode(UserinfoMode::Lenient);
     let stub = &app.stub;
     let forged: Vec<(&str, String)> = vec![

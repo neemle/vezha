@@ -216,8 +216,9 @@ async fn an_unknown_valid_id_is_not_taken_for_a_malformed_one() {
 /// sibling routes, every other one is refused by both: the two cannot drift apart. The route pair:
 /// `GET .../servers/{id}/services` (`ApiPath`) against `GET .../servers/{id}` (`parse_uuid`).
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn apipath_and_parse_uuid_agree_on_every_spelling_of_an_id() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let token = app.stub.mint(&TokenSpec::user("qa189c@vezha.test"));
     let raw = "0b0c0d0e-0000-4000-8000-000000000001";
     let spellings: Vec<(String, String)> = vec![

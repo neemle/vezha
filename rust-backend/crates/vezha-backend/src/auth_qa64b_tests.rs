@@ -653,7 +653,7 @@ fn refresh_form_token(form: &str) -> String {
 
 async fn refresh_with(body: &str) -> (crate::http_harness::HttpResponse, Option<String>) {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     app.stub
         .set_token_mode(TokenMode::Issue(TokenSpec::user("user@vezha.test")));
     let r = app
@@ -671,6 +671,7 @@ async fn refresh_with(body: &str) -> (crate::http_harness::HttpResponse, Option<
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn refresh_reads_the_camel_case_spelling_and_sends_that_token_to_the_idp() {
     let (r, sent) = refresh_with(r#"{"refreshToken":"camel-token"}"#).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -678,6 +679,7 @@ async fn refresh_reads_the_camel_case_spelling_and_sends_that_token_to_the_idp()
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn refresh_reads_the_snake_case_spelling_and_sends_that_token_to_the_idp() {
     let (r, sent) = refresh_with(r#"{"refresh_token":"snake-token"}"#).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());

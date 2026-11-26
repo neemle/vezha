@@ -1677,10 +1677,11 @@ async fn the_customer_list_filters_read_strict_rfc3339_and_refuse_the_rest_with_
 /// pool, VEZHA-33 D3 removed the in-memory list): a strict instant or an empty bound passes the
 /// check and gets the pool's 503, anything else is the 400.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_before_the_pool_is_asked() {
     use super::http_harness::{TestApp, TestRequest, next_client_ip};
     use super::oidc_stub::TokenSpec;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let get = |query: &str| {
         TestRequest::new("GET", &format!("/api/platform-admin/customers?{query}"))
@@ -1696,13 +1697,8 @@ async fn the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_before_t
         "from=2025-01-01t03:00:00z&to=2999-01-01%2003:00:00Z",
     ] {
         let answer = app.fetch(get(query)).await;
-        assert_eq!(
-            answer.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{query}: {}",
-            answer.text()
-        );
-        assert_eq!(answer.json()["code"], "0x00090001", "{query}");
+        // (VEZHA-33 F1: the app has a business database now, so a valid bound is served: 200)
+        assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.text());
     }
     for (query, message) in [
         ("from=yesterday", FROM_REFUSED),
