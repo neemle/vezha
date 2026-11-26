@@ -23051,3 +23051,100 @@ Repeat runs (the test binary copied out of the target directory first, a second 
 | P2 | the retry fires on the wrong SQLSTATE (`is_foreign_key_violation`) | RED: the QA barrier test fails |
 | P3 | the new-format warning text back to the old one ("locked until the cooldown ends") | RED: the plain pin fails, and the DB test (P3b) fails |
 | P4 | the barrier test never releases the barrier (the unlock names another key) | RED as a HANG: the parked statements never run, the test did not finish and was killed by the 240 s `timeout` (exit 124); the barrier is what makes the test an instrument |
+
+
+## Backend integration 3 (VEZHA-177, 233, 204)
+
+Branch `run8-be-int3`, cut from main `fc5eff39` (run8-be-int2). Three merges, each `git merge --no-ff`, in this order: `run8-d204fix` (516de49d,
+VEZHA-204 ops tooling), `run8-c177fix` (e6267a60, VEZHA-177 M1) and `run8-e233-tl` (e8d4aa12, VEZHA-233 and the OIDC upsert fix); then the
+floors and the TESTING.md section (one commit), and `ci/arch/baseline.txt` as its own commit. Everything below was built and run in
+`vezha165-live:1` from a container-local copy (`git archive HEAD | tar -x`), the target directory `/target/r8beint3`, an own Postgres `r8beint3-pg`
+(`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0`. The numbers
+below are counts of this tree, not derived. No tracker ticket was created. `agent/`, `proto/`, `stack/` and `frontend/` are untouched by all
+three branches.
+
+### Merge conflicts and their resolution
+
+| merge | conflicts | resolution |
+|---|---|---|
+| `run8-d204fix` | none (TESTING.md and `scripts/ops/*` only) | none needed |
+| `run8-c177fix` | `rust-backend/TESTING.md` (append only) | both sections kept: the 204 sections, then the 177 sections |
+| `run8-e233-tl` | `ci/baselines/test-floor.txt`, `rust-backend/TESTING.md`; `grpc_modes.rs`, `main.rs`, `grpc_ingress_tests.rs` and the three snapshot files merged WITHOUT a textual conflict | floors: the lines left by the 177 merge kept as a placeholder, recomputed from the measured counts below; TESTING.md: both sides kept (the 233 sections after the 177 ones) |
+
+Semantic check of the files that merged cleanly (the diff of the merged tree against main was read): `grpc_modes.rs` carries both the 177 hunks (the
+`client_cert` field, `with_client_cert`, `client_cert_admits`, the renewal hook, `IdentityCause::ClientCertRefused`) and the 233 hunks (the 12-character code
+normalised before the redeem, the per-format attempt limit in both statements, `used_up_warning`). The 177 Hello hook is in `resolve_admission`, AFTER
+`verify_hello_identity` (the proof verification) and BEFORE `replay.admit` (the nonce is remembered), as on the 177 branch. `main.rs` carries the `mod`
+lines of both (`client_cert_header`, `enrolment_code` and their test modules), the 177 environment read and `with_client_cert` /
+`with_client_cert_outcomes` calls (`grpc_runtime_from_parts`, `start_embedded_grpc`), the `revoked_agent_certs` table at the end of `BUSINESS_SCHEMA_SQL`, the 233
+`enrolment_code::generate()` calls and the `UPSERT_OIDC_USER_SQL` retry in `ensure_oidc_user_db`. `Cargo.toml` (rustls-webpki, rustls-pki-types: dev to normal
+dependencies) merged; `Cargo.lock` is unchanged by all three.
+
+### Measured gates (the merged tree; no production edit was needed)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK (`cargo fmt --all --check`) |
+| `clippy-gate.sh backend` | 145 in 22 groups, equal to the committed baseline (145 in 22), no slack; nothing new, nothing grown; the baseline was NOT refreshed |
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **2355 passed**, 0 failed, 1551 ignored, 255 s (the gate's own verdict was FAIL only because the floor still said 2330: "the floor lags"; that is the floor edit below) |
+| `backend-tests.sh db` (`FLOOR_SLACK=0`, the WHOLE tier) | **1551 passed**, 0 failed, 803 s (625 s of tests; the same lagging-floor FAIL, the floor said 1531) |
+| floors in `ci/baselines/test-floor.txt` | plain 2355, db 1551 (the measured counts); agent 445 and agent-windows-rdp 81 unchanged (`agent/` is untouched: not re-run) |
+| `test-backend-tests.sh` (after the floor edit) | all cases behave as expected (plain reads as 2355, db as 1551) |
+| `check-ci-guards.sh` | OK |
+| `test-baseline-guard.sh` (run in the container; on the Windows host 50 cases fail for the environment) | 71 cases, 41 planted failures red as expected, 0 unexpected, OK |
+| `scripts/ops/test-terminal-audit-secrets.sh` (`REQUIRE_DB=1`, own Postgres container, on the host) | PASS: 143 `ok:` lines (99 static, 44 database), as its section documents |
+| Windows compile of the agent tests | not run: no agent, proto or `stack/` change in this merge |
+
+The sum of the branch floors would have been plain 2355 (2294 + 36 of 177 + 25 of 233) and db 1548 (1519 + 12 + 17); the measured plain count equals it and the
+measured db count is 3 higher (1551). The three are not attributed to a test here; the measured number is the one in the floor.
+The snapshot-drift step of `backend-tests.sh` is not meaningful in the container (no repository metadata there); the drift was checked on the host (below).
+
+### Snapshots
+
+The union of the branches' snapshot changes is what the merged code records: `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vezha-backend http_characterization`,
+then `-- --ignored http_characterization enrollment_join_matrix`, both exit 0; the snapshot directory copied out of the container is identical
+(`diff -r` empty) to the committed one, and `git status` on the host shows no snapshot changed. The two `health_auth` metrics snapshots
+(`metrics_with_admin_token`, `db_metrics_counts_the_seeded_rows`) gain only 4 added lines each (HELP/TYPE of `vezha_agent_client_cert_total` and
+`vezha_agent_client_cert_mode`, VEZHA-177); `grpc/enrollment_join_matrix.snap` is the VEZHA-233 file (the 12-character code row). Nothing was re-recorded.
+
+### Repeat runs (the OIDC upsert fix under the pool of VEZHA-33)
+
+| run | result |
+|---|---|
+| `vezha70::` (15 tests, `--ignored --test-threads 8`, includes `parallel_first_sign_ins_accept_once`), 5 times | **5 of 5 green** (15 passed each, 2.6 to 3.1 s) |
+| `qa_first_sign_in_race` and `tl_upsert_retry_bounds` (the 233 barrier test and the TL bound tests: 3 tests), 5 times | **5 of 5 green** (3 passed each, 1.3 to 1.6 s) |
+
+The whole DB tier passed once with the fix in place, `vezha70` among its 1551.
+
+### Connections of the DB tier
+
+`pg_stat_activity` (`backend_type = 'client backend'`) was sampled every second (767 samples) during the whole tier on `r8beint3-pg`
+(`max_connections = 100`). **Peak 63, including the sampler's own connection** (62 backends of the tests), below 100.
+
+### Architecture baseline (`ci/arch/baseline.txt`, refreshed once, its own commit)
+
+`scripts/ci/arch-gate.sh` (report mode) before the refresh: 37256 findings in 119 (rule, file) groups against the baseline of main, 36693 in 78 (main's
+baseline was already stale for the modules of the earlier merges); 45 groups new or worse, 2 improved (`main.rs`: `db-handle-outside-adapter` 171 -> 160,
+`file-size` 25650 -> 25551). `scripts/ci/arch-gate.sh --refresh --allow-increase` was run ONCE on this tree and the result committed (37256 in 119
+groups). The arch gate is NOT wired into CI (report mode only), so no CI job reads the file. Groups that rose, by cause:
+
+| cause | groups |
+|---|---|
+| VEZHA-177 `client_cert_header.rs` (new) | `db-handle-outside-adapter` 1, `raw-sql-call` 2, `raw-sql-literal` 2, `unmapped-file` 1 (6 findings in all) |
+| VEZHA-233 `enrolment_code.rs` (new) | `unmapped-file` 1 |
+| `grpc_modes.rs` grew by the 177 and 233 hunks | `file-size` 7718 -> 8217 (+499 lines), `db-handle-outside-adapter` 8 -> 9 |
+| `main.rs` (the 177 schema table, the 233 upsert constant) | `raw-sql-call` 227 -> 230, `raw-sql-literal` 229 -> 231 (`file-size` and `db-handle` of `main.rs` fell, see above) |
+| stale on main (modules of run8-be-int and run8-be-int2 the baseline never saw) | `pg_pool.rs` (VEZHA-33: db-handle 22, raw-sql-call 2, raw-sql-literal 1, sql-interpolated 1, unmapped-file 1); `metrics_partition.rs`, `metrics_retention.rs`, `metrics_rollup.rs`, `metrics_maintenance.rs`, `metrics_schema_partitioned.rs` (VEZHA-31); `storage_health.rs` (VEZHA-2); `disk_usage.rs`, `abuse_limits.rs`, `idp_standing.rs`; `terminal_audit_mode.rs` (infra-literal-nats 1, unmapped-file 1): each new module is one `unmapped-file` finding plus its SQL findings |
+
+### Owner items (by reference only; nothing was edited in `stack/`)
+
+* `TRUSTED_PROXY_COUNT`: section `## VEZHA-233 QA-fix batch and OIDC upsert race`, FIX 2 (the per-peer limit is skipped at 0, so 1000 wrong requests
+  kill the current code), and the VEZHA-22 owner items.
+* `stack/DEPLOY.md` line 171 (`ENROLMENT_LOCK_COOLDOWN_SECONDS`, "5.6e-5 per code on 6 digits": true for the old format only).
+* Rolling deploy order (the TL recommends): deploy the enrollment service BEFORE business-api and the frontend, as separate steps; see "Rolling deploy" in
+  `## VEZHA-233 enrolment codes` (an old enrollment replica compares a 12-character code raw to raw and applies the old limit of 5 and the cooldown to it).
+* `\d users` in production: the legacy `users` mirror table is not defined in this repository (`ensure_legacy_user_row`, the "Sibling upserts" table of the 233
+  QA-fix section); its unique indexes are to be read with `\d users` before the sibling upsert is judged safe.
+* VEZHA-177 Traefik steps (the header-stripping `headers` middleware first, then `passTLSClientCert`, the proxy secret) and `CLIENT_CERT_STRICT_START`:
+  `## VEZHA-177 forwarded client certificate (M1)`, "Owner steps".
+* VEZHA-204: the ops files are tools run by the owner; see `## VEZHA-204 terminal audit secrets`.
