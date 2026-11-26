@@ -332,13 +332,16 @@ async fn a_storm_across_licences_servers_and_a_server_delete_keeps_the_licence_p
         requests += work.len();
         for (what, status) in futures_util::future::join_all(work).await {
             *by_status.entry(format!("{what} {status}")).or_default() += 1;
-            // A 500 is tolerated for the attach to the doomed server, the issues and the server's
-            // delete: the foreign key of an assignment of a server that was deleted between the
-            // gate and the insert, or the deadlock the database breaks between that insert's
-            // key-share lock on the server row and the server delete's cascade (either side can be
-            // the victim): the S1 attach and the D2 delete, not D3 (D3 QA-fix F7, seen under CPU
-            // load). Any other 500 is a failure of the licence protocol.
-            let tolerated = what == DOOMED_ATTACH || what == "issue" || what == "server delete";
+            // A 500 is tolerated for the attach to the doomed server and the server's delete: the
+            // foreign key of an assignment of a server that was deleted between the gate and the
+            // insert, or the deadlock the database breaks between that insert's key-share lock on
+            // the server row and the server delete's cascade (either side can be the victim): the S1
+            // attach and the D2 delete, not D3 (D3 QA-fix F7, seen under CPU load; made
+            // deterministic by `vezha33_d3_tl`). Any other 500 is a failure of the licence protocol.
+            // TL review: the ISSUES are no longer tolerated. The issue's first step is the UPDATE of
+            // the server's row (it holds nothing a delete waits for), so it cannot be a victim of that
+            // cycle, and a tolerated issue would let a deadlock among the licence writers pass.
+            let tolerated = what == DOOMED_ATTACH || what == "server delete";
             if status == 500 && tolerated {
                 tolerated_500s += 1;
             }
