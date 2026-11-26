@@ -127,6 +127,11 @@ layer = "backend"
 note = "bootstrap and, today, every handler, repository function and helper that has not been split out"
 
 [[module]]
+glob = "rust-backend/crates/vezha-backend/src/startup.rs"
+layer = "backend"
+note = "the start-up orchestration of the process (VEZHA-33 T-START): the schema script, the legacy sync and the load under one lock; the composition root's own, it reaches into main.rs"
+
+[[module]]
 glob = "rust-backend/crates/vezha-backend/build.rs"
 layer = "backend"
 note = "build script (protoc)"
