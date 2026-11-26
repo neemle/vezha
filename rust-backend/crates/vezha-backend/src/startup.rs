@@ -24,6 +24,10 @@
 //!
 //! The in-memory persistence (no business database at all) is still there until slice F2; this
 //! module is only about a business database that IS configured.
+//!
+//! Not covered by the bounds: the metrics schema script (`apply_migration`: connect bound only), the
+//! NATS connect of the auxiliary modes (it logs and leaves the worker unspawned), and the catalogue
+//! query of `report_missing_trial_index` after the commit.
 
 use std::time::Duration;
 
@@ -37,6 +41,36 @@ use crate::{BUSINESS_SCHEMA_SQL, connect_postgres_within, report_missing_trial_i
 /// (`pg_advisory_xact_lock(hashtextextended(name, 0))`).
 pub(crate) const STARTUP_LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('vezha:startup:business-database', 0))";
+
+/// The environment variable that raises (or lowers) the server-side bound of ONE start-up statement
+/// (TL review F4): meant for the one-shot `migrate up` of a release with a long statement, not for
+/// the long-running services. `10..=3600` seconds; anything else is the default, with a warning.
+pub(crate) const STARTUP_STATEMENT_TIMEOUT_ENV: &str = "STARTUP_STATEMENT_TIMEOUT_SECONDS";
+const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// `None`, empty, not a number, or outside 10..=3600 seconds: the default (with a warning).
+pub(crate) fn resolve_statement_timeout(env_value: Option<&str>) -> Duration {
+    match env_value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_STATEMENT_TIMEOUT,
+        Some(v) => match v.parse::<u64>() {
+            Ok(s) if (10..=3600).contains(&s) => Duration::from_secs(s),
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "{STARTUP_STATEMENT_TIMEOUT_ENV} must be 10..=3600; using 300"
+                );
+                DEFAULT_STATEMENT_TIMEOUT
+            }
+        },
+    }
+}
+
+/// The client-side bound of one phase for a statement bound of `statement`: never below `base`, and
+/// always above the lock wait plus one statement plus a margin, so the server answers first and says
+/// why.
+fn phase_bound(base: Duration, statement: Duration) -> Duration {
+    base.max(Duration::from_secs(120) + statement + Duration::from_secs(180))
+}
 
 /// How long the TCP connect, the handshake and the authentication of a start-up connection may take
 /// (the same value as the pool's `POSTGRES_CONNECT_TIMEOUT`; a test process never waits for it).
@@ -69,13 +103,28 @@ pub(crate) struct StartupLimits {
 
 impl StartupLimits {
     pub(crate) fn production() -> Self {
+        let statement = {
+            // a test process ignores the shell, like `process_default` of the pool
+            #[cfg(not(test))]
+            {
+                resolve_statement_timeout(
+                    std::env::var(STARTUP_STATEMENT_TIMEOUT_ENV)
+                        .ok()
+                        .as_deref(),
+                )
+            }
+            #[cfg(test)]
+            {
+                DEFAULT_STATEMENT_TIMEOUT
+            }
+        };
         Self {
             connect: STARTUP_CONNECT_TIMEOUT,
-            phase: STARTUP_PHASE_TIMEOUT,
+            phase: phase_bound(STARTUP_PHASE_TIMEOUT, statement),
             tx: TxOptions {
                 // another start may be building the schema of a large database
                 lock_timeout: Duration::from_secs(120),
-                statement_timeout: Duration::from_secs(300),
+                statement_timeout: statement,
                 idle_in_transaction_timeout: Duration::from_secs(60),
             },
         }
@@ -108,11 +157,15 @@ async fn bounded<T>(
     }
 }
 
+/// The failure of the advisory lock (a lock timeout of another start or session that holds the key):
+/// it says what happens next (TL review F3). The tests look for "start-up lock" and "lock timeout".
+const LOCK_FAILED: &str = "failed to take the start-up lock of the business database (another start or session holds it; the service does not start without it, it ends and is restarted by its supervisor)";
+
 /// The schema script, behind the advisory lock, on the transaction `tx`.
 async fn schema_in(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
     tx.batch_execute(STARTUP_LOCK_SQL)
         .await
-        .context("failed to take the start-up lock of the business database")?;
+        .context(LOCK_FAILED)?;
     tx.batch_execute(BUSINESS_SCHEMA_SQL)
         .await
         .context("failed to ensure business database schema")?;
@@ -187,7 +240,7 @@ pub(crate) async fn sync_legacy_users(
             .map_err(|e| unreachable_at_start(label, e.into()))?;
         tx.batch_execute(STARTUP_LOCK_SQL)
             .await
-            .context("failed to take the start-up lock of the business database")?;
+            .context(LOCK_FAILED)?;
         crate::sync_legacy_users_into_app_users(&tx).await?;
         tx.commit()
             .await
@@ -197,8 +250,8 @@ pub(crate) async fn sync_legacy_users(
     .await
 }
 
-/// Loads what is still mirrored in memory (the users and the global geo blocks: the slices D3 and F1
-/// own them) in one read-only transaction, so the two maps are of one moment.
+/// Loads what is still mirrored in memory (the users: slice F1 owns them) in one read-only
+/// transaction (READ COMMITTED: each of the reads has its own snapshot; the maps are independent).
 pub(crate) async fn load_mirror(
     conn: &mut PgConn,
     store: &mut crate::Store,
@@ -230,7 +283,8 @@ mod tests {
             "#[cfg(not(test))]\nconst STARTUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);",
             "#[cfg(not(test))]\nconst STARTUP_PHASE_TIMEOUT: Duration = Duration::from_secs(600);",
             "lock_timeout: Duration::from_secs(120),",
-            "statement_timeout: Duration::from_secs(300),",
+            "statement_timeout: statement,",
+            "const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(300);",
             "idle_in_transaction_timeout: Duration::from_secs(60),",
         ] {
             assert!(source.contains(pinned), "the source lost `{pinned}`");
@@ -238,6 +292,46 @@ mod tests {
         // the server answers before the client gives up on the phase, whatever the values are
         let limits = StartupLimits::production();
         assert!(limits.tx.lock_timeout + limits.tx.statement_timeout < limits.phase);
+    }
+
+    #[test]
+    fn the_statement_bound_of_the_start_comes_from_the_environment_within_its_range() {
+        let default = Duration::from_secs(300);
+        for (value, want) in [
+            (None, default),
+            (Some(""), default),
+            (Some("   "), default),
+            (Some(" 45 "), Duration::from_secs(45)),
+            (Some("10"), Duration::from_secs(10)),
+            (Some("9"), default),
+            (Some("3601"), default),
+            (Some("abc"), default),
+            (Some("-1"), default),
+            (Some("3600"), Duration::from_secs(3600)),
+        ] {
+            assert_eq!(resolve_statement_timeout(value), want, "value {value:?}");
+        }
+    }
+
+    #[test]
+    fn the_phase_bound_follows_the_statement_bound_and_the_server_answers_first() {
+        let base = Duration::from_secs(600);
+        // the default: the 600 s of before
+        assert_eq!(phase_bound(base, Duration::from_secs(300)), base);
+        // a raised bound lifts the phase above lock + statement + margin
+        let statement = Duration::from_secs(3600);
+        let phase = phase_bound(base, statement);
+        assert_eq!(phase, Duration::from_secs(120 + 3600 + 180));
+        assert!(Duration::from_secs(120) + statement < phase);
+        // a lowered bound never lowers the phase below the base
+        assert_eq!(phase_bound(base, Duration::from_secs(10)), base);
+    }
+
+    #[test]
+    fn the_lock_failure_says_what_happens_next_and_keeps_the_words_the_tests_look_for() {
+        assert!(LOCK_FAILED.contains("start-up lock"));
+        assert!(LOCK_FAILED.contains("does not start without it"));
+        assert!(LOCK_FAILED.contains("restarted by its supervisor"));
     }
 
     #[test]

@@ -664,8 +664,16 @@ async fn a_colliding_user_who_owns_a_cluster_is_not_remapped_and_loses_nothing()
         .unwrap();
     let mut conn = pool.get().await.unwrap();
     let result = sync_legacy_users(&mut conn, "business", &roomy()).await;
-    if result.is_err() {
+    if let Err(error) = &result {
         assert_eq!(state().await, before, "a failed sync changed something");
+        // the operator's handle (TL review F6): the error names the row, ids only
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!(
+                "failed to remap app user {owner} to legacy user {owner_legacy}"
+            )),
+            "the failure does not name the two user ids: {text}"
+        );
     }
     assert_eq!(
         world
