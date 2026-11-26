@@ -23,6 +23,11 @@ What counts as weaker, per file kind (by file name):
                            that is new in a crate is a rise from 0, whatever the file.
   audit-*.txt              `<RUSTSEC id> <crate>`. A pair that is not in the base is a new advisory.
   banned-crates.txt        one crate per line. A removed crate is weaker (the policy needs the owner).
+  arch-baseline.txt        `<count> <rule> <file>` = ci/arch/baseline.txt of the architecture gate (VEZHA-39 A2 QA fix).
+                           Per (rule, FILE) group the count may not rise and no group may be new: a MOVE of a
+                           violation to another file is a new group, i.e. exactly the violation the gate is for
+                           (the clippy rule above tolerates a move; this one does not). A decrease is fine. A base
+                           branch that has no such file yet (the change that introduces it) compares with nothing.
   test-floor.txt           `<tier> <n>`. A lower or removed floor is weaker (raising is the normal edit).
   every file               a `TODO(owner)` line that the base does not have (an advisory accepted
                            without a reason); a deleted file; a file of an unknown kind.
@@ -48,6 +53,10 @@ def read_lines(path):
         die(f"baseline-guard: {path} cannot be read ({error})")
 
 
+# ci/arch/baseline.txt is handed to the guard under this name by baseline-guard.sh (the guard reads flat directories)
+ARCH_NAME = "arch-baseline.txt"
+
+
 def kind_of(name):
     if name.startswith(("clippy-", "fmt-")) and name.endswith(".txt"):
         return "counted"
@@ -57,6 +66,8 @@ def kind_of(name):
         return "banned"
     if name == "test-floor.txt":
         return "floor"
+    if name == ARCH_NAME:
+        return "arch"
     return None
 
 
@@ -136,6 +147,22 @@ def check_counted(name, base, head):
     return findings, note
 
 
+def check_arch(name, base, head):
+    """The architecture baseline may only shrink: per (rule, file) group no new group and no higher count. Unlike the
+    clippy rule there is NO totals-per-crate tolerance: a violation moved to another file is a new group and fails
+    (that is the violation the architecture gate exists to catch); a fixed one (a lower count, a removed group) is fine."""
+    findings = []
+    for key in sorted(head, key=lambda k: (k[1], k[0])):
+        rule, file = key
+        now = head[key]
+        if key not in base:
+            findings.append(f"{name}: new group '{rule} {file}' ({now}); the architecture baseline may not gain a group "
+                            "(a violation that was moved to another file is a new violation)")
+        elif now > base[key]:
+            findings.append(f"{name}: {rule} {file} rose {base[key]} -> {now} (+{now - base[key]})")
+    return findings
+
+
 def check_pairs(name, base, head, what):
     findings = []
     if what == "audit":
@@ -176,7 +203,7 @@ def guard(base_dir, head_dir, accepted):
     for directory in (base_dir, head_dir):
         if os.path.isdir(directory):
             names.update(n for n in os.listdir(directory) if os.path.isfile(os.path.join(directory, n)))
-    if not names:
+    if not names - {ARCH_NAME}:
         die(f"baseline-guard: no baseline file in {base_dir} or {head_dir}: nothing was compared (refusing to read that as 'nothing weaker')")
     findings, notes = [], []
     for name in sorted(names):
@@ -194,6 +221,12 @@ def guard(base_dir, head_dir, accepted):
             findings += more
             if note:
                 notes.append(note)
+        elif kind == "arch":
+            head_entries = parse_counted(head_path, head_lines)
+            if base_lines is None:
+                notes.append(f"{name}: not on the base branch yet (the change that introduces it): nothing to compare with")
+            else:
+                findings += check_arch(name, parse_counted(base_path, base_lines), head_entries)
         elif kind in ("audit", "banned"):
             findings += check_pairs(name, parse_pairs(base_path, base_lines, kind), parse_pairs(head_path, head_lines, kind), kind)
         else:

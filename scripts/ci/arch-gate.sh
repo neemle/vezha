@@ -13,7 +13,8 @@
 # is refreshed in the same change), report (prints everything, exits 0; local use), strict (fails on any finding;
 # slice A4, when the baseline is empty). The workflow calls the script without arguments (check-ci-guards.sh
 # allows no option and no env: on that step), so the default IS the CI mode. BASELINE_NO_SLACK=0 turns the
-# no-slack part off (local runs; clippy-gate.sh has the same switch).
+# no-slack part off (local runs; clippy-gate.sh has the same switch). With GITHUB_ACTIONS=true both ARCH_GATE_MODE=report
+# and BASELINE_NO_SLACK=0 are refused (exit 2): a job-level or workflow-level env: cannot downgrade the gate.
 # Raw SQL in test code is counted and printed but never part of the baseline (informational rules).
 #
 # --refresh rewrites ci/arch/baseline.txt from the current tree: review the diff and commit it. It REFUSES to
@@ -47,6 +48,21 @@ case "$mode" in
   report | ratchet | strict) ;;
   *) echo "arch-gate: ARCH_GATE_MODE must be report, ratchet or strict (got '$mode')" >&2; exit 2 ;;
 esac
+
+# In GitHub Actions the gate may not be downgraded from the environment (VEZHA-39 A2 QA fix, finding 1): an `env:` of
+# the job or of the workflow that says ARCH_GATE_MODE=report (exit 0 whatever was found) or BASELINE_NO_SLACK=0 would
+# turn the required check into a no-op while the one-line step still looks right. report and no-slack off are local
+# conveniences; the CI refuses them with exit 2 (check-ci-guards.sh also refuses such an env: block in ci.yml).
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  if [ "$mode" = report ]; then
+    echo "arch-gate FAIL: ARCH_GATE_MODE=report is for local runs and is refused in GitHub Actions (it exits 0 whatever is found); remove the env: entry that sets it (ratchet is the default)" >&2
+    exit 2
+  fi
+  if [ "${BASELINE_NO_SLACK:-1}" = 0 ]; then
+    echo "arch-gate FAIL: BASELINE_NO_SLACK=0 is for local runs and is refused in GitHub Actions (the baseline must be refreshed in the same change); remove the env: entry that sets it" >&2
+    exit 2
+  fi
+fi
 
 here=$(cd "$(dirname "$0")/../.." && pwd)
 root=${ARCH_GATE_ROOT:-$here}

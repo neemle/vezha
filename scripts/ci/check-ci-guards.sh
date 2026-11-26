@@ -14,7 +14,9 @@
 #      test-toolchain-pin.sh and check-ci-guards.sh, and in each of test-backend, lint-rust,
 #      test-agent, audit-rust and arch-gate a step `run: bash scripts/ci/setup-rust.sh` (the step
 #      that runs the guards). The architecture gate (VEZHA-39 A2) is called the same way as the audit
-#      gate below: arch-gate.sh and test-arch-gate.sh in job arch-gate, plain calls, no option. Such a step may carry only the keys name, id and timeout-minutes: any other key
+#      gate below: arch-gate.sh and test-arch-gate.sh in job arch-gate, plain calls, no option; the job has no job-level
+#      env:, the workflow no top-level env: naming ARCH_GATE_* / ARCH_CHECK_* / BASELINE_NO_SLACK and no trigger a
+#      paths / paths-ignore filter (arch_env_awk below). Such a step may carry only the keys name, id and timeout-minutes: any other key
 #      (if, continue-on-error, shell, working-directory, env, with, a duplicate run, whatever the
 #      spelling or quoting) makes it count as missing, because it could be skipped, made non-fatal or
 #      run something else. The job may have no job-level if / continue-on-error / needs /
@@ -313,6 +315,61 @@ call_ok() { # call_ok JOB SCRIPT: 0 when the workflow calls the script from the 
   call_why=$(awk -v job="$1" -v script="$2" "$call_awk" "$workflow") && return 0 || return 1
 }
 
+# VEZHA-39 A2 QA fix (finding 1): nothing around the architecture gate may skip it or switch it off. The one-line
+# steps of job arch-gate allow no env: key, but an `env:` of the JOB or of the WORKFLOW reaches the step all the same
+# (ARCH_GATE_MODE=report makes arch-gate.sh exit 0 whatever it found, BASELINE_NO_SLACK=0 / ARCH_GATE_ROOT / ARCH_GATE_BIN
+# point it elsewhere), and a `paths:` / `paths-ignore:` filter of the pull_request / push trigger skips the whole
+# workflow for a change that touches only the filtered files (a baseline edit under ci/**). arch_env_awk fails when:
+#   * the job JOB has any job-level `env:` (the gate needs none; arch-gate.sh refuses report mode in GitHub Actions
+#     as well, this is the earlier and louder net),
+#   * the workflow has a top-level `env:` that names ARCH_GATE_*, ARCH_CHECK_* or BASELINE_NO_SLACK (a top-level env
+#     for other things is fine),
+#   * the `on:` block (any trigger) has a `paths` or `paths-ignore` key, in block or flow style.
+# Block-style YAML only, like the checks above (a flow-style `env: {..}` on one line is read as text).
+# shellcheck disable=SC2016
+arch_env_awk='
+function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+function keyof(s,   k) {
+  k = s; sub(/^ +(- +)?/, "", k)
+  if (k !~ ("^(\"[^\"]*\"|" SQ "[^" SQ "]*" SQ "|[A-Za-z0-9_.-]+)[ \t]*:([ \t]|$)")) return ""
+  sub(/[ \t]*:([ \t].*)?$/, "", k)
+  gsub("^[\"" SQ "]|[\"" SQ "]$", "", k)
+  return k
+}
+BEGIN { SQ = "\047"; names = "ARCH_GATE|ARCH_CHECK|BASELINE_NO_SLACK"; jobind = -1; jkind = -1; section = "" }
+{
+  sub(/\r$/, "")
+  if (match($0, /^[ \t]+/)) { lead = substr($0, 1, RLENGTH); gsub(/\t/, " ", lead); $0 = lead substr($0, RLENGTH + 1) }
+}
+/^[[:space:]]*(#.*)?$/ { next }
+{
+  i = ind($0)
+  if (i == 0) {
+    section = keyof($0); isjob = 0; injobs = ($0 ~ /^jobs:[ \t]*$/)
+    if (section == "env" && $0 ~ names) wfenv = 1
+    if (section == "on" && $0 ~ /paths/) trigger = "paths"
+    next
+  }
+  if (section == "env") { if ($0 ~ names) wfenv = 1; next }
+  if (section == "on") { k = keyof($0); if (k == "paths" || k == "paths-ignore") trigger = k; next }
+  if (!injobs) next
+  if (jobind < 0) jobind = i
+  if (i == jobind) { isjob = (keyof($0) == job); if (isjob) jobseen++; jkind = -1; next }
+  if (!isjob) next
+  if (jkind < 0) jkind = i
+  if (i == jkind && $0 !~ /^ +-([ \t]|$)/ && keyof($0) == "env") jobenv = 1
+}
+END {
+  if (!jobseen) { print "job " job " not found"; exit 1 }
+  if (jobenv) { print "job " job " has a job-level env: (the gate needs none, and ARCH_GATE_MODE=report / BASELINE_NO_SLACK=0 there would turn it into a no-op)"; exit 1 }
+  if (wfenv) { print "the workflow has a top-level env: that names ARCH_GATE_*, ARCH_CHECK_* or BASELINE_NO_SLACK (it reaches the gate step and can switch the gate off)"; exit 1 }
+  if (trigger != "") { print "the on: block has a " trigger " filter (a pull request that touches only the filtered files would skip the whole workflow, the architecture gate with it)"; exit 1 }
+}'
+
+arch_env_ok() { # arch_env_ok JOB: 0 when no env: / paths filter can skip or downgrade the job; reason in $arch_env_why
+  arch_env_why=$(awk -v job="$1" "$arch_env_awk" "$workflow") && return 0 || return 1
+}
+
 # VEZHA-184 (QA fix): the three jobs that make the pull-request checks mean something stay in ci.yml and stay fatal:
 # `baseline-guard` (baselines only get stricter), `changes` (the path filter) and `agent-builds-ok` (the ONE check to
 # require for the macOS / Windows builds). job_ok JOB WANT_IF WANT_NEEDS MUSTS passes when the job exists exactly once,
@@ -436,6 +493,10 @@ else
       report "$workflow: $call_why [${pair#*:} in job ${pair%%:*}: it must be called there without continue-on-error, if, || true or set +e]"
     fi
   done
+  # no env: of the job or the workflow and no paths filter of the triggers may switch the architecture gate off or skip it
+  if ! arch_env_ok arch-gate; then
+    report "$workflow: $arch_env_why [job arch-gate: see ci/README.md, Architecture gate]"
+  fi
   # the pull-request jobs of VEZHA-184 (see job_awk): present, fatal, no expression interpolated into a run: text
   pr_if="github.event_name == 'pull_request'"
   # shellcheck disable=SC2016

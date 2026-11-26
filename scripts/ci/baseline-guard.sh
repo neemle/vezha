@@ -9,7 +9,9 @@
 # in an audit baseline, a new TODO(owner) (an advisory accepted without a reason), a removed banned
 # crate, a lowered or removed test floor, a deleted or unknown baseline file. A refresh that only MOVES
 # warnings between files of a crate (a new (lint, file) group balanced by a lower one of the same lint
-# and crate) passes: the move-invariant refresh that VEZHA-33..39 need. The rules are in
+# and crate) passes: the move-invariant refresh that VEZHA-33..39 need. ci/arch/baseline.txt (the architecture gate,
+# VEZHA-39 A2) is read too, with the strict rule: no new (rule, file) group and no higher count (a move is a new
+# violation there). The rules are in
 # scripts/ci/baseline_guard.py; ci/README.md, "Baseline governance", explains them.
 #
 # Environment:
@@ -66,12 +68,25 @@ while IFS= read -r path; do
   git show "${base}:${path}" >"$work/base/$name"
 done < <(git ls-tree -r --name-only "$base" -- ci/baselines)
 
+# the architecture baseline (VEZHA-39 A2 QA fix): ci/arch/baseline.txt is handed to the guard as arch-baseline.txt (a
+# pull request may not RAISE it: no new (rule, file) group and no higher count; see baseline_guard.py). A base without
+# the file (the change that introduces it) compares with nothing. The name is reserved: ci/baselines may not hold it.
+arch_name=arch-baseline.txt
+if [ -e "$work/base/$arch_name" ]; then cannot "ci/baselines/$arch_name exists on the base: the name is reserved for ci/arch/baseline.txt"; fi
+if git cat-file -e "${base}:ci/arch/baseline.txt" 2>/dev/null; then
+  git show "${base}:ci/arch/baseline.txt" >"$work/base/$arch_name"
+fi
+
 # the head side: the working tree, so an uncommitted refresh is checked as well
 if [ -d ci/baselines ]; then
   for f in ci/baselines/*; do
     [ -f "$f" ] || continue
+    if [ "$(basename "$f")" = "$arch_name" ]; then cannot "ci/baselines/$arch_name exists: the name is reserved for ci/arch/baseline.txt"; fi
     cp "$f" "$work/head/$(basename "$f")"
   done
+fi
+if [ -f ci/arch/baseline.txt ]; then
+  cp ci/arch/baseline.txt "$work/head/$arch_name"
 fi
 
 echo "baseline-guard: ci/baselines at HEAD against ${base_ref} (merge base ${base:0:12})"
