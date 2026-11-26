@@ -18502,3 +18502,153 @@ M4 to M13 were built on the tree of the D3 commit and the two lock tests were no
 
 * containers `r8s1g`, `r8s1g-pg`, `r8s1g-pg2` (stopped and removed by name), `cargo clean` of `/target/r8s1g` (and its `clippy` and `mut` subdirectories), the file `/target/r8s1g-cp.log` of the shared volume;
 * the scratchpad folder `r8s1g` of the session (scripts and logs) and the temporary files `/tmp/r8s1g-*` and `/tmp/bin/*` inside the (removed) container.
+
+## VEZHA-33 S1 QA (independent, branch `run8-s1g-qa`)
+
+Branch `run8-s1g-qa`, cut from `run8-s1g` 8b65a109 (chain: main ebfd9738, run8-s1 a1286fda, run8-s1f 4e9d4a62, run8-s1g). Second reader of the pool
+(`pg_pool.rs`), the transaction API, the step (f) sites and the D3 licence transaction: the diff `ebfd9738..8b65a109` was re-derived from the code, not from
+the dev's sections above. Docker `vezha165-live:1` (Rust 1.100.0), the source copied in (`git archive`), targets `/target/r8s1gqa/gate` (gates) and
+`/target/r8s1gqa/qa` (own tests and mutants), Postgres `pg.lite` `max_connections=100` (`r8s1gqa-pg` for the gate tiers and nothing else; `-pg2` for the mutants,
+`-pg3` and `-pg4` for D4), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, host load 6 to 35. No production code, `stack/` or ticket was changed; the only
+non-test edit is `ci/baselines/test-floor.txt` (the floors of the tests below).
+
+**Verdict: PASS WITH NOTES.** No defect in the pool, the transaction API, the step (f) code or D3 was found that blocks the merge; the notes below are real
+(design risks and test gaps), none is a regression of a tested behaviour. Of 16 mutants, 7 were not caught by the dev's deterministic tests (2 only by timing tests); they are
+closed by 8 plain and 6 database tests (and 2 plain pins) added here.
+
+### Gates of the dev tip 8b65a109 (measured, not copied)
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **2020 passed**, 0 failed, 1436 ignored (floor 2020), 360 s with the build; snapshots unchanged |
+| `backend-tests.sh db` (whole tier, `--test-threads 8`) | **1436 passed**, 0 failed (floor 1436), 1393 s, run 02:43 to 03:06 UTC; snapshots unchanged |
+| `clippy-gate.sh backend` | OK: **146 warnings in 23 (lint, file) groups**, 252 s. The committed baseline of this branch is the stale 171 / 26. Computed on the exported base ebfd9738 with the same container: **147 in 23** (the one difference: `explicit_auto_deref` in `main.rs`, 90 to 89), so the tip adds no group and no warning to its own base. The orchestrator's current-main figure (146 in 22) is not in this repository: the integrator recomputes on the merge |
+| `fmt-gate.sh backend` | OK |
+| peak client connections during the db tier (`pg_stat_activity`, `backend_type = 'client backend'`, own backend excluded, idle-in-transaction counted separately) | first run (this tip, every 10 s, 138 samples): **31** of 100; second run (this tip plus the QA tests, every 5 s, 186 samples): **61** client backends (70 rows of `pg_stat_activity`), idle in transaction 0 in every sample. A run is as high as its interleaving: the dev's "about 65" is the same figure and the pool sizing claim holds (about 30 spare of 100 for ONE process; a second whole tier on the same server would not fit, as before). The harness constant `DB_TIER_PEAK_CONNECTIONS` (60) is at the edge of what a run reached: raise it or keep the "one tier per server" rule |
+
+### The pool: what was checked and how
+
+Read in full (`pg_pool.rs`, 1452 lines): exclusive checkout (`PgConn` owns the slot and the permit; the slot goes back to the idle list BEFORE the permit is
+released, as a field dropped after `Drop::drop`), LIFO idle list, lazy growth (a connection is opened only under a permit and only when `take_idle` found none: open
+connections never exceed `max_size` except for the stalled ones a holder still has, see N4), semaphore bound (tokio's semaphore is FIFO and cancel-safe; a
+waiter that is dropped takes no place), one deadline for the wait and the connect, the unauthenticated class (2 s), the closed-not-recycled rules, the forced reconnect
+(`min_live_id`), the single-flight connect, the hold-off, `DB_POOL_MAX_SIZE`, TLS and credentials (`connect_postgres_within` is byte for byte the old one: `NoTls`,
+the same error chain; nothing in the file logs the connection string or a password).
+
+Own tests (`pg_pool_qa_tests.rs`, plain, on the fake server): a seeded storm (xorshift, fixed seed) of 2000 tasks and 8 actions (acquire and release, cancel while
+waiting, cancel while holding, panic while holding, discard, the short-bound class, `usable_connection_within`, and in the second storm a report as stalled while held)
+with a monitor that samples `idle + in_use <= max_size` every 0.5 ms, a set that fails on a double hand-out, a 120 s deadlock bound and, afterwards, the strongest
+leak check there is: `max_size` callers are served at once and the next one is refused (no place lost, none made up). Both storms are green in under a second. Also: waiters
+are served in arrival order; an aborted waiter swallows nothing; the lifetime (a young connection is reused, an idle one past it is replaced, one that grows old in use
+is closed on release, never in the middle of use). The database tier: `PgConn::begin()` cancelled in flight (a positive control, one deterministic cancellation and 300
+cancellations between 0 and 1.5 ms) never leaves a recycled connection in an open transaction, and a failed COMMIT closes its connection.
+
+A first QA hypothesis was WRONG and is recorded so nobody reopens it: that a cancelled `begin()` recycles a connection inside a transaction (the BEGIN is sent, no `Tx`
+exists, `dirty` is false). `tokio_postgres::TransactionBuilder::start` queues a ROLLBACK itself when it is dropped after the send (`RollbackIfNotDone`), so the pool is
+safe, by a property of the driver version in `Cargo.lock`: the test above pins it.
+
+### Findings and notes (ranked)
+
+| # | severity | finding |
+|---|---|---|
+| N1 | medium (test gap, now closed) | The dev's two deterministic D3 tests cannot see a lock taken AFTER the statement, nor a transaction that ends between the lock and the statement (the writes of an open transaction are invisible to the probe, and the route waits for the held lock either way). Only the timing tests saw those mutants. Closed: `qa_vezha33::qa_the_issue_still_holds_...` and `qa_the_attach_still_holds_...` park the STATEMENT on a row another session holds and probe the advisory locks from a third session |
+| N2 | medium (design) | Seven handlers (`get_incident_metric_snapshots`, `get_prometheus_user_metrics`, `get_prometheus_server_metrics`, `get_metrics_range`, `get_historical_metrics`, `stream_historical_metrics`, the admin dashboard) hold a BUSINESS connection while they wait up to 5 s for a METRICS connection (the metrics pool of a mode has 4). A slow metrics database therefore drains the business pool (10) through requests that only wanted the authorisation lookup, and `admin_clear_server_metrics` takes the two pools in the opposite order (metrics, then business, through `audit_server_write`): with the metrics pool and the business pool both used up this is a wait cycle that only the 5 s bound ends. Fix: drop the business guard after the authorisation read (the same step (f) pattern), or take the metrics connection first |
+| N3 | medium (merge) | The licence routes have no rate limit of their own and an attach waits on a pooled connection for the advisory lock: N concurrent attaches to one server hold N of the 10 connections and are served one statement at a time (a few ms each), so a caller (owner, cluster admin; issue: platform admin) sending more than about 100 requests a second for one server can use the pool up for everybody (503 for 5 s). Before S1 the one shared connection pipelined them and nothing could be exhausted. `run8-be-int` adds `abuse_limits::charge_user` for state-changing requests (VEZHA-22 G, default `STATE_CHANGE_RATE_PER_MIN` 240 per user, i.e. 4 a second): once merged, one account cannot do this (it would take about 25 accounts with rights on the same server); the merge closes N3 unless the stack sets the variable to 0, which turns the limiter off |
+| N4 | low | `mark_stalled` gives the stalled connection's place back at once while its holder still holds the socket: a pool can have `max_size` plus the stalled ones open (bounded by the holders, each bounded by its own call bound) and `PoolStats::in_use` counts them. The permit accounting is exact (the second storm proves it) |
+| N5 | low | `force_reconnect_as` takes the reconnect lock and then waits for a place while `get_as` callers hold places and wait for the lock: a wait cycle that ends at the caller's bound (2 s for the enrolment class), only in the retry after an outage |
+| N6 | low | An error inside a D3 transaction (the statement fails, a lock timeout) drops the `Tx`, so the connection is closed instead of rolled back: one reconnect per refused issue or attach. `tx.rollback().await` on the error paths would keep it |
+| N7 | low (pinned) | `DB_POOL_MAX_SIZE=18446744073709551615` is accepted by `resolve_max_size` and panics in tokio's `Semaphore::new` at startup, where every other unusable value falls back to the default. `qa_pinned_defect_a_pool_size_past_the_semaphores_limit_panics_at_startup` asserts the panic; clamp the value and flip it |
+| N8 | low | A standard caller's connect is bounded by the 5 s acquire deadline (it was the 10 s connect bound): a database that needs 6 s to accept a connection is now refused. The stall warning is one line per stalled connection (up to the pool size per round) instead of one per outage |
+| N9 | note | The D3 locks cover the issue and the attach only. `cancel_license` (two statements), `delete_license`, the pause and the enrolment trial grant write the same tables with no lock and have the same shape of race (a snapshot taken before the wait for the row); one process serialised them by accident before S1. Not a regression of any test; a follow-up for the licence slice |
+| N10 | note | `alert_eval::lock_cooldown` is a SESSION advisory lock on the pooled connection: a future dropped between the lock and `unlock_cooldown` returns the connection to the pool (not dirty) with the lock held until it closes (30 min at most; before S1 for ever). The other replicas fall back to "no lock" after 5 s. Same mechanism as before, bounded now |
+| N11 | note | Idle connections are never reaped before their lifetime (LIFO leaves the bottom ones unused): a connection whose socket died silently is found on first use, by a stalled statement and the condemnation, as before |
+
+### Remaining sites that hold a pooled connection across a non-database await
+
+Found by a lexer-based script over `main.rs`, `grpc_modes.rs`, `alert_eval.rs`, `notify.rs` and `grpc_modes/*` (function bodies with a live guard and an external call), then
+read by hand. None is new in S1; each was already in the dev's table or is listed here for the first time.
+
+* `update_alert_rule`, `create_alert_rule_group`, `update_alert_rule_group`, `delete_alert_rule_group`: the core-NATS publish (2 s cap) with the connection held (dev: documented, revisit with D1).
+* `alert_eval::run` / `evaluate`: the connection of each of its two private pools (2 places each) is held for the whole message including the NATS publishes (dev: left for T-ALERT; one consumer task, so it cannot starve itself).
+* `build_admin_dashboard_snapshot*` and the seven handlers of N2: a business connection held while waiting for a metrics connection (another pool, not an external service).
+* No site holds a connection across reqwest, Keycloak, JWKS, SMTP or Telegram other than the ones the dev closed; `change_user_role`, `customer_action` (Keycloak first, VEZHA-97) and `upgrade_agent` were re-read and are correct. Nested `get()` of the SAME pool: none (the script reports only business-then-metrics pairs). The in-memory `store` lock is taken while a connection is held in the database branches, never the other way round.
+
+### Step (f): a test per site
+
+The dev proved `ensure_oidc_user_db` (5 tests) and the Keycloak writes (VEZHA-97). The others had no test; mutated and run, they were NOT caught (Q12, Q13, Q15 below). Added:
+`qa_a_send_otp_parked_in_the_mail_relay_holds_no_pooled_connection` (the SMTP stub in `MailMode::Hang`; the pool must be idle while the request is parked),
+`qa_the_keycloak_sweep_holds_no_pooled_connection_while_keycloak_is_asked` (`sync_keycloak_users_once` with the first admin call parked), and for the three NATS announcements
+(`delete_cluster`, `create_alert_rule`, `delete_alert_rule`; a core-NATS publish cannot be blocked) two source pins: `drop(_pool_guard)` comes before `announce_rules_changed`
+and is not inside a branch (the indentation of the announcement), and `send_channel_otp` gives the connection back before `send_verification_email`.
+
+### D3: the licence transaction
+
+* Keys: `hashtextextended('vezha:license-server:' || server, 0)` and `'vezha:license:' || licence`. The only other advisory users are `alert_eval::lock_cooldown` (`vezha:alert-cooldown:...`, session lock) and the test harness (a constant); the 64-bit space is shared by all of them and a collision could only serialise two unrelated requests (never break one), at a probability of about 2^-64 per pair.
+* Order: every path takes the server lock, then the licence lock (the attach only); no path takes the licence lock first, so there is no lock-order cycle among the advisory locks. The row locks of the statement (server row, the server's assignments, the licence row with FOR KEY SHARE) were compared with `delete_license` and `cancel_license`: no cycle, and Postgres's detector would end one with a 500 in any case.
+* The statement is unchanged; the audit row is a CTE of the same statement, so it is committed with the write (`parallel_attaches_leave_one_audit_row_per_created_assignment` is green).
+* A waiting request holds a pool connection for at most `lock_timeout` (5 s, then a 500 `db_error` of the lock step) and the statement for 15 s: see N3 for the exhaustion by volume.
+
+### D4: the ten admin tests
+
+Not reproduced, again. (1) The whole db tier ran twice on this tip's code (02:43 to 03:06 UTC: 1436 of 1436; the second run, with the QA tests, is in the gates below). (2) The `http_characterization_admin_tests::` group (143 tests, `--test-threads 8`) ran in THREE processes at once, two on one Postgres (the shape of the dev's failing run) and one on another: **143 passed, 0 failed in each** (277 to 318 s). The date-dependent tests found by reading: the licence tests of the admin suite compare `deactivated_at = CURRENT_DATE` (and `CURRENT_DATE - 30`, `+ 30` in `qa_vezha146`) in a statement that runs AFTER the write they check, so a run that crosses the database's midnight between the two flips them; the world fixture builds timestamps as `NOW() - interval 'N hours'` ONCE in the template, so rows with a small offset change date relative to `CURRENT_DATE` when a run starts before midnight and goes on after it (`every_start_date_form...` and the VEZHA-101 test already accept today or tomorrow). Neither run here, nor the dev's two, crossed midnight (the dev's failing run started about 23:40 UTC and lasted 2022 s). This agrees with the dev's classification (not proven); nothing here contradicts it.
+
+### Mutation testing (16 mutants, runtime switches, one active per run)
+
+Each mutant is an exact-text edit of `pg_pool.rs` or `main.rs` guarded by an environment switch (`QA_MUT=<name>`, a scratch copy, never committed), built once and run one at a time
+against the named tests, which is one mutant per run as asked but one build in all, to fit the host. KILLED = a named test went red. Baselines of every group were green first.
+
+| # | planted failure | killed by | before the QA tests |
+|---|---|---|---|
+| Q1 | the permit is released BEFORE the connection goes back | `pg_pool_tests::a_stalled_connection_a_caller_still_holds_...`, the condemned storm | killed |
+| Q2 | the lifetime check is removed | `qa_a_connection_older_than_the_lifetime_is_closed_never_recycled` | **SURVIVED** (the dev pinned the constant only) |
+| Q3 | the unauthenticated class has the standard bound | 5 tests of `pool_cooldown_tests` and `pg_pool_tests` | killed |
+| Q4 | `SET LOCAL idle_in_transaction_session_timeout` removed | `pg_tx_tests::a_transaction_starts_with_the_default_server_side_timeouts_...` and the idle test | killed |
+| Q5 | the attach takes the licence lock only | `qa_the_attach_still_holds_both_...`, `vezha82::the_licence_attach_waits_...` | killed |
+| Q6 | the issue takes its lock AFTER the statement | `qa_the_issue_still_holds_...`, `four_concurrent_issues_...` | killed only by the timing test |
+| Q7 | the hold-off is removed | 10 tests of `pool_cooldown_tests` and `pool_backoff_tests` | killed |
+| Q8 | the waiter counter is never decremented | 5 tests, the two storms and the aborted waiter among them | killed |
+| Q9 | a condemned holder's permit is not forgotten (the pool grows a place) | `a_stalled_connection_a_caller_still_holds_...`, the condemned storm | killed |
+| Q10 | the savepoint of `best_effort` is not released | `pg_tx_tests::a_best_effort_statement_that_fails_is_rolled_back_alone_...` | killed |
+| Q11 | a failed COMMIT leaves the connection clean | `qa_a_commit_that_fails_closes_its_connection` | **SURVIVED** all 17 tx tests |
+| Q12 | `send_channel_otp` keeps its connection over the mail | `qa_a_send_otp_parked_in_the_mail_relay_...` | **SURVIVED** (no test) |
+| Q13 | `delete_cluster` keeps its connection over the NATS announcement | the indentation pin (the first pin did not see a conditional `drop`) | **SURVIVED** (no test) |
+| Q14 | `ensure_oidc_user_for_profile` holds a connection over the JWKS call | 5 tests (`auth_db_outage_tests`, `fail_silent_tests`, `session_grace_tests`, `vacuum_route_tests`) | killed |
+| Q15 | the Keycloak sweep keeps its connection | `qa_the_keycloak_sweep_holds_no_pooled_connection_...` | **SURVIVED** (no test) |
+| Q18 | the transaction ends between the lock and the statement (`COMMIT; BEGIN` after the lock: the dev's M13) | `qa_the_issue_still_holds_...`, `qa_the_attach_still_holds_...`, `four_concurrent_issues_...` | killed only by the timing test |
+
+**Survivors after the QA tests: 0.** (Q13 is killed on the instrumented tree; the pin is textual, so a branch that moves the drop into a helper would need the pin updated.)
+A "nested get" mutant was not possible: there is no guard in the code (the rule is documented and one test shows the 503).
+
+### New tests (this commit)
+
+| tier | file | tests |
+|---|---|---|
+| plain (8) | `pg_pool_qa_tests.rs` | the two storms, waiters in arrival order, an aborted waiter, the lifetime, the pinned oversized `DB_POOL_MAX_SIZE` |
+| plain (2, in the alerts suite file) | `http_characterization_alerts_tests/qa_vezha33.rs` | the NATS pin, the `send_channel_otp` pin |
+| db (6) | `pg_pool_qa_tests.rs` (2): cancelled `begin()`, failed commit; `http_characterization_admin_tests/qa_vezha33.rs` (3): issue lock held during the statement, attach locks held, the Keycloak sweep; `http_characterization_alerts_tests/qa_vezha33.rs` (1): send-otp parked in the mail relay | |
+
+Floors: `plain 2020` to `2028`, `db 1436` to `1442` in `ci/baselines/test-floor.txt` (measured below).
+
+### Gates with the QA tests (tip of `run8-s1g-qa`)
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **2028 passed**, 0 failed, 1442 ignored (floor 2028 = 2020 + 8), 172 s; snapshots unchanged |
+| `backend-tests.sh db` (whole tier) | **1442 passed**, 0 failed (floor 1442 = 1436 + 6), 946 s, 03:35 to 03:51 UTC; snapshots unchanged |
+| `fmt-gate.sh backend` | the first run failed on the order of one `mod` line in the `main.rs` mod block (rustfmt sorts `pg_pool_qa_tests` before `pg_pool_tests`); fixed, see the line below |
+| `fmt-gate.sh backend` after the fix, and the QA tests rebuilt and run once more from the formatted files (plain 8, db 6) | OK (`cargo fmt --all --check`); the 8 plain and 6 db QA tests pass from the formatted files |
+
+### Integrator to-do (merge with `run8-be-int`, `run8-v2fix`, `run8-i205b`, `run8-t31fix`)
+
+* `main.rs`: the mod block takes `mod pg_pool; ... pub(crate) use pg_pool::{...}; mod pg_pool_tests; mod pg_tx_tests;` (S1) and `mod pg_pool_qa_tests;` (QA); `NoTls` is no longer imported there. `run8-be-int` also adds mod lines (`abuse_limits`, ...) in the same block: both sides kept. `http_characterization_admin_tests.rs` and `http_characterization_alerts_tests.rs` get one `mod qa_vezha33;` line each.
+* `run8-be-int` (VEZHA-22): `ensure_oidc_user_db` and `accept_pending_invitations` now take the POOL, not a client (the added lines of the four branches were grepped for `pool.client`, `PgConn(`, `connection.0`, `ensure_oidc_user_db` and `.get().await`: none of them calls into the changed API; `run8-be-int` mentions `ensure_oidc_user_db` in a doc line only, so the overlap is textual). In `stream_historical_metrics` and the other stream handlers be-int adds a stream slot (`hold_permit`) and `abuse_limits::charge_user` after `ensure_oidc_user_for_access_token`: take the slot BEFORE the business connection if it can wait, and confirm `charge_user` bounds N3. `require_allowed_ws_origin` runs first, before any connection: no conflict.
+* `PgPool.client` (the `RwLock<Arc<Client>>`) and `PgConn(Arc<Client>)` are gone: `pool.client.read().await.is_closed()` becomes `pool.all_connections_closed()` (test-only), `Arc::as_ptr(&connection.0)` becomes `connection.id()`, `pool.client.write()` becomes `pool.get()` with `&mut *conn`. Any test of the other branches that reads those fields fails to compile.
+* New code in any branch must hold no connection across Keycloak, JWKS, NATS, SMTP, Telegram (N2 for the second pool), and must not call `pool.get()` while it holds a `PgConn` of the same pool.
+* Floors: S1 raises `db 1434 -> 1436` and this QA `plain 2020 -> 2028`, `db 1436 -> 1442`: recompute `plain` and `db` on the merged tree (each branch adds its own); `FLOOR_SLACK=0` on the merge.
+* clippy: the branch baseline (171 / 26) is stale; the tip is 146 / 23 against its base 147 / 23; recompute and refresh once on the integrated tree. Snapshots: S1 changes none (the run left the 1096 `*.snap` files untouched).
+* `TESTING.md`: append order; the S1 sections and this one sit at the end. `DEPLOY.md` (`stack/`, not touched here) has no pool-size rule yet: the sum of `max_size` over all replicas of all modes, both pools of a mode counted (business-api 10 + 4, ingress 6 + 4, enrollment 4, notifications 3, alert-evaluator 2 + 2, live-view 2, audit-export 2: 39 for one replica of each), stays at 70 or below under Postgres's default `max_connections`.
+
+### Leftovers
+
+* containers `r8s1gqa-gate`, `r8s1gqa-qa`, `r8s1gqa-pg`, `-pg2`, `-pg3`, `-pg4`: stopped and removed by name; `cargo clean` of `/target/r8s1gqa/gate` and `/target/r8s1gqa/qa`;
+* the scratchpad folder `r8s1gqa` of the session (scripts, logs, copies of the main.rs diff) and, inside the removed containers, `/w`, `/w2`, `/w3`, `/tmp/r8s1gqa`.

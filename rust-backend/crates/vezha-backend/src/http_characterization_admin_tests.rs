@@ -103,6 +103,7 @@ use super::pg_test_harness::{TestDb, wait_for_a_queued_statement};
 mod qa_vezha1;
 mod qa_vezha146;
 mod qa_vezha193;
+mod qa_vezha33;
 mod qa_vezha80;
 mod qa_vezha84;
 mod qa_vezha88;

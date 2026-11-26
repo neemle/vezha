@@ -225,6 +225,8 @@ pub(crate) use pg_pool::{
     CallerClass, PgConn, PgPool, TICK_CONNECTION, connect_postgres, connect_postgres_within,
 };
 #[cfg(test)]
+mod pg_pool_qa_tests;
+#[cfg(test)]
 mod pg_pool_tests;
 #[cfg(test)]
 mod pg_test_harness;
