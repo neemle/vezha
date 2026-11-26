@@ -138,6 +138,8 @@ mod disk_usage_tests;
 mod docker_input_tests;
 mod enrolment_code;
 #[cfg(test)]
+mod enrolment_code_qa_tests;
+#[cfg(test)]
 mod enrolment_code_tests;
 mod enrolment_guard;
 #[cfg(test)]
