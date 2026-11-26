@@ -10,7 +10,9 @@ use super::*;
 
 /// Eight scrapes queue behind a read that never answers: every one returns after ONE deadline (the
 /// first fails, the queued ones take its failure from the cache), not after eight of them. A scrape
-/// of `/metrics` is therefore delayed by at most the deadline (8 s in production) plus the pool wait.
+/// of `/metrics` is therefore delayed by at most the deadline (5 s in production, since the QA-fix
+/// batch; it was 8 s) plus the pool wait. This is the first-ever read: there is no answer to serve yet,
+/// so the queued scrapes wait for it (after the first answer they get `Refresh::Stale` at once).
 #[tokio::test]
 async fn qa_scrapes_queued_behind_a_hung_read_wait_for_one_deadline_not_one_each() {
     let g = Arc::new(StorageGauges::with_settings(
@@ -86,13 +88,14 @@ async fn qa_series_of_vanished_jobs_and_hypertables_do_not_accumulate() {
     assert!(!all.iter().any(|(_, l, _)| l == "name=\"t0\""));
 }
 
-/// PINNED DEFECT (low: the values come from the TimescaleDB catalog, i.e. from an administrator).
+/// FIXED DEFECT (it was pinned by the QA as `qa_pinned_defect_hostile_label_values_are_written_unescaped`;
+/// low: the values come from the TimescaleDB catalog, i.e. from an administrator).
 /// `prometheus-client` 0.23 writes a label value as it is: a quote or a newline in a job's `proc_name`
-/// or in a hypertable name breaks the exposition line, and a scraper then rejects the WHOLE scrape,
-/// every other metric of the API with it. The fix is to drop or escape such values before they become
-/// label values (`storage_health::apply`); flip this test with it.
+/// or in a hypertable name broke the exposition line, and a scraper then rejected the WHOLE scrape,
+/// every other metric of the API with it. `storage_health::apply` now sanitises such values
+/// (`label_value`), so the same input gives only well-formed lines.
 #[tokio::test]
-async fn qa_pinned_defect_hostile_label_values_are_written_unescaped() {
+async fn qa_hostile_label_values_no_longer_break_a_line_of_the_exposition() {
     let m = metrics();
     let reading = StorageReading {
         database_bytes: 1,
@@ -118,18 +121,23 @@ async fn qa_pinned_defect_hostile_label_values_are_written_unescaped() {
         .filter(|l| l.starts_with("vezha_metrics_"))
         .collect();
     assert!(
-        body.contains("proc_name=\"we\"ird\\name"),
-        "the quote is not escaped (the defect): {body}"
+        !body.contains("proc_name=\"we\"ird\\name"),
+        "the quote is written raw (the old defect): {body}"
     );
     let broken = own.iter().any(|line| {
         !line
             .rsplit_once(' ')
             .is_some_and(|(_, v)| v.parse::<f64>().is_ok())
     });
+    assert!(!broken, "a broken line in the exposition: {own:?}");
+    // the series are all there (a value is changed, no series is dropped), and the newline is gone
+    assert_eq!(own.len(), 2 + 2 + 2 + 1, "{own:?}");
     assert!(
-        broken,
-        "no broken line: the defect is fixed, flip this test"
+        body.contains("proc_name=\"we_ird_name_second line\""),
+        "{body}"
     );
+    assert!(body.contains("hypertable=\"t_x\""), "{body}");
+    assert!(body.contains("name=\"a_b_c\""), "{body}");
 }
 
 /// What the real TimescaleDB 2.32 answers for the age of a job that never ran is `Infinity` (its
@@ -160,7 +168,7 @@ async fn qa_the_whole_read_runs_in_a_read_only_session_and_a_writing_statement_w
     let got = read_storage(&client, STATEMENT_TIMEOUT_MS)
         .await
         .expect("a read-only session runs every statement of the read");
-    expected_stand_in_reading(&got);
+    expected_stand_in_reading(&got, false);
     // the planted failure
     let writing = "WITH w AS (INSERT INTO fake_hypertable_sizes VALUES ('x', 1) RETURNING 1) \
                    SELECT 'metric_samples'::text, 1::bigint FROM w";

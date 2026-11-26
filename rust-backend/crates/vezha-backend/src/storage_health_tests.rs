@@ -546,8 +546,273 @@ fn the_sql_names_what_the_gauges_promise() {
     assert!(retry < ttl);
     let statement = std::hint::black_box(STATEMENT_TIMEOUT_MS);
     assert!((1_000..=5_000).contains(&statement));
+    // the whole read is cut at 5 s: Prometheus' default scrape timeout is 10 s, so the scrape that carries
+    // a read still answers in time (the old 8 s left 2 s for the rest of the scrape); and the backstop
+    // is longer than one statement, or a healthy read could never finish
     let deadline = std::hint::black_box(READ_DEADLINE);
-    assert!(deadline > Duration::from_millis(u64::from(statement)) * 3);
+    assert!(
+        deadline <= Duration::from_secs(5),
+        "the read deadline {deadline:?} leaves too little of Prometheus' 10 s scrape timeout"
+    );
+    assert!(deadline > Duration::from_millis(u64::from(statement)));
+    // the system jobs: out by default, in with the switch, and only the two named system procs
+    assert_eq!(
+        SYSTEM_JOB_PROCS,
+        ["policy_telemetry", "policy_job_stat_history_retention"]
+    );
+    for proc_name in SYSTEM_JOB_PROCS {
+        assert!(JOBS_SQL.contains(&format!("'{proc_name}'")), "{proc_name}");
+        assert!(!JOBS_WITH_SYSTEM_SQL.contains(proc_name), "{proc_name}");
+    }
+    // what a production read runs: the default leaves them out, the switch puts them in
+    assert_eq!(Statements::production(false).jobs, JOBS_SQL);
+    assert_eq!(Statements::production(true).jobs, JOBS_WITH_SYSTEM_SQL);
+    assert_eq!(Statements::PRODUCTION.jobs, JOBS_SQL);
+    assert_ne!(JOBS_SQL, JOBS_WITH_SYSTEM_SQL);
+    assert!(JOBS_SQL.contains("j.proc_name NOT IN"));
+    assert!(JOBS_WITH_SYSTEM_SQL.contains("WHERE j.scheduled ORDER BY s.job_id"));
+    assert_eq!(
+        JOBS_SQL.replace(
+            " AND j.proc_name NOT IN ('policy_telemetry', 'policy_job_stat_history_retention')",
+            ""
+        ),
+        JOBS_WITH_SYSTEM_SQL,
+        "the two job statements differ by the system filter only"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// plain tier: VEZHA-2 QA-fix batch (label values, stale while revalidate, system jobs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn label_values_lose_the_characters_that_break_the_exposition() {
+    assert_eq!(label_value("policy_compression"), "policy_compression");
+    assert_eq!(label_value("metric_samples_1m"), "metric_samples_1m");
+    assert_eq!(label_value(""), "");
+    // quote, backslash, newline, carriage return, tab, NUL, DEL and a C1 control
+    assert_eq!(
+        label_value("we\"ird\\name\nsecond\rline\tx\0y\u{7f}z\u{85}w"),
+        "we_ird_name_second_line_x_y_z_w"
+    );
+    // text that is not ASCII stays (the exposition is UTF-8)
+    assert_eq!(
+        label_value("tabelle_\u{e9}\u{65e5}\u{672c}"),
+        "tabelle_\u{e9}\u{65e5}\u{672c}"
+    );
+    // the cap counts characters, never cuts inside one, and is exactly the documented number
+    assert_eq!(MAX_LABEL_VALUE_CHARS, 128);
+    assert_eq!(label_value(&"a".repeat(500)).chars().count(), 128);
+    assert_eq!(label_value(&"a".repeat(128)), "a".repeat(128));
+    let wide = "\u{65e5}".repeat(300);
+    assert_eq!(label_value(&wide), "\u{65e5}".repeat(128));
+    // a hostile value is cut first, so a quote past the cap does not matter
+    assert_eq!(
+        label_value(&format!("{}\"", "b".repeat(200))),
+        "b".repeat(128)
+    );
+}
+
+/// Every `vezha_metrics_` line of the exposition is `name{label="value",...} number`: the quotes inside the
+/// braces pair up and nothing but the number follows the closing brace.
+fn assert_well_formed(body: &str) {
+    let mut checked = 0;
+    for line in body.lines().filter(|l| l.starts_with("vezha_metrics_")) {
+        let (head, value) = line.rsplit_once(' ').expect("a value");
+        assert!(value.parse::<f64>().is_ok(), "broken line: {line:?}");
+        if let Some((_, labels)) = head.split_once('{') {
+            assert!(labels.ends_with('}'), "broken line: {line:?}");
+            let inner = &labels[..labels.len() - 1];
+            assert_eq!(inner.matches('"').count() % 2, 0, "broken line: {line:?}");
+            for pair in inner.split("\",").filter(|p| !p.is_empty()) {
+                assert!(pair.contains("=\""), "broken line: {line:?}");
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "no vezha_metrics_ line in {body}");
+}
+
+#[tokio::test]
+async fn hostile_label_values_are_sanitised_before_they_are_served() {
+    let m = metrics();
+    let reading = StorageReading {
+        database_bytes: 1,
+        timescale: Some(TimescaleReading {
+            jobs: vec![job(
+                7,
+                "we\"ird\\name\nsecond line",
+                "t\nx",
+                Some(1.0),
+                Some(2.0),
+            )],
+            overdue_chunks: 0,
+            overdue_chunk_bytes: 0,
+            hypertable_bytes: vec![("a\"b\nc".into(), 1), ("x".repeat(400), 2)],
+        }),
+    };
+    m.storage
+        .refresh(&Fake::new(Ok(reading)), Instant::now())
+        .await;
+    let body = m.encode();
+    assert_well_formed(&body);
+    let all = series(&body);
+    assert_eq!(
+        value_of(
+            &all,
+            "vezha_metrics_job_overdue_seconds",
+            "job_id=\"7\",proc_name=\"we_ird_name_second line\",hypertable=\"t_x\""
+        ),
+        Some(2.0),
+        "{body}"
+    );
+    assert_eq!(
+        value_of(&all, "vezha_metrics_hypertable_bytes", "name=\"a_b_c\""),
+        Some(1.0)
+    );
+    let capped = format!("name=\"{}\"", "x".repeat(128));
+    assert_eq!(
+        value_of(&all, "vezha_metrics_hypertable_bytes", &capped),
+        Some(2.0)
+    );
+}
+
+/// A read that takes `delay` and answers `reading`.
+fn slow(reading: StorageReading, delay: Duration) -> Fake {
+    let mut source = Fake::new(Ok(reading));
+    source.delay = delay;
+    source
+}
+
+#[tokio::test]
+async fn while_a_read_is_in_flight_the_other_scrapes_serve_the_cached_series_at_once() {
+    let m = metrics();
+    let t0 = Instant::now();
+    // a first answer: 123 bytes
+    assert_eq!(
+        m.storage.refresh(&Fake::new(Ok(plain_reading())), t0).await,
+        Refresh::Read
+    );
+    // the cache time is over: the next scrape reads, and the read takes 600 ms
+    let source = Arc::new(slow(full_reading(), Duration::from_millis(600)));
+    let reader = {
+        let (m, source) = (m.clone(), source.clone());
+        tokio::spawn(async move { m.storage.refresh(&*source, t0 + CACHE_TTL).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(source.reads(), 1, "the read has started");
+    // eight scrapes arrive meanwhile: none waits for the read, none starts another
+    let started = Instant::now();
+    for _ in 0..8 {
+        assert_eq!(
+            m.storage.refresh(&*source, t0 + CACHE_TTL).await,
+            Refresh::Stale
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "the scrapes queued behind the read: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(source.reads(), 1, "the in-flight read is shared");
+    // what they serve is the previous answer, the new one only after the read is done
+    let all = series(&m.encode());
+    assert_eq!(
+        value_of(&all, "vezha_metrics_database_bytes", ""),
+        Some(123.0)
+    );
+    assert_eq!(reader.await.unwrap(), Refresh::Read);
+    let all = series(&m.encode());
+    assert_eq!(
+        value_of(&all, "vezha_metrics_database_bytes", ""),
+        Some(9_000_000.0)
+    );
+}
+
+#[tokio::test]
+async fn a_hung_read_costs_the_scrape_that_carries_it_the_deadline_and_the_others_nothing() {
+    let g = Arc::new(StorageGauges::with_settings(
+        CACHE_TTL,
+        RETRY_AFTER_FAILURE,
+        Duration::from_millis(400),
+    ));
+    let t0 = Instant::now();
+    assert_eq!(
+        g.refresh(&Fake::new(Ok(plain_reading())), t0).await,
+        Refresh::Read
+    );
+    let reader = {
+        let g = g.clone();
+        tokio::spawn(async move { g.refresh(&Hanging, t0 + CACHE_TTL).await })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let started = Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let g = g.clone();
+        tasks.push(tokio::spawn(async move {
+            g.refresh(&Hanging, t0 + CACHE_TTL).await
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), Refresh::Stale);
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "scrapes waited for the hung read: {:?}",
+        started.elapsed()
+    );
+    // the one that carries the read is cut at the deadline and reports the outage
+    assert_eq!(reader.await.unwrap(), Refresh::Failed);
+}
+
+#[tokio::test]
+async fn a_scrape_cancelled_in_the_middle_of_a_read_does_not_leave_the_gate_held() {
+    let g = Arc::new(StorageGauges::with_settings(
+        CACHE_TTL,
+        RETRY_AFTER_FAILURE,
+        Duration::from_secs(30),
+    ));
+    let t0 = Instant::now();
+    // the very first read hangs and its scrape is cancelled (a client that went away)
+    let hung = {
+        let g = g.clone();
+        tokio::spawn(async move { g.refresh(&Hanging, t0).await })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    hung.abort();
+    let _ = hung.await;
+    // the next scrape reads (it does not wait for a gate that nobody holds any more)
+    let source = Fake::new(Ok(plain_reading()));
+    let outcome = tokio::time::timeout(Duration::from_secs(2), g.refresh(&source, t0)).await;
+    assert_eq!(outcome, Ok(Refresh::Read));
+    assert_eq!(source.reads(), 1);
+}
+
+#[test]
+fn the_system_jobs_switch_reads_the_documented_variable_as_a_flag() {
+    let none = |_: &str| -> Option<String> { None };
+    assert!(!include_system_jobs(&none));
+    assert_eq!(
+        INCLUDE_SYSTEM_JOBS_VAR,
+        "STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS"
+    );
+    let with = |value: &'static str| {
+        move |name: &str| (name == INCLUDE_SYSTEM_JOBS_VAR).then(|| value.to_string())
+    };
+    for off in ["", "0", "false", "no", "off", "  ", "2"] {
+        assert!(!include_system_jobs(&with(off)), "{off:?}");
+    }
+    for on in ["1", "true", "TRUE", "yes", "on", " ON "] {
+        assert!(include_system_jobs(&with(on)), "{on:?}");
+    }
+    // another variable does not switch it
+    assert!(!include_system_jobs(
+        &|name| (name == "OTHER").then(|| "1".to_string())
+    ));
+    // a gauge set built for tests excludes them, the switch can be set
+    assert!(!gauges(60, 15).includes_system_jobs());
+    assert!(gauges(60, 15).with_system_jobs(true).includes_system_jobs());
 }
 
 // ---------------------------------------------------------------------------
@@ -650,12 +915,17 @@ fn near(got: Option<f64>, want: f64) -> bool {
     got.is_some_and(|v| (v - want).abs() < 30.0)
 }
 
-fn expected_stand_in_reading(got: &StorageReading) {
+fn expected_stand_in_reading(got: &StorageReading, with_system_jobs: bool) {
     assert!(got.database_bytes > 0);
     let ts = got.timescale.as_ref().expect("the stand-in has the views");
-    // job 1002 is not scheduled: left out; the others in job_id order
+    // job 1002 is not scheduled: left out; the others in job_id order; 1004 is a system job
+    // (`policy_job_stat_history_retention`), read only when the system jobs are asked for
     let ids: Vec<i64> = ts.jobs.iter().map(|j| j.job_id).collect();
-    assert_eq!(ids, [1000, 1001, 1003, 1004], "{:?}", ts.jobs);
+    if with_system_jobs {
+        assert_eq!(ids, [1000, 1001, 1003, 1004], "{:?}", ts.jobs);
+    } else {
+        assert_eq!(ids, [1000, 1001, 1003], "{:?}", ts.jobs);
+    }
     let compression = &ts.jobs[0];
     assert_eq!(compression.proc_name, "policy_compression");
     assert_eq!(compression.hypertable, "metric_samples");
@@ -680,7 +950,10 @@ fn expected_stand_in_reading(got: &StorageReading) {
     assert!(near(never.last_success_age_seconds, 60.0));
     assert_eq!(never.overdue_seconds, None);
     // a job without a hypertable has the empty name
-    assert_eq!(ts.jobs[3].hypertable, "");
+    if with_system_jobs {
+        assert_eq!(ts.jobs[3].hypertable, "");
+        assert_eq!(ts.jobs[3].proc_name, "policy_job_stat_history_retention");
+    }
     assert_eq!((ts.overdue_chunks, ts.overdue_chunk_bytes), (2, 3_000));
     assert_eq!(
         ts.hypertable_bytes,
@@ -713,7 +986,25 @@ async fn the_statements_read_the_standin_views_as_documented() {
     let got = read_storage(&client, STATEMENT_TIMEOUT_MS)
         .await
         .expect("a reading");
-    expected_stand_in_reading(&got);
+    expected_stand_in_reading(&got, false);
+}
+
+/// `STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS=1` reads the system job of the stand-in (1004) as well; the
+/// default statements leave it out, and nothing else changes.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn with_the_system_jobs_switch_the_system_job_is_read_and_by_default_it_is_not() {
+    let (_db, client) = fresh(&format!("{RAW_TABLE}{STAND_IN}")).await;
+    let with = read_with(&client, STATEMENT_TIMEOUT_MS, &Statements::WITH_SYSTEM_JOBS)
+        .await
+        .expect("a reading");
+    expected_stand_in_reading(&with, true);
+    let without = read_storage(&client, STATEMENT_TIMEOUT_MS)
+        .await
+        .expect("a reading");
+    expected_stand_in_reading(&without, false);
+    let jobs = |r: &StorageReading| r.timescale.as_ref().expect("views").jobs.clone();
+    assert_eq!(jobs(&with)[..3], jobs(&without)[..]);
 }
 
 #[tokio::test]
@@ -724,10 +1015,15 @@ async fn the_standin_assertions_catch_a_changed_statement() {
     let expected = read_storage(&client, STATEMENT_TIMEOUT_MS)
         .await
         .expect("a reading");
-    expected_stand_in_reading(&expected);
+    expected_stand_in_reading(&expected, false);
 
-    let cases: [(&str, &str, &str); 5] = [
+    let cases: [(&str, &str, &str); 6] = [
         ("jobs", "WHERE j.scheduled", "WHERE true"),
+        (
+            "jobs",
+            "AND j.proc_name NOT IN ('policy_telemetry', 'policy_job_stat_history_retention')",
+            "",
+        ),
         ("chunks", "NOT c.is_compressed", "c.is_compressed"),
         ("chunks", "INTERVAL '2 days'", "INTERVAL '4 days'"),
         ("chunks", "c.hypertable_name = 'metric_samples'", "true"),
@@ -871,6 +1167,11 @@ async fn the_scrape_route_serves_the_series_of_a_plain_postgres_and_of_the_stand
         })
         .expect("the late compression job");
     assert!((late.2 - 4_000.0).abs() < 60.0, "{late:?}");
+    // the system job of the stand-in (1004) is not served unless asked for
+    assert!(
+        !all.iter().any(|(_, l, _)| l.contains("job_id=\"1004\"")),
+        "{all:?}"
+    );
     // a second scrape inside the cache time serves the same numbers (and does not read again): the
     // stand-in changes under it and the exposition does not
     client

@@ -14075,10 +14075,17 @@ async fn admin_server_disk_usage(
         .map(|r| r.get("sz"))
         .unwrap_or(0);
 
-    // Per-server row count + time range (VEZHA-2 S4: from the 1-minute aggregate plus the raw tail,
-    // not a count over the 7 days of raw samples; see `disk_usage`)
+    // Per-server row count + time range
     let rows = met_client
-        .query(disk_usage::PER_SERVER_USAGE_SQL, &[])
+        .query(
+            "SELECT server_id, \
+                    COUNT(*) AS row_count, \
+                    MIN(recorded_at) AS oldest, \
+                    MAX(recorded_at) AS newest \
+             FROM metric_samples \
+             GROUP BY server_id",
+            &[],
+        )
         .await
         .map_err(|e| db_error("failed to query server disk usage", e))?;
 

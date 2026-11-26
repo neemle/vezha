@@ -17,9 +17,19 @@
 //!
 //! How it is bounded and how it degrades:
 //!
-//! * One read per [`CACHE_TTL`] (60 s) however many scrapes arrive (a gate serialises the readers, so
-//!   the ones that queued behind a read take its answer instead of reading again); a read that FAILED is
-//!   retried after [`RETRY_AFTER_FAILURE`] (15 s), so a sick database is not asked every scrape either.
+//! * One read per [`CACHE_TTL`] (60 s) however many scrapes arrive (a gate serialises the readers); a read
+//!   that FAILED is retried after [`RETRY_AFTER_FAILURE`] (15 s), so a sick database is not asked every
+//!   scrape either. Stale while revalidate: while a read is in flight, the other scrapes serve the series
+//!   they have at once ([`Refresh::Stale`]) instead of queueing behind it; only before the very first
+//!   answer do they wait for it. The whole read is cut at [`READ_DEADLINE`] (5 s, under Prometheus' 10 s
+//!   scrape timeout), so the one scrape that carries a read is never late either.
+//! * Label values (`proc_name`, `hypertable`, `name`) come from the catalog and `prometheus-client`
+//!   writes them unescaped, so [`label_value`] replaces `\`, `"`, newlines and other control characters
+//!   by `_` and cuts a value at 128 characters before it becomes a label.
+//! * The TimescaleDB system jobs (`policy_telemetry`, `policy_job_stat_history_retention`) are NOT in the
+//!   job series by default (the telemetry job is permanently late when `telemetry_level = off`);
+//!   `STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS=1` includes them. The alert rules select `proc_name`
+//!   (compression, refresh) and are not affected either way.
 //! * Every statement carries its own `statement_timeout` of [`STATEMENT_TIMEOUT_MS`] (2 s, set with
 //!   `SET LOCAL` in the same simple-query batch, so it is part of one implicit transaction and cannot leak
 //!   to the other users of the pool's single shared connection), and the whole read has a backstop deadline.
@@ -36,7 +46,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use prometheus_client::metrics::family::Family;
@@ -52,7 +62,13 @@ pub(crate) const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(15);
 /// The bound the database puts on each statement of a read.
 pub(crate) const STATEMENT_TIMEOUT_MS: u32 = 2_000;
 /// The backstop around a whole read (a connection that does not answer at all, a pool that queues).
-pub(crate) const READ_DEADLINE: Duration = Duration::from_secs(8);
+/// Below Prometheus' default scrape timeout of 10 s, so the scrape that carries a read answers in time
+/// even when the read runs into the deadline (each statement keeps its own 2 s bound).
+pub(crate) const READ_DEADLINE: Duration = Duration::from_secs(5);
+/// The longest label value that is served; a longer one is cut.
+pub(crate) const MAX_LABEL_VALUE_CHARS: usize = 128;
+/// The environment variable that adds the TimescaleDB system jobs to the job series.
+pub(crate) const INCLUDE_SYSTEM_JOBS_VAR: &str = "STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS";
 
 /// First statement of a read: the database size and whether everything the TimescaleDB statements need
 /// exists (the views, the two functions and the table). Every name is looked up with `to_regclass` /
@@ -66,9 +82,19 @@ pub(crate) const PROBE_SQL: &str = "SELECT pg_database_size(current_database()):
       AND to_regproc('chunks_detailed_size') IS NOT NULL \
       AND to_regclass('metric_samples') IS NOT NULL)";
 
-/// The scheduled background jobs with their lateness. A job of a continuous aggregate belongs to its
-/// materialization hypertable (`_materialized_hypertable_N`); the join names it by the aggregate's view.
-pub(crate) const JOBS_SQL: &str = "SELECT s.job_id::bigint, j.proc_name::text, \
+/// The two TimescaleDB system jobs (telemetry, the job-history retention). They belong to no hypertable
+/// and are not Vezha's storage: with `telemetry_level = off` the telemetry job is permanently "late",
+/// which would be noise next to the alert rules (those select `proc_name`, so they never saw it).
+/// The names are written out in [`JOBS_SQL`]; a test pins that the two agree (this list is not read at run time).
+#[cfg(test)]
+pub(crate) const SYSTEM_JOB_PROCS: [&str; 2] =
+    ["policy_telemetry", "policy_job_stat_history_retention"];
+
+/// The jobs statement; `$filter` is the text after `WHERE j.scheduled`.
+macro_rules! jobs_sql {
+    ($filter:literal) => {
+        concat!(
+            "SELECT s.job_id::bigint, j.proc_name::text, \
             COALESCE(ca.view_name, j.hypertable_name, '')::text, \
             EXTRACT(EPOCH FROM (now() - s.last_successful_finish))::float8, \
             EXTRACT(EPOCH FROM (now() - s.next_start))::float8 \
@@ -77,8 +103,21 @@ pub(crate) const JOBS_SQL: &str = "SELECT s.job_id::bigint, j.proc_name::text, \
      LEFT JOIN timescaledb_information.continuous_aggregates ca \
             ON ca.materialization_hypertable_schema = j.hypertable_schema \
            AND ca.materialization_hypertable_name = j.hypertable_name \
-     WHERE j.scheduled \
-     ORDER BY s.job_id";
+     WHERE j.scheduled",
+            $filter,
+            " ORDER BY s.job_id"
+        )
+    };
+}
+
+/// The scheduled background jobs with their lateness, WITHOUT the system jobs of [`SYSTEM_JOB_PROCS`]
+/// (the default). A job of a continuous aggregate belongs to its materialization hypertable
+/// (`_materialized_hypertable_N`); the join names it by the aggregate's view.
+pub(crate) const JOBS_SQL: &str =
+    jobs_sql!(" AND j.proc_name NOT IN ('policy_telemetry', 'policy_job_stat_history_retention')");
+
+/// The same with the system jobs (`STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS=1`).
+pub(crate) const JOBS_WITH_SYSTEM_SQL: &str = jobs_sql!("");
 
 /// Chunks of `metric_samples` still uncompressed more than 2 days after their range ended (the
 /// compression policy is 1 day, so a day of slack) and their total size.
@@ -141,18 +180,23 @@ pub(crate) trait StorageSource: Send + Sync {
 }
 
 /// The metrics pool of the business API.
-pub(crate) struct PoolSource(pub crate::PgPool);
+pub(crate) struct PoolSource {
+    pub pool: crate::PgPool,
+    /// Add the TimescaleDB system jobs to the job series ([`INCLUDE_SYSTEM_JOBS_VAR`]).
+    pub include_system_jobs: bool,
+}
 
 impl StorageSource for PoolSource {
     fn read(&self) -> ReadFuture<'_> {
         Box::pin(async move {
             let conn = self
-                .0
+                .pool
                 .get()
                 .await
                 .map_err(|e| ReadError(format!("pool: 0x{:08X}", e.code)))?;
             let client: &tokio_postgres::Client = &conn;
-            read_storage(client, STATEMENT_TIMEOUT_MS).await
+            let statements = Statements::production(self.include_system_jobs);
+            read_with(client, STATEMENT_TIMEOUT_MS, statements).await
         })
     }
 }
@@ -224,9 +268,24 @@ impl Statements<'static> {
         overdue_chunks: OVERDUE_CHUNKS_SQL,
         hypertable_sizes: HYPERTABLE_SIZES_SQL,
     };
+    /// The production statements with the system jobs of the job series.
+    pub(crate) const WITH_SYSTEM_JOBS: Statements<'static> = Statements {
+        jobs: JOBS_WITH_SYSTEM_SQL,
+        ..Self::PRODUCTION
+    };
+
+    /// The statements a production read runs: with the system jobs only when asked for.
+    pub(crate) fn production(include_system_jobs: bool) -> &'static Statements<'static> {
+        if include_system_jobs {
+            &Self::WITH_SYSTEM_JOBS
+        } else {
+            &Self::PRODUCTION
+        }
+    }
 }
 
-/// The whole read with the production statements.
+/// The whole read with the production statements (without the system jobs); the tests' shorthand.
+#[cfg(test)]
 pub(crate) async fn read_storage(
     client: &tokio_postgres::Client,
     timeout_ms: u32,
@@ -294,6 +353,9 @@ type FloatFamily = Family<Labels, Gauge<f64, AtomicU64>>;
 pub(crate) enum Refresh {
     /// the last answer is still fresh: nothing was read
     Cached,
+    /// another scrape is reading right now and an earlier answer exists: that (stale) answer is served
+    /// at once instead of waiting for the read (the very first read is waited for, there is nothing to serve)
+    Stale,
     /// the database was read and the series replaced
     Read,
     /// the read failed or timed out: only `vezha_metrics_storage_up 0` is served
@@ -312,15 +374,43 @@ pub struct StorageGauges {
     hypertable_bytes: IntFamily,
     /// Held for a whole read; the time before which the last answer is served again.
     gate: tokio::sync::Mutex<Option<Instant>>,
+    /// Set once a read has finished (it worked or it failed): from then on a scrape that finds a read in
+    /// flight serves the series it has instead of queueing behind that read.
+    answered: AtomicBool,
     ttl: Duration,
     retry_after_failure: Duration,
     deadline: Duration,
+    /// Whether the job series include the TimescaleDB system jobs ([`INCLUDE_SYSTEM_JOBS_VAR`]).
+    include_system_jobs: bool,
 }
 
 impl Default for StorageGauges {
+    /// The production settings; the system jobs are included when [`INCLUDE_SYSTEM_JOBS_VAR`] is truthy.
     fn default() -> Self {
-        Self::with_settings(CACHE_TTL, RETRY_AFTER_FAILURE, READ_DEADLINE)
+        let include = include_system_jobs(&|name| std::env::var(name).ok());
+        Self::with_settings(CACHE_TTL, RETRY_AFTER_FAILURE, READ_DEADLINE).with_system_jobs(include)
     }
+}
+
+/// Is [`INCLUDE_SYSTEM_JOBS_VAR`] set to a truthy value (1/true/yes/on)? `lookup` reads the environment.
+pub(crate) fn include_system_jobs(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup(INCLUDE_SYSTEM_JOBS_VAR).is_some_and(|value| crate::is_truthy_env_flag(&value))
+}
+
+/// A value that is safe between the quotes of a Prometheus label: backslash, double quote, newline and
+/// every other control character become `_` (the library writes a value as it is, and one such character
+/// makes a scraper reject the whole scrape), and at most [`MAX_LABEL_VALUE_CHARS`] characters are kept.
+pub(crate) fn label_value(raw: &str) -> String {
+    raw.chars()
+        .take(MAX_LABEL_VALUE_CHARS)
+        .map(|c| {
+            if c == '\\' || c == '"' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn no_labels() -> Labels {
@@ -349,10 +439,23 @@ impl StorageGauges {
             overdue_chunk_bytes: Family::default(),
             hypertable_bytes: Family::default(),
             gate: tokio::sync::Mutex::new(None),
+            answered: AtomicBool::new(false),
             ttl,
             retry_after_failure,
             deadline,
+            include_system_jobs: false,
         }
+    }
+
+    /// The same settings with the system jobs in (or out of) the job series.
+    pub(crate) fn with_system_jobs(mut self, include: bool) -> Self {
+        self.include_system_jobs = include;
+        self
+    }
+
+    /// Does the production source of this gauge set ask for the system jobs?
+    pub(crate) fn includes_system_jobs(&self) -> bool {
+        self.include_system_jobs
     }
 
     /// Puts the families in the scrape registry (a clone shares the series).
@@ -395,9 +498,19 @@ impl StorageGauges {
     }
 
     /// Reads the database unless the last answer is still fresh at `now`, and replaces the series.
-    /// Concurrent callers queue on the gate: the one that comes after a read finds a fresh answer.
+    ///
+    /// One read at a time (the gate). A caller that finds a read in flight does NOT queue behind it once
+    /// an answer exists: it returns [`Refresh::Stale`] and the scrape serves the series it has (stale
+    /// while revalidate), so a hung read costs the scrape that carries it at most the deadline and no
+    /// other scrape anything. Before the first answer there is nothing to serve, so callers queue on the
+    /// gate and take the answer of the read they waited for (at most one deadline). The gate guard is
+    /// dropped with the future, so a scrape cancelled mid-read does not leave the gate held.
     pub(crate) async fn refresh(&self, source: &dyn StorageSource, now: Instant) -> Refresh {
-        let mut due = self.gate.lock().await;
+        let mut due = match self.gate.try_lock() {
+            Ok(guard) => guard,
+            Err(_) if self.answered.load(Ordering::Acquire) => return Refresh::Stale,
+            Err(_) => self.gate.lock().await,
+        };
         if due.is_some_and(|until| now < until) {
             return Refresh::Cached;
         }
@@ -406,6 +519,8 @@ impl StorageGauges {
             Ok(Err(ReadError(cause))) => Err(cause),
             Err(_) => Err(format!("no answer within {:?}", self.deadline)),
         };
+        // set before the gate is released: whoever finds the gate taken after this serves the series
+        self.answered.store(true, Ordering::Release);
         match outcome {
             Ok(reading) => {
                 if self.storage_up_value() == Some(0) {
@@ -457,8 +572,8 @@ impl StorageGauges {
             let id = job.job_id.to_string();
             let key = labels(&[
                 ("job_id", &id),
-                ("proc_name", &job.proc_name),
-                ("hypertable", &job.hypertable),
+                ("proc_name", &label_value(&job.proc_name)),
+                ("hypertable", &label_value(&job.hypertable)),
             ]);
             if let Some(age) = job.last_success_age_seconds {
                 self.job_last_success_age
@@ -477,7 +592,7 @@ impl StorageGauges {
             .set(timescale.overdue_chunk_bytes);
         for (name, bytes) in &timescale.hypertable_bytes {
             self.hypertable_bytes
-                .get_or_create(&labels(&[("name", name)]))
+                .get_or_create(&labels(&[("name", &label_value(name))]))
                 .set(*bytes);
         }
     }
@@ -489,9 +604,9 @@ pub(crate) async fn refresh_gauges(state: &crate::AppState) {
     let Some(ref pool) = state.metrics_db else {
         return;
     };
-    state
-        .metrics
-        .storage
-        .refresh(&PoolSource(pool.clone()), Instant::now())
-        .await;
+    let source = PoolSource {
+        pool: pool.clone(),
+        include_system_jobs: state.metrics.storage.includes_system_jobs(),
+    };
+    state.metrics.storage.refresh(&source, Instant::now()).await;
 }

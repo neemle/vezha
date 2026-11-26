@@ -786,7 +786,11 @@ pub(crate) fn assert_clean_environment() {
 /// run, or by routes of other suites.
 fn environment_problems(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut problems = Vec::new();
-    for var in ["INSECURE_DEV_COOKIES", "ALLOW_SELF_SERVE_REGISTRATION"] {
+    for var in [
+        "INSECURE_DEV_COOKIES",
+        "ALLOW_SELF_SERVE_REGISTRATION",
+        "STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS",
+    ] {
         let value = lookup(var).unwrap_or_default();
         if is_truthy_env_flag(&value) {
             problems.push(format!(
@@ -827,6 +831,7 @@ fn the_environment_check_names_every_variable_that_changes_a_response() {
         environment_problems(&env(&[
             ("INSECURE_DEV_COOKIES", "0"),
             ("ALLOW_SELF_SERVE_REGISTRATION", "false"),
+            ("STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS", "0"),
             ("PROMETHEUS_BEARER_TOKEN", "  "),
             ("VEZHA_TIMESCALE_RETENTION_DAYS", ""),
         ]))
@@ -835,6 +840,7 @@ fn the_environment_check_names_every_variable_that_changes_a_response() {
     for (name, value) in [
         ("INSECURE_DEV_COOKIES", "1"),
         ("ALLOW_SELF_SERVE_REGISTRATION", "true"),
+        ("STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS", "1"),
         ("PROMETHEUS_BEARER_TOKEN", "t"),
         ("VEZHA_TIMESCALE_RETENTION_DAYS", "30"),
     ] {
@@ -4273,12 +4279,11 @@ GET /api/other
 
     /// The stand-in copies: every place that creates `metric_samples` itself
     /// instead of running `METRICS_SCHEMA_SQL`.
-    const STAND_IN_FILES: [&str; 6] = [
+    const STAND_IN_FILES: [&str; 5] = [
         "alert_pipeline.rs",
         "cluster_fixture.rs",
         "vacuum_route_tests.rs",
         "http_characterization_admin_tests.rs",
-        "disk_usage_tests.rs",
         "storage_health_tests.rs",
     ];
 
