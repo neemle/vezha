@@ -453,6 +453,17 @@ impl TestApp {
         }
     }
 
+    /// Sends a [`TestRequest`] and returns the response as the router made it, its body NOT read:
+    /// a streaming body (and whatever it owns, such as a download permit) lives until the caller
+    /// drops it.
+    pub(crate) async fn open(&self, request: TestRequest) -> axum::http::Response<Body> {
+        self.router
+            .clone()
+            .oneshot(request.into_http(&self.client_ip))
+            .await
+            .expect("router is infallible")
+    }
+
     /// Sends a [`TestRequest`], adding this app's default client IP unless
     /// the request chose its own.
     pub(crate) async fn fetch(&self, request: TestRequest) -> HttpResponse {

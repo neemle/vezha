@@ -52,9 +52,10 @@ pub(crate) const ERR_STREAM_LIMIT_REACHED: u64 = 0x00010039;
 /// 429: the per-address limit on the unauthenticated agent download
 /// (`AGENT_DOWNLOAD_RATE_PER_MIN`, VEZHA-22 fix batch).
 pub(crate) const ERR_DOWNLOAD_RATE_LIMITED: u64 = 0x0001003A;
-/// 429: the global ceiling on the unauthenticated agent download
-/// (`AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN`, VEZHA-22 fix batch 2); `Retry-After` says when.
-pub(crate) const ERR_DOWNLOAD_GLOBAL_RATE_LIMITED: u64 = 0x0001003B;
+/// 429: the cap on downloads IN FLIGHT of the unauthenticated agent download
+/// (`AGENT_DOWNLOAD_MAX_CONCURRENT`, VEZHA-22 TL notes; a per-minute global ceiling in fix batch
+/// 2); `Retry-After` says when to try again.
+pub(crate) const ERR_DOWNLOAD_CONCURRENCY_LIMITED: u64 = 0x0001003B;
 
 // ---------------------------------------------------------------------------------------------
 // 0x0002: clusters

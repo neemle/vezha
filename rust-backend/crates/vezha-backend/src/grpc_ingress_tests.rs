@@ -7479,15 +7479,33 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
 /// it with its own logged cause. A server with a secret is not touched by either policy, a server
 /// that was never seen is refused by both, and the answer on the wire is the one uniform refusal
 /// (`identity_refusal`, pinned by `handshake_identity_matrix`: a `Refused` of any cause is that
-/// answer). The counter is process-wide, so it is only ever read as a lower bound.
+/// answer. The admissions are counted on a counter THIS test created and scoped around its calls
+/// (`LEGACY_HELLO_TEST_COUNTER`), exactly, and the outcome of each hello is asserted: the process-wide
+/// counter is shared with every other test of the process and is never read here (VEZHA-22 TL notes
+/// finding 5).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets() {
     use crate::grpc_modes::{
-        HelloIdentity, IdentityCause, LegacyHelloPolicy, legacy_hello_admitted, proof_work,
+        HelloIdentity, IdentityCause, LEGACY_HELLO_TEST_COUNTER, LegacyHelloPolicy, proof_work,
         verify_hello_identity,
     };
     let world = World::create().await;
+    let admissions = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = || admissions.load(std::sync::atomic::Ordering::SeqCst);
+    // every verification below runs with this test's own counter in scope
+    let verify = |server: Uuid, hello: grpc::Hello, policy: LegacyHelloPolicy| {
+        let (db, admissions) = (&world.db, admissions.clone());
+        async move {
+            LEGACY_HELLO_TEST_COUNTER
+                .scope(
+                    admissions,
+                    verify_hello_identity(db, server, &hello, policy),
+                )
+                .await
+                .unwrap()
+        }
+    };
     let now = datetime::unix_now();
     let legacy = world.id("s_total");
     let enrolled = world.id("s_secret");
@@ -7499,33 +7517,19 @@ async fn the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets() {
         hello
     };
 
-    // admit: the legacy admission, counted (a lower bound: other tests of the process add to it)
-    let before = legacy_hello_admitted();
-    let outcome = verify_hello_identity(
-        &world.db,
-        legacy,
-        &default_hello(legacy),
-        LegacyHelloPolicy::Admit,
-    )
-    .await
-    .unwrap();
+    // admit: the legacy admission, counted once on this test's own counter
+    assert_eq!(counted(), 0);
+    let outcome = verify(legacy, default_hello(legacy), LegacyHelloPolicy::Admit).await;
     assert!(matches!(outcome, HelloIdentity::Legacy));
-    assert!(
-        legacy_hello_admitted() > before,
-        "an admitted legacy hello was not counted"
+    assert_eq!(
+        counted(),
+        1,
+        "an admitted legacy hello was not counted once"
     );
 
     // refuse: the same server, the same hello, refused with the work of an unknown id
     proof_work::take();
-    let before = legacy_hello_admitted();
-    let outcome = verify_hello_identity(
-        &world.db,
-        legacy,
-        &default_hello(legacy),
-        LegacyHelloPolicy::Refuse,
-    )
-    .await
-    .unwrap();
+    let outcome = verify(legacy, default_hello(legacy), LegacyHelloPolicy::Refuse).await;
     let work = proof_work::take();
     assert!(
         matches!(
@@ -7536,28 +7540,22 @@ async fn the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets() {
     );
     assert_eq!((work.macs, work.compares), (1, 1), "{work:?}");
     assert_eq!(work.last_key, crate::grpc_modes::UNKNOWN_SERVER_PROOF_KEY);
-    // (a refusal is not an admission; other tests may add to the counter meanwhile, so the bound
-    // is only that it did not go DOWN)
-    assert!(legacy_hello_admitted() >= before);
+    // (a refusal is not an admission: this test's counter did not move)
+    assert_eq!(
+        counted(),
+        1,
+        "a refused legacy hello was counted as admitted"
+    );
 
     // refuse changes nothing for a server that has a secret: a wrong proof is still a mismatch and a
     // good one is still proven
-    let outcome = verify_hello_identity(
-        &world.db,
-        enrolled,
-        &bad(enrolled),
-        LegacyHelloPolicy::Refuse,
-    )
-    .await
-    .unwrap();
+    let outcome = verify(enrolled, bad(enrolled), LegacyHelloPolicy::Refuse).await;
     assert!(matches!(
         outcome,
         HelloIdentity::Refused(IdentityCause::ProofMismatch)
     ));
     let proven = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
-    let outcome = verify_hello_identity(&world.db, enrolled, &proven, LegacyHelloPolicy::Refuse)
-        .await
-        .unwrap();
+    let outcome = verify(enrolled, proven, LegacyHelloPolicy::Refuse).await;
     assert!(matches!(outcome, HelloIdentity::Proven));
 
     // a server that was never seen is refused by BOTH policies, with its own cause
@@ -7568,9 +7566,7 @@ async fn the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets() {
         ))
         .await;
     for policy in [LegacyHelloPolicy::Admit, LegacyHelloPolicy::Refuse] {
-        let outcome = verify_hello_identity(&world.db, never, &default_hello(never), policy)
-            .await
-            .unwrap();
+        let outcome = verify(never, default_hello(never), policy).await;
         assert!(
             matches!(
                 outcome,
@@ -7582,14 +7578,14 @@ async fn the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets() {
     // an id that is no server: the same under both
     for policy in [LegacyHelloPolicy::Admit, LegacyHelloPolicy::Refuse] {
         let unknown = Uuid::new_v4();
-        let outcome = verify_hello_identity(&world.db, unknown, &bad(unknown), policy)
-            .await
-            .unwrap();
+        let outcome = verify(unknown, bad(unknown), policy).await;
         assert!(matches!(
             outcome,
             HelloIdentity::Refused(IdentityCause::UnknownServer)
         ));
     }
+    // none of the later hellos (a secret, never seen, unknown) was a legacy admission
+    assert_eq!(counted(), 1, "only the one legacy hello was admitted");
 }
 
 /// VEZHA-176 QA, the enrolment RPCs (leak audit): the texts our own handlers answer are NOT

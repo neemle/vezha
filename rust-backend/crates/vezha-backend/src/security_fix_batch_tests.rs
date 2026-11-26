@@ -250,9 +250,10 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// A redirect URI of the DEV realm: `http(s)://localhost|127.0.0.1`, an optional port or a trailing
-/// `:*` for any port, an optional path that does not itself end in a wildcard host part. Nothing
-/// else: no bare `*`, no wildcard host, no other host.
+/// A redirect URI of the DEV realm: `http(s)://localhost|127.0.0.1`, an optional EXPLICIT numeric
+/// port (never `:*`: Keycloak turns `:*` into a pattern over everything that follows the host, so
+/// `http://localhost:1@evil.example/` would match, VEZHA-22 TL notes finding 6), an optional path.
+/// Nothing else: no bare `*`, no wildcard host or port, no other host.
 fn is_a_local_dev_origin_pattern(uri: &str) -> bool {
     let Some(rest) = uri
         .strip_prefix("http://")
@@ -271,7 +272,6 @@ fn is_a_local_dev_origin_pattern(uri: &str) -> bool {
     let host_ok = host == "localhost" || host == "127.0.0.1";
     let port_ok = match port {
         None => true,
-        Some("*") => true,
         Some(digits) => !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()),
     };
     host_ok && port_ok && !path.contains('@') && !path.contains("//")
@@ -315,17 +315,74 @@ fn the_dev_realm_has_no_wildcard_redirect_uri() {
         "https://evil.example",
         "localhost:8080",
         "http://*.localhost:8080",
+        // the wildcard PORT: `http://localhost:*` matches `http://localhost:1@evil.example`
+        "http://localhost:*",
+        "http://127.0.0.1:*",
+        "http://localhost:*/*",
+        "http://localhost:1@evil.example/",
+        "http://localhost:",
     ] {
         assert!(!is_a_local_dev_origin_pattern(bad), "{bad}");
     }
     for good in [
-        "http://localhost:*",
-        "http://127.0.0.1:*",
         "http://localhost:4200",
         "http://localhost",
         "http://localhost:5100/*",
+        "http://127.0.0.1:8080/*",
     ] {
         assert!(is_a_local_dev_origin_pattern(good), "{good}");
+    }
+}
+
+/// The dev stack's origins are listed one by one (the SPA's `redirect_uri` is its own origin plus
+/// `/auth/callback`): `ng serve` 4200, the backend that serves the SPA 5100 (`docker-compose.yml`)
+/// and the e2e stack's 8080 (`tests/e2e/fixtures/stack.ts`, `BASE_URL`), each on both loopback
+/// names, each with `/*` for the callback path. No `*` in a host or a port.
+#[test]
+fn the_dev_realm_lists_the_dev_stack_origins_explicitly_and_the_e2e_callback_matches() {
+    let realm: serde_json::Value = serde_json::from_str(DEV_REALM).unwrap();
+    let client = realm["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|client| client["clientId"] == "vezha-api")
+        .expect("the vezha-api client");
+    let mut uris = strings(&client["redirectUris"]);
+    uris.sort();
+    let mut expected: Vec<String> = ["localhost", "127.0.0.1"]
+        .iter()
+        .flat_map(|host| {
+            [4200, 5100, 8080]
+                .iter()
+                .map(move |port| format!("http://{host}:{port}/*"))
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(uris, expected);
+    // the e2e login: `http://localhost:8080/auth/callback` is under a listed `/*` pattern
+    let e2e_callback = "http://localhost:8080/auth/callback";
+    assert!(
+        uris.iter().any(|pattern| {
+            pattern
+                .strip_suffix('*')
+                .is_some_and(|prefix| e2e_callback.starts_with(prefix))
+        }),
+        "the e2e callback {e2e_callback} matches no redirect URI"
+    );
+    // and what an attacker would write after a wildcard port matches nothing here
+    for hostile in [
+        "http://localhost:1@evil.example/auth/callback",
+        "http://localhost:8080@evil.example/auth/callback",
+        "http://localhost:80801/auth/callback",
+    ] {
+        assert!(
+            !uris.iter().any(|pattern| {
+                pattern
+                    .strip_suffix('*')
+                    .is_some_and(|prefix| hostile.starts_with(prefix))
+            }),
+            "{hostile} matches a redirect URI"
+        );
     }
 }
 
