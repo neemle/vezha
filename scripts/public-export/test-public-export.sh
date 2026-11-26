@@ -63,13 +63,13 @@ export_in() { # export_in REPO OUT [args...] : runs export.sh against REPO with 
   local r=$1 o=$2
   shift 2
   bash "$here/export.sh" --repo "$r" --allowlist "$root/ci/public-export/allowlist.txt" \
-    --denylist /nonexistent --exceptions /nonexistent --known /nonexistent --allow-unfilled-denylist "$@" "$o"
+    --denylist /nonexistent --exceptions /nonexistent --known /nonexistent --allow-unfilled-denylist --no-overlay "$@" "$o"
 }
 export_strict_deny() { # export_strict_deny REPO OUT DENYLIST [args...] : like export_in, but the denylist state is NOT waved through
   local r=$1 o=$2 d=$3
   shift 3
   bash "$here/export.sh" --repo "$r" --allowlist "$root/ci/public-export/allowlist.txt" \
-    --denylist "$d" --exceptions /nonexistent --known /nonexistent "$@" "$o"
+    --denylist "$d" --exceptions /nonexistent --known /nonexistent --no-overlay "$@" "$o"
 }
 
 repo="$tmp/repo"
@@ -117,7 +117,7 @@ if [ "$n" = 4 ]; then ok "exactly the 4 allow-listed files are exported"; else b
 
 # --list copies nothing and agrees with the export
 rc=0
-bash "$here/export.sh" --repo "$repo" --allowlist "$root/ci/public-export/allowlist.txt" --list 2>/dev/null | sort >"$tmp/list.txt" || rc=$?
+bash "$here/export.sh" --repo "$repo" --allowlist "$root/ci/public-export/allowlist.txt" --no-overlay --list 2>/dev/null | sort >"$tmp/list.txt" || rc=$?
 (cd "$out1" && find . -type f | sed 's#^\./##' | sort) >"$tmp/have.txt"
 if [ "$rc" = 0 ] && cmp -s "$tmp/list.txt" "$tmp/have.txt"; then ok "--list equals the exported file set"; else bad "--list differs from the export"; fi
 
@@ -438,6 +438,16 @@ ad_sed r09 docker/Dockerfile.agent-linux   's/^RUN set -eu; \\$/RUN set -u; \\/'
 ad_fresh g02
 printf 'RUN apk add --no-cache git || true\nRUN set +e; true\n' >>"$ad/g02/docker/Dockerfile.agent-linux"
 ad_plant g02 "0 0" "an unrelated RUN with || true outside the CA step is not flagged"
+
+printf '[7] workflow validator and overlay (VEZHA-62)\n'
+if command -v python3 >/dev/null 2>&1; then
+  rc=0
+  bash "$here/test-public-workflows.sh" >"$tmp/wf.out" 2>&1 || rc=$?
+  tail -1 "$tmp/wf.out"
+  if [ "$rc" = 0 ]; then ok "test-public-workflows.sh"; else cat "$tmp/wf.out"; bad "test-public-workflows.sh"; fi
+else
+  printf '  skip  python3 is not available here: run this self-test in the vezha165-live:1 container\n'
+fi
 
 if [ "$real" = 1 ]; then
   printf '[real] export of the real repository (HEAD), informational\n'
