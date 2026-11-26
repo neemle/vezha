@@ -1,34 +1,47 @@
 #!/usr/bin/env bash
 # Detection-quality measurement for the pattern table of scripts/ops/detect-terminal-audit-secrets.sql and
-# scripts/ops/redact-terminal-audit-secrets.sql (VEZHA-204, independent QA).
+# scripts/ops/redact-terminal-audit-secrets.sql (VEZHA-204, independent QA; pinned again by the QA-fix batch).
 #
 #   test-terminal-audit-secrets-corpus.sh
 #
-# Loads scripts/ops/corpus-terminal-audit-secrets.txt (150 realistic command lines: 60 that carry a secret VALUE, 90 that do
-# not, 8 of those 90 are deliberate false-positive traps; every secret is an obviously fake CANARY / FAKE value) as
-# TerminalCommand rows of a DISPOSABLE Postgres (the backend's own BUSINESS_SCHEMA_SQL), then checks that
-#   * the per-row classification (the pattern table evaluated row by row here) equals what the detection file counts
-#     (section 2, per class and ANY) and what the redaction dry run counts: the three agree;
+# Loads two corpora as TerminalCommand rows of a DISPOSABLE Postgres (the backend's own BUSINESS_SCHEMA_SQL):
+#   * scripts/ops/corpus-terminal-audit-secrets.txt        the QA corpus: 150 realistic command lines, 60 that carry a secret VALUE (P),
+#                                                          90 that do not (N, 8 of them deliberate false-positive traps)
+#   * scripts/ops/corpus-terminal-audit-secrets-extra.txt  the QA-fix regression rows (ids X*): one secret row per added class and its
+#                                                          traps (P / N), and secrets that are undetectable BY DESIGN (U: 5 characters
+#                                                          or fewer, a bare word typed at a prompt)
+# Every secret is an obviously fake CANARY / FAKE value. Then the script checks that
+#   * the per-row classification (the pattern table evaluated row by row here, plus the key_body_line window rule) equals what
+#     the detection file counts (section 2, per class and ANY) and what the redaction dry run counts: the three agree;
 #   * the apply changes exactly the rows the detection flags, only in the `command` value, and nothing else;
-#   * the measured confusion matrix is the documented one: the false negatives (shapes the table does not model) and the
-#     false positives (the traps) are EXACTLY the lists EXPECTED_FN / EXPECTED_FP below. A change of the pattern table that
-#     moves a row in or out makes this fail on purpose: read the printed table, then update the two lists (and the numbers
-#     in the report) in the same commit.
-# It prints the per-class precision / recall table. Docker is required (as for test-terminal-audit-secrets.sh).
+#   * the measured confusion matrix is the PINNED one: the false negatives and false positives are EXACTLY the lists below, the
+#     U rows stay unmatched, and recall >= 90% and precision >= 95% on the 60 QA secret rows (a floor, in addition to the exact
+#     lists). A change of the table that moves a row in or out makes this fail on purpose: read the printed table, then update
+#     the pinned values in the same commit.
+# NOTE for the reader: the pinned numbers are measured on corpora the patterns were fitted to (the QA corpus was the brief of the
+# QA-fix batch): they show that no known shape regressed, not the recall on production lines. It prints the per-class table.
+# Docker is required (as for test-terminal-audit-secrets.sh).
 #
-# Environment: PSQL_IMAGE (default postgres:17-alpine), PG_NETWORK (default vezha-ops-test-net, created and removed here
+# Environment: DETECT_SQL / REDACT_SQL (check mutated copies: the planted-failure runner), PSQL_IMAGE (default postgres:17-alpine), PG_NETWORK (default vezha-ops-test-net, created and removed here
 # when absent), PG_NAME (the disposable Postgres container name).
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-detect_sql="$root/scripts/ops/detect-terminal-audit-secrets.sql"
-redact_sql="$root/scripts/ops/redact-terminal-audit-secrets.sql"
+detect_sql=${DETECT_SQL:-$root/scripts/ops/detect-terminal-audit-secrets.sql}
+redact_sql=${REDACT_SQL:-$root/scripts/ops/redact-terminal-audit-secrets.sql}
 corpus="$root/scripts/ops/corpus-terminal-audit-secrets.txt"
-# the measured result on the table of the reviewed commit (update both lists together with the table)
-EXPECTED_FN="P16 P17 P22 P25 P28 P29 P30 P41 P42 P46 P50 P59 P60"
-EXPECTED_FP="N30 N38 N40 N41 N43 N44 N47 N51"
-EXPECTED_TP=47
+corpus_x="$root/scripts/ops/corpus-terminal-audit-secrets-extra.txt"
+# the pinned result (update together with the table; before the QA-fix batch: tp 47 of 60, fn 13, fp 8)
+EXPECTED_TP=60        # QA corpus: secret rows matched (of 60)
+EXPECTED_FN=""        # QA corpus: secret rows NOT matched
+EXPECTED_FP=""        # QA corpus: benign rows matched
+EXPECTED_X_TP=34      # extra corpus: secret rows matched (of 34)
+EXPECTED_X_FN=""
+EXPECTED_X_FP=""
+EXPECTED_U_MATCHED="" # undetectable-by-design rows that a class matched (must stay empty)
+MIN_RECALL=90         # percent, QA corpus
+MIN_PRECISION=95      # percent, QA corpus (matched benign rows count against it)
 tmp=$(mktemp -d)
 pg_name=${PG_NAME:-vezha204-corpus-pg-$$}
 pg_started=0
@@ -56,7 +69,7 @@ sed -n '/^const BUSINESS_SCHEMA_SQL: &str = r#"$/,/^"#;$/p' "$root/rust-backend/
 [ "$(wc -l <"$tmp/schema.sql")" -gt 100 ] || fail "could not cut BUSINESS_SCHEMA_SQL out of main.rs"
 psql_run -f - <"$tmp/schema.sql" >/dev/null 2>&1 || fail "BUSINESS_SCHEMA_SQL did not apply"
 
-# the pattern table as VALUES rows, the corpus in COPY text format (tab separated; the file uses @@@ as the separator)
+# the pattern table as VALUES rows, the corpora in COPY text format (tab separated; the files use @@@ as the separator)
 awk '/^-- PATTERN-TABLE-BEGIN/ { on = 1; next } /^-- PATTERN-TABLE-END/ { on = 0 } on' "$detect_sql" >"$tmp/pat_values.txt"
 {
   cat <<'SQL'
@@ -65,7 +78,7 @@ INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('c2
 CREATE TABLE corpus (id text PRIMARY KEY, label text, tag text, cmd text);
 COPY corpus (id, label, tag, cmd) FROM STDIN;
 SQL
-  grep -v '^#' "$corpus" | sed -e 's/@@@/\t/g'
+  { grep -v '^#' "$corpus"; grep -v '^#' "$corpus_x"; } | sed -e 's/@@@/\t/g'
   printf '%s\n' '\.'
   cat <<'SQL'
 INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip, created_at)
@@ -77,34 +90,57 @@ CREATE TABLE audit_before AS SELECT * FROM audit_log;
 CREATE TABLE pat AS SELECT * FROM (VALUES
 SQL
   cat "$tmp/pat_values.txt"
-  echo ") v(cls, re);"
+  echo ") v(cls, re, hint);"
 } >"$tmp/load.sql"
 psql_run -f - <"$tmp/load.sql" >/dev/null || fail "the corpus did not load"
-[ "$(echo 'select count(*) from audit_log' | psql_run -At -f -)" = 150 ] || fail "the corpus is not 150 lines"
+n_corpus=$(( $(grep -v -c '^#' "$corpus") + $(grep -v -c '^#' "$corpus_x") ))
+[ "$(echo 'select count(*) from audit_log' | psql_run -At -f -)" = "$n_corpus" ] || fail "the corpora did not load completely ($n_corpus lines)"
+[ "$(grep -v '^#' "$corpus" | wc -l)" = 150 ] || fail "the QA corpus is not 150 lines"
 
-# the per-row classification and the confusion matrix
+# the per-row classification (the regular expressions alone: the hint column is not used here, so a wrong hint shows as a difference
+# with the detection file below) and the key_body_line window rule, and the confusion matrices
 cat >"$tmp/analyze.sql" <<'SQL'
+CREATE TEMP TABLE m0 AS SELECT c.id, p.cls FROM corpus c JOIN pat p ON c.cmd ~ p.re;
+CREATE TEMP TABLE hdr AS
+  SELECT a.cluster_id, a.actor_id, a.created_at FROM corpus c JOIN audit_log a ON a.id = md5(c.id)::uuid JOIN pat p ON p.cls = 'private_key' AND c.cmd ~ p.re;
+CREATE TEMP TABLE m1 AS
+  SELECT c.id, 'key_body_line'::text AS cls FROM corpus c JOIN audit_log a ON a.id = md5(c.id)::uuid
+  WHERE c.cmd ~ '^[A-Za-z0-9+/]{40,}={0,2}$'
+    AND EXISTS (SELECT 1 FROM hdr h WHERE h.cluster_id = a.cluster_id AND h.actor_id = a.actor_id AND a.created_at >= h.created_at AND a.created_at <= h.created_at + interval '10 minutes');
 CREATE TEMP TABLE m AS
-SELECT c.id, c.label, coalesce(array_agg(p.cls ORDER BY p.cls) FILTER (WHERE p.cls IS NOT NULL), '{}') AS cls
-FROM corpus c LEFT JOIN pat p ON c.cmd ~ p.re GROUP BY c.id, c.label;
-SELECT 'tp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m;
-SELECT 'fn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE label = 'P' AND cls = '{}';
-SELECT 'fp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE label = 'N' AND cls <> '{}';
+SELECT c.id, c.label, c.id ~ '^X' AS extra, coalesce(array_agg(x.cls ORDER BY x.cls) FILTER (WHERE x.cls IS NOT NULL), '{}') AS cls
+FROM corpus c LEFT JOIN (SELECT * FROM m0 UNION ALL SELECT * FROM m1) x ON x.id = c.id GROUP BY c.id, c.label;
+SELECT 'tp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE NOT extra;
+SELECT 'fn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE NOT extra AND label = 'P' AND cls = '{}';
+SELECT 'fp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE NOT extra AND label = 'N' AND cls <> '{}';
+SELECT 'xtp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE extra;
+SELECT 'xfn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE extra AND label = 'P' AND cls = '{}';
+SELECT 'xfp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE extra AND label = 'N' AND cls <> '{}';
+SELECT 'um=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE label = 'U' AND cls <> '{}';
 SELECT 'any=' || count(*) FROM m WHERE cls <> '{}';
-SELECT 'class ' || p.cls || ' matched=' || count(*) FILTER (WHERE p.cls = ANY (m.cls)) || ' tp=' || count(*) FILTER (WHERE p.cls = ANY (m.cls) AND m.label = 'P')
-       || ' fp=' || count(*) FILTER (WHERE p.cls = ANY (m.cls) AND m.label = 'N')
-       || ' precision=' || CASE WHEN count(*) FILTER (WHERE p.cls = ANY (m.cls)) = 0 THEN 'n/a' ELSE round(100.0 * count(*) FILTER (WHERE p.cls = ANY (m.cls) AND m.label = 'P') / count(*) FILTER (WHERE p.cls = ANY (m.cls)))::text || '%' END
-FROM pat p CROSS JOIN m GROUP BY p.cls ORDER BY p.cls;
+SELECT 'recall=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE label = 'P'), 1) FROM m WHERE NOT extra;
+SELECT 'precision=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE cls <> '{}'), 1) FROM m WHERE NOT extra;
+SELECT 'class ' || k.cls || ' matched=' || count(*) FILTER (WHERE k.cls = ANY (m.cls)) || ' tp=' || count(*) FILTER (WHERE k.cls = ANY (m.cls) AND m.label = 'P')
+       || ' fp=' || count(*) FILTER (WHERE k.cls = ANY (m.cls) AND m.label IN ('N', 'U'))
+       || ' precision=' || CASE WHEN count(*) FILTER (WHERE k.cls = ANY (m.cls)) = 0 THEN 'n/a' ELSE round(100.0 * count(*) FILTER (WHERE k.cls = ANY (m.cls) AND m.label = 'P') / count(*) FILTER (WHERE k.cls = ANY (m.cls)))::text || '%' END
+FROM (SELECT cls FROM pat UNION ALL SELECT 'key_body_line') k CROSS JOIN m GROUP BY k.cls ORDER BY k.cls;
 SQL
 psql_run -A -t -f - <"$tmp/analyze.sql" >"$tmp/an.out"
 cat "$tmp/an.out"
-got_tp=$(sed -n 's/^tp=//p' "$tmp/an.out"); got_fn=$(sed -n 's/^fn=//p' "$tmp/an.out"); got_fp=$(sed -n 's/^fp=//p' "$tmp/an.out"); got_any=$(sed -n 's/^any=//p' "$tmp/an.out")
-[ "$got_tp" = "$EXPECTED_TP" ] || fail "true positives: $got_tp, expected $EXPECTED_TP"
-[ "$got_fn" = "$EXPECTED_FN" ] || fail "false negatives changed: '$got_fn' (expected '$EXPECTED_FN')"
-[ "$got_fp" = "$EXPECTED_FP" ] || fail "false positives changed: '$got_fp' (expected '$EXPECTED_FP')"
-echo "ok: the confusion matrix is the documented one (tp $got_tp of 60 secret lines, fn: $got_fn; fp: $got_fp)"
+get() { sed -n "s/^$1=//p" "$tmp/an.out"; }
+got_tp=$(get tp); got_fn=$(get fn); got_fp=$(get fp); got_xtp=$(get xtp); got_xfn=$(get xfn); got_xfp=$(get xfp); got_um=$(get um); got_any=$(get any)
+[ "$got_tp" = "$EXPECTED_TP" ] || fail "QA corpus true positives: $got_tp, expected $EXPECTED_TP"
+[ "$got_fn" = "$EXPECTED_FN" ] || fail "QA corpus false negatives changed: '$got_fn' (pinned '$EXPECTED_FN')"
+[ "$got_fp" = "$EXPECTED_FP" ] || fail "QA corpus false positives changed: '$got_fp' (pinned '$EXPECTED_FP')"
+[ "$got_xtp" = "$EXPECTED_X_TP" ] || fail "extra corpus true positives: $got_xtp, expected $EXPECTED_X_TP"
+[ "$got_xfn" = "$EXPECTED_X_FN" ] || fail "extra corpus false negatives changed: '$got_xfn' (pinned '$EXPECTED_X_FN')"
+[ "$got_xfp" = "$EXPECTED_X_FP" ] || fail "extra corpus false positives changed: '$got_xfp' (pinned '$EXPECTED_X_FP')"
+[ "$got_um" = "$EXPECTED_U_MATCHED" ] || fail "an undetectable-by-design row is now matched: '$got_um' (pinned '$EXPECTED_U_MATCHED')"
+recall=$(get recall); precision=$(get precision)
+awk -v r="$recall" -v p="$precision" -v mr="$MIN_RECALL" -v mp="$MIN_PRECISION" 'BEGIN { exit !(r >= mr && p >= mp) }' || fail "recall $recall% / precision $precision% on the QA corpus are below the floors ($MIN_RECALL% / $MIN_PRECISION%)"
+echo "ok: the confusion matrix is the pinned one (QA corpus: tp $got_tp of 60, recall $recall%, precision $precision%, fn '$got_fn', fp '$got_fp'; extra corpus: tp $got_xtp of 34; undetectable-by-design rows matched: none)"
 
-# the detection and the redaction dry run count the same rows as the per-row classification
+# the detection and the redaction dry run count the same rows as the per-row classification (this also proves the hint column sound on the corpora)
 docker run --rm -i --network "$net" -e "PGOPTIONS=-c default_transaction_read_only=on" --entrypoint psql "$psql_image" -X -q -v ON_ERROR_STOP=1 -h "$pg_name" -U postgres -d postgres -A -t -F '|' -f - <"$detect_sql" >"$tmp/det.out"
 psql_run -A -t -F '|' -f - <"$redact_sql" >"$tmp/dry.out"
 [ "$(grep -c '^ANY|ALL|' "$tmp/det.out")" = 1 ] || fail "no ANY|ALL row in the detection output"
@@ -117,7 +153,7 @@ for cls in $(sed -n 's/^class \([a-z_]*\) matched=.*/\1/p' "$tmp/an.out"); do
   r=$(sed -n "s/^$cls  *\([0-9][0-9]*\)\$/\1/p" "$tmp/dry.out")
   [ "$d" = "$want" ] && [ "$r" = "$want" ] || fail "class $cls: per-row $want, detection '$d', dry run '$r'"
 done
-echo "ok: per-row classification, detection (section 2) and redaction dry run agree: $got_any rows, every class"
+echo "ok: per-row classification, detection (section 2) and redaction dry run agree: $got_any rows, every class (key_body_line included)"
 
 # apply: exactly the flagged rows change, only in the command value
 psql_run -A -t -F '|' -v apply=1 -v expected_rows="$got_any" -f - <"$redact_sql" >"$tmp/apply.out" || fail "the apply failed"

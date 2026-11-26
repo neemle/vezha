@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
-# Planted failures for scripts/ops/test-terminal-audit-secrets.sh (VEZHA-204): eight mutants of the detect and
-# redact SQL files, each of which the self-test must show RED, for the expected reason:
+# Planted failures for scripts/ops/test-terminal-audit-secrets.sh (VEZHA-204): sixteen mutants of the detect and redact SQL files (and of the
+# static checker itself), each of which the test suite must show RED, for the expected reason:
 #
-#   1 an UPDATE in the detect file            5 an UPDATE of the wrong event type
-#   2 the command text selected (detect)      6 a non-idempotent marker (a pattern matches it)
+#   1 an UPDATE in the detect file            5 an UPDATE of the wrong event type       (the eight of the first batch)
+#   2 the command text selected (detect)      6 a non-idempotent marker
 #   3 the expected_rows guard missing         7 an extra key rewritten
-#   4 apply as the default (not a dry run)   8 a missing timeout (lock_timeout)
+#   4 apply as the default (not a dry run)    8 a missing timeout (lock_timeout)
+#   9 a class dropped from the redact file but not from the detect file          (the eight of the QA-fix batch)
+#  10 a placeholder matched (the exclusion of `changeme` removed from the table)
+#  11 ON_ERROR_STOP not enforced             12 the since window ignored
+#  13 a backtick allowed by the static checker  14 a dollar quote allowed by the static checker
+#  15 the post-UPDATE count check removed    16 an empty `classes` allowed
 #
-# Each mutant runs twice: (a) the whole self-test, where the static layer must reject it (no Docker needed for
-# that), and (b) with DYNAMIC_ONLY=1, where only the database checks run (Docker needed), to show that the data
-# layer catches the failure too, independently of the static checker. Mutant 3 removes BOTH the pre-UPDATE guard
-# and the post-UPDATE count check: the two are separate layers, and either alone is still caught (the post check
-# alone refuses a wrong expected_rows; that is the reason the mutant removes both).
+# Each mutant runs in the layers where the failure is observable: (a) static: the whole self-test, where the static layer must reject it (no
+# Docker needed); (b) dynamic: the self-test with DYNAMIC_ONLY=1, only the database checks (Docker needed); (c) corpus: the corpus test
+# (Docker needed) for the mutants of the pattern table; (d) bypass: the strict bypass test with a mutated copy of the self-test (the mutants of
+# the static checker). Mutant 3 removes BOTH the pre-UPDATE guard and the post-UPDATE count check (either alone is caught too: mutant 15 is the
+# post check alone).
 #
-#   test-terminal-audit-secrets-mutants.sh [static]     with `static` only layer (a) runs (no Docker)
+#   test-terminal-audit-secrets-mutants.sh [static|fixbatch]   with `static` only layer (a) and (d) run (no Docker); with `fixbatch` the database layer of the eight mutants of the first batch is skipped (the QA-fix batch ran it too, once)
 #
-# Environment: PSQL_IMAGE, PG_NETWORK (as in the self-test), REQUIRE_DB=1 is implied for layer (b).
+# Environment: PSQL_IMAGE, PG_NETWORK (as in the self-test), REQUIRE_DB=1 is implied for the layers that need Docker.
 # Exit 0 when every mutant is red in every layer that was run. Temp files are removed on exit.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
@@ -24,10 +29,12 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 detect="$root/scripts/ops/detect-terminal-audit-secrets.sql"
 redact="$root/scripts/ops/redact-terminal-audit-secrets.sql"
 selftest="$root/scripts/ops/test-terminal-audit-secrets.sh"
+corpus_test="$root/scripts/ops/test-terminal-audit-secrets-corpus.sh"
+bypass_test="$root/scripts/ops/test-terminal-audit-secrets-bypass.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mode=${1:-all}
-only=${2:-}   # optional: a space-separated list of mutant names to run (m1 ... m8), default all
+only=${2:-}   # optional: a space-separated list of mutant names to run (m1 ... m16), default all
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 n_red=0
@@ -39,18 +46,31 @@ mutate() {
   return 0
 }
 
-# red NAME DETECT-FILE REDACT-FILE EXPECTED-TEXT [dynamic]: the self-test must fail and its error must hold EXPECTED-TEXT
+selected() { [ -z "$only" ] || printf " %s " "$only" | grep -q -F " $1 "; }
+
+# red NAME DETECT-FILE REDACT-FILE EXPECTED-TEXT [static|dynamic|corpus]: the test must fail and its error must hold EXPECTED-TEXT
 red() {
   local name=$1 d=$2 r=$3 text=$4 layer=${5:-static} rc=0
-  if [ -n "$only" ] && ! printf " %s " "$only" | grep -q -F " $name "; then return 0; fi
-  if [ "$layer" = dynamic ]; then
-    DYNAMIC_ONLY=1 REQUIRE_DB=1 PG_NAME="r8d204-pgm-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$?
-  else
-    DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$?
-  fi
-  [ "$rc" != 0 ] || fail "mutant $name ($layer): the self-test PASSED (it must be red)"
+  selected "$name" || return 0
+  case "$layer" in
+    dynamic) DYNAMIC_ONLY=1 REQUIRE_DB=1 PG_NAME="r8d204-pgm-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
+    corpus) PG_NAME="r8d204-pgc-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$corpus_test" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
+    *) MUTANT_RUN=1 STATIC_ONLY=1 DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
+  esac
+  [ "$rc" != 0 ] || fail "mutant $name ($layer): the test PASSED (it must be red)"
   grep -q -F -- "$text" "$tmp/err.txt" || { cat "$tmp/err.txt" >&2; fail "mutant $name ($layer): red for another reason than '$text'"; }
   echo "red: mutant $name ($layer): $(grep -m1 '^FAIL' "$tmp/err.txt" | cut -c 1-170)"
+  n_red=$((n_red + 1))
+}
+
+# red_bypass NAME MUTATED-SELFTEST EXPECTED-TEXT: the strict bypass test, run against a mutated copy of the static checker, must fail
+red_bypass() {
+  local name=$1 st=$2 text=$3 rc=0
+  selected "$name" || return 0
+  SELFTEST=$st STRICT=1 bash "$bypass_test" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$?
+  [ "$rc" != 0 ] || fail "mutant $name (bypass): the bypass test PASSED against a weakened checker (it must be red)"
+  grep -q -F -- "$text" "$tmp/out.txt" || { cat "$tmp/out.txt" >&2; fail "mutant $name (bypass): red for another reason than '$text'"; }
+  echo "red: mutant $name (bypass): $(grep -m1 -E '^MISSED' "$tmp/out.txt" | cut -c 1-150)"
   n_red=$((n_red + 1))
 }
 
@@ -68,19 +88,43 @@ cmp -s "$redact" "$tmp/m5-wrong-event.sql" && fail "mutant m5: the edit did not 
 mutate m6-non-idempotent "$redact" 's/\[redacted: secret-shaped\]/[redacted: password=secret-shaped]/g'
 mutate m7-extra-key "$redact" "s/SET metadata = jsonb_set(a.metadata, '{command}', to_jsonb('\[redacted: secret-shaped\]'::text), false)/SET metadata = jsonb_set(jsonb_set(a.metadata, '{command}', to_jsonb('[redacted: secret-shaped]'::text), false), '{user_email}', '\"x\"', false)/"
 mutate m8-no-lock-timeout "$redact" '/^SET LOCAL lock_timeout/d'
+# the QA-fix batch
+mutate m9-class-dropped "$redact" "/^  ('htpasswd_batch'/d"
+mutate m10-placeholder-d "$detect" 's/changeme|//g'
+mutate m10-placeholder-r "$redact" 's/changeme|//g'
+mutate m11-eos-d "$detect" "s/(lower(:'ON_ERROR_STOP') IN ('1', 'on', 'true', 't', 'yes', 'y')) AS eos_ok/true AS eos_ok/"
+mutate m11-eos-r "$redact" "s/(lower(:'ON_ERROR_STOP') IN ('1', 'on', 'true', 't', 'yes', 'y')) AS eos_ok/true AS eos_ok/"
+mutate m12-since-d "$detect" "s/AND a.created_at >= (:'since'::date)::timestamp AT TIME ZONE 'UTC'/AND true/"
+mutate m12-since-r "$redact" "s/AND a.created_at >= (:'since'::date)::timestamp AT TIME ZONE 'UTC'/AND true/"
+mutate m15-post-removed "$redact" "s/(:'changed'::bigint = :'expected_rows'::bigint) AS post_ok/true AS post_ok/"
+mutate m16-classes-empty "$redact" "s/(:'selected_classes'::bigint > 0) AS some_classes_ok/true AS some_classes_ok/"
+# the mutants of the static checker (a copy of the self-test with one check disabled)
+sed -e 's/if (index(line, "`") > 0) fail(/if (0) fail(/' "$selftest" >"$tmp/m13-selftest.sh"
+cmp -s "$selftest" "$tmp/m13-selftest.sh" && fail "mutant m13: the edit did not change the self-test"
+sed -e 's/if (c == "\$") fail(/if (0) fail(/' "$selftest" >"$tmp/m14-selftest.sh"
+cmp -s "$selftest" "$tmp/m14-selftest.sh" && fail "mutant m14: the edit did not change the self-test"
 
 # layer (a): the static layer of the self-test rejects each of them
 red m1 "$tmp/m1-update-in-detect.sql" "$redact" "statement starts with UPDATE"
 red m2 "$tmp/m2-command-selected.sql" "$redact" "command text (cmd) is used outside a predicate"
 red m3 "$detect" "$tmp/m3-guard-missing.sql" "the expected_rows guard"
-red m4 "$detect" "$tmp/m4-apply-default.sql" "the default of apply is not 0"
-red m5 "$detect" "$tmp/m5-wrong-event.sql" "the UPDATE is not exactly"
+red m4 "$detect" "$tmp/m4-apply-default.sql" "meta-command"
+red m5 "$detect" "$tmp/m5-wrong-event.sql" "the two CLASSIFY blocks of the redact file are missing or differ"
 red m6 "$detect" "$tmp/m6-non-idempotent.sql" "the UPDATE is not exactly"
 red m7 "$detect" "$tmp/m7-extra-key.sql" "the UPDATE is not exactly"
-red m8 "$detect" "$tmp/m8-no-lock-timeout.sql" "no SET LOCAL lock_timeout"
+red m8 "$detect" "$tmp/m8-no-lock-timeout.sql" "0 SET LOCAL lock_timeout"
+red m9 "$detect" "$tmp/m9-class-dropped.sql" "differs from the first one of the redact file"
+red m11 "$tmp/m11-eos-d.sql" "$tmp/m11-eos-r.sql" "the ON_ERROR_STOP guard expression is missing or weakened"
+red m12 "$tmp/m12-since-d.sql" "$tmp/m12-since-r.sql" "window predicate is missing"
+red m15 "$detect" "$tmp/m15-post-removed.sql" "the post-UPDATE count guard"
+red m16 "$detect" "$tmp/m16-classes-empty.sql" "guard against a classes list that selects nothing"
+# (m10 passes the static layer by design: the table is edited consistently in all copies; only the corpus layer sees it)
+red_bypass m13 "$tmp/m13-selftest.sh" "MISSED MUST  d-echo-backtick"
+red_bypass m14 "$tmp/m14-selftest.sh" "MISSED MUST  d-dollar-quote"
 
 if [ "$mode" != static ]; then
   # layer (b): the database checks alone
+  if [ "$mode" != fixbatch ]; then
   red m1 "$tmp/m1-update-in-detect.sql" "$redact" "the detect file did not run" dynamic
   red m2 "$tmp/m2-command-selected.sql" "$redact" "section 3: expected ALL|2|2|2" dynamic
   red m3 "$detect" "$tmp/m3-guard-missing.sql" "was NOT refused" dynamic
@@ -89,5 +133,13 @@ if [ "$mode" != static ]; then
   red m6 "$detect" "$tmp/m6-non-idempotent.sql" "the sshpass row was not redacted" dynamic
   red m7 "$detect" "$tmp/m7-extra-key.sql" "planted secret rows" dynamic
   red m8 "$detect" "$tmp/m8-no-lock-timeout.sql" "an apply succeeded while another session held a row lock" dynamic
+  fi
+  red m11 "$tmp/m11-eos-d.sql" "$tmp/m11-eos-r.sql" "the run was NOT refused" dynamic
+  red m12 "$tmp/m12-since-d.sql" "$tmp/m12-since-r.sql" "does not report 4 rows" dynamic
+  red m15 "$detect" "$tmp/m15-post-removed.sql" "post-UPDATE count check is missing" dynamic
+  red m16 "$detect" "$tmp/m16-classes-empty.sql" "was NOT refused" dynamic
+  # layer (c): the corpus test
+  red m9 "$detect" "$tmp/m9-class-dropped.sql" "counts differ" corpus
+  red m10 "$tmp/m10-placeholder-d.sql" "$tmp/m10-placeholder-r.sql" "false positives changed" corpus
 fi
-echo "PASS: $n_red red results (8 mutants x $([ "$mode" = static ] && echo 1 || echo 2) layer(s))"
+echo "PASS: $n_red red results (16 mutants, in every layer where the failure is observable)"

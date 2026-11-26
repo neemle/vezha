@@ -68,44 +68,204 @@ pass() { echo "ok: $*"; n_ok=$((n_ok + 1)); }
 up() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
 
 # ---- Part 1: static checks --------------------------------------------------------------------------------------------
+# The checkers read the event stream of a small LEXER (lex_awk below), not lines: string literals are parsed across the whole file
+# (a literal that spans lines, a dollar quote, a backtick, a double-quoted identifier, an inline or block comment are lexical
+# errors), so a statement cannot hide inside a literal. Everything the checkers know about a file comes from the stream:
+#   S <flag> <body> <raw>   one statement (flag G = ended by \gset), literals emptied in `body`, kept in `raw`
+#   M <text>                one psql meta-command line
 
-# prep FILE MODE: fills $tmp/body (the SQL statements: no comment, no meta-command line, \gset turned into ';',
-# string literals emptied) and $tmp/raw (the same with the literals kept). Prints the reason and returns 1 on a
-# meta-command that is not allowed or an odd number of quotes.
-prep() {
-  local f=$1 mode=$2 nocomment bad allowed
-  nocomment=$(sed -e '/^[[:space:]]*--/d' "$f")
-  if [ "$mode" = detect ]; then
-    allowed='^[0-9]+:[[:space:]]*\\echo([[:space:]][^\\]*)?$'
-    bad=$(printf '%s\n' "$nocomment" | grep -n '\\' | grep -v -E "$allowed" | head -n 1 || true)
-  else
-    allowed='^[0-9]+:[[:space:]]*\\echo([[:space:]][^\\]*)?$|^[0-9]+:[[:space:]]*\\if[[:space:]]+:(\{\?[a-z_]+\}|[a-z_]+)[[:space:]]*$|^[0-9]+:[[:space:]]*\\(else|endif)[[:space:]]*$|^[0-9]+:[[:space:]]*\\set[[:space:]]+(apply|expected_rows|max_rows|classes|changed)[[:space:]]+[-a-z0-9]+[[:space:]]*$'
-    bad=$(printf '%s\n' "$nocomment" | sed -e 's/ \\gset[[:space:]]*$//' | grep -n '\\' | grep -v -E "$allowed" | head -n 1 || true)
-  fi
-  [ -z "$bad" ] || { echo "a psql meta-command that is not allowed (or a backslash in SQL): $bad"; return 1; }
-  printf '%s\n' "$nocomment" | sed -e 's/ \\gset[[:space:]]*$/;/' \
-    | { grep -v -E '^[[:space:]]*\\(echo|if|else|endif|set)([[:space:]]|$)' || true; } >"$tmp/raw"
-  if [ $(( $(tr -cd "'" <"$tmp/raw" | wc -c) % 2 )) != 0 ]; then echo "an odd number of quotes (an escaped or unbalanced literal)"; return 1; fi
-  if grep -q '\$' <(sed -e "s/'[^']*'/''/g" "$tmp/raw"); then echo "a dollar sign outside a string literal (dollar quoting)"; return 1; fi
-  sed -e "s/'[^']*'/''/g" "$tmp/raw" >"$tmp/body"
+write_awks() {
+  [ -f "$tmp/lex.awk" ] && return 0
+  cat >"$tmp/lex.awk" <<'AWK'
+function collapse(s) { gsub(/[[:space:]]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+function fail(m) { print "LEXERR " m; failed = 1; exit 1 }
+function emit(flag,   b, r) {
+  b = collapse(body); r = collapse(raw)
+  if (b != "") print "S\t" flag "\t" b "\t" r >> stream
+  body = ""; raw = ""
+}
+BEGIN { inlit = 0; body = ""; raw = ""; failed = 0; q = "\047"; re = "[\047\\\\$\"]|--|/[*]|;" }
+{
+  line = $0
+  if (!inlit && line ~ /^[[:space:]]*--/) next
+  if (index(line, "`") > 0) fail("a backtick (psql runs the text between backticks as a shell command)")
+  pos = 1; n = length(line)
+  while (pos <= n) {
+    rest = substr(line, pos)
+    if (inlit) {
+      i = index(rest, q)
+      if (i == 0) { raw = raw rest; pos = n + 1; continue }
+      raw = raw substr(rest, 1, i - 1) q; body = body q
+      if (substr(rest, i + 1, 1) == q) fail("an escaped quote inside a literal")
+      inlit = 0; pos += i; continue
+    }
+    if (!match(rest, re)) { body = body rest; raw = raw rest; pos = n + 1; continue }
+    c = substr(rest, RSTART, RLENGTH); pre = substr(rest, 1, RSTART - 1)
+    body = body pre; raw = raw pre
+    if (c == q) { body = body q; raw = raw q; inlit = 1; pos += RSTART; continue }
+    if (c == ";") { emit("-"); pos += RSTART; continue }
+    if (c == "$") fail("a dollar sign outside a string literal (dollar quoting)")
+    if (c == "\"") fail("a double-quoted identifier outside a string literal")
+    if (c == "--") fail("an inline comment (only whole-line comments are allowed)")
+    if (c == "/*") fail("a block comment")
+    meta = substr(rest, RSTART)
+    mtail = meta; sub(/^\\/, "", mtail)
+    if (index(mtail, "\\") > 0) fail("two backslashes on one line (two psql meta-commands, or a backslash in an argument)")
+    if (meta ~ /^\\gset[[:space:]]*$/) {
+      if (collapse(body) == "") fail("a gset without a statement")
+      emit("G")
+    }
+    print "M\t" collapse(meta) >> stream
+    pos = n + 1
+  }
+  if (inlit) fail("a string literal that spans lines")
+  body = body " "; raw = raw " "
+}
+END { if (!failed && collapse(body) != "") { print "LEXERR a statement without a terminating semicolon"; exit 1 } }
+AWK
+  # the FROM-clause and alias rules (tokens of each statement)
+  cat >"$tmp/from.awk" <<'AWK'
+BEGIN {
+  n = split("a t p s c x h m r hit upd sel pat cl hdr", arr, " "); for (i = 1; i <= n; i++) { names[arr[i]] = 1; tabs[arr[i]] = 1 }
+  tabs["audit_log"] = 1; tabs["unnest"] = 1
+  split("where group order having limit union returning window", tm, " "); for (i in tm) term[tm[i]] = 1
+}
+{
+  line = tolower($0); gsub(/\047\047/, " lit ", line); nt = 0
+  while (match(line, /[a-z_][a-z0-9_]*|::|[0-9]+|[^ \t]/)) { tok[++nt] = substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH) }
+  tok[nt + 1] = ""; tok[0] = ""
+  for (i = 1; i <= nt; i++) {
+    w = tok[i]
+    if (w == "from") {
+      d = 0
+      for (j = i + 1; j <= nt; j++) {
+        tk = tok[j]
+        if (tk == "(") d++
+        else if (tk == ")") { if (d == 0) break; d-- }
+        else if (d == 0) { if (tk == ",") { print "a comma in a FROM list (a comma join reads a second table): only audit_log and the CTEs of the file may be read"; exit 1 }; if (tk in term) break }
+      }
+    }
+    if (!(w in names)) continue
+    nx = tok[i + 1]; pv = tok[i - 1]
+    if (nx == "." || pv == ".") continue
+    if (nx == "as" || nx == "(") continue
+    if (pv == "(" && (tok[i - 2] in names) && nx == ")") continue
+    if ((pv in tabs) || pv == "from" || pv == "join") continue
+    if (pv == ")" && (nx == "where" || nx == "group" || nx == "order" || nx == "left" || nx == "join" || nx == "on" || nx == "" || nx == ")")) continue
+    print "a bare table alias or whole-row reference (" w "): the select list must name explicit columns (alias.column) and aggregates, never a whole row"; exit 1
+  }
+}
+AWK
+  # the \if guards: each guard has an EMPTY true branch and raises an error in its else branch
+  cat >"$tmp/gates.awk" <<'AWK'
+BEGIN { n = split(guards, g, " "); for (i = 1; i <= n; i++) isg[g[i]] = 1 }
+function bad(m) { print m; exit 1 }
+$1 == "M" && $2 ~ /^\\if :[a-z_]+$/ {
+  nm = substr($2, 6)
+  if (nm in isg) { seen[nm]++; cur = nm; st = 1; seteos = 0; errseen = 0; next }
+}
+cur != "" && $1 == "M" && $2 == "\\else" && st == 1 { st = 2; next }
+cur != "" && $1 == "M" && $2 == "\\endif" {
+  if (st != 2) bad("the guard " cur " has no else branch")
+  if (!errseen) bad("the else branch of the guard " cur " does not raise an error (SELECT ('REFUSED...')::int)")
+  if ((cur == "eos_ok" || cur == "psql_ok") && !seteos) bad("the else branch of the guard " cur " does not set ON_ERROR_STOP on first (the exit status must be non-zero)")
+  cur = ""; st = 0; next
+}
+cur != "" && st == 1 { bad("the true branch of the guard " cur " must be empty") }
+cur != "" && st == 2 {
+  if ($1 == "M" && $2 == "\\set ON_ERROR_STOP on") seteos = 1
+  if ($1 == "S" && toupper($3) ~ "^SELECT \\(\047\047\\)::INT$") errseen = 1
+  next
+}
+END { for (i = 1; i <= n; i++) if (seen[g[i]] != 1) bad("the guard \\if :" g[i] " appears " seen[g[i]] + 0 " times (exactly once is required)") }
+AWK
+  # the guard variables are produced by exactly one \gset statement each
+  cat >"$tmp/gset.awk" <<'AWK'
+BEGIN { n = split(guards, g, " "); for (i = 1; i <= n; i++) isg[g[i]] = 1 }
+$1 == "S" {
+  s = tolower($3)
+  while (match(s, / as [a-z_]+/)) { nm = substr(s, RSTART + 4, RLENGTH - 4); s = substr(s, RSTART + RLENGTH); if (nm in isg) { cnt[nm]++; if ($2 != "G") { print "the guard variable " nm " is produced by a statement that is not a gset statement"; exit 1 } } }
+}
+END { for (i = 1; i <= n; i++) if (cnt[g[i]] != 1) { print "the guard variable " g[i] " is produced " cnt[g[i]] + 0 " times (exactly one gset statement, no override)"; exit 1 } }
+AWK
+  # flow of the redact file
+  cat >"$tmp/flow.awk" <<'AWK'
+function flags(   d) { in_apply = 0; in_dry = 0; for (d = 1; d <= depth; d++) { if (cond[d] == ":do_apply" && !els[d]) in_apply = 1; if (cond[d] == ":do_apply" && els[d]) in_dry = 1 } }
+$1 == "M" && $2 ~ /^\\if / { split($2, w, " "); flags()
+  if (w[2] == ":guard_ok") print "GUARDIF", NR, in_apply
+  if (w[2] == ":cap_ok") print "CAPIF", NR, in_apply
+  if (w[2] == ":post_ok") print "POSTIF", NR, in_apply
+  depth++; cond[depth] = w[2]; els[depth] = 0; next }
+$1 == "M" && $2 ~ /^\\elif/ { print "unbalanced"; exit }
+$1 == "M" && $2 == "\\else" { els[depth] = 1; next }
+$1 == "M" && $2 == "\\endif" { depth--; if (depth < 0) { print "unbalanced"; exit } next }
+$1 == "M" && $2 == "\\set outcome APPLIED" { flags(); print "OUTAPPLIED", NR, in_apply; next }
+$1 == "M" && $2 == "\\set outcome DRY-RUN" { flags(); print "OUTDRY", NR, in_dry; next }
+$1 == "S" { flags(); b = toupper($3)
+  if (b ~ /(^| )UPDATE AUDIT_LOG A SET /) print "UPDATE", NR, in_apply
+  if (b == "COMMIT") print "COMMIT", NR, in_apply
+  if (b == "BEGIN ISOLATION LEVEL REPEATABLE READ") print "BEGINRW", NR, in_apply
+  if (b == "BEGIN READ ONLY") print "BEGINRO", NR, in_dry
+  if (b == "ROLLBACK") print "ROLLBACK", NR, in_dry }
+END { if (depth != 0) print "unbalanced" }
+AWK
+}
+
+# lex FILE: fills $tmp/stream, $tmp/stmts (one statement per line), $tmp/body and $tmp/raw (the statements with ';', literals
+# emptied / kept) and $tmp/meta (one meta-command per line). Prints the reason and returns 1 on a lexical violation.
+lex() {
+  local f=$1 out
+  write_awks
+  : >"$tmp/stream"
+  out=$(awk -v stream="$tmp/stream" -f "$tmp/lex.awk" "$f") || { echo "${out#LEXERR }"; return 1; }
+  awk -F'\t' '$1 == "S" { print $3 }' "$tmp/stream" >"$tmp/stmts"
+  awk -F'\t' '$1 == "S" { print $3 ";" }' "$tmp/stream" >"$tmp/body"
+  awk -F'\t' '$1 == "S" { print $4 ";" }' "$tmp/stream" >"$tmp/raw"
+  awk -F'\t' '$1 == "M" { print $2 }' "$tmp/stream" >"$tmp/meta"
   return 0
 }
 
-# statements of $tmp/body, whitespace collapsed, split on ';' (one per line in $tmp/stmts)
-split_stmts() {
-  tr -s '[:space:]' ' ' <"$tmp/body" | tr ';' '\n' | sed -e 's/^ *//' -e 's/ *$//' -e '/^$/d' >"$tmp/stmts"
+known_if=' apply expected_rows max_rows classes since until ON_ERROR_STOP psql_ok eos_ok since_ok until_ok apply_ok expected_ok max_ok do_apply classes_ok some_classes_ok guard_ok cap_ok post_ok '
+sets_common='\set psql_ok false|\set eos_ok false|\set ON_ERROR_STOP on|\set since -infinity|\set until infinity|\set classes all'
+sets_redact='\set apply 0|\set expected_rows -1|\set max_rows 10000|\set changed 0|\set outcome REFUSED|\set outcome APPLIED|\set outcome DRY-RUN'
+guards_detect=' psql_ok eos_ok since_ok until_ok '
+guards_redact=' psql_ok eos_ok since_ok until_ok apply_ok expected_ok max_ok classes_ok some_classes_ok cap_ok guard_ok post_ok '
+gset_detect=' psql_ok eos_ok since_ok until_ok '
+gset_redact=' psql_ok eos_ok since_ok until_ok apply_ok expected_ok max_ok do_apply would_change unknown_classes selected_classes report classes_ok some_classes_ok guard_ok cap_ok changed post_ok '
+
+# check_meta MODE: the psql meta-commands, from the allow-list: \echo, \set (an exact list of lines), \if / \elif / \else / \endif
+# (on known variables), \gset (no argument), \q, \quit, \pset, \timing, \x. Everything else (\!, \copy, \i, \o, \g, \w, \setenv,
+# \gexec, \cd, ...) is refused. A backtick is a lexical error, two backslashes on a line too.
+check_meta() {
+  local mode=$1 m w v sets
+  sets=$sets_common; [ "$mode" = redact ] && sets="$sets|$sets_redact"
+  while IFS= read -r m; do
+    w=${m%% *}
+    case "$w" in
+      '\echo' | '\q' | '\quit' | '\pset' | '\timing' | '\x') ;;
+      '\gset') [ "$m" = '\gset' ] || { echo "a psql meta-command that is not allowed (gset takes no argument): $m"; return 1; } ;;
+      '\else' | '\endif') [ "$m" = "$w" ] || { echo "a psql meta-command that is not allowed: $m"; return 1; } ;;
+      '\if' | '\elif')
+        v=${m#"$w "}; v=${v#:}; v=${v#\{\?}; v=${v%\}}
+        case "$m" in "$w :"*) ;; *) echo "a psql meta-command that is not allowed: $m"; return 1 ;; esac
+        case "$known_if" in *" $v "*) ;; *) echo "a psql meta-command that is not allowed ($w on an unknown variable): $m"; return 1 ;; esac ;;
+      '\set') case "|$sets|" in *"|$m|"*) ;; *) echo "a psql meta-command that is not allowed (a \\set that is not on the exact list; a guard variable cannot be set by hand): $m"; return 1 ;; esac ;;
+      *) echo "a psql meta-command that is not allowed: $m"; return 1 ;;
+    esac
+  done <"$tmp/meta"
+  return 0
 }
 
 # the deny-list: no write, DDL, session or side-effect keyword and no pg_* / lo_* function. `update` is allowed in the
 # redact file (its one UPDATE is checked separately); `end` is a CASE terminator in both files (a transaction `END` is
 # stopped by the statement-start rule).
-deny_words='insert|delete|drop|alter|create|truncate|grant|revoke|copy|call|do|vacuum|reindex|cluster|lock|merge|refresh|comment|commit|savepoint|prepare|execute|listen|notify|unlisten|set_config|nextval|setval|lo_[a-z0-9_]*|dblink[a-z0-9_]*|pg_[a-z0-9_]*|into|reset|discard|load|abort|declare|fetch|move|import|checkpoint|analyze|analyse|release|rollback_to'
+deny_words='insert|delete|drop|alter|create|truncate|grant|revoke|copy|call|do|vacuum|reindex|cluster|lock|merge|refresh|comment|commit|savepoint|prepare|execute|listen|notify|unlisten|set_config|nextval|setval|lo_[a-z0-9_]*|dblink[a-z0-9_]*|pg_[a-z0-9_]*|into|reset|discard|load|abort|declare|fetch|move|import|checkpoint|analyze|analyse|release|rollback_to|row|to_json|row_to_json|json_build_object|jsonb_build_object|query_to_xml|xmlparse|xpath'
 
-allowed_common=' begin read only set local statement_timeout select count filter where and or not is null as from join on left order by true false rollback group rollup grouping sets distinct case when then else end like any in values with coalesce text date int bigint jsonb_typeof at time zone nulls last desc asc cmd id cluster_id actor_id day metadata action created_at cls re t a p pat audit_log '
+allowed_common=' hint array lc len length string_to_array bigint begin read only set local statement_timeout select count filter where and or not is null as from join on left order by true false rollback group rollup grouping sets distinct case when then else end like any in values with coalesce text date int bigint jsonb_typeof at time zone nulls last desc asc cmd id cluster_id actor_id day metadata action created_at cls re t a p pat audit_log s sel cl hdr m h exists interval union all lit timestamp version_num lower since_ok until_ok psql_ok eos_ok '
 allowed_detect_words=" $allowed_common terminal_rows rows_without_text marker_rows clusters users day_utc class rows_matched single_token_candidates "
-allowed_redact_words=" $allowed_common apply_ok expected_ok max_ok do_apply classes classes_ok guard_ok cap_ok post_ok would_change unknown_classes report changed per sel hit upd s c x n unnest string_to_array string_agg rpad chr jsonb_set to_jsonb now session_user current_user update isolation level repeatable commit lock_timeout limit using returning mode at_utc operator_role rows_that_would_change rows_changed "
+allowed_redact_words=" $allowed_common apply_ok expected_ok max_ok do_apply classes classes_ok some_classes_ok guard_ok cap_ok post_ok would_change unknown_classes selected_classes report changed hit upd c x n r unnest string_to_array string_agg rpad chr jsonb_set to_jsonb now session_user current_user current_setting update isolation level repeatable commit lock_timeout limit using returning outcome at_utc operator_role window_since window_until rows_that_would_change rows_changed server_version default_read_only psql_version_num "
 
-# check_words FILE-OF-BODY ALLOWED: every identifier of $tmp/body must be in the vocabulary
+# check_words ALLOWED: every identifier of $tmp/body must be in the vocabulary
 check_words() {
   local allowed=$1 w
   for w in $(tr '[:upper:]' '[:lower:]' <"$tmp/body" | grep -o -E '[a-z_][a-z0-9_]*' | sort -u); do
@@ -117,24 +277,25 @@ check_words() {
 # the command text: `cmd` may appear only as `AS cmd` and in a predicate, `metadata` only as a ->/->> access (the
 # redact file's one SET clause is cut out before). The only JSON key read is 'command'.
 check_command_text() {
-  local f=$1 b keys
+  local b keys
   b=$(tr '[:upper:]' '[:lower:]' <"$tmp/body" | tr -s '[:space:]' ' ' \
-      | sed -e 's/ as cmd\b//g' -e 's/\bt\.cmd \(!~\|~\|not like\|like\|is not null\|is null\)\([ )]\)/\2/g' \
+      | sed -e 's/ as cmd\b//g' -e 's/ as lc\b//g' -e 's/\bt\.lc \(like any\|not like\)\b//g' -e 's/\bt\.cmd \(!~\|~\|not like\|like\|is not null\|is null\)\([ )]\)/\2/g' \
             -e 's/a\.metadata *->>* *\x27\x27//g' -e 's/set metadata = jsonb_set(a\.metadata, \x27\x27, to_jsonb(\x27\x27::text), false)//g')
   if printf '%s' "$b" | grep -q -w 'cmd'; then echo "the command text (cmd) is used outside a predicate (it could reach the output)"; return 1; fi
+  if printf '%s' "$b" | grep -q -w 'lc'; then echo "the lower-cased command text (lc) is used outside a predicate (it could reach the output)"; return 1; fi
   if printf '%s' "$b" | grep -q -w 'metadata'; then echo "metadata is used other than as a ->/->> access of the 'command' key"; return 1; fi
   keys=$(tr -s '[:space:]' ' ' <"$tmp/raw" | grep -o -E "\->>? *'[^']*'" | sed -e "s/^->>* *//" | sort -u | tr '\n' ' ') || true
   case "$keys" in "'command' ") ;; "") ;; *) echo "a JSON key other than 'command' is read: $keys"; return 1 ;; esac
   return 0
 }
 
-# the tables after FROM / JOIN, the alias.column pairs, and no `*` but count(*)
-detect_tables=' audit_log t pat '
-redact_tables=' audit_log t pat sel per hit upd unnest '
-detect_pairs=' a.id a.created_at a.cluster_id a.actor_id a.action a.metadata t.day t.cmd t.id t.cluster_id t.actor_id p.cls p.re '
-redact_pairs=' a.id a.action a.metadata t.id t.cmd s.cls s.re p.cls p.re per.cls per.n hit.id c.x '
+# the tables after FROM / JOIN, the alias.column pairs, no `*` but count(*), no comma join, no whole-row reference
+detect_tables=' audit_log t pat sel cl hdr m '
+redact_tables=' audit_log t pat sel cl hdr m hit upd unnest '
+detect_pairs=' p.hint s.hint t.lc t.len a.id a.created_at a.cluster_id a.actor_id a.action a.metadata t.day t.cmd t.id t.cluster_id t.actor_id t.created_at p.cls p.re s.cls s.re m.id m.day m.cluster_id m.actor_id m.cls cl.cls h.cluster_id h.actor_id h.created_at '
+redact_pairs=' p.hint s.hint t.lc t.len a.id a.action a.metadata a.created_at a.cluster_id a.actor_id t.day t.id t.cmd t.created_at t.cluster_id t.actor_id s.cls s.re p.cls p.re m.id m.day m.cluster_id m.actor_id m.cls cl.cls h.cluster_id h.actor_id h.created_at r.cls r.n hit.id c.x '
 check_shape() {
-  local tables=$1 pairs=$2 w t
+  local tables=$1 pairs=$2 w t reason
   if tr '[:upper:]' '[:lower:]' <"$tmp/body" | sed -e 's/count(\*)/count()/g' | grep -q '\*'; then echo "a star (SELECT *, x.*) reads every column: not allowed, only count(*)"; return 1; fi
   for t in $(tr '[:upper:]' '[:lower:]' <"$tmp/body" | grep -o -E '(from|join)[[:space:]]+[a-z_]+' | awk '{print $2}'); do
     case "$tables" in *" $t "*) ;; *) echo "table '$t' is not in the allow-list of tables ($tables)"; return 1 ;; esac
@@ -142,47 +303,103 @@ check_shape() {
   for w in $(tr '[:upper:]' '[:lower:]' <"$tmp/body" | grep -o -E '[a-z_]+\.[a-z_]+'); do
     case "$pairs" in *" $w "*) ;; *) echo "column '$w' is not in the allow-list of columns"; return 1 ;; esac
   done
+  reason=$(awk -f "$tmp/from.awk" "$tmp/stmts") || { echo "$reason"; return 1; }
+  return 0
+}
+
+# tmo_ok VALUE MAX-SECONDS: '5min' / '10s' / '500ms', above zero and not above the bound
+tmo_ok() { awk -v v="$1" -v max="$2" 'BEGIN { if (v !~ /^[0-9]+(ms|s|min)$/) exit 1; n = v + 0; if (v ~ /min$/) n *= 60; else if (v ~ /ms$/) n /= 1000; exit !(n > 0 && n <= max) }'; }
+
+# check_timeouts MODE: exactly ONE `SET LOCAL statement_timeout = '<N>(ms|s|min)'` of at most 10 min (the documented bound), and in
+# the redact file exactly ONE `SET LOCAL lock_timeout` of at most 10 s; no other SET
+check_timeouts() {
+  local mode=$1 n v
+  n=$(grep -c -i -E '^SET LOCAL statement_timeout = ' "$tmp/raw" || true)
+  [ "$n" = 1 ] || { echo "the file has $n SET LOCAL statement_timeout statements (exactly one is required: it bounds the production load)"; return 1; }
+  v=$(sed -n -E "s/^SET LOCAL statement_timeout = '([^']*)';\$/\1/Ip" "$tmp/raw")
+  tmo_ok "$v" 600 || { echo "statement_timeout '$v' is not between 1 ms and the documented bound of 10 min (no 0, no unit-less value)"; return 1; }
+  if [ "$mode" = redact ]; then
+    n=$(grep -c -i -E '^SET LOCAL lock_timeout = ' "$tmp/raw" || true)
+    [ "$n" = 1 ] || { echo "the file has $n SET LOCAL lock_timeout statements (exactly one is required)"; return 1; }
+    v=$(sed -n -E "s/^SET LOCAL lock_timeout = '([^']*)';\$/\1/Ip" "$tmp/raw")
+    tmo_ok "$v" 10 || { echo "lock_timeout '$v' is not between 1 ms and the documented bound of 10 s (no 0)"; return 1; }
+  fi
+  return 0
+}
+
+block_of() { # block_of FILE NAME N -> the N-th block (-- NAME-BEGIN ... -- NAME-END)
+  awk -v b="$2" -v n="$3" '$0 == "-- " b "-BEGIN" { c++; on = (c == n); next } $0 == "-- " b "-END" { on = 0; next } on { print }' "$1"
+}
+
+# the part every file shares: the lexer, the meta-commands, no unquoted psql variable, current_setting on two names only, the
+# guards and the gset variables, the timeouts, the window predicate
+check_common() {
+  local mode=$1 f=$2 reason v n guards gsets flat want
+  lex "$f" || return 1
+  check_meta "$mode" || return 1
+  if grep -o -E '(^|[^:]):[A-Za-z_][A-Za-z0-9_]*' "$tmp/body" | sed -e 's/^[^:]*://' | grep -q -v -x 'VERSION_NUM'; then echo "an unquoted psql variable interpolation (:name) in SQL text (only :'name' and :VERSION_NUM are allowed)"; return 1; fi
+  for v in $(grep -o -i -E "current_setting *\( *'[^']*'" "$tmp/raw" | sed -e "s/^.*'\\([^']*\\)'\$/\\1/"); do
+    case "$v" in server_version | default_transaction_read_only) ;; *) echo "current_setting('$v') is not on the list (server_version, default_transaction_read_only)"; return 1 ;; esac
+  done
+  if [ "$mode" = detect ]; then guards=$guards_detect; gsets=$gset_detect; else guards=$guards_redact; gsets=$gset_redact; fi
+  reason=$(awk -F'\t' -v guards="$guards" -f "$tmp/gates.awk" "$tmp/stream") || { echo "$reason"; return 1; }
+  reason=$(awk -F'\t' -v guards="$gsets" -f "$tmp/gset.awk" "$tmp/stream") || { echo "$reason"; return 1; }
+  check_timeouts "$mode" || return 1
+  flat=$(tr -s '[:space:]' ' ' <"$tmp/raw")
+  case "$flat" in *"(:VERSION_NUM >= 130000) AS psql_ok"*) ;; *) echo "the psql version guard (:VERSION_NUM >= 130000) is missing"; return 1 ;; esac
+  case "$flat" in *"(lower(:'ON_ERROR_STOP') IN ('1', 'on', 'true', 't', 'yes', 'y')) AS eos_ok"*) ;; *) echo "the ON_ERROR_STOP guard expression is missing or weakened"; return 1 ;; esac
+  case "$flat" in *"JOIN sel s ON CASE WHEN t.lc LIKE ANY (s.hint) THEN t.cmd ~ s.re ELSE false END"*) ;; *) echo "the classification does not join every selected class on its regular expression (a row would be flagged without a match)"; return 1 ;; esac
+  # the window of created_at: every CLASSIFY block (and the two other scans of the detect file) carries it
+  want=$(grep -c -x -- '-- CLASSIFY-BEGIN' "$f" || true)
+  [ "$mode" = detect ] && want=$((want + 2))
+  n=$(printf '%s' "$flat" | grep -o -F "a.created_at >= (:'since'::date)::timestamp AT TIME ZONE 'UTC' AND a.created_at < (:'until'::date)::timestamp AT TIME ZONE 'UTC'" | wc -l)
+  [ "$n" -ge "$want" ] || { echo "the since / until window predicate is missing from a scan ($n of $want): the window would be ignored"; return 1; }
   return 0
 }
 
 # check_detect FILE
 check_detect() {
-  local f=$1 n i stmt u
-  prep "$f" detect || return 1
-  split_stmts
+  local f=$1 n i stmt u first last
+  check_common detect "$f" || return 1
   n=$(wc -l <"$tmp/stmts")
-  [ "$n" -ge 2 ] || { echo "no statements"; return 1; }
-  [ "$(up "$(sed -n 1p "$tmp/stmts")")" = "BEGIN READ ONLY" ] || { echo "does not open with BEGIN READ ONLY (opens with: $(sed -n 1p "$tmp/stmts"))"; return 1; }
-  [ "$(up "$(sed -n "${n}p" "$tmp/stmts")")" = "ROLLBACK" ] || { echo "does not end with ROLLBACK (ends with: $(sed -n "${n}p" "$tmp/stmts"))"; return 1; }
-  for ((i = 2; i < n; i++)); do
-    stmt=$(sed -n "${i}p" "$tmp/stmts")
-    u=$(up "$stmt")
+  [ "$n" -ge 3 ] || { echo "no statements"; return 1; }
+  # the preamble (before BEGIN READ ONLY) holds only table-less SELECT ... \gset statements (the guards)
+  first=$(awk -F'\t' '$1 == "S" && toupper($3) == "BEGIN READ ONLY" { print NR; exit }' "$tmp/stream")
+  [ -n "$first" ] || { echo "does not open with BEGIN READ ONLY"; return 1; }
+  if awk -F'\t' -v first="$first" 'NR < first && $1 == "S" && !(toupper($3) ~ /^SELECT / && tolower($3) !~ / (from|join) /) { bad = 1 } END { exit !bad }' "$tmp/stream"; then
+    echo "does not open with BEGIN READ ONLY (a statement before it is not a table-less SELECT ... gset guard)"; return 1
+  fi
+  [ "$(awk -F'\t' '$1 == "S" && toupper($3) == "BEGIN READ ONLY" { c++ } END { print c + 0 }' "$tmp/stream")" = 1 ] || { echo "more than one BEGIN READ ONLY"; return 1; }
+  last=$(tail -n 1 "$tmp/stmts"); [ "${last^^}" = "ROLLBACK" ] || { echo "does not end with ROLLBACK (ends with: $last)"; return 1; }
+  if awk -F'\t' -v first="$first" 'NR > first && $1 == "S" && $2 == "G" { bad = 1 } END { exit !bad }' "$tmp/stream"; then echo "a gset statement after BEGIN READ ONLY (the guards come first)"; return 1; fi
+  i=0
+  while IFS= read -r stmt; do
+    i=$((i + 1))
+    u=${stmt^^}
     case "$u" in
+      "BEGIN READ ONLY" | ROLLBACK) ;;
       "SET LOCAL STATEMENT_TIMEOUT "*) ;;
       SET | "SET "*) echo "a SET other than SET LOCAL statement_timeout: $stmt"; return 1 ;;
       SELECT | "SELECT "* | "WITH "*) ;;
       *) echo "statement starts with ${u%% *} (only SELECT, WITH and SET LOCAL statement_timeout are allowed between BEGIN READ ONLY and ROLLBACK)"; return 1 ;;
     esac
-  done
+  done <"$tmp/stmts"
+  [ "$(grep -c -x 'ROLLBACK' "$tmp/stmts")" = 1 ] || { echo "more than one ROLLBACK (it must end the file, once)"; return 1; }
   if tr '[:upper:]' '[:lower:]' <"$tmp/body" | grep -n -w -E "$deny_words|update" >"$tmp/hit"; then
     echo "write, session or side-effect keyword found: $(head -n 1 "$tmp/hit")"; return 1
   fi
-  grep -q -i -E '^SET LOCAL statement_timeout ' "$tmp/stmts" || { echo "no SET LOCAL statement_timeout (it bounds the production load and must stay)"; return 1; }
   check_shape "$detect_tables" "$detect_pairs" || return 1
-  check_command_text "$f" || return 1
+  check_command_text || return 1
   check_words "$allowed_detect_words" || return 1
   return 0
 }
 
 # check_redact FILE
 check_redact() {
-  local f=$1 flat n_upd
-  prep "$f" redact || return 1
-  split_stmts
-  # statements: only these shapes
-  local stmt u
+  local f=$1 flat n_upd stmt u k lc lg lu lp lcm lo ld
+  check_common redact "$f" || return 1
   while IFS= read -r stmt; do
-    u=$(up "$stmt")
+    u=${stmt^^}
     case "$u" in
       "BEGIN READ ONLY" | "BEGIN ISOLATION LEVEL REPEATABLE READ" | ROLLBACK | COMMIT) ;;
       "SET LOCAL STATEMENT_TIMEOUT "* | "SET LOCAL LOCK_TIMEOUT "*) ;;
@@ -191,11 +408,11 @@ check_redact() {
       *) echo "statement starts with ${u%% *} (not an allowed statement shape): $stmt"; return 1 ;;
     esac
   done <"$tmp/stmts"
-  # (COMMIT is allowed here; its place is checked by the structure rule below)
   if tr '[:upper:]' '[:lower:]' <"$tmp/body" | grep -n -w -E "$(printf '%s' "$deny_words" | sed -e 's/|commit|/|/')" >"$tmp/hit"; then
     echo "write, session or side-effect keyword found: $(head -n 1 "$tmp/hit")"; return 1
   fi
-  # exactly ONE update, and of exactly this shape: audit_log only, the command key only, TerminalCommand rows only
+  block_of "$f" CLASSIFY 1 >"$tmp/cb1"; block_of "$f" CLASSIFY 2 >"$tmp/cb2"
+  [ -s "$tmp/cb1" ] && cmp -s "$tmp/cb1" "$tmp/cb2" || { echo "the two CLASSIFY blocks of the redact file are missing or differ (the count and the UPDATE would select different rows)"; return 1; }
   n_upd=$(tr '[:upper:]' '[:lower:]' <"$tmp/body" | grep -o -w 'update' | wc -l)
   [ "$n_upd" = 1 ] || { echo "the file has $n_upd UPDATE statements (exactly one is allowed)"; return 1; }
   flat=$(tr -s '[:space:]' ' ' <"$tmp/raw")
@@ -203,10 +420,9 @@ check_redact() {
     *"UPDATE audit_log a SET metadata = jsonb_set(a.metadata, '{command}', to_jsonb('[redacted: secret-shaped]'::text), false) FROM hit WHERE a.id = hit.id AND a.action = 'TerminalCommand' RETURNING a.id"*) ;;
     *) echo "the UPDATE is not exactly: UPDATE audit_log a SET metadata = jsonb_set(a.metadata, '{command}', <the marker>, false) ... WHERE a.id = hit.id AND a.action = 'TerminalCommand' (a wrong event type, an extra key, another marker or another table)"; return 1 ;;
   esac
-  # every action literal is TerminalCommand, and the row selection filters on it
+  case "$flat" in *"hit AS ( SELECT DISTINCT m.id FROM m )"*) ;; *) echo "the rows of the UPDATE are not exactly the rows of the classification (hit AS (SELECT DISTINCT m.id FROM m))"; return 1 ;; esac
   if printf '%s' "$flat" | grep -o -E "a\.action *[^ ]+ *'[^']*'" | grep -v -F "a.action = 'TerminalCommand'" | grep -q .; then echo "a filter on audit_log.action other than = 'TerminalCommand'"; return 1; fi
   if [ "$(printf '%s' "$flat" | grep -o -F "WHERE a.action = 'TerminalCommand' AND jsonb_typeof(a.metadata->'command') = 'string'" | wc -l)" -lt 2 ]; then echo "a row selection without the TerminalCommand + string-command filter (it must be in the dry-run count and in the apply)"; return 1; fi
-  # the dry run is the default, and a dry run is read-only
   case "$(tr '\n' ' ' <"$f" | tr -s ' ')" in
     *'\if :{?apply} \else \set apply 0 \endif'*) ;;
     *) echo "the default of apply is not 0 (the tool must be a dry run unless apply=1 is given)"; return 1 ;;
@@ -216,87 +432,89 @@ check_redact() {
     *) echo "the default of expected_rows is not -1 (an apply without expected_rows must be refused)"; return 1 ;;
   esac
   case "$flat" in *"(:'apply' = '1') AS do_apply"*) ;; *) echo "do_apply is not (apply = '1')"; return 1 ;; esac
-  # the guards and the timeouts
   case "$flat" in *"(:'expected_rows'::bigint = :'would_change'::bigint) AS guard_ok"*) ;; *) echo "the expected_rows guard (expected_rows = would_change) is missing"; return 1 ;; esac
   case "$flat" in *"(:'would_change'::bigint <= :'max_rows'::bigint) AS cap_ok"*) ;; *) echo "the max_rows guard is missing"; return 1 ;; esac
   case "$flat" in *"(:'changed'::bigint = :'expected_rows'::bigint) AS post_ok"*) ;; *) echo "the post-UPDATE count guard (changed = expected_rows) is missing"; return 1 ;; esac
-  grep -q -i -E '^[[:space:]]*SET LOCAL statement_timeout = ' "$f" || { echo "no SET LOCAL statement_timeout"; return 1; }
-  grep -q -i -E '^[[:space:]]*SET LOCAL lock_timeout = ' "$f" || { echo "no SET LOCAL lock_timeout"; return 1; }
-  # structure: \if / \else / \endif balanced; UPDATE and COMMIT only in the apply branch, after the three guards and the
-  # post check in that order; BEGIN READ ONLY and the final ROLLBACK only in the dry-run branch
-  awk '
-    function flags(   d) {
-      in_apply = 0; in_dry = 0
-      for (d = 1; d <= depth; d++) { if (cond[d] == ":do_apply" && !els[d]) in_apply = 1; if (cond[d] == ":do_apply" && els[d]) in_dry = 1 }
-    }
-    /^[[:space:]]*\\if[[:space:]]/ {
-      flags()
-      if ($2 == ":guard_ok") print "GUARDIF", NR, in_apply
-      if ($2 == ":cap_ok") print "CAPIF", NR, in_apply
-      if ($2 == ":post_ok") print "POSTIF", NR, in_apply
-      depth++; cond[depth] = $2; els[depth] = 0; next
-    }
-    /^[[:space:]]*\\else/ { els[depth] = 1; next }
-    /^[[:space:]]*\\endif/ { depth--; if (depth < 0) { print "unbalanced"; exit } next }
-    {
-      flags()
-      if ($0 ~ /^[[:space:]]*UPDATE audit_log a$/) print "UPDATE", NR, in_apply
-      if ($0 ~ /^[[:space:]]*COMMIT;/) print "COMMIT", NR, in_apply
-      if ($0 ~ /^[[:space:]]*BEGIN ISOLATION LEVEL REPEATABLE READ;/) print "BEGINRW", NR, in_apply
-      if ($0 ~ /^[[:space:]]*BEGIN READ ONLY;/) print "BEGINRO", NR, in_dry
-      if ($0 ~ /^[[:space:]]*ROLLBACK;/) print "ROLLBACK", NR, in_dry
-    }
-    END { if (depth != 0) print "unbalanced" }
-  ' <(sed -e '/^[[:space:]]*--/d' "$f") >"$tmp/struct"
+  case "$flat" in *"(:'selected_classes'::bigint > 0) AS some_classes_ok"*) ;; *) echo "the guard against a classes list that selects nothing is missing"; return 1 ;; esac
+  awk -F'\t' -f "$tmp/flow.awk" "$tmp/stream" >"$tmp/struct"
   if grep -q unbalanced "$tmp/struct"; then echo "the \\if / \\else / \\endif lines are not balanced"; return 1; fi
-  local k
-  for k in UPDATE COMMIT BEGINRW BEGINRO ROLLBACK GUARDIF CAPIF POSTIF; do
+  for k in UPDATE COMMIT BEGINRW BEGINRO ROLLBACK GUARDIF CAPIF POSTIF OUTAPPLIED OUTDRY; do
     grep -q "^$k " "$tmp/struct" || { echo "the structure has no $k (the guard / apply / dry-run flow is incomplete)"; return 1; }
   done
-  if grep -E '^(UPDATE|COMMIT|BEGINRW|GUARDIF|CAPIF|POSTIF) ' "$tmp/struct" | grep -q ' 0$'; then echo "an UPDATE / COMMIT / apply BEGIN / guard is outside the apply branch (\\if :do_apply)"; return 1; fi
-  if grep -E '^(BEGINRO|ROLLBACK) ' "$tmp/struct" | grep -q ' 0$'; then echo "the read-only BEGIN or the final ROLLBACK is outside the dry-run branch (\\else of \\if :do_apply)"; return 1; fi
-  local lc lg lu lp lcm
+  if grep -E '^(UPDATE|COMMIT|BEGINRW|GUARDIF|CAPIF|POSTIF|OUTAPPLIED) ' "$tmp/struct" | grep -q ' 0$'; then echo "an UPDATE / COMMIT / apply BEGIN / guard is outside the apply branch (\\if :do_apply)"; return 1; fi
+  if grep -E '^(BEGINRO|ROLLBACK|OUTDRY) ' "$tmp/struct" | grep -q ' 0$'; then echo "the read-only BEGIN, the final ROLLBACK or the dry-run outcome is outside the dry-run branch (\\else of \\if :do_apply)"; return 1; fi
   lc=$(awk '$1=="CAPIF"{print $2}' "$tmp/struct" | head -n 1); lg=$(awk '$1=="GUARDIF"{print $2}' "$tmp/struct" | head -n 1)
   lu=$(awk '$1=="UPDATE"{print $2}' "$tmp/struct" | head -n 1); lp=$(awk '$1=="POSTIF"{print $2}' "$tmp/struct" | head -n 1)
-  lcm=$(awk '$1=="COMMIT"{print $2}' "$tmp/struct" | head -n 1)
-  if ! { [ "$lc" -lt "$lu" ] && [ "$lg" -lt "$lu" ] && [ "$lu" -lt "$lp" ] && [ "$lp" -lt "$lcm" ]; }; then echo "the order is not guards (max_rows, expected_rows) -> UPDATE -> post check -> COMMIT"; return 1; fi
+  lcm=$(awk '$1=="COMMIT"{print $2}' "$tmp/struct" | head -n 1); lo=$(awk '$1=="OUTAPPLIED"{print $2}' "$tmp/struct" | head -n 1)
+  if ! { [ "$lc" -lt "$lu" ] && [ "$lg" -lt "$lu" ] && [ "$lu" -lt "$lp" ] && [ "$lp" -lt "$lcm" ] && [ "$lcm" -lt "$lo" ]; }; then echo "the order is not guards (max_rows, expected_rows) -> UPDATE -> post check -> COMMIT -> outcome APPLIED"; return 1; fi
   [ "$(grep -c '^COMMIT ' "$tmp/struct")" = 1 ] || { echo "more than one COMMIT"; return 1; }
+  ld=$(awk '$1=="ROLLBACK"{print $2}' "$tmp/struct" | head -n 1); lo=$(awk '$1=="OUTDRY"{print $2}' "$tmp/struct" | head -n 1)
+  [ "$ld" -lt "$lo" ] || { echo "the dry-run outcome is set before the ROLLBACK"; return 1; }
   check_shape "$redact_tables" "$redact_pairs" || return 1
-  check_command_text "$f" || return 1
+  check_command_text || return 1
   check_words "$allowed_redact_words" || return 1
   return 0
 }
-
 if [ "${DYNAMIC_ONLY:-0}" != 1 ]; then
 reason=$(check_detect "$detect_sql") || fail "the detect SQL file is not a read-only, counts-only detection: $reason"
-pass "static: $(basename "$detect_sql") is read-only and counts-only (BEGIN READ ONLY ... ROLLBACK, SELECT only, the command text only in predicates)"
+pass "static: $(basename "$detect_sql") is read-only and counts-only (BEGIN READ ONLY ... ROLLBACK, SELECT only, the command text only in predicates, guarded, windowed)"
 reason=$(check_redact "$redact_sql") || fail "the redact SQL file is not a guarded, dry-run-by-default redaction: $reason"
 pass "static: $(basename "$redact_sql") is dry-run by default with one guarded UPDATE of the command key of TerminalCommand rows"
 
-# the pattern table: the same in all three places (detect once, redact twice), no quote, backslash or $ inside
-table_of() { # table_of FILE N -> the N-th table
-  awk -v n="$2" '/^-- PATTERN-TABLE-BEGIN/ { c++; on = (c == n); next } /^-- PATTERN-TABLE-END/ { on = 0; next } on { print }' "$1"
-}
-table_of "$detect_sql" 1 >"$tmp/t_d1"
-table_of "$redact_sql" 1 >"$tmp/t_r1"
-table_of "$redact_sql" 2 >"$tmp/t_r2"
-[ "$(wc -l <"$tmp/t_d1")" -ge 11 ] || fail "the pattern table of the detect file has fewer than 11 classes"
-cmp -s "$tmp/t_d1" "$tmp/t_r1" || fail "the pattern table of the detect file differs from the first one of the redact file"
-cmp -s "$tmp/t_r1" "$tmp/t_r2" || fail "the two pattern tables of the redact file differ"
-[ -z "$(table_of "$redact_sql" 3)" ] || fail "the redact file has a third pattern table"
-pass "static: the pattern table ($(wc -l <"$tmp/t_d1") classes) is byte-identical in the detect file and in both places of the redact file"
-if grep -q -E "''|[\\]" "$tmp/t_d1"; then fail "the pattern table holds an escaped quote or a backslash"; fi
-pass "static: the pattern table has no escaped quote and no backslash"
+# the shared blocks: the same in all places (GATE once in detect and once in redact; CLASSIFY once in detect and twice in redact; the
+# pattern table is inside CLASSIFY), no quote, backslash or $ inside the table, at most 32 classes
+block_of "$detect_sql" GATE 1 >"$tmp/g_d1"
+block_of "$redact_sql" GATE 1 >"$tmp/g_r1"
+block_of "$detect_sql" CLASSIFY 1 >"$tmp/c_d1"
+block_of "$redact_sql" CLASSIFY 1 >"$tmp/c_r1"
+block_of "$redact_sql" CLASSIFY 2 >"$tmp/c_r2"
+block_of "$detect_sql" PATTERN-TABLE 1 >"$tmp/t_d1"
+block_of "$redact_sql" PATTERN-TABLE 1 >"$tmp/t_r1"
+block_of "$redact_sql" PATTERN-TABLE 2 >"$tmp/t_r2"
+[ "$(wc -l <"$tmp/t_d1")" -ge 24 ] || fail "the pattern table of the detect file has fewer than 24 classes"
+[ "$(wc -l <"$tmp/t_d1")" -le 32 ] || fail "the pattern table has more than 32 classes (Postgres caches 32 compiled regular expressions per session; more would recompile them for every row)"
+cmp -s "$tmp/g_d1" "$tmp/g_r1" || fail "the GATE block of the detect file differs from the one of the redact file"
+cmp -s "$tmp/c_d1" "$tmp/c_r1" || fail "the CLASSIFY block of the detect file differs from the first one of the redact file"
+cmp -s "$tmp/c_r1" "$tmp/c_r2" || fail "the two CLASSIFY blocks of the redact file differ"
+cmp -s "$tmp/t_d1" "$tmp/t_r1" && cmp -s "$tmp/t_r1" "$tmp/t_r2" || fail "the pattern tables differ"
+[ -z "$(block_of "$redact_sql" CLASSIFY 3)" ] && [ -z "$(block_of "$detect_sql" CLASSIFY 2)" ] || fail "an unexpected extra CLASSIFY block"
+[ -s "$tmp/g_d1" ] && [ -s "$tmp/c_d1" ] || fail "the GATE or CLASSIFY block is empty"
+pass "static: the GATE block and the CLASSIFY block (with the $(wc -l <"$tmp/t_d1")-class pattern table) are byte-identical in the detect file and in the redact file (twice there)"
+if grep -q -E "''|[\\]|\`" "$tmp/t_d1"; then fail "the pattern table holds an escaped quote, a backslash or a backtick"; fi
+pass "static: the pattern table has no escaped quote, no backslash and no backtick"
+# the planted-failure runner (test-terminal-audit-secrets-mutants.sh) only needs the checks of the shipped (mutated) files above
+if [ "${MUTANT_RUN:-0}" = 1 ]; then echo "PASS (mutant run: the checks of the shipped files only)"; exit 0; fi
 
 # ---- the checkers are proved on planted files ---------------------------------------------------------------------------
-reject_planted() { # reject_planted CHECKER NAME [EXPECTED-TEXT]
-  if reason=$("$1" "$tmp/$2.sql"); then fail "$1 accepted a planted file: $2"; fi
-  case "$reason" in *"${3:-}"*) ;; *) fail "planted '$2' was rejected for another reason than '$3': $reason" ;; esac
-  pass "static: planted '$2' is rejected ($reason)"
+# the planted files are CHECKED IN PARALLEL (each in its own temp directory; JOBS, default 6) and judged in order afterwards
+planted_names=(); planted_checker=(); planted_expect=()
+reject_planted() { # reject_planted CHECKER NAME [EXPECTED-TEXT] : queues one planted file ($tmp/NAME.sql)
+  planted_names+=("$2"); planted_checker+=("$1"); planted_expect+=("${3:-}")
+}
+run_planted() {
+  local i n=${#planted_names[@]} running=0 src base=$tmp rc reason
+  for ((i = 0; i < n; i++)); do
+    src="$base/${planted_names[i]}.sql"
+    (
+      tmp="$base/job-$i"; mkdir -p "$tmp"; rc=0
+      reason=$("${planted_checker[i]}" "$src") || rc=$?
+      printf '%s' "$rc" >"$tmp/rc"; printf '%s' "$reason" >"$tmp/reason"
+    ) &
+    running=$((running + 1))
+    if [ "$running" -ge "${JOBS:-6}" ]; then wait -n 2>/dev/null || wait; running=$((running - 1)); fi
+  done
+  wait
+  for ((i = 0; i < n; i++)); do
+    rc=$(cat "$base/job-$i/rc"); reason=$(cat "$base/job-$i/reason")
+    [ "$rc" != 0 ] || fail "${planted_checker[i]} accepted a planted file: ${planted_names[i]}"
+    case "$reason" in *"${planted_expect[i]}"*) ;; *) fail "planted '${planted_names[i]}' was rejected for another reason than '${planted_expect[i]}': $reason" ;; esac
+    pass "static: planted '${planted_names[i]}' is rejected ($(printf '%s' "$reason" | cut -c1-110))"
+  done
+  planted_names=(); planted_checker=(); planted_expect=()
 }
 plant_d() { sed -e "$2" "$detect_sql" >"$tmp/$1.sql"; reject_planted check_detect "$1" "${3:-}"; }
 plant_r() { sed -e "$2" "$redact_sql" >"$tmp/$1.sql"; reject_planted check_redact "$1" "${3:-}"; }
-# a copy with one extra line (verbatim) before the final ROLLBACK of the detect file / before the line matching $3 of the redact file
+# a copy with one extra line (verbatim) before the final ROLLBACK of the detect file / after the first SET LOCAL lock_timeout line of the redact file
 plant_dline() { # NAME LINE EXPECTED
   local l done=0
   while IFS= read -r l || [ -n "$l" ]; do
@@ -305,7 +523,7 @@ plant_dline() { # NAME LINE EXPECTED
   done <"$detect_sql" >"$tmp/$1.sql"
   reject_planted check_detect "$1" "$3"
 }
-plant_rline() { # NAME LINE EXPECTED : the line goes right after the first SET LOCAL lock_timeout line
+plant_rline() { # NAME LINE EXPECTED
   local l
   while IFS= read -r l || [ -n "$l" ]; do
     printf '%s\n' "$l"
@@ -313,14 +531,26 @@ plant_rline() { # NAME LINE EXPECTED : the line goes right after the first SET L
   done <"$redact_sql" >"$tmp/$1.sql"
   reject_planted check_redact "$1" "$3"
 }
+# a copy with one extra line before the first line that equals $2 (redact file)
+plant_rbefore() { # NAME LINE-BEFORE WHICH EXPECTED
+  local l done=0
+  while IFS= read -r l || [ -n "$l" ]; do
+    if [ "$done" = 0 ] && [ "$l" = "$3" ]; then printf '%s\n' "$2"; done=1; fi
+    printf '%s\n' "$l"
+  done <"$redact_sql" >"$tmp/$1.sql"
+  reject_planted check_redact "$1" "$4"
+}
 
 # detect: write / session / meta shapes, and the privacy rules
 plant_d d-update 's/^ROLLBACK;/UPDATE audit_log SET metadata = NULL;\nROLLBACK;/' "statement starts with UPDATE"
 plant_d d-delete 's/^ROLLBACK;/DELETE FROM audit_log;\nROLLBACK;/' "statement starts with DELETE"
 plant_d d-no-read-only 's/^BEGIN READ ONLY;/BEGIN;/' "does not open with BEGIN READ ONLY"
 plant_d d-commit 's/^ROLLBACK;/COMMIT;/' "does not end with ROLLBACK"
-plant_d d-no-timeout '/^SET LOCAL statement_timeout/d' "no SET LOCAL statement_timeout"
-plant_d d-plain-set 's/SET LOCAL statement_timeout/SET statement_timeout/' "a SET other than"
+plant_d d-no-timeout '/^SET LOCAL statement_timeout/d' "0 SET LOCAL statement_timeout"
+plant_d d-plain-set 's/SET LOCAL statement_timeout/SET statement_timeout/' "SET LOCAL statement_timeout statements"
+plant_d d-timeout-zero "s/^SET LOCAL statement_timeout = '5min';/SET LOCAL statement_timeout = 0;/" "is not between 1 ms and the documented bound"
+plant_d d-timeout-zero-q "s/^SET LOCAL statement_timeout = '5min';/SET LOCAL statement_timeout = '0';/" "is not between 1 ms and the documented bound"
+plant_d d-timeout-1h "s/^SET LOCAL statement_timeout = '5min';/SET LOCAL statement_timeout = '1h';/" "is not between 1 ms and the documented bound"
 plant_dline d-set-read-only-off "SET LOCAL transaction_read_only = off;" "a SET other than"
 plant_dline d-set-config "SELECT set_config('transaction_read_only', 'off', true);" "keyword found"
 plant_dline d-pg-sleep "SELECT pg_sleep(60);" "keyword found"
@@ -330,10 +560,29 @@ plant_dline d-meta-shell '\! touch /tmp/leak' "meta-command"
 plant_dline d-meta-copy '\copy audit_log to x' "meta-command"
 plant_dline d-meta-set '\set AUTOCOMMIT on' "meta-command"
 plant_dline d-meta-gexec 'SELECT 1 \gexec' "meta-command"
+plant_dline d-echo-backtick '\echo `touch /tmp/leak`' "a backtick"
+plant_dline d-echo-two-meta '\echo hi \! touch /tmp/leak' "two backslashes"
+plant_dline d-dollar-quote 'SELECT $q$ x $q$;' "dollar"
+plant_dline d-block-comment 'SELECT 1; /* hidden */' "block comment"
+# the QA's multi-line literal: line A opens a literal, line B closes it, runs hidden statements and opens another one, line C closes it
+plant_dline d-multiline-literal "SELECT 1 WHERE 'a
+' IS NOT NULL; COMMIT; BEGIN; DELETE FROM audit_log; COMMIT; BEGIN READ ONLY; SELECT 1 WHERE '
+a' IS NOT NULL;" "a string literal that spans lines"
+plant_dline d-multiline-literal-2 "SELECT 'a
+b';" "a string literal that spans lines"
+plant_dline d-comma-join "SELECT count(*) FROM audit_log a, clusters;" "a comma in a FROM list"
+plant_dline d-whole-row "SELECT a FROM audit_log a;" "whole-row reference"
+plant_dline d-whole-row-cast "SELECT a::text FROM audit_log a;" "whole-row reference"
+plant_dline d-gset-override "SELECT true AS since_ok \\gset" "produced 2 times"
+plant_d d-eos-guard-removed '/^\\if :eos_ok$/,/^\\endif$/d' "the guard \\if :eos_ok appears 0 times"
+plant_d d-eos-weakened "s/^  \\\\set ON_ERROR_STOP on\$/  \\\\echo x/" "does not set ON_ERROR_STOP on first"
+plant_d d-version-guard-weakened "s/(:VERSION_NUM >= 130000) AS psql_ok/(:VERSION_NUM >= 90000) AS psql_ok/" "the psql version guard"
+plant_d d-window-ignored "s/AND a.created_at < (:'until'::date)::timestamp AT TIME ZONE 'UTC') t\$/) t/" "window predicate is missing"
+plant_d d-unquoted-var 's/^SET LOCAL statement_timeout = .*/SET LOCAL statement_timeout = :since;/' "unquoted psql variable"
 # the command text must never reach the output (the planted failure "command text selected", static form)
-plant_d d-cmd-selected 's/count(DISTINCT t.id) AS rows_matched,/t.cmd AS rows_matched,/' "command text (cmd) is used outside a predicate"
+plant_d d-cmd-selected 's/count(DISTINCT m.id) AS rows_matched,/t.cmd AS rows_matched,/' "command text (cmd) is used outside a predicate"
 plant_d d-metadata-selected 's/a.metadata->>.command. AS cmd$/a.metadata AS cmd/' "metadata is used other than"
-plant_d d-email-key "s/a.metadata->>'command' AS cmd\$/a.metadata->>'user_email' AS cmd/" "a JSON key other than 'command'"
+plant_d d-email-key "s/a.metadata->>'command' AS cmd$/a.metadata->>'user_email' AS cmd/" "a JSON key other than 'command'"
 plant_dline d-ip-column "SELECT a.ip FROM audit_log a;" "column 'a.ip' is not in the allow-list"
 plant_dline d-other-table "SELECT 1 FROM app_users;" "table 'app_users' is not in the allow-list"
 plant_dline d-star "SELECT * FROM audit_log;" "a star"
@@ -349,21 +598,29 @@ for ok in 'SELECT 1;' '\echo == a harmless extra echo'; do
 done
 pass "static: a harmless extra SELECT and a harmless extra \\echo are accepted by the detect checker (controls)"
 
-# redact: the eight planted failures of the ticket and more
+# redact: the planted failures of the ticket and more
 plant_r r-update-other-event "s/AND a.action = 'TerminalCommand'\$/AND a.action = 'TerminalOpen'/" "the UPDATE is not exactly"
 plant_r r-update-extra-key "s/SET metadata = jsonb_set(a.metadata, '{command}', to_jsonb('\[redacted: secret-shaped\]'::text), false)/SET metadata = a.metadata || '{\"x\": 1}'/" "the UPDATE is not exactly"
 plant_r r-marker-changed "s/\[redacted: secret-shaped\]/[redacted: password=secret-shaped]/" "the UPDATE is not exactly"
-plant_r r-apply-default-on 's/^  \\set apply 0$/  \\set apply 1/' "the default of apply is not 0"
-plant_r r-expected-default 's/^  \\set expected_rows -1$/  \\set expected_rows 0/' "the default of expected_rows is not -1"
+plant_r r-apply-default-on 's/^  \\set apply 0$/  \\set apply 1/' "meta-command"
+plant_r r-expected-default 's/^  \\set expected_rows -1$/  \\set expected_rows 0/' "meta-command"
 plant_r r-guard-missing "s/(:'expected_rows'::bigint = :'would_change'::bigint) AS guard_ok/true AS guard_ok/" "the expected_rows guard"
 plant_r r-cap-missing "s/(:'would_change'::bigint <= :'max_rows'::bigint) AS cap_ok/true AS cap_ok/" "the max_rows guard is missing"
 plant_r r-post-check-missing "s/(:'changed'::bigint = :'expected_rows'::bigint) AS post_ok/true AS post_ok/" "the post-UPDATE count guard"
-plant_r r-guard-if-removed '/^  \\if :guard_ok$/d' "not balanced"
-plant_r r-no-lock-timeout '/^SET LOCAL lock_timeout/d' "no SET LOCAL lock_timeout"
-plant_r r-no-statement-timeout '/^SET LOCAL statement_timeout/d' "no SET LOCAL statement_timeout"
+plant_r r-classes-empty-allowed "s/(:'selected_classes'::bigint > 0) AS some_classes_ok/true AS some_classes_ok/" "selects nothing"
+plant_r r-guard-if-removed '/^  \\if :guard_ok$/d' "the guard \\if :guard_ok appears 0 times"
+plant_r r-post-if-removed '/^  \\if :post_ok$/,/^  \\endif$/d' "the guard \\if :post_ok appears 0 times"
+plant_r r-eos-guard-removed '/^\\if :eos_ok$/,/^\\endif$/d' "the guard \\if :eos_ok appears 0 times"
+plant_r r-no-lock-timeout '/^SET LOCAL lock_timeout/d' "0 SET LOCAL lock_timeout"
+plant_r r-no-statement-timeout '/^SET LOCAL statement_timeout/d' "0 SET LOCAL statement_timeout"
+plant_r r-lock-timeout-zero "s/^SET LOCAL lock_timeout = '10s';/SET LOCAL lock_timeout = 0;/" "is not between 1 ms and the documented bound"
+plant_r r-lock-timeout-1h "s/^SET LOCAL lock_timeout = '10s';/SET LOCAL lock_timeout = '1h';/" "lock_timeout '1h' is not between"
+plant_r r-statement-timeout-1h "s/^SET LOCAL statement_timeout = '10min';/SET LOCAL statement_timeout = '60min';/" "statement_timeout '60min' is not between"
 plant_r r-dry-not-read-only 's/^  BEGIN READ ONLY;/  BEGIN;/' "not an allowed statement shape"
 plant_r r-do-apply-always "s/(:'apply' = '1') AS do_apply/true AS do_apply/" "do_apply is not"
 plant_r r-no-event-filter "s/WHERE a.action = 'TerminalCommand' AND jsonb_typeof(a.metadata->'command') = 'string'\$/WHERE jsonb_typeof(a.metadata->'command') = 'string'/" "without the TerminalCommand + string-command filter"
+plant_r r-outcome-lies "s/^  \\\\set outcome DRY-RUN\$/  \\\\set outcome APPLIED/" "the structure has no OUTDRY"
+plant_r r-window-ignored "s/AND a.created_at < (:'until'::date)::timestamp AT TIME ZONE 'UTC'\$/AND true/" "window predicate is missing"
 plant_rline r-second-update "UPDATE audit_log SET ip = NULL;" "statement starts with UPDATE"
 plant_rline r-insert "INSERT INTO audit_log (cluster_id) VALUES (NULL);" "statement starts with INSERT"
 plant_rline r-delete "DELETE FROM audit_log;" "statement starts with DELETE"
@@ -371,15 +628,26 @@ plant_rline r-create "CREATE TABLE audit_redactions (i int);" "statement starts 
 plant_rline r-meta-shell '\! touch /tmp/leak' "meta-command"
 plant_rline r-meta-copy '\copy audit_log to x' "meta-command"
 plant_rline r-set-other-var '\set ON_ERROR_STOP off' "meta-command"
+plant_rline r-echo-backtick '\echo `touch /tmp/leak`' "a backtick"
 plant_rline r-set-config "SELECT set_config('transaction_read_only', 'off', true);" "keyword found"
 plant_rline r-cmd-selected "SELECT t.cmd FROM t;" "command text (cmd)"
 plant_rline r-other-table "SELECT 1 FROM app_users;" "table 'app_users'"
+plant_rline r-comma-join "SELECT 1 FROM audit_log a, clusters;" "a comma in a FROM list"
+plant_rline r-whole-row "SELECT a FROM audit_log a;" "whole-row reference"
+plant_rline r-row-fn "SELECT row(a) FROM audit_log a;" "keyword found"
+plant_rline r-dollar-quote 'SELECT $q$ x $q$;' "dollar"
+plant_rline r-multiline-literal "SELECT 1 WHERE 'a
+' IS NOT NULL; UPDATE audit_log SET ip = NULL; SELECT 1 WHERE '
+a' IS NOT NULL;" "a string literal that spans lines"
+plant_rline r-current-setting "SELECT current_setting('password');" "is not on the list"
+plant_rbefore r-guard-override-guard "SELECT true AS guard_ok \\gset" '  \if :guard_ok' "produced 2 times"
+plant_rbefore r-guard-override-cap "SELECT true AS cap_ok \\gset" '  \if :cap_ok' "produced 2 times"
+plant_rbefore r-guard-override-post "SELECT true AS post_ok \\gset" '  \if :post_ok' "produced 2 times"
+plant_rbefore r-guard-set-by-hand '\set guard_ok true' '  \if :guard_ok' "meta-command"
 sed -e 's/^  COMMIT;$/  ROLLBACK;/' "$redact_sql" >"$tmp/r-no-commit.sql"
 reject_planted check_redact r-no-commit "the structure has no COMMIT"
-# a COMMIT in the dry-run branch (outside the apply branch)
 sed -e 's/^  ROLLBACK;$/  COMMIT;\n  ROLLBACK;/' "$redact_sql" >"$tmp/r-commit-in-dry.sql"
 reject_planted check_redact r-commit-in-dry "outside the apply branch"
-# controls: a harmless extra \echo and SELECT are accepted by the redact checker
 for ok in 'SELECT 1;' '\echo == a harmless extra echo'; do
   l=""
   while IFS= read -r l || [ -n "$l" ]; do
@@ -389,12 +657,14 @@ for ok in 'SELECT 1;' '\echo == a harmless extra echo'; do
   reason=$(check_redact "$tmp/control-r.sql") || fail "check_redact rejected a harmless control line '$ok': $reason"
 done
 pass "static: a harmless extra SELECT and a harmless extra \\echo are accepted by the redact checker (controls)"
+run_planted
 
 # ---- the documentation guard ----------------------------------------------------------------------------------------
 tests_md="$root/rust-backend/TESTING.md"
 doc="$tmp/section.md"
 sed -n '/^## VEZHA-204 terminal audit secrets$/,/^## /p' "$tests_md" | sed -e '1!{/^## /d}' >"$doc"
 [ "$(wc -l <"$doc")" -gt 30 ] || fail "could not cut the section '## VEZHA-204 terminal audit secrets' out of rust-backend/TESTING.md"
+sed -n '/^## VEZHA-204 QA-fix batch$/,/^## /p' "$tests_md" | sed -e '1!{/^## /d}' >>"$doc"
 
 # check_docs FILE: the runbook must carry the order of operations, the privacy rules, the immutability finding and the blind spot
 check_docs() {
@@ -408,17 +678,20 @@ check_docs() {
   for p in 'NOT immutable' 'no trigger' 'No new action' 'not detectable' 'blind spot' 'VEZHA-205'; do
     grep -q -F -- "$p" "$f" || { echo "the findings paragraph lacks '$p'"; return 1; }
   done
-  for p in 'secret_assignment' 'export_long_value' 'auth_header' 'mysql_password' 'url_credentials' 'sshpass' 'password_flag' 'basic_auth_flag' 'token_shape' 'private_key' 'piped_password'; do
+  for p in 'secret_assignment' 'spaced_assignment' 'export_long_value' 'json_secret' 'auth_header' 'mysql_password' 'url_credentials' 'sshpass' 'password_flag' 'basic_auth_flag' 'login_password_flag' 'redis_password' 'htpasswd_batch' 'openssl_password' 'aws_configure_set' 'sqlcmd_password' 'vault_login' 'sql_password' 'smb_password' 'netrc_password' 'ssh_keygen_passphrase' 'token_shape' 'private_key' 'piped_password' 'key_body_line'; do
     grep -q -F -- "$p" "$f" || { echo "the class list lacks '$p'"; return 1; }
   done
   for p in 'Status of the controls' 'NOT in force until'; do
     grep -q -F -- "$p" "$f" || { echo "the status of the controls lacks '$p'"; return 1; }
   done
+  for p in 'psql 13' 'ON_ERROR_STOP=1' 'tee' 'trigger' 'pgaudit' 'publication' 'since' 'maintenance window' 'recovery conflict' 'multi-line' '4096' 'recurring'; do
+    grep -q -F -- "$p" "$f" || { echo "the QA-fix runbook additions lack '$p'"; return 1; }
+  done
   if grep -q -E 'CANARY[A-Za-z0-9]|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{20}' "$f"; then echo "the section holds a secret-shaped value"; return 1; fi
   return 0
 }
-reason=$(check_docs "$doc") || fail "rust-backend/TESTING.md VEZHA-204 section: $reason"
-pass "docs: the VEZHA-204 section has the privacy rules, the order of operations, the immutability finding, the blind spot, the class list and the status of the controls"
+reason=$(check_docs "$doc") || fail "rust-backend/TESTING.md VEZHA-204 sections: $reason"
+pass "docs: the VEZHA-204 sections have the privacy rules, the order of operations, the immutability finding, the blind spot, the class list, the QA-fix runbook additions and the status of the controls"
 plant_doc() { # NAME SED EXPECTED
   sed -e "$2" "$doc" >"$tmp/$1.md"
   if reason=$(check_docs "$tmp/$1.md"); then fail "check_docs accepted a planted copy: $1"; fi
@@ -429,6 +702,7 @@ plant_doc doc-no-rotate-first 's/Rotate FIRST/Rotate/g' "lacks 'Rotate FIRST'"
 plant_doc doc-no-immutable 's/NOT immutable/immutable/g' "lacks 'NOT immutable'"
 plant_doc doc-no-sha256 's/SHA-256/hash/g' "lacks 'SHA-256'"
 plant_doc doc-no-expected 's/expected_rows/the count/g' "lacks 'expected_rows'"
+plant_doc doc-no-psql13 's/psql 13/psql 12/g' "lack 'psql 13'"
 plant_doc doc-secret-value 's/^## VEZHA-204 terminal audit secrets$/&\nCANARYfake/' "holds a secret-shaped value"
 
 doc_counts=$(grep -o -E 'prints [0-9]+ `ok:` lines \([0-9]+ static, [0-9]+ database\)' "$doc" | head -n 1 | grep -o -E '[0-9]+' | tr '\n' ' ') || true
@@ -444,6 +718,7 @@ else
 fi
 
 # ---- Part 2: run both files against a disposable Postgres --------------------------------------------------------------
+if [ "${STATIC_ONLY:-0}" = 1 ]; then echo "counts: $n_ok ok: lines (static only)"; echo "PASS (static only)"; exit 0; fi
 skip_db() {
   if [ "${REQUIRE_DB:-0}" = 1 ]; then fail "Part 2 needs Docker: $1"; fi
   echo "SKIP: Part 2 (run against a disposable Postgres): $1"
@@ -549,6 +824,7 @@ FROM (VALUES
   (39, 'B', 'B', 3, 'export SHORT_TOKEN=abc'),
   (40, 'B', 'B', 3, 'psql postgres://appuser@db.example.test:5432/app'),
   (41, 'B', 'B', 3, 'echo $PATH | sed s/a/b/'),
+  (42, 'B', 'B', 3, 'echo ok [input not recorded: echo off]'),
   -- single-token lines: the blind spot (reported by detection section 3, NOT redacted)
   (51, 'A', 'A', 2, 'Passw0rdFAKE99'),
   (52, 'B', 'B', 3, 'CANARYhunter2'),
@@ -575,8 +851,8 @@ psql_run -f - <"$tmp/fixture.sql" >/dev/null || fail "the fixture did not insert
 fp() { echo "select md5(string_agg(a::text, '|' order by a.id)) from audit_log a" | psql_run -At -f -; }
 before=$(fp)
 total_rows=$(echo "select count(*) from audit_log" | psql_run -At -f -)
-[ "$total_rows" = 46 ] || fail "the fixture has $total_rows audit rows, expected 46"
-pass "db: the fixture is planted (46 audit rows: 15 secret-shaped, 21 negative controls, 3 single-token lines, 5 TerminalCommand rows without a text, 2 rows of other actions)"
+[ "$total_rows" = 47 ] || fail "the fixture has $total_rows audit rows, expected 47"
+pass "db: the fixture is planted (47 audit rows: 15 secret-shaped, 22 negative controls, 3 single-token lines, 5 TerminalCommand rows without a text, 2 rows of other actions)"
 
 # anything of the plants that must never reach an output: the fake secrets, the e-mail, the host names, the ids, the IP
 leak_check() { # leak_check FILE NAME
@@ -591,10 +867,10 @@ ro_args=(-A -t -F '|')
 psql_ro "${ro_args[@]}" -f - <"$detect_sql" >"$tmp/det.out" 2>"$tmp/det.err" || { cat "$tmp/det.err" >&2; fail "the detect file did not run under PGOPTIONS default_transaction_read_only=on"; }
 pass "db: the detect file runs under psql -v ON_ERROR_STOP=1 with PGOPTIONS default_transaction_read_only=on"
 psql_ro -A -F '|' -f - <"$detect_sql" >"$tmp/det_h.out" 2>&1 || fail "the detect file with headers did not run"
-grep -q '^ALL|44|5|1|2|2$' "$tmp/det.out" || { cat "$tmp/det.out" >&2; fail "section 1: expected ALL|44|5|1|2|2 (44 rows, 5 without text, 1 marker, 2 clusters, 2 users)"; }
-grep -q '^2026-11-20|14|5|0|2|2$' "$tmp/det.out" && grep -q '^2026-11-21|12|0|0|2|2$' "$tmp/det.out" && grep -q '^2026-11-22|18|0|1|2|2$' "$tmp/det.out" \
+grep -q '^ALL|45|5|2|2|2$' "$tmp/det.out" || { cat "$tmp/det.out" >&2; fail "section 1: expected ALL|45|5|2|2|2 (45 rows, 5 without text, 2 marker rows, 2 clusters, 2 users)"; }
+grep -q '^2026-11-20|14|5|0|2|2$' "$tmp/det.out" && grep -q '^2026-11-21|12|0|0|2|2$' "$tmp/det.out" && grep -q '^2026-11-22|19|0|2|2|2$' "$tmp/det.out" \
   || { cat "$tmp/det.out" >&2; fail "section 1: the per-day rows are wrong"; }
-pass "db: detect section 1: 44 TerminalCommand rows (14 / 12 / 18 per day), 5 without text, 1 echo-off marker, 2 clusters, 2 users"
+pass "db: detect section 1: 45 TerminalCommand rows (14 / 12 / 19 per day), 5 without text, 2 echo-off marker rows (on|off)e starts with it, one carries it after typed text), 2 clusters, 2 users"
 grep -q '^ANY|ALL|15|2|2$' "$tmp/det.out" && grep -q '^ANY|2026-11-20|4|2|2$' "$tmp/det.out" && grep -q '^ANY|2026-11-21|4|2|2$' "$tmp/det.out" && grep -q '^ANY|2026-11-22|7|2|2$' "$tmp/det.out" \
   || { cat "$tmp/det.out" >&2; fail "section 2: the distinct secret-shaped rows are not 15 (4 / 4 / 7 per day)"; }
 pass "db: detect section 2: 15 DISTINCT secret-shaped rows (a row matching two classes counts once), 4 / 4 / 7 per day"
@@ -603,7 +879,7 @@ for pair in $want; do
   c=${pair%%|*}; n=${pair##*|}
   grep -q "^$c|ALL|$n|" "$tmp/det.out" || { cat "$tmp/det.out" >&2; fail "section 2: class $c does not match $n row(s)"; }
 done
-pass "db: detect section 2: every one of the 11 classes matches exactly its planted rows"
+pass "db: detect section 2: the 11 original classes match exactly their planted rows (the 14 newer classes are measured by the corpus test)"
 grep -q '^ALL|2|2|2$' "$tmp/det.out" || { cat "$tmp/det.out" >&2; fail "section 3: expected ALL|2|2|2 (two single-token candidates)"; }
 pass "db: detect section 3: the blind-spot upper bound is 2 single-token lines (reported, not redacted)"
 leak_check "$tmp/det.out" "detect"
@@ -621,8 +897,9 @@ psql_run -A -t -F '|' -f - <"$redact_sql" >"$tmp/dry.out" 2>"$tmp/dry.err" || { 
 grep -q '^rows_that_would_change| 15$' "$tmp/dry.out" || { cat "$tmp/dry.out" >&2; fail "the dry run does not report 15 rows"; }
 grep -q 'DRY RUN: rolled back' "$tmp/dry.out" || fail "the dry run does not say it rolled back"
 grep -q '^sshpass  *1$' "$tmp/dry.out" && grep -q '^token_shape  *3$' "$tmp/dry.out" || { cat "$tmp/dry.out" >&2; fail "the dry run does not report the per-class counts"; }
+grep -q -E '\|DRY-RUN\|all\|-infinity\|infinity\|15\|0\|[0-9.]+\|(on|off)\|[0-9]+$' "$tmp/dry.out" || { cat "$tmp/dry.out" >&2; fail "the RECORD block of the dry run is wrong (outcome, window, counts, server version, default_transaction_read_only, psql version)"; }
 leak_check "$tmp/dry.out" "redact dry run"
-pass "db: the dry run (the default, no variable) changes nothing, reports 15 rows and the 11 per-class counts, and prints no planted value"
+pass "db: the dry run (the default, no variable) changes nothing, reports 15 rows and the 25 per-class counts, and prints no planted value"
 psql_ro "${ro_args[@]}" -f - <"$redact_sql" >"$tmp/dry_ro.out" 2>"$tmp/dry_ro.err" || { cat "$tmp/dry_ro.err" >&2; fail "the dry run did not run under the read-only PGOPTIONS"; }
 pass "db: the dry run also runs under PGOPTIONS default_transaction_read_only=on"
 
@@ -633,9 +910,22 @@ refused() { # refused NAME EXPECTED-TEXT psql-variable-args...
   if psql_run -A -t -F '|' "$@" -f - <"$redact_sql" >"$tmp/ref.out" 2>"$tmp/ref.err"; then cat "$tmp/ref.out" >&2; fail "$name: the apply was NOT refused"; fi
   grep -q -F -- "$text" "$tmp/ref.out" "$tmp/ref.err" || { cat "$tmp/ref.out" "$tmp/ref.err" >&2; fail "$name: refused for another reason than '$text'"; }
   [ "$(fp)" = "$before" ] || fail "$name: the data changed although the apply was refused"
+  if grep -q -E 'APPLIED|RECORD|DRY RUN: rolled back' "$tmp/ref.out"; then cat "$tmp/ref.out" >&2; fail "$name: a refused run printed APPLIED / RECORD / DRY RUN (the output must state the truth)"; fi
   leak_check "$tmp/ref.out" "$name"
   leak_check "$tmp/ref.err" "$name (stderr)"
-  pass "db: $name: refused (exit non-zero), nothing changed"
+  pass "db: $name: refused (exit non-zero), nothing changed, no APPLIED / RECORD in the output"
+}
+# the same, with a client that does NOT set ON_ERROR_STOP (the QA saw a refused apply print APPLIED with exit 0 there)
+psql_noeos() { docker run --rm -i --network "$net" --entrypoint psql "$psql_image" -X -q -h "$pg_name" -U postgres -d postgres "$@"; }
+refused_noeos() { # refused_noeos NAME EXPECTED-TEXT psql-variable-args...
+  local name=$1 text=$2
+  shift 2
+  if psql_noeos -A -t -F '|' "$@" -f - <"$redact_sql" >"$tmp/ref.out" 2>"$tmp/ref.err"; then cat "$tmp/ref.out" >&2; fail "$name: the run was NOT refused (exit 0)"; fi
+  grep -q -F -- "$text" "$tmp/ref.out" || { cat "$tmp/ref.out" "$tmp/ref.err" >&2; fail "$name: refused for another reason than '$text'"; }
+  if grep -q -E 'APPLIED|RECORD|DRY RUN: rolled back' "$tmp/ref.out"; then cat "$tmp/ref.out" >&2; fail "$name: a refused run printed APPLIED / RECORD / DRY RUN"; fi
+  [ "$(fp)" = "$before" ] || fail "$name: the data changed although the run was refused"
+  leak_check "$tmp/ref.out" "$name"
+  pass "db: $name: refused (exit non-zero), nothing changed, no APPLIED / RECORD in the output"
 }
 refused "apply without expected_rows" "expected_rows is not the number" -v apply=1
 refused "apply with a wrong expected_rows (14, the dry run says 15)" "expected_rows is not the number" -v apply=1 -v expected_rows=14
@@ -644,6 +934,24 @@ refused "apply over max_rows (10 < 15)" "exceed max_rows" -v apply=1 -v expected
 refused "apply=2" "apply must be 0" -v apply=2
 refused "a non-numeric expected_rows" "expected_rows must be a whole number" -v apply=1 -v expected_rows=abc
 refused "an unknown class" "not in the pattern table" -v classes=nosuchclass
+refused "classes that selects no class (empty)" "classes selects no class" -v classes=
+refused "an apply with classes that selects no class" "classes selects no class" -v apply=1 -v expected_rows=0 -v classes=
+refused "a bad since date" "since must be a date" -v since=2026-13-01
+refused "a bad until date" "until must be a date" -v until=tomorrow
+refused "a windowed apply with the expected_rows of the whole table (the window holds 4)" "expected_rows is not the number" -v apply=1 -v expected_rows=15 -v since=2026-11-20 -v until=2026-11-21
+refused "an old psql (VERSION_NUM forced to 12.0)" "psql 13 or newer is required" -v VERSION_NUM=120000
+refused "an apply with ON_ERROR_STOP=0" "run psql with -v ON_ERROR_STOP=1" -v ON_ERROR_STOP=0 -v apply=1 -v expected_rows=15
+refused_noeos "an apply without ON_ERROR_STOP at all (a correct count)" "run psql with -v ON_ERROR_STOP=1" -v apply=1 -v expected_rows=15
+refused_noeos "an apply without ON_ERROR_STOP and a WRONG count" "run psql with -v ON_ERROR_STOP=1" -v apply=1 -v expected_rows=3
+refused_noeos "a dry run without ON_ERROR_STOP" "run psql with -v ON_ERROR_STOP=1"
+# the window: a dry run of one day counts only that day (the secret rows of 2026-11-21 are 4)
+psql_run -A -t -F '|' -v since=2026-11-21 -v until=2026-11-22 -f - <"$redact_sql" >"$tmp/win.out" 2>&1 || fail "the windowed dry run failed"
+grep -q '^rows_that_would_change| 4$' "$tmp/win.out" || { cat "$tmp/win.out" >&2; fail "the dry run of the window 2026-11-21 does not report 4 rows"; }
+grep -q '|DRY-RUN|all|2026-11-21|2026-11-22|4|0|' "$tmp/win.out" || fail "the RECORD block does not show the window"
+psql_ro "${ro_args[@]}" -v since=2026-11-22 -f - <"$detect_sql" >"$tmp/win_d.out" 2>&1 || fail "the windowed detection failed"
+grep -q '^ANY|ALL|7|2|2$' "$tmp/win_d.out" && grep -q '^ALL|19|0|2|2|2$' "$tmp/win_d.out" || { cat "$tmp/win_d.out" >&2; fail "the windowed detection (since 2026-11-22) is not 7 secret rows of 19"; }
+[ "$(fp)" = "$before" ] || fail "a windowed run changed the data"
+pass "db: the since / until window limits the dry run (4 rows of one day) and the detection (7 secret rows of 19 from 2026-11-22), and the RECORD block shows it"
 if psql_ro -A -t -F '|' -v apply=1 -v expected_rows=15 -f - <"$redact_sql" >"$tmp/ro_apply.out" 2>"$tmp/ro_apply.err"; then fail "an apply succeeded under the read-only session default"; fi
 [ "$(fp)" = "$before" ] || fail "the data changed under the read-only session"
 pass "db: an apply under PGOPTIONS default_transaction_read_only=on is refused by Postgres, nothing changed"
@@ -669,11 +977,30 @@ done
 [ "$(fp)" = "$before" ] || fail "the data changed after the lock-timeout apply"
 pass "db: with a row lock held elsewhere the apply stops on lock_timeout after about 10 s ($((t1 - t0)) s), nothing changed"
 
+# the post-UPDATE count check: a trigger planted in the test schema skips ONE row of the UPDATE (the row stays as it was), so the UPDATE
+# changes 14 rows while the guard counted 15: the post check must abort, nothing is kept (a mutant without the check commits 14)
+cat >"$tmp/trigger.sql" <<'SQL'
+CREATE FUNCTION skip_one_row() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+  IF OLD.id = 'd2040000-0000-0000-0000-000000000005' THEN RETURN NULL; END IF;
+  RETURN NEW;
+END $fn$;
+CREATE TRIGGER skip_one_row BEFORE UPDATE ON audit_log FOR EACH ROW EXECUTE FUNCTION skip_one_row();
+SQL
+psql_run -f - <"$tmp/trigger.sql" >/dev/null || fail "the trigger of the post-check test did not install"
+if psql_run -A -t -F '|' -v apply=1 -v expected_rows=15 -f - <"$redact_sql" >"$tmp/post.out" 2>"$tmp/post.err"; then cat "$tmp/post.out" >&2; fail "an apply whose UPDATE changed 14 rows instead of the counted 15 was NOT refused (the post-UPDATE count check is missing)"; fi
+grep -q -F 'changed a number of rows other than expected_rows' "$tmp/post.out" || { cat "$tmp/post.out" "$tmp/post.err" >&2; fail "the apply with a skipped row failed for another reason than the post check"; }
+if grep -q -E 'APPLIED|RECORD' "$tmp/post.out"; then fail "the post-check refusal printed APPLIED / RECORD"; fi
+leak_check "$tmp/post.out" "post check"
+[ "$(fp)" = "$before" ] || fail "the data changed although the post-UPDATE count check refused (the transaction was committed)"
+echo "DROP TRIGGER skip_one_row ON audit_log; DROP FUNCTION skip_one_row();" | psql_run -f - >/dev/null || fail "the trigger of the post-check test did not drop"
+pass "db: the post-UPDATE count check: a trigger that skips one row makes the UPDATE change 14 of the 15 counted rows, the apply is refused, nothing is kept"
+
 # ---- redaction: apply ----
 # a narrow apply first: one class, one row
 psql_run -A -t -F '|' -v apply=1 -v expected_rows=1 -v classes=sshpass -f - <"$redact_sql" >"$tmp/a1.out" 2>"$tmp/a1.err" || { cat "$tmp/a1.err" >&2; fail "the one-class apply failed"; }
 grep -q 'APPLIED: committed' "$tmp/a1.out" || fail "the one-class apply did not commit"
-leak_check "$tmp/a1.out" "redact apply (one class)"
+leak_check "$tmp/a1.out" "redact apply (on|off)e class)"
 c1=$(echo "select count(*) from audit_log a join audit_before b using (id) where a::text <> b::text" | psql_run -At -f -)
 [ "$c1" = 1 ] || fail "the one-class apply changed $c1 rows (expected exactly 1)"
 echo "select metadata->>'command' from audit_log where id = 'd2040000-0000-0000-0000-000000000007'" | psql_run -At -f - | grep -q -x '\[redacted: secret-shaped\]' || fail "the sshpass row was not redacted"
@@ -686,7 +1013,7 @@ psql_run -A -t -F '|' -v apply=1 -v expected_rows=14 -f - <"$redact_sql" >"$tmp/
 grep -q 'APPLIED: committed' "$tmp/apply.out" || fail "the full apply did not commit"
 leak_check "$tmp/apply.out" "redact apply"
 leak_check "$tmp/apply.err" "redact apply (stderr)"
-grep -q '|APPLIED|all|14|14$' "$tmp/apply.out" || { cat "$tmp/apply.out" >&2; fail "the RECORD line of the apply is wrong"; }
+grep -q '|APPLIED|all|-infinity|infinity|14|14|' "$tmp/apply.out" || { cat "$tmp/apply.out" >&2; fail "the RECORD line of the apply is wrong"; }
 pass "db: the full apply with expected_rows=14 commits, prints the RECORD line, and no planted value"
 
 # exactly the planted secret rows changed, only in the command value
@@ -697,7 +1024,7 @@ pass "db: exactly the 15 planted secret rows carry the marker, and every other k
 n_other=$(echo "select count(*) from audit_log a join audit_before b using (id) where a.id not in ($ids15) and a::text <> b::text" | psql_run -At -f -)
 [ "$n_other" = 0 ] || fail "$n_other row(s) that are not planted secrets changed"
 [ "$(echo "select count(*) from audit_log" | psql_run -At -f -)" = "$total_rows" ] || fail "the number of audit rows changed"
-pass "db: the 21 negative controls, the 3 single-token lines, the other actions and the rows without text are byte-identical"
+pass "db: the 22 negative controls, the 3 single-token lines, the other actions and the rows without text are byte-identical"
 echo "select (a.metadata = b.metadata || jsonb_build_object('command', '[redacted: secret-shaped]'))::text from audit_log a join audit_before b using (id) where a.id = 'd2040000-0000-0000-0000-000000000008'" | psql_run -At -f - | grep -q -x true \
   || fail "the JSON structure of the row with extra keys (nested object and array) was not preserved"
 pass "db: the JSON structure is preserved (a row with input_mode, redacted and a nested extra object differs only in the command value)"
@@ -709,13 +1036,24 @@ fp_after=$(fp)
 psql_run -A -t -F '|' -f - <"$redact_sql" >"$tmp/d0.out" 2>&1 || fail "the dry run after the apply failed"
 grep -q '^rows_that_would_change| 0$' "$tmp/d0.out" || { cat "$tmp/d0.out" >&2; fail "after the apply the dry run does not report 0"; }
 psql_run -A -t -F '|' -v apply=1 -v expected_rows=0 -f - <"$redact_sql" >"$tmp/a0.out" 2>&1 || fail "the second apply (expected_rows=0) failed"
-grep -q '|APPLIED|all|0|0$' "$tmp/a0.out" || { cat "$tmp/a0.out" >&2; fail "the second apply did not report 0 changed rows"; }
+grep -q '|APPLIED|all|-infinity|infinity|0|0|' "$tmp/a0.out" || { cat "$tmp/a0.out" >&2; fail "the second apply did not report 0 changed rows"; }
 [ "$(fp)" = "$fp_after" ] || fail "the second apply changed data"
 pass "db: idempotent: after the apply the dry run reports 0 and a second apply (expected_rows=0) changes 0 rows"
 psql_ro "${ro_args[@]}" -f - <"$detect_sql" >"$tmp/det2.out" 2>&1 || fail "the detect file failed after the redaction"
 grep -q '^ANY|ALL|0|0|0$' "$tmp/det2.out" || { cat "$tmp/det2.out" >&2; fail "after the redaction the detection does not report 0 secret-shaped rows"; }
 grep -q '^ALL|2|2|2$' "$tmp/det2.out" || fail "after the redaction the blind-spot upper bound changed (the tool must not touch single-token lines)"
 pass "db: re-running the detection after the redaction reports 0 secret-shaped rows; the blind-spot count (2 single-token lines) is untouched"
+
+# the window of an apply: restore the 15 secret rows from the snapshot (a direct write in the DISPOSABLE test database only), then apply
+# one day: exactly the 4 rows of that day change, the 11 of the other days keep their secret-shaped text
+echo "update audit_log a set metadata = b.metadata from audit_before b where a.id = b.id and a.id in ($ids15)" | psql_run -f - >/dev/null || fail "the restore of the secret rows failed"
+[ "$(fp)" = "$before" ] || fail "the restore did not bring the table back to the planted state"
+psql_run -A -t -F '|' -v apply=1 -v expected_rows=4 -v since=2026-11-20 -v until=2026-11-21 -f - <"$redact_sql" >"$tmp/wa.out" 2>"$tmp/wa.err" || { cat "$tmp/wa.err" >&2; fail "the windowed apply failed"; }
+grep -q '|APPLIED|all|2026-11-20|2026-11-21|4|4|' "$tmp/wa.out" || { cat "$tmp/wa.out" >&2; fail "the RECORD block of the windowed apply is wrong"; }
+leak_check "$tmp/wa.out" "windowed apply"
+[ "$(echo "select count(*) from audit_log a join audit_before b using (id) where a::text <> b::text" | psql_run -At -f -)" = 4 ] || fail "the windowed apply did not change exactly 4 rows"
+[ "$(echo "select count(*) from audit_log a join audit_before b using (id) where a::text <> b::text and a.created_at >= '2026-11-20' and a.created_at < '2026-11-21'" | psql_run -At -f -)" = 4 ] || fail "a row outside the window changed"
+pass "db: a windowed apply (since / until, expected_rows of that window) changes exactly the 4 secret rows of that day and no row outside it"
 
 # the empty case: no TerminalCommand rows at all
 echo "DELETE FROM audit_log" | psql_run -f - >/dev/null
