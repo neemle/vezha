@@ -7136,6 +7136,12 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
 /// servers that already hold two: VEZHA-86). This test pins the gap as it is, so that adding
 /// either guard flips it on purpose: it documents a KNOWN GAP and goes RED when a guard lands
 /// (then it is rewritten to expect one active assignment, not deleted).
+///
+/// VEZHA-33 S1 (D3): the guard that landed is the lock BEFORE the statement, taken by the route
+/// (`lock_server_licenses` inside the handler's transaction). This test still stands: its first
+/// session runs the bare statement WITHOUT the lock (it stands for a writer that does not take it),
+/// so it shows that the statement alone cannot close the gap and the lock is what does; the route
+/// against the route is `four_concurrent_issues_leave_one_active_assignment_and_consistent_rows`.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap()
