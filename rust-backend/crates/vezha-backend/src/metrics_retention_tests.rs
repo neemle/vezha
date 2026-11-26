@@ -58,14 +58,16 @@ fn info(from: datetime::Timestamp, hours: i64) -> PartitionInfo {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn unset_settings_are_the_defaults_3_days_raw_90_days_rollup_and_no_dry_run() {
-    assert_eq!((DEFAULT_RAW_DAYS, DEFAULT_ROLLUP_DAYS), (3, 90));
+fn unset_settings_are_the_defaults_7_days_raw_90_days_rollup_and_no_dry_run() {
+    // 7 days raw is what the TimescaleDB schema keeps today (`RAW_RETENTION_DAYS`, disk_usage.rs on
+    // another branch): the default must not shorten the history of a database that switches storage
+    assert_eq!((DEFAULT_RAW_DAYS, DEFAULT_ROLLUP_DAYS), (7, 90));
     let (settings, problems) = settings_from_lookup(&|_| None);
     assert!(problems.is_empty());
     assert_eq!(
         settings,
         Settings {
-            raw: Retention::Days(3),
+            raw: Retention::Days(7),
             rollup: Retention::Days(90),
             dry_run: false
         }
@@ -122,7 +124,7 @@ fn zero_is_off_a_number_of_days_is_taken_and_anything_else_is_off_with_a_problem
     let (settings, problems) = settings_from_lookup(&lookup(&pairs));
     assert_eq!(
         (settings.raw, settings.rollup),
-        (Retention::Days(3), Retention::Disabled)
+        (Retention::Days(7), Retention::Disabled)
     );
     assert_eq!(problems.len(), 1);
 }

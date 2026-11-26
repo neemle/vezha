@@ -6,7 +6,7 @@
 //!
 //! * `METRICS_RAW_RETENTION_DAYS` (raw `metric_samples`; the legacy names
 //!   `VEZHA_TIMESCALE_RETENTION_DAYS` and `TIMESCALE_RETENTION_DAYS` are read when it is unset),
-//!   default 3; `METRICS_ROLLUP_RETENTION_DAYS` (`metric_samples_1m`), default 90;
+//!   default 7 (today's raw retention); `METRICS_ROLLUP_RETENTION_DAYS` (`metric_samples_1m`), default 90;
 //! * UNSET: the default; `0`: retention OFF for that table; a whole number from 1 to 36500: that
 //!   many days; anything else, a BLANK value included: INVALID, retention is OFF for that table and
 //!   the log says so at ERROR (data is never deleted on a value nobody meant). No value makes the
@@ -25,7 +25,11 @@
 //!   with their bound: a foreign table is never touched;
 //! * the RAW table additionally only what the rollup has covered (`RollupGuard`): a raw partition
 //!   the rollup has not seen yet is the only copy of that history, so a stalled rollup holds the
-//!   drop back instead of losing data;
+//!   drop back instead of losing data. Two conditions, both needed: the partition ENDS at or before
+//!   the watermark minus the lookback (a partition that still holds a row newer than the watermark,
+//!   or inside the lookback, is never dropped), and it STARTS at or after the rollup's floor (the
+//!   first instant the rollup covered without a gap: a database whose rollup started a day back
+//!   keeps the raw partitions older than that, which the rollup never saw);
 //! * `ALTER TABLE parent DETACH PARTITION p CONCURRENTLY`, then `DROP TABLE p`, on a connection of
 //!   its own with `lock_timeout` and `statement_timeout`; a lock or a timeout is a SKIP, tried again
 //!   next cycle. An interrupted detach leaves the partition pending: the next cycle runs `DETACH ..
@@ -62,7 +66,10 @@ pub(crate) const ENV_RAW_DAYS_LEGACY: [&str; 2] =
     ["VEZHA_TIMESCALE_RETENTION_DAYS", "TIMESCALE_RETENTION_DAYS"];
 pub(crate) const ENV_ROLLUP_DAYS: &str = "METRICS_ROLLUP_RETENTION_DAYS";
 pub(crate) const ENV_DRY_RUN: &str = "METRICS_RETENTION_DRY_RUN";
-pub(crate) const DEFAULT_RAW_DAYS: u32 = 3;
+/// 7 days: what the TimescaleDB schema keeps today (`RAW_RETENTION_DAYS` in `disk_usage.rs`, which
+/// lives on another branch: KEEP THE TWO EQUAL until the Timescale code is gone). A shorter
+/// default would silently shorten the raw history of every database that switches storage.
+pub(crate) const DEFAULT_RAW_DAYS: u32 = 7;
 pub(crate) const DEFAULT_ROLLUP_DAYS: u32 = 90;
 /// 100 years: the largest value (a bound for the arithmetic).
 pub(crate) const MAX_RETENTION_DAYS: u32 = 36_500;
@@ -222,6 +229,12 @@ pub(crate) enum RollupGuard {
     /// a partition is due only if it ends at or before this instant; `None` = the rollup has never
     /// run, so nothing is due
     CoveredUpTo(Option<Timestamp>),
+    /// as `CoveredUpTo`, and a partition must also START at or after `floor` (the rollup's first
+    /// covered instant): older raw history was never rolled up
+    CoveredRange {
+        floor: Timestamp,
+        up_to: Option<Timestamp>,
+    },
 }
 
 /// The partitions to drop now, oldest first, at most `max`: upper bound at or before the cutoff,
@@ -245,6 +258,9 @@ pub(crate) fn due_partitions(
         RollupGuard::NotRequired => true,
         RollupGuard::CoveredUpTo(None) => false,
         RollupGuard::CoveredUpTo(Some(up_to)) => p.bounds.to <= up_to,
+        RollupGuard::CoveredRange { floor, up_to } => {
+            p.bounds.from >= floor && up_to.is_some_and(|up_to| p.bounds.to <= up_to)
+        }
     });
     let total = covered.len();
     let batch = covered.into_iter().take(max).collect();
@@ -299,7 +315,7 @@ pub(crate) async fn apply_bounds(
         })
 }
 
-fn lock_name(spec: &PartitionSpec) -> String {
+pub(crate) fn lock_name(spec: &PartitionSpec) -> String {
     format!("vezha.metrics.retention.{}", spec.parent())
 }
 
@@ -333,12 +349,17 @@ pub(crate) async fn rollup_covered_up_to(
     client: &tokio_postgres::Client,
 ) -> Result<RollupGuard, String> {
     let watermark = crate::metrics_rollup::read_watermark(client).await?;
-    Ok(RollupGuard::CoveredUpTo(watermark.map(|w| {
+    let up_to = watermark.map(|w| {
         datetime::plus_seconds(
             w,
             -crate::metrics_rollup::LOOKBACK_MINUTES * crate::metrics_rollup::BUCKET_SECS,
         )
-    })))
+    });
+    Ok(match crate::metrics_rollup::read_floor(client).await? {
+        Some(floor) => RollupGuard::CoveredRange { floor, up_to },
+        // no floor recorded (a watermark that predates it): only the watermark is known
+        None => RollupGuard::CoveredUpTo(up_to),
+    })
 }
 
 /// Tables named by the scheme of `spec` that are NOT partitions any more (a detach whose drop
@@ -405,6 +426,9 @@ pub(crate) struct DropOutcome {
     pub due: usize,
     /// due but held back because the rollup has not covered them
     pub held_back_by_rollup: usize,
+    /// chosen, then held back at the last look because the table still has a row at or after the
+    /// covered instant
+    pub held_back_by_rows: Vec<String>,
     pub dropped: Vec<String>,
     /// a lock or a timeout: tried again next cycle
     pub skipped: Vec<(String, String)>,
@@ -539,6 +563,34 @@ async fn cycle_locked(
         }
     }
     for p in &batch {
+        // the last look before a drop, on the DATA: a raw table that still holds a row at or after
+        // the covered instant is never dropped, whatever its name or bounds say (a detached
+        // leftover is judged by its name only)
+        if let Some(up_to) = guard_up_to(guard) {
+            match has_rows_at_or_after(client, &p.name, up_to).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    outcome.held_back_by_rows.push(p.name.clone());
+                    warn!(
+                        table = spec.parent(),
+                        partition = %p.name,
+                        "metrics retention holds back a raw partition that still has rows the rollup has not covered"
+                    );
+                    continue;
+                }
+                Err(err) if lock_or_timeout(&err) => {
+                    retention_skips().inc();
+                    outcome
+                        .skipped
+                        .push((p.name.clone(), crate::vacuum_error_text(&err)));
+                    break;
+                }
+                Err(err) => {
+                    fail(outcome, &p.name, &err);
+                    return Ok(());
+                }
+            }
+        }
         let step = if p.detach_pending {
             finalize(client, spec, p).await
         } else if is_attached(client, spec, p).await {
@@ -580,6 +632,34 @@ async fn cycle_locked(
         "metrics retention run"
     );
     Ok(())
+}
+
+/// The instant a raw partition must hold no row at or after, when the guard has one.
+fn guard_up_to(guard: RollupGuard) -> Option<Timestamp> {
+    match guard {
+        RollupGuard::NotRequired | RollupGuard::CoveredUpTo(None) => None,
+        RollupGuard::CoveredUpTo(Some(up_to)) => Some(up_to),
+        RollupGuard::CoveredRange { up_to, .. } => up_to,
+    }
+}
+
+/// Whether the raw table `name` has a row with `recorded_at >= from` (an index probe on a real
+/// partition: the BRIN index of the parent).
+async fn has_rows_at_or_after(
+    client: &tokio_postgres::Client,
+    name: &str,
+    from: Timestamp,
+) -> Result<bool, tokio_postgres::Error> {
+    client
+        .query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE recorded_at >= $1)",
+                quoted(name)
+            ),
+            &[&from],
+        )
+        .await
+        .map(|row| row.get::<_, bool>(0))
 }
 
 fn fail(outcome: &mut DropOutcome, name: &str, err: &tokio_postgres::Error) {
@@ -642,6 +722,48 @@ pub(crate) const CLOSED_AFTER_SECS: i64 = 10 * 60;
 /// Partitions vacuumed per cycle.
 pub(crate) const MAX_VACUUMS_PER_CYCLE: usize = 2;
 
+/// The bound of ONE `VACUUM (ANALYZE)` of a closed partition. The connection's own
+/// `statement_timeout` (30 s, `RunLimits`) is meant for DDL and catalog reads: a closed 6 hour
+/// partition of a busy fleet takes minutes to vacuum and was cancelled every hour, never recorded as
+/// vacuumed. Not an environment setting: a vacuum that needs more than this is not a vacuum of one
+/// partition and should be looked at.
+pub(crate) const VACUUM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// `VACUUM (ANALYZE)` of one table under `timeout` instead of the connection's `statement_timeout`,
+/// which is put back on every path. (A VACUUM cannot run in a multi-statement batch or a
+/// transaction, so the setting is its own round trip.)
+pub(crate) async fn vacuum_with_own_timeout(
+    client: &tokio_postgres::Client,
+    table: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let text = |e: tokio_postgres::Error| crate::vacuum_error_text(&e);
+    let previous: String = client
+        .query_one("SELECT current_setting('statement_timeout')", &[])
+        .await
+        .map_err(text)?
+        .get(0);
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}",
+            timeout.as_millis().max(1)
+        ))
+        .await
+        .map_err(text)?;
+    let vacuum = client
+        .batch_execute(&format!("VACUUM (ANALYZE) {}", quoted(table)))
+        .await;
+    // `previous` is the server's own rendering of a value it accepted ('30s', '0')
+    let restore = client
+        .batch_execute(&format!(
+            "SET statement_timeout = '{}'",
+            previous.replace('\'', "")
+        ))
+        .await;
+    vacuum.map_err(text)?;
+    restore.map_err(text)
+}
+
 fn vacuumed_key(partition: &str) -> String {
     format!("vacuumed:{partition}")
 }
@@ -678,10 +800,7 @@ pub(crate) async fn vacuum_closed(
         .filter(|p| !recorded.contains(&vacuumed_key(&p.name)))
         .take(MAX_VACUUMS_PER_CYCLE)
     {
-        client
-            .batch_execute(&format!("VACUUM (ANALYZE) {}", quoted(&p.name)))
-            .await
-            .map_err(|e| crate::vacuum_error_text(&e))?;
+        vacuum_with_own_timeout(client, &p.name, VACUUM_TIMEOUT).await?;
         client
             .execute(
                 "INSERT INTO metric_maintenance_state (name, watermark, updated_at) \

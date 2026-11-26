@@ -20,9 +20,15 @@
 //!   the loop) never race on the catalog (without it the second caller fails with a duplicate-key
 //!   error from `pg_type`);
 //! * the writer's safety net (`execute_with_partition_retry`): a row with no partition is SQLSTATE
-//!   23514 ("no partition of relation .. found for row"); the writer ensures the partitions around
-//!   the DATABASE's now and retries ONCE; a second failure is counted, logged at ERROR and returned
-//!   (the sample is lost, as it is today on any other write error).
+//!   23514 without a constraint name ("no partition of relation .. found for row"; the language of
+//!   the message is never looked at); the writer ensures the partitions around the DATABASE's now
+//!   and retries ONCE; a second failure is counted, logged at ERROR and returned (the sample is
+//!   lost, as it is today on any other write error);
+//! * a partition-creating DDL takes ACCESS EXCLUSIVE on the parent and queues behind any reader, so
+//!   every ensure batch starts with `SET LOCAL lock_timeout` (`EnsurePolicy`, 2 s) and a lock
+//!   timeout (SQLSTATE 55P03) is RETRYABLE, never permanent: the ensure is tried again with a
+//!   growing pause (`ensure_retrying`, 3 attempts) and every timeout is counted
+//!   (`ensure_lock_timeouts`).
 //!
 //! All time here is `datetime::Timestamp` (UTC); nothing reads the host's time zone.
 
@@ -30,11 +36,12 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use prometheus_client::metrics::counter::Counter;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::datetime::{self, Timestamp};
 
@@ -61,6 +68,74 @@ pub(crate) fn lost_samples() -> &'static Counter<u64, AtomicU64> {
 pub(crate) fn partition_retries() -> &'static Counter<u64, AtomicU64> {
     static RETRIES: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
     RETRIES.get_or_init(Counter::default)
+}
+
+/// Partition DDL that gave up waiting for a lock (a reader of the parent held it): every timeout,
+/// each attempt of a retry loop counted once. Process-wide, like the other counters.
+pub(crate) fn ensure_lock_timeouts() -> &'static Counter<u64, AtomicU64> {
+    static TIMEOUTS: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
+    TIMEOUTS.get_or_init(Counter::default)
+}
+
+/// How long the partition DDL of one batch may wait for a lock (`SET LOCAL lock_timeout`).
+pub(crate) const ENSURE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many times a lock timeout is tried again (the first try included).
+pub(crate) const ENSURE_ATTEMPTS: u32 = 3;
+/// The pause after the first lock timeout; it doubles after each one.
+pub(crate) const ENSURE_BACKOFF: Duration = Duration::from_millis(250);
+
+/// The bounds of the partition DDL: the lock timeout of one batch and the retry loop of
+/// `ensure_retrying`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnsurePolicy {
+    pub lock_timeout: Duration,
+    /// tries, the first included (at least 1)
+    pub attempts: u32,
+    /// the pause after the first lock timeout; doubled after each one
+    pub backoff: Duration,
+}
+
+impl Default for EnsurePolicy {
+    fn default() -> Self {
+        Self {
+            lock_timeout: ENSURE_LOCK_TIMEOUT,
+            attempts: ENSURE_ATTEMPTS,
+            backoff: ENSURE_BACKOFF,
+        }
+    }
+}
+
+/// Why an ensure failed. A lock timeout is its own kind because it is RETRYABLE: the parent is busy
+/// (a reader, another DDL), the partitions are not wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EnsureError {
+    LockTimeout(String),
+    Failed(String),
+}
+
+impl EnsureError {
+    pub(crate) fn is_lock_timeout(&self) -> bool {
+        matches!(self, EnsureError::LockTimeout(_))
+    }
+}
+
+impl std::fmt::Display for EnsureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnsureError::LockTimeout(text) | EnsureError::Failed(text) => f.write_str(text),
+        }
+    }
+}
+
+impl From<EnsureError> for String {
+    fn from(err: EnsureError) -> String {
+        err.to_string()
+    }
+}
+
+/// Whether a database error is a lock timeout (SQLSTATE 55P03, by code: the message is translated).
+fn is_lock_timeout(err: &tokio_postgres::Error) -> bool {
+    err.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
 }
 
 /// One partition's bounds: `from` inclusive, `to` exclusive.
@@ -211,11 +286,22 @@ impl PartitionSpec {
         )
     }
 
-    /// The one batch `ensure_between` sends: the advisory lock, then the DDL of every partition.
-    /// A simple-query batch without BEGIN is ONE implicit transaction, so the lock is held to the
-    /// end of the whole batch and an error rolls every statement back.
+    /// The one batch `ensure_between` sends: `SET LOCAL lock_timeout`, the advisory lock, then the
+    /// DDL of every partition. A simple-query batch without BEGIN is ONE implicit transaction, so
+    /// the lock is held to the end of the whole batch, an error rolls every statement back, and the
+    /// timeout of `SET LOCAL` ends with the batch (the connection's own setting is untouched). The
+    /// timeout comes FIRST: it bounds the wait for the advisory lock as well.
     pub(crate) fn ensure_sql(&self, plan: &[Bounds]) -> String {
-        let mut sql = format!("SELECT pg_advisory_xact_lock(hashtext('{PARTITION_LOCK_NAME}'));");
+        self.ensure_sql_with(plan, ENSURE_LOCK_TIMEOUT)
+    }
+
+    /// `ensure_sql` with the lock timeout as a parameter (whole milliseconds, at least 1: a 0 would
+    /// mean "no timeout" to the server).
+    pub(crate) fn ensure_sql_with(&self, plan: &[Bounds], lock_timeout: Duration) -> String {
+        let ms = lock_timeout.as_millis().max(1);
+        let mut sql = format!(
+            "SET LOCAL lock_timeout = {ms}; SELECT pg_advisory_xact_lock(hashtext('{PARTITION_LOCK_NAME}'));"
+        );
         for b in plan {
             sql.push(' ');
             sql.push_str(&self.create_sql(*b));
@@ -344,13 +430,26 @@ pub(crate) struct EnsureReport {
 }
 
 /// Creates every partition that holds an instant of `[from, to]` and does not exist yet.
-/// Idempotent and safe to call from any number of connections at once (advisory lock).
+/// Idempotent and safe to call from any number of connections at once (advisory lock). The DDL waits
+/// for a lock at most `ENSURE_LOCK_TIMEOUT` (`EnsureError::LockTimeout`, retryable); a range whose
+/// partitions all exist sends no DDL at all, so it takes no lock on the parent.
 pub(crate) async fn ensure_between(
     client: &tokio_postgres::Client,
     spec: &PartitionSpec,
     from: Timestamp,
     to: Timestamp,
-) -> Result<EnsureReport, String> {
+) -> Result<EnsureReport, EnsureError> {
+    ensure_between_with(client, spec, from, to, ENSURE_LOCK_TIMEOUT).await
+}
+
+/// `ensure_between` with the lock timeout as a parameter.
+pub(crate) async fn ensure_between_with(
+    client: &tokio_postgres::Client,
+    spec: &PartitionSpec,
+    from: Timestamp,
+    to: Timestamp,
+    lock_timeout: Duration,
+) -> Result<EnsureReport, EnsureError> {
     let plan = spec.plan(from, to);
     if plan.is_empty() {
         return Ok(EnsureReport {
@@ -365,36 +464,93 @@ pub(crate) async fn ensure_between(
             &[&names],
         )
         .await
-        .map_err(|e| crate::vacuum_error_text(&e))?
+        .map_err(|e| EnsureError::Failed(crate::vacuum_error_text(&e)))?
         .get(0);
-    client
-        .batch_execute(&spec.ensure_sql(&plan))
-        .await
-        .map_err(|e| crate::vacuum_error_text(&e))?;
     let existing = usize::try_from(existing).unwrap_or(0).min(plan.len());
+    if existing < plan.len() {
+        client
+            .batch_execute(&spec.ensure_sql_with(&plan, lock_timeout))
+            .await
+            .map_err(|e| {
+                let text = crate::vacuum_error_text(&e);
+                if is_lock_timeout(&e) {
+                    EnsureError::LockTimeout(text)
+                } else {
+                    EnsureError::Failed(text)
+                }
+            })?;
+    }
     Ok(EnsureReport {
         wanted: plan.len(),
         created: plan.len() - existing,
     })
 }
 
-/// `ensure_between` over `spec.ensure_window(now)` with the database's own `now`.
+/// `ensure_between` that tries again after a lock timeout, with a growing pause, up to
+/// `policy.attempts` times; every timeout is counted (`ensure_lock_timeouts`). Any other error ends
+/// it at once. The last timeout is returned as `EnsureError::LockTimeout`: the CALLER tries again (a
+/// worker on its next cycle); it is never a permanent failure.
+pub(crate) async fn ensure_retrying(
+    client: &tokio_postgres::Client,
+    spec: &PartitionSpec,
+    from: Timestamp,
+    to: Timestamp,
+    policy: &EnsurePolicy,
+) -> Result<EnsureReport, EnsureError> {
+    let attempts = policy.attempts.max(1);
+    let mut pause = policy.backoff;
+    let mut attempt = 1;
+    loop {
+        match ensure_between_with(client, spec, from, to, policy.lock_timeout).await {
+            Err(EnsureError::LockTimeout(cause)) => {
+                let timeouts = ensure_lock_timeouts().inc() + 1;
+                warn!(
+                    timeouts_total = timeouts,
+                    attempt,
+                    attempts,
+                    table = spec.parent(),
+                    "partition DDL waited too long for a lock (a reader of the table?)"
+                );
+                if attempt >= attempts {
+                    return Err(EnsureError::LockTimeout(cause));
+                }
+                tokio::time::sleep(pause).await;
+                pause = pause.saturating_mul(2);
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// `ensure_at` over the database's own `now`.
 pub(crate) async fn ensure_around_now(
     client: &tokio_postgres::Client,
     spec: &PartitionSpec,
-) -> Result<EnsureReport, String> {
-    let now = db_now(client).await?;
-    ensure_at(client, spec, now).await
+) -> Result<EnsureReport, EnsureError> {
+    ensure_around_now_with(client, spec, &EnsurePolicy::default()).await
 }
 
-/// `ensure_around_now` with the clock as a parameter (the tests and the loop, which has read it).
+/// `ensure_around_now` with the policy as a parameter.
+pub(crate) async fn ensure_around_now_with(
+    client: &tokio_postgres::Client,
+    spec: &PartitionSpec,
+    policy: &EnsurePolicy,
+) -> Result<EnsureReport, EnsureError> {
+    let now = db_now(client).await.map_err(EnsureError::Failed)?;
+    let (from, to) = spec.ensure_window(now);
+    ensure_retrying(client, spec, from, to, policy).await
+}
+
+/// `ensure_around_now` with the clock as a parameter (the tests and the loop, which has read it):
+/// the retrying form with the default policy.
 pub(crate) async fn ensure_at(
     client: &tokio_postgres::Client,
     spec: &PartitionSpec,
     now: Timestamp,
-) -> Result<EnsureReport, String> {
+) -> Result<EnsureReport, EnsureError> {
     let (from, to) = spec.ensure_window(now);
-    ensure_between(client, spec, from, to).await
+    ensure_retrying(client, spec, from, to, &EnsurePolicy::default()).await
 }
 
 /// One partition as the catalog has it.
@@ -414,17 +570,27 @@ pub(crate) struct PartitionInfo {
 /// The partitions of `parent` with a range bound, oldest first. A partition with another kind of
 /// bound (a DEFAULT one) is not listed: the workers never touch it.
 ///
-/// The bound is deparsed by the server in the SESSION time zone, so the query runs in a
-/// transaction that sets `TimeZone` and `DateStyle` first and casts the text back in the same
-/// place: the answer does not depend on the connection's settings.
+/// The bound is deparsed by the server in the SESSION time zone and `DateStyle`, so the statement
+/// sets both (`SET LOCAL`) and casts the text back in the same place: the answer does not depend on
+/// the connection's settings. It is ONE simple-query batch WITHOUT `BEGIN` (one implicit
+/// transaction, like `ensure_sql`): the server ends it on every path, an error rolls it back and a
+/// future dropped in the middle leaves no transaction open on the connection (an explicit `BEGIN`
+/// followed by a failed `SET LOCAL`, or by a cancelled caller, left a transaction open on a pooled
+/// connection). The bounds come back as epoch microseconds (integers: nothing to parse in a zone).
 pub(crate) async fn list_partitions(
     client: &tokio_postgres::Client,
     parent: &str,
 ) -> Result<Vec<PartitionInfo>, String> {
-    const SQL: &str = "\
-SELECT name, bound_from, bound_to, pending, bytes, rows FROM ( \
+    if !valid_identifier(parent) {
+        return Err(format!("{parent:?} is not a plain lower-case table name"));
+    }
+    // `parent` is a validated plain identifier: the literal needs no quoting
+    let batch = format!(
+        "SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO, MDY'; \
+SELECT name, from_us::TEXT, to_us::TEXT, pending::TEXT, bytes::TEXT, rows::TEXT FROM ( \
   SELECT c.relname::TEXT AS name, \
-         b[1]::TIMESTAMPTZ AS bound_from, b[2]::TIMESTAMPTZ AS bound_to, \
+         (extract(epoch FROM b[1]::TIMESTAMPTZ) * 1000000)::BIGINT AS from_us, \
+         (extract(epoch FROM b[2]::TIMESTAMPTZ) * 1000000)::BIGINT AS to_us, \
          i.inhdetachpending AS pending, \
          pg_total_relation_size(c.oid)::BIGINT AS bytes, \
          c.reltuples::BIGINT AS rows \
@@ -432,40 +598,55 @@ SELECT name, bound_from, bound_to, pending, bytes, rows FROM ( \
   JOIN pg_class c ON c.oid = i.inhrelid \
   CROSS JOIN LATERAL regexp_match(pg_get_expr(c.relpartbound, c.oid), \
         'FOR VALUES FROM \\(''([^'']+)''\\) TO \\(''([^'']+)''\\)') AS b \
-  WHERE i.inhparent = to_regclass($1) AND b IS NOT NULL \
-) p ORDER BY bound_from";
-    if !valid_identifier(parent) {
-        return Err(format!("{parent:?} is not a plain lower-case table name"));
-    }
-    client
-        .batch_execute("BEGIN; SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO, MDY'")
+  WHERE i.inhparent = to_regclass('{parent}') AND b IS NOT NULL \
+) p ORDER BY from_us"
+    );
+    let messages = client
+        .simple_query(&batch)
         .await
         .map_err(|e| crate::vacuum_error_text(&e))?;
-    let rows = client.query(SQL, &[&parent]).await;
-    // read only: end the transaction whatever the query said
-    let _ = client.batch_execute("ROLLBACK").await;
-    let rows = rows.map_err(|e| crate::vacuum_error_text(&e))?;
-    Ok(rows
-        .iter()
-        .map(|row| PartitionInfo {
-            name: row.get(0),
-            bounds: Bounds {
-                from: row.get(1),
-                to: row.get(2),
-            },
-            detach_pending: row.get(3),
-            bytes: row.get(4),
-            est_rows: row.get(5),
-        })
-        .collect())
+    let mut out = Vec::new();
+    for message in &messages {
+        let tokio_postgres::SimpleQueryMessage::Row(row) = message else {
+            continue;
+        };
+        out.push(partition_from_row(row).ok_or_else(|| {
+            format!("the catalog answered a partition row of an unexpected shape for {parent}")
+        })?);
+    }
+    Ok(out)
 }
 
-/// Whether `err` is "no partition of relation .. found for row" (SQLSTATE 23514).
+fn partition_from_row(row: &tokio_postgres::SimpleQueryRow) -> Option<PartitionInfo> {
+    let micros = |i: usize| -> Option<Timestamp> {
+        let us: i64 = row.get(i)?.parse().ok()?;
+        datetime::from_unix(
+            us.div_euclid(1_000_000),
+            u32::try_from(us.rem_euclid(1_000_000) * 1_000).ok()?,
+        )
+    };
+    Some(PartitionInfo {
+        name: row.get(0)?.to_string(),
+        bounds: Bounds {
+            from: micros(1)?,
+            to: micros(2)?,
+        },
+        detach_pending: row.get(3)? == "true",
+        bytes: row.get(4)?.parse().ok()?,
+        est_rows: row.get(5)?.parse().ok()?,
+    })
+}
+
+/// Whether `err` is "no partition of relation .. found for row": SQLSTATE 23514 (CHECK_VIOLATION)
+/// WITHOUT a constraint name. A real CHECK constraint violation has the same code and names its
+/// constraint; the no-partition error names none. The message text is never looked at: it is
+/// translated when the server runs with another `lc_messages`, and matching it silently turned the
+/// writer's safety net off.
 pub(crate) fn is_no_partition_error(err: &tokio_postgres::Error) -> bool {
     err.code() == Some(&SqlState::CHECK_VIOLATION)
         && err
             .as_db_error()
-            .is_some_and(|db| db.message().contains("no partition of relation"))
+            .is_some_and(|db| db.constraint().is_none())
 }
 
 /// How a write that went through `execute_with_partition_retry` ended.
@@ -480,12 +661,27 @@ pub(crate) struct WriteOutcome {
 /// database's now and runs it ONCE more. Any other error, and a second missing partition (rows
 /// older than the ensured window, or a timestamp far in the future), is returned as it is; the
 /// second one is also counted (`lost_samples`) and logged at ERROR. An ensure that itself fails
-/// returns the ORIGINAL error: the writer's behaviour on a failure is what it is today.
+/// returns the ORIGINAL error: the writer's behaviour on a failure is what it is today. The ensure
+/// waits for a lock at most `ENSURE_LOCK_TIMEOUT` per try and is tried again after a lock timeout
+/// (`EnsurePolicy`, counted in `ensure_lock_timeouts`): a reader of the table delays the write, it
+/// does not stop it for good.
 pub(crate) async fn execute_with_partition_retry(
     client: &tokio_postgres::Client,
     spec: &PartitionSpec,
     sql: &str,
     params: &[&(dyn ToSql + Sync)],
+) -> Result<WriteOutcome, tokio_postgres::Error> {
+    execute_with_partition_retry_policy(client, spec, sql, params, &EnsurePolicy::default()).await
+}
+
+/// `execute_with_partition_retry` with the ensure's policy as a parameter (the tests use short
+/// timeouts).
+pub(crate) async fn execute_with_partition_retry_policy(
+    client: &tokio_postgres::Client,
+    spec: &PartitionSpec,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+    policy: &EnsurePolicy,
 ) -> Result<WriteOutcome, tokio_postgres::Error> {
     let first = match client.execute(sql, params).await {
         Ok(rows) => {
@@ -499,7 +695,7 @@ pub(crate) async fn execute_with_partition_retry(
     if !is_no_partition_error(&first) {
         return Err(first);
     }
-    if let Err(cause) = ensure_around_now(client, spec).await {
+    if let Err(cause) = ensure_around_now_with(client, spec, policy).await {
         error!(%cause, table = spec.parent(), "a sample found no partition and the partitions could not be created");
         lost_samples().inc();
         return Err(first);

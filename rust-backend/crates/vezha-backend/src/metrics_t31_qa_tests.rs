@@ -1,13 +1,13 @@
 //! VEZHA-31, first slices: independent QA tests (run8-t31-qa). The fuzz of the rollup against a direct
-//! SQL aggregate, and tests that PIN the defects the review found (each `pinned_defect_*` asserts
-//! today's behaviour: flip it with the fix).
+//! SQL aggregate, and the tests that pinned the defects the review found (F1 to F4: each one was a
+//! `pinned_defect_*` asserting the broken behaviour and was flipped to a normal test by the fix batch).
 //!
 //! * `the_rollup_equals_a_direct_sql_aggregate_...`: a fixed-seed fuzz across the US / EU clock-change
 //!   days, month ends, year end, the leap day of 2028 and 2100, under eight session time zones
 //!   (half hour and 45 minute offsets, a 30 minute DST), with duplicate timestamps, exact minute
 //!   edges, negative values and NaN / +-Infinity; the oracle is the database's own `date_trunc` +
 //!   `avg/min/max/count` over the raw table, compared with `EXCEPT` both ways.
-//! * pinned defects: a rollup after a downtime longer than the ensure window has no rollup partition
+//! * flipped (fixed) defects: a rollup after a downtime longer than the ensure window has no rollup partition
 //!   (`no partition of relation` forever), one oversized `labels_json` (reachable: 4096 bytes per
 //!   label value, 32 labels) blocks the rollup through the btree primary key, a finite but huge value
 //!   overflows `avg()`, the ensure that creates a partition waits behind a reader of the parent.
@@ -25,11 +25,11 @@ use super::metrics_rollup::{
     rollup_step,
 };
 
-fn micros_of(t: Timestamp) -> i64 {
+pub(super) fn micros_of(t: Timestamp) -> i64 {
     datetime::unix_secs(t) * 1_000_000 + i64::from(datetime::subsec_nanos(t) / 1000)
 }
 
-fn settings() -> Settings {
+pub(super) fn settings() -> Settings {
     Settings {
         raw: Retention::Days(3),
         rollup: Retention::Days(90),
@@ -37,29 +37,29 @@ fn settings() -> Settings {
     }
 }
 
-fn limits() -> RunLimits {
+pub(super) fn limits() -> RunLimits {
     RunLimits {
         max_partitions: 8,
         statement_timeout: Duration::from_secs(30),
     }
 }
 
-fn no_pause() -> CycleLimits {
+pub(super) fn no_pause() -> CycleLimits {
     CycleLimits {
         max_windows: 24,
         pause: Duration::ZERO,
     }
 }
 
-struct Row {
-    server: String,
-    key: String,
-    labels: String,
-    value: f64,
-    at: i64,
+pub(super) struct Row {
+    pub(super) server: String,
+    pub(super) key: String,
+    pub(super) labels: String,
+    pub(super) value: f64,
+    pub(super) at: i64,
 }
 
-async fn insert_rows(client: &tokio_postgres::Client, rows: &[Row]) {
+pub(super) async fn insert_rows(client: &tokio_postgres::Client, rows: &[Row]) {
     let servers: Vec<&str> = rows.iter().map(|r| r.server.as_str()).collect();
     let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
     let values: Vec<f64> = rows.iter().map(|r| r.value).collect();
@@ -75,7 +75,7 @@ async fn insert_rows(client: &tokio_postgres::Client, rows: &[Row]) {
         .expect("insert the rows");
 }
 
-fn row(server: &str, key: &str, value: f64, at: Timestamp) -> Row {
+pub(super) fn row(server: &str, key: &str, value: f64, at: Timestamp) -> Row {
     Row {
         server: server.to_string(),
         key: key.to_string(),
@@ -86,7 +86,7 @@ fn row(server: &str, key: &str, value: f64, at: Timestamp) -> Row {
 }
 
 /// Rows in the oracle and not in the rollup, plus rows in the rollup and not in the oracle.
-const DIFF_SQL: &str = "SELECT count(*)::BIGINT FROM ( \
+pub(super) const DIFF_SQL: &str = "SELECT count(*)::BIGINT FROM ( \
   (SELECT date_trunc('minute', recorded_at) AS b, server_id, metric_key, labels_json, \
           avg(metric_value) AS a, min(metric_value) AS mn, max(metric_value) AS mx, count(*) AS n \
      FROM metric_samples GROUP BY 1, 2, 3, 4 \
@@ -269,7 +269,7 @@ async fn the_rollup_equals_a_direct_sql_aggregate_across_clock_changes_month_end
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn pinned_defect_a_rollup_after_a_downtime_longer_than_the_ensure_window_has_no_partition_and_never_recovers()
+async fn a_rollup_after_a_downtime_longer_than_the_ensure_window_creates_its_partitions_and_recovers()
  {
     let (db, client) = fresh().await;
     let worker = connect_to(&db).await;
@@ -300,45 +300,29 @@ async fn pinned_defect_a_rollup_after_a_downtime_longer_than_the_ensure_window_h
         .await
         .unwrap();
     let mut ctx = Context::default();
-    let mut stuck_at = None;
-    for _ in 0..2 {
+    // VEZHA-31 F1 (flipped): the rollup partitions the windows need are ensured before each upsert,
+    // so the catch-up over three days of downtime (72 windows, 24 per cycle) never fails
+    let mut cycles = 0;
+    loop {
         let report =
             maintenance_cycle(&worker, &mut ctx, &settings(), &limits(), Steps::ALL, now).await;
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| e.starts_with("rollup:") && e.contains("no partition of relation")),
-            "today the rollup fails for lack of a rollup partition: {:?}",
-            report.errors
-        );
-        // the empty windows before the data advance the watermark; the window with the data never does
-        let wm = read_watermark(&client).await.unwrap().expect("a watermark");
-        assert!(
-            wm < old,
-            "the watermark stops before the rows of the old day: {wm:?}"
-        );
-        assert!(stuck_at.is_none_or(|s| s == wm), "the watermark is stuck");
-        stuck_at = Some(wm);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        cycles += 1;
+        if !report
+            .rollup
+            .as_ref()
+            .expect("a rollup")
+            .as_ref()
+            .unwrap()
+            .capped
+        {
+            break;
+        }
+        assert!(cycles < 10, "the catch-up must end");
     }
-    let rolled: i64 = client
-        .query_one("SELECT count(*) FROM metric_samples_1m", &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(rolled, 0);
-    // the cause: with the rollup partitions of the gap in place the same cycle succeeds
-    ensure_between(
-        &client,
-        &PartitionSpec::rollup(),
-        datetime::plus_seconds(now, -4 * 86_400),
-        now,
-    )
-    .await
-    .unwrap();
-    let report =
-        maintenance_cycle(&worker, &mut ctx, &settings(), &limits(), Steps::ALL, now).await;
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(cycles >= 3, "72 windows at 24 a cycle: {cycles}");
+    let wm = read_watermark(&client).await.unwrap().expect("a watermark");
+    assert!(wm > old, "the watermark moved past the old day: {wm:?}");
     let rolled: (i64, f64) = {
         let r = client
             .query_one(
@@ -354,7 +338,7 @@ async fn pinned_defect_a_rollup_after_a_downtime_longer_than_the_ensure_window_h
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn pinned_defect_one_oversized_label_set_blocks_the_whole_rollup_through_the_btree_key() {
+async fn one_oversized_label_set_no_longer_blocks_the_rollup_because_the_key_is_a_digest() {
     let (db, client) = fresh().await;
     let worker = connect_to(&db).await;
     let now = db_now(&worker).await.unwrap();
@@ -377,27 +361,33 @@ async fn pinned_defect_one_oversized_label_set_blocks_the_whole_rollup_through_t
         .await
         .expect("the raw table has no btree on labels_json: the row is accepted");
     insert_rows(&client, &[row("honest", "cpu", 5.0, minute)]).await;
-    let err = rollup_cycle(&worker, now, &no_pause())
+    // VEZHA-31 F2 (flipped): the cycle succeeds, both series are in the rollup, the watermark moved
+    let outcome = rollup_cycle(&worker, now, &no_pause())
         .await
-        .expect_err("today the cycle fails");
-    assert!(
-        err.contains("54000") || err.contains("index row size"),
-        "{err}"
-    );
-    // the honest series of every server is held back with it: nothing rolled, the watermark stops
-    // before the poisoned minute and a second cycle fails the same way
-    let rolled: i64 = client
-        .query_one("SELECT count(*) FROM metric_samples_1m", &[])
+        .expect("the oversized label set is rolled up like any other");
+    assert!(outcome.watermark.is_some_and(|w| w >= minute));
+    let rows = client
+        .query(
+            "SELECT server_id, length(labels_json), sample_count, \
+                    labels_key = encode(sha256(convert_to(labels_json, 'UTF8')), 'hex') \
+             FROM metric_samples_1m ORDER BY server_id",
+            &[],
+        )
         .await
-        .unwrap()
-        .get(0);
-    assert_eq!(rolled, 0);
-    stays_stuck_before(&worker, &client, now, minute).await;
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<_, String>(0), "evil");
+    assert_eq!(rows[0].get::<_, i32>(1), 6400, "the raw text is kept whole");
+    assert_eq!(rows[1].get::<_, String>(0), "honest");
+    for r in &rows {
+        assert_eq!(r.get::<_, i64>(2), 1);
+        assert!(r.get::<_, bool>(3), "the key is the SHA-256 of the text");
+    }
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn pinned_defect_two_huge_finite_values_overflow_the_average_and_block_the_rollup() {
+async fn two_huge_finite_values_no_longer_overflow_the_average_and_the_window_is_rolled_up() {
     let (db, client) = fresh().await;
     let worker = connect_to(&db).await;
     let now = db_now(&worker).await.unwrap();
@@ -418,37 +408,35 @@ async fn pinned_defect_two_huge_finite_values_overflow_the_average_and_block_the
         ],
     )
     .await;
-    let err = rollup_cycle(&worker, now, &no_pause())
+    // VEZHA-31 F3 (flipped): the window is rolled up and the average is the average
+    let outcome = rollup_cycle(&worker, now, &no_pause())
         .await
-        .expect_err("today the cycle fails");
-    assert!(err.contains("22003") || err.contains("overflow"), "{err}");
-    stays_stuck_before(&worker, &client, now, minute).await;
-}
-
-/// The cycles that follow fail the same way: the watermark creeps up to the start of the window that
-/// holds the poisoned minute and then never moves again.
-async fn stays_stuck_before(
-    worker: &tokio_postgres::Client,
-    client: &tokio_postgres::Client,
-    now: Timestamp,
-    poisoned: Timestamp,
-) {
-    for _ in 0..3 {
-        rollup_cycle(worker, now, &no_pause())
-            .await
-            .expect_err("and it fails again");
-    }
-    let wm = read_watermark(client).await.unwrap();
-    assert!(wm.is_none_or(|w| w < poisoned), "{wm:?}");
-    rollup_cycle(worker, now, &no_pause())
+        .expect("a pair of huge values is rolled up");
+    assert!(outcome.watermark.is_some_and(|w| w >= minute));
+    let rows = client
+        .query(
+            "SELECT metric_key, avg_val, min_val, max_val, sample_count \
+             FROM metric_samples_1m ORDER BY metric_key",
+            &[],
+        )
         .await
-        .expect_err("and again");
-    assert_eq!(read_watermark(client).await.unwrap(), wm, "stuck");
+        .unwrap();
+    let got: Vec<(String, f64, f64, f64, i64)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("k".to_string(), 1.0e308, 1.0e308, 1.0e308, 2),
+            ("ok".to_string(), 1.0, 1.0, 1.0, 1),
+        ]
+    );
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn ensure_over_existing_partitions_never_waits_for_a_reader_and_a_create_does_wait_without_a_lock_timeout()
+async fn ensure_over_existing_partitions_never_waits_for_a_reader_and_a_create_gives_up_at_its_lock_timeout()
  {
     let (db, client) = fresh().await;
     let other = connect_to(&db).await;
@@ -471,17 +459,17 @@ async fn ensure_over_existing_partitions_never_waits_for_a_reader_and_a_create_d
     .expect("ensure over existing partitions does not take a lock on the parent")
     .unwrap();
     assert_eq!(quick.created, 0);
-    // one partition more: CREATE TABLE .. PARTITION OF takes ACCESS EXCLUSIVE on the parent
+    // one partition more: CREATE TABLE .. PARTITION OF takes ACCESS EXCLUSIVE on the parent.
+    // VEZHA-31 F4 (flipped): it gives up at its own lock_timeout (2 s) as a LOCK TIMEOUT
     let later = datetime::plus_seconds(to, 6 * 3_600);
     let slow = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(20),
         ensure_between(&client, &spec, from, later),
     )
-    .await;
-    assert!(
-        slow.is_err(),
-        "today a creating ensure waits behind the reader (no lock_timeout of its own)"
-    );
+    .await
+    .expect("a creating ensure no longer waits for the reader without a bound");
+    let err = slow.expect_err("the reader holds the parent");
+    assert!(err.is_lock_timeout(), "{err:?}");
     other.batch_execute("ROLLBACK").await.unwrap();
 }
 

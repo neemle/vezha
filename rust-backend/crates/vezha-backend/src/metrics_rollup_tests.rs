@@ -168,7 +168,7 @@ fn the_statement_recomputes_and_never_increments_and_moves_the_watermark_only_fo
         "an increment counts a window twice"
     );
     assert!(!sql.contains("+ EXCLUDED") && !sql.contains("EXCLUDED.sample_count +"));
-    assert!(sql.contains("ON CONFLICT (server_id, bucket, metric_key, labels_json) DO UPDATE"));
+    assert!(sql.contains("ON CONFLICT (server_id, bucket, metric_key, labels_key) DO UPDATE"));
     assert!(
         sql.contains("IS DISTINCT FROM"),
         "an unchanged bucket is not rewritten"

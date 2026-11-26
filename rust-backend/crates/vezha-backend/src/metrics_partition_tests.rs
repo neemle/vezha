@@ -257,8 +257,12 @@ fn the_advisory_lock_comes_first_in_one_batch_with_every_statement() {
     let raw = PartitionSpec::raw();
     // one implicit transaction: the lock, then the DDL of every partition
     let batch = raw.ensure_sql(&raw.plan(utc(2026, 11, 25, 0, 0, 0), utc(2026, 11, 25, 23, 0, 0)));
+    // the lock timeout first (it bounds the wait for the advisory lock too), then the lock
     assert!(
-        batch.starts_with("SELECT pg_advisory_xact_lock(hashtext('vezha.metrics.partitions'));"),
+        batch.starts_with(
+            "SET LOCAL lock_timeout = 2000; \
+             SELECT pg_advisory_xact_lock(hashtext('vezha.metrics.partitions'));"
+        ),
         "{batch}"
     );
     assert_eq!(batch.matches("CREATE TABLE ").count(), 4);
@@ -325,7 +329,11 @@ fn the_new_schema_is_a_separate_constant_with_the_same_columns_and_no_timescale(
     assert!(sql.contains("PARTITION BY RANGE (recorded_at)"));
     assert!(sql.contains("PARTITION BY RANGE (bucket)"));
     assert!(sql.contains("USING BRIN (recorded_at)"));
-    assert!(sql.contains("PRIMARY KEY (server_id, bucket, metric_key, labels_json)"));
+    // the btree key is a fixed-size digest, never the raw labels text (VEZHA-31 F2)
+    assert!(sql.contains("PRIMARY KEY (server_id, bucket, metric_key, labels_key)"));
+    assert!(!sql.contains("PRIMARY KEY (server_id, bucket, metric_key, labels_json)"));
+    assert!(sql.contains("labels_key TEXT GENERATED ALWAYS AS ("));
+    assert!(sql.contains("sha256("));
     // every statement is idempotent
     for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         assert!(statement.contains("IF NOT EXISTS"), "{statement}");
@@ -399,7 +407,7 @@ async fn the_partitioned_schema_applies_twice_and_has_the_expected_shape() {
         .get(0);
     assert_eq!(
         pk,
-        "PRIMARY KEY (server_id, bucket, metric_key, labels_json)"
+        "PRIMARY KEY (server_id, bucket, metric_key, labels_key)"
     );
     // no partition yet, and no default one
     assert!(

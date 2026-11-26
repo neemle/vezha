@@ -43,7 +43,9 @@ use crate::metrics_retention::{
     Cycle, DropOutcome, RollupGuard, RunLimits, Settings, retention_cycle, rollup_covered_up_to,
     settings_from_lookup, vacuum_closed,
 };
-use crate::metrics_rollup::{CycleLimits, CycleOutcome, rollup_cycle, try_become_leader};
+use crate::metrics_rollup::{
+    CycleLimits, CycleOutcome, RollupState, cycle_logged, try_become_leader,
+};
 
 pub(crate) const ENV_MODE: &str = "METRICS_MAINTENANCE";
 const ENSURE_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -104,6 +106,18 @@ pub(crate) struct Context {
     pub first_retention_done: bool,
     /// the idle verdict was logged
     pub idle_logged: bool,
+    /// the rollup's memory between cycles: the window that keeps failing, and the skip policy
+    pub rollup: RollupState,
+}
+
+impl Context {
+    /// A context with the rollup's skip policy (`METRICS_ROLLUP_SKIP_AFTER_FAILURES`).
+    pub(crate) fn with_skip_after(skip_after: Option<u32>) -> Self {
+        Self {
+            rollup: RollupState::with_skip_after(skip_after),
+            ..Self::default()
+        }
+    }
 }
 
 /// What one cycle did.
@@ -169,7 +183,8 @@ pub(crate) async fn maintenance_cycle(
             }
         }
         if ctx.leader {
-            let result = rollup_cycle(client, now, &CycleLimits::default()).await;
+            // counted and logged once per cycle by `cycle_logged`; a stuck window is isolated there
+            let result = cycle_logged(client, now, &CycleLimits::default(), &mut ctx.rollup).await;
             if let Err(cause) = &result {
                 report.errors.push(format!("rollup: {cause}"));
             }
@@ -271,9 +286,14 @@ where
 /// The worker: one connection of its own (kept, because it holds the rollup lock), a cycle every
 /// 15 seconds, the other steps on their own schedules. Never returns; a lost connection drops the
 /// lock and is made again after a delay.
-pub(crate) async fn run_loop(conn_str: String, settings: Settings, limits: RunLimits) {
+pub(crate) async fn run_loop(
+    conn_str: String,
+    settings: Settings,
+    limits: RunLimits,
+    skip_after: Option<u32>,
+) {
     tokio::time::sleep(FIRST_RUN_DELAY).await;
-    let mut ctx = Context::default();
+    let mut ctx = Context::with_skip_after(skip_after);
     let mut client: Option<tokio_postgres::Client> = None;
     let mut next_ensure = Instant::now();
     let mut next_retention = Instant::now();
@@ -315,7 +335,10 @@ pub(crate) async fn run_loop(conn_str: String, settings: Settings, limits: RunLi
                             });
                 }
                 for cause in &report.errors {
-                    warn!(%cause, "metrics maintenance step failed");
+                    // the rollup's failure was counted and logged (once) by `cycle_logged`
+                    if !cause.starts_with("rollup:") {
+                        warn!(%cause, "metrics maintenance step failed");
+                    }
                 }
                 Ok(report)
             }
@@ -368,9 +391,20 @@ pub(crate) fn spawn_from_lookup(
         dry_run = settings.dry_run,
         "metrics maintenance worker started"
     );
+    let skip_after = crate::metrics_rollup::skip_after_from_value(
+        lookup(crate::metrics_rollup::ENV_SKIP_AFTER).as_deref(),
+    )
+    .unwrap_or_else(|problem| {
+        error!(%problem, "metrics rollup setting is invalid (a failing window is retried, never skipped)");
+        None
+    });
+    info!(
+        rollup_skip_after_failures = ?skip_after,
+        "metrics rollup failure policy (None = retry a failing window for ever)"
+    );
     let limits = RunLimits::default();
     Some(tokio::spawn(supervise(
-        move || run_loop(conn_str.clone(), settings, limits),
+        move || run_loop(conn_str.clone(), settings, limits, skip_after),
         RESTART_DELAY,
     )))
 }
