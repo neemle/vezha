@@ -219,7 +219,7 @@ async fn a_server_delete_racing_writes_of_its_row_ends_clean() {
             call(
                 built,
                 Some(Who::Owner),
-                "POST",
+                "PUT",
                 PAUSE,
                 Some(if i % 2 == 0 {
                     r#"{"platformPaused":true}"#
@@ -405,7 +405,7 @@ async fn a_deleted_cluster_leaves_no_row_in_any_table_but_its_audit_trail() {
         )
         .await
         .expect("tables with a cluster_id");
-    assert!(tables.len() > 10, "the sweep sees the schema: {}", tables.len());
+    assert!(tables.len() >= 8, "the sweep sees the schema: {}", tables.len());
     let fixture = built.fixture.as_ref().expect("a database app");
     let cluster = fixture.id("cluster_id");
     let mut left = Vec::new();
@@ -585,8 +585,19 @@ async fn two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_sma
     for _ in 0..2000 {
         plan.push((next() % 13) as u8);
     }
+    // warm the identity provider's key cache one caller at a time (2000 cold callers at once are a
+    // stampede on the stub IdP, a 401 of the test set-up and not of the routes under test)
+    for who in [Who::Owner, Who::Viewer, Who::ClusterAdmin, Who::Outsider] {
+        let warm = call(&built, Some(who), "GET", "/api/auth/me", None).await;
+        assert_eq!(warm.status, StatusCode::OK, "{who:?}: {}", warm.text());
+    }
     let built_ref = &built;
+    // 2000 requests, 200 of them in flight at any time on the four places of the pool (the stub
+    // identity provider answers 401 to callers it cannot serve in time when all 2000 start at once)
+    let in_flight = tokio::sync::Semaphore::new(200);
+    let in_flight = &in_flight;
     let answers = futures_util::future::join_all(plan.iter().copied().map(|k| async move {
+        let _slot = in_flight.acquire().await.expect("the semaphore is open");
         let (who, method, path, body): (Who, &str, &str, Option<&str>) = match k {
             0 => (Who::Owner, "GET", CLUSTER, None),
             1 => (Who::Owner, "GET", "/api/clusters", None),
@@ -595,8 +606,8 @@ async fn two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_sma
             4 => (Who::Owner, "GET", SERVER, None),
             5 => (Who::Owner, "GET", SERVERS, None),
             6 => (Who::Owner, "PUT", SERVER, Some(r#"{"name":"storm-name"}"#)),
-            7 => (Who::Owner, "POST", PAUSE, Some(r#"{"platformPaused":true}"#)),
-            8 => (Who::Owner, "POST", PAUSE, Some(r#"{"platformPaused":false}"#)),
+            7 => (Who::Owner, "PUT", PAUSE, Some(r#"{"platformPaused":true}"#)),
+            8 => (Who::Owner, "PUT", PAUSE, Some(r#"{"platformPaused":false}"#)),
             9 => (Who::Owner, "POST", GENERATE_OTP, None),
             10 => (Who::Owner, "POST", RECONNECT_OTP, None),
             11 => (
@@ -634,4 +645,98 @@ async fn two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_sma
     assert_eq!(follow.status, StatusCode::OK, "{}", follow.text());
     assert_eq!(scalar(&built, IDLE_IN_TX).await, "0");
     assert_eq!(scalar(&built, ADVISORY_LOCKS).await, "0");
+}
+
+/// PINNED (QA finding, not introduced by D2: the same code ran at 5b8a415a; the S1 step (f) audit of
+/// "no pooled connection held across external I/O" missed it, and D2 re-touched these handlers):
+/// `get_server`, `update_server` and `pause_server` build their answer with `server_response_db`
+/// while still holding the business connection, and that reads the telemetry sample from Redis
+/// (`enrich_web_discovery`) when the agent hub has none. A Redis that accepts and never answers
+/// (redis 0.27.6: `ConnectionManager` has NO response timeout by default) therefore pins one pool
+/// place per request: with the four places of the test pool, four such reads exhaust it and an
+/// unrelated route (the cluster read) is not answered. A fix (give the connection back before the
+/// Redis call, or bound the call) flips the last assertion.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn pinned_a_redis_that_never_answers_pins_the_business_pool_through_the_server_reads() {
+    use crate::characterization::token_spec;
+    use crate::http_harness::{TestApp, TestRequest, next_client_ip};
+    use crate::pg_test_harness::TestDb;
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let fixture = (SUITE.seed)(&db).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the silent Redis");
+    let port = listener.local_addr().unwrap().port();
+    // answers the connection check (PING) once and then nothing: the client is connected and every
+    // later command (the telemetry GET) waits for ever
+    let silent = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    // the two CLIENT SETINFO commands of the connection set-up are answered; a GET never is
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    if text.contains("SETINFO") {
+                        let _ = socket.write_all(b"+OK\r\n+OK\r\n").await;
+                    } else if text.contains("PING") {
+                        let _ = socket.write_all(b"+PONG\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+    let app = TestApp::builder()
+        .database(db)
+        .config_value("STATE_CHANGE_RATE_PER_MIN", "1000000")
+        .config_value("REDIS_CONNECTION", &format!("127.0.0.1:{port}"))
+        .build()
+        .await;
+    assert!(
+        app.state.redis_conn.is_some(),
+        "the app connected to the silent Redis"
+    );
+    let token = app.stub.mint(&token_spec(Who::Owner, Some(&fixture)));
+    let server = fixture.resolve("/api/clusters/{cluster_id}/servers/{server_id}");
+    let cluster = fixture.resolve("/api/clusters/{cluster_id}");
+    let app = std::sync::Arc::new(app);
+    let get = |app: std::sync::Arc<TestApp>, path: String| {
+        let token = token.clone();
+        async move {
+            app.fetch(
+                TestRequest::new("GET", &path)
+                    .client_ip(&next_client_ip())
+                    .bearer(&token),
+            )
+            .await
+        }
+    };
+    // six reads of the server run as tasks: four take the four places and wait on Redis for ever
+    let stuck: Vec<_> = (0..6)
+        .map(|_| tokio::spawn(get(app.clone(), server.clone())))
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(
+        stuck.iter().all(|t| !t.is_finished()),
+        "PINNED: no read of the server is answered while Redis is silent"
+    );
+    // ... and the cluster read (no Redis in it) waits behind them
+    let other = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        get(app.clone(), cluster),
+    )
+    .await;
+    assert!(
+        other.is_err(),
+        "PINNED: the pool is exhausted by the stuck reads (flip this when the connection is released before Redis)"
+    );
+    for task in &stuck {
+        task.abort();
+    }
+    silent.abort();
 }

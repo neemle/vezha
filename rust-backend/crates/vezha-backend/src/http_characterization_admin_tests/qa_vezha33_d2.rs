@@ -15,7 +15,7 @@ use crate::http_harness::{TestApp, next_client_ip};
 use crate::oidc_stub::TokenSpec;
 use crate::socket_harness::{SocketServer, within};
 
-async fn handshake(addr: std::net::SocketAddr, path: &str) -> String {
+async fn handshake(addr: std::net::SocketAddr, path: &str, token: &str) -> String {
     let mut stream = within(
         "the connect",
         Duration::from_secs(10),
@@ -26,7 +26,7 @@ async fn handshake(addr: std::net::SocketAddr, path: &str) -> String {
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         X-Forwarded-For: {}\r\n\r\n",
+         Authorization: Bearer {token}\r\nX-Forwarded-For: {}\r\n\r\n",
         next_client_ip()
     );
     stream
@@ -74,8 +74,8 @@ async fn without_a_business_database_every_route_of_the_remote_gate_answers_the_
         "vnc",
         "docker/containers/abc123/exec",
     ] {
-        let path = format!("/api/clusters/{cluster}/servers/{server}/{route}?token={token}");
-        let answer = handshake(socket.addr(), &path).await;
+        let path = format!("/api/clusters/{cluster}/servers/{server}/{route}");
+        let answer = handshake(socket.addr(), &path, &token).await;
         assert!(
             answer.starts_with("HTTP/1.1 503"),
             "{route}: the gate fails closed, not open (101) and not 404: {answer}"
