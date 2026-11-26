@@ -189,7 +189,10 @@ async fn a_rule_create_in_a_group_and_a_cluster_delete_end_in_no_deadlock() {
 /// The same cycle through the real routes, twenty rounds: a rule create in a group of a cluster of its
 /// own (its INSERT parked 60 ms in a planted trigger) joined with the cluster's delete route sent 0 to
 /// 57 ms later. Whichever wins, the delete answers 204 (never a failure of a deadlock), and the create
-/// answers 201 or, when the cluster was already gone, the one 404 `0x00050001` of an unknown cluster.
+/// answers 201 or, when the cluster was already gone (it may vanish at any of the route's reads), one of
+/// the three answers of a create against a missing cluster: the 404 `0x00050001` of an unknown cluster
+/// (cluster read or lock), the 403 `0x00050002` (role read: no rank in a gone cluster) or the 400
+/// `0x00050023` (group read: the group went with the cluster). The database must count no deadlock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn twenty_forced_rounds_of_a_rule_create_against_its_clusters_delete_never_deadlock() {
@@ -229,6 +232,31 @@ async fn twenty_forced_rounds_of_a_rule_create_against_its_clusters_delete_never
                 assert_eq!(
                     code_of(&rule).as_deref(),
                     Some("0x00050001"),
+                    "{}",
+                    rule.text()
+                );
+            }
+            // The cluster delete committed between the route's cluster check and its group check
+            // (the group went with the cluster): the one 400 "groupId must be a group of this
+            // cluster". A slow runner reaches this order; it is a lost race, not a deadlock.
+            StatusCode::BAD_REQUEST => {
+                gone += 1;
+                assert_eq!(
+                    code_of(&rule).as_deref(),
+                    Some("0x00050023"),
+                    "{}",
+                    rule.text()
+                );
+            }
+            // The cluster delete committed between the route's cluster read and its role read: a
+            // cluster that is gone gives the caller no rank, so the create gate answers the one 403
+            // "cluster access denied" of a caller with no access. The same lost race, one query
+            // earlier than the 400 above (CI run 45841138390 reached the 400; this is its sibling).
+            StatusCode::FORBIDDEN => {
+                gone += 1;
+                assert_eq!(
+                    code_of(&rule).as_deref(),
+                    Some("0x00050002"),
                     "{}",
                     rule.text()
                 );
@@ -573,7 +601,9 @@ fn the_cluster_row_is_locked_before_the_group_row_in_both_rule_writes() {
 /// (needing the cluster row) formed a cycle that the database broke after a second; with the cluster
 /// locked first the cluster delete waits for the group delete's commit. Whichever wins: the cluster
 /// delete answers 204, the group delete 204 or, when the cluster (and with it the group) was already
-/// gone, the one 404 `0x0005001D`; the database counts no deadlock; nothing is left.
+/// gone: the 404 `0x0005001D` (group read) or, when it vanished between the group read and the access
+/// check (a gone cluster gives the caller no rank), the 403 `0x0005001E`; the database counts no
+/// deadlock; nothing is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn twenty_forced_rounds_of_a_group_delete_against_its_clusters_delete_never_deadlock() {
@@ -623,6 +653,18 @@ async fn twenty_forced_rounds_of_a_group_delete_against_its_clusters_delete_neve
                 assert_eq!(
                     code_of(&group_answer).as_deref(),
                     Some("0x0005001D"),
+                    "{}",
+                    group_answer.text()
+                );
+            }
+            // The cluster delete committed first, so the caller is no longer a member of the
+            // (gone) cluster when the group delete checks access: the one 403 of an unauthorised
+            // caller. A slow runner reaches this order; it is a lost race, not a deadlock.
+            StatusCode::FORBIDDEN => {
+                group_gone += 1;
+                assert_eq!(
+                    code_of(&group_answer).as_deref(),
+                    Some("0x0005001E"),
                     "{}",
                     group_answer.text()
                 );
