@@ -20641,7 +20641,7 @@ Images (pulled for this run, removed afterwards by exact name): `ghcr.io/gitleak
 
 `--no-verification` on purpose: a candidate secret is never sent to a provider. trufflehog 3.95.2 has no `--redact` option: its JSON went straight into a summariser that prints `file:line detector` and drops the rest; the gitleaks report was made with `--redact` and summarised the same way (the raw reports stayed inside the containers, which were removed). Both tools report at the commit that INTRODUCES a line: a file that was moved (`docs/traefik/stack.env` to `stack/stack.env`) is not reported again.
 
-**Export tree (8 hits, 0 true secrets).** gitleaks `generic-api-key`: `agent/src/metrics/mod.rs:373-376` (metric key names `web.*_per_min`: false positive), `agent/src/vnc/rdp.rs:1249` and `agent/tests/fixtures/rdp_inband/login_full.json:1` (the fake RDP password of a unit-test fixture). trufflehog `URI`: `agent/src/enrol.rs:463,548` (`user:pass@enrol.example` in a unit test that proves the URL is refused). Severity none; fix: none needed (optional: a `.gitleaksignore` with these fingerprints in the public repository, so that the public CI scan stays green).
+**Export tree (8 hits, 0 true secrets).** gitleaks `generic-api-key`: `agent/src/metrics/mod.rs:373-376` (metric key names `web.*_per_min`: false positive), `agent/src/vnc/rdp.rs:1249` and `agent/tests/fixtures/rdp_inband/login_full.json:1` (the fake RDP password of a unit-test fixture). trufflehog `URI`: `agent/src/enrol.rs:463,548` (a `user:pass` userinfo on the placeholder host enrol.example in a unit test that proves the URL is refused). Severity none; fix: none needed (optional: a `.gitleaksignore` with these fingerprints in the public repository, so that the public CI scan stays green).
 
 **Full history (31 + 36 hits), classification.** Counting by hit:
 
@@ -20678,7 +20678,7 @@ trufflehog, history (36): .github/workflows/ci.yml:448 Github | agent/src/enrol.
 |---|---|---|---|
 | `stack/stack.env` (HEAD) | `VEZHA_POSTGRES_PASSWORD` (18), `VEZHA_JWT_SECRET` (49), `VEZHA_KEYCLOAK_SERVICE_CLIENT_SECRET` (32), `VEZHA_SMTP_PASS` (10), `VEZHA_TELEGRAM_BOT_TOKEN` (46), `VEZHA_S3_ACCESS_KEY`/`VEZHA_S3_SECRET_KEY` (10), `VEZHA_KEYCLOAK_DB_PASSWORD` (8) | 7 | **1** each |
 | `docs/traefik/stack.env` (earlier) | the same plus `VEZHA_KEYCLOAK_ADMIN_PASSWORD` (5), `VEZHA_GRAFANA_ADMIN_PASSWORD` (5) | 13-15 | **1** each |
-| `docker-compose.prod.yml` (removed by the "secrets cleanup") | Postgres, MinIO root, S3 keys, Keycloak admin password | 1 | 1 each; **equal to the later stack values** (overall distinct per variable name = 1 across all four files) |
+| `docker-compose.prod.yml` (removed by the "secrets cleanup") | Postgres, MinIO root, S3 keys, Keycloak admin password | 1 | 1 each; **equal to the later stack values** (overall distinct per variable name = 1 for the `VEZHA_*` names; CORRECTED in the QA-fix batch: the unprefixed compose names have 2 distinct values overall) |
 
 Refinement of F-01 (new): of the 8 secret variables at HEAD, **5 are real random secrets** (Postgres password, JWT secret, Keycloak service-client secret, SMTP password, Telegram bot token) and **3 are well-known default credentials**: the S3 access key and secret key are the same string, the MinIO default; the Keycloak DB user, name and password are one 8-character word. Rotate all; the default ones are a weakness of the live deployment on their own (they must not exist on a reachable service). An exact-value sweep of the HEAD tree for every credential-like value over the history finds the 5 real secrets ONLY in `stack/stack.env` (not in `stack/stack.yml`, `DEPLOY.md`, `tests/e2e/**`, the README or any exported file; the other hits are the default words above). The export tree contains none of them. **Mitigation of the tool gap:** the scan rule C07 of `scan.sh` (assignment `VEZHA_*PASSWORD|SECRET|TOKEN|KEY` with a value) is what catches this class; do not rely on gitleaks or trufflehog defaults alone for the public CI (add a custom gitleaks rule for the same assignments).
 
@@ -20726,7 +20726,7 @@ Exact lists in `ci/public-export/scrub-checklist.txt` (`RULE path:line`, 445 lin
 | Unfixed-defect, topology, owner-TODO markers (D01/D02/D03) | 17 / 19 / 29 | LOW | held by the ratchet (`known-findings.txt`); D01 renames come with the content wave, D03 are the owner placeholders | No (ratchet), D03 yes before release |
 | Org / person names in the tree (O01): the private org and image names, the company domain and the personal name: 0 in code; the public org `XSFX_REPO` in `.github/workflows/release.yml:208,302` | 2 lines | LOW | owner confirms the org is the intended public home of `xsfx` (F-08, pinned by VEZHA-62) | No |
 | E-mail addresses in the tree (M01): all placeholders: `example.com` 8, `evil.example` 8, `enrol.example` 3, `downloads.example.com` 2, `i.example` 1, a dependabot `noreply` address in test fixtures 3; personal or employer address: **0** | 19 lines | none | none | No |
-| Private IPs (I05x): test fixtures in `#[cfg(test)]` | 7 lines | none | excepted by path and line in `scan-exceptions.txt` | No |
+| Private IPs (I05T): test fixtures in `#[cfg(test)]` | 7 lines | none | excepted by path and line in `scan-exceptions.txt` | No |
 | Credential-looking URLs (C09) | 4 lines | none | unit-test fixtures `user:pass@host` | No |
 | Proto: legacy admission path comments (P01): `agent_control.proto:76,80,93,95,247`, `enrollment.proto:65,85`, `common.proto:31-35` (the `AdmissionStatus` enum itself is the contract, keep) | 12 lines | MED (F-13) | reword `agent_control.proto:76-82` and `enrollment.proto:65,85` to the behaviour contract (what a server without identity secret cannot do), drop the legacy-agent narrative | **Yes (soft)**: public contract documents how a weak admission path worked |
 | Proto: `option csharp_namespace = "Vezha.Proto.V1"` (P02) in `agent_control`, `common`, `enrollment`, `events`, `live_view` (line 5 each) | 5 files | LOW | delete the line (wire-neutral; Rust codegen ignores it) | No |
@@ -20765,7 +20765,7 @@ A third address domain (2 commits in the history) has no commit on an exported p
 
 ### 5. Owner-only decisions (concise; the lists in the VEZHA-58 and VEZHA-62 owner sections still stand)
 
-1. **Rotation of the 8 secret variables of `stack/stack.env` (5 random, 3 default words) and of the Keycloak and Grafana admin passwords of the old `docs/traefik/stack.env`**, and the check whether the committed values are the live ones (F-01). Nothing in the repository can establish that.
+1. **Rotation of the 8 secret variables of `stack/stack.env` (5 random, 3 default words) and of the Keycloak and Grafana admin passwords and `VEZHA_GRAFANA_OIDC_SECRET` of the old `docs/traefik/stack.env`** (the QA-fix batch below lists the exact variables), and the check whether the committed values are the live ones (F-01). Nothing in the repository can establish that.
 2. **Fresh history versus a purged history** (F-01, F-02, F-03, F-15): this audit shows the old history cannot be published as it is; a fresh history is the recommendation.
 3. **Employer IP position** for the 653 lines in nine exported files (F-04), or the clean-room fallback.
 4. **Licence choice, copyright holder and year** (F-05; Apache-2.0 recommended), then `license` in `agent/Cargo.toml`, `LICENSE`, `NOTICE`; acceptance of the MPL-2.0 (`option-ext`) and CDLA-Permissive-2.0 notices and of the `r-efi` MIT choice (F-06); the I06 exceptions for the notice.
@@ -20785,3 +20785,74 @@ Planted failures (each is red): GPL identifier added to the deny allow list; a G
 ### 7. Cleanup
 
 Containers `r8p60-cargo`, `r8p60-gl`, `r8p60-th` and the images `ghcr.io/gitleaks/gitleaks:v8.30.1` and `trufflesecurity/trufflehog:3.95.2` were removed by exact name (the cargo tools lived under `/target/r8p60` inside the container, which went with it). The scratch folder `scratchpad/r8p60` held the mirror clone of the private history (it contains the secrets of F-01): see the report of this run for what could and could not be deleted.
+
+## VEZHA-60 QA-fix batch
+
+QA-fix batch on the pre-publication audit above (branch `run8-p60fix`, base `d5aef5a3`; nothing pushed, no `agent/`, `proto/`, `frontend/`, `stack/` or workflow file changed). The tools of the audit were reinstalled in the build container (`cargo-about` 0.9.3, `cargo-deny` 0.22.1). No secret value is printed or stored anywhere in this section: findings are `file:line`, rule and counts.
+
+| # | Item | Status |
+|---|---|---|
+| 1 | Wire `deny.toml`, `about.toml`, `about.hbs`, `THIRD_PARTY_NOTICES.md` into the export; fix the 2 D01 and 7 I06 findings; guard the exceptions | done |
+| 2 | `zerocopy-derive` is lock-only; byte-stable notice generation; regeneration test and offline crate-list check | done |
+| 3 | Checklist and report hygiene (format, identity rules on the reports, family coverage, planted failures) | done |
+| 4 | Owner list additions and scrub-list additions | done (below) |
+| 5 | `wildcards = "deny"` | done: cargo-deny passes |
+
+### 1. Wiring into the export
+
+* `ci/public-export/allowlist.txt` lists the four files under their own path (and `gen-notices.sh` plus `notice_sort.py`, so the public repository can regenerate the notice). `scrub-checklist.txt` and `notice-lock-only.txt` stay private-side.
+* The trial export failed the scan with 9 findings as predicted: 2 D01 (the wording "owner decision pending" at `deny.toml:64` and `about.toml:40`, now reworded: no `owner decision` string is left) and 7 I06 (third-party author e-mail addresses in copyright lines of the notice). The authors' text is kept as shipped.
+* The 7 I06 findings are covered by 7 hash-bound entries in a generated block of `scan-exceptions.txt` (between `# BEGIN notice-exceptions` and `# END notice-exceptions`; hash = sha256 of the exact line, bound to path and line number).
+* **Guard.** `test-audit-artefacts.sh` scans the notice with the real exception file: every I06 finding must be covered and the number of entries for the notice must equal the number of exceptions that apply (a stale entry fails). A regenerated notice whose lines moved fails loudly, with the scan's own I06 FAIL and the message that names the fix. **Re-generating the exceptions after a regeneration of the notice:** review that the new addresses are third-party author text, then `bash scripts/public-export/gen-notices.sh --update-exceptions` (rewrites only that block; `--suggest-exceptions` prints it, `--check-exceptions` compares), and commit the notice and `scan-exceptions.txt` together.
+* **Real export scan** (`export.sh --allow-unfilled-denylist`, identities derived from the history, 155 files with the overlay): **PASS, 0 FAIL, 288 WARN, 25 excepted (18 earlier + 7 notice), 65 known**. `known-findings.txt` is unchanged (the 17 D01 entries still hold: the 2 reworded lines are gone, the ratchet is an upper bound); the only new WARN is one T01 tag in `gen-notices.sh`, listed in the checklist. (The workflow validator step of `export.sh` needs python3: not available on the host that ran the export, it is covered by `test-public-workflows.sh` in the container.)
+
+### 2. `zerocopy-derive` and a byte-stable notice
+
+* `zerocopy` 0.8.63 declares `zerocopy-derive` twice besides the dev-dependency: as the optional dependency of its `derive` feature and under `[target."cfg(any())".dependencies]` (never true; a cycle-breaking trick). Nothing in the agent graph enables the feature. `cargo tree --all-features --target all` still prints it (it does not evaluate `cfg(any())`), which is why the audit counted it as built. `cargo tree --locked --all-features --target <triple> -e normal,build -i zerocopy-derive` is **empty for the Linux (gnu, musl, aarch64), Windows (msvc x64, arm64) and macOS (x64, arm64) triples**, and cargo-about filters it for the same reason. It is therefore **not built by any target**: it moved from the "built" supplement paragraph of `about.hbs` (deleted) to `notice-lock-only.txt` (22 entries now; the header explains the `cfg(any())` case). The notice lists 505 crates = lock (528) minus the workspace crate minus the 22 lock-only crates.
+* **Byte-stable generation.** `scripts/public-export/gen-notices.sh` runs `cargo about generate` and pipes the result through `notice_sort.py`: summary rows by count then name, licence blocks by heading then "Used by" list then text, the crate lines inside a block sorted, CRLF turned into LF (some crates ship CRLF licence files; the repository stores LF, so an unsorted regeneration could never equal the committed bytes). Five consecutive raw generations in the container were identical to each other; the order differences the QA saw come from cargo-about's hash maps on another run/machine and are removed by the sort (the committed notice and a fresh one are the same multiset of 253 blocks and differ only in the header and the deleted supplement).
+* **Tests** in `test-audit-artefacts.sh`: offline, the crates named by the notice (`notice_sort.py --crates`: the "Used by" lists) must equal the lock-derived expectation exactly (missing AND extra crates fail) and the notice must be in canonical order; with cargo-about found (`CARGO_ABOUT` or PATH; otherwise a note says the regeneration check is skipped) a fresh generation must equal the committed file and a second generation must equal the first (`two consecutive generations of the notice are byte-identical`). Planted: notice summary reordered, `zerocopy-derive` named in the notice again, a licence text edited by hand (needs cargo-about).
+
+### 3. Checklist and report hygiene
+
+`scrub-checklist.txt` is now **generated**: `scripts/public-export/gen-scrub-checklist.sh` (exports HEAD, scan.sh -v with no exceptions and no ratchet, plus the targeted greps; keeps the header; `--check` compares; `test-audit-artefacts.sh --checklist` runs it). New checks in `test-audit-artefacts.sh`:
+
+* (a) every non-comment line is `RULE path:line` (`^[A-Z][A-Z0-9]+ [^ :]+:[0-9]+$`) or `RULE 0`, no path carries a 32+ character token-like run, and the secret-shape rules C01..C09 plus I06 run over the file; the failing line is reported by number only (the content is never printed). The rule label of the private IPs in test fixtures is now `I05T` (was `I05x`, which the format cannot express).
+* (b) the report files (every `## VEZHA-60` section of this file, the checklist and the licence files) now also go through the identity rules I06, I07 and I08; the notice is exempt from I06 only (its addresses are covered by section 1). I07/I08 derive the git author addresses and domains from the history when the script runs in a git checkout (a `git archive` container prints a note and applies I06 only).
+* (c) every rule family named in the header must have an entry or an explicit `RULE 0` line; a family with a `0` line and entries, and an entry rule that the header does not name, fail too.
+* (d) planted failures, all red: an unshaped password appended to an entry; a line that is only a (token-shaped) value; a value-sized token as a path; a private e-mail address in the checklist; a whole rule block deleted; `0` line plus entries; a private e-mail address in the audit section; a git author address and a git author domain in the audit section (a scratch git repository).
+
+### 4. Owner list additions
+
+Additions to section 5 above (items keep their numbers):
+
+1. (rotation) `VEZHA_GRAFANA_OIDC_SECRET` is a **third credential** of the old `docs/traefik/stack.env`, one distinct value over 13 commits: rotate it with the Keycloak and Grafana admin passwords. **Correction to section 1:** the unprefixed compose variable names (`POSTGRES_*`, `MINIO_ROOT_*`, `KEYCLOAK_ADMIN_PASSWORD`) have **2 distinct values overall**, not 1 (only the `VEZHA_*` names have one). The Postgres password is 18 lowercase letters only: that it is "random" is **unverified**; the rotation covers it either way.
+2. (F-15, AI-assisted development) the history has 118 `Co-Authored-By` trailers; a fresh history drops them. Decide whether the README should state that parts of the code were written with AI assistance, and whether the contribution rules need a sentence on it.
+3. (F-04, employer-derived lines) the QA pointed at `.github/workflows/ci.yml:109` and `.github/workflows/release.yml:155` of the private repository. `git blame -w` gives `ci.yml:109` to the personal-address domain and `release.yml:155` to the employer domain (5 commits in the whole history); `blame` follows commits, not the origin of the text, so the owner must confirm both lines. The public workflow drafts derive from these files: `git blame --line-porcelain -w -C -C -C` (copy detection, counts per author-address domain class only, no address printed) on the committed drafts gives **`ci/public-export/workflows/ci.yml`: 473 lines = 312 local-identity domain, 146 personal-address domain, 15 employer domain; `release.yml`: 486 lines = 416 / 59 / 11**. So **26 lines of the drafts trace to employer-domain commits**; they are part of the employer-IP question (item 3) and of any clean-room rewrite.
+
+Scrub-list additions (generated into `scrub-checklist.txt`, three new rule families in its header): **C10** (4 lines): credential-in-URL test fixtures that C09 does not list (`enrol.rs:466`, `upgrade/tests/qa.rs:249,252,328`: password under 3 characters or a placeholder); **H02** (6 lines): the reverse-DNS name `io.vezha.agent` (`service/macos.rs:4,5`, `upgrade.rs:592,594,626,657`: the launchd label; decide with the trademark note whether it stays); **X02** (3 lines): `/home/<name>` test paths such as `/home/app/.ssh` (`terminal/exec_guard.rs:549,550`, `terminal/qa8_tests.rs:559`). The checklist has 439 entry lines in 18 families.
+
+### 5. `wildcards = "deny"`
+
+`deny.toml` now denies wildcard (`*`) version requirements. `cargo deny ... check bans` passes on `agent/` both with and without `allow-wildcard-paths`, so the path allowance is not set. `test-audit-artefacts.sh` requires the line (planted: back to `allow`, red).
+
+### 6. Results
+
+Container `vezha165-live:1`, cargo 1.100.0, `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), `CARGO_TARGET_DIR=/target/r8p60fix` (nothing compiled, only the two tools installed there), repository fed by `git archive HEAD | docker exec -i ... tar -x -C /w`.
+
+| Gate | Result |
+|---|---|
+| `test-audit-artefacts.sh --cargo` (3 consecutive runs, same ok/FAIL lines each time) | **37 passed, 0 failed, 0 flakes** x3 = 1 real check set + 1 determinism check (two consecutive generations of the notice byte-identical) + 32 planted failures (17 of the audit + 15 new) + 3 cargo-deny cases. Was 21; +16 |
+| `cargo deny check licenses bans sources` on `agent/` (0.22.1, `--locked`, with `wildcards = "deny"`) | licenses ok, bans ok, sources ok |
+| `licences.sh` | PASS (0 blocking, 0 dev-only flagged, 0 stale exceptions) |
+| `scan.sh --selftest` | 151 passed, 0 failed |
+| `test-public-export.sh` | 133 passed, 0 failed |
+| `bash -n` on every `scripts/public-export/*.sh` | clean |
+| `gen-scrub-checklist.sh --check` on the real repository (host, HEAD export) | reproduced exactly (439 entry lines) |
+| Real export scan (section 1) | PASS: 0 FAIL, 288 WARN, 25 excepted, 65 known |
+| Report files through I06/I07/I08 with the identities of the real history (host) | 0 findings (the 7 notice addresses are covered by the exceptions) |
+
+The new planted failures (15), each red with its own message: `deny.toml` back to `wildcards = "allow"`; notice summary table reordered (not canonical); `zerocopy-derive` named in the notice again; a notice line moved (the e-mail exceptions stop applying); an e-mail exception left over after its line changed; a licence text of the notice edited by hand (regeneration comparison); password appended to a checklist entry; checklist line that is only a value; token-sized checklist path; private e-mail in a checklist comment; a whole rule block deleted from the checklist; `0` line together with entries; private e-mail in the audit section; git author address in the audit section; git author domain in the audit section. The host (Git Bash, no python3) cannot run the full self-test (the crate-list fallback reads CRLF checkouts badly); it ran in the container, where the history rules I07/I08 are skipped with a note and were exercised by the two scratch-repository cases and by the host scan above.
+
+### 7. Cleanup
+
+Container `r8p60fix-c` removed by exact name (`docker stop` then `docker rm`: the tools and `/target/r8p60fix` went with it); scratch files under the session scratchpad folder `r8p60fix` deleted by exact path. No mirror clone of the private history was made. A leftover branch `run8-p60fix-attrib` (the first commit of this batch carried an attribution trailer the project forbids; it could not be amended under the history-rewrite hook, so the commit was re-created cleanly on `run8-p60fix`) can be deleted by the owner.

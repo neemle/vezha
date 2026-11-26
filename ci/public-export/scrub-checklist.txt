@@ -1,7 +1,11 @@
 # Scrub checklist for the content wave (pre-publication audit of the export tree, 2026-11-26).
-# Source: the REAL export tree (scripts/public-export/export.sh at d697ea13, 149 files, --allow-unfilled-denylist)
-# scanned by scan.sh -v with an EMPTY ratchet (every finding listed, nothing held back) plus targeted greps.
-# One finding per line: RULE path:line. NEVER a matched value. Private-side file: NOT exported.
+# Source: the REAL export tree (scripts/public-export/export.sh, --allow-unfilled-denylist) scanned by scan.sh -v with an
+# EMPTY ratchet (every finding listed, nothing held back) plus targeted greps. GENERATED, do not edit by hand:
+#   scripts/public-export/gen-scrub-checklist.sh            rewrite the body (the header below is kept)
+#   scripts/public-export/gen-scrub-checklist.sh --check    exit 1 when the committed body is not what a fresh run gives
+# One finding per line: RULE path:line, nothing else. NEVER a matched value. A family below without any finding has
+# the explicit line "RULE 0". The format and the family coverage are checked by test-audit-artefacts.sh.
+# Private-side file: NOT exported.
 #
 #   T01  tracker tag VEZHA-n / TASK-n in a comment, test name or doc      (WARN, scrub: reword or drop the tag)
 #   R01  reference to an internal path or process file                    (WARN, reword)
@@ -10,9 +14,12 @@
 #   D03  TODO(owner) marker                                                (ratchet; the owner fills or removes)
 #   I02  the vendor host grpc.app.vezha.io (default endpoint, intentional) (WARN, keep; document --endpoint)
 #   H01  any *.vezha.io host mention (same set as I02 plus tests)          (keep as default, trademark note)
+#   H02  reverse-DNS name io.vezha.* (the macOS launchd label io.vezha.agent) (decide with the trademark note; rename or keep)
 #   C09  URL with user:password@ in a unit-test fixture                   (WARN, fixture "user:pass@host", keep)
-#   I05x private IPv4 literal in a #[cfg(test)] fixture                   (excepted by scan-exceptions.txt, keep)
+#   C10  URL with user:pw@ that rule C09 does not list (password under 3 chars or a placeholder)  (test fixtures, keep)
+#   I05T  private IPv4 literal in a #[cfg(test)] fixture                  (excepted by scan-exceptions.txt, keep)
 #   M01  e-mail address in the tree (all placeholders: example.com, evil.example, enrol.example, bot noreply)
+#   X02  home-directory path /home/<name> in a test fixture (generic names, not a person)  (keep or use a neutral path)
 #   P01  proto comment on the legacy admission path / legacy watch         (reword to the behaviour contract)
 #   P02  option csharp_namespace (retired .NET backend)                    (delete, wire-neutral)
 #   K01  SIGNING_PUBKEY_HEX (empty update-signing key = unsigned updates accepted)  (owner: key + release signing)
@@ -22,6 +29,10 @@ C09 agent/src/enrol.rs:463
 C09 agent/src/enrol.rs:548
 C09 agent/src/qa8_tests.rs:117
 C09 agent/src/qa8_tests.rs:118
+C10 agent/src/enrol.rs:466
+C10 agent/src/upgrade/tests/qa.rs:249
+C10 agent/src/upgrade/tests/qa.rs:252
+C10 agent/src/upgrade/tests/qa.rs:328
 D01 agent/README.md:23
 D01 agent/src/grpc/renewal/qa2_tests.rs:90
 D01 agent/src/grpc/renewal/qa2_tests.rs:250
@@ -58,17 +69,6 @@ D02 agent/src/process/docker.rs:493
 D02 agent/src/terminal/mod.rs:17
 D02 agent/src/terminal/pty_session.rs:19
 D02 proto/vezha/v1/events.proto:195
-D03 CONTRIBUTING.md:7
-D03 CONTRIBUTING.md:58
-D03 SECURITY.md:10
-D03 SECURITY.md:12
-D03 SECURITY.md:18
-D03 SECURITY.md:23
-D03 SECURITY.md:47
-D03 scripts/ci/baseline.py:431
-D03 scripts/public-export/licence_report.py:257
-D03 scripts/public-export/xsfx-pack.sh:12
-D03 scripts/public-export/xsfx-pack.sh:33
 D03 .github/CODEOWNERS:3
 D03 .github/workflows/ci.yml:13
 D03 .github/workflows/ci.yml:136
@@ -87,6 +87,17 @@ D03 .github/workflows/release.yml:393
 D03 .github/workflows/release.yml:404
 D03 .github/workflows/release.yml:424
 D03 .github/workflows/release.yml:444
+D03 CONTRIBUTING.md:7
+D03 CONTRIBUTING.md:58
+D03 SECURITY.md:10
+D03 SECURITY.md:12
+D03 SECURITY.md:18
+D03 SECURITY.md:23
+D03 SECURITY.md:47
+D03 scripts/ci/baseline.py:431
+D03 scripts/public-export/licence_report.py:257
+D03 scripts/public-export/xsfx-pack.sh:12
+D03 scripts/public-export/xsfx-pack.sh:33
 H01 agent/src/enrol.rs:421
 H01 agent/src/enrol.rs:422
 H01 agent/src/enrol.rs:423
@@ -100,6 +111,12 @@ H01 agent/src/main.rs:81
 H01 agent/src/main.rs:84
 H01 agent/src/main.rs:99
 H01 agent/src/main.rs:102
+H02 agent/src/service/macos.rs:4
+H02 agent/src/service/macos.rs:5
+H02 agent/src/upgrade.rs:592
+H02 agent/src/upgrade.rs:594
+H02 agent/src/upgrade.rs:626
+H02 agent/src/upgrade.rs:657
 I02 agent/src/enrol.rs:421
 I02 agent/src/enrol.rs:422
 I02 agent/src/enrol.rs:423
@@ -114,13 +131,15 @@ I02 agent/src/main.rs:81
 I02 agent/src/main.rs:84
 I02 agent/src/main.rs:99
 I02 agent/src/main.rs:102
-I05x agent/src/enrol.rs:427
-I05x agent/src/enrol.rs:444
-I05x agent/src/enrol.rs:531
-I05x agent/src/grpc/client.rs:676
-I05x agent/src/grpc/client.rs:677
-I05x agent/src/grpc/stream.rs:1163
-I05x agent/src/grpc/stream.rs:1166
+I05T agent/src/enrol.rs:427
+I05T agent/src/enrol.rs:444
+I05T agent/src/enrol.rs:531
+I05T agent/src/grpc/client.rs:676
+I05T agent/src/grpc/client.rs:677
+I05T agent/src/grpc/stream.rs:1163
+I05T agent/src/grpc/stream.rs:1166
+K01 .github/workflows/release.yml:22
+K01 .github/workflows/release.yml:421
 K01 SECURITY.md:42
 K01 agent/src/upgrade.rs:24
 K01 agent/src/upgrade.rs:325
@@ -133,8 +152,6 @@ K01 agent/src/upgrade/tests/scope.rs:5
 K01 agent/src/upgrade/tests/scope.rs:105
 K01 agent/src/upgrade/tests/scope.rs:131
 K01 agent/src/upgrade/tests/scope.rs:142
-K01 .github/workflows/release.yml:22
-K01 .github/workflows/release.yml:421
 M01 CONTRIBUTING.md:17
 M01 agent/src/enrol.rs:13
 M01 agent/src/enrol.rs:462
@@ -173,6 +190,7 @@ P02 proto/vezha/v1/common.proto:5
 P02 proto/vezha/v1/enrollment.proto:5
 P02 proto/vezha/v1/events.proto:5
 P02 proto/vezha/v1/live_view.proto:5
+R01 .gitattributes:3
 R01 agent/README.md:30
 R01 agent/clippy.toml:1
 R01 agent/clippy.toml:10
@@ -188,7 +206,12 @@ R01 agent/tests/clippy_threshold_canary.rs:2
 R01 ci/baselines/banned-crates.txt:1
 R01 ci/baselines/banned-crates.txt:8
 R01 scripts/ci/audit-gate.sh:6
-R01 .gitattributes:3
+T01 .gitattributes:1
+T01 .gitattributes:5
+T01 .gitattributes:10
+T01 .gitattributes:15
+T01 .gitattributes:22
+T01 .gitattributes:26
 T01 agent/Cargo.toml:91
 T01 agent/Cargo.toml:93
 T01 agent/README.md:6
@@ -352,11 +375,11 @@ T01 agent/src/upgrade.rs:692
 T01 agent/src/upgrade/tests.rs:1
 T01 agent/src/upgrade/tests/keyed.rs:1
 T01 agent/src/upgrade/tests/keyed.rs:500
+T01 agent/src/upgrade/tests/qa.rs:1
 T01 agent/src/upgrade/tests/qa8.rs:1
 T01 agent/src/upgrade/tests/qa8.rs:7
 T01 agent/src/upgrade/tests/qa8.rs:227
 T01 agent/src/upgrade/tests/qa8.rs:409
-T01 agent/src/upgrade/tests/qa.rs:1
 T01 agent/src/upgrade/tests/scope.rs:1
 T01 agent/src/upgrade/tests/tl.rs:1
 T01 agent/src/vnc/idle_tests.rs:1
@@ -436,10 +459,8 @@ T01 scripts/ci/fmt-gate.sh:64
 T01 scripts/ci/rust-version.sh:2
 T01 scripts/ci/test-verify-action-pins.sh:2
 T01 scripts/ci/verify-action-pins.sh:2
-T01 .gitattributes:1
-T01 .gitattributes:5
-T01 .gitattributes:10
-T01 .gitattributes:15
-T01 .gitattributes:22
-T01 .gitattributes:26
+T01 scripts/public-export/gen-notices.sh:3
 X01 agent/src/vnc/mod.rs:34
+X02 agent/src/terminal/exec_guard.rs:549
+X02 agent/src/terminal/exec_guard.rs:550
+X02 agent/src/terminal/qa8_tests.rs:559
