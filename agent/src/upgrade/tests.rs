@@ -368,6 +368,7 @@ mod bundle;
 #[cfg(unix)]
 mod keyed;
 mod qa;
+mod qa61;
 mod qa8;
 mod scope;
 mod tl;
