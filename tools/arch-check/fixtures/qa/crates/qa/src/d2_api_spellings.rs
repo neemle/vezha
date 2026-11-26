@@ -1,5 +1,4 @@
 // EXPECT: raw-sql-call=17
-// KNOWN-GAP: prepare_cached, prepare_typed_cached (deadpool-postgres) and query_typed_raw (tokio-postgres) are not in the call list; the other 14 are caught
 // every spelling of "hand a SQL string to the driver" a tokio_postgres / deadpool client offers, on a trait object
 pub async fn f(c: &dyn X, s: &str, p: P) {
     c.simple_query(s).await;

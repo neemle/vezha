@@ -131,6 +131,35 @@ pub struct TestGlob {
     pub reason: String,
 }
 
+/// An `[[allow_sql]]` glob may match at most this many scanned files (checked by the scan, which knows the files).
+pub const MAX_ALLOW_SQL_FILES: usize = 3;
+
+/// An `approval` is a pointer to the decision, never free text: a work item key (`VEZHA-29`) or an http(s) URL.
+pub fn approval_is_reference(approval: &str) -> bool {
+    let text = approval.trim();
+    if let Some(number) = text.strip_prefix("VEZHA-") {
+        return !number.is_empty() && number.len() <= 6 && number.bytes().all(|b| b.is_ascii_digit());
+    }
+    (text.starts_with("https://") || text.starts_with("http://"))
+        && text.len() > 10
+        && !text.contains(char::is_whitespace)
+}
+
+/// Extra shape rules of an `[[allow_sql]]` glob (on top of [`check_waiver_glob`]): no `**` right below `crates/`
+/// (it would span every crate), and never a file called `main.rs`, `lib.rs` or `mod.rs` (the largest files of a crate:
+/// a waiver there silences the largest debt).
+pub fn check_allow_sql_glob(glob: &str) -> Result<(), String> {
+    let parts: Vec<&str> = glob.split('/').collect();
+    let bad = |why: &str| Err(format!("[[allow_sql]] glob '{glob}' is too broad: {why}"));
+    if parts.windows(2).any(|w| w[0] == "crates" && w[1] == "**") {
+        return bad("`**` directly below `crates/` spans every crate");
+    }
+    if matches!(parts.last().copied(), Some("main.rs" | "lib.rs" | "mod.rs")) {
+        return bad("a crate root or `mod.rs` file may not be waived (name the module file that holds the SQL)");
+    }
+    Ok(())
+}
+
 pub const MAX_WAIVER_DAYS: i64 = 180;
 pub const MIN_REASON_CHARS: usize = 20;
 
@@ -344,6 +373,13 @@ impl Config {
                     a.file
                 ));
             }
+            if !approval_is_reference(&a.approval) {
+                return Err(format!(
+                    "[[allow_sql]] {}: `approval` must be a work item key (VEZHA-<number>) or an http(s) URL that carries the decision, got '{}'",
+                    a.file, a.approval
+                ));
+            }
+            check_allow_sql_glob(&a.file)?;
             Self::validate_waiver(
                 "[[allow_sql]]",
                 &a.file,
@@ -435,6 +471,48 @@ mod tests {
         assert!(parse_date("2026-1-01").is_none());
         assert!(parse_date("20260101").is_none());
         assert!(parse_date("2026-01-0a").is_none());
+    }
+
+    #[test]
+    fn approvals_are_references() {
+        for ok in ["VEZHA-29", " VEZHA-4 ", "https://leasevibe.dev/t/VEZHA-29", "http://x.example/y"] {
+            assert!(approval_is_reference(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "n/a",
+            "owner approved",
+            "VEZHA-",
+            "VEZHA-x",
+            "vezha-29",
+            "VEZHA-29 owner decision",
+            "owner approval, VEZHA-29",
+            "https://",
+            "https://a b",
+            "ftp://example.org/x",
+        ] {
+            assert!(!approval_is_reference(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn allow_sql_globs() {
+        for ok in [
+            "rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs",
+            "rust-backend/crates/vezha-adapter-postgres/src/*_ddl.rs",
+            "rust-backend/crates/vezha-adapter-postgres/**/maintenance.rs",
+        ] {
+            assert!(check_allow_sql_glob(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "rust-backend/crates/**/maintenance.rs",
+            "rust-backend/crates/**/main.rs",
+            "rust-backend/crates/vezha-backend/src/main.rs",
+            "rust-backend/crates/vezha-backend/src/lib.rs",
+            "rust-backend/crates/vezha-backend/src/db/mod.rs",
+        ] {
+            assert!(check_allow_sql_glob(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

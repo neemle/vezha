@@ -1,5 +1,4 @@
 // EXPECT: raw-sql-literal=35
-// KNOWN-GAP: 13 of 35 statements are not recognised: a verb plus a single plain object name without an underscore or dot (a table name, a channel name), and verbs missing from the list (COMMENT, NOTIFY, CALL, DO, REFRESH, SAVEPOINT s, RELEASE, SHOW, RESET, DISCARD)
 // one SQL statement per line, every kind a maintenance or DDL job writes by hand (35 lines, no prose)
 pub const ALL: &[&str] = &[
     "TRUNCATE users",

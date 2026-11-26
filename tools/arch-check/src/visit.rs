@@ -10,7 +10,7 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    BinOp, Expr, ExprBinary, ExprMethodCall, ItemMod, ItemUse, LitStr, Macro, Meta, Path, Token,
+    BinOp, Expr, ExprBinary, ExprCall, ExprMethodCall, ItemMod, ItemUse, LitStr, Macro, Meta, Path, Token,
     UseTree,
 };
 
@@ -52,15 +52,89 @@ pub fn norm(name: &str) -> String {
 }
 
 /// Method names that hand a string to the database, with the least number of arguments that makes the call
-/// a database call (reqwest's `.query(&[..])` has one).
+/// a database call (reqwest's `.query(&[..])` has one). `execute`, `query_one` and `query_all` count with ONE
+/// argument too (sea-orm: `db.execute(stmt)`): a one-argument `.execute(request)` of an HTTP client is a false
+/// positive that an `[[ignore]]` entry can waive (there is none in the repository today).
 fn call_min_args(name: &str) -> Option<usize> {
     Some(match name {
-        "query" | "query_one" | "query_opt" | "query_raw" | "query_typed" | "query_all"
-        | "execute" | "execute_raw" | "prepare_typed" => 2,
-        "execute_unprepared" | "batch_execute" | "simple_query" | "prepare" | "copy_in"
+        "query" | "query_opt" | "query_raw" | "query_typed" | "query_typed_raw" | "execute_raw"
+        | "prepare_typed" | "prepare_typed_cached" => 2,
+        "execute"
+        | "query_one"
+        | "query_all"
+        | "execute_unprepared"
+        | "batch_execute"
+        | "simple_query"
+        | "prepare"
+        | "prepare_cached"
+        | "copy_in"
         | "copy_out" => 1,
         _ => return None,
     })
+}
+
+/// Is `name(args)` a database call? `arity` counts the arguments of the METHOD form (the receiver of a path-form
+/// call is not counted); `words` are the lowercased identifiers of the arguments. A one-argument `execute(x)` is also
+/// what an HTTP client or a task executor has (`client.execute(request)`), so it counts only when an identifier of
+/// the argument says "statement" (`stmt`, `statement`, `sql`, `query`): sea-orm's `db.execute(stmt)`.
+fn call_matches(name: &str, arity: usize, words: &dyn Fn() -> String) -> bool {
+    let Some(min) = call_min_args(name) else {
+        return false;
+    };
+    if arity < min {
+        return false;
+    }
+    if name == "execute" && arity == 1 {
+        let words = words();
+        return ["stmt", "statement", "sql", "query"]
+            .iter()
+            .any(|w| words.contains(w));
+    }
+    true
+}
+
+/// The lowercased identifiers of an expression, space separated (paths, method names, fields, calls, references).
+fn expr_words(e: &Expr, out: &mut String) {
+    fn word(out: &mut String, s: String) {
+        out.push_str(&s.to_ascii_lowercase());
+        out.push(' ');
+    }
+    match e {
+        Expr::Path(p) => {
+            for s in &p.path.segments {
+                word(out, s.ident.to_string());
+            }
+        }
+        Expr::MethodCall(m) => {
+            word(out, m.method.to_string());
+            expr_words(&m.receiver, out);
+            m.args.iter().for_each(|a| expr_words(a, out));
+        }
+        Expr::Call(c) => {
+            expr_words(&c.func, out);
+            c.args.iter().for_each(|a| expr_words(a, out));
+        }
+        Expr::Reference(r) => expr_words(&r.expr, out),
+        Expr::Field(f) => expr_words(&f.base, out),
+        Expr::Paren(p) => expr_words(&p.expr, out),
+        Expr::Try(t) => expr_words(&t.expr, out),
+        Expr::Await(a) => expr_words(&a.base, out),
+        _ => {}
+    }
+}
+
+/// The lowercased identifiers of a token group, space separated.
+fn token_words(tokens: TokenStream, out: &mut String) {
+    for token in tokens {
+        match token {
+            TokenTree::Ident(i) => {
+                out.push_str(&i.to_string().to_ascii_lowercase());
+                out.push(' ');
+            }
+            TokenTree::Group(g) => token_words(g.stream(), out),
+            _ => {}
+        }
+    }
 }
 
 const HANDLE_NAMES: &[&str] = &[
@@ -416,6 +490,24 @@ impl<'a> Visitor<'a> {
                         segs.push(next.to_string());
                         j += 3;
                     }
+                    // the path form of a call inside a macro body: `Client::execute(c, sql, &[])`,
+                    // `<C as GenericClient>::query(c, sql, &[])` (the receiver is the first argument)
+                    let after_path =
+                        i >= 2 && is_punct(list.get(i - 1), ':') && is_punct(list.get(i - 2), ':');
+                    if !paths_only
+                        && !after_dot
+                        && !after_dollar
+                        && (segs.len() >= 2 || after_path)
+                        && let Some(last) = segs.last()
+                        && let Some(TokenTree::Group(g)) = list.get(j)
+                        && g.delimiter() == Delimiter::Parenthesis
+                    {
+                        let arity = token_arity(g);
+                        let words = || { let mut w = String::new(); token_words(g.stream(), &mut w); w };
+                        if arity >= 1 && call_matches(last, arity - 1, &words) {
+                            self.call(last, line);
+                        }
+                    }
                     let macro_call = is_punct(list.get(j), '!')
                         && matches!(list.get(j + 1), Some(TokenTree::Group(_)));
                     if !after_dot && !after_dollar && (segs.len() >= 2 || macro_call && !paths_only)
@@ -445,14 +537,10 @@ impl<'a> Visitor<'a> {
                             (&list[i - 2], &list[i - 1])
                         && dot.as_char() == '.'
                     {
-                        let commas = g
-                            .stream()
-                            .into_iter()
-                            .filter(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
-                            .count();
-                        let arity = if g.stream().is_empty() { 0 } else { commas + 1 };
+                        let arity = token_arity(g);
                         let name = name.to_string();
-                        if call_min_args(&name).is_some_and(|min| arity >= min) {
+                        let words = || { let mut w = String::new(); token_words(g.stream(), &mut w); w };
+                        if call_matches(&name, arity, &words) {
                             self.call(&name, list[i - 1].span().start().line);
                         }
                     }
@@ -463,6 +551,16 @@ impl<'a> Visitor<'a> {
             i += 1;
         }
     }
+}
+
+/// Number of comma-separated arguments of a parenthesised token group.
+fn token_arity(g: &proc_macro2::Group) -> usize {
+    let commas = g
+        .stream()
+        .into_iter()
+        .filter(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+        .count();
+    if g.stream().is_empty() { 0 } else { commas + 1 }
 }
 
 fn flatten(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, usize)>) {
@@ -613,10 +711,27 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let name = node.method.to_string();
-        if call_min_args(&name).is_some_and(|min| node.args.len() >= min) {
+        let words = || { let mut w = String::new(); node.args.iter().for_each(|a| expr_words(a, &mut w)); w };
+        if call_matches(&name, node.args.len(), &words) {
             self.call(&name, node.method.span().start().line);
         }
         visit::visit_expr_method_call(self, node);
+    }
+
+    /// The path form of a method call (UFCS): `Client::execute(&c, sql, &[])`, `<C as GenericClient>::query(c, ..)`:
+    /// the receiver is the first argument, so the call needs one argument more than the method form.
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(p) = &*node.func
+            && (p.path.segments.len() >= 2 || p.qself.is_some())
+            && let Some(last) = p.path.segments.last()
+        {
+            let name = last.ident.to_string();
+            let words = || { let mut w = String::new(); node.args.iter().skip(1).for_each(|a| expr_words(a, &mut w)); w };
+            if !node.args.is_empty() && call_matches(&name, node.args.len() - 1, &words) {
+                self.call(&name, last.ident.span().start().line);
+            }
+        }
+        visit::visit_expr_call(self, node);
     }
 
     fn visit_expr_binary(&mut self, node: &'ast ExprBinary) {

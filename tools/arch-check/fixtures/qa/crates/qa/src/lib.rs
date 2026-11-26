@@ -51,3 +51,6 @@ pub mod d2_splitting;
 pub mod d2_trait_default;
 pub mod d2_ufcs;
 pub mod d2_shape_evasion;
+pub mod d2_calls_in_macros;
+pub mod d2_calls_quiet;
+pub mod d2_title_case_sql;

@@ -348,6 +348,87 @@ fn join_rel(dir: &str, part: &str) -> String {
     joined.trim_start_matches("./").to_string()
 }
 
+/// Lexical normalisation of a `/` path (`a/b/../c` -> `a/c`); leading `..` segments are kept.
+fn normalize_rel(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// The `path = ".."` dependencies of one manifest, as directories relative to `root` (`dir` is the manifest's own
+/// directory, relative to `root`): `[dependencies]` / `[build-dependencies]` / `[dev-dependencies]` (also under
+/// `[target.*]`), `[workspace.dependencies]`, `[patch.*]` and `[replace]`.
+fn manifest_path_deps(root: &Path, dir: &str) -> Vec<String> {
+    let path = if dir.is_empty() {
+        root.join("Cargo.toml")
+    } else {
+        root.join(dir).join("Cargo.toml")
+    };
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    let value: toml::Value = text
+        .parse()
+        .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    let mut tables: Vec<&toml::value::Table> = Vec::new();
+    const KINDS: [&str; 5] = [
+        "dependencies",
+        "build-dependencies",
+        "dev-dependencies",
+        "build_dependencies",
+        "dev_dependencies",
+    ];
+    for kind in KINDS {
+        if let Some(t) = value.get(kind).and_then(|v| v.as_table()) {
+            tables.push(t);
+        }
+        if let Some(targets) = value.get("target").and_then(|v| v.as_table()) {
+            for target in targets.values() {
+                if let Some(t) = target.get(kind).and_then(|v| v.as_table()) {
+                    tables.push(t);
+                }
+            }
+        }
+    }
+    if let Some(t) = value
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        tables.push(t);
+    }
+    if let Some(patch) = value.get("patch").and_then(|v| v.as_table()) {
+        for registry in patch.values() {
+            if let Some(t) = registry.as_table() {
+                tables.push(t);
+            }
+        }
+    }
+    if let Some(t) = value.get("replace").and_then(|v| v.as_table()) {
+        tables.push(t);
+    }
+    let mut out = Vec::new();
+    for table in tables {
+        for dep in table.values() {
+            if let Some(p) = dep.get("path").and_then(|p| p.as_str()) {
+                out.push(normalize_rel(&join_rel(dir, p)));
+            }
+        }
+    }
+    out
+}
+
 /// `unmapped-crate`: every member of each configured Cargo workspace must be a `[[crate]]` of the map. The
 /// members come from the `[workspace] members` / `exclude` lists of the manifest itself (a glob member such as
 /// `crates/*` is expanded against the directories that hold a Cargo.toml); a manifest that cannot be read or
@@ -412,25 +493,55 @@ fn workspace_check(root: &Path, config: &Config, findings: &mut Vec<Finding>) {
                 members.remove(&dir);
             }
         }
-        for member in members {
-            let key = if member == "." {
-                String::new()
-            } else {
-                member.clone()
-            };
+        // A crate that is only a `path` dependency (of a member or of the workspace manifest, `[patch]` and
+        // `[workspace.dependencies]` included) is built into the product, and cargo makes one below the workspace
+        // directory a workspace member by itself: it is not in `members`, yet its sources must be scanned. Follow the
+        // path dependencies transitively; every crate reached must be a `[[crate]]` too.
+        let member_keys: BTreeSet<String> = members
+            .iter()
+            .map(|m| if m == "." { String::new() } else { m.clone() })
+            .collect();
+        let mut via: BTreeMap<String, String> = BTreeMap::new();
+        let mut visited: BTreeSet<String> = member_keys.clone();
+        visited.insert(base.clone());
+        let mut queue: Vec<String> = visited.iter().cloned().collect();
+        while let Some(dir) = queue.pop() {
+            for target in manifest_path_deps(root, &dir) {
+                if !visited.insert(target.clone()) {
+                    continue;
+                }
+                if !root.join(&target).join("Cargo.toml").is_file() {
+                    continue; // cargo itself fails on a path that holds no package
+                }
+                via.insert(target.clone(), dir.clone());
+                queue.push(target);
+            }
+        }
+        let mut reached: Vec<(String, Option<String>)> =
+            member_keys.iter().map(|m| (m.clone(), None)).collect();
+        reached.extend(via.into_iter().filter(|(t, _)| !member_keys.contains(t)).map(|(t, d)| (t, Some(d))));
+        for (key, from) in reached {
             if !mapped.contains(&key) {
                 let dir = if key.is_empty() {
                     String::new()
                 } else {
                     format!("{key}/")
                 };
+                let shown = if key.is_empty() { "." } else { key.as_str() };
+                let message = match from {
+                    None => format!(
+                        "workspace member {shown} of {manifest} has no [[crate]] entry in the map"
+                    ),
+                    Some(d) => format!(
+                        "crate {shown} is a path dependency of {} (cargo builds it into the workspace of {manifest}) and has no [[crate]] entry in the map",
+                        if d.is_empty() { "." } else { d.as_str() }
+                    ),
+                };
                 findings.push(Finding {
                     rule: rules::UNMAPPED_CRATE,
                     file: format!("{dir}Cargo.toml"),
                     line: 0,
-                    message: format!(
-                        "workspace member {member} of {manifest} has no [[crate]] entry in the map"
-                    ),
+                    message,
                 });
             }
         }
@@ -608,6 +719,7 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
     }
 
     // ---- source level
+    let mut allow_hits = vec![0usize; allow_sql.len()];
     for def in &config.krate {
         let crate_dir = root.join(&def.path);
         let mut files = Vec::new();
@@ -703,6 +815,11 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
         sorted.sort();
         for path in sorted {
             let rel = rel_of(root, path);
+            for (hits, a) in allow_hits.iter_mut().zip(&allow_sql) {
+                if glob::matches(&a.file, &rel) {
+                    *hits += 1;
+                }
+            }
             let in_crate = rel_of(&crate_dir, path);
             let info = tree.files.get(path);
             // Test code is what only `#[cfg(test)]` declarations reach, the crate-level `tests/` directory, or a
@@ -798,6 +915,18 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
             syn::visit::Visit::visit_file(&mut visitor, &ast);
             findings.extend(visitor.out);
             drop(ast);
+        }
+    }
+
+    // an [[allow_sql]] glob is a waiver of a handful of files, never of a tree: it may match at most
+    // MAX_ALLOW_SQL_FILES of the scanned files (QA finding 6 of VEZHA-39 A2)
+    for (a, hits) in allow_sql.iter().zip(&allow_hits) {
+        if *hits > config::MAX_ALLOW_SQL_FILES {
+            die(&format!(
+                "config {config_rel}: [[allow_sql]] glob '{}' matches {hits} files (at most {} may be waived by one entry; list the files one by one)",
+                a.file,
+                config::MAX_ALLOW_SQL_FILES
+            ));
         }
     }
 

@@ -108,7 +108,7 @@ layer = "backend"
 [[allow_sql]]
 file = "crates/core-adapter/src/maintenance.rs"
 reason = "VACUUM and ANALYZE have no ORM form"
-approval = "fixture: stands for the owner approval of the maintenance exception"
+approval = "VEZHA-29"
 owner = "fixture-owner"
 # the waiver dates of a fixture are tied to the pinned date of the self-test (ARCH_CHECK_TODAY=2026-06-01)
 expires = "2026-08-01"

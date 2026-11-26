@@ -331,11 +331,14 @@ layer = "domain"
 # carries it (rulebook 202.10 has no exception class: the allowlist is the waiver's scope). Slice A3 adds the
 # maintenance statements of the Postgres adapter (VACUUM, ANALYZE, partition DDL, COPY), each with the owner
 # approval "Можна заекстендитись від орм і реалізувати" (VEZHA-29). Empty today.
+# The checker refuses (exit 2): an `approval` that is not a work item key (VEZHA-<number>) or an http(s) URL (the
+# decision is quoted in that item, never typed here as free text); a glob that matches more than 3 files; a `**`
+# directly below `crates/`; a file called main.rs, lib.rs or mod.rs; the narrow-glob rules of every waiver.
 #
 # [[allow_sql]]
 # file = "rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs"
 # reason = "at least 20 characters: why this file may hold SQL"
-# approval = "..."
+# approval = "VEZHA-29"   # a work item key (VEZHA-<number>) or an http(s) URL, nothing else
 # owner = "who answers for it"
 # expires = "2027-02-25"   # quoted YYYY-MM-DD (UTC), at most 180 days ahead; past it the waiver stops applying
 #                          # and the rule `waiver-expired` fires

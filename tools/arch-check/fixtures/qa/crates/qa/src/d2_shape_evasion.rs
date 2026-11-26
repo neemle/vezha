@@ -1,5 +1,4 @@
 // EXPECT: raw-sql-literal=8
-// KNOWN-GAP: the shape test is uppercase-verb / lowercase-whole; Title-case, MERGE (not a verb in the list) and a verb plus a plain one-word object name are missed
 pub const ALL: &[&str] = &[
     "Select id From users Where id = $1",
     "Insert Into users (a) Values ($1)",
