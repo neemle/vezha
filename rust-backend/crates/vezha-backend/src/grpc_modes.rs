@@ -7261,7 +7261,7 @@ fn log_identity_refusal(
 /// (`LEGACY_HELLO_POLICY`, VEZHA-22 finding A; the "slice B" of VEZHA-158).
 ///
 /// * `Admit` (the default): the hello is admitted on the server id alone, as before; each such
-///   admission is counted ([`legacy_hello_admitted`]) and logged, rate limited, so the owner can
+///   admission is counted (`LEGACY_HELLO_ADMITTED`) and logged, rate limited, so the owner can
 ///   read how many legacy agents are still in service before flipping the policy.
 /// * `Refuse`: the same hello is refused with the uniform refusal of every other identity failure
 ///   (the agent must be re-enrolled with a reconnect code, which mints its secret). The
@@ -7308,7 +7308,8 @@ impl LegacyHelloPolicy {
 }
 
 /// Legacy hellos admitted by this process since it started (VEZHA-22, `LEGACY_HELLO_POLICY=admit`).
-/// Process-wide: read only as a lower bound in tests (other tests of the process add to it).
+/// Process-wide, so NO test reads it (other tests of the process add to it): a test counts on its
+/// own `LEGACY_HELLO_TEST_COUNTER`.
 static LEGACY_HELLO_ADMITTED: AtomicU64 = AtomicU64::new(0);
 
 /// One line per window for the whole process, with the number held back.
@@ -7318,16 +7319,20 @@ const LEGACY_HELLO_ADMITTED_WARN_WINDOW: StdDuration = StdDuration::from_secs(30
 #[cfg(test)]
 const LEGACY_HELLO_ADMITTED_WARN_WINDOW: StdDuration = StdDuration::ZERO;
 
-/// The number of legacy hellos admitted so far by this process (read by the tests; the operator reads
-/// the same number from the log line of the admission).
 #[cfg(test)]
-pub(crate) fn legacy_hello_admitted() -> u64 {
-    LEGACY_HELLO_ADMITTED.load(Ordering::Relaxed)
+tokio::task_local! {
+    /// A counter of the TEST that scoped it: the admissions of the hellos verified inside
+    /// `LEGACY_HELLO_TEST_COUNTER.scope(..)` are counted here too. The process-wide counter above is
+    /// shared by every test of the process (VEZHA-22 TL notes finding 5), so a test asserts on its
+    /// own counter, never on that one.
+    pub(crate) static LEGACY_HELLO_TEST_COUNTER: Arc<AtomicU64>;
 }
 
 /// Counts one legacy admission and logs it (rate limited; the server id only, no secret and
 /// nothing the peer chose).
 fn note_legacy_hello_admitted(server_id: Uuid) {
+    #[cfg(test)]
+    let _ = LEGACY_HELLO_TEST_COUNTER.try_with(|counter| counter.fetch_add(1, Ordering::Relaxed));
     let total = LEGACY_HELLO_ADMITTED.fetch_add(1, Ordering::Relaxed) + 1;
     if let Some(held_back) = LEGACY_HELLO_ADMITTED_WARN
         .admit(std::time::Instant::now(), LEGACY_HELLO_ADMITTED_WARN_WINDOW)

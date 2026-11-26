@@ -5602,14 +5602,21 @@ async fn serve_agent_download(
     headers: HeaderMap,
     axum::extract::Path(filename): axum::extract::Path<String>,
 ) -> Response {
-    // VEZHA-22 (G, QA-5): the route is unauthenticated and streams ~190 MB per request: a limit
-    // per client address (`AGENT_DOWNLOAD_RATE_PER_MIN`, default 30), before the file is opened.
-    if let Err(refusal) = state.abuse.charge_download(&headers, Instant::now()) {
-        return refusal.into_response();
-    }
+    // VEZHA-22 (G, QA-5; TL notes 1): the route is unauthenticated and streams ~190 MB per request,
+    // so it is limited: per client address (`AGENT_DOWNLOAD_RATE_PER_MIN`, default 30) and by the
+    // downloads in flight (`AGENT_DOWNLOAD_MAX_CONCURRENT`, default 16). The name is looked up
+    // FIRST and only a request that has a file to serve is charged: a garbage name (or a known name
+    // whose file is absent) is a 404 that costs nobody a slot, so it cannot lock the fleet out.
     // VEZHA-64 (8): the directory of the state (`AppConfig.agent_binary_dir`, the one the
     // checksums and the upgrade sidecars are read from), not the literal of the image.
-    agent_download_response(&state.agent_binary_dir, &filename).await
+    let Some(found) = locate_agent_download(&state.agent_binary_dir, &filename).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let permit = match state.abuse.charge_download(&headers, Instant::now()) {
+        Ok(permit) => permit,
+        Err(refusal) => return refusal.into_response(),
+    };
+    stream_agent_download(found, Some(permit))
 }
 
 /// The size of one read of an agent binary being served.
@@ -5642,33 +5649,51 @@ fn agent_download_candidates(base: &Path, filename: &str) -> Option<[(PathBuf, S
 /// The unauthenticated download of an agent binary (VEZHA-225): the file is STREAMED, a chunk
 /// at a time, with its `Content-Length`; it is never read into memory as a whole (the binary is
 /// about 190 MB, and reading it per request let a few parallel requests cost the backend
-/// gigabytes).
+/// gigabytes). The route itself (`serve_agent_download`) charges the limits between the two steps
+/// below; this is the whole download without them (the tests of the streaming).
+#[cfg(test)]
 async fn agent_download_response(base: &Path, filename: &str) -> Response {
-    // Only known agent binary names; the .sfx (self-extracting) first if present, else the raw one
-    let Some(candidates) = agent_download_candidates(base, filename) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let mut found = None;
+    match locate_agent_download(base, filename).await {
+        Some(found) => stream_agent_download(found, None),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// An agent binary found for serving: the open file, its size and the name it is served under.
+type FoundDownload = ((tokio::fs::File, u64), String);
+
+/// Looks the name up: only known agent binary names, the .sfx (self-extracting) first if present,
+/// else the raw one. `None` for a name that is not a known binary or has no regular file (a 404
+/// that is not charged to any limit, VEZHA-22 TL notes finding 1).
+async fn locate_agent_download(base: &Path, filename: &str) -> Option<FoundDownload> {
+    let candidates = agent_download_candidates(base, filename)?;
     for (path, serve_name) in candidates {
         if let Some(opened) = open_regular_file(&path).await {
-            found = Some((opened, serve_name));
-            break;
+            return Some((opened, serve_name));
         }
     }
-    let Some(((file, len), serve_name)) = found else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    None
+}
+
+/// The response of a found binary. The body owns the `permit` (when the route charged one): it is
+/// released when the last chunk was read, a read failed, the client left (the body is dropped) or
+/// the response was never polled, whichever comes first.
+fn stream_agent_download(
+    found: FoundDownload,
+    permit: Option<abuse_limits::DownloadPermit>,
+) -> Response {
+    let ((file, len), serve_name) = found;
 
     // One chunk in memory at a time; a read error ends the body (the client sees a short body).
-    let chunks = stream::unfold(Some(file), |state| async move {
+    let chunks = stream::unfold(Some((file, permit)), |state| async move {
         use tokio::io::AsyncReadExt;
-        let mut file = state?;
+        let (mut file, permit) = state?;
         let mut buf = vec![0u8; AGENT_DOWNLOAD_CHUNK_BYTES];
         match file.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok(bytes::Bytes::from(buf)), Some(file)))
+                Some((Ok(bytes::Bytes::from(buf)), Some((file, permit))))
             }
             Err(e) => Some((Err(e), None)),
         }

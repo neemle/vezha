@@ -8,7 +8,8 @@
 //! provider, through the admin client the backend already has (the service account of
 //! `KEYCLOAK_SERVICE_CLIENT_ID` or the admin user), `GET /admin/realms/{realm}/users/{id}`:
 //!
-//! * 404: the account is deleted at the identity provider: the session ends (`Gone`);
+//! * 404: the account is deleted at the identity provider: the session ends (`Gone`), unless the
+//!   404s look like a misconfiguration (see "A 404 is not always a deleted user" below);
 //! * 200 with `"enabled": false`: the account is disabled: the session ends (`Disabled`);
 //! * 200 with `"enabled": true`: nothing changes (`Active`);
 //! * anything else (the identity provider is unreachable, answers 5xx or 401/403, answers a body
@@ -22,10 +23,32 @@
 //! The user id is the Keycloak user id: `app_users.id` is the token's `sub` (the same invariant
 //! the user sync loop and the block / delete routes rely on).
 //!
-//! The answers are cached per user for [`ACCOUNT_TTL`] (30 s, shorter than the 60 s tick, so every
-//! tick asks again, while several sessions of one user in the same tick share ONE lookup) and the
-//! admin token is cached for most of its `expires_in`, so a tick costs one HTTP call per user, not
-//! per session, and the token request is not repeated per call.
+//! The answers are cached per user for [`ACCOUNT_TTL`] (10 s: the MINIMUM INTERVAL between two
+//! lookups of one user, far shorter than the 60 s tick, so every tick asks the identity provider
+//! afresh, while several sessions of one user that tick together, in a burst, share ONE lookup) and
+//! the admin token is cached for most of its `expires_in`, so a tick costs one HTTP call per user,
+//! not per session, and the token request is not repeated per call.
+//!
+//! Why 10 s and not 30 s (VEZHA-22 TL notes, finding 3): with a 30 s cache shared per user, the
+//! second session of a user ticked inside the cache window of the first one's lookup and read an
+//! answer up to 30 s old, so an account disabled just after that lookup ended that session about
+//! 90 s later, not 60 s. A tick never reads an answer older than 10 s now, so the bound is one tick
+//! interval plus the 10 s of the cache: an account withdrawn at the identity provider ends every
+//! open session within 70 s at the latest (the 60 s of the spec, UC-009, plus that window).
+//!
+//! # A 404 is not always a deleted user
+//!
+//! A wrong realm name (or a realm that was renamed or removed) answers 404 for EVERY user id, and
+//! reading each of them as "deleted" would end every open session at the next tick (VEZHA-22 TL
+//! notes, finding 4). A 404 therefore ends a session only when the realm has also been answering
+//! other lookups with a user: when more than half of the lookups that got an answer (200 or 404) in
+//! the last [`ANSWER_WINDOW`] were 404s, the 404 is read as a misconfiguration: the answer is
+//! `Unknown` (fail open, the session is kept) and ONE ERROR line per minute says so. The window is
+//! three ticks, so a deployment with a single session still counts its own earlier 200 answers.
+//! Residual, stated: a deployment whose very first lookups, since the process started, are all for
+//! deleted users (no healthy user has been looked up yet) is indistinguishable from a wrong realm
+//! and fails open (with the ERROR line) until a lookup of an existing user succeeds; and a realm
+//! purge that deletes most users at once fails open for the same reason.
 //!
 //! What this does NOT do (stated, owner decision, pinned by a test): the access token's own
 //! expiry is NOT enforced. A terminal outlives the 5-minute token on purpose: the SPA refreshes
@@ -33,7 +56,9 @@
 //! expiry ended every terminal within minutes. The bound on a session's life is the maximum age
 //! (`WS_MAX_SESSION_SECS`) of `session_watchdog`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,8 +70,16 @@ use uuid::Uuid;
 use crate::log_gate::IntervalGate;
 use crate::{OidcConfig, keycloak_admin_request, request_keycloak_admin_token};
 
-/// How long one answer about an account is reused.
-pub(crate) const ACCOUNT_TTL: Duration = Duration::from_secs(30);
+/// How long one answer about an account is reused: the minimum interval between two lookups of one
+/// user (a burst of sessions shares one; a tick, a minute apart, never reads an older answer).
+pub(crate) const ACCOUNT_TTL: Duration = Duration::from_secs(10);
+/// The lookups that got an answer (200 or 404) in this long are weighed against each other to tell
+/// a deleted user from a realm that answers 404 for everyone.
+pub(crate) const ANSWER_WINDOW: Duration = Duration::from_secs(180);
+/// The ERROR line about a realm that answers 404 for most users is written once per this.
+const MISCONFIGURATION_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Cap on the answers remembered (a flood of sessions cannot grow the list).
+const MAX_ANSWERS: usize = 10_000;
 /// The longest one lookup (admin token included) may take; shorter than the tick interval.
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Cap on cached accounts (a stale entry is dropped first, then the oldest).
@@ -102,6 +135,12 @@ pub(crate) struct IdpStanding {
     /// The lookups in flight, one lock per user (see `account`).
     flights: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     failure_gate: IntervalGate,
+    /// The lookups that got an answer in the last [`ANSWER_WINDOW`]: `(when, was_404)`.
+    answers: Mutex<VecDeque<(Instant, bool)>>,
+    misconfiguration_gate: IntervalGate,
+    /// ERROR lines about a misconfiguration written so far (for the tests).
+    #[cfg(test)]
+    misconfiguration_errors: AtomicU32,
 }
 
 impl IdpStanding {
@@ -111,7 +150,52 @@ impl IdpStanding {
             accounts: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
             failure_gate: IntervalGate::new(Duration::from_secs(300)),
+            answers: Mutex::new(VecDeque::new()),
+            misconfiguration_gate: IntervalGate::new(MISCONFIGURATION_LOG_INTERVAL),
+            #[cfg(test)]
+            misconfiguration_errors: AtomicU32::new(0),
         }
+    }
+
+    /// Records one lookup that got an answer (`not_found`: it was a 404) and says whether the 404
+    /// answers now outnumber the rest: more than half of those of the last [`ANSWER_WINDOW`]
+    /// (this one included). Only a 404 asks; a 200 is just remembered.
+    fn note_answer(&self, not_found: bool, now: Instant) -> bool {
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((at, _)) = answers.front() {
+            if now.saturating_duration_since(*at) < ANSWER_WINDOW && answers.len() < MAX_ANSWERS {
+                break;
+            }
+            answers.pop_front();
+        }
+        answers.push_back((now, not_found));
+        let not_founds = answers.iter().filter(|(_, not_found)| *not_found).count();
+        // more than half of the answers being 404 is a misconfiguration (a wrong realm)
+        not_found && not_founds * 2 > answers.len()
+    }
+
+    /// The ERROR line of a realm that answers 404 for most users (once per minute).
+    fn note_misconfiguration(&self) {
+        if self
+            .misconfiguration_gate
+            .due(std::time::Instant::now())
+            .is_some()
+        {
+            #[cfg(test)]
+            self.misconfiguration_errors.fetch_add(1, Ordering::SeqCst);
+            tracing::error!(
+                "the identity provider answers 404 (user not found) for most of the accounts of \
+                 open sessions: the realm name (KEYCLOAK_REALM / OIDC_ISSUER_URL) is probably wrong \
+                 or the realm was removed. No session is ended for it (fail open) and the next \
+                 tick asks again. Logged at most once a minute"
+            );
+        }
+    }
+
+    /// ERROR lines about a misconfiguration written so far (for the tests).
+    #[cfg(test)]
+    pub(crate) fn misconfiguration_errors(&self) -> u32 {
+        self.misconfiguration_errors.load(Ordering::SeqCst)
     }
 
     /// The identity provider's view of `user`, bounded by [`LOOKUP_TIMEOUT`]; `Unknown` for every
@@ -265,6 +349,11 @@ impl IdpStanding {
         };
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
+            // a deleted user, or a realm that answers 404 for everyone (see the module comment)
+            if self.note_answer(true, Instant::now()) {
+                self.note_misconfiguration();
+                return IdpAccount::Unknown;
+            }
             return IdpAccount::Gone;
         }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -277,6 +366,8 @@ impl IdpStanding {
             self.note_failure("the identity provider answered a failure status");
             return IdpAccount::Unknown;
         }
+        // a success status: the realm answered with a user (or a body that is not one)
+        self.note_answer(false, Instant::now());
         match response.json::<serde_json::Value>().await {
             Ok(body) => account_of_body(&body),
             Err(_) => IdpAccount::Unknown,

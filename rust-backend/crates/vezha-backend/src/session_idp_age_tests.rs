@@ -128,7 +128,16 @@ impl World {
 /// Moves the clock forward by `by` without waiting (paused for the jump only; the I/O of the
 /// watchdog and of the stub is real).
 async fn advance(by: StdDuration) {
-    // let every watchdog that was just spawned reach its first wait (the immediate tick, the timers)
+    // VEZHA-22 TL notes finding 2: let every watchdog that was just spawned get through its
+    // IMMEDIATE first tick and register its timers BEFORE the clock is paused. That tick is a timer
+    // of the real clock (it needs a millisecond to pass and one turn of the time driver), so a few
+    // yields are not enough: a watchdog that had not got past it registered its age and its next
+    // tick only after the jump, relative to the moved clock, and the first jump after a spawn was
+    // not honoured (the age tests waited 28 s, 43 s and 60 s of real time). Real sleeps let the
+    // driver turn; the timers of the watchdog are then relative to the unmoved clock.
+    for _ in 0..3 {
+        tokio::time::sleep(StdDuration::from_millis(3)).await;
+    }
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
@@ -212,6 +221,7 @@ async fn an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_
         "user lookup 403",
         "unreachable",
         "no enabled field",
+        "realm answers 404 for every user",
     ] {
         let world = World::new(&[]).await;
         let manager = world.manager;
@@ -222,6 +232,10 @@ async fn an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_
             "user lookup 401" => world.app.stub.set_admin_mode(AdminMode::UsersStatus(401)),
             "user lookup 403" => world.app.stub.set_admin_mode(AdminMode::UsersStatus(403)),
             "unreachable" => world.app.stub.drop_connections(),
+            // a wrong realm name: Keycloak answers 404 for every user id (VEZHA-22 TL notes 4)
+            "realm answers 404 for every user" => {
+                world.app.stub.set_idp_user(manager, IdpUser::Missing)
+            }
             _ => world
                 .app
                 .stub
@@ -310,6 +324,163 @@ async fn one_lookup_per_user_per_tick_and_none_for_a_session_the_database_ended(
     for task in tasks {
         task.abort();
     }
+}
+
+/// The identity-provider lookups of `user` the stub has seen so far.
+fn gets_of(stub: &OidcStub, user: Uuid) -> usize {
+    stub.admin_calls()
+        .iter()
+        .filter(|c| c.method == "GET" && c.path.ends_with(&format!("/users/{user}")))
+        .count()
+}
+
+/// Waits (real time, up to a minute, normally milliseconds) until the stub has seen `n` lookups of
+/// `user`: the tick of a jump is real I/O.
+async fn wait_for_gets(stub: &OidcStub, user: Uuid, n: usize) {
+    for _ in 0..12_000 {
+        if gets_of(stub, user) >= n {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    panic!(
+        "the stub saw {} lookups of {user}, wanted {n}",
+        gets_of(stub, user)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the cache is a burst guard, not a stale answer at the tick (VEZHA-22 TL notes finding 3)
+// ---------------------------------------------------------------------------
+
+/// With a 30 s cache shared per user, the second session of a user ticked inside the cache window
+/// of the first one's lookup, read an answer up to 30 s old, and an account disabled just after that
+/// lookup ended that session about 90 s later. Now the lookups of one user are at least 10 s apart
+/// and no tick reads an answer older than that: session A looks the account up at 60 s (enabled),
+/// the account is disabled, and session B, which ticks at 89 s (29 s later, past the 10 s of the
+/// cache), is ended at that tick, not one tick later.
+#[tokio::test]
+async fn the_second_session_of_a_user_does_not_read_an_answer_older_than_the_minimum_interval() {
+    let world = World::new(&[]).await;
+    world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
+    let remote = |world: &World| SessionRecheck::RemoteControl {
+        server_id: world.server,
+        auth: world.auth(world.owner, false),
+    };
+    let a = world.spawn(world.owner, remote(&world));
+    advance(StdDuration::from_secs(29)).await;
+    let b = world.spawn(world.owner, remote(&world));
+    // t = 60 s: A ticks and looks the account up (enabled)
+    advance(StdDuration::from_secs(31)).await;
+    wait_for_gets(&world.app.stub, world.owner, 1).await;
+    settle().await;
+    assert!(!a.is_finished() && !b.is_finished());
+    // the account is disabled right after that lookup
+    world.app.stub.set_idp_user(world.owner, IdpUser::Disabled);
+    // t = 89 s: B ticks (A does not tick until 120 s); the answer of 29 s ago is not reused
+    advance(StdDuration::from_secs(29)).await;
+    assert!(
+        finished_within_a_second(&b).await,
+        "B read the stale answer of A's lookup and kept a disabled account's session"
+    );
+    assert_eq!(b.await.unwrap(), crate::abuse_limits::SessionEnd::Withdrawn);
+    assert!(!a.is_finished(), "A had not ticked yet");
+    assert_eq!(gets_of(&world.app.stub, world.owner), 2);
+    a.abort();
+}
+
+/// The cache is still a guard against a burst: lookups of one user at least
+/// [`ACCOUNT_TTL`] apart, an answer is reused inside it, and none is older than it once it is over.
+#[tokio::test]
+async fn the_lookups_of_one_user_are_at_least_ten_seconds_apart_and_no_answer_outlives_that() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let standing = IdpStanding::new();
+    let user = Uuid::new_v4();
+    stub.set_idp_user(user, IdpUser::Enabled);
+    assert_eq!(standing.account(&oidc, user).await, IdpAccount::Active);
+    assert_eq!(gets_of(&stub, user), 1);
+    stub.set_idp_user(user, IdpUser::Disabled);
+    // 9 s later (inside the interval): the answer is reused, nothing is asked
+    advance(StdDuration::from_secs(9)).await;
+    assert_eq!(standing.account(&oidc, user).await, IdpAccount::Active);
+    assert_eq!(gets_of(&stub, user), 1, "asked again inside the interval");
+    // 11 s after the lookup: asked again, and the change shows
+    advance(StdDuration::from_secs(2)).await;
+    assert_eq!(standing.account(&oidc, user).await, IdpAccount::Disabled);
+    assert_eq!(gets_of(&stub, user), 2);
+    assert_eq!(ACCOUNT_TTL, StdDuration::from_secs(10));
+}
+
+// ---------------------------------------------------------------------------
+// a 404 is not always a deleted user (VEZHA-22 TL notes finding 4)
+// ---------------------------------------------------------------------------
+
+/// A wrong realm name answers 404 for EVERY user id. Nothing was looked up successfully: no session
+/// is ended, and the ERROR line is written once for the whole burst.
+#[tokio::test]
+async fn a_realm_that_answers_404_for_every_user_ends_no_session_and_says_so_once() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let standing = IdpStanding::new();
+    for _ in 0..8 {
+        let user = Uuid::new_v4();
+        stub.set_idp_user(user, IdpUser::Missing);
+        let account = standing.account(&oidc, user).await;
+        assert_eq!(account, IdpAccount::Unknown, "a 404 storm ended a session");
+        assert!(!account.withdraws());
+    }
+    assert_eq!(
+        standing.misconfiguration_errors(),
+        1,
+        "one ERROR line for the burst, not one per lookup"
+    );
+}
+
+/// One deleted user among healthy ones IS gone (the realm answers for the others); a storm that
+/// outnumbers the healthy answers is read as a misconfiguration; once the realm answers for users
+/// again (and the storm has left the window) a deleted user is gone again.
+#[tokio::test]
+async fn a_deleted_user_among_healthy_ones_is_gone_and_a_majority_of_404s_is_not() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let standing = IdpStanding::new();
+    let healthy = |stub: &OidcStub| {
+        let user = Uuid::new_v4();
+        stub.set_idp_user(user, IdpUser::Enabled);
+        user
+    };
+    let missing = |stub: &OidcStub| {
+        let user = Uuid::new_v4();
+        stub.set_idp_user(user, IdpUser::Missing);
+        user
+    };
+    for _ in 0..4 {
+        let user = healthy(&stub);
+        assert_eq!(standing.account(&oidc, user).await, IdpAccount::Active);
+    }
+    // 4 answers of 200, then 404s: Gone while the 404s are at most half of the answers (1/5 ... 4/8)
+    for n in 1..=4 {
+        let user = missing(&stub);
+        assert_eq!(
+            standing.account(&oidc, user).await,
+            IdpAccount::Gone,
+            "404 number {n} of the realm that answers for others"
+        );
+    }
+    assert_eq!(standing.misconfiguration_errors(), 0);
+    // the fifth 404 makes them the majority (5 of 9): a misconfiguration, fail open
+    let user = missing(&stub);
+    assert_eq!(standing.account(&oidc, user).await, IdpAccount::Unknown);
+    assert_eq!(standing.misconfiguration_errors(), 1);
+    // the storm leaves the window; healthy lookups resume; a deleted user is gone again
+    advance(crate::idp_standing::ANSWER_WINDOW + StdDuration::from_secs(1)).await;
+    for _ in 0..3 {
+        let user = healthy(&stub);
+        assert_eq!(standing.account(&oidc, user).await, IdpAccount::Active);
+    }
+    let user = missing(&stub);
+    assert_eq!(standing.account(&oidc, user).await, IdpAccount::Gone);
 }
 
 // ---------------------------------------------------------------------------

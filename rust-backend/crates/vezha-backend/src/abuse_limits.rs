@@ -8,7 +8,7 @@
 //! | `STATE_CHANGE_RATE_PER_MIN` | 240 | off | POST / PUT / PATCH / DELETE requests per minute, per USER (the verified account), per client ADDRESS for a request nobody vouched for |
 //! | `STREAM_MAX_PER_USER` | 32 | off | concurrent WebSocket / SSE sessions of one user (per class of stream, see below) |
 //! | `AGENT_DOWNLOAD_RATE_PER_MIN` | 30 | off | downloads of an agent binary per client address (the route is unauthenticated) |
-//! | `AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN` | 600 | off | downloads of an agent binary per minute for ALL callers together (a ceiling, not a fairness tool) |
+//! | `AGENT_DOWNLOAD_MAX_CONCURRENT` | 16 | off | downloads of an agent binary IN FLIGHT at the same time, for ALL callers together (the bandwidth bound; replaces the per-minute global ceiling) |
 //! | `WS_MAX_SESSION_SECS` | 28800 (8 h) | off | the age of a terminal, VNC or docker-exec session |
 //!
 //! The first four share the machinery of the auth limiter (`enforce_auth_rate_limit`): a fixed
@@ -52,14 +52,35 @@
 //!
 //! # The agent download
 //!
-//! An unauthenticated bandwidth lever, so two buckets: one per client address
-//! (`AGENT_DOWNLOAD_RATE_PER_MIN`) and one for everybody (`AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN`, a
-//! generous ceiling). When the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset behind a
-//! proxy) the per-address bucket would degenerate into ONE bucket shared by the whole fleet, which
-//! anyone can keep full and which a fleet upgrade of more than 30 agents exhausts: it is NOT
-//! applied then (a start-up warning says so, [`download_startup_warning`]) and only the global
-//! ceiling bounds the route. Every refusal carries `Retry-After`: the seconds until the window of
-//! the refused bucket is over.
+//! An unauthenticated bandwidth lever (about 190 MB per request), so two bounds: a bucket per
+//! client address (`AGENT_DOWNLOAD_RATE_PER_MIN`) and a cap on the downloads IN FLIGHT at once, for
+//! everybody (`AGENT_DOWNLOAD_MAX_CONCURRENT`, default 16, a [`DownloadPermit`] held by the response
+//! body until the body is dropped: finished, the client left, a read error, the response never
+//! polled). Bandwidth is what the route costs, and bandwidth is bounded by how many bodies are being
+//! sent, not by how many requests were made in a minute.
+//!
+//! Neither bound is charged for a request that gets no file (VEZHA-22 TL notes, finding 1): the name
+//! is looked up first (a whitelist and one file open), and a name that is not a known agent binary,
+//! or whose file is absent, is answered 404 and costs nothing. An earlier per-minute global ceiling
+//! was charged before the name was looked at, so one unauthenticated caller sending garbage names at
+//! about 10 requests per second kept it full and every agent install and upgrade was refused (the
+//! agent does not read `Retry-After`).
+//!
+//! When the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset behind a proxy) the
+//! per-address bucket would degenerate into ONE bucket shared by the whole fleet, which anyone can
+//! keep full and which a fleet upgrade of more than 30 agents exhausts: it is NOT applied then (a
+//! start-up warning says so, [`download_startup_warning`]) and only the concurrency cap bounds the
+//! route. Every refusal carries `Retry-After`: the seconds until the window of the refused bucket is
+//! over, or [`DOWNLOAD_BUSY_RETRY_AFTER_SECS`] for the cap.
+//!
+//! Residual, stated: there is no total-time bound on one download (a slow reader keeps its body, and
+//! its permit, for as long as it keeps reading; the server has no write timeout on the route). One
+//! caller that opens `AGENT_DOWNLOAD_MAX_CONCURRENT` downloads of an existing file and reads them
+//! slowly can therefore occupy every slot and refuse the others (429 `0x0001003B`) for as long as it
+//! does so. With proxy information the per-address bucket limits how fast one address opens them (30
+//! a minute by default); without it nothing limits one caller but the cap itself. A per-download
+//! time bound would also cut off a legitimate slow link (the binary is about 190 MB); it is left to
+//! the reverse proxy (a write timeout on `/api/downloads`) and to the owner.
 //!
 //! # The bounds of a stream
 //!
@@ -73,11 +94,24 @@
 //!
 //! The windows live in process memory: single replica, as the auth limiter (a replica count N
 //! multiplies the allowance by N).
+//!
+//! # Eviction at the key cap (VEZHA-22 TL notes, finding 7)
+//!
+//! Each limiter holds at most [`LIMIT_MAX_KEYS`] windows. A new key at the cap evicts the OLDEST
+//! window (the one that opened first, in order: a deterministic rule, pinned by
+//! `a_rotating_key_flood_evicts_exactly_the_oldest_windows_in_the_order_they_opened`); activity of
+//! a key does not move its window (a fixed window), so the evicted one is also the one closest to
+//! expiring. Residual, stated: a caller with as many distinct keys as the table holds (a whole /48
+//! of IPv6 /64s, a botnet of 10 000 addresses) can push the windows of other keys out within one
+//! minute, which resets their counts (a limited key regains its allowance). That costs the caller
+//! 10 000 distinct keys per minute against an allowance of 30 to 240 each; the limiters are a
+//! bound on a single address, not a defence against a distributed flood (the reverse proxy and the
+//! network are).
 
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -96,9 +130,13 @@ pub(crate) const DEFAULT_STATE_CHANGE_RATE_PER_MIN: u32 = 240;
 pub(crate) const DEFAULT_STREAM_MAX_PER_USER: u32 = 32;
 /// `AGENT_DOWNLOAD_RATE_PER_MIN` when unset.
 pub(crate) const DEFAULT_AGENT_DOWNLOAD_RATE_PER_MIN: u32 = 30;
-/// `AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN` when unset: a fleet upgrade of several hundred agents in
-/// one minute still passes, a loop of a download client does not run away.
-pub(crate) const DEFAULT_AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN: u32 = 600;
+/// `AGENT_DOWNLOAD_MAX_CONCURRENT` when unset: 16 bodies of about 190 MB at a time. A fleet upgrade
+/// of hundreds of agents still passes (each download is short; the refused ones are retried), a
+/// caller cannot hold the uplink with more than this many.
+pub(crate) const DEFAULT_AGENT_DOWNLOAD_MAX_CONCURRENT: u32 = 16;
+/// `Retry-After` of a refusal by the concurrency cap: a slot frees when a download ends, which is
+/// seconds away, not a window.
+pub(crate) const DOWNLOAD_BUSY_RETRY_AFTER_SECS: u64 = 5;
 /// `WS_MAX_SESSION_SECS` when unset: 8 hours, a working day.
 pub(crate) const DEFAULT_WS_MAX_SESSION_SECS: u64 = 28_800;
 /// The largest value a per-minute or a per-user setting accepts (a typo such as 1e9 would be
@@ -122,8 +160,8 @@ pub(crate) struct AbuseSettings {
     pub(crate) stream_max_per_user: u32,
     /// 0 = off.
     pub(crate) download_per_min: u32,
-    /// 0 = off.
-    pub(crate) download_global_per_min: u32,
+    /// Downloads in flight at once, all callers together; 0 = off.
+    pub(crate) download_max_concurrent: u32,
     /// `None` = off (`WS_MAX_SESSION_SECS=0`).
     pub(crate) ws_max_session: Option<Duration>,
 }
@@ -134,7 +172,7 @@ impl Default for AbuseSettings {
             state_change_per_min: DEFAULT_STATE_CHANGE_RATE_PER_MIN,
             stream_max_per_user: DEFAULT_STREAM_MAX_PER_USER,
             download_per_min: DEFAULT_AGENT_DOWNLOAD_RATE_PER_MIN,
-            download_global_per_min: DEFAULT_AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN,
+            download_max_concurrent: DEFAULT_AGENT_DOWNLOAD_MAX_CONCURRENT,
             ws_max_session: Some(Duration::from_secs(DEFAULT_WS_MAX_SESSION_SECS)),
         }
     }
@@ -180,9 +218,9 @@ impl AbuseSettings {
                 "AGENT_DOWNLOAD_RATE_PER_MIN",
                 DEFAULT_AGENT_DOWNLOAD_RATE_PER_MIN,
             )?,
-            download_global_per_min: per_min(
-                "AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN",
-                DEFAULT_AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN,
+            download_max_concurrent: per_min(
+                "AGENT_DOWNLOAD_MAX_CONCURRENT",
+                DEFAULT_AGENT_DOWNLOAD_MAX_CONCURRENT,
             )?,
             ws_max_session: (secs > 0).then(|| Duration::from_secs(secs)),
         })
@@ -191,7 +229,7 @@ impl AbuseSettings {
 
 /// The start-up warning of the agent download limit: with `TRUSTED_PROXY_COUNT` unset (0) every
 /// caller behind a reverse proxy looks like ONE address, so the per-address bucket would be one
-/// bucket for the whole fleet and is not applied (the global ceiling still is). `None` when the
+/// bucket for the whole fleet and is not applied (the concurrency cap still is). `None` when the
 /// per-address limit is off or the proxy count is set.
 pub(crate) fn download_startup_warning(
     settings: &AbuseSettings,
@@ -200,8 +238,8 @@ pub(crate) fn download_startup_warning(
     (settings.download_per_min != 0 && trusted_proxy_count == 0).then_some(
         "AGENT_DOWNLOAD_RATE_PER_MIN is on but TRUSTED_PROXY_COUNT is 0 (unset): behind a reverse \
          proxy every caller looks like ONE address, so the per-address download limit degenerates \
-         into one bucket for the whole fleet and is NOT applied; only the global ceiling \
-         (AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN) bounds the download route. Set TRUSTED_PROXY_COUNT \
+         into one bucket for the whole fleet and is NOT applied; only the cap on concurrent \
+         downloads (AGENT_DOWNLOAD_MAX_CONCURRENT) bounds the download route. Set TRUSTED_PROXY_COUNT \
          to the number of proxy hops (stack/DEPLOY.md) to limit per address; leave it 0 only when \
          clients connect to this process directly",
     )
@@ -431,15 +469,42 @@ pub(crate) struct AbuseLimits {
     state_change_users: KeyedWindows,
     state_change_addresses: KeyedWindows,
     downloads: KeyedWindows,
-    downloads_all: KeyedWindows,
+    download_slots: Arc<DownloadSlots>,
     streams: Arc<StreamCounts>,
     dashboards: Arc<StreamCounts>,
     /// Bounds the "the address bucket is skipped" line (one per interval).
     indistinct_gate: crate::log_gate::IntervalGate,
 }
 
-/// The one key of the global download ceiling.
-const DOWNLOADS_ALL_KEY: &str = "all";
+/// The downloads in flight now (all callers together): a counter, released by the drop of the
+/// [`DownloadPermit`].
+pub(crate) struct DownloadSlots {
+    active: AtomicU32,
+}
+
+impl DownloadSlots {
+    /// The number of downloads in flight (0 when every permit was released: the leak check).
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> u32 {
+        self.active.load(Ordering::SeqCst)
+    }
+}
+
+/// One download in flight, counted until this value is dropped. The response body of the download
+/// owns it, so whatever ends the body (the last chunk, the client leaving, a read error, a response
+/// that was never polled) releases the slot.
+#[must_use = "the permit is the count: dropping it releases the slot"]
+pub(crate) struct DownloadPermit {
+    slots: Option<Arc<DownloadSlots>>,
+}
+
+impl Drop for DownloadPermit {
+    fn drop(&mut self) {
+        if let Some(slots) = self.slots.take() {
+            slots.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 impl AbuseLimits {
     pub(crate) fn new(settings: AbuseSettings) -> Self {
@@ -448,7 +513,9 @@ impl AbuseLimits {
             state_change_users: KeyedWindows::new(LIMIT_WINDOW, LIMIT_MAX_KEYS),
             state_change_addresses: KeyedWindows::new(LIMIT_WINDOW, LIMIT_MAX_KEYS),
             downloads: KeyedWindows::new(LIMIT_WINDOW, LIMIT_MAX_KEYS),
-            downloads_all: KeyedWindows::new(LIMIT_WINDOW, 1),
+            download_slots: Arc::new(DownloadSlots {
+                active: AtomicU32::new(0),
+            }),
             streams: Arc::new(StreamCounts::new()),
             dashboards: Arc::new(StreamCounts::new()),
             indistinct_gate: crate::log_gate::IntervalGate::new(Duration::from_secs(600)),
@@ -465,6 +532,12 @@ impl AbuseLimits {
     #[cfg(test)]
     pub(crate) fn dashboard_counts(&self) -> &StreamCounts {
         &self.dashboards
+    }
+
+    /// The downloads in flight (for the tests).
+    #[cfg(test)]
+    pub(crate) fn download_slots(&self) -> &DownloadSlots {
+        &self.download_slots
     }
 
     /// The address windows of the state-change limiter (for the tests).
@@ -590,13 +663,15 @@ impl AbuseLimits {
         }
     }
 
-    /// Charges one agent download: the client address (when the callers can be told apart), then
-    /// everybody (the ceiling). A refusal carries the `Retry-After` of the bucket that refused.
+    /// Admits one agent download that HAS a file to serve (the caller looked the name up first, a
+    /// name without a file costs nothing): the client address (when the callers can be told apart),
+    /// then a slot among the downloads in flight (everybody). The permit is held by the response
+    /// body. A refusal carries the `Retry-After` of the bound that refused.
     pub(crate) fn charge_download(
         &self,
         headers: &HeaderMap,
         now: Instant,
-    ) -> Result<(), ApiError> {
+    ) -> Result<DownloadPermit, ApiError> {
         let per_address = self.settings.download_per_min;
         if per_address != 0
             && client_ip::indistinct_peer(headers).is_none()
@@ -610,19 +685,26 @@ impl AbuseLimits {
             )
             .with_retry_after(wait_secs(wait)));
         }
-        let global = self.settings.download_global_per_min;
-        if global != 0
-            && let Err(wait) = self
-                .downloads_all
-                .admit_or_wait(DOWNLOADS_ALL_KEY, global, now)
-        {
-            return Err(ApiError::too_many_requests(
-                codes::ERR_DOWNLOAD_GLOBAL_RATE_LIMITED,
-                "rate limit: the server is serving too many downloads, try again shortly",
-            )
-            .with_retry_after(wait_secs(wait)));
+        let cap = self.settings.download_max_concurrent;
+        if cap == 0 {
+            return Ok(DownloadPermit { slots: None });
         }
-        Ok(())
+        let taken =
+            self.download_slots
+                .active
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                    (active < cap).then_some(active + 1)
+                });
+        match taken {
+            Ok(_) => Ok(DownloadPermit {
+                slots: Some(self.download_slots.clone()),
+            }),
+            Err(_) => Err(ApiError::too_many_requests(
+                codes::ERR_DOWNLOAD_CONCURRENCY_LIMITED,
+                "rate limit: the server is serving too many downloads at once, try again shortly",
+            )
+            .with_retry_after(DOWNLOAD_BUSY_RETRY_AFTER_SECS)),
+        }
     }
 }
 
