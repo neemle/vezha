@@ -20954,3 +20954,37 @@ The DB tier ran 1795 s at a load average of about 35; the 150-minute budget allo
 
 Container `r8befix2-dev` and Postgres `r8befix2-pg` stopped and removed; `/target/r8befix2` (build, `mut` and `clip` subdirectories) removed with `cargo clean`; the temporary files of the scratchpad folder `r8befix2` listed in the final report.
 
+
+## VEZHA-22 backend integration
+
+Branch `run8-be-int`, cut from main `d697ea13` (run8-p62int), merge of `run8-be-fix2` (39307de3: the dev batch `run8-be` 9f7d9c2f, the independent QA commits and QA-fix batch 2, all cut from `ebfd9738`) with `git merge --no-ff`. Everything below was built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy of the merged tree (`git archive HEAD | docker exec -i ... tar -x -C /w`: the bind mounts of this host fail with "Cannot allocate memory"), `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), target `/target/r8beint` on `vezha165-target`, `--locked`, `CARGO_NET_OFFLINE=true`, Postgres `r8beint-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0` as on main. The owner items of the batch (`TRUSTED_PROXY_COUNT`, the stack realm diff, the live-check lists) are in the sections `## VEZHA-22 fix batch` and `## VEZHA-22 QA-fix batch 2` above and are not repeated; the frontend follow-up for the close frame 1008 on the maximum session age is recorded there and was not done here (no `frontend/`, `agent/` or `stack/` source was touched; `proto/` did not change, so no agent build or test was needed).
+
+### Merge conflicts and their resolution
+
+| file | conflict | resolution |
+|---|---|---|
+| `ci/baselines/test-floor.txt` | `plain`/`db` changed on both sides (main `plain 2025`, `db 1417`; the branch `plain 2072`, `db 1419`, both counted on their own trees) | not either side: set to the MEASURED counts of the merged tree, `plain 2096`, `db 1419` (see "Gates"). The `agent 405` and `agent-windows-rdp 81` lines are main's, untouched. |
+| `rust-backend/TESTING.md` | both sides appended sections at the end of the file after the same base line (18220), so git reported two interleaved hunks | main's file kept whole; the 339 lines the branch added (`## VEZHA-22 fix batch`, `## VEZHA-22 QA-fix batch 2`) appended after it, then this section. No text of either side was changed or dropped (the branch's additions are a single pure-addition hunk of `git diff ebfd9738 run8-be-fix2 -- rust-backend/TESTING.md`). |
+| `ci/baselines/clippy-backend.txt` | none | the baseline is main's (146 in 22 groups) and the merged tree matches it, see "Gates" |
+| `main.rs`, `grpc_modes.rs`, snapshots | none | since `ebfd9738` main changed only the `mock-agent` crate in `rust-backend/crates` (`main.rs`, `rdp_inband.rs`, `rdp_sim.rs`, `Cargo.toml`), which the branch never touched, so the merge is textually and semantically disjoint there; no characterization snapshot changed on either side |
+
+### Gates (measured on the merge tip, not derived)
+
+| gate | result |
+|---|---|
+| `scripts/ci/fmt-gate.sh backend` | OK (`cargo fmt --all --check`) |
+| `scripts/ci/clippy-gate.sh backend` | **146 warnings in 22 (lint, file) groups**, equal to the committed baseline in every group, no slack; the baseline file was NOT refreshed. (The branch's own 147 in 23 was counted against the older main; main's later clean-ups account for the difference, the batch adds none.) Clippy took 289 s. |
+| `scripts/ci/backend-tests.sh plain` | **2096 passed, 0 failed, 1419 ignored** in 3 test binaries, 554 s including the build; derived 2025 + 71 = 2096 (the branch counted 2072 against main's old 2001 base: +71), so measured equals derived |
+| `scripts/ci/backend-tests.sh db` (the whole tier) | **1419 passed, 0 failed** in 2 test binaries, 1132 s (936 s of tests); derived 1417 + 2 = 1419, measured equals derived. No leaked database, no connection-limit refusal |
+| floors set | `ci/baselines/test-floor.txt`: `plain 2096`, `db 1419` (`FLOOR_SLACK=0` passed on both tiers: "2096 passed (floor 2096)", "1419 passed (floor 1419)") |
+| snapshot drift | none. The script's own `git diff` step cannot run in the container (no `.git`: it reports the "changed snapshot" failure and the script exits 1 after both tiers have already reported and passed their floors); instead the 1096 `*.snap*` files of the container tree after both tiers were compared with the merged tree on the host with `diff -r`: identical, and no `.snap.new` exists |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| `scripts/ci/test-backend-tests.sh` | all cases behave as expected (it reads the new floor as 2096 / 1419) |
+
+### Flake classification
+
+No test failed in either tier, so there was nothing to re-run or classify. The two tests that were load-sensitive on earlier runs (`nonce_cache` wall-clock, `session_idp_age`) were rewritten in `run8-be-fix2` and passed here, at a host load average of 14 to 27 (lower than the 35 of the branch's own run).
+
+### Not run
+
+The agent build and tests (the proto did not change in `run8-be-fix2`), the planted-failure mutations of the batch (they ran on the branch tree; the merge adds only the disjoint `mock-agent` changes), `scripts/ci/arch-gate.sh` (not wired into `ci.yml` yet, slice A2).
