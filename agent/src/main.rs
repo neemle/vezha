@@ -13,6 +13,8 @@ mod tls;
 mod upgrade;
 #[cfg(test)]
 mod vezha61b_tests;
+#[cfg(test)]
+mod vezha61bq_tests;
 mod wake_lock;
 #[cfg(test)]
 mod qa8_tests;
