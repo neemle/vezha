@@ -20477,7 +20477,7 @@ Arithmetic. Effective minutes are what a PRIVATE repository would be charged (Li
 1. `--locked` in `docker/Dockerfile.agent-linux`: `cargo chef cook --release ...` (line 147) and `cargo build --release --features enigo ...` (line 160) have no `--locked`, so a release build can resolve different versions than `Cargo.lock` (the macOS and Windows jobs of the workflows do pass it). `Dockerfile.agent-macos` (lines 86, 91) and `Dockerfile.agent-windows` (lines 60, 65) have the same gap. Owner of the change: `run8-pub-b1` (the branch editing `docker/Dockerfile.agent-*`).
 2. Backend: send `signature_expires` (unix seconds), `target_os` and `target_arch` in the update command, from a source that does not exist yet (where the expiry lives is TODO(owner)); without it no keyed agent can update.
 3. Rollout order for the key: ship `SIGNING_PUBKEY_HEX` in an unsigned release first (a keyless agent refuses an update that carries a signature).
-4. Owner inputs left as `TODO(owner)`: the three xsfx archive sha256 values (the first tag run fails at the packing step without them), the signer for the job `sign` and the owner decision above, plus everything the first VEZHA-62 section listed. The scan reports 28 owner markers (rule D03, 7 files) and `--strict` refuses to publish while any is left.
+4. Owner inputs left as `TODO(owner)`: the three xsfx archive sha256 values (the first tag run now fails in the first minute of `check-tag`, see the integration section below, and again at the packing step), the signer for the job `sign` and the owner decision above, plus everything the first VEZHA-62 section listed. The scan reports the owner markers as rule D03 (27 lines in 6 files at the integration, held by the ratchet) and `--strict` refuses to publish while any is not held.
 5. Repository settings no file can set: required status check `CI result` (the one aggregate job; not `platform`, not the matrix names), protected tags `v*`, the reviewer of the environment `release`, the environment `release-signing` only if signing is ever enabled, and that `ratushnyi-labs/xsfx` is readable with the job token (it must be public for `gh release download` with `GITHUB_TOKEN`; not checked).
 
 ### What only GitHub can verify (new items)
@@ -20508,3 +20508,69 @@ All in `vezha165-live:1`, offline, `--rm` containers named `r8p62fix-*`.
 - The new fixture cases (a fake `gh`, throwaway repositories) use `RANDOM` directory names and `find -delete`, no wildcard `rm`; nothing in them reads the network.
 
 Cleanup: every container ran with `--rm`; temp files are under the scratchpad folder `r8p62fix` (a clone of the branch `clone/`, the export tree `out/`, scripts and logs; recursive deletes are blocked, so the two directories are left).
+
+## VEZHA-62 integration
+
+Branch `run8-p62int`, cut from main `92adc9f3` (which already holds the VEZHA-58 integration), merged with `run8-p62fix` (`6be11322`: the VEZHA-62 drafts, the QA commit and the QA-fix batch), then the approved TL review notes. Nothing was pushed; `stack/`, `.github/workflows/`, `agent/` and the backend code are untouched; the drafts stay under `ci/public-export/`.
+
+### Merge conflicts and how they were resolved
+
+| File | Resolution |
+|---|---|
+| `scripts/public-export/scan.sh` | main's version taken whole. The branch-local rule `O01` is dropped: main's `D03` (`TODO(owner)`, WARN) reports the same lines, and the self-test of main already has a fixture for D03 (`src/d03.md`). The `expect O01 'SECURITY.md:1'` line went with the rule. |
+| `scripts/public-export/test-licences.sh` | main's version taken whole (it already carries the same pipe-free `grep ... <<<"$out"` change). |
+| `scripts/public-export/test-public-export.sh` | main's version, plus the branch's `--no-overlay` argument on the three synthetic-repository export calls (`export_in`, `export_strict_deny`, the `--list` comparison: the fixtures hold no overlay sources) and the branch's workflow-validator section, now numbered `[7]` because main added `[6]` (agent Dockerfiles). |
+| `ci/public-export/allowlist.txt`, `scripts/public-export/export.sh` | auto-merged; checked by hand: main's hardening (normalised entries, denied trees, `--policy`, `--known`, `--allow-unfilled-denylist`, the `.ppk/.p12/...` excludes) and the branch's overlay and validator call are both present (the diff against main shows only the branch's additions). |
+| `rust-backend/TESTING.md` | both sides kept (main's QA-fix section, then the VEZHA-62 sections). Cross-references to `O01` and the "28 owner markers" count rewritten to `D03` and the measured count. |
+
+Two follow-ups the merge needed in the branch's own tests: the overlay export fixtures in `test-public-workflows.sh` now pass `--allow-unfilled-denylist --known /nonexistent` (main's export refuses an unfilled denylist, and the scan result is FAIL for it), and the check for the owner markers reads `D03 WARN` instead of `O01`. Three tracker references the drafts carried in comments (`VEZHA-23`, `TESTING.md, VEZHA-62 QA-fix batch`) were reworded (rule T01 on the exported workflows), and the validator and its self-test no longer name the ticket.
+
+### Ratchet
+
+After the merge the real export reports `D03` (`TODO(owner)`) in six files that main did not have: the overlay files and the packer script. They are owner placeholders by design (handle, security contact, signer, xsfx pins, legal confirmation), so `ci/public-export/known-findings.txt` now holds them with a comment: `.github/CODEOWNERS` 1, `.github/workflows/ci.yml` 5, `.github/workflows/release.yml` 12, `CONTRIBUTING.md` 2, `SECURITY.md` 5, `scripts/public-export/xsfx-pack.sh` 2 (27 lines; the two existing D03 entries are unchanged). Measured on the real export of the integrated tree (149 files): 0 FAIL findings, `RESULT: PASS` with `--allow-unfilled-denylist` (the owner denylist is unfilled, so the plain export exits 1 for that reason only, as before), D03 29 known (2 + 27), no "ratchet can be lowered" line. The remaining WARN classes (T01 in the agent sources, R01, I02, C09) are the ones main already carried and are not ratcheted. Each ratchet line is deleted, and the count lowered, when the owner fills the placeholder.
+
+### TL review notes
+
+| # | Note | What was done | Tests |
+|---|---|---|---|
+| 1 | W17 must hold for EVERY path from check-tag to publish | `check_gate` computes, for every job in the needs-closure of the write job (except `check-tag`, `release-gate` and their ancestors), whether `release-gate` is in that job's own transitive needs; one ungated job on the path is W17. `needs` is a conjunction, so "every path passes through the gate" is "every job on a path is gated": `assemble` keeps `check-tag` in its needs for the version output and is gated through the builds. | planted: release-gate removed from `build-native` only, from `build-linux` only, and a new job with no gate on the path; quiet: a gated extra job. |
+| 2 | `changes` filter blind to renames | `git -c core.quotepath=false diff --no-renames --name-only`; rule W26 (every `git diff --name-*` has `--no-renames`; no documentation pattern matches a code path such as `*.rs`, `Cargo.toml`, `*.proto`). | behavioural: 13 cases against a real throwaway git repository running the real script of `ci.yml` (README only, new docs file, LICENSE and NOTICE, Rust edit, Rust delete, **a/main.rs renamed to notes.md**, a document renamed to `.rs`, Cargo.toml, mixed, a non-ASCII document name, a non-ASCII Rust name, schedule, unreadable base); three mutants (no `--no-renames`, no `core.quotepath=false`, `.rs` listed as documentation) are each noticed by the harness. |
+| 3 | defects the validator and tests both missed | `release-gate` and every script of `check-tag` must run under `set -e` and swallow nothing (`\|\| true`, `\|\| echo`, `set +e`) (W17, W13); W20 extended (no `\|\|` and no `continue-on-error` on the packing step, no `if:` other than on the matrix packing target); W23 (`draft: true` literal on every release step); W15 extended (`cache-from` in a tag workflow's Docker build); W24 (`ci-result`: `always()`, needs every enabled job, `success` or `skipped` only, no `!=`); W26 (`.rs` as documentation); W25 (asset names: publish list, uploaded artifact name and path, the assemble map and its count are one set). | planted cases for each (30 new plants in `[3d]`); behavioural: the fake `gh` can now fail only the Nth call: the gate is run with only the default-branch call, only the compare call and only the runs call failing (each refused), plus a control that fails a call that never happens; a mutant `--jq .status \|\| echo identical` is noticed only by the compare-only case. |
+| 4 | xsfx fail-closed preflight | the three pins moved to a workflow-level `env:` (`XSFX_SHA256_LINUX`, `XSFX_SHA256_MACOS_X86_64`, `XSFX_SHA256_MACOS_AARCH64`, still `TODO(owner)`); the first step of `check-tag` (before the checkout, `timeout-minutes: 1`) fails unless each is 64 lower-case hex; the packing steps read the pins from `env` (`env[matrix.xsfx_pin]` for the macOS matrix rows); `xsfx-pack.sh` is unchanged and still fails closed. Rule W27 requires the preflight, every pin in it, the 64-hex test, and no literal pin in a packing step. | behavioural: valid pins pass; all empty, one empty (Linux, macOS aarch64), 65 characters and upper-case hex each fail and the empty ones are named; three mutants (forgets a pin, accepts empty, never fails) noticed; four planted W27 cases. |
+| 5 | key-rollout ordering pointer | two comment lines at the `sign` job: ship `SIGNING_PUBKEY_HEX` in an unsigned release first, a keyless agent refuses an update that carries a `.sig` (`agent/src/upgrade.rs`); hand-off item 3 above is the maintainer-side record. | comment only. |
+| 6 | check-tag used origin/main, release-gate the default branch | `check-tag` asks `gh api repos/$REPO --jq .default_branch` (job `env:` `GH_TOKEN`, `REPO`) and tests `origin/$default`; W13 refuses a hardcoded `origin/main` and a swallowed API error. | behavioural: the fixture's default branch is `trunk` and has no `origin/main`; pass, version mismatch, non-numeric tag, API error (refused), the API naming another default branch (refused), a tag on a side branch (refused, the message names the default branch); mutants with `origin/main` and with `\|\| echo trunk` noticed. |
+| 7 | CONTRIBUTING names internal paths | the `scripts/public-export/...` commands and mentions are gone from `CONTRIBUTING.md` and `dependabot.yml`; the text points at the CI jobs (`lint`, `licences`) and says the maintainers also run an export check before publishing. | exported tree scanned: no R01 or T01 finding in the repository files. |
+
+Not verifiable here: `${{ env[matrix.xsfx_pin] }}` (index syntax into the `env` context from a matrix value) and the workflow-level `env` reaching `check-tag` steps are standard expression features but were not run on GitHub; they join the first-run list ("What only GitHub can verify").
+
+### Numbers
+
+| Suite | Result |
+|---|---|
+| `test-public-workflows.sh` | 207 passed, 0 failed (143 right after the merge; +64 cases for the review notes) |
+| `test-public-export.sh --real` | 132 passed, 0 failed (section `[7]` runs the workflow suite) |
+| `scan.sh --selftest` | 151 passed, 0 failed |
+| `test-licences.sh` | 76 passed, 0 failed |
+| validator on the drafts | 0 FAIL, 0 WARN, 17 owner-TODO markers |
+| `bash -n` | every script of `scripts/public-export/` |
+
+Ten consecutive runs each, in the container `vezha165-live:1` (`bash -c`, a container-local copy of the tree streamed in with `tar`, no bind mount; a throwaway git repository is committed inside so the real-export part has a checkout): `test-public-workflows.sh` 10 of 10 passed (207 each), `scan.sh --selftest` 10 of 10 (151 each), `test-licences.sh` 10 of 10 (76 each), `test-public-export.sh --real` 10 of 10 (132 each; the host was heavily shared, so the ten runs came from two containers started 20 minutes apart, seven and three, instead of one uninterrupted series). 0 flakes in 40 runs, so there is no failing case to capture. The earlier unexplained run-1-of-6 failure of the QA run did not recur; the likely class (a pipe into `grep -q` under `pipefail`, SIGPIPE) is already removed from the shared `ok`/`expect` helpers, and the new fixtures avoid pipes into `grep -q` (here-strings) and use `RANDOM` directory names plus `find -delete`.
+
+### Planted defects of my own (copies of the drafts, real validator)
+
+| # | Defect | Result |
+|---|---|---|
+| P1 | `build-linux` loses its needs altogether | exit 1, W17 on `build-linux` |
+| P2 | the filter asks for rename detection (`-M`) instead of `--no-renames` | exit 1, W26 |
+| P3 | the compare call falls back to a pass (`\|\| true` on the status line) | exit 1, W17 (the behavioural gate cases catch the same defect through the compare-only failing `gh`) |
+| P4 | `draft: ${{ false }}` | exit 1, W23 |
+| P5 | `ci-result` tests `!= "cancelled"` | exit 1, W24 |
+| P6 | `check-tag` compares with `origin/main` again | exit 1, W13 |
+| P7 | the xsfx pin preflight switched off with `if: ${{ false }}` | exit 1, W27 |
+| P8 | asset-name typo in the Windows matrix row (`x64` for `x86_64`) | exit 1, W25 |
+
+The unmodified drafts exit 0 in the same run.
+
+### Cleanup
+
+Containers `r8p62int-*` ran with `--rm` (none is left). Scratch files are in the scratchpad folder `r8p62int` (the scripts and logs of this run), deleted by exact name.
