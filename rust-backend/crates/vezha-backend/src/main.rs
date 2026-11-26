@@ -8239,6 +8239,18 @@ async fn list_my_alert_rules(
     Ok(Json(rules))
 }
 
+/// The row the answer of `update_alert_rule` is built from: on the transaction of the UPDATE when
+/// the request wrote, on the pool's connection when it did not (one statement either way).
+async fn load_updated_alert_rule_row(
+    client: &impl tokio_postgres::GenericClient,
+    rule_id: Uuid,
+) -> Result<tokio_postgres::Row, ApiError> {
+    client
+        .query_one("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
+        .await
+        .map_err(|err| db_error("failed to load updated alert rule", err))
+}
+
 async fn update_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -8382,7 +8394,12 @@ async fn update_alert_rule(
         None => {}
     }
     let wrote = !set_clauses.is_empty();
-    if wrote {
+    // The row the answer is built from. When the request writes, it is read back INSIDE the
+    // transaction of the UPDATE (VEZHA-33 wave A follow-up): a cluster delete that waited for
+    // the commit can cascade the rule away before a read after the commit, and the committed
+    // update would answer 500 "failed to load updated alert rule". The row lock of the UPDATE
+    // holds that delete off until the commit, so the read sees the row the update wrote.
+    let updated_row = if wrote {
         // VEZHA-106: the update and its audit row are one statement (`alert_rule_update_sql`)
         params.push(Box::new(auth.user_id));
         params.push(Box::new(extract_client_ip(&headers)));
@@ -8409,19 +8426,17 @@ async fn update_alert_rule(
         tx.execute(&sql, &param_refs)
             .await
             .map_err(|err| db_error("failed to update alert rule", err))?;
+        let row = load_updated_alert_rule_row(&*tx, rule_id).await?;
         tx.commit()
             .await
             .map_err(|err| db_error("failed to commit the alert rule update", err))?;
-    }
-
-    let updated_row = _pool_guard
-        .query_one("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
-        .await
-        .map_err(|err| db_error("failed to load updated alert rule", err))?;
+        row
+    } else {
+        load_updated_alert_rule_row(&*_pool_guard, rule_id).await?
+    };
     let updated_rule = alert_rule_from_row(&updated_row);
 
-    // VEZHA-33 D1 QA fix (finding 2): the connection is given back BEFORE the NATS publish (the
-    // read-back above was the reason to keep it; it is done). An edit, a disable or an enable is
+    // VEZHA-33 D1 QA fix (finding 2): the connection is given back BEFORE the NATS publish. An edit, a disable or an enable is
     // seen by the evaluator of this node at once (VEZHA-114); the cluster is the one the STORED
     // rule belongs to.
     drop(_pool_guard);
@@ -14157,7 +14172,7 @@ async fn create_alert_rule_group(
         .as_ref()
         .ok_or_else(ApiError::pool_unavailable)?;
 
-    let _pool_guard = pool.get().await?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let owner_row = client
         .query_opt(
@@ -14183,24 +14198,30 @@ async fn create_alert_rule_group(
     }
 
     let id = Uuid::new_v4();
-    // VEZHA-106: the insert and its audit row are one statement
-    client
-        .execute(
-            CREATE_ALERT_RULE_GROUP_SQL,
-            &[
-                &id,
-                &auth.user_id,
-                &cluster_id,
-                &payload.name,
-                &cooldown,
-                &payload.channels_json,
-                &extract_client_ip(&headers),
-            ],
-        )
+    // VEZHA-106: the insert and its audit row are one statement. The group is read back INSIDE
+    // the transaction of the insert (VEZHA-33 wave A follow-up): a cluster delete that waited
+    // for the insert (its foreign key holds the cluster row) can cascade the new group away
+    // before a read after the commit, and the committed create would answer 500 "failed to load
+    // created group".
+    let tx = _pool_guard
+        .begin()
         .await
-        .map_err(|e| db_error("failed to create group", e))?;
-
-    let row = client
+        .map_err(|e| db_error("failed to begin the group create", e))?;
+    tx.execute(
+        CREATE_ALERT_RULE_GROUP_SQL,
+        &[
+            &id,
+            &auth.user_id,
+            &cluster_id,
+            &payload.name,
+            &cooldown,
+            &payload.channels_json,
+            &extract_client_ip(&headers),
+        ],
+    )
+    .await
+    .map_err(|e| db_error("failed to create group", e))?;
+    let row = tx
         .query_one(
             "SELECT id, user_id, cluster_id, name, cooldown_seconds, \
                     channels_json, created_at \
@@ -14209,6 +14230,10 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load created group", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the group create", e))?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     // a new group answers what GET would: its rules, none of which exist yet (VEZHA-118)
     let rules = load_alert_rule_group_rules(client, id).await?;
     // VEZHA-33 D1 QA fix (finding 2): the read-backs are done, the connection goes back to the
