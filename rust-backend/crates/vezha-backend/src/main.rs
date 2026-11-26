@@ -8320,6 +8320,26 @@ async fn check_alert_rule_references_db(
     Ok(())
 }
 
+/// VEZHA-33 D1 TL-notes (finding 1): takes a `FOR KEY SHARE` lock on the CLUSTER row, as the first
+/// lock of a rule write that also locks a group (`lock_alert_rule_group`), and answers whether the
+/// cluster is still there. The order is the one of the cascade of a cluster delete: cluster, then its
+/// groups and rules. Group first and cluster last (the rule row's own foreign key) was the opposite
+/// order and ended in a database deadlock against a cluster delete. A cluster delete now waits for
+/// the rule transaction (it needs the row exclusively), and no cycle is left.
+async fn lock_alert_rule_cluster(
+    tx: &tokio_postgres::Transaction<'_>,
+    cluster_id: Uuid,
+) -> Result<bool, ApiError> {
+    let cluster = tx
+        .query_opt(
+            "SELECT 1 FROM clusters WHERE id = $1 FOR KEY SHARE",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to lock the alert rule cluster", err))?;
+    Ok(cluster.is_some())
+}
+
 /// VEZHA-33 D1 QA fix (finding 1): takes a `FOR KEY SHARE` lock on the group row INSIDE the
 /// transaction that writes a rule naming it, and answers whether the group (of this cluster) is
 /// still there. The group delete takes the same row `FOR UPDATE` before it detaches the rules, so
@@ -8597,11 +8617,16 @@ async fn create_alert_rule(
         .begin()
         .await
         .map_err(|err| db_error("failed to begin the alert rule create", err))?;
-    if let Some(group_id) = rule.group_id
-        && !lock_alert_rule_group(&tx, group_id, cluster_id).await?
-    {
-        let _ = tx.rollback().await;
-        return Err(alert_rule_group_refusal());
+    if let Some(group_id) = rule.group_id {
+        // VEZHA-33 D1 TL-notes (finding 1): cluster first, then group (the order of a cluster delete)
+        if !lock_alert_rule_cluster(&tx, cluster_id).await? {
+            let _ = tx.rollback().await;
+            return Err(ApiError::not_found(0x00050001, "cluster not found"));
+        }
+        if !lock_alert_rule_group(&tx, group_id, cluster_id).await? {
+            let _ = tx.rollback().await;
+            return Err(alert_rule_group_refusal());
+        }
     }
     tx.execute(
         CREATE_ALERT_RULE_SQL,
@@ -8822,11 +8847,16 @@ async fn update_alert_rule(
             .begin()
             .await
             .map_err(|err| db_error("failed to begin the alert rule update", err))?;
-        if let Some(group_id) = group_to_check
-            && !lock_alert_rule_group(&tx, group_id, existing_rule.cluster_id).await?
-        {
-            let _ = tx.rollback().await;
-            return Err(alert_rule_group_refusal());
+        if let Some(group_id) = group_to_check {
+            // VEZHA-33 D1 TL-notes (finding 1): cluster first, then group (the order of a cluster delete)
+            if !lock_alert_rule_cluster(&tx, existing_rule.cluster_id).await? {
+                let _ = tx.rollback().await;
+                return Err(ApiError::not_found(0x00050001, "cluster not found"));
+            }
+            if !lock_alert_rule_group(&tx, group_id, existing_rule.cluster_id).await? {
+                let _ = tx.rollback().await;
+                return Err(alert_rule_group_refusal());
+            }
         }
         tx.execute(&sql, &param_refs)
             .await
@@ -9878,7 +9908,8 @@ async fn create_telegram_link(
         .execute(
             "DELETE FROM telegram_link_tokens WHERE id IN ( \
                SELECT id FROM telegram_link_tokens \
-               WHERE expires_at < NOW() - interval '1 day' LIMIT 100)",
+               WHERE expires_at < NOW() - interval '1 day' LIMIT 100 \
+               FOR UPDATE SKIP LOCKED)",
             &[],
         )
         .await
