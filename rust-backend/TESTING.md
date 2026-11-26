@@ -18387,3 +18387,118 @@ the named tests only. KILLED = at least one of them went red.
   the log files `/target/r8s1f-*.log` of the shared volume (deleted by name);
 * host temp files of this run: the scratchpad folder `r8s1f` (scripts and logs) and `audit_s1f.py` in the Git Bash `/tmp`; the
   worktree `main7eb` of the first attempt was never created (the archive of 7eb455dc went into the container).
+
+## VEZHA-33 S1 completion round 2
+
+Branch `run8-s1g`, cut from `run8-s1f` 4e9d4a62. Docker `vezha165-live:1` (Rust 1.100.0), source copied into the container (`git archive HEAD`), target
+`/target/r8s1g` (seeded from a copy of another run's target directory), Postgres `pg.lite` `max_connections=100` (`r8s1g-pg`; a second one, `r8s1g-pg2`,
+for the mutants and the re-runs, so that nothing but the gate run used the first during the gate), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`,
+host load 20 to 55. This round closes the four open items of "VEZHA-33 S1 completion" (D3 to D6); the decisions D3 to D6 were taken by the orchestrator under the
+owner's delegation and are not re-opened here.
+
+### D3: licence issue and attach are atomic across connections
+
+The one-statement issue (`ISSUE_LICENSE_SQL`) and attach (`ASSIGN_LICENSE_SQL`) leave two active assignments when two of them run on two pooled connections
+(the statement takes its snapshot when it starts and only then waits for the server row; the old shared connection serialised them by accident). Approved fix,
+in `main.rs`: both handlers run the statement inside `PgConn::begin()` (the `Tx`, READ COMMITTED, the server-side `SET LOCAL` timeouts) after a
+transaction-scoped advisory lock, `lock_server_licenses(&tx, server_id, licence)`:
+
+| lock | key (the database hashes the name with `hashtextextended(name, 0)`, as `alert_eval::lock_cooldown` names its keys) | taken by |
+|---|---|---|
+| server | `'vezha:license-server:' \|\| <server uuid>` | issue and attach |
+| licence | `'vezha:license:' \|\| <licence uuid>` | attach only, always AFTER the server's (no cycle): a trial is bound to one server and two attaches of one licence to two servers must not both pass its "held elsewhere" check |
+
+Both are `pg_advisory_xact_lock` (released by the commit or the rollback, never by a connection that goes back to the pool; no session lock). The prefixes
+keep them apart from the cooldown names of the alert evaluator and from the test harness key. The pre-checks (cluster, ownership, validation, the refusals)
+still run on the pooled connection BEFORE `begin()`, so every refusal is the same answer as before; the HTTP behaviour is identical (same statuses, bodies and
+codes; a database failure of the new steps answers the 500 `db_error` of the step it belongs to). The statement text itself is unchanged and is still ONE
+statement with its audit row in it.
+
+Flipped pins (the three source pins that said "one statement, no transaction"; each now asserts the new shape, with a comment citing VEZHA-33 S1 and the approved decision):
+
+| pin test | now asserts (besides what it asserted before about the statement) |
+|---|---|
+| `http_characterization_admin_tests::the_issue_is_one_statement_and_the_handler_refuses_before_running_it` | the handler has exactly one `.begin()` and one `.commit()`, takes `lock_server_licenses(&tx, server_id, None)` once, in the order begin, lock, `ISSUE_LICENSE_SQL`, commit; `LICENSE_SERVER_LOCK_SQL` is `pg_advisory_xact_lock` (not the session lock) keyed `'vezha:license-server:' \|\| $1::uuid::text`; the refusals still come before the write; still no second `.execute(` in the body |
+| `http_characterization_clusters_tests::the_assignment_is_one_statement_and_the_handler_has_no_second_write` | one `.begin()`, one `.commit()`, `lock_server_licenses(&tx, server_id, Some(license_id))` once, in the order begin, locks, `ASSIGN_LICENSE_SQL`, commit; `LICENSE_LOCK_SQL` is the transaction-scoped lock keyed `'vezha:license:' \|\| $1::uuid::text`; no `INSERT`/`UPDATE`/`.execute(` in the handler body (the 404 on no row is still asserted) |
+| `http_characterization_admin_tests::vezha82::each_server_write_is_one_statement_with_its_audit_row_in_it` | the four statements are still one statement with their audit row; for `issue_license_to_server` and `assign_license_to_server` the handler has the transaction (one `.begin()`, one `.commit()`, one `lock_server_licenses(&tx,`, begin before the lock before the statement); the two server-flag writes (`set_server_platform_paused`, `admin_set_ip_stick_mode`) keep "no BEGIN, no transaction" |
+
+The doc of `a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap` now says what it is after the fix (its first session runs the
+bare statement without the lock, so it still shows that the statement alone cannot close the gap; it is green and otherwise unchanged).
+
+New tests (db tier, `http_characterization_admin_tests/vezha82.rs`, floor `db 1434` to `1436`): the two race tests are timing tests (without the lock they go red only
+when two statements really overlap: one single run of `four_concurrent_issues_...` against a mutant passed), so two deterministic ones were added. Another session holds
+the advisory lock of the server (and, for the attach, of the licence) under the name the handlers hash; the route must be SEEN waiting for it in `pg_stat_activity`, must
+have written nothing while it waits, and must answer 201 after the release: `the_licence_issue_waits_for_the_advisory_lock_of_its_server` and
+`the_licence_attach_waits_for_the_advisory_locks_of_its_server_and_of_its_licence`.
+
+Results on the final binary: `four_concurrent_issues_leave_one_active_assignment_and_consistent_rows` 12 of 12 green, `parallel_assignments_to_one_server_leave_one_active_assignment`
+12 of 12 green (also 12 of 12 each on the intermediate binary), the two new lock tests green.
+
+### D4: the ten admin tests that failed in the whole tier
+
+**Not reproduced; cause not proven; most probable cause: the earlier run crossed UTC midnight.** What was done and found:
+
+* The whole db tier was run twice on this branch with the production code of the final tip: once as an exploration on the binary of the D3 commit (1434 passed, 0 failed, 1820 s,
+  with mutant builds running beside it) and once as the gate (1436 passed, 0 failed, 1431 s). None of the ten failed, nor did anything else.
+* It is not a pool or connection-budget defect: the whole `http_characterization_admin_tests::` group (140 tests, `--test-threads 8`) was run in TWO processes at once on
+  one Postgres (the failing run had a second process of the dev on the same server): 140 passed in each, and the sampled peak was 42 client backends of 100. The whole tier peaks
+  at 71 rows of `pg_stat_activity` (about 65 client backends; the harness records 60 for the one-connection tier, `DB_TIER_PEAK_CONNECTIONS`): the exclusive pool costs about 5 to 10
+  connections at the peak and leaves about 30 of headroom for one process (a second whole tier on the same server would not fit, as before). `TEST_POOL_MAX_SIZE = 4` is already
+  explicit in `pg_pool.rs` and is never read from the shell (`DB_POOL_MAX_SIZE` is ignored in a test process), so no harness pool size was changed.
+* The likely cause is the clock: the dev's tier run lasted 2022 s and the commit that records it (85798876) is stamped 00:17 UTC on 2026-11-26, so the run began about 23:40 UTC
+  and crossed UTC midnight. This file already records (the VEZHA-100, VEZHA-101 and VEZHA-180 sections) that the licence and server-list db tests read the database's date in
+  separate statements and that "a run that crosses the database's midnight can flake", guarded in a few tests only; the ten are the long licence, list and sort tests of the admin
+  suite. Both runs above were on one side of midnight (01:10 to 01:41 UTC and 01:44 to 02:14 UTC). A midnight cannot be replayed on the real server, so this is a classification, not a
+  proof; if the ten fail again, record the UTC time of the run before anything else.
+* Nothing was changed for it (no timeout was raised).
+
+### D5: the agent-frames tests and the in-flight statement test, on the final binary
+
+On the binary of the final tip, against `r8s1g-pg2`, host load 25 to 40:
+
+| test(s) | runs | result |
+|---|---|---|
+| `agent_frames_tests::` + `agent_hub_tests` (10 tests, 8 threads) | 3 | 3 x 10 passed |
+| `many_frames_make_few_statements` + `qa::several_streams_make_one_statement_each_per_window` + `db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_second_tick_and_is_not_cancelled` together | 10 | 10 of 10 green; 3 more runs of the two frames tests alone and of the in-flight test alone: all green |
+| plain `usable_connection` filter (`pg_pool_tests::usable_connection_never_waits_for_a_place_nor_opens_a_connection`, the 250 ms wait of `usable_connection_within` never opens a connection) | 1 | passed |
+
+The flipped in-flight test stays as documented above: the revoked session ends at the FIRST tick while the lock is still held, the request in flight is not cancelled and
+completes after the release.
+
+### D6: planted failures (one per build, all KILLED)
+
+Each mutation is one exact-text replacement (a script outside the repository, applied to a copy of the tree, one build per mutant, the named tests only; the scripts are not
+committed). The race mutants ran each of the two race tests up to 12 times, stopping at the first red. KILLED = a named test went red.
+
+| # | planted failure | tier | result |
+|---|---|---|---|
+| M1 to M3 | (the earlier round) deadline-of-a-bound recycle, permit leak, FIFO idle list | plain | KILLED (previous section) |
+| M4 | acquire timeout ignored (`+ 5 s` on the wait for a place) | plain | KILLED: `pg_pool_tests::the_wait_for_a_free_place_ends_at_the_acquire_bound_with_the_pools_503`, `pg_pool_tests::an_unauthenticated_caller_waits_for_a_free_place_for_its_shorter_bound_only` |
+| M5 | a connection the database closed is handed out (`is_closed()` dropped from `reusable`) | plain | KILLED: `pg_pool_tests::a_connection_the_database_closed_is_not_handed_out` |
+| M6 | a stalled connection's place is not freed (`add_permits(1)` removed from `mark_stalled`) | plain | KILLED: `pg_pool_tests::a_stalled_connection_a_caller_still_holds_frees_its_place_and_is_closed_on_release` |
+| M7 | a forced reconnect keeps the old connections (`min_live_id` not set, the stale partition inverted) | plain | KILLED: `pg_pool_tests::a_forced_reconnect_replaces_every_connection_older_than_it` |
+| M8 | a transaction dropped with an open transaction is recycled (`Tx::drop` no longer marks the connection dirty) | db | KILLED: `pg_tx_tests::a_transaction_dropped_without_commit_is_rolled_back_and_its_connection_closed` (and `the_server_ends_a_statement_that_runs_past_the_statement_timeout` in the same run) |
+| M9 | `SET LOCAL statement_timeout` removed (set to 0) | db | KILLED: `pg_tx_tests::a_transaction_starts_with_the_default_server_side_timeouts_and_they_end_with_it`, `pg_tx_tests::the_server_ends_a_statement_that_runs_past_the_statement_timeout` |
+| M10 | savepoint isolation: the failed savepoint is committed instead of rolled back (`Tx::best_effort`) | db | KILLED: `pg_tx_tests::a_best_effort_statement_that_fails_is_rolled_back_alone_and_the_transaction_goes_on` |
+| M11 | D3: both advisory locks removed (`lock_server_licenses` takes nothing) | db | KILLED at run 1 by `four_concurrent_issues_...` and by `parallel_assignments_to_one_server_...` (an earlier single, filtered run of `four_concurrent_issues_...` against this mutant passed once: it is a timing test) |
+| M12 | D3: the lock key is not per server (the name gets a `gen_random_uuid()` suffix, so no two calls share a lock) | db | KILLED at run 1 by both race tests |
+| M13 | D3: the transaction does not span the lock and the statement (it is committed after the locks and the statement runs in a new one, so the lock is gone when it starts) | db | KILLED at run 1 by both race tests |
+| M11b, M12b | D3: M11 and M12 again, run against the two deterministic lock tests (written after M11 to M13 were built) | db | KILLED by both: `vezha82::the_licence_issue_waits_for_the_advisory_lock_of_its_server` and `vezha82::the_licence_attach_waits_for_the_advisory_locks_of_its_server_and_of_its_licence` (red at run 1; the route is never seen waiting, the helper's 90 s deadline ends the test). M13 is not visible to them (the route waits for the other session's lock either way); only the race tests see it |
+
+M4 to M13 were built on the tree of the D3 commit and the two lock tests were not part of M11 to M13; the production code is the same as the final tip's.
+
+### Gates (final tip, measured)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (what `fmt-gate.sh backend` runs) | OK |
+| `clippy-gate.sh backend` (`cargo clippy --workspace --all-targets --locked`, 407 s) | OK: **146 warnings in 23 (lint, file) groups**, nothing new, 8 groups improved. The committed baseline of this tree is 171 / 26, the same file as on the local `main` ref (`git diff 4e9d4a62 main -- ci/baselines/clippy-backend.txt` is empty, so the tree is not stale against that `main`); the orchestrator's current-main figure 147 / 23 is not in this repository's `main` ref, and 146 / 23 does not exceed it. The baseline was NOT refreshed |
+| plain tier (`scripts/ci/backend-tests.sh`: `cargo test --workspace --locked`) | **2020 passed, 0 failed**, 1436 ignored, 67 s of tests (floor `plain 2020`, equal) |
+| db tier (`backend-tests.sh`: `cargo test -p vezha-backend --locked -- --ignored --test-threads 8`, `FLOOR_SLACK=0`, `max_connections=100`) | **1436 passed, 0 failed**, 1431 s (floor `db 1436`, equal): the tier is fully green on the final tip |
+| snapshot drift | none: the 1096 committed `*.snap` files compared with `HEAD` after the tier (`tar --diff`; 1096 files in the container too) are unchanged, and `git diff --exit-code -- '*.snap'` on the host is clean (the script's own drift step cannot run in the container, whose source is an archive and not a repository: it ended with that step's error after both tiers had passed and their floors were checked) |
+| floors (`ci/baselines/test-floor.txt`) | `plain 2020` (measured), `db 1436` (measured: 1434 plus the two lock tests) |
+
+### Leftovers
+
+* containers `r8s1g`, `r8s1g-pg`, `r8s1g-pg2` (stopped and removed by name), `cargo clean` of `/target/r8s1g` (and its `clippy` and `mut` subdirectories), the file `/target/r8s1g-cp.log` of the shared volume;
+* the scratchpad folder `r8s1g` of the session (scripts and logs) and the temporary files `/tmp/r8s1g-*` and `/tmp/bin/*` inside the (removed) container.
