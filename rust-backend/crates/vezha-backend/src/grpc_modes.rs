@@ -7040,10 +7040,24 @@ async fn validate_enrolment_otp(
             subject = %subject,
             attempts,
             cooldown_seconds,
-            "enrolment code used up by wrong guesses; it is locked until the cooldown ends or a new code is made"
+            "{}",
+            used_up_warning(&saved_otp)
         );
     }
     Ok(right)
+}
+
+/// The text of the warning of a code that wrong guesses used up. A 6-digit code still stored is
+/// locked until the cooldown ends; a code of the new format has no cooldown (VEZHA-233): it is dead
+/// until a new code is made or it expires.
+pub(crate) fn used_up_warning(stored: &str) -> &'static str {
+    if crate::enrolment_code::attempt_limit_for(stored)
+        == crate::enrolment_code::NEW_FORMAT_MAX_ATTEMPTS
+    {
+        "enrolment code used up by wrong guesses; it is dead until a new code is made or it expires"
+    } else {
+        "enrolment code used up by wrong guesses; it is locked until the cooldown ends or a new code is made"
+    }
 }
 
 pub(crate) async fn validate_join_otp(

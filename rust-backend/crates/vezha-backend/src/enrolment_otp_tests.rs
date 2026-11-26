@@ -424,6 +424,10 @@ async fn the_warning_for_a_used_up_code_names_the_subject_and_never_a_code() {
         assert!(text.contains("WARN"), "{text}");
         assert!(text.contains(&subject.to_string()), "{kind:?}: {text}");
         assert!(text.contains("attempts=5"), "{kind:?}: {text}");
+        assert!(
+            text.contains("locked until the cooldown ends"),
+            "{kind:?}: the 6-digit code keeps its cooldown text: {text}"
+        );
         assert!(text.contains(&format!("{kind:?}")), "{kind:?}: {text}");
         // a code is six digits and a UUID is hex: the subject is taken out first so that a
         // digit run inside the id cannot be mistaken for a code
@@ -457,6 +461,77 @@ async fn the_warning_for_a_used_up_code_names_the_subject_and_never_a_code() {
             "{kind:?}: the right code as the fifth attempt"
         );
         assert_eq!(warnings_about(subject), "", "{kind:?}");
+    }
+}
+
+/// VEZHA-233 QA-fix: the warning of a used-up code tells the truth for each format. A 6-digit code
+/// still stored is locked until the cooldown ends; a code of the new format has NO cooldown, so
+/// the text must not promise one: it is dead until a new code is made or it expires.
+#[test]
+fn the_used_up_warning_says_what_ends_the_lock_for_each_format() {
+    use crate::grpc_modes::used_up_warning;
+    let legacy = used_up_warning("123456");
+    assert!(
+        legacy.contains("locked until the cooldown ends"),
+        "{legacy}"
+    );
+    assert!(legacy.contains("a new code is made"), "{legacy}");
+    for new_format in ["ABCDEFGHJKMN", "0123456789AB"] {
+        let text = used_up_warning(new_format);
+        assert!(
+            text.contains("dead until a new code is made or it expires"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("cooldown"),
+            "no cooldown is promised: {text}"
+        );
+    }
+    // and the validation logs THROUGH the function, not a literal that can drift from it
+    assert!(
+        validation_source().contains("used_up_warning(&saved_otp)"),
+        "the warning must come from used_up_warning"
+    );
+}
+
+/// The same through the real validation and the log: a code of the new format used up by its
+/// 1000th wrong guess logs the text without a cooldown, once, and never the code.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_warning_for_a_used_up_new_format_code_promises_no_cooldown() {
+    capture_warnings();
+    let codes = Codes::create().await;
+    let client = connect_postgres(codes.db.url(), "warn-probe-new")
+        .await
+        .expect("connect");
+    for kind in [EnrolmentOtp::Join, EnrolmentOtp::Reconnect] {
+        let subject = codes.subject(kind, 0);
+        let (table, column) = match kind {
+            EnrolmentOtp::Join => ("cluster_join_otps", "cluster_id"),
+            EnrolmentOtp::Reconnect => ("server_reconnect_otps", "server_id"),
+        };
+        // a new-format code that has taken 999 guesses: the next wrong one uses it up
+        client
+            .execute(
+                &format!(
+                    "UPDATE {table} SET otp = 'ABCDEFGHJKMN', attempts = 999 WHERE {column} = $1"
+                ),
+                &[&subject],
+            )
+            .await
+            .expect("store a new-format code");
+        assert!(!validate(&client, kind, subject, "0000-0000-0000").await);
+        let text = warnings_about(subject);
+        assert_eq!(text.lines().count(), 1, "{kind:?}: one warning: {text}");
+        assert!(
+            text.contains("dead until a new code is made or it expires"),
+            "{kind:?}: {text}"
+        );
+        assert!(!text.contains("cooldown ends"), "{kind:?}: {text}");
+        assert!(
+            !text.contains("ABCDEFGHJKMN"),
+            "{kind:?}: the code is never logged: {text}"
+        );
     }
 }
 
