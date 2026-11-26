@@ -477,8 +477,9 @@ const COOLDOWN_LOCK_RETRY: std::time::Duration = std::time::Duration::from_milli
 /// connection, and a step cancelled between the two left it held). The key is the same
 /// `hashtextextended(name, 0)` as before, so a holder that takes the lock the other way still
 /// excludes this one. It never blocks the evaluator for long: a holder that does not let go within
-/// five seconds (a stalled connection) or a failed query returns `false` and the caller goes on
-/// without the lock, as before (a duplicate is possible, never a missed alert).
+/// five seconds (a stalled connection) or a failed query returns `false` (each with its own `warn`
+/// line, TL review finding 1) and the caller goes on without the LOCK, not without the firing, as
+/// before (a duplicate is possible, never a missed alert).
 async fn lock_cooldown(db: &impl GenericClient, name: &str) -> bool {
     let give_up_at = std::time::Instant::now() + COOLDOWN_LOCK_WAIT;
     loop {
@@ -493,7 +494,18 @@ async fn lock_cooldown(db: &impl GenericClient, name: &str) -> bool {
             Ok(_) if std::time::Instant::now() < give_up_at => {
                 tokio::time::sleep(COOLDOWN_LOCK_RETRY).await;
             }
-            _ => return false,
+            Ok(_) => {
+                warn!(
+                    lock = name,
+                    waited_secs = COOLDOWN_LOCK_WAIT.as_secs(),
+                    "alert_eval: cooldown lock not obtained in time, opening without it (a duplicate incident is possible)"
+                );
+                return false;
+            }
+            Err(e) => {
+                warn!(%e, lock = name, "alert_eval: cooldown lock query failed, going on without it");
+                return false;
+            }
         }
     }
 }
