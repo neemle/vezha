@@ -3874,3 +3874,7 @@ mod qa421_pipeline;
 // VEZHA-33 wave B, T-ALERT: the evaluator on the pooled database (transactions, no connection
 // across a publish, cancel safety)
 mod t_alert;
+
+// VEZHA-33 T-ALERT QA: cancel sweeps, replica races, the differential transcript
+mod qa_diff_transcript;
+mod qa_t_alert;
