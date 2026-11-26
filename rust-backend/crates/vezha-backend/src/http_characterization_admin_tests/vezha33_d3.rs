@@ -329,6 +329,19 @@ async fn the_refusals_of_the_licence_writes_leave_no_lock_and_no_open_transactio
             "0x00080030",
         ),
     ];
+    // QA F6: a refusal that DROPPED its transaction (instead of rolling it back) would be answered
+    // the same and leave no lock either, but the pool closes such a connection and opens another
+    // one for the next request: the pool's newest connection id (`generation`) moves and the
+    // number of open connections changes. The requests below run one after the other, so the one
+    // connection the first refusal used must serve all the others.
+    let pool = built
+        .app
+        .state
+        .business_db
+        .as_ref()
+        .expect("a business pool")
+        .clone();
+    let mut pool_after_the_first = None;
     for (method, path, body, code) in refusals {
         let answer = call(&built, Some(Who::Admin), method, &path, body).await;
         assert_eq!(
@@ -340,6 +353,13 @@ async fn the_refusals_of_the_licence_writes_leave_no_lock_and_no_open_transactio
         );
         assert_eq!(scalar(&built, ADVISORY_LOCKS).await, "0", "{method} {path}");
         assert_eq!(scalar(&built, IDLE_IN_TX).await, "0", "{method} {path}");
+        let now = (pool.generation(), pool.open_connections());
+        let first = *pool_after_the_first.get_or_insert(now);
+        assert_eq!(
+            now, first,
+            "{method} {path}: the refusal handed its connection back clean (the pool opened no \
+             new one): (generation, open connections)"
+        );
     }
 }
 

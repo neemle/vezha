@@ -118,6 +118,7 @@ mod s2_vezha88;
 mod s2_vezha91;
 mod vezha1_sort;
 mod vezha33_d3;
+mod vezha33_d3_fix;
 mod vezha33_d3_qa;
 mod vezha33_d3_qa_n2;
 mod vezha82;
@@ -7391,14 +7392,11 @@ async fn put_held_at_the_row_lock(
 }
 
 /// A blocked account: each of the four PUTs answers its real `blockedAt` (the instant the customer
-/// list shows, formatted by the same helper) and a null `deletedAt`. The role PUT (F1) still
-/// mirrors the row into the user cache and the entry carries the same two values, not the defaults
-/// of a row that was never asked for them; the license, pause and ip-policy PUTs write no cache
-/// entry any more (VEZHA-33 D3).
+/// list shows, formatted by the same helper) and a null `deletedAt`, and the user cache entry
+/// carries the same two values, not the defaults of a row that was never asked for them.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_only_the_role_caches_it()
- {
+async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_cache_it() {
     assert_clean_environment();
     for (suffix, body, _, _) in USER_PUTS {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -7407,9 +7405,6 @@ async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_
             .await
             .expect("the fixture user is listed as blocked");
         assert!(listed.starts_with("2025-01-01T00:00:00"), "{listed}");
-        // the entry the start-up hydrated (or none): what the license, pause and ip-policy PUTs
-        // must leave exactly as it is
-        let cache_before = cached_json(&cached_user(&built, blocked).await);
 
         let answer = call(
             &built,
@@ -7429,28 +7424,22 @@ async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_
         assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
         assert_eq!(json["id"].as_str(), Some(blocked.to_string().as_str()));
 
-        if suffix != "role" {
-            assert_eq!(
-                cached_json(&cached_user(&built, blocked).await),
-                cache_before,
-                "{suffix}: the route writes no cache entry (VEZHA-33 D3)"
-            );
-        } else {
-            let cached = cached_user(&built, blocked)
-                .await
-                .unwrap_or_else(|| panic!("{suffix}: no cache entry"));
-            assert_eq!(
-                cached.blocked_at.map(crate::to_rfc3339).as_deref(),
-                Some(listed.as_str()),
-                "{suffix}: the cache entry carries the real blocked_at"
-            );
-            assert!(cached.deleted_at.is_none(), "{suffix}");
-            assert_eq!(
-                cached_json(&Some(cached)).unwrap(),
-                json,
-                "{suffix}: the cache entry is the row the answer was built from"
-            );
-        }
+        // (VEZHA-33 D3 QA F5: the license, pause and ip-policy PUTs write the row into the cache
+        // again, as before D3)
+        let cached = cached_user(&built, blocked)
+            .await
+            .unwrap_or_else(|| panic!("{suffix}: no cache entry"));
+        assert_eq!(
+            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
+            Some(listed.as_str()),
+            "{suffix}: the cache entry carries the real blocked_at"
+        );
+        assert!(cached.deleted_at.is_none(), "{suffix}");
+        assert_eq!(
+            cached_json(&Some(cached)).unwrap(),
+            json,
+            "{suffix}: the cache entry is the row the answer was built from"
+        );
         assert!(
             blocked_at_is_first_block(&built, blocked).await,
             "{suffix}: the write left the stored time alone"
@@ -7518,11 +7507,10 @@ async fn a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the
 }
 
 /// An active account is updated as before: the answer shows the new value with null blockedAt and
-/// deletedAt, the row has it, and the cache entry is the answer for the role PUT (the other three
-/// write none since VEZHA-33 D3).
+/// deletedAt, the row has it, and the cache entry is the answer.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_active_account_is_updated_by_the_four_user_puts_and_only_the_role_caches_its_row() {
+async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_is_the_row() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
@@ -7533,8 +7521,6 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_only_the_role_ca
         ("isPlatformAdmin", serde_json::json!(true)),
     ];
     for ((suffix, body, _, _), (field, value)) in USER_PUTS.into_iter().zip(expected) {
-        // the entry the start-up hydrated: the license, pause and ip-policy PUTs leave it alone
-        let cache_before = cached_json(&cached_user(&built, outsider).await);
         let answer = call(
             &built,
             Some(Who::Admin),
@@ -7548,16 +7534,10 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_only_the_role_ca
         assert_eq!(json[field], value, "{suffix}");
         assert!(json["blockedAt"].is_null(), "{suffix}: {json}");
         assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
-        // the role PUT (F1) mirrors; the other three write no cache entry (VEZHA-33 D3)
-        let expected_cache = if suffix == "role" {
-            Some(json)
-        } else {
-            cache_before
-        };
         assert_eq!(
             cached_json(&cached_user(&built, outsider).await),
-            expected_cache,
-            "{suffix}: the cache entry"
+            Some(json),
+            "{suffix}: the cache entry is the answer"
         );
     }
     let columns = user_columns(&built, outsider).await;
@@ -7569,20 +7549,17 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_only_the_role_ca
 }
 
 /// The race, without luck: each PUT's UPDATE is held at the row lock while another session BLOCKS
-/// the account and commits. The held statement must then answer, and (the role PUT, the one that
-/// still mirrors) the cache must hold, the blocked_at that session wrote (an UPDATE that returned
-/// no such column, or a cache entry made from a row read before the lock, shows no block); the
-/// other three write no cache entry since VEZHA-33 D3.
+/// the account and commits. The held statement must then answer, and the cache must hold, the
+/// blocked_at that session wrote (an UPDATE that returned no such column, or a cache entry made
+/// from a row read before the lock, shows no block).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_user_put_held_at_the_row_lock_answers_the_block_committed_meanwhile_and_the_role_caches_it()
- {
+async fn a_user_put_held_at_the_row_lock_answers_and_caches_the_block_committed_meanwhile() {
     assert_clean_environment();
     for (suffix, body, waiting, _) in USER_PUTS {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
         let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
         assert_eq!(listed_blocked_at(&built, outsider).await, None);
-        let cache_before = cached_json(&cached_user(&built, outsider).await);
         let answer = put_held_at_the_row_lock(
             &built,
             outsider,
@@ -7604,20 +7581,12 @@ async fn a_user_put_held_at_the_row_lock_answers_the_block_committed_meanwhile_a
             Some(listed.as_str()),
             "{suffix}: the answer shows the block that committed first"
         );
-        if suffix == "role" {
-            let cached = cached_user(&built, outsider).await.expect("cache entry");
-            assert_eq!(
-                cached.blocked_at.map(crate::to_rfc3339).as_deref(),
-                Some(listed.as_str()),
-                "{suffix}: the cache entry shows it too"
-            );
-        } else {
-            assert_eq!(
-                cached_json(&cached_user(&built, outsider).await),
-                cache_before,
-                "{suffix}: the cache entry is not written (VEZHA-33 D3)"
-            );
-        }
+        let cached = cached_user(&built, outsider).await.expect("cache entry");
+        assert_eq!(
+            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
+            Some(listed.as_str()),
+            "{suffix}: the cache entry shows it too"
+        );
         assert!(
             blocked_at_is_first_block(&built, outsider).await,
             "{suffix}: the PUT did not move the block time"

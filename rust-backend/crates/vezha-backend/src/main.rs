@@ -11555,14 +11555,41 @@ async fn build_admin_dashboard_snapshot(
         .business_db
         .as_ref()
         .ok_or_else(ApiError::pool_unavailable)?;
+    // VEZHA-33 D3 QA F4 (N2): the metrics count is taken BEFORE the business connection, so no
+    // business connection is held while this tick waits for a metrics one (200 ticks beside the
+    // ordinary requests held the whole business pool of 10 behind the metrics pool of 4).
+    let online_servers = count_online_servers(state).await;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    build_admin_dashboard_snapshot_db(client, state).await
+    build_admin_dashboard_snapshot_db(client, state, online_servers).await
+}
+
+/// Servers with a metric sample within 120 s, from the metrics database (0 without one, and when
+/// it cannot be reached or asked).
+async fn count_online_servers(state: &AppState) -> i64 {
+    if let Some(ref met_pool) = state.metrics_db {
+        match met_pool.get().await {
+            Ok(mdb) => mdb
+                .query_one(
+                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
+                     FROM metric_samples \
+                     WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
+                    &[],
+                )
+                .await
+                .map(|r| r.get::<_, i64>("cnt"))
+                .unwrap_or(0),
+            Err(_) => 0,
+        }
+    } else {
+        0
+    }
 }
 
 async fn build_admin_dashboard_snapshot_db(
     client: &tokio_postgres::Client,
     state: &AppState,
+    online_servers: i64,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
     let total_users = query_count(client, "SELECT COUNT(*)::BIGINT FROM app_users").await?;
     let total_admins = query_count(
@@ -11594,25 +11621,6 @@ async fn build_admin_dashboard_snapshot_db(
             row.get::<_, i64>("server_count"),
         );
     }
-
-    // Count online servers from metrics DB (recent activity within 120s)
-    let online_servers = if let Some(ref met_pool) = state.metrics_db {
-        match met_pool.get().await {
-            Ok(mdb) => mdb
-                .query_one(
-                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
-                     FROM metric_samples \
-                     WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
-                    &[],
-                )
-                .await
-                .map(|r| r.get::<_, i64>("cnt"))
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
-    } else {
-        0
-    };
 
     // The live terminal / VNC sessions are counted from the hub's tunnel registry, one entry per
     // session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
@@ -11890,14 +11898,26 @@ async fn delete_global_geo_block(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The returned row of a user PUT into the in-memory user entry (the pre-D3 write-through; see the
+/// comment of `update_user_license`). The store lock is held for the insert only.
+async fn refresh_store_user(state: &AppState, user: &User) {
+    let mut store = state.store.write().await;
+    store.users.insert(user.id, user.clone());
+}
+
 /// The four user PUTs (license, pause, ip-policy, role; VEZHA-87) share one shape: ONE UPDATE that
 /// skips a deleted account (`AND deleted_at IS NULL`, so a deleted or unknown id is the route's own
 /// 404 and nothing is written) and RETURNS the whole row with `blocked_at` / `deleted_at`. The
 /// answer is built from that row, so a blocked account shows its real `blockedAt`. The row lock the
-/// UPDATE takes makes a block or a delete that commits first visible to it. The first three no
-/// longer write the row into an in-memory copy (VEZHA-33 D3: the cache write and its two
-/// out-of-order cache writes, the OWNER NOTE of the VEZHA-87 TL review, are gone with it); the
-/// role change, which still mirrors, is `change_user_role` (F1).
+/// UPDATE takes makes a block or a delete that commits first visible to it. The first three write
+/// the returned row into the in-memory user entry (`refresh_store_user`) AFTER the UPDATE's commit
+/// and after the pooled connection went back, as they did before VEZHA-33 D3 (QA F5: the peer-admin
+/// guard `target_is_platform_admin` of the F1 slice still reads `is_admin` from that entry, so
+/// dropping the refresh changed which answer a block gave after an out-of-band demotion). The cache
+/// write is a blind insert on purpose: re-reading the row under the store write lock would hold that
+/// lock across a database round trip, so the two out-of-order cache writes this leaves open are an
+/// OWNER NOTE in `TESTING.md` (VEZHA-87 TL review), not a fix. The role change mirrors in
+/// `change_user_role` (F1). F1 deletes the map and this helper with it.
 async fn update_user_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11935,6 +11955,8 @@ async fn update_user_license(
     };
     let user = user_from_row(&row);
     ensure_legacy_user_row(client, user_id).await?;
+    drop(_pool_guard);
+    refresh_store_user(&state, &user).await;
 
     Ok(Json(admin_user_to_response(&user)))
 }
@@ -11971,6 +11993,8 @@ async fn update_user_pause(
     };
     let user = user_from_row(&row);
     ensure_legacy_user_row(client, user_id).await?;
+    drop(_pool_guard);
+    refresh_store_user(&state, &user).await;
 
     Ok(Json(admin_user_to_response(&user)))
 }
@@ -12014,6 +12038,8 @@ async fn update_user_ip_policy(
     };
     let user = user_from_row(&row);
     ensure_legacy_user_row(client, user_id).await?;
+    drop(_pool_guard);
+    refresh_store_user(&state, &user).await;
 
     Ok(Json(admin_user_to_response(&user)))
 }
@@ -12823,10 +12849,8 @@ async fn get_prometheus_user_metrics(
     let minutes = params.minutes.clamp(1, 60);
 
     let body = if let (Some(biz_pool), Some(met_pool)) = (&state.business_db, &state.metrics_db) {
-        let _biz_guard = biz_pool.get().await?;
-        let biz_client: &tokio_postgres::Client = &*_biz_guard;
-        let _met_guard = met_pool.get().await?;
-        let met_client: &tokio_postgres::Client = &*_met_guard;
+        let biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*biz_guard;
         // 1) Collect all server IDs the user can access (business DB)
         let server_rows = biz_client
             .query(
@@ -12842,6 +12866,10 @@ async fn get_prometheus_user_metrics(
             )
             .await
             .map_err(|e| db_error("list servers for prometheus", e))?;
+        // VEZHA-33 D3 QA F4: the business connection goes back before the wait for a metrics one.
+        drop(biz_guard);
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
 
         if server_rows.is_empty() {
             "# No servers found\n".to_string()
@@ -12958,10 +12986,8 @@ async fn get_prometheus_server_metrics(
     let minutes = params.minutes.clamp(1, 60);
 
     let body = if let (Some(biz_pool), Some(met_pool)) = (&state.business_db, &state.metrics_db) {
-        let _biz_guard = biz_pool.get().await?;
-        let biz_client: &tokio_postgres::Client = &*_biz_guard;
-        let _met_guard = met_pool.get().await?;
-        let met_client: &tokio_postgres::Client = &*_met_guard;
+        let biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*biz_guard;
         // Verify user can access this server (skip for static token — already admin)
         if !auth.is_admin || auth.user_id != Uuid::nil() {
             require_server_cluster_admin_db(&biz_client, None, server_uuid, &auth).await?;
@@ -12977,6 +13003,10 @@ async fn get_prometheus_server_metrics(
             )
             .await
             .map_err(|e| db_error("load server info", e))?;
+        // VEZHA-33 D3 QA F4: the business connection goes back before the wait for a metrics one.
+        drop(biz_guard);
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
 
         let server_name: String = srow.get("name");
         let alias: Option<String> = srow.try_get("alias").ok().flatten();
@@ -15089,9 +15119,11 @@ async fn get_metrics_range(
         }));
     };
 
-    let _biz_guard = biz_pool.get().await?;
-    let biz_client: &tokio_postgres::Client = &*_biz_guard;
+    let biz_guard = biz_pool.get().await?;
+    let biz_client: &tokio_postgres::Client = &*biz_guard;
     require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+    // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
+    drop(biz_guard);
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(MetricsRangeResponse {
@@ -15133,9 +15165,11 @@ async fn get_historical_metrics(
         }));
     };
 
-    let _biz_guard = biz_pool.get().await?;
-    let biz_client: &tokio_postgres::Client = &*_biz_guard;
+    let biz_guard = biz_pool.get().await?;
+    let biz_client: &tokio_postgres::Client = &*biz_guard;
     require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+    // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
+    drop(biz_guard);
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(HistoricalMetricsResponse {
