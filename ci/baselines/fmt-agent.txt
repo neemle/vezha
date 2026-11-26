@@ -22,7 +22,7 @@
 9 rustfmt src/service/windows.rs
 55 rustfmt src/terminal/mod.rs
 40 rustfmt src/terminal/pty_session.rs
-17 rustfmt src/upgrade.rs
+5 rustfmt src/upgrade.rs
 120 rustfmt src/vnc/capture.rs
 2 rustfmt src/vnc/input.rs
 51 rustfmt src/vnc/mod.rs
