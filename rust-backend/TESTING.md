@@ -23148,3 +23148,65 @@ groups). The arch gate is NOT wired into CI (report mode only), so no CI job rea
 * VEZHA-177 Traefik steps (the header-stripping `headers` middleware first, then `passTLSClientCert`, the proxy secret) and `CLIENT_CERT_STRICT_START`:
   `## VEZHA-177 forwarded client certificate (M1)`, "Owner steps".
 * VEZHA-204: the ops files are tools run by the owner; see `## VEZHA-204 terminal audit secrets`.
+
+## VEZHA-39 A2
+
+Slice A2 of VEZHA-39: the architecture checks (dependency direction, raw SQL outside the Postgres adapter) run in CI as a ratchet. Branch `run8-a39`, cut from `main` fc5eff39. Run the way the other batches were run: Docker only (`vezha165-live:1`, volumes `vezha-shared-cargo` and `vezha165-target`, subdirectory `/target/r8a39`, the tree streamed in with `tar`, `CARGO_NET_OFFLINE=true`). No `rust-backend/src`, `agent/`, `frontend/`, `stack/` or `ci/baselines/` file was touched.
+
+### What changed
+
+| Where | Change |
+|---|---|
+| `.github/workflows/ci.yml` | New job `arch-gate` (pinned toolchain via `setup-rust.sh`, `rust-cache` of `tools/arch-check`, then `bash scripts/ci/test-arch-gate.sh` and `bash scripts/ci/arch-gate.sh`, plain one-line steps). |
+| `scripts/ci/arch-gate.sh` | The default mode is now `ratchet` (was `report`), so the one-line workflow call is the CI mode (check-ci-guards.sh allows no option or env on that step). New: no slack, a group that got better than `ci/arch/baseline.txt` fails until the baseline is refreshed in the same change (`baseline_guard.py no-slack`, the code of `clippy-gate.sh`; `BASELINE_NO_SLACK=0` for a local run). `--refresh` and `--refresh --allow-increase` are unchanged. |
+| `scripts/ci/check-ci-guards.sh` | Requires `arch-gate.sh` and `test-arch-gate.sh` to be called from job `arch-gate` (the call check of the audit gate) and the `setup-rust.sh` step in that job. |
+| `scripts/ci/test-arch-gate.sh` | New section 14 (32 checks, see below); the real-repository check of section 13 no longer insists on 0 unmapped files (the scan may not hold more than the baseline lists: a module that lands before its `[[module]]` entry is a ratchet group). |
+| `scripts/ci/test-ci-guard-calls.sh` | 9 planted failures for the new job (a `continue-on-error`, `\|\| true`, an option, a rename, an `if:` on the self-test, a `continue-on-error` on the self-test, a job-level `if:`, the `setup-rust.sh` step deleted, the job renamed); the real-tree line counts 5 calls. |
+| `scripts/ci/test-arch-gate-mutants.sh` | Mutants 17 to 20 (default mode back to report; no-slack off; its failure swallowed; no-slack against the wrong file); `baseline_guard.py` is copied into the mutant tree. |
+| `ci/README.md` | Job table row and the section "Architecture gate (VEZHA-39 A2)": what is checked, the modes, how to run and refresh, what the baseline and the allowlist mean. |
+
+### How to run
+
+```sh
+bash scripts/ci/arch-gate.sh                    # the CI check (ratchet against ci/arch/baseline.txt)
+bash scripts/ci/arch-gate.sh --refresh          # lock an improvement in; refuses to raise a count
+bash scripts/ci/arch-gate.sh --refresh --allow-increase   # only an owner-accepted increase; explain it in the commit
+bash scripts/ci/test-arch-gate.sh               # the self-test
+ARCH_MUTANTS="17 18 19 20" bash scripts/ci/test-arch-gate-mutants.sh
+```
+
+### What the baseline means
+
+`ci/arch/baseline.txt` is the debt that exists today (`<count> <rule> <file>`), not an approval. The gate fails on a new group or a larger count and, with no slack, on a smaller one that was not refreshed. It only shrinks as the slices of VEZHA-30 migrate and is empty at the end; then `ARCH_GATE_MODE` defaults to `strict` (slice A4) and "warn to fail" of the definition of done is complete. The allowlist (`[[allow_sql]]`) is empty today; each entry needs `approval`, `reason`, `owner`, `expires`, and the checker refuses an entry without them (exit 2).
+
+The baseline on `main` fc5eff39 was stale (the merged VEZHA-2 / 31 / 33 / 205 modules: 11 files not yet in the layer map, `grpc_modes.rs` and `main.rs` larger, new SQL in the metrics modules). It was refreshed with `--refresh --allow-increase` in a SEPARATE commit (message starts `baseline:`): another branch refreshes the same file, so the orchestrator drops or regenerates that commit at merge time (never hand-merge it). The added lines are debt of the merged slices, not of this change.
+
+### Measured
+
+| Run | Result |
+|---|---|
+| `test-arch-gate.sh` (builds, 3 unit tests, repository scan included) | **199 checks, all passed** (167 before; section 14 adds 32) |
+| `test-arch-gate-mutants.sh`, mutants 13, 14, 17, 18, 19, 20 (the gate's own) | 6 killed, 0 survived (control run green) |
+| `check-ci-guards.sh` | OK: 5 audit / waiver-scope / architecture-gate calls |
+| `test-ci-guard-calls.sh` | 64 cases, 59 planted failures red, 0 unexpected |
+| `test-ci-paths.sh` | 56 cases, 17 planted red, 0 unexpected |
+| `test-baseline-guard.sh` | 71 cases, 41 planted red, 0 unexpected |
+| `scripts/ci/arch-gate.sh` on the tree with the refreshed baseline | exit 0, "nothing new relative to the baseline", no slack |
+
+Section 14 of the self-test runs the gate as CI runs it (no `ARCH_GATE_MODE`) on copies of the clean fixture `tools/arch-check/fixtures/ok`: the compliant tree is green; red for each of (a1) a domain crate that depends on an adapter crate (`crate-edge`), (a2) a domain crate that depends on a database driver (`forbidden-crate`), (a3) a domain module that imports a driver (`forbidden-crate-use`), (a4) a domain module that uses an adapter module (`layer-edge`), (b) a planted SQL string literal (`raw-sql-literal`, and only that rule), (c) a planted raw-query call without a literal (`raw-sql-call`, and only that rule), (d) raw SQL in an adapter file that is not on the allowlist (`raw-sql-in-adapter`), (e) an allowlist entry without an approval and (f) with a blank one (exit 2), the improvement without a refresh (no slack, exit 1; `BASELINE_NO_SLACK=0` passes; `--refresh` locks it in and the gate is green), and the committed allowlist has an approval field per entry (0 entries).
+
+### Planted failures on the real tree (copy in the container, each red, the clean tree green before and after)
+
+1. a domain module (`codes.rs`) imports `axum`: `forbidden-crate-use` 0 -> 1, exit 1;
+2. a SQL literal in `datetime.rs`: `raw-sql-literal` 0 -> 1, exit 1;
+3. a raw `batch_execute(s)` call in `codes.rs`: `raw-sql-call`, `db-handle-outside-adapter`, `forbidden-crate-use` new, exit 1;
+4. the baseline above the tree (an improvement without a refresh): the no-slack message, exit 1;
+5. the `arch-gate` step deleted from `ci.yml`: `check-ci-guards.sh` exit 1 naming the job;
+6. an `[[allow_sql]]` entry without an approval in the real `architecture.toml`: exit 2.
+
+### Not covered
+
+* The PR guard `baseline-guard` reads `ci/baselines/` only: a hand-raised `ci/arch/baseline.txt` passes CI; `--refresh` refuses an increase and review of the diff is the control. Extending the guard to `ci/arch/` (kind "counted", totals per rule) is a follow-up for the owner of that script.
+* A job-level `env: ARCH_GATE_MODE: report` on the job `arch-gate` is not caught by `check-ci-guards.sh` (only step keys are checked).
+* Nothing here ran on a GitHub runner; `Swatinem/rust-cache` with `workspaces: tools/arch-check` and the 40 minute job limit are unproven.
+* `tools/arch-check/Cargo.lock` is still not scanned by `audit-gate.sh` (A1 note).

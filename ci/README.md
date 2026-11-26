@@ -12,6 +12,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
 | `Agent tests (Windows)` (`test-agent-windows`, VEZHA-26 R1) | `cargo test --locked` for the agent on `windows-latest` (default features, not `enigo`), then the checks of the log: a `test result:` line, no failure, a passing test of `vnc::rdp::wire_tests::` and of `vnc::rdp_host::tests::`, and a floor on the number of passing `vnc::rdp::` plus `vnc::rdp_host::` tests (the `agent-windows-rdp` line of `test-floor.txt`). **Guarded by `if: github.event_name != 'pull_request'`**: it has never run on a Windows runner (it could not be run where it was written), so it is skipped on pull requests and cannot block one; it runs on pushes to branches and on main. **Not a required check until it has been green once on `windows-latest`**; then delete the `if:` line and add it to the required checks (see "Owner decisions" below). Windows runners count 2x against the quota | `windows-agent-tests-check.sh` (self-test: `test-agent-tests.sh`, in `lint-rust`) |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines; the `cargo-audit` binary is cached by its pinned version (VEZHA-184, see "cargo-audit cache and when the audit runs") | `audit-gate.sh` |
+| `arch-gate` (VEZHA-39 A2) | pinned toolchain (`setup-rust.sh`); the self-test of the architecture gate (`test-arch-gate.sh`: unit tests and build of `tools/arch-check`, a planted dependency violation, a planted SQL literal and a planted raw-query call each shown red, the modes, no slack, the waiver and allowlist rules); then the gate on the repository: the dependency-direction check and the raw-SQL-outside-the-adapter check against `ci/arch/baseline.txt`, a NEW violation fails (see "Architecture gate" below) | `arch-gate.sh`, `test-arch-gate.sh` (and, by hand, `test-arch-gate-qa.sh`, `test-arch-gate-mutants.sh`) |
 | `unused-deps` | **report only** (VEZHA-244): pinned toolchain, `cargo-machete` 0.10.1 installed `--locked`, then a source-text scan of `rust-backend/` and `agent/`; findings go to the log and the step summary and never fail the workflow (see "Unused dependencies (report only)" below) | `setup-rust.sh`, `unused-deps.sh` |
 | `baseline-guard` | **pull requests only** (VEZHA-184): diffs `ci/baselines/*` against the base branch and fails when any baseline got weaker (see "Baseline governance" below); the PR label `baseline-accepted` is the owner's override | `baseline-guard.sh`, `baseline_guard.py` |
 | `changes` | **pull requests only** (VEZHA-184): says whether the PR touches what the macOS / Windows agent builds depend on; both builds `need` it and run only on `agent=true` (see "Path filter and the `Dockerfile.tests` decision" below) | `changed-paths.sh` |
@@ -799,6 +800,72 @@ skipped matrix job really reports the unexpanded name (the reasoning above is Gi
 
 **Dependabot** for `github-actions` (weekly, one grouped PR) already exists (`.github/dependabot.yml`, VEZHA-245);
 nothing to add, the pins are untouched.
+
+## Architecture gate (VEZHA-39 A2)
+
+The target structure of the backend (hexagonal layers, VEZHA-30) and the rule "no raw SQL outside the Postgres adapter" are
+checked by `tools/arch-check` (a standalone Rust crate with its own `Cargo.lock`, built `--locked`) against the committed
+layer map `ci/arch/architecture.toml`. Two checks matter for contributors:
+
+1. **Dependency direction.** A crate or a module may use only the layers the map's `[[edge]]` list allows (`backend` ->
+   `application` / `adapters` / `domain`, `adapters` -> `application` / `domain`, `application` -> `domain`), and `[[forbid]]`
+   keeps drivers, the ORM, the web framework and the async runtime out of `domain` and `application` (rules `crate-edge`,
+   `crate-cycle`, `forbidden-crate`, `forbidden-crate-use`, `layer-edge`, `banned-crate`, `unmapped-file`, `unmapped-crate`).
+2. **Raw SQL.** An SQL-shaped string literal (`raw-sql-literal`), a raw-query call such as `query`, `execute`, `batch_execute`
+   (`raw-sql-call`), SQL built with `format!` or `+` (`sql-interpolated`), a database handle outside the adapter
+   (`db-handle-outside-adapter`) and an ORM escape hatch (`orm-escape-hatch`) are findings everywhere except the Postgres
+   adapter crate (`sql_adapter_globs`), and even there raw SQL needs an `[[allow_sql]]` entry (rule `raw-sql-in-adapter`).
+   SQL in test code is counted but informational.
+
+**The gate** is `scripts/ci/arch-gate.sh`, job `arch-gate`. It reduces the findings to `<count> <rule> <file>` and compares
+them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). Mode `ratchet` is the default and the CI mode
+(`ARCH_GATE_MODE=report` prints and exits 0, for local use; `strict` fails on any finding and is the end state):
+
+- a **new** `(rule, file)` group or a **larger** count fails (a violation moved to another file, a renamed or a split file is
+  a new group until the baseline is refreshed);
+- **no slack**: a group that got **better** than the baseline fails too, so the same change that migrates a file refreshes the
+  baseline and the freed room cannot hide a later regression (the rule of `clippy-gate.sh`; `BASELINE_NO_SLACK=0` turns it off
+  for a local run);
+- `scripts/ci/arch-gate.sh --refresh` rewrites the baseline from the tree; it **refuses to raise** any count or add a group
+  (exit 1, the increases are printed); an owner-accepted increase is `--refresh --allow-increase`, explained in the commit.
+  Review `git diff ci/arch`; after a rebase regenerate the baseline, never hand-merge it. Raising a count by hand is not caught by
+  the gate, and the PR guard `baseline-guard` reads `ci/baselines/` only (it does not cover `ci/arch/`): review of the diff of
+  `ci/arch/baseline.txt` is the control.
+
+**What the baseline means.** It is today's debt, not an approval: it lists what the code still violates (mostly the monolithic
+`vezha-backend` crate before the slices of VEZHA-30 migrate). It only shrinks, as slices migrate, and **must reach empty**:
+then the mode is switched from `ratchet` to `strict` (slice A4: the default in `arch-gate.sh`, and the definition of done of
+VEZHA-39 "checks switch from warn to fail once the last slice is migrated"). Until then the checks are a ratchet: they fail on
+every new violation from the first day, and they cannot be loosened silently.
+
+**The allowlist** (`[[allow_sql]]` in `ci/arch/architecture.toml`) is the one place where hand-written SQL is allowed: the
+maintenance statements of the Postgres adapter (VACUUM, ANALYZE, partition DDL, COPY), each file with a `reason` (at least 20
+characters), an `approval` (a non-blank reference to the owner decision, the VEZHA-29 decision "Можна заекстендитись від орм і
+реалізувати"), an `owner` and an `expires` date (at most 180 days ahead; after it the waiver stops applying and the rule
+`waiver-expired` fails the gate). An entry without an approval is refused by the checker (exit 2), a glob wider than one file or
+one directory level is refused, and `[[ignore]]` (a documented false positive) has the same required fields. **The allowlist is
+empty today**; slice A3 adds the adapter's maintenance file with its approval. A new entry is a change to a file the owner reviews.
+
+**How CI keeps it running.** `check-ci-guards.sh` (run by `setup-rust.sh` in every Rust job and as a step of `lint-rust`) requires
+the job `arch-gate` to call `bash scripts/ci/arch-gate.sh` and `bash scripts/ci/test-arch-gate.sh` as plain one-line steps (no
+`if:`, `continue-on-error`, option or `env:`, exactly one call each) and its `setup-rust.sh` step; `test-ci-guard-calls.sh` plants
+each deletion. The default mode of the script is the ratchet precisely so the call needs no option. A job-level `env:` that sets
+`ARCH_GATE_MODE` is not caught by that scan: review the workflow diff.
+
+**Run it locally** (needs the pinned Rust toolchain; `tools/arch-check` is built into its own `target/`):
+
+```sh
+bash scripts/ci/arch-gate.sh                       # the CI check
+bash scripts/ci/arch-gate.sh --refresh             # after a migration: lock the improvement in, then review git diff ci/arch
+bash scripts/ci/test-arch-gate.sh                  # the self-test: planted violations, modes, no slack, waivers
+bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 20 mutants of the tool and the gate must all be killed
+```
+
+The self-test plants each failure in a copy of a mini workspace (`tools/arch-check/fixtures/ok`, clean) and runs the gate as CI
+runs it: a domain crate that depends on an adapter crate and on a database driver, a domain module that imports a driver and
+one that reaches into an adapter module, a SQL literal, a raw-query call outside the adapter, raw SQL in an adapter file that is
+not on the allowlist, an allowlist entry without (or with a blank) approval, and an improvement without a refresh. The
+compliant fixture is green in the same mode.
 
 ## Running the scripts locally
 
