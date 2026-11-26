@@ -3120,18 +3120,6 @@ async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() 
         format!("{earlier} 2"),
         "the failed send replaced the stored code or reset its guesses"
     );
-    assert_eq!(
-        built
-            .app
-            .state
-            .store
-            .read()
-            .await
-            .otps
-            .get(&("email_verify".to_string(), channel))
-            .map(|record| record.otp.clone()),
-        Some(earlier.clone())
-    );
     // a good send replaces it: one row, new code, guesses reset, the earlier code verifies nothing
     mail.set_mode(MailMode::Accept);
     let good = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
@@ -3386,17 +3374,8 @@ async fn a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_
     );
     assert_eq!(built.mail.as_ref().unwrap().messages().len(), 1);
 
-    // two minutes later (the guard reads the in-memory expiry, `now < expiry - 8 min`)
-    built
-        .app
-        .state
-        .store
-        .write()
-        .await
-        .otps
-        .get_mut(&("email_verify".to_string(), channel))
-        .expect("the code is in memory")
-        .expires_at = crate::datetime::plus_seconds(crate::datetime::now(), 450);
+    // two minutes later (the guard reads the stored expiry, `now < expiry - 8 min`)
+    skip_resend_guard(&built, channel).await;
     let resend = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
     assert_eq!(resend.status, StatusCode::OK, "{}", resend.text());
     assert_eq!(built.mail.as_ref().unwrap().messages().len(), 2);
@@ -6988,19 +6967,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
     let owner_channel = fid(&built, "owner_unverified_channel_id");
     let viewer_channel = fid(&built, "viewer_channel_id");
-    let in_memory = |channel: Uuid| {
-        let built = &built;
-        async move {
-            built
-                .app
-                .state
-                .store
-                .read()
-                .await
-                .otps
-                .contains_key(&("email_verify".to_string(), channel))
-        }
-    };
     let rows = |channel: &'static str| {
         let built = &built;
         async move {
@@ -7019,7 +6985,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
     assert_eq!(rows("owner_unverified_channel_id").await, "1");
     assert_eq!(rows("viewer_channel_id").await, "1");
-    assert!(in_memory(owner_channel).await && in_memory(viewer_channel).await);
 
     // a foreign channel is refused and nothing is removed
     let refused = call(
@@ -7032,7 +6997,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     .await;
     assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text());
     assert_eq!(rows("owner_unverified_channel_id").await, "1");
-    assert!(in_memory(owner_channel).await);
 
     // the owner deletes: the channel and its code are gone, another channel's code stays
     let deleted = call(
@@ -7045,9 +7009,7 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
     .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
     assert_eq!(rows("owner_unverified_channel_id").await, "0");
-    assert!(!in_memory(owner_channel).await);
     assert_eq!(rows("viewer_channel_id").await, "1");
-    assert!(in_memory(viewer_channel).await);
 
     // a platform admin may delete any channel, and the code goes too
     let by_admin = call(
@@ -7065,7 +7027,6 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
         by_admin.text()
     );
     assert_eq!(rows("viewer_channel_id").await, "0");
-    assert!(!in_memory(viewer_channel).await);
 }
 
 /// QA: the edges of the sliding windows are exact (a send exactly an hour or a day old no longer
@@ -9700,7 +9661,7 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
     assert_eq!(built.mail.as_ref().unwrap().messages().len(), 1);
 
-    // a fresh code lives ten minutes, in the database and in memory
+    // a fresh code lives ten minutes
     assert_eq!(
         scalar(
             &built,
@@ -9710,20 +9671,6 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
         )
         .await,
         "true"
-    );
-    let remaining = built
-        .app
-        .state
-        .store
-        .read()
-        .await
-        .otps
-        .get(&("email_verify".to_string(), channel))
-        .map(|record| crate::datetime::millis_between(record.expires_at, crate::datetime::now()))
-        .expect("the code is in memory");
-    assert!(
-        remaining > 590_000 && remaining <= 600_000,
-        "{remaining} ms"
     );
 }
 
