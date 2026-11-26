@@ -16,7 +16,9 @@
 #      that runs the guards). The architecture gate (VEZHA-39 A2) is called the same way as the audit
 #      gate below: arch-gate.sh and test-arch-gate.sh in job arch-gate, plain calls, no option; the job has no job-level
 #      env:, the workflow no top-level env: naming ARCH_GATE_* / ARCH_CHECK_* / BASELINE_NO_SLACK and no trigger a
-#      paths / paths-ignore filter (arch_env_awk below). Such a step may carry only the keys name, id and timeout-minutes: any other key
+#      paths / paths-ignore filter, no branches / branches-ignore / types filter under pull_request and no push filter other than
+#      `branches: ["**"]` (arch_env_awk below), and the job has exactly the bound step list checkout, setup-rust.sh, rust-cache,
+#      test-arch-gate.sh, arch-gate.sh (arch_steps_awk below, VEZHA-39 A2 TL fix). Such a step may carry only the keys name, id and timeout-minutes: any other key
 #      (if, continue-on-error, shell, working-directory, env, with, a duplicate run, whatever the
 #      spelling or quoting) makes it count as missing, because it could be skipped, made non-fatal or
 #      run something else. The job may have no job-level if / continue-on-error / needs /
@@ -324,7 +326,11 @@ call_ok() { # call_ok JOB SCRIPT: 0 when the workflow calls the script from the 
 #     as well, this is the earlier and louder net),
 #   * the workflow has a top-level `env:` that names ARCH_GATE_*, ARCH_CHECK_* or BASELINE_NO_SLACK (a top-level env
 #     for other things is fine),
-#   * the `on:` block (any trigger) has a `paths` or `paths-ignore` key, in block or flow style.
+#   * the `on:` block (any trigger) has a `paths` or `paths-ignore` key, in block or flow style,
+#   * (VEZHA-39 A2 TL fix) `pull_request` has a `branches`, `branches-ignore` or `types` filter, `push` has a
+#     `branches-ignore` or a `branches` other than exactly `["**"]` (the shape of ci.yml today, with `tags-ignore`, which
+#     stays allowed), the `on:` block is flow-style (a `{..}` mapping or an inline value: not readable here, refused)
+#     or has no `pull_request` trigger at all.
 # Block-style YAML only, like the checks above (a flow-style `env: {..}` on one line is read as text).
 # shellcheck disable=SC2016
 arch_env_awk='
@@ -336,7 +342,8 @@ function keyof(s,   k) {
   gsub("^[\"" SQ "]|[\"" SQ "]$", "", k)
   return k
 }
-BEGIN { SQ = "\047"; names = "ARCH_GATE|ARCH_CHECK|BASELINE_NO_SLACK"; jobind = -1; jkind = -1; section = "" }
+BEGIN { SQ = "\047"; names = "ARCH_GATE|ARCH_CHECK|BASELINE_NO_SLACK"; jobind = -1; jkind = -1; section = ""; onind = -1
+  allbranches = "^ +branches:[ \t]*\\[[ \t]*(\"\\*\\*\"|" SQ "\\*\\*" SQ ")[ \t]*\\][ \t]*(#.*)?$" }
 {
   sub(/\r$/, "")
   if (match($0, /^[ \t]+/)) { lead = substr($0, 1, RLENGTH); gsub(/\t/, " ", lead); $0 = lead substr($0, RLENGTH + 1) }
@@ -348,10 +355,26 @@ BEGIN { SQ = "\047"; names = "ARCH_GATE|ARCH_CHECK|BASELINE_NO_SLACK"; jobind = 
     section = keyof($0); isjob = 0; injobs = ($0 ~ /^jobs:[ \t]*$/)
     if (section == "env" && $0 ~ names) wfenv = 1
     if (section == "on" && $0 ~ /paths/) trigger = "paths"
+    if (section == "on") { v = $0; sub(/^[^:]*:[ \t]*/, "", v); if (v != "" && v !~ /^#/) flowon = 1 }
     next
   }
   if (section == "env") { if ($0 ~ names) wfenv = 1; next }
-  if (section == "on") { k = keyof($0); if (k == "paths" || k == "paths-ignore") trigger = k; next }
+  if (section == "on") {
+    k = keyof($0)
+    if (k == "paths" || k == "paths-ignore") trigger = k
+    if (onind < 0) onind = i
+    if ($0 ~ /:[ \t]*\{/) flowon = 1
+    if (i == onind) { trig = k; seen[k] = 1 }
+    else if (i > onind) {
+      # VEZHA-39 A2 TL fix (finding 3): a branches / branches-ignore / types filter of pull_request skips the whole
+      # workflow for a pull request into a branch (or of an activity type) it does not name; branches-ignore of push too.
+      # What ci.yml has today stays allowed, nothing else: push `branches: ["**"]` (every branch) and `tags-ignore`.
+      if (trig == "pull_request" && (k == "branches" || k == "branches-ignore" || k == "types")) prfilter = k
+      if (trig == "push" && k == "branches-ignore") pushfilter = k
+      if (trig == "push" && k == "branches" && $0 !~ allbranches) pushfilter = "branches (only [\"**\"] is allowed)"
+    }
+    next
+  }
   if (!injobs) next
   if (jobind < 0) jobind = i
   if (i == jobind) { isjob = (keyof($0) == job); if (isjob) jobseen++; jkind = -1; next }
@@ -364,10 +387,100 @@ END {
   if (jobenv) { print "job " job " has a job-level env: (the gate needs none, and ARCH_GATE_MODE=report / BASELINE_NO_SLACK=0 there would turn it into a no-op)"; exit 1 }
   if (wfenv) { print "the workflow has a top-level env: that names ARCH_GATE_*, ARCH_CHECK_* or BASELINE_NO_SLACK (it reaches the gate step and can switch the gate off)"; exit 1 }
   if (trigger != "") { print "the on: block has a " trigger " filter (a pull request that touches only the filtered files would skip the whole workflow, the architecture gate with it)"; exit 1 }
+  if (prfilter != "") { print "the on: block has a " prfilter " filter under pull_request (a pull request into another branch, or of another activity type, would run no job at all, the architecture gate with it; ci.yml has `pull_request:` with no filter)"; exit 1 }
+  if (pushfilter != "") { print "the on: block has a " pushfilter " filter under push (the allowed shape is `branches: [\"**\"]` and `tags-ignore`; anything that narrows it can skip the gate)"; exit 1 }
+  if (flowon) { print "the on: block is flow-style (a `{..}` mapping or an inline value): this check reads block style only, so it cannot see the filters; write the triggers as a block"; exit 1 }
+  if (!seen["pull_request"]) { print "the on: block has no pull_request trigger (no pull request would run any job, the architecture gate with it)"; exit 1 }
 }'
 
 arch_env_ok() { # arch_env_ok JOB: 0 when no env: / paths filter can skip or downgrade the job; reason in $arch_env_why
   arch_env_why=$(awk -v job="$1" "$arch_env_awk" "$workflow") && return 0 || return 1
+}
+
+# VEZHA-39 A2 TL fix (finding 3c): the step list of job arch-gate is BOUND. A step before the gate that writes
+# $GITHUB_ENV / $GITHUB_PATH (ARCH_GATE_BIN=/bin/true, a PATH with a fake cargo) or edits scripts/ci/arch-gate.sh would
+# make the one-line gate step a no-op while every other check stays green. The job may have exactly these steps, in this
+# order, and nothing else (no step before, between or after; a `run:` is the one plain line, a `uses:` is the named action
+# with at most a `with:` block):
+#   1 uses actions/checkout            2 run bash scripts/ci/setup-rust.sh      3 uses Swatinem/rust-cache
+#   4 run bash scripts/ci/test-arch-gate.sh                                      5 run bash scripts/ci/arch-gate.sh
+# A step may carry only the keys name, id, timeout-minutes, run (run steps) or uses, with (uses steps): no if, env, shell,
+# continue-on-error, working-directory. Block-style YAML only; anything the awk cannot read counts as a different step.
+# shellcheck disable=SC2016
+arch_steps_awk='
+function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+function keyof(s,   k) {
+  k = s; sub(/^ +(- +)?/, "", k)
+  if (k !~ ("^(\"[^\"]*\"|" SQ "[^" SQ "]*" SQ "|[A-Za-z0-9_.-]+)[ \t]*:([ \t]|$)")) return ""
+  sub(/[ \t]*:([ \t].*)?$/, "", k)
+  gsub("^[\"" SQ "]|[\"" SQ "]$", "", k)
+  return k
+}
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function flush(   sig) {
+  if (!instep) return
+  n++
+  if (stepbad || (uses != "" && run != "") || (uses == "" && run == "") || block) sig = "a step with a key, a form or a multi-line run: this check cannot bind (" (uses != "" ? "uses " uses : "run " run) ")"
+  else if (uses != "") { sig = uses; sub(/@.*$/, "", sig); sig = "uses " sig }
+  else sig = "run " run
+  step[n] = sig
+  instep = 0; uses = ""; run = ""; block = 0; stepbad = 0
+}
+BEGIN {
+  SQ = "\047"; jobind = -1; jkind = -1; stepind = -1; keyind = -1
+  want[1] = "uses actions/checkout"; want[2] = "run bash scripts/ci/setup-rust.sh"; want[3] = "uses Swatinem/rust-cache"
+  want[4] = "run bash scripts/ci/test-arch-gate.sh"; want[5] = "run bash scripts/ci/arch-gate.sh"; nwant = 5
+  ok["name"] = 1; ok["id"] = 1; ok["timeout-minutes"] = 1; ok["run"] = 1; ok["uses"] = 1; ok["with"] = 1
+}
+{
+  sub(/\r$/, "")
+  if (match($0, /^[ \t]+/)) { lead = substr($0, 1, RLENGTH); gsub(/\t/, " ", lead); $0 = lead substr($0, RLENGTH + 1) }
+}
+/^[[:space:]]*(#.*)?$/ { next }
+{
+  i = ind($0)
+  if (i == 0) { flush(); isjob = 0; insteps = 0; injobs = ($0 ~ /^jobs:[ \t]*$/); next }
+  if (!injobs) next
+  if (jobind < 0) jobind = i
+  if (i == jobind) { flush(); insteps = 0; stepind = -1; jkind = -1; isjob = (keyof($0) == job); if (isjob) jobseen++; next }
+  if (!isjob) next
+  if (jkind < 0) jkind = i
+  dash = ($0 ~ /^ +-([ \t]|$)/)
+  if (i == jkind && !(insteps && dash)) { flush(); insteps = 0; stepind = -1; if (keyof($0) == "steps") insteps = 1; next }
+  if (!insteps) next
+  if (stepind < 0) stepind = i
+  if (i == stepind && dash) {
+    flush(); instep = 1
+    t = $0; sub(/^ +-[ ]*/, "", t); keyind = length($0) - length(t)
+  } else if (!instep) {
+    next
+  } else if (i > keyind) {
+    if (lastk == "run") block = 1
+    next
+  } else if (i != keyind) {
+    next
+  }
+  k = keyof($0); lastk = k
+  if (k == "" || !(k in ok)) { stepbad = 1; next }
+  v = $0; sub(/^[^:]*:[ \t]*/, "", v); v = trim(v)
+  if (k == "run") { if (run != "") stepbad = 1; run = norm(v); if (v ~ /^[|>][-+0-9]*$/) run = "|block"; if (v == "") stepbad = 1 }
+  if (k == "uses") { if (uses != "") stepbad = 1; uses = v; if (v == "") stepbad = 1 }
+}
+function norm(s) { gsub(/[ \t]+/, " ", s); return s }
+END {
+  flush()
+  if (!jobseen) { print "job " job " not found"; exit 1 }
+  if (jobseen > 1) { print "job " job " is defined more than once"; exit 1 }
+  for (j = 1; j <= n || j <= nwant; j++) {
+    if (step[j] != want[j]) {
+      print "step " j " of job " job " is `" (j <= n ? step[j] : "(none)") "` but the bound step list expects `" (j <= nwant ? want[j] : "(nothing)") "` there (the list is: checkout, setup-rust.sh, rust-cache, test-arch-gate.sh, arch-gate.sh; any other step could write GITHUB_ENV / GITHUB_PATH or edit the scripts before the gate)"
+      exit 1
+    }
+  }
+}'
+
+arch_steps_ok() { # arch_steps_ok JOB: 0 when the step list of the job is exactly the bound one; reason in $arch_steps_why
+  arch_steps_why=$(awk -v job="$1" "$arch_steps_awk" "$workflow") && return 0 || return 1
 }
 
 # VEZHA-184 (QA fix): the three jobs that make the pull-request checks mean something stay in ci.yml and stay fatal:
@@ -496,6 +609,10 @@ else
   # no env: of the job or the workflow and no paths filter of the triggers may switch the architecture gate off or skip it
   if ! arch_env_ok arch-gate; then
     report "$workflow: $arch_env_why [job arch-gate: see ci/README.md, Architecture gate]"
+  fi
+  # the step list of the job is exactly the bound one: nothing may run before the gate that edits its environment or scripts
+  if ! arch_steps_ok arch-gate; then
+    report "$workflow: $arch_steps_why [job arch-gate: see ci/README.md, Architecture gate]"
   fi
   # the pull-request jobs of VEZHA-184 (see job_awk): present, fatal, no expression interpolated into a run: text
   pr_if="github.event_name == 'pull_request'"

@@ -11,7 +11,9 @@
 # warnings between files of a crate (a new (lint, file) group balanced by a lower one of the same lint
 # and crate) passes: the move-invariant refresh that VEZHA-33..39 need. ci/arch/baseline.txt (the architecture gate,
 # VEZHA-39 A2) is read too, with the strict rule: no new (rule, file) group and no higher count (a move is a new
-# violation there). The rules are in
+# violation there). So is ci/arch/architecture.toml (the CONFIG of that gate, VEZHA-39 A2 TL fix): it may only get
+# stricter (no rule made informational, no higher size limit, no wider SQL adapter globs, no new edge, allowance,
+# ignore or test glob, no forbid dropped or narrowed). The rules are in
 # scripts/ci/baseline_guard.py; ci/README.md, "Baseline governance", explains them.
 #
 # Environment:
@@ -76,17 +78,29 @@ if [ -e "$work/base/$arch_name" ]; then cannot "ci/baselines/$arch_name exists o
 if git cat-file -e "${base}:ci/arch/baseline.txt" 2>/dev/null; then
   git show "${base}:ci/arch/baseline.txt" >"$work/base/$arch_name"
 fi
+# the architecture config (VEZHA-39 A2 TL fix, finding 1): ci/arch/architecture.toml is handed over as arch-config.toml
+# (kind arch-config in baseline_guard.py: it may only get stricter). Same rules as above: reserved name, a base without
+# the file compares with nothing.
+config_name=arch-config.toml
+if [ -e "$work/base/$config_name" ]; then cannot "ci/baselines/$config_name exists on the base: the name is reserved for ci/arch/architecture.toml"; fi
+if git cat-file -e "${base}:ci/arch/architecture.toml" 2>/dev/null; then
+  git show "${base}:ci/arch/architecture.toml" >"$work/base/$config_name"
+fi
 
 # the head side: the working tree, so an uncommitted refresh is checked as well
 if [ -d ci/baselines ]; then
   for f in ci/baselines/*; do
     [ -f "$f" ] || continue
     if [ "$(basename "$f")" = "$arch_name" ]; then cannot "ci/baselines/$arch_name exists: the name is reserved for ci/arch/baseline.txt"; fi
+    if [ "$(basename "$f")" = "$config_name" ]; then cannot "ci/baselines/$config_name exists: the name is reserved for ci/arch/architecture.toml"; fi
     cp "$f" "$work/head/$(basename "$f")"
   done
 fi
 if [ -f ci/arch/baseline.txt ]; then
   cp ci/arch/baseline.txt "$work/head/$arch_name"
+fi
+if [ -f ci/arch/architecture.toml ]; then
+  cp ci/arch/architecture.toml "$work/head/$config_name"
 fi
 
 echo "baseline-guard: ci/baselines at HEAD against ${base_ref} (merge base ${base:0:12})"

@@ -32,6 +32,9 @@ nfiles=$(find "$root/ci/baselines" -maxdepth 1 -type f | wc -l | tr -d ' ')
 # the architecture baseline (VEZHA-39 A2 QA fix) is a baseline file of the guard too (handed over as arch-baseline.txt)
 [ -f "$root/ci/arch/baseline.txt" ] || { echo "test-baseline-guard: ci/arch/baseline.txt is missing (the cases for the architecture baseline need it)" >&2; exit 2; }
 nfiles=$((nfiles + 1))
+# ... and so is the architecture config ci/arch/architecture.toml (VEZHA-39 A2 TL fix; handed over as arch-config.toml)
+[ -f "$root/ci/arch/architecture.toml" ] || { echo "test-baseline-guard: ci/arch/architecture.toml is missing (the cases for the architecture config need it)" >&2; exit 2; }
+nfiles=$((nfiles + 1))
 # the group the arch cases plant on: the first raw-sql-call group of the real baseline (count A, file AF)
 AF=$(awk '$2 == "raw-sql-call" { print $3; exit }' "$root/ci/arch/baseline.txt")
 A=$(awk '$2 == "raw-sql-call" { print $1; exit }' "$root/ci/arch/baseline.txt")
@@ -73,6 +76,7 @@ mkdir -p "$tmp/pristine/scripts/ci" "$tmp/pristine/ci/arch"
 cp "$root/scripts/ci/baseline-guard.sh" "$root/scripts/ci/baseline_guard.py" "$tmp/pristine/scripts/ci/"
 cp -R "$root/ci/baselines" "$tmp/pristine/ci/baselines"
 cp "$root/ci/arch/baseline.txt" "$tmp/pristine/ci/arch/baseline.txt"
+cp "$root/ci/arch/architecture.toml" "$tmp/pristine/ci/arch/architecture.toml"
 (
   cd "$tmp/pristine"
   git init -q -b main
@@ -629,6 +633,336 @@ cp -R "$root/ci/baselines" "$tmp/intro/ci/baselines"
 rc=0
 out=$(cd "$tmp/intro" && env BASELINE_TREE="$tmp/intro" bash scripts/ci/baseline-guard.sh 2>&1) || rc=$?
 check "PASS the change that introduces ci/arch/baseline.txt (none on the base) compares with nothing" 0 'not on the base branch yet'
+
+# ---------------------------------------------------------------- VEZHA-39 A2 TL fix (finding 1): ci/arch/architecture.toml
+# The config decides WHAT the architecture gate counts and allows. A pull request that moves a rule to informational_rules
+# (or raises a limit, widens a glob, adds an edge / allowance / ignore, drops a forbid) makes the gate stop counting while
+# the baseline FALLS, which the baseline rules above accept. The kind `arch-config` makes that red; tightening is free.
+cb() { echo "$tmp/r/ci/arch/architecture.toml"; }
+cedit() { # cedit SED-EXPRESSION on ci/arch/architecture.toml of the copy; fails loudly when nothing changed
+  local before after
+  before=$(cat "$(cb)")
+  sed -i -E "$1" "$(cb)"
+  after=$(cat "$(cb)")
+  if [ "$before" = "$after" ]; then
+    echo "FAIL: the test edit '$1' changed nothing in ci/arch/architecture.toml (the config format moved?)"
+    exit 2
+  fi
+}
+cappend() { printf '\n%s\n' "$1" >>"$(cb)"; } # a block appended to the config of the copy
+ALLOW_BLOCK='[[allow_sql]]
+file = "rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs"
+reason = "maintenance statements without an ORM form"
+approval = "VEZHA-29"
+owner = "team-core"
+expires = "2027-02-25"'
+IGNORE_BLOCK='[[ignore]]
+file = "rust-backend/crates/vezha-backend/src/some_file.rs"
+rule = "raw-sql-call"
+reason = "a known false positive of the call rule"
+owner = "team-core"
+expires = "2027-02-25"'
+GLOB_BLOCK='[[test_glob]]
+glob = "rust-backend/crates/vezha-backend/src/some_helper_tests.rs"
+reason = "no module declares it, test-only helper file"'
+
+# a base that already holds one entry of each waiver kind (for the "later expiry" and "removed" cases)
+rm -rf "$tmp/pristine2"
+cp -R "$tmp/pristine" "$tmp/pristine2"
+{ printf '\n%s\n\n%s\n\n%s\n' "$ALLOW_BLOCK" "$IGNORE_BLOCK" "$GLOB_BLOCK"; } >>"$tmp/pristine2/ci/arch/architecture.toml"
+(
+  cd "$tmp/pristine2"
+  git checkout -q main
+  git add -A
+  git commit -qm "base with waivers"
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -B pr
+)
+fresh2() { rm -rf "$tmp/r"; cp -R "$tmp/pristine2" "$tmp/r"; }
+
+fresh
+guard
+check "PASS the arch config unchanged: counted among the ${nfiles} files" 0 "OK: ${nfiles} baseline file\\(s\\) checked"
+
+# -- loosening: red, each names what got weaker
+fresh
+cedit 's#^(informational_rules = \[.*)\]$#\1, "raw-sql-literal"]#'
+commit
+guard
+check "PLANTED informational_rules gains raw-sql-literal (the gate stops counting SQL literals: the case of the TL review)" 1 "arch-config.toml: settings.informational_rules gains 'raw-sql-literal'"
+
+fresh
+cedit 's#^(informational_rules = \[.*)\]$#\1, "layer-edge", "forbidden-crate-use"]#'
+commit
+guard
+check "PLANTED informational_rules gains layer-edge and forbidden-crate-use (two findings)" 1 "informational_rules gains 'forbidden-crate-use'"
+
+fresh
+cedit 's#^size_limit_lines = 2000$#size_limit_lines = 2001#'
+commit
+guard
+check "PLANTED size_limit_lines raised 2000 -> 2001" 1 'size_limit_lines raised 2000 -> 2001'
+
+fresh
+cedit 's#^(sql_adapter_globs = \[.*)\]$#\1, "rust-backend/crates/vezha-backend/src/**"]#'
+commit
+guard
+check "PLANTED sql_adapter_globs gains an entry" 1 "settings.sql_adapter_globs gains 'rust-backend/crates/vezha-backend/src/\\*\\*'"
+
+fresh
+cedit 's#^sql_adapter_globs = .*#sql_adapter_globs = ["rust-backend/crates/**"]#'
+commit
+guard
+check "PLANTED sql_adapter_globs widened to rust-backend/crates/**" 1 "settings.sql_adapter_globs gains 'rust-backend/crates/\\*\\*'"
+
+fresh
+cedit 's#^infra_allowed_layers = .*#infra_allowed_layers = ["adapters", "backend"]#'
+commit
+guard
+check "PLANTED infra_allowed_layers gains backend" 1 "settings.infra_allowed_layers gains 'backend'"
+
+fresh
+cedit 's#^workspace_manifests = .*#workspace_manifests = []#'
+commit
+guard
+check "PLANTED workspace_manifests emptied (its members are no longer checked)" 1 "settings.workspace_manifests loses 'rust-backend/Cargo.toml'"
+
+fresh
+cedit 's#^banned_crates_file = .*#banned_crates_file = "ci/arch/no-banned.txt"#'
+commit
+guard
+check "PLANTED banned_crates_file points at another list" 1 'settings.banned_crates_file changed'
+
+fresh
+cappend '[[edge]]
+from = "domain"
+to = "adapters"'
+commit
+guard
+check "PLANTED a new [[edge]] domain -> adapters (the business layer may now use an adapter)" 1 'new \[\[edge\]\] domain -> adapters'
+
+fresh
+cedit '/^\[\[forbid\]\]$/{N;/layers = \["domain"\]$/{N;N;d}}'
+commit
+guard
+check "PLANTED a [[forbid]] removed (tokio is allowed in the domain again)" 1 "no longer forbids crate 'tokio' in layer 'domain'"
+
+fresh
+cedit 's#^crates = \["axum", "tonic"\]$#crates = ["axum"]#'
+commit
+guard
+check "PLANTED a [[forbid]] narrowed (tonic is allowed in the adapters again)" 1 "no longer forbids crate 'tonic' in layer 'adapters'"
+
+fresh
+cedit 's#^layers = \["domain", "application"\]$#layers = ["domain"]#'
+commit
+guard
+check "PLANTED a [[forbid]] narrowed by a layer (the application may import the drivers again)" 1 "no longer forbids crate 'sqlx' in layer 'application'"
+
+fresh
+cedit '/^same_layer = "deny"$/d'
+commit
+guard
+check "PLANTED same_layer = deny removed from the adapters layer (adapters may use each other)" 1 'adapters: same_layer goes from deny to allow'
+
+fresh
+cedit 's#^same_layer = "deny"$#same_layer = "allow"#'
+commit
+guard
+check "PLANTED same_layer = deny turned into allow" 1 'same_layer goes from deny to allow'
+
+fresh
+cappend "$ALLOW_BLOCK"
+commit
+guard
+check "PLANTED a new [[allow_sql]] (hand-written SQL allowed in a file)" 1 'new \[\[allow_sql\]\] rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs'
+
+fresh
+cappend "$IGNORE_BLOCK"
+commit
+guard
+check "PLANTED a new [[ignore]] (a finding is waived)" 1 'new \[\[ignore\]\] rust-backend/crates/vezha-backend/src/some_file.rs raw-sql-call'
+
+fresh
+cappend "$GLOB_BLOCK"
+commit
+guard
+check "PLANTED a new [[test_glob]] (a file is declared test-only)" 1 'new \[\[test_glob\]\] rust-backend/crates/vezha-backend/src/some_helper_tests.rs'
+
+fresh
+cedit '/nats_auth\.rs"$/{n;s#layer = "adapters"#layer = "backend"#}'
+commit
+guard
+check "PLANTED an existing [[module]] remapped to another layer (nats_auth.rs: adapters -> backend)" 1 "\\[\\[module\\]\\] rust-backend/crates/vezha-backend/src/nats_auth.rs is mapped to layer 'backend' instead of 'adapters'"
+
+fresh
+cedit '/^name = "mock-agent"$/{n;n;s#layer = "backend"#layer = "domain"#}'
+commit
+guard
+check "PLANTED an existing [[crate]] remapped to another layer" 1 "\\[\\[crate\\]\\] mock-agent is mapped to layer 'domain' instead of 'backend'"
+
+fresh2
+cedit 's#^expires = "2027-02-25"$#expires = "2027-05-01"#'
+commit
+guard
+check "PLANTED the expiry of an existing waiver pushed later (allow_sql, ignore: two findings)" 1 'expires 2027-02-25 -> 2027-05-01 \(a longer waiver\)'
+
+fresh2
+cedit 's#^file = "rust-backend/crates/vezha-adapter-postgres/src/maintenance\.rs"$#file = "rust-backend/crates/vezha-adapter-postgres/src/*.rs"#'
+commit
+guard
+check "PLANTED an existing [[allow_sql]] widened to src/*.rs (a changed glob is a new entry: needs the owner)" 1 'new \[\[allow_sql\]\] rust-backend/crates/vezha-adapter-postgres/src/\*\.rs'
+
+# -- tightening and neutral edits: green
+fresh
+cedit 's#^informational_rules = .*#informational_rules = ["raw-sql-literal-test"]#'
+commit
+guard
+check "PASS informational_rules loses an entry (tightening: the gate counts more)" 0 'OK:'
+
+fresh
+cedit 's#^size_limit_lines = 2000$#size_limit_lines = 1500#'
+commit
+guard
+check "PASS size_limit_lines lowered 2000 -> 1500" 0 'OK:'
+
+fresh
+cedit 's#^sql_adapter_globs = .*#sql_adapter_globs = []#'
+commit
+guard
+check "PASS sql_adapter_globs emptied (tightening)" 0 'OK:'
+
+fresh
+cedit 's#^workspace_manifests = .*#workspace_manifests = ["rust-backend/Cargo.toml", "agent/Cargo.toml"]#'
+commit
+guard
+check "PASS workspace_manifests gains an entry (more is checked)" 0 'OK:'
+
+fresh
+cedit '/^\[\[edge\]\]$/{N;N;/from = "application"\nto = "domain"$/d}'
+commit
+guard
+check "PASS an [[edge]] removed (tightening)" 0 'OK:'
+
+fresh
+cedit 's#^crates = \["axum", "tonic"\]$#crates = ["axum", "tonic", "hyper"]#'
+commit
+guard
+check "PASS a [[forbid]] widened by a crate (tightening)" 0 'OK:'
+
+fresh
+cappend '[[forbid]]
+layers = ["backend"]
+crates = ["diesel"]
+reason = "a new rule of the owner: nothing but sqlx-free adapters"'
+commit
+guard
+check "PASS a new [[forbid]] block" 0 'OK:'
+
+fresh
+cappend '[[module]]
+glob = "rust-backend/crates/vezha-backend/src/brand_new.rs"
+layer = "backend"
+note = "a new file must be mapped"
+
+[[crate]]
+name = "new-crate"
+path = "rust-backend/crates/new-crate"
+layer = "backend"
+
+[[layer]]
+name = "extra"
+description = "a new layer, free by itself (its edges are not)"'
+commit
+guard
+check "PASS a new [[module]], [[crate]] and [[layer]] (new files must be mapped)" 0 'OK:'
+
+fresh
+cedit 's#^(\[\[layer\]\])$#\# a comment-only edit\n\1#'
+commit
+guard
+check "PASS a comment-only edit of the arch config" 0 'OK:'
+
+fresh2
+cedit 's#^expires = "2027-02-25"$#expires = "2027-01-15"#'
+commit
+guard
+check "PASS the expiry of existing waivers shortened" 0 'OK:'
+
+fresh2
+cedit '/^\[\[allow_sql\]\]$/,/^expires = /d'
+commit
+guard
+check "PASS an [[allow_sql]] removed (tightening)" 0 'OK:'
+
+# -- the label, the self-protection, the shape of the file
+fresh
+cedit 's#^(informational_rules = \[.*)\]$#\1, "raw-sql-literal"]#'
+commit
+guard BASELINE_ACCEPTED=true
+check "PASS the owner label turns the loosened arch config into ACCEPTED (the one override, not a new one)" 0 'ACCEPTED'
+
+fresh
+cedit 's#^(informational_rules = \[.*)\]$#\1, "raw-sql-literal"]#'
+commit
+neuter
+base_guard
+check "PLANTED the loosened arch config + a neutered baseline_guard.py in the same pull request: the BASE's guard is still red" 1 'informational_rules gains'
+
+fresh
+rm "$(cb)"
+commit
+guard
+check "PLANTED the arch config deleted" 1 'arch-config.toml: the baseline file is deleted'
+
+fresh
+printf '[[edge\n' >>"$(cb)"
+commit
+guard
+check "PLANTED an unparseable arch config is refused (exit 2, fail closed, not 'nothing weaker')" 2 'cannot be parsed as TOML'
+
+fresh
+cedit 's#^size_limit_lines = 2000$#size_limit_lines = "2000"#'
+commit
+guard
+check "PLANTED a wrong type (size_limit_lines as a string) is refused (exit 2)" 2 'size_limit_lines must be an integer'
+
+fresh
+cedit 's#^(informational_rules = \[.*)\]$#\1, "raw-sql-literal"]#'
+printf '[[edge\n' >>"$(cb)"
+commit
+guard BASELINE_ACCEPTED=true
+check "PLANTED an unparseable arch config still fails with the label (the label accepts findings, not unreadable input)" 2 'cannot be parsed as TOML'
+
+fresh
+cp "$(cb)" "$tmp/r/ci/baselines/arch-config.toml"
+commit
+guard
+check "PLANTED the reserved name arch-config.toml inside ci/baselines is refused" 2 'name is reserved for ci/arch/architecture.toml'
+
+# the change that INTRODUCES the config (the base has none): nothing to compare with, but it must parse
+rm -rf "$tmp/intro2"
+mkdir -p "$tmp/intro2/scripts/ci" "$tmp/intro2/ci"
+cp "$root/scripts/ci/baseline-guard.sh" "$root/scripts/ci/baseline_guard.py" "$tmp/intro2/scripts/ci/"
+cp -R "$root/ci/baselines" "$tmp/intro2/ci/baselines"
+(
+  cd "$tmp/intro2"
+  git init -q -b main
+  git config user.name tester
+  git config user.email tester@example.invalid
+  git config core.autocrlf false
+  git add -A
+  git commit -qm base
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b pr
+  mkdir -p ci/arch
+  cp "$root/ci/arch/architecture.toml" ci/arch/architecture.toml
+  git add -A
+  git commit -qm "add the arch config"
+)
+rc=0
+out=$(cd "$tmp/intro2" && env BASELINE_TREE="$tmp/intro2" bash scripts/ci/baseline-guard.sh 2>&1) || rc=$?
+check "PASS the change that introduces ci/arch/architecture.toml (none on the base) compares with nothing" 0 'arch-config.toml: not on the base branch yet'
 
 echo
 echo "test-baseline-guard: $cases cases, $planted planted failures went red as expected, $failures unexpected"

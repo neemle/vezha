@@ -9,7 +9,9 @@
 #
 # Mutants 21 to 39 (VEZHA-39 A2 QA-fix batch) also break the other guards of that batch: baseline_guard.py and
 # baseline-guard.sh (judged by test-baseline-guard.sh) and check-ci-guards.sh (judged by test-ci-guard-calls.sh), each
-# in a throw-away copy of scripts/ci with its own control run.
+# in a throw-away copy of scripts/ci with its own control run. Mutants 40 to 63 (VEZHA-39 A2 TL-notes batch) break the
+# arch-config kind of the baseline guard, the on: filters and the bound step list of check-ci-guards.sh and the hook
+# refusal of arch-gate.sh in GitHub Actions.
 #
 # CARGO_TARGET_DIR is honoured for the mutant builds (debug profile, `cargo build --locked`); the self-test runs
 # with ARCH_CHECK_BIN set and ARCH_TEST_SKIP_REAL=1 (the mutants are judged on the fixtures, not the repository).
@@ -159,6 +161,81 @@ add 38 "check-ci-guards.sh no longer refuses a paths / paths-ignore filter of th
 add 39 "check-ci-guards.sh never runs the env / paths check (QA fix 1)" cg \
   '  if ! arch_env_ok arch-gate; then' \
   '  if false; then'
+
+# ---- VEZHA-39 A2 TL-notes batch: the arch-config kind of the baseline guard, the hook refusal of arch-gate.sh, the
+# on: filters and the bound step list of check-ci-guards.sh (same kinds as above)
+add 40 "baseline_guard.py does not flag a rule added to informational_rules (the gate stops counting it; TL finding 1)" bg \
+  'for rule in sorted(set(str_list(head_path, hs, "informational_rules")) - set(str_list(base_path, bs, "informational_rules"))):' \
+  'for rule in []:'
+add 41 "baseline_guard.py does not flag a raised size_limit_lines (TL finding 1)" bg \
+  '    if new > old:' \
+  '    if new > old + 100000:'
+add 42 "baseline_guard.py does not flag a wider sql_adapter_globs (TL finding 1)" bg \
+  '    for key in ("sql_adapter_globs", "infra_allowed_layers"):' \
+  '    for key in ("infra_allowed_layers",):'
+add 43 "baseline_guard.py does not flag a new [[edge]] (TL finding 1)" bg \
+  'for source, target in sorted(arch_pairs(head_path, head, "edge", "from", "to") - arch_pairs(base_path, base, "edge", "from", "to")):' \
+  'for source, target in []:'
+add 44 "baseline_guard.py does not flag a removed or narrowed [[forbid]] (TL finding 1)" bg \
+  'for layer, crate in sorted(arch_forbidden(base_path, base) - arch_forbidden(head_path, head)):' \
+  'for layer, crate in []:'
+add 45 "baseline_guard.py does not flag a new [[allow_sql]] / [[ignore]] / [[test_glob]] (TL finding 1)" bg \
+  '            if key not in was:' \
+  '            if False:'
+add 46 "baseline_guard.py does not flag a later expires of an existing waiver (TL finding 1)" bg \
+  'elif kind != "test_glob" and date_later(' \
+  'elif False and date_later('
+add 47 "baseline_guard.py flags every change of informational_rules, a removed entry too (over-strict; TL finding 1)" bg \
+  'str_list(head_path, hs, "informational_rules")) - set(' \
+  'str_list(head_path, hs, "informational_rules")) ^ set('
+add 48 "baseline_guard.py reads an unparseable architecture.toml as an empty one (fails open; TL finding 1)" bg \
+  'die(f"baseline-guard: {path} cannot be parsed as TOML ({error})")' \
+  'return {"settings": {"size_limit_lines": 0}}'
+add 49 "baseline_guard.py does not flag a [[module]] / [[crate]] remapped to another layer (TL finding 1)" bg \
+  '            if key in was and was[key].get("layer") != now[key].get("layer"):' \
+  '            if False:'
+add 50 "baseline_guard.py does not flag same_layer going from deny to allow (TL finding 1)" bg \
+  '        if mode == "deny" and head_layers.get(layer, "deny") != "deny":' \
+  '        if False:'
+add 51 "baseline-guard.sh never copies the head architecture.toml (TL finding 1)" bgsh \
+  '  cp ci/arch/architecture.toml "$work/head/$config_name"' \
+  '  true'
+add 52 "baseline-guard.sh never reads the base architecture.toml (TL finding 1)" bgsh \
+  '  git show "${base}:ci/arch/architecture.toml" >"$work/base/$config_name"' \
+  '  true'
+add 53 "check-ci-guards.sh no longer refuses a branches / branches-ignore / types filter of pull_request (TL finding 3b)" cg \
+  '  if (prfilter != "") {' \
+  '  if (0) {'
+add 54 "check-ci-guards.sh no longer refuses a branches-ignore or a narrowed branches of push (TL finding 3b)" cg \
+  '  if (pushfilter != "") {' \
+  '  if (0) {'
+add 55 "check-ci-guards.sh accepts any branches value of push (only [\"**\"] is allowed; TL finding 3b)" cg \
+  '&& $0 !~ allbranches)' \
+  '&& 0)'
+add 56 "check-ci-guards.sh no longer refuses a flow-style on: block (TL finding 3b)" cg \
+  '  if (flowon) {' \
+  '  if (0) {'
+add 57 "check-ci-guards.sh no longer requires a pull_request trigger (TL finding 3b)" cg \
+  '  if (!seen["pull_request"]) {' \
+  '  if (0) {'
+add 58 "check-ci-guards.sh never runs the bound step list check of arch-gate (TL finding 3c)" cg \
+  '  if ! arch_steps_ok arch-gate; then' \
+  '  if false; then'
+add 59 "the bound step list lets a step AFTER the gate through (TL finding 3c)" cg \
+  '  for (j = 1; j <= n || j <= nwant; j++) {' \
+  '  for (j = 1; j <= nwant; j++) {'
+add 60 "arch-gate.sh accepts ARCH_GATE_BIN in GitHub Actions (/bin/true makes every run green; TL finding 3a)" gate \
+  'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BASELINE ARCH_GATE_BIN; do' \
+  'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BASELINE; do'
+add 61 "arch-gate.sh accepts ARCH_GATE_ROOT in GitHub Actions (TL finding 3a)" gate \
+  'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BASELINE ARCH_GATE_BIN; do' \
+  'for hook in ARCH_GATE_CONFIG ARCH_GATE_BASELINE ARCH_GATE_BIN; do'
+add 62 "arch-gate.sh accepts ARCH_GATE_CONFIG in GitHub Actions (TL finding 3a)" gate \
+  'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BASELINE ARCH_GATE_BIN; do' \
+  'for hook in ARCH_GATE_ROOT ARCH_GATE_BASELINE ARCH_GATE_BIN; do'
+add 63 "arch-gate.sh accepts ARCH_GATE_BASELINE in GitHub Actions (TL finding 3a)" gate \
+  'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BASELINE ARCH_GATE_BIN; do' \
+  'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BIN; do'
 
 copy_tree() { # copy_tree <dir>: a throwaway copy of the tool sources and the gate scripts
   local d=$1

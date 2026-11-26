@@ -595,13 +595,16 @@ printf 'pub fn planted(c: &dyn X) { let _ = c.batch_execute("DROP TABLE t"); }\n
 ci() { # ci <env assignments...>: the CI call (no argument) on the planted copy, GITHUB_ACTIONS=true
   run_gate GITHUB_ACTIONS=true ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work/qa1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" "$@" --
 }
-ci ARCH_GATE_MODE=
-expect_rc 1 "QA1: in GitHub Actions the default mode (ratchet) fails on the planted violation"
+loc() { # loc <env assignments...>: the same call without GITHUB_ACTIONS (the test hooks are refused there, see the TL3a cases below)
+  run_gate ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work/qa1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" "$@" --
+}
+loc ARCH_GATE_MODE=
+expect_rc 1 "QA1: the default mode (ratchet; the CI call has no ARCH_GATE_MODE) fails on the planted violation"
 ci ARCH_GATE_MODE=report
 expect_rc 2 "QA1 planted: ARCH_GATE_MODE=report from the environment of the job is refused in GitHub Actions (exit 2, not 0)"
-expect_out 'refused in GitHub Actions' "QA1: the refusal says why"
-ci ARCH_GATE_MODE=strict
-expect_rc 1 "QA1: strict is stricter than the ratchet and stays allowed in GitHub Actions"
+expect_out 'ARCH_GATE_MODE=report is for local runs and is refused in GitHub Actions' "QA1: the refusal says why (the mode itself, not one of the test hooks the call also sets since the TL fix)"
+loc ARCH_GATE_MODE=strict
+expect_rc 1 "QA1: strict is stricter than the ratchet and fails on the planted violation"
 ci ARCH_GATE_MODE= BASELINE_NO_SLACK=0
 expect_rc 2 "QA1 planted: BASELINE_NO_SLACK=0 from the environment of the job is refused in GitHub Actions"
 expect_out 'BASELINE_NO_SLACK=0 is for local runs' "QA1: the no-slack refusal says why"
@@ -609,6 +612,24 @@ run_gate GITHUB_ACTIONS=false ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work
 expect_rc 0 "QA1: report mode stays available outside GitHub Actions (GITHUB_ACTIONS is not 'true')"
 run_gate ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work/qa1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" ARCH_GATE_MODE=report --
 expect_rc 0 "QA1: report mode stays available when GITHUB_ACTIONS is unset (local run)"
+
+# (TL3a, VEZHA-39 A2 TL fix) the four test hooks are refused in GitHub Actions as well: an env: entry or a line an earlier
+# step wrote to the GITHUB_ENV file (ARCH_GATE_BIN=/bin/true, ARCH_GATE_ROOT=<empty tree>) would otherwise turn the gate
+# into a no-op. run_gate always sets ARCH_GATE_BIN, so the ROOT / CONFIG / BASELINE cases name the hook that is refused first.
+run_gate GITHUB_ACTIONS=true --
+expect_rc 2 "TL3a planted: ARCH_GATE_BIN alone (the real tree, GITHUB_ACTIONS=true) is refused, exit 2"
+expect_out 'ARCH_GATE_BIN is a test hook of test-arch-gate.sh and is refused in GitHub Actions' "TL3a: the ARCH_GATE_BIN refusal names the hook"
+run_gate GITHUB_ACTIONS=true ARCH_GATE_ROOT="$work/qa1" --
+expect_rc 2 "TL3a planted: ARCH_GATE_ROOT (an empty or other tree) is refused in GitHub Actions"
+expect_out 'ARCH_GATE_ROOT is a test hook' "TL3a: the ARCH_GATE_ROOT refusal names the hook"
+run_gate GITHUB_ACTIONS=true ARCH_GATE_CONFIG="$work/qa1/architecture.toml" --
+expect_rc 2 "TL3a planted: ARCH_GATE_CONFIG (another layer map) is refused in GitHub Actions"
+expect_out 'ARCH_GATE_CONFIG is a test hook' "TL3a: the ARCH_GATE_CONFIG refusal names the hook"
+run_gate GITHUB_ACTIONS=true ARCH_GATE_BASELINE="$work/empty-baseline.txt" --
+expect_rc 2 "TL3a planted: ARCH_GATE_BASELINE (another baseline) is refused in GitHub Actions"
+expect_out 'ARCH_GATE_BASELINE is a test hook' "TL3a: the ARCH_GATE_BASELINE refusal names the hook"
+run_gate GITHUB_ACTIONS=false ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work/qa1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" --
+expect_rc 1 "TL3a control: the same hooks stay available when GITHUB_ACTIONS is not 'true' (the planted violation is found)"
 
 # (3) a crate that is only a PATH DEPENDENCY is a workspace member by itself (finding 3): its sources must be scanned,
 # so it must be a [[crate]] of the map

@@ -28,6 +28,16 @@ What counts as weaker, per file kind (by file name):
                            violation to another file is a new group, i.e. exactly the violation the gate is for
                            (the clippy rule above tolerates a move; this one does not). A decrease is fine. A base
                            branch that has no such file yet (the change that introduces it) compares with nothing.
+  arch-config.toml         ci/arch/architecture.toml of the architecture gate (VEZHA-39 A2 TL fix): the CONFIG decides what the
+                           baseline counts, so it may only get stricter. Weaker: `informational_rules` gains a name,
+                           `size_limit_lines` rises, `sql_adapter_globs` / `infra_allowed_layers` gain an entry,
+                           `banned_crates_file` points elsewhere, a `workspace_manifests` entry goes, a layer's `same_layer`
+                           goes from deny to allow, an `[[edge]]` is new, a (layer, crate) pair of `[[forbid]]` is gone
+                           (removed or narrowed), an `[[allow_sql]]` / `[[ignore]]` / `[[test_glob]]` entry is new or its
+                           `expires` is later, a `[[module]]` glob or a `[[crate]]` is mapped to another layer. A new
+                           `[[module]]` / `[[crate]]` / `[[layer]]` entry is free (new files must be mapped), tightening is
+                           free. An unparseable file or a wrong shape fails closed (exit 2); a base branch without the file
+                           compares with nothing. The label `baseline-accepted` accepts the findings like any other.
   test-floor.txt           `<tier> <n>`. A lower or removed floor is weaker (raising is the normal edit).
   every file               a `TODO(owner)` line that the base does not have (an advisory accepted
                            without a reason); a deleted file; a file of an unknown kind.
@@ -55,6 +65,8 @@ def read_lines(path):
 
 # ci/arch/baseline.txt is handed to the guard under this name by baseline-guard.sh (the guard reads flat directories)
 ARCH_NAME = "arch-baseline.txt"
+# ci/arch/architecture.toml is handed over under this name (VEZHA-39 A2 TL fix, finding 1)
+ARCH_CONFIG_NAME = "arch-config.toml"
 
 
 def kind_of(name):
@@ -68,6 +80,8 @@ def kind_of(name):
         return "floor"
     if name == ARCH_NAME:
         return "arch"
+    if name == ARCH_CONFIG_NAME:
+        return "arch-config"
     return None
 
 
@@ -163,6 +177,133 @@ def check_arch(name, base, head):
     return findings
 
 
+def read_toml(path):
+    """The parsed ci/arch/architecture.toml; unreadable or not TOML stops (exit 2, fail closed: never 'nothing weaker')."""
+    try:
+        import tomllib
+    except ImportError:
+        die("baseline-guard: python3 >= 3.11 (tomllib) is needed to read ci/arch/architecture.toml; refusing to skip the check")
+    try:
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        die(f"baseline-guard: {path} cannot be parsed as TOML ({error})")
+
+
+def shape(path, ok, what):
+    if not ok:
+        die(f"baseline-guard: {path}: {what}")
+
+
+def table_list(path, config, key):
+    """[[key]] entries: a list of tables, absent = empty."""
+    value = config.get(key, [])
+    shape(path, isinstance(value, list) and all(isinstance(v, dict) for v in value), f"'{key}' must be an array of tables")
+    return value
+
+
+def str_list(path, table, key):
+    value = table.get(key, [])
+    shape(path, isinstance(value, list) and all(isinstance(v, str) for v in value), f"'{key}' must be an array of strings")
+    return value
+
+
+def date_later(head, base):
+    """True when `head` is a later date than `base`; an odd format counts as later (it cannot be proven not weaker)."""
+    def iso(v):
+        return isinstance(v, str) and len(v) == 10 and v[4] == "-" and v[7] == "-" and v.replace("-", "").isdigit()
+    if iso(head) and iso(base):
+        return head > base
+    return head != base
+
+
+def arch_layers(path, config):
+    out = {}
+    for entry in table_list(path, config, "layer"):
+        shape(path, isinstance(entry.get("name"), str), "a [[layer]] has no string 'name'")
+        out[entry["name"]] = entry.get("same_layer", "allow")
+    return out
+
+
+def arch_pairs(path, config, kind, source, target):
+    out = set()
+    for entry in table_list(path, config, kind):
+        shape(path, isinstance(entry.get(source), str) and isinstance(entry.get(target), str),
+              f"a [[{kind}]] needs string '{source}' and '{target}'")
+        out.add((entry[source], entry[target]))
+    return out
+
+
+def arch_forbidden(path, config):
+    out = set()
+    for entry in table_list(path, config, "forbid"):
+        for layer in str_list(path, entry, "layers"):
+            for crate in str_list(path, entry, "crates"):
+                out.add((layer, crate))
+    return out
+
+
+def arch_keyed(path, config, kind, fields):
+    out = {}
+    for entry in table_list(path, config, kind):
+        shape(path, all(isinstance(entry.get(f), str) for f in fields), f"a [[{kind}]] needs string {', '.join(fields)}")
+        out[tuple(entry[f] for f in fields)] = entry
+    return out
+
+
+def check_arch_config(name, base_path, head_path):
+    """ci/arch/architecture.toml may only get stricter: it decides WHAT the architecture gate counts and allows, and the
+    check of ci/arch/baseline.txt alone cannot see it (a rule moved to informational_rules makes the gate stop counting
+    and the baseline FALL, which that check accepts). The list of what is weaker is in the docstring of this file."""
+    base, head = read_toml(base_path), read_toml(head_path)
+    for path, config in ((base_path, base), (head_path, head)):
+        shape(path, isinstance(config.get("settings", {}), dict), "'settings' must be a table")
+    bs, hs = base.get("settings", {}), head.get("settings", {})
+    findings = []
+
+    for rule in sorted(set(str_list(head_path, hs, "informational_rules")) - set(str_list(base_path, bs, "informational_rules"))):
+        findings.append(f"{name}: settings.informational_rules gains '{rule}' (the gate stops counting that rule)")
+    old, new = bs.get("size_limit_lines"), hs.get("size_limit_lines")
+    shape(base_path, isinstance(old, int) and not isinstance(old, bool), "settings.size_limit_lines must be an integer")
+    shape(head_path, isinstance(new, int) and not isinstance(new, bool), "settings.size_limit_lines must be an integer")
+    if new > old:
+        findings.append(f"{name}: settings.size_limit_lines raised {old} -> {new}")
+    for key in ("sql_adapter_globs", "infra_allowed_layers"):
+        for entry in sorted(set(str_list(head_path, hs, key)) - set(str_list(base_path, bs, key))):
+            findings.append(f"{name}: settings.{key} gains '{entry}' (an entry that is not on the base may be wider: it needs the owner)")
+    for entry in sorted(set(str_list(base_path, bs, "workspace_manifests")) - set(str_list(head_path, hs, "workspace_manifests"))):
+        findings.append(f"{name}: settings.workspace_manifests loses '{entry}' (its workspace members are no longer checked)")
+    if bs.get("banned_crates_file") != hs.get("banned_crates_file"):
+        findings.append(f"{name}: settings.banned_crates_file changed {bs.get('banned_crates_file')!r} -> {hs.get('banned_crates_file')!r}")
+
+    base_layers, head_layers = arch_layers(base_path, base), arch_layers(head_path, head)
+    for layer, mode in sorted(base_layers.items()):
+        if mode == "deny" and head_layers.get(layer, "deny") != "deny":
+            findings.append(f"{name}: [[layer]] {layer}: same_layer goes from deny to {head_layers[layer]}")
+
+    for source, target in sorted(arch_pairs(head_path, head, "edge", "from", "to") - arch_pairs(base_path, base, "edge", "from", "to")):
+        findings.append(f"{name}: new [[edge]] {source} -> {target} (the layer may now depend on more)")
+
+    for layer, crate in sorted(arch_forbidden(base_path, base) - arch_forbidden(head_path, head)):
+        findings.append(f"{name}: [[forbid]] no longer forbids crate '{crate}' in layer '{layer}' (removed or narrowed)")
+
+    for kind, fields in (("allow_sql", ("file",)), ("ignore", ("file", "rule")), ("test_glob", ("glob",))):
+        was, now = arch_keyed(base_path, base, kind, fields), arch_keyed(head_path, head, kind, fields)
+        for key in sorted(now):
+            label = " ".join(key)
+            if key not in was:
+                findings.append(f"{name}: new [[{kind}]] {label} (a new or reshaped entry may allow more files: it needs the owner)")
+            elif kind != "test_glob" and date_later(now[key].get("expires"), was[key].get("expires")):
+                findings.append(f"{name}: [[{kind}]] {label}: expires {was[key].get('expires')} -> {now[key].get('expires')} (a longer waiver)")
+
+    for kind, field in (("module", "glob"), ("crate", "name")):
+        was, now = arch_keyed(base_path, base, kind, (field,)), arch_keyed(head_path, head, kind, (field,))
+        for key in sorted(now):
+            if key in was and was[key].get("layer") != now[key].get("layer"):
+                findings.append(f"{name}: [[{kind}]] {key[0]} is mapped to layer '{now[key].get('layer')}' instead of '{was[key].get('layer')}'")
+    return findings
+
+
 def check_pairs(name, base, head, what):
     findings = []
     if what == "audit":
@@ -203,7 +344,7 @@ def guard(base_dir, head_dir, accepted):
     for directory in (base_dir, head_dir):
         if os.path.isdir(directory):
             names.update(n for n in os.listdir(directory) if os.path.isfile(os.path.join(directory, n)))
-    if not names - {ARCH_NAME}:
+    if not names - {ARCH_NAME, ARCH_CONFIG_NAME}:
         die(f"baseline-guard: no baseline file in {base_dir} or {head_dir}: nothing was compared (refusing to read that as 'nothing weaker')")
     findings, notes = [], []
     for name in sorted(names):
@@ -227,6 +368,12 @@ def guard(base_dir, head_dir, accepted):
                 notes.append(f"{name}: not on the base branch yet (the change that introduces it): nothing to compare with")
             else:
                 findings += check_arch(name, parse_counted(base_path, base_lines), head_entries)
+        elif kind == "arch-config":
+            if base_lines is None:
+                read_toml(head_path)  # the new file still has to parse
+                notes.append(f"{name}: not on the base branch yet (the change that introduces it): nothing to compare with")
+            else:
+                findings += check_arch_config(name, base_path, head_path)
         elif kind in ("audit", "banned"):
             findings += check_pairs(name, parse_pairs(base_path, base_lines, kind), parse_pairs(head_path, head_lines, kind), kind)
         else:

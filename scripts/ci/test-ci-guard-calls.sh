@@ -321,6 +321,78 @@ check "PLANTED push paths-ignore (the same hole on push)" 1 'on: block has a pat
 fresh; edit 's#^on:$#on: {pull_request: {paths-ignore: ["ci/**"]}}#'; guards
 check "PLANTED a flow-style on: with a paths-ignore filter" 1 'on: block has a paths filter'
 
+# ---------------------------------------------------------------- VEZHA-39 A2 TL fix (finding 3b): branches / types filters
+# ci.yml has `push: branches: ["**"], tags-ignore: ["**"]` and a bare `pull_request:`; exactly that shape stays allowed.
+fresh; edit 's#^  pull_request:$#  pull_request:\n    branches: [no-such-branch]#'; guards
+check "PLANTED pull_request branches: [no-such-branch] (no pull request into main runs any job)" 1 'branches filter under pull_request'
+
+fresh; edit 's#^  pull_request:$#  pull_request:\n    branches: [main]#'; guards
+check "PLANTED pull_request branches: [main] (a pull request into a release branch would skip the gate)" 1 'branches filter under pull_request'
+
+fresh; edit 's#^  pull_request:$#  pull_request:\n    branches:\n      - main#'; guards
+check "PLANTED pull_request branches as a block list" 1 'branches filter under pull_request'
+
+fresh; edit 's#^  pull_request:$#  pull_request:\n    branches-ignore: [main]#'; guards
+check "PLANTED pull_request branches-ignore: [main]" 1 'branches-ignore filter under pull_request'
+
+fresh; edit 's#^  pull_request:$#  pull_request:\n    types: [labeled]#'; guards
+check "PLANTED pull_request types: [labeled] (a plain push to a pull request would not run the jobs)" 1 'types filter under pull_request'
+
+fresh; edit 's#^    tags-ignore: \["\*\*"\]$#&\n    branches-ignore: [main]#'; guards
+check "PLANTED push branches-ignore: [main]" 1 'branches-ignore filter under push'
+
+fresh; edit 's#^    branches: \["\*\*"\]$#    branches: [main]#'; guards
+check "PLANTED push branches narrowed from [\"**\"] to [main]" 1 'branches \(only .*\) filter under push'
+
+fresh; edit 's#^    branches: \["\*\*"\]$#    branches:\n      - "**"#'; guards
+check "PLANTED push branches as a block list (not the exact allowed shape: refused, fail closed)" 1 'filter under push'
+
+fresh; edit 's#^on:$#on: {push: {branches: ["**"]}, pull_request: {branches: [no-such-branch]}}#'; guards
+check "PLANTED a flow-style on: with a pull_request branches filter (not readable here: refused)" 1 'on: block is flow-style'
+
+fresh; edit '/^  pull_request:$/d'; guards
+check "PLANTED the pull_request trigger removed (no pull request runs any job)" 1 'no pull_request trigger'
+
+fresh; edit "s#^    branches: \\[\"\\*\\*\"\\]\$#    branches: ['**']#"; guards
+check "PASS push branches: ['**'] (single quotes, same meaning) is the allowed shape" 0 'OK:'
+
+fresh; edit 's#^    tags-ignore: \["\*\*"\]$#&\n    tags: ["v*"]#'; guards
+check "PASS a push tags: filter does not narrow the branches (control)" 0 'OK:'
+
+# ---------------------------------------------------------------- VEZHA-39 A2 TL fix (finding 3c): the step list of arch-gate is bound
+# exactly: checkout, setup-rust.sh, rust-cache, test-arch-gate.sh, arch-gate.sh. Anything else could write GITHUB_ENV /
+# GITHUB_PATH or edit the scripts before the gate runs.
+GATE='^(      - name: Architecture gate \(ratchet against ci/arch/baseline\.txt\))$'
+fresh; edit "$AG s#$GATE#      - name: tweak\n        run: echo \"ARCH_GATE_BIN=/bin/true\" >> \"\$GITHUB_ENV\"\n\n\\1#"; guards
+check "PLANTED a step before the gate that writes ARCH_GATE_BIN=/bin/true to \$GITHUB_ENV" 1 'step 5 of job arch-gate is `run echo .*ARCH_GATE_BIN=/bin/true'
+
+fresh; edit "$AG s#$GATE#      - name: tweak\n        run: echo \"/tmp/fake-bin\" >> \"\$GITHUB_PATH\"\n\n\\1#"; guards
+check "PLANTED a step before the gate that writes a fake PATH to \$GITHUB_PATH" 1 'step 5 of job arch-gate is `run echo'
+
+fresh; edit "$AG s#$GATE#      - name: tweak\n        run: sed -i 's/ratchet/report/' scripts/ci/arch-gate.sh\n\n\\1#"; guards
+check "PLANTED a step before the gate that sed-edits scripts/ci/arch-gate.sh" 1 'step 5 of job arch-gate is `run sed -i'
+
+fresh; edit "$AG s#$GATE#      - uses: actions/cache@0000000000000000000000000000000000000000\n        with:\n          path: x\n          key: y\n\n\\1#"; guards
+check "PLANTED another action (uses: actions/cache) before the gate" 1 'step 5 of job arch-gate is `uses actions/cache`'
+
+fresh; edit "$AG s#^(        run: bash scripts/ci/arch-gate\\.sh)\$#\\1\n\n      - name: after\n        run: echo done#"; guards
+check "PLANTED a step AFTER the gate (the list is bound at both ends)" 1 'step 6 of job arch-gate is `run echo done` but the bound step list expects `\(nothing\)`'
+
+fresh; edit "$AG{/^      - name: Architecture gate self-test/,/run: bash scripts\\/ci\\/test-arch-gate\\.sh\$/d}"; guards
+check "PLANTED the self-test step deleted from arch-gate (the gate step moves up one place)" 1 'step 4 of job arch-gate is `run bash scripts/ci/arch-gate.sh`'
+
+fresh; edit "$AG s#^(      - uses: Swatinem/rust-cache@[0-9a-f]{40}.*)\$#\\1\n        env:\n          ARCH_GATE_BIN: /bin/true#"; guards
+check "PLANTED an env: key on the rust-cache step (a uses: step may carry name, id, timeout-minutes, with only)" 1 'step 3 of job arch-gate is `a step with a key'
+
+fresh; edit "$AG s#^        run: bash scripts/ci/test-arch-gate\\.sh\$#        run: |\n          bash scripts/ci/test-arch-gate.sh\n          echo \"ARCH_GATE_BIN=/bin/true\" >> \"\$GITHUB_ENV\"#"; guards
+check "PLANTED the self-test step turned into a multi-line run: that writes \$GITHUB_ENV" 1 'step 4 of job arch-gate is `a step with a key'
+
+fresh; edit "$AG s#^(          key: arch-gate)\$#\\1-x#"; guards
+check "PASS another rust-cache key is fine (control: only the list of steps is bound)" 0 'OK:'
+
+fresh; edit "$AG s#^        timeout-minutes: 15\$#        timeout-minutes: 14#"; guards
+check "PASS a changed timeout-minutes on the gate step is fine (control)" 0 'OK:'
+
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
 if [ "$failures" -ne 0 ]; then

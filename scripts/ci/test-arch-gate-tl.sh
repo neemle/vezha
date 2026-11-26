@@ -74,13 +74,13 @@ judge "control: the planted literal makes the gate red against the base baseline
 sed 's/^informational_rules = .*/informational_rules = ["raw-sql-literal-test", "raw-sql-call-test", "raw-sql-literal", "raw-sql-call"]/' \
   "$tmp/ok/architecture.toml" >"$tmp/weak.toml"
 "$bin" --root "$tmp/ok" --config "$tmp/weak.toml" --emit "$tmp/weak-baseline.txt" --mode report >/dev/null 2>&1 || true
-judge "config: informational_rules += raw-sql-literal makes the gate green on the planted literal (the baseline does not even change)" red "$(color gate "$tmp/weak.toml" "$tmp/weak-baseline.txt")" 1
+judge "config: the gate ALONE stays green on the planted literal once informational_rules names raw-sql-literal (it cannot judge its own config: the baseline guard below is the control)" green "$(color gate "$tmp/weak.toml" "$tmp/weak-baseline.txt")" 0
 cp "$tmp/weak.toml" "$tmp/pr/ci/arch/architecture.toml"
 cp "$tmp/weak-baseline.txt" "$tmp/pr/ci/arch/baseline.txt"
 (cd "$tmp/pr" && git add -A && git commit -qm "weaken the config")
 if guard_out=$(cd "$tmp/pr" && BASELINE_TREE="$tmp/pr" bash scripts/ci/baseline-guard.sh 2>&1); then guard_cfg=green; else guard_cfg=red; fi
 judge "config: baseline-guard.sh reds a pull request that moves a rule to informational_rules in ci/arch/architecture.toml" red \
-  "$guard_cfg" 1 "$(printf '%s' "$guard_out" | tail -n 2 | tr '\n' ' ')"
+  "$guard_cfg" 0 "$(printf '%s' "$guard_out" | tail -n 2 | tr '\n' ' ')"
 
 # ------------------------------------------------------------------ 2. the workflow: triggers other than paths
 # check-ci-guards.sh refuses a paths / paths-ignore filter on the triggers; a branches / types filter has the same effect (a
@@ -107,11 +107,30 @@ judge "workflow control: the unmodified workflow passes check-ci-guards.sh" gree
 
 fresh
 sed -i '0,/^  pull_request:$/s//  pull_request:\n    branches: [no-such-branch]/' "$wf"
-judge "workflow: a branches filter on pull_request (no pull request into main runs any job) is refused" red "$(color guards)" 1
+judge "workflow: a branches filter on pull_request (no pull request into main runs any job) is refused" red "$(color guards)" 0
 
 fresh
 sed -i 's|^      - name: Architecture gate (ratchet against ci/arch/baseline.txt)$|      - name: tweak\n        run: echo "ARCH_GATE_BIN=/bin/true" >> "$GITHUB_ENV"\n\n&|' "$wf"
-judge "workflow: a step before the gate that writes ARCH_GATE_* to \$GITHUB_ENV is refused" red "$(color guards)" 1
+judge "workflow: a step before the gate that writes ARCH_GATE_* to \$GITHUB_ENV is refused" red "$(color guards)" 0
+
+fresh
+sed -i 's|^      - name: Architecture gate (ratchet against ci/arch/baseline.txt)$|      - name: tweak\n        run: sed -i "s/ratchet/report/" scripts/ci/arch-gate.sh\n\n&|' "$wf"
+judge "workflow: a step before the gate that edits scripts/ci/arch-gate.sh is refused" red "$(color guards)" 0
+
+fresh
+sed -i 's|^  pull_request:$|  pull_request:\n    types: [labeled]|' "$wf"
+judge "workflow: a types filter on pull_request is refused" red "$(color guards)" 0
+
+# ------------------------------------------------------------------ 3. the gate script: the test hooks in GitHub Actions
+# a line an earlier step wrote to the GITHUB_ENV file reaches arch-gate.sh like an env: entry; the four hooks point the gate
+# at something other than the repository (ARCH_GATE_BIN=/bin/true makes every run green).
+hook() { # hook <VAR=value>: the CI call on the real tree with one hook set, GITHUB_ACTIONS=true
+  (cd "$root" && env -u ARCH_GATE_ROOT -u ARCH_GATE_CONFIG -u ARCH_GATE_BASELINE -u ARCH_GATE_BIN GITHUB_ACTIONS=true "$1" bash scripts/ci/arch-gate.sh)
+}
+judge "gate script: ARCH_GATE_BIN=/bin/true in GitHub Actions is refused" red "$(color hook ARCH_GATE_BIN=/bin/true)" 0
+judge "gate script: ARCH_GATE_ROOT=<empty tree> in GitHub Actions is refused" red "$(color hook ARCH_GATE_ROOT="$tmp/g")" 0
+judge "gate script: ARCH_GATE_CONFIG=<other layer map> in GitHub Actions is refused" red "$(color hook ARCH_GATE_CONFIG="$tmp/weak.toml")" 0
+judge "gate script: ARCH_GATE_BASELINE=<other baseline> in GitHub Actions is refused" red "$(color hook ARCH_GATE_BASELINE="$tmp/weak-baseline.txt")" 0
 
 echo "test-arch-gate-tl: $oks ok, $gaps known gap(s), $failures failure(s)"
 [ "$failures" -eq 0 ]

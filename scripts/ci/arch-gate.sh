@@ -14,7 +14,8 @@
 # slice A4, when the baseline is empty). The workflow calls the script without arguments (check-ci-guards.sh
 # allows no option and no env: on that step), so the default IS the CI mode. BASELINE_NO_SLACK=0 turns the
 # no-slack part off (local runs; clippy-gate.sh has the same switch). With GITHUB_ACTIONS=true both ARCH_GATE_MODE=report
-# and BASELINE_NO_SLACK=0 are refused (exit 2): a job-level or workflow-level env: cannot downgrade the gate.
+# and BASELINE_NO_SLACK=0 are refused (exit 2): a job-level or workflow-level env: cannot downgrade the gate. So are the
+# four test hooks below (ARCH_GATE_ROOT, ARCH_GATE_CONFIG, ARCH_GATE_BASELINE, ARCH_GATE_BIN; VEZHA-39 A2 TL fix).
 # Raw SQL in test code is counted and printed but never part of the baseline (informational rules).
 #
 # --refresh rewrites ci/arch/baseline.txt from the current tree: review the diff and commit it. It REFUSES to
@@ -62,6 +63,15 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
     echo "arch-gate FAIL: BASELINE_NO_SLACK=0 is for local runs and is refused in GitHub Actions (the baseline must be refreshed in the same change); remove the env: entry that sets it" >&2
     exit 2
   fi
+  # the test hooks (VEZHA-39 A2 TL fix, finding 3a): ARCH_GATE_ROOT / CONFIG / BASELINE point the gate at another tree,
+  # another layer map or another baseline, ARCH_GATE_BIN at another checker (`/bin/true`): each makes a green gate mean
+  # nothing, and a line of the GITHUB_ENV file written by an earlier step reaches this script like an env: entry would.
+  for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BASELINE ARCH_GATE_BIN; do
+    if [ -n "${!hook:-}" ]; then
+      echo "arch-gate FAIL: $hook is a test hook of test-arch-gate.sh and is refused in GitHub Actions (it would point the gate at something other than this repository); remove whatever sets it (an env: entry or a line written to GITHUB_ENV)" >&2
+      exit 2
+    fi
+  done
 fi
 
 here=$(cd "$(dirname "$0")/../.." && pwd)
