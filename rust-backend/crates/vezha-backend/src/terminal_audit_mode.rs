@@ -15,9 +15,10 @@
 //!   `unknown`); `echo-strict` records only input typed in `Echo`; `off` records no typed text.
 //! * [`InputAudit`]: the state the line parser keeps (how many bytes of the pending line were
 //!   redacted, why). A redacted byte is COUNTED, never kept, never logged, never a label.
-//! * [`AuditRow`]: one `TerminalCommand` row as the writer stores it: the text typed with echo ON
-//!   before a secret (type-ahead) followed by a marker, plus `redacted`, a coarse `len_class`
-//!   (never the exact length: it would narrow a password guess) and `input_mode`.
+//! * [`AuditRow`]: one `TerminalCommand` row as the writer stores it: a redacted row is the marker
+//!   ALONE (no text of the line, not even what was typed before the mode flipped: the whole line
+//!   is the secret, VEZHA-205 F2), plus `redacted`, a coarse `len_class` of the whole line (never
+//!   the exact length: it would narrow a password guess) and `input_mode`.
 //! * the `vezha.tunnel-mode.<session>.<server id>` subject family that carries the mode between
 //!   nodes ([`mode_subject`], [`admit_mode_message`]). It is NEVER under `vezha.tunnel-out.*`: an
 //!   older browser node relays every message there to the browser as terminal output.
@@ -219,9 +220,9 @@ pub(crate) struct Redaction {
 /// One `TerminalCommand` row as the writer stores it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditRow {
-    /// The text recorded: the whole line of an ordinary row, the type-ahead typed with echo ON
-    /// before the secret of a redacted one (empty when there is none). Capped by the parser and
-    /// by the writer before the marker is added.
+    /// The text recorded: the whole line of an ordinary row; EMPTY for a redacted one (the whole
+    /// line is redacted, the type-ahead too). Capped by the parser and by the writer before the
+    /// marker is added.
     pub(crate) command: String,
     pub(crate) redaction: Option<Redaction>,
     pub(crate) input_mode: InputMode,
@@ -306,6 +307,8 @@ pub(crate) struct InputAudit {
     unknown_warned: bool,
     /// Rows of this session recorded in an unknown mode under `echo-aware`.
     unknown_rows: u64,
+    /// The scrape counter of such rows (`vezha_terminal_audit_unknown_mode_rows_total`).
+    unknown_counter: Option<crate::metrics::UnknownModeRows>,
 }
 
 impl Default for InputAudit {
@@ -323,7 +326,13 @@ impl InputAudit {
             reason: None,
             unknown_warned: false,
             unknown_rows: 0,
+            unknown_counter: None,
         }
+    }
+
+    /// The counter of the `/metrics` scrape that counts the rows recorded in an unknown mode.
+    pub(crate) fn bind_unknown_counter(&mut self, counter: crate::metrics::UnknownModeRows) {
+        self.unknown_counter = Some(counter);
     }
 
     /// Reads the mode from the cell the agent side of the tunnel writes (the hub's entry of a
@@ -406,6 +415,9 @@ impl InputAudit {
         if frame.mode == InputMode::Unknown && self.policy == InputPolicy::EchoAware {
             self.unknown_rows += 1;
             UNKNOWN_MODE_ROWS.fetch_add(1, Ordering::Relaxed);
+            if let Some(counter) = &self.unknown_counter {
+                counter.record();
+            }
             if !self.unknown_warned {
                 self.unknown_warned = true;
                 tracing::warn!(
@@ -417,12 +429,29 @@ impl InputAudit {
         AuditRow::plain(command, frame.mode)
     }
 
-    /// The end of a line (Enter): `prefix` is what the parser kept of it. A line that held a
-    /// redacted character gives a redacted row (the type-ahead, then the marker, with the length
-    /// class); a line that did not gives its ordinary row, `None` for an empty one.
-    pub(crate) fn end_line(&mut self, frame: &Frame, prefix: Option<String>) -> Option<AuditRow> {
-        let secret = std::mem::take(&mut self.secret_len);
-        let reason = self.reason.take();
+    /// The end of a line (Enter): `prefix` is what the parser kept of it and `held` how many
+    /// characters of the line the parser kept or counted past its cap (typed while the echo was
+    /// on). A line that held a redacted character, OR whose Enter arrives while the policy
+    /// redacts (the mode of the Enter's frame is `NoEcho`, or unknown under `echo-strict`, or the
+    /// policy is `off`), gives ONE redacted row: the marker with the length class of the WHOLE
+    /// line, and none of its text. The kernel line a no-echo reader (`sudo`, `ssh`) reads
+    /// includes the characters typed before the mode flipped (VEZHA-205 F1/F2): the head of a
+    /// password typed ahead of its prompt must not stay in the row as type-ahead. A line that
+    /// did not give its ordinary row, `None` for an empty one.
+    pub(crate) fn end_line(
+        &mut self,
+        frame: &Frame,
+        prefix: Option<String>,
+        held: usize,
+    ) -> Option<AuditRow> {
+        let mut secret = std::mem::take(&mut self.secret_len);
+        let mut reason = self.reason.take();
+        if secret == 0 && held > 0 && frame.redact.is_some() {
+            reason = frame.redact;
+            secret = held;
+        } else if secret > 0 {
+            secret = secret.saturating_add(held);
+        }
         if secret == 0 {
             return prefix.map(|command| self.plain_row(frame, command));
         }
@@ -433,7 +462,7 @@ impl InputAudit {
             RedactReason::Policy => frame.mode,
         };
         Some(AuditRow {
-            command: prefix.unwrap_or_default(),
+            command: String::new(),
             redaction: Some(Redaction {
                 reason,
                 len_class: len_class(secret),
@@ -492,4 +521,22 @@ pub(crate) fn admit_mode_message(
         [value @ 0..=2] => Ok(InputMode::from_u8(*value)),
         _ => Err(ModeRefusal::Payload),
     }
+}
+
+/// What the browser node does with one message of `vezha.tunnel-mode.*`: admit it
+/// ([`admit_mode_message`]) and, when it is the session's own agent's, store the mode in the
+/// cell the audit parser reads. A repeated message (the ingress node re-publishes the CURRENT
+/// mode every few seconds, VEZHA-205 F4: NATS is at-most-once and the mode is otherwise only
+/// published on a change) stores the same value again: it is idempotent, and a message that is
+/// not admitted changes nothing.
+pub(crate) fn apply_mode_message(
+    cell: &AtomicU8,
+    subject: &str,
+    session_id: &str,
+    expected_server: Uuid,
+    payload: &[u8],
+) -> Result<InputMode, ModeRefusal> {
+    let mode = admit_mode_message(subject, session_id, expected_server, payload)?;
+    cell.store(mode.as_u8(), Ordering::SeqCst);
+    Ok(mode)
 }

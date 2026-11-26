@@ -165,3 +165,90 @@ async fn qa_the_browser_node_applies_only_the_mode_its_own_agent_published() {
         "0"
     );
 }
+
+/// VEZHA-205 QA-fix batch (F4): the ingress node re-publishes the CURRENT mode every few seconds
+/// (NATS is at-most-once), so the browser node gets the same message again and again. The real
+/// consumer takes the repeats as they are: a repeat of NO_ECHO keeps the session redacted, a repeat
+/// of ECHO keeps it recorded, and an interleaving of repeats ends on the last value. (The first
+/// message of a session is "lost" here: only repeats are injected.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_browser_node_takes_repeats_of_the_mode_and_a_lost_first_message_is_repaired() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Nats(AgentReply::Json), &dirs).await;
+    let nats = built.nats.as_ref().expect("the NATS stub");
+    let addr = built.socket().await.addr();
+    let outcome = ws_connect(
+        addr,
+        &resolve(&built, TERMINAL_PATH),
+        &auth(&built, Who::Owner),
+    )
+    .await;
+    let WsOutcome::Open(mut ws, _) = outcome else {
+        panic!("the tunnel handshake was refused");
+    };
+    let mut found = None;
+    for _ in 0..200 {
+        found = nats
+            .published_on("vezha.tunnel.")
+            .into_iter()
+            .find_map(|p| {
+                p.subject
+                    .strip_suffix(".start-terminal")
+                    .map(str::to_string)
+            });
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let subject = found.expect("a start-terminal message");
+    let rest = subject.strip_prefix("vezha.tunnel.").unwrap();
+    let (server, session) = rest.split_once(".to-agent.").expect("the subject shape");
+    let mode_subject = format!("vezha.tunnel-mode.{session}.{server}");
+
+    // the message that carried NO_ECHO first was lost; its repeats arrive (several, in a row)
+    for _ in 0..5 {
+        nats.inject(&mode_subject, &[2]);
+    }
+    let mut applied = false;
+    for _ in 0..150 {
+        if type_line(&mut ws, &built, b"ZQ\r").await == MARKER {
+            applied = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        applied,
+        "a repeat of the lost NO_ECHO message was not applied"
+    );
+    // more repeats while the user types: still redacted, every time
+    for round in 0..6 {
+        nats.inject(&mode_subject, &[2]);
+        let row = type_line(&mut ws, &built, b"SECRETPW\r").await;
+        assert_eq!(row, MARKER, "round {round}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // the agent went back to ECHO and that message was repeated as well: recorded as typed
+    for _ in 0..4 {
+        nats.inject(&mode_subject, &[1]);
+    }
+    let mut echoed = false;
+    for _ in 0..150 {
+        if type_line(&mut ws, &built, b"ZQ\r").await == "ZQ" {
+            echoed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(echoed, "the repeats of ECHO were not applied");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE metadata::text LIKE '%SECRETPW%'"
+        )
+        .await,
+        "0"
+    );
+}

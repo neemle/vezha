@@ -10012,6 +10012,60 @@ async fn tunnel_terminal_audit_echo_mode_keeps_a_secret_typed_at_a_prompt_out_of
     }
 }
 
+/// VEZHA-205 QA-fix batch (F1/F2), the whole path: the head of a password typed BEFORE the prompt
+/// reached the backend (the PTY read it as part of the same kernel line, with the echo already
+/// off) is part of the secret. The Enter that arrives while the mode is NO_ECHO redacts the whole
+/// line: the row is the marker alone, the length class is that of the whole line, and no byte of
+/// the head is stored anywhere. A line that is still open when the mode flips back is no row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_the_head_of_a_password_typed_before_the_prompt_is_redacted_with_it()
+{
+    const ECHO: i32 = 1;
+    const NO_ECHO: i32 = 2;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    agent.send_terminal_with_mode(&session, b"$ ", ECHO).await;
+    assert_eq!(expect_binary(&mut ws, "the prompt").await, b"$ ");
+    ws.send_binary(b"sudo -k true\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "1").await;
+    // the user types the first characters of a password before the prompt turns the echo off
+    ws.send_binary(b"canaryHEAD").await;
+    agent
+        .send_terminal_with_mode(&session, b"[sudo] password for op: ", NO_ECHO)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "the password prompt").await,
+        b"[sudo] password for op: "
+    );
+    ws.send_binary(b"-tail-ZQXJ\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    assert_eq!(
+        typed_rows(&built).await,
+        ["sudo -k true", "[input not recorded: echo off]"]
+    );
+    let meta = typed_metadata(&built).await;
+    assert_eq!(
+        meta[1]["len_class"], "17-32",
+        "head and tail, 20 characters"
+    );
+    assert_eq!(meta[1]["input_mode"], "no_echo");
+    for needle in ["canary", "canaryHEAD", "-tail-", "ZQXJ"] {
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM audit_log WHERE metadata::text LIKE '%{needle}%'"
+                )
+            )
+            .await,
+            "0",
+            "{needle}"
+        );
+    }
+}
+
 /// VEZHA-205 slice 1, the compatibility half: an agent that reports no mode (every fielded agent)
 /// gets the audit of before. The rows are recorded as typed and have the shape of before, exactly
 /// `{command, user_email}`: while no agent reports a mode nothing a reader of the audit log sees

@@ -21,5 +21,7 @@ vezha_total_users 0
 vezha_db_up 1
 # HELP vezha_telemetry_ingest_mode_dropped Telemetry samples dropped at the hub because the ingest mode of the stream is not Active, by reason.
 # TYPE vezha_telemetry_ingest_mode_dropped counter
+# HELP vezha_terminal_audit_unknown_mode_rows Terminal command rows recorded as typed while the echo mode of the session was unknown (echo-aware policy).
+# TYPE vezha_terminal_audit_unknown_mode_rows counter
 # EOF
 <ends with a newline>

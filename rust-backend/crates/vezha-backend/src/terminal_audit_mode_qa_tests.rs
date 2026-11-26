@@ -86,19 +86,25 @@ impl Model {
             match b {
                 b'\r' | b'\n' => {
                     let prefix = self.buf.trim().to_string();
+                    // VEZHA-205 F2: an Enter that arrives while the mode is NO_ECHO, or a line
+                    // that already holds a counted character, redacts the WHOLE line: the
+                    // type-ahead is part of the secret (the kernel line a no-echo reader reads)
+                    let held = self.buf.len();
                     self.buf.clear();
-                    let secret = std::mem::take(&mut self.secret);
+                    let mut secret = std::mem::take(&mut self.secret);
+                    if secret > 0 || (held > 0 && mode == NO_ECHO) {
+                        secret += held;
+                    }
                     if secret == 0 {
                         if !prefix.is_empty() {
                             rows.push((prefix, None, InputMode::from_u8(mode)));
                         }
                     } else {
-                        let text = if prefix.is_empty() {
-                            MARKER_ECHO_OFF.to_string()
-                        } else {
-                            format!("{prefix} {MARKER_ECHO_OFF}")
-                        };
-                        rows.push((text, Some(len_class(secret)), InputMode::NoEcho));
+                        rows.push((
+                            MARKER_ECHO_OFF.to_string(),
+                            Some(len_class(secret)),
+                            InputMode::NoEcho,
+                        ));
                     }
                 }
                 0x7f | 0x08 => {
@@ -502,26 +508,40 @@ fn qa_the_setting_is_never_full_by_accident() {
 
 // ---- pins: what the design lets through (see the report of run8-i205-qa) -----------------------
 
-/// F2, PINNED. The type-ahead typed with echo ON on the line that then turns into a secret is
-/// kept and followed by the marker. A program that puts the tty into the no-echo canonical mode
-/// (`sudo`, `ssh`) reads the SAME kernel line the type-ahead went into, so the first characters of
-/// a password typed before the prompt reached the backend are in the row.
+/// F2, FLIPPED (VEZHA-205 QA-fix batch; was `qa_pin_a_password_started_before_the_mode_flip_leaves_its_head_in_the_row`).
+/// A program that puts the tty into the no-echo canonical mode (`sudo`, `ssh`) reads the SAME
+/// kernel line the type-ahead went into, so the first characters of a password typed before the
+/// prompt reached the backend are part of the secret: the Enter that arrives in NO_ECHO redacts
+/// the WHOLE line, and the length class is that of the whole line.
 #[test]
-fn qa_pin_a_password_started_before_the_mode_flip_leaves_its_head_in_the_row() {
+fn qa_a_password_started_before_the_mode_flip_is_redacted_whole() {
     let (mut real, cell) = ctx(InputPolicy::EchoAware);
     cell.store(ECHO, Ordering::SeqCst);
     assert!(real.ingest_rows(b"ZQ").is_empty());
     cell.store(NO_ECHO, Ordering::SeqCst);
     let rows = real.ingest_rows(b"XJ#~%\r");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].command_text(), format!("ZQ {MARKER_ECHO_OFF}"));
+    assert_eq!(rows[0].command_text(), MARKER_ECHO_OFF);
+    assert_eq!(rows[0].redaction.map(|r| r.len_class), Some("1-8"));
+    assert!(!format!("{rows:?}").contains("ZQ"), "no byte of the head");
+    // the whole password typed ahead, only the Enter after the flip
+    let (mut real, cell) = ctx(InputPolicy::EchoAware);
+    cell.store(ECHO, Ordering::SeqCst);
+    assert!(real.ingest_rows(b"ZQXJ#~%").is_empty());
+    cell.store(NO_ECHO, Ordering::SeqCst);
+    let rows = real.ingest_rows(b"\r");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].command_text(), MARKER_ECHO_OFF);
+    assert!(!format!("{rows:?}").contains("ZQ"));
 }
 
-/// F1, PINNED. A password that reaches the backend in a frame BEFORE the flip of the mode is
-/// recorded whole (the documented limit of VEZHA-203 point 8; the window is not one round trip but
-/// the whole time the program takes to turn the echo off, for input that was already sent).
+/// F1, split. The window is the whole type-ahead, not one round trip. What can be fixed is fixed:
+/// a line that is NOT yet terminated when the flip arrives is redacted at its Enter (the test
+/// above and this one). What cannot: bytes that already left the backend as ROWS (their Enter
+/// arrived before the mode did) are recorded as typed, a password typed ahead of its prompt
+/// together with its Enter included (the documented residual of VEZHA-203 point 8).
 #[test]
-fn qa_pin_input_sent_before_the_flip_is_recorded_whole() {
+fn qa_residual_input_whose_enter_arrived_before_the_flip_is_recorded_whole() {
     let (mut real, cell) = ctx(InputPolicy::EchoAware);
     cell.store(ECHO, Ordering::SeqCst);
     let rows = real.ingest_rows(b"ssh host\rZQXJ#~%\r");
@@ -529,4 +549,24 @@ fn qa_pin_input_sent_before_the_flip_is_recorded_whole() {
         rows.iter().map(AuditRow::command_text).collect::<Vec<_>>(),
         ["ssh host", "ZQXJ#~%"]
     );
+}
+
+/// F1, the part that is fixed: the lines before the Enter of the password are rows, the line that
+/// is still open at the flip is not.
+#[test]
+fn qa_input_sent_before_the_flip_without_its_enter_is_redacted_at_the_enter() {
+    let (mut real, cell) = ctx(InputPolicy::EchoAware);
+    cell.store(ECHO, Ordering::SeqCst);
+    let rows = real.ingest_rows(b"ssh host\rZQXJ#~%");
+    assert_eq!(
+        rows.iter().map(AuditRow::command_text).collect::<Vec<_>>(),
+        ["ssh host"]
+    );
+    cell.store(NO_ECHO, Ordering::SeqCst);
+    let rows = real.ingest_rows(b"\r");
+    assert_eq!(
+        rows.iter().map(AuditRow::command_text).collect::<Vec<_>>(),
+        [MARKER_ECHO_OFF]
+    );
+    assert_eq!(rows[0].redaction.map(|r| r.len_class), Some("1-8"));
 }

@@ -343,14 +343,104 @@ fn a_block_pasted_in_one_frame_while_the_mode_is_echo_off_is_redacted_whole() {
 }
 
 #[test]
-fn type_ahead_typed_with_echo_on_is_kept_and_followed_by_the_marker() {
+fn the_type_ahead_of_a_line_that_ends_in_a_secret_is_redacted_with_it() {
+    // VEZHA-205 F2 (flipped from "type-ahead is kept and followed by the marker"): a no-echo
+    // reader reads the SAME kernel line the type-ahead went into, so the head of a password typed
+    // before the prompt reached the backend is part of the secret
     let (mut ctx, cell) = audit(InputPolicy::EchoAware);
     let mut rows = feed(&mut ctx, &cell, ECHO, b"su -");
     assert!(rows.is_empty());
     rows.extend(feed(&mut ctx, &cell, NO_ECHO, b"secret\r"));
-    assert_eq!(texts(&rows), ["su - [input not recorded: echo off]"]);
-    assert_eq!(rows[0].command, "su -");
+    assert_eq!(texts(&rows), [MARKER_ECHO_OFF]);
+    assert_eq!(
+        rows[0].command, "",
+        "no byte of the type-ahead is in the row"
+    );
+    assert!(!format!("{rows:?}").contains("su -"));
+    assert_eq!(
+        classes(&rows),
+        [Some("9-16")],
+        "the length class is of the WHOLE line (4 + 6)"
+    );
+}
+
+#[test]
+fn an_enter_that_arrives_in_no_echo_redacts_a_line_typed_before_the_flip() {
+    // the line was typed entirely with the echo on, the prompt turned it off before the Enter
+    // arrived: the Enter is read by the no-echo reader together with everything before it
+    let (mut ctx, cell) = audit(InputPolicy::EchoAware);
+    assert!(feed(&mut ctx, &cell, ECHO, b"hunter2").is_empty());
+    let rows = feed(&mut ctx, &cell, NO_ECHO, b"\r");
+    assert_eq!(texts(&rows), [MARKER_ECHO_OFF]);
     assert_eq!(classes(&rows), [Some("1-8")]);
+    assert!(!format!("{rows:?}").contains("hunter2"));
+    // an Enter alone, nothing typed: no row (as before)
+    assert!(feed(&mut ctx, &cell, NO_ECHO, b"\r").is_empty());
+    // the next line typed in echo mode is an ordinary row again
+    assert_eq!(texts(&feed(&mut ctx, &cell, ECHO, b"ls\r")), ["ls"]);
+}
+
+#[test]
+fn a_line_that_ended_in_echo_mode_before_the_flip_is_recorded_as_typed() {
+    // the residual of VEZHA-203 point 8: bytes that already left as ROWS cannot be taken back
+    let (mut ctx, cell) = audit(InputPolicy::EchoAware);
+    let rows = feed(&mut ctx, &cell, ECHO, b"ssh host\rhunter2\r");
+    assert_eq!(texts(&rows), ["ssh host", "hunter2"]);
+    // ... but the Enter of the first line is what ends it: a line still open is not a row
+    assert!(feed(&mut ctx, &cell, ECHO, b"hunter3").is_empty());
+}
+
+#[test]
+fn echo_strict_and_off_redact_the_type_ahead_of_a_line_whose_enter_they_redact() {
+    let (mut ctx, cell) = audit(InputPolicy::EchoStrict);
+    assert!(feed(&mut ctx, &cell, ECHO, b"abc").is_empty());
+    let rows = feed(&mut ctx, &cell, UNKNOWN, b"\r");
+    assert_eq!(texts(&rows), [MARKER_MODE_UNKNOWN]);
+    let (mut ctx, cell) = audit(InputPolicy::Off);
+    let rows = feed(&mut ctx, &cell, ECHO, b"abc\r");
+    assert_eq!(texts(&rows), [MARKER_POLICY]);
+    assert_eq!(rows[0].command, "");
+}
+
+// ---- VEZHA-205 F6: the unknown-mode rows are a counter family of the scrape --------------------
+
+#[test]
+fn unknown_mode_rows_are_exposed_as_the_counter_family_of_the_scrape() {
+    let metrics = crate::metrics::VezhaMetrics::new(Default::default());
+    let scrape = metrics.encode();
+    assert!(
+        scrape.contains("# TYPE vezha_terminal_audit_unknown_mode_rows counter"),
+        "the family is registered: {scrape}"
+    );
+    assert!(
+        !scrape.contains("vezha_terminal_audit_unknown_mode_rows_total"),
+        "no series before a row was counted"
+    );
+    let (mut ctx, cell) = audit(InputPolicy::EchoAware);
+    ctx.input
+        .bind_unknown_counter(metrics.unknown_mode_rows.clone());
+    // rows of a known mode, and a redacted one, count nothing
+    feed(&mut ctx, &cell, ECHO, b"ls\r");
+    feed(&mut ctx, &cell, NO_ECHO, b"pw\r");
+    assert_eq!(metrics.unknown_mode_rows.get(), 0);
+    // two rows in an unknown mode
+    feed(&mut ctx, &cell, UNKNOWN, b"id\rwho\r");
+    assert_eq!(metrics.unknown_mode_rows.get(), 2);
+    assert!(
+        metrics
+            .encode()
+            .contains("vezha_terminal_audit_unknown_mode_rows_total{policy=\"echo-aware\"} 2"),
+        "{}",
+        metrics.encode()
+    );
+    // the other policies never record an unknown mode as typed
+    for policy in [InputPolicy::EchoStrict, InputPolicy::Off] {
+        let (mut ctx, cell) = audit(policy);
+        ctx.input
+            .bind_unknown_counter(metrics.unknown_mode_rows.clone());
+        feed(&mut ctx, &cell, UNKNOWN, b"id\r");
+    }
+    assert_eq!(metrics.unknown_mode_rows.get(), 2);
 }
 
 #[test]
@@ -435,12 +525,17 @@ fn backspace_with_no_secret_edits_the_type_ahead_as_before() {
     let rows = feed(&mut ctx, &cell, NO_ECHO, b"\x7f\r");
     assert!(rows.is_empty());
     let mut rows = feed(&mut ctx, &cell, ECHO, b"ab");
-    rows.extend(feed(&mut ctx, &cell, NO_ECHO, b"\x7f\r"));
+    rows.extend(feed(&mut ctx, &cell, ECHO, b"\x7f\r"));
     assert_eq!(
         texts(&rows),
         ["a"],
         "the type-ahead lost its last character, no secret held"
     );
+    // (VEZHA-205 F2: an Enter that arrives in NO_ECHO redacts what is left of it as well)
+    let mut rows = feed(&mut ctx, &cell, ECHO, b"ab");
+    rows.extend(feed(&mut ctx, &cell, NO_ECHO, b"\x7f\r"));
+    assert_eq!(texts(&rows), [MARKER_ECHO_OFF]);
+    assert_eq!(classes(&rows), [Some("1-8")]);
 }
 
 #[test]
@@ -563,11 +658,11 @@ fn a_long_type_ahead_is_cut_by_the_cap_as_before_and_the_marker_survives_the_cap
     assert!(rows[0].redaction.is_none(), "an ordinary row of the cut");
     rows.extend(feed(&mut ctx, &cell, NO_ECHO, b"pw\r"));
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].command, "a".repeat(904));
-    assert_eq!(
-        rows[1].command_text(),
-        format!("{} {MARKER_ECHO_OFF}", "a".repeat(904))
-    );
+    // the 904 characters still pending are the head of a line that ends in a secret: redacted
+    // with it (VEZHA-205 F2); the row that was already cut stays an ordinary row
+    assert_eq!(rows[1].command, "");
+    assert_eq!(rows[1].command_text(), MARKER_ECHO_OFF);
+    assert_eq!(rows[1].redaction.map(|r| r.len_class), Some("33+"));
 }
 
 #[test]
@@ -582,17 +677,11 @@ fn a_type_ahead_at_the_cap_with_a_secret_after_it_keeps_the_marker_after_the_wri
     );
     assert!(rows.is_empty(), "exactly the cap is not cut");
     rows.extend(feed(&mut ctx, &cell, NO_ECHO, b"pw\r"));
+    // (VEZHA-205 F2: the type-ahead goes into the redaction; the row is the marker alone)
     let stored = rows[0].clone().capped();
     let text = stored.command_text();
-    assert!(
-        text.ends_with(MARKER_ECHO_OFF),
-        "the marker is whole: ...{}",
-        &text[text.len() - 40..]
-    );
-    assert_eq!(
-        text.len(),
-        TERMINAL_AUDIT_LINE_CAP + 1 + MARKER_ECHO_OFF.len()
-    );
+    assert_eq!(text, MARKER_ECHO_OFF);
+    assert_eq!(rows[0].redaction.map(|r| r.len_class), Some("33+"));
     // a command text longer than the cap given to the writer is still cut BEFORE the marker
     let long = AuditRow {
         command: "c".repeat(TERMINAL_AUDIT_LINE_CAP + 50),
@@ -617,15 +706,10 @@ fn a_type_ahead_past_the_row_budget_keeps_its_truncation_marker_and_gets_the_sec
     assert_eq!(rows.len(), TERMINAL_AUDIT_LINE_ROWS - 1);
     rows.extend(feed(&mut ctx, &cell, NO_ECHO, b"pw\r"));
     let last = rows.last().unwrap();
-    let text = last.command_text();
-    assert!(
-        text.contains("[truncated 100 chars]"),
-        "the budget's marker stays"
-    );
-    assert!(
-        text.ends_with(MARKER_ECHO_OFF),
-        "and the secret's marker is last"
-    );
+    // (VEZHA-205 F2: the pending part of the line, with the 100 counted characters, is redacted
+    // with the secret: the last row is the marker alone, of the class of the whole remainder)
+    assert_eq!(last.command_text(), MARKER_ECHO_OFF);
+    assert_eq!(last.redaction.map(|r| r.len_class), Some("33+"));
     assert_eq!(rows.len(), TERMINAL_AUDIT_LINE_ROWS);
 }
 
@@ -812,9 +896,18 @@ fn the_audit_context_has_no_way_to_write_the_mode() {
     // pinned by the source: the only writers of a mode cell are the hub (the agent's frames,
     // `note_input_mode`) and the NATS consumer (`admit_mode_message`); the parser only reads
     let module = include_str!("terminal_audit_mode.rs");
-    let production = module.split("#[cfg(test)]").next().unwrap();
-    let writes = production.matches(".store(").count() + production.matches(".swap(").count();
-    assert_eq!(writes, 0, "terminal_audit_mode.rs writes no mode cell");
+    // (VEZHA-205 F4: the one write of the module is `apply_mode_message`, the consumer's; the
+    // parser, `InputAudit`, only reads)
+    let writes = module.matches(".store(").count() + module.matches(".swap(").count();
+    assert_eq!(
+        writes, 1,
+        "terminal_audit_mode.rs writes a mode cell in apply_mode_message only"
+    );
+    let apply = module
+        .split("pub(crate) fn apply_mode_message")
+        .nth(1)
+        .unwrap();
+    assert!(apply.contains(".store("), "the one write is the consumer's");
     let main = include_str!("main.rs");
     let writers: Vec<&str> = main
         .lines()
@@ -822,8 +915,8 @@ fn the_audit_context_has_no_way_to_write_the_mode() {
         .collect();
     assert_eq!(
         writers.len(),
-        2,
-        "the NATS consumer writes it: admitted message, lost subscription"
+        1,
+        "the NATS consumer writes it directly only when its subscription is lost"
     );
 }
 
@@ -968,7 +1061,7 @@ fn the_browser_node_subscribes_to_its_session_on_the_mode_family_only() {
         subscribe_at < start_at,
         "the mode is heard from the first frame"
     );
-    assert!(nats.contains("terminal_audit_mode::admit_mode_message"));
+    assert!(nats.contains("terminal_audit_mode::apply_mode_message"));
     assert!(!nats.contains("tunnel-out.{session_id}.mode"));
 }
 
@@ -1005,6 +1098,34 @@ mod wire {
             data: b"[sudo] password: \xff\x00".to_vec(),
             action: grpc::TerminalAction::Data as i32,
         }
+    }
+
+    /// The bytes the AGENT's encoder produces for its frames (VEZHA-205 slice 2): the agent crate
+    /// pins the same literals in `terminal::echo_mode::tests::the_agents_frames_are_the_bytes_the_backend_pins`.
+    /// An output frame (session `sess`, data `p`, action DATA, mode NO_ECHO) and a heartbeat or
+    /// mode-change frame (no data). Field 4 is tag `0x20`.
+    const AGENT_OUTPUT_FRAME: &[u8] = b"\x0a\x04sess\x12\x01p\x18\x01\x20\x02";
+    const AGENT_MODE_ONLY_FRAME: &[u8] = b"\x0a\x04sess\x18\x01\x20\x02";
+
+    #[test]
+    fn the_frames_the_agent_encodes_decode_to_the_mode_it_reported() {
+        let frame = grpc::TerminalData::decode(AGENT_OUTPUT_FRAME).expect("decodes");
+        assert_eq!(frame.session_id, "sess");
+        assert_eq!(frame.data, b"p");
+        assert_eq!(frame.action, grpc::TerminalAction::Data as i32);
+        assert_eq!(
+            super::InputMode::from_wire(frame.input_mode),
+            super::InputMode::NoEcho
+        );
+        let mode_only = grpc::TerminalData::decode(AGENT_MODE_ONLY_FRAME).expect("decodes");
+        assert!(mode_only.data.is_empty(), "the mode travels alone");
+        assert_eq!(
+            super::InputMode::from_wire(mode_only.input_mode),
+            super::InputMode::NoEcho
+        );
+        // and the backend's own encoder writes the same bytes
+        assert_eq!(frame.encode_to_vec(), AGENT_OUTPUT_FRAME);
+        assert_eq!(mode_only.encode_to_vec(), AGENT_MODE_ONLY_FRAME);
     }
 
     #[test]

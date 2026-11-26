@@ -21709,6 +21709,7 @@ async fn ws_terminal(
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
     let audit_input_policy = state.audit_input_policy;
+    let unknown_mode_rows = state.metrics.unknown_mode_rows.clone();
     // The audit rows go to the cluster that OWNS the server (VEZHA-138): the typed lines of
     // a server of cluster A must never land in the audit log of another cluster B, whose
     // Owner and Admins would read them (the audit read is Admin-only since VEZHA-138).
@@ -21737,6 +21738,8 @@ async fn ws_terminal(
             } else {
                 user_id.to_string()
             };
+            let mut audit_input = terminal_audit_mode::InputAudit::new(audit_input_policy);
+            audit_input.bind_unknown_counter(unknown_mode_rows);
             let mut audit_ctx = TerminalAuditCtx {
                 pool: biz_pool.clone(),
                 cluster_id: cluster_uuid,
@@ -21748,7 +21751,7 @@ async fn ws_terminal(
                 cmd_over: Default::default(),
                 in_escape: false,
                 writer: None,
-                input: terminal_audit_mode::InputAudit::new(audit_input_policy),
+                input: audit_input,
             };
             let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
@@ -22197,9 +22200,12 @@ impl TerminalAuditCtx {
                 continue; // discard the final byte too
             }
             if b == b'\r' || b == b'\n' {
-                // Enter: the line so far is complete
+                // Enter: the line so far is complete. `held`: what of it was typed with the echo
+                // on (VEZHA-205: an Enter that arrives while the policy redacts redacts the whole
+                // line, the type-ahead too)
+                let held = self.cmd_buf.len() + self.cmd_over.blanks + self.cmd_over.dropped;
                 let prefix = self.take_line();
-                lines.extend(self.input.end_line(&frame, prefix));
+                lines.extend(self.input.end_line(&frame, prefix, held));
             } else if b == 0x7f || b == 0x08 {
                 // the last character of the line: a redacted one first (VEZHA-205), a held blank,
                 // then a counted one (past the budget), then the buffer's
@@ -22620,12 +22626,12 @@ async fn run_terminal_nats_with_audit(
                 match mode_msg {
                     Some(msg) => {
                         let Some(payload) = nats_auth::open(msg.subject.as_str(), &msg.payload) else { continue };
-                        match terminal_audit_mode::admit_mode_message(
-                            msg.subject.as_str(), &session_id, server_id, payload,
+                        // (the ingress node re-publishes the current mode every few seconds,
+                        // VEZHA-205 F4: a repeat stores the same value)
+                        match terminal_audit_mode::apply_mode_message(
+                            &mode_cell, msg.subject.as_str(), &session_id, server_id, payload,
                         ) {
-                            Ok(mode) => {
-                                mode_cell.store(mode.as_u8(), std::sync::atomic::Ordering::SeqCst);
-                            }
+                            Ok(_) => {}
                             Err(why) => tracing::debug!(
                                 %session_id, ?why,
                                 "ws_terminal: tunnel-mode message refused",

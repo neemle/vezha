@@ -453,3 +453,214 @@ async fn a_mode_whose_publish_was_dropped_is_published_again_by_the_next_frame()
     rig.frame(&rig.a, &s, b"x", NO_ECHO).await;
     assert_eq!(rig.modes().await.len(), 2, "and quiet again");
 }
+
+// ---- VEZHA-205 F4: NATS is at-most-once, the CURRENT mode is re-published ----------------------
+
+/// What the browser node does with what the ingress published, the way `run_terminal_nats_with_audit`
+/// does (`apply_mode_message`), with a network that LOSES the messages at the given positions.
+fn browser_node(
+    published: &[(String, Vec<u8>)],
+    session: &str,
+    server: Uuid,
+    lost: &[usize],
+) -> InputMode {
+    let cell = std::sync::atomic::AtomicU8::new(0);
+    for (i, (subject, payload)) in published.iter().enumerate() {
+        if lost.contains(&i) {
+            continue;
+        }
+        crate::terminal_audit_mode::apply_mode_message(&cell, subject, session, server, payload)
+            .expect("the ingress's own message is admitted");
+    }
+    InputMode::from_u8(cell.load(Ordering::SeqCst))
+}
+
+/// Runs the ticker of the re-publish for `every` until `at_least` mode messages are on the stub
+/// (or the test gives up after 20 s).
+async fn run_republisher_until(rig: &Rig, agent: &Agent, every: StdDuration, at_least: usize) {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(run_mode_republisher(
+        rig.nats.clone().unwrap(),
+        rig.hub.clone(),
+        agent.id,
+        every,
+        cancel.clone(),
+    ));
+    let started = std::time::Instant::now();
+    while rig.stub.published_on("vezha.tunnel-mode.").len() < at_least {
+        assert!(
+            started.elapsed() < StdDuration::from_secs(20),
+            "the re-publish did not come"
+        );
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    cancel.cancel();
+    task.await.expect("the ticker ends with its cancel");
+}
+
+#[tokio::test]
+async fn a_lost_mode_message_is_repaired_by_the_periodic_republish() {
+    let rig = rig().await;
+    let s = session();
+    rig.start(&rig.a, &s).await;
+    // the agent reports NO_ECHO ONCE (a change, published once) ...
+    rig.frame(&rig.a, &s, b"[sudo] password: ", NO_ECHO).await;
+    let first = rig.modes().await;
+    assert_eq!(first, vec![(mode_subject(&s, rig.a.id), vec![2])]);
+    // ... and the network loses that one message: the browser node never learns it
+    assert_eq!(
+        browser_node(&first, &s, rig.a.id, &[0]),
+        InputMode::Unknown,
+        "without a re-publish the lost message is never repaired (the bug of F4)"
+    );
+    // the ticker re-publishes the CURRENT mode: the second message repairs it
+    run_republisher_until(&rig, &rig.a, StdDuration::from_millis(60), 3).await;
+    let all = rig.modes().await;
+    assert!(all.len() >= 3, "the first message and at least two repeats");
+    for (subject, payload) in &all {
+        assert_eq!(subject, &mode_subject(&s, rig.a.id), "the same subject");
+        assert_eq!(payload, &vec![2], "one byte, the current mode");
+    }
+    assert_eq!(
+        browser_node(&all, &s, rig.a.id, &[0]),
+        InputMode::NoEcho,
+        "the first message was lost, the repeat arrived"
+    );
+}
+
+#[tokio::test]
+async fn the_republish_carries_the_current_mode_not_the_one_that_was_published_first() {
+    let rig = rig().await;
+    let s = session();
+    rig.start(&rig.a, &s).await;
+    rig.frame(&rig.a, &s, b"p: ", NO_ECHO).await;
+    rig.frame(&rig.a, &s, b"\r\n$ ", ECHO).await;
+    // the ECHO message is lost: the browser node would stay on NO_ECHO (fails safe, but the
+    // next command line would be redacted); the repeat carries ECHO
+    assert_eq!(rig.hub.known_input_modes(rig.a.id).await.len(), 1);
+    assert_eq!(rig.republish_once(&rig.a).await, 1);
+    let all = rig.modes().await;
+    assert_eq!(
+        all.iter().map(|m| m.1.clone()).collect::<Vec<_>>(),
+        vec![vec![2], vec![1], vec![1]]
+    );
+    assert_eq!(
+        browser_node(&all, &s, rig.a.id, &[1]),
+        InputMode::Echo,
+        "the lost ECHO message is repaired as well"
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_republished_while_the_mode_is_unknown() {
+    let rig = rig().await;
+    let s = session();
+    rig.start(&rig.a, &s).await;
+    // a session that never reported a mode (every fielded agent)
+    rig.frame(&rig.a, &s, b"old agent", 0).await;
+    assert_eq!(rig.hub.known_input_modes(rig.a.id).await, Vec::new());
+    assert_eq!(rig.republish_once(&rig.a).await, 0);
+    // a session whose agent reported a mode and then said it cannot tell
+    rig.frame(&rig.a, &s, b"", NO_ECHO).await;
+    rig.frame(&rig.a, &s, b"", UNSPECIFIED).await;
+    assert_eq!(rig.republish_once(&rig.a).await, 0);
+    // the ticker itself stays quiet for several ticks
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(run_mode_republisher(
+        rig.nats.clone().unwrap(),
+        rig.hub.clone(),
+        rig.a.id,
+        StdDuration::from_millis(20),
+        cancel.clone(),
+    ));
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    cancel.cancel();
+    task.await.unwrap();
+    let modes = rig.modes().await;
+    assert_eq!(
+        modes.iter().map(|m| m.1.clone()).collect::<Vec<_>>(),
+        vec![vec![2], vec![0]],
+        "the two changes were published, no repeat of an unknown mode"
+    );
+}
+
+#[tokio::test]
+async fn the_republish_is_for_the_sessions_of_the_agent_whose_listener_runs_it() {
+    let rig = rig().await;
+    let (sa, sb) = (session(), session());
+    rig.start(&rig.a, &sa).await;
+    rig.start(&rig.b, &sb).await;
+    rig.frame(&rig.a, &sa, b"x", NO_ECHO).await;
+    rig.frame(&rig.b, &sb, b"x", ECHO).await;
+    assert_eq!(rig.modes().await.len(), 2);
+    assert_eq!(rig.republish_once(&rig.a).await, 1);
+    let modes = rig.modes().await;
+    assert_eq!(modes.len(), 3);
+    assert_eq!(modes[2], (mode_subject(&sa, rig.a.id), vec![2]));
+    // a session that is over is not repeated
+    rig.hub.forget_nats_session(rig.a.id, &sa).await;
+    assert_eq!(rig.republish_once(&rig.a).await, 0);
+}
+
+#[tokio::test]
+async fn a_stream_that_does_not_own_the_session_cannot_make_the_ingress_repeat_a_mode() {
+    let rig = rig().await;
+    let s = session();
+    rig.start(&rig.b, &s).await;
+    rig.frame(&rig.a, &s, b"forged", NO_ECHO).await;
+    assert_eq!(rig.republish_once(&rig.a).await, 0);
+    assert_eq!(rig.republish_once(&rig.b).await, 0);
+    assert_eq!(rig.modes().await.len(), 0);
+}
+
+#[tokio::test]
+async fn the_browser_node_tolerates_duplicates_and_keeps_the_latest_value() {
+    let server = Uuid::new_v4();
+    let s = session();
+    let subject = mode_subject(&s, server);
+    let msgs = |bytes: &[u8]| -> Vec<(String, Vec<u8>)> {
+        bytes.iter().map(|b| (subject.clone(), vec![*b])).collect()
+    };
+    assert_eq!(
+        browser_node(&msgs(&[2, 2, 2, 2, 2]), &s, server, &[]),
+        InputMode::NoEcho
+    );
+    assert_eq!(
+        browser_node(&msgs(&[2, 2, 1, 1, 1]), &s, server, &[]),
+        InputMode::Echo
+    );
+    assert_eq!(
+        browser_node(&msgs(&[1, 2, 2, 2, 2, 2]), &s, server, &[0]),
+        InputMode::NoEcho
+    );
+    // a duplicate does not make a refused message admitted
+    let cell = std::sync::atomic::AtomicU8::new(2);
+    let other = mode_subject(&s, Uuid::new_v4());
+    for _ in 0..3 {
+        assert!(
+            crate::terminal_audit_mode::apply_mode_message(&cell, &other, &s, server, &[1])
+                .is_err()
+        );
+    }
+    assert_eq!(cell.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_interval_is_five_seconds_and_the_listener_of_an_agent_runs_the_ticker() {
+    assert_eq!(INPUT_MODE_REPUBLISH_INTERVAL, StdDuration::from_secs(5));
+    let source = include_str!("../grpc_modes.rs");
+    let listener = source
+        .split("async fn run_nats_command_listener")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn run_nats_cmd_sub").next())
+        .expect("the listener");
+    assert!(listener.contains("run_mode_republisher("));
+    assert!(listener.contains("INPUT_MODE_REPUBLISH_INTERVAL"));
+}
+
+impl Rig {
+    /// One round of the re-publish of `agent`, and a flush so that `modes()` sees it.
+    async fn republish_once(&self, agent: &Agent) -> usize {
+        republish_input_modes(&self.hub, self.nats.as_ref().unwrap(), agent.id).await
+    }
+}

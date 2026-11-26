@@ -259,15 +259,18 @@ async fn the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignmen
     );
     assert_eq!(rows_of(&built, "LicenseIssue").await, 1);
     // the issue is for the server's cluster owner (not the admin); nothing of the licence's
-    // dates or the caller's text is in the row
+    // dates or the caller's text is in the row. Asserted on the STRUCTURE of the metadata (its
+    // exact key set, and the one non-id value), not on a substring: the ids in the row are random
+    // UUIDs and a UUID can contain "2020" (the old `NOT LIKE '%2020%'` failed on about 1 run in 50)
     assert_eq!(
         scalar(
             &built,
-            "SELECT (metadata::text NOT LIKE '%2020%' AND metadata::text NOT LIKE '%2120%')::text \
-             FROM audit_log WHERE action = 'LicenseIssue'"
+            "SELECT string_agg(key, ',' ORDER BY key) \
+             FROM audit_log, jsonb_object_keys(metadata) AS key WHERE action = 'LicenseIssue'"
         )
         .await,
-        "true"
+        "assignment_id,level,license_id",
+        "no key for a date or for text of the caller"
     );
 }
 

@@ -16,6 +16,7 @@ pub struct VezhaMetrics {
     /// could not and the gauges are STALE (VEZHA-214). Set to 1 at start: no failure seen yet
     /// (and in the in-memory dev mode there is no database to fail).
     pub db_up: Gauge<i64, AtomicI64>,
+    pub unknown_mode_rows: UnknownModeRows,
 }
 
 /// Audit rows that could NOT be written (VEZHA-214): the pool had no connection or the insert
@@ -104,6 +105,28 @@ impl IngestModeDrops {
     }
 }
 
+/// `vezha_terminal_audit_unknown_mode_rows_total{policy}`: terminal command rows recorded as typed
+/// while the echo mode of the session was unknown under `echo-aware` (an agent that does not report
+/// it, Windows, a failed `tcgetattr`; VEZHA-205). One handle per [`VezhaMetrics`], shared with its
+/// registry (a clone shares the counts), so a test's state counts alone and a `/metrics` snapshot
+/// shows the series only after a row was counted.
+#[derive(Clone, Default)]
+pub struct UnknownModeRows(Family<Vec<(&'static str, &'static str)>, Counter<u64, AtomicU64>>);
+
+impl UnknownModeRows {
+    pub fn record(&self) {
+        self.0.get_or_create(&vec![("policy", "echo-aware")]).inc();
+    }
+
+    /// The rows counted so far.
+    #[cfg(test)]
+    pub fn get(&self) -> u64 {
+        self.0
+            .get(&vec![("policy", "echo-aware")])
+            .map_or(0, |counter| counter.get())
+    }
+}
+
 impl VezhaMetrics {
     pub fn new(ingest_mode_drops: IngestModeDrops) -> Arc<Self> {
         let mut registry = Registry::default();
@@ -141,8 +164,15 @@ impl VezhaMetrics {
             "Telemetry samples dropped at the hub because the ingest mode of the stream is not Active, by reason",
             ingest_mode_drops.0,
         );
+        let unknown_mode_rows = UnknownModeRows::default();
+        registry.register(
+            "vezha_terminal_audit_unknown_mode_rows",
+            "Terminal command rows recorded as typed while the echo mode of the session was unknown (echo-aware policy)",
+            unknown_mode_rows.0.clone(),
+        );
 
         Arc::new(Self {
+            unknown_mode_rows,
             registry,
             connected_agents,
             total_servers,

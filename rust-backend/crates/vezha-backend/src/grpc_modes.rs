@@ -390,11 +390,20 @@ struct NatsSession {
     /// `terminal_audit_mode::InputMode` as a byte): the last value published on
     /// `vezha.tunnel-mode.*`, so that only a CHANGE is published.
     input_mode: AtomicU8,
+    /// The mode the agent reported LAST (0 unknown), whatever was published: what the periodic
+    /// re-publish sends ([`AgentHub::known_input_modes`], VEZHA-205 F4).
+    reported_mode: AtomicU8,
 }
 
 /// The value of [`NatsSession::input_mode`] after a publish that was dropped: no mode byte equals
 /// it, so the next reported mode is a change and is published.
 const INPUT_MODE_UNPUBLISHED: u8 = u8::MAX;
+
+/// How often the node that holds an agent's stream re-publishes the CURRENT mode of every NATS
+/// session of that agent whose mode is known (VEZHA-205 F4): NATS is at-most-once and the mode is
+/// published on a change only, so a lost `NO_ECHO` message would otherwise stand until the next
+/// change. One byte per session per interval, nothing for a session whose mode is unknown.
+const INPUT_MODE_REPUBLISH_INTERVAL: StdDuration = StdDuration::from_secs(5);
 
 /// What [`AgentHub::record_nats_session`] decided about a start message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2473,6 +2482,7 @@ impl AgentHub {
                 server_id,
                 generation,
                 input_mode: AtomicU8::new(0),
+                reported_mode: AtomicU8::new(0),
             },
         );
         NatsSessionRecord::Recorded
@@ -3187,6 +3197,9 @@ impl AgentHub {
             if let Some(session) = sessions.get(session_id) {
                 let owns =
                     session.server_id == from_server_id && session.generation == from_generation;
+                if owns {
+                    session.reported_mode.store(value, Ordering::SeqCst);
+                }
                 return (owns && session.input_mode.swap(value, Ordering::SeqCst) != value)
                     .then_some(mode);
             }
@@ -3199,6 +3212,27 @@ impl AgentHub {
             tunnel.input_mode.store(value, Ordering::SeqCst);
         }
         None
+    }
+
+    /// The NATS-relayed sessions of `server_id` whose mode the agent reported and that is not
+    /// unknown, with that mode: what the periodic re-publish sends (VEZHA-205 F4). A session whose
+    /// agent never reported a mode, or reported none last, is not in the list.
+    pub(crate) async fn known_input_modes(
+        &self,
+        server_id: Uuid,
+    ) -> Vec<(String, crate::terminal_audit_mode::InputMode)> {
+        self.nats_sessions
+            .read()
+            .await
+            .iter()
+            .filter(|(_, session)| session.server_id == server_id)
+            .filter_map(|(id, session)| {
+                let mode = crate::terminal_audit_mode::InputMode::from_u8(
+                    session.reported_mode.load(Ordering::SeqCst),
+                );
+                (mode != crate::terminal_audit_mode::InputMode::Unknown).then(|| (id.clone(), mode))
+            })
+            .collect()
     }
 
     /// The mode of a NATS-relayed session was not published (the bounded publish gave up): forget
@@ -5568,6 +5602,52 @@ async fn note_terminal_input_mode(
     }
 }
 
+/// One round of the periodic re-publish (VEZHA-205 F4): the CURRENT mode of every NATS session of
+/// `server_id` whose mode is known, one byte on the session's mode subject, bounded like the
+/// publish of a change. Nothing is published for a session whose mode is unknown, so an agent that
+/// reports no mode (every fielded agent) causes no message at all. Returns how many were published.
+pub(crate) async fn republish_input_modes(
+    hub: &AgentHub,
+    nats: &async_nats::Client,
+    server_id: Uuid,
+) -> usize {
+    let mut published = 0;
+    for (session_id, mode) in hub.known_input_modes(server_id).await {
+        let subject = crate::terminal_audit_mode::mode_subject(&session_id, server_id);
+        let sent = hub
+            .publish_to_nats_bounded("tunnel input mode repeat", async {
+                crate::nats_auth::publish(nats, subject, vec![mode.as_u8()])
+                    .await
+                    .is_ok()
+            })
+            .await;
+        published += usize::from(sent);
+    }
+    published
+}
+
+/// The ticker of [`republish_input_modes`] for one agent (started with the agent's NATS listener,
+/// ends with it): every `every`, until `cancel`.
+async fn run_mode_republisher(
+    nats: async_nats::Client,
+    hub: Arc<AgentHub>,
+    server_id: Uuid,
+    every: StdDuration,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let mut ticker = tokio::time::interval(every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                republish_input_modes(&hub, &nats, server_id).await;
+            }
+        }
+    }
+}
+
 async fn publish_telemetry_to_redis(
     hub: &AgentHub,
     redis: &Option<redis::aio::ConnectionManager>,
@@ -5688,6 +5768,7 @@ async fn run_nats_command_listener(
     };
     let cmd_cancel = cancel.clone();
     let cfg_cancel = cancel.clone();
+    let mode_cancel = cancel.clone();
     let cmd_task = tokio::spawn(run_nats_cmd_sub(
         nats.clone(),
         hub.clone(),
@@ -5700,10 +5781,18 @@ async fn run_nats_command_listener(
         server_id,
         cancel,
     ));
+    let mode_task = tokio::spawn(run_mode_republisher(
+        nats.clone(),
+        hub.clone(),
+        server_id,
+        INPUT_MODE_REPUBLISH_INTERVAL,
+        mode_cancel,
+    ));
     let cfg_task = tokio::spawn(run_nats_config_sub(nats, hub, server_id, cfg_cancel));
     let _ = cmd_task.await;
     let _ = tun_task.await;
     let _ = cfg_task.await;
+    let _ = mode_task.await;
 }
 
 async fn run_nats_cmd_sub(
