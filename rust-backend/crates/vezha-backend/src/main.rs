@@ -8901,7 +8901,7 @@ async fn get_incident_metric_snapshots(
     // Fallback to incident_metric_snapshots if metrics_db query returned nothing
     if snapshots.is_empty() {
         let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
+        let client: &tokio_postgres::Client = &_pool_guard;
         let rows = client
             .query(
                 "SELECT metric_key, labels_json, metric_value, \
