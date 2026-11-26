@@ -67,19 +67,47 @@ async fn settled(w: &World) -> bool {
     false
 }
 
+/// What the other sessions of the test database are doing (for the message of a failed `settled`).
+async fn diagnose(w: &World) -> String {
+    let rows = w
+        .biz
+        .query(
+            "SELECT pid, state, wait_event_type, wait_event, left(query, 80) AS q, \
+                    (now() - state_change)::text AS since \
+             FROM pg_stat_activity WHERE datname = current_database() \
+             AND pid <> pg_backend_pid() AND backend_type = 'client backend' AND state <> 'idle'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut text = format!(
+        "advisory locks: {}; busy sessions:",
+        advisory_locks(w).await
+    );
+    for r in rows {
+        text.push_str(&format!(
+            "\n  pid {} state {:?} wait {:?}/{:?} for {:?} query {:?}",
+            r.get::<_, i32>("pid"),
+            r.get::<_, Option<String>>("state"),
+            r.get::<_, Option<String>>("wait_event_type"),
+            r.get::<_, Option<String>>("wait_event"),
+            r.get::<_, Option<String>>("since"),
+            r.get::<_, Option<String>>("q"),
+        ));
+    }
+    text
+}
+
 /// The caller after a cancellation: a connection from the pool in a clean state (no transaction
-/// open: `now()` of an implicit transaction is the statement's own timestamp).
+/// open).
 async fn assert_pool_is_clean(pool: &PgPool, what: &str) {
     assert_eq!(pool.stats().in_use, 0, "{what}: the place is given back");
     let conn = tokio::time::timeout(Duration::from_secs(5), pool.get())
         .await
         .unwrap_or_else(|_| panic!("{what}: the pool did not hand a connection out"))
         .expect("a connection");
-    let clean: bool = conn
-        .query_one("SELECT now() = statement_timestamp()", &[])
-        .await
-        .unwrap()
-        .get(0);
+    // SAVEPOINT is refused outside a transaction block: an Ok means a transaction is open
+    let clean = conn.batch_execute("SAVEPOINT qa_probe").await.is_err();
     assert!(
         clean,
         "{what}: the pool handed out a connection with a transaction open on it"
@@ -119,9 +147,9 @@ async fn qa_a_firing_cancelled_after_any_number_of_polls_leaves_nothing_behind()
     let mut stored_by_cancelled = 0;
     let mut cancelled_runs = 0;
 
-    for (mode, max_polls) in [("yield", 400_usize), ("sleep-1ms", 120)] {
+    for (mode, max_polls) in [("yield", 6000_usize), ("sleep-1ms", 160)] {
         let mut completed_at = None;
-        for k in 0..=max_polls {
+        for k in (0..=max_polls).filter(|k| *k < 60 || mode != "yield" || k % 13 == 0) {
             reset(&w).await;
             let started_before = started_count(&w).await;
             let mut fut = Box::pin(fire_incident(
@@ -151,9 +179,11 @@ async fn qa_a_firing_cancelled_after_any_number_of_polls_leaves_nothing_behind()
             let what = format!("{mode}, cancelled after {k} polls (completed: {done})");
             assert_eq!(biz.stats().in_use, 0, "{what}: business place");
             assert_eq!(met.stats().in_use, 0, "{what}: metrics place");
+            let calm = settled(&w).await;
             assert!(
-                settled(&w).await,
-                "{what}: a session is left busy or an advisory lock is held"
+                calm,
+                "{what}: a session is left busy or an advisory lock is held: {}",
+                diagnose(&w).await
             );
             assert_pool_is_clean(&biz, &what).await;
             assert_pool_is_clean(&met, &what).await;
@@ -236,10 +266,9 @@ async fn qa_a_closing_cancelled_after_any_number_of_polls_is_all_or_nothing() {
     let mut clear = Verdicts::default();
     clear.record(rule.id, "default", false);
     let telemetry = w.telemetry("server_id", 2, &[]);
-
-    for (mode, max_polls) in [("yield", 600_usize), ("sleep-1ms", 160)] {
+    for (mode, max_polls) in [("yield", 20000_usize), ("sleep-1ms", 200)] {
         let mut completed = false;
-        for k in 0..=max_polls {
+        for k in (0..=max_polls).filter(|k| *k < 60 || mode != "yield" || k % 13 == 0) {
             reset(&w).await;
             fire_incident(
                 &biz,
@@ -419,7 +448,11 @@ async fn qa_eight_evaluators_open_one_incident_per_round_for_a_group() {
         for task in tasks {
             task.await.unwrap();
         }
-        assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1, "round {round}");
+        assert_eq!(
+            w.count("SELECT count(*) FROM incidents").await,
+            1,
+            "round {round}"
+        );
         assert_eq!(w.count("SELECT count(*) FROM incident_events").await, 1);
         assert_eq!(started_count(&w).await - started_before, 1, "round {round}");
     }
@@ -433,9 +466,7 @@ async fn qa_eight_evaluators_open_one_incident_per_round_for_a_group() {
 async fn qa_the_cooldown_keys_of_a_rule_and_a_group_do_not_block_each_other() {
     let w = world().await;
     let (_, rules) = group_of_two(&w, 300).await;
-    let standalone = w
-        .rule("load.1m", "Above", Some(2), None, 300, None)
-        .await;
+    let standalone = w.rule("load.1m", "Above", Some(2), None, 300, None).await;
     let (web, cluster) = (w.id("server_id"), w.id("cluster_id"));
     let mut tasks = Vec::new();
     for n in 0..4 {
@@ -715,7 +746,11 @@ async fn qa_an_incident_that_cannot_be_closed_stays_open_and_does_not_stop_the_o
         .await
         .unwrap();
     resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
-    assert_eq!(open_incidents(&w).await, 0, "closed once the failure is gone");
+    assert_eq!(
+        open_incidents(&w).await,
+        0,
+        "closed once the failure is gone"
+    );
 }
 
 /// The evaluator against pools that are full: every step ends at the pool's acquire bound (no
@@ -749,7 +784,10 @@ async fn qa_the_evaluator_against_saturated_pools_ends_at_the_bound_and_recovers
         .expect("a saturated pool does not hang the evaluator")
         .unwrap();
     }
-    eprintln!("QA T-ALERT saturated: 4 messages in {:?}", started.elapsed());
+    eprintln!(
+        "QA T-ALERT saturated: 4 messages in {:?}",
+        started.elapsed()
+    );
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
     assert_eq!(started_count(&w).await, 0);
     drop(holding_biz);
