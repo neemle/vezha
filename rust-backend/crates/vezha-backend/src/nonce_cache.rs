@@ -110,6 +110,11 @@ struct Inner {
     /// every entry by expiry then insertion order: the front is the next to expire
     by_expiry: BTreeSet<(i64, u64, Uuid, NonceKey)>,
     sequence: u64,
+    /// Entries touched so far: removed (purge, eviction) or examined by the scan of a server at
+    /// its cap. The tests assert the cost of an insert as a COUNT of these (it does not depend on
+    /// how loaded the host is, which a wall-clock bound does).
+    #[cfg(test)]
+    work: u64,
 }
 
 impl Inner {
@@ -118,6 +123,10 @@ impl Inner {
     }
 
     fn remove(&mut self, server: Uuid, key: NonceKey) {
+        #[cfg(test)]
+        {
+            self.work += 1;
+        }
         let Some(nonces) = self.servers.get_mut(&server) else {
             return;
         };
@@ -206,6 +215,10 @@ impl NonceCache {
             .get(&server)
             .is_some_and(|nonces| nonces.len() >= self.max_per_server);
         if server_full {
+            #[cfg(test)]
+            {
+                inner.work += self.max_per_server as u64;
+            }
             let oldest = inner.servers.get(&server).and_then(|nonces| {
                 nonces
                     .iter()
@@ -262,6 +275,15 @@ impl NonceCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// Entries touched so far (see `Inner::work`).
+    #[cfg(test)]
+    pub(crate) fn work(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .work
     }
 
     /// What the cache has done so far.

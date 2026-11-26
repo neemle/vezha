@@ -435,3 +435,71 @@ fn the_ingress_start_checks_the_policy_and_the_hello_path_reads_it() {
             || source.contains("LegacyHelloPolicy::from_env()")
     );
 }
+
+/// VEZHA-22 fix batch 2 (mutant M33 of the run-8 QA: the start ignored a typo and the test above
+/// still passed because the text `LegacyHelloPolicy::parse(` was there): the result of the parse
+/// must be PROPAGATED (`?`) out of `run_ingress_server`, not dropped or defaulted.
+#[test]
+fn the_ingress_start_propagates_a_typo_of_the_policy_and_does_not_drop_or_default_it() {
+    let source = include_str!("grpc_modes.rs");
+    let start = source
+        .split("pub async fn run_ingress_server<F>(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("run_ingress_server");
+    let from = start
+        .find("LegacyHelloPolicy::parse(")
+        .expect("the policy is parsed at the start");
+    let statement = start[from..].split(';').next().unwrap();
+    assert!(
+        statement.trim_end().ends_with('?'),
+        "the parse of LEGACY_HELLO_POLICY must end in `?` (a typo stops the start): {statement}"
+    );
+    let binding = start[..from].rsplit('\n').next().unwrap_or("");
+    assert!(
+        !binding.contains("let _ ") && !binding.contains("let _="),
+        "the parsed policy is bound, not thrown away: {binding}"
+    );
+    for forbidden in [".unwrap_or", ".unwrap_or_default", ".unwrap()", ".expect("] {
+        assert!(
+            !statement.contains(forbidden),
+            "the parse must not default or swallow the typo (`{forbidden}`): {statement}"
+        );
+    }
+}
+
+/// Mutant M32 (the legacy refusal is uniform): every refused hello, the legacy one included, is
+/// answered by the SAME `identity_refusal()`; the cause is for the server log only. The pin reads
+/// the branch of the ingress and the places `LegacyRefused` is named: nothing may answer it
+/// differently.
+#[test]
+fn a_refused_legacy_hello_gets_the_one_uniform_refusal_and_its_cause_stays_in_the_log() {
+    let source = include_str!("grpc_modes.rs");
+    let block_start = source
+        .find("if let HelloIdentity::Refused(cause) = identity {")
+        .expect("the refusal branch of the hello");
+    let block = source[block_start..].split("\n    }\n").next().unwrap();
+    assert!(
+        block.contains("return Ok((None, identity_refusal()));"),
+        "{block}"
+    );
+    for forbidden in ["LegacyRefused", "match cause", "if cause", "Status::"] {
+        assert!(
+            !block.contains(forbidden),
+            "the refusal branch must not tell causes apart (`{forbidden}`): {block}"
+        );
+    }
+    // `LegacyRefused` is named only where it is made, logged (throttled and worded) and defined:
+    // never in a place that builds an answer. Whole-line comments are not counted (the tests of this file are in modules of their own).
+    let production = source;
+    let uses: Vec<&str> = production
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| line.contains("LegacyRefused"))
+        .collect();
+    assert_eq!(
+        uses.len(),
+        4,
+        "LegacyRefused is made once, throttled once, defined once and worded once: {uses:#?}"
+    );
+}

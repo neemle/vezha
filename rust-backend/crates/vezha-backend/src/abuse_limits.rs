@@ -1,19 +1,21 @@
-//! The abuse limits of the business API (VEZHA-22 fix batch, findings G and E).
+//! The abuse limits of the business API (VEZHA-22 fix batches 1 and 2, findings G and E).
 //!
-//! Four settings, one struct, parsed once at start-up (a typo stops the start, as for
+//! Five settings, one struct, parsed once at start-up (a typo stops the start, as for
 //! `TRUSTED_PROXY_COUNT`):
 //!
 //! | variable | default | 0 means | what it bounds |
 //! |---|---|---|---|
-//! | `STATE_CHANGE_RATE_PER_MIN` | 240 | off | POST / PUT / PATCH / DELETE requests per minute, per USER (the verified account), per client ADDRESS when the caller has no credential |
-//! | `STREAM_MAX_PER_USER` | 32 | off | concurrent WebSocket / SSE sessions of one user (the six streaming routes together) |
+//! | `STATE_CHANGE_RATE_PER_MIN` | 240 | off | POST / PUT / PATCH / DELETE requests per minute, per USER (the verified account), per client ADDRESS for a request nobody vouched for |
+//! | `STREAM_MAX_PER_USER` | 32 | off | concurrent WebSocket / SSE sessions of one user (per class of stream, see below) |
 //! | `AGENT_DOWNLOAD_RATE_PER_MIN` | 30 | off | downloads of an agent binary per client address (the route is unauthenticated) |
+//! | `AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN` | 600 | off | downloads of an agent binary per minute for ALL callers together (a ceiling, not a fairness tool) |
 //! | `WS_MAX_SESSION_SECS` | 28800 (8 h) | off | the age of a terminal, VNC or docker-exec session |
 //!
-//! The first three share the machinery of the auth limiter (`enforce_auth_rate_limit`): a fixed
+//! The first four share the machinery of the auth limiter (`enforce_auth_rate_limit`): a fixed
 //! window per key, a hard cap on the number of keys (the oldest is dropped), the client key of
 //! `client_ip` (an IPv6 caller is its /64) and the same 429 envelope `{code, error}`; their codes
-//! are in `codes.rs` (`0x00010038`, `0x00010039`, `0x0001003A`, family of `0x00010036`).
+//! are in `codes.rs` (`0x00010038`, `0x00010039`, `0x0001003A`, `0x0001003B`, family of
+//! `0x00010036`).
 //!
 //! # Who is "the user" of a state-changing request
 //!
@@ -22,29 +24,64 @@
 //! not anything the caller wrote. A layer that keyed on the unverified claims of a token would let
 //! a caller exhaust somebody else's bucket with a forged token. So the layer opens a SCOPE (a
 //! task-local) for the request and `require_user_with` charges the verified user in it, once per
-//! request ([`charge_user`]); a request that fails authentication never reaches a user bucket.
-//! A request that carries NO credential (the login family, the anonymous probe of a gated route)
-//! is charged to its client address by the layer itself. Residual, stated: a request that carries
-//! an INVALID credential is rejected by the handler (401) and is charged to nobody; it costs one
-//! failed identity-provider round trip, as it always did.
+//! request ([`charge_user`]); an identity nobody vouched for never reaches a USER bucket.
+//!
+//! The ADDRESS bucket is charged for every request that was not vouched for (VEZHA-22 fix batch 2,
+//! finding 1: a bogus `Authorization: Bearer` header or `auth_token` cookie used to skip it, and
+//! each such request costs the identity provider one userinfo call):
+//!
+//! * no credential at all: charged to the client address before the handler runs;
+//! * a credential: the bucket is only LOOKED AT before the handler (a full bucket refuses at once,
+//!   without the userinfo call); when the request ends and the identity provider did NOT vouch for
+//!   the token (a forged, expired or unknown token, or a route that does not authenticate) the
+//!   address is charged then. A request whose token was vouched for is charged to its USER and
+//!   never to the address: a valid user is not limited by the address.
+//!
+//! Residual, stated: the address bucket counts the requests nobody vouched for, so a caller that
+//! floods bogus credentials fills it and, until the window is over, a valid user BEHIND THE SAME
+//! ADDRESS (one NAT, one trusted proxy hop that shows one address) is refused too (429, same
+//! envelope); a refusal is not charged again.
 //!
 //! The address bucket is skipped when the callers of a shared proxy cannot be told apart
 //! (`TRUSTED_PROXY_COUNT` unset behind Traefik): one shared bucket would let a single caller lock
 //! every browser's silent refresh out (the reason the cookie routes of the auth limiter are
-//! skipped then too), and the login family has its own, strict limiter. A request with NO address
-//! at all is counted in the one shared `unknown` bucket (fail closed, as `enforce_auth_rate_limit`
-//! does). The agent download is the opposite case: an unauthenticated bandwidth lever, so it fails
-//! CLOSED when the peers are indistinct (one shared bucket for the proxy), which is a limit on the
-//! whole site's downloads instead of none.
+//! skipped then too), and the login family has its own, strict limiter. So with the committed
+//! stack the bogus-credential bound of finding 1 is NOT in force until the owner sets
+//! `TRUSTED_PROXY_COUNT`. A request with NO address at all is counted in the one shared `unknown`
+//! bucket (fail closed, as `enforce_auth_rate_limit` does).
+//!
+//! # The agent download
+//!
+//! An unauthenticated bandwidth lever, so two buckets: one per client address
+//! (`AGENT_DOWNLOAD_RATE_PER_MIN`) and one for everybody (`AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN`, a
+//! generous ceiling). When the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset behind a
+//! proxy) the per-address bucket would degenerate into ONE bucket shared by the whole fleet, which
+//! anyone can keep full and which a fleet upgrade of more than 30 agents exhausts: it is NOT
+//! applied then (a start-up warning says so, [`download_startup_warning`]) and only the global
+//! ceiling bounds the route. Every refusal carries `Retry-After`: the seconds until the window of
+//! the refused bucket is over.
+//!
+//! # The bounds of a stream
+//!
+//! * terminal, VNC, docker exec, live telemetry, historical metrics: one counter per user,
+//!   `STREAM_MAX_PER_USER` (default 32) for the five together;
+//! * the admin dashboard: its OWN counter per user with the same cap (an administrator's open
+//!   dashboards do not take the slots of their terminals, and a flood of terminals does not refuse
+//!   the dashboard); the route is platform-admin only;
+//! * a terminal, VNC or docker-exec session that reaches `WS_MAX_SESSION_SECS` is closed with a
+//!   close frame ([`SessionEnd::MaxAge`], [`MAX_AGE_CLOSE_CODE`]).
 //!
 //! The windows live in process memory: single replica, as the auth limiter (a replica count N
 //! multiplies the allowance by N).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
@@ -59,6 +96,9 @@ pub(crate) const DEFAULT_STATE_CHANGE_RATE_PER_MIN: u32 = 240;
 pub(crate) const DEFAULT_STREAM_MAX_PER_USER: u32 = 32;
 /// `AGENT_DOWNLOAD_RATE_PER_MIN` when unset.
 pub(crate) const DEFAULT_AGENT_DOWNLOAD_RATE_PER_MIN: u32 = 30;
+/// `AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN` when unset: a fleet upgrade of several hundred agents in
+/// one minute still passes, a loop of a download client does not run away.
+pub(crate) const DEFAULT_AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN: u32 = 600;
 /// `WS_MAX_SESSION_SECS` when unset: 8 hours, a working day.
 pub(crate) const DEFAULT_WS_MAX_SESSION_SECS: u64 = 28_800;
 /// The largest value a per-minute or a per-user setting accepts (a typo such as 1e9 would be
@@ -73,7 +113,7 @@ pub(crate) const LIMIT_WINDOW: Duration = Duration::from_secs(60);
 /// `AUTH_RATE_LIMIT_MAX_ENTRIES`).
 pub(crate) const LIMIT_MAX_KEYS: usize = 10_000;
 
-/// The four settings (see the module comment).
+/// The five settings (see the module comment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AbuseSettings {
     /// 0 = off.
@@ -82,6 +122,8 @@ pub(crate) struct AbuseSettings {
     pub(crate) stream_max_per_user: u32,
     /// 0 = off.
     pub(crate) download_per_min: u32,
+    /// 0 = off.
+    pub(crate) download_global_per_min: u32,
     /// `None` = off (`WS_MAX_SESSION_SECS=0`).
     pub(crate) ws_max_session: Option<Duration>,
 }
@@ -92,6 +134,7 @@ impl Default for AbuseSettings {
             state_change_per_min: DEFAULT_STATE_CHANGE_RATE_PER_MIN,
             stream_max_per_user: DEFAULT_STREAM_MAX_PER_USER,
             download_per_min: DEFAULT_AGENT_DOWNLOAD_RATE_PER_MIN,
+            download_global_per_min: DEFAULT_AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN,
             ws_max_session: Some(Duration::from_secs(DEFAULT_WS_MAX_SESSION_SECS)),
         }
     }
@@ -110,7 +153,7 @@ fn parse_whole(name: &str, raw: Option<&str>, default: u64, max: u64) -> Result<
 }
 
 impl AbuseSettings {
-    /// Reads the four variables through `lookup` (the process environment in production).
+    /// Reads the variables through `lookup` (the process environment in production).
     pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let per_min = |name: &str, default: u32| -> Result<u32, String> {
             parse_whole(
@@ -137,16 +180,56 @@ impl AbuseSettings {
                 "AGENT_DOWNLOAD_RATE_PER_MIN",
                 DEFAULT_AGENT_DOWNLOAD_RATE_PER_MIN,
             )?,
+            download_global_per_min: per_min(
+                "AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN",
+                DEFAULT_AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN,
+            )?,
             ws_max_session: (secs > 0).then(|| Duration::from_secs(secs)),
         })
     }
 }
 
+/// The start-up warning of the agent download limit: with `TRUSTED_PROXY_COUNT` unset (0) every
+/// caller behind a reverse proxy looks like ONE address, so the per-address bucket would be one
+/// bucket for the whole fleet and is not applied (the global ceiling still is). `None` when the
+/// per-address limit is off or the proxy count is set.
+pub(crate) fn download_startup_warning(
+    settings: &AbuseSettings,
+    trusted_proxy_count: usize,
+) -> Option<&'static str> {
+    (settings.download_per_min != 0 && trusted_proxy_count == 0).then_some(
+        "AGENT_DOWNLOAD_RATE_PER_MIN is on but TRUSTED_PROXY_COUNT is 0 (unset): behind a reverse \
+         proxy every caller looks like ONE address, so the per-address download limit degenerates \
+         into one bucket for the whole fleet and is NOT applied; only the global ceiling \
+         (AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN) bounds the download route. Set TRUSTED_PROXY_COUNT \
+         to the number of proxy hops (stack/DEPLOY.md) to limit per address; leave it 0 only when \
+         clients connect to this process directly",
+    )
+}
+
+/// The time-ordered part of [`KeyedWindows`]: the windows by key and the keys by the time their
+/// window opened, oldest first, so that what expires or must be evicted is found at the front
+/// without scanning the table.
+struct WindowTable {
+    map: HashMap<String, (Instant, u32)>,
+    /// `(opened, key)`, oldest first. An entry is STALE when the key's window was reopened or the
+    /// key was evicted since (the map no longer says `opened`).
+    order: VecDeque<(Instant, String)>,
+}
+
 /// A fixed-window counter per key, bounded in the number of keys.
+///
+/// Work per call is amortised constant (VEZHA-22 fix batch 2, finding 5): the table used to be
+/// scanned whole, under the lock, for every new key once it was full (a rotating-key flood made
+/// every request O(keys)). Now an expired or evicted window is taken from the front of a
+/// time-ordered queue; every queue entry is pushed once and popped once.
 pub(crate) struct KeyedWindows {
     window: Duration,
     max_keys: usize,
-    map: Mutex<HashMap<String, (Instant, u32)>>,
+    table: Mutex<WindowTable>,
+    /// Queue entries examined so far (the tests assert the work per call).
+    #[cfg(test)]
+    steps: AtomicUsize,
 }
 
 impl KeyedWindows {
@@ -154,54 +237,137 @@ impl KeyedWindows {
         Self {
             window,
             max_keys,
-            map: Mutex::new(HashMap::new()),
+            table: Mutex::new(WindowTable {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+            #[cfg(test)]
+            steps: AtomicUsize::new(0),
         }
     }
 
-    /// Counts one request of `key` at `now`; `false` when the key already used its `allowance` in
-    /// the current window (the request is then NOT counted). An allowance of 0 never admits;
-    /// callers that mean "off" do not call.
-    pub(crate) fn admit(&self, key: &str, allowance: u32, now: Instant) -> bool {
-        let mut map = match self.map.lock() {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WindowTable> {
+        match self.table.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
-        };
-        if map.len() >= self.max_keys && !map.contains_key(key) {
-            // first drop what has expired, then (a rotating-key flood) the oldest window
-            map.retain(|_, (opened, _)| now.duration_since(*opened) < self.window);
-            while map.len() >= self.max_keys {
-                let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, (opened, _))| *opened)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                map.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    fn step(&self) {
+        self.steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn step(&self) {}
+
+    /// Drops the windows that are over at `now` from the front of the queue (and the stale
+    /// entries met on the way): amortised, each entry is popped once in its life.
+    fn sweep(&self, table: &mut WindowTable, now: Instant) {
+        while let Some((opened, key)) = table.order.front() {
+            let stale = table.map.get(key).is_none_or(|(at, _)| at != opened);
+            let expired = now.saturating_duration_since(*opened) >= self.window;
+            if !(stale || expired) {
+                break;
+            }
+            self.step();
+            let (_, key) = table.order.pop_front().expect("the front was just read");
+            if !stale {
+                table.map.remove(&key);
             }
         }
-        match map.get_mut(key) {
-            Some((opened, count)) if now.duration_since(*opened) < self.window => {
+    }
+
+    /// Makes room for one more key: past the cap the oldest window goes (a rotating-key flood
+    /// cannot grow the table), one pop per key evicted.
+    fn make_room(&self, table: &mut WindowTable) {
+        while table.map.len() >= self.max_keys {
+            let Some((opened, key)) = table.order.pop_front() else {
+                break;
+            };
+            self.step();
+            if table.map.get(&key).is_some_and(|(at, _)| *at == opened) {
+                table.map.remove(&key);
+            }
+        }
+    }
+
+    /// Counts one request of `key` at `now`; `Err(wait)` when the key already used its `allowance`
+    /// in the current window (the request is then NOT counted), `wait` being the time until that
+    /// window is over. An allowance of 0 never admits; callers that mean "off" do not call.
+    pub(crate) fn admit_or_wait(
+        &self,
+        key: &str,
+        allowance: u32,
+        now: Instant,
+    ) -> Result<(), Duration> {
+        let mut table = self.lock();
+        self.sweep(&mut table, now);
+        if let Some((opened, count)) = table.map.get_mut(key) {
+            // (a window that is over was swept; the check stays for a clock that went backwards)
+            if now.saturating_duration_since(*opened) < self.window {
                 if *count >= allowance {
-                    return false;
+                    return Err(self
+                        .window
+                        .saturating_sub(now.saturating_duration_since(*opened)));
                 }
                 *count += 1;
-                true
-            }
-            _ => {
-                if allowance == 0 {
-                    return false;
-                }
-                map.insert(key.to_string(), (now, 1));
-                true
+                return Ok(());
             }
         }
+        if allowance == 0 {
+            return Err(self.window);
+        }
+        if !table.map.contains_key(key) {
+            self.make_room(&mut table);
+        }
+        table.map.insert(key.to_string(), (now, 1));
+        table.order.push_back((now, key.to_string()));
+        Ok(())
+    }
+
+    /// [`admit_or_wait`](Self::admit_or_wait) without the wait.
+    pub(crate) fn admit(&self, key: &str, allowance: u32, now: Instant) -> bool {
+        self.admit_or_wait(key, allowance, now).is_ok()
+    }
+
+    /// Has `key` used its `allowance` in the window that is open at `now`? Counts nothing.
+    pub(crate) fn is_full(&self, key: &str, allowance: u32, now: Instant) -> bool {
+        let table = self.lock();
+        table.map.get(key).is_some_and(|(opened, count)| {
+            now.saturating_duration_since(*opened) < self.window && *count >= allowance
+        })
     }
 
     /// The number of keys held (for the tests of the bound).
     #[cfg(test)]
     pub(crate) fn keys(&self) -> usize {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.lock().map.len()
+    }
+
+    /// The length of the ordering queue (for the tests of the bound).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.lock().order.len()
+    }
+
+    /// Queue entries examined since the start (for the tests of the work per call).
+    #[cfg(test)]
+    pub(crate) fn steps(&self) -> usize {
+        self.steps.load(Ordering::Relaxed)
+    }
+
+    /// The keys held, oldest window first (for the tests of the eviction order).
+    #[cfg(test)]
+    pub(crate) fn held_keys(&self) -> Vec<String> {
+        let table = self.lock();
+        let mut keys: Vec<_> = table
+            .map
+            .iter()
+            .map(|(key, (opened, _))| (*opened, key.clone()))
+            .collect();
+        keys.sort();
+        keys.into_iter().map(|(_, key)| key).collect()
     }
 }
 
@@ -265,10 +431,15 @@ pub(crate) struct AbuseLimits {
     state_change_users: KeyedWindows,
     state_change_addresses: KeyedWindows,
     downloads: KeyedWindows,
+    downloads_all: KeyedWindows,
     streams: Arc<StreamCounts>,
+    dashboards: Arc<StreamCounts>,
     /// Bounds the "the address bucket is skipped" line (one per interval).
     indistinct_gate: crate::log_gate::IntervalGate,
 }
+
+/// The one key of the global download ceiling.
+const DOWNLOADS_ALL_KEY: &str = "all";
 
 impl AbuseLimits {
     pub(crate) fn new(settings: AbuseSettings) -> Self {
@@ -277,7 +448,9 @@ impl AbuseLimits {
             state_change_users: KeyedWindows::new(LIMIT_WINDOW, LIMIT_MAX_KEYS),
             state_change_addresses: KeyedWindows::new(LIMIT_WINDOW, LIMIT_MAX_KEYS),
             downloads: KeyedWindows::new(LIMIT_WINDOW, LIMIT_MAX_KEYS),
+            downloads_all: KeyedWindows::new(LIMIT_WINDOW, 1),
             streams: Arc::new(StreamCounts::new()),
+            dashboards: Arc::new(StreamCounts::new()),
             indistinct_gate: crate::log_gate::IntervalGate::new(Duration::from_secs(600)),
         }
     }
@@ -288,14 +461,29 @@ impl AbuseLimits {
         &self.streams
     }
 
-    /// Takes one stream for `user`, or refuses with the 429 of the cap. With the cap off
-    /// (`STREAM_MAX_PER_USER=0`) nothing is counted.
-    pub(crate) fn acquire_stream(&self, user: Uuid) -> Result<StreamPermit, ApiError> {
+    /// The live dashboard counts (for the tests).
+    #[cfg(test)]
+    pub(crate) fn dashboard_counts(&self) -> &StreamCounts {
+        &self.dashboards
+    }
+
+    /// The address windows of the state-change limiter (for the tests).
+    #[cfg(test)]
+    pub(crate) fn address_windows(&self) -> &KeyedWindows {
+        &self.state_change_addresses
+    }
+
+    fn acquire(
+        &self,
+        counts: &Arc<StreamCounts>,
+        user: Uuid,
+        refusal: &'static str,
+    ) -> Result<StreamPermit, ApiError> {
         let max = self.settings.stream_max_per_user;
         if max == 0 {
             return Ok(StreamPermit { counts: None, user });
         }
-        let mut held = self.streams.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = counts.held.lock().unwrap_or_else(|e| e.into_inner());
         let count = held.entry(user).or_insert(0);
         if *count >= max {
             if *count == 0 {
@@ -303,15 +491,36 @@ impl AbuseLimits {
             }
             return Err(ApiError::too_many_requests(
                 codes::ERR_STREAM_LIMIT_REACHED,
-                "too many open live sessions: close one and try again",
+                refusal,
             ));
         }
         *count += 1;
         drop(held);
         Ok(StreamPermit {
-            counts: Some(self.streams.clone()),
+            counts: Some(counts.clone()),
             user,
         })
+    }
+
+    /// Takes one stream for `user` (terminal, VNC, docker exec, live telemetry, historical
+    /// metrics), or refuses with the 429 of the cap. With the cap off (`STREAM_MAX_PER_USER=0`)
+    /// nothing is counted.
+    pub(crate) fn acquire_stream(&self, user: Uuid) -> Result<StreamPermit, ApiError> {
+        self.acquire(
+            &self.streams,
+            user,
+            "too many open live sessions: close one and try again",
+        )
+    }
+
+    /// Takes one admin-dashboard socket for `user`: its own counter, the same cap (see the module
+    /// comment).
+    pub(crate) fn acquire_dashboard(&self, user: Uuid) -> Result<StreamPermit, ApiError> {
+        self.acquire(
+            &self.dashboards,
+            user,
+            "too many open dashboards: close one and try again",
+        )
     }
 
     /// Charges one state-changing request to a verified user.
@@ -328,12 +537,12 @@ impl AbuseLimits {
         }
     }
 
-    /// Charges one state-changing request that carries no credential to its client address.
-    /// `Ok` without counting when the callers cannot be told apart (see the module comment).
-    pub(crate) fn charge_address(&self, headers: &HeaderMap, now: Instant) -> Result<(), ApiError> {
+    /// The address bucket of the state-change limiter for this request, or `None` when it is not
+    /// applied: the limit is off, or the callers cannot be told apart (see the module comment).
+    fn address_bucket(&self, headers: &HeaderMap, now: Instant) -> Option<(String, u32)> {
         let allowance = self.settings.state_change_per_min;
         if allowance == 0 {
-            return Ok(());
+            return None;
         }
         if let Some(reason) = client_ip::indistinct_peer(headers) {
             if self.indistinct_gate.due(now).is_some() {
@@ -345,40 +554,82 @@ impl AbuseLimits {
                      every 10 minutes"
                 );
             }
-            return Ok(());
+            return None;
         }
-        let key = address_key(headers);
-        if self.state_change_addresses.admit(&key, allowance, now) {
-            Ok(())
-        } else {
-            Err(state_change_refusal())
+        Some((address_key(headers), allowance))
+    }
+
+    /// Charges one state-changing request that carries no credential to its client address.
+    /// `Ok` without counting when the callers cannot be told apart (see the module comment).
+    pub(crate) fn charge_address(&self, headers: &HeaderMap, now: Instant) -> Result<(), ApiError> {
+        match self.address_bucket(headers, now) {
+            Some((key, allowance)) if !self.state_change_addresses.admit(&key, allowance, now) => {
+                Err(state_change_refusal())
+            }
+            _ => Ok(()),
         }
     }
 
-    /// Charges one agent download to the client address (fails closed: see the module comment).
+    /// Before a request that carries a credential is authenticated: refuses when the address
+    /// already used its allowance on requests nobody vouched for. Counts nothing (the credential
+    /// may be a good one: a request that turns out to be vouched for is charged to its user).
+    pub(crate) fn address_open(&self, headers: &HeaderMap, now: Instant) -> Result<(), ApiError> {
+        match self.address_bucket(headers, now) {
+            Some((key, allowance)) if self.state_change_addresses.is_full(&key, allowance, now) => {
+                Err(state_change_refusal())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// After a request that carries a credential that the identity provider did NOT vouch for:
+    /// charges its client address (the request is already answered; the next one meets the bucket).
+    pub(crate) fn charge_unverified(&self, headers: &HeaderMap, now: Instant) {
+        if let Some((key, allowance)) = self.address_bucket(headers, now) {
+            let _ = self.state_change_addresses.admit(&key, allowance, now);
+        }
+    }
+
+    /// Charges one agent download: the client address (when the callers can be told apart), then
+    /// everybody (the ceiling). A refusal carries the `Retry-After` of the bucket that refused.
     pub(crate) fn charge_download(
         &self,
         headers: &HeaderMap,
         now: Instant,
     ) -> Result<(), ApiError> {
-        let allowance = self.settings.download_per_min;
-        if allowance == 0 {
-            return Ok(());
-        }
-        let key = if client_ip::indistinct_peer(headers).is_some() {
-            "indistinct".to_string()
-        } else {
-            address_key(headers)
-        };
-        if self.downloads.admit(&key, allowance, now) {
-            Ok(())
-        } else {
-            Err(ApiError::too_many_requests(
+        let per_address = self.settings.download_per_min;
+        if per_address != 0
+            && client_ip::indistinct_peer(headers).is_none()
+            && let Err(wait) = self
+                .downloads
+                .admit_or_wait(&address_key(headers), per_address, now)
+        {
+            return Err(ApiError::too_many_requests(
                 codes::ERR_DOWNLOAD_RATE_LIMITED,
                 "rate limit: too many downloads, try again in a minute",
-            ))
+            )
+            .with_retry_after(wait_secs(wait)));
         }
+        let global = self.settings.download_global_per_min;
+        if global != 0
+            && let Err(wait) = self
+                .downloads_all
+                .admit_or_wait(DOWNLOADS_ALL_KEY, global, now)
+        {
+            return Err(ApiError::too_many_requests(
+                codes::ERR_DOWNLOAD_GLOBAL_RATE_LIMITED,
+                "rate limit: the server is serving too many downloads, try again shortly",
+            )
+            .with_retry_after(wait_secs(wait)));
+        }
+        Ok(())
     }
+}
+
+/// A wait as whole seconds for `Retry-After`, rounded UP (never 0: the caller must not retry in
+/// the same instant).
+fn wait_secs(wait: Duration) -> u64 {
+    (wait.as_millis().div_ceil(1000) as u64).max(1)
 }
 
 fn address_key(headers: &HeaderMap) -> String {
@@ -398,7 +649,9 @@ fn state_change_refusal() -> ApiError {
 /// The scope of one state-changing request: where `require_user_with` charges the verified user.
 struct StateChangeScope {
     state: Arc<AppState>,
-    charged: AtomicBool,
+    /// Shared with the layer, which reads it when the request is over: was a user charged, i.e. did
+    /// the identity provider vouch for the token?
+    charged: Arc<AtomicBool>,
 }
 
 tokio::task_local! {
@@ -443,20 +696,80 @@ pub(crate) async fn state_change_layer(
     {
         return next.run(request).await;
     }
-    if extract_bearer_token(request.headers()).is_none()
-        && let Err(refusal) = state
-            .abuse
-            .charge_address(request.headers(), Instant::now())
-    {
+    let headers = request.headers().clone();
+    let has_credential = extract_bearer_token(&headers).is_some();
+    let admitted = if has_credential {
+        state.abuse.address_open(&headers, Instant::now())
+    } else {
+        state.abuse.charge_address(&headers, Instant::now())
+    };
+    if let Err(refusal) = admitted {
         return refusal.into_response();
     }
-    STATE_CHANGE_SCOPE
+    let charged = Arc::new(AtomicBool::new(false));
+    let response = STATE_CHANGE_SCOPE
         .scope(
             StateChangeScope {
                 state: state.clone(),
-                charged: AtomicBool::new(false),
+                charged: charged.clone(),
             },
             next.run(request),
         )
-        .await
+        .await;
+    if has_credential && !charged.load(Ordering::SeqCst) {
+        // the identity provider did not vouch for the token: charge the address, never a user
+        state.abuse.charge_unverified(&headers, Instant::now());
+    }
+    response
+}
+
+// ---------------------------------------------------------------------------------------------
+// the end of a remote-control session
+// ---------------------------------------------------------------------------------------------
+
+/// Why the watchdog of a session returned (VEZHA-22 fix batch 2, finding 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionEnd {
+    /// The session itself ended (the client left, the agent ended it): the watchdog did not.
+    SessionOver,
+    /// A tick withdrew the session: the account or its access was withdrawn (our database or the
+    /// identity provider). No close frame, as before.
+    Withdrawn,
+    /// The session reached `WS_MAX_SESSION_SECS`: the browser is told with a close frame.
+    MaxAge,
+}
+
+/// The WebSocket close code of a session that reached its maximum age: 1008 ("policy violation",
+/// RFC 6455 7.4.1), the generic code for an endpoint that ends a connection because of a policy.
+/// A private 4xxx code would carry no more information and a proxy may treat it differently.
+pub(crate) const MAX_AGE_CLOSE_CODE: u16 = 1008;
+/// The reason of that close frame.
+pub(crate) const MAX_AGE_CLOSE_REASON: &str = "max session age";
+/// How long the close frame is waited for: a browser that does not read must not hold the end of
+/// the session (the socket is dropped after this).
+const MAX_AGE_CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// Tells the browser that its session ended at the maximum age: one close frame, bounded.
+pub(crate) async fn tell_browser_max_age(socket: &mut WebSocket) {
+    let frame = CloseFrame {
+        code: MAX_AGE_CLOSE_CODE,
+        reason: MAX_AGE_CLOSE_REASON.into(),
+    };
+    let _ =
+        tokio::time::timeout(MAX_AGE_CLOSE_WAIT, socket.send(Message::Close(Some(frame)))).await;
+}
+
+/// The metadata of the close row of a session, with `ended_by` when the maximum age ended it (the
+/// close rows `TerminalClose`, `VncClose` and `DockerExecClose` exist for every end; this is the
+/// only thing that tells an age end from a withdrawal or a client leaving).
+pub(crate) fn with_end_reason(
+    mut metadata: serde_json::Value,
+    end: SessionEnd,
+) -> serde_json::Value {
+    if end == SessionEnd::MaxAge
+        && let Some(object) = metadata.as_object_mut()
+    {
+        object.insert("ended_by".into(), serde_json::json!("max_age"));
+    }
+    metadata
 }

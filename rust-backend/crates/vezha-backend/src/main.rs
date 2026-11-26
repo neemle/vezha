@@ -4393,6 +4393,12 @@ async fn run_business_api() -> Result<()> {
     if let Some(advice) = client_ip::startup_advice(!expose_swagger, trusted_proxy_count) {
         warn!("{advice}");
     }
+    // VEZHA-22 (fix batch 2): without the proxy count the per-address download limit degenerates
+    if let Some(advice) =
+        abuse_limits::download_startup_warning(&state.abuse.settings, trusted_proxy_count)
+    {
+        warn!("{advice}");
+    }
     if let Some(note) = state
         .verification_mail
         .limits()
@@ -12922,7 +12928,9 @@ async fn stream_admin_dashboard(
         ));
     }
 
-    let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
+    // its own counter (`acquire_dashboard`): the dashboards of an administrator do not take the
+    // slots of their terminals, and the terminals do not refuse the dashboard
+    let stream_permit = state.abuse.acquire_dashboard(auth.user_id)?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let app_state = state.clone();
@@ -12935,7 +12943,7 @@ async fn stream_admin_dashboard(
                 SessionRecheck::PlatformAdmin,
                 stream_admin_dashboard_socket(socket, app_state),
             )
-            .await
+            .await;
         })
         .into_response())
 }
@@ -21799,7 +21807,7 @@ async fn ws_terminal(
     // The watchdog wraps ONLY the relay: the audit rows around it must survive the watchdog
     // ending the session (a cancelled future never reaches its tail: a session ended by a
     // revocation used to leave a TerminalOpen row with no TerminalClose).
-    Ok(ws.on_upgrade(move |socket| {
+    Ok(ws.on_upgrade(move |mut socket| {
         async move {
             let _stream_permit = stream_permit;
             // Resolve user email for audit metadata
@@ -21843,18 +21851,27 @@ async fn ws_terminal(
                 )
                 .await;
             }
-            run_ws_with_session_watchdog(
+            let ended = run_ws_with_session_watchdog(
                 watchdog_state,
                 user_id,
                 recheck,
-                run_terminal_session_with_audit(hub, nats, server_id, socket, &mut audit_ctx),
+                run_terminal_session_with_audit(hub, nats, server_id, &mut socket, &mut audit_ctx),
             )
             .await;
+            // VEZHA-22 (fix batch 2): the maximum age is told to the browser (close frame 1008,
+            // "max session age") and marked on the close row
+            if ended == abuse_limits::SessionEnd::MaxAge {
+                abuse_limits::tell_browser_max_age(&mut socket).await;
+            }
             // Every queued command row is written before the TerminalClose row, also when the
             // watchdog ended the session (the cancelled relay never reaches a tail of its own,
             // so the drain is here, with the close row, and the context is only borrowed)
             audit_ctx.finish().await;
-            let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
+            let close_meta = abuse_limits::with_end_reason(
+                serde_json::json!({"user_email": &user_email}),
+                ended,
+            )
+            .to_string();
             if let Some(ref pool) = biz_pool {
                 write_audit_log_on_pool(
                     pool,
@@ -21899,21 +21916,28 @@ async fn ws_vnc(
     let nats = state.nats_client.clone();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| async move {
+    Ok(ws.on_upgrade(move |mut socket| async move {
         let _stream_permit = stream_permit;
         let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
         audit.open(audited, "VncOpen", serde_json::json!({})).await;
-        run_ws_with_session_watchdog(
+        let ended = run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
-            run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
+            run_tunnel_session(hub, nats, server_id, &mut socket, 3, 4, "vnc"),
         )
         .await;
+        if ended == abuse_limits::SessionEnd::MaxAge {
+            abuse_limits::tell_browser_max_age(&mut socket).await;
+        }
         // After the watchdog (a session it ended must still leave its close row, as for the
         // terminal).
         audit
-            .close(audited, "VncClose", serde_json::json!({}))
+            .close(
+                audited,
+                "VncClose",
+                abuse_limits::with_end_reason(serde_json::json!({}), ended),
+            )
             .await;
     }))
 }
@@ -22018,21 +22042,30 @@ async fn ws_docker_exec(
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let audited_id = audit_container_id(&container_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| async move {
+    Ok(ws.on_upgrade(move |mut socket| async move {
         let _stream_permit = stream_permit;
         let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
         let metadata = serde_json::json!({ "container_id": audited_id });
         audit
             .open(audited, "DockerExecOpen", metadata.clone())
             .await;
-        run_ws_with_session_watchdog(
+        let ended = run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
-            run_docker_exec_session(hub, nats, server_id, container_id, socket),
+            run_docker_exec_session(hub, nats, server_id, container_id, &mut socket),
         )
         .await;
-        audit.close(audited, "DockerExecClose", metadata).await;
+        if ended == abuse_limits::SessionEnd::MaxAge {
+            abuse_limits::tell_browser_max_age(&mut socket).await;
+        }
+        audit
+            .close(
+                audited,
+                "DockerExecClose",
+                abuse_limits::with_end_reason(metadata, ended),
+            )
+            .await;
     }))
 }
 
@@ -22367,9 +22400,13 @@ async fn run_terminal_session_with_audit(
     hub: Arc<grpc_modes::AgentHub>,
     nats: Option<async_nats::Client>,
     server_id: Uuid,
-    mut socket: WebSocket,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
     audit: &mut TerminalAuditCtx,
 ) {
+    // an owned socket (the tests) or a borrowed one (the handler keeps it to tell the browser why
+    // a session ended at its maximum age, VEZHA-22 fix batch 2)
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
     let online = hub.is_online(server_id).await;
     let nats_available = nats.is_some();
     tracing::info!(
@@ -22377,9 +22414,9 @@ async fn run_terminal_session_with_audit(
         "ws_terminal: dispatching session",
     );
     if online {
-        run_terminal_local_with_audit(&hub, server_id, &mut socket, audit).await;
+        run_terminal_local_with_audit(&hub, server_id, socket, audit).await;
     } else if let Some(nats) = nats {
-        run_terminal_nats_with_audit(&hub, &nats, server_id, &mut socket, audit).await;
+        run_terminal_nats_with_audit(&hub, &nats, server_id, socket, audit).await;
     } else {
         // No live agent and no NATS fallback. The FE will see this as a
         // very-fast WS close. Log so we can correlate user reports of
@@ -22758,13 +22795,15 @@ async fn run_tunnel_session(
     hub: Arc<grpc_modes::AgentHub>,
     nats: Option<async_nats::Client>,
     server_id: Uuid,
-    mut socket: WebSocket,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
     start_cmd: i32,
     stop_cmd: i32,
     kind: &str,
 ) {
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
     if hub.is_online(server_id).await {
-        run_tunnel_local(&hub, server_id, &mut socket, start_cmd, stop_cmd, kind).await;
+        run_tunnel_local(&hub, server_id, socket, start_cmd, stop_cmd, kind).await;
     } else if let Some(nats) = nats {
         let start_kind = nats_start_kind(start_cmd);
         let stop_kind = nats_stop_kind(stop_cmd);
@@ -22772,7 +22811,7 @@ async fn run_tunnel_session(
             &hub,
             &nats,
             server_id,
-            &mut socket,
+            socket,
             kind,
             start_kind,
             stop_kind,
@@ -23279,16 +23318,18 @@ async fn run_docker_exec_session(
     nats: Option<async_nats::Client>,
     server_id: Uuid,
     container_id: String,
-    mut socket: WebSocket,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
 ) {
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
     if hub.is_online(server_id).await {
-        run_docker_exec_local(&hub, server_id, container_id, &mut socket).await;
+        run_docker_exec_local(&hub, server_id, container_id, socket).await;
     } else if let Some(nats) = nats {
         run_tunnel_via_nats(
             &hub,
             &nats,
             server_id,
-            &mut socket,
+            socket,
             "terminal",
             "start-docker-exec",
             "stop-docker-exec",
@@ -23950,23 +23991,29 @@ fn gate_verdict(user_id: Uuid, server_id: Uuid, gate: Result<Uuid, ApiError>) ->
 
 /// Resolves when a tick decides the session must end (never otherwise). Shared by the
 /// WebSocket wrapper below and the SSE stream (`take_until`).
-async fn session_watchdog(state: Arc<AppState>, user_id: Uuid, recheck: SessionRecheck) {
+async fn session_watchdog(
+    state: Arc<AppState>,
+    user_id: Uuid,
+    recheck: SessionRecheck,
+) -> abuse_limits::SessionEnd {
     session_watchdog_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
 }
 
 /// `session_watchdog` with the bound of one tick as a parameter (the tests use a short one).
+/// Returns why the session ended: the maximum age (`SessionEnd::MaxAge`) or a withdrawal.
 async fn session_watchdog_within(
     state: Arc<AppState>,
     user_id: Uuid,
     recheck: SessionRecheck,
     tick_limit: StdDuration,
-) {
+) -> abuse_limits::SessionEnd {
     let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
     interval.tick().await; // skip immediate first tick
     let mut grace = UnansweredTicks::default();
     // VEZHA-22 (E): the maximum age of a remote-control session (`WS_MAX_SESSION_SECS`), counted
-    // from here (the upgrade). It is checked at the moment it passes, not at the next tick, so a
-    // session does not outlive it by up to a minute.
+    // from here (the upgrade). It is raced against the WHOLE tick (biased: the age wins when both
+    // are ready), so a session does not outlive it by up to a minute, nor by a tick that is slow
+    // in the database or at the identity provider (VEZHA-22 fix batch 2).
     let max_age = session_max_age(&state, &recheck);
     let age_limit = async {
         match max_age {
@@ -23976,48 +24023,57 @@ async fn session_watchdog_within(
     };
     tokio::pin!(age_limit);
     loop {
+        let tick = async {
+            interval.tick().await;
+            let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+            grace.learn(&outcome);
+            let verdict = grace.after_tick(
+                outcome,
+                state.session_unanswered_tick_limit,
+                recheck.holds_admin_authority(grace.admin_withdrawn),
+            );
+            if verdict == SessionVerdict::End {
+                if outcome.verdict == SessionVerdict::Keep {
+                    tracing::warn!(
+                        user_id = %user_id,
+                        unanswered_ticks = grace.count,
+                        limit = state.session_unanswered_tick_limit,
+                        "session ended: the re-check could not be answered for too many ticks in a row (SESSION_UNANSWERED_TICK_LIMIT); the session is not an administrator's",
+                    );
+                }
+                return true;
+            }
+            // VEZHA-22 (E): an account disabled or deleted at the IDENTITY PROVIDER ends the
+            // session too (see `idp_standing`). Asked after our own database (a session our
+            // database already ends does not cost a lookup), outside the tick's bound and the
+            // unanswered-tick count: a lookup that gets no answer keeps the session (fail open)
+            // and never counts toward that limit.
+            let idp = state.idp_standing.account(&state.oidc, user_id).await;
+            if idp.withdraws() {
+                tracing::info!(
+                    user_id = %user_id,
+                    standing = ?idp,
+                    "session invalidated mid-flight (the account is disabled or deleted at the identity provider); closing",
+                );
+                return true;
+            }
+            false
+        };
         tokio::select! {
-            _ = interval.tick() => {}
+            biased;
             _ = &mut age_limit => {
                 tracing::info!(
                     user_id = %user_id,
                     max_age_secs = max_age.map_or(0, |age| age.as_secs()),
                     "session ended: it reached its maximum age (WS_MAX_SESSION_SECS)",
                 );
-                return;
+                return abuse_limits::SessionEnd::MaxAge;
             }
-        }
-        let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
-        grace.learn(&outcome);
-        let verdict = grace.after_tick(
-            outcome,
-            state.session_unanswered_tick_limit,
-            recheck.holds_admin_authority(grace.admin_withdrawn),
-        );
-        if verdict == SessionVerdict::End {
-            if outcome.verdict == SessionVerdict::Keep {
-                tracing::warn!(
-                    user_id = %user_id,
-                    unanswered_ticks = grace.count,
-                    limit = state.session_unanswered_tick_limit,
-                    "session ended: the re-check could not be answered for too many ticks in a row (SESSION_UNANSWERED_TICK_LIMIT); the session is not an administrator's",
-                );
+            ended = tick => {
+                if ended {
+                    return abuse_limits::SessionEnd::Withdrawn;
+                }
             }
-            return;
-        }
-        // VEZHA-22 (E): an account disabled or deleted at the IDENTITY PROVIDER ends the session
-        // too (see `idp_standing`). Asked after our own database (a session our database already
-        // ends does not cost a lookup), outside the tick's bound and the unanswered-tick count: a
-        // lookup that gets no answer keeps the session (fail open) and never counts toward that
-        // limit.
-        let idp = state.idp_standing.account(&state.oidc, user_id).await;
-        if idp.withdraws() {
-            tracing::info!(
-                user_id = %user_id,
-                standing = ?idp,
-                "session invalidated mid-flight (the account is disabled or deleted at the identity provider); closing",
-            );
-            return;
         }
     }
 }
@@ -24108,21 +24164,26 @@ impl UnansweredTicks {
     }
 }
 
+/// Runs `session` until it ends or the watchdog ends it; says which (`SessionEnd`). The session
+/// future is dropped when this returns: a handler that wants to tell the browser why (the maximum
+/// age) keeps the socket outside the future (`&mut socket`) and writes to it afterwards.
 async fn run_ws_with_session_watchdog<F>(
     state: Arc<AppState>,
     user_id: Uuid,
     recheck: SessionRecheck,
     session: F,
-) where
+) -> abuse_limits::SessionEnd
+where
     F: std::future::Future<Output = ()>,
 {
     let watchdog = session_watchdog(state, user_id, recheck);
     tokio::pin!(session);
     tokio::pin!(watchdog);
     tokio::select! {
-        _ = &mut session => {}
-        _ = &mut watchdog => {
-            // session future drops here, dropping its socket → close.
+        _ = &mut session => abuse_limits::SessionEnd::SessionOver,
+        end = &mut watchdog => {
+            // the session future is dropped with this function; a socket it only borrowed stays
+            end
         }
     }
 }

@@ -52,14 +52,20 @@ const STREAM_HANDLERS: [(&str, bool); 6] = [
 fn each_of_the_six_streaming_handlers_takes_one_permit_for_the_verified_user_and_keeps_it() {
     for (name, sse) in STREAM_HANDLERS {
         let text = function_text(name);
+        // (VEZHA-22 fix batch 2: the dashboard has its own counter, `acquire_dashboard`)
+        let take = if name == "stream_admin_dashboard" {
+            "acquire_dashboard"
+        } else {
+            "acquire_stream"
+        };
         assert_eq!(
-            text.matches("state.abuse.acquire_stream(auth.user_id)?")
+            text.matches(&format!("state.abuse.{take}(auth.user_id)?"))
                 .count(),
             1,
             "{name}: exactly one permit, taken for `auth.user_id` (the verified user)"
         );
         assert_eq!(
-            text.matches("acquire_stream(").count(),
+            text.matches("acquire_stream(").count() + text.matches("acquire_dashboard(").count(),
             1,
             "{name}: no other permit call"
         );
@@ -81,10 +87,64 @@ fn each_of_the_six_streaming_handlers_takes_one_permit_for_the_verified_user_and
         MAIN_SOURCE
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
-            .filter(|line| line.contains("state.abuse.acquire_stream("))
+            .filter(|line| {
+                line.contains("state.abuse.acquire_stream(")
+                    || line.contains("state.abuse.acquire_dashboard(")
+            })
             .count(),
         6,
         "a seventh stream took a permit: add it to STREAM_HANDLERS"
+    );
+}
+
+/// VEZHA-22 fix batch 2 (finding 3): the three remote-control handlers keep their socket outside
+/// the session future, say WHY the watchdog ended (`SessionEnd`), tell the browser with the close
+/// frame when the maximum age ended it, and mark the close row. The end-to-end behaviour of the
+/// relay and the frame is `abuse_limits_tests`; this pins that each handler is wired to it.
+#[test]
+fn the_three_remote_control_handlers_tell_the_browser_and_mark_the_row_when_the_age_ended_it() {
+    for name in ["ws_terminal", "ws_vnc", "ws_docker_exec"] {
+        let text = function_text(name);
+        assert!(
+            text.contains("move |mut socket|"),
+            "{name}: the upgrade closure must own the socket (`mut socket`) so it can write after the session"
+        );
+        assert!(
+            text.contains("&mut socket"),
+            "{name}: the session borrows the socket (`&mut socket`), it is not moved into the session"
+        );
+        assert!(
+            text.contains("let ended = run_ws_with_session_watchdog("),
+            "{name}: the verdict of the watchdog must be kept"
+        );
+        assert!(
+            text.contains("ended == abuse_limits::SessionEnd::MaxAge")
+                && text.contains("abuse_limits::tell_browser_max_age(&mut socket).await"),
+            "{name}: a session ended at its maximum age must be told so with the close frame"
+        );
+        assert!(
+            text.contains("abuse_limits::with_end_reason("),
+            "{name}: the close row must say `ended_by`"
+        );
+    }
+}
+
+/// VEZHA-22 fix batch 2 (finding 6): the identity-provider answer is cached for 30 s, the value in
+/// the code, in the module comment and in the notes; nothing says 60 s. The tick is 60 s and the
+/// cache must be shorter (`the_identity_provider_lookup_is_bounded...`), so one tick never reads
+/// the answer of the one before.
+#[test]
+fn the_identity_provider_answer_is_cached_for_thirty_seconds_as_documented() {
+    use crate::idp_standing::ACCOUNT_TTL;
+    assert_eq!(ACCOUNT_TTL, std::time::Duration::from_secs(30));
+    let module = include_str!("idp_standing.rs");
+    assert!(
+        module.contains("[`ACCOUNT_TTL`] (30 s, shorter than the 60 s tick"),
+        "the module comment must say 30 s"
+    );
+    assert_eq!(
+        crate::WS_REAUTH_INTERVAL,
+        std::time::Duration::from_secs(60)
     );
 }
 

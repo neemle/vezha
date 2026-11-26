@@ -116,7 +116,11 @@ impl World {
         ]
     }
 
-    fn spawn(&self, user: Uuid, recheck: SessionRecheck) -> tokio::task::JoinHandle<()> {
+    fn spawn(
+        &self,
+        user: Uuid,
+        recheck: SessionRecheck,
+    ) -> tokio::task::JoinHandle<crate::abuse_limits::SessionEnd> {
         tokio::spawn(session_watchdog(self.app.state.clone(), user, recheck))
     }
 }
@@ -133,7 +137,9 @@ async fn advance(by: StdDuration) {
     tokio::time::resume();
 }
 
-async fn finished_within_a_second(task: &tokio::task::JoinHandle<()>) -> bool {
+async fn finished_within_a_second(
+    task: &tokio::task::JoinHandle<crate::abuse_limits::SessionEnd>,
+) -> bool {
     // (real time: up to a minute. The ticks of a clock jump are real I/O against the stub, and a
     // loaded machine, 24 busy loops beside the suite, makes each of them slow; a session that does
     // end does so as soon as its tick is through, a session that must not end is asserted after a
@@ -202,6 +208,8 @@ async fn an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_
     for failure in [
         "token refused",
         "user lookup fails",
+        "user lookup 401",
+        "user lookup 403",
         "unreachable",
         "no enabled field",
     ] {
@@ -211,6 +219,8 @@ async fn an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_
         match failure {
             "token refused" => world.app.stub.set_admin_mode(AdminMode::TokenStatus(500)),
             "user lookup fails" => world.app.stub.set_admin_mode(AdminMode::UsersStatus(500)),
+            "user lookup 401" => world.app.stub.set_admin_mode(AdminMode::UsersStatus(401)),
+            "user lookup 403" => world.app.stub.set_admin_mode(AdminMode::UsersStatus(403)),
             "unreachable" => world.app.stub.drop_connections(),
             _ => world
                 .app
@@ -306,9 +316,24 @@ async fn one_lookup_per_user_per_tick_and_none_for_a_session_the_database_ended(
 // the maximum age
 // ---------------------------------------------------------------------------
 
+/// Lets every task that is ready run (no clock, no I/O): the maximum age needs nothing else once
+/// the clock has moved, so a test of it does not wait for real time.
+async fn run_ready_tasks() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// VEZHA-22 fix batch 2 (flaky test): this test and `the_maximum_age_does_not_wait_for_the_next_tick`
+/// used to wait up to 60 s of REAL time for a session that a loaded host had not got to yet,
+/// because the age was only looked at between the ticks, and a tick is real I/O (the database
+/// gate, the identity-provider stub). The watchdog now races the age against the whole tick
+/// (`biased`: the age wins), and these tests use an age shorter than the first tick (45 s < 60 s)
+/// on the paused clock: no tick, no I/O, and nothing left to be slow. The jump is the only thing
+/// that moves time.
 #[tokio::test]
 async fn a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do_not() {
-    let world = World::new(&[("WS_MAX_SESSION_SECS", "300")]).await;
+    let world = World::new(&[("WS_MAX_SESSION_SECS", "45")]).await;
     for (_, user, _) in world.sessions() {
         world.app.stub.set_idp_user(user, IdpUser::Enabled);
     }
@@ -317,12 +342,13 @@ async fn a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do
         let remote = matches!(recheck, SessionRecheck::RemoteControl { .. });
         tasks.push((name, remote, world.spawn(user, recheck)));
     }
-    advance(StdDuration::from_secs(299)).await;
-    settle().await;
+    advance(StdDuration::from_secs(44)).await;
+    run_ready_tasks().await;
     for (name, _, task) in &tasks {
         assert!(!task.is_finished(), "{name}: ended before the maximum age");
     }
     advance(StdDuration::from_secs(2)).await;
+    run_ready_tasks().await;
     for (name, remote, task) in &tasks {
         if *remote {
             assert!(
@@ -331,7 +357,6 @@ async fn a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do
             );
         }
     }
-    settle().await;
     for (name, remote, task) in &tasks {
         assert_eq!(
             task.is_finished(),
@@ -339,11 +364,40 @@ async fn a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do
             "{name}: only the remote-control session has a maximum age"
         );
     }
-    // the others go on for hours
-    advance(StdDuration::from_secs(3 * 3600)).await;
-    settle().await;
-    for (name, remote, task) in &tasks {
-        assert_eq!(task.is_finished(), *remote, "{name}");
+    // the session says WHY it ended (the handler tells the browser and marks the close row)
+    for (_, remote, task) in tasks {
+        if remote {
+            assert_eq!(task.await.unwrap(), crate::abuse_limits::SessionEnd::MaxAge);
+        } else {
+            task.abort();
+        }
+    }
+}
+
+/// The others go on far past that age: five minutes, five ticks (the ticks are real I/O, so this
+/// part only settles for a moment and asserts that nothing ended).
+#[tokio::test]
+async fn the_other_kinds_of_session_go_on_far_past_the_age_of_a_tunnel() {
+    let world = World::new(&[("WS_MAX_SESSION_SECS", "45")]).await;
+    for (_, user, _) in world.sessions() {
+        world.app.stub.set_idp_user(user, IdpUser::Enabled);
+    }
+    let mut tasks = Vec::new();
+    for (name, user, recheck) in world.sessions() {
+        if !matches!(recheck, SessionRecheck::RemoteControl { .. }) {
+            tasks.push((name, world.spawn(user, recheck)));
+        }
+    }
+    assert_eq!(tasks.len(), 3);
+    for _ in 0..5 {
+        advance(StdDuration::from_secs(61)).await;
+        settle().await;
+    }
+    for (name, task) in tasks {
+        assert!(
+            !task.is_finished(),
+            "{name}: ended by an age it does not have"
+        );
         task.abort();
     }
 }
@@ -385,20 +439,47 @@ async fn zero_switches_the_maximum_age_off() {
 
 #[tokio::test]
 async fn the_maximum_age_does_not_wait_for_the_next_tick() {
-    // 90 s: not a multiple of the 60 s tick; the session ends at 90 s, not at 120 s
-    let world = World::new(&[("WS_MAX_SESSION_SECS", "90")]).await;
+    // 30 s: the session ends at 30 s, not at the first tick (60 s); no tick ever ran, so the
+    // identity provider was never asked
+    let world = World::new(&[("WS_MAX_SESSION_SECS", "30")]).await;
     world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
     let (_, _, recheck) = world.sessions().remove(0);
     let task = world.spawn(world.owner, recheck);
-    advance(StdDuration::from_secs(89)).await;
-    settle().await;
+    advance(StdDuration::from_secs(29)).await;
+    run_ready_tasks().await;
     assert!(!task.is_finished());
     advance(StdDuration::from_secs(2)).await;
+    run_ready_tasks().await;
     assert!(
         finished_within_a_second(&task).await,
         "outlived its age until the next tick; the identity provider saw {:?}",
         world.app.stub.admin_calls()
     );
+    assert_eq!(task.await.unwrap(), crate::abuse_limits::SessionEnd::MaxAge);
+    assert!(
+        world.app.stub.admin_calls().is_empty(),
+        "the age was reached before the first tick: nothing was asked"
+    );
+}
+
+/// An age that is NOT a multiple of the tick, reached while a tick has already run: 90 s, the
+/// session ends at 90 s (the tick at 60 s was real I/O and is over or in flight: the age is raced
+/// against the whole tick, so a slow tick cannot hold the session past it).
+#[tokio::test]
+async fn the_maximum_age_does_not_wait_for_a_tick_that_is_still_running() {
+    let world = World::new(&[("WS_MAX_SESSION_SECS", "90")]).await;
+    world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
+    let (_, _, recheck) = world.sessions().remove(0);
+    let task = world.spawn(world.owner, recheck);
+    advance(StdDuration::from_secs(61)).await;
+    // the first tick may be in flight (it is real I/O); the jump to the age does not wait for it
+    advance(StdDuration::from_secs(30)).await;
+    assert!(
+        finished_within_a_second(&task).await,
+        "outlived its age while a tick was running; the identity provider saw {:?}",
+        world.app.stub.admin_calls()
+    );
+    assert_eq!(task.await.unwrap(), crate::abuse_limits::SessionEnd::MaxAge);
 }
 
 // ---------------------------------------------------------------------------
