@@ -1,3 +1,4 @@
+mod echo_mode;
 mod exec_guard;
 mod pty_session;
 #[cfg(test)]
