@@ -1003,8 +1003,15 @@ async fn with_the_system_jobs_switch_the_system_job_is_read_and_by_default_it_is
         .await
         .expect("a reading");
     expected_stand_in_reading(&without, false);
-    let jobs = |r: &StorageReading| r.timescale.as_ref().expect("views").jobs.clone();
-    assert_eq!(jobs(&with)[..3], jobs(&without)[..]);
+    // the same jobs, the system one apart (the ages differ between two reads: `now()` moves)
+    let who = |r: &StorageReading| -> Vec<(i64, String, String)> {
+        let jobs = &r.timescale.as_ref().expect("views").jobs;
+        jobs.iter()
+            .map(|j| (j.job_id, j.proc_name.clone(), j.hypertable.clone()))
+            .collect()
+    };
+    assert_eq!(who(&with)[..3], who(&without)[..]);
+    assert_eq!(who(&with).len(), 4);
 }
 
 #[tokio::test]
