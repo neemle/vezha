@@ -18,6 +18,8 @@ use crate::client_cert_header::{
     inspect, normalize_serial, verify,
 };
 
+mod qa;
+
 pub(crate) const SECRET: &str = "test-proxy-secret-0123456789abcdef";
 
 fn now() -> i64 {

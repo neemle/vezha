@@ -20,6 +20,8 @@ use crate::oidc_stub::SeedUser;
 use crate::pg_test_harness::TestDb;
 use axum::http::HeaderMap;
 
+mod qa;
+
 const ENROLLED_SECRET_HEX: &str =
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const OTHER_SECRET_HEX: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
