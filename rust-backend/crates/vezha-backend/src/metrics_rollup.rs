@@ -26,6 +26,12 @@
 //! * the watermark (`metric_maintenance_state`, row `rollup`) is `to - 1 minute` of the last window
 //!   done, advanced in the SAME statement as the upsert, `GREATEST(old, new)`: it never moves back.
 //!
+//! Before every window's upsert the ROLLUP partitions the window needs are ensured (`rollup_step`),
+//! so a catch-up after any downtime creates its own partitions. A window that keeps failing for a
+//! reason of its data is isolated, never skipped silently (`rollup_cycle_isolating`, the policy
+//! `METRICS_ROLLUP_SKIP_AFTER_FAILURES`, default: retry for ever); the rollup records its floor (the
+//! first instant it covered without a gap) for the retention guard.
+//!
 //! One worker at a time: the worker holds `pg_try_advisory_lock` for the life of its connection
 //! (`try_become_leader`). Two replicas are harmless, and a dead connection releases the lock.
 //! Nothing here depends on the lock for correctness of the NUMBERS (a recompute is idempotent): the

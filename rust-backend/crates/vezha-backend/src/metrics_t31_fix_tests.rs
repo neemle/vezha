@@ -78,7 +78,7 @@ fn the_ensure_batch_sets_its_own_lock_timeout_locally_and_before_the_advisory_lo
         (policy.lock_timeout, policy.attempts, policy.backoff),
         (ENSURE_LOCK_TIMEOUT, ENSURE_ATTEMPTS, ENSURE_BACKOFF)
     );
-    assert!(ENSURE_ATTEMPTS >= 2, "a lock timeout is retried");
+    assert!(policy.attempts >= 2, "a lock timeout is retried");
 }
 
 #[test]
