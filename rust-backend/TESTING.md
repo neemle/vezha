@@ -21799,3 +21799,255 @@ The script that plants them (one perl substitution each, run in the container co
 ### Cleanup
 
 Containers `r8v2fix-dev` and `r8v2fix-pg` stopped and removed (explicit names); `/target/r8v2fix` cleaned with `cargo clean` (the clippy subdirectory included); no volume or network created. Scratch files of the session's `r8v2fix` folder are listed in the report (a recursive delete is hook-blocked).
+## VEZHA-31 first slices
+
+Branch `run8-t31`, cut from `main` 7eb455dc. The first additive slices of the "drop TimescaleDB" epic, built from the ARCHITECT HANDOFF comment on VEZHA-31 (`1589fc23`): plain PostgreSQL with application-owned partitioning, a rollup worker and a retention worker, side by side with the TimescaleDB code. **No production behaviour changes in this branch**: nothing starts the new code (the one entry point, `metrics_maintenance::spawn_from_lookup`, is not called by any service, and its switch `METRICS_MAINTENANCE` defaults to OFF), and the TimescaleDB schema (`METRICS_SCHEMA_SQL`), the alert evaluator, the routes and `stack/` are untouched. No tracker item was created (the orchestrator posts the tracker comments).
+
+### Slices
+
+| slice (handoff) | status | where |
+|---|---|---|
+| S2, the additive part: partition manager, storage detection, the 23514 ensure-and-retry helper, the new schema as a NEW constant | DONE | `metrics_partition.rs`, `metrics_schema_partitioned.rs` |
+| S3: rollup worker (recompute-not-increment upsert, watermark, lookback, catch-up, advisory-lock leader) | DONE | `metrics_rollup.rs` |
+| S5: retention worker (partition drop for raw and rollup, dry run, env settings with the legacy aliases, first-run report, rollup guard, lock) and the closed-partition `VACUUM (ANALYZE)` | DONE (library) | `metrics_retention.rs` |
+| S2/S5 skeleton: the switch, one cycle, the supervised loop | DONE (library, not started by anything) | `metrics_maintenance.rs` |
+| S0 (owner measurements) | owner step, not done here | |
+| S1 (VEZHA-38a, `MetricsRepo` port and the writer move) | NOT DONE | see below |
+| S2, the rest: replacing `METRICS_SCHEMA_SQL` and the 4 stand-ins, the drift test | NOT DONE | see below |
+| S4 (VEZHA-38b, reads and admin), S6 (`metrics-backfill`), S7, S8, S9 | NOT DONE | |
+
+### NOT DONE, with the hotspots and why
+
+* **Wiring.** `spawn_from_lookup(conn_str, lookup)` has to be called once next to `audit_retention::spawn_from_lookup` in the business-api start (`main.rs` around the line that starts the audit retention worker, handoff says 4362). It is a `main.rs` hunk, and `main.rs` is being edited by VEZHA-33 S1 and VEZHA-22, so it was left out of this run (this branch touches `main.rs` in ONE hunk: the ten `mod` lines after `mod metrics;`). The new modules carry `#![allow(dead_code)]` for the same reason; remove it in the wiring commit.
+* **The writer's retry.** `metrics_partition::execute_with_partition_retry(client, &PartitionSpec::raw(), sql, params)` is the helper the evaluator's multi-row `INSERT INTO metric_samples` must call (`alert_eval.rs:766`, S1, hotspot `alert_eval.rs`). Not wired: `alert_eval.rs` belongs to S1.
+* **The schema switch.** `METRICS_SCHEMA_SQL` (`main.rs` 4002-4090, applied at `run_migrate` 2313 and at the aux-mode start 4263) still creates the hypertable and the continuous aggregate. `PARTITIONED_METRICS_SCHEMA_SQL` is a new constant that nothing applies yet; choosing between the two (a config flag in the migrator, default the old one) is a `main.rs` change. The four plain-table stand-ins (`alert_pipeline.rs:39`, `cluster_fixture.rs:201-214`, `vacuum_route_tests.rs`, `http_characterization_admin_tests.rs`) and the drift test `characterization.rs:4273-4370` stay as they are: they describe the TimescaleDB schema, which is still the production one. Make the new schema idempotent on a Legacy database (all statements skipped when `detect_storage` says `Legacy`) when the migrator is changed.
+* **Reads and admin (S4):** incident `main.rs:9936`, METRICS_RANGE_SQL `16568` (+ the 15 minute raw bound), historical `16688/16709`, stream `16981`, disk usage and `hypertable_size` `14039-14264` (size from `pg_inherits` via `metrics_partition::list_partitions`, which already returns `bytes` and `est_rows`), `clear-metrics` (also the rollup), `vacuum-metrics` (`VACUUM (ANALYZE)` instead of `VACUUM FULL`).
+* **Counters.** The workers keep their counters as process-wide `Counter`s inside their own modules (`lost_samples`, `partition_retries`, `rollup_failures`, `partitions_dropped`, `retention_failures`, `retention_skips`, `maintenance_panics`), like the audit worker's, and NOT in the scrape registry, so no `/metrics` snapshot changes. Exposing them means `metrics.rs` (S5's hotspot) and the snapshots.
+* **Not tested here, needs a real TimescaleDB:** `Storage::Legacy` is decided by `classify(has_timescale, relkind)` (pure, tested); the `pg_extension` query itself cannot return a row on `pg.lite`. The schema applied over a Legacy database was not run (nothing applies it).
+
+### Tests added
+
+Plain tier (31) and database tier (34, `#[ignore]`, one database per test from the harness, so no table, schema or counter is shared; no test asserts on a process-wide counter):
+
+* `metrics_partition_tests` (plain 10, DB 9): the boundary instant belongs to the later 6 hour partition, daily partitions, names in UTC and their round trip (foreign names, 31 November, hour 7, daily-vs-hourly are not ours), year end / leap day / 2100 / pre-epoch, the US and EU clock-change days have four partitions each, the plan has no gap and no overlap, the DDL text (idempotent, explicit `+00:00`), the advisory lock first in one batch, identifier and width checks, the storage verdict, the new schema text; DB: schema twice with the BRIN-only raw table and the rollup primary key, `ensure` idempotent (created 10, then 0, three times), each row in its partition (boundary rows included, a `+05:30` offset), no dependence on the session `TimeZone` (4 zones, listing from another zone and `DateStyle`), year-end partitions take rows in the new year, two connections creating the same partitions at once (25 rounds), a DEFAULT partition is not listed, the 23514 ensure-and-retry saves a row once and a second miss is returned, the storage kinds (Absent, Unpartitioned, Partitioned).
+* `metrics_rollup_tests` (plain 6, DB 11): minute floor, lookback / open minute / clock behind the watermark / first run, the catch-up cut into 60 minute windows capped at 24, whole minutes only, the statement text (recompute, `GREATEST`, `IS DISTINCT FROM`), the waits; DB: the rollup equals a Rust oracle over 3000 random rows (fixed seed `0x5EED0031`, 6 servers, 5 keys, 3 label sets, rows exactly on `:00.000000` and `:59.999999`) and the totals match the raw count, idempotent over repeats and overlapping windows, an unchanged bucket keeps its `xmin` and a changed one does not, the open minute is rolled and recomputed and the lookback boundary is exact to the microsecond, minute-edge samples in 4 session zones, distinct labels, a rollup row of a dropped raw day is left alone, a watermark that is not on a minute never cuts a bucket, the catch-up after downtime (5 h, 2 windows per cycle, a monotonic watermark), an empty window and a clock behind the watermark, a window that cuts a minute is refused, one leader and a dead leader's lock is released.
+* `metrics_retention_tests` (plain 11, DB 11): settings (defaults 3 / 90, 0, 12 invalid shapes incl. blank, the legacy names and their precedence, the dry-run switch), the one day floor of the cutoff, due selection (a partition ending exactly at the cutoff is due, the one that holds now never, the cap takes the oldest first, the rollup guard), the report, the waits, a source guard (partitions are dropped, rows never); DB: only expired partitions are dropped and really gone (not just detached), a re-run / retention 30 d / retention off drop nothing, a dry run, at most 8 per cycle, a raw partition the rollup has not covered is held back (never-ran and partly covered), foreign tables and a name that disagrees with its bound are never touched, the rollup keeps 90 days while raw keeps its own, two workers at once drop each partition once, a held lock means `locked_out` and nothing is done, a reader that blocks the detach delays it and the next cycle finishes it, a detached leftover is found and dropped, closed partitions are vacuumed once each.
+* `metrics_maintenance_tests` (plain 4, DB 3): the switch (default OFF, unclear = OFF), nothing is spawned unless it is on, the supervisor restarts after a panic and after an end; DB: an ordinary table or an empty database makes the cycle idle (nothing created, the old row stays), one cycle ensures + rolls up + applies retention + vacuums, two connections have one rollup leader.
+
+### Planted failures (14, all red)
+
+All 14 were applied to the production files at once in ONE build (`/target/r8t31`, a script outside the repository, exact-text replacement, files restored afterwards, `git status` clean), then the plain tier and the `--ignored` tier of the four modules were run. A mutant counts as killed when its named test (the first one) went red; the failures of the other tests are the same mutants cascading. 14 of 14 killed, none survived. (A mutant that is killed here is not proof that the unmutated test passes: that is the "Gates" table below.)
+
+| # | planted failure | file | killed by |
+|---|---|---|---|
+| P1 | off-by-one boundary: the partition start is computed from `t - 1 s` | `metrics_partition.rs` | `a_boundary_instant_belongs_to_the_later_six_hour_partition` (plain), `each_row_lands_in_its_partition_and_a_boundary_row_in_the_later_one` (DB) |
+| P2 | wrong time zone: the DDL bounds lose their `+00:00` (interpreted in the session zone) | `metrics_partition.rs` | `the_session_time_zone_moves_no_boundary_and_no_name` |
+| P3 | retention drops the current partition: the cutoff is now + 2 days | `metrics_retention.rs` | `only_the_expired_partitions_are_dropped_and_they_are_really_gone` |
+| P4 | rollup double count: `sample_count = old + EXCLUDED` | `metrics_rollup.rs` | `running_again_and_over_overlapping_windows_gives_the_same_rows`, `the_statement_recomputes_and_never_increments_...` |
+| P5 | missing lock: the partition DDL batch has no advisory lock | `metrics_partition.rs` | `the_advisory_lock_comes_first_in_one_batch_with_every_statement` (plain), `two_connections_creating_the_same_partitions_at_once_never_fail` |
+| P6 | non-idempotent DDL: no `IF NOT EXISTS` | `metrics_partition.rs` | `the_ddl_is_idempotent_...` (plain), `ensure_creates_the_window_and_is_idempotent` |
+| P7 | missing leader lock: `try_become_leader` is always true | `metrics_rollup.rs` | `only_one_connection_is_the_leader_and_a_dead_one_gives_the_lock_up`, `two_connections_at_once_have_one_rollup_leader` |
+| P8 | missing retention lock: `try_lock` is always true | `metrics_retention.rs` | `two_workers_at_once_drop_each_partition_once_and_a_held_lock_means_nothing_is_done` |
+| P9 | retention ignores the rollup guard (drops raw the rollup has not covered) | `metrics_retention.rs` | `raw_partitions_the_rollup_has_not_covered_are_held_back` (plain), `a_raw_partition_the_rollup_has_not_covered_is_held_back_in_a_real_run` |
+| P10 | lookback off by one (3 -> 2 minutes) | `metrics_rollup.rs` | `the_open_minute_is_rolled_and_recomputed_and_the_lookback_boundary_is_exact`, `a_cycle_window_has_the_lookback_...` (plain) |
+| P11 | unconditional upsert (a bucket that did not change is rewritten) | `metrics_rollup.rs` | `a_bucket_that_did_not_change_is_not_rewritten_and_one_that_did_is`, `the_statement_recomputes_...` (plain) |
+| P12 | the window start is not floored to a minute (a bucket can be cut) | `metrics_rollup.rs` | `a_cycle_window_has_the_lookback_the_open_minute_and_whole_minutes` (plain), `a_watermark_that_is_not_on_a_minute_never_cuts_a_bucket` |
+| P13 | the writer does not retry after a missing partition | `metrics_partition.rs` | `a_write_with_no_partition_ensures_and_retries_once` |
+| P14 | the retention floor of one day is removed from the cutoff | `metrics_retention.rs` | `no_setting_makes_the_cutoff_later_than_now_minus_one_day` |
+
+### What the next dev must do
+
+1. Wait for the safety net and the S1 port; then wire `metrics_maintenance::spawn_from_lookup(Some(state.metrics_db.conn_str.clone()), &lookup)` beside the audit retention worker (business-api only, `main.rs`), and remove the three `#![allow(dead_code)]` lines of the library modules. The switch stays OFF in `stack/stack.env` until the owner steps O1-O5 of the handoff are done.
+2. S1 (writer): call `execute_with_partition_retry` from the evaluator's `INSERT INTO metric_samples` (the call changes nothing on a Legacy / Unpartitioned database: the first attempt succeeds).
+3. S2 (rest): the migrator picks `PARTITIONED_METRICS_SCHEMA_SQL` or `METRICS_SCHEMA_SQL` by a flag (default the old one); the 4 stand-ins and the drift test follow the schema that is in production at the time (see the handoff, section 4).
+4. S4: reads and admin through the port; use `list_partitions` (`bytes`, `est_rows`) for the disk view.
+5. Check on a real prod-sized dataset (S7): the BRIN-only raw table against the incident-snapshot query gate (2 s), the cost of `DETACH .. CONCURRENTLY` with real readers, the 15 second rollup cycle time, and the `INITIAL_LOOKBACK_MINUTES` (a day) of a fresh database.
+6. Known limits, by design: a raw row older than the 3 minute lookback that arrives after its minute was rolled is not in the rollup; `ensure` creates partitions for the instants of a window around now only (a backfill of old months, S6, must call `ensure_between` over its range first); the rollup recompute needs `lookback << raw retention` (the 1 day floor).
+
+### Gates
+
+Docker image `vezha165-live:1` (Rust 1.100.0), ONE target directory `/target/r8t31` on `vezha165-target`, registry `vezha-shared-cargo`, disposable `pg.lite` `r8t31-pg` (`-c max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), working container `r8t31-work`.
+
+| gate | result |
+|---|---|
+| `cargo test -p vezha-backend --no-run` (clean tree, the commit) | builds, no warning |
+| fmt (`cargo fmt --all -- --check`, backend) | clean (before this commit only my new files had diffs; formatted) |
+| plain tier, the whole unit-test binary of `vezha-backend`, run directly | 2032 passed, 0 failed, 1451 ignored (= floor 2001 + my 31; the DB tier is the ignored ones) |
+| the four new modules, plain | 31 passed, 0 failed |
+| the four new modules, DB tier (`--ignored --test-threads 8`) | 34 passed, 0 failed |
+| the other DB tests (1417 before) | NOT run in this session (the whole DB tier takes long on the shared host); nothing outside the new modules runs against the new code. The floor `db 1451` = 1417 + 34 is arithmetic from the unchanged old floor, not a measured whole-tier count |
+| floor `ci/baselines/test-floor.txt` | `plain 2001 -> 2032` (measured: the binary above), `db 1417 -> 1451` (1417 + the 34 measured) |
+| `cargo test --workspace` and `scripts/ci/backend-tests.sh` as scripts | NOT run (I ran the unit binary directly, which is what the tiers run; the other test binaries of the workspace are untouched) |
+| clippy gate backend (`scripts/ci/clippy-gate.sh backend`, 147 warnings in 23 groups must not grow) | first run: FAIL, 7 warnings in my new files (`collapsible_if`, `needless_lifetimes`, `cloned_ref_to_slice_refs`, 4 x `type_complexity` in tests); fixed (let-chain, elided lifetime, `slice::from_ref`, a `Rows` type alias); second run: OK, 147 in 23 groups, nothing new relative to the baseline (141 s) |
+| tests after the clippy fixes | the four modules were rebuilt and re-run after these edits: see the last paragraph |
+
+**Mutation caveat:** the planted failures were run on a build that also contained the four count fixes of this commit's tests (a first run had found three tests that expected 12 partitions where the window needs 10: my arithmetic, fixed in the tests; nothing in the code changed). The unmutated tree was then rebuilt (after `touch`, because the restored files had their old mtime and cargo would have reused the mutated build) and run clean: the numbers above.
+
+**State after the clippy fixes:** the four edits (an elided lifetime, a let-chain, `slice::from_ref`, a type alias) were type-checked by the clippy gate (`--all-targets`), and fmt is clean; the tests were last RUN on the tree before them (31 plain, 34 DB, whole unit binary 2032 passed). The first rebuild for a re-run hit `Cannot allocate memory` while reading source files (other sessions on the host); the retry built, and on the FINAL tree (the commit that carries this text) the four modules passed again: 31 plain, 34 DB, 0 failed. The whole unit binary was not re-run after the clippy edits. If you merge this, run `cargo test -p vezha-backend metrics_` and `-- --ignored metrics_partition_tests metrics_rollup_tests metrics_retention_tests metrics_maintenance_tests` once.
+
+### Cleanup
+
+Container `r8t31-work` and `r8t31-pg` stopped and removed with `docker stop` / `docker rm`; `cargo clean` of `/target/r8t31`; the log files `/target/r8t31-*.log` of the working container were removed one by one; scratch files in the session's scratchpad `r8t31/` are listed in the report of the run (recursive deletes are blocked).
+
+## VEZHA-31 first slices: independent QA (run8-t31-qa)
+
+Branch `run8-t31-qa` on `run8-t31` d378d1ae. Verdict: **PASS WITH NOTES** for what the slices claim (library code, switch OFF, nothing
+spawns it: no caller outside the four modules and their tests); **NOT SAFE TO WIRE** before findings F1 to F3 below are fixed.
+Image `vezha165-live:1`, own `pg.lite` (`max_connections=100`), `FLOOR_SLACK=0`, sources copied into the container.
+
+### Gates, measured on d378d1ae
+
+| gate | result |
+|---|---|
+| plain tier (`backend-tests.sh plain`: `cargo test --workspace --locked`) | 2032 tests: 2030 passed, 2 failed under a host load average of 25-35 (`nonce_cache_tests::a_whole_generation_of_expired_entries_...` and `::one_server_at_its_cap_pays_a_bounded_scan_per_insert`, wall-clock bounds of 5 s / 25 s measured in a debug build); both pass alone (`nonce_cache_tests`: 29 passed in 23 s). Not related to VEZHA-31. Floor `plain 2032` is right. |
+| DB tier, the unit binary run directly (`--ignored --test-threads 8`, 1661 s) | **1451 passed, 0 failed.** The derived floor `db 1451` is right (1417 + 34 measured, no hidden loss). The script form was not run (the clippy build held the target lock); the second test binary (`clippy_threshold_canary`) has no ignored test |
+| clippy gate backend | 147 warnings in 23 groups now; the baseline FILE of this branch still says 171 in 26: "OK: nothing new", 8 groups improved (tolerated). The dev's 147/23 is confirmed; a refresh of `ci/baselines/clippy-backend` is the integrator's choice |
+| fmt (my new file) / clippy with my file | clean / nothing new |
+| snapshot drift | none (no `.snap` changed or created) |
+
+### Findings, ranked (all in not-yet-wired code; the first three are pinned by tests of this branch, `metrics_t31_qa_tests.rs`)
+
+| # | severity | finding |
+|---|---|---|
+| F1 | HIGH for the wiring slice | **A rollup after a downtime longer than the ensure window never recovers.** `maintenance_cycle` ensures rollup partitions for `now - 1 day .. now + 2 days` only, and `rollup_step` is not wrapped in the 23514 retry. A worker that was off (or a database that was down) for more than a day starts at `watermark - 3 min`, hits the first bucket with raw data older than yesterday: `no partition of relation "metric_samples_1m" found for row`, every cycle, forever. The watermark stops before that window, so the raw retention guard holds every later raw partition back: disk grows until someone creates the partitions by hand. The architect's risk 4 ("catch-up on restart") is therefore false beyond a day. Test `pinned_defect_a_rollup_after_a_downtime_...` (it also shows the cure: the same cycle succeeds once the rollup partitions of the gap exist). Fix: `ensure_between(rollup, window.from, window.to)` before every window (or the retry helper around the upsert). |
+| F2 | HIGH (reachable from an agent) | **One oversized `labels_json` blocks the whole rollup.** The rollup primary key is a btree over `(server_id, bucket, metric_key, labels_json)`; a key over about 2.7 KB that does not compress fails with `index row size .. exceeds btree maximum` (SQLSTATE 54000). Ingest allows 4096 bytes per label value and 32 labels (`telemetry_ingest.rs`), the raw table has no btree so the row is accepted. The failing window is retried every 60 s, the watermark stops, the retention guard holds raw back. The Timescale aggregate had no such key. `pinned_defect_one_oversized_label_set_...`. Fix: cap `labels_json` where it is written, or key the rollup on `md5(labels_json)` / a hash column, and isolate a failing window (skip the series, count it, advance). |
+| F3 | MEDIUM (reachable) | **Two finite huge values overflow `avg()`** (`22003`, value out of range) and block the window the same way (non-finite values are filtered at ingest, finite ones near 1e308 are not). `pinned_defect_two_huge_finite_values_...`. Same cure as F2 (per-window isolation) or a range check at ingest. |
+| F4 | MEDIUM | **`ensure_between` that CREATES a partition waits for the parent**: `CREATE TABLE .. PARTITION OF` takes ACCESS EXCLUSIVE on the parent, so it queues behind any reader (an incident snapshot) and everything queues behind it. `ensure_between` itself sets no `lock_timeout`; the worker's connection has 5 s (`apply_bounds`) but the writer's retry (`execute_with_partition_retry`, the pool connection) has none. Ensure over existing partitions takes no parent lock (tested). `ensure_over_existing_partitions_never_waits_...`. Fix: `SET LOCAL lock_timeout` in the ensure batch, or create standalone and `ATTACH` (SHARE UPDATE EXCLUSIVE). |
+| F5 | LOW-MEDIUM | `metrics_rollup::run_cycle_logged` and `rollup_failures()` are dead: `maintenance_cycle` calls `rollup_cycle` directly, so the rollup failure counter never moves and a stuck rollup (F1-F3) is only a `warn!` every 60 s. |
+| F6 | LOW | The guard "never drop raw the rollup has not covered" is watermark-only: a fresh database starts the rollup a day back, so raw partitions between 1 and 3 days old (retention default 3) are dropped without ever being rolled up (by design for an empty database; wrong after a migration without S6 backfill). Default raw retention is 3 days against 7 today (`stack.env`). |
+| F7 | LOW | `is_no_partition_error` matches the English message text besides SQLSTATE 23514 (a translated `lc_messages` disables the retry); the vacuum step runs under the 30 s `statement_timeout` (a large closed partition is cancelled every hour and never recorded as vacuumed; the stale-record clean-up is skipped with it); `list_partitions` leaves a transaction open if `BEGIN; SET LOCAL ..` fails half way or the future is dropped between BEGIN and ROLLBACK (matters only if a pooled connection is passed in); `METRICS_MAINTENANCE` accepts `yes`/`no` (docs say on/true/1). |
+
+Checked and sound: identifiers are validated (`valid_identifier`, `parse_name` round trip) or come from the catalog after `parse_name`, so no injection path; every bound carries `+00:00`; half-open `[from, to)`; month and year ends, leap day, 2100, pre-epoch, the clock-change days and eight session time zones (fuzz below); no default partition; advisory keys are `hashtext` of four distinct names (distinct values asserted; the alert evaluator's `hashtextextended` keys live on a different 64-bit space); the xact lock of the ensure is released with the batch, the session locks live on the worker's own `connect_postgres_within` connection (not a pool: no leak), a dead connection gives them up; the rollup upsert recomputes, `IS DISTINCT FROM` keeps NaN stable; `METRICS_MAINTENANCE` unset/blank/off = OFF, an unknown value = OFF with an ERROR; panic restart is supervised; no secret reaches a log line (errors carry the SQLSTATE text and the label, never the connection string).
+
+### Planted failures: 26, one per run (plain subset first, then the DB subset of the module when the plain one survived)
+
+| # | change | result |
+|---|---|---|
+| P1 | partition start from `t - 1 s` | killed (plain, 11 tests) |
+| P2 | bounds lose `+00:00` | killed (plain `the_ddl_is_idempotent_...`) |
+| P3 | retention cutoff = now + 2 days | killed (plain `a_partition_is_due_when_it_ends_...`, `no_setting_makes_the_cutoff_...`) |
+| P4 | `sample_count = old + EXCLUDED` | killed (plain `the_statement_recomputes_...`) |
+| P5 | no advisory lock in the ensure batch | killed (plain `the_advisory_lock_comes_first_...`) |
+| P6 | no `IF NOT EXISTS` | killed (plain) |
+| P7 | `try_become_leader` always true | plain survived; DB killed (`only_one_connection_is_the_leader_...`) |
+| P8 | retention `try_lock` always true | plain survived; DB killed (`two_workers_at_once_drop_each_partition_once_...`) |
+| P9 | retention ignores the rollup guard | killed (plain) |
+| P10 | lookback 3 -> 2 | killed (plain `a_cycle_window_has_the_lookback_...`) |
+| P11 | unconditional upsert | plain survived; DB killed (`a_bucket_that_did_not_change_is_not_rewritten_...`) |
+| P12 | window start not floored | killed (plain) |
+| P13 | no retry after a missing partition | plain survived; DB killed (`a_write_with_no_partition_ensures_and_retries_once`) |
+| P14 | retention floor of one day removed | killed (plain `no_setting_makes_the_cutoff_...`) |
+| M1 | `list_partitions` without `SET LOCAL TimeZone = 'UTC'` | **survived, equivalent**: the bound is deparsed and cast back in the same session, the offset is in the text |
+| M2 | plan `to` exclusive (`b.from < to`) | plain survived; DB killed (`each_row_lands_in_its_partition_...`) |
+| M3 | rollup leader lock name = the partition ensure lock name | **survived the dev's plain and DB tiers**; killed by `the_session_locks_of_the_workers_never_block_...` and the fuzz test's key check (with the shared key the writer's ensure waits for the leader's whole life) |
+| M4 | retention `<` instead of `<=` | killed (plain) |
+| M5 | rollup lookback 0 | killed (plain) |
+| M6 | watermark never advanced | killed (plain) |
+| M7 | rollup step error swallowed (`unwrap_or(0)`) | **survived the dev's plain and DB tiers**; killed by the three `pinned_defect_*` tests |
+| M8 | retention cap `take(max + 1)` | killed (plain) |
+| M9 | guard `CoveredUpTo(None)` lets everything go | killed (plain) |
+| M10 | vacuum treats every partition as closed | plain survived; DB killed (`closed_partitions_are_vacuumed_once_each_...`) |
+| M11 | rollup window without the open minute | killed (plain) |
+| M12 | `METRICS_MAINTENANCE` unset = ON | killed (plain, 2 tests) |
+
+### Fuzz
+
+`the_rollup_equals_a_direct_sql_aggregate_across_clock_changes_month_ends_and_session_zones` (fixed seed `0x5EED00310A11`, 4000 rows in 10 two-hour clusters around the US and EU clock changes, 31 Jan, 28 Feb, 31 Dec, 29 Feb 2028, 28 Feb 2100 and 1999, duplicate instants, exact `:00.000000` / `:59.999999` edges, quarter-integer values (exact sums), 5 % each of +Infinity, -Infinity and NaN): the rollup of every window (two windows and an overlapping repeat) under eight session zones (UTC, New York, Kyiv, Kolkata, Kathmandu, Lord Howe, Chatham, St John's) has zero rows of difference with `date_trunc('minute') + avg/min/max/count` over the raw table, both directions of `EXCEPT`, and the counts sum to the raw row count. Result: PASS.
+
+### For the integrator and the next slice
+
+* `main.rs`: the `mod` block is one hunk (ten lines plus my two, `#[cfg(test)] mod metrics_t31_qa_tests;` after `mod metrics_schema_partitioned;`), the other branches add `mod` lines at other places; resolve by keeping both. Floors: this branch is `plain 2032`, `db 1457` (1451 measured + my 6 DB tests; the full tier was run before they were added, so 1457 is arithmetic on a measured base); on the merged tree the floors are the measured counts of that tree, not a sum of the branches'. `TESTING.md`: appends only, keep both sections.
+* The wiring slice must: ensure the rollup partitions of the window before the upsert (F1), isolate a failing window (F2, F3, F5: count it, skip the series, move the watermark), bound the writer's ensure with a `lock_timeout` (F4), keep the lock keys distinct (the M3 test), flip the three `pinned_defect_*` tests when it fixes them, and take its connection from `connect_for_run`, never from the pool, for anything that holds a session lock.
+
+## VEZHA-31 QA-fix batch
+
+Branch `run8-t31fix`, cut from `run8-t31-qa` 564dcd8c (the dev's `run8-t31` d378d1ae plus the QA commits). The fixes of the QA findings F1 to F7 for
+the first slices of the "drop TimescaleDB" epic. **Still library-only**: nothing starts the code (`metrics_maintenance::spawn_from_lookup` is
+called by no service, its switch defaults to OFF), `main.rs` is touched only in the mod block (two lines: `#[cfg(test)] mod metrics_t31_fix_tests;`),
+`stack/`, `agent/` and `frontend/` are untouched, no tracker item was created. Everything below was built and run in the image `vezha165-live:1`
+(Rust 1.100.0), target `/target/r8t31fix`, a disposable `pg.lite` (PostgreSQL 18.6, `max_connections=100`), `FLOOR_SLACK=0`, the source copied into the
+container with `git archive` / `tar`.
+
+### The findings and what was done
+
+| # | fix | tests (flipped = the QA's `pinned_defect_*`, now a normal test) |
+|---|---|---|
+| F1 HIGH | `rollup_step` ensures the ROLLUP partitions its window's buckets land in (`ensure_retrying(rollup, window.from, to - 1 min)`) before every upsert, under the advisory lock and the lock timeout of F4; a range whose partitions all exist sends no DDL, so the cost of a normal window is one catalog count. No retry around the upsert (it would hide a missing ensure) | flipped `a_rollup_after_a_downtime_longer_than_the_ensure_window_creates_its_partitions_and_recovers` (3 days, 72 windows, 3+ cycles, no error, the rows are rolled); new `a_catch_up_after_thirty_days_of_downtime_creates_its_rollup_partitions_across_a_month_end_and_the_us_clock_change` (30 days, 720 windows, the first minute of the gap, 28 Feb 23:59:30 / 1 Mar 00:00:10, the 8 Mar 06:59:59 / 07:00:01 US clock change, a worker session in `America/New_York`, 306 rows, zero difference to the direct aggregate, the watermark ends on the open minute, 31 or more rollup partitions created by the worker) |
+| F2 HIGH | the rollup primary key is `(server_id, bucket, metric_key, labels_key)` with `labels_key TEXT GENERATED ALWAYS AS (encode(sha256(replace(labels_json, chr(92), chr(92) \|\| chr(92))::bytea), 'hex')) STORED` (64 hex characters; SHA-256 and not md5, because an agent controls the labels and md5 collisions can be crafted; `convert_to` and `textsend` are not IMMUTABLE, so the bytes come from the `text` to `bytea` cast with the backslashes doubled, which is exactly the UTF-8 text, checked against `sha256(convert_to(..))`); `labels_json` stays a plain column (TOAST). The rollup still GROUPS BY `labels_json` and upserts on the key: same labels, same series; the generated column cannot be written. The column is the LAST one, so the eight columns of the continuous aggregate keep their order (a positional `INSERT` of 8 values still works). The raw table has no btree at all (BRIN only), so it needs no key | flipped `one_oversized_label_set_no_longer_blocks_the_rollup_because_the_key_is_a_digest` (6400 byte non-compressible labels, the honest series rolled, the text kept whole, the key is the SHA-256); new `labels_that_share_a_long_prefix_stay_two_series_and_equal_labels_are_one_and_the_key_is_the_sha256_of_the_text` (a 5000 byte prefix, backslashes, `\x41` vs `A`, non-ASCII, a forged key refused), `the_partitioned_schema_applies_over_a_database_twice_and_the_rollup_key_is_the_digest` (columns, generation expression, no raw btree), the plain schema text test |
+| F3 MEDIUM | no `avg()` any more: each group is `small_sum / n` (the sum of the values below 1e290 in absolute value, which is what `avg(float8)` computes, to the last bit) and, for a group with a huge, infinite or NaN value, the mean in a domain scaled by 2^-64 (a power of two: exact), CLAMPED there to `[min, max]` (a mean of finite doubles lies inside their range; the rounding of the sum must not leave it, so the result is clamped to the range of its inputs, which is inside the double range) and scaled back by 2^64 (exact, cannot overflow). NaN and +-Infinity are not clamped: NaN if any NaN or both infinities, else the infinity, as `avg(float8)` | flipped `two_huge_finite_values_no_longer_overflow_the_average_and_the_window_is_rolled_up`; new `huge_opposite_infinite_and_nan_values_average_without_overflow_and_the_clamp_holds` (pair 1e308, MAX and -MAX, three -MAX, +-Infinity mixes, NaN, 23 groups of n copies of `f64::MAX` of which several round above the scaled maximum (asserted in the test itself, so the clamp is exercised), an ordinary group bit for bit equal to `avg()`) |
+| F4 MEDIUM | every ensure batch starts with `SET LOCAL lock_timeout` (2 s, `ENSURE_LOCK_TIMEOUT`; local to the batch, the connection's own setting stays); a timeout (SQLSTATE 55P03) is `EnsureError::LockTimeout`, counted (`ensure_lock_timeouts`) and RETRYABLE: `ensure_retrying` tries 3 times with 250 ms, 500 ms pauses (`EnsurePolicy`), the writer's `execute_with_partition_retry` and the worker's `ensure_at` both go through it; when it gives up the writer returns the ORIGINAL error and counts the lost sample (as for any write error), the worker's next cycle tries again (`next_ensure` is not advanced on an ensure error) | flipped `ensure_over_existing_partitions_never_waits_for_a_reader_and_a_create_gives_up_at_its_lock_timeout`; new `a_held_reader_makes_the_ensure_give_up_with_a_counted_lock_timeout_and_the_next_try_succeeds`, `the_writer_retry_waits_out_a_short_reader_and_stores_the_row`, `a_writer_that_never_gets_the_lock_returns_the_original_error_after_its_bounded_tries`, `the_ensures_lock_timeout_ends_with_its_batch_and_the_connections_own_setting_stays`, the plain `the_ensure_batch_sets_its_own_lock_timeout_locally_and_before_the_advisory_lock`; distinct lock keys: plain `the_advisory_lock_names_of_the_leader_the_ensure_and_the_two_retentions_are_four_different_strings`, DB `the_advisory_lock_names_hash_to_four_different_keys_in_the_database`; the QA's `the_session_locks_of_the_workers_never_block_a_partition_ensure_...` (kills M3) is kept |
+| F5 LOW-MEDIUM | `maintenance_cycle` (and so the supervised loop) now calls `metrics_rollup::cycle_logged`: one failed cycle is ONE `rollup_failures` increment and ONE log line (the loop no longer logs the same error again). A failing window is isolated, never skipped silently: the watermark stays before it and the cycle is retried, **`METRICS_ROLLUP_SKIP_AFTER_FAILURES` unset / blank / 0 = retry for ever (the default)**; a number N = after N consecutive failing cycles (the same window means one that overlaps it: each cycle starts a lookback earlier) the window is rolled up MINUTE BY MINUTE, the minutes that still fail are skipped, the watermark moves past them, each skipped minute is logged at ERROR and counted (`rollup_skipped_minutes`), and the lookback of the next cycles is kept from reaching back to the skipped minute (`no_lookback_before`). Only a failure of the DATA counts toward N (SQLSTATE class 21, 22, 23, 54); a lock timeout, a cancelled statement or a lost connection never do. An invalid value is logged at ERROR and means "never skip" | new `a_failing_rollup_cycle_is_counted_each_time_and_a_stuck_window_is_never_skipped_by_default` (6 cycles, the counter moves every time, the streak is 1..6, the watermark is stuck), `after_n_failing_cycles_only_the_failing_minute_is_skipped_with_an_error_and_a_counter` (N=3: the honest series of the same window stays, the failing minute is gone, the counter moves, the next cycle is clean), `a_failure_that_says_nothing_about_the_data_never_counts_toward_a_skip` (a locked rollup table, N=1, the statement is cancelled three times, the streak stays 0, nothing is skipped), plain `the_skip_after_setting_is_off_unless_a_whole_number_says_otherwise` |
+| F6 LOW-MEDIUM | `DEFAULT_RAW_DAYS` is 7 (what the TimescaleDB schema keeps; its twin `RAW_RETENTION_DAYS` is in `disk_usage.rs` on another branch: the comment says to keep the two equal). The raw guard has two more conditions: the rollup records its FLOOR (`rollup_floor` in `metric_maintenance_state`, the first instant it covered without a gap: the start of the first window of a run that had no watermark) and a raw partition must START at or after it (`RollupGuard::CoveredRange`; a database whose rollup started a day back keeps the older raw partitions it never rolled up, instead of dropping them; no floor recorded = the old watermark-only behaviour); and a last look at the DATA before every drop: a raw table that still has a row at or after `watermark - lookback` is held back (`held_back_by_rows`), whatever its name or bounds say (the case is a detached leftover, which is judged by its name). The bounds condition (a partition that ends after `watermark - lookback`, or holds the watermark, is never due) is unchanged and now tested on its own | new plain `a_partition_is_dropped_only_when_it_ends_inside_the_covered_range_and_starts_at_or_after_the_floor`, `a_partition_inside_the_lookback_or_holding_rows_newer_than_the_watermark_is_never_due`, `the_default_raw_retention_is_what_timescale_keeps_today` and the settings test of the dev (7); DB `raw_partitions_older_than_the_rollups_floor_are_kept_and_the_covered_ones_are_dropped`, `a_raw_table_that_still_has_a_row_newer_than_the_covered_instant_is_not_dropped_whatever_its_name_says`, `the_first_rollup_cycle_records_its_floor_and_a_later_one_keeps_it` |
+| F7 LOW | `is_no_partition_error` is SQLSTATE 23514 AND no constraint name (a real CHECK violation has the same code and names its constraint; the no-partition error names none; the message, which is translated under another `lc_messages`, is never read); the vacuum step has its own bound, `VACUUM_TIMEOUT` = 15 minutes (a constant, not a setting), set before and put back after each `VACUUM (ANALYZE)` on every path (a VACUUM cannot share a batch or a transaction); `list_partitions` is ONE simple-query batch with `SET LOCAL` and no `BEGIN` (like `ensure_sql`: one implicit transaction the server ends on every path, so a failed `SET`, an error in the query or a dropped future leaves no transaction on a pooled connection) and the bounds come back as epoch microseconds | new `a_check_violation_is_not_a_missing_partition_whatever_its_message_says` (a constraint NAMED `no partition of relation`: the message contains the English text, the code is 23514, a text matcher would ensure and retry), `the_vacuum_has_its_own_timeout_and_the_connections_timeout_is_put_back_on_every_path` (an expression index with a sleeping function makes the vacuum take 2 s under a connection timeout of 800 ms), `list_partitions_leaves_no_transaction_open_on_the_success_the_error_and_the_cancelled_path` (success, refused name, a cancelled statement under a locked partition, a dropped future) |
+
+Migration notes for F2 (nothing applies `PARTITIONED_METRICS_SCHEMA_SQL` yet, so no deployed database has the old shape): every statement is
+`IF NOT EXISTS`, so applying the new constant over a database that has the EARLIER `metric_samples_1m` (key on `labels_json`, no `labels_key`)
+does nothing and leaves the old key. Only a developer database made from the QA branch can be in that state; the rollup table is derived data
+(rebuilt by the rollup from the raw table within the raw retention), so the cure is `DROP TABLE metric_samples_1m` (the partitions go with it) and
+apply the constant again. The migrator slice (S2, the rest) must still decide how it detects the old shape; on a real migration from
+TimescaleDB the table is created new, so the question does not arise. `labels_json` keeps its name, type and content: the read sites do not change.
+Adding the column in place would rewrite every partition and rebuild the key: not offered.
+
+### What changed in the surrounding code (so the next dev does not look for it)
+
+* `ensure_between` and its callers return `EnsureError` (`LockTimeout(String)` / `Failed(String)`, `Display` is the text, `From<EnsureError> for String`),
+  not `String`; `ensure_between_with`, `ensure_retrying`, `ensure_around_now_with`, `execute_with_partition_retry_policy` take the policy for tests.
+* `ensure_sql` starts with `SET LOCAL lock_timeout = 2000; ` before the advisory lock (the dev's plain test of the batch was changed to say so).
+* `rollup_cycle` is `rollup_cycle_isolating` with no memory; `Context` carries a `RollupState`; `run_loop` takes `skip_after`; `run_cycle_logged`
+  (dead before) takes the state. `RollupGuard` has a new variant `CoveredRange`; `DropOutcome` a new field `held_back_by_rows`.
+* `list_partitions` no longer decodes typed columns: it uses `simple_query` (every value is text), so its result is the same for the callers.
+* Behaviour that did not change: the rollup recomputes and never increments, a bucket that did not change is not rewritten, the watermark never moves
+  back, the lookback is 3 minutes, a window is whole minutes, the grouping is by the text of the labels.
+
+### Gates, MEASURED on the final tree
+
+| gate | result |
+|---|---|
+| fmt (`scripts/ci/fmt-gate.sh backend`) | OK |
+| clippy backend (`scripts/ci/clippy-gate.sh backend`, 147 warnings in 23 groups, must not grow) | 147 in 23 groups = the number of the QA branch, "nothing new relative to the baseline" (the baseline FILE still says 171 in 26: 8 groups improved, tolerated). The first run found ONE new finding of mine (`assertions_on_constants` on `assert!(ENSURE_ATTEMPTS >= 2)` in the new test), fixed in the last commit and re-run (48 s incremental) |
+| plain tier (`scripts/ci/backend-tests.sh plain`, `cargo test --workspace --locked`) | **2039 passed, 0 failed**, 1475 ignored, 76 s; floor 2039 = the QA's measured 2032 + 7 new plain tests, and it matches the measured count exactly (`FLOOR_SLACK=0`) |
+| DB tier (`scripts/ci/backend-tests.sh db`, `cargo test -p vezha-backend -- --ignored --test-threads 8`, the whole tier, while two other builds ran on the same host) | **1475 passed, 0 failed**, 1459 s; floor 1475 = 1457 + 18 new DB tests, and it matches the measured count exactly. This also CONFIRMS the QA's 1457 (that figure was arithmetic on a measured 1451; the whole tier now adds up) |
+| the QA fuzz `the_rollup_equals_a_direct_sql_aggregate_across_clock_changes_month_ends_and_session_zones` against the CHANGED rollup (fixed seed `0x5EED_0031_0A11`, 4000 rows, ten two-hour clusters across the US and EU clock changes, 31 Jan, 28 Feb, 31 Dec, 29 Feb 2028, 28 Feb 2100 and 1999, eight session zones, duplicate instants, exact `:00.000000` / `:59.999999` edges, 5 % each of +Infinity, -Infinity and NaN) | **0 differences** in both directions of `EXCEPT` under all eight zones, the counts sum to the raw rows: green in the `metrics_t31` run and in the whole DB tier. The F3 rewrite of the average gives NaN and the infinities as `avg(float8)` does, and for the quarter-integer values (exact sums) the same numbers |
+| the `metrics_t31` DB subset (24 tests: the QA's six and the new ones) | 24 passed, 26 s |
+| snapshot drift step of `backend-tests.sh` | NOT meaningful here: the step uses `git diff --no-index` and the source in the container is a `git archive` copy with no `.git` (the script printed the git usage text and FAILED the step AFTER both tiers had passed with their floors). No `.snap` file is in this branch's diff, so there can be no drift from it |
+
+The first DB run of the new tests had four red tests, all mistakes of the TESTS and none of the code: the poisoned series sat in a window the first cycle does not reach (a cycle is capped at 24 windows; the
+test now runs a clean warm-up cycle first), n copies of `f64::MAX` never round above the scaled maximum (the test now searches doubles a few ulps below it with the same IEEE arithmetic and asserts that it found
+some), and the "is a transaction open" probe used the extended protocol (the transaction starts at the Parse, before the statement clock: it now uses a simple query).
+
+### Planted failures (the QA's M3 and M7, and eight new ones; one per run)
+
+Each mutant was applied ALONE to a copy of the clean tree (a script outside the repository, `/tmp/mut.py`: one exact-text replacement that asserts its text exists once), built in a separate target directory
+(`/target/r8t31fix/mut`, a copy of the main one), the plain subset `metrics_` run and, when the plain one survived, the DB subset `metrics_t31` (the tests of the commit before the clippy lint fix). KILLED = a named test went red.
+
+| # | planted failure | file | result |
+|---|---|---|---|
+| M3 | the rollup leader lock name = the partition ensure lock name | `metrics_rollup.rs` | killed by the plain `the_advisory_lock_names_of_the_leader_the_ensure_and_the_two_retentions_are_four_different_strings` (it survived the dev's tiers; the QA's DB test kills it too and is kept) |
+| M7 | a failing window is swallowed: the cycle goes on and returns Ok (the QA's `unwrap_or(0)`) | `metrics_rollup.rs` | plain survived; DB killed by `a_failing_rollup_cycle_is_counted_each_time_...`, `after_n_failing_cycles_only_the_failing_minute_is_skipped_...`, `a_failure_that_says_nothing_about_the_data_never_counts_toward_a_skip` |
+| N1 | the rollup partitions are NOT ensured before the upsert (F1) | `metrics_rollup.rs` | plain survived; DB killed by `a_catch_up_after_thirty_days_of_downtime_...`, the flipped `a_rollup_after_a_downtime_longer_than_the_ensure_window_creates_its_partitions_and_recovers`, `huge_opposite_...`, `labels_that_share_a_long_prefix_...` |
+| N2 | the labels key is not hashed (`labels_key` = `labels_json`) (F2) | `metrics_schema_partitioned.rs` | killed by the plain `the_new_schema_is_a_separate_constant_...` (a text test); the DB subset on its own (run separately) kills it too: `labels_that_share_a_long_prefix_...`, the flipped `one_oversized_label_set_no_longer_blocks_the_rollup_...`, `the_partitioned_schema_applies_over_a_database_twice_and_the_rollup_key_is_the_digest` |
+| N3 | the clamp is removed from the average (F3) | `metrics_rollup.rs` | killed by the plain `the_rollup_statement_keys_on_the_digest_averages_in_scaled_sums_and_clamps` (a text test); the DB subset on its own (run separately) kills it too: `huge_opposite_infinite_and_nan_values_average_without_overflow_and_the_clamp_holds` (a group of identical huge values whose scaled mean rounds above the scaled maximum overflows when scaled back) |
+| N4 | `SET LOCAL lock_timeout` removed from the ensure batch (F4) | `metrics_partition.rs` | killed by the plain `the_advisory_lock_comes_first_in_one_batch_with_every_statement` and `the_ensure_batch_sets_its_own_lock_timeout_locally_and_before_the_advisory_lock`. NOT run on the DB tier: the held-reader tests would wait for ever with no timeout (that is the defect) |
+| N5 | the rollup failure counter is not incremented (F5) | `metrics_rollup.rs` | plain survived; DB killed by `a_failing_rollup_cycle_is_counted_each_time_and_a_stuck_window_is_never_skipped_by_default` |
+| N6 | the default raw retention is 3 days again (F6) | `metrics_retention.rs` | killed by the plain `unset_settings_are_the_defaults_7_days_...`, `zero_is_off_a_number_of_days_is_taken_...`, `the_default_raw_retention_is_what_timescale_keeps_today` |
+| N7 | the floor condition of the retention guard is removed (F6) | `metrics_retention.rs` | killed by the plain `a_partition_is_dropped_only_when_it_ends_inside_the_covered_range_and_starts_at_or_after_the_floor` |
+| N7b | the last look at the rows is blind (`has_rows_at_or_after` is always false) (F6) | `metrics_retention.rs` | plain survived; DB killed by `a_raw_table_that_still_has_a_row_newer_than_the_covered_instant_is_not_dropped_whatever_its_name_says` |
+| N8 | the no-partition match is the English message text instead of SQLSTATE and no constraint name (F7) | `metrics_partition.rs` | plain survived; DB killed by `a_check_violation_is_not_a_missing_partition_whatever_its_message_says` |
+
+A first N7b (an edit that did not compile: `Ok(true)` left uncovered) was discarded and redone. Not mutated: the vacuum timeout and `list_partitions` (F7, two parts): their tests fail on the old code by
+construction (the old `list_partitions` leaves a transaction open on the cancelled path, the old vacuum is cut by the connection's 800 ms), but no mutant of them was run.
+
+### Known limits (by design, for the wiring slice)
+
+* The rollup skip drops a whole MINUTE of every series on a failing window (the failing statement is a minute's, not a series'); only the policy `METRICS_ROLLUP_SKIP_AFTER_FAILURES` turns it on and it is off by default.
+* The floor guard holds back raw partitions older than the rollup's floor for ever when nothing backfills them (S6, `metrics-backfill`, must lower the `rollup_floor` row or run the rollup over them); the log says on
+  every cycle how many are held (`held_back_by_rollup`). With no floor row (a watermark set by hand) the guard is the old watermark-only one.
+* The writer's ensure can now wait up to about 6.75 s (three 2 s lock timeouts and the pauses) behind a reader of the parent before the sample is given up: bounded, and the evaluator's transaction should not hold
+  anything else while it waits (S1).
+* `METRICS_MAINTENANCE` still accepts `yes` / `no` (QA F7, last clause): left as is.
+* The skip, the floor and the 7 day default are library behaviour: nothing starts the worker, and the switch is OFF.
+
+### Cleanup
+
+`cargo clean` of `/target/r8t31fix`, the containers `r8t31fix-work` and `r8t31fix-pg` stopped and removed by name, the scratch files in the session's scratchpad folder `r8t31fix/` deleted one by one; leftovers, if
+any, are listed in the report of the run.
