@@ -26160,6 +26160,77 @@ Restored baseline after the plants: 474 passed.
 
 Container `r8v61b-w` stopped and removed by name; `cargo clean` of `/target/r8v61b` and `/target/r8v61b-be`; scratchpad files named `r8v61b-*` removed by explicit name.
 
+### QA-fix batch
+
+Branch `run8-v61bfix`, cut from `run8-v61b-qa` (`a95b488e` = dev `888d2c42` + the QA tests). Fixes for findings 1 to 4 of "VEZHA-61 slices B and F QA" and a check of finding 9 (the SIGTERM note), orchestrator-approved. Built and run in `vezha165-live:1`, tree streamed in with `git ls-files | tar`, `CARGO_HOME=/cargo-home`, target `/target/r8v61bf`. Production code touched: `agent/src/enrol.rs`, `agent/src/config.rs`, `agent/src/main.rs` (the two saved configs now write `Some(..)`); `ci/public-export/repo-files/SECURITY.md`. `rust-backend/` code, `stack/`, `frontend/`, `proto/`, `ci/baselines/`, `agent/src/upgrade.rs`: untouched. No ticket created.
+
+| finding | status | what |
+|---|---|---|
+| 1 (MEDIUM, rollout) | fixed | `AgentConfig.allow_insecure_transport` is now `Option<bool>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), see the semantics below |
+| 2 (LOW-MEDIUM) | fixed | at `run` the SCHEME alone decides (`enrol::run_scheme`); the strict host parser stays at enrolment (`check_endpoint`, `prepare`) |
+| 3 (LOW) | fixed | the refusal says where the key goes; the loader WARNs (does not fail) about a key inside a table |
+| 4 (LOW, SECURITY.md) | fixed | the three wording points |
+| 9 (INFO, SIGTERM) | checked, NOT fixed | pre-existing bug on main, see below |
+
+#### Finding 1: the exact semantics of the key (run-time)
+
+| `agent.toml` | `run` with an `http://` endpoint or ingress | `run` with `https://` |
+|---|---|---|
+| key ABSENT (legacy file, written before the key existed) | RUNS, with the loud `RUN_LEGACY_HTTP_WARNING` at EVERY start: names the plain http transport and what crosses in clear, says "This will be refused in a future release (the next one); set allow_insecure_transport = true to keep it, or move to https", says where the key goes, and carries the log marker `legacy_http_transport_grace` (a structured `marker` field AND the first words of the message, so a grep or a log shipper finds it) | runs, silent |
+| `allow_insecure_transport = true` | runs, WARN at every start (as shipped) | runs; the stale-flag WARN (as shipped) |
+| `allow_insecure_transport = false` | REFUSED, exit 1, "Nothing was sent" (as shipped) | runs, silent |
+
+- The grace is decided in two places that must agree: the start gate (`enrol::gate_run_transport(.., key: Option<bool>)`, which also logs) and the per-dial guard (`AgentConfig::check_run_transport`, `!= Some(false)`, pure): so a bypassed gate cannot dial a plain endpoint under `Some(false)`, and the grace cannot be lost half-way through a run.
+- Only a pre-existing file gets the grace: `new_for_join` returns `Some(false)` and `join` / `reconnect` write `Some(persisted_flag(..))`, so every new enrolment writes the key explicitly (`true` or `false`). `reconnect` rebuilds the file from `new_for_join` (unchanged behaviour), so a reconnected legacy agent leaves the grace (its key is written).
+- A re-save of a loaded config (`save_to`; tested: `a_saved_legacy_config_keeps_the_key_absent`) keeps the key ABSENT (`None` is not serialised), so the file does not silently change meaning.
+- The grace is for `http://` only: a malformed scheme, an empty endpoint or `ws://` is refused with the key absent as with any value.
+- No metric was added (the agent has no metrics path for it that would not need a server change); the marker is the log marker `legacy_http_transport_grace`.
+
+**Removal plan of the grace: the release AFTER the one that ships this fix.** In that release `None` means `false` (delete the `!= Some(false)` in `check_run_transport`, the `None` arm of `gate_run_transport`, `RUN_LEGACY_HTTP_WARNING`, the `skip_serializing_if` can stay) and the tests named `an_absent_key_is_a_one_release_grace_*`, `the_old_http_config_runs_on_grace_*`, `a_legacy_http_config_without_the_key_keeps_running_*` flip to "refused". Owner item 1 (the release note) is amended accordingly: the build that contains slice B no longer stops a legacy `http://` agent after a server-driven upgrade; it warns at every start; the release NOTE of the next release must say "an `http://` agent without `allow_insecure_transport` now stops: set the key to true before upgrading or move to https". Owner item to track: put the removal in the release checklist of that next release.
+
+#### Finding 2: scheme alone at `run`
+
+`check_run_endpoint` accepts `https://` (any letter case), accepts `http://` (any letter case) only with the permission (key true, or the absent-key grace), and refuses: no scheme, a foreign scheme, `ws://`, a leading space, an empty string, and a URL with nothing after `scheme://`. A trailing-dot host, a non-ASCII (IDN) host, `@` or `#` anywhere, an over-long host or label, whitespace after the scheme or a `%` in the host are no longer judged at `run`: an `https://` one runs as before slice B, an `http://` one needs the permission. They are STILL refused at enrolment (`check_endpoint`; tested on the same 66 spellings). The QA table (`vezha61bq_tests`) now carries two verdicts per spelling: the enrolment one (`at_enrolment_the_strict_host_parser_still_decides_every_spelling`: the old table, plus the three loopback hosts that `join` accepts without the flag) and the `run` one (`every_spelling_has_the_expected_run_verdict_*`: the old table with the 36 `RUN_DIFFERS` overrides, over-long hosts included; also checked under the absent key). Residual: a URL that passes the scheme test but that tonic cannot parse (for example a space inside the host) now fails at the dial (`Channel::from_shared`) instead of at the start gate; the agent logs the transport error and retries as it always did for an unreachable server.
+
+#### Finding 3: where the key goes
+
+Every refusal ends with `KEY_PLACEMENT_HINT`: "Put the key at the top level of agent.toml, BEFORE the first [section] header (a line added at the end of the file lands inside [tls] or [proxy] and is ignored)." `AgentConfig::load` (the loader `run` uses) calls `insecure_key_misplaced` (it parses the text as a `toml::Table` and looks for the key under any sub-table, nested or in an array of tables) and logs `MISPLACED_KEY_WARNING` at WARN; it does not fail, and the value stays what the top level says. Tests: unit (`a_key_inside_a_table_is_warned_about_not_rejected`, `the_misplacement_detector_looks_in_every_table_and_only_there`), and the real binary (`a_key_appended_inside_a_table_is_reported_by_the_real_binary`: a `join`-style file with the key `false` at the top and `true` appended in `[tls]` is refused, the output carries the placement and the `IGNORED` WARN).
+
+#### Finding 4: SECURITY.md
+
+(a) "plus exactly one private trust anchor: the custom CA when the operator configures one (and it can be read), otherwise the CA chain it received at enrolment" (matches `stream_tls`). (b) the update download address comes from the server, the agent currently accepts `http://` for it, `allow_insecure_transport` does not apply to downloads, and the signed-update key is what turns on the `https://` requirement, so until a key is set a download can be plain `http://` (read from `upgrade.rs`: `SIGNING_PUBKEY_HEX` is empty; slice A is another branch). (c) the data directory is readable by the agent's account only on Linux/macOS; on Windows the installer applies a best-effort `icacls` (SYSTEM and Administrators), "check the permissions after installing". The Transport paragraph also states the three key states and the one-release grace (an operator-facing sentence; owner to confirm the wording with the release note). `scan.sh` was not re-run on the changed file (the D03 ratchet counts `TODO(owner)` markers; none was added or removed).
+
+#### Finding 9 (INFO): SIGTERM does not stop the agent: PRE-EXISTING on main, NOT slice B, not fixed
+
+Measured on the binary built from main `4ee7e7f3` (`agent/` and `proto/` from `git archive`) and on the branch binary, same procedure: `vezha-agent run --config` with `endpoint = "https://127.0.0.1:1"` (a closed port, no flag, no key involved), 6 s of running, `kill -TERM`, up to 16 s of waiting. Both: still alive after 16 s (only `kill -KILL` ended it); the log keeps printing "reconnecting in 5 seconds". Cause (read in `main.rs` `run_agent`): the TASK-038-G handler task installs a tokio SIGTERM/SIGINT handler, which REPLACES the default action of the signal, and then only calls `integrity::request_shutdown()` (it asks the integrity scheduler to stop); nothing ever ends `grpc::stream::run_agent_loop`, which does not look at that flag. So a `systemctl stop` / `restart` (which the server-driven upgrade uses) waits the unit's stop timeout and ends in SIGKILL, and Ctrl-C does not stop a foreground `run`. Not fixed here: ending the process after the scheduler has stopped is a shutdown-semantics decision (in-flight terminal sessions, `kill_terminal_process_group`, the upgrade restart path, the Windows `ctrl_c` branch) and is not a one-line change that belongs in a transport batch. Residual for the orchestrator: file it as its own item; a minimal design is "after `request_shutdown()`, wait for the scheduler's poll interval (2 s) and `std::process::exit(0)`", with a test that spawns the binary and sends SIGTERM (the harness in `tests/vezha61bq_run_refusal.rs`, `run_bin_until`, does the spawn and kill).
+
+### QA-fix batch: measured
+
+| gate | baseline | measured |
+|---|---|---|
+| agent tests (`cargo test --locked`) | QA tip 485, floor NOT edited | **495 passed**, 0 failed (489 unit + 6 in `tests/vezha61bq_run_refusal.rs`), +10 |
+| clippy agent (`clippy-gate.sh agent`) | 26 in 20 | 26 in 20 (no new group, no slack) |
+| fmt agent (`fmt-gate.sh agent`) | 1635 in 28 | 1635 in 28 (no new group; `config.rs`, `enrol.rs`, `run_tests.rs`, `vezha61bq_tests.rs` were run through rustfmt: they were 0 before and are 0 now) |
+| `scripts/ci/check-ci-guards.sh` | | OK, on the full tree copy |
+| full suite, 5 runs (`--no-fail-fast`) | | 489 + 6 green in 5 of 5 runs after the flake fix below (3 to 5 s and 1.6 s per run) |
+
+New or changed tests (the old ones that pinned the old behaviour were flipped in place): `enrol/run_tests.rs`: `an_absent_key_is_a_one_release_grace_with_a_loud_warn_at_every_start`, `the_refusal_says_where_the_key_goes`, `at_run_the_scheme_alone_decides_and_the_host_rules_stay_at_enrolment`, `MALFORMED` cut to the scheme-level refusals; `config.rs`: `an_old_config_without_the_key_is_absent_and_a_new_enrolment_always_writes_it`, `the_old_http_config_runs_on_grace_false_refuses_true_opts_in`, `a_saved_legacy_config_keeps_the_key_absent`, `a_key_inside_a_table_is_warned_about_not_rejected`, `the_misplacement_detector_looks_in_every_table_and_only_there`; `vezha61b_tests.rs`: the start gate on false / true / absent, the real `run_agent` on the explicit-false configs; `grpc/stream/transport_tests.rs`: `an_absent_key_is_the_legacy_grace_and_still_dials_plain_http`, the weird-URL list cut to what the scheme refuses; `vezha61bq_tests.rs`: `at_enrolment_the_strict_host_parser_still_decides_every_spelling`, `every_spelling_has_the_expected_run_verdict_*`; `tests/vezha61bq_run_refusal.rs` (real binary): `a_legacy_http_config_without_the_key_keeps_running_with_a_loud_warn` (`cfg(unix)`: HOME and XDG variables point at the temp directory), `a_key_appended_inside_a_table_is_reported_by_the_real_binary`, and the refusal test now checks the placement text.
+
+Flake found and fixed on the way: `transport_tests::weird_urls_are_refused_even_with_the_flag` failed in 2 of 12 runs (the 5 s `bound`): its list contained an EMPTY ingress, which is legal and makes `run_stream` dial `endpoint` (`https://e.example`, a real DNS lookup) so the bound depended on DNS timing. The empty ingress is now not a slot row; 25 of 25 runs of the `transport_tests` filter green after the change. One other failure was seen once, under the planted failure 1 only: `integrity::fix23_tests::qa8::the_allowlist_check_and_the_walk_no_longer_race` (unrelated to transport; not seen in any unplanted run; recorded, not investigated).
+
+### QA-fix batch: planted failures (each red; originals restored by copying the saved files back, `cmp` identical)
+
+| # | plant | red (run with fail-fast: a failing unit-test binary stops cargo, so the real-binary tests did not run in these) |
+|---|---|---|
+| 1 | the grace applied to an explicit `false` (`key != Some(false)` -> `true` in the gate and in `check_run_transport`) | 11 (config, gate x2, `the_refusal_says_where_the_key_goes`, 3 stream/renewal refusal tests, `run_agent_refuses_*`, the 66-spelling run table, ...) |
+| 2 | the strict host parser applied at `run` (a `parse(endpoint)?` first) | 3 (`at_run_the_scheme_alone_decides_*`, the 66-spelling run table, `a_refusal_never_echoes_*`) |
+| 3 | the refusal without the placement hint | 2 (`the_refusal_says_where_the_key_goes`, `the_old_http_config_runs_on_grace_*`) |
+| 4 | the misplacement WARN removed | 1 (`a_key_inside_a_table_is_warned_about_not_rejected`) |
+
+### QA-fix batch: leftovers
+
+Container `r8v61bf-w` stopped and removed by name, `cargo clean` of `/target/r8v61bf`, scratchpad files `r8v61bf_*` named in the hand-back report.
+
 
 ## VEZHA-61 slices B and F QA
 

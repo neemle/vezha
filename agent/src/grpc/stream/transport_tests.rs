@@ -141,6 +141,12 @@ async fn weird_urls_are_refused_even_with_the_flag() {
                 bound(build_channel(&cfg, e)).await.is_err(),
                 "{e:?} flag={flag}: dialled"
             );
+            // An EMPTY ingress endpoint is legal (the stream then dials `endpoint`, here a real
+            // https host whose DNS lookup is not bounded by this test: it was the flake of this
+            // test), so it is not a slot row.
+            if e.is_empty() {
+                continue;
+            }
             let cfg = config("https://e.example", e, flag);
             assert!(
                 bound(run_stream(&cfg, HelloSecret::Current)).await.is_err(),
