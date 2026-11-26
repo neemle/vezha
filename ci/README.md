@@ -715,7 +715,8 @@ baseline is already stale (better than the tree) on that branch: refresh it once
 refreshed `clippy-backend.txt` (171 -> 147) and `fmt-agent.txt` (2017 -> 1941), which were stale on its base; the agent
 clippy baseline could not be run where that was done (no `libprotobuf-dev`), so it is the one that may still be stale.
 
-**3. `.github/CODEOWNERS`** names an owner for `/ci/`, `/scripts/ci/` and `/.github/`. The owner is the
+**3. `.github/CODEOWNERS`** names an owner for `/ci/`, `/scripts/ci/`, `/.github/`, `/ci/arch/` and `/tools/arch-check/` (the
+last two are the architecture gate, VEZHA-39 A2). The owner is the
 placeholder `@OWNER-PLACEHOLDER`: replace it with the real user or team. The file only REQUESTS the review; making it
 required is the repository setting "Require review from Code Owners" in the branch protection or ruleset of `main`,
 and on a PRIVATE repository that needs a paid plan (GitHub Team or Enterprise). Without it the `baseline-guard`
@@ -782,7 +783,8 @@ so a branch protection that REQUIRES either of them waits for a check that never
 | Check name (as GitHub shows it) | Require it? |
 |---------------------------------|-------------|
 | `Agent builds (aggregate)` (job `agent-builds-ok`) | **YES: this is the check to require for the agent builds** |
-| `Baseline guard (ci/baselines)` (job `baseline-guard`) | yes (pull requests; a push to a branch skips it, which a required check does not see: only PRs are gated) |
+| `Baseline guard (ci/baselines)` (job `baseline-guard`) | yes (pull requests; a push to a branch skips it, which a required check does not see: only PRs are gated); it reads `ci/arch/baseline.txt` too (see "Architecture gate") |
+| `Architecture (dependency direction, no raw SQL outside the adapter)` (job `arch-gate`, VEZHA-39 A2) | **YES** (like `test-backend` and `lint-rust`). The job has no `if:` and no `needs:` and runs on every push and pull request, so a required check does not hang as Pending. **Making it required is the repository OWNER's step** (Settings -> Branches -> branch protection or ruleset for `main`, "Require status checks to pass"); no file of this repository can do it, and nothing here changes that setting |
 | `Agent macOS x86_64`, `Agent macOS aarch64`, `Agent macOS ${{ matrix.suffix }}` | **NO: never required.** The first two exist only when the build ran; the third is what a skipped run reports and never completes |
 | `Agent Windows x86_64` | **NO** (a skipped job with a plain name counts as passing, but it is covered by the aggregate and must not become the only gate) |
 | `Changed paths (agent builds)` (job `changes`) | no: the aggregate fails when `changes` did not succeed |
@@ -828,9 +830,18 @@ them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). M
   for a local run);
 - `scripts/ci/arch-gate.sh --refresh` rewrites the baseline from the tree; it **refuses to raise** any count or add a group
   (exit 1, the increases are printed); an owner-accepted increase is `--refresh --allow-increase`, explained in the commit.
-  Review `git diff ci/arch`; after a rebase regenerate the baseline, never hand-merge it. Raising a count by hand is not caught by
-  the gate, and the PR guard `baseline-guard` reads `ci/baselines/` only (it does not cover `ci/arch/`): review of the diff of
-  `ci/arch/baseline.txt` is the control.
+  Review `git diff ci/arch`; after a rebase regenerate the baseline, never hand-merge it. Raising a count by hand is equal to
+  the baseline for the gate itself, so the PR guard `baseline-guard` (VEZHA-39 A2 QA fix) reads `ci/arch/baseline.txt` too (as
+  `arch-baseline.txt`, by the BASE branch's code like the other baselines): **per `(rule, file)` group no new group and no
+  higher count**; a decrease is fine, and a MOVE of a violation to another file is a new group, so it fails (unlike the clippy
+  baselines, whose per-crate totals tolerate a move: for the architecture a move is exactly the violation). The owner's
+  override is the label `baseline-accepted`, as for the others. The CODEOWNERS rules `/ci/arch/` and `/tools/arch-check/` ask
+  the owner to review a change of the baseline and of the checker (a pull request runs its own copy of the checker).
+- **no downgrade from the environment**: with `GITHUB_ACTIONS=true` the script exits 2 for `ARCH_GATE_MODE=report` and for
+  `BASELINE_NO_SLACK=0`, so an `env:` of the job or the workflow cannot turn the check into a no-op; `check-ci-guards.sh` also
+  refuses a job-level `env:` on `arch-gate`, a workflow-level `env:` that names `ARCH_GATE_*`, `ARCH_CHECK_*` or
+  `BASELINE_NO_SLACK`, and a `paths:` / `paths-ignore:` filter on any trigger (it would skip the workflow for a change that
+  touches only the filtered files). A `branches:` filter and `types:` of the triggers are not checked.
 
 **What the baseline means.** It is today's debt, not an approval: it lists what the code still violates (mostly the monolithic
 `vezha-backend` crate before the slices of VEZHA-30 migrate). It only shrinks, as slices migrate, and **must reach empty**:
@@ -840,17 +851,33 @@ every new violation from the first day, and they cannot be loosened silently.
 
 **The allowlist** (`[[allow_sql]]` in `ci/arch/architecture.toml`) is the one place where hand-written SQL is allowed: the
 maintenance statements of the Postgres adapter (VACUUM, ANALYZE, partition DDL, COPY), each file with a `reason` (at least 20
-characters), an `approval` (a non-blank reference to the owner decision, the VEZHA-29 decision "Можна заекстендитись від орм і
-реалізувати"), an `owner` and an `expires` date (at most 180 days ahead; after it the waiver stops applying and the rule
-`waiver-expired` fails the gate). An entry without an approval is refused by the checker (exit 2), a glob wider than one file or
-one directory level is refused, and `[[ignore]]` (a documented false positive) has the same required fields. **The allowlist is
-empty today**; slice A3 adds the adapter's maintenance file with its approval. A new entry is a change to a file the owner reviews.
+characters), an `approval` (**a work item key `VEZHA-<number>` or an http(s) URL**, never free text: the item or page carries the
+owner decision, e.g. the VEZHA-29 decision "Можна заекстендитись від орм і реалізувати"), an `owner` and an `expires` date (at
+most 180 days ahead; after it the waiver stops applying and the rule `waiver-expired` fails the gate). The checker refuses (exit 2)
+an entry without an approval or with a free-text one, a glob wider than one file or one directory level, a glob that matches
+**more than 3 files** (`MAX_ALLOW_SQL_FILES`, counted on the scanned tree), a `**` directly below `crates/` and a file called
+`main.rs`, `lib.rs` or `mod.rs`; `[[ignore]]` (a documented false positive) has the same required fields (and none of the
+approval and width rules). **The allowlist is empty today**; slice A3 adds the adapter's maintenance file with its approval. A new
+entry is a change to a file the owner reviews. Not required: that the file lies inside `sql_adapter_globs` (review decides).
 
 **How CI keeps it running.** `check-ci-guards.sh` (run by `setup-rust.sh` in every Rust job and as a step of `lint-rust`) requires
 the job `arch-gate` to call `bash scripts/ci/arch-gate.sh` and `bash scripts/ci/test-arch-gate.sh` as plain one-line steps (no
 `if:`, `continue-on-error`, option or `env:`, exactly one call each) and its `setup-rust.sh` step; `test-ci-guard-calls.sh` plants
-each deletion. The default mode of the script is the ratchet precisely so the call needs no option. A job-level `env:` that sets
-`ARCH_GATE_MODE` is not caught by that scan: review the workflow diff.
+each deletion. The default mode of the script is the ratchet precisely so the call needs no option; the environment cannot
+downgrade it (see "no downgrade from the environment" above).
+
+**Crates reached only as a path dependency.** `unmapped-crate` covers the workspace members AND every crate that a member (or the
+workspace manifest: `[workspace.dependencies]`, `[patch]`) names with `path = ".."`, transitively, also under `[dev-dependencies]`
+and `[target.*]` and also when listed in `exclude` (cargo builds a path dependency under the workspace directory into the
+workspace whether or not `members` lists it). Each must be a `[[crate]]` of the map, or its sources would not be scanned.
+
+**Detection limits (heuristics, a named residual of the rulebook).** SQL literals: uppercase, lowercase, Title-case and
+mixed-case statements with a second SQL signal; MERGE, COMMENT ON, CALL, DO `$$`, REFRESH MATERIALIZED VIEW, SAVEPOINT,
+RELEASE SAVEPOINT, SHOW, RESET, DISCARD, SET LOCAL / SET SESSION and a utility verb with one plain object name (`TRUNCATE
+sessions`) are recognised; run-time assembly from fragments, `include_str!` of a `.sql` file and prose-shaped statements are not.
+Calls: `query`, `execute`, `batch_execute`, `prepare` and the `*_cached`, `*_typed`, `*_raw` spellings, the path form
+`Client::execute(&c, ..)`, and a one-argument `execute(stmt)` only when an identifier of the argument says statement (`stmt`,
+`statement`, `sql`, `query`): `client.execute(request)` of an HTTP client stays quiet.
 
 **Run it locally** (needs the pinned Rust toolchain; `tools/arch-check` is built into its own `target/`):
 
@@ -858,7 +885,7 @@ each deletion. The default mode of the script is the ratchet precisely so the ca
 bash scripts/ci/arch-gate.sh                       # the CI check
 bash scripts/ci/arch-gate.sh --refresh             # after a migration: lock the improvement in, then review git diff ci/arch
 bash scripts/ci/test-arch-gate.sh                  # the self-test: planted violations, modes, no slack, waivers
-bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 20 mutants of the tool and the gate must all be killed
+bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 39 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed
 ```
 
 The self-test plants each failure in a copy of a mini workspace (`tools/arch-check/fixtures/ok`, clean) and runs the gate as CI
