@@ -3878,3 +3878,6 @@ mod t_alert;
 // VEZHA-33 T-ALERT QA: cancel sweeps, replica races, the differential transcript
 mod qa_diff_transcript;
 mod qa_t_alert;
+
+// VEZHA-33 T-ALERT TL review: the evaluator's transaction against the delete of its cluster
+mod tl_t_alert;
