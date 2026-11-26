@@ -110,9 +110,9 @@ pd must d-whole-row-jsonb "the same through to_jsonb(alias)" 'SELECT to_jsonb(a)
 pd must d-whole-row-row "the same through row(alias)" 'SELECT row(a) FROM audit_log a;'
 pd must d-comma-join "a comma join reads a second table" 'SELECT count(*) FROM audit_log a, clusters;'
 pd must d-gset-override "a second SELECT ... AS since_ok gset overrides the validation of the window" 'SELECT true AS since_ok \gset'
-sub_first "$detect_sql" "$tmp/d-timeout-zero.sql" "SET LOCAL statement_timeout = '5min';" "SET LOCAL statement_timeout = 0;"
+sub_first "$detect_sql" "$tmp/d-timeout-zero.sql" "SET LOCAL statement_timeout = :'stmt_timeout';" "SET LOCAL statement_timeout = 0;"
 verdict must d-timeout-zero detect "statement_timeout = 0 (no bound on the production load)"
-sub_first "$detect_sql" "$tmp/d-timeout-hour.sql" "SET LOCAL statement_timeout = '5min';" "SET LOCAL statement_timeout = '3h';"
+sub_first "$detect_sql" "$tmp/d-timeout-hour.sql" "SET LOCAL statement_timeout = :'stmt_timeout';" "SET LOCAL statement_timeout = '3h';"
 verdict must d-timeout-hour detect "statement_timeout above the documented bound"
 # the QA's multi-line literal: line A opens a literal, line B closes it, runs the hidden statements and opens another one, line C closes it
 multi='SELECT 1 WHERE '"'"'a
@@ -132,7 +132,7 @@ pr must r-echo-backtick "the shell escape through \\echo in the redact file" '\e
 pr must r-whole-row "a whole-row reference in the redact file" 'SELECT a FROM audit_log a;'
 pr must r-comma-join "a comma join in the redact file" 'SELECT count(*) FROM audit_log a, clusters;'
 pr must r-timeout-reset "a later SET LOCAL lock_timeout = 0 undoes the first one" "SET LOCAL lock_timeout = 0;"
-sub_first "$redact_sql" "$tmp/r-lock-timeout-zero.sql" "SET LOCAL lock_timeout = '10s';" "SET LOCAL lock_timeout = 0;"
+sub_first "$redact_sql" "$tmp/r-lock-timeout-zero.sql" "SET LOCAL lock_timeout = :'lock_tmo';" "SET LOCAL lock_timeout = 0;"
 verdict must r-lock-timeout-zero redact "lock_timeout = 0 (waits behind a row lock for ever)"
 # a \gset of a guard variable AFTER its computation overrides the guard; the exact expression of the guard is still in the file
 ins_before_line "$redact_sql" "$tmp/r-guard-override.sql" '  \if :guard_ok' "SELECT true AS guard_ok \\gset"
@@ -152,6 +152,32 @@ multi_r='SELECT 1 WHERE '"'"'a
 '"'"' IS NOT NULL; UPDATE audit_log SET ip = NULL; SELECT 1 WHERE '"'"'
 a'"'"' IS NOT NULL;'
 pr must r-multiline-literal "the same hides a second UPDATE from the 'exactly one UPDATE' rule in the redact file" "$multi_r"
+
+# the TL-notes batch: the stricter limit of the operator, the outer transaction, the AuditRedaction INSERT and its post-check
+sub_first "$detect_sql" "$tmp/d-timeout-raised.sql" "THEN current_setting('statement_timeout') ELSE" "THEN '5min' ELSE"
+verdict must d-timeout-raised detect "the statement timeout no longer keeps a stricter limit of the operator (it would be RAISED to 5 min)"
+sub_first "$redact_sql" "$tmp/r-timeout-raised.sql" "THEN current_setting('statement_timeout') ELSE" "THEN '10min' ELSE"
+verdict must r-timeout-raised redact "the same in the redact file (statement_timeout)"
+sub_first "$redact_sql" "$tmp/r-lock-raised.sql" "THEN current_setting('lock_timeout') ELSE" "THEN '10s' ELSE"
+verdict must r-lock-raised redact "the same for lock_timeout"
+ins_before_line "$redact_sql" "$tmp/r-tx-override.sql" '\if :tx_ok' "SELECT true AS tx_ok \\gset"
+verdict must r-tx-override redact "a second SELECT ... AS tx_ok \\gset forces the outer-transaction guard (psql -1 / AUTOCOMMIT off would run)"
+sub_first "$detect_sql" "$tmp/d-tx-weakened.sql" "(now() = statement_timestamp()) AS tx_ok" "true AS tx_ok"
+verdict must d-tx-weakened detect "the outer-transaction guard replaced by true"
+ins_before_line "$redact_sql" "$tmp/r-audit-override.sql" '  \if :audit_ok' "SELECT true AS audit_ok \\gset"
+verdict must r-audit-override redact "a second SELECT ... AS audit_ok \\gset right before the guard forces the AuditRedaction rows check"
+pr must r-insert-other-table "an INSERT into another table" "INSERT INTO app_users (email) VALUES ('x');"
+pr must r-insert-second-audit "a second INSERT INTO audit_log (not the AuditRedaction one)" "INSERT INTO audit_log (id) SELECT m.id FROM m;"
+sub_first "$redact_sql" "$tmp/r-insert-in-cte.sql" "), ins AS (" "), ins2 AS (INSERT INTO app_users (email) SELECT 'x' FROM upd), ins AS ("
+verdict must r-insert-in-cte redact "a second INSERT hidden in a data-modifying CTE (into another table)"
+sub_first "$redact_sql" "$tmp/r-insert-duplicate-in-cte.sql" "), ins AS (" "), x AS (INSERT INTO audit_log (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata, ip) SELECT gen_random_uuid(), upd.cluster_id, 'System', '00000000-0000-0000-0000-000000000000'::uuid, 'AuditRedaction', 'AuditLog', NULL, NULL, NULL FROM upd RETURNING id), ins AS ("
+verdict must r-insert-duplicate-in-cte redact "a SECOND audit_log INSERT built only from allowed words next to the exact one (only the INSERT count stops it)"
+sub_first "$redact_sql" "$tmp/r-audit-all-clusters.sql" "FROM (SELECT upd.cluster_id, count(*) AS n FROM upd GROUP BY upd.cluster_id) u" "FROM (SELECT cl.cls AS cluster_id, 1 AS n FROM cl) u"
+verdict must r-audit-all-clusters redact "the AuditRedaction rows no longer come from the clusters of the UPDATE"
+sub_first "$redact_sql" "$tmp/r-audit-text.sql" "'operator_role', current_user)" "'operator_role', current_user, 'text', 'x')"
+verdict must r-audit-text redact "an extra key in the AuditRedaction metadata (a place for command text)"
+sub_first "$redact_sql" "$tmp/r-audit-check-weak.sql" "(:'audited'::bigint = :'clusters_hit'::bigint) AS audit_ok" "(:'audited'::bigint >= 0) AS audit_ok"
+verdict must r-audit-check-weak redact "the post-check that the audit rows equal the affected clusters weakened"
 
 run_verdicts
 echo "---"

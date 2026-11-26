@@ -32,6 +32,8 @@ detect_sql=${DETECT_SQL:-$root/scripts/ops/detect-terminal-audit-secrets.sql}
 redact_sql=${REDACT_SQL:-$root/scripts/ops/redact-terminal-audit-secrets.sql}
 corpus="$root/scripts/ops/corpus-terminal-audit-secrets.txt"
 corpus_x="$root/scripts/ops/corpus-terminal-audit-secrets-extra.txt"
+corpus_y="$root/scripts/ops/corpus2-terminal-audit-secrets.txt"
+corpus_z="$root/scripts/ops/corpus3-terminal-audit-secrets.txt"
 # the pinned result (update together with the table; before the QA-fix batch: tp 47 of 60, fn 13, fp 8)
 EXPECTED_TP=60        # QA corpus: secret rows matched (of 60)
 EXPECTED_FN=""        # QA corpus: secret rows NOT matched
@@ -39,6 +41,20 @@ EXPECTED_FP=""        # QA corpus: benign rows matched
 EXPECTED_X_TP=34      # extra corpus: secret rows matched (of 34)
 EXPECTED_X_FN=""
 EXPECTED_X_FP=""
+# corpus2 (82 lines, 39 secret-bearing, 43 benign: the TL's families, written and measured BEFORE the TL-notes patterns: before = tp 13 of 39 =
+# recall 33.3%, fp 4 of 43, precision 76.5%) and corpus3 (30 lines of new shapes, written AFTER the improvement and measured once: the out-of-sample
+# number). The corpus2 numbers below are measured AFTER the patterns were improved on its families (so they are not out of sample any more);
+# corpus3 is the out-of-sample measurement: recall 12 of 20 = 60.0%, precision 100%: the misses are the positional-password shapes
+# (rabbitmqctl, mosquitto_passwd, bw login, snmpwalk -A/-X, cmdkey /pass:, schtasks /rp), aws ssm put-parameter --value, useradd -p.
+EXPECTED_Y_TP=38      # corpus2: secret rows matched (of 39)
+EXPECTED_Y_FN="Y37"   # python requests auth=(...) tuple
+EXPECTED_Y_FP=""
+EXPECTED_Z_TP=12      # corpus3: secret rows matched (of 20)
+EXPECTED_Z_FN="Z05 Z06 Z07 Z08 Z09 Z10 Z18 Z19"
+EXPECTED_Z_FP=""
+MIN_Y_RECALL=90       # percent, corpus2 (in sample after the improvement: a floor, in addition to the exact lists)
+MIN_Z_RECALL=55       # percent, corpus3 (out of sample: the measured 60.0 is pinned exactly above; the floor only catches a collapse)
+MIN_Z_PRECISION=95
 EXPECTED_U_MATCHED="" # undetectable-by-design rows that a class matched (must stay empty)
 MIN_RECALL=90         # percent, QA corpus
 MIN_PRECISION=95      # percent, QA corpus (matched benign rows count against it)
@@ -78,7 +94,7 @@ INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('c2
 CREATE TABLE corpus (id text PRIMARY KEY, label text, tag text, cmd text);
 COPY corpus (id, label, tag, cmd) FROM STDIN;
 SQL
-  { grep -v '^#' "$corpus"; grep -v '^#' "$corpus_x"; } | sed -e 's/@@@/\t/g'
+  { grep -v '^#' "$corpus"; grep -v '^#' "$corpus_x"; grep -v '^#' "$corpus_y"; grep -v '^#' "$corpus_z"; } | sed -e 's/@@@/\t/g'
   printf '%s\n' '\.'
   cat <<'SQL'
 INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip, created_at)
@@ -93,7 +109,7 @@ SQL
   echo ") v(cls, re, hint);"
 } >"$tmp/load.sql"
 psql_run -f - <"$tmp/load.sql" >/dev/null || fail "the corpus did not load"
-n_corpus=$(( $(grep -v -c '^#' "$corpus") + $(grep -v -c '^#' "$corpus_x") ))
+n_corpus=$(( $(grep -v -c '^#' "$corpus") + $(grep -v -c '^#' "$corpus_x") + $(grep -v -c '^#' "$corpus_y") + $(grep -v -c '^#' "$corpus_z") ))
 [ "$(echo 'select count(*) from audit_log' | psql_run -At -f -)" = "$n_corpus" ] || fail "the corpora did not load completely ($n_corpus lines)"
 [ "$(grep -v '^#' "$corpus" | wc -l)" = 150 ] || fail "the QA corpus is not 150 lines"
 
@@ -108,18 +124,28 @@ CREATE TEMP TABLE m1 AS
   WHERE c.cmd ~ '^[A-Za-z0-9+/]{40,}={0,2}$'
     AND EXISTS (SELECT 1 FROM hdr h WHERE h.cluster_id = a.cluster_id AND h.actor_id = a.actor_id AND a.created_at >= h.created_at AND a.created_at <= h.created_at + interval '10 minutes');
 CREATE TEMP TABLE m AS
-SELECT c.id, c.label, c.id ~ '^X' AS extra, coalesce(array_agg(x.cls ORDER BY x.cls) FILTER (WHERE x.cls IS NOT NULL), '{}') AS cls
+SELECT c.id, c.label, c.id ~ '^X' AS extra, CASE WHEN c.id ~ '^Y' THEN 'y' WHEN c.id ~ '^Z' THEN 'z' WHEN c.id ~ '^X' THEN 'x' ELSE 'qa' END AS grp, coalesce(array_agg(x.cls ORDER BY x.cls) FILTER (WHERE x.cls IS NOT NULL), '{}') AS cls
 FROM corpus c LEFT JOIN (SELECT * FROM m0 UNION ALL SELECT * FROM m1) x ON x.id = c.id GROUP BY c.id, c.label;
-SELECT 'tp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE NOT extra;
-SELECT 'fn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE NOT extra AND label = 'P' AND cls = '{}';
-SELECT 'fp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE NOT extra AND label = 'N' AND cls <> '{}';
-SELECT 'xtp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE extra;
-SELECT 'xfn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE extra AND label = 'P' AND cls = '{}';
-SELECT 'xfp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE extra AND label = 'N' AND cls <> '{}';
+SELECT 'tp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE grp = 'qa';
+SELECT 'fn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'qa' AND label = 'P' AND cls = '{}';
+SELECT 'fp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'qa' AND label = 'N' AND cls <> '{}';
+SELECT 'xtp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE grp = 'x';
+SELECT 'xfn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'x' AND label = 'P' AND cls = '{}';
+SELECT 'xfp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'x' AND label = 'N' AND cls <> '{}';
+SELECT 'ytp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE grp = 'y';
+SELECT 'yfn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'y' AND label = 'P' AND cls = '{}';
+SELECT 'yfp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'y' AND label = 'N' AND cls <> '{}';
+SELECT 'yrecall=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE label = 'P'), 1) FROM m WHERE grp = 'y';
+SELECT 'yprecision=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE cls <> '{}'), 1) FROM m WHERE grp = 'y';
+SELECT 'ztp=' || count(*) FILTER (WHERE label = 'P' AND cls <> '{}') FROM m WHERE grp = 'z';
+SELECT 'zfn=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'z' AND label = 'P' AND cls = '{}';
+SELECT 'zfp=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE grp = 'z' AND label = 'N' AND cls <> '{}';
+SELECT 'zrecall=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE label = 'P'), 1) FROM m WHERE grp = 'z';
+SELECT 'zprecision=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE cls <> '{}'), 1) FROM m WHERE grp = 'z';
 SELECT 'um=' || coalesce(string_agg(id, ' ' ORDER BY id), '') FROM m WHERE label = 'U' AND cls <> '{}';
 SELECT 'any=' || count(*) FROM m WHERE cls <> '{}';
-SELECT 'recall=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE label = 'P'), 1) FROM m WHERE NOT extra;
-SELECT 'precision=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE cls <> '{}'), 1) FROM m WHERE NOT extra;
+SELECT 'recall=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE label = 'P'), 1) FROM m WHERE grp = 'qa';
+SELECT 'precision=' || round(100.0 * count(*) FILTER (WHERE label = 'P' AND cls <> '{}') / count(*) FILTER (WHERE cls <> '{}'), 1) FROM m WHERE grp = 'qa';
 SELECT 'class ' || k.cls || ' matched=' || count(*) FILTER (WHERE k.cls = ANY (m.cls)) || ' tp=' || count(*) FILTER (WHERE k.cls = ANY (m.cls) AND m.label = 'P')
        || ' fp=' || count(*) FILTER (WHERE k.cls = ANY (m.cls) AND m.label IN ('N', 'U'))
        || ' precision=' || CASE WHEN count(*) FILTER (WHERE k.cls = ANY (m.cls)) = 0 THEN 'n/a' ELSE round(100.0 * count(*) FILTER (WHERE k.cls = ANY (m.cls) AND m.label = 'P') / count(*) FILTER (WHERE k.cls = ANY (m.cls)))::text || '%' END
@@ -135,6 +161,17 @@ got_tp=$(get tp); got_fn=$(get fn); got_fp=$(get fp); got_xtp=$(get xtp); got_xf
 [ "$got_xtp" = "$EXPECTED_X_TP" ] || fail "extra corpus true positives: $got_xtp, expected $EXPECTED_X_TP"
 [ "$got_xfn" = "$EXPECTED_X_FN" ] || fail "extra corpus false negatives changed: '$got_xfn' (pinned '$EXPECTED_X_FN')"
 [ "$got_xfp" = "$EXPECTED_X_FP" ] || fail "extra corpus false positives changed: '$got_xfp' (pinned '$EXPECTED_X_FP')"
+got_ytp=$(get ytp); got_yfn=$(get yfn); got_yfp=$(get yfp); got_ztp=$(get ztp); got_zfn=$(get zfn); got_zfp=$(get zfp)
+[ "$got_ytp" = "$EXPECTED_Y_TP" ] || fail "corpus2 true positives: $got_ytp, expected $EXPECTED_Y_TP (before the TL-notes batch: 13 of 39)"
+[ "$got_yfn" = "$EXPECTED_Y_FN" ] || fail "corpus2 false negatives changed: '$got_yfn' (pinned '$EXPECTED_Y_FN')"
+[ "$got_yfp" = "$EXPECTED_Y_FP" ] || fail "corpus2 false positives changed: '$got_yfp' (pinned '$EXPECTED_Y_FP')"
+[ "$got_ztp" = "$EXPECTED_Z_TP" ] || fail "corpus3 true positives: $got_ztp, expected $EXPECTED_Z_TP"
+[ "$got_zfn" = "$EXPECTED_Z_FN" ] || fail "corpus3 false negatives changed: '$got_zfn' (pinned '$EXPECTED_Z_FN')"
+[ "$got_zfp" = "$EXPECTED_Z_FP" ] || fail "corpus3 false positives changed: '$got_zfp' (pinned '$EXPECTED_Z_FP')"
+yrecall=$(get yrecall); yprecision=$(get yprecision); zrecall=$(get zrecall); zprecision=$(get zprecision)
+awk -v r="$yrecall" -v p="$yprecision" -v mr="$MIN_Y_RECALL" -v mp="$MIN_PRECISION" 'BEGIN { exit !(r >= mr && p >= mp) }' || fail "corpus2 recall $yrecall% / precision $yprecision% are below the floors ($MIN_Y_RECALL% / $MIN_PRECISION%)"
+awk -v r="$zrecall" -v p="$zprecision" -v mr="$MIN_Z_RECALL" -v mp="$MIN_Z_PRECISION" 'BEGIN { exit !(r >= mr && p >= mp) }' || fail "corpus3 recall $zrecall% / precision $zprecision% are below the floors ($MIN_Z_RECALL% / $MIN_Z_PRECISION%)"
+echo "ok: corpus2 (in sample after the improvement; before it: recall 33.3%, precision 76.5%): tp $got_ytp of 39, recall $yrecall%, precision $yprecision%, fn '$got_yfn'; corpus3 (OUT OF SAMPLE): tp $got_ztp of 20, recall $zrecall%, precision $zprecision%, fn '$got_zfn'"
 [ "$got_um" = "$EXPECTED_U_MATCHED" ] || fail "an undetectable-by-design row is now matched: '$got_um' (pinned '$EXPECTED_U_MATCHED')"
 recall=$(get recall); precision=$(get precision)
 awk -v r="$recall" -v p="$precision" -v mr="$MIN_RECALL" -v mp="$MIN_PRECISION" 'BEGIN { exit !(r >= mr && p >= mp) }' || fail "recall $recall% / precision $precision% on the QA corpus are below the floors ($MIN_RECALL% / $MIN_PRECISION%)"
@@ -145,7 +182,7 @@ docker run --rm -i --network "$net" -e "PGOPTIONS=-c default_transaction_read_on
 psql_run -A -t -F '|' -f - <"$redact_sql" >"$tmp/dry.out"
 [ "$(grep -c '^ANY|ALL|' "$tmp/det.out")" = 1 ] || fail "no ANY|ALL row in the detection output"
 det_any=$(sed -n 's/^ANY|ALL|\([0-9]*\)|.*/\1/p' "$tmp/det.out")
-dry_any=$(sed -n 's/^rows_that_would_change| *//p' "$tmp/dry.out")
+dry_any=$(sed -n 's/^EXPECTED_ROWS=//p' "$tmp/dry.out")
 [ "$det_any" = "$got_any" ] && [ "$dry_any" = "$got_any" ] || fail "counts differ: per-row $got_any, detection $det_any, dry run $dry_any"
 for cls in $(sed -n 's/^class \([a-z_]*\) matched=.*/\1/p' "$tmp/an.out"); do
   want=$(sed -n "s/^class $cls matched=\([0-9]*\) .*/\1/p" "$tmp/an.out")
