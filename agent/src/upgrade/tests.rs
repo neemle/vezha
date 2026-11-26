@@ -364,6 +364,7 @@ async fn the_policy_refusals_come_before_any_download() {
     assert!(e.to_string().contains("no embedded update key set"), "{e}");
 }
 
+mod ag6;
 mod bundle;
 mod fix61;
 #[cfg(unix)]

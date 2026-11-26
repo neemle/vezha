@@ -686,7 +686,7 @@ where
                                     Ok(_) => CommandResult {
                                         command_id: cmd_id,
                                         success: true,
-                                        output: format!("Upgrading to {}", ver),
+                                        output: crate::upgrade::upgrade_started_output(&ver),
                                         ..Default::default()
                                     },
                                     Err(e) => {

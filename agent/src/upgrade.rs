@@ -403,6 +403,16 @@ fn sweep_stale_download(install: &Path) -> bool {
     fs::remove_file(upgrade_temp_path(install)).is_ok()
 }
 
+/// The text of the success `CommandResult` of an upgrade command. The version is the command's own
+/// parameter (on the keyless path nothing has checked it), so it is escaped and capped like every
+/// other echo of it (VEZHA-61 TL review N3, the residual sink in `grpc/stream.rs`).
+pub(crate) fn upgrade_started_output(version: &str) -> String {
+    format!(
+        "Upgrading to {}",
+        signing::echo(version, signing::MAX_ECHO_CHARS)
+    )
+}
+
 /// At start-up (`run`, `service`): sweep what an interrupted upgrade left next to the install.
 /// The file is only ever written by an upgrade of this agent, whose process is gone when a new one
 /// starts; if a second agent process happens to be mid-download, its upgrade fails (its rename finds
@@ -719,6 +729,8 @@ async fn download_stream(
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("?");
+        // The Location comes from the server's reply: escaped and capped like the other echoes.
+        let to = signing::echo(to, 256);
         return Err(format!(
             "download refused: redirect ({status}) to {to} not followed (another host, \
              https to http, or too many redirects)"
