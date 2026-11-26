@@ -19,7 +19,10 @@ fn held(built: &Built, who: Who) -> (usize, u32) {
 /// Waits (bounded) until no permit is held any more: the client left, the server saw it.
 async fn nothing_held(built: &Built, what: &str) {
     let until = Instant::now() + Duration::from_secs(30);
-    while built.app.state.abuse.stream_counts().users_holding() != 0 {
+    while built.app.state.abuse.stream_counts().users_holding()
+        + built.app.state.abuse.dashboard_counts().users_holding()
+        != 0
+    {
         assert!(
             Instant::now() < until,
             "{what}: the permit was not released within 30 s of the client leaving"
@@ -71,7 +74,19 @@ async fn every_open_stream_holds_one_permit_of_its_own_user_and_releases_it_when
     else {
         panic!("the dashboard handshake was refused");
     };
-    assert_eq!(held(&built, Who::Admin), (1, 1), "dashboard");
+    // (VEZHA-22 fix batch 2: the dashboard has its OWN counter; the five other streams none)
+    let admin = uuid::Uuid::parse_str(&token_spec(Who::Admin, built.fixture.as_ref()).sub).unwrap();
+    let dashboards = built.app.state.abuse.dashboard_counts();
+    assert_eq!(
+        (dashboards.users_holding(), dashboards.held_by(admin)),
+        (1, 1),
+        "dashboard"
+    );
+    assert_eq!(
+        held(&built, Who::Admin),
+        (0, 0),
+        "the dashboard takes no slot of the other streams"
+    );
     drop(dashboard);
     nothing_held(&built, "dashboard").await;
 

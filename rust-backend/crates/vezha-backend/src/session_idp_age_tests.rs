@@ -646,6 +646,40 @@ async fn the_lookup_maps_each_answer_and_caches_only_a_real_one() {
     assert_eq!(standing.account(&oidc, active).await, IdpAccount::Disabled);
 }
 
+/// Mutant M21 of the run-8 QA (an identity provider that cannot be reached ENDS the session) was
+/// not caught by the "unreachable" case of the session tests: there the ADMIN TOKEN request is
+/// what fails, which is another branch. Here the token is already held and the user lookup itself
+/// meets a dropped connection: no verdict (`Unknown`, the session is kept: fail OPEN, as
+/// documented), and the cached token is not asked for again.
+#[tokio::test]
+async fn an_identity_provider_that_drops_the_user_lookup_after_the_token_was_had_is_no_verdict() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let standing = IdpStanding::new();
+    let user = Uuid::new_v4();
+    stub.set_idp_user(user, IdpUser::Enabled);
+    assert_eq!(standing.account(&oidc, user).await, IdpAccount::Active);
+    // from now on every response closes its connection (a kept-alive one is used up at most once) ...
+    stub.set_admin_mode(AdminMode::Unreachable);
+    standing.forget(user);
+    let _ = standing.account(&oidc, user).await;
+    // ... and new connections are dropped without an answer
+    stub.drop_connections();
+    standing.forget(user);
+    assert_eq!(
+        standing.account(&oidc, user).await,
+        IdpAccount::Unknown,
+        "a lookup that got no answer must not be a verdict"
+    );
+    assert!(!IdpAccount::Unknown.withdraws());
+    let tokens = stub
+        .admin_calls()
+        .iter()
+        .filter(|call| call.method == "POST")
+        .count();
+    assert_eq!(tokens, 1, "the token was had once and kept");
+}
+
 #[tokio::test]
 async fn a_failed_admin_token_is_not_asked_for_again_for_every_user_of_the_tick() {
     let stub = OidcStub::start().await;
