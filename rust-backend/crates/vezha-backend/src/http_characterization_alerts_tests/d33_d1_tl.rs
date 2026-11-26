@@ -233,6 +233,18 @@ async fn twenty_forced_rounds_of_a_rule_create_against_its_clusters_delete_never
                     rule.text()
                 );
             }
+            // The cluster delete committed between the route's cluster check and its group check
+            // (the group went with the cluster): the one 400 "groupId must be a group of this
+            // cluster". A slow runner reaches this order; it is a lost race, not a deadlock.
+            StatusCode::BAD_REQUEST => {
+                gone += 1;
+                assert_eq!(
+                    code_of(&rule).as_deref(),
+                    Some("0x00050023"),
+                    "{}",
+                    rule.text()
+                );
+            }
             other => panic!("round {round}: {other}: {}", rule.text()),
         }
         assert_eq!(
@@ -623,6 +635,18 @@ async fn twenty_forced_rounds_of_a_group_delete_against_its_clusters_delete_neve
                 assert_eq!(
                     code_of(&group_answer).as_deref(),
                     Some("0x0005001D"),
+                    "{}",
+                    group_answer.text()
+                );
+            }
+            // The cluster delete committed first, so the caller is no longer a member of the
+            // (gone) cluster when the group delete checks access: the one 403 of an unauthorised
+            // caller. A slow runner reaches this order; it is a lost race, not a deadlock.
+            StatusCode::FORBIDDEN => {
+                group_gone += 1;
+                assert_eq!(
+                    code_of(&group_answer).as_deref(),
+                    Some("0x0005001E"),
                     "{}",
                     group_answer.text()
                 );
