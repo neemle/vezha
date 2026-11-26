@@ -475,18 +475,15 @@ async fn the_query_refusal_of_the_streaming_routes_is_answered_first_too() {
                     .client_ip(&next_client_ip()),
             )
             .await;
-        let expect_origin = !path.ends_with("-stream") && !path.ends_with("live-telemetry");
-        if expect_origin {
-            assert_eq!(
-                foreign.status,
-                StatusCode::FORBIDDEN,
-                "{uri}: {}",
-                foreign.text()
-            );
-            assert_eq!(foreign.json()["code"], "0x000B0004", "{uri}");
-        } else {
-            assert_eq!(foreign.status, StatusCode::UNAUTHORIZED, "{uri}");
-        }
+        // VEZHA-22 (QA-4): every streaming route answers a foreign Origin first now, the two SSE
+        // routes included (before it the two SSE routes answered 401 here: they had no Origin check)
+        assert_eq!(
+            foreign.status,
+            StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            foreign.text()
+        );
+        assert_eq!(foreign.json()["code"], "0x000B0004", "{uri}");
 
         let authenticated = app
             .fetch(TestRequest::new("GET", &uri).bearer_fresh(&token))
