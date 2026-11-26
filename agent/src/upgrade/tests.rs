@@ -365,6 +365,7 @@ async fn the_policy_refusals_come_before_any_download() {
 }
 
 mod bundle;
+mod fix61;
 #[cfg(unix)]
 mod keyed;
 mod qa;

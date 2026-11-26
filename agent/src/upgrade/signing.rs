@@ -58,13 +58,69 @@ const MAX_REVOKED_SHA256: usize = 256;
 const MAX_KID_LEN: usize = 32;
 const MAX_VERSION_LEN: usize = 64;
 const MAX_PLATFORM_LEN: usize = 16;
+/// Longest stretch of text from a bundle or a command that is quoted in a log line or a refusal.
+pub(crate) const MAX_ECHO_CHARS: usize = 64;
+/// Longest quoted parser message (it names a field and a position).
+pub(crate) const MAX_ECHO_PARSER_CHARS: usize = 160;
 /// The bundle format version the agent reads.
 pub(crate) const BUNDLE_FORMAT: u32 = 2;
 /// The domain-separation prefix of the signed message.
 pub(crate) const DOMAIN: &[u8] = b"vezha-agent-update/v2\0";
-/// Before this instant (2026-01-01T00:00:00Z) the system clock is taken as NOT SET (a dead RTC
-/// reads 1970): with it an expired bundle would look unexpired, so nothing is verified.
-pub(crate) const CLOCK_FLOOR_UNIX: u64 = 1_767_225_600;
+/// The lowest floor of the clock: 2026-01-01T00:00:00Z. Used when the build does not say when it
+/// was made (`VEZHA_BUILD_UNIX` unset or empty), and as the lower bound of every other floor.
+pub(crate) const CLOCK_FLOOR_CONSTANT_UNIX: u64 = 1_767_225_600;
+
+/// When the agent was built, unix seconds, set by the RELEASE (for instance from
+/// `SOURCE_DATE_EPOCH` or the commit time): never read from the clock by a build script, which
+/// would make the build irreproducible. Unset or empty: the constant floor alone.
+const EMBEDDED_BUILD_UNIX: &str = match option_env!("VEZHA_BUILD_UNIX") {
+    Some(s) => s,
+    None => "",
+};
+
+/// Reads the build time written by the release: `Ok(None)` for an empty text, `Ok(Some(secs))` for
+/// decimal digits that fit a `u64`, `Err(())` for anything else. `const`, so that a build with a
+/// garbled `VEZHA_BUILD_UNIX` does not compile instead of silently losing its floor.
+pub(crate) const fn parse_build_unix(text: &str) -> Result<Option<u64>, ()> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let mut value: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return Err(());
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => match v.checked_add((b - b'0') as u64) {
+                Some(v) => v,
+                None => return Err(()),
+            },
+            None => return Err(()),
+        };
+        i += 1;
+    }
+    Ok(Some(value))
+}
+
+/// The instant before which the system clock is taken as NOT SET (a dead RTC reads 1970; with it
+/// an expired bundle would look unexpired, so nothing is verified): the larger of the constant and
+/// the build time. A binary cannot be older than itself, so the floor rises with every release
+/// without a code change, and no signer cooperation is needed.
+pub(crate) const fn clock_floor(build_unix: Option<u64>) -> u64 {
+    match build_unix {
+        Some(t) if t > CLOCK_FLOOR_CONSTANT_UNIX => t,
+        _ => CLOCK_FLOOR_CONSTANT_UNIX,
+    }
+}
+
+/// The floor of this build (see [`clock_floor`]).
+pub(crate) const CLOCK_FLOOR_UNIX: u64 = match parse_build_unix(EMBEDDED_BUILD_UNIX) {
+    Ok(build) => clock_floor(build),
+    Err(()) => panic!("VEZHA_BUILD_UNIX must be empty or unix seconds (decimal digits)"),
+};
 
 /// The key set configured at build time (see the module documentation).
 pub(crate) const EMBEDDED_KEYS: &str = match option_env!("VEZHA_UPDATE_KEYS") {
@@ -86,6 +142,22 @@ pub(crate) struct KeySet {
     keys: Vec<(String, VerifyingKey)>,
     revoked_kids: Vec<String>,
     revoked_sha256: Vec<[u8; 32]>,
+}
+
+/// Text that came from a bundle or from a command, made safe to put in a log line or in the
+/// `CommandResult` of a refusal: at most `max` characters (then `...`), every character that is
+/// not printable ASCII (a control character, an escape sequence, a newline, a bidi override, any
+/// non-ASCII text) written as an escape (`\n`, `\u{1b}`). Log forging needs a raw newline or ESC.
+pub(crate) fn echo(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i == max {
+            out.push_str("...");
+            break;
+        }
+        out.extend(c.escape_default());
+    }
+    out
 }
 
 fn kid_ok(kid: &str) -> bool {
@@ -255,6 +327,12 @@ pub(crate) fn require_https(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// First pass over a bundle: only the format number, whatever else the object holds.
+#[derive(Deserialize)]
+struct FormatProbe {
+    v: Option<serde_json::Value>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireBundle {
@@ -302,8 +380,24 @@ pub(crate) fn parse_bundle(text: &str) -> Result<Bundle, String> {
                 .to_string(),
         );
     }
-    let wire: WireBundle = serde_json::from_str(text)
-        .map_err(|e| format!("the signature bundle is malformed: {e}"))?;
+    // The format number first, with a parser that tolerates every other field: a bundle of a
+    // format this agent does not read is refused as such, not for the field it added. Anything the
+    // probe cannot read (not an object, a repeated or missing `v`) is left to the strict parse
+    // below, which says why.
+    if let Ok(FormatProbe { v: Some(v) }) = serde_json::from_str::<FormatProbe>(text) {
+        if v.as_u64() != Some(u64::from(BUNDLE_FORMAT)) {
+            return Err(format!(
+                "bundle format {} is not supported by this agent (it reads {BUNDLE_FORMAT})",
+                echo(&v.to_string(), MAX_ECHO_CHARS)
+            ));
+        }
+    }
+    let wire: WireBundle = serde_json::from_str(text).map_err(|e| {
+        format!(
+            "the signature bundle is malformed: {}",
+            echo(&e.to_string(), MAX_ECHO_PARSER_CHARS)
+        )
+    })?;
     if wire.v != BUNDLE_FORMAT {
         return Err(format!(
             "the signature bundle has format {}, this agent reads {BUNDLE_FORMAT}",
@@ -406,6 +500,12 @@ pub(crate) fn verify_offer(
     running: &RunningBuild,
     now_unix: u64,
 ) -> Result<Verified, String> {
+    // The length comes first: `trim` of a long blank text is a scan of all of it.
+    if bundle_text.len() > MAX_BUNDLE_BYTES {
+        return Err(format!(
+            "the signature bundle is longer than {MAX_BUNDLE_BYTES} bytes"
+        ));
+    }
     if bundle_text.trim().is_empty() {
         return Err(
             "signed updates required but cloud sent no signature; refusing to upgrade".into(),
@@ -442,7 +542,8 @@ pub(crate) fn verify_offer(
     if bundle.version != offer.target_version {
         return Err(format!(
             "the signature is for version {}, the update offered is {}",
-            bundle.version, offer.target_version
+            bundle.version,
+            echo(offer.target_version, MAX_ECHO_CHARS)
         ));
     }
     if !is_strictly_newer(&bundle.version, &running.version)? {

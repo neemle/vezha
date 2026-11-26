@@ -4,7 +4,7 @@
 //! on the Windows job.
 use super::bundle::{b64, hex, keyset, running, sk, Spec, NOW};
 use super::signing::{
-    canonical_message, parse_bundle, require_https, verify_offer, KeySet, Offer, Verified,
+    canonical_message, echo, parse_bundle, require_https, verify_offer, KeySet, Offer, Verified,
     CLOCK_FLOOR_UNIX, MAX_BUNDLE_BYTES,
 };
 use super::*;
@@ -358,9 +358,10 @@ fn a_huge_input_is_refused_in_constant_time_and_memory() {
     assert!(took < Duration::from_secs(2), "took {took:?}");
     let blanks = " ".repeat(64 * 1024 * 1024);
     let t = std::time::Instant::now();
-    assert!(check(&keys, &blanks, &spec, NOW).is_err());
+    let e = check(&keys, &blanks, &spec, NOW).unwrap_err();
     let took = t.elapsed();
     eprintln!("QA61 64 MiB blank bundle refused in {took:?}");
+    assert!(e.contains("longer than"), "{e}");
     assert!(took < Duration::from_secs(20), "took {took:?}");
 }
 
@@ -870,12 +871,90 @@ fn qa_fuzz_20000_structure_aware_mutations_never_panic_and_never_verify_as_anoth
     assert_eq!(oks + errs, rounds);
 }
 
+/// Printable ASCII only: what may be put in a log line or a CommandResult.
+fn is_log_safe(s: &str) -> bool {
+    s.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+}
+
 #[test]
-fn qa_finding_pin_a_parse_error_echoes_bundle_text_with_control_characters_into_the_refusal() {
-    // PIN of current behaviour (TESTING.md, VEZHA-61 slice A QA, finding N3): the serde error of an
-    // unknown field quotes the field NAME as decoded, so an escape sequence or a newline in a
-    // hostile bundle reaches the agent's log (`Upgrade refused or failed: {e}`) and the
-    // CommandResult sent back. The source is the authenticated backend only (low severity).
-    let e = parse_bundle("{\"a\\u001b[31m\\nFORGED LOG LINE\":1}").unwrap_err();
-    assert!(e.contains('\u{1b}') && e.contains('\n'), "{e:?}");
+fn echo_escapes_and_caps_text_from_outside() {
+    // FLIPPED from `qa_finding_pin_a_parse_error_echoes_bundle_text_with_control_characters_...`
+    // (QA finding N3, fixed by the TL review)
+    assert_eq!(echo("plain 0.9.0-rc.1", 64), "plain 0.9.0-rc.1");
+    assert_eq!(
+        echo("a\nb\u{1b}[31m\r\0\u{202e}\u{e9}\u{7f}", 64),
+        "a\\nb\\u{1b}[31m\\r\\u{0}\\u{202e}\\u{e9}\\u{7f}"
+    );
+    assert_eq!(echo(&"x".repeat(100), 64), format!("{}...", "x".repeat(64)));
+    assert_eq!(echo(&"x".repeat(64), 64), "x".repeat(64));
+    assert_eq!(echo("", 64), "");
+    // multi-byte characters count as characters, not bytes, and are cut on a boundary
+    assert_eq!(
+        echo(&"\u{e9}".repeat(70), 64).matches("\\u{e9}").count(),
+        64
+    );
+}
+
+#[test]
+fn a_hostile_bundle_or_offer_is_never_echoed_raw_into_a_refusal() {
+    // FLIPPED pin (QA finding N3): every refusal of a hostile bundle or offer is printable ASCII
+    // and of bounded length, so it can neither forge a log line nor flood one.
+    let long_name = format!("{{\"{}\":1}}", "A".repeat(3000));
+    let hostile = [
+        "{\"a\\u001b[31m\\nFORGED LOG LINE\":1}".to_string(),
+        "{\"v\":\"\\u001b[2J\\r\\nforged\"}".to_string(),
+        "{\"v\":2,\"kid\":\"k\\n1\",\"scope\":{\"version\":\"1\",\"os\":\"linux\",\"arch\":\"x\",\"sha256\":\"\"},\"expiry\":1,\"signature\":\"\"}".to_string(),
+        "{\"v\":2,\"kid\":\"k1\",\"kid\":\"\\u001b\"}".to_string(),
+        "{\"v\":2,\"kid\":\"k1\",\"scope\":{\"\\u202e\\u0007\":1}}".to_string(),
+        long_name,
+    ];
+    for text in &hostile {
+        let e = parse_bundle(text).unwrap_err();
+        assert!(is_log_safe(&e), "{e:?}");
+        assert!(e.len() < 400, "{} bytes: {e:?}", e.len());
+    }
+    // the OFFER side: a target_version that is not the signed one is quoted, escaped and capped
+    let key = sk(1);
+    let keys = keyset(&[("k1", &key)]);
+    let spec = Spec::good();
+    let bundle = spec.bundle(&key);
+    for offered in [
+        "9.9.9\n\u{1b}[31mFORGED".to_string(),
+        "\u{202e}0.9.0".to_string(),
+        "v".repeat(5000),
+    ] {
+        let e = verify_offer(
+            &keys,
+            &bundle,
+            &Offer {
+                target_version: &offered,
+                expected_sha256: &spec.sha_hex(),
+                command_scope: &UpdateScope::default(),
+            },
+            &running(),
+            NOW,
+        )
+        .unwrap_err();
+        assert!(is_log_safe(&e), "{e:?}");
+        assert!(e.len() < 400, "{} bytes: {e:?}", e.len());
+    }
+}
+
+#[test]
+fn a_long_blank_bundle_is_refused_by_its_length_not_by_scanning_it() {
+    // FLIPPED (QA finding N4): the length limit is the FIRST operation of `verify_offer`; before the
+    // fix 64 MiB of blanks was "no signature" after a 3 to 4 s `trim` scan in a debug build.
+    let key = sk(1);
+    let keys = keyset(&[("k1", &key)]);
+    let spec = Spec::good();
+    for len in [MAX_BUNDLE_BYTES + 1, 64 * 1024 * 1024] {
+        let blanks = " ".repeat(len);
+        let e = check(&keys, &blanks, &spec, NOW).unwrap_err();
+        assert!(e.contains("longer than"), "{len}: {e}");
+    }
+    // at the limit, blanks are still "no signature" (the empty-bundle refusal is unchanged)
+    let at_limit = " ".repeat(MAX_BUNDLE_BYTES);
+    assert!(check(&keys, &at_limit, &spec, NOW)
+        .unwrap_err()
+        .contains("no signature"));
 }

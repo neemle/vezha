@@ -287,9 +287,9 @@ pub(crate) async fn perform_upgrade_with_policy(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
         "Upgrade requested: {} (sha={}, url={}, signed={}, size={:?})",
-        target_version,
-        expected_sha256,
-        url,
+        signing::echo(target_version, signing::MAX_ECHO_CHARS),
+        signing::echo(expected_sha256, signing::MAX_ECHO_CHARS),
+        signing::echo(url, 256),
         !signature_b64.is_empty(),
         expected_size,
     );
@@ -331,8 +331,10 @@ pub(crate) async fn perform_upgrade_with_policy(
         Some(verified)
     } else {
         tracing::warn!(
-            "accepting an UNSIGNED agent update to {target_version} (sha256 {expected_sha256}): \
-             this build embeds no update key set, so the update is judged by its checksum alone"
+            "accepting an UNSIGNED agent update to {} (sha256 {}): \
+             this build embeds no update key set, so the update is judged by its checksum alone",
+            signing::echo(target_version, signing::MAX_ECHO_CHARS),
+            signing::echo(expected_sha256, signing::MAX_ECHO_CHARS)
         );
         None
     };
@@ -813,7 +815,8 @@ async fn download_verified(
         let _ = fs::remove_file(dest);
         return Err(format!(
             "checksum mismatch: expected {}, got {}",
-            expected_sha256, actual_sha
+            signing::echo(expected_sha256, signing::MAX_ECHO_CHARS),
+            actual_sha
         )
         .into());
     }

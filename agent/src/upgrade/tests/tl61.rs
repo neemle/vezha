@@ -97,11 +97,14 @@ fn a_bundle_format_this_agent_does_not_read_is_refused_never_guessed() {
         let text = honest.replace("\"v\":2", &format!("\"v\":{v}"));
         assert_ne!(text, honest);
         let e = parse_bundle(&text).unwrap_err();
-        assert!(e.contains("this agent reads 2"), "v={v}: {e}");
+        assert!(
+            e.contains(&format!("bundle format {v} is not supported")),
+            "v={v}: {e}"
+        );
         assert!(verify_with(&keys, &text, &spec, &UpdateScope::default(), NOW).is_err());
     }
-    // a future format with a field this agent does not know: refused too (the message says
-    // "unknown field", not "format 3": see the TL review finding on the diagnostics)
+    // a future format with a field this agent does not know: refused too (the message says the
+    // FORMAT, not the field: see `fix61`, TL review finding 5)
     let future = honest.replace("\"v\":2", "\"v\":3,\"channel\":\"stable\"");
     let e = parse_bundle(&future).unwrap_err();
     eprintln!("TL61 a v3 bundle with a new field on a v2 agent: {e}");
