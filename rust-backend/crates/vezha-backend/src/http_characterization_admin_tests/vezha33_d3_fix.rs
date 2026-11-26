@@ -154,7 +154,10 @@ async fn under_a_stalled_metrics_database<'a>(
 }
 
 fn p50(times: &[Duration]) -> Duration {
-    times.get(times.len() / 2).copied().unwrap_or(Duration::ZERO)
+    times
+        .get(times.len() / 2)
+        .copied()
+        .unwrap_or(Duration::ZERO)
 }
 
 /// The five handlers that hold a business connection and a metrics one: the dashboard snapshot of
@@ -200,7 +203,8 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
         };
         let baseline: serde_json::Value = serde_json::from_str(&make().await).unwrap();
         let started = Instant::now();
-        let (answers, times, missed) = under_a_stalled_metrics_database(&built, CALLERS, make).await;
+        let (answers, times, missed) =
+            under_a_stalled_metrics_database(&built, CALLERS, make).await;
         eprintln!(
             "D3FIX F4 dashboard: {CALLERS} ticks, ordinary requests answered {} of {ORDINARY_REQUESTS} \
              (p50 {:?}, max {:?}), whole run {:?}",
@@ -233,12 +237,7 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
             let (built, path) = (&built, path.clone());
             async move {
                 let answer = call(built, Some(Who::Admin), "GET", &path, None).await;
-                assert_eq!(
-                    answer.status,
-                    StatusCode::OK,
-                    "{label}: {}",
-                    answer.text()
-                );
+                assert_eq!(answer.status, StatusCode::OK, "{label}: {}", answer.text());
                 answer.text()
             }
             .boxed_local()
