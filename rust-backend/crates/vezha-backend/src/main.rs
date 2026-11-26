@@ -646,7 +646,6 @@ struct Store {
     otps: HashMap<(String, Uuid), OtpRecord>,
     alert_rules: HashMap<Uuid, AlertRule>,
     incidents: HashMap<Uuid, Incident>,
-    notification_channels: HashMap<Uuid, NotificationChannel>,
     geo_blocks: HashMap<Uuid, GeoBlock>,
     global_geo_blocks: HashMap<Uuid, GlobalGeoBlock>,
 }
@@ -776,11 +775,14 @@ struct RefreshSession {
 #[derive(Clone)]
 struct OtpRecord {
     // Nothing reads the code from memory since VEZHA-102: `verify-otp` takes its attempt and reads
-    // the code in one statement on the `otps` row (see `take_email_verify_attempt`); memory keeps
-    // the expiry for the resend guard of `send-otp`. The field is still filled, so the hydrated
-    // and the stored records keep their shape.
+    // the code in one statement on the `otps` row (see `take_email_verify_attempt`), and since
+    // VEZHA-33 D1 the resend guard of `send-otp` reads the expiry from the row too. The record
+    // stays for the join and reconnect codes the Store still holds (slice D2).
     #[allow(dead_code)]
     otp: String,
+    // Read by nothing since VEZHA-33 D1 (the resend guard was its only reader); it goes with the
+    // Store (F2).
+    #[allow(dead_code)]
     expires_at: Timestamp,
 }
 
@@ -8313,36 +8315,6 @@ async fn check_alert_rule_references_db(
     Ok(())
 }
 
-/// VEZHA-108, in-memory store (the same rules as [`check_alert_rule_references_db`]): the store
-/// has no rule groups at all (the group routes need the database), so every group id is
-/// unknown; a target is a member when it owns the cluster, is listed in it or is a platform
-/// admin (the store has no access grants).
-fn check_alert_rule_references_in_memory(
-    store: &Store,
-    cluster_id: Uuid,
-    group_id: Option<Uuid>,
-    target_user_id: Option<Uuid>,
-) -> Result<(), ApiError> {
-    if group_id.is_some() {
-        return Err(alert_rule_group_refusal());
-    }
-    if let Some(target) = target_user_id {
-        let owner = store
-            .clusters
-            .get(&cluster_id)
-            .is_some_and(|cluster| cluster.owner_id == target);
-        let listed = store
-            .cluster_members
-            .get(&cluster_id)
-            .is_some_and(|members| members.contains_key(&target));
-        let platform_admin = store.users.get(&target).is_some_and(|user| user.is_admin);
-        if !(owner || listed || platform_admin) {
-            return Err(alert_rule_target_refusal());
-        }
-    }
-    Ok(())
-}
-
 /// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
 /// update route alike. A filter that does not parse used to be stored and then matched every
 /// label set. The message is a fixed reason and never echoes the filter. On create it runs
@@ -8529,127 +8501,46 @@ async fn create_alert_rule(
     validate_alert_rule_input(&AlertRuleInput::for_create(&payload))?;
     validate_alert_rule_threshold_order(AlertThresholds::of_create(&payload), None)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster for alert rule", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x00050001, "cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster for alert rule", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x00050001, "cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-        // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
-        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
-        if !caller_may_create_cluster_objects(caller_rank) {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster.id),
-                CLUSTER_OBJECT_CREATE_MIN_ROLE,
-                role_label(caller_rank),
-                0x00050002,
-                "cluster access denied",
-            ));
-        }
-
-        ensure_legacy_user_row(client, auth.user_id).await?;
-        let target_user_id = payload
-            .target_user_id
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
-        check_alert_rule_references_db(client, cluster_id, group_id, target_user_id).await?;
-        let rule = AlertRule {
-            id: Uuid::new_v4(),
-            user_id: auth.user_id,
-            cluster_id,
-            metric_key: payload.metric_key,
-            dimension_filter_json: payload.dimension_filter_json,
-            comparator: payload.comparator,
-            warn_enabled: payload.warn_enabled,
-            warn_threshold: payload.warn_threshold.unwrap_or(0),
-            crit_enabled: payload.crit_enabled,
-            crit_threshold: payload.crit_threshold.unwrap_or(0),
-            cooldown_seconds: payload.cooldown_seconds.unwrap_or(300),
-            channels_json: payload.channels_json,
-            target_user_id,
-            group_id,
-            created_at: datetime::now(),
-        };
-        let warn_threshold_text = rule.warn_threshold.to_string();
-        let crit_threshold_text = rule.crit_threshold.to_string();
-
-        let client_ip = extract_client_ip(&headers);
-        client
-            .execute(
-                CREATE_ALERT_RULE_SQL,
-                &[
-                    &rule.id,
-                    &rule.user_id,
-                    &rule.cluster_id,
-                    &rule.metric_key,
-                    &rule.dimension_filter_json,
-                    &rule.comparator,
-                    &rule.warn_enabled,
-                    &warn_threshold_text,
-                    &rule.crit_enabled,
-                    &crit_threshold_text,
-                    &rule.cooldown_seconds,
-                    &rule.channels_json,
-                    &rule.target_user_id,
-                    &rule.group_id,
-                    &rule.created_at,
-                    &client_ip,
-                ],
-            )
-            .await
-            .map_err(|err| db_error("failed to create alert rule", err))?;
-        // the evaluator of this node sees the new rule at once (VEZHA-114)
-        // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
-        drop(_pool_guard);
-        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule.cluster_id).await;
-
-        let mut store = state.store.write().await;
-        store.alert_rules.insert(rule.id, rule.clone());
-        drop(store);
-
-        let response = alert_rule_to_response(&rule);
-        return Ok((StatusCode::CREATED, Json(response)));
-    }
-
-    let mut store = state.store.write().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00050003, "cluster not found"))?;
-
-    // VEZHA-105: the in-memory twin of the gate above
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster.id, &auth);
+    // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
+    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
     if !caller_may_create_cluster_objects(caller_rank) {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster.id),
             CLUSTER_OBJECT_CREATE_MIN_ROLE,
             role_label(caller_rank),
-            0x00050004,
+            0x00050002,
             "cluster access denied",
         ));
     }
 
+    ensure_legacy_user_row(client, auth.user_id).await?;
     let target_user_id = payload
         .target_user_id
         .as_deref()
         .map(parse_uuid)
         .transpose()?;
     let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
-    check_alert_rule_references_in_memory(&store, cluster_id, group_id, target_user_id)?;
+    check_alert_rule_references_db(client, cluster_id, group_id, target_user_id).await?;
     let rule = AlertRule {
         id: Uuid::new_v4(),
         user_id: auth.user_id,
@@ -8667,10 +8558,40 @@ async fn create_alert_rule(
         group_id,
         created_at: datetime::now(),
     };
+    let warn_threshold_text = rule.warn_threshold.to_string();
+    let crit_threshold_text = rule.crit_threshold.to_string();
+
+    let client_ip = extract_client_ip(&headers);
+    client
+        .execute(
+            CREATE_ALERT_RULE_SQL,
+            &[
+                &rule.id,
+                &rule.user_id,
+                &rule.cluster_id,
+                &rule.metric_key,
+                &rule.dimension_filter_json,
+                &rule.comparator,
+                &rule.warn_enabled,
+                &warn_threshold_text,
+                &rule.crit_enabled,
+                &crit_threshold_text,
+                &rule.cooldown_seconds,
+                &rule.channels_json,
+                &rule.target_user_id,
+                &rule.group_id,
+                &rule.created_at,
+                &client_ip,
+            ],
+        )
+        .await
+        .map_err(|err| db_error("failed to create alert rule", err))?;
+    // the evaluator of this node sees the new rule at once (VEZHA-114)
+    // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
+    drop(_pool_guard);
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule.cluster_id).await;
 
     let response = alert_rule_to_response(&rule);
-    store.alert_rules.insert(rule.id, rule);
-
     Ok((StatusCode::CREATED, Json(response)))
 }
 
@@ -8680,34 +8601,25 @@ async fn list_my_alert_rules(
 ) -> Result<Json<Vec<AlertRuleResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let rows = client
-            .query(
-                "SELECT * FROM alert_rules WHERE user_id = $1 ORDER BY created_at ASC",
-                &[&auth.user_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list alert rules", err))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let rows = client
+        .query(
+            "SELECT * FROM alert_rules WHERE user_id = $1 ORDER BY created_at ASC",
+            &[&auth.user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list alert rules", err))?;
 
-        let rules = rows
-            .iter()
-            .map(alert_rule_from_row)
-            .map(|rule| alert_rule_to_response(&rule))
-            .collect();
-        return Ok(Json(rules));
-    }
-
-    let store = state.store.read().await;
-
-    let mut rules = Vec::new();
-    for rule in store.alert_rules.values() {
-        if rule.user_id == auth.user_id {
-            rules.push(alert_rule_to_response(rule));
-        }
-    }
-
+    let rules = rows
+        .iter()
+        .map(alert_rule_from_row)
+        .map(|rule| alert_rule_to_response(&rule))
+        .collect();
     Ok(Json(rules))
 }
 
@@ -8720,241 +8632,157 @@ async fn update_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let existing = client
-            .query_opt("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
-            .await
-            .map_err(|err| db_error("failed to load alert rule", err))?;
-        let Some(existing) = existing else {
-            return Err(ApiError::not_found(0x00050005, "alert rule not found"));
-        };
-        let existing_rule = alert_rule_from_row(&existing);
-        // VEZHA-121: a rule of another cluster is an unknown id of this one
-        require_object_in_path_cluster(&cluster_id, existing_rule.cluster_id, || {
-            ApiError::not_found(0x00050005, "alert rule not found")
-        })?;
-
-        // VEZHA-125: the one ownership rule of rules, groups and favorites
-        require_may_modify_cluster_object_db(
-            client,
-            existing_rule.cluster_id,
-            existing_rule.user_id,
-            &auth,
-            || {
-                ApiError::forbidden(
-                    codes::ERR_ALERT_RULE_UPDATE_DENIED,
-                    "alert rule update denied",
-                )
-            },
-        )
-        .await?;
-        // After the access check, on the request merged with the stored flags; nothing is
-        // written before it passes (VEZHA-107).
-        validate_alert_rule_update(&payload, &existing_rule)?;
-        // The references of the request, against the cluster the STORED rule belongs to
-        // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
-        // already stores is not looked at: the edit form re-sends it, and a rule stored before
-        // the check (a foreign or dangling group) would otherwise never be editable again.
-        // A `null` clears and has nothing to check; a new non-empty value is checked as on create.
-        let (group_change, target_change) = parse_alert_rule_update_references(&payload)?;
-        let group_to_check = group_change
-            .flatten()
-            .filter(|group| existing_rule.group_id != Some(*group));
-        check_alert_rule_references_db(
-            client,
-            existing_rule.cluster_id,
-            group_to_check,
-            target_change.flatten(),
-        )
-        .await?;
-
-        let mut set_clauses = Vec::new();
-        let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
-            vec![Box::new(rule_id)];
-        let mut idx = 2u32;
-
-        if let Some(ref v) = payload.metric_key {
-            set_clauses.push(format!("metric_key = ${idx}"));
-            params.push(Box::new(v.clone()));
-            idx += 1;
-        }
-        if let Some(ref v) = payload.dimension_filter_json {
-            set_clauses.push(format!("dimension_filter_json = ${idx}"));
-            params.push(Box::new(v.clone()));
-            idx += 1;
-        }
-        if let Some(ref v) = payload.comparator {
-            set_clauses.push(format!("comparator = ${idx}"));
-            params.push(Box::new(v.clone()));
-            idx += 1;
-        }
-        if let Some(v) = payload.warn_enabled {
-            set_clauses.push(format!("warn_enabled = ${idx}"));
-            params.push(Box::new(v));
-            idx += 1;
-        }
-        if let Some(v) = payload.warn_threshold {
-            set_clauses.push(format!("warn_threshold = (${idx}::TEXT)::NUMERIC"));
-            params.push(Box::new(v.to_string()));
-            idx += 1;
-        }
-        if let Some(v) = payload.crit_enabled {
-            set_clauses.push(format!("crit_enabled = ${idx}"));
-            params.push(Box::new(v));
-            idx += 1;
-        }
-        if let Some(v) = payload.crit_threshold {
-            set_clauses.push(format!("crit_threshold = (${idx}::TEXT)::NUMERIC"));
-            params.push(Box::new(v.to_string()));
-            idx += 1;
-        }
-        if let Some(v) = payload.cooldown_seconds {
-            set_clauses.push(format!("cooldown_seconds = ${idx}"));
-            params.push(Box::new(v));
-            idx += 1;
-        }
-        // Absent keeps the column; an explicit null (or a blank channelsJson) writes NULL
-        // (VEZHA-119); a value is bound.
-        match channels_json_change(payload.channels_json.clone()) {
-            Some(Some(v)) => {
-                set_clauses.push(format!("channels_json = ${idx}"));
-                params.push(Box::new(v));
-                idx += 1;
-            }
-            Some(None) => set_clauses.push("channels_json = NULL".to_string()),
-            None => {}
-        }
-        match group_change {
-            Some(Some(gid)) => {
-                set_clauses.push(format!("group_id = ${idx}"));
-                params.push(Box::new(gid));
-                idx += 1;
-            }
-            Some(None) => set_clauses.push("group_id = NULL".to_string()),
-            None => {}
-        }
-        match target_change {
-            Some(Some(target)) => {
-                set_clauses.push(format!("target_user_id = ${idx}"));
-                params.push(Box::new(target));
-                idx += 1;
-            }
-            Some(None) => set_clauses.push("target_user_id = NULL".to_string()),
-            None => {}
-        }
-        if !set_clauses.is_empty() {
-            // VEZHA-106: the update and its audit row are one statement (`alert_rule_update_sql`)
-            params.push(Box::new(auth.user_id));
-            params.push(Box::new(extract_client_ip(&headers)));
-            let sql = alert_rule_update_sql(&set_clauses.join(", "), idx, idx + 1);
-            let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-                params.iter().map(|p| p.as_ref() as _).collect();
-            client
-                .execute(&sql, &param_refs)
-                .await
-                .map_err(|err| db_error("failed to update alert rule", err))?;
-            // an edit, a disable or an enable is seen by the evaluator of this node at once
-            // (VEZHA-114); the cluster is the one the STORED rule belongs to
-            alert_eval::announce_rules_changed(
-                state.nats_client.as_ref(),
-                existing_rule.cluster_id,
-            )
-            .await;
-        }
-
-        let updated_row = client
-            .query_one("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
-            .await
-            .map_err(|err| db_error("failed to load updated alert rule", err))?;
-        let updated_rule = alert_rule_from_row(&updated_row);
-
-        let mut store = state.store.write().await;
-        store
-            .alert_rules
-            .insert(updated_rule.id, updated_rule.clone());
-        drop(store);
-
-        return Ok(Json(alert_rule_to_response(&updated_rule)));
-    }
-
-    let mut store = state.store.write().await;
-    // Read first: the references are checked against the clusters of the store, which a
-    // mutable borrow of the rule would block (VEZHA-108).
-    let store = &mut *store;
-    let rule = store
-        .alert_rules
-        .get(&rule_id)
-        .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
-    // VEZHA-121: as on the database path
-    require_object_in_path_cluster(&cluster_id, rule.cluster_id, || {
-        ApiError::not_found(0x00050007, "alert rule not found")
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let existing = client
+        .query_opt("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
+        .await
+        .map_err(|err| db_error("failed to load alert rule", err))?;
+    let Some(existing) = existing else {
+        return Err(ApiError::not_found(0x00050005, "alert rule not found"));
+    };
+    let existing_rule = alert_rule_from_row(&existing);
+    // VEZHA-121: a rule of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&cluster_id, existing_rule.cluster_id, || {
+        ApiError::not_found(0x00050005, "alert rule not found")
     })?;
 
-    // VEZHA-125: the in-memory twin of the ownership rule above
-    if !caller_may_modify_cluster_object(
-        get_caller_cluster_role_mem(store, rule.cluster_id, &auth),
-        rule.user_id == auth.user_id,
-    ) {
-        return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
-    }
-    // Same checks as the database path, before the first field is applied (VEZHA-107).
-    validate_alert_rule_update(&payload, rule)?;
-    // A group id that is no uuid is refused here too, not after the fields above it were
-    // applied (the database path parses it before it writes).
+    // VEZHA-125: the one ownership rule of rules, groups and favorites
+    require_may_modify_cluster_object_db(
+        client,
+        existing_rule.cluster_id,
+        existing_rule.user_id,
+        &auth,
+        || {
+            ApiError::forbidden(
+                codes::ERR_ALERT_RULE_UPDATE_DENIED,
+                "alert rule update denied",
+            )
+        },
+    )
+    .await?;
+    // After the access check, on the request merged with the stored flags; nothing is
+    // written before it passes (VEZHA-107).
+    validate_alert_rule_update(&payload, &existing_rule)?;
+    // The references of the request, against the cluster the STORED rule belongs to
+    // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
+    // already stores is not looked at: the edit form re-sends it, and a rule stored before
+    // the check (a foreign or dangling group) would otherwise never be editable again.
+    // A `null` clears and has nothing to check; a new non-empty value is checked as on create.
     let (group_change, target_change) = parse_alert_rule_update_references(&payload)?;
-    // An unchanged groupId is not looked at (as on the database path); a `null` has nothing to
-    // check.
     let group_to_check = group_change
         .flatten()
-        .filter(|group| rule.group_id != Some(*group));
-    check_alert_rule_references_in_memory(
-        store,
-        rule.cluster_id,
+        .filter(|group| existing_rule.group_id != Some(*group));
+    check_alert_rule_references_db(
+        client,
+        existing_rule.cluster_id,
         group_to_check,
         target_change.flatten(),
-    )?;
-    let rule = store
-        .alert_rules
-        .get_mut(&rule_id)
-        .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
+    )
+    .await?;
 
-    if let Some(v) = payload.metric_key {
-        rule.metric_key = v;
+    let mut set_clauses = Vec::new();
+    let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
+        vec![Box::new(rule_id)];
+    let mut idx = 2u32;
+
+    if let Some(ref v) = payload.metric_key {
+        set_clauses.push(format!("metric_key = ${idx}"));
+        params.push(Box::new(v.clone()));
+        idx += 1;
     }
-    if let Some(v) = payload.dimension_filter_json {
-        rule.dimension_filter_json = Some(v);
+    if let Some(ref v) = payload.dimension_filter_json {
+        set_clauses.push(format!("dimension_filter_json = ${idx}"));
+        params.push(Box::new(v.clone()));
+        idx += 1;
     }
-    if let Some(v) = payload.comparator {
-        rule.comparator = v;
+    if let Some(ref v) = payload.comparator {
+        set_clauses.push(format!("comparator = ${idx}"));
+        params.push(Box::new(v.clone()));
+        idx += 1;
     }
     if let Some(v) = payload.warn_enabled {
-        rule.warn_enabled = v;
+        set_clauses.push(format!("warn_enabled = ${idx}"));
+        params.push(Box::new(v));
+        idx += 1;
     }
     if let Some(v) = payload.warn_threshold {
-        rule.warn_threshold = v;
+        set_clauses.push(format!("warn_threshold = (${idx}::TEXT)::NUMERIC"));
+        params.push(Box::new(v.to_string()));
+        idx += 1;
     }
     if let Some(v) = payload.crit_enabled {
-        rule.crit_enabled = v;
+        set_clauses.push(format!("crit_enabled = ${idx}"));
+        params.push(Box::new(v));
+        idx += 1;
     }
     if let Some(v) = payload.crit_threshold {
-        rule.crit_threshold = v;
+        set_clauses.push(format!("crit_threshold = (${idx}::TEXT)::NUMERIC"));
+        params.push(Box::new(v.to_string()));
+        idx += 1;
     }
     if let Some(v) = payload.cooldown_seconds {
-        rule.cooldown_seconds = v;
+        set_clauses.push(format!("cooldown_seconds = ${idx}"));
+        params.push(Box::new(v));
+        idx += 1;
     }
-    if let Some(v) = channels_json_change(payload.channels_json) {
-        rule.channels_json = v;
+    // Absent keeps the column; an explicit null (or a blank channelsJson) writes NULL
+    // (VEZHA-119); a value is bound.
+    match channels_json_change(payload.channels_json.clone()) {
+        Some(Some(v)) => {
+            set_clauses.push(format!("channels_json = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        Some(None) => set_clauses.push("channels_json = NULL".to_string()),
+        None => {}
     }
-    if let Some(v) = group_change {
-        rule.group_id = v;
+    match group_change {
+        Some(Some(gid)) => {
+            set_clauses.push(format!("group_id = ${idx}"));
+            params.push(Box::new(gid));
+            idx += 1;
+        }
+        Some(None) => set_clauses.push("group_id = NULL".to_string()),
+        None => {}
     }
-    if let Some(v) = target_change {
-        rule.target_user_id = v;
+    match target_change {
+        Some(Some(target)) => {
+            set_clauses.push(format!("target_user_id = ${idx}"));
+            params.push(Box::new(target));
+            idx += 1;
+        }
+        Some(None) => set_clauses.push("target_user_id = NULL".to_string()),
+        None => {}
+    }
+    if !set_clauses.is_empty() {
+        // VEZHA-106: the update and its audit row are one statement (`alert_rule_update_sql`)
+        params.push(Box::new(auth.user_id));
+        params.push(Box::new(extract_client_ip(&headers)));
+        let sql = alert_rule_update_sql(&set_clauses.join(", "), idx, idx + 1);
+        let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            params.iter().map(|p| p.as_ref() as _).collect();
+        client
+            .execute(&sql, &param_refs)
+            .await
+            .map_err(|err| db_error("failed to update alert rule", err))?;
+        // an edit, a disable or an enable is seen by the evaluator of this node at once
+        // (VEZHA-114); the cluster is the one the STORED rule belongs to
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), existing_rule.cluster_id)
+            .await;
     }
 
-    Ok(Json(alert_rule_to_response(rule)))
+    let updated_row = client
+        .query_one("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
+        .await
+        .map_err(|err| db_error("failed to load updated alert rule", err))?;
+    let updated_rule = alert_rule_from_row(&updated_row);
+
+    Ok(Json(alert_rule_to_response(&updated_rule)))
 }
 
 async fn delete_alert_rule(
@@ -8965,68 +8793,46 @@ async fn delete_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let owner_row = client
-            .query_opt(
-                "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
-                &[&rule_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load alert rule owner", err))?
-            .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
-        let owner_id: Uuid = owner_row.get("user_id");
-        let rule_cluster: Uuid = owner_row.get("cluster_id");
-        // VEZHA-121: a rule of another cluster is an unknown id of this one
-        require_object_in_path_cluster(&cluster_id, rule_cluster, || {
-            ApiError::not_found(0x00050009, "alert rule not found")
-        })?;
-
-        // VEZHA-125: the one ownership rule of rules, groups and favorites
-        require_may_modify_cluster_object_db(client, rule_cluster, owner_id, &auth, || {
-            ApiError::forbidden(0x0005000A, "alert rule delete denied")
-        })
-        .await?;
-
-        // VEZHA-106: the delete and its audit row are one statement
-        client
-            .execute(
-                DELETE_ALERT_RULE_SQL,
-                &[&rule_id, &auth.user_id, &extract_client_ip(&headers)],
-            )
-            .await
-            .map_err(|err| db_error("failed to delete alert rule", err))?;
-        // the evaluator of this node stops using the rule at once (VEZHA-114)
-        // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
-        drop(_pool_guard);
-        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule_cluster).await;
-
-        let mut store = state.store.write().await;
-        store.alert_rules.remove(&rule_id);
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let mut store = state.store.write().await;
-    let (owner_id, rule_cluster) = store
-        .alert_rules
-        .get(&rule_id)
-        .map(|rule| (rule.user_id, rule.cluster_id))
-        .ok_or_else(|| ApiError::not_found(0x0005000B, "alert rule not found"))?;
-    // VEZHA-121: as on the database path
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let owner_row = client
+        .query_opt(
+            "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
+            &[&rule_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load alert rule owner", err))?
+        .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
+    let owner_id: Uuid = owner_row.get("user_id");
+    let rule_cluster: Uuid = owner_row.get("cluster_id");
+    // VEZHA-121: a rule of another cluster is an unknown id of this one
     require_object_in_path_cluster(&cluster_id, rule_cluster, || {
-        ApiError::not_found(0x0005000B, "alert rule not found")
+        ApiError::not_found(0x00050009, "alert rule not found")
     })?;
 
-    // VEZHA-125: the in-memory twin of the ownership rule above
-    if !caller_may_modify_cluster_object(
-        get_caller_cluster_role_mem(&store, rule_cluster, &auth),
-        owner_id == auth.user_id,
-    ) {
-        return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
-    }
+    // VEZHA-125: the one ownership rule of rules, groups and favorites
+    require_may_modify_cluster_object_db(client, rule_cluster, owner_id, &auth, || {
+        ApiError::forbidden(0x0005000A, "alert rule delete denied")
+    })
+    .await?;
 
-    store.alert_rules.remove(&rule_id);
+    // VEZHA-106: the delete and its audit row are one statement
+    client
+        .execute(
+            DELETE_ALERT_RULE_SQL,
+            &[&rule_id, &auth.user_id, &extract_client_ip(&headers)],
+        )
+        .await
+        .map_err(|err| db_error("failed to delete alert rule", err))?;
+    // the evaluator of this node stops using the rule at once (VEZHA-114)
+    // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
+    drop(_pool_guard);
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule_cluster).await;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -9038,61 +8844,43 @@ async fn list_alert_rules_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster for alert rules", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x0005000D, "cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster for alert rules", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x0005000D, "cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x0005000E, "cluster access denied"));
-        }
-
-        let rows = client
-            .query(
-                "SELECT * FROM alert_rules WHERE cluster_id = $1 ORDER BY created_at ASC",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list cluster alert rules", err))?;
-
-        let rules = rows
-            .iter()
-            .map(alert_rule_from_row)
-            .map(|rule| alert_rule_to_response(&rule))
-            .collect();
-        return Ok(Json(rules));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x0005000E, "cluster access denied"));
     }
 
-    let store = state.store.read().await;
+    let rows = client
+        .query(
+            "SELECT * FROM alert_rules WHERE cluster_id = $1 ORDER BY created_at ASC",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list cluster alert rules", err))?;
 
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x0005000F, "cluster not found"))?;
-
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00050010, "cluster access denied"));
-    }
-
-    let mut rules = Vec::new();
-    for rule in store.alert_rules.values() {
-        if rule.cluster_id == cluster_id {
-            rules.push(alert_rule_to_response(rule));
-        }
-    }
-
+    let rules = rows
+        .iter()
+        .map(alert_rule_from_row)
+        .map(|rule| alert_rule_to_response(&rule))
+        .collect();
     Ok(Json(rules))
 }
 
@@ -9112,96 +8900,66 @@ async fn list_incidents_by_cluster(
     );
     let (page, page_size, offset) = (window.page, window.page_size, window.offset);
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster for incidents", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x00040001, "cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster for incidents", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x00040001, "cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-        let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
-            .await?
-            .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
+    let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
 
-        // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
-        // Viewer: only global incidents
-        // Manager: global + incidents of the rules (or rule groups) that target them (VEZHA-122)
-        // Admin/Owner: all
-        let visibility =
-            incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
-        let filter = visibility.condition(2);
-        let bound_user = visibility.bound_user();
-        let mut filter_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&cluster_id];
-        if let Some(ref user_id) = bound_user {
-            filter_params.push(user_id);
-        }
-        let count_sql = format!(
-            "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-             WHERE cluster_id = $1 AND {filter}"
-        );
-        let t = client
-            .query_one(count_sql.as_str(), &filter_params)
-            .await
-            .map_err(|err| db_error("count incidents", err))?;
-        let total = t.get::<_, i64>("total");
-        let list_sql = format!(
-            "{INCIDENT_WITH_SERVER_NAME_SQL} WHERE cluster_id = $1 AND {filter} \
-             ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
-            filter_params.len() + 1,
-            filter_params.len() + 2
-        );
-        let mut list_params = filter_params.clone();
-        list_params.push(&page_size);
-        list_params.push(&offset);
-        let rows = client
-            .query(list_sql.as_str(), &list_params)
-            .await
-            .map_err(|err| db_error("list incidents", err))?;
-
-        // VEZHA-120: the server name comes with the row (`INCIDENT_WITH_SERVER_NAME_SQL`), as on
-        // the by-id read and the acknowledge answer
-        let items: Vec<IncidentResponse> = rows.iter().map(incident_response_from_row).collect();
-
-        return Ok(Json(IncidentListResponse {
-            total,
-            page,
-            page_size,
-            items,
-        }));
+    // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
+    // Viewer: only global incidents
+    // Manager: global + incidents of the rules (or rule groups) that target them (VEZHA-122)
+    // Admin/Owner: all
+    let visibility = incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
+    let filter = visibility.condition(2);
+    let bound_user = visibility.bound_user();
+    let mut filter_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&cluster_id];
+    if let Some(ref user_id) = bound_user {
+        filter_params.push(user_id);
     }
+    let count_sql = format!(
+        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+         WHERE cluster_id = $1 AND {filter}"
+    );
+    let t = client
+        .query_one(count_sql.as_str(), &filter_params)
+        .await
+        .map_err(|err| db_error("count incidents", err))?;
+    let total = t.get::<_, i64>("total");
+    let list_sql = format!(
+        "{INCIDENT_WITH_SERVER_NAME_SQL} WHERE cluster_id = $1 AND {filter} \
+         ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
+        filter_params.len() + 1,
+        filter_params.len() + 2
+    );
+    let mut list_params = filter_params.clone();
+    list_params.push(&page_size);
+    list_params.push(&offset);
+    let rows = client
+        .query(list_sql.as_str(), &list_params)
+        .await
+        .map_err(|err| db_error("list incidents", err))?;
 
-    // In-memory fallback (no DB)
-    let store = state.store.read().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00040003, "cluster not found"))?;
-
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00040004, "cluster access denied"));
-    }
-
-    let all: Vec<_> = store
-        .incidents
-        .values()
-        .filter(|i| i.cluster_id == cluster_id)
-        .collect();
-    let total = all.len() as i64;
-    let items = all
-        .into_iter()
-        .skip(window.skip())
-        .take(window.take())
-        .map(|i| incident_to_response(i))
-        .collect();
+    // VEZHA-120: the server name comes with the row (`INCIDENT_WITH_SERVER_NAME_SQL`), as on
+    // the by-id read and the acknowledge answer
+    let items: Vec<IncidentResponse> = rows.iter().map(incident_response_from_row).collect();
 
     Ok(Json(IncidentListResponse {
         total,
@@ -9219,79 +8977,60 @@ async fn get_incident(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let incident_row = client
-            .query_opt(
-                format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
-                &[&incident_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load incident", err))?;
-        let Some(incident_row) = incident_row else {
-            return Err(incident_visibility::incident_not_found(0x00040005));
-        };
-        let incident = incident_from_row(&incident_row);
-        // VEZHA-121: an incident of another cluster is an unknown id of this one
-        require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
-            incident_visibility::incident_not_found(0x00040005)
-        })?;
-
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&incident.cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load incident cluster", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(
-                0x00040006,
-                "incident cluster not found",
-            ));
-        };
-        let cluster = cluster_from_row(&cluster_row);
-
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x00040007, "incident access denied"));
-        }
-        // VEZHA-123: what the list hides from this caller does not exist for them either
-        incident_visibility::ensure_incident_visible(
-            client,
-            &incident,
-            cluster.owner_id,
-            &auth,
-            0x00040005,
-            0x00040007,
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let incident_row = client
+        .query_opt(
+            format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
+            &[&incident_id],
         )
-        .await?;
-
-        return Ok(Json(incident_response_from_row(&incident_row)));
-    }
-
-    let store = state.store.read().await;
-    let incident = store
-        .incidents
-        .get(&incident_id)
-        .ok_or_else(|| ApiError::not_found(0x00040008, "incident not found"))?;
-    // VEZHA-121: as on the database path
+        .await
+        .map_err(|err| db_error("failed to load incident", err))?;
+    let Some(incident_row) = incident_row else {
+        return Err(incident_visibility::incident_not_found(0x00040005));
+    };
+    let incident = incident_from_row(&incident_row);
+    // VEZHA-121: an incident of another cluster is an unknown id of this one
     require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
-        ApiError::not_found(0x00040008, "incident not found")
+        incident_visibility::incident_not_found(0x00040005)
     })?;
 
-    let cluster = store
-        .clusters
-        .get(&incident.cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00040009, "incident cluster not found"))?;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&incident.cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load incident cluster", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(
+            0x00040006,
+            "incident cluster not found",
+        ));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x0004000A, "incident access denied"));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x00040007, "incident access denied"));
     }
+    // VEZHA-123: what the list hides from this caller does not exist for them either
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x00040005,
+        0x00040007,
+    )
+    .await?;
 
-    Ok(Json(incident_to_response(incident)))
+    Ok(Json(incident_response_from_row(&incident_row)))
 }
 
 async fn get_incident_events(
@@ -9302,95 +9041,76 @@ async fn get_incident_events(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let incident_row = client
-            .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
-            .await
-            .map_err(|err| db_error("failed to load incident for events", err))?;
-        let Some(incident_row) = incident_row else {
-            return Err(incident_visibility::incident_not_found(0x0004000B));
-        };
-        let incident = incident_from_row(&incident_row);
-        // VEZHA-121: an incident of another cluster is an unknown id of this one
-        require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
-            incident_visibility::incident_not_found(0x0004000B)
-        })?;
-
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&incident.cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load incident cluster for events", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(
-                0x0004000C,
-                "incident cluster not found",
-            ));
-        };
-        let cluster = cluster_from_row(&cluster_row);
-
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
-        }
-        // VEZHA-123: what the list hides from this caller does not exist for them either
-        incident_visibility::ensure_incident_visible(
-            client,
-            &incident,
-            cluster.owner_id,
-            &auth,
-            0x0004000B,
-            0x0004000D,
-        )
-        .await?;
-
-        let event_rows = client
-            .query(
-                "SELECT id, event_type, message, created_at FROM incident_events \
-                 WHERE incident_id = $1 ORDER BY created_at ASC",
-                &[&incident_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list incident events", err))?;
-
-        let events: Vec<IncidentEventResponse> = event_rows
-            .iter()
-            .map(|row| IncidentEventResponse {
-                id: row.get::<_, Uuid>("id").to_string(),
-                event_type: row.get("event_type"),
-                message: row.get("message"),
-                created_at: to_rfc3339(row.get("created_at")),
-            })
-            .collect();
-
-        return Ok(Json(events));
-    }
-
-    let store = state.store.read().await;
-    let incident = store
-        .incidents
-        .get(&incident_id)
-        .ok_or_else(|| ApiError::not_found(0x0004000E, "incident not found"))?;
-    // VEZHA-121: as on the database path
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let incident_row = client
+        .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+        .await
+        .map_err(|err| db_error("failed to load incident for events", err))?;
+    let Some(incident_row) = incident_row else {
+        return Err(incident_visibility::incident_not_found(0x0004000B));
+    };
+    let incident = incident_from_row(&incident_row);
+    // VEZHA-121: an incident of another cluster is an unknown id of this one
     require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
-        ApiError::not_found(0x0004000E, "incident not found")
+        incident_visibility::incident_not_found(0x0004000B)
     })?;
 
-    let cluster = store
-        .clusters
-        .get(&incident.cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x0004000F, "incident cluster not found"))?;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&incident.cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load incident cluster for events", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(
+            0x0004000C,
+            "incident cluster not found",
+        ));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00040010, "incident access denied"));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
     }
+    // VEZHA-123: what the list hides from this caller does not exist for them either
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x0004000B,
+        0x0004000D,
+    )
+    .await?;
 
-    Ok(Json(Vec::new()))
+    let event_rows = client
+        .query(
+            "SELECT id, event_type, message, created_at FROM incident_events \
+             WHERE incident_id = $1 ORDER BY created_at ASC",
+            &[&incident_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list incident events", err))?;
+
+    let events: Vec<IncidentEventResponse> = event_rows
+        .iter()
+        .map(|row| IncidentEventResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            event_type: row.get("event_type"),
+            message: row.get("message"),
+            created_at: to_rfc3339(row.get("created_at")),
+        })
+        .collect();
+
+    Ok(Json(events))
 }
 
 async fn get_incident_metric_snapshots(
@@ -9404,7 +9124,7 @@ async fn get_incident_metric_snapshots(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal(0x00040011, "no database"))?;
+        .ok_or_else(ApiError::pool_unavailable)?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -9602,7 +9322,7 @@ async fn acknowledge_incident(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal(0x00040015, "no database"))?;
+        .ok_or_else(ApiError::pool_unavailable)?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -9722,7 +9442,7 @@ async fn get_cluster_stats(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal(0x0004001B, "no database"))?;
+        .ok_or_else(ApiError::pool_unavailable)?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -9797,17 +9517,18 @@ enum ChannelInsert {
 /// The column set follows the table the database really has (a `config_json` or a `config` column,
 /// with or without `created_at`, `verified` and (VEZHA-117) `display_name`), as before VEZHA-201.
 ///
-/// Check and insert are ONE statement (`INSERT ... SELECT ... WHERE count < N`): within one backend
-/// process, whose requests share one database connection, the statements run one after the other
-/// and exactly N channels are admitted however many requests arrive together. Two replicas can each
-/// see N-1 at the same moment, so a second statement counts again after the insert and takes
-/// the new row back when the count is above N: the number of unverified Email channels never
-/// stays above N (the price is that two simultaneous creates of different replicas may both be
-/// turned away, and the member simply retries).
+/// Check and insert are ONE statement (`INSERT ... SELECT ... WHERE count < N`) in a transaction
+/// that first takes the user's advisory lock (VEZHA-33 D1; before it, a second statement counted
+/// again after the insert and took the new row back when the count was above N). Two creates for one
+/// user, on any connection of any replica, serialise on the lock, and the second one's statement
+/// starts (and takes its snapshot) after the first one committed: exactly N channels are admitted
+/// however many requests arrive together, no row above N is ever visible, and nobody is turned
+/// away that fits under the cap. Creates for different users do not wait for each other.
 async fn insert_notification_channel(
-    client: &tokio_postgres::Client,
+    conn: &mut pg_pool::PgConn,
     channel: &NotificationChannel,
 ) -> Result<ChannelInsert, ApiError> {
+    let client: &tokio_postgres::Client = conn;
     let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
     let has_verified = column_exists(client, "notification_channels", "verified").await?;
     let has_display_name = column_exists(client, "notification_channels", "display_name").await?;
@@ -9871,39 +9592,33 @@ async fn insert_notification_channel(
         values.join(", "),
         params.len()
     );
-    let inserted = client
+    let tx = conn
+        .begin()
+        .await
+        .map_err(|err| db_error("failed to begin the notification channel insert", err))?;
+    if channel.channel_type == "Email" {
+        tx.execute(CHANNEL_USER_LOCK_SQL, &[&channel.user_id])
+            .await
+            .map_err(|err| db_error("failed to lock the user for a notification channel", err))?;
+    }
+    let inserted = tx
         .execute(&sql, &params)
         .await
         .map_err(|err| db_error("failed to create notification channel", err))?;
-    if inserted == 0 {
-        return Ok(ChannelInsert::CapReached);
-    }
-
-    if channel.channel_type == "Email" {
-        let total: i64 = client
-            .query_one(
-                &format!(
-                    "SELECT count(*) FROM notification_channels \
-                     WHERE user_id = $1 AND type = 'Email'{unverified_only}"
-                ),
-                &[&channel.user_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to count notification channels", err))?
-            .get(0);
-        if total > cap {
-            client
-                .execute(
-                    "DELETE FROM notification_channels WHERE id = $1",
-                    &[&channel.id],
-                )
-                .await
-                .map_err(|err| db_error("failed to withdraw notification channel", err))?;
-            return Ok(ChannelInsert::CapReached);
-        }
-    }
-    Ok(ChannelInsert::Created)
+    tx.commit()
+        .await
+        .map_err(|err| db_error("failed to commit the notification channel insert", err))?;
+    Ok(if inserted == 0 {
+        ChannelInsert::CapReached
+    } else {
+        ChannelInsert::Created
+    })
 }
+
+/// The advisory lock (transaction-scoped, released by the commit or the rollback) that serialises
+/// the creation of Email channels of one user (`insert_notification_channel`).
+const CHANNEL_USER_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
+     hashtextextended('vezha:notification-channels:' || $1::uuid::text, 0))";
 
 async fn create_notification_channel(
     State(state): State<Arc<AppState>>,
@@ -9927,50 +9642,31 @@ async fn create_notification_channel(
     )
     .map_err(|refusal| ApiError::bad_request(refusal.code(), refusal.message()))?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        ensure_legacy_user_row(client, auth.user_id).await?;
-        let channel = NotificationChannel {
-            id: Uuid::new_v4(),
-            user_id: auth.user_id,
-            channel_type: channel_type.to_string(),
-            config_json,
-            display_name: payload.display_name.clone(),
-            verified: false,
-            created_at: datetime::now(),
-        };
-        if let ChannelInsert::CapReached = insert_notification_channel(client, &channel).await? {
-            return Err(ApiError::too_many_requests(
-                0x0006001A,
-                "too many unverified email channels, verify or delete some first",
-            ));
-        }
-
-        let mut store = state.store.write().await;
-        store
-            .notification_channels
-            .insert(channel.id, channel.clone());
-        drop(store);
-
-        let response = notification_channel_to_response(&channel);
-        return Ok(Json(response));
-    }
-
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let mut _pool_guard = pool.get().await?;
+    ensure_legacy_user_row(&_pool_guard, auth.user_id).await?;
     let channel = NotificationChannel {
         id: Uuid::new_v4(),
         user_id: auth.user_id,
         channel_type: channel_type.to_string(),
         config_json,
-        display_name: payload.display_name,
+        display_name: payload.display_name.clone(),
         verified: false,
         created_at: datetime::now(),
     };
+    if let ChannelInsert::CapReached =
+        insert_notification_channel(&mut _pool_guard, &channel).await?
+    {
+        return Err(ApiError::too_many_requests(
+            0x0006001A,
+            "too many unverified email channels, verify or delete some first",
+        ));
+    }
 
     let response = notification_channel_to_response(&channel);
-    let mut store = state.store.write().await;
-    store.notification_channels.insert(channel.id, channel);
-
     Ok(Json(response))
 }
 
@@ -9980,34 +9676,25 @@ async fn list_notification_channels(
 ) -> Result<Json<Vec<NotificationChannelResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let rows = client
-            .query(
-                "SELECT * FROM notification_channels WHERE user_id = $1 ORDER BY created_at ASC",
-                &[&auth.user_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list notification channels", err))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let rows = client
+        .query(
+            "SELECT * FROM notification_channels WHERE user_id = $1 ORDER BY created_at ASC",
+            &[&auth.user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list notification channels", err))?;
 
-        let channels = rows
-            .iter()
-            .map(notification_channel_from_row)
-            .map(|channel| notification_channel_to_response(&channel))
-            .collect();
-        return Ok(Json(channels));
-    }
-
-    let store = state.store.read().await;
-
-    let mut channels = Vec::new();
-    for channel in store.notification_channels.values() {
-        if channel.user_id == auth.user_id {
-            channels.push(notification_channel_to_response(channel));
-        }
-    }
-
+    let channels = rows
+        .iter()
+        .map(notification_channel_from_row)
+        .map(|channel| notification_channel_to_response(&channel))
+        .collect();
     Ok(Json(channels))
 }
 
@@ -10052,54 +9739,48 @@ async fn delete_notification_channel(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let owner_row = client
-            .query_opt(
-                "SELECT user_id FROM notification_channels WHERE id = $1",
-                &[&channel_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load channel owner", err))?;
-        owned_channel_row(owner_row, &auth, true, 0x00060005)?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let mut _pool_guard = pool.get().await?;
+    let owner_row = _pool_guard
+        .query_opt(
+            "SELECT user_id FROM notification_channels WHERE id = $1",
+            &[&channel_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load channel owner", err))?;
+    owned_channel_row(owner_row, &auth, true, 0x00060005)?;
 
-        client
-            .execute(
-                "DELETE FROM notification_channels WHERE id = $1",
-                &[&channel_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to delete notification channel", err))?;
-
-        // VEZHA-201 (TL review): the channel's stored verification code goes with it. Nothing else
-        // ever removed it (an expired code is not purged), so every channel that was added, mailed
-        // and deleted left a row behind, re-read into memory at every start. Housekeeping after the
-        // delete that was asked for: a failure only leaves the row where it was.
-        if let Err(e) = client
-            .execute(
-                "DELETE FROM otps WHERE otp_type = 'email_verify' AND subject_id = $1",
-                &[&channel_id],
-            )
-            .await
-        {
-            warn!(%e, %channel_id, "failed to remove the verification code of a deleted channel");
-        }
-
-        let mut store = state.store.write().await;
-        store.notification_channels.remove(&channel_id);
-        store.otps.remove(&("email_verify".to_string(), channel_id));
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let mut store = state.store.write().await;
-    let channel_owner = store
-        .notification_channels
-        .get(&channel_id)
-        .map(|channel| channel.user_id);
-    require_channel_owner(channel_owner, &auth, true, 0x00060007)?;
-
-    store.notification_channels.remove(&channel_id);
+    // VEZHA-201 (TL review): the channel's stored verification code goes with it (an expired
+    // code is not purged by anything else, so a channel that was added, mailed and deleted left
+    // a row behind). VEZHA-33 D1: the two deletes are ONE transaction, so a channel is never
+    // deleted with its code left behind, nor kept when the code cannot be removed.
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|err| db_error("failed to begin the channel delete", err))?;
+    tx.execute(
+        "DELETE FROM notification_channels WHERE id = $1",
+        &[&channel_id],
+    )
+    .await
+    .map_err(|err| db_error("failed to delete notification channel", err))?;
+    tx.execute(
+        "DELETE FROM otps WHERE otp_type = 'email_verify' AND subject_id = $1",
+        &[&channel_id],
+    )
+    .await
+    .map_err(|err| {
+        db_error(
+            "failed to remove the verification code of a deleted channel",
+            err,
+        )
+    })?;
+    tx.commit()
+        .await
+        .map_err(|err| db_error("failed to commit the channel delete", err))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -10112,19 +9793,23 @@ async fn create_telegram_link(
     let token = Uuid::new_v4().simple().to_string();
     let id = Uuid::new_v4();
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        client
-            .execute(
-                "INSERT INTO telegram_link_tokens \
-                 (id, user_id, token, expires_at) \
-                 VALUES ($1, $2, $3, $4)",
-                &[&id, &auth.user_id, &token, &expires_at],
-            )
-            .await
-            .map_err(|err| db_error("failed to persist telegram link token", err))?;
-    }
+    // VEZHA-131 (VEZHA-33 D1): the token is stored in the database or the route fails; the
+    // in-memory fallback handed out a token that was stored nowhere and could never be redeemed.
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    client
+        .execute(
+            "INSERT INTO telegram_link_tokens \
+             (id, user_id, token, expires_at) \
+             VALUES ($1, $2, $3, $4)",
+            &[&id, &auth.user_id, &token, &expires_at],
+        )
+        .await
+        .map_err(|err| db_error("failed to persist telegram link token", err))?;
 
     Ok(Json(TelegramLinkResponse {
         token,
@@ -10161,8 +9846,8 @@ enum VerifyAttempt {
 /// `attempts < N` after the one before it committed, so at most N guesses are ever compared per
 /// code however many arrive at once or through however many connections or replicas (a
 /// read-then-write here would let every parallel guess see the old count). A used-up code stays
-/// stored: the resend guard of `send-otp` reads its expiry (from the in-memory copy, which is
-/// written together with the row), so a lock-out does not let anyone request a new code earlier
+/// stored: the resend guard of `send-otp` reads its expiry from the row (VEZHA-33 D1: there
+/// is no in-memory copy any more), so a lock-out does not let anyone request a new code earlier
 /// than the guard allows.
 ///
 /// Whether the code is used up is decided here, before any comparison, so a lock-out is answered
@@ -10626,7 +10311,7 @@ async fn send_channel_otp(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal(0x0006000A, "database not available".to_string()))?;
+        .ok_or_else(ApiError::pool_unavailable)?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -10678,18 +10363,25 @@ async fn send_channel_otp(
         ));
     };
 
-    // Rate limit: check if OTP was sent recently
+    // Rate limit: check if OTP was sent recently. VEZHA-33 D1: read from the `otps` row itself, the
+    // one copy of the code (the in-memory mirror, filled at start, did not see a code another
+    // replica had just stored, so the guard was blind across replicas and after a restart).
+    if let Some(existing) = client
+        .query_opt(
+            "SELECT expires_at FROM otps \
+             WHERE otp_type = 'email_verify' AND subject_id = $1",
+            &[&channel_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to read the verification resend guard", e))?
     {
-        let store = state.store.read().await;
-        let key = ("email_verify".to_string(), channel_id);
-        if let Some(existing) = store.otps.get(&key) {
-            let cooldown = datetime::minus_minutes(existing.expires_at, 8);
-            if datetime::now() < cooldown {
-                return Err(ApiError::bad_request(
-                    0x0006000F,
-                    "verification code already sent, please wait",
-                ));
-            }
+        let expires_at: Timestamp = existing.get("expires_at");
+        let cooldown = datetime::minus_minutes(expires_at, 8);
+        if datetime::now() < cooldown {
+            return Err(ApiError::bad_request(
+                0x0006000F,
+                "verification code already sent, please wait",
+            ));
         }
     }
 
@@ -10804,17 +10496,6 @@ async fn send_channel_otp(
         .await
         .map_err(|e| db_error("failed to persist OTP", e))?;
 
-    {
-        let mut store = state.store.write().await;
-        store.otps.insert(
-            ("email_verify".to_string(), channel_id),
-            OtpRecord {
-                otp: otp.clone(),
-                expires_at,
-            },
-        );
-    }
-
     Ok(Json(MessageResponse {
         message: "Verification code sent".to_string(),
     }))
@@ -10832,8 +10513,8 @@ async fn verify_channel_otp(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal(0x00060011, "database not available".to_string()))?;
-    let _pool_guard = pool.get().await?;
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
     // Load channel
@@ -10909,33 +10590,31 @@ async fn verify_channel_otp(
         ));
     }
 
-    // Mark channel as verified (and clear its lifetime failures and lock, VEZHA-201)
-    client
-        .execute(
-            "UPDATE notification_channels SET verified = true, \
-             verify_failures = 0, verify_locked_until = NULL \
-             WHERE id = $1",
-            &[&channel_id],
-        )
+    // Mark channel as verified (and clear its lifetime failures and lock, VEZHA-201) and consume
+    // the code: VEZHA-33 D1, ONE transaction. A code that cannot be consumed no longer leaves a
+    // verified channel behind it (it used to: the result of the delete was ignored).
+    let tx = _pool_guard
+        .begin()
         .await
-        .map_err(|e| db_error("failed to verify channel", e))?;
-
-    // Consume OTP
-    let _ = client
-        .execute(
-            "DELETE FROM otps \
-             WHERE otp_type = 'email_verify' AND subject_id = $1",
-            &[&channel_id],
-        )
-        .await;
-
-    {
-        let mut store = state.store.write().await;
-        store.otps.remove(&("email_verify".to_string(), channel_id));
-        if let Some(ch) = store.notification_channels.get_mut(&channel_id) {
-            ch.verified = true;
-        }
-    }
+        .map_err(|e| db_error("failed to begin the channel verification", e))?;
+    tx.execute(
+        "UPDATE notification_channels SET verified = true, \
+         verify_failures = 0, verify_locked_until = NULL \
+         WHERE id = $1",
+        &[&channel_id],
+    )
+    .await
+    .map_err(|e| db_error("failed to verify channel", e))?;
+    tx.execute(
+        "DELETE FROM otps \
+         WHERE otp_type = 'email_verify' AND subject_id = $1",
+        &[&channel_id],
+    )
+    .await
+    .map_err(|e| db_error("failed to consume the verification code", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the channel verification", e))?;
 
     // Return updated channel
     let ch_type: String = row.get("type");
@@ -10970,160 +10649,124 @@ async fn get_audit_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let cluster_row = client
-            .query_opt(
-                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-                 FROM clusters WHERE id = $1",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to load cluster for audit", err))?;
-        let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x00070001, "cluster not found"));
-        };
-        let cluster = cluster_from_row(&cluster_row);
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster for audit", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found(0x00070001, "cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
 
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x00070002, "cluster access denied"));
-        }
-        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth)
-            .await?
-            .unwrap_or(u8::MAX);
-        if caller_rank > cluster_role_rank("Admin") {
-            return Err(refuse_role(
-                &auth,
-                GateResource::Cluster(cluster_id),
-                "Admin",
-                role_label(Some(caller_rank)),
-                0x00070005,
-                "Admin or Owner role required to read the audit log",
-            ));
-        }
-
-        let window = pagination::page_window_u32(
-            query.page,
-            query.page_size,
-            50,
-            pagination::LIST_MAX_PAGE_SIZE,
-        );
-        let (page, page_size) = (window.page_u32(), window.page_size_u32());
-        let from = parse_optional_datetime(query.from.as_deref())?;
-        let to = parse_optional_datetime(query.to.as_deref())?;
-
-        if !table_exists(client, "audit_log").await? {
-            let response = AuditResponse {
-                total: 0,
-                page,
-                page_size,
-                items: Vec::new(),
-            };
-            return Ok(Json(response));
-        }
-
-        let total_row = client
-            .query_one(
-                "SELECT COUNT(*)::BIGINT AS total \
-                 FROM audit_log \
-                 WHERE cluster_id = $1 \
-                 AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
-                 AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3)",
-                &[&cluster_id, &from, &to],
-            )
-            .await
-            .map_err(|err| db_error("failed to count audit entries", err))?;
-        let total_count = total_row.get::<_, i64>("total");
-        let total = total_count.clamp(0, i64::from(u32::MAX)) as u32;
-        let (limit, offset) = (window.page_size, window.offset);
-
-        let rows = client
-            .query(
-                "SELECT a.id::TEXT AS id, a.actor_type, a.actor_id::TEXT AS actor_id, \
-                 a.action, a.resource_type, a.resource_id::TEXT AS resource_id, \
-                 COALESCE(a.metadata::TEXT, '{}') AS metadata, a.ip, a.created_at, \
-                 u.email AS actor_email \
-                 FROM audit_log a \
-                 LEFT JOIN app_users u ON u.id = a.actor_id \
-                 WHERE a.cluster_id = $1 \
-                 AND ($2::TIMESTAMPTZ IS NULL OR a.created_at >= $2) \
-                 AND ($3::TIMESTAMPTZ IS NULL OR a.created_at <= $3) \
-                 ORDER BY a.created_at DESC \
-                 LIMIT $4 OFFSET $5",
-                &[&cluster_id, &from, &to, &limit, &offset],
-            )
-            .await
-            .map_err(|err| db_error("failed to list audit entries", err))?;
-
-        let items = rows
-            .iter()
-            .map(|row| {
-                let metadata_raw: String = row.get("metadata");
-                let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
-                    .unwrap_or(serde_json::Value::Null);
-                let actor_email: Option<String> = row.try_get("actor_email").ok().flatten();
-                serde_json::json!({
-                    "id": row.get::<_, String>("id"),
-                    "actorType": row.get::<_, Option<String>>("actor_type"),
-                    "actorId": actor_email.as_deref()
-                        .unwrap_or_else(|| row.get::<_, Option<&str>>("actor_id").unwrap_or("—")),
-                    "action": row.get::<_, String>("action"),
-                    "resourceType": row.get::<_, Option<String>>("resource_type"),
-                    "resourceId": row.get::<_, Option<String>>("resource_id"),
-                    "metadata": metadata,
-                    "ip": row.get::<_, Option<String>>("ip"),
-                    "createdAt": to_rfc3339(row.get::<_, Timestamp>("created_at")),
-                })
-            })
-            .collect();
-
-        let response = AuditResponse {
-            total,
-            page,
-            page_size,
-            items,
-        };
-        return Ok(Json(response));
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x00070002, "cluster access denied"));
     }
-
-    let store = state.store.read().await;
-    let cluster = store
-        .clusters
-        .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00070003, "cluster not found"))?;
-
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00070004, "cluster access denied"));
-    }
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).unwrap_or(u8::MAX);
+    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth)
+        .await?
+        .unwrap_or(u8::MAX);
     if caller_rank > cluster_role_rank("Admin") {
         return Err(refuse_role(
             &auth,
             GateResource::Cluster(cluster_id),
             "Admin",
             role_label(Some(caller_rank)),
-            0x00070006,
+            0x00070005,
             "Admin or Owner role required to read the audit log",
         ));
     }
 
-    let _ = (&query.from, &query.to);
-    // the same clamps as the database path echo (VEZHA-130)
     let window = pagination::page_window_u32(
         query.page,
         query.page_size,
         50,
         pagination::LIST_MAX_PAGE_SIZE,
     );
-    let response = AuditResponse {
-        total: 0,
-        page: window.page_u32(),
-        page_size: window.page_size_u32(),
-        items: Vec::new(),
-    };
+    let (page, page_size) = (window.page_u32(), window.page_size_u32());
+    let from = parse_optional_datetime(query.from.as_deref())?;
+    let to = parse_optional_datetime(query.to.as_deref())?;
 
+    if !table_exists(client, "audit_log").await? {
+        let response = AuditResponse {
+            total: 0,
+            page,
+            page_size,
+            items: Vec::new(),
+        };
+        return Ok(Json(response));
+    }
+
+    let total_row = client
+        .query_one(
+            "SELECT COUNT(*)::BIGINT AS total \
+             FROM audit_log \
+             WHERE cluster_id = $1 \
+             AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
+             AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3)",
+            &[&cluster_id, &from, &to],
+        )
+        .await
+        .map_err(|err| db_error("failed to count audit entries", err))?;
+    let total_count = total_row.get::<_, i64>("total");
+    let total = total_count.clamp(0, i64::from(u32::MAX)) as u32;
+    let (limit, offset) = (window.page_size, window.offset);
+
+    let rows = client
+        .query(
+            "SELECT a.id::TEXT AS id, a.actor_type, a.actor_id::TEXT AS actor_id, \
+             a.action, a.resource_type, a.resource_id::TEXT AS resource_id, \
+             COALESCE(a.metadata::TEXT, '{}') AS metadata, a.ip, a.created_at, \
+             u.email AS actor_email \
+             FROM audit_log a \
+             LEFT JOIN app_users u ON u.id = a.actor_id \
+             WHERE a.cluster_id = $1 \
+             AND ($2::TIMESTAMPTZ IS NULL OR a.created_at >= $2) \
+             AND ($3::TIMESTAMPTZ IS NULL OR a.created_at <= $3) \
+             ORDER BY a.created_at DESC \
+             LIMIT $4 OFFSET $5",
+            &[&cluster_id, &from, &to, &limit, &offset],
+        )
+        .await
+        .map_err(|err| db_error("failed to list audit entries", err))?;
+
+    let items = rows
+        .iter()
+        .map(|row| {
+            let metadata_raw: String = row.get("metadata");
+            let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+                .unwrap_or(serde_json::Value::Null);
+            let actor_email: Option<String> = row.try_get("actor_email").ok().flatten();
+            serde_json::json!({
+                "id": row.get::<_, String>("id"),
+                "actorType": row.get::<_, Option<String>>("actor_type"),
+                "actorId": actor_email.as_deref()
+                    .unwrap_or_else(|| row.get::<_, Option<&str>>("actor_id").unwrap_or("—")),
+                "action": row.get::<_, String>("action"),
+                "resourceType": row.get::<_, Option<String>>("resource_type"),
+                "resourceId": row.get::<_, Option<String>>("resource_id"),
+                "metadata": metadata,
+                "ip": row.get::<_, Option<String>>("ip"),
+                "createdAt": to_rfc3339(row.get::<_, Timestamp>("created_at")),
+            })
+        })
+        .collect();
+
+    let response = AuditResponse {
+        total,
+        page,
+        page_size,
+        items,
+    };
     Ok(Json(response))
 }
 
@@ -14844,43 +14487,28 @@ async fn update_channel_display_name(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let row = client
-            .query_opt(
-                "UPDATE notification_channels SET display_name = $3 \
-                 WHERE id = $1 AND user_id = $2 \
-                 RETURNING id, user_id, type, config_json, display_name, \
-                           verified, created_at",
-                &[&channel_id, &auth.user_id, &payload.display_name],
-            )
-            .await
-            .map_err(|e| db_error("failed to update channel", e))?
-            // the UPDATE only matches the caller's own channel (`AND user_id`), so an unknown id
-            // and someone else's channel are the one refusal here, built like the other routes'
-            // (VEZHA-126); the in-memory path below goes through `require_channel_owner`
-            .ok_or_else(|| ApiError::not_found(0x00060015, "channel not found"))?;
-        let channel = notification_channel_from_row(&row);
-        let mut store = state.store.write().await;
-        store
-            .notification_channels
-            .insert(channel.id, channel.clone());
-        return Ok(Json(notification_channel_to_response(&channel)));
-    }
-
-    let mut store = state.store.write().await;
-    let channel_owner = store
-        .notification_channels
-        .get(&channel_id)
-        .map(|channel| channel.user_id);
-    require_channel_owner(channel_owner, &auth, false, 0x00060016)?;
-    let channel = store
-        .notification_channels
-        .get_mut(&channel_id)
-        .ok_or_else(|| ApiError::not_found(0x00060016, "channel not found"))?;
-    channel.display_name = Some(payload.display_name);
-    Ok(Json(notification_channel_to_response(channel)))
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let row = client
+        .query_opt(
+            "UPDATE notification_channels SET display_name = $3 \
+             WHERE id = $1 AND user_id = $2 \
+             RETURNING id, user_id, type, config_json, display_name, \
+                       verified, created_at",
+            &[&channel_id, &auth.user_id, &payload.display_name],
+        )
+        .await
+        .map_err(|e| db_error("failed to update channel", e))?
+        // the UPDATE only matches the caller's own channel (`AND user_id`), so an unknown id
+        // and someone else's channel are the one refusal here, built like the other routes'
+        // (VEZHA-126); the in-memory path below goes through `require_channel_owner`
+        .ok_or_else(|| ApiError::not_found(0x00060015, "channel not found"))?;
+    let channel = notification_channel_from_row(&row);
+    Ok(Json(notification_channel_to_response(&channel)))
 }
 
 // ── TASK-029-D: Alert rule groups CRUD ──────────────────────────
@@ -14926,9 +14554,10 @@ async fn list_alert_rule_groups(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Ok(Json(vec![]));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -14985,9 +14614,10 @@ async fn get_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found(0x00050013, "group not found"));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15039,9 +14669,10 @@ async fn create_alert_rule_group(
     let cluster_id = parse_uuid(&cluster_id)?;
     let cooldown = payload.cooldown_seconds.unwrap_or(300);
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x00050016, "DB required for groups"));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15123,9 +14754,10 @@ async fn update_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found(0x00050019, "group not found"));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15206,11 +14838,12 @@ async fn delete_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found(0x0005001C, "group not found"));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
-    let _pool_guard = pool.get().await?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
@@ -15233,24 +14866,33 @@ async fn delete_alert_rule_group(
     })
     .await?;
 
-    let detached = client
-        .execute(
-            "UPDATE alert_rules SET group_id = NULL WHERE group_id = $1",
-            &[&group_id],
-        )
-        .await;
-    // the detached rules changed even when the delete below fails (VEZHA-114)
-    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
-    detached.map_err(|e| db_error("failed to detach rules from group", e))?;
+    // VEZHA-33 D1 (owner-approved change of a pin): the detach of the group's rules and the
+    // audited delete of the group are ONE transaction. Before, the rules stayed detached when the
+    // audited delete failed (VEZHA-106 pinned that); now a failed delete leaves the group and its
+    // rules exactly as they were. The evaluator is told AFTER the commit (the connection is given
+    // back first, step (f)); a rolled-back delete changed nothing and announces nothing.
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the group delete", e))?;
+    tx.execute(
+        "UPDATE alert_rules SET group_id = NULL WHERE group_id = $1",
+        &[&group_id],
+    )
+    .await
+    .map_err(|e| db_error("failed to detach rules from group", e))?;
     // VEZHA-106: the delete and its audit row are one statement
-    let deleted = client
-        .execute(
-            DELETE_ALERT_RULE_GROUP_SQL,
-            &[&group_id, &auth.user_id, &extract_client_ip(&headers)],
-        )
-        .await;
+    tx.execute(
+        DELETE_ALERT_RULE_GROUP_SQL,
+        &[&group_id, &auth.user_id, &extract_client_ip(&headers)],
+    )
+    .await
+    .map_err(|e| db_error("failed to delete group", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the group delete", e))?;
+    drop(_pool_guard);
     alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
-    deleted.map_err(|e| db_error("failed to delete group", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -15264,9 +14906,10 @@ async fn list_process_favorites(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Ok(Json(vec![]));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15369,9 +15012,10 @@ async fn create_process_favorite(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x000F0003, "DB required for favorites"));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15468,9 +15112,10 @@ async fn delete_process_favorite(
     let auth = require_user(&headers, &state).await?;
     let favorite_id = parse_uuid(&favorite_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found(0x000F0007, "favorite not found"));
-    };
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -25321,8 +24966,10 @@ mod tests {
                     );
                 }
             }
+            // (5 since VEZHA-33 D1: verify-otp lost its `0x00060011` "database not available", the
+            // no-database answer is the pool's 503 now)
             assert!(
-                returned.len() >= 6,
+                returned.len() >= 5,
                 "{route}: the scan of the handler found too little ({returned:?})"
             );
         }
