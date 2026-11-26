@@ -683,6 +683,17 @@ async fn qa_a_lock_not_had_in_five_seconds_still_opens_the_incident() {
     );
     assert_eq!(started_count(&w).await, 1);
     assert_eq!(biz.stats().in_use, 0);
+    // NOTE pinned: `NOW()` is the START of the transaction, so the incident's `started_at` (and the
+    // instant its cooldown is counted from) is the time of the BEGIN, the whole lock wait earlier
+    // than the commit (before VEZHA-33 it was the time of the insert statement)
+    assert!(
+        w.count(
+            "SELECT count(*) FROM incidents WHERE started_at < clock_timestamp() - interval '4 seconds'"
+        )
+        .await
+            == 1,
+        "started_at is the start of the transaction, the lock wait earlier"
+    );
     // the holder's lock is still the holder's
     let still_held: bool = w
         .biz
