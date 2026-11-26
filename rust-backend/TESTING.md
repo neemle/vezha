@@ -23298,10 +23298,12 @@ protobuf include), Postgres `pg.lite` `max_connections=100` (`r8d33d2f-pg`; `-pg
 | `fmt-gate.sh backend` | OK |
 | `clippy-gate.sh backend` | **142 in 21** (lint, file) groups against the baseline 145 in 22 (`explicit_auto_deref` main.rs 89 to 87, `single_match` main.rs 1 to 0): nothing new; the gate prints FAIL only because no slack allows the improvement: the integrator refreshes the baseline |
 | `backend-tests.sh plain` | **2351 passed**, 0 failed, 1565 ignored (2348 of the dev tip + the 3 QA plain tests; this batch adds none); the gate prints FAIL on the floor only (2355 committed) |
-| `backend-tests.sh db` (whole tier, `--test-threads 8`) | **1565 passed**, 0 failed (1552 of the dev tip + 11 QA + 2 here: the two new tests above; the flipped ones keep their count). A first whole-tier run on the tree before the last test strengthening gave the same 1565; the final-tree run is in the repeat table below. The gate prints FAIL on the floor only (1551 committed): the integrator sets plain 2351 and db 1565 on this branch alone, and re-measures after D1 |
-| the D2 groups (`http_characterization_clusters_tests::vezha33_d2`, 16 tests) | 5 repeats: see the repeat note below |
+| `backend-tests.sh db` (whole tier, `--test-threads 8`) | **1565 passed**, 0 failed (1552 of the dev tip + 11 QA + 2 here: the two new tests above; the flipped ones keep their count), 638 s with the build, on the final tree (a first run before the last two test strengthenings gave the same 1565 in 965 s). The gate prints FAIL on the floor only (1551 committed): the integrator sets plain 2351 and db 1565 on this branch alone, and re-measures after D1 |
+| the D2 groups (`http_characterization_clusters_tests::vezha33_d2`, 16 tests) | 5 of 5 repeats green: see the repeat note below |
 
-@@REPEATS@@
+**Repeat note (flakes).** The 16 tests of the D2 groups were run 5 times in a row on the final tree (`--test-threads 8`, host load 7 to 11): 5 of 5 green (62, 67, 54, 48 and 47 s),
+no flake. The three tests that depend on timing (the Redis test: more than four GETs within 1.8 s of the first, against a bound of 2 s; the 1.5 s delay of the orphan test; the parked
+UPDATE of the lost-row test, which polls `pg_stat_activity` for up to 20 s instead of sleeping) ran in all five.
 
 **Planted failures of my own (copy `/w2`, `main.rs` restored byte for byte after each, `cmp` identical; the named tests run).** Five plants, **5 killed**; two of them survived
 the FIRST version of their test and made it stronger (honest record):
