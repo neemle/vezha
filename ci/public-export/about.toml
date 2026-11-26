@@ -37,7 +37,7 @@ targets = []
 ignore-build-dependencies = false
 ignore-dev-dependencies = true
 
-# the workspace crate itself carries no `license` field yet (owner decision pending: the owner picks the
+# the workspace crate itself carries no `license` field yet (the project licence is not chosen yet: the owner picks the
 # licence; Apache-2.0 is the recommendation). It is clarified here so that the generation does not stop on
 # the project's own crate; its own licence text is the LICENSE file of the repository, not this notice.
 [vezha-agent]

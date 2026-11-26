@@ -1,9 +1,13 @@
 # Lock entries of agent/Cargo.lock that are NOT part of the compiled dependency graph ("name version" per line).
 # They are optional dependencies of dependencies that no enabled feature selects (HTTP/3 `quinn`, the aws-lc
-# TLS provider while the agent uses `ring`, a zlib-rs backend, ...), so no binary contains them and
-# THIRD_PARTY_NOTICES.md does not list them. How the list was made (cargo 1.100):
+# TLS provider while the agent uses `ring`, a zlib-rs backend, ...), or dependencies that exist only under a
+# target that can never be true (`zerocopy-derive`: zerocopy declares it under [target."cfg(any())".dependencies],
+# a cycle-breaking trick; `cargo tree --target all` still prints it, a real target and cargo-about never do), so
+# no binary contains them and THIRD_PARTY_NOTICES.md does not list them. How the list was made (cargo 1.100):
 #   cargo tree --locked --all-features --target all -e normal,build,dev --prefix none     -> 507 crates
-#   against the 528 entries of the lock: 528 - 507 = 21 lock-only crates.
+#   against the 528 entries of the lock: 528 - 507 = 21 lock-only crates, plus zerocopy-derive (checked with
+#   `cargo tree --locked --all-features --target <triple> -e normal,build -i zerocopy-derive` for the Linux,
+#   Windows and macOS triples: empty) = 22 lock-only crates.
 # The audit test of the export tooling requires every lock entry that is not listed here (and is not the
 # workspace crate) to appear in THIRD_PARTY_NOTICES.md, and fails on an entry here that is gone from the lock.
 # When the lockfile changes: regenerate the notices, and re-derive this list with the command above.
@@ -27,4 +31,5 @@ tinyvec 1.13.3
 tls_codec 0.4.2
 tls_codec_derive 0.4.2
 valuable 0.1.1
+zerocopy-derive 0.8.63
 zlib-rs 0.6.8

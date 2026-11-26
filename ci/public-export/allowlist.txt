@@ -67,6 +67,17 @@ scripts/public-export/licences.sh
 scripts/public-export/licence_report.py
 scripts/public-export/test-licences.sh
 
+# --- licence artefacts (VEZHA-60): the policy projections, the notice template and the generated notice ----
+# THIRD_PARTY_NOTICES.md is shipped as generated (crate licence texts with their authors' copyright lines);
+# its seven e-mail addresses are third-party author text and are covered by hash-bound entries of
+# scan-exceptions.txt (see "VEZHA-60 QA-fix batch" in rust-backend/TESTING.md). gen-notices.sh regenerates it.
+ci/public-export/deny.toml
+ci/public-export/about.toml
+ci/public-export/about.hbs
+ci/public-export/THIRD_PARTY_NOTICES.md
+scripts/public-export/gen-notices.sh
+scripts/public-export/notice_sort.py
+
 # --- never, whatever a glob above says -------------------------------------------------------
 !**/*.env
 !**/.env

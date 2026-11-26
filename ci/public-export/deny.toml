@@ -61,7 +61,7 @@ exceptions = [
     { crate = "aws-lc-sys@0.47.0", allow = ["Apache-2.0", "ISC", "MIT", "BSD-3-Clause"] },
 ]
 
-# Owner decision pending (project licence): agent/Cargo.toml has no `license` field yet, so cargo-deny reports the
+# Project licence not chosen yet: agent/Cargo.toml has no `license` field yet, so cargo-deny reports the
 # workspace crate itself as unlicensed. Until the content wave adds `license = "<SPDX>"` to it, this
 # clarification stands in for it and RECORDS THE RECOMMENDED CHOICE (Apache-2.0), not a decision: the
 # owner picks the licence. Delete this entry when the manifest carries the field.
@@ -73,7 +73,10 @@ license-files = []
 [bans]
 # duplicate versions are normal in a graph of 500 crates (curve25519-dalek, r-efi, ...); not a policy matter
 multiple-versions = "allow"
-wildcards = "allow"
+# a `*` version requirement on a dependency of the workspace crate is refused (cargo-deny 0.22.1 passes with
+# this on agent/: no wildcard requirement, no path dependency without a version; the check that the line stays
+# is in test-audit-artefacts.sh)
+wildcards = "deny"
 # ci/baselines/banned-crates.txt (one entry per line there): chrono is unmaintained (RUSTSEC-2026-0543),
 # replaced by `time`; a dependency that pulls it back in has to go.
 deny = [
