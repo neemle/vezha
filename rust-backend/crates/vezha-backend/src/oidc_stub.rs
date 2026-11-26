@@ -362,6 +362,8 @@ struct StubState {
     /// (VEZHA-46) See [`AdminMode`].
     admin_mode: Mutex<AdminMode>,
     admin_calls: Mutex<Vec<AdminCall>>,
+    /// (VEZHA-22) What `GET /admin/realms/{realm}/users/{id}` says about a user. See [`IdpUser`].
+    idp_users: Mutex<HashMap<String, IdpUser>>,
     addr: std::net::SocketAddr,
     /// (VEZHA-45) When set, the listener accepts a connection and closes it
     /// at once, without reading a request. See [`OidcStub::drop_connections`].
@@ -450,6 +452,7 @@ async fn serve_admin_token(
 /// (VEZHA-46) `PUT|DELETE|GET /admin/realms/{realm}/users/{id}`.
 async fn serve_admin_user(
     State(state): State<Arc<StubState>>,
+    axum::extract::Path((_realm, id)): axum::extract::Path<(String, String)>,
     method: axum::http::Method,
     uri: axum::http::Uri,
     headers: HeaderMap,
@@ -462,8 +465,47 @@ async fn serve_admin_user(
         AdminMode::UsersStatus(status) => {
             fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
         }
-        _ => StatusCode::NO_CONTENT.into_response(),
+        _ => {
+            // (VEZHA-22) a user the test registered answers the GET as Keycloak does
+            let user = if method == axum::http::Method::GET {
+                state.idp_users.lock().unwrap().get(&id).copied()
+            } else {
+                None
+            };
+            match user {
+                Some(IdpUser::Enabled) => fixed_json_response(
+                    200,
+                    serde_json::json!({"id": id, "enabled": true}).to_string(),
+                ),
+                Some(IdpUser::Disabled) => fixed_json_response(
+                    200,
+                    serde_json::json!({"id": id, "enabled": false}).to_string(),
+                ),
+                Some(IdpUser::Missing) => {
+                    fixed_json_response(404, r#"{"error":"User not found"}"#.to_string())
+                }
+                Some(IdpUser::NoEnabledField) => {
+                    fixed_json_response(200, serde_json::json!({"id": id}).to_string())
+                }
+                None => StatusCode::NO_CONTENT.into_response(),
+            }
+        }
     }
+}
+
+/// (VEZHA-22) What the stub's `GET /admin/realms/{realm}/users/{id}` answers for a user the test
+/// registered with [`OidcStub::set_idp_user`]; a user nobody registered keeps the old answer
+/// (204, no body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdpUser {
+    /// 200 `{"enabled": true}`.
+    Enabled,
+    /// 200 `{"enabled": false}`: disabled at the identity provider.
+    Disabled,
+    /// 404: deleted at the identity provider.
+    Missing,
+    /// 200 with a user that carries no `enabled` field.
+    NoEnabledField,
 }
 
 /// (VEZHA-84) `GET /admin/realms/{realm}/roles/{role}`: the role's representation. Answers
@@ -661,6 +703,7 @@ impl OidcStub {
             admin_mode: Mutex::new(AdminMode::Ok),
             admin_hold: Mutex::new(None),
             admin_calls: Mutex::new(Vec::new()),
+            idp_users: Mutex::new(HashMap::new()),
             addr,
             dropping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             published: Mutex::new(vec![(PRIMARY_KID.to_string(), &PRIMARY)]),
@@ -808,6 +851,16 @@ impl OidcStub {
     /// (VEZHA-46) Every admin API request received so far, in order.
     pub(crate) fn admin_calls(&self) -> Vec<AdminCall> {
         self.state.admin_calls.lock().unwrap().clone()
+    }
+
+    /// (VEZHA-22) What the stub says about `user` on `GET /admin/realms/{realm}/users/{id}` from
+    /// now on (the account standing the session watchdog asks for).
+    pub(crate) fn set_idp_user(&self, user: Uuid, state: IdpUser) {
+        self.state
+            .idp_users
+            .lock()
+            .unwrap()
+            .insert(user.to_string(), state);
     }
 
     /// (VEZHA-46) Forgets the recorded admin calls.

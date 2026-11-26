@@ -1051,7 +1051,12 @@ async fn start_stubs(env: Env) -> Stubs {
 }
 
 fn builder_for(env: Env, dirs: &TestDirs, stubs: &Stubs) -> crate::http_harness::TestAppBuilder {
-    let builder = TestApp::builder();
+    // VEZHA-22 QA (run 8): the characterization suites drive more state-changing requests from one
+    // user in a minute than the production default of `STATE_CHANGE_RATE_PER_MIN` (240) allows
+    // (`every_byte_value_inside_an_id_and_a_service_name_is_judged_over_http` sends 512 POSTs as the
+    // Owner and got 429 for the 241st). The limit is pinned by `abuse_limits_tests` on its own apps;
+    // here it is raised, not switched off, so the layer still runs.
+    let builder = TestApp::builder().config_value("STATE_CHANGE_RATE_PER_MIN", "1000000");
     match env {
         Env::Plain | Env::Metrics | Env::Agent(_) => builder,
         Env::Swagger => builder.expose_swagger(true),

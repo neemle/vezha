@@ -1,11 +1,19 @@
 {
   "realm": "vezha",
   "enabled": true,
-  "sslRequired": "none",
-  "registrationAllowed": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
   "resetPasswordAllowed": true,
   "loginWithEmailAllowed": true,
   "duplicateEmailsAllowed": false,
+  "verifyEmail": false,
+  "bruteForceProtected": true,
+  "permanentLockout": false,
+  "failureFactor": 10,
+  "waitIncrementSeconds": 60,
+  "minimumQuickLoginWaitSeconds": 60,
+  "maxFailureWaitSeconds": 900,
+  "maxDeltaTimeSeconds": 43200,
   "roles": {
     "realm": [
       {
@@ -30,10 +38,16 @@
       "implicitFlowEnabled": false,
       "protocol": "openid-connect",
       "redirectUris": [
-        "*"
+        "http://localhost:*",
+        "http://127.0.0.1:*"
       ],
       "webOrigins": [
-        "*"
+        "http://localhost:4200",
+        "http://localhost:5100",
+        "http://localhost:8080",
+        "http://127.0.0.1:4200",
+        "http://127.0.0.1:5100",
+        "http://127.0.0.1:8080"
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256"

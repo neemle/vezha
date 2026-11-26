@@ -4168,8 +4168,12 @@ pub async fn run_ingress_server<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // VEZHA-22 (A): a typo in LEGACY_HELLO_POLICY stops the start, it is never guessed
+    let legacy_policy =
+        LegacyHelloPolicy::parse(std::env::var("LEGACY_HELLO_POLICY").ok().as_deref())
+            .map_err(|message| anyhow::anyhow!(message))?;
     let service = AgentControlGrpcService { state };
-    info!(%bind_addr, "ingress mode started (h2c)");
+    info!(%bind_addr, ?legacy_policy, "ingress mode started (h2c)");
 
     // Single h2c listener — Traefik handles TLS termination and
     // forwards plain h2c to us. Application-layer identity proof
@@ -5021,7 +5025,8 @@ async fn resolve_admission(
     // VEZHA-176: this is ALSO the lookup of the server (one query, whether the id exists or
     // not), and every way of failing it is one answer: the peer is not told whether the id
     // exists or which part of the proof was wrong. The real cause is logged, with the id only.
-    let identity = verify_hello_identity(db, server_id, hello).await?;
+    let identity =
+        verify_hello_identity(db, server_id, hello, LegacyHelloPolicy::from_env()).await?;
     if let HelloIdentity::Refused(cause) = identity {
         log_identity_refusal(
             &UNKNOWN_SERVER_HELLO_WARN,
@@ -7123,6 +7128,7 @@ pub(crate) async fn verify_hello_identity(
     db: &Client,
     server_id: Uuid,
     hello: &grpc::Hello,
+    legacy: LegacyHelloPolicy,
 ) -> Result<HelloIdentity, Status> {
     let row = db
         .query_opt(
@@ -7139,18 +7145,30 @@ pub(crate) async fn verify_hello_identity(
         .as_ref()
         .and_then(|row| row.get::<_, Option<Vec<u8>>>("pending_secret"));
     let mut never_seen_without_secret = false;
+    let mut legacy_refused = false;
     let (key, known): (Vec<u8>, bool) = match row {
         // no such server: the proof is checked against a fixed key, so that this branch does the
         // work of the others (a proof that fails whatever it says)
         None => (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false),
         Some(row) => match row.get::<_, Option<Vec<u8>>>("identity_secret") {
             Some(secret) => (secret, true),
-            None if row.get::<_, bool>("seen") => {
-                // Legacy path: no secret, but the server has connected before (a legacy server in
-                // service). Accepted until the reject-all cutover (VEZHA-158 slice B, owner-gated,
-                // see rust-backend/TESTING.md).
-                return Ok(HelloIdentity::Legacy);
-            }
+            None if row.get::<_, bool>("seen") => match legacy {
+                LegacyHelloPolicy::Admit => {
+                    // Legacy path: no secret, but the server has connected before (a legacy
+                    // server in service). Admitted while `LEGACY_HELLO_POLICY=admit` (the
+                    // default): counted and logged (rate limited) so the owner can see the
+                    // usage before flipping the policy to `refuse` (VEZHA-22, finding A).
+                    note_legacy_hello_admitted(server_id);
+                    return Ok(HelloIdentity::Legacy);
+                }
+                LegacyHelloPolicy::Refuse => {
+                    // `LEGACY_HELLO_POLICY=refuse`: a hello that would be admitted on the id
+                    // alone is checked like an unknown server (the fixed key, the same work, the
+                    // same uniform answer); only the cause in the log tells it apart.
+                    legacy_refused = true;
+                    (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false)
+                }
+            },
             None => {
                 // VEZHA-158: no secret and never seen, so there is nothing a bare id may open:
                 // checked like an unknown server (the fixed key, the same work, the same answer);
@@ -7178,6 +7196,9 @@ pub(crate) async fn verify_hello_identity(
         Ok(()) => Ok(HelloIdentity::Proven),
         Err(IdentityCause::UnknownServer) if never_seen_without_secret => {
             Ok(HelloIdentity::Refused(IdentityCause::NoSecretNeverSeen))
+        }
+        Err(IdentityCause::UnknownServer) if legacy_refused => {
+            Ok(HelloIdentity::Refused(IdentityCause::LegacyRefused))
         }
         Err(cause) => {
             // VEZHA-181: not the current secret; the pending one of a renewal that the agent has
@@ -7217,7 +7238,9 @@ fn log_identity_refusal(
     // (VEZHA-158), is repeatable by a peer that knows nothing but an id: both are bounded
     let held_back = if matches!(
         cause,
-        IdentityCause::UnknownServer | IdentityCause::NoSecretNeverSeen
+        IdentityCause::UnknownServer
+            | IdentityCause::NoSecretNeverSeen
+            | IdentityCause::LegacyRefused
     ) {
         match unknown_server_throttle.admit(now, window) {
             Some(held_back) => held_back,
@@ -7232,6 +7255,90 @@ fn log_identity_refusal(
         similar_refusals_held_back = held_back,
         "rejecting Hello: identity not proven"
     );
+}
+
+/// What the ingress does with a hello of a server that has NO identity secret but HAS been seen
+/// (`LEGACY_HELLO_POLICY`, VEZHA-22 finding A; the "slice B" of VEZHA-158).
+///
+/// * `Admit` (the default): the hello is admitted on the server id alone, as before; each such
+///   admission is counted ([`legacy_hello_admitted`]) and logged, rate limited, so the owner can
+///   read how many legacy agents are still in service before flipping the policy.
+/// * `Refuse`: the same hello is refused with the uniform refusal of every other identity failure
+///   (the agent must be re-enrolled with a reconnect code, which mints its secret). The
+///   enrolment path (join and reconnect codes, MintCert) is not a Hello and is unaffected.
+///
+/// Cutover order (owner, TESTING.md "VEZHA-22 fix batch"): issue the reconnect codes for every
+/// server the count query lists first, wait for them to be redeemed, then set `refuse`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum LegacyHelloPolicy {
+    #[default]
+    Admit,
+    Refuse,
+}
+
+impl LegacyHelloPolicy {
+    /// `admit` or `refuse` (any case, blanks ignored); unset or blank is `admit`. Anything else
+    /// is an error that stops the start-up: a typo must not silently keep the weak policy
+    /// (the one case is `refuse`, which is why it is never guessed from a near miss).
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::Admit);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "admit" => Ok(Self::Admit),
+            "refuse" => Ok(Self::Refuse),
+            _ => Err(format!(
+                "LEGACY_HELLO_POLICY must be `admit` or `refuse`, got {raw:?}"
+            )),
+        }
+    }
+
+    /// The policy of the process environment (read once per hello: a handful per second at most).
+    /// An unreadable value falls back to the DEFAULT with a warning: the ingress must not refuse
+    /// every agent because of a typo; the start-up check of `main` already stops the process.
+    pub(crate) fn from_env() -> Self {
+        match Self::parse(std::env::var("LEGACY_HELLO_POLICY").ok().as_deref()) {
+            Ok(policy) => policy,
+            Err(message) => {
+                warn!("{message}; using `admit`");
+                Self::Admit
+            }
+        }
+    }
+}
+
+/// Legacy hellos admitted by this process since it started (VEZHA-22, `LEGACY_HELLO_POLICY=admit`).
+/// Process-wide: read only as a lower bound in tests (other tests of the process add to it).
+static LEGACY_HELLO_ADMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// One line per window for the whole process, with the number held back.
+static LEGACY_HELLO_ADMITTED_WARN: crate::log_gate::LogGate = crate::log_gate::LogGate::new();
+#[cfg(not(test))]
+const LEGACY_HELLO_ADMITTED_WARN_WINDOW: StdDuration = StdDuration::from_secs(300);
+#[cfg(test)]
+const LEGACY_HELLO_ADMITTED_WARN_WINDOW: StdDuration = StdDuration::ZERO;
+
+/// The number of legacy hellos admitted so far by this process (read by the tests; the operator reads
+/// the same number from the log line of the admission).
+#[cfg(test)]
+pub(crate) fn legacy_hello_admitted() -> u64 {
+    LEGACY_HELLO_ADMITTED.load(Ordering::Relaxed)
+}
+
+/// Counts one legacy admission and logs it (rate limited; the server id only, no secret and
+/// nothing the peer chose).
+fn note_legacy_hello_admitted(server_id: Uuid) {
+    let total = LEGACY_HELLO_ADMITTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(held_back) = LEGACY_HELLO_ADMITTED_WARN
+        .admit(std::time::Instant::now(), LEGACY_HELLO_ADMITTED_WARN_WINDOW)
+    {
+        warn!(
+            %server_id,
+            legacy_hello_admitted = total,
+            similar_admissions_held_back = held_back,
+            "admitting a legacy Hello: the server has no identity secret, so its id alone is its identity (LEGACY_HELLO_POLICY=admit); re-enrol it with a reconnect code and then set LEGACY_HELLO_POLICY=refuse"
+        );
+    }
 }
 
 /// Bounds the log line of a hello for an id that is not a server: one per window, for the whole
@@ -7296,6 +7403,10 @@ pub(crate) enum IdentityCause {
     /// finish its enrolment (no MintCert), so a bare id is no identity. Answered as an unknown
     /// server; the cause only tells the operator's log apart.
     NoSecretNeverSeen,
+    /// The server has no identity secret but HAS been seen (a legacy agent in service) and
+    /// `LEGACY_HELLO_POLICY=refuse`: a bare id is no identity any more (VEZHA-22, finding A).
+    /// Answered as an unknown server, like every other refusal.
+    LegacyRefused,
     ProofMissing,
     TimestampOutsideWindow,
     ProofNotHex,
@@ -7314,6 +7425,9 @@ impl IdentityCause {
             Self::UnknownServer => "unknown server",
             Self::NoSecretNeverSeen => {
                 "no identity secret and never seen (enrolment not completed)"
+            }
+            Self::LegacyRefused => {
+                "no identity secret (legacy agent) and LEGACY_HELLO_POLICY=refuse: reconnect with a new code"
             }
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",

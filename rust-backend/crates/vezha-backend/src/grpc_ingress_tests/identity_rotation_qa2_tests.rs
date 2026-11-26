@@ -597,6 +597,7 @@ async fn pinned_leak_a_refused_hello_does_one_more_mac_on_a_server_with_a_live_p
                 db,
                 hello.server_id.parse().unwrap(),
                 &hello,
+                crate::grpc_modes::LegacyHelloPolicy::Admit,
             )
             .await
             .expect("the check");
@@ -626,9 +627,14 @@ async fn pinned_leak_a_refused_hello_does_one_more_mac_on_a_server_with_a_live_p
         for (which, id) in [(0, with_pending), (1, without)] {
             let hello = wrong(id);
             let started = std::time::Instant::now();
-            let _ = crate::grpc_modes::verify_hello_identity(&world.db, id, &hello)
-                .await
-                .expect("the check");
+            let _ = crate::grpc_modes::verify_hello_identity(
+                &world.db,
+                id,
+                &hello,
+                crate::grpc_modes::LegacyHelloPolicy::Admit,
+            )
+            .await
+            .expect("the check");
             let took = started.elapsed().as_secs_f64() * 1e6;
             if round >= 50 {
                 if which == 0 {

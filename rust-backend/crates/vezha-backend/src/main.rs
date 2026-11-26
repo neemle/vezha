@@ -33,6 +33,9 @@ use tokio_postgres::error::SqlState;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+mod abuse_limits;
+#[cfg(test)]
+mod abuse_limits_tests;
 #[cfg(test)]
 mod admin_server_licence_tests;
 mod admin_server_sort;
@@ -163,6 +166,7 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod idp_standing;
 mod incident_visibility;
 mod ingest_gate;
 mod ingress_guard;
@@ -234,6 +238,8 @@ mod prom_text;
 mod prom_text_tests;
 mod proto;
 #[cfg(test)]
+mod qa_run8_be_tests;
+#[cfg(test)]
 mod raw_h2;
 #[cfg(test)]
 mod redis_stub;
@@ -248,11 +254,15 @@ mod role_refusal_qa_tests;
 #[cfg(test)]
 mod route_inventory_tests;
 #[cfg(test)]
+mod security_fix_batch_tests;
+#[cfg(test)]
 mod security_review_qa22_tests;
 #[cfg(test)]
 mod server_role_gate_tests;
 #[cfg(test)]
 mod session_grace_tests;
+#[cfg(test)]
+mod session_idp_age_tests;
 #[cfg(test)]
 mod snapshot;
 #[cfg(test)]
@@ -965,6 +975,12 @@ struct AppState {
     /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): consecutive watchdog ticks that could not
     /// reach the database after which a non-administrator's session ends; 0 = no bound.
     session_unanswered_tick_limit: u32,
+    /// The abuse limits of the VEZHA-22 fix batch: the per-user limit on state-changing requests,
+    /// the cap on concurrent WebSocket / SSE sessions, the limit on the agent download and the
+    /// maximum age of a remote-control session (see `abuse_limits`).
+    abuse: Arc<abuse_limits::AbuseLimits>,
+    /// What the identity provider says about the accounts of open sessions (see `idp_standing`).
+    idp_standing: Arc<idp_standing::IdpStanding>,
     /// The platform-wide bounds on verification mail: per source, per recipient domain and a
     /// global daily ceiling (VEZHA-235).
     verification_mail: Arc<verification_mail_guard::VerificationMailGuard>,
@@ -2663,6 +2679,16 @@ async fn keycloak_json(
 }
 
 async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError> {
+    request_keycloak_admin_token(oidc)
+        .await
+        .map(|(token, _expires_in)| token)
+}
+
+/// The admin token and the `expires_in` (seconds) the identity provider gave it, if it said (the
+/// session watchdog caches the token for part of that time, see `idp_standing`).
+async fn request_keycloak_admin_token(
+    oidc: &OidcConfig,
+) -> Result<(String, Option<u64>), ApiError> {
     // Prefer service account (client credentials) over admin user/password
     let (token_url, form_params) = if let (Some(cid), Some(csecret)) =
         (&oidc.service_client_id, &oidc.service_client_secret)
@@ -2715,9 +2741,10 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
         0x00010003,
     )
     .await?;
+    let expires_in = body.get("expires_in").and_then(|v| v.as_u64());
     body.get("access_token")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .map(|s| (s.to_string(), expires_in))
         .ok_or_else(|| ApiError::internal(0x00010004, "identity provider admin token missing"))
 }
 
@@ -4366,6 +4393,12 @@ async fn run_business_api() -> Result<()> {
     if let Some(advice) = client_ip::startup_advice(!expose_swagger, trusted_proxy_count) {
         warn!("{advice}");
     }
+    // VEZHA-22 (fix batch 2): without the proxy count the per-address download limit degenerates
+    if let Some(advice) =
+        abuse_limits::download_startup_warning(&state.abuse.settings, trusted_proxy_count)
+    {
+        warn!("{advice}");
+    }
     if let Some(note) = state
         .verification_mail
         .limits()
@@ -4772,12 +4805,22 @@ fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
     //
     // VEZHA-64 (6): the layer right outside it gives what is left of a framework rejection (an
     // authenticated caller's 400 / 415 / 422) the JSON `{code, error}` envelope.
+    //
+    // VEZHA-22 (G): the limit on state-changing requests (`abuse_limits::state_change_layer`) sits
+    // OUTSIDE `auth_first` and the envelope layer and INSIDE the CSRF guard: its scope covers the
+    // handler's authentication and the second one `auth_first` makes for a request an extractor
+    // refused (charged once per request, so a malformed body is no free request), and a request
+    // the CSRF guard refused is not counted.
     app.layer(axum::middleware::from_fn_with_state(
         state.clone(),
         auth_first::authenticate_before_extractor_errors,
     ))
     .layer(axum::middleware::from_fn(
         auth_first::envelope_extractor_refusals,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        abuse_limits::state_change_layer,
     ))
     .layer(axum::middleware::from_fn(csrf_guard))
     .layer(axum::middleware::from_fn_with_state(
@@ -4817,6 +4860,9 @@ struct AppConfig {
     /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214, see [`DEFAULT_SESSION_UNANSWERED_TICK_LIMIT`]):
     /// 5 when unset, 0 = no bound.
     session_unanswered_tick_limit: u32,
+    /// `STATE_CHANGE_RATE_PER_MIN`, `STREAM_MAX_PER_USER`, `AGENT_DOWNLOAD_RATE_PER_MIN` and
+    /// `WS_MAX_SESSION_SECS` (VEZHA-22 fix batch); a typo stops the start.
+    abuse: abuse_limits::AbuseSettings,
     /// `VERIFICATION_MAIL_DAILY_CEILING`, `VERIFICATION_MAIL_PER_IP_PER_HOUR` and
     /// `VERIFICATION_MAIL_PER_DOMAIN_PER_DAY` (VEZHA-235); a typo stops the start.
     verification_mail_limits: verification_mail_guard::VerificationMailLimits,
@@ -4938,10 +4984,13 @@ impl AppConfig {
         let verification_mail_limits =
             verification_mail_guard::VerificationMailLimits::from_lookup(lookup)
                 .map_err(|message| anyhow!(message))?;
+        let abuse =
+            abuse_limits::AbuseSettings::from_lookup(lookup).map_err(|message| anyhow!(message))?;
         Ok(Self {
             oidc,
             trusted_proxy_count,
             session_unanswered_tick_limit,
+            abuse,
             verification_mail_limits,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
             metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
@@ -4992,6 +5041,7 @@ async fn build_app_state_from(
         production,
         trusted_proxy_count,
         session_unanswered_tick_limit,
+        abuse,
         verification_mail_limits,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
@@ -5113,6 +5163,8 @@ async fn build_app_state_from(
         ws_dev_origins,
         client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
         session_unanswered_tick_limit,
+        abuse: Arc::new(abuse_limits::AbuseLimits::new(abuse)),
+        idp_standing: Arc::new(idp_standing::IdpStanding::new()),
         verification_mail: Arc::new(verification_mail_guard::VerificationMailGuard::new(
             verification_mail_limits,
         )),
@@ -5547,8 +5599,14 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str
 
 async fn serve_agent_download(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     axum::extract::Path(filename): axum::extract::Path<String>,
 ) -> Response {
+    // VEZHA-22 (G, QA-5): the route is unauthenticated and streams ~190 MB per request: a limit
+    // per client address (`AGENT_DOWNLOAD_RATE_PER_MIN`, default 30), before the file is opened.
+    if let Err(refusal) = state.abuse.charge_download(&headers, Instant::now()) {
+        return refusal.into_response();
+    }
     // VEZHA-64 (8): the directory of the state (`AppConfig.agent_binary_dir`, the one the
     // checksums and the upgrade sidecars are read from), not the literal of the image.
     agent_download_response(&state.agent_binary_dir, &filename).await
@@ -5829,7 +5887,7 @@ async fn register(
     }
     if password.len() < 8 {
         return Err(ApiError::bad_request(
-            0x00010012,
+            codes::ERR_REGISTER_PASSWORD_TOO_SHORT,
             "password must be at least 8 characters",
         ));
     }
@@ -12870,17 +12928,22 @@ async fn stream_admin_dashboard(
         ));
     }
 
+    // its own counter (`acquire_dashboard`): the dashboards of an administrator do not take the
+    // slots of their terminals, and the terminals do not refuse the dashboard
+    let stream_permit = state.abuse.acquire_dashboard(auth.user_id)?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let app_state = state.clone();
     Ok(ws
-        .on_upgrade(move |socket| {
+        .on_upgrade(move |socket| async move {
+            let _stream_permit = stream_permit;
             run_ws_with_session_watchdog(
                 watchdog_state,
                 user_id,
                 SessionRecheck::PlatformAdmin,
                 stream_admin_dashboard_socket(socket, app_state),
             )
+            .await;
         })
         .into_response())
 }
@@ -16871,6 +16934,8 @@ async fn stream_historical_metrics(
     AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HistoricalMetricsStreamQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    // VEZHA-22 (QA-4): the Origin first, as on the four WebSocket upgrades.
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &params.token)
         .ok_or_else(|| ApiError::unauthorized(0x000E0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
@@ -16886,6 +16951,8 @@ async fn stream_historical_metrics(
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
     require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+    // VEZHA-22 (G): one of the user's `STREAM_MAX_PER_USER` slots (see `stream_live_telemetry`).
+    let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
 
     // VEZHA-20: the optional window, read AFTER the gate (another cluster's path is refused like an
     // unknown server whatever the query says). An empty value is an absent one, as in
@@ -17062,7 +17129,8 @@ async fn stream_historical_metrics(
             auth,
         },
     );
-    Ok(Sse::new(s.take_until(watchdog)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(hold_permit(s.take_until(watchdog), stream_permit))
+        .keep_alive(KeepAlive::default()))
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -17087,6 +17155,10 @@ async fn require_user_with(
     paused: PausedRule,
 ) -> Result<AuthContext, ApiError> {
     let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
+    // VEZHA-22 (G): the identity provider has vouched for the token, so this is the verified user:
+    // the per-user limit on state-changing requests is charged here (inside the scope the router
+    // layer opened for a POST / PUT / PATCH / DELETE; a no-op for any other request).
+    abuse_limits::charge_user(user.id)?;
     reject_by_standing(state, &user.id, paused).await?;
     Ok(AuthContext {
         user_id: user.id,
@@ -19587,6 +19659,9 @@ async fn stream_live_telemetry(
     ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Query(query): Query<LiveTelemetryQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    // VEZHA-22 (QA-4): the Origin first, as on the four WebSocket upgrades (a missing header,
+    // a non-browser client, stays allowed; a foreign origin is a 403 before the credential is read).
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000E0004, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
@@ -19595,6 +19670,9 @@ async fn stream_live_telemetry(
     // the caller's role may read full process command lines (VEZHA-215): see
     // `FULL_COMMAND_LINE_MIN_ROLE`.
     let sees_full_command_lines = caller_sees_full_command_lines(&state, server_id, &auth).await?;
+    // VEZHA-22 (G): one of the user's `STREAM_MAX_PER_USER` slots, taken before anything is
+    // registered; it rides in the response stream and is released when the stream is dropped.
+    let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let full_command_lines = Arc::new(AtomicBool::new(sees_full_command_lines));
     let hub = state.agent_hub.clone();
     let redis = state.redis_conn.clone();
@@ -19668,7 +19746,23 @@ async fn stream_live_telemetry(
             full_command_lines: Some(full_command_lines),
         },
     );
-    Ok(Sse::new(s.take_until(watchdog)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(hold_permit(s.take_until(watchdog), stream_permit))
+        .keep_alive(KeepAlive::default()))
+}
+
+/// The stream of an SSE response that keeps its [`abuse_limits::StreamPermit`] until the stream is
+/// dropped (the client left, the watchdog ended it, or the response was never polled).
+fn hold_permit<S>(
+    stream: S,
+    permit: abuse_limits::StreamPermit,
+) -> impl futures_util::Stream<Item = S::Item>
+where
+    S: futures_util::Stream,
+{
+    stream.map(move |item| {
+        let _held = &permit;
+        item
+    })
 }
 
 /// Guard that decrements viewer counts when dropped (SSE client disconnects).
@@ -21696,6 +21790,9 @@ async fn ws_terminal(
     // VEZHA-146: a paused or unlicensed server opens no session; before the upgrade, so before
     // the TerminalOpen row too.
     require_remote_session_allowed(&state, server_id).await?;
+    // VEZHA-22 (G): one of the user's `STREAM_MAX_PER_USER` slots; released when the upgrade
+    // closure (or the session it starts) is dropped, whatever ends it.
+    let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
@@ -21710,8 +21807,9 @@ async fn ws_terminal(
     // The watchdog wraps ONLY the relay: the audit rows around it must survive the watchdog
     // ending the session (a cancelled future never reaches its tail: a session ended by a
     // revocation used to leave a TerminalOpen row with no TerminalClose).
-    Ok(ws.on_upgrade(move |socket| {
+    Ok(ws.on_upgrade(move |mut socket| {
         async move {
+            let _stream_permit = stream_permit;
             // Resolve user email for audit metadata
             let user_email = if let Some(ref pool) = biz_pool {
                 match pool.get().await {
@@ -21753,18 +21851,27 @@ async fn ws_terminal(
                 )
                 .await;
             }
-            run_ws_with_session_watchdog(
+            let ended = run_ws_with_session_watchdog(
                 watchdog_state,
                 user_id,
                 recheck,
-                run_terminal_session_with_audit(hub, nats, server_id, socket, &mut audit_ctx),
+                run_terminal_session_with_audit(hub, nats, server_id, &mut socket, &mut audit_ctx),
             )
             .await;
+            // VEZHA-22 (fix batch 2): the maximum age is told to the browser (close frame 1008,
+            // "max session age") and marked on the close row
+            if ended == abuse_limits::SessionEnd::MaxAge {
+                abuse_limits::tell_browser_max_age(&mut socket).await;
+            }
             // Every queued command row is written before the TerminalClose row, also when the
             // watchdog ended the session (the cancelled relay never reaches a tail of its own,
             // so the drain is here, with the close row, and the context is only borrowed)
             audit_ctx.finish().await;
-            let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
+            let close_meta = abuse_limits::with_end_reason(
+                serde_json::json!({"user_email": &user_email}),
+                ended,
+            )
+            .to_string();
             if let Some(ref pool) = biz_pool {
                 write_audit_log_on_pool(
                     pool,
@@ -21802,26 +21909,35 @@ async fn ws_vnc(
     // VEZHA-146: a paused or unlicensed server opens no session; before the upgrade, so before
     // the VncOpen row too.
     require_remote_session_allowed(&state, server_id).await?;
+    let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| async move {
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let _stream_permit = stream_permit;
         let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
         audit.open(audited, "VncOpen", serde_json::json!({})).await;
-        run_ws_with_session_watchdog(
+        let ended = run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
-            run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
+            run_tunnel_session(hub, nats, server_id, &mut socket, 3, 4, "vnc"),
         )
         .await;
+        if ended == abuse_limits::SessionEnd::MaxAge {
+            abuse_limits::tell_browser_max_age(&mut socket).await;
+        }
         // After the watchdog (a session it ended must still leave its close row, as for the
         // terminal).
         audit
-            .close(audited, "VncClose", serde_json::json!({}))
+            .close(
+                audited,
+                "VncClose",
+                abuse_limits::with_end_reason(serde_json::json!({}), ended),
+            )
             .await;
     }))
 }
@@ -21918,6 +22034,7 @@ async fn ws_docker_exec(
     // VEZHA-146: a paused or unlicensed server opens no session; after the input check (a bad id
     // keeps its 400), before the upgrade, so before the DockerExecOpen row too.
     require_remote_session_allowed(&state, server_id).await?;
+    let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
@@ -21925,20 +22042,30 @@ async fn ws_docker_exec(
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let audited_id = audit_container_id(&container_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| async move {
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let _stream_permit = stream_permit;
         let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
         let metadata = serde_json::json!({ "container_id": audited_id });
         audit
             .open(audited, "DockerExecOpen", metadata.clone())
             .await;
-        run_ws_with_session_watchdog(
+        let ended = run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
-            run_docker_exec_session(hub, nats, server_id, container_id, socket),
+            run_docker_exec_session(hub, nats, server_id, container_id, &mut socket),
         )
         .await;
-        audit.close(audited, "DockerExecClose", metadata).await;
+        if ended == abuse_limits::SessionEnd::MaxAge {
+            abuse_limits::tell_browser_max_age(&mut socket).await;
+        }
+        audit
+            .close(
+                audited,
+                "DockerExecClose",
+                abuse_limits::with_end_reason(metadata, ended),
+            )
+            .await;
     }))
 }
 
@@ -22273,9 +22400,13 @@ async fn run_terminal_session_with_audit(
     hub: Arc<grpc_modes::AgentHub>,
     nats: Option<async_nats::Client>,
     server_id: Uuid,
-    mut socket: WebSocket,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
     audit: &mut TerminalAuditCtx,
 ) {
+    // an owned socket (the tests) or a borrowed one (the handler keeps it to tell the browser why
+    // a session ended at its maximum age, VEZHA-22 fix batch 2)
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
     let online = hub.is_online(server_id).await;
     let nats_available = nats.is_some();
     tracing::info!(
@@ -22283,9 +22414,9 @@ async fn run_terminal_session_with_audit(
         "ws_terminal: dispatching session",
     );
     if online {
-        run_terminal_local_with_audit(&hub, server_id, &mut socket, audit).await;
+        run_terminal_local_with_audit(&hub, server_id, socket, audit).await;
     } else if let Some(nats) = nats {
-        run_terminal_nats_with_audit(&hub, &nats, server_id, &mut socket, audit).await;
+        run_terminal_nats_with_audit(&hub, &nats, server_id, socket, audit).await;
     } else {
         // No live agent and no NATS fallback. The FE will see this as a
         // very-fast WS close. Log so we can correlate user reports of
@@ -22664,13 +22795,15 @@ async fn run_tunnel_session(
     hub: Arc<grpc_modes::AgentHub>,
     nats: Option<async_nats::Client>,
     server_id: Uuid,
-    mut socket: WebSocket,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
     start_cmd: i32,
     stop_cmd: i32,
     kind: &str,
 ) {
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
     if hub.is_online(server_id).await {
-        run_tunnel_local(&hub, server_id, &mut socket, start_cmd, stop_cmd, kind).await;
+        run_tunnel_local(&hub, server_id, socket, start_cmd, stop_cmd, kind).await;
     } else if let Some(nats) = nats {
         let start_kind = nats_start_kind(start_cmd);
         let stop_kind = nats_stop_kind(stop_cmd);
@@ -22678,7 +22811,7 @@ async fn run_tunnel_session(
             &hub,
             &nats,
             server_id,
-            &mut socket,
+            socket,
             kind,
             start_kind,
             stop_kind,
@@ -23185,16 +23318,18 @@ async fn run_docker_exec_session(
     nats: Option<async_nats::Client>,
     server_id: Uuid,
     container_id: String,
-    mut socket: WebSocket,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
 ) {
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
     if hub.is_online(server_id).await {
-        run_docker_exec_local(&hub, server_id, container_id, &mut socket).await;
+        run_docker_exec_local(&hub, server_id, container_id, socket).await;
     } else if let Some(nats) = nats {
         run_tunnel_via_nats(
             &hub,
             &nats,
             server_id,
-            &mut socket,
+            socket,
             "terminal",
             "start-docker-exec",
             "stop-docker-exec",
@@ -23426,14 +23561,24 @@ fn require_allowed_ws_origin(state: &AppState, headers: &HeaderMap) -> Result<()
 /// variable). Only a 403 / 404 closes otherwise.
 ///
 /// It deliberately does NOT round-trip Keycloak's userinfo endpoint with the streaming-token
-/// snapshot from upgrade time: the access cookie has a 5-min TTL but sessions routinely run
-/// for hours, and the SPA's silent refresh rotates the cookie without updating the snapshot,
-/// so the snapshot was guaranteed to fail within a few minutes, killing terminals / VNC /
-/// docker exec for no security benefit. The cost: whatever lives only in the identity provider
-/// (the platform-admin claim of `AuthContext::is_admin`) is read at the upgrade and not again:
-/// the tick sees it only through the stored flag (above); everything that lives in OUR
-/// database (status, the stored flag, cluster membership, cluster role, grants, the
+/// snapshot from upgrade time, and it does NOT enforce the access token's expiry (OWNER
+/// decision, pinned by `a_session_is_not_ended_by_its_tokens_expiry`): the access cookie has a
+/// 5-min TTL but sessions routinely run for hours, and the SPA's silent refresh rotates the cookie
+/// without updating the snapshot, so the snapshot was guaranteed to fail within a few minutes,
+/// killing terminals / VNC / docker exec for no security benefit. The cost: whatever lives only in
+/// the identity provider (the platform-admin claim of `AuthContext::is_admin`) is read at the
+/// upgrade and not again: the tick sees it only through the stored flag (above); everything that
+/// lives in OUR database (status, the stored flag, cluster membership, cluster role, grants, the
 /// server's cluster) is re-read each tick.
+///
+/// Since the VEZHA-22 fix batch two more things bound a session, neither of which reads the token:
+///
+/// * the identity provider is asked, once per user per tick, whether the ACCOUNT is still
+///   enabled (`idp_standing`, the admin client the backend already has): a user disabled or
+///   deleted only at Keycloak loses every open session within one interval. It fails OPEN: an
+///   unreachable or confused identity provider keeps the session (logged, rate limited);
+/// * a remote-control session (terminal, VNC, docker exec) has a MAXIMUM AGE,
+///   `WS_MAX_SESSION_SECS` (default 28800 = 8 h, 0 = off), checked by the watchdog itself.
 ///
 /// Cost of one tick per open session, all primary-key or two-column lookups: 1 (status), plus
 /// the gate. A remote-control tunnel (terminal, VNC, docker exec) pays the licence gate of its
@@ -23846,40 +23991,107 @@ fn gate_verdict(user_id: Uuid, server_id: Uuid, gate: Result<Uuid, ApiError>) ->
 
 /// Resolves when a tick decides the session must end (never otherwise). Shared by the
 /// WebSocket wrapper below and the SSE stream (`take_until`).
-async fn session_watchdog(state: Arc<AppState>, user_id: Uuid, recheck: SessionRecheck) {
+async fn session_watchdog(
+    state: Arc<AppState>,
+    user_id: Uuid,
+    recheck: SessionRecheck,
+) -> abuse_limits::SessionEnd {
     session_watchdog_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
 }
 
 /// `session_watchdog` with the bound of one tick as a parameter (the tests use a short one).
+/// Returns why the session ended: the maximum age (`SessionEnd::MaxAge`) or a withdrawal.
 async fn session_watchdog_within(
     state: Arc<AppState>,
     user_id: Uuid,
     recheck: SessionRecheck,
     tick_limit: StdDuration,
-) {
+) -> abuse_limits::SessionEnd {
     let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
     interval.tick().await; // skip immediate first tick
     let mut grace = UnansweredTicks::default();
-    loop {
-        interval.tick().await;
-        let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
-        grace.learn(&outcome);
-        let verdict = grace.after_tick(
-            outcome,
-            state.session_unanswered_tick_limit,
-            recheck.holds_admin_authority(grace.admin_withdrawn),
-        );
-        if verdict == SessionVerdict::End {
-            if outcome.verdict == SessionVerdict::Keep {
-                tracing::warn!(
-                    user_id = %user_id,
-                    unanswered_ticks = grace.count,
-                    limit = state.session_unanswered_tick_limit,
-                    "session ended: the re-check could not be answered for too many ticks in a row (SESSION_UNANSWERED_TICK_LIMIT); the session is not an administrator's",
-                );
-            }
-            return;
+    // VEZHA-22 (E): the maximum age of a remote-control session (`WS_MAX_SESSION_SECS`), counted
+    // from here (the upgrade). It is raced against the WHOLE tick (biased: the age wins when both
+    // are ready), so a session does not outlive it by up to a minute, nor by a tick that is slow
+    // in the database or at the identity provider (VEZHA-22 fix batch 2).
+    let max_age = session_max_age(&state, &recheck);
+    let age_limit = async {
+        match max_age {
+            Some(age) => tokio::time::sleep(age).await,
+            None => std::future::pending::<()>().await,
         }
+    };
+    tokio::pin!(age_limit);
+    loop {
+        let tick = async {
+            interval.tick().await;
+            let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+            grace.learn(&outcome);
+            let verdict = grace.after_tick(
+                outcome,
+                state.session_unanswered_tick_limit,
+                recheck.holds_admin_authority(grace.admin_withdrawn),
+            );
+            if verdict == SessionVerdict::End {
+                if outcome.verdict == SessionVerdict::Keep {
+                    tracing::warn!(
+                        user_id = %user_id,
+                        unanswered_ticks = grace.count,
+                        limit = state.session_unanswered_tick_limit,
+                        "session ended: the re-check could not be answered for too many ticks in a row (SESSION_UNANSWERED_TICK_LIMIT); the session is not an administrator's",
+                    );
+                }
+                return true;
+            }
+            // VEZHA-22 (E): an account disabled or deleted at the IDENTITY PROVIDER ends the
+            // session too (see `idp_standing`). Asked after our own database (a session our
+            // database already ends does not cost a lookup), outside the tick's bound and the
+            // unanswered-tick count: a lookup that gets no answer keeps the session (fail open)
+            // and never counts toward that limit.
+            let idp = state.idp_standing.account(&state.oidc, user_id).await;
+            if idp.withdraws() {
+                tracing::info!(
+                    user_id = %user_id,
+                    standing = ?idp,
+                    "session invalidated mid-flight (the account is disabled or deleted at the identity provider); closing",
+                );
+                return true;
+            }
+            false
+        };
+        tokio::select! {
+            biased;
+            _ = &mut age_limit => {
+                tracing::info!(
+                    user_id = %user_id,
+                    max_age_secs = max_age.map_or(0, |age| age.as_secs()),
+                    "session ended: it reached its maximum age (WS_MAX_SESSION_SECS)",
+                );
+                return abuse_limits::SessionEnd::MaxAge;
+            }
+            ended = tick => {
+                if ended {
+                    return abuse_limits::SessionEnd::Withdrawn;
+                }
+            }
+        }
+    }
+}
+
+/// The maximum age of the session `recheck` guards: `WS_MAX_SESSION_SECS` for the three
+/// remote-control tunnels (terminal, VNC, docker exec: root-level control of a host), none for the
+/// dashboard and the two SSE streams (a read-only view; the watchdog still asks every tick).
+///
+/// What is NOT a bound, on purpose: the ACCESS TOKEN's expiry. A terminal outlives the 5-minute
+/// token (the SPA refreshes the cookie out of band, the session was authorised at its upgrade and
+/// the watchdog re-asks our database and the identity provider every minute), so the token's
+/// `exp` is not read here; the maximum age is what bounds a session whose account stays valid.
+fn session_max_age(state: &AppState, recheck: &SessionRecheck) -> Option<StdDuration> {
+    match recheck {
+        SessionRecheck::RemoteControl { .. } => state.abuse.settings.ws_max_session,
+        SessionRecheck::PlatformAdmin
+        | SessionRecheck::AdminHistory { .. }
+        | SessionRecheck::ServerAccess { .. } => None,
     }
 }
 
@@ -23952,21 +24164,26 @@ impl UnansweredTicks {
     }
 }
 
+/// Runs `session` until it ends or the watchdog ends it; says which (`SessionEnd`). The session
+/// future is dropped when this returns: a handler that wants to tell the browser why (the maximum
+/// age) keeps the socket outside the future (`&mut socket`) and writes to it afterwards.
 async fn run_ws_with_session_watchdog<F>(
     state: Arc<AppState>,
     user_id: Uuid,
     recheck: SessionRecheck,
     session: F,
-) where
+) -> abuse_limits::SessionEnd
+where
     F: std::future::Future<Output = ()>,
 {
     let watchdog = session_watchdog(state, user_id, recheck);
     tokio::pin!(session);
     tokio::pin!(watchdog);
     tokio::select! {
-        _ = &mut session => {}
-        _ = &mut watchdog => {
-            // session future drops here, dropping its socket → close.
+        _ = &mut session => abuse_limits::SessionEnd::SessionOver,
+        end = &mut watchdog => {
+            // the session future is dropped with this function; a socket it only borrowed stays
+            end
         }
     }
 }
@@ -24945,6 +25162,15 @@ fn apply_security_headers(response: &mut Response, is_html: bool) {
         // - object-src 'none' kills Flash / plugin-based XSS
         // - frame-ancestors 'none' is stricter than X-Frame-Options
         // - base-uri 'self' prevents <base> hijack
+        // - connect-src 'self' only (VEZHA-22 fix batch; it was `'self' wss: https:`, i.e. any
+        //   script that ever ran could send data to ANY https or wss host). The SPA reads only
+        //   same-origin: every `fetch`/`HttpClient` call is `/api/...`, the WebSockets and the
+        //   EventSources are built from `window.location.host`, and the identity provider is
+        //   reached by top-level NAVIGATION (authorize / logout redirects: not `connect-src`);
+        //   the code exchange and the refresh go through `/api/auth/*`. `'self'` covers the
+        //   same-host `wss:` of the terminal and VNC sockets in every browser that implements
+        //   CSP3 (Chrome 59+, Firefox 63+, Safari 15.4+). Nothing is derived from the OIDC issuer
+        //   because the browser never opens a connection to it.
         if !h.contains_key("Content-Security-Policy") {
             h.insert(
                 "Content-Security-Policy",
@@ -24954,7 +25180,7 @@ fn apply_security_headers(response: &mut Response, is_html: bool) {
                      style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; \
                      font-src 'self' data: https://fonts.gstatic.com; \
                      img-src 'self' data: blob:; \
-                     connect-src 'self' wss: https:; \
+                     connect-src 'self'; \
                      object-src 'none'; \
                      frame-ancestors 'none'; \
                      base-uri 'self'; \

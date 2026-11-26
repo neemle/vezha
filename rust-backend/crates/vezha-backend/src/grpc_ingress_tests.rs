@@ -6179,6 +6179,7 @@ async fn a_never_seen_server_without_a_secret_answers_and_costs_like_an_unknown_
             &world.db,
             never,
             &never_seen_hello_shape(shape, never, 3_000 + shape, now),
+            crate::grpc_modes::LegacyHelloPolicy::Admit,
         )
         .await
         .unwrap();
@@ -6191,6 +6192,7 @@ async fn a_never_seen_server_without_a_secret_answers_and_costs_like_an_unknown_
             &world.db,
             unknown,
             &never_seen_hello_shape(shape, unknown, 4_000 + shape, now),
+            crate::grpc_modes::LegacyHelloPolicy::Admit,
         )
         .await
         .unwrap();
@@ -7367,9 +7369,14 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
         hello
     };
     proof_work::take();
-    let outcome = verify_hello_identity(&world.db, unknown, &bad(unknown))
-        .await
-        .unwrap();
+    let outcome = verify_hello_identity(
+        &world.db,
+        unknown,
+        &bad(unknown),
+        crate::grpc_modes::LegacyHelloPolicy::Admit,
+    )
+    .await
+    .unwrap();
     let work = proof_work::take();
     assert!(matches!(
         outcome,
@@ -7379,9 +7386,14 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
     assert_eq!(work.last_key, crate::grpc_modes::UNKNOWN_SERVER_PROOF_KEY);
 
     let enrolled = world.id("s_secret");
-    let outcome = verify_hello_identity(&world.db, enrolled, &bad(enrolled))
-        .await
-        .unwrap();
+    let outcome = verify_hello_identity(
+        &world.db,
+        enrolled,
+        &bad(enrolled),
+        crate::grpc_modes::LegacyHelloPolicy::Admit,
+    )
+    .await
+    .unwrap();
     let work = proof_work::take();
     assert!(matches!(
         outcome,
@@ -7391,18 +7403,28 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
     assert_eq!(work.last_key, secret);
 
     let proven = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
-    let outcome = verify_hello_identity(&world.db, enrolled, &proven)
-        .await
-        .unwrap();
+    let outcome = verify_hello_identity(
+        &world.db,
+        enrolled,
+        &proven,
+        crate::grpc_modes::LegacyHelloPolicy::Admit,
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, HelloIdentity::Proven));
     assert_eq!(proof_work::take().macs, 1);
 
     // no secret, but SEEN (the seed stamps `last_seen_at` on every server without a secret): the
     // legacy admission, nothing computed
     let legacy = world.id("s_total");
-    let outcome = verify_hello_identity(&world.db, legacy, &default_hello(legacy))
-        .await
-        .unwrap();
+    let outcome = verify_hello_identity(
+        &world.db,
+        legacy,
+        &default_hello(legacy),
+        crate::grpc_modes::LegacyHelloPolicy::Admit,
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, HelloIdentity::Legacy));
     assert_eq!(
         proof_work::take().macs,
@@ -7418,9 +7440,14 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
             "UPDATE servers SET last_seen_at = NULL WHERE id = '{never}'"
         ))
         .await;
-    let outcome = verify_hello_identity(&world.db, never, &bad(never))
-        .await
-        .unwrap();
+    let outcome = verify_hello_identity(
+        &world.db,
+        never,
+        &bad(never),
+        crate::grpc_modes::LegacyHelloPolicy::Admit,
+    )
+    .await
+    .unwrap();
     let work = proof_work::take();
     assert!(matches!(
         outcome,
@@ -7434,11 +7461,135 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
             "UPDATE servers SET last_seen_at = NOW() WHERE id = '{never}'"
         ))
         .await;
-    let outcome = verify_hello_identity(&world.db, never, &default_hello(never))
-        .await
-        .unwrap();
+    let outcome = verify_hello_identity(
+        &world.db,
+        never,
+        &default_hello(never),
+        crate::grpc_modes::LegacyHelloPolicy::Admit,
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, HelloIdentity::Legacy));
     assert_eq!(proof_work::take().macs, 0);
+}
+
+/// VEZHA-22 (finding A), `LEGACY_HELLO_POLICY`. `admit` (the default) admits a seen server that has
+/// no identity secret and COUNTS the admission; `refuse` checks the same hello like an unknown server
+/// (one MAC under the fixed dummy key, one comparison: the work of every other refusal) and refuses
+/// it with its own logged cause. A server with a secret is not touched by either policy, a server
+/// that was never seen is refused by both, and the answer on the wire is the one uniform refusal
+/// (`identity_refusal`, pinned by `handshake_identity_matrix`: a `Refused` of any cause is that
+/// answer). The counter is process-wide, so it is only ever read as a lower bound.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets() {
+    use crate::grpc_modes::{
+        HelloIdentity, IdentityCause, LegacyHelloPolicy, legacy_hello_admitted, proof_work,
+        verify_hello_identity,
+    };
+    let world = World::create().await;
+    let now = datetime::unix_now();
+    let legacy = world.id("s_total");
+    let enrolled = world.id("s_secret");
+    let bad = |server: Uuid| {
+        let mut hello = default_hello(server);
+        hello.identity_hmac_hex = "ab".repeat(32);
+        hello.identity_nonce_hex = NONCE.to_string();
+        hello.identity_timestamp = now;
+        hello
+    };
+
+    // admit: the legacy admission, counted (a lower bound: other tests of the process add to it)
+    let before = legacy_hello_admitted();
+    let outcome = verify_hello_identity(
+        &world.db,
+        legacy,
+        &default_hello(legacy),
+        LegacyHelloPolicy::Admit,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, HelloIdentity::Legacy));
+    assert!(
+        legacy_hello_admitted() > before,
+        "an admitted legacy hello was not counted"
+    );
+
+    // refuse: the same server, the same hello, refused with the work of an unknown id
+    proof_work::take();
+    let before = legacy_hello_admitted();
+    let outcome = verify_hello_identity(
+        &world.db,
+        legacy,
+        &default_hello(legacy),
+        LegacyHelloPolicy::Refuse,
+    )
+    .await
+    .unwrap();
+    let work = proof_work::take();
+    assert!(
+        matches!(
+            outcome,
+            HelloIdentity::Refused(IdentityCause::LegacyRefused)
+        ),
+        "a legacy hello was admitted under `refuse`"
+    );
+    assert_eq!((work.macs, work.compares), (1, 1), "{work:?}");
+    assert_eq!(work.last_key, crate::grpc_modes::UNKNOWN_SERVER_PROOF_KEY);
+    // (a refusal is not an admission; other tests may add to the counter meanwhile, so the bound
+    // is only that it did not go DOWN)
+    assert!(legacy_hello_admitted() >= before);
+
+    // refuse changes nothing for a server that has a secret: a wrong proof is still a mismatch and a
+    // good one is still proven
+    let outcome = verify_hello_identity(
+        &world.db,
+        enrolled,
+        &bad(enrolled),
+        LegacyHelloPolicy::Refuse,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        HelloIdentity::Refused(IdentityCause::ProofMismatch)
+    ));
+    let proven = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
+    let outcome = verify_hello_identity(&world.db, enrolled, &proven, LegacyHelloPolicy::Refuse)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, HelloIdentity::Proven));
+
+    // a server that was never seen is refused by BOTH policies, with its own cause
+    let never = world.id("s_360");
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = '{never}'"
+        ))
+        .await;
+    for policy in [LegacyHelloPolicy::Admit, LegacyHelloPolicy::Refuse] {
+        let outcome = verify_hello_identity(&world.db, never, &default_hello(never), policy)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                HelloIdentity::Refused(IdentityCause::NoSecretNeverSeen)
+            ),
+            "{policy:?}"
+        );
+    }
+    // an id that is no server: the same under both
+    for policy in [LegacyHelloPolicy::Admit, LegacyHelloPolicy::Refuse] {
+        let unknown = Uuid::new_v4();
+        let outcome = verify_hello_identity(&world.db, unknown, &bad(unknown), policy)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            HelloIdentity::Refused(IdentityCause::UnknownServer)
+        ));
+    }
 }
 
 /// VEZHA-176 QA, the enrolment RPCs (leak audit): the texts our own handlers answer are NOT

@@ -282,7 +282,8 @@ use super::nonce_cache::ReplayGuard;
 use super::redis_stub::RedisStub;
 
 /// `count` inserts of fresh nonces (numbered from `first`) spread over `servers` servers; returns
-/// how long they took.
+/// how long they took (reported only: no assertion reads it, a wall-clock bound is a statement
+/// about the host, see the note on the next test).
 fn timed_inserts(cache: &NonceCache, servers: u128, first: usize, count: usize) -> Duration {
     let started = Instant::now();
     for n in first..first + count {
@@ -294,33 +295,45 @@ fn timed_inserts(cache: &NonceCache, servers: u128, first: usize, count: usize) 
     started.elapsed()
 }
 
+/// The cost of an insert is asserted as the number of entries the cache TOUCHED (removed by a purge
+/// or an eviction, or examined by the scan of a server at its cap: `NonceCache::work`), never as
+/// seconds. A count does not move with the load of the host; the wall-clock bounds these tests had
+/// (an absolute 5 s and 20 s, and a ratio plus a second) failed on a host at a load average of
+/// 50 to 120 although the code was fine. What they proved is kept: the cost per insert is
+/// constant for a cache whose every insert evicts, it does not follow the size of the cache
+/// (a 200 times larger one here), and a server at its cap pays for ITS entries only.
 #[test]
 fn an_insert_into_a_full_cache_costs_what_an_insert_into_a_small_one_costs() {
     // The CPU DoS to rule out: a purge or an eviction that walks the cache would make every hello
     // cost O(entries). Both caches evict on every insert here (every entry is live), one at 1 000
-    // entries and one at the production 200 000; the cost per insert must not follow the size.
+    // entries and one at the production 200 000.
     let (small, _) = cache_with(1_000, MAX_PER_SERVER, T0);
     timed_inserts(&small, 100, 0, 1_000);
+    let small_before = small.work();
     let small_time = timed_inserts(&small, 100, 1_000, 3_000);
+    let small_work = small.work() - small_before;
     assert_eq!(small.len(), 1_000);
 
     let (full, _) = cache_at(T0);
     // 1 000 servers x 200: each below its own cap, so the global cap is the one that acts
     timed_inserts(&full, 1_000, 0, MAX_ENTRIES);
     assert_eq!(full.len(), MAX_ENTRIES);
+    let full_before = full.work();
     let full_time = timed_inserts(&full, 1_000, MAX_ENTRIES, 3_000);
+    let full_work = full.work() - full_before;
     assert_eq!(full.len(), MAX_ENTRIES);
     assert_eq!(full.counters().evicted_live, 3_000);
     eprintln!(
         "MEASURED (debug build, loaded host): 3 000 inserts with an eviction each: {full_time:?} \
-         at {MAX_ENTRIES} entries ({:?} each), {small_time:?} at 1 000",
-        full_time / 3_000
+         ({full_work} entries touched) at {MAX_ENTRIES} entries, {small_time:?} ({small_work} \
+         touched) at 1 000"
     );
-    assert!(
-        full_time < small_time * 20 + Duration::from_secs(1),
-        "3 000 inserts: {full_time:?} at {MAX_ENTRIES} entries against {small_time:?} at 1 000: \
-         the cost of an insert follows the size of the cache"
+    // exactly one entry evicted per insert, in a cache of either size
+    assert_eq!(
+        small_work, 3_000,
+        "one eviction per insert at 1 000 entries"
     );
+    assert_eq!(full_work, 3_000, "one eviction per insert at the full cap");
 }
 
 #[test]
@@ -334,36 +347,75 @@ fn a_whole_generation_of_expired_entries_is_dropped_once_and_costs_nothing_after
     }
     let late = T0 + IDENTITY_WINDOW_SECS + SAFETY_MARGIN_SECS;
     now.store(late, Ordering::SeqCst);
+    let before = cache.work();
     assert_eq!(cache.remember(server(1), &nonce(0), late), Ok(()));
     assert_eq!(cache.len(), 1, "one purge dropped all 100 000");
+    assert_eq!(
+        cache.work() - before,
+        100_000,
+        "the purge removed each expired entry once"
+    );
     assert_eq!(cache.counters().evicted_live, 0);
-    // the nonce of the first generation is forgotten, as it should be; the next inserts are plain
-    let started = Instant::now();
+    // the nonce of the first generation is forgotten, as it should be; the next inserts are plain:
+    // nothing is purged, evicted or scanned (a cost counted, not timed)
+    let after_purge = cache.work();
+    // (spread over servers, so that no server reaches its own cap: that scan is another test)
     for n in 1..10_000 {
-        assert_eq!(cache.remember(server(1), &nonce(n), late), Ok(()));
+        assert_eq!(
+            cache.remember(server(1 + n as u128), &nonce(n), late),
+            Ok(())
+        );
     }
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        cache.work(),
+        after_purge,
+        "the inserts after the purge touched nothing"
+    );
 }
 
 #[test]
 fn one_server_at_its_cap_pays_a_bounded_scan_per_insert() {
     // the per-server eviction looks at that server's own entries only (at most MAX_PER_SERVER),
-    // whatever the rest of the cache holds
-    let (cache, _) = cache_at(T0);
-    timed_inserts(&cache, 1_000, 0, 100_000);
-    let started = Instant::now();
-    for n in 1_000_000..1_050_000 {
-        assert_eq!(cache.remember(server(7), &nonce(n), T0), Ok(()));
-    }
-    let elapsed = started.elapsed();
-    eprintln!(
-        "MEASURED (debug build, loaded host): 50 000 inserts of one server at its cap: {elapsed:?} ({:?} each)",
-        elapsed / 50_000
+    // whatever the rest of the cache holds: the same 50 000 inserts of one server touch exactly
+    // the same number of entries in a cache that holds 100 000 others and in an empty one
+    let others = {
+        let (cache, _) = cache_at(T0);
+        timed_inserts(&cache, 1_000, 0, 100_000);
+        cache
+    };
+    let alone = cache_at(T0).0;
+    let flood = |cache: &NonceCache| {
+        let before = cache.work();
+        let started = Instant::now();
+        for n in 1_000_000..1_050_000 {
+            assert_eq!(cache.remember(server(7), &nonce(n), T0), Ok(()));
+        }
+        eprintln!(
+            "MEASURED (debug build, loaded host): 50 000 inserts of one server at its cap: {:?}",
+            started.elapsed()
+        );
+        cache.work() - before
+    };
+    let in_big = flood(&others);
+    let in_empty = flood(&alone);
+    // server 7 already held 100 entries in the big cache (1 000 servers): it reaches its cap there
+    // sooner, so count the scans, not the first inserts: both are bounded by the same per-insert
+    // scan of MAX_PER_SERVER entries plus the one eviction
+    let per_insert_bound = (MAX_PER_SERVER as u64 + 1) * 50_000;
+    assert!(
+        in_big <= per_insert_bound,
+        "{in_big} touched in the big cache"
     );
-    // 50 000 inserts of 512-entry scans is ~26 million comparisons: seconds only in a debug build
-    // on a loaded host; a scan of the whole cache would be 5 billion
-    assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
-    assert!(cache.len() <= 100_000 + MAX_PER_SERVER);
+    assert!(
+        in_empty <= per_insert_bound,
+        "{in_empty} touched in the empty cache"
+    );
+    // a scan of the whole cache would be 100 000 entries per insert: 5 billion
+    assert!(
+        in_big.abs_diff(in_empty) <= 2 * (MAX_PER_SERVER as u64 + 1) * 100,
+        "the work follows the cache, not the server: {in_big} against {in_empty}"
+    );
+    assert!(others.len() <= 100_000 + MAX_PER_SERVER);
 }
 
 #[test]

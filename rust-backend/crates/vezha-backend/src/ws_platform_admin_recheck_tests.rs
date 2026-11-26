@@ -720,7 +720,11 @@ async fn db_a_blackhole_cannot_hold_a_demoted_platform_admins_sessions_past_the_
 
 /// One watchdog of `kind` for `who`, run as the routes run them (the live-telemetry stream's
 /// is the bare `session_watchdog`), captured as a platform admin.
-fn spawn_session<W: World>(world: &W, who: Person, kind: Kind) -> tokio::task::JoinHandle<()> {
+fn spawn_session<W: World>(
+    world: &W,
+    who: Person,
+    kind: Kind,
+) -> tokio::task::JoinHandle<crate::abuse_limits::SessionEnd> {
     let state = world.state().clone();
     let user = world.user(who);
     let session = recheck(world, who, kind, true);
