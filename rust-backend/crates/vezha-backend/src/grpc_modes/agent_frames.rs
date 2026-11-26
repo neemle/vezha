@@ -32,6 +32,10 @@ pub(super) const LAST_SEEN_REFRESH_INTERVAL: StdDuration = StdDuration::from_sec
 /// (counted and logged); it never holds the stream's read loop, which does not wait for it at all.
 pub(super) const LAST_SEEN_UPDATE_BOUND: StdDuration = StdDuration::from_secs(1);
 
+/// How long a refresh waits for a place of the pool when every one is in use by another task
+/// (VEZHA-33 S1), inside [`LAST_SEEN_UPDATE_BOUND`].
+const LAST_SEEN_PLACE_WAIT: StdDuration = StdDuration::from_millis(250);
+
 /// The most refresh statements of the whole process that may be in flight at once, whatever the
 /// number of streams. Every refresh is a statement on the ONE connection the business pool holds
 /// (the same one the hello, the policy loops and the telemetry persistence use), and every stream
@@ -398,7 +402,11 @@ impl LastSeenRefresher {
         tokio::spawn(async move {
             let _slot = slot;
             let statement = async {
-                let conn = pool.usable_connection().await?;
+                // a place taken by another task's statement is waited for briefly (VEZHA-33 S1);
+                // no idle connection at all (a database that is down) is still an answer at once
+                let conn = pool
+                    .usable_connection_within(LAST_SEEN_PLACE_WAIT)
+                    .await?;
                 Some(
                     conn.execute(
                         "UPDATE servers SET last_seen_at = NOW() WHERE id = $1",

@@ -1218,6 +1218,28 @@ impl PgPool {
         self.take_idle(permit).ok()
     }
 
+    /// [`usable_connection`](Self::usable_connection) for a caller that may wait up to `wait` for a
+    /// place when every place of the pool is taken by a caller that is USING its connection (VEZHA-33
+    /// S1: with one shared connection the best-effort statement of an agent stream always found it;
+    /// with exclusive checkout it can meet a statement of another task, which lasts milliseconds on
+    /// a healthy database). Like `usable_connection` it never opens a connection and never queues
+    /// on the reconnect lock: a pool with no idle connection (a database that is down, a cold
+    /// pool) answers `None` as before, and so does one whose places stay taken for `wait`.
+    pub(crate) async fn usable_connection_within(&self, wait: StdDuration) -> Option<PgConn> {
+        let permit = match self.shared.permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                let _waiting = WaiterGuard::new(&self.shared.waiters);
+                tokio::time::timeout(wait, self.shared.permits.clone().acquire_owned())
+                    .await
+                    .ok()?
+                    .ok()?
+            }
+            Err(TryAcquireError::Closed) => return None,
+        };
+        self.take_idle(permit).ok()
+    }
+
     /// Force-reconnect the pool regardless of current is_closed() state.
     /// Used as recovery after a transient query failure (e.g. "Closed"
     /// error from a connection that died mid-operation).

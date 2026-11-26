@@ -15644,9 +15644,8 @@ async fn issue_license_to_server(
         return Err(ApiError::internal(0x00080033, "DB required"));
     };
 
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let server_meta = client
+    let mut conn = pool.get().await?;
+    let server_meta = conn
         .query_opt(
             "SELECT s.cluster_id, c.owner_id FROM servers s \
              JOIN clusters c ON c.id = s.cluster_id WHERE s.id = $1",
@@ -15681,7 +15680,22 @@ async fn issue_license_to_server(
     let license_id = Uuid::new_v4();
     let assignment_id = Uuid::new_v4();
     let ip = extract_client_ip(&headers);
-    let row = client
+    // VEZHA-33 S1: issues for one server run one after the other. On the one shared connection they
+    // queued; on pooled connections the statement's snapshot is taken BEFORE it waits for the
+    // server row, so a second issue would not see the first one's assignment and leave two
+    // active. The advisory lock is taken first and the statement runs after it (READ COMMITTED
+    // takes its snapshot when the statement starts), in one transaction.
+    let tx = conn
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the licence issue", e))?;
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+        &[&format!("issue-license:{server_id}")],
+    )
+    .await
+    .map_err(|e| db_error("failed to serialise the licence issue", e))?;
+    let row = tx
         .query_opt(
             ISSUE_LICENSE_SQL,
             &[
@@ -15701,6 +15715,9 @@ async fn issue_license_to_server(
         .map_err(issue_license_error)?
         // the server was deleted between the lookup and the statement: nothing was written
         .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the licence issue", e))?;
 
     Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
 }
