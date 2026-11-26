@@ -634,6 +634,35 @@ fn db_cases() -> Vec<Case> {
         .json(EXCHANGE_BODY)
         .who(Who::Deleted)
         .idp(IssueTokens),
+        // VEZHA-33 F1 QA (gap C): the database-tier twins of the memory-tier sign-in cases that
+        // left with the in-memory user store (login_ok_admin, me_with_cookie_token,
+        // metrics_with_user_token, refresh_ok, refresh_snake_case_field_is_accepted,
+        // refresh_cookie_ok); the others have theirs above (db_login_seeded_user,
+        // db_me_seeded_user, db_me_platform_admin, db_metrics_counts_the_seeded_rows,
+        // db_oidc_exchange_seeded_user)
+        case("db_login_platform_admin", "POST", "/api/auth/login")
+            .json(r#"{"email":"Root@Vezha.Test","password":"correct horse"}"#)
+            .who(Who::Admin)
+            .idp(IssueTokens),
+        case("db_me_cookie_token", "GET", "/api/auth/me").creds(Cookie),
+        case("db_metrics_with_user_token", "GET", "/metrics").creds(Bearer),
+        case("db_refresh_seeded_user", "POST", "/api/auth/refresh")
+            .json(r#"{"refreshToken":"refresh-token-1"}"#)
+            .idp(IssueTokens),
+        case(
+            "db_refresh_snake_case_field_is_accepted",
+            "POST",
+            "/api/auth/refresh",
+        )
+        .json(r#"{"refresh_token":"refresh-token-1"}"#)
+        .idp(IssueTokens),
+        case(
+            "db_refresh_cookie_seeded_user",
+            "POST",
+            "/api/auth/refresh-cookie",
+        )
+        .creds(RefreshCookie)
+        .idp(IssueTokens),
     ]
 }
 

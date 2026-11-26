@@ -79,6 +79,10 @@ mod auth_audience_tests;
 #[cfg(test)]
 mod auth_db_outage_tests;
 #[cfg(test)]
+mod auth_f1_qa_compare_tests;
+#[cfg(test)]
+mod auth_f1_qa_tests;
+#[cfg(test)]
 mod auth_f1_tests;
 mod auth_first;
 #[cfg(test)]

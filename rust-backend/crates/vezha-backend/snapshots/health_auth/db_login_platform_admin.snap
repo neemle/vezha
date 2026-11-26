@@ -1,0 +1,16 @@
+POST /api/auth/login
+> idp: /token issues tokens for a valid platform admin
+> database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
+> body: {"email":"Root@Vezha.Test","password":"<secret>"}
+
+200 OK
+content-type: application/json
+set-cookie: auth_token=<value>; HttpOnly; SameSite=Strict; Path=/; Max-Age=<secs>; Secure
+set-cookie: auth_refresh_token=<value>; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age=<secs>; Secure
+set-cookie: csrf_token=<value>; SameSite=Strict; Path=/; Max-Age=<secs>; Secure
+
+{
+  "accessToken": "<jwt>",
+  "expiresAt": "<ts>",
+  "refreshToken": "<token>"
+}
