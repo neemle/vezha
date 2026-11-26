@@ -361,9 +361,10 @@ async fn the_policy_refusals_come_before_any_download() {
     let e = perform_upgrade("http://127.0.0.1:1/f", "aa", "1", "c2ln", None)
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("no embedded signing pubkey"), "{e}");
+    assert!(e.to_string().contains("no embedded update key set"), "{e}");
 }
 
+mod bundle;
 #[cfg(unix)]
 mod keyed;
 mod qa;
