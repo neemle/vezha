@@ -74,7 +74,14 @@ async fn qa_two_thousand_creates_hold_every_user_to_the_cap_and_leak_no_lock() {
     for (n, user) in users.iter().enumerate() {
         insert_user(&admin, *user, &format!("storm{n}@vezha.test")).await;
     }
-    let pool = channel_pool(&db, "qa-storm-pool", 10).await;
+    // The 2000 creates queue behind the ten places, and the last of them waits for the 1990 before
+    // it. The pool's own acquire bound (60 s in a test process, 5 s in production) is a wall-clock
+    // bound on that queue, and a starved runner exceeded it (a create answered 503 `0x00090001` at
+    // 61 s). What this test proves is the cap and the leak check, not the speed of the queue: the
+    // storm's pool waits for as long as the storm needs (15 minutes is far above any runner).
+    let pool = channel_pool(&db, "qa-storm-pool", 10)
+        .await
+        .with_acquire_limit(Duration::from_secs(900));
     // 0, 8 and 9 already exist; a verified Email and a Telegram channel of user 1 do not count
     for (user, existing) in [(users[1], 8_u32), (users[2], 9)] {
         for n in 0..existing {
@@ -180,9 +187,10 @@ async fn qa_a_create_cancelled_while_it_waits_for_the_user_lock_leaves_nothing()
     )
     .await;
     assert!(waiting.is_err(), "the create waits for the held lock");
-    // user b does not wait for a's lock
+    // user b does not wait for a's lock (the holder keeps it for ever, so a create that waited for it
+    // would never end: the bound only has to exceed what a starved runner needs for one insert)
     let other = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         insert_via(&pool, &email_channel_of(b, 1)),
     )
     .await
@@ -194,7 +202,7 @@ async fn qa_a_create_cancelled_while_it_waits_for_the_user_lock_leaves_nothing()
     // release, and give the server a moment to finish with the dead session.)
     holder.batch_execute("COMMIT").await.unwrap();
     let mut state = (1_i64, 1_i64);
-    for _ in 0..100 {
+    for _ in 0..600 {
         state = leaks(&admin).await;
         if state == (0, 0) {
             break;
@@ -204,7 +212,7 @@ async fn qa_a_create_cancelled_while_it_waits_for_the_user_lock_leaves_nothing()
     assert_eq!(
         state,
         (0, 0),
-        "a cancelled create left a lock or an open transaction"
+        "a cancelled create left a lock or an open transaction (30 s)"
     );
     assert_eq!(
         unverified_of(&admin, a).await,
