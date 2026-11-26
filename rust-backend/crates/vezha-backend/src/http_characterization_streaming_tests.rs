@@ -15448,7 +15448,10 @@ async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_secon
     // flight is not touched either way (checked below).
     let_the_watchdog_run().await;
     let end = terminal
-        .expect_end("the removed admin's terminal to end at the first tick", STEP)
+        .expect_end(
+            "the removed admin's terminal to end at the first tick",
+            STEP,
+        )
         .await;
     assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
     assert!(

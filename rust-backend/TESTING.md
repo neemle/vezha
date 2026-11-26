@@ -18297,3 +18297,93 @@ property, and none was relaxed beyond that:
 | `http_characterization_admin_tests::*_parked_in_keycloak_holds_no_connection_*` | `Weak` count of the replaced `Arc<Client>` reaches 0 | `pool.stats().in_use == 0` while the handler is parked, and after the pool replaced its connection |
 | 13 sites reading `pool.client.read().await.is_closed()` | the one connection | `PgPool::all_connections_closed()` (and `take_idle_unchecked()` for the driver's own `Closed` error) |
 | 4 source pins reading `main.rs` | the pool constants and the connection-task log site | the same text, in `pg_pool.rs` |
+
+## VEZHA-33 S1 completion
+
+Branch `run8-s1f`, cut from `run8-s1` a1286fda. Docker `vezha165-live:1` (Rust 1.100.0), target `/target/r8s1f`, Postgres `pg.lite`
+`max_connections=100` (`r8s1f-pg`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `PROTOC_INCLUDE` = the vendored protobuf include of the cargo
+registry. This section is step (f) of the architecture handoff (comment 180b74d4 on VEZHA-33) and the gates S1 could not finish. The test tiers
+were run on the compiled test binaries directly (`cargo test --no-run`, then the binary with the arguments `backend-tests.sh` gives it, without
+`cargo`'s stop at the first failing binary), so that a failure does not hide the count.
+
+### Step (f): no pooled connection across external I/O (the audit)
+
+Every function of `main.rs`, `grpc_modes.rs`, `alert_eval.rs`, `notify.rs`, `telemetry_ingest` and the other production modules that takes a
+pooled connection (`get`, `get_as`, `usable_connection`, `begin`) and, in the same function, calls the identity provider (JWKS, userinfo,
+Keycloak admin), a NATS publish or subscribe, the mail relay or the Telegram API was listed by a script and read by hand. The handoff said
+`send_channel_otp` takes no connection: in this tree it does (`_pool_guard`), and it held it across the SMTP relay.
+
+| site | external call | decision |
+|---|---|---|
+| `ensure_oidc_user_db` (every authenticated request; `verify_admin_role`: JWKS fetch up to `OIDC_HTTP_TIMEOUT`) | JWKS / userinfo | RELEASE-AND-REACQUIRE: the lookups of the user (by e-mail, then the legacy table) run on one connection that is given back BEFORE the verdict is asked for; the admin-flag write, the provisioning insert and the invitation acceptance each take one again, as late as possible. It takes the pool, not a connection (`accept_pending_invitations` too). Answers unchanged: a write whose connection cannot be taken after the verdict answers the 500 of the failed statement (`write_without_connection`), the first lookup keeps the pool's 503, the invitation acceptance still never fails a sign-in |
+| `sync_keycloak_users_once` (5-minute sweep) | one Keycloak admin call per user | REORDER: the rows are read in a scope, the connection is given back before the first Keycloak call (it was held for the whole sweep) |
+| `send_channel_otp` | SMTP relay (`send_verification_email`) | RELEASE-AND-REACQUIRE: the connection used for the guards and the caps is given back before the mail, the store of the code takes one again |
+| `delete_cluster`, `create_alert_rule`, `delete_alert_rule` | NATS publish (`announce_rules_changed`, 2 s bound) | REORDER: `drop(_pool_guard)` before the announcement (nothing is read after it) |
+| `update_alert_rule`, `create_alert_rule_group`, `update_alert_rule_group`, `delete_alert_rule_group` | the same publish | DOCUMENTED AS BOUNDED: the publish is a core-NATS enqueue with a hard 2 s cap, and the handler reads the row back on the SAME connection afterwards (the rule of the pool section: read-backs stay on the connection of the write). Revisit with D1 (alerts), which converts these writes to transactions and announces after the commit |
+| `change_user_role`, `customer_action` | Keycloak | already correct (VEZHA-97): the connection is given back before Keycloak |
+| `upgrade_agent`, `ws_terminal` (e-mail lookup), the Telegram poller, `record_dead_letter` | NATS / Telegram in the same function | the connection is scoped to the statement or the block, none is held across the call |
+| `alert_eval::run` / `evaluate` | core-NATS publishes of the incident events | LEFT FOR T-ALERT (the slice that owns `alert_eval.rs`): the evaluator holds one connection of each of its two private pools per message, for the statements and the publishes of that message; nothing else uses those pools |
+| `grpc_modes.rs`, `grpc_modes/*`, `telemetry_ingest*` | | none found |
+
+### The 7 tests that failed on a1286fda
+
+All seven pass (the final run of the 7 was on the binary of commit 4c1b99e4). Five were the held connection of `ensure_oidc_user_db` (the
+test's JWKS hook cuts the database and waits for `all_connections_closed()`, which a connection held by the request in the middle of the JWKS
+call never allowed). Two needed more than the reorder:
+
+| test | what else it showed | change |
+|---|---|---|
+| `db_a_first_login_during_an_outage_is_refused_and_works_after_it` | the provisioning insert now takes its connection AFTER the JWKS call, where the database is already gone: the pool's 503 instead of the 500 of the failed insert | `write_without_connection`: the write answers the 500 it always did (this test is NOT changed) |
+| `db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_first_tick_that_can_ask` | (1) three session ticks queued behind the connect an unbounded caller (the dashboard loop) made into the hole; that connect failed when the test's clock jumped past its bound and the ticks ADOPTED its failure, so the first tick after the heal was unanswered. (2) The request that met the hole is no longer "stuck on the shared connection for good" | (1) `TickScope::session_tick`: a session tick that waited for another caller's connect and saw it fail makes an attempt of its own (the hold-off window still refuses it right after a failed attempt in production; there is none in a test process). Not a test change. (2) FLIPPED, with a comment citing handoff step (f) and 2.1: when the request found no idle connection it waits for a connection to be made, and the pool ends that wait at its acquire bound with its own 503; the assertion is now "if it ended, with 503, never with a 200 the replacement answered" (it was "is not finished") |
+
+### Further findings of the whole db tier (not among the 7)
+
+The whole db tier ran for the first time on this tree (the binary of commit 4c1b99e4, `--ignored --test-threads 8`, 2022 s): **1419 passed,
+15 failed**. The 7 tests above were not among them. Classification of the 15:
+
+| test(s) | cause | status |
+|---|---|---|
+| `agent_frames_tests::many_frames_make_few_statements`, `agent_frames_tests::qa::several_streams_make_one_statement_each_per_window` | the best-effort `last_seen_at` refresh asks `usable_connection()`, which never waits and never opens: with exclusive checkout the one idle connection is often in use for a few milliseconds (the 30 s policy-refresh tick lands on the same window boundary the test creates with its clock jump), so the refresh of a window was skipped | `PgPool::usable_connection_within(250 ms)`: waits briefly for a connection another task is using, answers at once when no connection is in use (a cold pool, a database that is down), still never opens one. Re-run results in the gates section |
+| `four_concurrent_issues_leave_one_active_assignment_and_consistent_rows`, `http_characterization_clusters_tests::parallel_assignments_to_one_server_leave_one_active_assignment` | NOT a pool defect: a limit of the one-statement issue / attach (VEZHA-85 QA: the tests' own docs say a second backend's statement does not see the first one's rows) that the one shared connection hid inside one process: the statement's snapshot is taken before it waits for the server row, so two on two connections leave two active assignments | OPEN, for D3 (licences, "Tx item 3"). The fix is `pg_advisory_xact_lock` of the server inside a transaction, then the statement (tried: both tests went green), but it breaks three source pins that say "one statement, no transaction" (`the_issue_is_one_statement_and_the_handler_refuses_before_running_it`, `vezha82::each_server_write_is_one_statement_with_its_audit_row_in_it`, `the_assignment_is_one_statement_and_the_handler_has_no_second_write`), which the handoff says the OWNING slice updates and nobody relaxes: the change was reverted. The two db tests stay red until D3 |
+| `db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_second_tick_and_is_not_cancelled` | the premise was the pipelined shared connection (tick 1 queued behind the blocked statement, gave up at its bound, tick 2 ended the session). In the pool the blocked request holds a connection of its own and tick 1 asks on another | FLIPPED on purpose (the comment in the test cites handoff 2.1 and 2.5): the revoked session ends at the FIRST tick while the lock is still held; the request in flight is still not cancelled and completes after the release |
+| ten tests of `http_characterization_admin_tests` (`database_cases_match_their_snapshots`, `every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500`, `qa_vezha1::*` x4, `qa_vezha146::*` x3, `qa_vezha193::qa193_...`) | not reproduced: every one passed when re-run (alone, and as a group of 17 with `--test-threads 4`) on the same binary. They failed together in the full run, while the host was at a load of 30 to 50 and a second process of mine was also using the same Postgres. Classified as contention, not proven | none |
+
+### Gates
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK (`cargo fmt --all --check`), run on the tip |
+| `clippy-gate.sh backend` | OK: **144 warnings in 23 (lint, file) groups** (baseline file 171 / 26; a1286fda 147 / 23), nothing new, 8 groups improved (the baseline was NOT refreshed: the owner's call). Run on a snapshot of the tree that still had the licence transaction (later taken out again) and a `usable_connection_within` without the poll loop; the tip only differs by those two edits and test comments, and was not linted again |
+| plain tier (`cargo test --workspace --no-run` binaries run directly, 16 threads) on the binary of 4c1b99e4 | **2020 passed, 0 failed**, 1434 ignored, 96.7 s (the mock-agent and canary binaries run 0 tests): the floor `plain 2020` is the measured count and stays. `ws_session_recheck_tests::sessions_that_stall_on_connections_of_their_own_log_one_warning_each` ran and passed (it had never run) |
+| db tier on the same binary | 1419 passed, 15 failed (table above); the ignored count, 1434, is the tier's size, so `db 1434` stays the floor to reach. After the fixes the tier was NOT run again as a whole (a run is 34 minutes of a loaded host): the re-runs were targeted, see below. The tip's db count is therefore NOT measured |
+| re-run of the 15 on later binaries | the 7 target tests: 7 of 7 pass; `agent_frames_tests::` + `agent_hub_tests` on the tip (10 tests, 3 runs, 8 threads): 3 x 10 pass; the 10 admin tests: pass; the flipped in-flight test: passed on the intermediate binary; the two licence tests: red on the tip by decision (D3) |
+| plain tests of the pool and the agent frames on the tip (`pg_pool_tests`, `grpc_modes::agent_frames_tests`) | 28 pass. The whole plain tier was NOT re-run on the tip binary (it ran on 4c1b99e4, see above; the later edits are `usable_connection_within` and the db-tier test) |
+| floors (`ci/baselines/test-floor.txt`) | unchanged: `plain 2020`, `db 1434` (this slice adds and removes no test) |
+
+Flake classification of the two timing tests the dev saw fail (neither touches the pool):
+
+| test | dev | here (host load 30 to 55) | main 7eb455dc under the same load | verdict |
+|---|---|---|---|---|
+| `nonce_cache_tests::one_server_at_its_cap_pays_a_bounded_scan_per_insert` | 21 s against its 20 s bound | passed in 3 runs; the test's own `MEASURED` line: 5.8 s and 5.0 s for 50 000 inserts | passed (run together with the next one, 37 s for the pair) | a wall-clock bound that load-spikes can exceed (pure CPU, no pool, no database); it is NOT weakened. Needs a `nice`d or less loaded host, or a relative bound, in its own ticket |
+| `role_refusal_qa_tests::a_hundred_thousand_distinct_keys_never_grow_the_table_and_never_lose_a_line` | 187 s | passed (alone with the first: 27 to 33 s for the pair) | passed | same class |
+
+### Planted failures against the new pool and transaction code
+
+**Only 3 of the 10 planned mutants were run (M4, the fourth, was cut off)**: every build of the crate after a one-line change is 4 to 10 minutes on this host
+(a `-p` build after a `--workspace` one rebuilds the dependencies too, and two builds ran out of memory and had to be repeated), and the 150 minutes ended
+first. Each mutant is one exact-text replacement in `pg_pool.rs` (a script outside the repository, the file restored from a backup after the run), one build,
+the named tests only. KILLED = at least one of them went red.
+
+| # | planted failure | tier | result |
+|---|---|---|---|
+| M1 | a connection dropped at or after the deadline of an enclosing bound is recycled (`&& !out_of_time` removed in `PgConn::drop`) | plain | KILLED: `pg_pool_tests::a_connection_dropped_after_the_deadline_of_a_bound_is_closed_not_recycled` |
+| M2 | semaphore permit leak (the permit of a connection that goes back to the idle list is forgotten) | plain | KILLED: `pg_pool_tests::five_hundred_acquisitions_leave_the_pool_where_it_was`, `pg_pool_tests::a_caller_waits_for_a_free_place_when_the_pool_is_at_its_size` |
+| M3 | idle list FIFO instead of LIFO (`idle.remove(0)` for `idle.pop()`) | plain | KILLED: `pg_pool_tests::callers_that_overlap_get_connections_of_their_own_and_the_last_returned_is_reused_first` |
+| M4 to M10 | acquire timeout ignored (+5 s), a connection the database closed is handed out, a stalled connection's place not freed, a forced reconnect keeping the old connections, a transaction dropped without commit recycled (`Tx::drop` without `dirty`), the `SET LOCAL statement_timeout` removed (set to 0), `Tx::best_effort` committing the failed savepoint instead of rolling it back | plain (4 to 7), db (the last three) | NOT RUN (M4 was building when the time ended). The script `muts.py` (scratchpad folder `r8s1f`, with `mut.py` and `runmut.sh`) holds the exact replacements and the test filters (`pg_pool_tests::...`, `pg_tx_tests::...`); a db mutant needs the disposable Postgres. M1 ran on the tree before `usable_connection_within`, M2 and M3 on the tip |
+
+### Leftovers
+
+* container `r8s1f` (and `r8s1f-pg`, already stopped and removed), `cargo clean` of `/target/r8s1f` (its `clippy` and `main` subdirectories included),
+  the log files `/target/r8s1f-*.log` of the shared volume (deleted by name);
+* host temp files of this run: the scratchpad folder `r8s1f` (scripts and logs) and `audit_s1f.py` in the Git Bash `/tmp`; the
+  worktree `main7eb` of the first attempt was never created (the archive of 7eb455dc went into the container).

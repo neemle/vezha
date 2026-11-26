@@ -404,9 +404,7 @@ impl LastSeenRefresher {
             let statement = async {
                 // a place taken by another task's statement is waited for briefly (VEZHA-33 S1);
                 // no idle connection at all (a database that is down) is still an answer at once
-                let conn = pool
-                    .usable_connection_within(LAST_SEEN_PLACE_WAIT)
-                    .await?;
+                let conn = pool.usable_connection_within(LAST_SEEN_PLACE_WAIT).await?;
                 Some(
                     conn.execute(
                         "UPDATE servers SET last_seen_at = NOW() WHERE id = $1",

@@ -1226,18 +1226,24 @@ impl PgPool {
     /// on the reconnect lock: a pool with no idle connection (a database that is down, a cold
     /// pool) answers `None` as before, and so does one whose places stay taken for `wait`.
     pub(crate) async fn usable_connection_within(&self, wait: StdDuration) -> Option<PgConn> {
-        let permit = match self.shared.permits.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::NoPermits) => {
-                let _waiting = WaiterGuard::new(&self.shared.waiters);
-                tokio::time::timeout(wait, self.shared.permits.clone().acquire_owned())
-                    .await
-                    .ok()?
-                    .ok()?
+        let deadline = TokioInstant::now() + wait;
+        loop {
+            match self.shared.permits.clone().try_acquire_owned() {
+                Ok(permit) => match self.take_idle(permit) {
+                    Ok(conn) => return Some(conn),
+                    // no idle connection: the pool's places may all be unopened (a cold pool, a
+                    // database that is down: nothing will come back, answer at once) or the
+                    // connections may all be in use (one comes back in a moment)
+                    Err(permit) => drop(permit),
+                },
+                Err(TryAcquireError::NoPermits) => {}
+                Err(TryAcquireError::Closed) => return None,
             }
-            Err(TryAcquireError::Closed) => return None,
-        };
-        self.take_idle(permit).ok()
+            if self.stats().in_use == 0 || TokioInstant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
     }
 
     /// Force-reconnect the pool regardless of current is_closed() state.
