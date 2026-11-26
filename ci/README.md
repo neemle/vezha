@@ -14,7 +14,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines; the `cargo-audit` binary is cached by its pinned version (VEZHA-184, see "cargo-audit cache and when the audit runs") | `audit-gate.sh` |
 | `arch-gate` (VEZHA-39 A2) | pinned toolchain (`setup-rust.sh`); the self-test of the architecture gate (`test-arch-gate.sh`: unit tests and build of `tools/arch-check`, a planted dependency violation, a planted SQL literal and a planted raw-query call each shown red, the modes, no slack, the waiver and allowlist rules); then the gate on the repository: the dependency-direction check and the raw-SQL-outside-the-adapter check against `ci/arch/baseline.txt`, a NEW violation fails (see "Architecture gate" below) | `arch-gate.sh`, `test-arch-gate.sh` (and, by hand, `test-arch-gate-qa.sh`, `test-arch-gate-mutants.sh`) |
 | `unused-deps` | **report only** (VEZHA-244): pinned toolchain, `cargo-machete` 0.10.1 installed `--locked`, then a source-text scan of `rust-backend/` and `agent/`; findings go to the log and the step summary and never fail the workflow (see "Unused dependencies (report only)" below) | `setup-rust.sh`, `unused-deps.sh` |
-| `baseline-guard` | **pull requests only** (VEZHA-184): diffs `ci/baselines/*` against the base branch and fails when any baseline got weaker (see "Baseline governance" below); the PR label `baseline-accepted` is the owner's override | `baseline-guard.sh`, `baseline_guard.py` |
+| `baseline-guard` | **pull requests only** (VEZHA-184): diffs `ci/baselines/*`, `ci/arch/baseline.txt` and the config `ci/arch/architecture.toml` against the base branch and fails when any of them got weaker (see "Baseline governance" and "Architecture gate" below); the PR label `baseline-accepted` is the owner's override | `baseline-guard.sh`, `baseline_guard.py` |
 | `changes` | **pull requests only** (VEZHA-184): says whether the PR touches what the macOS / Windows agent builds depend on; both builds `need` it and run only on `agent=true` (see "Path filter and the `Dockerfile.tests` decision" below) | `changed-paths.sh` |
 | `build-agent-macos`, `build-agent-windows` | pull requests that touch `agent/`, `proto/`, `ci/RUST_VERSION`, the `rust-version.sh` reader, `ci.yml` or an agent Dockerfile (VEZHA-184); never on a push, as before | `changed-paths.sh` (via `changes`), `rust-version.sh` |
 | `agent-builds-ok` | **always runs** (VEZHA-184 QA fix): the ONE check to require for the macOS / Windows builds. Green when the builds ran green or were skipped because `changes` said no agent file changed (or on a push, where they never run); red when a build failed or was cancelled, when `changes` did not succeed, or when agent files changed and a build did not run green (see "Required checks and skipped matrix jobs" below) | inline `run:` of the job (no script of the pull request) |
@@ -841,7 +841,41 @@ them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). M
   `BASELINE_NO_SLACK=0`, so an `env:` of the job or the workflow cannot turn the check into a no-op; `check-ci-guards.sh` also
   refuses a job-level `env:` on `arch-gate`, a workflow-level `env:` that names `ARCH_GATE_*`, `ARCH_CHECK_*` or
   `BASELINE_NO_SLACK`, and a `paths:` / `paths-ignore:` filter on any trigger (it would skip the workflow for a change that
-  touches only the filtered files). A `branches:` filter and `types:` of the triggers are not checked.
+  touches only the filtered files).
+- **the test hooks and the workflow are bound** (VEZHA-39 A2 TL fix): with `GITHUB_ACTIONS=true` the script also exits 2 for
+  `ARCH_GATE_ROOT`, `ARCH_GATE_CONFIG`, `ARCH_GATE_BASELINE` and `ARCH_GATE_BIN` (an `env:` entry, or a line an earlier step
+  wrote to the `GITHUB_ENV` file, would point the gate at another tree, map, baseline or checker such as `/bin/true`).
+  `check-ci-guards.sh` refuses, besides the above: a `branches`, `branches-ignore` or `types` filter under `pull_request`
+  (a pull request into another branch would run no job at all), a `branches-ignore` under `push` and any `push` `branches`
+  other than exactly `["**"]` (the shape `ci.yml` has today, together with `tags-ignore`, which stays allowed), a
+  flow-style `on:` block (it cannot be read there) and an `on:` block without `pull_request`. It also **binds the step list of
+  the job `arch-gate`**: exactly `actions/checkout`, `setup-rust.sh`, `Swatinem/rust-cache`, `test-arch-gate.sh`,
+  `arch-gate.sh`, in that order and nothing else (a step before the gate that writes `GITHUB_ENV` / `GITHUB_PATH` or edits a
+  script is refused); a step may carry only `name`, `id`, `timeout-minutes`, `run` / `uses`, `with`. Block-style YAML only.
+- **the config is half of the ratchet** (VEZHA-39 A2 TL fix): `ci/arch/architecture.toml` decides what the baseline counts, so
+  the PR guard `baseline-guard` reads it too (as `arch-config.toml`, kind `arch-config` of `baseline_guard.py`, by the BASE
+  branch's code) and fails when a pull request makes it **looser**: a rule added to `informational_rules`, a higher
+  `size_limit_lines`, a new entry in `sql_adapter_globs` or `infra_allowed_layers` (a changed glob counts as new: it cannot
+  be proven narrower, so it needs the owner), a `workspace_manifests` entry or the `banned_crates_file` that goes or changes,
+  `same_layer` from `deny` to `allow`, a new `[[edge]]`, a `(layer, crate)` pair of `[[forbid]]` that is no longer forbidden
+  (removed or narrowed), a new `[[allow_sql]]` / `[[ignore]]` / `[[test_glob]]`, a later `expires` of an existing waiver, a
+  `[[module]]` glob or a `[[crate]]` mapped to another layer. Tightening, comment edits and a NEW `[[module]]` / `[[crate]]` /
+  `[[layer]]` entry (new files must be mapped) pass. An unparseable file or a wrong type fails closed (exit 2, python >= 3.11
+  for `tomllib`); the same label `baseline-accepted` is the one override (no new escape hatch). A pull request that
+  introduces the kind is judged by the old base code, which does not read the file: see the checklist below.
+
+**Owner checklist for the architecture gate** (settings and files this repository cannot change by itself):
+
+1. Branch protection (or ruleset) of `main` requires the status checks named exactly `Architecture (dependency direction, no raw
+   SQL outside the adapter)` and `Baseline guard (ci/baselines)` (the `name:` of the jobs `arch-gate` and `baseline-guard`);
+   without them a red job does not block a merge.
+2. Replace `@OWNER-PLACEHOLDER` in `.github/CODEOWNERS` (the rules for `/ci/`, `/scripts/ci/`, `/.github/`, `/ci/arch/`,
+   `/tools/arch-check/`) with the real user or team, and turn on "Require review from Code Owners": the checker, the guard
+   scripts and `ci.yml` of a pull request run from the pull request's own copy (only `baseline-guard.sh` runs from the base).
+3. On the merge commit that regenerates `ci/arch/baseline.txt` after other branches landed (the integrator runs
+   `scripts/ci/arch-gate.sh --refresh`), read `git diff ci/arch/baseline.txt` by hand: the numbers must only fall, and no
+   group may be new. That commit is not judged by any guard (the first pull request carrying the `arch-config` kind is judged by
+   the base's old guard, which does not read `ci/arch/`).
 
 **What the baseline means.** It is today's debt, not an approval: it lists what the code still violates (mostly the monolithic
 `vezha-backend` crate before the slices of VEZHA-30 migrate). It only shrinks, as slices migrate, and **must reach empty**:

@@ -23398,3 +23398,51 @@ Nothing outside `tools/arch-check`, `scripts/ci`, `ci/`, `.github/` and `rust-ba
 ### Minimal fixes for the next batch (none blocks the merge of A2)
 
 (1) `arch-config` kind in `baseline_guard.py` for `ci/arch/architecture.toml` (finding 1); (2) the owner fills in CODEOWNERS and the required checks before the first merge (finding 2); (3) `arch-gate.sh` refuses `ARCH_GATE_ROOT|CONFIG|BASELINE|BIN` under `GITHUB_ACTIONS=true`, and `arch_env_awk` refuses `branches`, `branches-ignore` and `types` under `pull_request`; then drop the GAP markers of `test-arch-gate-tl.sh` (finding 3); (4) at merge, read `git diff ci/arch/baseline.txt` by hand (finding 4).
+
+### TL-notes batch
+
+Branch `run8-a39tlfix`, cut from `run8-a39-tl` (55c0a0a2). It closes the findings of the section "VEZHA-39 A2 TL review" above that were approved for this batch (1, 3a, 3b, 3c, 4); findings 5 and 6 stay documented residuals, finding 2 (CODEOWNERS) is the owner's step (checklist below). Docker only (`vezha165-live:1`, `bash -c`, `CARGO_HOME=/cargo-home`, target `/target/r8a39g`, the tree streamed in with `tar`). Nothing in `rust-backend/crates`, `agent/`, `frontend/`, `stack/`, `proto/`, `ci/baselines/` or `ci/arch/baseline.txt` was touched; no tracker item was created.
+
+| Finding | Status | Fix | Test that goes red when the fix is removed |
+|---|---|---|---|
+| 1 MEDIUM, the config is half of the ratchet | closed | kind `arch-config` in `baseline_guard.py` and `baseline-guard.sh`: `ci/arch/architecture.toml` (base side read at the merge base, so the BASE's code judges) is handed over as `arch-config.toml` and must not get looser (list in `ci/README.md`, "Architecture gate"); tightening, comment edits and NEW `[[module]]` / `[[crate]]` / `[[layer]]` entries pass; an unparseable file or a wrong type is exit 2 (fail closed); the existing label `baseline-accepted` is the only override (no new escape hatch) | `test-baseline-guard.sh` 41 new cases (27 planted red: 21 loosenings, a neutered guard, deleted, unparseable, wrong type, unparseable with the label, reserved name; 14 passes: tightening, comment, label, introduction); mutants 40 to 52; the two GAP lines of finding 1 in `test-arch-gate-tl.sh` are passing cases |
+| 3a LOW, test hooks in Actions | closed | `arch-gate.sh` exits 2 under `GITHUB_ACTIONS=true` for `ARCH_GATE_ROOT`, `ARCH_GATE_CONFIG`, `ARCH_GATE_BASELINE`, `ARCH_GATE_BIN` and names the hook | `test-arch-gate.sh` 9 new checks (a rc and a message per hook, a local control); mutants 60 to 63; the QA1 cases that ran the gate to completion with `GITHUB_ACTIONS=true` now run without it |
+| 3b LOW, trigger filters | closed | `arch_env_awk` refuses `branches`, `branches-ignore`, `types` under `pull_request`, `branches-ignore` under `push`, any `push` `branches` other than exactly `["**"]` (quoted either way), a flow-style `on:` block, an `on:` without `pull_request`. Allowed, exactly the shape of `ci.yml`: `push: branches: ["**"]` with `tags-ignore: ["**"]` and a bare `pull_request:` (a `tags:` filter under `push` also passes) | `test-ci-guard-calls.sh` 10 planted red + 2 passes; mutants 53 to 57; the GAP line of the `branches` filter in `test-arch-gate-tl.sh` is a passing case |
+| 3c LOW, the step list | closed | `arch_steps_awk` binds the steps of job `arch-gate` to exactly `actions/checkout`, `setup-rust.sh`, `Swatinem/rust-cache`, `test-arch-gate.sh`, `arch-gate.sh`, in this order and nothing else; a `run` step may carry `name`, `id`, `timeout-minutes`, `run` only, a `uses` step `name`, `id`, `timeout-minutes`, `uses`, `with`; a multi-line `run` does not bind | `test-ci-guard-calls.sh` 8 planted red (a `GITHUB_ENV` write, a `GITHUB_PATH` write, a `sed` of the gate script, another action, a step after the gate, the self-test step deleted, an `env:` on a `uses` step, a multi-line `run`) + 2 passes (cache key, timeout); mutants 58 and 59; the GAP line of the `GITHUB_ENV` step in `test-arch-gate-tl.sh` is a passing case |
+| 4 LOW, bootstrap | documented | owner checklist in `ci/README.md` and below | owner steps, nothing to test |
+| 5, 6 | residual, unchanged | as in the review | n/a |
+
+Limits of this batch (by design): a CHANGED glob of `sql_adapter_globs`, `[[allow_sql]]`, `[[ignore]]` or `[[test_glob]]` is a new entry even when it is narrower (it cannot be proven narrower), so it needs the owner label; a NEW `[[module]]` glob cannot silently remap a file (two matching globs are an exit 2 of the checker), so it stays free; `check-ci-guards.sh` reads block-style YAML only (a flow-style `on:` is refused, the step list is read as block style); the `with:` content of the checkout and cache steps is not bound; the first pull request that carries the `arch-config` kind is judged by the base's old guard, which does not read `ci/arch/` (checklist item 3 covers it).
+
+#### Owner checklist (also in `ci/README.md`, "Architecture gate")
+
+1. Branch protection of `main` requires the status checks named `Architecture (dependency direction, no raw SQL outside the adapter)` and `Baseline guard (ci/baselines)`.
+2. Replace `@OWNER-PLACEHOLDER` in `.github/CODEOWNERS` and require code-owner review (settings and the file are the owner's; not edited here).
+3. On the merge commit that regenerates `ci/arch/baseline.txt` after other branches land, read `git diff ci/arch/baseline.txt` by hand: the numbers must only fall and no group may be new.
+
+#### Gates (the working tree streamed into the container, `GITHUB_ACTIONS` unset)
+
+| Gate | Result |
+|---|---|
+| `test-arch-gate.sh` | 247 checks, all passed (238 + 9 of 3a) |
+| `test-arch-gate-qa.sh` | 51 ok, 7 known gaps, 0 failures (unchanged) |
+| `test-arch-gate-qa2.sh` | 25 ok, 0 gaps, 0 failures |
+| `test-arch-gate-tl.sh` | 12 ok, 0 known gaps, 0 failures (was 2 ok, 4 gaps) |
+| `test-arch-gate-mutants.sh` | 63 mutants, 63 killed, 0 survived (39 old + 24 new, 40 to 63) |
+| `check-ci-guards.sh` | OK |
+| `test-ci-guard-calls.sh` | 99 cases, 88 planted red, 0 unexpected (was 77 / 70) |
+| `test-ci-paths.sh` | 56 cases, 17 planted red, 0 unexpected |
+| `test-baseline-guard.sh` | 128 cases, 76 planted red, 0 unexpected (was 87 / 49) |
+| `arch-gate.sh` on the real tree | exit 0, `37256 in 119 groups`, nothing new, no slack |
+| `bash -n` | every touched script; `baseline_guard.py` parses |
+
+Three consecutive green runs of all of the above except the mutants: 3 of 3 (every gate exit 0 in each run, same counts as the table).
+
+#### Planted failures of this batch (copies of the real tree in the container, each red)
+
+1. The real `ci.yml` with `pull_request: branches: [main]`: `check-ci-guards.sh` exit 1, `the on: block has a branches filter under pull_request`.
+2. The real `ci.yml` with a step before the gate that writes `ARCH_GATE_BIN=/bin/true` to `$GITHUB_ENV`: exit 1, `step 5 of job arch-gate is ... but the bound step list expects run bash scripts/ci/arch-gate.sh`.
+3. The CI call on the real tree with `GITHUB_ACTIONS=true ARCH_GATE_BIN=/bin/true`: `arch-gate.sh` exit 2, `ARCH_GATE_BIN is a test hook ... refused in GitHub Actions` (before the batch: a no-op checker and exit 0).
+4. A throw-away pull request that adds `raw-sql-literal`, `raw-sql-call` and `layer-edge` to `informational_rules` of the real `architecture.toml`, once with the baseline unchanged and once with the matching groups removed from `ci/arch/baseline.txt` (the baseline FALLS, which the old guard accepted): `baseline-guard.sh` exit 1, three `settings.informational_rules gains ...` findings.
+
+Found by the tests while writing them (not planted): the message of the "step after the gate" case printed an empty expectation (an awk `in` test on an element the comparison had created), and mutant 21 survived once because the new hook refusal also produces exit 2 and `refused in GitHub Actions` for the `ARCH_GATE_MODE=report` case; the QA1 check now matches the mode's own message and the mutant is killed.
