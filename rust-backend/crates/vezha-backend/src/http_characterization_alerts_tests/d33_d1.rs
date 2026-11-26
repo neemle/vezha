@@ -38,7 +38,7 @@ async fn restarted(built: &Built) -> TestApp {
 
 /// `call` against another instance of the same database (the fixture's users, tokens minted by
 /// that instance's own identity-provider stub).
-async fn call_on(
+pub(super) async fn call_on(
     app: &TestApp,
     built: &Built,
     who: Who,
@@ -68,23 +68,35 @@ async fn the_telegram_link_token_is_stored_in_the_database_and_survives_a_restar
     assert_eq!(link.status, StatusCode::OK, "{}", link.text());
     let token = link.json()["token"].as_str().expect("a token").to_string();
     assert_eq!(token.len(), 32, "a uuid without dashes");
+    // VEZHA-33 D1 QA fix (finding 3): the table holds the SHA-256 of the token, never the token
+    let hash = crate::notify::link_token_hash(&token);
+    assert_eq!(hash.len(), 64);
     assert_eq!(
         scalar(
             &built,
             &format!(
                 "SELECT count(*)::text FROM telegram_link_tokens \
-                 WHERE token = '{token}' AND expires_at > NOW()"
+                 WHERE token = '{hash}' AND expires_at > NOW()"
             )
         )
         .await,
         "1"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT count(*)::text FROM telegram_link_tokens WHERE token = '{token}'")
+        )
+        .await,
+        "0",
+        "the token itself is stored nowhere in the table"
     );
 
     let second_instance = restarted(&built).await;
     assert_eq!(
         scalar(
             &built,
-            &format!("SELECT count(*)::text FROM telegram_link_tokens WHERE token = '{token}'")
+            &format!("SELECT count(*)::text FROM telegram_link_tokens WHERE token = '{hash}'")
         )
         .await,
         "1",
@@ -104,6 +116,48 @@ async fn the_telegram_link_token_is_stored_in_the_database_and_survives_a_restar
     assert_eq!(
         scalar(&built, "SELECT count(*)::text FROM telegram_link_tokens").await,
         "2"
+    );
+}
+
+/// VEZHA-33 D1 QA fix (finding 3): the mint sweeps the table, bounded. Rows that expired more than a
+/// day ago (used or not) are deleted, at most 100 a mint; a token that expired an hour ago and a live
+/// one stay.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_link_mint_deletes_expired_tokens_a_hundred_at_a_time() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "INSERT INTO telegram_link_tokens (id, user_id, token, expires_at, used_at) \
+         SELECT gen_random_uuid(), '{owner_user_id}', 'old-' || g, NOW() - interval '2 days', \
+                CASE WHEN g % 2 = 0 THEN NOW() - interval '2 days' END \
+         FROM generate_series(1, 150) g; \
+         INSERT INTO telegram_link_tokens (id, user_id, token, expires_at) VALUES \
+         (gen_random_uuid(), '{owner_user_id}', 'expired-an-hour-ago', NOW() - interval '1 hour'), \
+         (gen_random_uuid(), '{owner_user_id}', 'live', NOW() + interval '10 minutes')",
+    )
+    .await;
+    let old = "SELECT count(*)::text FROM telegram_link_tokens WHERE token LIKE 'old-%'";
+    let first = call(&built, Some(Who::Owner), "POST", TELEGRAM_LINK, None).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(
+        scalar(&built, old).await,
+        "50",
+        "a hundred of 150 were swept"
+    );
+    let second = call(&built, Some(Who::Owner), "POST", TELEGRAM_LINK, None).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(scalar(&built, old).await, "0");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM telegram_link_tokens \
+             WHERE token IN ('expired-an-hour-ago', 'live')"
+        )
+        .await,
+        "2",
+        "a token that expired less than a day ago and a live one are kept"
     );
 }
 

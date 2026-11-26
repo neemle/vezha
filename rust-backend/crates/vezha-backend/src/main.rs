@@ -3381,6 +3381,11 @@ CREATE TABLE IF NOT EXISTS telegram_link_tokens (
     expires_at TIMESTAMPTZ NOT NULL,
     used_at TIMESTAMPTZ NULL
 );
+-- VEZHA-33 D1 QA: `token` holds the SHA-256 (hex) of the link token since this release, a row of
+-- the previous release holds the token itself (it lives 15 minutes); the bounded sweep of the
+-- mint route deletes by `expires_at`.
+CREATE INDEX IF NOT EXISTS idx_telegram_link_tokens_expires
+    ON telegram_link_tokens (expires_at);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -8315,6 +8320,28 @@ async fn check_alert_rule_references_db(
     Ok(())
 }
 
+/// VEZHA-33 D1 QA fix (finding 1): takes a `FOR KEY SHARE` lock on the group row INSIDE the
+/// transaction that writes a rule naming it, and answers whether the group (of this cluster) is
+/// still there. The group delete takes the same row `FOR UPDATE` before it detaches the rules, so
+/// the delete and the rule write are ordered by the row: no rule is ever committed with the id of
+/// a group the delete had already finished with (there is no foreign key on `alert_rules.group_id`).
+/// `KEY SHARE` and not `SHARE`: a rename or a channel edit of the group (`UPDATE` of non-key
+/// columns) does not wait for it.
+async fn lock_alert_rule_group(
+    tx: &tokio_postgres::Transaction<'_>,
+    group_id: Uuid,
+    cluster_id: Uuid,
+) -> Result<bool, ApiError> {
+    let group = tx
+        .query_opt(
+            "SELECT 1 FROM alert_rule_groups WHERE id = $1 AND cluster_id = $2 FOR KEY SHARE",
+            &[&group_id, &cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to lock the alert rule group", err))?;
+    Ok(group.is_some())
+}
+
 /// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
 /// update route alike. A filter that does not parse used to be stored and then matched every
 /// label set. The message is a fixed reason and never echoes the filter. On create it runs
@@ -8505,7 +8532,7 @@ async fn create_alert_rule(
         .business_db
         .as_ref()
         .ok_or_else(ApiError::pool_unavailable)?;
-    let _pool_guard = pool.get().await?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let cluster_row = client
         .query_opt(
@@ -8562,30 +8589,46 @@ async fn create_alert_rule(
     let crit_threshold_text = rule.crit_threshold.to_string();
 
     let client_ip = extract_client_ip(&headers);
-    client
-        .execute(
-            CREATE_ALERT_RULE_SQL,
-            &[
-                &rule.id,
-                &rule.user_id,
-                &rule.cluster_id,
-                &rule.metric_key,
-                &rule.dimension_filter_json,
-                &rule.comparator,
-                &rule.warn_enabled,
-                &warn_threshold_text,
-                &rule.crit_enabled,
-                &crit_threshold_text,
-                &rule.cooldown_seconds,
-                &rule.channels_json,
-                &rule.target_user_id,
-                &rule.group_id,
-                &rule.created_at,
-                &client_ip,
-            ],
-        )
+    // VEZHA-33 D1 QA fix (finding 1): the group the rule names is locked (FOR KEY SHARE) in the
+    // transaction of the INSERT, and the group delete takes the row FOR UPDATE before it detaches
+    // the rules: a delete that commits first is seen here (the group is gone: the one refusal of
+    // an unknown group), a delete that comes later waits for this commit and detaches the new rule.
+    let tx = _pool_guard
+        .begin()
         .await
-        .map_err(|err| db_error("failed to create alert rule", err))?;
+        .map_err(|err| db_error("failed to begin the alert rule create", err))?;
+    if let Some(group_id) = rule.group_id
+        && !lock_alert_rule_group(&tx, group_id, cluster_id).await?
+    {
+        let _ = tx.rollback().await;
+        return Err(alert_rule_group_refusal());
+    }
+    tx.execute(
+        CREATE_ALERT_RULE_SQL,
+        &[
+            &rule.id,
+            &rule.user_id,
+            &rule.cluster_id,
+            &rule.metric_key,
+            &rule.dimension_filter_json,
+            &rule.comparator,
+            &rule.warn_enabled,
+            &warn_threshold_text,
+            &rule.crit_enabled,
+            &crit_threshold_text,
+            &rule.cooldown_seconds,
+            &rule.channels_json,
+            &rule.target_user_id,
+            &rule.group_id,
+            &rule.created_at,
+            &client_ip,
+        ],
+    )
+    .await
+    .map_err(|err| db_error("failed to create alert rule", err))?;
+    tx.commit()
+        .await
+        .map_err(|err| db_error("failed to commit the alert rule create", err))?;
     // the evaluator of this node sees the new rule at once (VEZHA-114)
     // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
     drop(_pool_guard);
@@ -8636,7 +8679,7 @@ async fn update_alert_rule(
         .business_db
         .as_ref()
         .ok_or_else(ApiError::pool_unavailable)?;
-    let _pool_guard = pool.get().await?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let existing = client
         .query_opt("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
@@ -8742,6 +8785,12 @@ async fn update_alert_rule(
         None => {}
     }
     match group_change {
+        // The group the rule already stores is re-sent by the edit form. It is not written
+        // again: `group_id = group_id` keeps whatever the row holds when the statement runs, so
+        // a group delete that detached the rule meanwhile is not undone (VEZHA-33 D1 QA, finding 1).
+        Some(Some(gid)) if existing_rule.group_id == Some(gid) => {
+            set_clauses.push("group_id = group_id".to_string());
+        }
         Some(Some(gid)) => {
             set_clauses.push(format!("group_id = ${idx}"));
             params.push(Box::new(gid));
@@ -8759,28 +8808,49 @@ async fn update_alert_rule(
         Some(None) => set_clauses.push("target_user_id = NULL".to_string()),
         None => {}
     }
-    if !set_clauses.is_empty() {
+    let wrote = !set_clauses.is_empty();
+    if wrote {
         // VEZHA-106: the update and its audit row are one statement (`alert_rule_update_sql`)
         params.push(Box::new(auth.user_id));
         params.push(Box::new(extract_client_ip(&headers)));
         let sql = alert_rule_update_sql(&set_clauses.join(", "), idx, idx + 1);
         let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             params.iter().map(|p| p.as_ref() as _).collect();
-        client
-            .execute(&sql, &param_refs)
+        // VEZHA-33 D1 QA fix (finding 1): a NEW group is locked (FOR KEY SHARE) in the transaction
+        // of the UPDATE, as the create does (`lock_alert_rule_group`).
+        let tx = _pool_guard
+            .begin()
+            .await
+            .map_err(|err| db_error("failed to begin the alert rule update", err))?;
+        if let Some(group_id) = group_to_check
+            && !lock_alert_rule_group(&tx, group_id, existing_rule.cluster_id).await?
+        {
+            let _ = tx.rollback().await;
+            return Err(alert_rule_group_refusal());
+        }
+        tx.execute(&sql, &param_refs)
             .await
             .map_err(|err| db_error("failed to update alert rule", err))?;
-        // an edit, a disable or an enable is seen by the evaluator of this node at once
-        // (VEZHA-114); the cluster is the one the STORED rule belongs to
-        alert_eval::announce_rules_changed(state.nats_client.as_ref(), existing_rule.cluster_id)
-            .await;
+        tx.commit()
+            .await
+            .map_err(|err| db_error("failed to commit the alert rule update", err))?;
     }
 
-    let updated_row = client
+    let updated_row = _pool_guard
         .query_one("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
         .await
         .map_err(|err| db_error("failed to load updated alert rule", err))?;
     let updated_rule = alert_rule_from_row(&updated_row);
+
+    // VEZHA-33 D1 QA fix (finding 2): the connection is given back BEFORE the NATS publish (the
+    // read-back above was the reason to keep it; it is done). An edit, a disable or an enable is
+    // seen by the evaluator of this node at once (VEZHA-114); the cluster is the one the STORED
+    // rule belongs to.
+    drop(_pool_guard);
+    if wrote {
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), existing_rule.cluster_id)
+            .await;
+    }
 
     Ok(Json(alert_rule_to_response(&updated_rule)))
 }
@@ -9801,12 +9871,28 @@ async fn create_telegram_link(
         .ok_or_else(ApiError::pool_unavailable)?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
+    // VEZHA-33 D1 QA fix (finding 3): the table does not grow without bound. A bounded sweep of
+    // rows that expired more than a day ago (used or not) runs on every mint; a failure of the
+    // sweep never fails the mint.
+    if let Err(err) = client
+        .execute(
+            "DELETE FROM telegram_link_tokens WHERE id IN ( \
+               SELECT id FROM telegram_link_tokens \
+               WHERE expires_at < NOW() - interval '1 day' LIMIT 100)",
+            &[],
+        )
+        .await
+    {
+        warn!(%err, "failed to sweep expired telegram link tokens");
+    }
+    // The table holds the SHA-256 of the token, never the token itself (`notify::link_token_hash`).
+    let token_hash = notify::link_token_hash(&token);
     client
         .execute(
             "INSERT INTO telegram_link_tokens \
              (id, user_id, token, expires_at) \
              VALUES ($1, $2, $3, $4)",
-            &[&id, &auth.user_id, &token, &expires_at],
+            &[&id, &auth.user_id, &token_hash, &expires_at],
         )
         .await
         .map_err(|err| db_error("failed to persist telegram link token", err))?;
@@ -14716,7 +14802,6 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to create group", e))?;
-    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
     let row = client
         .query_one(
@@ -14729,6 +14814,10 @@ async fn create_alert_rule_group(
         .map_err(|e| db_error("failed to load created group", e))?;
     // a new group answers what GET would: its rules, none of which exist yet (VEZHA-118)
     let rules = load_alert_rule_group_rules(client, id).await?;
+    // VEZHA-33 D1 QA fix (finding 2): the read-backs are done, the connection goes back to the
+    // pool BEFORE the NATS publish (up to 2 s when the client's queue is full).
+    drop(_pool_guard);
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
     Ok((
         StatusCode::CREATED,
@@ -14810,13 +14899,16 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
+    // the answer nests the group's rules exactly as GET does (VEZHA-118)
+    let rules = load_alert_rule_group_rules(client, group_id).await?;
+    // VEZHA-33 D1 QA fix (finding 2): the read-back is done, the connection goes back to the
+    // pool BEFORE the NATS publish (up to 2 s when the client's queue is full).
+    drop(_pool_guard);
     alert_eval::announce_rules_changed(
         state.nats_client.as_ref(),
         row.get::<_, Uuid>("cluster_id"),
     )
     .await;
-    // the answer nests the group's rules exactly as GET does (VEZHA-118)
-    let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -14875,6 +14967,17 @@ async fn delete_alert_rule_group(
         .begin()
         .await
         .map_err(|e| db_error("failed to begin the group delete", e))?;
+    // VEZHA-33 D1 QA fix (finding 1): the group row is locked FOR UPDATE BEFORE the rules are
+    // detached. A rule write that holds its FOR KEY SHARE lock (`lock_alert_rule_group`) commits
+    // first and this detach sees its row; one that comes later finds the group gone and is
+    // refused. (A group already deleted by another request has no row: the statements below then
+    // change nothing, as before.)
+    tx.query_opt(
+        "SELECT id FROM alert_rule_groups WHERE id = $1 FOR UPDATE",
+        &[&group_id],
+    )
+    .await
+    .map_err(|e| db_error("failed to lock the group for its delete", e))?;
     tx.execute(
         "UPDATE alert_rules SET group_id = NULL WHERE group_id = $1",
         &[&group_id],
@@ -24946,11 +25049,41 @@ mod tests {
                 .unwrap_or_else(|| panic!("swagger has no POST for {route}"));
             let mut documented: BTreeSet<(String, String)> = BTreeSet::new();
             for (status, response) in operation["responses"].as_object().expect("responses") {
-                let description = response["description"].as_str().expect("description");
+                // a `$ref` response (the shared 503) carries no description of its own
+                let Some(description) = response["description"].as_str() else {
+                    assert!(
+                        response["$ref"].is_string(),
+                        "{route}: {status} has no description"
+                    );
+                    continue;
+                };
                 for (_, code) in codes_in(description) {
                     documented.insert((status.clone(), code));
                 }
             }
+
+            // VEZHA-33 D1 QA (finding 4): the pool's `0x00090001` is a 503 (`ApiError::pool_unavailable`),
+            // for the handler's own pool lookup and for `pool.get()` alike. Swagger documents it as
+            // the 503 of the shared `ServiceUnavailable` response and never under 500.
+            assert!(
+                body.contains("ApiError::pool_unavailable") && body.contains("pool.get().await?"),
+                "{route}: the handler is expected to answer the pool's 503 (the pool lookup and the checkout)"
+            );
+            assert!(
+                source.contains(
+                    "Self::service_unavailable(ERR_POOL_UNAVAILABLE, \"database temporarily unavailable\")"
+                ) && source.contains("const ERR_POOL_UNAVAILABLE: u64 = 0x00090001;"),
+                "the pool's answer is no longer the 503 0x00090001 this test documents"
+            );
+            assert_eq!(
+                operation["responses"]["503"]["$ref"].as_str(),
+                Some("#/components/responses/ServiceUnavailable"),
+                "{route}: the 503 of the pool is not documented"
+            );
+            assert!(
+                !documented.contains(&("500".to_string(), "0x00090001".to_string())),
+                "{route}: 0x00090001 is a 503, swagger documents it under 500"
+            );
 
             for (status, code) in &returned {
                 assert!(

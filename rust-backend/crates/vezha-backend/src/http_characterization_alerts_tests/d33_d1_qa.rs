@@ -641,18 +641,17 @@ async fn qa_the_telegram_link_tokens_are_random_distinct_and_the_callers_own() {
     );
 }
 
-/// PINNED DEFECT (found by the D1 QA; not introduced by D1, and D1's group-delete transaction does
-/// not close it): a rule create reads the group (it exists), and only then inserts the rule; there is
-/// no foreign key from `alert_rules.group_id` to the group and no lock on the group row. A group
-/// delete that commits between the two leaves a rule whose `group_id` names a group that is gone, and
-/// the evaluator never fires such a rule (a rule with a group is skipped as a standalone rule, and a
-/// group that cannot be loaded is skipped as a group). The window is staged deterministically: a
-/// planted trigger parks the rule's INSERT for 2 s, the delete runs and commits meanwhile. Flip the
-/// last assertion (no dangling rule, or the create refused) once the create locks the group
-/// (`FOR KEY SHARE`) or the schema gets `ON DELETE SET NULL`.
+/// FIXED (finding 1 of the D1 QA; it was a pinned defect: a rule create read the group, then
+/// inserted the rule, with no foreign key from `alert_rules.group_id` and no lock on the group row,
+/// so a group delete that committed between the two left a rule naming a group that is gone, which
+/// the evaluator never fires). The rule write now locks the group row (`FOR KEY SHARE`) in the
+/// transaction of its INSERT and the group delete takes the row `FOR UPDATE` before it detaches the
+/// rules. The window is staged deterministically as before: a planted trigger parks the rule's
+/// INSERT for 2 s and the delete is sent meanwhile. The delete now waits for the create's commit,
+/// then detaches the new rule: both answer, and the rule is stored with NO group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pinned_defect_a_rule_created_while_its_group_is_deleted_keeps_a_dangling_group_id() {
+async fn a_rule_created_while_its_group_is_deleted_is_detached_by_the_delete_not_left_dangling() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let made = call(&built, Some(Who::Owner), "POST", GROUPS, Some(GROUP_BODY)).await;
@@ -709,8 +708,23 @@ async fn qa_pinned_defect_a_rule_created_while_its_group_is_deleted_keeps_a_dang
             )
         )
         .await,
+        "0",
+        "no rule keeps the id of the deleted group"
+    );
+    let rule_id = created.json()["id"]
+        .as_str()
+        .expect("a rule id")
+        .to_string();
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM alert_rules WHERE id = '{rule_id}' AND group_id IS NULL"
+            )
+        )
+        .await,
         "1",
-        "pinned defect: the rule keeps the id of the deleted group"
+        "the rule the create committed is there, detached by the delete"
     );
 }
 
