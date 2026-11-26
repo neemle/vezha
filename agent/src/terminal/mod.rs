@@ -1,3 +1,4 @@
+mod echo_mode;
 mod exec_guard;
 mod pty_session;
 #[cfg(test)]
@@ -103,13 +104,10 @@ impl TerminalManager {
             }
             Err(e) => {
                 tracing::error!("Failed to start terminal session {}: {}", sid, e);
-                let _ = self.tx.send(AgentToServer {
-                    payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                        session_id: sid,
-                        data: format!("Failed to start terminal: {}\r\n", e).into_bytes(),
-                        action: TerminalAction::Exited.into(),
-                    })),
-                }).await;
+                let _ = self
+                    .tx
+                    .send(exited_frame(sid, format!("Failed to start terminal: {}\r\n", e)))
+                    .await;
             }
         }
     }
@@ -151,13 +149,10 @@ impl TerminalManager {
             }
             Err(e) => {
                 tracing::error!("Failed to start docker exec session {}: {}", sid, e);
-                let _ = self.tx.send(AgentToServer {
-                    payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                        session_id: sid,
-                        data: format!("Failed to start docker exec: {}\r\n", e).into_bytes(),
-                        action: TerminalAction::Exited.into(),
-                    })),
-                }).await;
+                let _ = self
+                    .tx
+                    .send(exited_frame(sid, format!("Failed to start docker exec: {}\r\n", e)))
+                    .await;
             }
         }
     }
@@ -175,5 +170,19 @@ impl TerminalManager {
             entry.session.kill();
             tracing::info!("Terminal session stopped (cleanup): {}", id);
         }
+    }
+}
+
+/// The frame that tells the server a terminal session could not start (the text is shown in the
+/// browser's terminal) and is over. It reports no echo mode: `input_mode` stays unspecified
+/// (VEZHA-205 slice 1: the agent only compiles against the new field; slice 2 reports the mode).
+fn exited_frame(session_id: String, text: String) -> AgentToServer {
+    AgentToServer {
+        payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
+            session_id,
+            data: text.into_bytes(),
+            action: TerminalAction::Exited.into(),
+            ..Default::default()
+        })),
     }
 }

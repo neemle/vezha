@@ -180,11 +180,24 @@ enum TerminalAction {
   TERMINAL_ACTION_EXITED = 4;
 }
 
+// The echo mode of the PTY of a terminal session, as the AGENT observes it (VEZHA-203/205).
+// Reported only by an agent that can read it (Unix tcgetattr on the PTY master); a fielded agent
+// and an agent on Windows never set it, which reads as UNSPECIFIED = unknown. The backend uses it
+// to keep input typed at a secret-style prompt (ECHO off AND ICANON on) out of the audit log.
+enum TerminalInputMode {
+  TERMINAL_INPUT_MODE_UNSPECIFIED = 0;
+  TERMINAL_INPUT_MODE_ECHO = 1;
+  TERMINAL_INPUT_MODE_NO_ECHO = 2;
+}
+
 // Terminal tunnel data (bidirectional)
 message TerminalData {
   string session_id = 1;
   bytes data = 2;
   TerminalAction action = 3;
+  // Agent -> server only (VEZHA-205). Additive: an old peer skips it, an absent field is
+  // UNSPECIFIED. A mode-change frame is an ordinary DATA frame with empty data.
+  TerminalInputMode input_mode = 4;
 }
 
 // VNC session actions

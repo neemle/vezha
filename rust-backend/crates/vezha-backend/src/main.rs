@@ -276,6 +276,11 @@ mod telegram_stub;
 mod telemetry_ingest;
 #[cfg(test)]
 mod telemetry_redaction_tests;
+mod terminal_audit_mode;
+#[cfg(test)]
+mod terminal_audit_mode_qa_tests;
+#[cfg(test)]
+mod terminal_audit_mode_tests;
 #[cfg(test)]
 mod terminal_audit_tests;
 #[cfg(test)]
@@ -992,6 +997,9 @@ struct AppState {
     /// Single flight, run bound and minimum interval of `POST /api/platform-admin/vacuum-metrics`
     /// (VEZHA-83, see `vacuum_gate`). One per process.
     metrics_vacuum: Arc<vacuum_gate::VacuumGate>,
+    /// `AUDIT_TERMINAL_INPUT` (VEZHA-205), read once at start: what the terminal audit does with
+    /// input typed while the PTY echoes nothing. Unset = `echo-aware`.
+    audit_input_policy: terminal_audit_mode::InputPolicy,
 }
 
 #[derive(Clone)]
@@ -5170,6 +5178,7 @@ async fn build_app_state_from(
         )),
         otp_sends_in_flight: Arc::default(),
         metrics_vacuum: vacuum_gate::VacuumGate::production(),
+        audit_input_policy: terminal_audit_mode::policy_from_lookup(&env_lookup),
     }))
 }
 
@@ -21796,6 +21805,8 @@ async fn ws_terminal(
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
+    let audit_input_policy = state.audit_input_policy;
+    let unknown_mode_rows = state.metrics.unknown_mode_rows.clone();
     // The audit rows go to the cluster that OWNS the server (VEZHA-138): the typed lines of
     // a server of cluster A must never land in the audit log of another cluster B, whose
     // Owner and Admins would read them (the audit read is Admin-only since VEZHA-138).
@@ -21825,6 +21836,8 @@ async fn ws_terminal(
             } else {
                 user_id.to_string()
             };
+            let mut audit_input = terminal_audit_mode::InputAudit::new(audit_input_policy);
+            audit_input.bind_unknown_counter(unknown_mode_rows);
             let mut audit_ctx = TerminalAuditCtx {
                 pool: biz_pool.clone(),
                 cluster_id: cluster_uuid,
@@ -21836,6 +21849,7 @@ async fn ws_terminal(
                 cmd_over: Default::default(),
                 in_escape: false,
                 writer: None,
+                input: audit_input,
             };
             let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
@@ -22085,6 +22099,9 @@ struct TerminalAuditCtx {
     in_escape: bool,
     /// The one writer task of this session (VEZHA-156 QA), started with the first audited line.
     writer: Option<TerminalAuditWriter>,
+    /// The typed-input policy of the session and what the agent reported about the echo mode of
+    /// its PTY (VEZHA-205, `terminal_audit_mode`).
+    input: terminal_audit_mode::InputAudit,
 }
 
 /// Hard cap of ONE stored row of a typed line and of the pending `cmd_buf` (VEZHA-156 QA): memory
@@ -22122,7 +22139,7 @@ const TERMINAL_AUDIT_DRAIN_LIMIT: StdDuration = StdDuration::from_secs(30);
 /// session, fed in order, so the rows of a session are written in typing order across frames
 /// (a task per frame raced: two quick frames could write their rows in either order).
 struct TerminalAuditWriter {
-    tx: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<terminal_audit_mode::AuditRow>>,
     done: tokio::task::JoinHandle<()>,
 }
 
@@ -22161,12 +22178,24 @@ impl TerminalAuditCtx {
     /// completed line, in order, for the ONE writer task of the session (non-blocking; one task
     /// so that the rows of a pasted block, and of successive frames, keep their order).
     fn feed(&mut self, data: &[u8]) {
-        let lines = self.ingest(data);
-        self.audit_lines(lines);
+        let rows = self.ingest_rows(data);
+        self.audit_rows(rows);
+    }
+
+    /// Queue ordinary rows for the completed lines `cmds` (the lines of a caller that has no
+    /// policy of its own to apply). Used by the tests that queue a line the parser did not cap.
+    #[cfg(test)]
+    fn audit_lines(&mut self, cmds: Vec<String>) {
+        let mode = self.input.mode();
+        let rows = cmds
+            .into_iter()
+            .map(|cmd| terminal_audit_mode::AuditRow::plain(cmd, mode))
+            .collect();
+        self.audit_rows(rows);
     }
 
     /// Queue the audit rows of completed lines for the session's writer task (non-blocking).
-    fn audit_lines(&mut self, cmds: Vec<String>) {
+    fn audit_rows(&mut self, cmds: Vec<terminal_audit_mode::AuditRow>) {
         if cmds.is_empty() {
             return;
         }
@@ -22178,7 +22207,8 @@ impl TerminalAuditCtx {
             let server_id = self.server_id;
             let ip = self.ip.clone();
             let email = self.user_email.clone();
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<Vec<terminal_audit_mode::AuditRow>>();
             // Fire-and-forget for the relay loop. The task writes what is queued and ends when
             // the sender is dropped (the session is over)
             let done = tokio::spawn(async move {
@@ -22187,12 +22217,10 @@ impl TerminalAuditCtx {
                         // VEZHA-206: the stored text is capped HERE too, the one place every
                         // typed line passes before its INSERT (the parser already caps it; the
                         // helper leaves a capped line as it is)
-                        let cmd = audit_command::cap_audit_command(&cmd);
-                        let metadata = serde_json::json!({
-                            "command": cmd,
-                            "user_email": email,
-                        })
-                        .to_string();
+                        // (VEZHA-205: the marker of a redacted row is added AFTER the cap of its
+                        // type-ahead, so the cap never cuts the marker off)
+                        let cmd = cmd.capped();
+                        let metadata = cmd.metadata(&cmd.command_text(), &email);
 
                         // Row by row through the counting helper (VEZHA-214): a pool that
                         // cannot connect, or a failed insert, is counted and logged for
@@ -22248,8 +22276,22 @@ impl TerminalAuditCtx {
     /// The line parser. Returns the lines COMPLETED by this chunk, in order: CR, LF and CRLF each
     /// end a line (a CRLF, or a CR and an LF in two chunks, gives an empty line, which stores
     /// nothing), the unterminated tail stays in `cmd_buf` for the next chunk, and the edit rules
-    /// (backspace, Ctrl+C, escape sequences) apply inside every line.
+    /// (backspace, Ctrl+C, escape sequences) apply inside every line. The text of each row, a
+    /// redacted one with its marker (the tests read the lines of the parser through it; the relay
+    /// uses [`TerminalAuditCtx::ingest_rows`]).
+    #[cfg(test)]
     fn ingest(&mut self, data: &[u8]) -> Vec<String> {
+        self.ingest_rows(data)
+            .iter()
+            .map(terminal_audit_mode::AuditRow::command_text)
+            .collect()
+    }
+
+    /// [`TerminalAuditCtx::ingest`] with the policy of `terminal_audit_mode` applied (VEZHA-205):
+    /// the echo mode is read ONCE for the whole chunk; a typed character of a redacted line is
+    /// counted and never kept, and its row says so.
+    fn ingest_rows(&mut self, data: &[u8]) -> Vec<terminal_audit_mode::AuditRow> {
+        let frame = self.input.begin_frame();
         let mut lines = Vec::new();
         for &b in data {
             // Skip ESC sequences: ESC [ ... letter, ESC O letter, CSI mouse etc.
@@ -22285,11 +22327,18 @@ impl TerminalAuditCtx {
                 continue; // discard the final byte too
             }
             if b == b'\r' || b == b'\n' {
-                // Enter: the line so far is complete
-                lines.extend(self.take_line());
+                // Enter: the line so far is complete. `held`: what of it was typed with the echo
+                // on (VEZHA-205: an Enter that arrives while the policy redacts redacts the whole
+                // line, the type-ahead too)
+                let held = self.cmd_buf.len() + self.cmd_over.blanks + self.cmd_over.dropped;
+                let prefix = self.take_line();
+                lines.extend(self.input.end_line(&frame, prefix, held));
             } else if b == 0x7f || b == 0x08 {
-                // the last character of the line: a held blank first, then a counted one (past
-                // the budget), then the buffer's
+                // the last character of the line: a redacted one first (VEZHA-205), a held blank,
+                // then a counted one (past the budget), then the buffer's
+                if self.input.erase() {
+                    continue;
+                }
                 if self.cmd_over.blanks > 0 {
                     self.cmd_over.blanks -= 1;
                 } else if self.cmd_over.dropped > 0 {
@@ -22301,9 +22350,14 @@ impl TerminalAuditCtx {
                 // Ctrl+C
                 self.cmd_buf.clear();
                 self.cmd_over = LineOverflow::default();
+                self.input.reset_line();
             } else if b == 0x09 {
                 // Tab — ignore (completion)
             } else if b >= 0x20 && b < 0x7f {
+                if self.input.take_typed(&frame) {
+                    // typed while nothing is echoed (VEZHA-205): counted, never kept
+                    continue;
+                }
                 if b == b' ' && self.cmd_buf.is_empty() {
                     // leading blanks are trimmed anyway: not kept, so padding in front of a
                     // command (or of the rest of a cut line) uses neither the buffer nor the
@@ -22323,13 +22377,19 @@ impl TerminalAuditCtx {
                             self.cmd_over.dropped.saturating_add(held).saturating_add(1);
                         continue;
                     }
-                    lines.extend(self.cut_line());
+                    if let Some(cut) = self.cut_line() {
+                        lines.push(self.input.plain_row(&frame, cut));
+                    }
                     // blanks held between two rows are the leading blanks of the next: trimmed
                     self.cmd_over.blanks = 0;
                 }
                 self.cmd_buf.push(b as char);
+            } else if b >= 0xC0 {
+                // the lead byte of a multi-byte character: never kept (the parser keeps printable
+                // ASCII only), but a character typed in a redacted line is counted (VEZHA-205)
+                self.input.take_typed(&frame);
             }
-            // else ignore control chars
+            // else ignore control chars and continuation bytes
         }
         lines
     }
@@ -22462,6 +22522,8 @@ async fn run_terminal_local_with_audit(
     let tunnel_guard = hub
         .register_tunnel_with_stop(server_id, session_id.clone(), tunnel_tx, Some(9))
         .await;
+    // the echo mode of the PTY as the AGENT reports it (VEZHA-205): the audit parser reads it
+    audit.input.bind_mode(tunnel_guard.input_mode());
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 9, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     // sent to the stream the tunnel was recorded on, or to nobody: when that stream ended or
@@ -22638,12 +22700,27 @@ async fn run_terminal_nats_with_audit(
         let _ = socket.close().await;
         return;
     };
+    // VEZHA-205: the echo mode of the PTY comes from the agent's node on its own subject family,
+    // NEVER on tunnel-out (the payload loop below relays everything there to the browser). The
+    // subscription is made before the start message, so the mode of the first frame is heard.
+    let mode_cell = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    audit.input.bind_mode(mode_cell.clone());
+    let Ok(mut mode_sub) = nats
+        .subscribe(terminal_audit_mode::mode_subscription(&session_id))
+        .await
+    else {
+        let _ = sub.unsubscribe().await;
+        let _ = socket.close().await;
+        return;
+    };
+    let mut mode_sub_live = true;
     let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.start-terminal");
     if nats_auth::publish(nats, start_subj, Vec::new())
         .await
         .is_err()
     {
         let _ = sub.unsubscribe().await;
+        let _ = mode_sub.unsubscribe().await;
         let _ = socket.close().await;
         return;
     }
@@ -22673,6 +22750,33 @@ async fn run_terminal_nats_with_audit(
     const RESUB_MAX_ATTEMPTS: u32 = 6;
     loop {
         tokio::select! {
+            // VEZHA-205: the mode of the session's PTY, from the node that holds the agent's
+            // stream: verified like every NATS message and admitted only when it names the
+            // server this session was opened for. A browser has no way to publish here.
+            mode_msg = mode_sub.next(), if mode_sub_live => {
+                match mode_msg {
+                    Some(msg) => {
+                        let Some(payload) = nats_auth::open(msg.subject.as_str(), &msg.payload) else { continue };
+                        // (the ingress node re-publishes the current mode every few seconds,
+                        // VEZHA-205 F4: a repeat stores the same value)
+                        match terminal_audit_mode::apply_mode_message(
+                            &mode_cell, msg.subject.as_str(), &session_id, server_id, payload,
+                        ) {
+                            Ok(_) => {}
+                            Err(why) => tracing::debug!(
+                                %session_id, ?why,
+                                "ws_terminal: tunnel-mode message refused",
+                            ),
+                        }
+                    }
+                    None => {
+                        // the subscription ended: what the agent said last can no longer be
+                        // trusted to be current, the mode is unknown from here on
+                        mode_sub_live = false;
+                        mode_cell.store(0, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
             msg = sub.next() => {
                 match msg {
                     Some(msg) => {
@@ -22787,6 +22891,7 @@ async fn run_terminal_nats_with_audit(
     let _ = nats_auth::publish(nats, stop_subj, Vec::new()).await;
     stop_guard.disarm();
     let _ = sub.unsubscribe().await;
+    let _ = mode_sub.unsubscribe().await;
 }
 
 // ───── Tunnel session helpers ─────

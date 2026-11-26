@@ -254,6 +254,7 @@ async fn the_writer_caps_a_line_that_reaches_it_uncapped() {
         cmd_over: Default::default(),
         in_escape: false,
         writer: None,
+        input: Default::default(),
     };
     audit.audit_lines(vec![
         "m".repeat(399_000),

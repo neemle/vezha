@@ -87,6 +87,7 @@ fn frame_kinds() -> Vec<FrameKind> {
                 session_id: "nobody".to_string(),
                 data: b"x".to_vec(),
                 action: 1,
+                ..Default::default()
             }))),
             |s| s.unrouted_tunnel_frames,
         ),

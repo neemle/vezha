@@ -89,6 +89,7 @@ impl Kind {
                 session_id: session.to_string(),
                 data: data.to_vec(),
                 action,
+                ..Default::default()
             })
         };
         grpc::AgentToServer {
@@ -119,6 +120,7 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             cmd_over: Default::default(),
             in_escape: false,
             writer: None,
+            input: Default::default(),
         };
         crate::run_terminal_session_with_audit(
             state.hub,
