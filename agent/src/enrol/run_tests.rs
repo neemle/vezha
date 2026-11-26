@@ -467,3 +467,38 @@ fn the_join_refusal_names_the_flag_and_its_alias() {
     assert!(err.contains("--insecure-http"), "{err}");
     assert!(INSECURE_WARNING.contains("--allow-insecure-transport"));
 }
+
+/// REMOVAL TRIPWIRE of the one-release legacy grace (VEZHA-61 slice B, tech-lead review). The grace
+/// (an `http://` agent.toml WITHOUT `allow_insecure_transport` keeps running with a loud WARN) ships
+/// in the first release after 0.8.35, taken to be 0.8.36. This test fails from the release AFTER it,
+/// so that the version bump that ships the removal cannot go out with the grace still in: whoever
+/// bumps the crate version past `LAST_RELEASE_WITH_GRACE` must, in the same change,
+///
+/// 1. make `None` mean `false` (delete `!= Some(false)` in `AgentConfig::check_run_transport`
+///    (`config.rs`) and in `gate_run_transport` (`enrol.rs`), the `None` arm and
+///    `RUN_LEGACY_HTTP_WARNING`),
+/// 2. flip the tests named `an_absent_key_is_a_one_release_grace_*`,
+///    `the_old_http_config_runs_on_grace_*`, `a_legacy_http_config_without_the_key_keeps_running_*`
+///    and `an_absent_key_is_the_legacy_grace_*` to "refused",
+/// 3. put "an http:// agent without allow_insecure_transport now stops" in the release notes,
+/// 4. and then DELETE this test.
+///
+/// If the shipping release turns out to carry another number (for example 0.9.0), raise the constant
+/// to that number: it is a deliberate decision, not a way to silence the test.
+#[test]
+fn the_legacy_http_grace_must_be_removed_in_the_release_after_the_one_that_ships_it() {
+    const LAST_RELEASE_WITH_GRACE: (u64, u64, u64) = (0, 8, 36);
+    let v: Vec<u64> = env!("CARGO_PKG_VERSION")
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|p| p.parse().expect("a numeric version core"))
+        .collect();
+    assert!(
+        (v[0], v[1], v[2]) <= LAST_RELEASE_WITH_GRACE,
+        "crate version {} is past the last release that may carry the legacy http:// grace \
+         ({:?}): remove the grace now (see the doc comment of this test) instead of raising the \
+         constant",
+        env!("CARGO_PKG_VERSION"),
+        LAST_RELEASE_WITH_GRACE
+    );
+}

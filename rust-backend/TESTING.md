@@ -26295,3 +26295,126 @@ The service units and the upgrade swap were read, not executed (no systemd, no S
 ### Leftovers
 
 Container `r8v61bq-w` stopped and removed by name (a first mis-pathed copy of the tree inside it, caused by Git Bash path conversion, went with it); `cargo clean` of `/target/r8v61bq` (3.6 GiB) and `/target/r8v61bq-be` (729 MiB); the logs were inside the container. Scratchpad files, exact names under the session scratchpad: `r8v61bq_base.sh`, `r8v61bq_mut.sh`, `r8v61bq_qa.sh`, `r8v61bq_fmt.sh`, `r8v61bq_bin.sh`, `r8v61bq_final.sh`, `r8v61bq_be.sh`, `r8v61bq_clean.sh`, `r8v61bq_section.md`, and the scan trees `r8v61bq_scan0/` (proto stubs only) and `r8v61bq_scan1/` (copies of `SECURITY.md` and the two protos): left in place because recursive deletion is blocked by the hook; they contain no secret. Disk C: 329 GB free.
+
+## VEZHA-61 slices B and F TL review
+
+Tech-lead review of branch `run8-v61bfix` (tip `b2538731` = dev `888d2c42` + QA `a95b488e` + QA-fix batch; cut from main `4ee7e7f3`; nothing pushed), on `run8-v61b-tl`. Read: the three TESTING.md sections, the ticket comments (architect handoff `33ddd030`, BA `abe1135e`, orchestrator decisions `cc01e2ce`, the slice A clarification `7144a0ca`), the whole diff. Built and run in `vezha165-live:1` (`CARGO_HOME=/cargo-home`, target `/target/r8v61bt`), trees copied in with `docker cp` of an archive (no bind mount for the tree); the branch and main `4ee7e7f3` side by side. No ticket created; `rust-backend/` code, `stack/`, `frontend/`, `ci/baselines/`, `agent/src/upgrade.rs` untouched by the branch (checked by file list) and by this review. Production logic NOT changed by this review; added: one test in `agent/src/enrol/run_tests.rs` (the removal tripwire) and one `#[ignore]`d real-binary test `agent/tests/vezha61bt_sigterm.rs` (the repro and acceptance test of the SIGTERM fix).
+
+### Verdict: APPROVE WITH NOTES
+
+Slice B does what Q7 and the grace amendment say, and I found no way for a plaintext endpoint to pass at `run` without the permission. One sentence of SECURITY.md describes slice A as if it were in this tree (finding 1): fix the wording before merge (text below). The SIGTERM defect is pre-existing and orthogonal; recommendation: its own small item, patch ready and proven here (finding 2). Everything else is a note.
+
+### Findings, ranked
+
+| # | severity | finding | repro / evidence | action |
+|---|---|---|---|---|
+| 1 | LOW-MEDIUM (public document, honesty) | SECURITY.md "Updates" says "a signed-update key (below) is what turns on the requirement for `https://`". On this tree nothing ties `https://` to the key: `upgrade.rs` `download_stream` accepts `http` and `https` whatever `SIGNING_PUBKEY_HEX` is. The requirement is slice A (`signing::require_https` under `policy.https_only`, branch `run8-v61afix`, not merged). True after A, false on this tree. | read `upgrade.rs` (lines 820-835: only the scheme is checked); the other branch has the function | reword (patch 1), or merge A first |
+| 2 | MEDIUM operational, NOT security, PRE-EXISTING on main | `SIGTERM` does not stop `vezha-agent run` (detail and design below). | real binary, `tests/vezha61bt_sigterm.rs --ignored`: red on the branch ("SIGTERM did not stop the agent within 12 s (only SIGKILL did)"); green with the patch, 4 of 4 (4.1 s: the 4 s start-up wait, then an immediate exit 0) | own item; patch 2 ready |
+| 3 | LOW | `--help` of `join` / `reconnect` still says "http:// only for localhost" for `--endpoint` and `--ingress-endpoint` (`main.rs` lines 84, 87, 104, 107). After slice B a loopback `http://` enrols without the flag but `run` then refuses it (the WARN at join says so; QA note 6 / dev decision). The help should say it. | read | patch 3 (text only) |
+| 4 | LOW (tests) | (a) `an_absent_key_is_the_legacy_grace_and_still_dials_plain_http`: the `mint_cert` half only asserts when the call returns before the 1.5 s timeout; against a listener that never answers it asserts nothing (the `build_channel` half and `check_run_transport` carry the grace). (b) `vezha61b_tests.rs` finds the end of the production part of `main.rs` with `find("#[cfg(test)]\nmod cli_tests")`, a multi-line needle that a CRLF checkout would not match; the repository has the same pattern in `upgrade/tests/qa8.rs` (`find("\n}\n")`), so it is accepted practice, and `.gitattributes` does not pin `agent/src` to LF. Use `find("mod cli_tests")` if the Windows job ever fails on it. | read | none required |
+| 5 | INFO | No real DNS dial in any test of the branch: the 4 `.example` hosts of `transport_tests.rs` are never reached (the guard refuses before `Channel::from_shared`, rows 90, 91, 150, 226); the other `.example`/`.test` literals in the agent are pure-function inputs (`qa8_tests`, `upgrade/tests/qa`, `stream_tls`/`enrollment_tls` decisions, `new_for_join("https://enrol.test")` for a file). Real name resolution: `http://localhost:<port>` in `with_the_flag_the_plain_http_endpoint_is_dialled` (the hosts file; the listener is on 127.0.0.1). | grep, read | none |
+| 6 | INFO | Hygiene: six commits, author and committer `Pavlo Ratushnyi <p.ratushnyi@umber.tech>`, no attribution line in any message (grep of `%B`), files touched: 10 under `agent/`, `SECURITY.md`, 2 protos, this file; nothing in `rust-backend` code, `stack/`, `frontend/`, `ci/baselines/`, `upgrade.rs`. The agent floor (445 in `test-floor.txt`) was correctly not edited. | `git log`, `git diff --name-only` | integrator sets the floor |
+
+### (a) The grace design
+
+- **Semantics.** `Option<bool>` with `#[serde(default, skip_serializing_if = "Option::is_none")]`: TOML has no null, so absent is the only way to get `None`; a non-boolean value is a parse error (tested), `true`/`false` round trip. A re-save of a loaded legacy file keeps the key absent (tested). Gate (`gate_run_transport`, logs) and per-dial guard (`check_run_transport`, pure) both use `!= Some(false)`, so they cannot disagree and a bypassed gate cannot dial under an explicit `false`.
+- **Rewrite paths, inventory.** `agent.toml` is written by exactly one function, `AgentConfig::save_to` (via `save_default`), and `save_default` is called from exactly two places, `join` and `reconnect` (`main.rs`), both with `allow_insecure_transport: Some(persisted_flag(..))`; the rest of `save_to` callers are tests. The identity secret and its rotation are in the data directory (`tls::write_atomic`, `IDENTITY_SECRET_FILE`), the renewal and the server never touch `agent.toml`, the Windows installer copies the file whole, the integrity allowlist is read from it, never written. So no path DROPS the key or writes `false` silently: a rewrite always writes `Some(..)`. Two conversions exist and both are deliberate and loud: (1) `reconnect` of a legacy agent rebuilds the file from `new_for_join`: key `Some(persisted_flag)`; for a non-loopback `http://` the flag is required anyway, for a loopback `http://` without the flag the result is `false` (grace becomes refusal; `prepare` logs `LOOPBACK_NOT_PERSISTED_WARNING`), for `https://` it is `false` and irrelevant. (2) a hand edit of an old file to `http://` after the upgrade also gets the grace (key still absent): unavoidable, bounded by the release window.
+- **Removal plan, recorded so that it cannot be forgotten.** It was written down only in TESTING.md and in comments. Added a tripwire test, `enrol::run_tests::the_legacy_http_grace_must_be_removed_in_the_release_after_the_one_that_ships_it`: it parses `CARGO_PKG_VERSION` and fails when the crate version is past `LAST_RELEASE_WITH_GRACE = (0, 8, 36)` (this tree is 0.8.35; the release that ships the grace is the first above it, taken to be 0.8.36). Its doc comment lists the four steps of the removal (delete `!= Some(false)` in `AgentConfig::check_run_transport` and in `gate_run_transport`, the `None` arm and `RUN_LEGACY_HTTP_WARNING`; flip the four named grace tests to "refused"; release note; delete the tripwire). It passes now. Caveat: it fires only if the crate version is bumped for a release (the signed-update downgrade guard of slice A requires that anyway; `agent/Cargo.toml` says 0.8.35 today, so check that the release process really bumps it). The second layer is the release checklist of the next release (owner item). If the shipping release gets another number, raise the constant: a deliberate edit.
+
+### (b) Dial-path inventory (grep of `agent/src`, production code)
+
+The running agent opens a connection to the server in exactly two places, both guarded by `check_run_transport` on top of the start gate: `grpc::stream::build_channel` (reached by `run_stream`; telemetry, terminal, VNC/RDP/exec tunnels, files, commands, events all ride this one h2 stream; there is no second connection for a tunnel) and `grpc::client::build_enrollment_channel` through `EnrollmentApi::{mint_cert, acknowledge}` (renewal). `join_with_otp`, `reconnect_with_otp` and the free `mint_cert` are used by `join`/`reconnect` only, after `enrol::prepare`. Other network code: `upgrade.rs` (reqwest; the download; slice A), `process/docker.rs` (hyper over the Docker unix socket or the Windows named pipe: local), `vnc/rdp.rs`, `vnc/rdp_host.rs` (`TcpStream` to the local RDP/VNC port), `ironrdp-tokio`'s reqwest (the RDP Kerberos client, started by the RDP session, not a server link). No telemetry push, no metrics push, no log upload, no other HTTP client, no NATS. `Cargo.toml`: reqwest, hyper, hyper-util, tonic (and ironrdp's) only. The set is closed: `run` is the only way to reach them and has only `--config`.
+
+### (c) Scheme rule at `run`
+
+`run_scheme` (`http://` or `https://` in any letter case, anything else refused; nothing after the scheme refused) with `endpoint.get(..n)` (total on multi-byte input). A leading space, a tab, `ws://`, `ftp://`, no scheme, empty: refused with every key value; the loader does not trim (`toml` string as written), and tonic would reject a space-led URI anyway. `HTTP://`, `hTTp://`: plaintext, so they need the permission like `http://`. Every TLS decision of the agent uses `enrol::is_https`: grep of `starts_with("http`, `"https://"`, `"http://"` in production code finds only `enrol.rs` (the helper, `run_scheme`, and `parse`, which lower-cases the scheme); `upgrade.rs` uses `reqwest::Url::scheme()` (lower-cased by the parser). Consistent. A scheme-valid but otherwise odd `https://` URL now reaches tonic, which fails the dial and the agent retries (as before slice B).
+### (d) SIGTERM
+
+Severity: MEDIUM operational, no confidentiality or integrity impact, PRE-EXISTING on main `4ee7e7f3` (the handler is TASK-038-G). The handler task in `run_agent` replaces the default action of SIGTERM and SIGINT and only calls `integrity::request_shutdown()`; nothing ends `run_agent_loop`. Consequences measured/derived: a service manager's stop waits for its stop timeout (systemd default 90 s) and ends in SIGKILL (a reboot shows "a stop job is running"); `docker stop` 10 s; `Ctrl-C` of a foreground `run` does nothing; `systemctl restart` by an operator after editing `agent.toml` takes the full timeout. NOT affected: the server-driven upgrade (`restart_after_swap` spawns `systemctl restart` and then calls `std::process::exit(0)` itself 0.5 s later, so it does not depend on the signal); the refusal loop of an explicit `false` (the process exits by itself); the Windows service (the SCM stop path returns from the service main and the process ends). Terminal sessions: with SIGKILL the shells die with the cgroup (systemd default `KillMode=control-group`); the per-session `Drop` kill exists for the stream-drop path.
+
+**Recommendation: residual, its own item (filed by the orchestrator), applied as a separate commit before the release that carries slice B/A.** Reasons: it is not on the transport surface and the slice-B refusal/grace does not depend on it; it changes shutdown semantics for every platform (a second subject in a security commit that has been QA'd); a QA of it needs a real stream with an open terminal, which this host cannot run (no server). Against that: the patch is small and proven below, and the update/restart story is better with it. If the orchestrator prefers to take it now, patch 2 and the test can be committed as they are.
+
+Measured (real binary, `vezha-agent run --config` with `endpoint = "https://127.0.0.1:1"`, 4 s wait, `kill -TERM`, bounded 12 s): branch as is: RED (alive after 12 s); with patch 2: green 4 of 4 runs, 4.1 s each, exit code 0; the whole agent suite with the patch: 490 + 6 passed (nothing else broke), 1 ignored (the test). The design: a `CancellationToken` (`tokio-util` is already a dependency) cancelled by the signal task after `request_shutdown()`; `run_agent` selects on it and the loop future; the drop of that future tears down the stream, the terminal sessions (`PtySession::drop` kills each shell) and the VNC sessions exactly as a stream error does today, so the session close reuses the existing, tested teardown (no new close protocol); a bounded grace (5 s) after which the signal task calls `exit(0)` covers a blocking task that would keep the runtime from dropping; exit code 0 (a stop is not a failure; `Restart=always` units restart only on a non-stop). The upgrade restart is unchanged (it still ends the process itself; a SIGTERM that arrives in the 0.5 s before its `exit(0)` now ends the process through the new path, same code 0). Windows: the `service` entry point never gets the signal; the console `Ctrl-C` of a foreground `run` takes the new path.
+
+### (e) SECURITY.md and the protos
+
+Claims checked against code: reporting and response targets (marked recommendations, owner to confirm), scope, the 4-point threat model: enrolment code (environment, stdin, file; `--otp` deprecated with a warning: `DEPRECATED_FLAG_WARNING`), file permissions (`0600` files in `tls::write_atomic`, `0700` data directory in `tls/mod.rs`; Windows `icacls` best-effort in `service/windows.rs`), trust set (`stream_tls`: exactly one private anchor; no pinning), the `run` refusal and the three key states and the grace (match `gate_run_transport`), `--allow-insecure-transport` with the key stored at the top of the file, the HMAC proof with timestamp and nonce (`sign_hello_identity`), `CLIENT_CERT_MODE` default off and `LEGACY_HELLO_POLICY` an operator policy (backend source), the update paragraph (`SIGNING_PUBKEY_HEX = ""`, unsigned accepted, no release signed, scheme planned and marked "owner to confirm", "Until that has shipped, do not describe any release as signed"), `SHA256SUMS`, informational `manifest.json`, SBOM, notices. Shipped vs planned: honest, except finding 1. Leak check: `scripts/public-export/scan.sh -v` on a tree of `SECURITY.md` and the two protos (copied under their export paths): 0 FAIL, 9 WARN, 6 known; no ticket id, internal host, path, e-mail or person name in `SECURITY.md` (grep). The one placeholder is `SECURITY_CONTACT_PLACEHOLDER` with `TODO(owner)`. Proto diff: `git diff -U0 4ee7e7f3..HEAD -- proto` has 39 changed lines, every one a `//` comment line (filtered by tool: the set of changed lines that are not comments is empty, and no changed line is blank). The nine remaining `T01` WARN lines (tracker tags in comments): `agent_control.proto` 70, 121, 186, 201; `enrollment.proto` 18, 21, 58, 80, 90. Acceptable until the publication audit: they are WARN by the rule's own severity, describe no unsafe behaviour, and the content wave of the export (VEZHA-60) removes them; the audit must list them as a closing item, not a possible surprise.
+
+### (f) Test quality
+
+Measured on the branch tip (container `--cpus 2`):
+
+| gate | result |
+|---|---|
+| agent suite, 3 runs of `cargo test --locked --no-fail-fast` | 489 + 0 + 6 = **495 passed**, 0 failed, 3 of 3 (11.0 to 11.8 s unit, 1.55 s integration) |
+| new tests, 5 runs (filter `enrol::run_tests config::tests vezha61b_tests transport_tests cli_tests vezha61bq_tests`) | 49 passed, 5 of 5 (1.6 s) |
+| `the_allowlist_check_and_the_walk_no_longer_race` alone, 30 runs | branch 30 of 30, main `4ee7e7f3` 30 of 30 |
+| the same, under load (a second container with 24 busy loops at 2000 % CPU on the shared host, load average 22; the work container `--cpus 2`) | branch 30 of 30, main 30 of 30 |
+| full unit binary, branch, 10 runs | 10 of 10 (489 passed; 11.8 s) |
+| full unit binary, branch, 10 runs under that load | 10 of 10 (15.4 s) |
+| full unit binary, main, 5 runs (445 tests), idle and under load | 5 of 5 and 5 of 5 |
+| clippy agent (`clippy-gate.sh agent`) | 26 in 20 = baseline, no slack |
+| fmt agent (`fmt-gate.sh agent`) | 1635 in 28 = baseline (after my new test file was rustfmt-formatted: the first run caught it, +6) |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| tip + my two tests | 490 + 6 passed, 1 ignored |
+
+**Flaky-test verdict: not flaky, on the branch or on main** (0 failures in 120 isolated runs and 30 full-binary runs, idle and under load). The single failure the developer saw was under planted failure 1 only (the real `run_agent` was then reaching the running agent in the test process: `run_agent` calls `set_active_path` and `integrity::spawn_scheduler()`, which take over the process-wide active-config slot that `TestRoot` serialises and start a real scheduler beside the integrity tests). That is an artefact of the plant, not a latent race of the test; the test's own design (one process-wide mutex `SERIAL` in `TestRoot`, the flipper thread joined before the assertions) is sound. A residual to know: any future test that runs the real `run_agent` past the gate in the unit-test process has the same effect; the existing ones stop at the gate (refusal) or use the binary. No deterministic fix is needed; none proposed.
+
+The removed empty-ingress case (a real DNS lookup of `https://e.example` in `run_stream`): gone, confirmed in the code; no other test dials a real name (finding 5). Windows: the new test files carry no `cfg` and no unix-only API (`vezha61bq_run_refusal.rs` gates its three unix-only tests with `#[cfg(unix)]`; `vezha61bt_sigterm.rs` is `#![cfg(unix)]`); the CRLF note is finding 4b.
+
+### Patch texts
+
+**Patch 1: `ci/public-export/repo-files/SECURITY.md`, "Updates" (before merge).** Replace
+
+> the agent currently accepts an `http://` address for it: the `allow_insecure_transport` setting does not apply to downloads, and a signed-update key (below) is what turns on the requirement for `https://`, so until a key is set a download can be plain `http://`.
+
+with
+
+> the agent currently accepts an `http://` address for it: the `allow_insecure_transport` setting does not apply to downloads, so a download can be plain `http://`. Planned (owner to confirm): once a signed-update key is set, the agent will also require `https://` for the download address.
+
+(After slice A is merged the planned sentence may become present tense; its owner item 4 already says to adjust this paragraph then.)
+
+**Patch 2: `agent/src/main.rs`, `run_agent` (SIGTERM; proven above; the `#[ignore]` of `tests/vezha61bt_sigterm.rs` is removed in the same commit).**
+
+```rust
+    // (the TASK-038-G comment stays) ... The same signal also ends the agent: it cancels `stop`,
+    // which `run_agent` selects on below.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_on_signal = stop.clone();
+    tokio::spawn(async move {
+        /* the existing signal wait, unchanged */
+        integrity::request_shutdown();
+        stop_on_signal.cancel();
+        // Bounded grace: the normal return below ends the process; if it has not within 5 s (a
+        // blocking task that does not finish), leave anyway. A stop is not a failure: exit 0.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        std::process::exit(0);
+    });
+    metrics::streamweb::spawn_discovery_loop();
+    tokio::select! {
+        result = grpc::stream::run_agent_loop(cfg) => {
+            result?;
+        }
+        _ = stop.cancelled() => {
+            // The loop's future is dropped: stream, terminal sessions (`PtySession::drop` kills
+            // each shell) and VNC sessions are torn down as when the stream drops on an error.
+            tracing::info!("Stop signal received: sessions closed, exiting");
+        }
+    }
+    Ok(())
+```
+
+(`tokio::spawn(async {` becomes `tokio::spawn(async move {`.) Test: remove `#[ignore ...]` from `sigterm_stops_a_running_agent_within_seconds_with_exit_code_zero`.
+
+**Patch 3: `agent/src/main.rs`, four doc comments (lines 84, 87, 104, 107):** "(https://host; http:// only for localhost)" becomes "(https://host; http:// only for localhost, and then `run` also needs --allow-insecure-transport)".
+
+### Owner and integrator items
+
+1. Agent floor: 445 in `test-floor.txt`; the tip measures 495, 496 with the tripwire (the integrator sets it, together with slice A's tests).
+2. Release checklist of the release AFTER the one that ships the grace: "remove the legacy http:// grace (tripwire test fails at crate version above 0.8.36)". Release note of that release: "an http:// agent without allow_insecure_transport now stops; set the key to true before upgrading or move to https".
+3. Merge order: A before B/F makes finding 1 moot; otherwise apply patch 1.
+4. SIGTERM: file as its own item; patch 2 and the test are ready.
+
+### Leftovers
+
+Containers `r8v61bt-w` and `r8v61bt-burn` stopped and removed by name; `cargo clean` of `/target/r8v61bt`; scratchpad files named `r8v61bt_*` and the directory `r8v61bt_s/` (scripts, bind mounted read-only) and `r8v61bt_scan/` (copies of `SECURITY.md` and the two protos) are listed in the hand-back report (recursive deletion is blocked by the hook).
