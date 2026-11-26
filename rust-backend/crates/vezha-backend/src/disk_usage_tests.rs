@@ -578,3 +578,7 @@ async fn the_new_statement_reads_the_aggregate_not_the_whole_raw_table() {
         "{raw_scanned:?}\n{plan}"
     );
 }
+
+// QA of VEZHA-2 (run8-v2-qa): the reviewer's tests, a child module that uses the helpers above
+#[path = "disk_usage_qa_tests.rs"]
+mod qa;

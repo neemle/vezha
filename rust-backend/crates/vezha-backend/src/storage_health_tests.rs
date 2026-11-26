@@ -905,3 +905,7 @@ async fn a_broken_view_makes_the_scrape_report_down_and_serve_nothing_stale() {
     assert_eq!(names(&all), ["vezha_metrics_storage_up"], "{all:?}");
     assert_eq!(value_of(&all, "vezha_metrics_storage_up", ""), Some(0.0));
 }
+
+// QA of VEZHA-2 (run8-v2-qa): the reviewer's tests, a child module that uses the helpers above
+#[path = "storage_health_qa_tests.rs"]
+mod qa;
