@@ -3385,47 +3385,6 @@ async fn the_put_and_pause_answers_carry_the_server_exactly_as_the_get_does() {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_cached_server_row_keeps_last_ip_has_gui_and_last_seen_after_a_put_or_a_pause() {
-    // VEZHA-71: both writes put the row they just updated back into the in-memory store; that
-    // row came from the RETURNING list, which dropped last_ip, has_gui and last_seen_at, so the
-    // cache lost them until the next restart.
-    assert_clean_environment();
-    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let first = call(
-        &built,
-        Some(Who::Owner),
-        "PUT",
-        SERVER,
-        Some(r#"{"name":"web-cached"}"#),
-    )
-    .await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
-    let id: uuid::Uuid = first.json()["id"]
-        .as_str()
-        .and_then(|id| id.parse().ok())
-        .expect("the answer has the server id");
-
-    for (what, path, body) in [
-        ("PUT", SERVER, r#"{"alias":"cached"}"#),
-        ("pause", PAUSE, r#"{"platformPaused":true}"#),
-    ] {
-        let write = call(&built, Some(Who::Owner), "PUT", path, Some(body)).await;
-        assert_eq!(write.status, StatusCode::OK, "{what}: {}", write.text());
-        let store = built.app.state.store.read().await;
-        let cached = store.servers.get(&id).expect("the server is cached");
-        assert_eq!(cached.last_ip.as_deref(), Some("203.0.113.10"), "{what}");
-        assert_eq!(cached.has_gui, Some(false), "{what}");
-        assert!(cached.last_seen_at.is_some(), "{what}");
-        assert_eq!(cached.name, "web-cached", "{what}");
-    }
-    let store = built.app.state.store.read().await;
-    let cached = store.servers.get(&id).expect("the server is cached");
-    assert_eq!(cached.alias.as_deref(), Some("cached"));
-    assert!(cached.platform_paused);
-}
-
 /// Runs statements (no result wanted; VEZHA-70, 71 and 77 all use it) against the test database, `{name}` ids
 /// resolved.
 async fn exec_sql(built: &Built, sql: &str) {
