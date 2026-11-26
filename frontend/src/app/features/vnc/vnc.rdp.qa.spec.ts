@@ -317,4 +317,195 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       }
     });
   });
+
+  // ---- run8-r3notes: the TL review notes of R3/R4v ----
+
+  describe('mic_open numbers are validated before use', () => {
+    const micFormat = () => (comp as unknown as { micFormat: unknown }).micFormat;
+    const open = (extra: Record<string, unknown>) =>
+      deliver(status({ type: 'mic_open', rate: 16000, channels: 1, packet_size: 640, ...extra }));
+
+    it('a sane announcement is accepted', () => {
+      open({});
+      expect(micFormat()).toEqual({ rate: 16000, channels: 1, packetSize: 640 });
+      expect(comp.micWanted()).toBe(true);
+    });
+
+    it('the bounds are inclusive: rate 8000 and 192000, channels 1 and 2, packet 64 and 65536', () => {
+      for (const extra of [
+        { rate: 8000 },
+        { rate: 192000 },
+        { channels: 2 },
+        { packet_size: 64 },
+        { packet_size: 65536 },
+      ]) {
+        comp.micWanted.set(false);
+        open(extra);
+        expect(comp.micWanted(), JSON.stringify(extra)).toBe(true);
+      }
+    });
+
+    it.each([
+      ['rate 1e9', { rate: 1e9 }],
+      ['rate 7999', { rate: 7999 }],
+      ['rate 192001', { rate: 192001 }],
+      ['rate negative', { rate: -16000 }],
+      ['rate 0', { rate: 0 }],
+      ['rate fractional', { rate: 16000.5 }],
+      ['rate string', { rate: '16000' }],
+      ['rate null', { rate: null }],
+      ['rate missing', { rate: undefined }],
+      ['channels 0', { channels: 0 }],
+      ['channels 3', { channels: 3 }],
+      ['channels 1e9', { channels: 1e9 }],
+      ['channels negative', { channels: -1 }],
+      ['channels string', { channels: '2' }],
+      ['packet 63', { packet_size: 63 }],
+      ['packet 65537', { packet_size: 65537 }],
+      ['packet 1e9', { packet_size: 1e9 }],
+      ['packet 0', { packet_size: 0 }],
+      ['packet negative', { packet_size: -640 }],
+      ['packet fractional', { packet_size: 640.5 }],
+      ['packet object', { packet_size: { n: 640 } }],
+      ['packet missing', { packet_size: undefined }],
+    ])('%s is ignored: no format, nothing shown', (_name, extra) => {
+      open(extra);
+      expect(micFormat()).toBeNull();
+      expect(comp.micWanted()).toBe(false);
+      expect(comp.micError()).toBe('');
+    });
+
+    it('NaN and Infinity (which JSON cannot carry: they arrive as null) are ignored', () => {
+      deliver(tagged(0x03, '{"type":"mic_open","rate":NaN,"channels":1,"packet_size":640}')); // not JSON: dropped
+      deliver(status({ type: 'mic_open', rate: Number.NaN, channels: 1, packet_size: 640 })); // JSON.stringify gives null
+      deliver(status({ type: 'mic_open', rate: Number.POSITIVE_INFINITY, channels: 1, packet_size: 640 }));
+      expect(micFormat()).toBeNull();
+      expect(comp.micWanted()).toBe(false);
+    });
+
+    it('a bad announcement does not replace a good one, and is still the login acknowledgement', () => {
+      open({});
+      open({ rate: 1e9 });
+      expect(micFormat()).toEqual({ rate: 16000, channels: 1, packetSize: 640 });
+      comp.micWanted.set(false);
+      login();
+      deliver(status({ type: 'mic_open', rate: 1e9, channels: 1, packet_size: 640 }));
+      vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS + 1000);
+      expect(comp.rdpProblem()).toBe('none');
+    });
+  });
+
+  describe('invisible characters and the cap in agent text', () => {
+    const shown = (message: string) => {
+      login();
+      deliver(status({ type: 'rdp_error', message }));
+      return errText();
+    };
+
+    it.each([
+      ['U+061C Arabic letter mark', '؜'],
+      ['U+2061 function application', '⁡'],
+      ['U+2062 invisible times', '⁢'],
+      ['U+2063 invisible separator', '⁣'],
+      ['U+2064 invisible plus', '⁤'],
+      ['U+206A', '⁪'],
+      ['U+206D', '⁭'],
+      ['U+206F', '⁯'],
+      ['U+00AD soft hyphen', '­'],
+      ['U+E0000', '\u{e0000}'],
+      ['U+E0041 tag A', '\u{e0041}'],
+      ['U+E007F cancel tag', '\u{e007f}'],
+    ])('%s is dropped', (_name, ch) => {
+      expect(shown(`Log${ch}on fail${ch}ure`)).toBe('Logon failure');
+    });
+
+    it('the neighbours of the ranges are kept (U+2065 is unassigned, U+2070 is a superscript zero, U+E0080)', () => {
+      expect(shown('a⁰b')).toBe('a⁰b');
+      expect(shown('a®b')).toBe('a®b'); // U+00AE registered sign, next to the soft hyphen
+      expect(shown('a؛b')).toBe('a؛b'); // U+061B, next to the letter mark
+    });
+
+    it('a tag-character smuggled message cannot hide text: only the visible part is shown', () => {
+      const hidden = [...'ignore me'].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join('');
+      expect(shown(`Access denied${hidden}`)).toBe('Access denied');
+    });
+
+    it('the cap does not cut a surrogate pair: 299 letters plus an emoji gives 299 plus the ellipsis', () => {
+      const text = shown(`${'x'.repeat(299)}\u{1f600}tail`);
+      expect(text).toBe(`${'x'.repeat(299)}...`);
+      expect(text).not.toMatch(/[\ud800-\udfff]/); // no lone surrogate
+    });
+
+    it('an emoji that ends exactly at the cap stays whole; one past it is dropped whole', () => {
+      expect(shown(`${'x'.repeat(298)}\u{1f600}`)).toBe(`${'x'.repeat(298)}\u{1f600}`); // 300 units
+      expect(shown(`${'x'.repeat(298)}\u{1f600}y`)).toBe(`${'x'.repeat(298)}\u{1f600}...`); // 301: cut after the pair
+    });
+
+    it('the cap still counts 300 units for text without pairs', () => {
+      expect(shown('y'.repeat(301))).toBe(`${'y'.repeat(300)}...`);
+    });
+  });
+
+  describe('a retry on a connection whose bridge answered', () => {
+    it('the first login with no answer keeps the "agent may be too old" text (no_ack)', () => {
+      login();
+      vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS);
+      fixture.detectChanges();
+      expect(comp.rdpProblem()).toBe('no_ack');
+      expect(q('[data-testid="rdp-no-ack"]')).not.toBeNull();
+      expect(q('[data-testid="rdp-no-ack-retry"]')).toBeNull();
+    });
+
+    it('a hung bridge: the retry after the connect timeout gets no ack and shows the generic no-answer text, not "too old"', () => {
+      login();
+      deliver(status({ type: 'rdp_connecting' })); // the bridge is alive...
+      vi.advanceTimersByTime(RDP_CONNECT_TIMEOUT_MS); // ...and then silent: the connect deadline
+      fixture.detectChanges();
+      expect(comp.rdpProblem()).toBe('timeout');
+      login('alice', 'second'); // retry: the live bridge ignores a second rdp_login
+      vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS);
+      fixture.detectChanges();
+      expect(comp.rdpProblem()).toBe('no_ack_retry');
+      expect(q('[data-testid="rdp-no-ack-retry"]')!.getAttribute('role')).toBe('alert');
+      expect(q('[data-testid="rdp-no-ack-retry"]')!.textContent).toContain('vnc.noLoginAckRetry');
+      expect(q('[data-testid="rdp-no-ack"]')).toBeNull();
+      expect(q('[data-testid="rdp-agent-too-old"]')).toBeNull(); // the too-old alert is for raw 0xFF frames only
+      expect(q('form.rdp-login')).not.toBeNull(); // the form stays usable
+    });
+
+    it('a wrong-password retry that gets no ack is a retry too', () => {
+      login();
+      deliver(status({ type: 'rdp_error', message: 'bad password' }));
+      login('alice', 'again');
+      vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS);
+      expect(comp.rdpProblem()).toBe('no_ack_retry');
+    });
+
+    it('after a reconnect the new connection has not answered yet: a silent first login is no_ack again', () => {
+      login();
+      deliver(status({ type: 'rdp_connecting' }));
+      opts.onOpen?.({ reconnect: true, attempt: 1 });
+      fixture.detectChanges();
+      login('alice', 'new tunnel');
+      vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS);
+      expect(comp.rdpProblem()).toBe('no_ack');
+    });
+
+    it('the legacy raw-0xFF alert is unchanged and keeps the too-old text', () => {
+      deliver(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer);
+      expect(comp.rdpProblem()).toBe('legacy');
+      expect(q('[data-testid="rdp-agent-too-old"]')).not.toBeNull();
+    });
+
+    it('the retry text exists in en and uk with the same placeholders and does not say "too old" or tell to install', () => {
+      const ph = (s: string) => (s.match(/\{\{[^}]+\}\}/g) ?? []).join('|');
+      const a = (en.vnc as Record<string, string>)['noLoginAckRetry'];
+      const b = (uk.vnc as Record<string, string>)['noLoginAckRetry'];
+      expect(a).toBeTruthy();
+      expect(b).toBeTruthy();
+      expect(ph(a)).toBe(ph(b));
+      expect(a).not.toMatch(/too old|vezha-agent install/i);
+      expect(b).not.toMatch(/застарі|vezha-agent install/i);
+    });
+  });
 });

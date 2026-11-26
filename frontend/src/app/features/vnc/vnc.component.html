@@ -58,6 +58,8 @@
           }
           @if (rdpProblem() === 'no_ack') {
             <div class="rdp-error" role="alert" data-testid="rdp-no-ack">{{ 'vnc.noLoginAck' | translate }}</div>
+          } @else if (rdpProblem() === 'no_ack_retry') {
+            <div class="rdp-error" role="alert" data-testid="rdp-no-ack-retry">{{ 'vnc.noLoginAckRetry' | translate }}</div>
           } @else if (rdpProblem() === 'timeout') {
             <div class="rdp-error" role="alert" data-testid="rdp-timeout">{{ 'vnc.connectTimeout' | translate }}</div>
           }
