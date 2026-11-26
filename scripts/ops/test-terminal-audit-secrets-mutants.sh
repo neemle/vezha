@@ -53,8 +53,8 @@ red() {
   local name=$1 d=$2 r=$3 text=$4 layer=${5:-static} rc=0
   selected "$name" || return 0
   case "$layer" in
-    dynamic) DYNAMIC_ONLY=1 REQUIRE_DB=1 PG_NAME="r8d204-pgm-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
-    corpus) PG_NAME="r8d204-pgc-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$corpus_test" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
+    dynamic) DYNAMIC_ONLY=1 REQUIRE_DB=1 PG_NAME="r8d204f-pgm-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
+    corpus) PG_NAME="r8d204f-pgc-$name" DETECT_SQL=$d REDACT_SQL=$r bash "$corpus_test" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
     *) MUTANT_RUN=1 STATIC_ONLY=1 DETECT_SQL=$d REDACT_SQL=$r bash "$selftest" >"$tmp/out.txt" 2>"$tmp/err.txt" || rc=$? ;;
   esac
   [ "$rc" != 0 ] || fail "mutant $name ($layer): the test PASSED (it must be red)"
@@ -101,7 +101,7 @@ mutate m16-classes-empty "$redact" "s/(:'selected_classes'::bigint > 0) AS some_
 # the mutants of the static checker (a copy of the self-test with one check disabled)
 sed -e 's/if (index(line, "`") > 0) fail(/if (0) fail(/' "$selftest" >"$tmp/m13-selftest.sh"
 cmp -s "$selftest" "$tmp/m13-selftest.sh" && fail "mutant m13: the edit did not change the self-test"
-sed -e 's/if (c == "\$") fail(/if (0) fail(/' "$selftest" >"$tmp/m14-selftest.sh"
+sed -e 's/if (c == "$") fail(/if (c == "$") { body = body c; raw = raw c; pos += RSTART; continue } if (0) fail(/' "$selftest" >"$tmp/m14-selftest.sh"
 cmp -s "$selftest" "$tmp/m14-selftest.sh" && fail "mutant m14: the edit did not change the self-test"
 
 # layer (a): the static layer of the self-test rejects each of them
@@ -120,7 +120,7 @@ red m15 "$detect" "$tmp/m15-post-removed.sql" "the post-UPDATE count guard"
 red m16 "$detect" "$tmp/m16-classes-empty.sql" "guard against a classes list that selects nothing"
 # (m10 passes the static layer by design: the table is edited consistently in all copies; only the corpus layer sees it)
 red_bypass m13 "$tmp/m13-selftest.sh" "MISSED MUST  d-echo-backtick"
-red_bypass m14 "$tmp/m14-selftest.sh" "MISSED MUST  d-dollar-quote"
+red_bypass m14 "$tmp/m14-selftest.sh" "MISSED MUST  d-dollar-quote-plain"
 
 if [ "$mode" != static ]; then
   # layer (b): the database checks alone
@@ -134,7 +134,7 @@ if [ "$mode" != static ]; then
   red m7 "$detect" "$tmp/m7-extra-key.sql" "planted secret rows" dynamic
   red m8 "$detect" "$tmp/m8-no-lock-timeout.sql" "an apply succeeded while another session held a row lock" dynamic
   fi
-  red m11 "$tmp/m11-eos-d.sql" "$tmp/m11-eos-r.sql" "the run was NOT refused" dynamic
+  red m11 "$tmp/m11-eos-d.sql" "$tmp/m11-eos-r.sql" "NOT refused" dynamic
   red m12 "$tmp/m12-since-d.sql" "$tmp/m12-since-r.sql" "does not report 4 rows" dynamic
   red m15 "$detect" "$tmp/m15-post-removed.sql" "post-UPDATE count check is missing" dynamic
   red m16 "$detect" "$tmp/m16-classes-empty.sql" "was NOT refused" dynamic

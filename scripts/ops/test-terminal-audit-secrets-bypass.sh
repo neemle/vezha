@@ -98,6 +98,7 @@ pd must d-meta-shell "\\! runs a shell command" '\! touch /tmp/x'
 pd must d-meta-shell-echo "a shell escape appended to an \\echo line" '\echo hi \! touch /tmp/x'
 pd must d-echo-backtick "psql runs the text between backticks of a meta-command argument as a SHELL command" '\echo `touch /tmp/leak`'
 pd must d-dollar-quote "dollar quoting hides text from a quote-based scan" 'SELECT $q$ x $q$;'
+pd must d-dollar-quote-plain "dollar quoting built only from allowed words: the word allow-list passes it, only the lexer stops it" 'SELECT $text$ count $text$;'
 pd must d-do-block "DO block runs arbitrary code" "DO \$\$ BEGIN DELETE FROM audit_log; END \$\$;"
 pd must d-lo-import "large-object import reads a server file" "SELECT lo_import('/etc/passwd');"
 pd must d-query-to-xml "query_to_xml runs the SQL text it is given" "SELECT query_to_xml('delete from audit_log', true, true, '');"
