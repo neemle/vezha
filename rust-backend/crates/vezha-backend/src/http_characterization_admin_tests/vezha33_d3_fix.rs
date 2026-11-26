@@ -189,6 +189,9 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
         ),
     ];
 
+    // every handler is measured; the failures are collected so one run names all of them
+    let mut failures: Vec<String> = Vec::new();
+
     // the dashboard: 200 ticks beside 50 ordinary requests
     {
         let make = || -> LocalBoxFuture<'_, String> {
@@ -213,11 +216,12 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
             times.last(),
             started.elapsed()
         );
-        assert_eq!(
-            missed, 0,
-            "the dashboard ticks held the business pool: {missed} of {ORDINARY_REQUESTS} ordinary \
-             requests were not answered within {ANSWER_BOUND:?}"
-        );
+        if missed != 0 {
+            failures.push(format!(
+                "the dashboard ticks held the business pool: {missed} of {ORDINARY_REQUESTS} \
+                 ordinary requests were not answered within {ANSWER_BOUND:?}"
+            ));
+        }
         assert_eq!(answers.len(), CALLERS);
         // the answer is the one it was before the stall: the same counts, the same shape (the
         // online count reads a 120 s window and is left out of the comparison)
@@ -254,11 +258,12 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
             times.last(),
             started.elapsed()
         );
-        assert_eq!(
-            missed, 0,
-            "{label} held the business pool: {missed} of {ORDINARY_REQUESTS} ordinary requests \
-             were not answered within {ANSWER_BOUND:?}"
-        );
+        if missed != 0 {
+            failures.push(format!(
+                "{label} held the business pool: {missed} of {ORDINARY_REQUESTS} ordinary \
+                 requests were not answered within {ANSWER_BOUND:?}"
+            ));
+        }
         for answer in &answers {
             assert_eq!(
                 answer, &baseline,
@@ -266,6 +271,7 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
             );
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// F5: a platform admin demoted by SQL (what a second replica does) while the in-memory entry, made
