@@ -703,16 +703,8 @@ impl MemoryWorld {
         let owner_token = app
             .stub
             .mint(&TokenSpec::user("owner@references.test").sub(owner));
-        let created = call(
-            &app,
-            Some(&owner_token),
-            "POST",
-            "/api/clusters",
-            &json!({"name": "references", "offlineThresholdSeconds": 300}),
-        )
-        .await;
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-        let cluster = created.json()["id"].as_str().unwrap().to_string();
+        let cluster =
+            crate::cluster_fixture::seed_memory_cluster(&app, &owner_token, "references").await;
         MemoryWorld {
             app,
             owner,
@@ -805,7 +797,7 @@ async fn in_memory_a_target_must_be_a_member() {
             spec = spec.admin();
         }
         let token = w.app.stub.mint(&spec);
-        let me = call(&w.app, Some(&token), "GET", "/api/clusters", &json!({})).await;
+        let me = call(&w.app, Some(&token), "GET", "/api/auth/me", &json!({})).await;
         assert_eq!(me.status, StatusCode::OK, "{email}: {}", me.text());
     }
     w.app

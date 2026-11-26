@@ -836,18 +836,7 @@ async fn in_memory_put_rule_absent_keeps_null_clears_channels_and_target() {
     let token = app
         .stub
         .mint(&TokenSpec::user("owner@clear.test").sub(owner));
-    let cluster = call(
-        &app,
-        &token,
-        "POST",
-        "/api/clusters",
-        &json!({"name": "clear", "offlineThresholdSeconds": 300}),
-    )
-    .await
-    .json()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let cluster = crate::cluster_fixture::seed_memory_cluster(&app, &token, "clear").await;
     let created = call(
         &app,
         &token,

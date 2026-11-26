@@ -332,16 +332,7 @@ impl World {
         let token = app
             .stub
             .mint(&TokenSpec::user("rules-owner@validation.test"));
-        let created = app
-            .fetch(
-                TestRequest::new("POST", "/api/clusters")
-                    .client_ip(&next_client_ip())
-                    .bearer(&token)
-                    .json_body(r#"{"name":"validation","offlineThresholdSeconds":300}"#),
-            )
-            .await;
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-        let cluster = created.json()["id"].as_str().unwrap().to_string();
+        let cluster = crate::cluster_fixture::seed_memory_cluster(&app, &token, "validation").await;
         World {
             app,
             token,

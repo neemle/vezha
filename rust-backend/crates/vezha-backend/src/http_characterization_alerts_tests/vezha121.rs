@@ -502,13 +502,8 @@ async fn in_memory_a_rule_of_another_cluster_is_not_found_through_this_path() {
         }
     };
     let mut clusters = Vec::new();
-    for body in [
-        r#"{"name":"a","offlineThresholdSeconds":300}"#,
-        r#"{"name":"b","offlineThresholdSeconds":300}"#,
-    ] {
-        let created = send("POST", "/api/clusters".to_string(), Some(body)).await;
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-        clusters.push(created.json()["id"].as_str().unwrap().to_string());
+    for name in ["a", "b"] {
+        clusters.push(crate::cluster_fixture::seed_memory_cluster(&app, &token, name).await);
     }
     let (a, b) = (&clusters[0], &clusters[1]);
     let body = Some(
@@ -615,13 +610,8 @@ async fn in_memory_an_incident_of_another_cluster_is_not_found_through_this_path
         }
     };
     let mut clusters = Vec::new();
-    for body in [
-        r#"{"name":"a","offlineThresholdSeconds":300}"#,
-        r#"{"name":"b","offlineThresholdSeconds":300}"#,
-    ] {
-        let created = send("POST", "/api/clusters".to_string(), Some(body)).await;
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-        clusters.push(created.json()["id"].as_str().unwrap().to_string());
+    for name in ["a", "b"] {
+        clusters.push(crate::cluster_fixture::seed_memory_cluster(&app, &token, name).await);
     }
     let (a, b) = (&clusters[0], &clusters[1]);
     let incident = uuid::Uuid::new_v4();

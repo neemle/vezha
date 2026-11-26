@@ -15,7 +15,9 @@ use axum::http::StatusCode;
 use uuid::Uuid;
 
 const ADMIN_ROUTE: &str = "/api/platform-admin/users";
-const USER_ROUTE: &str = "/api/clusters";
+/// An ordinary authenticated route that answers without a business database (this suite runs in
+/// memory; `/api/clusters` answers the pool's 503 there since VEZHA-33 D2).
+const MEMORY_USER_ROUTE: &str = "/api/alert-rules";
 const ERR_NOT_ADMIN: &str = "0x00080038";
 
 async fn app_with_audience(audience: &str) -> TestApp {
@@ -88,7 +90,7 @@ async fn the_admin_route_follows_the_configured_audience() {
         assert_eq!(status, StatusCode::OK, "{label}: still authenticated");
         assert_eq!(me["isPlatformAdmin"], elevated, "{label}");
         // it never decides authentication: an ordinary route answers
-        let (status, _) = app.request("GET", USER_ROUTE, Some(&token)).await;
+        let (status, _) = app.request("GET", MEMORY_USER_ROUTE, Some(&token)).await;
         assert_eq!(status, StatusCode::OK, "{label}: an ordinary route");
     }
 }

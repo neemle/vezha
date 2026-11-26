@@ -3,23 +3,23 @@ matrix: memory_plain_user_every_route
 
 POST /api/clusters
 > body: {"name":"New cluster","offlineThresholdSeconds":300}
-  plain user      201
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}
-  plain user      403 0x00020002 cluster access denied
+  plain user      503 0x00090001 database temporarily unavailable
 
 PUT /api/clusters/{cluster_id}
 > body: {"name":"Renamed"}
-  plain user      404 0x00020009 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 DELETE /api/clusters/{cluster_id}
-  plain user      404 0x0002000E cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/my-role
-  plain user      404 0x00020037 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/stats
   plain user      500 0x0004001B no database
@@ -28,18 +28,18 @@ GET /api/clusters/{cluster_id}/audit
   plain user      404 0x00070003 cluster not found
 
 GET /api/clusters/{cluster_id}/members
-  plain user      404 0x0002003B cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/members
 > body: {"email":"outsider@vezha.test","role":"Viewer"}
-  plain user      404 0x00020017 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 PUT /api/clusters/{cluster_id}/members/{user_id}
 > body: {"role":"Manager"}
-  plain user      404 0x0002002E cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 DELETE /api/clusters/{cluster_id}/members/{user_id}
-  plain user      404 0x00020021 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/invitations
   plain user      200
@@ -52,30 +52,30 @@ DELETE /api/clusters/{cluster_id}/invitations/{invitation_id}
   plain user      404 0x00020045 invitations not supported
 
 GET /api/clusters/{cluster_id}/servers
-  plain user      404 0x00030003 cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/servers/generate-otp
-  plain user      404 0x0003000D cluster not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/servers/{server_id}
-  plain user      404 0x00030008 server not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 PUT /api/clusters/{cluster_id}/servers/{server_id}
 > body: {"name":"web-renamed"}
-  plain user      404 0x00030016 server not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 DELETE /api/clusters/{cluster_id}/servers/{server_id}
-  plain user      404 0x0003001C server not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 PUT /api/clusters/{cluster_id}/servers/{server_id}/pause
 > body: {"platformPaused":true}
-  plain user      404 0x00030019 server not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
-  plain user      404 0x000D0002 server not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp
-  plain user      404 0x00030012 server not found
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
   plain user      200

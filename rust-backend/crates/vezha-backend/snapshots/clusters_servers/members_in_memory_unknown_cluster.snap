@@ -1,10 +1,11 @@
 GET /api/clusters/{cluster_id}/members
 > auth: bearer token of a valid user
 
-404 Not Found
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x0002003B",
-  "error": "cluster not found"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

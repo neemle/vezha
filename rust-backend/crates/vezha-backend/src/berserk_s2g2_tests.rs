@@ -591,148 +591,6 @@ async fn mem_call(
 
 pub(crate) const MEM_RULE: &str = r#"{"clusterId":"{c}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":false}"#;
 
-/// VEZHA-125 debt "in-memory twins (0x00050008, 0x0005000C) only source-scanned" and VEZHA-81 debt
-/// "in-memory HTTP path": the in-memory store has no member roles beyond a row per member; the
-/// ownership rule of the rule routes and the deleted-owner rule of `my-role` hold there too.
-#[tokio::test]
-async fn in_memory_the_rule_routes_and_my_role_follow_the_ownership_and_deleted_owner_rules() {
-    use crate::oidc_stub::TokenSpec;
-    assert_clean_environment();
-    let built = crate::characterization::build_memory_app(Env::Plain, &TestDirs::create()).await;
-    let owner = built.app.stub.mint(&TokenSpec::user("owner@vezha.test"));
-    let other = built.app.stub.mint(&TokenSpec::user("other@vezha.test"));
-    let admin = built
-        .app
-        .stub
-        .mint(&crate::characterization::token_spec(Who::Admin, None));
-    let created = mem_call(
-        &built,
-        &owner,
-        "POST",
-        "/api/clusters",
-        Some(r#"{"name":"in-memory"}"#),
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"].as_str().expect("an id").to_string();
-    let cluster_id = uuid::Uuid::parse_str(&cluster).expect("a uuid");
-    // provision the other user (the first request creates it) and find it in the store
-    let provisioned = mem_call(&built, &other, "GET", "/api/clusters", None).await;
-    assert_eq!(provisioned.status, StatusCode::OK, "{}", provisioned.text());
-    let other_id = {
-        let store = built.app.state.store.read().await;
-        store
-            .users
-            .values()
-            .find(|u| u.email == "other@vezha.test")
-            .expect("the other user was provisioned")
-            .id
-    };
-    let rule_body = MEM_RULE.replace("{c}", &cluster);
-    let new_rule = || async {
-        let made = mem_call(
-            &built,
-            &owner,
-            "POST",
-            &format!("/api/clusters/{cluster}/alert-rules"),
-            Some(&rule_body),
-        )
-        .await;
-        assert!(made.status.is_success(), "{}", made.text());
-        made.json()["id"].as_str().expect("a rule id").to_string()
-    };
-    let update = r#"{"warnThreshold":65}"#;
-    // a non-member is refused with the route's own 403, a platform admin and the owner may
-    let id = new_rule().await;
-    let path = format!("/api/clusters/{cluster}/alert-rules/{id}");
-    let refused = mem_call(&built, &other, "PUT", &path, Some(update)).await;
-    assert_eq!(
-        (refused.status, code_of(&refused).as_deref()),
-        (StatusCode::FORBIDDEN, Some("0x00050008")),
-        "{}",
-        refused.text()
-    );
-    let refused = mem_call(&built, &other, "DELETE", &path, None).await;
-    assert_eq!(
-        (refused.status, code_of(&refused).as_deref()),
-        (StatusCode::FORBIDDEN, Some("0x0005000C")),
-        "{}",
-        refused.text()
-    );
-    // as a member (Viewer) who is not the creator: still refused
-    {
-        let mut store = built.app.state.store.write().await;
-        store
-            .cluster_members
-            .entry(cluster_id)
-            .or_default()
-            .insert(other_id, "Viewer".to_string());
-    }
-    let refused = mem_call(&built, &other, "PUT", &path, Some(update)).await;
-    assert_eq!(
-        (refused.status, code_of(&refused).as_deref()),
-        (StatusCode::FORBIDDEN, Some("0x00050008")),
-        "{}",
-        refused.text()
-    );
-    let refused = mem_call(&built, &other, "DELETE", &path, None).await;
-    assert_eq!(
-        (refused.status, code_of(&refused).as_deref()),
-        (StatusCode::FORBIDDEN, Some("0x0005000C")),
-        "{}",
-        refused.text()
-    );
-    for (who, token) in [("the platform admin", &admin), ("the owner", &owner)] {
-        let updated = mem_call(&built, token, "PUT", &path, Some(update)).await;
-        assert!(updated.status.is_success(), "{who}: {}", updated.text());
-    }
-    let deleted = mem_call(&built, &admin, "DELETE", &path, None).await;
-    assert!(deleted.status.is_success(), "{}", deleted.text());
-    let id = new_rule().await;
-    let path = format!("/api/clusters/{cluster}/alert-rules/{id}");
-    let deleted = mem_call(&built, &owner, "DELETE", &path, None).await;
-    assert!(deleted.status.is_success(), "{}", deleted.text());
-
-    // my-role: the member reads its role while the owner is active ...
-    let my_role = format!("/api/clusters/{cluster}/my-role");
-    let role = mem_call(&built, &other, "GET", &my_role, None).await;
-    assert_eq!(role.status, StatusCode::OK, "{}", role.text());
-    assert_eq!(role.json()["role"], "Viewer", "{}", role.text());
-    let listed = mem_call(&built, &other, "GET", "/api/clusters", None).await;
-    assert!(listed.text().contains("in-memory"), "{}", listed.text());
-    // ... and has none once the owner is deleted; a platform admin still has the cluster
-    let shared_store = &built.app.state.store;
-    let set_deleted = |deleted: bool| async move {
-        let mut store = shared_store.write().await;
-        let owner = store
-            .clusters
-            .get(&cluster_id)
-            .expect("the cluster")
-            .owner_id;
-        store.users.get_mut(&owner).expect("the owner").deleted_at =
-            deleted.then(crate::datetime::now);
-    };
-    set_deleted(true).await;
-    let role = mem_call(&built, &other, "GET", &my_role, None).await;
-    assert_eq!(
-        (role.status, code_of(&role).as_deref()),
-        (StatusCode::FORBIDDEN, Some("0x00020038")),
-        "{}",
-        role.text()
-    );
-    let listed = mem_call(&built, &other, "GET", "/api/clusters", None).await;
-    assert!(
-        !listed.text().contains("in-memory"),
-        "the cluster is gone from the member's list: {}",
-        listed.text()
-    );
-    let by_admin = mem_call(&built, &admin, "GET", &my_role, None).await;
-    assert_eq!(by_admin.status, StatusCode::OK, "{}", by_admin.text());
-    set_deleted(false).await;
-    let role = mem_call(&built, &other, "GET", &my_role, None).await;
-    assert_eq!(role.status, StatusCode::OK, "restored: {}", role.text());
-}
-
 /// VEZHA-81 debt "get_prometheus_user_metrics SQL macro (needs metrics-DB stand-in)": the scrape
 /// of a user lists the servers of the clusters the user can see; a member loses the servers of a
 /// deleted owner's cluster (the scrape says so like it says it for no servers at all), and a
@@ -1043,21 +901,13 @@ async fn in_memory_the_ownership_table_of_rule_update_and_delete_is_complete() {
         .app
         .stub
         .mint(&crate::characterization::token_spec(Who::Admin, None));
-    let created = mem_call(
-        &built,
-        &owner,
-        "POST",
-        "/api/clusters",
-        Some(r#"{"name":"in-memory-table"}"#),
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"].as_str().expect("an id").to_string();
+    let cluster =
+        crate::cluster_fixture::seed_memory_cluster(&built.app, &owner, "in-memory-table").await;
     let cluster_id = uuid::Uuid::parse_str(&cluster).expect("a uuid");
-    let provisioned = mem_call(&built, &actor, "GET", "/api/clusters", None).await;
+    let provisioned = mem_call(&built, &actor, "GET", "/api/auth/me", None).await;
     assert_eq!(provisioned.status, StatusCode::OK, "{}", provisioned.text());
     // the platform admin is provisioned by its first request too
-    let seen = mem_call(&built, &admin, "GET", "/api/clusters", None).await;
+    let seen = mem_call(&built, &admin, "GET", "/api/auth/me", None).await;
     assert_eq!(seen.status, StatusCode::OK, "{}", seen.text());
     let (actor_id, owner_id, admin_id) = {
         let store = built.app.state.store.read().await;

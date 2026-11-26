@@ -84,6 +84,7 @@ mod qa_first_sign_in_race;
 mod qa_vezha75;
 mod qa_vezha76;
 mod tl_upsert_retry_bounds;
+mod vezha33_d2;
 mod vezha70;
 mod vezha70_qa;
 mod vezha77;
@@ -5020,16 +5021,7 @@ async fn the_audit_log_needs_the_admin_role_without_a_business_database() {
         app.fetch(request)
     };
     let owner = token("owner@memory.test", false);
-    let created = app
-        .fetch(
-            TestRequest::new("POST", "/api/clusters")
-                .client_ip(&next_client_ip())
-                .bearer(&owner)
-                .json_body(NEW_CLUSTER),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"].as_str().unwrap().to_string();
+    let cluster = super::cluster_fixture::seed_memory_cluster(&app, &owner, "memory").await;
     let path = format!("/api/clusters/{cluster}/audit");
 
     let roles = [
@@ -5605,351 +5597,6 @@ async fn the_otp_role_check_comes_after_authentication_existence_and_membership(
     assert_eq!(all_otps(&built).await, before, "none of these wrote an OTP");
 }
 
-/// The in-memory store, the cluster of `Memory` and the tokens of every kind of caller.
-struct MemoryOtpWorld {
-    app: super::http_harness::TestApp,
-    cluster: uuid::Uuid,
-    server: uuid::Uuid,
-    tokens: Vec<(&'static str, String)>,
-}
-
-async fn memory_otp_world() -> MemoryOtpWorld {
-    let app = super::http_harness::TestApp::in_memory().await;
-    let token = |email: &str, admin: bool| {
-        let spec = TokenSpec::user(email);
-        app.stub.mint(&if admin { spec.admin() } else { spec })
-    };
-    let owner = token("owner@memory.test", false);
-    let created = app
-        .fetch(
-            TestRequest::new("POST", "/api/clusters")
-                .client_ip(&next_client_ip())
-                .bearer(&owner)
-                .json_body(NEW_CLUSTER),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster: uuid::Uuid = created.json()["id"].as_str().unwrap().parse().unwrap();
-    let server = uuid::Uuid::new_v4();
-    {
-        let mut store = app.state.store.write().await;
-        store.servers.insert(
-            server,
-            crate::Server {
-                id: server,
-                cluster_id: cluster,
-                name: "s".into(),
-                hostname: None,
-                os: None,
-                pinned_ip: None,
-                platform_paused: false,
-                ingest_mode: "Active".into(),
-                alias: None,
-                ip_stick_mode: false,
-                created_at: crate::datetime::now(),
-                agent_version: None,
-                arch: None,
-                last_ip: None,
-                last_seen_at: None,
-                has_gui: None,
-            },
-        );
-    }
-    let mut tokens = vec![("cluster owner", owner)];
-    for (label, email, role) in [
-        ("member Admin", "admin@memory.test", "Admin"),
-        ("member Manager", "manager@memory.test", "Manager"),
-        ("member Viewer", "viewer@memory.test", "Viewer"),
-        (
-            "member with an unknown role",
-            "odd@memory.test",
-            "Superuser",
-        ),
-        (
-            "member with a lower-case role",
-            "lower@memory.test",
-            "admin",
-        ),
-        ("member with an empty role", "empty@memory.test", ""),
-    ] {
-        let t = token(email, false);
-        // the first request creates the user in the store
-        let me = app
-            .fetch(
-                TestRequest::new("GET", "/api/auth/me")
-                    .client_ip(&next_client_ip())
-                    .bearer(&t),
-            )
-            .await;
-        assert_eq!(me.status, StatusCode::OK);
-        let id = {
-            let store = app.state.store.read().await;
-            *store.users_by_email.get(email).expect("user created")
-        };
-        app.state
-            .store
-            .write()
-            .await
-            .cluster_members
-            .entry(cluster)
-            .or_default()
-            .insert(id, role.to_string());
-        tokens.push((label, t));
-    }
-    tokens.push(("platform admin", token("root@memory.test", true)));
-    tokens.push(("outsider", token("outsider@memory.test", false)));
-    MemoryOtpWorld {
-        app,
-        cluster,
-        server,
-        tokens,
-    }
-}
-
-impl MemoryOtpWorld {
-    fn path(&self, route: OtpRoute) -> String {
-        match route {
-            OtpRoute::Join => format!("/api/clusters/{}/servers/generate-otp", self.cluster),
-            OtpRoute::Reconnect => format!(
-                "/api/clusters/{}/servers/{}/reconnect-otp",
-                self.cluster, self.server
-            ),
-        }
-    }
-
-    async fn post(&self, path: &str, token: Option<&str>) -> super::http_harness::HttpResponse {
-        let mut request = TestRequest::new("POST", path).client_ip(&next_client_ip());
-        if let Some(token) = token {
-            request = request.bearer(token);
-        }
-        self.app.fetch(request).await
-    }
-}
-
-#[tokio::test]
-async fn the_alias_of_a_server_put_follows_the_same_rule_in_the_in_memory_twin() {
-    // VEZHA-66 QA: the in-memory branch of `update_server` (no business database, a dev fallback)
-    // is not reached by the database matrix; it must apply the same rule per value.
-    let world = memory_otp_world().await;
-    let path = format!("/api/clusters/{}/servers/{}", world.cluster, world.server);
-    async fn alias_of(world: &MemoryOtpWorld) -> Option<String> {
-        world.app.state.store.read().await.servers[&world.server]
-            .alias
-            .clone()
-    }
-    let cases: Vec<(&str, String, Option<&str>)> = vec![
-        ("empty", r#"{"alias":""}"#.into(), None),
-        ("whitespace only", r#"{"alias":"  \t "}"#.into(), None),
-        (
-            "only invisible",
-            "{\"alias\":\"\u{200b}\u{202e}\"}".into(),
-            None,
-        ),
-        ("null", r#"{"alias":null}"#.into(), Some("seeded")),
-        ("absent", "{}".into(), Some("seeded")),
-        ("normal", r#"{"alias":"frontend"}"#.into(), Some("frontend")),
-        (
-            "padded",
-            r#"{"alias":"  Front End  "}"#.into(),
-            Some("Front End"),
-        ),
-    ];
-    for who in ["cluster owner", "member Admin", "platform admin"] {
-        let token = &world
-            .tokens
-            .iter()
-            .find(|(label, _)| *label == who)
-            .expect("a token of this caller")
-            .1;
-        for (label, body, expected) in &cases {
-            world
-                .app
-                .state
-                .store
-                .write()
-                .await
-                .servers
-                .get_mut(&world.server)
-                .unwrap()
-                .alias = Some("seeded".to_string());
-            let response = world
-                .app
-                .fetch(
-                    TestRequest::new("PUT", &path)
-                        .client_ip(&next_client_ip())
-                        .bearer(token)
-                        .json_body(body),
-                )
-                .await;
-            let cell = format!("{who} / {label}");
-            assert_eq!(
-                response.status,
-                StatusCode::OK,
-                "{cell}: {}",
-                response.text()
-            );
-            assert_eq!(
-                response.json()["alias"],
-                serde_json::json!(*expected),
-                "{cell}"
-            );
-            assert_eq!(
-                alias_of(&world).await.as_deref(),
-                *expected,
-                "{cell}: the store"
-            );
-        }
-    }
-    // a multibyte alias is cut on a character boundary, never refused
-    let long = format!(r#"{{"alias":"{}"}}"#, "\u{65e5}".repeat(300));
-    let token = &world.tokens[0].1;
-    let response = world
-        .app
-        .fetch(
-            TestRequest::new("PUT", &path)
-                .client_ip(&next_client_ip())
-                .bearer(token)
-                .json_body(&long),
-        )
-        .await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
-    assert_eq!(
-        alias_of(&world).await.as_deref(),
-        Some("\u{65e5}".repeat(84).as_str())
-    );
-    // a Manager and an outsider are refused and clear nothing
-    for who in ["member Manager", "outsider"] {
-        let token = &world
-            .tokens
-            .iter()
-            .find(|(label, _)| *label == who)
-            .expect("a token of this caller")
-            .1;
-        let refused = world
-            .app
-            .fetch(
-                TestRequest::new("PUT", &path)
-                    .client_ip(&next_client_ip())
-                    .bearer(token)
-                    .json_body(r#"{"alias":""}"#),
-            )
-            .await;
-        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{who}");
-        assert_eq!(
-            alias_of(&world).await.as_deref(),
-            Some("\u{65e5}".repeat(84).as_str()),
-            "{who}: the alias is untouched"
-        );
-    }
-}
-
-#[tokio::test]
-async fn the_join_and_reconnect_otp_routes_need_the_admin_role_without_a_business_database() {
-    // The in-memory path (a dev fallback) applies the same ladder with its own codes
-    // (0x0003002B join, 0x0003002D reconnect); a stored role that is not on the ladder
-    // is refused too. A refusal leaves the store without an entry, a pass stores the code.
-    let world = memory_otp_world().await;
-    assert!(world.app.state.business_db.is_none());
-    assert!(memory_otps(&world.app.state).await.is_empty());
-    for route in OtpRoute::ALL {
-        let path = world.path(route);
-        for (label, token) in &world.tokens {
-            let allowed = matches!(*label, "cluster owner" | "member Admin" | "platform admin");
-            let before = memory_otps(&world.app.state).await;
-            let response = world.post(&path, Some(token)).await;
-            if allowed {
-                assert_eq!(
-                    response.status,
-                    StatusCode::OK,
-                    "{route:?} as {label}: {}",
-                    response.text()
-                );
-                let otp = response.json()["otp"].as_str().unwrap().to_string();
-                assert!(is_enrolment_code(&otp), "{otp}");
-                let stored = memory_otps(&world.app.state).await;
-                assert!(
-                    stored.iter().any(|row| row.contains(&format!(" {otp} "))),
-                    "{route:?} as {label}: the minted code is the stored one"
-                );
-            } else {
-                let expected = if *label == "outsider" {
-                    route.outsider_denial(true)
-                } else {
-                    route.role_denial(true)
-                };
-                assert_eq!(
-                    denial_of(&response),
-                    refusal(StatusCode::FORBIDDEN, expected),
-                    "{route:?} as {label}"
-                );
-                assert!(
-                    !response.text().contains("\"otp\"") && !response.text().contains("expiresAt"),
-                    "{route:?} as {label}: the refusal carries no code"
-                );
-                assert_eq!(
-                    memory_otps(&world.app.state).await,
-                    before,
-                    "{route:?} as {label}: a refused call stored a code"
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn the_in_memory_otp_role_check_comes_after_authentication_and_existence() {
-    let world = memory_otp_world().await;
-    let token_of = |label: &str| -> String {
-        world
-            .tokens
-            .iter()
-            .find(|(l, _)| *l == label)
-            .map(|(_, t)| t.clone())
-            .expect("a token")
-    };
-    let dead = "00000000-0000-4000-8000-00000000dead";
-    for label in ["member Viewer", "member Manager", "outsider"] {
-        let token = token_of(label);
-        let join = world
-            .post(
-                &format!("/api/clusters/{dead}/servers/generate-otp"),
-                Some(&token),
-            )
-            .await;
-        assert_eq!(
-            denial_of(&join),
-            refusal(StatusCode::NOT_FOUND, OtpRoute::Join.unknown_subject(true)),
-            "an unknown cluster as {label}"
-        );
-        let reconnect = world
-            .post(
-                &format!(
-                    "/api/clusters/{}/servers/{dead}/reconnect-otp",
-                    world.cluster
-                ),
-                Some(&token),
-            )
-            .await;
-        assert_eq!(
-            denial_of(&reconnect),
-            refusal(
-                StatusCode::NOT_FOUND,
-                OtpRoute::Reconnect.unknown_subject(true)
-            ),
-            "an unknown server as {label}"
-        );
-    }
-    for route in OtpRoute::ALL {
-        let anonymous = world.post(&world.path(route), None).await;
-        assert_eq!(
-            (anonymous.status, code_of(&anonymous).as_deref()),
-            (StatusCode::UNAUTHORIZED, Some("0x00010023")),
-            "{route:?} anonymous"
-        );
-    }
-    assert!(memory_otps(&world.app.state).await.is_empty());
-}
-
 /// A fingerprint of the WHOLE database: for every table of the public schema, its name and an md5
 /// of all its rows as text. The three OTP tables are not the only place a handler can write before
 /// it checks the role (an audit row, a counter, a login record): comparing this before and after a
@@ -6478,11 +6125,7 @@ fn server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_sec
         (
             "delete_server",
             "DELETE_SERVER_SQL",
-            &[
-                "require_server_cluster_admin_db",
-                "0x0003001C",
-                "0x0003001E",
-            ][..],
+            &["require_server_cluster_admin_db"][..],
         ),
         (
             "delete_cluster",
@@ -6502,10 +6145,20 @@ fn server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_sec
             "{name}: no second write"
         );
         assert_eq!(body.matches("DELETE FROM").count(), 0, "{name}");
-        assert!(
-            !body.contains("BEGIN") && !body.contains("transaction"),
-            "{name}"
-        );
+        // VEZHA-33 D2: the server delete runs its best-effort legacy cleanup and the statement in one
+        // transaction (the cleanup is given back by a failing statement); the cluster delete has
+        // nothing besides its one statement and needs none
+        if name == "delete_server" {
+            assert!(
+                body.contains(".begin()") && body.contains(".commit()"),
+                "{name}: the legacy cleanup and the statement are one transaction"
+            );
+        } else {
+            assert!(
+                !body.contains(".begin()") && !body.contains("BEGIN"),
+                "{name}"
+            );
+        }
         // the legacy table is named by the handler ONLY through the one best-effort call of the
         // server delete (VEZHA-68 TL), never by the cluster delete and never by a statement
         assert_eq!(

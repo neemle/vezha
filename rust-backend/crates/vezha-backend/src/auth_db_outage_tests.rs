@@ -30,6 +30,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ME_ROUTE: &str = "/api/auth/me";
 /// A route whose handler uses the database (`require_user`).
 const USER_ROUTE: &str = "/api/clusters";
+/// An ordinary authenticated route that answers without a business database (the in-memory test;
+/// `/api/clusters` answers the pool's 503 there since VEZHA-33 D2).
+const MEMORY_USER_ROUTE: &str = "/api/alert-rules";
 /// A platform-admin route (`require_admin`).
 const ADMIN_ROUTE: &str = "/api/platform-admin/users";
 /// Scrape route: its auth is `require_prometheus_auth` (the OIDC extractor too).
@@ -245,7 +248,7 @@ async fn in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_rou
             user.deleted_at = deleted.then(datetime::now);
             user.platform_paused = paused;
         }
-        for (route, want) in [(ME_ROUTE, me_code), (USER_ROUTE, route_code)] {
+        for (route, want) in [(ME_ROUTE, me_code), (MEMORY_USER_ROUTE, route_code)] {
             let response = app
                 .fetch(TestRequest::new("GET", route).bearer(&token))
                 .await;

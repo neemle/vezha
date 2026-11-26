@@ -196,15 +196,7 @@ async fn in_memory_the_rule_create_needs_manager_and_answers_0x00050004() {
     let owner_token = app
         .stub
         .mint(&TokenSpec::user("owner@vezha105.test").sub(owner));
-    let created = memory_call(
-        &app,
-        &owner_token,
-        "/api/clusters",
-        r#"{"name":"vezha105","offlineThresholdSeconds":300}"#,
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"].as_str().unwrap().to_string();
+    let cluster = crate::cluster_fixture::seed_memory_cluster(&app, &owner_token, "vezha105").await;
     let cluster_id = Uuid::parse_str(&cluster).unwrap();
     let path = format!("/api/clusters/{cluster}/alert-rules");
     let body = r#"{"clusterId":"x","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":71,"critEnabled":false}"#;
@@ -230,7 +222,7 @@ async fn in_memory_the_rule_create_needs_manager_and_answers_0x00050004() {
         // provisioned by a request of their own
         let me = app
             .fetch(
-                TestRequest::new("GET", "/api/clusters")
+                TestRequest::new("GET", "/api/auth/me")
                     .client_ip(&next_client_ip())
                     .bearer(&token),
             )

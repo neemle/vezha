@@ -237,20 +237,8 @@ const NOT_DECIDERS: &[(&str, &str)] = &[
         "lists after has_cluster_access_db answered",
     ),
     (
-        "add_cluster_member",
-        "writes after get_caller_cluster_role_db answered",
-    ),
-    (
-        "update_member_role",
-        "writes after get_caller_cluster_role_db answered",
-    ),
-    (
         "remove_cluster_member",
         "writes after get_caller_cluster_role_db answered",
-    ),
-    (
-        "delete_cluster",
-        "owner only; removes the member map with the cluster",
     ),
     (
         "remap_app_user_id",

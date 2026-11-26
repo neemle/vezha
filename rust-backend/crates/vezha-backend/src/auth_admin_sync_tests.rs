@@ -29,6 +29,9 @@ use futures_util::future::join_all;
 const ADMIN_ROUTE: &str = "/api/platform-admin/users";
 /// A route any authenticated user may call (`require_user`).
 const USER_ROUTE: &str = "/api/clusters";
+/// An ordinary authenticated route that answers without a business database (the in-memory tests;
+/// `/api/clusters` answers the pool's 503 there since VEZHA-33 D2).
+const MEMORY_USER_ROUTE: &str = "/api/alert-rules";
 const ME_ROUTE: &str = "/api/auth/me";
 
 const ERR_NOT_ADMIN: &str = "0x00080038";
@@ -448,7 +451,7 @@ async fn app_in_memory_an_unknown_verdict_denies_the_request_and_keeps_the_store
             "{failure}: the answer does not claim an elevation the request lacks"
         );
         assert_eq!(
-            app.request("GET", USER_ROUTE, Some(&token)).await.0,
+            app.request("GET", MEMORY_USER_ROUTE, Some(&token)).await.0,
             StatusCode::OK,
             "{failure}: still authenticated"
         );
@@ -478,7 +481,7 @@ async fn app_in_memory_only_verified_answers_change_the_stored_flag() {
     let plain = app.stub.mint(&TokenSpec::user("user@vezha.test"));
     let claims_admin = app.stub.mint(&TokenSpec::user("user@vezha.test").admin());
     assert_eq!(
-        app.request("GET", USER_ROUTE, Some(&plain)).await.0,
+        app.request("GET", MEMORY_USER_ROUTE, Some(&plain)).await.0,
         StatusCode::OK
     );
     assert_eq!(
@@ -1272,7 +1275,7 @@ async fn app_in_memory_a_token_without_the_realm_role_claim_neither_demotes_nor_
         .stub
         .mint(&TokenSpec::user("fresh@vezha.test").no_realm_access());
     assert_eq!(
-        app.request("GET", USER_ROUTE, Some(&fresh)).await.0,
+        app.request("GET", MEMORY_USER_ROUTE, Some(&fresh)).await.0,
         StatusCode::OK
     );
     assert_eq!(

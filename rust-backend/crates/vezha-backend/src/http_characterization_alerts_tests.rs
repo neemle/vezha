@@ -10783,17 +10783,8 @@ async fn without_a_database_the_incident_list_and_the_by_id_reads_are_unfiltered
         .app
         .stub
         .mint(&super::characterization::token_spec(Who::Admin, None));
-    let created = built
-        .app
-        .fetch(
-            TestRequest::new("POST", "/api/clusters")
-                .client_ip(&next_client_ip())
-                .bearer(&owner)
-                .json_body(r#"{"name":"in-memory"}"#),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    let cluster = created.json()["id"].as_str().unwrap().to_string();
+    let cluster =
+        crate::cluster_fixture::seed_memory_cluster(&built.app, &owner, "in-memory").await;
     let cluster_id = Uuid::parse_str(&cluster).unwrap();
     let (not_global, global) = (Uuid::new_v4(), Uuid::new_v4());
     {

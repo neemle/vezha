@@ -527,8 +527,8 @@ fn the_two_mint_routes_make_new_codes_in_both_stores_and_the_emailed_code_stays_
         MAIN_SOURCE
             .matches("let otp = enrolment_code::generate();")
             .count(),
-        4,
-        "join and reconnect, database path and in-memory path"
+        2,
+        "join and reconnect (the in-memory twins went with VEZHA-33 D2)"
     );
     assert_eq!(
         MAIN_SOURCE
