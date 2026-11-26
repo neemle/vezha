@@ -561,3 +561,270 @@ async fn a_session_with_no_mode_source_reports_nothing_whatever_the_terminal_doe
         );
     }
 }
+
+// ---- Tech Lead review scenarios (VEZHA-205, run8-i205-tl): real programs, the property end to end -------
+//
+// The claim under test is the privacy property of the echo mode: input typed at a prompt whose echo is
+// off and whose line mode is canonical (a secret) is reported NO_ECHO; everything else is not. Each test
+// drives a real child on a real PTY and waits for what it has SEEN, never for a sleep.
+
+/// A child of the shell (the shape of `su` / `sudo` / `ssh`: a process that is not the session's own
+/// shell opens /dev/tty, which is the SAME PTY) flips the LOCAL termios: the master sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl1_a_child_that_opens_dev_tty_flips_the_local_pty_like_sudo_and_su_do() {
+    let mut run = Run::start(
+        sh("read go; sh -c 'stty -echo </dev/tty; printf \"Password: \" >/dev/tty; read p </dev/tty; stty echo </dev/tty; printf \"got=%s\\n\" \"${#p}\"'; read z"),
+        ModeSource::Termios,
+        timing(),
+    );
+    run.until("Started", |f| !f.is_empty()).await;
+    run.write(b"go\n");
+    run.until("the prompt", |f| f.iter().any(|f| has(f, "Password: ")))
+        .await;
+    run.until("NO_ECHO", |f| seen(f, NO_ECHO)).await;
+    run.write(b"canary-pw-1\n");
+    run.until("the length", |f| f.iter().any(|f| has(f, "got=11")))
+        .await;
+    run.write(b"x\n");
+    run.finish().await;
+    assert_eq!(run.modes(), [ECHO, NO_ECHO, ECHO], "{:?}", run.summary());
+    assert!(!run.text().contains("canary-pw"), "not echoed");
+}
+
+/// `passwd`-like: python's getpass opens /dev/tty, ECHO off, line mode on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl2_python_getpass_is_no_echo() {
+    let mut cmd = CommandBuilder::new("python3");
+    cmd.arg("-c");
+    cmd.arg("import getpass,sys; input(); p=getpass.getpass('New password: '); print('len=%d' % len(p)); sys.stdout.flush(); input()");
+    let mut run = Run::start(cmd, ModeSource::Termios, timing());
+    run.until("Started", |f| !f.is_empty()).await;
+    run.write(b"go\n");
+    run.until("the prompt", |f| f.iter().any(|f| has(f, "New password: ")))
+        .await;
+    run.until("NO_ECHO", |f| seen(f, NO_ECHO)).await;
+    assert!(run.flags().is_some_and(|f| !f.echo && f.icanon));
+    run.write(b"canary-pw-2\n");
+    run.until("the length", |f| f.iter().any(|f| has(f, "len=11")))
+        .await;
+    run.write(b"\n");
+    run.finish().await;
+    assert_eq!(run.modes(), [ECHO, NO_ECHO, ECHO], "{:?}", run.summary());
+}
+
+/// An editor (vim: raw, ECHO off AND ICANON off): classified ECHO, so what is typed in it IS recorded
+/// by the backend (as keystrokes of an editing session). Judged: not a secret prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl3_an_editor_in_raw_mode_is_echo_and_never_redacted() {
+    let mut run = Run::start(
+        sh("read go; stty raw -echo; printf 'EDITOR\\n'; dd bs=1 count=4 2>/dev/null >/dev/null; stty sane; printf 'bye\\n'; read z"),
+        ModeSource::Termios,
+        timing(),
+    );
+    run.until("Started", |f| !f.is_empty()).await;
+    run.write(b"go\n");
+    run.until("the editor", |f| f.iter().any(|f| has(f, "EDITOR")))
+        .await;
+    let mut flags = None;
+    let started = Instant::now();
+    while flags
+        != Some(LocalFlags {
+            echo: false,
+            icanon: false,
+        })
+    {
+        assert!(started.elapsed() < WAIT, "raw never set: {flags:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        flags = run.flags();
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    run.write(b"abcd");
+    run.until("bye", |f| f.iter().any(|f| has(f, "bye"))).await;
+    run.write(b"\n");
+    run.finish().await;
+    assert!(
+        !seen(&run.frames, NO_ECHO),
+        "raw is never NO_ECHO: {:?}",
+        run.summary()
+    );
+}
+
+/// A curses full-screen program (cbreak + noecho: ICANON off, ECHO off): ECHO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl4_a_curses_full_screen_app_is_echo() {
+    let mut cmd = CommandBuilder::new("python3");
+    cmd.arg("-c");
+    cmd.arg("import curses\ndef main(s):\n    s.addstr(0,0,'CURSES-READY'); s.refresh(); s.getch()\ncurses.wrapper(main)\nprint('left')");
+    cmd.env("TERM", "xterm");
+    let mut run = Run::start(cmd, ModeSource::Termios, timing());
+    run.until("the screen", |f| f.iter().any(|f| has(f, "CURSES-READY")))
+        .await;
+    let mut flags = None;
+    let started = Instant::now();
+    while !flags.is_some_and(|f: LocalFlags| !f.echo && !f.icanon) {
+        assert!(
+            started.elapsed() < WAIT,
+            "curses never took the tty: {flags:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        flags = run.flags();
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    run.write(b"q");
+    run.finish().await;
+    // While the program runs (the frame of its screen) the mode is ECHO. FINDING (INFO): curses sets
+    // `noecho()` BEFORE `cbreak()` on entry and `nocbreak()` BEFORE `echo()` on exit, so for a moment
+    // the termios is ECHO off + ICANON on, and a frame sent in that instant is stamped NO_ECHO
+    // (observed in about one run of six). It is transient: the next frame says ECHO again; it matters
+    // only to a key typed in that instant (over-redaction, never a leak).
+    let screen = run
+        .frames
+        .iter()
+        .find(|f| has(f, "CURSES-READY"))
+        .expect("the screen frame");
+    assert_eq!(screen.input_mode, ECHO, "{:?}", run.summary());
+    let last = run
+        .frames
+        .iter()
+        .rev()
+        .find(|f| f.action != TerminalAction::Exited as i32)
+        .unwrap();
+    assert_eq!(last.input_mode, ECHO, "{:?}", run.summary());
+}
+
+/// ssh residual, emulated exactly as `ssh` behaves on the LOCAL tty: the password prompt of ssh itself
+/// (getpass-style, canonical, echo off) is NO_ECHO, then ssh puts the local tty RAW for the whole remote
+/// session, so a password typed at a prompt of a program INSIDE the remote shell (remote `sudo`) is typed
+/// into a local PTY that reads ECHO off + ICANON off: classified ECHO, so it IS recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl5_ssh_residual_the_second_hop_password_is_echo_locally() {
+    let mut cmd = CommandBuilder::new("python3");
+    cmd.arg("-c");
+    cmd.arg("import getpass,tty,sys,os\ninput()\ngetpass.getpass('host password: ')\ntty.setraw(0)\nos.write(1,b'REMOTE-SUDO [sudo] password: ')\nos.read(0,32)\nos.write(1,b'REMOTE-DONE')\nos.read(0,1)");
+    let mut run = Run::start(cmd, ModeSource::Termios, timing());
+    run.until("Started", |f| !f.is_empty()).await;
+    run.write(b"go\n");
+    run.until("the ssh prompt", |f| {
+        f.iter().any(|f| has(f, "host password: "))
+    })
+    .await;
+    run.until("NO_ECHO at the ssh prompt", |f| seen(f, NO_ECHO))
+        .await;
+    run.write(b"canary-ssh-pw\n");
+    run.until("the remote prompt", |f| {
+        f.iter().any(|f| has(f, "REMOTE-SUDO"))
+    })
+    .await;
+    let prompt_at = run
+        .frames
+        .iter()
+        .position(|f| has(f, "REMOTE-SUDO"))
+        .unwrap();
+    let at_prompt = run.frames[prompt_at].input_mode;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    run.write(b"canary-remote-sudo-pw\n");
+    run.until("done", |f| f.iter().any(|f| has(f, "REMOTE-DONE")))
+        .await;
+    run.write(b"x");
+    run.finish().await;
+    // THE RESIDUAL: at the remote prompt the local PTY says ECHO (recorded by the backend)
+    assert_eq!(at_prompt, ECHO, "{:?}", run.summary());
+    let after_prompt: Vec<i32> = run.frames[prompt_at..]
+        .iter()
+        .filter(|f| f.action != TerminalAction::Exited as i32)
+        .map(|f| f.input_mode)
+        .collect();
+    assert!(after_prompt.iter().all(|m| *m == ECHO), "{after_prompt:?}");
+}
+
+/// The F3 residual: a dash-like shell (no line editor) the user turned `stty -echo` in stays NO_ECHO
+/// from then on: every later line is redacted (the audit is blinded, visibly: one marker row per line).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl6_an_echo_off_plain_shell_stays_no_echo_for_every_later_line() {
+    // dash is the shell without a line editor (Debian and Ubuntu: /bin/sh); a host without it skips
+    if std::process::Command::new("dash")
+        .args(["-c", "true"])
+        .status()
+        .is_err()
+    {
+        eprintln!("tl6: no dash on this host, skipped");
+        return;
+    }
+    let mut cmd = CommandBuilder::new("dash");
+    cmd.arg("-i");
+    cmd.env("PS1", "READY> ");
+    let mut run = Run::start(cmd, ModeSource::Termios, timing());
+    run.until("the prompt", |f| f.iter().any(|f| has(f, "READY> ")))
+        .await;
+    run.write(b"stty -echo\n");
+    run.until("NO_ECHO", |f| seen(f, NO_ECHO)).await;
+    let n = run.frames.len();
+    run.write(b"echo visible-command-1\n");
+    run.until("its output", |f| {
+        f.iter().skip(n).any(|f| has(f, "visible-command-1"))
+    })
+    .await;
+    run.write(b"echo visible-command-2\n");
+    run.until("its output", |f| {
+        f.iter().skip(n).any(|f| has(f, "visible-command-2"))
+    })
+    .await;
+    // every frame after the flip says NO_ECHO: the typed lines are all redacted by the backend
+    assert!(
+        run.frames[n..]
+            .iter()
+            .filter(|f| f.action != TerminalAction::Exited as i32)
+            .all(|f| f.input_mode == NO_ECHO),
+        "{:?}",
+        run.summary()
+    );
+    run.write(b"exit\n");
+    run.finish().await;
+}
+
+/// The same trick in bash (readline re-takes the tty at every prompt): the user's later lines are NOT
+/// blinded, because the line editor runs ICANON off while the line is typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl7_stty_echo_off_in_bash_does_not_blind_the_prompt() {
+    let mut cmd = CommandBuilder::new("bash");
+    cmd.args(["--norc", "--noprofile", "-i"]);
+    cmd.env("TERM", "xterm");
+    cmd.env("PS1", "READY> ");
+    let mut run = Run::start(cmd, ModeSource::Termios, timing());
+    run.until("the prompt", |f| f.iter().any(|f| has(f, "READY> ")))
+        .await;
+    run.write(b"stty -echo\n");
+    run.until("the second prompt", |f| {
+        f.iter().filter(|f| has(f, "READY> ")).count() >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // at the prompt readline owns the tty: ECHO (not redacted)
+    let flags = run.flags();
+    assert_eq!(classify(flags), EchoMode::Echo, "{flags:?}");
+    run.write(b"exit\n");
+    run.finish().await;
+}
+
+/// After the child exited the session handle lives on until the manager stops it, and so does the
+/// sampler: what does it say once the slave side is gone? (It must never claim NO_ECHO.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tl8_the_sampler_after_the_child_exited_never_claims_no_echo() {
+    let mut run = Run::start(sh("printf hi"), ModeSource::Termios, timing());
+    run.finish().await;
+    let exited_at = run
+        .frames
+        .iter()
+        .position(|f| f.action == TerminalAction::Exited as i32)
+        .unwrap();
+    // about 12 sampler ticks and 6 heartbeats of the shortened timing
+    let until = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < until {
+        let _ = run.next(Duration::from_millis(100)).await;
+    }
+    let after: Vec<i32> = run.frames[exited_at + 1..]
+        .iter()
+        .map(|f| f.input_mode)
+        .collect();
+    assert!(after.iter().all(|m| *m != NO_ECHO), "{after:?}");
+}
