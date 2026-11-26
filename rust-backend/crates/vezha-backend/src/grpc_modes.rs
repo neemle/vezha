@@ -4466,11 +4466,15 @@ impl EnrollmentGrpcService {
         // fails anywhere leaves no server, no licence and the code unspent. The code check above
         // only compared; a join that lost the race to spend the code is answered, and counted
         // against the peer, exactly like a used code.
+        // The redeem spends the STORED code (`DELETE ... WHERE otp = $2`), so it is given the
+        // normalised form the check accepted, not the typed text (VEZHA-233: lower case, hyphens
+        // and spaces are accepted by the check and would never match the stored raw code).
+        let otp = crate::enrolment_code::normalize(&payload.otp);
         let redeemed = redeem_join_otp(
             &db,
             JoinRedeem {
                 cluster_id,
-                otp,
+                otp: &otp,
                 now,
                 server_id,
                 owner_id,
@@ -7040,24 +7044,35 @@ impl EnrolmentOtp {
     /// column) is treated as expired: the cost of the upgrade is one early unlock. Parameters:
     /// `$1` subject, `$2` now (the application's clock, as for `expires_at`), `$3` the limit,
     /// `$4` the cooldown in seconds.
+    ///
+    /// VEZHA-233: a code of the new format (`char_length(otp) = $6`, 12 characters) takes `$5`
+    /// (1000) guesses and is then DEAD: no cooldown renews it, only a new mint (or its expiry)
+    /// ends it. The 6-digit codes still stored keep `$3` and the cooldown. The choice is made in
+    /// this one statement, from the stored code, so the count is exact under parallel guesses.
     fn take_attempt_sql(self) -> &'static str {
         match self {
             EnrolmentOtp::Join => {
                 "UPDATE cluster_join_otps \
-                 SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END, \
+                 SET attempts = CASE WHEN char_length(otp) <> $6 AND attempts >= $3 \
+                                     THEN 1 ELSE attempts + 1 END, \
                      last_attempt_at = $2 \
                  WHERE cluster_id = $1 AND expires_at > $2 \
-                   AND (attempts < $3 OR last_attempt_at IS NULL \
-                        OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2) \
+                   AND (attempts < CASE WHEN char_length(otp) = $6 THEN $5::INTEGER ELSE $3::INTEGER END \
+                        OR (char_length(otp) <> $6 \
+                            AND (last_attempt_at IS NULL \
+                                 OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2))) \
                  RETURNING otp, attempts"
             }
             EnrolmentOtp::Reconnect => {
                 "UPDATE server_reconnect_otps \
-                 SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END, \
+                 SET attempts = CASE WHEN char_length(otp) <> $6 AND attempts >= $3 \
+                                     THEN 1 ELSE attempts + 1 END, \
                      last_attempt_at = $2 \
                  WHERE server_id = $1 AND expires_at > $2 \
-                   AND (attempts < $3 OR last_attempt_at IS NULL \
-                        OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2) \
+                   AND (attempts < CASE WHEN char_length(otp) = $6 THEN $5::INTEGER ELSE $3::INTEGER END \
+                        OR (char_length(otp) <> $6 \
+                            AND (last_attempt_at IS NULL \
+                                 OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2))) \
                  RETURNING otp, attempts"
             }
         }
@@ -7096,6 +7111,8 @@ pub(crate) async fn take_enrolment_otp_attempt(
                 &now,
                 &ENROLMENT_OTP_MAX_ATTEMPTS,
                 &cooldown_seconds,
+                &crate::enrolment_code::NEW_FORMAT_MAX_ATTEMPTS,
+                &crate::enrolment_code::CODE_LEN_SQL,
             ],
         )
         .await
@@ -7121,8 +7138,12 @@ async fn validate_enrolment_otp(
     else {
         return Ok(false);
     };
+    // What a person typed (VEZHA-233): case, hyphens, spaces and the Crockford look-alikes are
+    // folded away HERE, because the agent passes the typed string through. The comparison is
+    // still the constant-time one, on the normalised input against the raw stored code.
+    let otp = crate::enrolment_code::normalize(otp);
     let right = crate::constant_time_eq(saved_otp.as_bytes(), otp.as_bytes());
-    if !right && attempts >= ENROLMENT_OTP_MAX_ATTEMPTS {
+    if !right && attempts >= crate::enrolment_code::attempt_limit_for(&saved_otp) {
         // Once per stored code (the guess that used it up), so a guesser cannot flood the
         // log; the submitted and the stored code are never logged. The owner can see an
         // attack on the subject here.
@@ -7131,10 +7152,24 @@ async fn validate_enrolment_otp(
             subject = %subject,
             attempts,
             cooldown_seconds,
-            "enrolment code used up by wrong guesses; it is locked until the cooldown ends or a new code is made"
+            "{}",
+            used_up_warning(&saved_otp)
         );
     }
     Ok(right)
+}
+
+/// The text of the warning of a code that wrong guesses used up. A 6-digit code still stored is
+/// locked until the cooldown ends; a code of the new format has no cooldown (VEZHA-233): it is dead
+/// until a new code is made or it expires.
+pub(crate) fn used_up_warning(stored: &str) -> &'static str {
+    if crate::enrolment_code::attempt_limit_for(stored)
+        == crate::enrolment_code::NEW_FORMAT_MAX_ATTEMPTS
+    {
+        "enrolment code used up by wrong guesses; it is dead until a new code is made or it expires"
+    } else {
+        "enrolment code used up by wrong guesses; it is locked until the cooldown ends or a new code is made"
+    }
 }
 
 pub(crate) async fn validate_join_otp(

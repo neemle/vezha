@@ -50,8 +50,9 @@ empty OTP
   db: no change
 
 OTP with a trailing space
-  -> NotFound [0x000C0002] Invalid or expired OTP
-  db: no change
+  -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
+    row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
+  db: servers 27 -> 28 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | audit rows 7 -> 8
 
 OTP with a leading zero added
   -> NotFound [0x000C0002] Invalid or expired OTP

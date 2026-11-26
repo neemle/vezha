@@ -80,8 +80,10 @@ use super::http_harness::{TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
 
 mod keyed_upgrade;
+mod qa_first_sign_in_race;
 mod qa_vezha75;
 mod qa_vezha76;
+mod tl_upsert_retry_bounds;
 mod vezha70;
 mod vezha70_qa;
 mod vezha77;
@@ -1807,7 +1809,7 @@ fn write_matrices() -> Vec<Matrix> {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_join_otp_is_a_fresh_six_digit_code_stored_in_both_tables_for_ten_minutes() {
+async fn a_join_otp_is_a_fresh_twelve_character_code_stored_in_both_tables_for_ten_minutes() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     for _ in 0..2 {
@@ -1815,8 +1817,8 @@ async fn a_join_otp_is_a_fresh_six_digit_code_stored_in_both_tables_for_ten_minu
         assert_eq!(response.status, StatusCode::OK, "{}", response.text());
         let body = response.json();
         let otp = body["otp"].as_str().expect("otp").to_string();
-        assert_eq!(otp.len(), 6, "{otp}");
-        assert!(otp.chars().all(|c| c.is_ascii_digit()), "{otp}");
+        assert_eq!(otp.len(), 12, "{otp}");
+        assert!(crate::enrolment_code::is_new_format(&otp), "{otp}");
         assert_ne!(otp, "222222", "the seeded code is replaced");
         let stored = scalar(
             &built,
@@ -5197,8 +5199,8 @@ async fn all_otps(built: &super::characterization::Built) -> (String, Vec<String
     )
 }
 
-fn is_six_digits(otp: &str) -> bool {
-    otp.len() == 6 && otp.chars().all(|c| c.is_ascii_digit())
+fn is_enrolment_code(otp: &str) -> bool {
+    crate::enrolment_code::is_new_format(otp)
 }
 
 /// What `who` gets from `route` on the fixture (cluster A, the web server) over the
@@ -5290,7 +5292,7 @@ async fn the_join_and_reconnect_otp_routes_need_the_admin_role_on_the_database()
                 response.text()
             );
             let otp = response.json()["otp"].as_str().unwrap().to_string();
-            assert!(is_six_digits(&otp), "{otp}");
+            assert!(is_enrolment_code(&otp), "{otp}");
             let (legacy, unified) = match route {
                 OtpRoute::Join => (
                     "SELECT otp FROM cluster_join_otps WHERE cluster_id = '{cluster_id}'",
@@ -5863,7 +5865,7 @@ async fn the_join_and_reconnect_otp_routes_need_the_admin_role_without_a_busines
                     response.text()
                 );
                 let otp = response.json()["otp"].as_str().unwrap().to_string();
-                assert!(is_six_digits(&otp), "{otp}");
+                assert!(is_enrolment_code(&otp), "{otp}");
                 let stored = memory_otps(&world.app.state).await;
                 assert!(
                     stored.iter().any(|row| row.contains(&format!(" {otp} "))),

@@ -139,6 +139,11 @@ mod disk_usage;
 mod disk_usage_tests;
 #[cfg(test)]
 mod docker_input_tests;
+mod enrolment_code;
+#[cfg(test)]
+mod enrolment_code_qa_tests;
+#[cfg(test)]
+mod enrolment_code_tests;
 mod enrolment_guard;
 #[cfg(test)]
 mod enrolment_lockout_tests;
@@ -6005,6 +6010,14 @@ fn write_without_connection(message: &str, cause: ApiError) -> ApiError {
     ApiError::internal(0x00FF0002, message)
 }
 
+/// The provisioning upsert of `ensure_oidc_user_db` (see the retry there).
+const UPSERT_OIDC_USER_SQL: &str = "INSERT INTO app_users \
+     (id, email, password, name, is_admin, created_at, license_level, \
+      license_expires_at, platform_paused, ip_mismatch_policy) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+     ON CONFLICT (email) DO UPDATE SET \
+     name = EXCLUDED.name";
+
 /// The user an OIDC token maps to, stored or provisioned.
 ///
 /// VEZHA-33 S1, step (f) of the architecture handoff: `verify_admin_role` may call the identity
@@ -6098,29 +6111,29 @@ async fn ensure_oidc_user_db(
         .await
         .map_err(|err| write_without_connection("failed to upsert OIDC user", err))?;
     let client: &tokio_postgres::Client = &conn;
-    client
-        .execute(
-            "INSERT INTO app_users \
-             (id, email, password, name, is_admin, created_at, license_level, \
-              license_expires_at, platform_paused, ip_mismatch_policy) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             ON CONFLICT (email) DO UPDATE SET \
-             name = EXCLUDED.name",
-            &[
-                &user.id,
-                &user.email,
-                &user.password,
-                &user.name,
-                &user.is_admin,
-                &user.created_at,
-                &user.license_level,
-                &user.license_expires_at,
-                &user.platform_paused,
-                &user.ip_mismatch_policy,
-            ],
-        )
-        .await
-        .map_err(|err| db_error("failed to upsert OIDC user", err))?;
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
+        &user.id,
+        &user.email,
+        &user.password,
+        &user.name,
+        &user.is_admin,
+        &user.created_at,
+        &user.license_level,
+        &user.license_expires_at,
+        &user.platform_paused,
+        &user.ip_mismatch_policy,
+    ];
+    // The statement arbitrates the `email` index only; two first requests of one new person share
+    // the id (the token's `sub`), so the loser of a race that passed the check together with the
+    // winner fails on the primary key (23505). The winner's row is committed by then: the same
+    // statement again finds it by e-mail and updates the name. Only that SQLSTATE is retried, once.
+    let mut upserted = client.execute(UPSERT_OIDC_USER_SQL, &params).await;
+    if let Err(err) = &upserted
+        && is_unique_violation(err)
+    {
+        upserted = client.execute(UPSERT_OIDC_USER_SQL, &params).await;
+    }
+    upserted.map_err(|err| db_error("failed to upsert OIDC user", err))?;
 
     let user = load_user_by_email(client, &profile.email)
         .await?
@@ -7754,7 +7767,7 @@ async fn generate_join_otp(
             ));
         }
 
-        let otp = generate_numeric_otp();
+        let otp = enrolment_code::generate();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
         // Write to legacy table for backwards compat with grpc_modes.rs. A new code starts
         // with no guesses taken (VEZHA-165): without `attempts = 0` a code minted over a
@@ -7836,7 +7849,7 @@ async fn generate_join_otp(
         ));
     }
 
-    let otp = generate_numeric_otp();
+    let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
     store.otps.insert(
         ("cluster_join".to_string(), cluster_id),
@@ -7908,7 +7921,7 @@ async fn generate_reconnect_otp(
             ));
         }
 
-        let otp = generate_numeric_otp();
+        let otp = enrolment_code::generate();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
         // Write to legacy table for backwards compat with grpc_modes.rs; a new code starts
         // with no guesses taken (VEZHA-165), as on the join route.
@@ -7992,7 +8005,7 @@ async fn generate_reconnect_otp(
         ));
     }
 
-    let otp = generate_numeric_otp();
+    let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
     store.otps.insert(
         ("server_reconnect".to_string(), server_id),
