@@ -28,14 +28,13 @@ committed by `dependabot[bot]`, nothing else: a name or e-mail address in a comm
 - Run what CI runs (the pinned toolchain is in `ci/RUST_VERSION`):
 
       bash scripts/ci/check-toolchain-pin.sh
-      bash scripts/public-export/check-workflows.sh
       bash scripts/ci/fmt-gate.sh agent
       bash scripts/ci/clippy-gate.sh agent
       bash scripts/ci/agent-tests.sh        # Linux or macOS; needs protoc
 
   `fmt-gate.sh` and `clippy-gate.sh` compare with the committed baselines in `ci/baselines/`: a change may not add
   findings. Tests must not need a network, a Docker daemon or a secret.
-- Do not add a dependency without saying why; `scripts/public-export/licences.sh` must stay green, and
+- Do not add a dependency without saying why; the licence policy check (job `licences` of CI) must stay green, and
   `scripts/ci/audit-gate.sh agent` fails on a new advisory.
 - Never commit a secret, a key, a token, a real host name or a customer value, not even in a test.
 
@@ -45,9 +44,10 @@ Third-party GitHub Actions are pinned by commit SHA with a version comment (`# v
 Dependabot proposes the updates. It rewrites the SHA and, as far as we know, the version in the comment, but it
 does not refresh the date after it: the reviewer of a Dependabot pull request corrects the date by hand (and runs
 `scripts/ci/verify-action-pins.sh`, which checks a pin against upstream). A
-change to `.github/` is reviewed by the code owners, must keep `scripts/public-export/check-workflows.sh` green
+change to `.github/` is reviewed by the code owners, must pass the workflow check of the `lint` job
 (read-only token, no secret on pull requests, no `${{ }}` expression inside a `run:` script, a timeout on every
-job), and must not introduce `pull_request_target`.
+job), and must not introduce `pull_request_target`. The maintainers also run an export check on the tree before it
+is published; a contributor does not need to run it.
 
 ## Security issues
 

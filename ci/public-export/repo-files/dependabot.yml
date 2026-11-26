@@ -1,7 +1,7 @@
 # Dependabot version updates of the public client repository (placed at .github/dependabot.yml by the export).
 #
 # github-actions: every third-party `uses:` is pinned by a 40-hex commit SHA with a trailing
-# `# <tag>, <date>` comment (scripts/public-export/check-workflows.sh rejects anything else). The pins never
+# `# <tag>, <date>` comment (the workflow check of CI rejects anything else). The pins never
 # move on their own: Dependabot proposes ONE weekly pull request that bumps the SHA and the comment together,
 # so a reviewer sees every new commit.
 # cargo: the agent's lockfile. Security updates are separate and always on (repository setting); these are the

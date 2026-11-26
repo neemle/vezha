@@ -43,6 +43,9 @@ jobs:
   # `NOTICE`. The nightly and the manual run always build everything. When the range cannot be read (a new
   # branch, a force push, a missing commit) the answer is "code": it runs everything, never less. The commit
   # range comes in through env, never through the script text. The dco job does not wait for it.
+  # `--no-renames`: with rename detection a moved file lists only its NEW name, so `a/main.rs` renamed to
+  # `notes.md` would look like a documentation change; the old and the new name must both be seen.
+  # `core.quotepath=false` keeps non-ASCII names readable for the `*.md` test.
   changes:
     name: Changed files (code or documentation only)
     runs-on: ubuntu-latest
@@ -66,7 +69,7 @@ jobs:
           set -euo pipefail
           code=true
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
-            if files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null) && [ -n "$files" ]; then
+            if files=$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null) && [ -n "$files" ]; then
               code=false
               while IFS= read -r f; do
                 case "$f" in

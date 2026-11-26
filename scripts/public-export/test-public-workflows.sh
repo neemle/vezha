@@ -111,7 +111,7 @@ planted release.yml W13 "tag guard without the numeric pattern" 's/if ! \[\[ "$G
 planted release.yml W04 "signing secret outside a protected environment" '/^    environment: release-signing$/d'
 planted release.yml W03 "release workflow with write at the top level" '0,/^  contents: read$/s//  contents: write/'
 
-printf '[3b] QA additions (VEZHA-62 QA): gaps the first 58 cases left open\n'
+printf '[3b] QA additions (review): gaps the first 58 cases left open\n'
 planted ci.yml W01 "docker image by tag, not by digest" "$(step '        uses: docker://alpine:3\n')"
 planted ci.yml W02 "issue_comment trigger (not on the allow-list)" '0,/^  workflow_dispatch:$/s//  issue_comment:/'
 planted ci.yml W02 "pull_request_review trigger (not on the allow-list)" '0,/^  workflow_dispatch:$/s//  pull_request_review:/'
@@ -156,7 +156,7 @@ run "$case"
 if grep -q 'more than one job with write permission' <<<"$out"; then ok "a second job with write permission -> W12 caught"; else bad "second writer NOT caught"; fi
 quiet ci.yml "an untrusted value in env and the shell variable in run:" "$(step '        env:\n          TITLE: ${{ github.event.pull_request.title }}\n        run: printf "%s\\n" "$TITLE" >> "$GITHUB_OUTPUT"\n')"
 
-printf '[3c] VEZHA-62 QA-fix batch: release drift, gating, signing, DCO, paths filter, concurrency\n'
+printf '[3c] second review batch: release drift, gating, signing, DCO, paths filter, concurrency\n'
 # a tag that differs from the agent version (F2)
 planted release.yml W16 "tag not compared with the agent version (version mismatch not caught)" 's/^          if \[ "${GITHUB_REF_NAME#v}" != "$cargo_version" \]; then$/          if false; then/'
 planted release.yml W16 "check-tag no longer publishes the version it checked" '/echo "version=$cargo_version" >> "$GITHUB_OUTPUT"/d'
@@ -204,6 +204,58 @@ planted ci.yml W19 "Dependabot exemption without GitHub's verification field" 's
 # paths filter, concurrency (F5)
 planted ci.yml W21 "paths-ignore on pull_request (required checks stay pending)" '0,/^  pull_request:$/s//  pull_request:\n    paths-ignore:\n      - "**.md"/'
 planted ci.yml W22 "nightly schedule shares the concurrency group of main" 's/^  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}$/  group: ci-${{ github.workflow }}-${{ github.ref }}/'
+
+printf '[3d] integration additions (review notes): reachability, swallowed failures, draft, aggregator, assets, filter, pins\n'
+# 1. every path from check-tag to the writer passes through release-gate (one build job without it is enough)
+planted release.yml W17 "ONE build job (build-native) no longer needs release-gate (the other still does)" '/^  build-native:$/,/^    runs-on/ s/needs: \[check-tag, release-gate\]/needs: [check-tag]/'
+planted release.yml W17 "ONE build job (build-linux) no longer needs release-gate (the other still does)" '/^  build-linux:$/,/^    runs-on/ s/needs: \[check-tag, release-gate\]/needs: [check-tag]/'
+planted release.yml W17 "a new build job with no gate between check-tag and publish" 's/^    needs: \[check-tag, build-linux, build-native\]$/    needs: [check-tag, build-linux, build-native, extra]/
+$a\
+\
+  extra:\
+    needs: [check-tag]\
+    runs-on: ubuntu-latest\
+    timeout-minutes: 5\
+    steps:\
+      - run: echo extra'
+quiet release.yml "a gated extra job on the path (needs release-gate)" 's/^    needs: \[check-tag, build-linux, build-native\]$/    needs: [check-tag, build-linux, build-native, extra]/
+$a\
+\
+  extra:\
+    needs: [check-tag, release-gate]\
+    runs-on: ubuntu-latest\
+    timeout-minutes: 5\
+    steps:\
+      - run: echo extra'
+# 3. a gate that swallows the failure of ONE API call, `|| true` on the pack step, draft: false, cache-from, aggregator, filter, asset names
+planted release.yml W17 "release-gate swallows an error of the compare call (|| echo identical)" 's/--jq \.status)/--jq .status || echo identical)/'
+planted release.yml W17 "release-gate with set +e" '/^  release-gate:$/,/^  build-linux:$/ s/^          set -euo pipefail$/          set +e/'
+planted release.yml W20 "|| true after the xsfx pack step (Linux)" 's#^        run: bash scripts/public-export/xsfx-pack.sh vezha-agent-linux-musl-x86_64 x86_64-unknown-linux-musl$#& || true#'
+planted release.yml W20 "|| true after the xsfx pack step (macOS)" 's#bash scripts/public-export/xsfx-pack.sh "$ASSET" "$XSFX_TARGET"#& || true#'
+planted release.yml W20 "continue-on-error on the xsfx pack step" 's/^      - name: Pack with xsfx (fails closed without the owner pin)$/&\n        continue-on-error: true/'
+planted release.yml W20 "the Linux xsfx pack step conditional on something that is never true" 's/^      - name: Pack with xsfx (fails closed without the owner pin)$/&\n        if: ${{ github.event_name == '"'"'never'"'"' }}/'
+planted release.yml W23 "draft: false on the release step" 's/^          draft: true$/          draft: false/'
+planted release.yml W23 "no draft key on the release step" '/^          draft: true$/d'
+planted release.yml W15 "cache-from in the release build (a pull-request cache would decide what ships)" 's/^          outputs: type=local,dest=.\/out$/&\n          cache-from: type=gha,scope=agent-linux-amd64/'
+planted ci.yml W24 "ci-result accepting != failure (a cancelled job passes)" 's/\.result == "success" or \.result == "skipped"/.result != "failure"/'
+planted ci.yml W24 "ci-result without audit in needs" 's/needs: \[changes, lint, test, platform, build-linux, audit, licences, dco, proto\]/needs: [changes, lint, test, platform, build-linux, licences, dco, proto]/'
+planted ci.yml W24 "ci-result without always() (a failed job would skip it)" '/^  ci-result:$/,/^    needs:/ {/^    if: ${{ always() }}$/d}'
+planted ci.yml W26 ".rs treated as documentation in the filter" 's/\*\.md | LICENSE | NOTICE) ;;/*.md | *.rs | LICENSE | NOTICE) ;;/'
+planted ci.yml W26 "Cargo.toml treated as documentation in the filter" 's/\*\.md | LICENSE | NOTICE) ;;/*.md | Cargo.toml | LICENSE | NOTICE) ;;/'
+planted ci.yml W26 "the filter without --no-renames (a rename lists only the new name)" 's/ --no-renames//'
+planted release.yml W25 "asset-name typo in the publish list" 's#^            bundle/vezha-agent-macos-aarch64$#            bundle/vezha-agent-macos-arm64#'
+planted release.yml W25 "asset-name typo in the build matrix (the uploaded artifact is named otherwise)" 's/^            asset: vezha-agent-macos-aarch64$/            asset: vezha-agent-macos-aarch65/'
+planted release.yml W25 "asset-name typo in the assemble map" 's/"vezha-agent-macos-x86_64": ("macos", "x86_64"),/"vezha-agent-macos-x64": ("macos", "x86_64"),/'
+planted release.yml W25 "artifact name and path differ" 's/^          path: vezha-agent-linux-musl-x86_64$/          path: vezha-agent-linux-musl-x86_65/'
+planted release.yml W25 "the assemble step expects 5 binaries" 's/wc -l)" = 4 /wc -l)" = 5 /'
+# 4. the xsfx pin preflight of check-tag
+planted release.yml W27 "no preflight of the xsfx pins in check-tag" '/^      - name: The xsfx pins are filled in/,/^          exit "$bad"$/d'
+planted release.yml W27 "the preflight forgets one pin" 's/^          for v in XSFX_SHA256_LINUX XSFX_SHA256_MACOS_X86_64 XSFX_SHA256_MACOS_AARCH64; do$/          for v in XSFX_SHA256_LINUX XSFX_SHA256_MACOS_X86_64; do/'
+planted release.yml W27 "the preflight no longer requires 64 hex characters" 's/\^\[0-9a-f\]{64}\$/^.+$/'
+planted release.yml W27 "a packing step with a literal pin instead of the checked workflow pin" 's/XSFX_SHA256: ${{ env.XSFX_SHA256_LINUX }}/XSFX_SHA256: ""/'
+# 6. check-tag uses the default branch, like release-gate
+planted release.yml W13 "check-tag with a hardcoded origin/main" 's#"origin/$default"#origin/main#'
+planted release.yml W13 "check-tag swallowing an error of the default-branch call" 's/^          default=$(gh api "repos\/$REPO" --jq \.default_branch)$/          default=$(gh api "repos\/$REPO" --jq .default_branch || echo main)/'
 
 printf '[4] the reader fails closed on YAML it cannot read (Y00)\n'
 planted ci.yml Y00 "anchor" '0,/^name: CI$/s//name: \&a CI/'
@@ -264,7 +316,7 @@ else
     local r=$1 o=$2
     shift 2
     bash "$here/export.sh" --repo "$r" --allowlist "$tmp/al.txt" --overlay "$r/ci/public-export/overlay.txt" \
-      --denylist /nonexistent --exceptions /nonexistent --no-identities "$@" "$o"
+      --denylist /nonexistent --exceptions /nonexistent --known /nonexistent --allow-unfilled-denylist --no-identities "$@" "$o"
   }
   if [ -d "$root/ci/public-export/workflows" ] && [ -f "$root/ci/public-export/overlay.txt" ]; then
     r1="$tmp/r1"
@@ -281,7 +333,7 @@ else
     if [ "$allok" = 1 ]; then ok "every overlay destination exists and equals its source"; else bad "overlay destinations"; fi
     if [ ! -e "$tmp/o1/ci" ]; then ok "the sources are not exported under their own names"; else bad "ci/ leaked into the export"; fi
     if grep -q '^check-workflows: .*0 FAIL' "$tmp/o1.txt"; then ok "the export ran the workflow validator over .github/workflows"; else bad "validator did not run in the export"; fi
-    if grep -Eq '^O01 +WARN' "$tmp/o1.txt"; then ok "the scan reports the owner markers (O01, WARN)"; else bad "scan did not report O01"; fi
+    if grep -Eq "^D03 +WARN" "$tmp/o1.txt"; then ok "the scan reports the owner markers (D03, WARN)"; else bad "scan did not report D03"; fi
     rc=0
     exp "$r1" "$tmp/o1s" --strict >/dev/null 2>&1 || rc=$?
     if [ "$rc" = 1 ]; then ok "--strict refuses a tree that still has owner markers"; else bad "--strict exited $rc"; fi
@@ -350,21 +402,44 @@ PY
   gitq() { git -C "$1" -c user.name=Fixture -c user.email=fixture@example.com -c commit.gpgsign=false -c core.autocrlf=false "${@:2}"; }
   mkdir -p "$tmp/bin" "$tmp/rows"
 
-  # -- check-tag: the tag, the agent version, main ---------------------------------------------------
+  # -- the fake gh (check-tag, release-gate, dco) ------------------------------------------------------
+  # FAKE_FAIL=1 fails every call; FAKE_FAIL_AT=N fails ONLY the Nth call of the script under test (counted in
+  # the file FAKE_COUNT), so a script that survives one failed call out of three is found.
+  cat >"$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+# fake gh: answers the calls the workflows make, from the environment of the test
+[ -z "${FAKE_FAIL:-}" ] || exit 1
+if [ -n "${FAKE_FAIL_AT:-}" ]; then
+  c=$(cat "$FAKE_COUNT" 2>/dev/null || true)
+  c=$((${c:-0} + 1))
+  echo "$c" >"$FAKE_COUNT"
+  [ "$c" != "$FAKE_FAIL_AT" ] || exit 1
+fi
+case "$*" in
+  *"--jq .default_branch"*) echo "${FAKE_DEFAULT:-main}" ;;
+  *"compare/"*) echo "${FAKE_COMPARE:-behind}" ;;
+  *"actions/workflows/ci.yml/runs"*) cat "$FAKE_RUNS" ;;
+  *"/commits/"*) all="$*"; sha="${all##*/commits/}"; sha="${sha%% *}"; f="${FAKE_ROWS:-/nonexistent}/$sha"; [ -f "$f" ] || exit 1; cat "$f" ;;
+  *) echo "fake gh: unexpected call: $*" >&2; exit 9 ;;
+esac
+GH
+  chmod +x "$tmp/bin/gh"
+
+  # -- check-tag: the tag, the agent version, the DEFAULT branch (asked of the API, here `trunk`, never main) --
   extract "$wf/release.yml" check-tag "Tag is vMAJOR" "$tmp/check-tag.sh" || { bad "could not extract the check-tag script"; }
-  mk_tagrepo() { # mk_tagrepo DIR VERSION
+  mk_tagrepo() { # mk_tagrepo DIR VERSION : the default branch of the fixture is `trunk`; there is NO origin/main
     mkdir -p "$1/agent"
     git -C "$1" init -q
-    git -C "$1" symbolic-ref HEAD refs/heads/main
+    git -C "$1" symbolic-ref HEAD refs/heads/trunk
     printf '[package]\nname = "vezha-agent"\nversion = "%s"\nedition = "2021"\n\n[dependencies.foo]\nversion = "9.9.9"\n' "$2" >"$1/agent/Cargo.toml"
     gitq "$1" add -A
     gitq "$1" commit -q -m init
-    git -C "$1" update-ref refs/remotes/origin/main HEAD
+    git -C "$1" update-ref refs/remotes/origin/trunk HEAD
   }
-  run_tag() { # run_tag SCRIPT DIR TAG : $rc, $gho (GITHUB_OUTPUT text), $tagout
+  run_tag() { # run_tag SCRIPT DIR TAG [FAKE_FAIL] [DEFAULT] : $rc, $gho (GITHUB_OUTPUT text), $tagout
     : >"$tmp/gho"
     rc=0
-    (cd "$2" && GITHUB_REF_NAME="$3" GITHUB_OUTPUT="$tmp/gho" bash "$1") >"$tmp/tagout" 2>&1 || rc=$?
+    (cd "$2" && PATH="$tmp/bin:$PATH" GH_TOKEN=x REPO=o/r FAKE_DEFAULT="${5:-trunk}" FAKE_FAIL="${4:-}" GITHUB_REF_NAME="$3" GITHUB_OUTPUT="$tmp/gho" bash "$1") >"$tmp/tagout" 2>&1 || rc=$?
     gho=$(cat "$tmp/gho")
     tagout=$(cat "$tmp/tagout")
   }
@@ -377,17 +452,21 @@ PY
     git -C "$r" tag v0.8.37
     git -C "$r" tag v0.8.36-rc1
     run_tag "$s" "$r" v0.8.36
-    if [ "$rc" = 0 ] && [ "$gho" = "version=0.8.36" ]; then ok "$l: tag equal to the agent version on main passes and publishes the version"; else bad "$l: matching tag (exit $rc, output '$gho')"; tagfail=$((tagfail + 1)); fi
+    if [ "$rc" = 0 ] && [ "$gho" = "version=0.8.36" ]; then ok "$l: tag equal to the agent version on the default branch (trunk) passes and publishes the version"; else bad "$l: matching tag (exit $rc, output '$gho')"; tagfail=$((tagfail + 1)); fi
     run_tag "$s" "$r" v0.8.37
     if [ "$rc" != 0 ] && [ -z "$gho" ]; then ok "$l: tag v0.8.37 against agent version 0.8.36 is refused"; else bad "$l: version mismatch NOT refused (exit $rc)"; tagfail=$((tagfail + 1)); fi
     run_tag "$s" "$r" v0.8.36-rc1
     if [ "$rc" != 0 ]; then ok "$l: a non-numeric tag is refused"; else bad "$l: v0.8.36-rc1 accepted"; tagfail=$((tagfail + 1)); fi
+    run_tag "$s" "$r" v0.8.36 1
+    if [ "$rc" != 0 ] && [ -z "$gho" ]; then ok "$l: an error of the default-branch API call stops the guard (fail closed)"; else bad "$l: API error accepted (exit $rc)"; tagfail=$((tagfail + 1)); fi
+    run_tag "$s" "$r" v0.8.36 "" release
+    if [ "$rc" != 0 ] && [ -z "$gho" ]; then ok "$l: when the API names another default branch the tag is judged against that one"; else bad "$l: tag accepted against a default branch it is not on (exit $rc)"; tagfail=$((tagfail + 1)); fi
     git -C "$r" checkout -q -b side
     printf '[package]\nversion = "0.8.40"\n' >"$r/agent/Cargo.toml"
     gitq "$r" commit -q -am side
     git -C "$r" tag v0.8.40
     run_tag "$s" "$r" v0.8.40
-    if [ "$rc" != 0 ] && grep -q 'not on main' <<<"$tagout"; then ok "$l: a tag on a commit that is not on main is refused"; else bad "$l: tag outside main (exit $rc)"; tagfail=$((tagfail + 1)); fi
+    if [ "$rc" != 0 ] && grep -q 'not on the default branch' <<<"$tagout"; then ok "$l: a tag on a commit that is not on the default branch is refused"; else bad "$l: tag outside the default branch (exit $rc)"; tagfail=$((tagfail + 1)); fi
   }
   if [ -s "$tmp/check-tag.sh" ]; then
     tag_cases "$tmp/check-tag.sh" "check-tag"
@@ -398,27 +477,29 @@ PY
       mutant tag_cases "$tmp/check-tag-mut.sh" "mutant without the version comparison"
       if [ "$tagfail" -ge 1 ]; then ok "the harness notices a check-tag without the version comparison"; else bad "the harness did NOT notice a check-tag without the version comparison"; fi
     fi
+    sed 's#"origin/$default"#origin/main#' "$tmp/check-tag.sh" >"$tmp/check-tag-mut2.sh"
+    if cmp -s "$tmp/check-tag.sh" "$tmp/check-tag-mut2.sh"; then
+      bad "second mutation of check-tag changed nothing"
+    else
+      mutant tag_cases "$tmp/check-tag-mut2.sh" "mutant with a hardcoded origin/main"
+      if [ "$tagfail" -ge 1 ]; then ok "the harness notices a check-tag that hardcodes origin/main"; else bad "the harness did NOT notice a check-tag that hardcodes origin/main"; fi
+    fi
+    sed 's/--jq \.default_branch)/--jq .default_branch || echo trunk)/' "$tmp/check-tag.sh" >"$tmp/check-tag-mut3.sh"
+    if cmp -s "$tmp/check-tag.sh" "$tmp/check-tag-mut3.sh"; then
+      bad "third mutation of check-tag changed nothing"
+    else
+      mutant tag_cases "$tmp/check-tag-mut3.sh" "mutant that swallows the API error"
+      if [ "$tagfail" -ge 1 ]; then ok "the harness notices a check-tag that swallows an API error"; else bad "the harness did NOT notice a check-tag that swallows an API error"; fi
+    fi
   fi
 
   # -- release-gate: default branch and a successful CI run, asked of the API ----------------------------
-  cat >"$tmp/bin/gh" <<'GH'
-#!/usr/bin/env bash
-# fake gh: answers the calls the workflows make, from the environment of the test
-[ -z "${FAKE_FAIL:-}" ] || exit 1
-case "$*" in
-  *"--jq .default_branch"*) echo "${FAKE_DEFAULT:-main}" ;;
-  *"compare/"*) echo "${FAKE_COMPARE:-behind}" ;;
-  *"actions/workflows/ci.yml/runs"*) cat "$FAKE_RUNS" ;;
-  *"/commits/"*) all="$*"; sha="${all##*/commits/}"; sha="${sha%% *}"; f="${FAKE_ROWS:-/nonexistent}/$sha"; [ -f "$f" ] || exit 1; cat "$f" ;;
-  *) echo "fake gh: unexpected call: $*" >&2; exit 9 ;;
-esac
-GH
-  chmod +x "$tmp/bin/gh"
   extract "$wf/release.yml" release-gate "Default branch contains" "$tmp/gate.sh" || { bad "could not extract the release-gate script"; }
-  run_gate() { # run_gate SCRIPT COMPARE RUNS-JSON [FAIL] : $rc
+  run_gate() { # run_gate SCRIPT COMPARE RUNS-JSON [FAIL-ALL] [FAIL-ONLY-CALL-N] : $rc ; the gate makes 3 calls: default branch, compare, runs
     printf '%s' "$3" >"$tmp/runs.json"
+    : >"$tmp/count"
     rc=0
-    PATH="$tmp/bin:$PATH" GH_TOKEN=x REPO=o/r SHA=0123abc FAKE_COMPARE="$2" FAKE_RUNS="$tmp/runs.json" FAKE_FAIL="${4:-}" bash "$1" >"$tmp/gateout" 2>&1 || rc=$?
+    PATH="$tmp/bin:$PATH" GH_TOKEN=x REPO=o/r SHA=0123abc FAKE_COMPARE="$2" FAKE_RUNS="$tmp/runs.json" FAKE_FAIL="${4:-}" FAKE_FAIL_AT="${5:-}" FAKE_COUNT="$tmp/count" bash "$1" >"$tmp/gateout" 2>&1 || rc=$?
   }
   gate_cases() { # gate_cases SCRIPT LABEL : $gatefail
     local s=$1 l=$2 okrun='{"workflow_runs":[{"conclusion":"success","head_branch":"main","event":"push"}]}'
@@ -441,6 +522,15 @@ GH
     if [ "$rc" != 0 ]; then ok "$l: a successful run on another branch does not count"; else bad "$l: run on another branch accepted"; gatefail=$((gatefail + 1)); fi
     run_gate "$s" behind "$okrun" fail
     if [ "$rc" != 0 ]; then ok "$l: an API error stops the release (fail closed)"; else bad "$l: API error accepted"; gatefail=$((gatefail + 1)); fi
+    # the three calls fail ONE AT A TIME: the compare call alone was the case a swallowed `|| echo ...` survived
+    run_gate "$s" behind "$okrun" "" 1
+    if [ "$rc" != 0 ]; then ok "$l: only the default-branch call errors -> refused (fail closed)"; else bad "$l: error of the default-branch call alone accepted"; gatefail=$((gatefail + 1)); fi
+    run_gate "$s" behind "$okrun" "" 2
+    if [ "$rc" != 0 ]; then ok "$l: only the compare call errors -> refused (fail closed)"; else bad "$l: error of the compare call alone accepted"; gatefail=$((gatefail + 1)); fi
+    run_gate "$s" behind "$okrun" "" 3
+    if [ "$rc" != 0 ]; then ok "$l: only the CI-runs call errors -> refused (fail closed)"; else bad "$l: error of the CI-runs call alone accepted"; gatefail=$((gatefail + 1)); fi
+    run_gate "$s" behind "$okrun" "" 4
+    if [ "$rc" = 0 ]; then ok "$l: a failure at a call that is never made changes nothing (the counter harness itself is sound)"; else bad "$l: the one-call-fails harness misfires (exit $rc)"; gatefail=$((gatefail + 1)); fi
   }
   if [ -s "$tmp/gate.sh" ]; then
     gate_cases "$tmp/gate.sh" "release-gate"
@@ -454,6 +544,112 @@ GH
       mutant gate_cases "$tmp/gate-mut2.sh" "mutant that counts pull-request runs"
       if [ "$gatefail" -ge 1 ]; then ok "the harness notices a gate that counts a pull-request run"; else bad "the harness did NOT notice a gate that counts a pull-request run"; fi
     fi
+    sed 's/--jq \.status)/--jq .status || echo identical)/' "$tmp/gate.sh" >"$tmp/gate-mut3.sh"
+    if cmp -s "$tmp/gate.sh" "$tmp/gate-mut3.sh"; then bad "third mutation of release-gate changed nothing"; else
+      mutant gate_cases "$tmp/gate-mut3.sh" "mutant that swallows an error of the compare call"
+      if [ "$gatefail" -ge 1 ]; then ok "the harness notices a gate that survives an error of the compare call alone"; else bad "the harness did NOT notice a gate that survives an error of the compare call alone"; fi
+    fi
+  fi
+
+  # -- the `changes` filter: a real throwaway repository, the real script of ci.yml -------------------------
+  extract "$wf/ci.yml" changes "Is any changed file code" "$tmp/filter.sh" || { bad "could not extract the changes filter script"; }
+  filter_case() { # filter_case SCRIPT LABEL EXPECTED(true|false) EVENT SETUP-FUNCTION : $filterfail counts the misbehaving cases
+    local s=$1 l=$2 want=$3 ev=$4 setup=$5 r="$tmp/fr$RANDOM" base head got
+    mkdir -p "$r/a" "$r/docs"
+    git -C "$r" init -q
+    printf 'fn main() {}\n' >"$r/a/main.rs"
+    printf '# readme\n' >"$r/README.md"
+    printf '[package]\nname = "x"\n' >"$r/Cargo.toml"
+    printf 'licence\n' >"$r/LICENSE"
+    printf 'notice\n' >"$r/NOTICE"
+    gitq "$r" add -A
+    gitq "$r" commit -q -m base
+    base=$(git -C "$r" rev-parse HEAD)
+    (cd "$r" && "$setup")
+    gitq "$r" add -A
+    gitq "$r" commit -q -m change
+    head=$(git -C "$r" rev-parse HEAD)
+    [ "$ev" != badbase ] || { ev=pull_request; base=0000000000000000000000000000000000000000; }
+    : >"$tmp/gho"
+    (cd "$r" && EVENT="$ev" BASE_SHA="$base" HEAD_SHA="$head" GITHUB_OUTPUT="$tmp/gho" bash "$s") >"$tmp/filterout" 2>&1 || true
+    got=$(sed -n 's/^code=//p' "$tmp/gho")
+    if [ "$got" = "$want" ]; then ok "$l: code=$want"; else bad "$l: code=$got, expected $want"; filterfail=$((filterfail + 1)); fi
+  }
+  fx_readme() { printf 'more\n' >>README.md; }
+  fx_newdoc() { printf 'x\n' >docs/new.md; }
+  fx_licence() { printf 'more\n' >>LICENSE; printf 'more\n' >>NOTICE; }
+  fx_edit_rs() { printf '// x\n' >>a/main.rs; }
+  fx_delete_rs() { git rm -q a/main.rs; }
+  fx_rename() { git mv a/main.rs notes.md; }
+  fx_rename_md_to_rs() { git mv README.md src.rs; }
+  fx_cargo() { printf 'version = "1"\n' >>Cargo.toml; }
+  fx_mixed() { printf 'x\n' >docs/new.md; printf '// x\n' >>a/main.rs; }
+  fx_unicode_doc() { printf 'x\n' >"docs/é.md"; }
+  fx_unicode_code() { printf 'fn f() {}\n' >"a/é.rs"; }
+  filter_cases() { # filter_cases SCRIPT LABEL : sets $filterfail
+    local s=$1 l=$2
+    filterfail=0
+    filter_case "$s" "$l: README only" false pull_request fx_readme
+    filter_case "$s" "$l: a new docs/*.md" false push fx_newdoc
+    filter_case "$s" "$l: LICENSE and NOTICE only" false pull_request fx_licence
+    filter_case "$s" "$l: a Rust source edit" true pull_request fx_edit_rs
+    filter_case "$s" "$l: a Rust source deleted" true pull_request fx_delete_rs
+    filter_case "$s" "$l: a Rust source RENAMED to notes.md (rename detection must not hide it)" true pull_request fx_rename
+    filter_case "$s" "$l: a document renamed to a .rs file" true pull_request fx_rename_md_to_rs
+    filter_case "$s" "$l: Cargo.toml" true pull_request fx_cargo
+    filter_case "$s" "$l: documents and code together" true pull_request fx_mixed
+    filter_case "$s" "$l: a non-ASCII document name (core.quotepath=false keeps it readable)" false pull_request fx_unicode_doc
+    filter_case "$s" "$l: a non-ASCII Rust file name" true pull_request fx_unicode_code
+    filter_case "$s" "$l: the nightly schedule always builds" true schedule fx_readme
+    filter_case "$s" "$l: an unreadable base commit means code (never less)" true badbase fx_readme
+  }
+  if [ -s "$tmp/filter.sh" ]; then
+    filter_cases "$tmp/filter.sh" "changes"
+    sed 's/ --no-renames//' "$tmp/filter.sh" >"$tmp/filter-mut1.sh"
+    sed 's/ -c core\.quotepath=false//' "$tmp/filter.sh" >"$tmp/filter-mut2.sh"
+    sed 's/\*\.md | LICENSE/*.md | *.rs | LICENSE/' "$tmp/filter.sh" >"$tmp/filter-mut3.sh"
+    for m in 1:"without --no-renames" 2:"without core.quotepath=false" 3:"with .rs listed as documentation"; do
+      if cmp -s "$tmp/filter.sh" "$tmp/filter-mut${m%%:*}.sh"; then bad "mutation $m of the filter changed nothing"; else
+        mutant filter_cases "$tmp/filter-mut${m%%:*}.sh" "mutant ${m#*:}"
+        if [ "$filterfail" -ge 1 ]; then ok "the harness notices a filter ${m#*:}"; else bad "the harness did NOT notice a filter ${m#*:}"; fi
+      fi
+    done
+  fi
+
+  # -- check-tag preflight of the xsfx pins: a release must fail in its first minute, not after the builds -----
+  extract "$wf/release.yml" check-tag "xsfx pins are filled in" "$tmp/pins.sh" || { bad "could not extract the xsfx pin preflight"; }
+  hex64=$(printf 'ab%.0s' $(seq 1 32))
+  run_pins() { # run_pins LINUX MAC-X86 MAC-ARM : $rc
+    rc=0
+    XSFX_SHA256_LINUX="$1" XSFX_SHA256_MACOS_X86_64="$2" XSFX_SHA256_MACOS_AARCH64="$3" bash "$4" >"$tmp/pinsout" 2>&1 || rc=$?
+  }
+  pin_cases() { # pin_cases SCRIPT LABEL : sets $pinfail
+    local s=$1 l=$2
+    pinfail=0
+    run_pins "$hex64" "$hex64" "$hex64" "$s"
+    if [ "$rc" = 0 ]; then ok "$l: three 64-hex pins pass"; else bad "$l: valid pins refused (exit $rc)"; pinfail=$((pinfail + 1)); fi
+    run_pins "" "" "" "$s"
+    if [ "$rc" != 0 ] && grep -q 'XSFX_SHA256_LINUX' "$tmp/pinsout"; then ok "$l: the unfilled placeholders fail the run and are named"; else bad "$l: empty pins accepted (exit $rc)"; pinfail=$((pinfail + 1)); fi
+    run_pins "$hex64" "$hex64" "" "$s"
+    if [ "$rc" != 0 ] && grep -q 'XSFX_SHA256_MACOS_AARCH64' "$tmp/pinsout"; then ok "$l: ONE empty pin (macOS aarch64) fails the run"; else bad "$l: one empty pin accepted (exit $rc)"; pinfail=$((pinfail + 1)); fi
+    run_pins "" "$hex64" "$hex64" "$s"
+    if [ "$rc" != 0 ]; then ok "$l: ONE empty pin (Linux) fails the run"; else bad "$l: empty Linux pin accepted"; pinfail=$((pinfail + 1)); fi
+    run_pins "$hex64" "${hex64}0" "$hex64" "$s"
+    if [ "$rc" != 0 ]; then ok "$l: a 65-character pin fails the run"; else bad "$l: malformed pin accepted"; pinfail=$((pinfail + 1)); fi
+    run_pins "$hex64" "$hex64" "$(printf 'AB%.0s' $(seq 1 32))" "$s"
+    if [ "$rc" != 0 ]; then ok "$l: upper-case hex is not the lower-case sha256 the packer compares"; else bad "$l: upper-case pin accepted"; pinfail=$((pinfail + 1)); fi
+  }
+  if [ -s "$tmp/pins.sh" ]; then
+    pin_cases "$tmp/pins.sh" "preflight"
+    sed 's/ XSFX_SHA256_MACOS_AARCH64; do/; do/' "$tmp/pins.sh" >"$tmp/pins-mut1.sh"
+    sed 's/{64}/{0,64}/' "$tmp/pins.sh" >"$tmp/pins-mut2.sh"
+    sed 's/^ *exit "\$bad"$/exit 0/' "$tmp/pins.sh" >"$tmp/pins-mut3.sh"
+    for m in 1:"that forgets a pin" 2:"that accepts an empty pin" 3:"that never fails"; do
+      if cmp -s "$tmp/pins.sh" "$tmp/pins-mut${m%%:*}.sh"; then bad "mutation $m of the pin preflight changed nothing"; else
+        mutant pin_cases "$tmp/pins-mut${m%%:*}.sh" "mutant ${m#*:}"
+        if [ "$pinfail" -ge 1 ]; then ok "the harness notices a preflight ${m#*:}"; else bad "the harness did NOT notice a preflight ${m#*:}"; fi
+      fi
+    done
   fi
 
   # -- dco: the Dependabot exemption needs GitHub's verification, not an e-mail address -------------------

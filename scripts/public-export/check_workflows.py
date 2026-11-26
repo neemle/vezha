@@ -32,7 +32,7 @@ Rules (id: what). FAIL fails the run, WARN is reported only.
        need the job `check-tag`                                                                FAIL
   W13  a `push: tags` workflow without a job `check-tag` that tests $GITHUB_REF_NAME against a
        numeric v<MAJOR>.<MINOR>.<PATCH> pattern                                                FAIL
-  QA additions (VEZHA-62 QA, findings F-03..F-08):
+  QA additions (review findings F-03..F-08):
   W02  also: any trigger outside pull_request, push, schedule, workflow_dispatch (issue_comment ...)  FAIL
   W04  also: secrets['X'] and toJSON(secrets)                                                  FAIL
   W05  also: `${{ env.X }}` in a script when X is set from an outsider's text                  FAIL
@@ -43,7 +43,7 @@ Rules (id: what). FAIL fails the run, WARN is reported only.
   W14  a `run:` that writes GITHUB_ENV or GITHUB_PATH, or uses `eval`                          FAIL
   W15  download-artifact with run-id/github-token/repository; rust-cache without a `save-if`
        on a branch ref in a pull_request workflow; `cache-to` in a tag workflow                FAIL
-  VEZHA-62 QA-fix batch (release drift, gating, signing, DCO):
+  Second review batch (release drift, gating, signing, DCO):
   W16  `check-tag` must compare the tag with the version in agent/Cargo.toml and publish that version as the
        job output (a tag that differs from the agent version is refused)                           FAIL
   W17  a write job must (transitively) need a job `release-gate` that asks the GitHub API whether the commit
@@ -61,6 +61,23 @@ Rules (id: what). FAIL fails the run, WARN is reported only.
        pending: filter inside the workflow)                                                       FAIL
   W22  a workflow with a schedule next to push/pull_request whose concurrency group lacks
        `github.event_name` (the nightly would replace a pending main run)                         FAIL
+  Integration additions (review notes):
+  W17  also: EVERY job on a path from `check-tag` to the write job needs `release-gate` (reachability over
+       the needs graph: one build job without it starts, and spends minutes, on an ungated commit); the
+       gate and `check-tag` must run under `set -e` and swallow no failure (`|| true`, `|| echo`, `set +e`)  FAIL
+  W13  also: `check-tag` asks the API for the default branch and tests against it (no hardcoded origin/main)   FAIL
+  W15  also: `cache-from` in a tag workflow's Docker build (a release build is cold)                           FAIL
+  W20  also: the xsfx packing step has no `||`, no `continue-on-error`, no `if:` other than on the matrix
+       target, and takes its pin from the workflow `env:` pins                                                  FAIL
+  W23  every `action-gh-release` step has `draft: true`                                                        FAIL
+  W24  the `ci-result` aggregator: runs on `always()`, needs every other (enabled) job, accepts only
+       `success` and `skipped` (no `!=` test: "cancelled" and "failure" must both stop it)                      FAIL
+  W25  asset names: the binaries named in the publish step, the artifacts the build jobs upload (name and
+       path) and the names the assemble step maps are the same set                                              FAIL
+  W26  the `changes` filter: every `git diff --name-*` has `--no-renames` (a rename lists only the new name),
+       and no documentation pattern matches a code file (`*.rs`, `Cargo.toml`, `*.proto` ...)                    FAIL
+  W27  xsfx pins: with a packing step, `check-tag` has an unconditional preflight step that requires every
+       workflow-level `XSFX_SHA256*` pin to be 64-hex, so the first tag run fails in its first minute           FAIL
   I01  number of owner-TODO markers (information)
 
 Output never repeats a secret: workflows hold none. Exit 0 = no FAIL, 1 = FAIL, 2 = usage error.
@@ -594,6 +611,8 @@ def check_doc(name, text, doc, known_pins, out):
                 w = step.get("with")
                 if isinstance(w, dict) and w.get("cache-to"):
                     out.add("FAIL", "W15", sw, "a tag workflow writes a build cache (cache-to): the release only reads it")
+                if isinstance(w, dict) and w.get("cache-from"):
+                    out.add("FAIL", "W15", sw, "a tag workflow restores a build cache (cache-from): a release build is cold, a cache written by a pull request must not decide what ships")
             if uses is not None and str(uses).startswith("actions/github-script@"):
                 w = step.get("with")
                 if isinstance(w, dict) and w.get("script"):
@@ -633,15 +652,105 @@ def check_doc(name, text, doc, known_pins, out):
         elif GUARD_REGEX not in body or len(re.findall(r"(^|\n)\s*exit 1\b", body)) < 2 or "--is-ancestor" not in body:
             # QA F-05: the text check above was satisfied by a comment; the guard must carry the full anchored
             # pattern, must really exit 1, and must test that the tag is on the default branch
-            out.add("FAIL", "W13", name, "`check-tag` must contain the anchored pattern %s, an `exit 1`, and a `merge-base --is-ancestor` test against main" % GUARD_REGEX)
+            out.add("FAIL", "W13", name, "`check-tag` must contain the anchored pattern %s, an `exit 1`, and a `merge-base --is-ancestor` test against the default branch" % GUARD_REGEX)
+        else:
+            cbody = code_lines(body)
+            if "origin/main" in cbody or "default_branch" not in cbody or "GH_TOKEN" not in str(ct.get("env", "")) + cbody:
+                out.add("FAIL", "W13", name, "`check-tag` must test the tag against the default branch asked of the API (`gh api repos/$REPO --jq .default_branch`, GH_TOKEN from the job token), not a hardcoded origin/main: `release-gate` uses the default branch too")
+            for st in as_list(ct.get("steps")):
+                sr = code_lines(st.get("run", "")) if isinstance(st, dict) and st.get("run") else ""
+                if sr and (not SET_E.search(sr) or SWALLOW.search(sr)):
+                    out.add("FAIL", "W13", "%s step %s" % (name, st.get("name", "?")), "every script of `check-tag` must run under `set -e` and swallow no failure (`|| true`, `|| echo`, `set +e`)")
         if push.get("branches") is not None:
             out.add("FAIL", "W13", name, "a tag-triggered `push` must not also list branches")
-        check_release(name, text, jobs, writers, ct, body, out)
+        check_release(name, text, jobs, writers, ct, body, out, doc.get("env") if isinstance(doc.get("env"), dict) else None)
     else:
         for w in writers:
             check_gate(name, jobs, w, out)
+    check_release_steps(name, jobs, out)
+    check_ci_result(name, jobs, out)
+    check_changes_filter(name, jobs, out)
     # W01c is raised in check_pin through known_pins
     return
+
+
+# a script that turns a failure into a pass: `|| true`, `|| :`, `|| echo ...`, `set +e`
+SWALLOW = re.compile(r"\|\|\s*(true\b|:(\s|$)|echo\b|printf\b|exit\s+0\b)|\bset\s+\+e\b")
+# `set -e`, `set -eu`, `set -euo pipefail`
+SET_E = re.compile(r"(^|\n)\s*set\s+-[A-Za-z]*e[A-Za-z]*(\s|$)")
+
+
+def code_lines(text):
+    """The script without whole-line comments."""
+    return "\n".join(ln for ln in str(text).split("\n") if not ln.lstrip().startswith("#"))
+
+
+def is_off(job):
+    return re.sub(r"\s+", "", str(job.get("if") or "")) in ("${{false}}", "false")
+
+
+def check_release_steps(name, jobs, out):
+    """W23: a release step publishes a DRAFT, always."""
+    for jname, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for idx, step in enumerate(as_list(job.get("steps"))):
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("softprops/action-gh-release@"):
+                w = step.get("with")
+                if not isinstance(w, dict) or str(w.get("draft")).strip().lower() != "true":
+                    out.add("FAIL", "W23", "%s job %s step %d" % (name, jname, idx + 1), "the release step must have `draft: true` (a missing or false value publishes the release before the owner has looked at it)")
+
+
+def check_ci_result(name, jobs, out):
+    """W24: the one aggregate check the owner makes required."""
+    agg = jobs.get("ci-result")
+    if not isinstance(agg, dict):
+        return
+    where = "%s job ci-result" % name
+    if "always(" not in str(agg.get("if") or ""):
+        out.add("FAIL", "W24", where, "`ci-result` must run on `always()`: else a failed needed job skips it, and a skipped required check counts as passed")
+    needs = set(str(x) for x in as_list(agg.get("needs")))
+    missing = sorted(j for j, jv in jobs.items() if j != "ci-result" and isinstance(jv, dict) and not is_off(jv) and j not in needs)
+    if missing:
+        out.add("FAIL", "W24", where, "`ci-result` does not need every job (missing: %s): that job could fail and the required check would stay green" % ", ".join(missing))
+    body = job_runs(agg) + "\n" + "\n".join(str(v) for v in walk_strings(agg.get("env")))
+    if '.result == "success"' not in body or '"skipped"' not in body:
+        out.add("FAIL", "W24", where, "`ci-result` must accept exactly `success` or `skipped` of every needed job (`.result == \"success\" or .result == \"skipped\"`)")
+    if "!=" in job_runs(agg):
+        out.add("FAIL", "W24", where, "`ci-result` must not test with `!=` (`!= \"failure\"` lets a cancelled or never-started job pass): list the accepted results instead")
+
+
+# paths a documentation-only filter must NEVER treat as documentation
+CODE_SAMPLES = ["agent/src/main.rs", "src/lib.rs", "main.rs", "build.rs", "Cargo.toml", "agent/Cargo.lock", "proto/vezha/v1/a.proto",
+                "docker/Dockerfile.agent-linux", ".github/workflows/ci.yml", "scripts/ci/x.sh", "ci/RUST_VERSION", "agent/clippy.toml", "rust-toolchain.toml"]
+
+
+def check_changes_filter(name, jobs, out):
+    """W26: the `changes` filter sees renames as delete + add, and never calls code documentation."""
+    import fnmatch
+    for jname, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for idx, step in enumerate(as_list(job.get("steps"))):
+            run = str(step.get("run", "")) if isinstance(step, dict) else ""
+            sw = "%s job %s step %d" % (name, jname, idx + 1)
+            for ln in code_lines(run).split("\n"):
+                if re.search(r"\bgit\b.*\bdiff\b.*--name-(only|status)", ln) and "--no-renames" not in ln:
+                    out.add("FAIL", "W26", sw, "`git diff --name-only` without `--no-renames`: a rename lists only the NEW name, so `a/main.rs` renamed to `notes.md` would look like a documentation change")
+        if jname == "changes":
+            pats = []
+            for step in as_list(job.get("steps")):
+                run = str(step.get("run", "")) if isinstance(step, dict) else ""
+                for ln in code_lines(run).split("\n"):
+                    m = re.match(r"^\s*([^()\n]*?)\)\s*;;\s*$", ln)
+                    if m:
+                        pats += [p.strip() for p in m.group(1).split("|") if p.strip()]
+            if not pats:
+                out.add("FAIL", "W26", "%s job changes" % name, "the documentation patterns of the filter (`pattern) ;;`) cannot be read")
+            for p in pats:
+                hit = [s for s in CODE_SAMPLES if fnmatch.fnmatchcase(s, p)]
+                if hit:
+                    out.add("FAIL", "W26", "%s job changes" % name, "the documentation pattern `%s` matches code (%s): a code change would skip the jobs" % (p, hit[0]))
 
 
 def job_runs(job):
@@ -654,11 +763,20 @@ def job_runs(job):
 def check_gate(name, jobs, writer, out):
     """W17: the write job is reachable only through a `release-gate` job that really asks the API."""
     where = "%s job %s" % (name, writer)
+    # reachability over the needs graph: every job on a path from check-tag to the write job must itself need the
+    # gate, or it starts (and builds for minutes) on a commit nobody has checked. `needs` is a conjunction, so a
+    # job is gated exactly when release-gate is among its transitive needs.
+    exempt = {"release-gate", "check-tag", writer} | closure(jobs, "check-tag") | closure(jobs, "release-gate")
+    for j in sorted(closure(jobs, writer) - exempt):
+        if "release-gate" not in closure(jobs, j):
+            out.add("FAIL", "W17", "%s job %s" % (name, j), "this job is on a path from `check-tag` to the write job but does not (transitively) need `release-gate`: it would run before the gate has checked the commit")
     if "release-gate" not in closure(jobs, writer):
         out.add("FAIL", "W17", where, "the write job must (transitively) need the job `release-gate` (commit on the default branch and a successful CI run for it)")
         return
     gate = jobs.get("release-gate")
     gbody = job_runs(gate)
+    if not SET_E.search(gbody) or SWALLOW.search(code_lines(gbody)):
+        out.add("FAIL", "W17", "%s job release-gate" % name, "the gate must run under `set -e` and swallow no failure (`|| true`, `|| echo`, `set +e`): an API call that errors must stop the release")
     wants = ["/compare/", "actions/workflows/ci.yml/runs", "head_sha=", '.conclusion == "success"']
     missing = [w for w in wants if w not in gbody]
     if missing or len(re.findall(r"(^|\n)\s*exit 1\b", gbody)) < 2 or "GH_TOKEN" not in str(gate.get("env", "")) + gbody:
@@ -680,7 +798,7 @@ def publish_files(job):
     return res
 
 
-def check_release(name, text, jobs, writers, ct, ctbody, out):
+def check_release(name, text, jobs, writers, ct, ctbody, out, doc_env=None):
     # W16: the tag equals the agent version, and the job publishes it
     if not (re.search(r"agent/Cargo\.toml", ctbody)
             and re.search(r'\$\{GITHUB_REF_NAME#v\}"\s*!=\s*"\$[A-Za-z_]+"', ctbody)
@@ -719,6 +837,81 @@ def check_release(name, text, jobs, writers, ct, ctbody, out):
     for j in ("build-linux", "build-native"):
         if "scripts/public-export/xsfx-pack.sh" not in job_runs(jobs.get(j)):
             out.add("FAIL", "W20", "%s job %s" % (name, j), "the job must run scripts/public-export/xsfx-pack.sh (packing, failing closed without a pinned packer): no unpacked binary is shipped silently")
+    packing = False
+    for j, job in jobs.items():
+        for idx, st in enumerate(as_list(job.get("steps")) if isinstance(job, dict) else []):
+            if not (isinstance(st, dict) and "scripts/public-export/xsfx-pack.sh" in str(st.get("run", ""))):
+                continue
+            packing = True
+            sw = "%s job %s step %d" % (name, j, idx + 1)
+            if "||" in code_lines(st.get("run", "")) or SWALLOW.search(code_lines(st.get("run", ""))):
+                out.add("FAIL", "W20", sw, "the packing step swallows a failure (`||`): a failed pack would ship the unpacked binary")
+            if str(st.get("continue-on-error")).lower() == "true":
+                out.add("FAIL", "W20", sw, "continue-on-error on the packing step: a failed pack would ship the unpacked binary")
+            if st.get("if") is not None and "matrix.xsfx_target" not in str(st.get("if")):
+                out.add("FAIL", "W20", sw, "the packing step is conditional on something other than the matrix packing target: it could be skipped silently")
+            env = st.get("env")
+            pin = str(env.get("XSFX_SHA256", "")) if isinstance(env, dict) else ""
+            if not re.search(r"\$\{\{\s*env[.\[]", pin):
+                out.add("FAIL", "W27", sw, "XSFX_SHA256 of the packing step must come from the workflow-level pins (`${{ env.XSFX_SHA256_... }}`) that `check-tag` checks in its first minute, not from a literal")
+    # W27: the preflight of the pins in check-tag
+    if packing:
+        top = [k for k in (doc_env or {}) if str(k).startswith("XSFX_SHA256")]
+        ctj = jobs.get("check-tag")
+        if not top:
+            out.add("FAIL", "W27", name, "a packing step exists but the workflow-level `env:` holds no `XSFX_SHA256_*` pin")
+        pre = ""
+        for st in as_list(ctj.get("steps")) if isinstance(ctj, dict) else []:
+            if isinstance(st, dict) and st.get("run") and st.get("if") is None and str(st.get("continue-on-error")).lower() != "true":
+                if all(k in str(st["run"]) for k in top) and "exit" in str(st["run"]) and "{64}" in str(st["run"]):
+                    pre = str(st["run"])
+        if top and not pre:
+            out.add("FAIL", "W27", "%s job check-tag" % name, "`check-tag` needs an unconditional step that requires every pin (%s) to be 64 hex characters and exits non-zero otherwise: without it the first tag run builds for minutes before it fails at the packing step" % ", ".join(sorted(top)))
+        elif pre and (not SET_E.search(pre) or SWALLOW.search(code_lines(pre))):
+            out.add("FAIL", "W27", "%s job check-tag" % name, "the pin preflight must run under `set -e` and swallow nothing")
+    check_assets(name, jobs, writers, out)
+
+
+def check_assets(name, jobs, writers, out):
+    """W25: the binaries named in the publish step, uploaded by the build jobs and mapped by the assemble step are one set."""
+    uploaded = set()
+    for j, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for st in as_list(job.get("steps")):
+            if not (isinstance(st, dict) and str(st.get("uses", "")).startswith("actions/upload-artifact@")):
+                continue
+            w = st.get("with") if isinstance(st.get("with"), dict) else {}
+            nm, path = str(w.get("name", "")), str(w.get("path", ""))
+            m = re.match(r"^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$", nm)
+            if m:
+                strat = job.get("strategy") if isinstance(job.get("strategy"), dict) else {}
+                mat = strat.get("matrix") if isinstance(strat.get("matrix"), dict) else {}
+                vals = [str(i.get(m.group(1))) for i in as_list(mat.get("include")) if isinstance(i, dict)]
+                vals = [v for v in vals if v.startswith("vezha-agent-")]
+                uploaded |= set(vals)
+                if path != nm:
+                    out.add("FAIL", "W25", "%s job %s" % (name, j), "the artifact `name` (%s) and `path` (%s) differ: the upload would carry another file than the one it names" % (nm, path))
+            elif nm.startswith("vezha-agent-"):
+                uploaded.add(nm)
+                if path != nm:
+                    out.add("FAIL", "W25", "%s job %s" % (name, j), "the artifact name `%s` and its path `%s` differ: the upload would carry another file than the one it names" % (nm, path))
+    for w in writers:
+        pubs = set(os.path.basename(f) for f in publish_files(jobs.get(w)) if os.path.basename(f).startswith("vezha-agent-") and not f.endswith(".sig"))
+        where = "%s job %s" % (name, w)
+        for b in sorted(pubs - uploaded):
+            out.add("FAIL", "W25", where, "the publish step names `%s`, which no build job uploads (an asset-name typo: `fail_on_unmatched_files` would stop the release at the very end)" % b)
+        for b in sorted(uploaded - pubs):
+            out.add("FAIL", "W25", where, "a build job uploads `%s` but the publish step does not list it: a built platform would be missing from the release" % b)
+        for jn, jb in jobs.items():
+            body = job_runs(jb)
+            mapped = set(re.findall(r'"(vezha-agent-[A-Za-z0-9._-]+)"', body))
+            if mapped:
+                for b in sorted(mapped ^ pubs):
+                    out.add("FAIL", "W25", "%s job %s" % (name, jn), "the asset name `%s` is spelled differently in this script and in the publish list (mapped here: %s)" % (b, ", ".join(sorted(mapped))))
+            mc = re.search(r'wc -l\)"\s*=\s*([0-9]+)', body)
+            if mc and int(mc.group(1)) != len(pubs):
+                out.add("FAIL", "W25", "%s job %s" % (name, jn), "the script expects %s agent binaries but the publish list has %d" % (mc.group(1), len(pubs)))
 
 
 def closure(jobs, start):

@@ -46,3 +46,14 @@ D02  proto/vezha/v1/events.proto              1
 
 D03  scripts/ci/baseline.py                   1
 D03  scripts/public-export/licence_report.py  1
+
+# VEZHA-62 integration (2026-11-26): the overlay files and xsfx-pack.sh carry `TODO(owner)` markers on purpose.
+# They are owner placeholders by design (handle, security contact, signer, xsfx sha256 pins, legal confirmation):
+# each one is an open owner step of VEZHA-62 and is deleted from the file, and this count lowered, when the owner
+# fills it in. Not defects of the export. Counts as measured on the real export of the integrated tree.
+D03  .github/CODEOWNERS                       1
+D03  .github/workflows/ci.yml                 5
+D03  .github/workflows/release.yml            12
+D03  CONTRIBUTING.md                          2
+D03  SECURITY.md                              5
+D03  scripts/public-export/xsfx-pack.sh       2

@@ -15,11 +15,11 @@
 #   * one detached `<asset>.sig` file per binary, the base64 (standard alphabet) of a 64-byte Ed25519
 #     signature; the backend reads `<asset>.sig` next to the binary it serves and hands the trimmed text to
 #     the agent;
-#   * the agent on main (VEZHA-23) verifies the signature over the message
+#   * the current agent verifies the signature over the message
 #       "vezha-agent-update/v1\n" version "\n" os "\n" arch "\n" sha256_hex_lowercase "\n" expiry_unix_decimal
 #     (version without the leading v, os and arch as Rust's std::env::consts, the SHA-256 of the binary AS
 #     SERVED, the expiry in unix seconds), with `verify_strict` against the public key embedded at build time
-#     (SIGNING_PUBKEY_HEX). Agents built before VEZHA-23 verified the raw 32 SHA-256 bytes instead.
+#     (SIGNING_PUBKEY_HEX). Older agents verified the raw 32 SHA-256 bytes instead.
 #   * the expiry is not in the `.sig` file: the agent takes it from the update command
 #     (`signature_expires`, with `target_os` and `target_arch`), and the backend does not send those fields
 #     yet. Until it does, a keyed agent refuses every update ("carries no expiry"). TODO(owner): decide
@@ -33,8 +33,8 @@
 #   * it holds no registry credential and no deploy secret, and has no `workflow_dispatch`: a release is
 #     a tag, and tags are protected (owner setting) so that only maintainers can push `v*`.
 #
-# Gates, in order: `check-tag` (numeric vMAJOR.MINOR.PATCH name, equal to the version in agent/Cargo.toml,
-# tag points into main), `release-gate` (the GitHub API says the commit is on the default branch and the CI
+# Gates, in order: `check-tag` (filled xsfx pins, numeric vMAJOR.MINOR.PATCH name, equal to the version in agent/Cargo.toml,
+# tag points into the default branch), `release-gate` (the GitHub API says the commit is on the default branch and the CI
 # workflow concluded success for it), every build, then `publish`. The `publish` job is the ONLY one with
 # `contents: write` and sits behind the protected environment `release` (required reviewer). Owner
 # settings no file can make: protected tags `v*` (only maintainers may create them) and the reviewer of the
@@ -61,22 +61,49 @@ concurrency:
 permissions:
   contents: read
 
+# The owner pins of the xsfx packer archives (sha256 of the .tar.gz of the release XSFX_VERSION named in the
+# packing steps): the ONE place they are set. `check-tag` refuses the release in its first minute while one of
+# them is not a 64-hex value (a release must not build for 10 to 45 minutes before it fails at the packing
+# step), and scripts/public-export/xsfx-pack.sh fails closed on it once more.
+env:
+  XSFX_SHA256_LINUX: ""  # TODO(owner): sha256 of xsfx-x86_64-unknown-linux-musl.tar.gz of the pinned xsfx release
+  XSFX_SHA256_MACOS_X86_64: ""  # TODO(owner): sha256 of xsfx-x86_64-apple-darwin.tar.gz of the pinned xsfx release
+  XSFX_SHA256_MACOS_AARCH64: ""  # TODO(owner): sha256 of xsfx-aarch64-apple-darwin.tar.gz of the pinned xsfx release
+
 jobs:
-  # -- Guard: a real version tag, equal to the agent version, on main -----------------------------------
+  # -- Guard: a real version tag, equal to the agent version, on the default branch ------------------------
   # The tag is read from the runner's own GITHUB_REF_NAME (an environment variable), never pasted into a script.
+  # The default branch is asked of the API (as in `release-gate`), not written into the script.
   check-tag:
-    name: Verify the tag name, the agent version and that it is on main
+    name: Verify the xsfx pins, the tag name, the agent version and that it is on the default branch
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
     outputs:
       version: ${{ steps.guard.outputs.version }}
     steps:
+      # First step, before the checkout: the cheapest possible refusal.
+      - name: The xsfx pins are filled in (fail before any build minute is spent)
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          bad=0
+          for v in XSFX_SHA256_LINUX XSFX_SHA256_MACOS_X86_64 XSFX_SHA256_MACOS_AARCH64; do
+            if ! [[ "${!v:-}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::$v is not a 64-hex sha256 (the owner pin of the xsfx archive): refusing a release that would fail at the packing step"
+              bad=1
+            fi
+          done
+          exit "$bad"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Tag is vMAJOR.MINOR.PATCH, equals the agent version and points into main
+      - name: Tag is vMAJOR.MINOR.PATCH, equals the agent version and points into the default branch
         id: guard
         timeout-minutes: 3
         run: |
@@ -91,8 +118,9 @@ jobs:
             exit 1
           fi
           tag_commit=$(git rev-list -n 1 "refs/tags/$GITHUB_REF_NAME")
-          if ! git merge-base --is-ancestor "$tag_commit" origin/main; then
-            echo "::error::tag $GITHUB_REF_NAME is not on main; aborting the release"
+          default=$(gh api "repos/$REPO" --jq .default_branch)
+          if ! git merge-base --is-ancestor "$tag_commit" "origin/$default"; then
+            echo "::error::tag $GITHUB_REF_NAME is not on the default branch $default; aborting the release"
             exit 1
           fi
           echo "version=$cargo_version" >> "$GITHUB_OUTPUT"
@@ -151,7 +179,7 @@ jobs:
 
       # COLD build: no layer cache is used. The only Docker cache is written by the pull-request job of
       # ci.yml, a pull-request cache is readable only from that pull request, and the default branch writes
-      # none, so a tag run cannot restore it. Expect about 9 to 10 minutes (see TESTING.md, VEZHA-62 QA-fix batch).
+      # none, so a tag run cannot restore it. Expect about 9 to 10 minutes.
       - name: Build agent binary
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
         with:
@@ -179,7 +207,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           XSFX_REPO: ratushnyi-labs/xsfx
           XSFX_VERSION: v0.2.0
-          XSFX_SHA256: ""  # TODO(owner): sha256 of xsfx-x86_64-unknown-linux-musl.tar.gz of that release
+          XSFX_SHA256: ${{ env.XSFX_SHA256_LINUX }}
         run: bash scripts/public-export/xsfx-pack.sh vezha-agent-linux-musl-x86_64 x86_64-unknown-linux-musl
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
@@ -208,19 +236,19 @@ jobs:
             bin: vezha-agent.exe
             asset: vezha-agent-windows-x86_64.exe
             xsfx_target: ""
-            xsfx_sha256: ""
+            xsfx_pin: ""
           - runner: macos-14
             target: x86_64-apple-darwin
             bin: vezha-agent
             asset: vezha-agent-macos-x86_64
             xsfx_target: x86_64-apple-darwin
-            xsfx_sha256: ""  # TODO(owner): sha256 of xsfx-x86_64-apple-darwin.tar.gz of the pinned xsfx release
+            xsfx_pin: XSFX_SHA256_MACOS_X86_64
           - runner: macos-14
             target: aarch64-apple-darwin
             bin: vezha-agent
             asset: vezha-agent-macos-aarch64
             xsfx_target: aarch64-apple-darwin
-            xsfx_sha256: ""  # TODO(owner): sha256 of xsfx-aarch64-apple-darwin.tar.gz of the pinned xsfx release
+            xsfx_pin: XSFX_SHA256_MACOS_AARCH64
     env:
       TARGET: ${{ matrix.target }}
       BIN: ${{ matrix.bin }}
@@ -273,7 +301,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           XSFX_REPO: ratushnyi-labs/xsfx
           XSFX_VERSION: v0.2.0
-          XSFX_SHA256: ${{ matrix.xsfx_sha256 }}
+          XSFX_SHA256: ${{ env[matrix.xsfx_pin] }}
           XSFX_TARGET: ${{ matrix.xsfx_target }}
         run: bash scripts/public-export/xsfx-pack.sh "$ASSET" "$XSFX_TARGET"
 
@@ -390,6 +418,8 @@ jobs:
   # reviewer, restricted to the tags `v*`), the key only from that environment's secret, passed through `env:`
   # and never echoed, no write permission, the `.sig` files uploaded as the artifact `release-signatures`.
   # It does not run: `if: ${{ false }}`, and `publish` does not need it, so the release is UNSIGNED.
+  # ORDER TRAP: ship SIGNING_PUBKEY_HEX in an UNSIGNED release first: an agent without the key refuses an update
+  # that carries a `.sig` (agent/src/upgrade.rs), so the first signed release would strand every keyless agent.
   # TO ENABLE (all of it, the validator refuses a half-enabled state, rule W18):
   #   1. TODO(owner): supply the signer. No tool exists in this repository (an earlier draft named a
   #      `tools/vezha-sign`; it was never written). It must read the key from UPDATE_SIGNING_KEY, build the
