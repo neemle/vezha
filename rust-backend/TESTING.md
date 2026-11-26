@@ -22394,3 +22394,161 @@ The merged tree was re-recorded with `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vez
 ### Owner items (by reference only)
 
 The decision on the legacy retention variable when VEZHA-31 is wired (above). The owner items of the sections `VEZHA-205 QA-fix batch and slice 2` (the alerting recommendation for F3, rollout of slice 3), `VEZHA-33 S1 completion`, `VEZHA-2 QA-fix batch` (S4 withdrawn, `stack.yml` still passes the retention variable), `VEZHA-31 QA-fix batch` (the switch stays OFF) and `VEZHA-22 TL notes batch` (`AGENT_DOWNLOAD_MAX_CONCURRENT`, the dev realm redirect ports) are unchanged by this integration and are not repeated. No tracker ticket was created.
+
+## VEZHA-233 enrolment codes
+
+Branch `run8-e233`, cut from main `fc5eff39`. Backend only: no change in `stack/`, `agent/`, `frontend/` or `proto/`. Built and run in the
+Docker image `vezha165-live:1` from a container-local copy (`/w`), target `/target/r8e233`, Postgres `pg.lite` `max_connections=100`
+(container `r8e233-pg`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`.
+
+### Decision (approved by the orchestrator under the owner's delegation)
+
+Longer codes, not a key binding. The join and reconnect codes (`generate_join_otp`, `generate_reconnect_otp`, database path and in-memory
+path) are now **12 characters of Crockford base32 (60 bits)**. A code of the old format (6 digits, minted before the deploy) keeps working
+until it expires (10 minutes). No proto change, no agent change: the agent passes the typed string through (`agent/src/enrol.rs` reads
+`VEZHA_OTP`, `--otp-stdin`, `--otp-file` or `--otp` as a string, bounds it at 128 bytes and does not look at its shape), so the BACKEND
+normalises what was typed. Binding the code to the requesting agent was rejected (the join has no server to bind to; a reconnect exists
+because the agent lost its state, its key included). The code is still not bound to a requester (the takeover test of VEZHA-179 stays and
+is green): one-time use and the 10-minute life remain the control for a code shown to the wrong person.
+
+### Formats
+
+| | old (legacy) | new |
+|---|---|---|
+| characters | 6 digits, `100000`-`999999` | 12 of `0123456789ABCDEFGHJKMNPQRSTVWXYZ` (no `I`, `L`, `O`, `U`) |
+| generator | `rand::random_range` | the operating system's CSPRNG (`rand::rngs::OsRng`) in blocks of 64 bytes, one byte per character, **rejection sampling** (`uniform_index`: a byte at or above `(256 / n) * n` is thrown away; for the 32-symbol alphabet nothing is ever rejected, the loop keeps the generator correct for any alphabet size) |
+| stored | raw, in `cluster_join_otps.otp` / `server_reconnect_otps.otp` and the unified `otps.otp` (TEXT, no schema change) | raw: 12 upper-case characters, no hyphen. An OLD replica during a rolling deploy compares raw to raw |
+| shown | as stored | raw in the `otp` field of both mint routes (unchanged shape); grouped `XXXX-XXXX-XXXX` is for reading, done by the frontend (`enrolment_code::display` is the test-only reference) |
+| attempts per stored code | 5, and the lock ends after `ENROLMENT_LOCK_COOLDOWN_SECONDS` (VEZHA-165/230) | **1000, then the code is dead**: no cooldown renews it, only a new mint (the upsert resets `attempts` and `last_attempt_at`) or its expiry ends it. Counted per CODE (the row), not per address |
+| comparison | `constant_time_eq` | `constant_time_eq` on the normalised input against the stored raw code (the VEZHA-165 source pins are unchanged and a new one pins the order: normalise, then compare) |
+
+The format of a stored code is told by `char_length(otp) = 12`, in the SQL statement itself, so the limit is chosen per row inside the one
+`UPDATE` that takes the attempt (`attempts < CASE WHEN char_length(otp) = $6 THEN $5 ELSE $3 END`, parameters: `$3` 5, `$5` 1000, `$6`
+12). The statement is still ONE statement, the count is exact under parallel guesses (see the tests). Only an old-format row is renewed by
+the cooldown and restarts its count; a new-format row at 1000 returns no row, whatever the clock says.
+
+**Normalisation** (`enrolment_code::normalize`, applied in `validate_enrolment_otp` and to the text given to the join redeem, which
+spends the STORED code with `DELETE ... WHERE otp = $2`: without that second use a hyphenated or lower-case code would pass the check and
+never match the redeem; a test found it): ASCII white space and `-` are removed, ASCII letters are upper-cased, `O` becomes `0`, `I` and
+`L` become `1`. Digits-only codes pass through unchanged. Everything outside ASCII is left alone and cannot match (upper-casing is
+ASCII-only on purpose: `'ı'.to_uppercase()` is `I`, the Kelvin sign is `K`). An input longer than 64 bytes gives the empty string (not
+scanned; the attempt is counted like any other). Every refusal is the same uniform one (`0x000C0002` join, `0x000C0003` reconnect).
+
+### Brute-force arithmetic
+
+A guesser who knows only the id gets 1000 compared guesses per stored code, and the code is dead after them:
+`1000 / 2^60 = 8.7e-16` (about 2^-50) per mint. Against the old format: 5 / 900 000 = 5.6e-6 per mint with the permanent lock of VEZHA-165,
+about 5.6e-5 per code life with the 60 s cooldown of VEZHA-230 (VEZHA-230 section above): the new format is about 6 billion times
+harder per mint than the old one at its best. The rate limits are unchanged: the per-peer failure limit (20 per 10 minutes per client address
+or /64, VEZHA-230) means one address cannot even reach the 1000 of one code in a code's life; it takes 50 addresses acting together for the
+whole 10 minutes to spend them, and then the cost is the cost of the 1000 requests only (the code is dead, an Admin mints another). The
+denial lever (burning the guesses of a code someone is about to use) therefore costs 1000 requests spread over at least 50 addresses
+instead of five requests from one. What is NOT changed: the code is not bound to a requester; the lock is per code and not
+distinguishable from a wrong code; a dead code is also refused for the right code (the same answer as any refusal).
+
+### Tests
+
+Plain (`enrolment_code_tests.rs`, 18 tests): the alphabet (32 distinct, no `I L O U`, upper case, 5 bits x 12 = 60); 10 000 generated codes
+(length, alphabet, all different); the symbol and first-position frequencies of 120 000 characters (bounds twelve standard deviations
+wide); rejection sampling for 14 alphabet sizes (every index gets the same number of bytes: a plain `% n` fails here), a byte in the
+biased tail is thrown away and the next used, 32 divides 256 so nothing is rejected and a code takes one byte a character; the
+generator draws from `OsRng` (source pin, no thread/seeded RNG); display and normalise round trip (1000 codes, grouped, lower case);
+every symbol is its own normal form; the normalisation table (24 rows: case, hyphens, spaces, tabs, newlines, `O`/`0`, `I`/`L`/`1`,
+legacy digits unchanged, empty, only separators); 14 Unicode look-alikes (Cyrillic, full-width, dotless i, long s, Kelvin sign,
+no-break space, en dash, non-breaking hyphen, zero-width space, Arabic-Indic zero) are untouched and cannot become a symbol; the
+64-byte bound (at it, one over, 1 000 000 bytes, multi-byte text); NUL, vertical tab, form feed, BOM, emoji; the limit per format
+(`attempt_limit_for` for 12, 6, 11, 13 and 0 characters); the arithmetic; source pins (normalise before the constant-time compare and no
+`==` on a code; the attempt statements are one `UPDATE`, no `SELECT`, the limit chosen per row, only the old format renewed by the
+cooldown; four mint sites call `enrolment_code::generate`, the e-mail channel code of VEZHA-102 is the one `generate_numeric_otp` left
+and stays 6 digits).
+
+Database (`enrolment_code_tests.rs`, 9 tests; real Postgres, every one counts in the rows of its own database, never a process-global
+counter): the boundary (997 set, then 998, 999, 1000 are given, the 1001st is refused and writes nothing, for both kinds); a dead code
+stays dead at +61 s, +1 h and +2 days; the old format keeps 5 and its cooldown beside the new one, and a mint over a used-up code of the
+other format switches the limit at once; an expired new code costs no attempt; **40 connections x 30 attempts started together give
+the code out exactly 1000 times with the counts 1..=1000 each once and refuse 200** (both kinds); two simultaneous guesses at count 999,
+40 rounds, give the 1000th out once; the whole check typed 12 ways (raw, lower case, grouped, spaced, padded, `o`/`l`/`i` folded) is
+accepted and 16 wrong or hostile inputs (look-alikes, wrong length, 24 characters, empty, NUL, a lone `-`, `UUUU...`, a legacy code)
+are refused, plus 100 KiB and 1 MiB inputs (no panic, one attempt each); an old 6-digit code still verifies and locks at five; the right
+code opens at attempt 1000, not at 1001, and not a day later.
+Through the real Enrollment server and the real mint routes (`grpc_ingress_tests/enrolment_code_flow_tests.rs`, 6 tests): a minted code
+is 12 characters of the alphabet stored raw in both tables for both kinds (40 more mints never contain `I L O U`); a reconnect code
+redeems typed in 7 forms and is spent; a join code redeems typed grouped in lower case and raw, a one-character change, a Cyrillic
+copy, an empty and a short code are refused, and the right code is still there; a new code survives 100 wrong guesses and the right
+code still redeems (VEZHA-165's denial turned round); 24 guesses in flight at count 990 leave exactly 1000, and the right code is refused
+like a wrong one, a new mint is the way out; a legacy code stored before the deploy still redeems and locks at five. Changed on
+purpose (nothing weakened): `a_new_mint_resets_the_count_and_unlocks_a_locked_cluster_or_server` (the minted code is 12 characters, so
+the count is set to 999 and one real wrong guess uses it up, then the same reset assertions; both counts are 1000), the takeover
+test `a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` (the 41-guess window needs a 6-digit code, so the
+outstanding code is seeded as a LEGACY code and the window and the lock at five stay; the held code that follows is minted by the route
+and redeems typed raw), `a_join_otp_is_a_fresh_twelve_character_code_stored_in_both_tables_for_ten_minutes` (was six digits) and the
+two `is_enrolment_code` checks of `http_characterization_clusters_tests.rs` (were `is_six_digits`). The existing VEZHA-165/230 tests
+seed 6-digit codes and are untouched.
+
+### Planted failures
+
+Applied one at a time to a second container copy of the tree (a script outside the repository, exact-text replacement, restored after
+each run; `git status` of the repository is unaffected), against the module's own tests: the plain subset
+(`cargo test enrolment_code_tests::`) for the plants in the generator and the normaliser, the database subset (`-- --ignored
+enrolment_code_tests::`) for the plants in the statement, the flow subset (`-- --ignored enrolment_code_flow`) for the last one.
+**9 of 9 red.** The 8 asked for and one found by the first run of the flow tests:
+
+| # | planted failure | red (among others) |
+|---|---|---|
+| 1 | the alphabet includes `I`, `L`, `O`, `U` (`...GHIJKLMNOPQRSTUV`) | plain, 4: `the_alphabet_is_crockford_base32_without_i_l_o_and_u`, `every_symbol_of_the_alphabet_is_its_own_normal_form`, `ten_thousand_generated_codes_...`, `a_code_is_displayed_in_three_groups_of_four_...` |
+| 2 | modulo bias: `uniform_index` accepts every byte (`if byte < 256`) | plain, 2: `rejection_sampling_gives_every_index_the_same_number_of_bytes_for_any_alphabet_size`, `a_byte_in_the_biased_tail_is_thrown_away_and_the_next_one_is_used` |
+| 3 | limit 5 for new codes (`&5i32` instead of `NEW_FORMAT_MAX_ATTEMPTS` in the statement's parameters) | DB, 7 of 9: the boundary, the dead code, the 40 x 30 run, the 2-at-999 race, the typed-12-ways test (it is refused after 5 guesses), the right code at 1000, old beside new |
+| 4 | limit off by one (`attempts <= CASE ...`) | DB, 7 of 9: the boundary (1001st given), the dead code, 40 x 30, 2-at-999, the right code at 1001, and the two legacy tests (a sixth guess is given) |
+| 5 | case-sensitive input (`match c` instead of `match c.to_ascii_uppercase()`) | plain, 2: `normalise_folds_case_separators_and_the_crockford_look_alikes`, `a_code_is_displayed_in_three_groups_of_four_and_the_display_normalises_back` |
+| 6 | the hyphen is not stripped | plain, 3: the normalisation table, the display round trip, the control-character test |
+| 7 | legacy codes rejected (`AND char_length(otp) = $6` in the statement's WHERE) | DB, 2: `an_old_six_digit_code_still_verifies_and_still_locks_at_five`, `an_old_format_code_keeps_its_limit_of_five_and_its_cooldown_beside_a_new_one` |
+| 8 | non-atomic counter: the count is READ first (a `SELECT`, refusal in Rust at 1000) and the `UPDATE` has no limit guard | DB, 2: `forty_connections_taking_twelve_hundred_attempts_are_given_the_new_code_exactly_a_thousand_times`, `two_simultaneous_guesses_at_the_edge_of_the_limit_give_the_code_out_once` (a first version of this plant left `$5` unused, so every statement failed to prepare and all 9 went red for the wrong reason; it was redone so that only the race is wrong, and it is these two) |
+| 9 | the join redeem is given the typed text, not the normalised code | flow, 1: `a_minted_join_code_redeems_typed_grouped_in_lower_case_and_raw` (the bug the flow test found in the code under test: the redeem `DELETE ... WHERE otp = $2` compares with the stored raw code) |
+
+Plant 8 shows what the atomic counter buys: with a read first and a guard-less write, the two race tests are the only ones that notice, which
+is why they exist at the statement level and are not left to the service tests (the service shares one database connection, which
+serialises even a read-then-write).
+
+### Gates
+
+All MEASURED in the container (`FLOOR_SLACK=0`); the floors in `ci/baselines/test-floor.txt` are the measured counts.
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` (backend) | clean |
+| `clippy-gate.sh backend` | **145 in 22 groups, equal to the baseline** (the first run showed 147 in 24: `byte_char_slices` and `excessive_precision` in the new test file, both fixed; `dead_code` for the three items only the tests use, fixed with `#[cfg(test)]`) |
+| `backend-tests.sh plain` | **2312 passed**, 0 failed (floor 2294 -> **2312**, +18: the 18 plain tests of `enrolment_code_tests.rs`; the one existing source pin that had to change, `the_attempt_is_one_update_that_checks_counts_and_unlocks_in_the_same_statement`, was updated to the new statement and kept its meaning) |
+| `backend-tests.sh db` (whole tier, Postgres `max_connections=100`) | floor 1519 -> **1534** (+15: 9 in `enrolment_code_tests.rs`, 6 in `enrolment_code_flow_tests.rs`). Two whole runs: run 1: 1533 passed, 1 failed (`enrollment_join_matrix`, below: its snapshot, re-recorded afterwards); run 2 (after the re-record, tree of the commit): 1533 passed, 1 failed (`http_characterization_clusters_tests::vezha70::parallel_first_sign_ins_accept_once`: `500 failed to upsert OIDC user` under load, a test and a code path this ticket does not touch; it passed in run 1 and passes alone, re-run once: green). **No single run was fully green**; every one of the 1534 tests passed in at least one whole run and the two that failed were green when re-run on their own. |
+| agent (`agent-tests.sh`) | not run; `agent/` is not touched, floor 445 unchanged |
+| snapshot drift check of `backend-tests.sh` | not meaningful in the container copy (no `.git`, as in the earlier sections); drift checked by the snapshot diff below |
+
+**Snapshots.** One file re-recorded on purpose: `snapshots/grpc/enrollment_join_matrix.snap`, one hunk: the row "OTP with a trailing space"
+(`222222 `) was refused and is now ACCEPTED (OK, a server is created, the join code row is spent): white space around a typed code is
+ignored by design (the ticket's normalisation). `enrollment_reconnect_matrix` is unchanged (no such row), no route snapshot or
+`swagger.json` text changed (the `otp` field of both mint routes is still a string; `route_inventory.snap` is green). Every other row of
+the join matrix (wrong, empty, leading zero, another cluster's, expired, unknown) is unchanged and still refused.
+
+### Follow-ups and owner notes (by reference)
+
+* **Frontend (not touched; a follow-up item).** (1) Show the code grouped, `XXXX-XXXX-XXXX` (`servers/server-list.component.html`,
+  `<div class="otp-display">{{ otpResult()!.otp }}</div>`; the API returns the raw 12 characters, group by four for display, keep the
+  copy button and the join/reconnect command strings (`agent.component.ts`/`.html` line about 120-146, `--otp <OTP>`) on the RAW code).
+  (2) Input hint wherever a person types a code: hyphens, spaces and lower case are accepted by the backend, `O` is read as 0 and `I`/`L`
+  as 1. (3) Check the `servers.otpHelp` text and the translations for "6 digits" wording (not found in the TypeScript and HTML sources
+  searched: no `maxlength`, `pattern` or digit validator; the translation resource was not located). The component spec shows the raw
+  code today.
+* **Agent (not touched).** `agent/src/enrol.rs` line 34 still says "the real code has 6 digits"; the bound is 128 bytes, so the new code
+  passes. Optional later: trim and upper-case on the agent side. Not needed: the backend normalises.
+* **Rolling deploy (owner, `stack/DEPLOY.md`, by reference).** A code minted by a new business-api replica is 12 characters; an OLD
+  enrollment replica compares it raw to raw (so only the exact raw 12 characters redeem there; a hyphenated or lower-case entry works
+  only on new replicas) and applies its old limit of 5 and the cooldown to it (stricter, never weaker). The `DEPLOY.md` lines that say
+  6 digits: line 171 (`ENROLMENT_LOCK_COOLDOWN_SECONDS`: "5.6e-5 per code on 6 digits"; true for the old format only; the new format
+  has no cooldown renewal). Not edited (owner file).
+* **Other documents that now read as history.** The security table rows of the VEZHA-64 audit ("enrolment codes are 6 digits",
+  N-A7 "guessing and redemption are OPEN, VEZHA-233") and `PINNED_QUESTIONABLE` entry (c) "the codes are still 6 digits" in
+  `grpc_ingress_tests.rs` describe the state before this ticket; for the new format the guessing part is closed, redemption by a holder of
+  the code is not (VEZHA-179, by design). Left as they are: they are pinned text and the old format still exists for 10 minutes after a
+  deploy.
+* `ENROLMENT_OTP_MAX_ATTEMPTS` (5) is unchanged and still awaits the owner's confirmation; `NEW_FORMAT_MAX_ATTEMPTS` (1000) is the
+  orchestrator-approved number, one constant in `enrolment_code.rs`.
+* No tracker ticket was created.
