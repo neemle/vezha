@@ -25,8 +25,10 @@ use super::socket_harness::{SocketServer, WsOutcome, sse_open, ws_connect};
 use super::*;
 use futures_util::future::join_all;
 
-/// A platform-admin-only route (`require_admin`).
-const ADMIN_ROUTE: &str = "/api/platform-admin/users";
+/// A platform-admin-only route (`require_admin`) that answers 200 without a business database (it
+/// has no database part: the metrics database is absent too), since the list routes answer the
+/// pool's 503 there from VEZHA-33 D3.
+const ADMIN_ROUTE: &str = "/api/platform-admin/servers/disk-usage";
 /// A route any authenticated user may call (`require_user`).
 const USER_ROUTE: &str = "/api/clusters";
 /// An authenticated route that answers from memory without a business database (the in-memory

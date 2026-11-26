@@ -26,16 +26,6 @@ pub(crate) struct PageWindow {
 }
 
 impl PageWindow {
-    /// The offset as a `skip` count for the in-memory fallbacks.
-    pub(crate) fn skip(&self) -> usize {
-        usize::try_from(self.offset).unwrap_or(usize::MAX)
-    }
-
-    /// The page size as a `take` count for the in-memory fallbacks.
-    pub(crate) fn take(&self) -> usize {
-        usize::try_from(self.page_size).unwrap_or(usize::MAX)
-    }
-
     /// The page for a response whose `page` is a `u32` (audit, customers). Those routes read
     /// the query as `u32`, so this never saturates for what they pass in.
     pub(crate) fn page_u32(&self) -> u32 {

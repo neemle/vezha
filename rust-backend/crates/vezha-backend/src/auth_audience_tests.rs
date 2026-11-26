@@ -14,7 +14,7 @@ use crate::{build_oidc_config_from, reject_if_blocked_or_deleted};
 use axum::http::StatusCode;
 use uuid::Uuid;
 
-const ADMIN_ROUTE: &str = "/api/platform-admin/users";
+const ADMIN_ROUTE: &str = "/api/platform-admin/servers/disk-usage";
 /// An authenticated route that answers from memory without a business database (this suite runs
 /// in memory): `/api/clusters` answers the pool's 503 there since VEZHA-33 D2 and
 /// `/api/alert-rules` since VEZHA-33 D1, `/api/auth/me` in both worlds.

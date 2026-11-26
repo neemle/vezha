@@ -530,7 +530,7 @@ fn memory_cases() -> Vec<Case> {
             .bearer_of(Who::User)
             .websocket(0),
         case(
-            "dashboard_as_a_platform_admin_streams_the_snapshot_in_memory",
+            "dashboard_as_a_platform_admin_without_a_database_ends_after_the_upgrade",
             "GET",
             DASHBOARD,
         )

@@ -1,10 +1,11 @@
 GET /api/platform-admin/clusters?ownerId=nope
 > auth: bearer token of a valid platform admin
 
-400 Bad Request
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
 {
-  "code": "0x00080002",
-  "error": "invalid ownerId"
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
 }

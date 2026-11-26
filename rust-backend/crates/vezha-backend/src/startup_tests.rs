@@ -204,7 +204,7 @@ fn the_auxiliary_workers_end_the_start_when_their_database_is_gone() {
 /// What the in-memory mirror is loaded from (a source pin: the readers of the other maps are the
 /// tails of the no-database twins, which no database path reaches).
 #[test]
-fn the_start_up_load_reads_only_the_users_and_the_global_geo_blocks() {
+fn the_start_up_load_reads_only_the_users() {
     let source = include_str!("main.rs");
     let from = source
         .find("async fn hydrate_store_from_business_db(")
@@ -214,10 +214,12 @@ fn the_start_up_load_reads_only_the_users_and_the_global_geo_blocks() {
             .find("\nfn resolve_web_root")
             .expect("the next function");
     let body = &source[from..to];
-    for table in ["app_users", "global_geo_blocks"] {
-        assert!(body.contains(table), "the load no longer reads {table}");
-    }
+    assert!(
+        body.contains("app_users"),
+        "the load no longer reads app_users"
+    );
     for gone in [
+        "global_geo_blocks",
         "FROM clusters",
         "FROM cluster_members",
         "FROM servers",
@@ -734,7 +736,7 @@ async fn a_sync_on_a_database_without_the_legacy_tables_does_nothing_and_succeed
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_load_takes_the_users_and_the_global_geo_blocks_and_nothing_else() {
+async fn the_load_takes_the_users_and_nothing_else() {
     let world = legacy_world().await;
     world
         .admin
@@ -761,10 +763,9 @@ async fn the_load_takes_the_users_and_the_global_geo_blocks_and_nothing_else() {
     .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(store.users.len(), 3, "the three app_users rows");
     assert_eq!(store.users_by_email.len(), 3);
-    assert_eq!(store.global_geo_blocks.len(), 1);
     assert!(
         store.clusters.is_empty() && store.cluster_members.is_empty() && store.servers.is_empty(),
-        "the clusters, the members and the servers are not loaded: no database path reads them"
+        "the clusters, the members and the servers are not loaded: no database path reads them (the global geo blocks left the Store in D3)"
     );
 }
 

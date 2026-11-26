@@ -78,14 +78,14 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp
   plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
 > body: {"licenseId":"00000000-0000-0000-0000-000000000000"}
-  plain user      400 0x00080037 license assignments require database
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/servers/{server_id}/license-log
-  plain user      200
+  plain user      503 0x00090001 database temporarily unavailable
 
 GET /api/clusters/{cluster_id}/servers/{server_id}/metrics-range
   plain user      200

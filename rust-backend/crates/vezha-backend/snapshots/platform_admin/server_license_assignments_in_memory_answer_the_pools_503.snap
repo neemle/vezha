@@ -1,7 +1,11 @@
 GET /api/platform-admin/servers/{server_id}/license-assignments
 > auth: bearer token of a valid platform admin
 
-200 OK
+503 Service Unavailable
 content-type: application/json
+retry-after: 5
 
-[]
+{
+  "code": "0x00090001",
+  "error": "database temporarily unavailable"
+}

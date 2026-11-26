@@ -646,8 +646,6 @@ struct Store {
     clusters: HashMap<Uuid, Cluster>,
     cluster_members: HashMap<Uuid, HashMap<Uuid, String>>,
     servers: HashMap<Uuid, Server>,
-    geo_blocks: HashMap<Uuid, GeoBlock>,
-    global_geo_blocks: HashMap<Uuid, GlobalGeoBlock>,
 }
 
 #[derive(Clone)]
@@ -4753,17 +4751,16 @@ async fn import_missing_legacy_users(client: &tokio_postgres::Transaction<'_>) -
 }
 
 /// Loads what is still mirrored in memory (VEZHA-33 T-START): the users (read by `auth_me` and the
-/// platform-admin gate: slice F1) and the global geo blocks (slice D3). The clusters, the members
-/// and the servers are NOT loaded: since D2 nothing reads them while a business database exists
-/// (their readers are the tails of the no-database twins), so a start no longer reads those tables
-/// into memory. The refresh tokens are not loaded either: nothing ever read them.
+/// platform-admin gate: slice F1). The clusters, the members and the servers are NOT loaded: since
+/// D2 nothing reads them while a business database exists (their readers are the tails of the
+/// no-database twins), so a start no longer reads those tables into memory. The refresh tokens are
+/// not loaded either: nothing ever read them. The global geo blocks left the Store in slice D3.
 async fn hydrate_store_from_business_db(
     client: &tokio_postgres::Transaction<'_>,
     store: &mut Store,
 ) -> Result<()> {
     store.users.clear();
     store.users_by_email.clear();
-    store.global_geo_blocks.clear();
 
     let users = client
         .query(
@@ -4793,19 +4790,6 @@ async fn hydrate_store_from_business_db(
 
         store.users_by_email.insert(user.email.clone(), user.id);
         store.users.insert(user.id, user);
-    }
-
-    let global_blocks = client
-        .query(
-            "SELECT id, level, code, block_type, created_at \
-             FROM global_geo_blocks",
-            &[],
-        )
-        .await
-        .context("failed to load global geo blocks from database")?;
-    for row in global_blocks {
-        let block = global_geo_block_from_row(&row);
-        store.global_geo_blocks.insert(block.id, block);
     }
 
     Ok(())
@@ -10394,38 +10378,31 @@ async fn list_admin_users(
 ) -> Result<Json<Vec<UserLicenseResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let rows = client
-            .query(
-                "SELECT id, email, password, name, is_admin, created_at, license_level, \
-                 license_expires_at, platform_paused, ip_mismatch_policy, \
-                 blocked_at, deleted_at \
-                 FROM app_users \
-                 WHERE deleted_at IS NULL \
-                 ORDER BY created_at ASC",
-                &[],
-            )
-            .await
-            .map_err(|err| db_error("failed to list platform-admin users", err))?;
+    // VEZHA-33 D3: the database is the only source; without one the pool's 503.
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let rows = client
+        .query(
+            "SELECT id, email, password, name, is_admin, created_at, license_level, \
+             license_expires_at, platform_paused, ip_mismatch_policy, \
+             blocked_at, deleted_at \
+             FROM app_users \
+             WHERE deleted_at IS NULL \
+             ORDER BY created_at ASC",
+            &[],
+        )
+        .await
+        .map_err(|err| db_error("failed to list platform-admin users", err))?;
 
-        let users = rows
-            .iter()
-            .map(user_from_row)
-            .map(|user| user_license_to_response(&user))
-            .collect();
-        return Ok(Json(users));
-    }
-
-    let store = state.store.read().await;
-    let mut users: Vec<_> = store
-        .users
-        .values()
-        .filter(|u| u.deleted_at.is_none())
-        .map(user_license_to_response)
+    let users = rows
+        .iter()
+        .map(user_from_row)
+        .map(|user| user_license_to_response(&user))
         .collect();
-    users.sort_by(|left, right| left.email.cmp(&right.email));
     Ok(Json(users))
 }
 
@@ -10438,13 +10415,14 @@ async fn list_admin_clusters(
 
     let owner_id = query.owner_id.as_deref();
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        return list_admin_clusters_db(client, owner_id).await;
-    }
-
-    list_admin_clusters_in_memory(state, owner_id).await
+    // VEZHA-33 D3: the database is the only source; without one the pool's 503.
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    list_admin_clusters_db(client, owner_id).await
 }
 
 async fn list_admin_clusters_db(
@@ -10623,81 +10601,6 @@ async fn load_latest_incidents(
     Ok(map)
 }
 
-async fn list_admin_clusters_in_memory(
-    state: Arc<AppState>,
-    owner_id: Option<&str>,
-) -> Result<Json<Vec<AdminClusterDetailResponse>>, ApiError> {
-    let owner_uuid = match owner_id {
-        Some(id) => Some(
-            Uuid::parse_str(id)
-                .map_err(|_| ApiError::bad_request(0x00080002, "invalid ownerId"))?,
-        ),
-        None => None,
-    };
-
-    let store = state.store.read().await;
-    let mut cluster_refs: Vec<_> = store
-        .clusters
-        .values()
-        .filter(|c| match owner_uuid {
-            Some(uid) => c.owner_id == uid,
-            None => true,
-        })
-        .collect();
-    cluster_refs.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut clusters = Vec::with_capacity(cluster_refs.len());
-    for cluster in cluster_refs {
-        let owner = store.users.get(&cluster.owner_id);
-        let owner_email = owner
-            .map(|u| u.email.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        let customer_name = owner
-            .map(|u| u.name.clone())
-            .unwrap_or_else(|| "Unknown".to_string());
-
-        let mut servers: Vec<_> = store
-            .servers
-            .values()
-            .filter(|s| s.cluster_id == cluster.id)
-            .map(admin_server_summary_to_response)
-            .collect();
-        servers.sort_by(|a, b| a.name.cmp(&b.name));
-
-        let server_count = servers.len() as i64;
-        // The store holds no alert rule and no incident (VEZHA-33 D1: both live in the database
-        // only and nothing wrote the in-memory maps in production), so the in-memory list has
-        // none to count or to show: the answer is what the empty maps gave.
-        let alert_count = 0_i64;
-
-        let charts = deserialize_selected_charts(cluster.selected_charts_json.as_deref())
-            .unwrap_or_default();
-
-        let (inc_title, inc_started, inc_ended): (Option<String>, Option<String>, Option<String>) =
-            (None, None, None);
-
-        clusters.push(AdminClusterDetailResponse {
-            id: cluster.id.to_string(),
-            name: cluster.name.clone(),
-            owner_id: cluster.owner_id.to_string(),
-            owner_email,
-            customer_id: cluster.owner_id.to_string(),
-            customer_name,
-            created_at: to_rfc3339(cluster.created_at),
-            servers,
-            selected_charts: charts,
-            server_count,
-            active_license_count: 0,
-            alert_count,
-            last_incident_title: inc_title,
-            last_incident_started_at: inc_started,
-            last_incident_ended_at: inc_ended,
-        });
-    }
-
-    Ok(Json(clusters))
-}
-
 // ── Admin Servers List ───────────────────────────────────
 
 async fn list_admin_servers(
@@ -10713,15 +10616,18 @@ async fn list_admin_servers(
     let sort =
         admin_server_sort::AdminServerSort::parse(query.sort.as_deref(), query.order.as_deref())?;
 
-    let Json(mut rows) = if let Some(ref pool) = state.business_db {
+    // VEZHA-33 D3: the database is the only source; without one the pool's 503.
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let Json(mut rows) = {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         list_admin_servers_db(client, owner_id, cluster_id, sort).await?
-    } else {
-        list_admin_servers_in_memory(state.clone(), owner_id, cluster_id, sort).await?
     };
 
-    // The live sessions come from the hub of THIS node, whatever the store (VEZHA-93).
+    // The live sessions come from the hub of THIS node (VEZHA-93), after the connection is given back.
     mark_live_sessions(&state.agent_hub, &mut rows).await;
     Ok(Json(rows))
 }
@@ -10940,67 +10846,6 @@ fn build_admin_server_where<'a>(
     (where_clause, params)
 }
 
-async fn list_admin_servers_in_memory(
-    state: Arc<AppState>,
-    owner_id: Option<&str>,
-    cluster_id: Option<&str>,
-    sort: admin_server_sort::AdminServerSort,
-) -> Result<Json<Vec<AdminServerRow>>, ApiError> {
-    let owner_uuid = parse_optional_uuid(owner_id)?;
-    let cluster_uuid = parse_optional_uuid(cluster_id)?;
-
-    let store = state.store.read().await;
-    let mut rows = Vec::new();
-
-    for server in store.servers.values() {
-        if let Some(cid) = cluster_uuid {
-            if server.cluster_id != cid {
-                continue;
-            }
-        }
-        let cluster = store.clusters.get(&server.cluster_id);
-        let cluster = match cluster {
-            Some(c) => c,
-            None => continue,
-        };
-        if let Some(uid) = owner_uuid {
-            if cluster.owner_id != uid {
-                continue;
-            }
-        }
-        let owner = store.users.get(&cluster.owner_id);
-        let owner_email = owner
-            .map(|u| u.email.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-
-        rows.push(AdminServerRow {
-            id: server.id.to_string(),
-            name: server.name.clone(),
-            alias: server.alias.clone(),
-            hostname: server.hostname.clone(),
-            os: server.os.clone(),
-            cluster_id: server.cluster_id.to_string(),
-            cluster_name: cluster.name.clone(),
-            owner_id: cluster.owner_id.to_string(),
-            owner_email,
-            platform_paused: server.platform_paused,
-            ip_stick_mode: server.ip_stick_mode,
-            ingest_mode: server.ingest_mode.clone(),
-            active_license_level: None,
-            active_license_id: None,
-            license_days_remaining: None,
-            active_ssh_session: false,
-            active_vnc_session: false,
-            pinned_ip: server.pinned_ip.clone().filter(|p| !p.is_empty()),
-            ip_mismatch_ignored: false,
-            created_at: to_rfc3339(server.created_at),
-        });
-    }
-
-    rows.sort_by(|a, b| sort.compare(a, b));
-    Ok(Json(rows))
-}
-
 // ── Admin Server Actions ─────────────────────────────────
 
 async fn admin_block_server(
@@ -11181,9 +11026,11 @@ async fn admin_list_server_license_assignments(
     let _ = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Ok(Json(vec![]));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -11218,14 +11065,14 @@ async fn cancel_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::bad_request(
-            0x00080007,
-            "cancel requires database mode",
-        ));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 400 "cancel requires
+    // database mode" of VEZHA-95)
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
-    let _pool_guard = pool.get().await?;
+    let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
     let reason = payload
@@ -11254,12 +11101,25 @@ async fn cancel_license(
         }
     }
 
+    // VEZHA-33 D3 (the S1 licence protocol, QA N9): the cancel and the release of the licence's
+    // assignments are ONE transaction under the licence's advisory lock (`lock_license`), the lock
+    // the attach takes (`lock_server_licenses`): an attach that is running either committed before
+    // this one starts, so its assignment is released below, or starts after the commit and judges
+    // the cancelled licence. A failing second statement leaves the licence NOT cancelled.
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the license cancel", e))?;
+    lock_license(&tx, license_id)
+        .await
+        .map_err(|e| db_error("failed to lock the license for the cancel", e))?;
+
     // One conditional statement (VEZHA-98): the guard `cancelled_at IS NULL` is part of the
     // UPDATE itself, so there is no gap between a read and the write in which a second cancel
     // could pass the same check. A concurrent cancel waits on the row lock, re-evaluates the
     // WHERE against the row the first one committed, matches nothing and answers 409: the time
     // and the reason of the FIRST cancellation are never overwritten.
-    let cancelled = client
+    let cancelled = tx
         .query_opt(
             concat!(
                 "UPDATE licenses \
@@ -11281,27 +11141,35 @@ async fn cancel_license(
     let Some(row) = cancelled else {
         // Nothing was written. Tell an unknown (or deleted) licence from one that is already
         // cancelled; a licence is never un-cancelled, so a row that is still there was cancelled.
-        client
+        let known = tx
             .query_opt(
                 "SELECT 1 FROM licenses WHERE id = $1 AND deleted_at IS NULL",
                 &[&license_id],
             )
             .await
-            .map_err(|e| db_error("failed to look up license", e))?
-            .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
+            .map_err(|e| db_error("failed to look up license", e))?;
+        // nothing was written: the transaction ends at once and the connection goes back
+        tx.rollback()
+            .await
+            .map_err(|e| db_error("failed to end the license cancel", e))?;
+        if known.is_none() {
+            return Err(ApiError::not_found(0x00080008, "license not found"));
+        }
         return Err(ApiError::conflict(0x00080009, "license already cancelled"));
     };
 
-    client
-        .execute(
-            "UPDATE server_license_assignments \
-             SET deactivated_at = CURRENT_DATE \
-             WHERE license_id = $1 \
-               AND deactivated_at IS NULL",
-            &[&license_id],
-        )
+    tx.execute(
+        "UPDATE server_license_assignments \
+         SET deactivated_at = CURRENT_DATE \
+         WHERE license_id = $1 \
+           AND deactivated_at IS NULL",
+        &[&license_id],
+    )
+    .await
+    .map_err(|e| db_error("failed to deactivate assignments", e))?;
+    tx.commit()
         .await
-        .map_err(|e| db_error("failed to deactivate assignments", e))?;
+        .map_err(|e| db_error("failed to commit the license cancel", e))?;
 
     Ok(Json(license_response_from_row(&row)))
 }
@@ -11332,17 +11200,19 @@ async fn list_admin_customers(
     Query(query): Query<CustomerListQuery>,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
-    // Checked before the store is touched, so both stores answer a bad bound alike (VEZHA-193).
+    // Checked before the database is touched (VEZHA-193), so a bad bound is the 400 whatever the
+    // state of the pool.
     let from = parse_customer_list_bound(query.from.as_deref(), CUSTOMER_LIST_FROM_INVALID)?;
     let to = parse_customer_list_bound(query.to.as_deref(), CUSTOMER_LIST_TO_INVALID)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        return list_admin_customers_db(client, &query, from, to).await;
-    }
-
-    list_admin_customers_mem(&state, &query, from, to).await
+    // VEZHA-33 D3: the database is the only source; without one the pool's 503.
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    list_admin_customers_db(client, &query, from, to).await
 }
 
 /// The fixed texts of the 400 for an unreadable `from` / `to` of the customer list: they name the
@@ -11510,109 +11380,6 @@ async fn list_admin_customers_db(
     }))
 }
 
-async fn list_admin_customers_mem(
-    state: &AppState,
-    query: &CustomerListQuery,
-    from: Option<Timestamp>,
-    to: Option<Timestamp>,
-) -> Result<Json<CustomerListResponse>, ApiError> {
-    let window = pagination::page_window_u32(
-        query.page,
-        query.page_size,
-        50,
-        pagination::LIST_MAX_PAGE_SIZE,
-    );
-    let (page, page_size) = (window.page_u32(), window.page_size_u32());
-    let search_lower = query
-        .search
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase());
-
-    let include_deleted = query.include_deleted;
-    let store = state.store.read().await;
-    let mut users: Vec<&User> = store
-        .users
-        .values()
-        .filter(|u| include_deleted || u.deleted_at.is_none())
-        .filter(|u| {
-            if let Some(ref term) = search_lower {
-                u.email.to_lowercase().contains(term) || u.name.to_lowercase().contains(term)
-            } else {
-                true
-            }
-        })
-        .filter(|u| from.map_or(true, |f| u.created_at >= f))
-        .filter(|u| to.map_or(true, |t| u.created_at <= t))
-        .collect();
-
-    let sort_field = query.sort_field.as_deref().unwrap_or("createdAt");
-    let ascending = query
-        .sort_order
-        .as_deref()
-        .map(|o| matches!(o.to_uppercase().as_str(), "ASC" | "ASCEND"))
-        .unwrap_or(false);
-
-    users.sort_by(|a, b| {
-        let cmp = match sort_field {
-            "email" => a.email.cmp(&b.email),
-            "name" => a.name.cmp(&b.name),
-            _ => a.created_at.cmp(&b.created_at),
-        };
-        if ascending { cmp } else { cmp.reverse() }
-    });
-
-    let total = users.len() as u32;
-    let page_users: Vec<&User> = users
-        .into_iter()
-        .skip(window.skip())
-        .take(window.take())
-        .collect();
-
-    let items = page_users
-        .into_iter()
-        .map(|u| {
-            let cluster_count = store
-                .clusters
-                .values()
-                .filter(|c| c.owner_id == u.id)
-                .count() as i64;
-            let owned_cluster_ids: Vec<Uuid> = store
-                .clusters
-                .values()
-                .filter(|c| c.owner_id == u.id)
-                .map(|c| c.id)
-                .collect();
-            let server_count = store
-                .servers
-                .values()
-                .filter(|s| owned_cluster_ids.contains(&s.cluster_id))
-                .count() as i64;
-            CustomerRowResponse {
-                id: u.id.to_string(),
-                email: u.email.clone(),
-                name: u.name.clone(),
-                is_platform_admin: u.is_admin,
-                created_at: to_rfc3339(u.created_at),
-                cluster_count,
-                server_count,
-                license_count: 0,
-                active_ssh_sessions: 0,
-                active_vnc_sessions: 0,
-                blocked_at: u.blocked_at.map(to_rfc3339),
-                deleted_at: u.deleted_at.map(to_rfc3339),
-            }
-        })
-        .collect();
-
-    Ok(Json(CustomerListResponse {
-        total,
-        page,
-        page_size,
-        items,
-    }))
-}
-
 async fn list_customer_licenses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11621,34 +11388,36 @@ async fn list_customer_licenses(
     let _ = require_admin(&headers, &state).await?;
     let customer_id = parse_uuid(&customer_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        if !table_exists(client, "licenses").await? {
-            return Ok(Json(Vec::new()));
-        }
-
-        let rows = client
-            .query(
-                concat!(
-                    "SELECT id, customer_id, level, start_date, duration_months, end_date, \
-                     paused_at, pause_reason, created_by_user_id, created_at, \
-                     cancelled_at, cancel_reason, cancel_comment, deleted_at, ",
-                    license_is_active_today!(),
-                    " FROM licenses \
-                     WHERE customer_id = $1 AND deleted_at IS NULL \
-                     ORDER BY created_at DESC"
-                ),
-                &[&customer_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list customer licenses", err))?;
-
-        let licenses = rows.iter().map(license_response_from_row).collect();
-        return Ok(Json(licenses));
+    // VEZHA-33 D3: the database is the only source; without one the pool's 503 (it was a 200 with
+    // an empty list).
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    if !table_exists(client, "licenses").await? {
+        return Ok(Json(Vec::new()));
     }
 
-    Ok(Json(Vec::new()))
+    let rows = client
+        .query(
+            concat!(
+                "SELECT id, customer_id, level, start_date, duration_months, end_date, \
+                 paused_at, pause_reason, created_by_user_id, created_at, \
+                 cancelled_at, cancel_reason, cancel_comment, deleted_at, ",
+                license_is_active_today!(),
+                " FROM licenses \
+                 WHERE customer_id = $1 AND deleted_at IS NULL \
+                 ORDER BY created_at DESC"
+            ),
+            &[&customer_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list customer licenses", err))?;
+
+    let licenses = rows.iter().map(license_response_from_row).collect();
+    Ok(Json(licenses))
 }
 
 async fn stream_admin_dashboard(
@@ -11732,53 +11501,47 @@ async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppStat
 async fn build_admin_dashboard_snapshot(
     state: &AppState,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        return build_admin_dashboard_snapshot_db(client, state).await;
+    // VEZHA-33 D3: the database is the only source; without one the pool's 503 (the dashboard
+    // socket then ends like it does on a failing snapshot).
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    // VEZHA-33 D3 QA F4 (N2): the metrics count is taken BEFORE the business connection, so no
+    // business connection is held while this tick waits for a metrics one (200 ticks beside the
+    // ordinary requests held the whole business pool of 10 behind the metrics pool of 4).
+    let online_servers = count_online_servers(state).await;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    build_admin_dashboard_snapshot_db(client, state, online_servers).await
+}
+
+/// Servers with a metric sample within 120 s, from the metrics database (0 without one, and when
+/// it cannot be reached or asked).
+async fn count_online_servers(state: &AppState) -> i64 {
+    if let Some(ref met_pool) = state.metrics_db {
+        match met_pool.get().await {
+            Ok(mdb) => mdb
+                .query_one(
+                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
+                     FROM metric_samples \
+                     WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
+                    &[],
+                )
+                .await
+                .map(|r| r.get::<_, i64>("cnt"))
+                .unwrap_or(0),
+            Err(_) => 0,
+        }
+    } else {
+        0
     }
-
-    let store = state.store.read().await;
-    let total_users = usize_to_i64(store.users.len());
-    let total_admins = usize_to_i64(store.users.values().filter(|u| u.is_admin).count());
-    let total_clusters = usize_to_i64(store.clusters.len());
-    let total_servers = usize_to_i64(store.servers.len());
-    let mut servers_by_license: HashMap<String, i64> = HashMap::new();
-
-    for server in store.servers.values() {
-        let Some(cluster) = store.clusters.get(&server.cluster_id) else {
-            continue;
-        };
-
-        let license_level = store
-            .users
-            .get(&cluster.owner_id)
-            .map(|user| user.license_level.clone())
-            .unwrap_or_else(|| "Free".to_string());
-        let entry = servers_by_license.entry(license_level).or_insert(0);
-        *entry += 1;
-    }
-
-    // the same registry the database snapshot counts (VEZHA-149): the in-memory store keeps no
-    // audit rows, but the tunnels are the hub's in every mode
-    let live = state.agent_hub.live_session_counts().await;
-
-    Ok(AdminDashboardSnapshotResponse {
-        total_users,
-        total_admins,
-        total_customers: total_users - total_admins,
-        total_clusters,
-        total_servers,
-        online_servers: 0,
-        servers_by_license,
-        active_terminal_sessions: live.terminals,
-        active_vnc_sessions: live.vnc,
-    })
 }
 
 async fn build_admin_dashboard_snapshot_db(
     client: &tokio_postgres::Client,
     state: &AppState,
+    online_servers: i64,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
     let total_users = query_count(client, "SELECT COUNT(*)::BIGINT FROM app_users").await?;
     let total_admins = query_count(
@@ -11811,25 +11574,6 @@ async fn build_admin_dashboard_snapshot_db(
         );
     }
 
-    // Count online servers from metrics DB (recent activity within 120s)
-    let online_servers = if let Some(ref met_pool) = state.metrics_db {
-        match met_pool.get().await {
-            Ok(mdb) => mdb
-                .query_one(
-                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
-                     FROM metric_samples \
-                     WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
-                    &[],
-                )
-                .await
-                .map(|r| r.get::<_, i64>("cnt"))
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
-    } else {
-        0
-    };
-
     // The live terminal / VNC sessions are counted from the hub's tunnel registry, one entry per
     // session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
     // concurrent sessions of one user and server apart, VNC writes no audit row, and a session
@@ -11849,10 +11593,6 @@ async fn build_admin_dashboard_snapshot_db(
     })
 }
 
-fn usize_to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
 async fn query_count(client: &tokio_postgres::Client, sql: &str) -> Result<i64, ApiError> {
     let row = client
         .query_one(sql, &[])
@@ -11861,6 +11601,10 @@ async fn query_count(client: &tokio_postgres::Client, sql: &str) -> Result<i64, 
     Ok(row.get::<_, i64>(0))
 }
 
+// The geo block routes (VEZHA-33 D3): the database is the only source. Without a business database
+// every one of them answers the pool's 503 `0x00090001` (they acted on an in-memory map of their own
+// before); nothing is mirrored any more (the maps are gone): the next request reads what the
+// database holds, whichever replica wrote it.
 async fn get_geo_blocks_by_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11869,37 +11613,28 @@ async fn get_geo_blocks_by_user(
     let _ = require_admin(&headers, &state).await?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let rows = client
-            .query(
-                "SELECT id, customer_id, level, code, created_at \
-                 FROM geo_blocks \
-                 WHERE customer_id = $1 \
-                 ORDER BY created_at ASC",
-                &[&user_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list geo blocks", err))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let rows = client
+        .query(
+            "SELECT id, customer_id, level, code, created_at \
+             FROM geo_blocks \
+             WHERE customer_id = $1 \
+             ORDER BY created_at ASC",
+            &[&user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list geo blocks", err))?;
 
-        let geo_blocks = rows
-            .iter()
-            .map(geo_block_from_row)
-            .map(|block| geo_block_to_response(&block))
-            .collect();
-        return Ok(Json(geo_blocks));
-    }
-
-    let store = state.store.read().await;
-
-    let mut geo_blocks = Vec::new();
-    for block in store.geo_blocks.values() {
-        if block.customer_id == user_id {
-            geo_blocks.push(geo_block_to_response(block));
-        }
-    }
-
+    let geo_blocks = rows
+        .iter()
+        .map(geo_block_from_row)
+        .map(|block| geo_block_to_response(&block))
+        .collect();
     Ok(Json(geo_blocks))
 }
 
@@ -11916,85 +11651,23 @@ async fn create_geo_block_by_user(
     }
     validate_geo_code(&payload.level, &payload.code)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let user_exists = owner_standing::read_user(client, &user_id)
-            .await
-            .map_err(|err| db_error("failed to check geo block user", err))?;
-        if !user_exists.exists() {
-            return Err(ApiError::bad_request(
-                0x0008000D,
-                "user for geo block was not found",
-            ));
-        }
-
-        ensure_legacy_user_row(client, user_id).await?;
-        let block = GeoBlock {
-            id: Uuid::new_v4(),
-            customer_id: user_id,
-            level: payload.level,
-            code: payload.code,
-            created_at: datetime::now(),
-        };
-
-        // VEZHA-92 (the VEZHA-135 shape): the SELECT answers the sequential duplicate, also in a
-        // database whose unique index could not be created (LIMIT 1: such a database may hold the
-        // pair several times); the insert is the check for the concurrent one: a request that
-        // lost the race inserts nothing (no conflict target: it works with or without the
-        // index) and is refused with the same 409. The user vanishing between the check above
-        // and the insert (foreign key, 23503) is the same 400 as the check.
-        let existing = client
-            .query_opt(
-                "SELECT id FROM geo_blocks \
-                 WHERE customer_id = $1 AND level = $2 AND code = $3 LIMIT 1",
-                &[&block.customer_id, &block.level, &block.code],
-            )
-            .await
-            .map_err(|err| db_error("failed to check duplicate geo block", err))?;
-        if existing.is_some() {
-            return Err(geo_block_exists());
-        }
-        let inserted = client
-            .execute(
-                "INSERT INTO geo_blocks (id, customer_id, level, code, created_at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT DO NOTHING",
-                &[
-                    &block.id,
-                    &block.customer_id,
-                    &block.level,
-                    &block.code,
-                    &block.created_at,
-                ],
-            )
-            .await
-            .map_err(|err| {
-                if is_foreign_key_violation(&err) {
-                    return ApiError::bad_request(0x0008000D, "user for geo block was not found");
-                }
-                db_error("failed to create geo block", err)
-            })?;
-        if inserted == 0 {
-            return Err(geo_block_exists());
-        }
-
-        let mut store = state.store.write().await;
-        store.geo_blocks.insert(block.id, block.clone());
-        drop(store);
-
-        let response = geo_block_to_response(&block);
-        return Ok((StatusCode::CREATED, Json(response)));
-    }
-
-    let mut store = state.store.write().await;
-    if !store.users.contains_key(&user_id) {
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let user_exists = owner_standing::read_user(client, &user_id)
+        .await
+        .map_err(|err| db_error("failed to check geo block user", err))?;
+    if !user_exists.exists() {
         return Err(ApiError::bad_request(
-            0x0008000E,
+            0x0008000D,
             "user for geo block was not found",
         ));
     }
 
+    ensure_legacy_user_row(client, user_id).await?;
     let block = GeoBlock {
         id: Uuid::new_v4(),
         customer_id: user_id,
@@ -12003,9 +11676,48 @@ async fn create_geo_block_by_user(
         created_at: datetime::now(),
     };
 
-    let response = geo_block_to_response(&block);
-    store.geo_blocks.insert(block.id, block);
+    // VEZHA-92 (the VEZHA-135 shape): the SELECT answers the sequential duplicate, also in a
+    // database whose unique index could not be created (LIMIT 1: such a database may hold the
+    // pair several times); the insert is the check for the concurrent one: a request that
+    // lost the race inserts nothing (no conflict target: it works with or without the
+    // index) and is refused with the same 409. The user vanishing between the check above
+    // and the insert (foreign key, 23503) is the same 400 as the check.
+    let existing = client
+        .query_opt(
+            "SELECT id FROM geo_blocks \
+             WHERE customer_id = $1 AND level = $2 AND code = $3 LIMIT 1",
+            &[&block.customer_id, &block.level, &block.code],
+        )
+        .await
+        .map_err(|err| db_error("failed to check duplicate geo block", err))?;
+    if existing.is_some() {
+        return Err(geo_block_exists());
+    }
+    let inserted = client
+        .execute(
+            "INSERT INTO geo_blocks (id, customer_id, level, code, created_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT DO NOTHING",
+            &[
+                &block.id,
+                &block.customer_id,
+                &block.level,
+                &block.code,
+                &block.created_at,
+            ],
+        )
+        .await
+        .map_err(|err| {
+            if is_foreign_key_violation(&err) {
+                return ApiError::bad_request(0x0008000D, "user for geo block was not found");
+            }
+            db_error("failed to create geo block", err)
+        })?;
+    if inserted == 0 {
+        return Err(geo_block_exists());
+    }
 
+    let response = geo_block_to_response(&block);
     Ok((StatusCode::CREATED, Json(response)))
 }
 
@@ -12017,27 +11729,19 @@ async fn delete_geo_block(
     let _ = require_admin(&headers, &state).await?;
     let geo_block_id = parse_uuid(&geo_block_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let removed = client
-            .execute("DELETE FROM geo_blocks WHERE id = $1", &[&geo_block_id])
-            .await
-            .map_err(|err| db_error("failed to delete geo block", err))?;
-        if removed == 0 {
-            return Err(ApiError::not_found(0x0008000F, "geo block not found"));
-        }
-
-        let mut store = state.store.write().await;
-        store.geo_blocks.remove(&geo_block_id);
-        return Ok(StatusCode::NO_CONTENT);
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let removed = client
+        .execute("DELETE FROM geo_blocks WHERE id = $1", &[&geo_block_id])
+        .await
+        .map_err(|err| db_error("failed to delete geo block", err))?;
+    if removed == 0 {
+        return Err(ApiError::not_found(0x0008000F, "geo block not found"));
     }
-
-    let mut store = state.store.write().await;
-    if store.geo_blocks.remove(&geo_block_id).is_none() {
-        return Err(ApiError::not_found(0x00080010, "geo block not found"));
-    }
-
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -12047,31 +11751,25 @@ async fn list_global_geo_blocks(
 ) -> Result<Json<Vec<GlobalGeoBlockResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let rows = client
-            .query(
-                "SELECT id, level, code, block_type, created_at \
-                 FROM global_geo_blocks ORDER BY created_at ASC",
-                &[],
-            )
-            .await
-            .map_err(|e| db_error("failed to list global geo blocks", e))?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let rows = client
+        .query(
+            "SELECT id, level, code, block_type, created_at \
+             FROM global_geo_blocks ORDER BY created_at ASC",
+            &[],
+        )
+        .await
+        .map_err(|e| db_error("failed to list global geo blocks", e))?;
 
-        let items: Vec<GlobalGeoBlockResponse> = rows
-            .iter()
-            .map(global_geo_block_from_row)
-            .map(|b| global_geo_block_to_response(&b))
-            .collect();
-        return Ok(Json(items));
-    }
-
-    let store = state.store.read().await;
-    let items: Vec<GlobalGeoBlockResponse> = store
-        .global_geo_blocks
-        .values()
-        .map(global_geo_block_to_response)
+    let items: Vec<GlobalGeoBlockResponse> = rows
+        .iter()
+        .map(global_geo_block_from_row)
+        .map(|b| global_geo_block_to_response(&b))
         .collect();
     Ok(Json(items))
 }
@@ -12099,37 +11797,29 @@ async fn create_global_geo_block(
         created_at: datetime::now(),
     };
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        client
-            .execute(
-                "INSERT INTO global_geo_blocks \
-                 (id, level, code, block_type, created_at) \
-                 VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &block.id,
-                    &block.level,
-                    &block.code,
-                    &block.block_type,
-                    &block.created_at,
-                ],
-            )
-            .await
-            .map_err(|e| geo_block_insert_error("failed to create global geo block", e))?;
-
-        let mut store = state.store.write().await;
-        store.global_geo_blocks.insert(block.id, block.clone());
-        drop(store);
-
-        let resp = global_geo_block_to_response(&block);
-        return Ok((StatusCode::CREATED, Json(resp)));
-    }
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    client
+        .execute(
+            "INSERT INTO global_geo_blocks \
+             (id, level, code, block_type, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+            &[
+                &block.id,
+                &block.level,
+                &block.code,
+                &block.block_type,
+                &block.created_at,
+            ],
+        )
+        .await
+        .map_err(|e| geo_block_insert_error("failed to create global geo block", e))?;
 
     let resp = global_geo_block_to_response(&block);
-    let mut store = state.store.write().await;
-    store.global_geo_blocks.insert(block.id, block);
-
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -12141,46 +11831,45 @@ async fn delete_global_geo_block(
     let _ = require_admin(&headers, &state).await?;
     let id = parse_uuid(&id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let removed = client
-            .execute("DELETE FROM global_geo_blocks WHERE id = $1", &[&id])
-            .await
-            .map_err(|e| db_error("failed to delete global geo block", e))?;
-        if removed == 0 {
-            return Err(ApiError::not_found(
-                0x00080013,
-                "global geo block not found",
-            ));
-        }
-
-        let mut store = state.store.write().await;
-        store.global_geo_blocks.remove(&id);
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let mut store = state.store.write().await;
-    if store.global_geo_blocks.remove(&id).is_none() {
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let removed = client
+        .execute("DELETE FROM global_geo_blocks WHERE id = $1", &[&id])
+        .await
+        .map_err(|e| db_error("failed to delete global geo block", e))?;
+    if removed == 0 {
         return Err(ApiError::not_found(
-            0x00080014,
+            0x00080013,
             "global geo block not found",
         ));
     }
-
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The returned row of a user PUT into the in-memory user entry (the pre-D3 write-through; see the
+/// comment of `update_user_license`). The store lock is held for the insert only.
+async fn refresh_store_user(state: &AppState, user: &User) {
+    let mut store = state.store.write().await;
+    store.users.insert(user.id, user.clone());
 }
 
 /// The four user PUTs (license, pause, ip-policy, role; VEZHA-87) share one shape: ONE UPDATE that
 /// skips a deleted account (`AND deleted_at IS NULL`, so a deleted or unknown id is the route's own
 /// 404 and nothing is written) and RETURNS the whole row with `blocked_at` / `deleted_at`. The
-/// answer and the in-memory user entry are both built from that row, so a blocked account shows
-/// its real `blockedAt` and the cache never gets a default for the two columns. The row lock the
-/// UPDATE takes makes a block or a delete that commits first visible to it. The cache write comes
-/// AFTER the UPDATE's commit and is a blind insert on purpose: re-reading the row under the store
-/// write lock would hold that lock across a database round trip (a stalled connection would then
-/// freeze every request that touches the store), so the two out-of-order cache writes this leaves
-/// open are an OWNER NOTE in `TESTING.md` (VEZHA-87 TL review), not a fix.
+/// answer is built from that row, so a blocked account shows its real `blockedAt`. The row lock the
+/// UPDATE takes makes a block or a delete that commits first visible to it. The first three write
+/// the returned row into the in-memory user entry (`refresh_store_user`) AFTER the UPDATE's commit
+/// and after the pooled connection went back, as they did before VEZHA-33 D3 (QA F5: the peer-admin
+/// guard `target_is_platform_admin` of the F1 slice still reads `is_admin` from that entry, so
+/// dropping the refresh changed which answer a block gave after an out-of-band demotion). The cache
+/// write is a blind insert on purpose: re-reading the row under the store write lock would hold that
+/// lock across a database round trip, so the two out-of-order cache writes this leaves open are an
+/// OWNER NOTE in `TESTING.md` (VEZHA-87 TL review), not a fix. The role change mirrors in
+/// `change_user_role` (F1). F1 deletes the map and this helper with it.
 async fn update_user_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12195,45 +11884,33 @@ async fn update_user_license(
     }
 
     let license_expires_at = parse_optional_datetime(payload.license_expires_at.as_deref())?;
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let row = client
-            .query_opt(
-                "UPDATE app_users \
-                 SET license_level = $2, license_expires_at = $3 \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                 RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy, \
-                           blocked_at, deleted_at",
-                &[&user_id, &payload.license_level, &license_expires_at],
-            )
-            .await
-            .map_err(|err| db_error("failed to update user license", err))?;
-        let Some(row) = row else {
-            return Err(ApiError::not_found(0x00080016, "user not found"));
-        };
-        let user = user_from_row(&row);
-        ensure_legacy_user_row(client, user_id).await?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let row = client
+        .query_opt(
+            "UPDATE app_users \
+             SET license_level = $2, license_expires_at = $3 \
+             WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING id, email, password, name, is_admin, created_at, license_level, \
+                       license_expires_at, platform_paused, ip_mismatch_policy, \
+                       blocked_at, deleted_at",
+            &[&user_id, &payload.license_level, &license_expires_at],
+        )
+        .await
+        .map_err(|err| db_error("failed to update user license", err))?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found(0x00080016, "user not found"));
+    };
+    let user = user_from_row(&row);
+    ensure_legacy_user_row(client, user_id).await?;
+    drop(_pool_guard);
+    refresh_store_user(&state, &user).await;
 
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
-
-        return Ok(Json(admin_user_to_response(&user)));
-    }
-
-    let mut store = state.store.write().await;
-    let user = store
-        .users
-        .get_mut(&user_id)
-        .filter(|user| user.deleted_at.is_none())
-        .ok_or_else(|| ApiError::not_found(0x00080017, "user not found"))?;
-
-    user.license_level = payload.license_level;
-    user.license_expires_at = license_expires_at;
-
-    Ok(Json(admin_user_to_response(user)))
+    Ok(Json(admin_user_to_response(&user)))
 }
 
 async fn update_user_pause(
@@ -12245,43 +11922,33 @@ async fn update_user_pause(
     let _ = require_admin(&headers, &state).await?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let row = client
-            .query_opt(
-                "UPDATE app_users \
-                 SET platform_paused = $2 \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                 RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy, \
-                           blocked_at, deleted_at",
-                &[&user_id, &payload.paused],
-            )
-            .await
-            .map_err(|err| db_error("failed to update user pause state", err))?;
-        let Some(row) = row else {
-            return Err(ApiError::not_found(0x00080018, "user not found"));
-        };
-        let user = user_from_row(&row);
-        ensure_legacy_user_row(client, user_id).await?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let row = client
+        .query_opt(
+            "UPDATE app_users \
+             SET platform_paused = $2 \
+             WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING id, email, password, name, is_admin, created_at, license_level, \
+                       license_expires_at, platform_paused, ip_mismatch_policy, \
+                       blocked_at, deleted_at",
+            &[&user_id, &payload.paused],
+        )
+        .await
+        .map_err(|err| db_error("failed to update user pause state", err))?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found(0x00080018, "user not found"));
+    };
+    let user = user_from_row(&row);
+    ensure_legacy_user_row(client, user_id).await?;
+    drop(_pool_guard);
+    refresh_store_user(&state, &user).await;
 
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
-
-        return Ok(Json(admin_user_to_response(&user)));
-    }
-
-    let mut store = state.store.write().await;
-    let user = store
-        .users
-        .get_mut(&user_id)
-        .filter(|user| user.deleted_at.is_none())
-        .ok_or_else(|| ApiError::not_found(0x00080019, "user not found"))?;
-
-    user.platform_paused = payload.paused;
-    Ok(Json(admin_user_to_response(user)))
+    Ok(Json(admin_user_to_response(&user)))
 }
 
 async fn update_user_ip_policy(
@@ -12300,43 +11967,33 @@ async fn update_user_ip_policy(
         ));
     }
 
-    if let Some(ref pool) = state.business_db {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let row = client
-            .query_opt(
-                "UPDATE app_users \
-                 SET ip_mismatch_policy = $2 \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                 RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy, \
-                           blocked_at, deleted_at",
-                &[&user_id, &payload.ip_mismatch_policy],
-            )
-            .await
-            .map_err(|err| db_error("failed to update user IP policy", err))?;
-        let Some(row) = row else {
-            return Err(ApiError::not_found(0x0008001B, "user not found"));
-        };
-        let user = user_from_row(&row);
-        ensure_legacy_user_row(client, user_id).await?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+    let row = client
+        .query_opt(
+            "UPDATE app_users \
+             SET ip_mismatch_policy = $2 \
+             WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING id, email, password, name, is_admin, created_at, license_level, \
+                       license_expires_at, platform_paused, ip_mismatch_policy, \
+                       blocked_at, deleted_at",
+            &[&user_id, &payload.ip_mismatch_policy],
+        )
+        .await
+        .map_err(|err| db_error("failed to update user IP policy", err))?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found(0x0008001B, "user not found"));
+    };
+    let user = user_from_row(&row);
+    ensure_legacy_user_row(client, user_id).await?;
+    drop(_pool_guard);
+    refresh_store_user(&state, &user).await;
 
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
-
-        return Ok(Json(admin_user_to_response(&user)));
-    }
-
-    let mut store = state.store.write().await;
-    let user = store
-        .users
-        .get_mut(&user_id)
-        .filter(|user| user.deleted_at.is_none())
-        .ok_or_else(|| ApiError::not_found(0x0008001C, "user not found"))?;
-
-    user.ip_mismatch_policy = payload.ip_mismatch_policy;
-    Ok(Json(admin_user_to_response(user)))
+    Ok(Json(admin_user_to_response(&user)))
 }
 
 /// Serialises the role changes of this process (VEZHA-84). The peer-admin check, the identity
@@ -12605,8 +12262,6 @@ enum CustomerAction {
 struct CustomerActionTexts {
     /// 400 when the admin acts on themselves; `None` for unblock (nothing to refuse).
     self_refusal: Option<(u64, &'static str)>,
-    /// 500 when there is no business database.
-    db_required_code: u64,
     /// 404 `customer not found`, at both places that answer it.
     not_found_code: u64,
     /// The fixed 500 text of the read before Keycloak and of the UPDATE after it.
@@ -12619,21 +12274,18 @@ impl CustomerAction {
         match self {
             CustomerAction::Block => CustomerActionTexts {
                 self_refusal: Some((0x00080020, "cannot block yourself")),
-                db_required_code: 0x00080021,
                 not_found_code: codes::ERR_BLOCK_CUSTOMER_NOT_FOUND,
                 read_failed: "failed to read customer for block",
                 write_failed: "failed to block customer",
             },
             CustomerAction::Unblock => CustomerActionTexts {
                 self_refusal: None,
-                db_required_code: 0x00080023,
                 not_found_code: codes::ERR_UNBLOCK_CUSTOMER_NOT_FOUND,
                 read_failed: "failed to read customer for unblock",
                 write_failed: "failed to unblock customer",
             },
             CustomerAction::Delete => CustomerActionTexts {
                 self_refusal: Some((0x00080025, "cannot delete yourself")),
-                db_required_code: 0x00080026,
                 not_found_code: codes::ERR_DELETE_CUSTOMER_NOT_FOUND,
                 read_failed: "failed to read customer for delete",
                 write_failed: "failed to delete customer",
@@ -12715,7 +12367,8 @@ async fn customer_action(
         state
             .business_db
             .as_ref()
-            .ok_or_else(|| ApiError::internal(texts.db_required_code, "DB required"))
+            // VEZHA-33 D3: the pool's 503 (it was the 500 "DB required" of VEZHA-95)
+            .ok_or_else(ApiError::pool_unavailable)
     };
     // Unblock asks for the database before the lock; block and delete after it and after the
     // peer-admin refusal (the order of their answers when there is none).
@@ -13148,10 +12801,8 @@ async fn get_prometheus_user_metrics(
     let minutes = params.minutes.clamp(1, 60);
 
     let body = if let (Some(biz_pool), Some(met_pool)) = (&state.business_db, &state.metrics_db) {
-        let _biz_guard = biz_pool.get().await?;
-        let biz_client: &tokio_postgres::Client = &*_biz_guard;
-        let _met_guard = met_pool.get().await?;
-        let met_client: &tokio_postgres::Client = &*_met_guard;
+        let biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*biz_guard;
         // 1) Collect all server IDs the user can access (business DB)
         let server_rows = biz_client
             .query(
@@ -13167,6 +12818,10 @@ async fn get_prometheus_user_metrics(
             )
             .await
             .map_err(|e| db_error("list servers for prometheus", e))?;
+        // VEZHA-33 D3 QA F4: the business connection goes back before the wait for a metrics one.
+        drop(biz_guard);
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
 
         if server_rows.is_empty() {
             "# No servers found\n".to_string()
@@ -13283,10 +12938,8 @@ async fn get_prometheus_server_metrics(
     let minutes = params.minutes.clamp(1, 60);
 
     let body = if let (Some(biz_pool), Some(met_pool)) = (&state.business_db, &state.metrics_db) {
-        let _biz_guard = biz_pool.get().await?;
-        let biz_client: &tokio_postgres::Client = &*_biz_guard;
-        let _met_guard = met_pool.get().await?;
-        let met_client: &tokio_postgres::Client = &*_met_guard;
+        let biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*biz_guard;
         // Verify user can access this server (skip for static token — already admin)
         if !auth.is_admin || auth.user_id != Uuid::nil() {
             require_server_cluster_admin_db(&biz_client, None, server_uuid, &auth).await?;
@@ -13302,6 +12955,10 @@ async fn get_prometheus_server_metrics(
             )
             .await
             .map_err(|e| db_error("load server info", e))?;
+        // VEZHA-33 D3 QA F4: the business connection goes back before the wait for a metrics one.
+        drop(biz_guard);
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
 
         let server_name: String = srow.get("name");
         let alias: Option<String> = srow.try_get("alias").ok().flatten();
@@ -14663,9 +14320,11 @@ async fn create_license(
     // a client-controlled count: checked before anything else is touched (VEZHA-130)
     license_duration::months(payload.duration_months).map_err(license_duration_error)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x0008002B, "DB required"));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -14731,13 +14390,23 @@ async fn pause_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x0008002D, "DB required"));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let row = client
+    let mut _pool_guard = pool.get().await?;
+    // the licence's advisory lock first (D3, `lock_license`): the pause does not overtake an
+    // attach or a cancel of the same licence that is running
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the license pause", e))?;
+    lock_license(&tx, license_id)
+        .await
+        .map_err(|e| db_error("failed to lock the license for the pause", e))?;
+    let row = tx
         .query_opt(
             concat!(
                 "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
@@ -14759,7 +14428,7 @@ async fn pause_license(
         // A licence that is cancelled and not deleted is a conflict; an unknown or deleted one,
         // and one that is already paused, keep the 404 they always had (cancel answers a deleted
         // licence 404 as well).
-        let cancelled = client
+        let cancelled = tx
             .query_opt(
                 "SELECT 1 FROM licenses \
                  WHERE id = $1 AND deleted_at IS NULL AND cancelled_at IS NOT NULL",
@@ -14767,6 +14436,9 @@ async fn pause_license(
             )
             .await
             .map_err(|e| db_error("failed to look up license", e))?;
+        tx.rollback()
+            .await
+            .map_err(|e| db_error("failed to end the license pause", e))?;
         if cancelled.is_some() {
             return Err(ApiError::conflict(
                 0x00080095,
@@ -14778,6 +14450,9 @@ async fn pause_license(
             "license not found or already paused",
         ));
     };
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the license pause", e))?;
 
     Ok(Json(license_response_from_row(&row)))
 }
@@ -14790,13 +14465,22 @@ async fn unpause_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x0008002F, "DB required"));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let row = client
+    let mut _pool_guard = pool.get().await?;
+    // under the licence's advisory lock, as the pause (D3, `lock_license`)
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the license unpause", e))?;
+    lock_license(&tx, license_id)
+        .await
+        .map_err(|e| db_error("failed to lock the license for the unpause", e))?;
+    let row = tx
         .query_opt(
             concat!(
                 "UPDATE licenses SET paused_at = NULL, pause_reason = NULL \
@@ -14810,8 +14494,19 @@ async fn unpause_license(
             &[&license_id],
         )
         .await
-        .map_err(|e| db_error("failed to unpause license", e))?
-        .ok_or_else(|| ApiError::not_found(0x00080030, "license not found or not paused"))?;
+        .map_err(|e| db_error("failed to unpause license", e))?;
+    let Some(row) = row else {
+        tx.rollback()
+            .await
+            .map_err(|e| db_error("failed to end the license unpause", e))?;
+        return Err(ApiError::not_found(
+            0x00080030,
+            "license not found or not paused",
+        ));
+    };
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the license unpause", e))?;
 
     Ok(Json(license_response_from_row(&row)))
 }
@@ -14824,19 +14519,36 @@ async fn delete_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x00080031, "DB required"));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let deleted = client
+    let mut _pool_guard = pool.get().await?;
+    // The licence's advisory lock first (D3, `lock_license`): the statement takes its snapshot
+    // when it starts and only then waits for the rows, so an attach that is running (it holds the
+    // lock) would otherwise leave its new assignment active under a deleted licence.
+    let tx = _pool_guard
+        .begin()
+        .await
+        .map_err(|e| db_error("failed to begin the license delete", e))?;
+    lock_license(&tx, license_id)
+        .await
+        .map_err(|e| db_error("failed to lock the license for the delete", e))?;
+    let deleted = tx
         .query_opt(DELETE_LICENSE_SQL, &[&license_id])
         .await
         .map_err(|e| db_error("failed to delete license", e))?;
     if deleted.is_none() {
+        tx.rollback()
+            .await
+            .map_err(|e| db_error("failed to end the license delete", e))?;
         return Err(ApiError::not_found(0x00080032, "license not found"));
     }
+    tx.commit()
+        .await
+        .map_err(|e| db_error("failed to commit the license delete", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -14844,8 +14556,8 @@ async fn delete_license(
 /// assignments exactly as `cancel_license` does (`deactivated_at = CURRENT_DATE` on the ones not
 /// yet deactivated), in the SAME statement: an error in either step undoes the other, so no
 /// licence is deleted with its assignments left active and none is deactivated for a licence
-/// that stayed. No `BEGIN`: the pool's one connection is shared by every task (the precedent is
-/// `ISSUE_LICENSE_SQL` / `DELETE_SERVER_SQL`). The row returned exists if and only if the
+/// that stayed. Since VEZHA-33 D3 the handler runs it in a transaction under the licence's
+/// advisory lock (`lock_license`; the statement itself is unchanged). The row returned exists if and only if the
 /// licence was deleted now (an unknown or an already deleted one returns nothing and writes
 /// nothing). The licence's `is_active` is left alone, as before; the server's effective level
 /// does not change (the resolver already ignores a deleted licence).
@@ -14954,6 +14666,17 @@ async fn lock_server_licenses(
     Ok(())
 }
 
+/// The licence's advisory lock alone (VEZHA-33 D3): what the writers of ONE licence's own rows take
+/// (cancel, delete, pause, unpause) so that they serialise with the attach of that licence
+/// (`lock_server_licenses` with a licence) and with each other. Taken INSIDE the caller's
+/// transaction and BEFORE its first statement. LOCK ORDER: these writers take no server lock, so
+/// the order "the server's lock, then the licence's" of the issue and the attach is the only order
+/// there is and no cycle among the advisory locks can form.
+async fn lock_license(tx: &pg_pool::Tx<'_>, license_id: Uuid) -> Result<(), tokio_postgres::Error> {
+    tx.execute(LICENSE_LOCK_SQL, &[&license_id]).await?;
+    Ok(())
+}
+
 async fn issue_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14963,9 +14686,11 @@ async fn issue_license_to_server(
     let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x00080033, "DB required"));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15052,9 +14777,11 @@ async fn list_server_license_assignments(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Ok(Json(vec![]));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15167,12 +14894,12 @@ async fn assign_license_to_server(
     let server_id = parse_uuid(&server_id)?;
     let license_id = parse_uuid(&payload.license_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::bad_request(
-            0x00080037,
-            "license assignments require database",
-        ));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 400 "license
+    // assignments require database")
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15224,9 +14951,11 @@ async fn get_server_license_log(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(ref pool) = state.business_db else {
-        return Ok(Json(vec![]));
-    };
+    // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(ApiError::pool_unavailable)?;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -15352,9 +15081,11 @@ async fn get_metrics_range(
         }));
     };
 
-    let _biz_guard = biz_pool.get().await?;
-    let biz_client: &tokio_postgres::Client = &*_biz_guard;
+    let biz_guard = biz_pool.get().await?;
+    let biz_client: &tokio_postgres::Client = &*biz_guard;
     require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+    // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
+    drop(biz_guard);
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(MetricsRangeResponse {
@@ -15396,9 +15127,11 @@ async fn get_historical_metrics(
         }));
     };
 
-    let _biz_guard = biz_pool.get().await?;
-    let biz_client: &tokio_postgres::Client = &*_biz_guard;
+    let biz_guard = biz_pool.get().await?;
+    let biz_client: &tokio_postgres::Client = &*biz_guard;
     require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+    // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
+    drop(biz_guard);
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(HistoricalMetricsResponse {

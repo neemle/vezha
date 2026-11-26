@@ -266,21 +266,9 @@ fn the_audit_page_size_is_capped_at_200_now() {
 
 #[test]
 fn the_u32_routes_cannot_overflow_even_at_the_largest_page() {
-    // page u32::MAX with the largest page size: ~8.6e11, nowhere near i64::MAX, so the skip of
-    // the in-memory customer list is the exact product (it was a wrapping u32 product)
+    // page u32::MAX with the largest page size: ~8.6e11, nowhere near i64::MAX, so the offset of
+    // the customer list is the exact product (it was a wrapping u32 product in the old fallback)
     let w = page_window_u32(Some(u32::MAX), Some(u32::MAX), 50, LIST_MAX_PAGE_SIZE);
     assert_eq!(w.offset, (i64::from(u32::MAX) - 1) * 200);
-    assert_eq!(w.skip(), usize::try_from(w.offset).unwrap());
-    assert_eq!(w.take(), 200);
     assert_eq!(w.page_u32(), u32::MAX);
-}
-
-#[test]
-fn skip_and_take_follow_the_window() {
-    let w = page_window(Some(3), Some(10), 20, 100);
-    assert_eq!((w.skip(), w.take()), (20, 10));
-    // a saturated offset is a skip past the end of any collection
-    let w = page_window(Some(i64::MAX), Some(2), 20, 100);
-    assert_eq!(w.skip(), usize::try_from(i64::MAX).unwrap_or(usize::MAX));
-    assert_eq!((0..5).skip(w.skip()).take(w.take()).count(), 0);
 }

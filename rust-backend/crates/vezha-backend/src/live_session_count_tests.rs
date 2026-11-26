@@ -412,7 +412,7 @@ fn the_kind_of_a_session_is_the_kind_of_its_stop_command() {
 }
 
 /// Where the dashboard takes its numbers is a few lines in a 21 000-line file and the payload keeps
-/// its shape whatever the source, so the source is pinned: both snapshot builders read the hub, no
+/// its shape whatever the source, so the source is pinned: the snapshot builder reads the hub, no
 /// field is a constant any more, and both NATS relays record their session.
 #[test]
 fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() {
@@ -420,8 +420,8 @@ fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() 
     assert_eq!(
         main.matches("state.agent_hub.live_session_counts().await")
             .count(),
-        2,
-        "the database and the in-memory snapshot read the live sessions from the hub"
+        1,
+        "the database snapshot reads the live sessions from the hub (VEZHA-33 D3: the in-memory snapshot is gone)"
     );
     assert!(main.contains("active_terminal_sessions: live.terminals,"));
     assert!(main.contains("active_vnc_sessions: live.vnc,"));
@@ -429,7 +429,7 @@ fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() 
         .find("async fn build_admin_dashboard_snapshot(")
         .expect("the snapshot builder")..];
     let builder = &builder[..builder
-        .find("fn usize_to_i64")
+        .find("async fn query_count(")
         .expect("the end of the builders")];
     assert!(
         !builder.contains("audit_log") && !builder.contains("TerminalOpen"),
