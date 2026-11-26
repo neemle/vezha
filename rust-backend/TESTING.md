@@ -24619,3 +24619,51 @@ Measured (container `vezha165-live:1`, `scripts/ci/start-postgres.sh -c max_conn
 ### CI fix 45841138390 leftovers
 
 Containers `r8cifix2-work`, `r8cifix2-burn`, `r8cifix2-pg` and the throw-away `r8cifix2-clean` stopped and removed by name; `cargo clean` of `/target/r8cifix2`; the `r8cifix2-*` logs in the `vezha165-target` volume removed by name; scratchpad files `r8cifix2-build.sh` and `r8cifix2-run.sh` (listed in the hand-back).
+
+### Follow-up 1
+
+Branch `run8-d33fu1`, cut from main `881319b8`. Two items, both found by the loaded-runner measurements of `### CI fix 45841138390` above. Built and run in `vezha165-live:1` (Rust 1.100.0), `CARGO_HOME=/cargo-home`, target `/target/r8d33fu1`, own Postgres `r8d33fu1-pg` (`scripts/ci/start-postgres.sh`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `PROTOC_INCLUDE` = the vendored protobuf include. `stack/`, `agent/`, `frontend/`, `proto/`, `ci/baselines` and `ci/arch` are untouched. No tracker ticket was created.
+
+**Item 1 (REAL DEFECT): the read-back after the commit.** `update_alert_rule` read the rule back with a plain `query_one` AFTER `tx.commit()`. A cluster delete that waited for the commit (the update's `FOR KEY SHARE` of the cluster row, or the row lock of the rule) cascades the rule away before that read, and a COMMITTED update answered 500 `0x00FF0002` "failed to load updated alert rule". The row is now read back INSIDE the transaction, on the same connection, before the commit (`load_updated_alert_rule_row(&*tx, ..)`: one helper, so the statement and the error text exist once), and the answer is built from that read. A request that writes nothing (empty body) keeps the read on the pool connection, as before. Status, body, error text and order are unchanged otherwise; the NATS announce still comes after `drop(_pool_guard)` (S1 discipline); the source pin `the_rule_update_and_the_group_create_and_update_give_the_connection_back_before_announcing` names the helper now.
+
+Siblings checked for the same post-commit read-back (every `.begin()` of `main.rs`, 10 sites, and every handler of D1's set):
+
+| handler | verdict |
+|---|---|
+| `create_alert_rule` | no read-back: the answer is built from the in-memory `rule` it inserted. Clean |
+| `create_alert_rule_group` | SAME DEFECT (autocommit `execute`, then a plain `query_one` of the group: a cluster delete in between cascades the new group away, 500 `failed to load created group`). Fixed the same way: the insert, the group read-back and the commit are one transaction; the nested rules (`load_alert_rule_group_rules`, never an error for a missing group) are still read after it, on the pool connection, before the connection goes back |
+| `update_alert_rule_group` | clean: `UPDATE ... RETURNING` is the one statement (the row comes from the write itself); the nested rules read cannot fail on a missing group |
+| `delete_alert_rule_group`, `delete_alert_rule` | no read-back |
+| `create_notification_channel` (`insert_notification_channel`), `delete_notification_channel`, `verify_channel_otp`, `update_channel_display_name` | no read-back after a commit: the answers are built from the in-memory channel, from the row read before the transaction, or from `UPDATE ... RETURNING` |
+| member add / invitation, `delete_server`, licence issue and assignment | not D1; they end with the commit or answer from the `RETURNING` row of the write |
+
+Deterministic tests (`d33_d1_qa_fix.rs`; no race is needed: a DEFERRED constraint trigger deletes the row at the commit, which is what the cascade of a waiting cluster delete does a moment later): `a_rule_that_is_gone_at_its_updates_commit_still_answers_the_update` (200 with the update's body, the row is then really gone) and `a_group_that_is_gone_at_its_creates_commit_still_answers_the_create` (201); plain source pin `the_rule_update_and_the_group_create_read_their_row_back_before_the_commit`. `d33_d1_tl::a_rule_moved_into_a_group_and_a_cluster_delete_both_complete` is unchanged.
+
+**Item 2: the timing test.** `writers_stalled_in_the_nats_announcement_hold_no_pooled_connection` slept a fixed 400 ms and asserted the probe finished within 1500 ms. The order is now forced by the database: every write is one transaction with its audit row (VEZHA-106), so once `writers` more audit rows of the route's action are committed (bounded poll, 60 s) every writer is past its database work and sits in the stalled announcement. Then (a) the pool's `in_use` is polled down to 0 for at most 1500 ms (under the 2 s announcement bound) and asserted 0: parked writers hold no pooled connection; (b) the probe GET is sent and must answer 200 within 4 s (the pool's own acquire timeout is 5 s); (c) `in_use` is 0 again after it. The property is kept and is checked by the gauge, not by a wall-clock race. The 1800 ms "the announcements were stalled" check stays.
+
+**Planted failures (3, each restored from a saved copy, `cmp` clean):** (1) the rule update's read-back moved back after the commit: the source pin and `a_rule_that_is_gone_at_its_updates_commit_still_answers_the_update` go red; (2) the rule update keeps its connection through the announcement (`drop(_pool_guard)` removed): the stall test goes red at the rule-update round (`in_use: 3` while announcing) and the give-back pin goes red; (3) the group create keeps its connection (a parked writer holds one): the stall test goes red at the group-create round (`in_use: 1`) and the pin goes red.
+
+**Pass counts.** `--ignored --test-threads 8`. LOADED = work container `--cpus 2` (the test binary run directly), Postgres `--cpus 1`, a 40-process CPU burner container at `--cpus 20` beside it. NORMAL = the shared host as it was (load average 15 to 35: other developers' builds ran at the same time).
+
+| set | normal | loaded |
+|---|---|---|
+| the 5 tests of this change and of the two loaded failures (`a_rule_moved_into_a_group_and_a_cluster_delete_both_complete`, `writers_stalled_in_the_nats_announcement_hold_no_pooled_connection`, `a_rule_that_is_gone_at_its_updates_commit_still_answers_the_update`, `a_group_that_is_gone_at_its_creates_commit_still_answers_the_create`, `qa_a_create_cancelled_while_it_waits_for_the_user_lock_leaves_nothing`) | 10 of 10 runs, 5 of 5 each | 20 of 20 runs, 5 of 5 each |
+| the whole racing and lock set (`d33_d1`, `vezha33_d2`; 52 tests) | 2 of 3 runs green (98 s, 159 s); run 3 (280 s, while a second `cargo test --workspace` build thrashed the same container) failed one test, below | 1 run (278 s) before it was stopped for time: 51 of 52, one failure, below |
+
+NOT reached: 10 runs of the whole 52-test set normal and 10 loaded. The host was too slow (one run took 100 to 280 s), the 90 minute budget ended first; the targeted 5-test set above carries the 10 + 20 runs.
+
+Two tests of D1 NOT touched by this change failed once each on the starved host, both on a wall-clock bound, both green in the 10 + 20 runs above when run alone: `d33_d1_qa::qa_a_create_cancelled_while_it_waits_for_the_user_lock_leaves_nothing` (normal run 3: "another user's create is not blocked by the lock of a: Elapsed", a 5 s `timeout` around one insert) and `d33_d1_qa::qa_two_thousand_creates_hold_every_user_to_the_cap_and_leak_no_lock` (loaded run 1: a create of the 2000-create storm answered 503 `database temporarily unavailable`, the pool's 5 s acquire timeout, on a 2-CPU container). Same class as the two of the CI-fix section (a bound that assumes a CPU); left as they are, for the orchestrator to decide.
+
+**Measured gates** (the tip of this branch; `FLOOR_SLACK=0`): 
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | **139 in 20 groups**, nothing new (the first tree of this branch measured 140: `explicit_auto_deref` main.rs 85 -> 86 from `let client: &Client = &*_pool_guard` in `create_alert_rule_group`; written `&_pool_guard` now) |
+| plain tier | NOT re-run as a workspace (time). The backend crate alone (`cargo test -p vezha-backend`, no `--ignored`): 2297 passed, 1 failed, 1608 ignored; the one failure is `pg_pool_qa_tests::qa_the_storm_with_condemned_connections_still_ends_with_exactly_the_pools_size` ("plan coverage" assertion, a scheduling-dependent storm, not touched here): it passed 3 of 3 alone straight afterwards. This change adds exactly 1 plain test (the source pin), so the expected workspace count is 2321 + 1 = **2322** and the floor in `ci/baselines/test-floor.txt` was NOT edited: the integrator sets it |
+| DB tier (the WHOLE `--ignored` tier, `--test-threads 8`, 983 s) | **1608 passed**, 0 failed (floor 1606 + the 2 new deferred-trigger tests = **1608**; floor NOT edited) |
+| arch gate (ratchet, run in report mode so nothing is written) | would FAIL on two groups of `main.rs`: `db-handle-outside-adapter` 158 -> 159 (+1: the new `.begin()` of `create_alert_rule_group`) and `file-size` 24714 -> 24739 (+25 lines); `raw-sql-call` and `raw-sql-literal` unchanged (the helper keeps one statement). `ci/arch/baseline.txt` NOT edited: it needs a `baseline:` commit with `--refresh --allow-increase` (orchestrator decision) before CI is green on this branch |
+
+### Follow-up 1 leftovers
+
+Containers `r8d33fu1-work`, `r8d33fu1-work2`, `r8d33fu1-burn`, `r8d33fu1-pg`, `r8d33fu1-pg2` stopped and removed by name; `cargo clean` of `/target/r8d33fu1`, `/target/r8d33fu1-lint`, `/target/r8d33fu1-arch`; scratchpad files `r8d33fu1_*.sh`, `r8d33fu1_section.md`, `r8d33fu1_changed.txt`, `r8d33fu1_main_fmt.rs` (listed in the hand-back).

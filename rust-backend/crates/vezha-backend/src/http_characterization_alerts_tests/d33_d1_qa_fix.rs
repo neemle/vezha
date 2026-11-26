@@ -342,11 +342,46 @@ async fn writers_stalled_in_the_nats_announcement_hold_no_pooled_connection() {
 
     let rule_path = format!("{RULES_PATH}/{rule_id}");
     let group_path = format!("{GROUPS}/{group}");
-    for (name, method, path, expected) in [
-        ("rule update", "PUT", rule_path.as_str(), StatusCode::OK),
-        ("group create", "POST", GROUPS, StatusCode::CREATED),
-        ("group update", "PUT", group_path.as_str(), StatusCode::OK),
+    let probe_db = probe_of(&built, "qa-fix-stall-probe").await;
+    for (name, method, path, expected, action) in [
+        (
+            "rule update",
+            "PUT",
+            rule_path.as_str(),
+            StatusCode::OK,
+            "UpdateAlertRule",
+        ),
+        (
+            "group create",
+            "POST",
+            GROUPS,
+            StatusCode::CREATED,
+            "CreateAlertRuleGroup",
+        ),
+        (
+            "group update",
+            "PUT",
+            group_path.as_str(),
+            StatusCode::OK,
+            "UpdateAlertRuleGroup",
+        ),
     ] {
+        // Every write is ONE transaction that also writes its audit row (VEZHA-106): once `writers`
+        // more audit rows of this action are committed, every writer is past its database work, has
+        // given its connection back and sits in the announcement (2 s bound, the NATS client is
+        // stalled). That, not a fixed sleep, is the moment the probe is sent at.
+        let audit_rows = || async {
+            let rows: i64 = probe_db
+                .query_one(
+                    "SELECT count(*) FROM audit_log WHERE action = $1",
+                    &[&action],
+                )
+                .await
+                .expect("the audit count")
+                .get(0);
+            rows
+        };
+        let audit_before = audit_rows().await;
         let started = std::time::Instant::now();
         let all_writers = futures_util::future::join_all((0..writers).map(|n| {
             let body = match name {
@@ -358,18 +393,29 @@ async fn writers_stalled_in_the_nats_announcement_hold_no_pooled_connection() {
             async move { call_on(app, built, Who::Owner, method, path, Some(&body)).await }
         }));
         let checker = async {
-            // the writes are done with the database by now and sit in the announcement
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            // wait (bounded) until every writer has committed
+            let waiting = std::time::Instant::now();
+            while audit_rows().await < audit_before + writers as i64 {
+                assert!(
+                    waiting.elapsed() < Duration::from_secs(60),
+                    "{name}: the writers never finished their database work"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The writers' guards are dropped right after their commits; give the last ones a moment
+            // (bounded below the 2 s of the announcement: a writer that still holds its connection
+            // after this is holding it through the announcement, the defect of finding 2).
+            let settling = std::time::Instant::now();
+            let mut parked = pool.stats();
+            while parked.in_use != 0 && settling.elapsed() < Duration::from_millis(1500) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                parked = pool.stats();
+            }
             let asked = std::time::Instant::now();
             let probe = call_on(&app, &built, Who::Owner, "GET", RULES_PATH, None).await;
-            (
-                probe.status,
-                asked.elapsed(),
-                pool.stats(),
-                started.elapsed(),
-            )
+            (probe.status, asked.elapsed(), parked, pool.stats())
         };
-        let (answers, (probe_status, took, stats, at)) =
+        let (answers, (probe_status, took, parked, after)) =
             futures_util::future::join(all_writers, checker).await;
         for answer in &answers {
             assert_eq!(answer.status, expected, "{name}: {}", answer.text());
@@ -379,18 +425,20 @@ async fn writers_stalled_in_the_nats_announcement_hold_no_pooled_connection() {
             "{name}: the announcements were not stalled ({:?}): the test proves nothing",
             started.elapsed()
         );
-        assert_eq!(probe_status, StatusCode::OK, "{name}");
-        assert!(
-            took < Duration::from_millis(1000),
-            "{name}: another request waited {took:?} for a connection while the writers were in the announcement ({stats:?})"
+        // the property: parked writers hold no pooled connection
+        assert_eq!(
+            parked.in_use, 0,
+            "{name}: a writer holds a connection while it announces ({parked:?})"
         );
+        assert_eq!(probe_status, StatusCode::OK, "{name}");
+        // generous: well under the pool's own 5 s acquire timeout, far above a probe on a busy runner
         assert!(
-            at < Duration::from_millis(1500),
-            "{name}: the probe ran at {at:?}"
+            took < Duration::from_secs(4),
+            "{name}: another request waited {took:?} for a connection while the writers were in the announcement ({after:?})"
         );
         assert_eq!(
-            stats.in_use, 0,
-            "{name}: a writer holds a connection while it announces"
+            after.in_use, 0,
+            "{name}: a writer holds a connection while it announces ({after:?})"
         );
     }
     server.abort();
@@ -402,7 +450,7 @@ async fn writers_stalled_in_the_nats_announcement_hold_no_pooled_connection() {
 fn the_rule_update_and_the_group_create_and_update_give_the_connection_back_before_announcing() {
     let source = include_str!("../main.rs");
     for (name, last_read) in [
-        ("update_alert_rule", "failed to load updated alert rule"),
+        ("update_alert_rule", "load_updated_alert_rule_row("),
         (
             "create_alert_rule_group",
             "load_alert_rule_group_rules(client, id)",
@@ -428,6 +476,106 @@ fn the_rule_update_and_the_group_create_and_update_give_the_connection_back_befo
         );
         assert_eq!(body.matches("announce_rules_changed(").count(), 1, "{name}");
     }
+}
+
+/// VEZHA-33 wave A follow-up: the rule update and the group create read the row they answer with
+/// back INSIDE their transaction, before the commit (the order of the text; behaviour: the two
+/// deferred-trigger tests below).
+#[test]
+fn the_rule_update_and_the_group_create_read_their_row_back_before_the_commit() {
+    let source = include_str!("../main.rs");
+    for (name, read_back) in [
+        ("update_alert_rule", "load_updated_alert_rule_row(&*tx"),
+        ("create_alert_rule_group", "failed to load created group"),
+    ] {
+        let body = function_body(source, name);
+        let begin = body
+            .find(".begin()")
+            .unwrap_or_else(|| panic!("{name}: no transaction"));
+        let read = body
+            .find(read_back)
+            .unwrap_or_else(|| panic!("{name}: no `{read_back}`"));
+        let commit = body
+            .find("tx.commit()")
+            .unwrap_or_else(|| panic!("{name}: no commit"));
+        assert!(
+            begin < read && read < commit,
+            "{name}: begin {begin}, read-back {read}, commit {commit}"
+        );
+        assert_eq!(body.matches("tx.commit()").count(), 1, "{name}");
+    }
+}
+
+/// A row that is gone the moment its write commits (here: a DEFERRED constraint trigger that deletes it
+/// when the transaction commits, the way a cluster delete that waited for the commit cascades it away
+/// at once) must not turn a committed update into a 500: the answer is built from the row the write
+/// left, read inside the transaction. Before the follow-up the read-back came after the commit and
+/// answered 500 `0x00FF0002` "failed to load updated alert rule".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_rule_that_is_gone_at_its_updates_commit_still_answers_the_update() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let rule_id = made_rule(&built, RULE_BODY_PLAIN).await;
+    run_sql(
+        &built,
+        "CREATE FUNCTION fu_gone_rule() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN DELETE FROM alert_rules WHERE id = NEW.id; RETURN NULL; END $f$; \
+         CREATE CONSTRAINT TRIGGER fu_gone_rule AFTER UPDATE ON alert_rules \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fu_gone_rule()",
+    )
+    .await;
+    let edited = call(
+        &built,
+        Some(Who::Owner),
+        "PUT",
+        &format!("{RULES_PATH}/{rule_id}"),
+        Some(r#"{"cooldownSeconds":77}"#),
+    )
+    .await;
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.text());
+    assert_eq!(edited.json()["id"].as_str(), Some(rule_id.as_str()));
+    assert_eq!(edited.json()["cooldownSeconds"], 77);
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT count(*)::text FROM alert_rules WHERE id = '{rule_id}'")
+        )
+        .await,
+        "0",
+        "the trigger did not delete the rule at the commit: the test proves nothing"
+    );
+}
+
+/// The same for the group create (a cluster delete that waited for the insert cascades the new
+/// group away as soon as the create commits): 201 with the group the insert wrote, not 500
+/// `0x00FF0002` "failed to load created group".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_that_is_gone_at_its_creates_commit_still_answers_the_create() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "CREATE FUNCTION fu_gone_group() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN DELETE FROM alert_rule_groups WHERE id = NEW.id; RETURN NULL; END $f$; \
+         CREATE CONSTRAINT TRIGGER fu_gone_group AFTER INSERT ON alert_rule_groups \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fu_gone_group()",
+    )
+    .await;
+    let made = call(&built, Some(Who::Owner), "POST", GROUPS, Some(GROUP_BODY)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let group = made.json()["id"].as_str().expect("a group id").to_string();
+    assert_eq!(made.json()["rules"], serde_json::json!([]));
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT count(*)::text FROM alert_rule_groups WHERE id = '{group}'")
+        )
+        .await,
+        "0",
+        "the trigger did not delete the group at the commit: the test proves nothing"
+    );
 }
 
 /// The group row is locked in the delete BEFORE the rules are detached, and the rule writes lock it
