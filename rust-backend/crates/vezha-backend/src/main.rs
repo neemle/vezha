@@ -268,9 +268,9 @@ mod telemetry_ingest;
 mod telemetry_redaction_tests;
 mod terminal_audit_mode;
 #[cfg(test)]
-mod terminal_audit_mode_tests;
-#[cfg(test)]
 mod terminal_audit_mode_qa_tests;
+#[cfg(test)]
+mod terminal_audit_mode_tests;
 #[cfg(test)]
 mod terminal_audit_tests;
 #[cfg(test)]

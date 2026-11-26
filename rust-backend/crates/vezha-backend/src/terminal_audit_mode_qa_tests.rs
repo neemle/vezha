@@ -121,10 +121,8 @@ impl Model {
                         self.buf.push(b as char);
                     }
                 }
-                0xC0..=0xFF => {
-                    if self.secret > 0 || mode == NO_ECHO {
-                        self.secret += 1;
-                    }
+                0xC0..=0xFF if self.secret > 0 || mode == NO_ECHO => {
+                    self.secret += 1;
                 }
                 _ => {}
             }
