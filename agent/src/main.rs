@@ -262,7 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Shared by `run` (foreground) and `service` (Windows SCM).
-/// Only returns on error.
+/// Returns on error, or with `Ok` after a stop signal (unix: SIGTERM, SIGINT).
 async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let path = config_path.unwrap_or_else(|| {
         config::AgentConfig::config_dir()
@@ -304,7 +304,17 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
     // scheduler polls the flag every 2 s, so worst-case
     // shutdown lag is 2 s on top of whatever cycle is in
     // flight.
-    tokio::spawn(async {
+    //
+    // VEZHA-61 integration (TL review of slices B and F, finding 2): on unix the same signal also
+    // ENDS the agent. Before, the handler replaced the default action of SIGTERM and nothing ended
+    // `run_agent_loop`, so `systemctl stop`, a reboot and `docker stop` waited for the stop
+    // timeout and ended in SIGKILL. The signal task cancels `stop`, which `run_agent` selects on
+    // below. Windows keeps what it had: the console Ctrl+C / ctrl_close only asks the integrity
+    // scheduler to stop, and the service control manager ends the service through its own path.
+    let stop = tokio_util::sync::CancellationToken::new();
+    #[cfg(unix)]
+    let stop_on_signal = stop.clone();
+    tokio::spawn(async move {
         #[cfg(unix)]
         {
             let mut term = match tokio::signal::unix::signal(
@@ -323,9 +333,33 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
             let _ = tokio::signal::ctrl_c().await;
         }
         integrity::request_shutdown();
+        #[cfg(unix)]
+        {
+            stop_on_signal.cancel();
+            // Bounded grace on a thread of its own: the normal return below ends the process; if
+            // it has not within 5 s (a blocking task that keeps the runtime from dropping), leave
+            // anyway. A stop is not a failure: exit 0, so that `Restart=on-failure` units do not
+            // restart it. (A thread, not a task: the runtime drops its tasks first.)
+            let _ = std::thread::Builder::new()
+                .name("stop-watchdog".to_string())
+                .spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    std::process::exit(0);
+                });
+        }
     });
     metrics::streamweb::spawn_discovery_loop();
-    grpc::stream::run_agent_loop(cfg).await?;
+    tokio::select! {
+        result = grpc::stream::run_agent_loop(cfg) => {
+            result?;
+        }
+        _ = stop.cancelled() => {
+            // The loop's future is dropped: the stream, the terminal sessions (`PtySession::drop`
+            // kills each shell) and the VNC sessions are torn down exactly as when the stream
+            // drops on an error, so the sessions are closed by the existing, tested teardown.
+            tracing::info!("Stop signal received: sessions closed, exiting");
+        }
+    }
     Ok(())
 }
 
