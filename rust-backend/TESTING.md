@@ -23466,3 +23466,139 @@ The structs `AlertRule` / `Incident` stay (row DTOs). Floors on the merged tree 
 ### Leftovers
 
 Containers `r8d33d2q-work`, `r8d33d2q-pg`, `r8d33d2q-pg2` stopped; `/target/r8d33d2q` and `/target/r8d33d2q-trial` removed with `cargo clean`; scratchpad temp files listed in the hand-back.
+
+## VEZHA-33 D2 TL review
+
+Branch `run8-d33d2-tl`, cut from `run8-d33d2fix` 2ad878ce (dev D2 cb51a0c6 + QA b599a28c + QA-fix; base main 5b8a415a; main is now d9b684ff: CI and arch tooling only).
+Docker `vezha165-live:1` (Rust 1.100.0, tree copied with `git archive`), target `/target/r8d33d2t`, Postgres `pg.lite` `max_connections=100` (`r8d33d2t-pg`, needs
+`POSTGRES_HOST_AUTH_METHOD=trust`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, host load 8 to 12. Production logic was NOT changed; no test was added; no ticket was created.
+
+**Verdict: APPROVE WITH NOTES.** The converted handlers keep their database answers, the two transactions are correct, the lock order of the new `delete_server` / reconnect-mint
+pair is consistent with every other writer found, the 503-without-database change cannot be reached by any production `MODE`, and every number of the hand-back reproduces.
+Nothing in the code needs to change before the merge. The notes are an integration action (the arch ratchet fails on this branch as it stands, finding 1) and three residuals.
+
+### Findings (ranked)
+
+1. **MEDIUM, integration (repro: `scripts/ci/arch-gate.sh` of main d9b684ff run on this tree in ratchet mode, exit 1): the A2 arch ratchet is RED on this branch.**
+   Delta by rule against `ci/arch/baseline.txt` (37256 in 119 groups): `raw-sql-literal` main.rs **231 to 232 (+1, a NEW finding: the `LOCK_SERVER_ROW_SQL` statement of the
+   QA-fix; the other SQL constants replaced inline literals one for one)**; `raw-sql-call` 230 unchanged; `db-handle-outside-adapter` main.rs 160 to 157 (-3); `file-size` main.rs
+   25551 to 24975 (-576); every other rule and file unchanged (layer-edge 37, forbidden-crate-use 47, unmapped-file 13, sql-interpolated 47, infra-literal-*, orm 0). Result 36678 in
+   119. The +1 fails the gate; the two improvements fail it too (no slack on the CI step). The integrator has to run `scripts/ci/arch-gate.sh --refresh --allow-increase` (the +1 is
+   an OWNER acceptance by the gate's own rule) or pay it back elsewhere; the same integrator step as the floors (plain 2355 to 2351, db 1551 to 1565) and the clippy baseline (145 in 22 to
+   142 in 21). The dev started before the arch gate existed on main, so this is not a miss of the dev. The separate lock statement cannot be folded into `DELETE_SERVER_SQL`: the point
+   of it is that the delete statement takes its snapshot AFTER the lock (READ COMMITTED).
+2. **LOW, residual assessed (no repro; by reading both sides' SQL): the simultaneous join-code case leaves ONE unread `otps` row.** `JOIN_OTP_UNIFIED_UPSERT_SQL` is
+   `WHERE EXISTS (SELECT 1 FROM clusters ..)` without a lock; `DELETE_CLUSTER_SQL` takes the join row of `otps` first and then the cluster row, so a `FOR KEY SHARE` there would run in
+   the opposite order (cluster, then `otps`) and could deadlock with it: the dev's reason to leave it open is right. A mint whose EXISTS saw the cluster before the delete's snapshot
+   and whose INSERT commits after the delete's sweep leaves a `cluster_join` row for a cluster that is gone. Who reads it: only `hydrate_store_from_business_db` (loads it into
+   `Store.otps`, which has no reader once D1 lands) and the redeem CTE's `spent_unified` (matches by cluster id, never a deleted one). No sweeper, no unique collision (ids are not
+   reused), one dead row per race, never a wrong answer. The mint answers 200 with a code that cannot be redeemed (the legacy row went with the cluster by cascade): the same shape as
+   before D2. Closing it needs the cluster delete to lock the cluster row first (a transaction in `delete_cluster`), which is a design change for F2, not for this slice.
+3. **LOW, test robustness (not a defect): two QA tests are timing-based.** `a_reconnect_mint_overtaken_by_the_server_delete_...` starts the delete 500 ms after the mint and the
+   planted trigger holds the mint's second statement for 1.5 s; on a host so loaded that the mint needs more than 500 ms to reach its second statement, the delete would run before the
+   legacy upsert (the mint would answer 500). `a_redis_that_never_answers_...` needs five GETs within 1.8 s of the first. Both were green 4 of 4 here (the whole tier and three repeats,
+   load 8 to 12), 5 of 5 for the dev. Keep an eye on them on a loaded runner; they are not a reason to change anything now.
+4. **INFO: the 404 `0x00FF0003` of a lost row (pause, update) is consistent and needs no swagger change.** It is the code of the uniform server-not-found of the role gate
+   (`require_server_cluster_admin_db`, main.rs 17343 / 17346), the answer every other server route gives for an unknown server. `swagger.json` lists only the success response for
+   `PUT /api/servers/{id}/pause` (and for the sibling routes) and documents no error code of any server route, so there is nothing to update.
+5. **INFO: the 2 s Redis bound answers like a Redis that errors; the visible change is in four places, none a correctness issue.** `get_telemetry_sample` /
+   `read_telemetry_from_redis` return `None` on timeout and on error alike. Callers: `enrich_web_discovery` (server GET / PUT / pause: the four web flags stay absent, which the UI reads
+   as "no data yet"), `list_services` / `list_containers` (empty list), the SSE tick (`: no data` comment), and `is_agent_service` (false: a service-control call on the agent's own service
+   answers 501, not 403, because `SERVICE_CONTROL_NOT_IMPLEMENTED` answers 501 right after; the agent service is not touched either way). Only a Redis that is alive and needs more than
+   2 s changes anything. The dropped `GET` is cancel-safe on the redis crate's multiplexed `ConnectionManager`.
+6. **INFO: silent degrade until F2.** `build_app_state` still starts a business-api without a business database ("using in-memory persistence" warning) and the 19 converted routes and
+   the remote gate then answer 503 for ever, while `/api/auth/me` still works: a mis-configured deployment looks half alive. `stack/stack.yml` sets `ConnectionStrings__BusinessDb` for
+   all seven database modes, so the production stack cannot hit it; F2 (`business_db` becomes a `PgPool`, fail fast at start) closes it.
+
+### (a) Conformance to the handoff
+
+D2 slice list (clusters, members, servers, OTP, remote gate, admin pause / ip-stick, `upgrade_agent`, the gate helpers): the 19 handlers and the three inline branches lost their Store
+branches; the gate helpers (`get_caller_cluster_role_mem`, `has_cluster_access(&Store)`, `cluster_owner_hidden_in_store`, the tails of `lookup_server_cluster`, `server_role_rank_with`,
+`has_cluster_membership_with`) are deliberately NOT deleted (the handoff leaves them to F2) and I confirmed by reading that each takes its Store tail only in the `else` of
+`business_db`, so a process with a database never reads them. Item 12 (member add, one transaction) and item 8 (server delete, one transaction with a savepoint for the legacy cleanup)
+are done as asked. **Item 7 is a deliberate deviation and I accept it**: the handoff's test plan says "failing trigger on `audit_log` gives mint 500", which contradicts the VEZHA-226 and
+VEZHA-229 pins (a failed audit row or a failed unified upsert must not fail the mint) and the only mandatory write of a mint is one statement; open point (b) of the handoff (the unified
+`cluster_join` / `server_reconnect` rows have no reader) is the same finding. Open point (a) of the handoff (item 9, the group delete) is D1's, not D2's.
+
+### (b) Transactions and locks
+
+* **delete_server** takes, inside one transaction: the legacy `enrollment_otps` rows (only when that table exists), then `servers.id FOR UPDATE`, then `DELETE_SERVER_SQL` (events, incidents, the
+  unified `server_reconnect` row, the server row; the per-table reconnect row, licence assignments and certificates by cascade). **reconnect mint**: two autocommit statements: the
+  per-table upsert (its row; no foreign-key lock for an UPDATE of an unchanged key), then the unified upsert (`servers` row `FOR KEY SHARE`, then its `otps` row). Both orders are
+  server row, then `otps` row, then per-table row. The redeem `CONSUME_RECONNECT_OTP_SQL` takes the cluster row `FOR KEY SHARE`, the unified `otps` row, then the per-table row, and never
+  locks the server row: no cycle (its own doc comment records the VEZHA-167 TL test `a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle`, still green). A mint holds no lock
+  between its two statements, so the transaction of the delete never waits for something a mint holds while it waits for the delete.
+* **Against `delete_cluster`**: unchanged (one statement, `otps` join row, then the cluster row, cascades). `delete_server` never takes the cluster row (it deletes a child), `delete_cluster`
+  refuses a cluster that still has servers, and its cascade reaches a server row only in a window of milliseconds after that check. No new opposite-order cycle: the deletes of D2 do not
+  touch `alert_rules`, rule groups or incident-rule rows, which is where D1's group-to-cluster cycle lives; `add_cluster_member` holds one new row and the member / user key shares
+  only, and its transaction holds no lock across statements that another writer could want (the lookup of the person takes none); the S1 licence advisory locks are not taken by any D2
+  handler, so no advisory cycle exists.
+* **One shape that is NOT new but is a little wider**: a licence attach (`ASSIGN_LICENSE_SQL`: the assignment rows by `UPDATE`, then the foreign-key key share on `servers` at the end of the
+  statement) against `delete_server` (`servers` row, then the assignment rows by cascade) is a cycle in theory. It exists unchanged at 5b8a415a (the old single statement took the server row
+  lock at its `DELETE` and cascaded afterwards); Postgres ends such a cycle after `deadlock_timeout` by aborting one side (a 500, nothing half-done). The QA's
+  `parallel_member_adds_and_licence_attaches_...` and `a_server_delete_racing_writes_...` found none. The lock-first order only moves the server row lock earlier in the delete.
+* `Tx` carries `lock_timeout` 5 s, `statement_timeout` 15 s and `idle_in_transaction_session_timeout` 30 s (S1), so a delete that waits behind a long holder ends in a clean 500, not a hang.
+
+### (c) 503 without a database, the remote gate, callers
+
+* The eight `MODE` values (`business-api`, `enrollment`, `ingress`, `live-view`, `alert-evaluator`, `notifications`, `audit-export`, `db-migrator`): only `business-api` calls
+  `build_app_state` and mounts these routes and the three WebSocket upgrades that call `require_remote_session_allowed` (plus the session watchdog tick). The other seven do not
+  mount them (they build their own routers on their own pools). Every database mode in `stack/stack.yml` has `ConnectionStrings__BusinessDb`. So no production process reaches the 503
+  branch (finding 6 is the one configuration that could).
+* The remote gate fails closed: with no database it answers the pool's 503 before the paused / licence steps (`require_remote_session_allowed`), never an open session. Proved by
+  plant G below (a different branch of the gate) and by the QA test on the three upgrade routes, which I read.
+* **Frontend** (grep, no edits): the api services call these routes (`cluster.service.ts` members, `server.service.ts` pause / upgrade / reconnect-otp, `platform-admin.service.ts` ip-stick-mode and
+  clear-metrics) with no route-specific handling of 503 or of the numeric codes; no component reads `0x0009....` or `0x00FF....` (grep). `refresh-policy.ts` classifies a 503 as transient for the token refresh
+  only. A 503 or a 404 on these routes shows as the generic error of the api service, like every other 5xx / 404.
+* **Agent** (grep of `agent/src`): no HTTP call to any of these routes (no `/api/` path; `reqwest` is used for the binary download of `upgrade.rs` and the RDP helper). The agent talks gRPC to the
+  enrolment / ingress modes, whose code D2 did not touch; it never sees a 503 or `0x00FF0003` from this slice.
+
+### (d) Measured by me (whole tiers, fresh Postgres)
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **2351 passed**, 0 failed, 1565 ignored, 319 s with the build; the gate prints FAIL only on the floor (2355 committed): the integrator lowers `plain` |
+| `backend-tests.sh db` (whole tier, `--test-threads 8`) | **1565 passed**, 0 failed, 805 s; FAIL only because the floor lags (1551 committed) |
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` (`BASELINE_NO_SLACK=0`) | **142 in 21** groups against the baseline 145 in 22 (`explicit_auto_deref` main.rs 89 to 87, `single_match` main.rs 1 to 0); nothing new |
+| arch gate (`ARCH_GATE_MODE=report`, tooling of main d9b684ff on this tree; main's own tree as the control gives exactly the baseline, 37256 in 119, OK) | 36678 in 119: finding 1 |
+| the 16 D2 DB tests (`vezha33_d2`, `vezha33_d2_qa`) | 3 repeats after the tier, 16 of 16 green each (47.9, 45.4, 44.4 s) |
+| snapshots | the diff of the branch touches exactly the 7 memory-tier `.snap` files, each a 503 `0x00090001` for a D2 route (read line by line); no database-tier snapshot changed |
+
+Planted failures (my own; one batch of seven in `main.rs` of the container copy, restored byte for byte, `cmp` identical; the tests of `http_characterization_clusters_tests`,
+`s2_vezha146`, `qa_vezha33_d2`, `enrolment`, `role_refusal`, `cluster_owner_deleted`, `server_role_gate` run): **7 planted, 7 killed, 0 survived.** They differ from the dev's and QA's plants.
+(A first launch of the batch did not apply: one text anchor was wrong; the script asserts the exact count of every anchor and stopped. The second launch applied all seven.)
+
+| # | planted failure | red test |
+|---|---|---|
+| A | `update_server` answers 400 instead of 404 for a lost row (the QA and the dev planted the pause) | `a_pause_or_an_update_that_loses_its_row_to_the_delete_answers_the_uniform_404` |
+| B | the JOIN mint's unified upsert does not reset `attempts` (the dev planted only the reconnect side) | `a_mint_replaces_the_old_code_resets_the_attempts_and_stores_only_the_raw_form` |
+| C | the invitation's unique violation answers 200 instead of 409 | `parallel_adds_of_one_address_make_one_member_or_one_invitation`, `vezha70::a_duplicate_pending_invitation_is_refused_in_any_case`, `database_cases_match_their_snapshots` |
+| E | `pause_server` answers without the web-discovery enrichment | `the_put_and_pause_answers_carry_the_web_discovery_flags_of_the_latest_sample_like_the_get` |
+| F | `update_server` answers without the web-discovery enrichment | the same test (and the Redis test, which then sees no GET) |
+| G | the remote gate does not refuse a paused server | `s2_vezha146::the_gate_decides_paused_first_then_licence_and_an_unknown_server_is_404` |
+| H | the server row lock of `delete_server` weakened to `FOR SHARE` (does not conflict with `FOR KEY SHARE`) | `a_reconnect_mint_overtaken_by_the_server_delete_leaves_no_orphan_unified_row` |
+
+### (e) Hygiene
+
+Nine commits of the branch, all authored and committed by Pavlo Ratushnyi (p.ratushnyi@umber.tech); `git log --format=%B` has no attribution, `Co-Authored-By` or tool line. The diff to 5b8a415a touches nothing in `stack/`,
+`agent/`, `frontend/`, `proto/`, `ci/` or `.claude/`: only `rust-backend/` (`main.rs`, `codes.rs`, tests, the 7 re-recorded memory snapshots, `TESTING.md`). The only files added are the three test files.
+`ERR_CLUSTER_ACCESS_DENIED_IN_STORE` is the only constant removed.
+
+### (f) Inherited residuals and the Store fields after D1 + D2
+
+Checked on the D2 tip and on the D1 tip (`run8-d33d1tlfix`; a reading of both, not a merge build): after both land,
+* **dead (no reader at all; only the hydrate and `store.otps.clear()` touch it): `Store.otps` and `OtpRecord`** (the three hydrate queries of `cluster_join_otps`, `server_reconnect_otps`, `otps`; D1 removed the
+  `send_channel_otp` reader and the writers of the channel codes, D2 those of the mints and of the cluster / server deletes). Its construction sites are the hydrate only.
+* **dead in a process with a database, alive only in `business_db == None` tails**: `alert_rules` and `incidents` (readers left: `list_admin_clusters_in_memory` and `build_admin_dashboard_snapshot`, the D3 halves; the
+  writers are gone with D1); `notification_channels` is already removed by D1.
+* **still read, in the no-database tails only, until F2**: `clusters`, `cluster_members`, `servers` (the gate helpers listed in (a), `list_admin_clusters_in_memory`, `list_admin_servers_in_memory`,
+  `build_admin_dashboard_snapshot`, the `ensure_oidc_user_in_memory` path). They are WRITTEN with a database by the hydrate and by the sign-in mirror of accepted invitations
+  (`cluster_members`, `ensure_oidc_user_for_profile`): written and never read, a stale copy that nothing consults.
+* **live in every mode until F1 / D3**: `users`, `users_by_email`, `refresh_tokens` (auth, `auth_me`, `target_is_platform_admin`), `geo_blocks`, `global_geo_blocks` (D3).
+* Residuals carried (not D2's): the unlocked licence writes (D3), the evaluator's connection holds (T-ALERT), the join-code unread row (finding 2), the unified `otps` rows of mints having no reader at all
+  (handoff open point (b), VEZHA-29).
+
+### Leftovers
+
+Containers `r8d33d2t-work` and `r8d33d2t-pg` stopped and removed; `/target/r8d33d2t`, `/target/r8d33d2t-arch` and `/target/r8d33d2t-clip` removed with `cargo clean`; scratchpad files named `r8d33d2t_*` listed in the hand-back.
