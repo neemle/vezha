@@ -468,6 +468,25 @@ async fn inside_an_earlier_transaction(conn: &PgConn) -> (i32, bool) {
     (pid, !autocommit)
 }
 
+/// Polls `conn.begin()` in a spin loop for at most `bound` on the calling thread (the connection's driver
+/// runs on a worker of the multi-thread runtime) and drops it when it is still pending: a cancellation at a
+/// precise instant, which a tokio timer cannot give (its tick is 1 ms). Returns whether it completed and how
+/// long it ran; a completed call drops its `Tx` (the driver rolls it back).
+fn spin_begin(conn: &mut PgConn, bound: StdDuration) -> (bool, StdDuration) {
+    let start = std::time::Instant::now();
+    let mut call = Box::pin(conn.begin());
+    loop {
+        if let Some(outcome) = call.as_mut().now_or_never() {
+            drop(outcome);
+            return (true, start.elapsed());
+        }
+        if start.elapsed() >= bound {
+            return (false, start.elapsed());
+        }
+        std::hint::spin_loop();
+    }
+}
+
 /// `PgConn::begin()` cancelled while its BEGIN is in flight (a request whose client went away: axum drops
 /// the handler's future). The BEGIN has been sent, no `Tx` exists yet, and the `PgConn` of the same future
 /// is dropped with `dirty == false`: the pool relies on the driver to roll that BEGIN back
@@ -477,7 +496,7 @@ async fn inside_an_earlier_transaction(conn: &PgConn) -> (i32, bool) {
 /// inside an open transaction: with a positive control (a BEGIN sent by hand IS seen by the probe), one
 /// deterministic cancellation (`begin()` polled once and dropped) and 300 cancellations at bounds from 0 to
 /// 1.5 ms (inside the BEGIN, inside the `SET LOCAL` batch, after both).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a_begin_cancelled_in_flight_never_recycles_a_connection_inside_a_transaction() {
     let db = TestDb::create_empty().await.expect("a test database");
@@ -511,15 +530,26 @@ async fn qa_a_begin_cancelled_in_flight_never_recycles_a_connection_inside_a_tra
     );
     polled.discard();
     drop(polled);
-    // and at many points of the exchange
+    // and at many points of the exchange. The bounds scale with the latency of a whole begin() on THIS
+    // host (integration fix: fixed bounds of 0 to 1.5 ms plus a tokio timer, which rounds every bound up
+    // to its 1 ms tick, cancelled only 4 to 12 of 300 calls on a quiet host, so the "the plan cancels"
+    // precondition failed 3 of 3 alone there and passed only on a loaded one)
+    let mut latencies = Vec::new();
+    for _ in 0..9 {
+        let mut conn = pool.get().await.unwrap();
+        let (completed, took) = spin_begin(&mut conn, StdDuration::from_secs(10));
+        assert!(completed, "an uncancelled begin() completes");
+        latencies.push(took);
+    }
+    latencies.sort();
+    let latency = latencies[latencies.len() / 2].max(StdDuration::from_micros(50));
     let mut violations = 0;
     let mut cancelled = 0;
     for round in 0..300_u64 {
         {
             let mut conn = pool.get().await.unwrap();
-            let bound = StdDuration::from_micros((round * 5) % 1500);
-            let outcome = tokio::time::timeout(bound, async { conn.begin().await.map(drop) }).await;
-            if outcome.is_err() {
+            let bound = latency.mul_f64(1.5 * round as f64 / 300.0);
+            if !spin_begin(&mut conn, bound).0 {
                 cancelled += 1;
             }
         }
