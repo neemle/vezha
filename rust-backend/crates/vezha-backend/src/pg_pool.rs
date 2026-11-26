@@ -651,7 +651,7 @@ impl Default for TxOptions {
 }
 
 impl TxOptions {
-    fn set_local_sql(&self) -> String {
+    pub(crate) fn set_local_sql(&self) -> String {
         format!(
             "SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {}",

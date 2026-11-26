@@ -245,10 +245,6 @@ const NOT_DECIDERS: &[(&str, &str)] = &[
         "identity remap at sign-in, not a request's access",
     ),
     (
-        "hydrate_store_from_business_db",
-        "start-up load of the in-memory store",
-    ),
-    (
         "ensure_oidc_user_for_profile",
         "sign-in sync of accepted invitations",
     ),

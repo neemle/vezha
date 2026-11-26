@@ -306,6 +306,9 @@ mod session_idp_age_tests;
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
+mod startup;
+#[cfg(test)]
+mod startup_tests;
 mod storage_health;
 #[cfg(test)]
 mod storage_health_tests;
@@ -638,7 +641,6 @@ const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 struct Store {
     users: HashMap<Uuid, User>,
     users_by_email: HashMap<String, Uuid>,
-    refresh_tokens: HashMap<String, RefreshSession>,
     clusters: HashMap<Uuid, Cluster>,
     cluster_members: HashMap<Uuid, HashMap<Uuid, String>>,
     servers: HashMap<Uuid, Server>,
@@ -762,13 +764,6 @@ struct GlobalGeoBlock {
     code: String,
     block_type: String,
     created_at: Timestamp,
-}
-
-#[derive(Clone)]
-#[allow(dead_code)] // fields populated from DB and kept for audit/logging
-struct RefreshSession {
-    user_id: Uuid,
-    expires_at: Timestamp,
 }
 
 struct ApiError {
@@ -1792,7 +1787,7 @@ async fn run_migrate(args: Vec<String>) -> Result<()> {
     validate_migrate_args(&args)?;
 
     let business_conn = required_business_connection_string()?;
-    apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
+    startup::apply_business_schema_at_start(&business_conn).await?;
 
     if let Some(metrics_conn) = optional_metrics_connection_string() {
         apply_migration(&metrics_conn, METRICS_SCHEMA_SQL, "metrics").await?;
@@ -1806,7 +1801,7 @@ async fn run_migrate(args: Vec<String>) -> Result<()> {
 
 async fn run_seed() -> Result<()> {
     let business_conn = required_business_connection_string()?;
-    apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
+    startup::apply_business_schema_at_start(&business_conn).await?;
     info!("seed command completed (admin seeding removed — use Keycloak realm roles)");
     Ok(())
 }
@@ -1967,8 +1962,10 @@ async fn build_grpc_runtime_state(
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
 ) -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
     let business_conn = required_business_connection_string()?;
-    apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
-    let pool = PgPool::new(&business_conn, "business").await?;
+    startup::apply_business_schema_at_start(&business_conn).await?;
+    let pool = PgPool::new(&business_conn, "business")
+        .await
+        .map_err(|e| startup::unreachable_at_start("business", e))?;
     let agent_hub = grpc_modes::AgentHub::new();
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
@@ -3542,7 +3539,7 @@ async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
     let mode_name = aux_state.mode;
 
     // Spawn mode-specific background workers
-    spawn_aux_workers(mode).await;
+    spawn_aux_workers(mode).await?;
 
     let app = build_aux_router(aux_state.clone());
 
@@ -3571,42 +3568,28 @@ fn build_aux_router(aux_state: Arc<AuxModeState>) -> Router {
         .with_state(aux_state)
 }
 
-async fn spawn_aux_workers(mode: ServiceMode) {
+/// Starts the background workers of a mode. VEZHA-33 T-START: a worker that needs a database the
+/// process cannot reach ENDS THE START with an error (the process exits and its supervisor restarts
+/// it), as the schema step before it does; it used to log the error and leave an auxiliary process
+/// that answered `ready` and did nothing.
+async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
     match mode {
         ServiceMode::AlertEvaluator => {
-            let business_conn = match required_business_connection_string() {
-                Ok(c) => c,
-                Err(e) => {
-                    error!(%e, "AlertEvaluator: missing business DB");
-                    return;
-                }
-            };
-            let metrics_conn = match required_metrics_connection_string() {
-                Ok(c) => c,
-                Err(e) => {
-                    error!(%e, "AlertEvaluator: missing metrics DB");
-                    return;
-                }
-            };
-            let business_db = match PgPool::new(&business_conn, "alert-business").await {
-                Ok(p) => p,
-                Err(e) => {
-                    error!(%e, "AlertEvaluator: failed to connect business DB");
-                    return;
-                }
-            };
-            let metrics_db = match PgPool::new(&metrics_conn, "alert-metrics").await {
-                Ok(p) => p,
-                Err(e) => {
-                    error!(%e, "AlertEvaluator: failed to connect metrics DB");
-                    return;
-                }
-            };
+            let business_conn = required_business_connection_string()
+                .context("AlertEvaluator: missing business DB")?;
+            let metrics_conn = required_metrics_connection_string()
+                .context("AlertEvaluator: missing metrics DB")?;
+            let business_db = PgPool::new(&business_conn, "alert-business")
+                .await
+                .map_err(|e| startup::unreachable_at_start("business", e))?;
+            let metrics_db = PgPool::new(&metrics_conn, "alert-metrics")
+                .await
+                .map_err(|e| startup::unreachable_at_start("metrics", e))?;
             let nats = match connect_nats().await {
                 Some(c) => c,
                 None => {
                     error!("AlertEvaluator: failed to connect NATS");
-                    return;
+                    return Ok(());
                 }
             };
             // no Redis here since VEZHA-21: the sliding windows are in this process (alert_window)
@@ -3614,25 +3597,16 @@ async fn spawn_aux_workers(mode: ServiceMode) {
             info!("AlertEvaluator worker spawned");
         }
         ServiceMode::Notifications => {
-            let business_conn = match required_business_connection_string() {
-                Ok(c) => c,
-                Err(e) => {
-                    error!(%e, "Notifications: missing business DB");
-                    return;
-                }
-            };
-            let business_db = match PgPool::new(&business_conn, "notify-business").await {
-                Ok(p) => p,
-                Err(e) => {
-                    error!(%e, "Notifications: failed to connect business DB");
-                    return;
-                }
-            };
+            let business_conn = required_business_connection_string()
+                .context("Notifications: missing business DB")?;
+            let business_db = PgPool::new(&business_conn, "notify-business")
+                .await
+                .map_err(|e| startup::unreachable_at_start("business", e))?;
             let nats = match connect_nats().await {
                 Some(c) => c,
                 None => {
                     error!("Notifications: failed to connect NATS");
-                    return;
+                    return Ok(());
                 }
             };
             let smtp_config = match (
@@ -3666,6 +3640,7 @@ async fn spawn_aux_workers(mode: ServiceMode) {
         }
         _ => {}
     }
+    Ok(())
 }
 
 async fn aux_mode_readyz() -> &'static str {
@@ -3694,7 +3669,7 @@ async fn build_aux_mode_state(mode: ServiceMode) -> Result<AuxModeState> {
 
     if profile.requires_business_db {
         let business_conn = required_business_connection_string()?;
-        apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
+        startup::apply_business_schema_at_start(&business_conn).await?;
         startup_checks.push(AuxModeCheck {
             name: "business-db".to_string(),
             status: "ready".to_string(),
@@ -4469,23 +4444,21 @@ async fn build_app_state_from(
 
     let mut store = Store::default();
     let business_db = if let Some(ref connection) = business_db_url {
-        let pool = PgPool::new(connection, "business").await?;
+        // VEZHA-33 T-START: the pool, then the phases of `startup` (schema, legacy-user sync, the
+        // load of the in-memory mirror) in transactions behind one advisory lock and bounded; a
+        // database that is not there ends the start with a clear error
+        let pool = PgPool::new(connection, "business")
+            .await
+            .map_err(|e| startup::unreachable_at_start("business", e))?;
         {
-            // the connection is exclusive to this caller, which the transaction of the legacy-user
-            // sync needs (`&mut`)
+            // the connection is exclusive to this caller, which a transaction needs (`&mut`)
             let mut conn = pool
                 .get()
                 .await
                 .map_err(|_| anyhow!("could not take a connection from the new business pool"))?;
-            let client: &mut tokio_postgres::Client = &mut conn;
-            client
-                .batch_execute(BUSINESS_SCHEMA_SQL)
-                .await
-                .context("failed to ensure business database schema for business-api mode")?;
-            report_missing_trial_index(client).await;
-
-            sync_legacy_users_into_app_users(client).await?;
-            hydrate_store_from_business_db(client, &mut store).await?;
+            let limits = startup::StartupLimits::production();
+            startup::prepare_business_database(&mut conn, "business", &limits).await?;
+            startup::load_mirror(&mut conn, &mut store, "business", &limits).await?;
         }
         Some(pool)
     } else {
@@ -4633,7 +4606,10 @@ fn sha256_and_size_of_file(path: &std::path::Path) -> std::io::Result<(String, u
     Ok((format!("{:x}", hasher.finalize()), size))
 }
 
-async fn sync_legacy_users_into_app_users(client: &mut tokio_postgres::Client) -> Result<()> {
+/// The sync of the legacy `users` / `customers` into `app_users`. Runs on the transaction of
+/// `startup::sync_legacy_users` (behind the start-up lock): every statement of it is part of that
+/// one transaction, so a failure leaves nothing of it.
+async fn sync_legacy_users_into_app_users(client: &tokio_postgres::Transaction<'_>) -> Result<()> {
     let has_users = startup_table_exists(client, "users").await?;
     let has_customers = startup_table_exists(client, "customers").await?;
     if !has_users || !has_customers {
@@ -4652,7 +4628,10 @@ async fn sync_legacy_users_into_app_users(client: &mut tokio_postgres::Client) -
     Ok(())
 }
 
-async fn startup_table_exists(client: &tokio_postgres::Client, table_name: &str) -> Result<bool> {
+async fn startup_table_exists(
+    client: &tokio_postgres::Transaction<'_>,
+    table_name: &str,
+) -> Result<bool> {
     let qualified = format!("public.{table_name}");
     let row = client
         .query_one("SELECT to_regclass($1) IS NOT NULL", &[&qualified])
@@ -4661,7 +4640,7 @@ async fn startup_table_exists(client: &tokio_postgres::Client, table_name: &str)
     Ok(row.get::<_, bool>(0))
 }
 
-async fn reconcile_colliding_legacy_users(client: &tokio_postgres::Client) -> Result<u64> {
+async fn reconcile_colliding_legacy_users(client: &tokio_postgres::Transaction<'_>) -> Result<u64> {
     let rows = client
         .query(
             "SELECT au.id AS app_user_id, u.id AS legacy_user_id \
@@ -4686,7 +4665,7 @@ async fn reconcile_colliding_legacy_users(client: &tokio_postgres::Client) -> Re
 }
 
 async fn remap_app_user_id(
-    client: &tokio_postgres::Client,
+    client: &tokio_postgres::Transaction<'_>,
     app_user_id: Uuid,
     legacy_user_id: Uuid,
 ) -> Result<()> {
@@ -4753,7 +4732,7 @@ async fn remap_app_user_id(
     Ok(())
 }
 
-async fn import_missing_legacy_users(client: &tokio_postgres::Client) -> Result<u64> {
+async fn import_missing_legacy_users(client: &tokio_postgres::Transaction<'_>) -> Result<u64> {
     client
         .execute(
             "INSERT INTO app_users \
@@ -4771,16 +4750,18 @@ async fn import_missing_legacy_users(client: &tokio_postgres::Client) -> Result<
         .context("failed to import missing legacy users into app_users")
 }
 
+/// Loads what is still mirrored in memory (VEZHA-33 T-START): the users (read by `auth_me` and the
+/// platform-admin gate: slice F1) and the global geo blocks (slice D3). The clusters, the members
+/// and the servers are NOT loaded: since D2 nothing reads them while a business database exists
+/// (their readers are the tails of the no-database twins), so a start no longer reads those tables
+/// into memory. The refresh tokens are not loaded either: nothing ever read them.
 async fn hydrate_store_from_business_db(
-    client: &tokio_postgres::Client,
+    client: &tokio_postgres::Transaction<'_>,
     store: &mut Store,
 ) -> Result<()> {
     store.users.clear();
     store.users_by_email.clear();
-    store.refresh_tokens.clear();
-    store.clusters.clear();
-    store.cluster_members.clear();
-    store.servers.clear();
+    store.global_geo_blocks.clear();
 
     let users = client
         .query(
@@ -4810,59 +4791,6 @@ async fn hydrate_store_from_business_db(
 
         store.users_by_email.insert(user.email.clone(), user.id);
         store.users.insert(user.id, user);
-    }
-
-    let refresh_tokens = client
-        .query("SELECT token, user_id, expires_at FROM refresh_tokens", &[])
-        .await
-        .context("failed to load refresh tokens from database")?;
-    for row in refresh_tokens {
-        let token: String = row.get("token");
-        let session = RefreshSession {
-            user_id: row.get("user_id"),
-            expires_at: row.get("expires_at"),
-        };
-        store.refresh_tokens.insert(token, session);
-    }
-
-    let clusters = client
-        .query(
-            "SELECT id, owner_id, name, offline_threshold_seconds, \
-                    metric_window_config_json, selected_charts_json, \
-                    enabled_collectors_json, created_at \
-             FROM clusters",
-            &[],
-        )
-        .await
-        .context("failed to load clusters from database")?;
-    for row in clusters {
-        let cluster = cluster_from_row(&row);
-        store.clusters.insert(cluster.id, cluster);
-    }
-
-    let cluster_members = client
-        .query("SELECT cluster_id, user_id, role FROM cluster_members", &[])
-        .await
-        .context("failed to load cluster members from database")?;
-    for row in cluster_members {
-        let cluster_id: Uuid = row.get("cluster_id");
-        let user_id: Uuid = row.get("user_id");
-        let role: String = row.get("role");
-
-        store
-            .cluster_members
-            .entry(cluster_id)
-            .or_default()
-            .insert(user_id, role);
-    }
-
-    let servers = client
-        .query("SELECT * FROM servers", &[])
-        .await
-        .context("failed to load servers from database")?;
-    for row in servers {
-        let server = server_from_row(&row);
-        store.servers.insert(server.id, server);
     }
 
     let global_blocks = client
@@ -16541,33 +16469,26 @@ async fn ensure_legacy_user_row(
     })?;
     let legacy_password_hash = ensure_legacy_password_hash(&user.password);
 
+    // VEZHA-33 T-START (handoff 1.2 item 2): the customer and the user are ONE statement (a
+    // data-modifying CTE), so a failure of the second leaves no customer row without its user and
+    // two callers cannot interleave the halves; the customer CTE is read by the user's insert so the
+    // order is the foreign key's. The two statements this replaces were separate autocommits.
     client
         .execute(
-            "INSERT INTO customers \
-             (id, name, license_level, license_expires_at, platform_paused, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (id) DO UPDATE SET \
-             name = EXCLUDED.name, \
-             license_level = EXCLUDED.license_level, \
-             license_expires_at = EXCLUDED.license_expires_at, \
-             platform_paused = EXCLUDED.platform_paused",
-            &[
-                &user.id,
-                &user.name,
-                &user.license_level,
-                &user.license_expires_at,
-                &user.platform_paused,
-                &user.created_at,
-            ],
-        )
-        .await
-        .map_err(|err| db_error("failed to upsert legacy customer row", err))?;
-
-    client
-        .execute(
-            "INSERT INTO users \
+            "WITH customer AS ( \
+                 INSERT INTO customers \
+                 (id, name, license_level, license_expires_at, platform_paused, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (id) DO UPDATE SET \
+                 name = EXCLUDED.name, \
+                 license_level = EXCLUDED.license_level, \
+                 license_expires_at = EXCLUDED.license_expires_at, \
+                 platform_paused = EXCLUDED.platform_paused \
+                 RETURNING id \
+             ) \
+             INSERT INTO users \
              (id, email, password_hash, name, is_platform_admin, created_at, updated_at, customer_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7) \
+             SELECT $1, $7::text, $8::text, $2, $9::boolean, $6, NOW(), customer.id FROM customer \
              ON CONFLICT (id) DO UPDATE SET \
              email = EXCLUDED.email, \
              password_hash = EXCLUDED.password_hash, \
@@ -16577,16 +16498,18 @@ async fn ensure_legacy_user_row(
              customer_id = EXCLUDED.customer_id",
             &[
                 &user.id,
+                &user.name,
+                &user.license_level,
+                &user.license_expires_at,
+                &user.platform_paused,
+                &user.created_at,
                 &user.email,
                 &legacy_password_hash,
-                &user.name,
                 &user.is_admin,
-                &user.created_at,
-                &user.id,
             ],
         )
         .await
-        .map_err(|err| db_error("failed to upsert legacy user row", err))?;
+        .map_err(|err| db_error("failed to upsert legacy customer and user rows", err))?;
 
     Ok(())
 }
