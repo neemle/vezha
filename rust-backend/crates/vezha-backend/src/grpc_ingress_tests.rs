@@ -66,6 +66,7 @@ use super::socket_harness::{
 mod agent_frames_tests;
 mod berserk_s2g2_tests;
 mod enrolment_audit_tests;
+mod enrolment_code_flow_tests;
 mod geo_fail_closed_tests;
 mod geo_refresh_tests;
 mod identity_rotation_fix_tests;
@@ -2958,19 +2959,24 @@ async fn a_new_mint_resets_the_count_and_unlocks_a_locked_cluster_or_server() {
     let main = world.id("c_main");
     let total = world.id("s_total");
 
+    // (VEZHA-233: the minted code is 12 characters and takes 1000 guesses; 999 of them are
+    // set directly, the 1000th is a real wrong guess that uses the code up.)
     let first = world.http_join_otp("c_main").await;
-    for guess in 0..5 {
-        client
-            .join_with_otp(join_request(main, &format!("{:06}", 1 + guess)))
-            .await
-            .expect_err("a wrong code");
-    }
+    world
+        .exec(&format!(
+            "UPDATE cluster_join_otps SET attempts = 999 WHERE cluster_id = '{main}'"
+        ))
+        .await;
+    client
+        .join_with_otp(join_request(main, "000001"))
+        .await
+        .expect_err("a wrong code");
     let locked = client
         .join_with_otp(join_request(main, &first))
         .await
-        .expect_err("the minted code is locked after five wrong guesses");
+        .expect_err("the minted code is locked after its 1000 guesses");
     assert_eq!(status_text(&locked), JOIN_REFUSAL);
-    assert_eq!(world.join_attempts("c_main").await, 5);
+    assert_eq!(world.join_attempts("c_main").await, 1000);
     // the unified row is told apart from the legacy one: poison its count to see it reset
     world
         .exec(&format!(
@@ -3003,18 +3009,21 @@ async fn a_new_mint_resets_the_count_and_unlocks_a_locked_cluster_or_server() {
     assert!(!joined.server_id.is_empty());
 
     let first = world.http_reconnect_otp("c_main", total).await;
-    for guess in 0..5 {
-        client
-            .reconnect_with_otp(reconnect_request(total, &format!("{:06}", 1 + guess)))
-            .await
-            .expect_err("a wrong code");
-    }
+    world
+        .exec(&format!(
+            "UPDATE server_reconnect_otps SET attempts = 999 WHERE server_id = '{total}'"
+        ))
+        .await;
+    client
+        .reconnect_with_otp(reconnect_request(total, "000001"))
+        .await
+        .expect_err("a wrong code");
     let locked = client
         .reconnect_with_otp(reconnect_request(total, &first))
         .await
         .expect_err("the minted reconnect code is locked");
     assert_eq!(status_text(&locked), RECONNECT_REFUSAL);
-    assert_eq!(world.reconnect_attempts("s_total").await, 5);
+    assert_eq!(world.reconnect_attempts("s_total").await, 1000);
     world
         .exec(&format!(
             "UPDATE otps SET attempts = 3 WHERE otp_type = 'server_reconnect' AND subject_id = '{total}'"
@@ -13115,11 +13124,17 @@ async fn a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_a
     // and guesses (a window of 41 codes around it stands for the 900 000 possible). Since
     // VEZHA-165 that no longer opens the enrollment: five guesses lock the code and the
     // right one, the last of the window, is refused with the rest.
-    let outstanding: u32 = world
-        .http_reconnect_otp("c_main", server)
-        .await
-        .parse()
-        .expect("a numeric OTP");
+    // (VEZHA-233: the routes mint 12-character codes now, which a window of 41 cannot
+    // stand for; this part of the test is the LEGACY path, a 6-digit code that was minted
+    // before the deploy and is still stored, so it is seeded as such. The new format has its
+    // own tests in `enrolment_code_tests.rs`.)
+    let outstanding: u32 = 654_321;
+    world
+        .exec(&format!(
+            "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ('{server}', '{outstanding}', {FUTURE}) \
+             ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL"
+        ))
+        .await;
     let window_start = outstanding.saturating_sub(20).max(100_000);
     let mut attempts = 0;
     for guess in (window_start..window_start + 41).filter(|guess| *guess != outstanding) {

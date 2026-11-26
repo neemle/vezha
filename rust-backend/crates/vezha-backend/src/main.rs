@@ -136,6 +136,9 @@ mod disk_usage;
 mod disk_usage_tests;
 #[cfg(test)]
 mod docker_input_tests;
+mod enrolment_code;
+#[cfg(test)]
+mod enrolment_code_tests;
 mod enrolment_guard;
 #[cfg(test)]
 mod enrolment_lockout_tests;
@@ -7730,7 +7733,7 @@ async fn generate_join_otp(
             ));
         }
 
-        let otp = generate_numeric_otp();
+        let otp = enrolment_code::generate();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
         // Write to legacy table for backwards compat with grpc_modes.rs. A new code starts
         // with no guesses taken (VEZHA-165): without `attempts = 0` a code minted over a
@@ -7812,7 +7815,7 @@ async fn generate_join_otp(
         ));
     }
 
-    let otp = generate_numeric_otp();
+    let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
     store.otps.insert(
         ("cluster_join".to_string(), cluster_id),
@@ -7884,7 +7887,7 @@ async fn generate_reconnect_otp(
             ));
         }
 
-        let otp = generate_numeric_otp();
+        let otp = enrolment_code::generate();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
         // Write to legacy table for backwards compat with grpc_modes.rs; a new code starts
         // with no guesses taken (VEZHA-165), as on the join route.
@@ -7968,7 +7971,7 @@ async fn generate_reconnect_otp(
         ));
     }
 
-    let otp = generate_numeric_otp();
+    let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
     store.otps.insert(
         ("server_reconnect".to_string(), server_id),

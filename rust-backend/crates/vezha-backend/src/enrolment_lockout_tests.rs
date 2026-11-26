@@ -504,9 +504,14 @@ fn the_attempt_is_one_update_that_checks_counts_and_unlocks_in_the_same_statemen
     );
     for statement in source.split("UPDATE ").skip(1) {
         for needed in [
-            "SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END",
+            // VEZHA-233: the restart of the count and the renewal by the cooldown are the OLD
+            // format's only (`char_length(otp) <> $6`); a code of the new format is dead at its
+            // limit (`enrolment_code_tests` pins the whole statement)
+            "SET attempts = CASE WHEN char_length(otp) <> $6 AND attempts >= $3",
+            "THEN 1 ELSE attempts + 1 END",
             "last_attempt_at = $2",
-            "attempts < $3 OR last_attempt_at IS NULL",
+            "attempts < CASE WHEN char_length(otp) = $6 THEN $5::INTEGER ELSE $3::INTEGER END",
+            "last_attempt_at IS NULL",
             "last_attempt_at + $4::BIGINT * interval '1 second' <= $2",
             "RETURNING otp, attempts",
         ] {
