@@ -938,3 +938,161 @@ async fn qa_the_evaluator_against_saturated_pools_ends_at_the_bound_and_recovers
     assert_eq!((biz.stats().in_use, met.stats().in_use), (0, 0));
     assert!(settled(&w).await);
 }
+
+// ---------------------------------------------------------------------------------------------
+// the two source-pinned rules, as behaviour (the mutants M7 and M10 were killed by the plain pin only)
+// ---------------------------------------------------------------------------------------------
+
+/// A NATS client whose server answers the handshake and then never reads again (as in `t_alert`).
+async fn stalled_nats() -> (async_nats::Client, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let info = format!(
+            "INFO {{\"server_id\":\"STALLED\",\"server_name\":\"stalled\",\"version\":\"2.10.20\",\
+             \"proto\":1,\"go\":\"go1.22\",\"host\":\"127.0.0.1\",\"port\":{port},\"headers\":true,\
+             \"max_payload\":1048576,\"client_id\":1,\"client_ip\":\"127.0.0.1\"}}\r\n"
+        );
+        socket.write_all(info.as_bytes()).await.expect("INFO");
+        let mut seen = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        while !seen.windows(6).any(|window| window == b"PING\r\n") {
+            let n = socket.read(&mut buffer).await.expect("handshake");
+            assert!(n > 0, "the client went away during the handshake");
+            seen.extend_from_slice(&buffer[..n]);
+        }
+        socket.write_all(b"PONG\r\n").await.expect("PONG");
+        std::future::pending::<()>().await;
+    });
+    let client = async_nats::connect(format!("127.0.0.1:{port}"))
+        .await
+        .expect("connect to the stalled server");
+    (client, server)
+}
+
+async fn fill_until_a_publish_blocks(client: &async_nats::Client) {
+    let payload = bytes::Bytes::from(vec![b'x'; 256 * 1024]);
+    for _ in 0..20_000 {
+        let publish = client.publish("fill", payload.clone());
+        if !matches!(
+            tokio::time::timeout(Duration::from_millis(400), publish).await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+    }
+    panic!("a publish never blocked");
+}
+
+/// The notification step parked in a publish holds no connection. The order is forced: the only place
+/// of the pool is held by the test, the step queues for it (`waiters == 1`), the test lets go, the
+/// step (first in line) takes the place, reads the channels and parks in the blocked publish; a
+/// caller that asks for a connection AFTER it must be served, and the step must still be parked.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_notification_step_parked_in_a_publish_holds_no_connection() {
+    let w = world().await;
+    w.channels().await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), Some(95), 300, None)
+        .await;
+    let biz = pool_of(w._db.url(), "qa-t-alert-biz", 1).await;
+    let (stalled, _server) = stalled_nats().await;
+    fill_until_a_publish_blocks(&stalled).await;
+    let held = biz.get().await.expect("the only place");
+    let step = {
+        let (biz, nats, rule) = (biz.clone(), stalled.clone(), rule.clone());
+        tokio::spawn(async move {
+            send_notification_requests(&biz, &nats, &NotifyTo::rule(&rule), "subject", "body")
+                .await;
+        })
+    };
+    crate::alert_pipeline::wait_for("the step to queue for the place", || async {
+        biz.stats().waiters == 1
+    })
+    .await;
+    drop(held);
+    let served = tokio::time::timeout(Duration::from_secs(5), biz.get())
+        .await
+        .expect("a step parked in a publish holds the connection of its lookups")
+        .expect("a connection");
+    drop(served);
+    assert!(
+        !step.is_finished(),
+        "the step is parked in the blocked publish"
+    );
+    step.abort();
+}
+
+/// The sample copy waits for the BUSINESS pool holding no METRICS connection (the other order of the
+/// same rule as `a_step_that_waits_for_the_metrics_pool_holds_no_business_connection`).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_copy_that_waits_for_the_business_pool_holds_no_metrics_connection() {
+    let w = world().await;
+    let web = w.id("server_id");
+    w.samples(&[(web, "cpu.total", 91.0, 100.0)]).await;
+    let biz = pool_of(w._db.url(), "qa-t-alert-biz", 1)
+        .await
+        .with_acquire_limit(Duration::from_millis(1500));
+    let met = pool_of(w._metrics.url(), "qa-t-alert-met", 1).await;
+    let held = biz.get().await.expect("the only business place");
+    let copy = {
+        let (biz, met) = (biz.clone(), met.clone());
+        let incident = Uuid::new_v4();
+        tokio::spawn(async move {
+            copy_metric_snapshots(&biz, &met, incident, web, "cpu.total", 300).await;
+        })
+    };
+    crate::alert_pipeline::wait_for("the copy to wait for the business pool", || async {
+        biz.stats().waiters == 1
+    })
+    .await;
+    assert_eq!(
+        met.stats().in_use,
+        0,
+        "the copy holds no metrics connection while it waits for the business pool"
+    );
+    let conn = tokio::time::timeout(Duration::from_secs(1), met.get())
+        .await
+        .expect("the metrics pool is free for others")
+        .expect("a metrics connection");
+    drop(conn);
+    tokio::time::timeout(Duration::from_secs(10), copy)
+        .await
+        .expect("the copy ends at the acquire bound")
+        .unwrap();
+    drop(held);
+}
+
+/// A group incident is closed only when its condition is ESTABLISHED: with no connection to read its
+/// rules (the pool is full and its acquire bound runs out) it stays open, and with a connection and no
+/// rule left of the group it may close (the mutant M11 answered "clear" on no connection).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_group_incident_whose_rules_cannot_be_read_stays_open() {
+    let w = world().await;
+    let biz = pool_of(w._db.url(), "qa-t-alert-biz", 1)
+        .await
+        .with_acquire_limit(Duration::from_millis(300));
+    let group = GroupIncidentRef {
+        group_id: Uuid::new_v4(),
+        rule_ids: vec![Uuid::new_v4()],
+        metric_keys: vec!["cpu.total".to_string()],
+    };
+    let verdicts = Verdicts::default();
+    let held = biz.get().await.expect("the only place");
+    assert!(
+        !group_condition_is_clear(&biz, &group, &verdicts).await,
+        "no connection: nothing is established, the incident stays open"
+    );
+    drop(held);
+    assert!(
+        group_condition_is_clear(&biz, &group, &verdicts).await,
+        "no rule of the group is left: the condition is empty and the incident may close"
+    );
+}
