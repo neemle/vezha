@@ -24602,3 +24602,105 @@ No flake; nothing asserts a process-global counter (the deadlock count is the co
 ### Leftovers
 
 Containers `r8be4-work` and `r8be4-pg` stopped and removed by name; `cargo clean` of `/target/r8be4` and `/target/r8be4-arch`; scratchpad files named `r8be4_*` removed by name (listed in the hand-back).
+
+
+## VEZHA-33 wave B T-ALERT
+
+Branch `run8-d33talert`, cut from main `57785f71` (wave A D1 + D2 merged). Slice T-ALERT of the architecture handoff (comment 180b74d4): the alert evaluator (`alert_eval.rs` and what it
+calls) on the pooled database, with the S1 discipline. Built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy (tar pipe, no bind mount), `CARGO_HOME=/cargo-home`,
+target `/target/r8d33tab`, an own Postgres `r8d33tab-pg` (`start-postgres.sh`, `max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `PROTOC_INCLUDE` = the
+vendored protobuf include. The tiers were run with the cargo commands of `backend-tests.sh` directly (the floor file is not used, see "Floors and baselines"). No tracker ticket was created.
+`stack/`, `agent/`, `frontend/`, `proto/` are untouched; `main.rs` has ONE localised edit (`get_incident_metric_snapshots`).
+
+### What moved
+
+| site | before | now |
+|---|---|---|
+| `run` (per telemetry message) | took one business AND one metrics connection first and held both for the whole message, the NATS publishes of the incident events included | takes a business connection for the cluster lookup and the licence metric, gives it back, takes a metrics connection for `write_metrics`, gives it back; the evaluation takes the POOLS: every step takes a connection of its own and gives it back before the next step or any publish. A hit of the rule cache takes no connection (`load_rules_cached(pool, ..)`) |
+| `fire_incident`, `fire_group_incident` | session advisory lock (`pg_try_advisory_lock` / `pg_advisory_unlock`), check, incident insert, unlock, then the event insert with its result ignored | the cooldown is first asked WITHOUT a transaction (the common case, a breach inside the cooldown, costs no `BEGIN`: an incident that holds the cooldown still holds it when the lock is taken); then ONE transaction on one business connection: `pg_try_advisory_xact_lock(hashtextextended(name, 0))` (the same key, the same 20 ms / 5 s try loop, a lock not had in 5 s is still skipped), the cooldown check again under the lock, the incident insert and its first event, commit. Commit or rollback releases the lock: no path leaves it on a pooled connection (a step cancelled between lock and unlock used to). `unlock_cooldown` is deleted |
+| after the commit | `vezha.incident.started`, server name, notification lookup and requests, sample copy, in that order, with the connection held | the same order and the same texts, AFTER the commit, the connection already given back (`drop(conn)`) |
+| `send_notification_requests` | one connection held across the lookups AND the publishes of the requests | the lookups (recipient standing, channels) on one connection that is dropped before the first publish |
+| `copy_metric_snapshots` / `copy_group_snapshots` | business and metrics connection held together | the metrics connection reads the samples and is dropped; the business connection is taken only then (and only when there are samples) |
+| `resolve_stale_incidents` | `UPDATE incidents SET ended_at` and the `AutoResolved` event as two autocommits (results ignored), the rest with the connections held across the publishes | the closing and its event are ONE transaction (a failure of either: warning, the incident stays open, the next message tries again, nothing is announced); the samples, `vezha.incident.resolved`, the rule lookups and the notice follow the commit, each lookup on a connection of its own |
+| `server_display_name`, `load_rule_group`, `group_condition_is_clear`, `load_rules_cached` | took a `&PgClient` | take the pool (`step_conn`: a pool that cannot give a connection is logged and the step is skipped, as a failed statement was) |
+| `get_incident_metric_snapshots` (`main.rs`) | held the business connection while it waited for the metrics pool (the N2 item of the S1 QA) | `drop(_pool_guard)` before the metrics pool is asked; the fallback to `incident_metric_snapshots` takes a business connection again, only when needed |
+
+Unchanged (pinned by the existing 120 plain and 129 db tests of `alert_eval::`, all green with only their call sites edited: the evaluator functions take `&PgPool` instead of `&PgClient`,
+the test world holds `biz_pool` / `met_pool` next to its clients): the rule semantics, cooldown keys and windows, the incident lifecycle, the metadata JSON, the event types, the subjects and
+the TEXT of every message. Changed, on purpose and by the handoff (item 10 of 1.2): an incident whose first event cannot be written is NOT stored (it was stored without its event, the failure
+ignored), so the next message fires it again; an incident whose `AutoResolved` event cannot be written stays open. Under a database error the cooldown query inside the transaction aborts the
+transaction (it counted as "no" and the insert then failed on its own before: the outcome, no incident and the error line `[0x00050002]`, is the same).
+
+### Tests added (`alert_eval/tests/t_alert.rs`: 9 db, 3 plain)
+
+| test | tier | pins |
+|---|---|---|
+| `a_failed_first_event_leaves_no_incident_no_cooldown_and_no_message` | db | a trigger on `incident_events` (INSERT): no incident, no event, no snapshot, no `incident.started`, no notification request; with the trigger gone the next message fires once (the cooldown was not started) with the 2 requests of the fixture's two verified channels, and the third is held back by the cooldown |
+| `a_failed_incident_insert_stores_nothing_and_announces_nothing` | db | a trigger on `incidents`: nothing stored or announced; the connection the failure aborted is not poisoned |
+| `a_group_incident_and_its_event_are_all_or_nothing` | db | `assert_atomic_under_planted_failure` on `incident_events` for the group path; announced once, by the retry |
+| `the_closing_of_an_incident_and_its_event_are_all_or_nothing` | db | a trigger on `incident_events`: the aged incident stays open, no `AutoResolved` event, no `incident.resolved`; the next message closes it once and the notice goes out after the commit |
+| `an_evaluator_parked_in_a_nats_publish_holds_no_connection_and_the_pools_serve_others` (STARVATION) | db | a NATS client whose server never reads is filled until a publish blocks; the evaluator, on business and metrics pools of ONE place each, commits its incident and parks in the publish: `in_use` is 0 on both pools, another caller gets a business and a metrics connection at once, and a second evaluation commits its incident while the first is still parked |
+| `a_step_that_waits_for_the_metrics_pool_holds_no_business_connection` | db | the metrics pool of one place is held by somebody else: the sample copy waits (`waiters == 1`) with 0 business connections in use, the business pool serves others, the copy ends at the acquire bound |
+| `the_samples_of_an_incident_are_copied_with_both_pools_of_one_place` | db | a whole firing with both pools of one place (a connection held across the copy would deadlock it) copies the 2 samples |
+| `a_firing_cancelled_while_it_holds_the_cooldown_lock_leaves_no_lock_and_no_incident` (CANCEL SAFETY) | db | the incident insert is parked 3 s in a planted trigger, the firing is aborted inside its transaction: the pool of one place gives its place back at once with a NEW backend (the connection is closed, not recycled), the advisory lock is gone when the server ends the abandoned session, no incident, nothing published, and the next message fires |
+| `a_firing_cancelled_while_it_waits_for_the_lock_of_a_holder_leaves_the_holders_lock_alone` | db | cancelled in the try-lock loop: the place is back, no incident, only the holder's lock is left and it is still the holder's |
+| `the_evaluator_takes_pools_and_uses_no_session_lock`, `a_connection_is_given_back_before_every_publish_of_the_evaluator`, `the_incident_metrics_handler_gives_its_business_connection_back_before_the_metrics_pool` | plain | source pins: no session advisory lock, the pool signatures, `commit < drop(conn) < publish` in both fire functions, the notification and the closing, the two pools never held together in `run` and the copy, the handler's order (release, metrics, fallback re-acquire) |
+
+Existing source pins kept green WITHOUT relaxing: `dev111_parts`, `qa113`, `qa110` (only the two fire functions insert incidents, each behind `in_cooldown(`), `tl111`, `cluster_owner_deleted_tests`
+(the dispatch asks the standing of the recipient and of the target) and `alert_window` (the wiring of `run`). The handoff expected `dev111_parts.rs:147` and `qa113.rs:170` to need an update:
+they did not (the strings they look for are still in the bodies). The two concurrency pins on the cooldown lock (`qa110` 30 rounds on two pools, `tl110`: a holder that takes the lock the other
+way still excludes the evaluator for 5 s, the lock is free after an opened and after a held-back incident) pass unchanged on the transaction lock.
+
+### Measured gates (tip of the branch; `FLOOR_SLACK` not applied)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `clippy-gate.sh backend` | **137 in 19 (lint, file) groups**, baseline 139 in 20: nothing new, nothing grown; improved: `collapsible_if` `alert_eval.rs` 2 -> 0. The gate itself reports FAIL "better than the baseline" (no slack): the baseline was NOT refreshed (not mine to edit) |
+| plain tier (`cargo test --workspace`) | **2324 passed**, 0 failed, 1615 ignored (floor file says 2321: +3 plain tests of `t_alert`) |
+| WHOLE db tier (`cargo test -p vezha-backend -- --ignored --test-threads 8`) | **1615 passed**, 0 failed, 1425 s (floor file says 1606: +9 db tests of `t_alert`). Nothing asserts a process-global counter in the new tests |
+| flake runs: `alert_eval::` + `alert_window::` db groups (129 tests), `--ignored --test-threads 8` | 5 runs, 5 x 129 passed (111 to 140 s), no flake |
+| snapshots | no `.snap` file touched (`git status` shows only `alert_eval*`, `main.rs`, this file) |
+
+### Architecture gate (`arch-gate.sh`, report mode, baseline NOT edited), by rule and file
+
+| rule | file | baseline | now | delta |
+|---|---|---|---|---|
+| `db-handle-outside-adapter` | `alert_eval.rs` | 4 | 27 | +23 (the pool and connection types in the step signatures and blocks; the evaluator is not behind a port yet) |
+| `db-handle-outside-adapter` | `main.rs` | 158 | 159 | +1 (the fallback re-acquire of the metrics handler) |
+| `file-size` | `alert_eval.rs` | 2367 | 2520 | +153 (transaction blocks, comments, the `t_alert` is a separate file) |
+| `file-size` | `main.rs` | 24714 | 24722 | +8 |
+| `forbidden-crate-use` | `alert_eval.rs` | 17 | 18 | +1 (`tokio_postgres::GenericClient` for `in_cooldown` / `lock_cooldown`) |
+| `layer-edge` | `alert_eval.rs` | 5 | 6 | +1 (`crate::PgConn`) |
+| `raw-sql-call` | `alert_eval.rs` | 23 | 22 | -1 (lock and unlock were two statements, now one) |
+| `raw-sql-literal` | `alert_eval.rs` | 23 | 22 | -1 |
+
+Total 36417 in 119 groups -> 36602 in 119 (the gate in ratchet mode would FAIL on the six raised groups until the owner accepts them with `--refresh --allow-increase`; no group added or removed).
+
+### Floors and baselines (NOT edited: no slack)
+
+`ci/baselines/test-floor.txt` must become plain 2324 and db 1615 when this branch is integrated (2321 / 1606 on main `57785f71`); `ci/baselines/clippy-backend.txt` would lock in 137 in 19
+(`scripts/ci/clippy-gate.sh --refresh backend`); `ci/arch/baseline.txt` needs the accepted raises above (`--refresh --allow-increase`). All three are the integrator's, in the merge.
+
+### Planted failures (5, each one exact-text change of `alert_eval.rs`, one build, the named tests; the file restored from a copy after each)
+
+| # | planted failure | result |
+|---|---|---|
+| 1 | a failed event insert is ignored (the transaction is committed after it, rule and group incident) | RED: `a_failed_first_event_leaves_no_incident_no_cooldown_and_no_message`, `a_group_incident_and_its_event_are_all_or_nothing` (the incident is announced although it was rolled back) |
+| 2 | the connection is kept across the publishes of `fire_incident` (`drop(conn)` replaced by a binding that lives to the end of the function) | RED: the starvation test (`an_evaluator_parked_in_a_nats_publish_...`) and the plain pin `a_connection_is_given_back_before_every_publish_of_the_evaluator` |
+| 3 | the cooldown lock is a session lock again (`pg_try_advisory_lock`) | RED: `tl110::the_cooldown_lock_is_released_after_an_opened_and_after_a_held_back_incident` (the lock stays on the pooled connection) and the plain pin `the_evaluator_takes_pools_and_uses_no_session_lock` |
+| 4 | a failed `AutoResolved` event is ignored in `resolve_stale_incidents` | RED: `the_closing_of_an_incident_and_its_event_are_all_or_nothing` (`incident.resolved` published for an incident that stayed open) |
+| 5 | the business connection is taken before the metrics pool is waited for in `copy_metric_snapshots` | RED: `a_step_that_waits_for_the_metrics_pool_holds_no_business_connection` and the plain pin `a_connection_is_given_back_before_every_publish_of_the_evaluator` |
+
+### Not done / for the integrator
+
+* Other handlers that hold a business connection while they take a metrics one (the server metrics routes around `load_metrics_range`, and the admin dashboards that read `state.metrics_db`) belong to
+  D2/D3 and were NOT touched; only the incident metrics handler (alerts domain) was.
+* The evaluator still publishes without a bound (`nats.publish(..).await`; only `announce_rules_changed` has the 2 s cap): a blocked publish parks that message's evaluation, now without holding a
+  connection. A bound would be a behaviour change and is not part of this slice.
+* The pool sizes of the `alert-evaluator` mode (2 business, 2 metrics) are enough for the new shape: one connection per step, never two at once.
+
+### Leftovers
+
+Containers `r8d33tab-work` and `r8d33tab-pg` stopped and removed by name; `cargo clean` of `/target/r8d33tab`; the log files `/target/r8d33tab-*.log` and `/target/r8d33tab-orig.rs`; scratchpad folder `r8d33tab`
+(scripts, listed in the hand-back).
