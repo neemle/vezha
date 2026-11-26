@@ -2,15 +2,15 @@
 # file-size counts the lines of the file; raw SQL in test code is informational and not listed.
 # Refresh: scripts/ci/arch-gate.sh --refresh (see ci/README.md). Regenerated after a rebase, never hand-merged.
 1 unmapped-file rust-backend/crates/vezha-backend/src/abuse_limits.rs
-2 layer-edge rust-backend/crates/vezha-backend/src/admin_server_sort.rs
-4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
-2367 file-size rust-backend/crates/vezha-backend/src/alert_eval.rs
-17 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
+1 layer-edge rust-backend/crates/vezha-backend/src/admin_server_sort.rs
+27 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
+2532 file-size rust-backend/crates/vezha-backend/src/alert_eval.rs
+18 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
 5 infra-literal-nats rust-backend/crates/vezha-backend/src/alert_eval.rs
 2 infra-literal-redis rust-backend/crates/vezha-backend/src/alert_eval.rs
-5 layer-edge rust-backend/crates/vezha-backend/src/alert_eval.rs
-23 raw-sql-call rust-backend/crates/vezha-backend/src/alert_eval.rs
-23 raw-sql-literal rust-backend/crates/vezha-backend/src/alert_eval.rs
+6 layer-edge rust-backend/crates/vezha-backend/src/alert_eval.rs
+22 raw-sql-call rust-backend/crates/vezha-backend/src/alert_eval.rs
+22 raw-sql-literal rust-backend/crates/vezha-backend/src/alert_eval.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/alert_eval.rs
 5 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_window.rs
 1 infra-literal-nats rust-backend/crates/vezha-backend/src/alert_window.rs
@@ -34,12 +34,12 @@
 1 unmapped-file rust-backend/crates/vezha-backend/src/enrolment_code.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/enrolment_guard.rs
-9 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
-8217 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
+10 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
+8269 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
 8 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes.rs
 1 infra-literal-redis rust-backend/crates/vezha-backend/src/grpc_modes.rs
-19 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes.rs
-19 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes.rs
+20 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes.rs
+20 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes.rs
 2 sql-interpolated rust-backend/crates/vezha-backend/src/grpc_modes.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
@@ -58,13 +58,13 @@
 3 layer-edge rust-backend/crates/vezha-backend/src/ingress_guard.rs
 2 layer-edge rust-backend/crates/vezha-backend/src/ip_stick.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/ip_stick.rs
-158 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/main.rs
-24714 file-size rust-backend/crates/vezha-backend/src/main.rs
+156 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/main.rs
+24428 file-size rust-backend/crates/vezha-backend/src/main.rs
 21 infra-literal-nats rust-backend/crates/vezha-backend/src/main.rs
 1 infra-literal-redis rust-backend/crates/vezha-backend/src/main.rs
 3 infra-literal-url rust-backend/crates/vezha-backend/src/main.rs
-232 raw-sql-call rust-backend/crates/vezha-backend/src/main.rs
-234 raw-sql-literal rust-backend/crates/vezha-backend/src/main.rs
+227 raw-sql-call rust-backend/crates/vezha-backend/src/main.rs
+229 raw-sql-literal rust-backend/crates/vezha-backend/src/main.rs
 24 sql-interpolated rust-backend/crates/vezha-backend/src/main.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/metrics_maintenance.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/metrics_maintenance.rs
@@ -106,6 +106,9 @@
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/pg_pool.rs
+5 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/startup.rs
+4 raw-sql-call rust-backend/crates/vezha-backend/src/startup.rs
+1 raw-sql-literal rust-backend/crates/vezha-backend/src/startup.rs
 4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/storage_health.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/storage_health.rs
 5 raw-sql-literal rust-backend/crates/vezha-backend/src/storage_health.rs
