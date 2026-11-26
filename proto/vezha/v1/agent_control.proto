@@ -73,18 +73,21 @@ message Hello {
   // hex-encoded. The secret was issued by the backend in the most
   // recent MintCertResponse and persisted locally by the agent.
   //
-  // Backend admission rule:
-  //   * if a secret is stored for server_id → these fields are
-  //     required and the HMAC must verify (with timestamp within
-  //     ±120 s of `now`).
-  //   * if no secret is stored (legacy agent that never saw v0.8.24+) →
-  //     fields are accepted empty for backward compat while the server has
-  //     been seen before (VEZHA-158). Such a server does NOT gain a secret
-  //     by renewing its certificate (renewal is authorised by the current
-  //     secret, VEZHA-178): its first secret comes only from an admin
-  //     reconnect OTP (ReconnectWithOtp, then MintCert with the token).
-  //   * VEZHA-181: while a rotation is pending, a proof made with the NEW
-  //     secret is also accepted and promotes it (the old secret is retired).
+  // Contract:
+  //   * An agent that holds an identity secret MUST send these fields on
+  //     every Hello, and the server verifies the HMAC (with timestamp
+  //     within ±120 s of the server's clock; a nonce is accepted once).
+  //     A Hello without a valid proof from such an agent is rejected.
+  //   * An agent that has not yet received a secret (it has not completed
+  //     enrolment with a release that issues one) has nothing to send;
+  //     whether the server admits it is a server-side policy of the
+  //     deployment, not part of this wire contract. Such an agent obtains
+  //     its first secret only through enrolment: an admin-issued reconnect
+  //     OTP (ReconnectWithOtp, then MintCert with the returned token).
+  //     Renewing a certificate never grants a first secret: renewal is
+  //     authorised by proof of the current secret.
+  //   * While a rotation is pending, a proof made with the NEW secret is
+  //     also accepted and promotes it (the old secret is then retired).
   string identity_hmac_hex = 13;
   string identity_nonce_hex = 14;     // 16 random bytes hex-encoded (32 chars)
   int64  identity_timestamp = 15;     // Unix seconds
@@ -257,7 +260,7 @@ enum CommandType {
   // appears in DIR_SNAPSHOT_LIST when the scan completes.
   COMMAND_TYPE_DIR_SNAPSHOT_RUN_NOW = 33;     // params: {watchId}
   // Multi-watch support. Existing watch commands now accept an
-  // optional `watchId` param; absent = first (legacy) watch.
+  // optional `watchId` param; absent = the first watch.
   COMMAND_TYPE_DIR_WATCH_LIST = 34;
 }
 
