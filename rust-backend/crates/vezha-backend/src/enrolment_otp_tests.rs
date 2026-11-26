@@ -535,6 +535,76 @@ async fn the_warning_for_a_used_up_new_format_code_promises_no_cooldown() {
     }
 }
 
+/// TL review of VEZHA-233: the limit that decides whether a wrong guess used the code up comes from
+/// the STORED code (as it does in the statement), never from the length of what was typed. A
+/// guess of another length than the code (6 digits at a 12-character code, 12 characters at a
+/// 6-digit code) is a wrong guess like any other: the new-format code is not "used up" at its 5th
+/// guess because the guess had 6 digits, and the old-format code still logs its fifth.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_limit_of_the_used_up_warning_comes_from_the_stored_code_not_from_the_typed_length() {
+    capture_warnings();
+    let codes = Codes::create().await;
+    let client = connect_postgres(codes.db.url(), "warn-probe-typed-length")
+        .await
+        .expect("connect");
+    for kind in [EnrolmentOtp::Join, EnrolmentOtp::Reconnect] {
+        let (table, column) = match kind {
+            EnrolmentOtp::Join => ("cluster_join_otps", "cluster_id"),
+            EnrolmentOtp::Reconnect => ("server_reconnect_otps", "server_id"),
+        };
+        // new format with 5 guesses taken: the 6th, typed with six digits, uses nothing up
+        let fresh = codes.subject(kind, 0);
+        client
+            .execute(
+                &format!(
+                    "UPDATE {table} SET otp = 'ABCDEFGHJKMN', attempts = 5 WHERE {column} = $1"
+                ),
+                &[&fresh],
+            )
+            .await
+            .expect("store a new-format code");
+        assert!(!validate(&client, kind, fresh, "123456").await);
+        assert_eq!(
+            warnings_about(fresh),
+            "",
+            "{kind:?}: a 12-character code at its 6th guess is not used up, whatever was typed"
+        );
+        // the same code at 999: a six-digit wrong guess is its 1000th and is the one that is logged
+        client
+            .execute(
+                &format!("UPDATE {table} SET attempts = 999 WHERE {column} = $1"),
+                &[&fresh],
+            )
+            .await
+            .expect("take it to 999");
+        assert!(!validate(&client, kind, fresh, "123456").await);
+        let text = warnings_about(fresh);
+        assert_eq!(text.lines().count(), 1, "{kind:?}: one warning: {text}");
+        assert!(
+            text.contains("dead until a new code is made"),
+            "{kind:?}: {text}"
+        );
+
+        // old format with 4 guesses taken: a wrong guess typed with 12 characters is its 5th
+        let old = codes.subject(kind, 1);
+        client
+            .execute(
+                &format!("UPDATE {table} SET otp = '654321', attempts = 4 WHERE {column} = $1"),
+                &[&old],
+            )
+            .await
+            .expect("store a legacy code");
+        assert!(!validate(&client, kind, old, "ABCDEFGHJKMN").await);
+        let text = warnings_about(old);
+        assert_eq!(text.lines().count(), 1, "{kind:?}: one warning: {text}");
+        assert!(
+            text.contains("locked until the cooldown ends"),
+            "{kind:?}: the 6-digit code keeps its cooldown text: {text}"
+        );
+    }
+}
+
 async fn validate(
     client: &tokio_postgres::Client,
     kind: EnrolmentOtp,
