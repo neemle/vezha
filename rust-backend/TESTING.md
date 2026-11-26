@@ -25940,3 +25940,144 @@ All ten commits authored and committed by Pavlo Ratushnyi `<p.ratushnyi@umber.te
 
 Containers `r8d33d3t2-work`, `r8d33d3t2-work2`, `r8d33d3t2-pg`, `r8d33d3t2-pg2`, `r8d33d3t2-burn` stopped and removed by name; `cargo clean` of the `r8d33d3t2*` target directories and the `r8d33d3t2-*` logs of the shared target
 volume; the scratchpad files named `r8d33d3t2_*` removed by explicit name (listed in the hand-back). Nothing is pushed; `.claude/` is not staged.
+
+## Backend integration 5 (VEZHA-33 wave B)
+
+Branch `run8-be-int5`, cut from main `881319b8` (CI green). Four merges, each `git merge --no-ff`, in this order: `run8-d33fu1` (34d5d353: `update_alert_rule` read-back in the transaction,
+`create_alert_rule_group` in one transaction, the deterministic NATS-starvation test), `run8-d33talert-tl` (2f9fd571: T-ALERT dev, QA and TL review), `run8-d33tstart-tl` (4826b221: T-START dev, QA
+and TL review) and `run8-d33d3-tl` (7d004619: D3 dev, QA, the QA-fix batch and the TL review; it already carried a merge of main `881319b8`); then one commit per integration item (below), the
+floors, the clippy baseline, and `ci/arch/baseline.txt` as its own last commit starting `baseline:`. Built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy
+(`git archive HEAD | tar -x`, no bind mount), `CARGO_HOME=/cargo-home`, targets `/target/r8be5` (tiers), `/target/r8be5f` (flake runs), `-clippy`, `-arch`; Postgres `pg.lite`
+(`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`, containers `r8be5-pg`, `r8be5-pg2`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, `PROTOC_INCLUDE` = the vendored
+protobuf include of the cargo registry. No tracker ticket was created. `stack/`, `agent/`, `frontend/` and `proto/` are untouched. The owner deploy notes of the branches are NOT repeated: see
+`### Follow-up 1`, the "Owner notes" and the rolling-deploy procedure (run the new image ONCE as `migrate up` and wait for exit 0 before updating the services; the 120 s lock wait, F3) in
+`## VEZHA-33 T-START TL review`, and the owner notes of `## VEZHA-33 T-ALERT TL review` (F2 `NOW()`, F3, F5 stay documented residuals) and `## VEZHA-33 D3 TL review` (F3: a lock timeout burns no attempt that the
+request had not already taken).
+
+### Merge conflicts and their resolution
+
+| merge | conflicts | resolution |
+|---|---|---|
+| `run8-d33fu1` | none | |
+| `run8-d33talert-tl` | `rust-backend/TESTING.md` (both sides append at the end; git interleaved the two tails). `main.rs` merged WITHOUT conflict: fu1's alert handlers and T-ALERT's one hunk do not overlap | both kept: the file is the main-side text (with `### CI fix` and `### Follow-up 1`) followed by every section of the branch |
+| `run8-d33tstart-tl` | `TESTING.md` (same shape). `main.rs` (the start-up block) merged without conflict | both kept, branch sections appended |
+| `run8-d33d3-tl` | `TESTING.md` (the D3 sections stood BEFORE `### CI fix` on the branch side; D3's second half after it); `main.rs`, ONE hunk in `hydrate_store_from_business_db`: T-START had deleted the loads of the refresh tokens, clusters, members and servers and kept the global geo blocks, D3 had deleted the global geo blocks and kept the other four | both deletions: the load reads only `app_users` (and clears `users`, `users_by_email`); its doc comment says so. Consequence in tests: `startup_tests.rs` `the_start_up_load_reads_only_the_users` (the source pin: `global_geo_blocks` joins the list of tables the load must NOT read) and `the_load_takes_the_users_and_nothing_else` (no `store.global_geo_blocks` any more). Snapshots (D3's renames of the two `customer_licenses_in_memory_*` and `server_license_assignments_in_memory_*` files), `swagger.json` (1 line: the 400 `0x00080037` clause) and the mod lists merged without conflict; `ci/baselines` and `ci/arch` were not touched by any branch (main's files kept) |
+
+Compile fix of the merged tree: none was needed (the first `cargo test --no-run` of the merge result was warning-free).
+
+### Integration items
+
+| # | item | status | commit |
+|---|---|---|---|
+| 1a | T-ALERT TL patch: `lock_cooldown` ends in two `warn` arms (lock not obtained in 5 s: "opening without it (a duplicate incident is possible)"; lock query failed: "going on without it"), doc says the LOCK is skipped, not the firing | done | `3b5ecfa5` |
+| 1b | `qa_t_alert.rs` `settled()` budget 5 s -> 15 s (`0..750` x 20 ms) | done | `102eb589` |
+| 1c | `t_alert.rs`: `a_step_that_waits_for_the_metrics_pool_holds_no_business_connection` polls (`wait_for(waiters == 1)`) instead of `sleep 500 ms` + assert, acquire bound 1.5 s -> 5 s, the later bounds 1 s -> 4 s and 10 s -> 20 s; `fill_until_a_publish_blocks` stops only after TWO publishes in a row stayed pending for 2 s each (a publish that completes after a miss goes on filling; the stalled server never reads, so a really full queue lets neither through) | done | `102eb589` |
+| 2a | `startup.rs` mapped in `ci/arch/architecture.toml` (`[[module]]`, layer `backend`) | done; the guard's `arch-config` cases pass (`test-baseline-guard.sh`: 128 cases, 76 planted failures red, 0 unexpected) and a new `[[module]]` entry is free by the guard's own text | `f7622063` |
+| 2b | lock-failure message gains "the service does not start without it, it ends and is restarted by its supervisor" (one constant `LOCK_FAILED`, both phases; the tests' words "start-up lock" / "lock timeout" stay); the remap error names `failed to remap app user <id> to legacy user <id>` (ids only; asserted in `a_colliding_user_who_owns_a_cluster_is_not_remapped_and_loses_nothing`); the `load_mirror` comment says READ COMMITTED, each read its own snapshot; the module doc lists what the bounds do not cover | done | `d8ace83f` |
+| 2c | F4 `STARTUP_STATEMENT_TIMEOUT_SECONDS`: range 10..3600, default 300, empty / not a number / out of range = the default with a warning (like `DB_POOL_MAX_SIZE`); a test process ignores the variable; the phase bound is `max(600 s, 120 s + statement + 180 s)` (`phase_bound`); plain tests: the value table (None, "", blanks, " 45 ", "10", "9", "3601", "abc", "-1", "3600"), the phase relation, the lock text; the source pin reads `statement_timeout: statement,`. DEPLOY.md (owner: `stack/` is not edited) should say "raise it only on the one-shot `migrate up` of a release with a long statement" | done | `d8ace83f` |
+| 3 | D3 TL F1 (a real, pre-existing deadlock): `assign_license_to_server` takes `SELECT 1 FROM servers WHERE id = $1 FOR KEY SHARE` right after `lock_server_licenses`, before `ASSIGN_LICENSE_SQL`; a server that is gone: rollback and the existing 404 `0x00FF0003`. The pinned-defect test is now `vezha33_d3_tl::the_attach_and_the_server_delete_do_not_deadlock_and_the_attach_to_the_deleted_server_is_the_not_found` (the attach is seen queued at the new statement, the delete goes through, the attach answers 404, nothing is left); the storm `a_storm_across_licences_servers_and_a_server_delete_keeps_the_licence_protocol_ordered` no longer tolerates the 500 of the doomed attach or of the server delete and asserts `deadlocks == 0` (the `issue` was not tolerated already). The D2 server-delete test set (`vezha33_d2`, 16 tests) is green | done | `3ccc3fec` (+ `1cf536c6` rustfmt) |
+| 4 | floors, clippy baseline, fmt, arch baseline | see Measured | `7ce4940c`, `4d1f166a`, the `baseline:` commit |
+| - | wall-clock tests that failed under load (below) | `qa_two_thousand_creates_hold_every_user_to_the_cap_and_leak_no_lock`: the storm's pool waits as long as the storm needs (`with_acquire_limit(900 s)`: its 503 `0x00090001` at 61 s was the pool's own 60 s acquire bound on a 2000-task queue; the cap, the places and the leak check are asserted exactly as before); its sibling `qa_a_create_cancelled_while_it_waits_for_the_user_lock_leaves_nothing`: 5 s -> 30 s around the other user's create (the holder keeps the lock for ever, so a create that waited would never end) and 5 s -> 30 s for the dead session to end | `40ba488f` |
+
+### Store after wave B
+
+`Store` (main.rs) went **8 -> 5 fields** on this tree (main `881319b8`: 8; D3 deleted `geo_blocks` and `global_geo_blocks`; T-START deleted `refresh_tokens` and its `RefreshSession` with the proof that nothing read them;
+the D3 TL review counted 6 because it was cut before T-START). `store.read()` / `store.write()` sites in `main.rs`: **33 before (main `881319b8`) -> 13 after** (grep `store\.(read|write)\(\)`; the rest of
+the crate's occurrences are tests).
+
+| field | type | who still reads or writes it (main.rs) | owner |
+|---|---|---|---|
+| `users` | `HashMap<Uuid, User>` | `auth_me`, `in_memory_account_standing`, `ensure_oidc_user_for_profile`, `ensure_oidc_user_in_memory`, `refresh_store_user`, `change_user_role` (3 sites), `target_is_platform_admin`, the eviction in `customer_action`; filled by `hydrate_store_from_business_db` (the only table the start-up still loads: `app_users`) | F1 (users / auth) |
+| `users_by_email` | `HashMap<String, Uuid>` | the same functions (the e-mail index of the OIDC upsert and of the in-memory twins) | F1 |
+| `clusters` | `HashMap<Uuid, Cluster>` | the no-database tails: `has_cluster_membership_with`, `get_caller_cluster_role_mem`, `has_cluster_access`; NOT loaded at start since T-START | F2 |
+| `cluster_members` | `HashMap<Uuid, HashMap<Uuid, String>>` | the same three, and the mirror write of the accepted invitations in `ensure_oidc_user_for_profile` (the function is F1's, the map F2's) | F2 |
+| `servers` | `HashMap<Uuid, Server>` | `lookup_server_cluster`, `server_role_rank_with` (the three gate helpers read `clusters` / `cluster_members` / `servers` while `business_db` is `None`) | F2 |
+
+The 13 sites, by function: `auth_me`, `in_memory_account_standing`, `ensure_oidc_user_for_profile`, `ensure_oidc_user_in_memory`, `refresh_store_user`, `change_user_role` (x3), `target_is_platform_admin`,
+`customer_action`, `server_role_rank_with`, `lookup_server_cluster`, `has_cluster_membership_with`.
+
+**What F1 (users / auth) inherits:** `users`, `users_by_email` and the 10 user-side sites above (the platform-admin gate and `auth_me` read the map; the three role PUTs and `refresh_store_user` write a blind
+copy into it, the two out-of-order writes of which are the existing VEZHA-87 owner note); the start-up load `hydrate_store_from_business_db` (`app_users` into the two maps, in `load_mirror`'s read-only
+transaction, behind `business_db`) goes with them; `update_user_role` still answers 200 from the Store without a business database while its three siblings answer 503 (D3 TL F6; unreachable in production).
+
+**What F2 (clusters / members / servers read paths) inherits:** the three Store maps above are read ONLY by the no-database tails; F2 removes those tails (`has_cluster_membership_with`,
+`server_role_rank_with`, `lookup_server_cluster`, `get_caller_cluster_role_mem`, `has_cluster_access`, the membership write of the OIDC upsert) and the in-memory fallback of the handlers, after which
+`AppState::business_db` stops being an `Option` (every mode already has its database: `stack.yml`; a `business-api` without one answers 503 for ever, which F2 turns into a start that fails, see finding 6 of
+`## VEZHA-33 D2 TL review`). T-START's start no longer fills these three maps, so nothing but the characterization suites' seeded fixtures (they seed before the app is built) depends on them.
+
+### Measured (merged tree, `FLOOR_SLACK=0`)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (`fmt-gate.sh backend`) | clean (the three patches that needed it are in `1cf536c6`) |
+| `clippy-gate.sh backend` | **130 in 18** (lint, file) groups, nothing new; the baseline was **refreshed** (`--refresh backend`) from 139 in 20: `collapsible_if` `alert_eval.rs` 2 -> 0, `collapsible_if` `main.rs` 19 -> 17, `explicit_auto_deref` `main.rs` 85 -> 82, `unnecessary_map_or` `main.rs` 2 -> 0; never higher |
+| plain tier (`backend-tests.sh plain`) | **2336 passed**, 0 failed, 1683 ignored, 197 s; floor set 2321 -> **2336** (2321 + fu1 1 + T-ALERT 3 + T-START 10 - D3 2, + 3 of this integration: the statement-bound table, the phase relation, the lock text) |
+| DB tier (`backend-tests.sh db`, the WHOLE tier, `--ignored --test-threads 8`) | **1683 passed**, 0 failed, 855 s (752 s of tests); floor set 1606 -> **1683** |
+| snapshots | no drift: after both tiers the tree in the container equals `git archive HEAD` (`diff -r`: empty); the script's own snapshot step needs `.git` and cannot run in the container |
+| `scripts/ci/test-backend-tests.sh` | all cases behave as expected (floors read 2336 / 1683) |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| `scripts/ci/test-baseline-guard.sh` (container) | 128 cases, 76 planted failures red as expected, 0 unexpected: OK |
+| `scripts/ci/arch-gate.sh` (ratchet) | exit 0 after the `baseline:` commit (below) |
+| swagger | `swagger.json` index and working copy CRLF, diff against main 1 line (D3's 400 `0x00080037` clause); `swagger_spec` snapshot unchanged by the integration (the DB tier is green against it) |
+
+### Architecture delta by rule (old baseline 36417 in 119 -> 36371 in 122)
+
+| rule | file | old -> new | |
+|---|---|---|---|
+| `db-handle-outside-adapter` | `alert_eval.rs` | 4 -> 27 (+23) | the pool and connection TYPES now named in the step signatures (T-ALERT; no new SQL). The place the 23 go away is the persistence-port story |
+| | `grpc_modes.rs` | 9 -> 10 (+1) | the owner's trial lock `&mut PgConn` parameter (D3) |
+| | `startup.rs` | 0 -> 5 (new group) | the start-up transactions (T-START) |
+| | `main.rs` | 158 -> 156 (-2) | |
+| `file-size` | `alert_eval.rs` | 2367 -> 2532 (+165) | T-ALERT's 153 lines plus the 12 of the two `warn` arms (integration item 1a). A further raise for this file should not be accepted: the two fire functions, the closing and the notification step are the next seams |
+| | `grpc_modes.rs` | 8217 -> 8269 (+52) | the transaction and savepoint helper `redeem_join_in` (D3) |
+| | `main.rs` | 24714 -> 24428 (-286) | |
+| `forbidden-crate-use` | `alert_eval.rs` | 17 -> 18 (+1) | the pool types (T-ALERT) |
+| `layer-edge` | `alert_eval.rs` | 5 -> 6 (+1) | the pool types (T-ALERT) |
+| | `admin_server_sort.rs` | 2 -> 1 (-1) | D3 |
+| `raw-sql-call` | `grpc_modes.rs` | 19 -> 20 (+1) | the trial lock statement (D3) |
+| | `startup.rs` | 0 -> 4 (new group) | the lock, the schema and the sync statements |
+| | `alert_eval.rs` | 23 -> 22 (-1) | |
+| | `main.rs` | 232 -> 227 (-5) | |
+| `raw-sql-literal` | `grpc_modes.rs` | 19 -> 20 (+1) | |
+| | `startup.rs` | 0 -> 1 (new group) | |
+| | `alert_eval.rs` | 23 -> 22 (-1) | |
+| | `main.rs` | 234 -> 229 (-5) | |
+
+Net: -46 findings, +3 groups (the three `startup.rs` groups; `startup.rs` itself is mapped in `ci/arch/architecture.toml`, so no `unmapped-file` group appears). `ci/arch/baseline.txt` is refreshed with
+`arch-gate.sh --refresh --allow-increase` in its own last commit (`baseline:`); the orchestrator accepted the raises.
+
+**Baseline-guard bootstrap caveat and what the flow needs.** A pull request is judged by the BASE branch's guard (`BASELINE_TREE` = the PR's tree, the code from a checkout of the base commit), and the guard
+on main already protects `ci/arch/baseline.txt` ("no new (rule, file) group and no higher count"). Reproduced in the container with a throw-away repository (`main` = `881319b8`'s `ci/`, `scripts/`,
+`.github/`; `pr` = this tree): WITHOUT the label the guard exits **1** with exactly 11 findings, all in `arch-baseline.txt` (the 8 raises above and the 3 new `startup.rs` groups); WITH
+`BASELINE_ACCEPTED=true` (the label `baseline-accepted`) it exits **0** and prints them as ACCEPTED. Nothing else in `ci/` is flagged: the clippy baseline is lower, the floors are higher, and the new
+`[[module]]` entry of `architecture.toml` is free. So the PR against main needs the label `baseline-accepted` BEFORE the guard runs (a re-run of the job keeps the old label list: add the label, then push again or close
+and reopen). A direct push to main runs the ratchet only (`arch-gate.sh`, exit 0 on this tree), not the guard.
+
+### Flake runs (the merged tree with every patch above; `--ignored --test-threads 8`, fresh databases)
+
+Groups (counts of the DB tier tests they select): **D1** `d33_d1` (36); **D2** `vezha33_d2` (16); **D3** `vezha33_d3`, `parallel_first_joins`, `berserk_s2g2`, `qa193`, `four_user_puts`, `a_user_put_held`,
+`an_active_account_is_updated`, `vezha82::`, `trial` (79, the flipped F1 test and both storms included); **alert** `alert_eval` (145: the evaluator, `t_alert`, `qa_t_alert`, `tl_t_alert`, the window and
+pipeline tests of the modules); **start-up** `startup` (34); **lock** `deadlock`, `advisory`, `lock_timeout`, `user_lock`, `cooldown_lock` (25, the deadlock and lock tests across the crate). NORMAL = the shared host as it was
+(another 8-thread tier ran in a second container at the same time for most of it). LOADED = work container `--cpus 2`, Postgres `--cpus 1`, a 40-process busy-loop container `--cpus 20` beside them (about 2000 % CPU).
+
+| group | normal, 5 runs | loaded, 3 runs | seconds, normal | seconds, loaded |
+|---|---|---|---|---|
+| D1 | 5 / 5 green | 3 / 3 | 17 to 29 | 114 to 118 |
+| D2 | 5 / 5 | 3 / 3 | 46 to 73 | 168 to 170 |
+| D3 | 5 / 5 | 3 / 3 | 53 to 71 | 192 to 199 |
+| alert | 5 / 5 | 3 / 3 | 57 to 91 | 189 to 202 |
+| start-up | 5 / 5 | 3 / 3 | 15 to 19 | 37 to 40 |
+| lock / deadlock | 5 / 5 | 3 / 3 | 8 to 11 | 28 to 32 |
+
+**No failure in 30 normal and 18 loaded group runs.** The whole plain tier and the whole DB tier ran once each (above) with 0 failures; the DB tier ran before the last test-only commit
+(`40ba488f`, the D1 storm bound), which the D1 group runs include (the tier count is unchanged by it: no test was added or removed). The fixes that made this so, from the loaded runs of earlier branches and the CI
+failure of main: the two forced-round tests of `d33_d1_tl` and the reconnect-mint test of `vezha33_d2_qa` (main `881319b8`), the NATS-starvation test and the post-commit read-backs (`### Follow-up 1`), and in
+this integration the 2000-create storm (its pool bound), its sibling cancel test, `settled()` of the T-ALERT cancel sweeps, the metrics-pool waiter test and the NATS fill helper (items 1b, 1c and the last row of the table
+above). The storm that answered 503 at 61 s in the loaded runs of the T-START review ran in all 3 loaded D1 runs (114 to 118 s for the whole group). Residuals that stay documented and are not tests: the
+`NOW()` of the cooldown row (T-ALERT F2), a stuck-open incident while its event cannot be written (F3), the unbounded publish with a sequential loop (F5), a cooperative start-up lock for the previous release (T-START F5) and
+the 120 s lock wait of a held key (T-START F3: the rolling-deploy procedure in `## VEZHA-33 T-START TL review`).
+
+### Leftovers
+
+Containers `r8be5-work`, `r8be5-work2`, `r8be5-pg`, `r8be5-pg2`, `r8be5-burn` stopped and removed by name; `cargo clean` of `/target/r8be5`, `/target/r8be5f`, `/target/r8be5-clippy`, `/target/r8be5-arch`; the `r8be5-*` logs
+of the shared target volume and the scratchpad files named `r8be5_*` removed by explicit name.
