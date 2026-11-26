@@ -75,3 +75,7 @@ layer = "adapters"
 [[module]]
 glob = "crates/qa/src/d_*.rs"
 layer = "domain"
+
+[[module]]
+glob = "crates/qa/src/d2_*.rs"
+layer = "domain"
