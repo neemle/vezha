@@ -44,12 +44,25 @@
     }
 
     <nz-card class="vnc-card" #vncWrap>
-      @if (isWindows() && rdpState() !== 'connected') {
+      @if (isWindows() && rdpProblem() === 'legacy') {
+        <div class="rdp-login rdp-agent-problem" role="alert" data-testid="rdp-agent-too-old">
+          <h3>{{ 'vnc.agentTooOldTitle' | translate }}</h3>
+          <p>{{ 'vnc.agentTooOld' | translate }}</p>
+        </div>
+      } @else if (isWindows() && rdpState() !== 'connected') {
         <form class="rdp-login" (submit)="onLoginSubmit($event)" autocomplete="on">
           <h3>{{ 'vnc.loginTitle' | translate }}</h3>
           <p class="rdp-hint">{{ 'vnc.loginHint' | translate }}</p>
+          @if (reloginNeeded()) {
+            <p class="rdp-hint" role="status" aria-live="polite" data-testid="rdp-relogin">{{ 'vnc.reloginNeeded' | translate }}</p>
+          }
+          @if (rdpProblem() === 'no_ack') {
+            <div class="rdp-error" role="alert" data-testid="rdp-no-ack">{{ 'vnc.noLoginAck' | translate }}</div>
+          } @else if (rdpProblem() === 'timeout') {
+            <div class="rdp-error" role="alert" data-testid="rdp-timeout">{{ 'vnc.connectTimeout' | translate }}</div>
+          }
           @if (rdpError()) {
-            <div class="rdp-error">{{ rdpError() }}</div>
+            <div class="rdp-error" role="alert" data-testid="rdp-error">{{ rdpError() }}</div>
           }
           <input
             nz-input

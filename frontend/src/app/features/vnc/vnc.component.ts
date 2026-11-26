@@ -45,15 +45,59 @@ import { Server } from '../../core/models/server.model';
  */
 export const VNC_CLIENT_KEEPALIVE_MS = 20_000;
 
+/**
+ * VEZHA-26 R4v: how long the viewer waits for the agent to acknowledge `rdp_login`.
+ * A bridge agent answers with a `rdp_connecting` status right away; a pre-bridge
+ * (legacy) Windows agent ignores the login and never answers.
+ */
+export const RDP_LOGIN_ACK_TIMEOUT_MS = 15_000;
+
+/**
+ * VEZHA-26 R4v: upper bound from the login to the first desktop. It must stay above
+ * everything the agent can spend before it reports its own error, so the agent's message
+ * (not this generic timeout) is what the user sees. The agent's budget (agent/src/vnc/
+ * rdp.rs `run`, rdp_host.rs `HostGuard::acquire_blocking`): up to 20 s for the host
+ * guard (40 polls of a 250 ms connect timeout plus a 250 ms sleep), then its own 30 s
+ * connect timeout = 50 s, plus 25 s margin for the `sc start TermService` / `reg`
+ * subprocesses and scheduling = 75 s.
+ */
+export const RDP_CONNECT_TIMEOUT_MS = 75_000;
+
+/** Longest agent error text shown (agent messages embed library error text). */
+const MAX_AGENT_TEXT = 300;
+
 const TAG_FRAME = 0x01;
 const TAG_AUDIO = 0x02;
 const TAG_STATUS = 0x03;
+/** First byte of a raw JPEG (SOI): what a pre-bridge Windows agent sends instead of a tag. */
+const LEGACY_JPEG_BYTE = 0xff;
 
 type RdpState = 'idle' | 'connecting' | 'connected' | 'error';
 
-interface RdpLogin {
-  username: string;
-  password: string;
+/**
+ * Why a Windows session cannot start although the socket is up:
+ * `legacy` = raw JPEG frames arrived (pre-bridge agent), `no_ack` = no login
+ * acknowledgement and no frames in time, `timeout` = acknowledged but no desktop in time.
+ */
+export type RdpProblem = 'none' | 'legacy' | 'no_ack' | 'timeout';
+
+/**
+ * Agent-supplied text (an error code and message) as bounded display text: only
+ * strings are accepted, control characters are dropped and the length is capped.
+ * It is rendered with text interpolation, which Angular escapes (this component has
+ * no HTML sink), so it is deliberately NOT passed through `escapeHtml`: that would
+ * show a literal `&lt;`. Use `escapeHtml` if it is ever put into an HTML string.
+ */
+function agentText(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const clean = value
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u{0}-\u{1f}\u{7f}-\u{9f}\u{2028}\u{2029}]+/gu, ' ')
+    // invisible formatting that reorders or hides text: zero-width (U+200B-200F, U+2060,
+    // U+FEFF) and bidi overrides, embeddings and isolates (U+202A-202E, U+2066-2069)
+    .replace(/[\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}]/gu, '')
+    .trim();
+  return clean.length > MAX_AGENT_TEXT ? `${clean.slice(0, MAX_AGENT_TEXT)}...` : clean;
 }
 
 interface MicFormat {
@@ -64,7 +108,8 @@ interface MicFormat {
 
 interface RdpStatus {
   type: string;
-  message?: string;
+  message?: unknown;
+  code?: unknown;
   rate?: number;
   channels?: number;
   packet_size?: number;
@@ -105,6 +150,10 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly isWindows = computed(() => (this.server()?.os ?? '').toLowerCase().includes('win'));
   readonly rdpState = signal<RdpState>('idle');
   readonly rdpError = signal('');
+  /** VEZHA-26 R4v: legacy agent / no acknowledgement / connect timeout (see {@link RdpProblem}). */
+  readonly rdpProblem = signal<RdpProblem>('none');
+  /** True after a reconnect dropped a live login: the password is gone, ask again. */
+  readonly reloginNeeded = signal(false);
   readonly username = signal('');
   readonly password = signal('');
   readonly micOn = signal(false);
@@ -125,8 +174,9 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private canvasWidth = 0;
   private canvasHeight = 0;
 
-  /** Kept in memory only, to re-login after a WebSocket reconnect. */
-  private lastLogin: RdpLogin | null = null;
+  /** VEZHA-26 R4v: login acknowledgement / connect deadlines (cleared on every outcome). */
+  private ackTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -155,7 +205,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.restartBanner.hide();
     this.resizeObserver?.disconnect();
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
-    this.lastLogin = null;
+    this.password.set('');
+    this.clearLoginTimers();
     void this.audioCtx?.close().catch(() => undefined);
     this.wsConn?.close();
   }
@@ -174,26 +225,53 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     event.preventDefault();
     const username = this.username().trim();
     if (!username) return;
-    this.lastLogin = { username, password: this.password() };
-    // Don't keep the password in a reactive field once it is handed over.
+    // VEZHA-26 R4v: the password lives only in this call: it goes into the one
+    // login frame and is gone afterwards (signal and input element), so it is
+    // never kept for a later reconnect, never logged and never stored.
+    const password = this.password();
     this.password.set('');
+    const form = event.target as HTMLFormElement | null;
+    const field = form?.elements?.namedItem?.('password');
+    if (field instanceof HTMLInputElement) field.value = '';
     this.rdpError.set('');
+    this.rdpProblem.set('none');
+    this.reloginNeeded.set(false);
     this.rdpState.set('connecting');
     this.ensureAudio();
-    this.sendLogin();
+    this.sendLogin(username, password);
   }
 
-  private sendLogin(): void {
-    const login = this.lastLogin;
-    if (!login) return;
+  private sendLogin(username: string, password: string): void {
     const { width, height } = this.targetSize();
-    this.sendInputEvent({
-      type: 'rdp_login',
-      username: login.username,
-      password: login.password,
-      width,
-      height,
-    });
+    this.sendInputEvent({ type: 'rdp_login', username, password, width, height });
+    this.startLoginTimers();
+  }
+
+  private clearLoginTimers(): void {
+    if (this.ackTimer) clearTimeout(this.ackTimer);
+    if (this.connectTimer) clearTimeout(this.connectTimer);
+    this.ackTimer = null;
+    this.connectTimer = null;
+  }
+
+  private startLoginTimers(): void {
+    this.clearLoginTimers();
+    this.ackTimer = setTimeout(() => {
+      this.ackTimer = null;
+      // No status and no frames: an agent that predates the bridge ignores rdp_login.
+      this.failLogin('no_ack');
+    }, RDP_LOGIN_ACK_TIMEOUT_MS);
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      this.failLogin('timeout');
+    }, RDP_CONNECT_TIMEOUT_MS);
+  }
+
+  private failLogin(problem: Exclude<RdpProblem, 'none'>): void {
+    this.clearLoginTimers();
+    this.rdpProblem.set(problem);
+    this.rdpError.set('');
+    this.rdpState.set('error');
   }
 
   /** Remote desktop size that fills this page (mirrors the canvas CSS limits). */
@@ -324,12 +402,14 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         clientKeepaliveMs: VNC_CLIENT_KEEPALIVE_MS,
         onOpen: () => {
           this.connected.set(true);
-          // After a reconnect the agent has a fresh session: log in again
-          // with the credentials the user already gave (never after a
-          // failed login — those are cleared on error).
-          if (this.lastLogin) {
-            this.rdpState.set('connecting');
-            this.sendLogin();
+          // After a reconnect the agent has a fresh session and the password
+          // is gone (not kept past the login frame, VEZHA-26 R4v): show the
+          // login form again with the user name filled in.
+          const st = this.rdpState();
+          if (st === 'connected' || st === 'connecting') {
+            this.clearLoginTimers();
+            this.rdpState.set('idle');
+            this.reloginNeeded.set(true);
           }
         },
         onReconnecting: () => this.connected.set(false),
@@ -346,6 +426,10 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
     const tag = new Uint8Array(data, 0, 1)[0];
+    if (tag === LEGACY_JPEG_BYTE) {
+      this.onLegacyFrame();
+      return;
+    }
     switch (tag) {
       case TAG_FRAME:
         this.awaitingFrame.set(false);
@@ -362,6 +446,16 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  /**
+   * A raw JPEG (first byte 0xFF) on a Windows server: the agent predates the RDP
+   * bridge and will never answer `rdp_login`. It is not drawn (this view is the
+   * bridge viewer); the user is told what to do instead of seeing a blank page.
+   */
+  private onLegacyFrame(): void {
+    if (this.rdpState() === 'connected') return;
+    if (this.rdpProblem() !== 'legacy') this.failLogin('legacy');
+  }
+
   private onStatus(data: ArrayBuffer): void {
     let status: RdpStatus;
     try {
@@ -369,21 +463,40 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     } catch {
       return;
     }
+    // `null`, a number or an array parses but is not a status: not an ack either
+    if (status === null || typeof status !== 'object' || Array.isArray(status)) return;
+    // Any bridge status is the login acknowledgement: the agent is new enough.
+    if (this.ackTimer) {
+      clearTimeout(this.ackTimer);
+      this.ackTimer = null;
+    }
     switch (status.type) {
       case 'rdp_connecting':
+        this.rdpProblem.set('none');
         this.rdpState.set('connecting');
+        // A late answer after a `no_ack` finds both deadlines gone: arm the connect one again,
+        // so the view cannot stay on "connecting" for ever.
+        if (!this.connectTimer) {
+          this.connectTimer = setTimeout(() => {
+            this.connectTimer = null;
+            this.failLogin('timeout');
+          }, RDP_CONNECT_TIMEOUT_MS);
+        }
         break;
       case 'rdp_connected':
+        this.clearLoginTimers();
+        this.rdpProblem.set('none');
         this.rdpState.set('connected');
         this.rdpError.set('');
         this.watchResize();
         setTimeout(() => this.vncCanvas()?.nativeElement.focus(), 0);
         break;
       case 'rdp_error':
-        // Wrong password etc.: show the reason and ask again; never re-send.
-        this.lastLogin = null;
+        // Wrong password etc.: show the reason (as text) and ask again; never re-send.
+        this.clearLoginTimers();
+        this.rdpProblem.set('none');
         this.rdpState.set('error');
-        this.rdpError.set(status.message ?? 'Remote Desktop connection failed');
+        this.rdpError.set(this.agentErrorText(status));
         break;
       case 'mic_open':
         this.micFormat = {
@@ -401,6 +514,14 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
       default:
         break;
     }
+  }
+
+  /** "[code] message" from an `rdp_error` status, as bounded plain text. */
+  private agentErrorText(status: RdpStatus): string {
+    const code = agentText(status.code);
+    const message = agentText(status.message);
+    if (code && message) return `[${code}] ${message}`;
+    return message || code || 'Remote Desktop connection failed';
   }
 
   // ───────────────────────── drawing ─────────────────────────

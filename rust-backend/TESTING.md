@@ -17958,7 +17958,7 @@ At 8 to 10 min cached and 15 to 20 min cold, at 0.006 USD per minute: **0.048 to
 
 - **A workflow file can only be verified on GitHub.** Nothing below has run there; the draft was not even syntax-checked by Actions. The repository's own guards (`scripts/ci/verify-action-pins.sh`, `scripts/ci/check-ci-guards.sh`) were not run against it. The actions in the draft carry the pins (SHA plus the comment form) that `ci.yml` and `release.yml` already use; run `verify-action-pins.sh` and `check-ci-guards.sh` once the file exists. The Docker images in the draft (`redis:7-alpine`, `nats:2-alpine`, `keycloak:26.1`) are tags, not digests, unlike `neemle/pg.lite` in `start-postgres.sh`: a weekly job on floating tags can go red without a repository change. **The digests must be filled at wiring time** (they are not recorded here and none is invented): for each image, `docker buildx imagetools inspect redis:7-alpine --format '{{.Manifest.Digest}}'` (or `docker pull <tag>` and then `docker inspect --format '{{index .RepoDigests 0}}' <tag>`), and put `<tag>@sha256:<digest>` into the three `*_IMAGE` variables of the draft.
 - **The draft's form differs from the measured form, so "12 pass + 3 skip" has never been observed in it.** The measured runs used the official Playwright image (browsers, fonts and libraries inside) in a shared network namespace; the draft installs Chromium and WebKit on the runner (`npx playwright install --with-deps chromium webkit`, different fonts and libraries) and uses host networking. A first red run there may come from that difference and not from a regression.
-- **Host networking exposes the unauthenticated services on the runner.** With `--network host`, Keycloak `start-dev` (with its throwaway admin), Redis and NATS (no authentication) listen on 0.0.0.0 of the runner. That is fine on an ephemeral GitHub-hosted VM and NOT fine on a self-hosted runner (`start-postgres.sh` itself notes reused self-hosted runners): there, bind them to 127.0.0.1 (`--http-host=127.0.0.1` for Keycloak, Redis and NATS bound to 127.0.0.1) or do not use host networking. The `KC_PASS` literal is not a secret (a throwaway value of a container that dies with the runner); the first spec that logs in must be reviewed before its traces and videos are uploaded as artifacts.
+- **Host networking exposes the unauthenticated services on the runner.** With `--network host`, Keycloak `start-dev` (with its throwaway admin), Redis and NATS (no authentication) listen on 0.0.0.0 of the runner. That is fine on an ephemeral GitHub-hosted VM and NOT fine on a self-hosted runner (`start-postgres.sh` itself notes reused self-hosted runners): there, bind them to 127.0.0.1 (`--http-host=127.0.0.1` for Keycloak, Redis and NATS bound to 127.0.0.1) or do not use host networking. `KC_PASS` is generated per run by the first step (no literal in the file, masked in the log), and the artifacts are scanned for secrets and purged before the upload (R3 QA-fix: `tests/e2e/README.md`, "Artifacts are sensitive").
 - GitHub disables the scheduled workflows of a public repository after 60 days without repository activity (besides the notification limit recorded below).
 - The draft uses host networking on the runner; the stack that was measured used a shared network namespace (equivalent for `localhost`, not identical). The image built by `Dockerfile.services` was run (10 green runs), but with the shared namespace, not with `--network host`, and not on a GitHub runner. The draft's Postgres wait is the repository's `wait-for-tcp.sh --postgres` (TCP plus the protocol handshake), the form `ci.yml` runs, and is NOT the form that was run in Docker here (`nc -z` from a throwaway container: with `PG_NETWORK` nothing is published on the host). The QA showed the first draft's wait, a bare `/dev/tcp` connect, cannot fail while Docker's published-port proxy listens, which is why it was replaced.
 - A failing weekly run notifies only the user who last edited the cron line; nothing alerts the team.
@@ -17995,8 +17995,8 @@ permissions:
 env:
   PG_PORT: '5432'
   PG_CONTAINER: e2e-pg
-  KC_USER: e2e
-  KC_PASS: e2e-test-only   # not a secret: a throwaway value of a container that dies with the runner
+  KC_USER: e2e-admin
+  # KC_PASS is generated per run by the first step (never a literal in the file)
   # FILL AT WIRING TIME: replace each tag by <tag>@sha256:<digest>, e.g.
   #   docker buildx imagetools inspect redis:7-alpine --format '{{.Manifest.Digest}}'
   REDIS_IMAGE: redis:7-alpine
@@ -18012,6 +18012,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           persist-credentials: false   # the job never pushes
+
+      - name: Generate the throwaway Keycloak admin password
+        timeout-minutes: 1
+        run: |
+          pass=$(openssl rand -hex 16)
+          echo "::add-mask::$pass"
+          {
+            echo "KC_PASS=$pass"
+            echo "VEZHA_E2E_KC_ADMIN=$KC_USER"
+            echo "VEZHA_E2E_KC_ADMIN_PASSWORD=$pass"
+          } >> "$GITHUB_ENV"
 
       - name: Ensure .docker-certs exists
         timeout-minutes: 1
@@ -18086,6 +18097,21 @@ jobs:
         working-directory: tests/e2e
         timeout-minutes: 10
         run: CI=1 npm test
+
+      # Artifacts are sensitive (tests/e2e/README.md): scan them for the run's secrets and delete the
+      # files that hold one BEFORE the upload; the step fails the job when it finds something. It runs
+      # whatever the suite's result was, and so does the check that no test user is left in Keycloak.
+      - name: Scan the artifacts for secrets
+        if: always()
+        working-directory: tests/e2e
+        timeout-minutes: 3
+        run: sh scripts/scan-artifacts.sh --purge --cleanup
+
+      - name: No test user left in Keycloak
+        if: always()
+        working-directory: tests/e2e
+        timeout-minutes: 3
+        run: npm run check:users
 
       - name: Container logs on failure
         if: failure() || cancelled()
@@ -20054,3 +20080,201 @@ Host Git Bash run of `test-public-export.sh` (the host cannot create a symlink, 
 ### Cleanup
 
 Containers all `--rm`; images `vezha-r8pubint-*` removed by exact name. Scratch under the session scratchpad subfolder `r8pubint`; two partial local clones there (`clone`, `clone2`) could not be removed because recursive deletion is hook-blocked.
+
+## VEZHA-26 R3
+
+Slice R3 of VEZHA-26 (Windows RDP bridge verification): a simulated Windows agent in the `mock-agent` and a Playwright spec that drives the SPA's Windows viewer against it. Branch `run8-r3` (base `ebfd9738`). Touched: `rust-backend/crates/mock-agent/` (Cargo.toml, Cargo.lock, `main.rs`, new `rdp_inband.rs`, `rdp_sim.rs`), `tests/e2e/` (README, `fixtures/mock-agent.ts`, new `fixtures/stack.ts`, new `tests/windows-viewer.spec.ts`) and this section. No component code, no `stack/`, no `docker/keycloak/vezha-realm.json`, no tracker item.
+
+### What proves what
+
+| Tier | Proves | Does NOT prove |
+|---|---|---|
+| `cargo test -p mock-agent` (14 tests, plain tier) | the in-band byte protocol of the simulator: tags and layouts pinned as literals, `parse_login` / `clamp_size` / the resize guard as the agent has them, the scenario table, the JPEG encoder against an independent bit-level decoder | that the REAL agent produces the same bytes (the agent crate is Windows-only and cannot be linked: R1 adds the golden fixtures on the agent side) |
+| `tests/windows-viewer.spec.ts` (18 tests per Chromium project) | the real SPA viewer, the real backend (WebSocket relay, gRPC agent stream, licence gate, audit rows), a real Keycloak sign-in, with a simulated agent: login form, `rdp_login` content, decode and paint of frames by the browser's JPEG decoder, resize, input, audio scheduling, microphone packets, every error surface, session end, reconnect with re-login, an old agent | RDP, NLA/CredSSP against Windows, TermService and the registry flip, headless sessions, real audio and microphone devices, Pro takeover, firewall exposure: the owner's runbook R0-R11 |
+
+### The simulator (`mock-agent --rdp-sim`, `--rdp-legacy`)
+
+* `--rdp-sim`: reports `Windows 11 Pro`, `has_gui`, answers `VNC_START` with `VncAction::Started`, runs one `SimSession` per tunnel session, ends on `VNC_STOP`. `--rdp-legacy`: an agent from before the bridge (raw JPEG frames, first byte 0xFF, every 500 ms; `rdp_login` ignored, no status messages: VEZHA-26 G4). `--os`, `--agent-version`, `--has-gui` exist for specs that need another identity (the R4v version gate). New also: the server id of the join is now carried into the `Hello` (it was dropped: the Hello went out with an empty id), one hostname for join and Hello, `MOCK_AGENT_SERVER_ID` / `MOCK_AGENT_READY` marker lines on stdout.
+* Viewer to agent, as `agent/src/vnc/rdp.rs`: `rdp_login` (user name trimmed, size clamped to 640..4096 by 480..4096 and made even, domain optional), `resize` (ignored below 200 either way, else clamped), `mousemove|mousedown|mouseup|wheel|keydown|keyup|ctrl_alt_del`, binary `[0x02]+PCM` microphone, the empty keepalive. Agent to viewer: `[0x01]+JPEG`, `[0x02]+u32le rate+u8 channels+PCM s16le`, `[0x03]+JSON` (`rdp_connecting`, `rdp_connected {width,height}`, `rdp_error {message}`, `mic_open {rate,channels,packet_size}`, `mic_close`).
+* Frames are grayscale baseline JPEGs of flat 8x8 blocks written by a 90-line encoder (no codec dependency, no new crate besides `serde_json` that the workspace already has): the background gray is the scene, the top row of blocks carries a 16-bit sequence number, so a browser test reads the size, scene and frame number back from canvas pixels. Typing or clicking switches the scene and sends a new frame; a resize sends a frame of the new size.
+* The login picks the outcome (table in `rdp_inband.rs`): `baduser` or password `wrong-password` (login failed), `nlafail` (CredSSP/NLA text), `hostoff` (RDP disabled, `rdp_auto_enable = false`), `timeout`, `slowhost` (2.5 s), `dropper` (connected, then "Remote Desktop connection closed" after 1.5 s), anything else connects.
+* `--rdp-log FILE`: one JSON object per message the viewer sent (kind, session, time, fields; the password only as SHA-256 and length). Standard input steers live sessions: `end`, `error <text>`, `status <json>`, `audio <ms> [rate [ch]]`, `mic-open [rate [ch [packet]]]`, `mic-close`, `frame <w> <h>`, `legacy-frame`, `raw <hex>`.
+
+### The spec and the authentication path
+
+The E2E stack seeds no user and the VEZHA-51 spec never logged in. What this spec does, with no database write and no realm edit (`fixtures/stack.ts`): creates a user in Keycloak through the admin REST API with the realm role `platform-admin` (unique per run), signs in through Keycloak's real login form (PKCE, the SPA's own flow), then with the session cookies and the `X-CSRF-Token` header creates a cluster, a join OTP per agent, lets the mock agent enrol and join, and issues the server a licence through `POST /api/platform-admin/servers/{id}/issue-license` (remote control needs a licence: `0x000B0010` otherwise). It needs, beyond the VEZHA-51 stack: a backend in `MODE=enrollment` (the join RPC is not served by business-api's embedded gRPC, which serves the agent stream only), the mock-agent binary in the Playwright container, and the Keycloak admin pair reachable at `localhost:8180`. README "The Windows viewer spec" and step 5b say how. Why this and not the others considered: `ALLOW_SELF_SERVE_REGISTRATION` plus `POST /api/auth/register` would also work but still needs the admin role for the licence; the password grant behind `POST /api/auth/login` depends on a realm client setting that the realm hardening may change, the browser form does not.
+
+18 tests per Chromium project (desktop-1920, laptop-1440, phone-pixel5; the two WebKit projects skip: the microphone test needs Chromium's fake device), serial inside a project, one user, cluster, licence and agent per project:
+
+| Area | Tests |
+|---|---|
+| login form | shown for a Windows server, canvas hidden, Connect disabled without a user name, nothing sent before submit; `rdp_login` carries the typed name, the password intact (SHA-256), the window size; the desktop appears at the logged-in size (JPEG decoded by the browser, scene and frame number read back) |
+| error surfaces | wrong password: message, user name kept, password cleared, never re-sent, retry connects; `nlafail`, `hostoff`, `timeout` messages shown; a slow host keeps the button loading; a drop after connect surfaces as an error and the form logs in again |
+| resize | a window resize sends one `resize` (the 400 ms debounce), the desktop is redrawn at the new size, no black canvas; the narrow extreme asks for 640, a very wide window follows the card (the page container has a maximum width: the viewer cannot ask for more than the card, so the 4096 clamp is not reachable from the window and is covered by the Rust test) |
+| input | click position mapped to desktop coordinates, key down and up with `code`, wheel, Ctrl+Alt+Del; typing changes the picture |
+| audio and microphone | ten 20 ms packets are decoded and scheduled (an `AudioContext` spy: 10 starts, 0.2 s, 44100 Hz, 2 channels); malformed frames (unknown tag, bad JPEG, audio out of range, cut short, bad status JSON) are ignored and the session carries on; the microphone toggle with Chromium's fake device sends 640-byte packets only after `mic_open` and stops after `mic_close` |
+| lifecycle | `end` (agent `Stopped`): the page shows disconnected and does not reconnect; a client socket drop reconnects and logs in again by itself with the credentials from memory on a NEW tunnel session, with the "new session" notice; the 20 s keepalive arrives as an empty message |
+| old agent (G4) | `--rdp-legacy`: the login is ignored and raw 0xFF frames stream; the spec pins TODAY's behaviour (8 s later: no desktop, no error, the button still spinning: the blank page). With `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT=1` the other test runs instead and expects a visible error and a usable form (what R4v must deliver); it is skipped otherwise |
+
+### Runs
+
+Stack: README option B in Docker (network `vezha-e2e-net`, `e2e-*`), `vezha-backend` and `mock-agent` built in `vezha165-live:1` (cargo 1.100, cold target dir `/target/r8r3`, 8 min on a shared machine), SPA built in `node:24`, Postgres, Redis, NATS, Keycloak 26.1, business-api, a second backend in `MODE=enrollment`, Playwright 1.65.1 in the API's network namespace.
+
+| Run | Result |
+|---|---|
+| first full run of the spec, desktop-1920 only | 8 passed, 1 failed (the 4096 clamp is unreachable from the viewer: fixed in the spec), 10 not run (serial mode) |
+| desktop-1920, fixed | 18 passed, 1 skipped by design, 1.9 min |
+| whole suite, 5 projects, CI mode (1 retry) | 65 passed, 1 flaky (phone-pixel5 reconnect test: a spec assumption, see Findings), 44 skipped, 7.8 min |
+| whole suite, no retries, 3 workers, after the first spec fixes | windows spec: 3 failed (a frame number assumed 0, a key-up read early, a half-written log line); fixed |
+| whole suite, no retries, 3 workers | 1 failed (frame number after a layout resize on laptop-1440); fixed (`<= 1`) |
+| **final: whole suite, no retries, 3 workers** | **66 passed, 0 failed, 0 flaky, 44 skipped, 5.5 min**: smoke 12 passed + 3 skipped as before (VEZHA-51 spec unchanged), windows viewer 18 passed on each of desktop-1920, laptop-1440, phone-pixel5, 3 + 38 skipped by design (the R4v test per project, and the two WebKit projects) |
+
+One clean no-retry run of the final spec is the evidence; it was not run 10 times (the budget). The suite shares one machine with other agents' builds, which is the likely source of the timing flakes above.
+
+### Planted failures (701)
+
+| Planted | Where | Caught by |
+|---|---|---|
+| `clamp_size` stops making the width even | simulator | 3 Rust tests (`a_good_login_...`, `parse_login_mirrors_the_agent`, `resize_follows_...`) |
+| resize guard `w < 200` becomes `w < 100` | simulator | `resize_follows_the_agent_guard_and_redraws` |
+| `TAG_AUDIO` 0x02 to 0x04 | simulator | `the_wire_bytes_are_pinned_as_literals` (it SURVIVED the first version of the suite: every test used the constant on both sides; the literal-pinning test was added because of it) |
+| the mic tag check compares with `TAG_STATUS` | simulator | 2 Rust tests |
+| JPEG padding bits 1 to 0 | simulator | 3 Rust tests (golden bytes, decoder round trip, typing) |
+| sequence-bit zero is gray 1 instead of 0 | simulator | 2 Rust tests |
+| resize answers a frame 2 pixels too wide | simulator, release binary | spec `resizing the window ...`: `Expected "842x600 bg scene0"`, `Received "844x600 bg scene0"` |
+| typing no longer changes the scene | simulator, release binary | spec `mouse, keyboard, wheel ...` |
+| the viewer sends width and height swapped in `resize` | `vnc.component.ts` in a copy built into the SPA (not committed) | spec `resizing the window ...`: `Received "600x842==842x600"` |
+
+All planted changes were reverted (source compared byte for byte, binary and SPA rebuilt or re-copied before the final run).
+
+### Findings while building it
+
+* The first full run (CI mode, one retry) had 1 flaky test on `phone-pixel5` and the second run (no retries) 3 failures; all were SPEC problems fixed here, none a viewer defect: a frame number assumed to be 0 after a reconnect (a layout resize on laptop and phone sends one more frame), a key-up read before it arrived, and the log file read while the agent was half way through a line. No test is retried to green.
+* The viewer cannot ask for a desktop wider than its card (the page container's maximum width), so the agent's 4096 clamp is unreachable from the browser.
+* G4 reproduced: with an old agent the viewer shows the login form with a spinning button for ever (no error, no timeout): pinned by the spec until R4v.
+
+### Blocked, and why
+
+* Anything that needs a real Windows host or a real RDP server (R2 xrdp container, R5 runbook).
+* The legacy-agent TIMEOUT behaviour: R4v is not in this base; the test exists and is switched by `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT=1`.
+* Version gate ("agent too old"): the simulator takes `--agent-version`, but no spec uses it until R4v defines the rule.
+* The password-not-logged proof (the ticket's open question) needs the backend logs; the spec shows the password reaches the agent intact and the simulator never writes it, it does not read the backend log. Left to R4a's planted-password test.
+* Not wired into CI (VEZHA-51 decision stands: no workflow touched). The spec adds about 2 minutes per Chromium project to a run (the keepalive test alone waits 20 s).
+
+### Gates
+
+* `cargo fmt --check -p mock-agent`: clean. `cargo test -p mock-agent --locked`: 14 passed. `cargo clippy -p mock-agent --all-targets --locked`: 1 warning (the existing `collapsible_if` of `main.rs`; the existing `unnecessary_operation` of the same file is gone with the dropped tuple), so the backend baseline does not grow (147 locations in 23 groups before; 146 in 22 by the baseline's own counting, the file's other groups unchanged). The workspace clippy gate script itself was not run (it compiles the whole backend, 8 minutes here); the mock-agent part was run alone and compared with its baseline lines.
+* No DB code touched: DB tier not run. `Cargo.lock`: one line (`serde_json` in the `mock-agent` entry; the crate is already locked).
+
+### Cleanup
+
+All `e2e-*` containers stopped (the `--rm` ones vanished) and `e2e-api` removed with `docker rm`; network `vezha-e2e-net` removed; `cargo clean` on `/target/r8r3` (6307 files, 1.8 GiB; `/target/r8r3` is gone from `vezha165-target`); the images pulled for this (`playwright:v1.65.1-noble`, `keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`) removed with `docker rmi`; the SPA tar, the stack script, mutation scripts and build logs deleted. Left, not mine: three anonymous volumes of other agents' running Postgres containers (`r8be-pg`, `r8s1-pg`, `r8v2-pg`), `vezha165-live:1`, `node:24`, `alpine:3`, `neemle/pg.lite`, `q23-nm`, `vezha165-target`, `vezha-shared-cargo`.
+
+## VEZHA-26 R4v
+
+Windows RDP viewer hardening (frontend only). Files: `frontend/src/app/features/vnc/vnc.component.ts` and `.html`, the new spec `vnc.rdp.spec.ts` (23 tests), and five keys under `vnc.` in `frontend/public/assets/i18n/en.json` and `uk.json`.
+
+| Gap | Behaviour now | Spec group |
+|---|---|---|
+| G4 legacy agent (raw 0xFF JPEG, `rdp_login` ignored) | A 0xFF first byte on a Windows server shows the "agent too old" alert (`role="alert"`, run `vezha-agent install`) and is not drawn; an established bridge session is never disturbed by one | `legacy agent (G4)` |
+| login handshake timeout | After `rdp_login` the agent must answer with any status frame within `RDP_LOGIN_ACK_TIMEOUT_MS` (15 s) or the viewer shows "no answer, may be too old or offline" (`rdpProblem = no_ack`) and the form returns for a retry; acknowledged but no desktop within `RDP_CONNECT_TIMEOUT_MS` (45 s, above the agent's own 30 s) is a distinct `timeout`; `rdp_connected`, `rdp_error`, a reconnect and destroy cancel the deadlines | `login handshake` |
+| agent error text | `rdp_error` `code` and `message` are accepted only as strings, control characters are dropped, 300 character cap, shown by text interpolation with `role="alert"`; the hostile spec proves no element is created. `escapeHtml` is deliberately NOT applied (there is no HTML sink here and it would print a literal `&lt;`; the `xss-sinks` scan keeps `innerHTML` out of the SPA) | `agent errors are shown as text` |
+| password retention | The password is read once in `onLoginSubmit`; the signal and the input element are cleared at once and no field keeps it. BEHAVIOUR CHANGE: a WebSocket reconnect no longer re-logs in automatically (that needed the password in memory); the form returns with the user name filled in and a "sign in again" hint | `the password is not kept` |
+| keepalive and reconnect banner | Unchanged (`clientKeepaliveMs`, stale threshold 120 s for Windows, restart banner); the two existing specs still pass | `keepalive and reconnect banner are unchanged` |
+
+Note for R3 (Playwright windows-viewer spec): the planned "reconnect re-login" scenario must now expect the login form with a pre-filled user name and NO second `rdp_login` frame.
+
+Gate (node:24, source copied to a tmpfs, `npm ci` there, nothing left on the host): `npm run test:ci` 85 files / 1210 tests (baseline 84 / 1187 plus the new spec's 1 file / 23 tests; best full run 1209 passed, 1 unrelated 5 s timeout, never a vnc test; the vnc, admin-servers and xss-sinks files together 5 files / 64 tests green); `ng build --configuration production` green (existing CommonJS warnings only). On this host, with several agents' containers running, the 5 s per-test timeouts of unrelated specs (admin-servers, xss-sinks, server-list, historical-view) fail 1 to 6 tests per run, a different set each time and green when those files run alone: re-run when the host is quiet.
+
+Planted failures (each mutation applied to the component or template, the vnc specs run, restored, `cmp` identical):
+
+| Mutation | Red tests |
+|---|---|
+| `LEGACY_JPEG_BYTE` 0xff to 0xfe | 2 |
+| ack timeout set to 2e9 ms | 2 |
+| a status frame no longer cancels the ack timer | 2 |
+| error rendered with `[innerHTML]` | 1 (hostile text) |
+| password signal not cleared at submit | 3 |
+| password copied to a private field | 2 |
+| `console.log` of the password | 1 |
+| `clientKeepaliveMs: 0` | 2 (one is the existing keepalive spec) |
+| reconnect leaves the state `connecting` | 1 |
+
+## VEZHA-26 R3/R4v QA-fix batch
+
+Branch `run8-r3fix` (base `c47d6e1c` = R3 + the merged R4v viewer; merged in on top: `run8-r3-qa` (QA commit `c2b6f8e5`, which the stated base did not contain) and `run8-r4v-qa` (`6a67dece`)). Touched: `frontend/src/app/features/vnc/` (viewer fixes and the QA specs), `rust-backend/crates/mock-agent/` (simulator), `tests/e2e/` (fixtures, config, spec, scripts, README) and this file. No `stack/`, no backend or agent code, no tracker ticket.
+
+### Findings and status
+
+| # | Finding | Status | Where |
+|---|---|---|---|
+| 1 | spec race in `malformed frames are ignored` | kept the draw-event assertion of `c2b6f8e5`; 18 of 18 first-attempt passes over the 6 whole-suite runs r3 to r8 (3 Chromium projects each) | spec |
+| 2a | reconnect test expected an automatic second `rdp_login` | rewritten: the form returns with the user name filled in, the password empty and the polite "sign in again" hint (`role=status`, `aria-live=polite`), no second `rdp_login` on its own, a manual sign-in sends the second one on the new tunnel session and reaches connected | `after the socket drops and reconnects the sign-in form returns ...` |
+| 2b | legacy test used `fillLogin` on a form that is gone | one test pins the alert: `data-testid="rdp-agent-too-old"`, `role=alert`, the title and the `vezha-agent install` text, no login form, hidden canvas, no frame painted; the `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT` switch and the "current behaviour" test are gone | `an old Windows agent ...` |
+| 2c | R4v timeouts | the deadlines are SPA constants with no hook (and a hook in production code is not allowed), so the specs jump the page clock (`page.clock`: install after the form is ready, submit, `pauseAt`, then `fastForward` / `runFor`): `mute` login: no "no answer" message at 8 s, the message (`role=alert`) at 16 s, form usable, user name kept; `stuck` login: nothing at 20 s and 55 s, the timeout message at 80 s; a late `rdp_connecting` after the no-answer message re-arms the connect deadline. The same deadlines stay pinned by the fake-timer vitest specs | 3 spec tests, `vnc.rdp.spec.ts`, `vnc.rdp.qa.spec.ts` |
+| 3a | secrets in source | `VEZHA_E2E_KC_ADMIN` / `VEZHA_E2E_KC_ADMIN_PASSWORD` come from the environment only, a run without them stops in global setup with a clear message (guard test runs it); README step 0 generates a random pair per stack, the compose file's `KEYCLOAK_ADMIN*` values map onto the two names; the test users' passwords are `randomBytes(18)` | `fixtures/stack.ts`, README |
+| 3b | secrets in artifacts | the sign-in runs in a browser Playwright Test does not instrument (no trace, video, screenshot of it), the specs start from its storage state, seeding uses Node `fetch`; `trace: 'retain-on-failure'`; known secrets are registered (outside the artifact directories) and masked in thrown errors; README "Artifacts are sensitive". Found while testing: the HTML report titles a step `Fill "<password>"` whatever browser ran it, so the password is set with `evaluate` (a guard test forbids `fill(user.password)`); a retained trace of a failing spec holds the session cookies in its network log, which is what the scan is for (r1, r2, r5, r8 had such traces and the scan flagged them, `--purge` removes them) | `fixtures/`, `playwright.config.ts` |
+| 3c | users never deleted | global teardown deletes every recorded user by id (even after failures) and any `r3-*` user newer than the run start; global setup sweeps `r3-*` users older than the run start (`VEZHA_E2E_SWEEP_GRACE_MIN` for a shared Keycloak); `npm run check:users` counts what is left. 0 left after every run below | `global-*.ts`, `scripts/count-test-users.mjs` |
+| 3d | artifact scan | `scripts/scan-artifacts.sh` (`npm run scan:artifacts`, `npm run test:checked`) over `test-results/` and `playwright-report/`: raw, URL-encoded and base64 forms of every registered secret and the admin password, inside files, zip archives (traces) and the base64 zip of the HTML report; never prints a value; exit 1 on a finding or an unreadable archive, 2 when it has nothing to look for; `--purge` deletes the files that hold a secret. The draft CI above has the generated password, the purging scan before the upload and the user check. Limit: an OTP is 6 digits, shorter than the 8 characters a registered secret must have, so it is masked and scanned for only through the cookies and tokens around it; text drawn inside a screenshot or video is not read | `scripts/` |
+| 4 | `rdp_connected` dimensions only in Rust tests | the spec taps every agent status message in the page and asserts `rdp_connected` equals the asked size (made even) with width first, that the canvas has that size, that the simulator logged the same; plus a `capped` login where the server gives less than asked and the canvas, the status and the click mapping follow the announced size | `login sends rdp_login ...`, `a server that gives a smaller desktop ...` |
+| 5 | simulator divergences | closed a to f, listed below | `rdp_inband.rs`, 9 new unit tests |
+| 6 | clamp lower bound | `clamp_bounds_are_pinned_on_both_axes` kept (in the 24) | |
+| R4v | QA findings of the viewer (coordinator addendum) | C1 controls, U+2028/2029, bidi overrides and isolates, zero-width characters are removed from agent text (300 cap kept); the connect deadline is 75 s: the agent spends up to 20 s in `HostGuard::acquire_blocking` (40 polls of a 250 ms connect timeout plus a 250 ms sleep) and then its own 30 s connect timeout, 50 s, plus 25 s for the `sc`/`reg` subprocesses and scheduling; a late `rdp_connecting` after a `no_ack` re-arms the connect deadline; a status JSON that is `null` or not an object is ignored; the relogin hint is `aria-live=polite`; the first vnc spec's hook has a 60 s timeout; the six `it.fails` pins are plain tests | `vnc.component.ts/.html`, `vnc.rdp*.spec.ts` |
+
+### Simulator divergences from `agent/src/vnc/rdp.rs` (closed, and documented where not)
+
+| | Now | Test |
+|---|---|---|
+| a | a `resize` is answered with a frame only when the adjusted size (`adjust_display_size`: 200..=8192, width even) changes; the `capped` host keeps its cap on every resize | `resize_is_answered_only_when_the_adjusted_size_changes`, `adjust_display_size_is_pinned_like_ironrdp`, `rdp_connected_carries_the_size_the_server_chose` |
+| b | a second `rdp_login` while the bridge is live (accepted login until an error ends it) is ignored and logged `rdp_login_ignored` | `a_second_login_on_a_live_bridge_is_ignored`, spec `a second rdp_login on a live session is ignored by the bridge` |
+| c | microphone packets are dropped before `mic_open` (and after `mic_close`, and with packet size 0), re-chunked to `packet_size`, a backlog over 16 packets is dropped; logged `mic` (with `packets`) or `mic_dropped` (with the reason); the spec's "640 bytes" is now "every forwarded packet is 640 and bytes in = packets out + the pending remainder" | `the_microphone_is_gated_rechunked_and_bounded_like_the_agent`, the microphone spec |
+| d | a left click or a printable key (Enter, Backspace, Delete, Tab) changes the scene and sets the dirty flag, the frame leaves on the 20 ms tick at most `fps` times a second (`fps` of `VNC_START`, default 10); modifiers, arrows, right click, wheel, moves repaint nothing | `input_repaints_only_when_the_scene_changes_and_at_the_fps_rate`, the input spec (Shift draws no frame) |
+| e | frames are colour baseline JPEGs (YCbCr 4:4:4, JFIF); an independent decoder in the tests; the spec checks all three channels of the scene colour | `the_picture_is_colour_not_gray`, `jpeg_round_trips_through_an_independent_decoder` |
+| f | `rdp_connected` carries the size the server chose; the `capped` login gives at most 1280x720 | `rdp_connected_carries_the_size_the_server_chose` |
+| not closed | the real server's resize is a re-activation round trip, here the answer is at once; the login, resize and `frame` command frames bypass the fps limiter (they stamp its clock); the "scene changes on this input" rule is the simulator's, not a Windows desktop's; the host guard, NLA and the 30 s connect timeout are scenarios; the real encoder's JPEG quality and 4:2:0 subsampling; the scenarios `mute` and `stuck` are inventions to reach the viewer's deadlines | header of `rdp_inband.rs` |
+
+### Gates
+
+* `cargo test -p mock-agent --locked`: **24 passed** (the 14 of R3, the QA clamp test, 9 new). `cargo fmt --check -p mock-agent` clean. `cargo clippy -p mock-agent --all-targets --locked`: 1 warning, the existing `collapsible_if` in `main.rs` (an unused `jpeg_gray` warning that the refactor introduced was removed with `#[cfg(test)]`); the backend baseline (147 locations in 23 groups) is not touched. `Cargo.lock` unchanged.
+* Frontend vitest, node:24 container, `--rm`, source copied to a tmpfs: the four vnc spec files **60 passed** (`vnc.component`, `vnc.reconnect`, `vnc.rdp`, `vnc.rdp.qa`, the QA file with its six `it.fails` flipped). One full run (`npm run test:ci`): 1224 passed, 11 failed, all of them 5 s or 10 s timeouts in unrelated files (`server-list`, `channel-list.verification-limits.qa`, five more files) on a host with a load of 100%, none in a vnc file, the failure the R4v section already documents.
+* `npm run test:guards` (node --test, in the Playwright container): 6 passed.
+* E2E, README option B in Docker (network `vezha-r3fix-net`, containers `r3fix-*`), CI mode (`CI=1`, 2 workers, 1 retry) on the three Chromium projects, whole suite (smoke spec included), the scan and the user check after every run:
+
+| Run | Spec at | Result | Scan | Users left |
+|---|---|---|---|---|
+| r1 | first version (re-signed in every 2 minutes) | 71 passed, 1 failed, 1 flaky, 9.1 min: the re-sign-in itself took more than a test's 60 s budget on phone-pixel5 | secrets in the retained traces: flagged | 0 |
+| r2 | sign in once | 75 passed, 1 flaky (the `capped` click mapping, desktop-1920), 5.5 min | the report held the password (`Fill "<password>"` step): flagged, fixed with `evaluate` | 0 |
+| r3 | capped host keeps its cap, password via evaluate | **76 passed, 0 flaky**, 6.1 min | clean | 0 |
+| r4 | same | **76 passed, 0 flaky**, 5.1 min | clean | 0 |
+| r5 | same | 75 passed, 1 flaky (`stuck` at a 1 s margin, desktop-1920), 5.5 min | traces of the failed attempt: flagged | 0 |
+| r6 | margins widened | **76 passed, 0 flaky**, 4.7 min | clean | 0 |
+| r7 | same | **76 passed, 0 flaky**, 5.0 min | clean | 0 |
+| r8 | same | 75 passed, 1 flaky (`no answer` at 8 s, phone-pixel5), 10.9 min on a heavily loaded host | traces of the failed attempt: flagged | 0 |
+
+  The 2 skipped are the smoke spec's phone-only tests on the desktop projects, by design. Per-test matrix: every one of the 24 windows-viewer tests and the 2 smoke tests passed at the first attempt on all three projects in r3, r4, r6 and r7; the only first-attempt failures in r3 to r8 are the two flaky ones named above (both caused by the page clock also running in real time, so a slow host moved a "not yet" check past its deadline: fixed by pausing the clock after the submit, 9 of 9 on the three clock tests of the three projects afterwards). **The 3 consecutive clean whole-suite runs of the brief were not reached on the final spec**: r6 and r7 are clean, r8 was flaky on a host whose load made the run take twice as long, and the pause fix landed after it; no whole-suite run was repeated after the fix (the deadline). Retries are on in CI mode and a flaky test is reported, not counted as green.
+
+### Planted failures
+
+| # | Planted | Where | Caught by |
+|---|---|---|---|
+| 1 | admin password literal back (`|| 'e2e-test-only'`) | `fixtures/stack.ts` | `test:guards`: red (1 failed) |
+| 2 | scan script missing (renamed) | `scripts/` | `test:guards`: red (2 failed) |
+| 3 | teardown skipped (`return;` first) | `global-teardown.ts` | one spec test then `check:users`: 1 `r3-*` user left, exit 1 (the leftover was then deleted by `--delete`, 0) |
+| 4 | a generated password planted in `test-results/` | artifacts | `scan-artifacts.sh`: `SECRET #2 found`, exit 1 |
+| 5 | resize always answered | simulator | 3 Rust tests |
+| 6 | second login honoured | simulator | 1 Rust test (`a_second_login_on_a_live_bridge_is_ignored`) |
+| 7 | microphone armed from the start / not disarmed by `mic_close` | simulator | 3 and 1 Rust tests |
+| 8 | `rdp_connected` with width and height swapped | simulator, release binary | spec `login sends rdp_login ...`: `rdp_connected carries the size that was asked for (made even), width first` red; and 2 Rust tests |
+| 9 | repaint on every input / fps limiter removed | simulator | 1 Rust test each |
+| 10 | grayscale frames | simulator | `the_picture_is_colour_not_gray` |
+| 11 | `adjust_display_size` lower clamp 200 to 100 | simulator | `adjust_display_size_is_pinned_like_ironrdp` |
+| 12 | `RDP_CONNECT_TIMEOUT_MS` back to 45 s | `vnc.component.ts` | vnc specs: 1 failed of 60 |
+| 13 | C1 characters no longer stripped | `vnc.component.ts` | 2 failed (the former `it.fails` pins) |
+| 14 | the `null` status guard removed | `vnc.component.ts` | 1 failed |
+| 15 | a late `rdp_connecting` no longer re-arms the deadline | `vnc.component.ts` | 1 failed |
+
+All planted changes were reverted (sources compared with `cmp` against a backup, `git status` clean after each batch).
+
+### Cleanup
+
+Containers `r3fix-*` stopped and removed, network `vezha-r3fix-net` removed, `cargo clean` on `/target/r8r3fix`, images pulled for this (`keycloak:26.1`, `nats:2-alpine`, `redis:7-alpine`, `playwright:v1.65.1-noble`) removed with `docker rmi`, `test-results/` and `playwright-report/` of the container gone with it, scratchpad files in `scratchpad/r8r3fix` deleted by exact name.

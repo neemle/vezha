@@ -20,6 +20,10 @@ const BASE_URL = process.env.VEZHA_E2E_BASE_URL || 'http://localhost:8080';
 
 export default defineConfig({
   testDir: './tests',
+  // user lifecycle (VEZHA-26 R3 QA-fix): fail fast without the Keycloak admin pair, sweep leftovers
+  // of crashed runs, and delete this run's test users even when tests fail
+  globalSetup: './global-setup.ts',
+  globalTeardown: './global-teardown.ts',
   timeout: 60_000,
   expect: { timeout: 10_000 },
   // CI-friendly defaults: fail fast, retry once.
@@ -30,7 +34,12 @@ export default defineConfig({
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {
     baseURL: BASE_URL,
-    trace: 'on-first-retry',
+    // Artifacts are SENSITIVE (README "Artifacts are sensitive"): the sign-in runs in a browser
+    // Playwright does not instrument, so no trace holds a password; a retained trace of a spec
+    // can still hold session cookies and join OTPs in its request log, which is why
+    // scripts/scan-artifacts.sh runs after every run and CI uploads nothing it flags.
+    // Kept only for a failing test (never for a passing one, retry or not).
+    trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
     // Cookies-only auth: must accept Set-Cookie from same-origin

@@ -445,7 +445,12 @@
     "ctrlAltDel": "Ctrl+Alt+Del",
     "microphone": "Microphone",
     "microphoneOn": "Microphone on",
-    "micIdle": "Waiting for an app on the remote computer to use the microphone"
+    "micIdle": "Waiting for an app on the remote computer to use the microphone",
+    "agentTooOldTitle": "The agent on this computer is too old",
+    "agentTooOld": "This Windows agent predates the Remote Desktop bridge and cannot sign in. Update it: run \"vezha-agent install\" as administrator on that computer, then reload this page.",
+    "noLoginAck": "The agent did not answer the sign-in. It may be too old (run \"vezha-agent install\" as administrator on that computer) or offline. Try again after updating.",
+    "connectTimeout": "The remote computer did not open a desktop in time. Try again.",
+    "reloginNeeded": "The connection was restored. Sign in again: the password is not kept."
   },
   "audit": {
     "title": "Audit Log",
