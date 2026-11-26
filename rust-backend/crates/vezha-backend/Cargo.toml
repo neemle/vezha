@@ -47,7 +47,7 @@ rcgen = { workspace = true }
 time = { workspace = true }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
-# rustls-webpki 0.103.13 with its `ring` backend, rustls-pki-types), the same versions and features
+# rustls-webpki 0.103.17 (as Cargo.lock has it) with its `ring` backend, rustls-pki-types), the same versions and features
 # that the VEZHA-49 test already named as dev-dependencies; only the edge moves from dev to normal.
 rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
 rustls-pki-types = "1"

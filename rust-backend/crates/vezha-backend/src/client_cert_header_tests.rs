@@ -19,6 +19,7 @@ use crate::client_cert_header::{
 };
 
 mod qa;
+mod qa_fix;
 
 pub(crate) const SECRET: &str = "test-proxy-secret-0123456789abcdef";
 

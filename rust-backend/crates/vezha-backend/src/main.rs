@@ -1950,11 +1950,13 @@ fn grpc_runtime_from_parts(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<grpc_modes::GrpcRuntimeState, String> {
     // VEZHA-177: both gRPC modes read the forwarded-certificate settings (CLIENT_CERT_MODE,
-    // CLIENT_CERT_PROXY_SECRET); an unreadable value is `off` with an ERROR, never a refusal
+    // CLIENT_CERT_PROXY_SECRET); an unreadable value is `off` with an ERROR, never a refusal,
+    // unless CLIENT_CERT_STRICT_START=1 (then an `enforce` that cannot be honoured stops the start)
+    let client_cert = client_cert_header::ClientCertConfig::from_lookup_checked(lookup)?;
     let mut state =
         grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client)
             .with_client_cert(Arc::new(client_cert_header::ClientCertRuntime::new(
-                client_cert_header::ClientCertConfig::from_lookup(lookup),
+                client_cert,
                 Default::default(),
             )));
     if let Some(guard) = enrolment_guard {

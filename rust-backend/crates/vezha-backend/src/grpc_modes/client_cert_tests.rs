@@ -21,6 +21,7 @@ use crate::pg_test_harness::TestDb;
 use axum::http::HeaderMap;
 
 mod qa;
+mod qa_fix;
 
 const ENROLLED_SECRET_HEX: &str =
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";

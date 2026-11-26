@@ -325,19 +325,22 @@ pub(super) async fn renew(
     // VEZHA-177: the forwarded client certificate (`CLIENT_CERT_MODE`; `None` when `off`), counted
     // in `observe`, refused in `enforce` with the answer of a wrong proof; before the nonce is
     // remembered, so a refused renewal burns no proof
-    if let Some(headers) = cert_headers
-        && !state
+    let mut presented_serial = None;
+    if let Some(headers) = cert_headers {
+        let check = state
             .client_cert_admits(&db, headers, server_id, CALL)
-            .await
-    {
-        return Err(refuse(
-            state,
-            peer,
-            CALL,
-            server_id,
-            "forwarded client certificate not verified and CLIENT_CERT_MODE=enforce",
-            false,
-        ));
+            .await;
+        if !check.admitted {
+            return Err(refuse(
+                state,
+                peer,
+                CALL,
+                server_id,
+                "forwarded client certificate not verified and CLIENT_CERT_MODE=enforce",
+                false,
+            ));
+        }
+        presented_serial = check.serial_hex;
     }
     // a proof is good once (the Hello's memory of nonces; only a VERIFIED proof is remembered;
     // the shared layer fails CLOSED here)
@@ -424,6 +427,13 @@ pub(super) async fn renew(
         reissued = reused,
         "certificate renewed; the new identity secret is pending until acknowledged or first used"
     );
+    // VEZHA-177: where the forwarded certificate is looked at (`observe` / `enforce`), the serial
+    // that was presented and the one that replaces it (the old one is not revoked)
+    if cert_headers.is_some() {
+        state
+            .client_cert
+            .log_renewal(server_id, presented_serial.as_deref(), &minted.serial_hex);
+    }
     Ok(grpc::MintCertResponse {
         client_cert_pem: minted.cert_pem.into_bytes(),
         client_key_pem: minted.key_pem.into_bytes(),

@@ -48,6 +48,10 @@ pub(crate) const MAX_DER_BYTES: usize = 4 * 1024;
 pub(crate) const MIN_SECRET_BYTES: usize = 16;
 /// The prefix of the SAN URI `ca::mint_agent_cert` writes.
 const SPIFFE_PREFIX: &str = "spiffe://vezha/server/";
+/// How far (seconds) this verifier's clock may be BEHIND the clock that minted a certificate
+/// (`notBefore` is accepted up to this far in the future). `ca::AGENT_CERT_BACKDATE_SECS` is the
+/// same figure on the minting side.
+pub(crate) const CLOCK_SKEW_SECS: i64 = 60;
 /// One log line per server per this long.
 pub(crate) const LOG_INTERVAL: Duration = Duration::from_secs(3600);
 /// How many servers the log gate remembers.
@@ -72,6 +76,15 @@ pub(crate) enum ClientCertMode {
 }
 
 impl ClientCertMode {
+    /// The `mode` label of `vezha_agent_client_cert_mode` (the same words the variable takes).
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Observe => "observe",
+            Self::Enforce => "enforce",
+        }
+    }
+
     /// `off`, `observe` or `enforce` (any case, blanks ignored); unset or blank is `off`.
     /// Anything else is an error: the caller falls back to `off` (see [`ClientCertConfig`]).
     pub(crate) fn parse(raw: Option<&str>) -> Result<Self, String> {
@@ -109,13 +122,41 @@ impl ClientCertConfig {
         }
     }
 
-    /// The settings of an environment lookup. NEVER stops the start and never reaches `enforce` by
-    /// accident: an unreadable mode is `off` with an `ERROR` (the ingress must not refuse every
-    /// agent because of a typo, and a typo must not switch enforcement on); `enforce` without a
-    /// usable proxy secret would refuse every agent (no header could ever be believed), so it is
-    /// `off` with an `ERROR` too; `observe` without a secret only counts `not_forwarded`, with a
-    /// `WARN`. The secret value is never logged.
+    /// The settings of the process (an environment lookup). By default NEVER stops the start and
+    /// never reaches `enforce` by accident: an unreadable mode is `off` with an `ERROR` (the
+    /// ingress must not refuse every agent because of a typo, and a typo must not switch
+    /// enforcement on); `enforce` without a usable proxy secret would refuse every agent (no header
+    /// could ever be believed), so it is `off` with an `ERROR` too; `observe` without a secret only
+    /// counts `not_forwarded`, with a `WARN`. The secret value is never logged.
+    ///
+    /// That fallback is silent for an operator who looks only at the deployment, so two things
+    /// show it: the EFFECTIVE mode is exported as `vezha_agent_client_cert_mode{mode}` and logged
+    /// at start, and `CLIENT_CERT_STRICT_START=1` (default `0`) turns the fallback into a refusal:
+    /// the process does not start when the mode asked for cannot be honoured (an `enforce` without
+    /// a usable secret, or a mode value that cannot be read: it might have been `enforce`). A
+    /// value of `CLIENT_CERT_STRICT_START` other than `0`/`1`/`false`/`true` also stops the start.
+    pub(crate) fn from_lookup_checked(
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let strict = strict_start(lookup)?;
+        let (config, not_honoured) = Self::resolve(lookup);
+        match not_honoured {
+            Some(reason) if strict => Err(format!(
+                "CLIENT_CERT_STRICT_START=1 and {reason}: refusing to start"
+            )),
+            _ => Ok(config),
+        }
+    }
+
+    /// TEST-ONLY: the degrading settings (the strict flag is not looked at).
+    #[cfg(test)]
     pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self::resolve(lookup).0
+    }
+
+    /// The settings that the process would run with, and the reason (if any) why the mode that was
+    /// asked for cannot be honoured. Logs; refuses nothing.
+    fn resolve(lookup: &dyn Fn(&str) -> Option<String>) -> (Self, Option<String>) {
         let secret = lookup("CLIENT_CERT_PROXY_SECRET")
             .map(|s| s.trim().as_bytes().to_vec())
             .filter(|s| !s.is_empty());
@@ -126,28 +167,52 @@ impl ClientCertConfig {
             );
         }
         let secret = secret.filter(|s| s.len() >= MIN_SECRET_BYTES);
+        let mut not_honoured = None;
         let mode = match ClientCertMode::parse(lookup("CLIENT_CERT_MODE").as_deref()) {
             Ok(mode) => mode,
             Err(message) => {
                 error!("{message}; using `off`");
+                not_honoured = Some(message);
                 ClientCertMode::Off
             }
         };
-        match (mode, secret.is_some()) {
+        let config = match (mode, secret.is_some()) {
             (ClientCertMode::Enforce, false) => {
                 error!(
                     "CLIENT_CERT_MODE=enforce needs CLIENT_CERT_PROXY_SECRET (at least {MIN_SECRET_BYTES} bytes): without it no forwarded certificate can be believed and every agent would be refused; using `off`"
                 );
-                return Self::default();
+                not_honoured = Some(format!(
+                    "CLIENT_CERT_MODE=enforce needs CLIENT_CERT_PROXY_SECRET (at least {MIN_SECRET_BYTES} bytes)"
+                ));
+                Self::default()
             }
             (ClientCertMode::Observe, false) => {
                 tracing::warn!(
                     "CLIENT_CERT_MODE=observe without CLIENT_CERT_PROXY_SECRET: every call is counted as not_forwarded"
                 );
+                Self { mode, secret }
             }
-            _ => {}
-        }
-        Self { mode, secret }
+            _ => Self { mode, secret },
+        };
+        tracing::info!(
+            effective_mode = config.mode.label(),
+            honoured = not_honoured.is_none(),
+            "forwarded client certificate: effective CLIENT_CERT_MODE (also vezha_agent_client_cert_mode)"
+        );
+        (config, not_honoured)
+    }
+}
+
+/// `CLIENT_CERT_STRICT_START`: `1`/`true` (any case) is strict; unset, blank, `0` or `false` is not;
+/// anything else is an error (a typo of a safety switch must not silently mean "not strict").
+fn strict_start(lookup: &dyn Fn(&str) -> Option<String>) -> Result<bool, String> {
+    let raw = lookup("CLIENT_CERT_STRICT_START").unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        other => Err(format!(
+            "CLIENT_CERT_STRICT_START must be `0` or `1`, got {other:?}"
+        )),
     }
 }
 
@@ -251,6 +316,22 @@ pub(crate) fn inspect(
     let ca_der = pem_to_der(ca_pem.as_bytes())
         .map_err(|_| (Outcome::InvalidChain, "the CA certificate is unreadable"))?;
     verify_der(&der, &ca_der, claimed_server, now_unix)
+}
+
+/// What the check of one call tells its caller: whether the call goes on, and the serial of the
+/// certificate that verified (for the renewal's log line).
+pub(crate) struct CertCheck {
+    pub(crate) admitted: bool,
+    pub(crate) serial_hex: Option<String>,
+}
+
+impl CertCheck {
+    pub(crate) fn new(admitted: bool, serial_hex: Option<String>) -> Self {
+        Self {
+            admitted,
+            serial_hex,
+        }
+    }
 }
 
 /// The revocation verdict applied: `Valid` and a revoked serial is `Revoked`.
@@ -375,7 +456,7 @@ fn verify_der(
     now_unix: i64,
 ) -> Result<Verified, (Outcome, &'static str)> {
     let leaf = read_leaf(der).ok_or((Outcome::InvalidChain, "certificate is not a certificate"))?;
-    match chain_check(der, ca_der, now_unix) {
+    match chain_check_skewed(der, ca_der, now_unix) {
         Ok(()) => {}
         Err(webpki::Error::CertExpired { .. }) => {
             // `expired` is only said of a certificate that is otherwise good: the same check in the
@@ -431,6 +512,21 @@ fn verify_der(
         server_id: from_cn,
         serial_hex: leaf.serial_hex,
     })
+}
+
+/// [`chain_check`] at `now`, and, only when the certificate is not valid YET, once more at
+/// `now + CLOCK_SKEW_SECS`: a replica whose clock is a little behind the one that minted the
+/// certificate must not read a fresh one as "not valid yet". The tolerance is one-sided (the end of
+/// a 30-day life is exact) and bounded (a certificate that starts further in the future is still
+/// `invalid_chain`: not valid yet). Together with the backdating at mint (`ca.rs`) a replica may be
+/// up to 2 minutes behind for a certificate this build minted, and 1 minute for an older one.
+fn chain_check_skewed(der: &[u8], ca_der: &[u8], now: i64) -> Result<(), webpki::Error> {
+    match chain_check(der, ca_der, now) {
+        Err(early @ webpki::Error::CertNotValidYet { .. }) => {
+            chain_check(der, ca_der, now + CLOCK_SKEW_SECS).map_err(|_| early)
+        }
+        other => other,
+    }
 }
 
 /// webpki: the leaf chains straight to the CA (the only trust anchor), is valid at `at`, is not a CA
@@ -685,6 +781,8 @@ impl ClientCertRuntime {
         config: ClientCertConfig,
         outcomes: crate::metrics::ClientCertOutcomes,
     ) -> Self {
+        // the EFFECTIVE mode, as the scrape of this process shows it (VEZHA-177 QA-fix)
+        outcomes.set_mode(config.mode.label());
         Self {
             config,
             outcomes,
@@ -740,6 +838,21 @@ impl ClientCertRuntime {
                 "forwarded client certificate not verified (CLIENT_CERT_MODE); logged at most once an hour per server and outcome"
             );
         }
+    }
+
+    /// One line per renewal that looked at a certificate (`observe` / `enforce`): the serial that
+    /// was PRESENTED (`None`: no certificate verified for this call) and the serial of the NEW one
+    /// that was minted, so the owner sees the rotation in the observe window. The old certificate
+    /// is NOT revoked by a renewal (it lives out its 30 days). Serials are public (they are in the
+    /// certificates); nothing else of the call is written.
+    pub(crate) fn log_renewal(&self, server_id: Uuid, presented: Option<&str>, issued: &str) {
+        tracing::info!(
+            %server_id,
+            presented_serial = %presented.map_or_else(|| "none".to_string(), normalize_serial),
+            issued_serial = %normalize_serial(issued),
+            mode = ?self.config.mode,
+            "client certificate renewed: presented serial replaced by the issued serial (the presented one is not revoked)"
+        );
     }
 
     /// TEST-ONLY: what was counted for `outcome`.

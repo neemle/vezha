@@ -3866,18 +3866,19 @@ impl GrpcRuntimeState {
     /// The forwarded-certificate check of one call that names `server_id` (VEZHA-177): the outcome
     /// is counted and logged; `false` only in `enforce` for an outcome that is not `ok` (the caller
     /// answers with the uniform refusal). A failing database or CA lookup is `false` in `enforce`
-    /// (fail closed) and counts nothing in `observe`.
+    /// (fail closed) and counts nothing in `observe`. `serial_hex` is the serial of the certificate
+    /// that was presented when it verified as a certificate of the server (an `ok` or a `revoked`).
     async fn client_cert_admits(
         &self,
         db: &tokio_postgres::Client,
         headers: &axum::http::HeaderMap,
         server_id: Uuid,
         call: &str,
-    ) -> bool {
+    ) -> crate::client_cert_header::CertCheck {
         use crate::client_cert_header as cch;
         let enforcing = self.client_cert.enforcing();
         let Ok(ca) = self.ca().await else {
-            return !enforcing;
+            return cch::CertCheck::new(!enforcing, None);
         };
         let verified = cch::inspect(
             headers,
@@ -3891,16 +3892,17 @@ impl GrpcRuntimeState {
                 Ok(revoked) => revoked,
                 Err(err) => {
                     error!(%server_id, error = %crate::error_chain(&err), "client certificate: revocation lookup failed");
-                    return !enforcing;
+                    return cch::CertCheck::new(!enforcing, None);
                 }
             },
             Err(_) => false,
         };
         let reason = verified.as_ref().err().map_or("", |(_, word)| *word);
         let reason = if revoked { "serial is revoked" } else { reason };
+        let serial_hex = verified.as_ref().ok().map(|found| found.serial_hex.clone());
         let outcome = cch::finish(verified, revoked);
         self.client_cert.record(server_id, outcome, reason, call);
-        !(enforcing && !outcome.is_ok())
+        cch::CertCheck::new(!(enforcing && !outcome.is_ok()), serial_hex)
     }
 
     /// This runtime with the given trusted-proxy set (`TRUSTED_PROXY_CIDRS`, VEZHA-161): the
@@ -5251,6 +5253,7 @@ async fn resolve_admission(
         && !state
             .client_cert_admits(db, headers, server_id, "Hello")
             .await
+            .admitted
     {
         log_identity_refusal(
             &UNKNOWN_SERVER_HELLO_WARN,
