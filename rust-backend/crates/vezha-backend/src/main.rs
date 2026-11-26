@@ -14935,7 +14935,12 @@ async fn assign_license_to_server(
             &[&server_id],
         )
         .await
-        .map_err(|e| db_error("failed to lock the server's row for the license assignment", e))?;
+        .map_err(|e| {
+            db_error(
+                "failed to lock the server's row for the license assignment",
+                e,
+            )
+        })?;
     if present.is_none() {
         tx.rollback()
             .await

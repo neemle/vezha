@@ -108,9 +108,7 @@ impl StartupLimits {
             #[cfg(not(test))]
             {
                 resolve_statement_timeout(
-                    std::env::var(STARTUP_STATEMENT_TIMEOUT_ENV)
-                        .ok()
-                        .as_deref(),
+                    std::env::var(STARTUP_STATEMENT_TIMEOUT_ENV).ok().as_deref(),
                 )
             }
             #[cfg(test)]
