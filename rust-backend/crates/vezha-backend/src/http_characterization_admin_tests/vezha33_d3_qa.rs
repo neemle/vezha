@@ -222,7 +222,6 @@ async fn a_storm_across_licences_servers_and_a_server_delete_keeps_the_licence_p
         .and_then(|value| value.parse().ok())
         .unwrap_or(40);
     let mut requests = 0usize;
-    let mut tolerated_500s = 0i64;
     let mut by_status: std::collections::BTreeMap<String, usize> = Default::default();
     for round in 0..rounds {
         let doomed = uuid::Uuid::new_v4();
@@ -332,21 +331,13 @@ async fn a_storm_across_licences_servers_and_a_server_delete_keeps_the_licence_p
         requests += work.len();
         for (what, status) in futures_util::future::join_all(work).await {
             *by_status.entry(format!("{what} {status}")).or_default() += 1;
-            // A 500 is tolerated for the attach to the doomed server and the server's delete: the
-            // foreign key of an assignment of a server that was deleted between the gate and the
-            // insert, or the deadlock the database breaks between that insert's key-share lock on
-            // the server row and the server delete's cascade (either side can be the victim): the S1
-            // attach and the D2 delete, not D3 (D3 QA-fix F7, seen under CPU load; made
-            // deterministic by `vezha33_d3_tl`). Any other 500 is a failure of the licence protocol.
-            // TL review: the ISSUES are no longer tolerated. The issue's first step is the UPDATE of
-            // the server's row (it holds nothing a delete waits for), so it cannot be a victim of that
-            // cycle, and a tolerated issue would let a deadlock among the licence writers pass.
-            let tolerated = what == DOOMED_ATTACH || what == "server delete";
-            if status == 500 && tolerated {
-                tolerated_500s += 1;
-            }
+            // No 500 is tolerated any more (integration 5). The attach to the doomed server and the
+            // server's delete used to deadlock on the server row against the assignment rows (D3 QA-fix
+            // F7, D3 TL review F1, pinned by `vezha33_d3_tl`); the attach now takes the server's row
+            // FOR KEY SHARE before its statement, so an attach to a server that is being deleted is
+            // the 404 and nobody is a victim. Any 500 is a failure of the licence protocol.
             assert!(
-                status < 500 || status == 503 || tolerated,
+                status < 500 || status == 503,
                 "round {round}: {what} answered {status}"
             );
         }
@@ -378,13 +369,12 @@ async fn a_storm_across_licences_servers_and_a_server_delete_keeps_the_licence_p
         .await
         .unwrap()
         .get(0);
-    // A deadlock ends exactly one request with a 500 (the victim). A deadlock among the licence
-    // writers would end one of THEIR requests, which the loop above refuses; the one the doomed
-    // server's attach can have with the server delete (D3 QA-fix F7, pre-existing, seen under CPU
-    // load) ends a tolerated request, so the count of deadlocks never exceeds those 500s.
-    assert!(
-        deadlocks <= tolerated_500s,
-        "the private database counted {deadlocks} deadlocks, more than the {tolerated_500s} tolerated 500s that could be their victims"
+    // No deadlock at all (the one of the doomed server's attach against the server delete is fixed:
+    // D3 TL review F1). The counter is read after the statistics flush, so a stale 0 can only hide a
+    // deadlock, never turn a green run red; the loop above refuses the 500 a victim would answer.
+    assert_eq!(
+        deadlocks, 0,
+        "the private database counted {deadlocks} deadlocks"
     );
     assert_eq!(scalar(&built, ADVISORY_LOCKS).await, "0", "no lock is left");
     assert_eq!(

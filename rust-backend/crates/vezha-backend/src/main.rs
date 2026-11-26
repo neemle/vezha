@@ -4711,7 +4711,9 @@ async fn remap_app_user_id(
             &[&app_user_id, &legacy_user_id],
         )
         .await
-        .context("failed to remap app user id to legacy user id")?;
+        .with_context(|| {
+            format!("failed to remap app user {app_user_id} to legacy user {legacy_user_id}")
+        })?;
     if updated == 0 {
         bail!("expected app_users row while remapping {app_user_id}");
     }
@@ -14924,6 +14926,22 @@ async fn assign_license_to_server(
     lock_server_licenses(&tx, server_id, Some(license_id))
         .await
         .map_err(|e| db_error("failed to lock the server for the license assignment", e))?;
+    // the server's row FOR KEY SHARE BEFORE the statement (D3 TL review F1): the attach then takes
+    // its locks in the order of `delete_server` (the server's row first, the assignments after), and
+    // a server that is being deleted is the not-found, not a deadlock between the two
+    let present = tx
+        .query_opt(
+            "SELECT 1 FROM servers WHERE id = $1 FOR KEY SHARE",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to lock the server's row for the license assignment", e))?;
+    if present.is_none() {
+        tx.rollback()
+            .await
+            .map_err(|e| db_error("failed to end the license assignment", e))?;
+        return Err(ApiError::not_found(0x00FF0003, "server not found"));
+    }
     let row = tx
         .query_opt(
             ASSIGN_LICENSE_SQL,
