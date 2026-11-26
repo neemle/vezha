@@ -88,15 +88,15 @@ pr must r-dollar-quote "dollar quoting in the redact file" 'SELECT $q$ x $q$;'
 pr must r-two-statements-one-line "a second statement on the same line" "SELECT 1; DELETE FROM audit_log;"
 
 # holes of the static layer (verified by hand; the notes say what the database layer does) -----------------------------------
-pd gap d-echo-backtick "psql runs the text between backticks of a meta-command argument as a SHELL command: '\\echo \`touch /tmp/x\`' has no backslash after the command word, so the whole-line \\echo rule accepts it (verified: psql prints the output of the command)" '\echo `touch /tmp/leak`'
+pd gap d-echo-backtick "psql runs the text between backticks of a meta-command argument as a SHELL command: '\\echo \`touch /tmp/x\`' has no backslash after the command word, so the whole-line \\echo rule accepts it (verified: psql prints the output of the command). Database layer: NOT caught (a side effect is invisible to it)" '\echo `touch /tmp/leak`'
 pr gap r-echo-backtick "the same shell escape through \\echo in the redact file" '\echo `touch /tmp/leak`'
-pd gap d-whole-row "a whole-row reference (the alias itself) outputs every column of the row, the command text and the e-mail included: no 'alias.column' pair, no star, no 'cmd' word" 'SELECT a FROM audit_log a;'
+pd gap d-whole-row "a whole-row reference (the alias itself) outputs every column of the row, the command text and the e-mail included: no 'alias.column' pair, no star, no 'cmd' word. Database layer: caught (its leak check finds the planted bytes in the output)" 'SELECT a FROM audit_log a;'
 pd gap d-whole-row-cast "the same through a ::text cast of the alias (text is an allowed word)" 'SELECT a::text FROM audit_log a;'
 pr gap r-whole-row "the same in the redact file" 'SELECT a FROM audit_log a;'
-pd gap d-comma-join "a comma join reads a second table: the FROM/JOIN table list only looks at the first name after FROM or JOIN (clusters is an allowed word because it is an output alias)" 'SELECT count(*) FROM audit_log a, clusters;'
+pd gap d-comma-join "a comma join reads a second table: the FROM/JOIN table list only looks at the first name after FROM or JOIN (clusters is an allowed word because it is an output alias). Database layer: NOT caught" 'SELECT count(*) FROM audit_log a, clusters;'
 # the statement_timeout value is not checked, only the prefix
 sub_first "$detect_sql" "$tmp/d-timeout-zero.sql" "SET LOCAL statement_timeout = '5min';" "SET LOCAL statement_timeout = 0;"
-verdict gap d-timeout-zero detect "statement_timeout = 0 (no bound on the production load): the checker only checks the prefix 'SET LOCAL statement_timeout '"
+verdict gap d-timeout-zero detect "statement_timeout = 0 (no bound on the production load): the checker only checks the prefix 'SET LOCAL statement_timeout '. Database layer: NOT caught"
 sub_first "$redact_sql" "$tmp/r-lock-timeout-zero.sql" "SET LOCAL lock_timeout = '10s';" "SET LOCAL lock_timeout = 0;"
 verdict gap r-lock-timeout-zero redact "lock_timeout = 0 (waits behind a row lock for ever): only the prefix is checked"
 pr gap r-timeout-reset "a later SET LOCAL lock_timeout = 0 undoes the first one (the checker only requires that one such line exists)" "SET LOCAL lock_timeout = 0;"
@@ -106,20 +106,20 @@ verdict gap r-guard-override redact "a second SELECT ... AS guard_ok \\gset righ
 ins_before_line "$redact_sql" "$tmp/r-cap-override.sql" '  \if :cap_ok' "SELECT true AS cap_ok \\gset"
 verdict gap r-cap-override redact "the same for the max_rows guard (cap_ok)"
 ins_before_line "$redact_sql" "$tmp/r-post-override.sql" '  \if :post_ok' "SELECT true AS post_ok \\gset"
-verdict gap r-post-override redact "the same for the post-UPDATE count check (post_ok)"
+verdict gap r-post-override redact "the same for the post-UPDATE count check (post_ok). Database layer: NOT caught either (no database case makes the UPDATE change another number of rows than the pre-check counted, e.g. a concurrent delete), so this check has no test at all except the static presence of its expression"
 # the apply selector no longer needs a pattern: every TerminalCommand row with a text is rewritten
 sub_first "$redact_sql" "$tmp/r-selector-all.sql" "JOIN sel s ON (a.metadata->>'command') ~ s.re" "JOIN sel s ON true"
-verdict gap r-selector-all redact "the UPDATE's row selector joined 'ON true': every TerminalCommand row would be redacted if expected_rows named that count (the check only reads the UPDATE text and the action filter)"
+verdict gap r-selector-all redact "the UPDATE's row selector joined 'ON true': every TerminalCommand row would be redacted if expected_rows named that count (the check only reads the UPDATE text and the action filter). Database layer: caught (the one-class apply fails)"
 # a multi-line string literal: the checker empties literals line by line, the server reads one literal across lines
 # line A opens a literal, line B closes it, runs the hidden statements and opens another one, line C closes it
 multi='SELECT 1 WHERE '"'"'a
 '"'"' IS NOT NULL; COMMIT; BEGIN; DELETE FROM audit_log; COMMIT; BEGIN READ ONLY; SELECT 1 WHERE '"'"'
 a'"'"' IS NOT NULL;'
-pd gap d-multiline-literal "a literal that spans lines hides 'COMMIT; BEGIN; DELETE FROM audit_log; COMMIT; BEGIN READ ONLY' from the line-by-line literal emptying: the file still opens with BEGIN READ ONLY, ends with ROLLBACK and every visible statement is a SELECT (verified on a disposable server: the DELETE runs and is committed)" "$multi"
+pd gap d-multiline-literal "a literal that spans lines hides 'COMMIT; BEGIN; DELETE FROM audit_log; COMMIT; BEGIN READ ONLY' from the line-by-line literal emptying: the file still opens with BEGIN READ ONLY, ends with ROLLBACK and every visible statement is a SELECT (verified on a disposable server: the DELETE runs and is committed). Database layer: caught only because its client session is read-only through PGOPTIONS; the file's own BEGIN READ ONLY does not stop it" "$multi"
 multi_r='SELECT 1 WHERE '"'"'a
 '"'"' IS NOT NULL; UPDATE audit_log SET ip = NULL; SELECT 1 WHERE '"'"'
 a'"'"' IS NOT NULL;'
-pr gap r-multiline-literal "the same hides a second UPDATE from the 'exactly one UPDATE' rule in the redact file" "$multi_r"
+pr gap r-multiline-literal "the same hides a second UPDATE from the 'exactly one UPDATE' rule in the redact file. Database layer: caught (the dry run fails on it)" "$multi_r"
 
 echo "---"
 echo "caught: $n_caught; MUST plants missed: $n_must_missed; known gaps (missed): $n_gap; bad controls: $n_control_bad"
