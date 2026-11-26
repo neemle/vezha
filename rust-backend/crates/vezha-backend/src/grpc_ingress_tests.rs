@@ -82,6 +82,7 @@ mod policy_refresh_tests;
 mod qa_vezha161;
 mod qa_vezha164;
 mod telemetry_ingest_tests;
+mod vezha33_d3_qa_tests;
 
 const SUITE: &str = "grpc";
 
