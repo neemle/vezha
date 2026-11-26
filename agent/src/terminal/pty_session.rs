@@ -104,6 +104,7 @@ impl PtySession {
                                 session_id: sid.clone(),
                                 data: Vec::new(),
                                 action: TerminalAction::Exited.into(),
+                                ..Default::default()
                             })),
                         }));
                         break;
@@ -115,6 +116,7 @@ impl PtySession {
                                 session_id: sid.clone(),
                                 data,
                                 action: TerminalAction::Data.into(),
+                                ..Default::default()
                             })),
                         }));
                     }
@@ -125,6 +127,7 @@ impl PtySession {
                                 session_id: sid.clone(),
                                 data: Vec::new(),
                                 action: TerminalAction::Exited.into(),
+                                ..Default::default()
                             })),
                         }));
                         break;
@@ -142,6 +145,7 @@ impl PtySession {
                     session_id: start_sid,
                     data: Vec::new(),
                     action: TerminalAction::Started.into(),
+                    ..Default::default()
                 })),
             }).await;
         });
@@ -179,6 +183,7 @@ impl PtySession {
                         session_id: ka_sid.clone(),
                         data: Vec::new(),
                         action: TerminalAction::Data.into(),
+                        ..Default::default()
                     })),
                 };
                 if ka_rt.block_on(ka_tx.send(heartbeat)).is_err() {
@@ -258,6 +263,7 @@ impl PtySession {
                                 session_id: sid.clone(),
                                 data: Vec::new(),
                                 action: TerminalAction::Exited.into(),
+                                ..Default::default()
                             })),
                         }));
                         break;
@@ -269,6 +275,7 @@ impl PtySession {
                                 session_id: sid.clone(),
                                 data,
                                 action: TerminalAction::Data.into(),
+                                ..Default::default()
                             })),
                         }));
                     }
@@ -279,6 +286,7 @@ impl PtySession {
                                 session_id: sid.clone(),
                                 data: Vec::new(),
                                 action: TerminalAction::Exited.into(),
+                                ..Default::default()
                             })),
                         }));
                         break;
@@ -295,6 +303,7 @@ impl PtySession {
                     session_id: start_sid,
                     data: Vec::new(),
                     action: TerminalAction::Started.into(),
+                    ..Default::default()
                 })),
             }).await;
         });
