@@ -1,0 +1,473 @@
+# CI of the public client repository (free standard GitHub-hosted runners, no secrets).
+# Maintained as a draft in the project's export tooling (ci/public-export/workflows/ci.yml, NOT active
+# there) and copied to .github/workflows/ci.yml of the public tree by the export; it is checked
+# offline by scripts/public-export/check-workflows.sh, which also runs in the `lint` job below.
+#
+# Design:
+#   * pull_request and push to main only, so a PR branch is not run twice; superseded PR runs are cancelled;
+#   * `contents: read` for the whole workflow, no job asks for more, no secret, never pull_request_target;
+#   * every third-party action is pinned by a 40-hex commit SHA with a version comment
+#     (scripts/ci/verify-action-pins.sh re-verifies them against upstream);
+#   * untrusted values (branch names, PR titles ...) are never put into a `run:` script;
+#   * the toolchain version has one source, ci/RUST_VERSION (scripts/ci/rust-version.sh).
+# Open owner steps are marked TODO(owner).
+name: CI
+
+# No `paths-ignore`: with required status checks a skipped workflow leaves a documentation-only pull request
+# waiting for checks that never start. The `changes` job below does the filtering INSIDE the workflow (the
+# workflow always runs, the jobs of a documentation-only change are skipped) and `ci-result` is the one check the
+# owner makes required.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Nightly: builds the whole platform matrix once so bit-rot shows within a day. A scheduled workflow
+  # is paused by GitHub after 60 days without repository activity (re-enable it by hand).
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+# One run per ref AND event; a newer push to a pull request cancels the older run, main always completes. The
+# event is part of the group so that the nightly schedule (it runs on main, like a push) and a manual run do not
+# take the place of a main run that is still pending.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # -- Which jobs run: everything, unless the change touches only documentation ---------------------------
+  # A documentation-only change is a pull request or a push whose changed files are all `*.md`, `LICENSE` or
+  # `NOTICE`. The nightly and the manual run always build everything. When the range cannot be read (a new
+  # branch, a force push, a missing commit) the answer is "code": it runs everything, never less. The commit
+  # range comes in through env, never through the script text. The dco job does not wait for it.
+  # `--no-renames`: with rename detection a moved file lists only its NEW name, so `a/main.rs` renamed to
+  # `notes.md` would look like a documentation change; the old and the new name must both be seen.
+  # `core.quotepath=false` keeps non-ASCII names readable for the `*.md` test.
+  changes:
+    name: Changed files (code or documentation only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    env:
+      EVENT: ${{ github.event_name }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Is any changed file code?
+        id: filter
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
+            if files=$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null) && [ -n "$files" ]; then
+              code=false
+              while IFS= read -r f; do
+                case "$f" in
+                  *.md | LICENSE | NOTICE) ;;
+                  *) code=true ;;
+                esac
+              done <<<"$files"
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "changed files are code: $code"
+
+  # -- Pin guard, workflow validator, fmt and clippy gates ------------------------------------------
+  lint:
+    name: Lint (pins, workflows, rustfmt, clippy)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Toolchain pin consistency (ci/RUST_VERSION)
+        timeout-minutes: 2
+        run: bash scripts/ci/check-toolchain-pin.sh
+
+      # The workflows themselves: pinned actions, read-only token, no secret on PRs, no expression
+      # injection, timeouts. The self-test plants one failure per rule and proves each is caught.
+      - name: Workflow validator (pins, permissions, secrets, injection, timeouts)
+        timeout-minutes: 2
+        run: bash scripts/public-export/check-workflows.sh
+
+      - name: Workflow validator self-test (planted failures)
+        timeout-minutes: 5
+        run: bash scripts/public-export/test-public-workflows.sh
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+          components: clippy, rustfmt
+
+      - name: Install protoc (agent build script)
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
+        with:
+          workspaces: agent
+          key: lint
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # TODO(owner): format the agent once after the import, then replace this baseline gate by a strict
+      # `cargo fmt --check` and delete ci/baselines/fmt-agent.txt (the baseline lists the 32 diff lines).
+      - name: rustfmt (agent, baseline)
+        timeout-minutes: 5
+        run: bash scripts/ci/fmt-gate.sh agent
+
+      - name: clippy (agent, baseline)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: bash scripts/ci/clippy-gate.sh agent
+
+  # -- Agent unit tests (Linux, with the floor on the passed count) ---------------------------------
+  # No Docker daemon, no database, no secret and no write to the cache from a fork: the tests need none.
+  test:
+    name: Agent tests (Linux)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      - name: Install protoc (agent build script)
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
+        with:
+          workspaces: agent
+          key: agent-tests
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Agent tests (unit, zero-test floor)
+        timeout-minutes: 20
+        run: bash scripts/ci/agent-tests.sh
+
+  # -- Windows: RDP bridge tests ---------------------------------------------------------------------
+  # PLACEHOLDER, switched off. There is no Windows test job yet: scripts/ci/agent-tests.sh refuses to run
+  # off Linux/macOS (the Unix-only tests are compiled out and the passed count would fall under the
+  # floor), and `cargo test` of the cfg(windows) RDP bridge has not been run on a Windows runner, so
+  # there is no measured count to use as a floor.
+  # TODO(owner): run `cargo test --locked` for the Windows target once by hand, record the passed count
+  # as a `agent-windows <n>` floor, then replace the `if` below and the step with a real run.
+  test-windows:
+    name: Agent tests (Windows RDP bridge) - placeholder
+    if: ${{ false }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Placeholder
+        shell: bash
+        timeout-minutes: 1
+        run: echo "no Windows test floor is recorded yet (see the TODO(owner) above this job)"
+
+  # -- Platform compile checks (PR, main) and the full build (nightly, manual) ----------------------
+  # Free in a public repository, so there is no path filter beyond "documentation only": every code change is
+  # compiled for all three platforms (macOS is capped at 5 concurrent jobs per account, this uses 2). macos-14
+  # as in the private workflows (the arm64 runner builds both targets); macos-15 was not exercised. The cache step is
+  # best effort: its save flakes on Windows when MSVC's vctip.exe holds files of target/ open.
+  platform:
+    name: Agent ${{ matrix.name }}
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS x86_64
+            runner: macos-14
+            target: x86_64-apple-darwin
+          - name: macOS aarch64
+            runner: macos-14
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_VERB: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'build' || 'check' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+          targets: ${{ matrix.target }}
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
+        with:
+          repo-token: ${{ github.token }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
+        continue-on-error: true
+        with:
+          workspaces: agent
+          key: platform-${{ matrix.target }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo check (PR, main) or cargo build (nightly, manual)
+        shell: bash
+        working-directory: agent
+        timeout-minutes: 35
+        run: cargo "$CARGO_VERB" --locked --release --features enigo --target "$TARGET"
+
+  # -- Linux musl build (Docker, cargo-chef) ---------------------------------------------------------
+  # Pull requests only: the release workflow builds the shipped binary (cold: the cache written here belongs
+  # to the pull request and a tag run cannot restore it). One GHA cache scope with mode=min: the repository cache is 10 GB for every target, and a mode=max export of the whole
+  # musl + X11 stack could evict the Rust caches. A fork cannot write the cache, hence ignore-error.
+  build-linux:
+    name: Build agent (Linux musl x86_64)
+    needs: [changes]
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
+
+      - name: Build agent binary
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
+        with:
+          context: .
+          file: docker/Dockerfile.agent-linux
+          platforms: linux/amd64
+          target: output
+          outputs: type=local,dest=./dist
+          cache-from: type=gha,scope=agent-linux-amd64
+          cache-to: type=gha,mode=min,scope=agent-linux-amd64,ignore-error=true
+
+      - name: Verify binary
+        timeout-minutes: 2
+        run: |
+          ls -lh dist/vezha-agent
+          file dist/vezha-agent
+
+  # -- Security audit: cargo audit against the committed, owner-accepted baseline --------------------
+  audit:
+    name: Security audit (cargo audit)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      # The gate fetches the RustSec database on every run (no network: it fails, it never passes blind)
+      # and installs the pinned cargo-audit when it is missing. The banned-crates check runs first.
+      - name: cargo audit against ci/baselines/audit-agent.txt
+        timeout-minutes: 20
+        run: bash scripts/ci/audit-gate.sh agent
+
+  # -- Third-party licence report and policy check ----------------------------------------------------
+  licences:
+    name: Licence report (policy check + NOTICE skeleton)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      - name: Licence policy check (all targets, all features)
+        timeout-minutes: 10
+        run: bash scripts/public-export/licences.sh --out-dir "$RUNNER_TEMP/licences"
+
+      - name: Upload the licence report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: licence-report
+          path: ${{ runner.temp }}/licences
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # -- Developer Certificate of Origin: every commit of a pull request is signed off ----------------------
+  # CONTRIBUTING.md asks for `git commit -s`. The commit messages are only read by grep here, never run;
+  # the SHAs and the repository come in through env, not through the script text. It runs for every pull
+  # request, documentation-only ones included. Dependabot commits are exempt ONLY when the GitHub API says
+  # that the commit's committer is the account dependabot[bot] AND that GitHub verified the signature
+  # (`verification.verified` with reason `valid`): an author or committer e-mail address is text anyone can write
+  # into a commit, so it proves nothing. If the API cannot be read, the commit is not exempt (fail closed).
+  dco:
+    name: DCO sign-off (pull requests)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Every non-merge commit has a Signed-off-by line
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          dependabot_verified() {
+            local row
+            row=$(gh api "repos/$REPO/commits/$1" --jq '[.committer.login, .commit.verification.verified, .commit.verification.reason] | @tsv' 2>/dev/null) || return 1
+            [ "$row" = "$(printf 'dependabot[bot]\ttrue\tvalid')" ]
+          }
+          bad=0
+          for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            if git show -s --format=%B "$c" | grep -Eq '^Signed-off-by: .+ <.+@.+>$'; then
+              continue
+            fi
+            if dependabot_verified "$c"; then
+              echo "commit $c: Dependabot (committer verified by GitHub), exempt"
+              continue
+            fi
+            echo "::error::commit $c has no Signed-off-by line (use: git commit -s)"
+            bad=1
+          done
+          exit "$bad"
+
+  # -- The one check to require: every job above passed or was skipped ------------------------------------
+  # Required status checks (owner setting) name THIS job only. A job skipped by `changes` counts as passed here;
+  # a failed, cancelled or never-started one does not. Requiring the matrix job `platform` directly would leave a
+  # documentation-only pull request pending forever (a skipped matrix job reports under its unexpanded name).
+  ci-result:
+    name: CI result
+    if: ${{ always() }}
+    needs: [changes, lint, test, platform, build-linux, audit, licences, dco, proto]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - name: Every needed job succeeded or was skipped
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          printf '%s\n' "$NEEDS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' >/dev/null
+
+  # -- Protocol buffers: every contract compiles --------------------------------------------------------
+  # There is no buf configuration yet, so this is a compile and a header check; a breaking-change check
+  # against the last release tag needs `buf` (TODO(owner): pin a buf release by sha256 and add it).
+  proto:
+    name: Proto contracts (protoc compile + header check)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Install protoc
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
+
+      - name: Compile every contract and check the headers
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          protoc --version
+          protoc -I proto --descriptor_set_out=/dev/null proto/vezha/v1/*.proto
+          for f in proto/vezha/v1/*.proto; do
+            grep -q '^syntax = "proto3";' "$f" || { echo "$f: not proto3"; exit 1; }
+            grep -q '^package vezha.v1;' "$f" || { echo "$f: package is not vezha.v1"; exit 1; }
+          done
+          echo "proto: $(ls proto/vezha/v1/*.proto | wc -l) contracts compile"

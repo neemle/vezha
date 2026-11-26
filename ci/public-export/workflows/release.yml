@@ -1,0 +1,486 @@
+# Release workflow of the public client repository: builds the agent for every platform from a
+# v<MAJOR>.<MINOR>.<PATCH> tag and uploads a DRAFT GitHub release. Maintained as a draft in the project's
+# export tooling (ci/public-export/workflows/release.yml, NOT active there) and copied to
+# .github/workflows/release.yml of the public tree by the export; checked offline by
+# scripts/public-export/check-workflows.sh.
+#
+# UNSIGNED-RELEASE: this draft publishes UNSIGNED assets. The job `sign` below is switched off, so no `.sig`
+# file is produced and the release is verifiable only by SHA256SUMS (integrity of a download, not
+# authenticity: the checksums sit next to the files they cover). The marker line above is what the
+# validator (rule W18) reads: it is removed together with `if: ${{ false }}` when signing is enabled, and
+# then every published binary must have a `.sig` entry in the `publish` file list.
+#
+# The signature scheme is the one the agent and the backend really verify (agent/src/upgrade.rs, the
+# backend's update command), NOT a manifest signature:
+#   * one detached `<asset>.sig` file per binary, the base64 (standard alphabet) of a 64-byte Ed25519
+#     signature; the backend reads `<asset>.sig` next to the binary it serves and hands the trimmed text to
+#     the agent;
+#   * the current agent verifies the signature over the message
+#       "vezha-agent-update/v1\n" version "\n" os "\n" arch "\n" sha256_hex_lowercase "\n" expiry_unix_decimal
+#     (version without the leading v, os and arch as Rust's std::env::consts, the SHA-256 of the binary AS
+#     SERVED, the expiry in unix seconds), with `verify_strict` against the public key embedded at build time
+#     (SIGNING_PUBKEY_HEX). Older agents verified the raw 32 SHA-256 bytes instead.
+#   * the expiry is not in the `.sig` file: the agent takes it from the update command
+#     (`signature_expires`, with `target_os` and `target_arch`), and the backend does not send those fields
+#     yet. Until it does, a keyed agent refuses every update ("carries no expiry"). TODO(owner): decide
+#     where the expiry lives (a backend change) before the first signed release; the release workflow
+#     cannot fix that.
+# The key is NOT in this repository and never leaves the protected environment `release-signing`; the signer
+# itself is not written here (TODO(owner), see the job `sign`).
+#
+# What it does NOT do, on purpose:
+#   * it never publishes: the release stays a draft until the owner has looked at it;
+#   * it holds no registry credential and no deploy secret, and has no `workflow_dispatch`: a release is
+#     a tag, and tags are protected (owner setting) so that only maintainers can push `v*`.
+#
+# Gates, in order: `check-tag` (filled xsfx pins, numeric vMAJOR.MINOR.PATCH name, equal to the version in agent/Cargo.toml,
+# tag points into the default branch), `release-gate` (the GitHub API says the commit is on the default branch and the CI
+# workflow concluded success for it), every build, then `publish`. The `publish` job is the ONLY one with
+# `contents: write` and sits behind the protected environment `release` (required reviewer). Owner
+# settings no file can make: protected tags `v*` (only maintainers may create them) and the reviewer of the
+# `release` environment; the gates above are checks, not access control.
+# A tag pushed while CI is still running on its commit fails `release-gate`: wait for CI, re-run the job.
+#
+# Asset names are exactly what the backend's fetch step expects, do not rename them:
+#   vezha-agent-linux-musl-x86_64   vezha-agent-macos-x86_64   vezha-agent-macos-aarch64
+#   vezha-agent-windows-x86_64.exe  SHA256SUMS  manifest.json  sbom.cdx.json  THIRD_PARTY_NOTICES.txt
+# (and `<binary>.sig` for each binary once signing is enabled). manifest.json is an informational listing,
+# unsigned: nothing in the agent or the backend reads it.
+# Open owner steps are marked TODO(owner).
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# The owner pins of the xsfx packer archives (sha256 of the .tar.gz of the release XSFX_VERSION named in the
+# packing steps): the ONE place they are set. `check-tag` refuses the release in its first minute while one of
+# them is not a 64-hex value (a release must not build for 10 to 45 minutes before it fails at the packing
+# step), and scripts/public-export/xsfx-pack.sh fails closed on it once more.
+env:
+  XSFX_SHA256_LINUX: ""  # TODO(owner): sha256 of xsfx-x86_64-unknown-linux-musl.tar.gz of the pinned xsfx release
+  XSFX_SHA256_MACOS_X86_64: ""  # TODO(owner): sha256 of xsfx-x86_64-apple-darwin.tar.gz of the pinned xsfx release
+  XSFX_SHA256_MACOS_AARCH64: ""  # TODO(owner): sha256 of xsfx-aarch64-apple-darwin.tar.gz of the pinned xsfx release
+
+jobs:
+  # -- Guard: a real version tag, equal to the agent version, on the default branch ------------------------
+  # The tag is read from the runner's own GITHUB_REF_NAME (an environment variable), never pasted into a script.
+  # The default branch is asked of the API (as in `release-gate`), not written into the script.
+  check-tag:
+    name: Verify the xsfx pins, the tag name, the agent version and that it is on the default branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    outputs:
+      version: ${{ steps.guard.outputs.version }}
+    steps:
+      # First step, before the checkout: the cheapest possible refusal.
+      - name: The xsfx pins are filled in (fail before any build minute is spent)
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          bad=0
+          for v in XSFX_SHA256_LINUX XSFX_SHA256_MACOS_X86_64 XSFX_SHA256_MACOS_AARCH64; do
+            if ! [[ "${!v:-}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::$v is not a 64-hex sha256 (the owner pin of the xsfx archive): refusing a release that would fail at the packing step"
+              bad=1
+            fi
+          done
+          exit "$bad"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag is vMAJOR.MINOR.PATCH, equals the agent version and points into the default branch
+        id: guard
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag name is not vMAJOR.MINOR.PATCH (numeric); refusing to release it"
+            exit 1
+          fi
+          cargo_version=$(awk '/^\[package\]/ {p=1; next} /^\[/ {p=0} p && /^version[[:space:]]*=/ {gsub(/^[^"]*"|".*$/, ""); print; exit}' agent/Cargo.toml)
+          if [ "${GITHUB_REF_NAME#v}" != "$cargo_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the agent version '$cargo_version' in agent/Cargo.toml; refusing to release it"
+            exit 1
+          fi
+          tag_commit=$(git rev-list -n 1 "refs/tags/$GITHUB_REF_NAME")
+          default=$(gh api "repos/$REPO" --jq .default_branch)
+          if ! git merge-base --is-ancestor "$tag_commit" "origin/$default"; then
+            echo "::error::tag $GITHUB_REF_NAME is not on the default branch $default; aborting the release"
+            exit 1
+          fi
+          echo "version=$cargo_version" >> "$GITHUB_OUTPUT"
+
+  # -- Gate: the commit is on the default branch AND its CI run succeeded ------------------------------
+  # Asked of the GitHub API with the job's own read-only token (nothing is written, no secret). A tag on a
+  # commit that never went through main, or whose CI run failed, was cancelled, never ran or is still
+  # running, stops here, before any build minute is spent and before `publish` can start.
+  release-gate:
+    name: Verify the commit is on the default branch and CI passed for it
+    needs: [check-tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Default branch contains the tagged commit and ci.yml concluded success for it
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          default=$(gh api "repos/$REPO" --jq .default_branch)
+          status=$(gh api "repos/$REPO/compare/$default...$SHA" --jq .status)
+          case "$status" in
+            identical | behind) ;;
+            *)
+              echo "::error::commit $SHA is not on the default branch $default (compare status: $status); refusing to release it"
+              exit 1
+              ;;
+          esac
+          passed=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&status=completed&per_page=100" | jq --arg branch "$default" '[.workflow_runs[] | select(.conclusion == "success" and .head_branch == $branch and .event != "pull_request")] | length')
+          if [ "${passed:-0}" -lt 1 ]; then
+            echo "::error::no successful CI run of ci.yml on $default for commit $SHA; wait for CI, or fix it, before releasing"
+            exit 1
+          fi
+          echo "commit $SHA is on $default and CI passed ($passed run)"
+
+  # -- Linux musl x86_64 (Docker, cargo-chef) ----------------------------------------------------------
+  # TODO(owner): add linux aarch64 (the Dockerfile supports --platform linux/arm64) when a consumer needs it.
+  build-linux:
+    name: Agent linux-musl-x86_64
+    needs: [check-tag, release-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
+
+      # COLD build: no layer cache is used. The only Docker cache is written by the pull-request job of
+      # ci.yml, a pull-request cache is readable only from that pull request, and the default branch writes
+      # none, so a tag run cannot restore it. Expect about 9 to 10 minutes.
+      - name: Build agent binary
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
+        with:
+          context: .
+          file: docker/Dockerfile.agent-linux
+          platforms: linux/amd64
+          target: output
+          outputs: type=local,dest=./out
+
+      - name: Name and check the asset
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          mv out/vezha-agent vezha-agent-linux-musl-x86_64
+          chmod +x vezha-agent-linux-musl-x86_64
+          ls -lh vezha-agent-linux-musl-x86_64
+          file vezha-agent-linux-musl-x86_64
+
+      # Packed as the private release workflow does (xsfx, self-extracting). The packer is not pinned by a
+      # checksum anywhere yet, so the script FAILS CLOSED when XSFX_SHA256 is empty: this release never ships
+      # an unpacked binary silently, and never runs a packer it has not verified.
+      - name: Pack with xsfx (fails closed without the owner pin)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XSFX_REPO: ratushnyi-labs/xsfx
+          XSFX_VERSION: v0.2.0
+          XSFX_SHA256: ${{ env.XSFX_SHA256_LINUX }}
+        run: bash scripts/public-export/xsfx-pack.sh vezha-agent-linux-musl-x86_64 x86_64-unknown-linux-musl
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: vezha-agent-linux-musl-x86_64
+          path: vezha-agent-linux-musl-x86_64
+          if-no-files-found: error
+          retention-days: 14
+
+  # -- Windows x86_64 and macOS x86_64 + aarch64 (native toolchain, cross-compiled on macos-14) ---------
+  # macos-14 as in the private release workflow (the arm64 runner builds both macOS targets); macos-15 was
+  # not exercised. xsfx packs the macOS binaries as in the private workflow (the same fail-closed script as
+  # the Linux job); the Windows binary is NOT packed: Defender flags self-extracting executables (the
+  # private workflow's finding), so it ships as built.
+  build-native:
+    name: Agent ${{ matrix.asset }}
+    needs: [check-tag, release-gate]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: vezha-agent.exe
+            asset: vezha-agent-windows-x86_64.exe
+            xsfx_target: ""
+            xsfx_pin: ""
+          - runner: macos-14
+            target: x86_64-apple-darwin
+            bin: vezha-agent
+            asset: vezha-agent-macos-x86_64
+            xsfx_target: x86_64-apple-darwin
+            xsfx_pin: XSFX_SHA256_MACOS_X86_64
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            bin: vezha-agent
+            asset: vezha-agent-macos-aarch64
+            xsfx_target: aarch64-apple-darwin
+            xsfx_pin: XSFX_SHA256_MACOS_AARCH64
+    env:
+      TARGET: ${{ matrix.target }}
+      BIN: ${{ matrix.bin }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+          targets: ${{ matrix.target }}
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
+        with:
+          repo-token: ${{ github.token }}
+
+      - name: Build agent
+        shell: bash
+        working-directory: agent
+        timeout-minutes: 45
+        run: cargo build --locked --release --features enigo --target "$TARGET"
+
+      - name: Name the asset
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cp "agent/target/$TARGET/release/$BIN" "$ASSET"
+          chmod +x "$ASSET"
+          ls -lh "$ASSET"
+
+      # macOS only (the Windows row has no xsfx target). Fails closed while the owner pin is empty.
+      - name: Pack with xsfx (macOS; fails closed without the owner pin)
+        if: ${{ matrix.xsfx_target != '' }}
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XSFX_REPO: ratushnyi-labs/xsfx
+          XSFX_VERSION: v0.2.0
+          XSFX_SHA256: ${{ env[matrix.xsfx_pin] }}
+          XSFX_TARGET: ${{ matrix.xsfx_target }}
+        run: bash scripts/public-export/xsfx-pack.sh "$ASSET" "$XSFX_TARGET"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 14
+
+  # -- Checksums, manifest, SBOM and notices ----------------------------------------------------------------
+  assemble:
+    name: Checksums, manifest, SBOM, notices
+    needs: [check-tag, build-linux, build-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_CYCLONEDX_VERSION: "0.5.7"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Download the four agent binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 (v4), 2025-04-24
+        with:
+          path: bundle
+          pattern: vezha-agent-*
+          merge-multiple: true
+
+      - name: SHA256SUMS and the informational manifest
+        timeout-minutes: 5
+        env:
+          VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd bundle
+          test "$(ls vezha-agent-* | wc -l)" = 4 || { echo "::error::expected 4 agent binaries"; ls -l; exit 1; }
+          sha256sum vezha-agent-* > SHA256SUMS
+          cat SHA256SUMS
+          # manifest.json is an informational listing (version, os, arch, size, sha256 per binary), UNSIGNED and
+          # read by nothing: the agent and the backend verify the per-binary `.sig` files, not a manifest. The
+          # version is the one check-tag validated against agent/Cargo.toml (passed through env, never pasted).
+          python3 - "$GITHUB_REF_NAME" <<'PY'
+          import json, os, re, sys
+          tag = sys.argv[1]
+          version = os.environ["VERSION"]
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag), tag
+          assert tag == "v" + version, (tag, version)
+          osarch = {
+              "vezha-agent-linux-musl-x86_64": ("linux", "x86_64"),
+              "vezha-agent-macos-x86_64": ("macos", "x86_64"),
+              "vezha-agent-macos-aarch64": ("macos", "aarch64"),
+              "vezha-agent-windows-x86_64.exe": ("windows", "x86_64"),
+          }
+          entries = []
+          for line in open("SHA256SUMS"):
+              digest, name = line.split()
+              name = name.lstrip("*")
+              os_, arch = osarch[name]
+              entries.append({"file": name, "os": os_, "arch": arch, "size": os.path.getsize(name), "sha256": digest})
+          json.dump({"schema": 0, "informational": True, "version": version, "assets": entries}, open("manifest.json", "w"), indent=2)
+          PY
+
+      - name: Read the pinned Rust version
+        id: rust-version
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+
+      # Licence report and notices from the lockfile (all targets, all features); the policy check fails
+      # the release on a denied licence. TODO(owner): replace THIRD_PARTY_NOTICES.txt (the report) by the
+      # full licence texts once cargo-about is configured.
+      - name: Licence policy check and notices
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bash scripts/public-export/licences.sh --out-dir "$RUNNER_TEMP/licences"
+          cp "$RUNNER_TEMP/licences/licence-report.txt" bundle/THIRD_PARTY_NOTICES.txt
+          cp "$RUNNER_TEMP/licences/licences.tsv" bundle/licences.tsv
+
+      # CycloneDX SBOM of the agent. TODO(owner): the version and the flags were not run from here (no
+      # network in the authoring environment): confirm them on the first run.
+      - name: SBOM (CycloneDX)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          cargo install cargo-cyclonedx --locked --version "=${CARGO_CYCLONEDX_VERSION}"
+          cd agent
+          cargo cyclonedx --format json --all-features --override-filename sbom
+          cp sbom.json ../bundle/sbom.cdx.json
+
+      # TODO(owner): provenance attestation. Pin the current release of the attestation action by commit
+      # SHA (scripts/ci/verify-action-pins.sh checks a pin against upstream) and run it over bundle/*
+      # in the `publish` job, which then also needs `id-token: write` and `attestations: write`.
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (v4), 2025-03-19
+        with:
+          name: release-bundle
+          path: bundle
+          if-no-files-found: error
+          retention-days: 30
+
+  # -- Signature: PLACEHOLDER, switched off ------------------------------------------------------------------
+  # Produces the per-binary `<asset>.sig` files the agent and the backend verify (the header describes the
+  # message). The only acceptable shape: a job behind the protected environment `release-signing` (required
+  # reviewer, restricted to the tags `v*`), the key only from that environment's secret, passed through `env:`
+  # and never echoed, no write permission, the `.sig` files uploaded as the artifact `release-signatures`.
+  # It does not run: `if: ${{ false }}`, and `publish` does not need it, so the release is UNSIGNED.
+  # ORDER TRAP: ship SIGNING_PUBKEY_HEX in an UNSIGNED release first: an agent without the key refuses an update
+  # that carries a `.sig` (agent/src/upgrade.rs), so the first signed release would strand every keyless agent.
+  # TO ENABLE (all of it, the validator refuses a half-enabled state, rule W18):
+  #   1. TODO(owner): supply the signer. No tool exists in this repository (an earlier draft named a
+  #      `tools/vezha-sign`; it was never written). It must read the key from UPDATE_SIGNING_KEY, build the
+  #      message of the header for each binary and write `<asset>.sig` (base64, one line);
+  #   2. delete the line `if: ${{ false }}` and the line `UNSIGNED-RELEASE` of the header;
+  #   3. `publish`: add `sign` to its `needs`, a download step for `release-signatures` into `bundle`, and
+  #      one `bundle/<asset>.sig` line per binary to `files`.
+  sign:
+    name: Ed25519 signatures (placeholder, OFF)
+    if: ${{ false }}
+    needs: [assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing
+    steps:
+      - name: Sign every binary (signer not supplied)
+        timeout-minutes: 2
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          test -n "$UPDATE_SIGNING_KEY" || { echo "::error::the signing key is not available in this environment"; exit 1; }
+          echo "::error::no signer is supplied yet (TODO(owner)); refusing to publish an unsigned release as signed"
+          exit 1
+
+  # -- Draft release ------------------------------------------------------------------------------------------
+  # The only job with a write permission, behind the protected environment `release` and, through the build
+  # jobs, behind `release-gate`. The release is a DRAFT: the owner looks at it and publishes by hand.
+  publish:
+    name: Create the draft release
+    needs: [assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download the bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 (v4), 2025-04-24
+        with:
+          name: release-bundle
+          path: bundle
+
+      - name: List the release assets
+        timeout-minutes: 2
+        run: ls -lh bundle
+
+      - name: Create the draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2 (v2), 2026-04-12
+        with:
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          # UNSIGNED today: no `.sig` line. With the job `sign` enabled there is one `bundle/<binary>.sig` line
+          # per binary below (rule W18 checks it).
+          files: |
+            bundle/vezha-agent-linux-musl-x86_64
+            bundle/vezha-agent-macos-x86_64
+            bundle/vezha-agent-macos-aarch64
+            bundle/vezha-agent-windows-x86_64.exe
+            bundle/SHA256SUMS
+            bundle/manifest.json
+            bundle/sbom.cdx.json
+            bundle/THIRD_PARTY_NOTICES.txt
+            bundle/licences.tsv

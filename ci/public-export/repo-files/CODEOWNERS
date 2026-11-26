@@ -1,0 +1,34 @@
+# Code owners of the public client repository (placed at .github/CODEOWNERS by the export).
+#
+# TODO(owner): replace OWNER-HANDLE below by the GitHub user or team that reviews changes (a single
+# placeholder is used everywhere on purpose: one search-and-replace). GitHub refuses to apply a
+# CODEOWNERS file that names an unknown handle, and "Require review from Code Owners" on the protected
+# `main` branch (owner setting) is what makes this file effective.
+#
+# The last matching pattern wins. Everything needs an owner; the paths that decide what runs with the
+# repository's token or what an installed agent will accept get an explicit line so that nobody can
+# drop them from review by a broad edit.
+
+*                         @OWNER-HANDLE
+
+# What CI runs and with which token
+/.github/                 @OWNER-HANDLE
+/ci/                      @OWNER-HANDLE
+/scripts/                 @OWNER-HANDLE
+
+# Self-update: the signature check and the embedded public keys
+/agent/src/upgrade.rs     @OWNER-HANDLE
+
+# The wire contract shared with the server
+/proto/                   @OWNER-HANDLE
+
+# Release inputs and dependency policy
+/docker/                  @OWNER-HANDLE
+/agent/Cargo.toml         @OWNER-HANDLE
+/agent/Cargo.lock         @OWNER-HANDLE
+
+# Licence, notices, security policy, contribution rules
+/LICENSE                  @OWNER-HANDLE
+/NOTICE                   @OWNER-HANDLE
+/SECURITY.md              @OWNER-HANDLE
+/CONTRIBUTING.md          @OWNER-HANDLE

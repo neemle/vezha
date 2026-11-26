@@ -1,0 +1,39 @@
+# Dependabot version updates of the public client repository (placed at .github/dependabot.yml by the export).
+#
+# github-actions: every third-party `uses:` is pinned by a 40-hex commit SHA with a trailing
+# `# <tag>, <date>` comment (the workflow check of CI rejects anything else). The pins never
+# move on their own: Dependabot proposes ONE weekly pull request that bumps the SHA and the comment together,
+# so a reviewer sees every new commit.
+# cargo: the agent's lockfile. Security updates are separate and always on (repository setting); these are the
+# routine ones, grouped so that a week produces one pull request, not twenty. The toolchain itself is pinned
+# in ci/RUST_VERSION and is bumped by hand (the clippy and rustfmt baselines belong to it).
+# docker: the base images of the build recipes (an image bump is reviewed like any other change).
+# Dependabot commits carry no `Signed-off-by` line; the DCO job of ci.yml exempts them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: "/agent"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directory: "/docker"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
