@@ -29,6 +29,14 @@ S=$(bl fmt-agent.txt rustfmt src/grpc/stream.rs)
 P=$(floor plain)
 D=$(floor db)
 nfiles=$(find "$root/ci/baselines" -maxdepth 1 -type f | wc -l | tr -d ' ')
+# the architecture baseline (VEZHA-39 A2 QA fix) is a baseline file of the guard too (handed over as arch-baseline.txt)
+[ -f "$root/ci/arch/baseline.txt" ] || { echo "test-baseline-guard: ci/arch/baseline.txt is missing (the cases for the architecture baseline need it)" >&2; exit 2; }
+nfiles=$((nfiles + 1))
+# the group the arch cases plant on: the first raw-sql-call group of the real baseline (count A, file AF)
+AF=$(awk '$2 == "raw-sql-call" { print $3; exit }' "$root/ci/arch/baseline.txt")
+A=$(awk '$2 == "raw-sql-call" { print $1; exit }' "$root/ci/arch/baseline.txt")
+case "$A" in '' | *[!0-9]*) echo "test-baseline-guard: no raw-sql-call group in ci/arch/baseline.txt (the baseline changed shape): fix the test" >&2; exit 2 ;; esac
+[ "$A" -gt 1 ] || { echo "test-baseline-guard: the arch group is too small for the planted edits" >&2; exit 2; }
 for v in "$N" "$S" "$P" "$D"; do
   case "$v" in '' | *[!0-9]*) echo "test-baseline-guard: a value the cases need is missing from ci/baselines (the baselines changed shape): fix the test" >&2; exit 2 ;; esac
 done
@@ -61,9 +69,10 @@ check() {
 }
 
 # ---------------------------------------------------------------- the guard against a throw-away repo
-mkdir -p "$tmp/pristine/scripts/ci" "$tmp/pristine/ci"
+mkdir -p "$tmp/pristine/scripts/ci" "$tmp/pristine/ci/arch"
 cp "$root/scripts/ci/baseline-guard.sh" "$root/scripts/ci/baseline_guard.py" "$tmp/pristine/scripts/ci/"
 cp -R "$root/ci/baselines" "$tmp/pristine/ci/baselines"
+cp "$root/ci/arch/baseline.txt" "$tmp/pristine/ci/arch/baseline.txt"
 (
   cd "$tmp/pristine"
   git init -q -b main
@@ -406,7 +415,7 @@ wiring() { # wiring NAME EXPECT FILE PATTERN: FILE must (EXPECT=0) / must not (E
   grep -Eq -- "$4" "$3" || rc=1
   check "$1" "$2" ""
 }
-for path in /ci/ /scripts/ci/ /.github/; do
+for path in /ci/ /scripts/ci/ /.github/ /ci/arch/ /tools/arch-check/; do
   wiring "PASS CODEOWNERS has a rule for $path" 0 "$codeowners" "^${path} +@[A-Za-z0-9_/.-]+"
 done
 rm -rf "$tmp/co"
@@ -500,6 +509,126 @@ rc=0; job_ok 'BASELINE_TREE: \$\{\{ github.workspace \}\}' || rc=1; out=""
 check "PASS ci.yml: ... against the pull request's workspace (BASELINE_TREE)" 0 ""
 rc=0; printf '%s\n' "$job" | sed 's#bash base/scripts/ci/baseline-guard.sh#bash scripts/ci/baseline-guard.sh#' | grep -Eq 'bash base/scripts/ci/baseline-guard.sh' || rc=1; out=""
 check "PLANTED the job running the pull request's own script is detected by the same match" 1 ""
+
+# ---------------------------------------------------------------- VEZHA-39 A2 QA fix (finding 2): ci/arch/baseline.txt
+# A pull request that raises the architecture baseline by hand, together with the violation, passed the gate (equal to
+# the baseline) and the guard (which read ci/baselines only). Now: per (rule, file) group no new group and no higher
+# count; a decrease is fine; a move to another file is a new group (red, unlike the clippy baselines).
+ab() { echo "$tmp/r/ci/arch/baseline.txt"; }
+aedit() { # aedit SED-EXPRESSION on ci/arch/baseline.txt of the copy; fails loudly when nothing changed
+  local before after
+  before=$(cat "$(ab)")
+  sed -i -E "$1" "$(ab)"
+  after=$(cat "$(ab)")
+  if [ "$before" = "$after" ]; then
+    echo "FAIL: the test edit '$1' changed nothing in ci/arch/baseline.txt (the baseline format moved?)"
+    exit 2
+  fi
+}
+AFre=$(printf '%s' "$AF" | sed 's#[][\.*^$/+?(){}|]#\\&#g')
+
+fresh
+guard
+check "PASS the arch baseline unchanged: counted among the ${nfiles} files" 0 "OK: ${nfiles} baseline file\\(s\\) checked"
+
+fresh
+aedit "s#^${A} (raw-sql-call ${AFre})\$#$((A + 1)) \\1#"
+commit
+guard
+check "PLANTED the arch baseline RAISED by hand ($A -> $((A + 1)) raw-sql-call in $AF): the case a hand edit made green" 1 "arch-baseline.txt: raw-sql-call .* rose ${A} -> $((A + 1))"
+
+fresh
+printf '1 raw-sql-literal rust-backend/crates/vezha-backend/src/planted_by_the_pull_request.rs\n' >>"$(ab)"
+commit
+guard
+check "PLANTED a NEW (rule, file) group added to the arch baseline" 1 "new group 'raw-sql-literal rust-backend/crates/vezha-backend/src/planted_by_the_pull_request.rs'"
+
+fresh
+aedit "s#^${A} (raw-sql-call ${AFre})\$#$((A - 1)) \\1#"
+printf '1 raw-sql-call rust-backend/crates/vezha-backend/src/moved_here.rs\n' >>"$(ab)"
+commit
+guard
+check "PLANTED a MOVE (one violation from $AF to a new file, the total unchanged) is red for the arch baseline" 1 "new group 'raw-sql-call .*moved_here.rs'"
+
+fresh
+aedit "s#^${A} (raw-sql-call ${AFre})\$#$((A - 1)) \\1#"
+commit
+guard
+check "PASS a DECREASE of one group ($A -> $((A - 1))) is allowed" 0 'OK:'
+
+fresh
+aedit "/^${A} raw-sql-call ${AFre}\$/d"
+commit
+guard
+check "PASS a group removed from the arch baseline (fixed) is allowed" 0 'OK:'
+
+fresh
+printf '\n# a new comment in the header only\n' >>"$(ab)"
+commit
+guard
+check "PASS a comment-only edit of the arch baseline" 0 'OK:'
+
+fresh
+printf '# TODO(owner): accept this\n' >>"$(ab)"
+commit
+guard
+check "PLANTED a new TODO(owner) line in the arch baseline" 1 'new TODO\(owner\)'
+
+fresh
+aedit "s#^${A} (raw-sql-call ${AFre})\$#$((A + 1)) \\1#"
+commit
+guard BASELINE_ACCEPTED=true
+check "PASS the owner label turns the raised arch baseline into ACCEPTED (the override is the same as for the others)" 0 'ACCEPTED'
+
+fresh
+rm "$(ab)"
+commit
+guard
+check "PLANTED the arch baseline deleted" 1 'arch-baseline.txt: the baseline file is deleted'
+
+fresh
+aedit "s#^${A} (raw-sql-call ${AFre})\$#xyz \\1#"
+commit
+guard
+check "PLANTED a malformed arch baseline is refused (exit 2, not read as nothing weaker)" 2 "expected '<count> <lint> <file>'"
+
+fresh
+cp "$(ab)" "$tmp/r/ci/baselines/arch-baseline.txt"
+commit
+guard
+check "PLANTED the reserved name arch-baseline.txt inside ci/baselines is refused" 2 'name is reserved'
+
+# the pull request raises the arch baseline AND replaces the guard: the BASE's code judges (as for the other baselines)
+fresh
+aedit "s#^${A} (raw-sql-call ${AFre})\$#$((A + 1)) \\1#"
+commit
+neuter
+base_guard
+check "PLANTED the raised arch baseline + a neutered baseline_guard.py in the same pull request: the BASE's guard is still red" 1 'rose'
+
+# the pull request that INTRODUCES the arch baseline (the base has none): nothing to compare with
+rm -rf "$tmp/intro"
+mkdir -p "$tmp/intro/scripts/ci" "$tmp/intro/ci"
+cp "$root/scripts/ci/baseline-guard.sh" "$root/scripts/ci/baseline_guard.py" "$tmp/intro/scripts/ci/"
+cp -R "$root/ci/baselines" "$tmp/intro/ci/baselines"
+(
+  cd "$tmp/intro"
+  git init -q -b main
+  git config user.name tester
+  git config user.email tester@example.invalid
+  git config core.autocrlf false
+  git add -A
+  git commit -qm base
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b pr
+  mkdir -p ci/arch
+  cp "$root/ci/arch/baseline.txt" ci/arch/baseline.txt
+  git add -A
+  git commit -qm "add the arch baseline"
+)
+rc=0
+out=$(cd "$tmp/intro" && env BASELINE_TREE="$tmp/intro" bash scripts/ci/baseline-guard.sh 2>&1) || rc=$?
+check "PASS the change that introduces ci/arch/baseline.txt (none on the base) compares with nothing" 0 'not on the base branch yet'
 
 echo
 echo "test-baseline-guard: $cases cases, $planted planted failures went red as expected, $failures unexpected"

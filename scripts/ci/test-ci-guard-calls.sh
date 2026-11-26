@@ -280,6 +280,47 @@ check "PLANTED the setup-rust.sh step deleted from arch-gate (the pin guard woul
 fresh; edit 's#^(  arch-gate:)$#  arch-gate-x:#'; guards
 check "PLANTED the arch-gate job renamed (neither call is found)" 1 'job arch-gate not found'
 
+# ---------------------------------------------------------------- VEZHA-39 A2 QA fix: env: and paths filters around the gate
+AG='/^  arch-gate:$/,/^  test-frontend:$/'
+fresh; edit "$AG s#^    timeout-minutes: 40\$#&\n    env:\n      ARCH_GATE_MODE: report#"; guards
+check "PLANTED a job-level env: ARCH_GATE_MODE=report on arch-gate (the gate would exit 0 whatever it finds)" 1 'job arch-gate has a job-level env'
+
+fresh; edit "$AG s#^    timeout-minutes: 40\$#&\n    env:\n      BASELINE_NO_SLACK: 0#"; guards
+check "PLANTED a job-level env: BASELINE_NO_SLACK=0 on arch-gate" 1 'job arch-gate has a job-level env'
+
+fresh; edit "$AG s#^    timeout-minutes: 40\$#&\n    env:\n      CARGO_TERM_COLOR: always#"; guards
+check "PLANTED any other job-level env: on arch-gate (the gate needs none)" 1 'job arch-gate has a job-level env'
+
+fresh; edit 's#^permissions:$#env:\n  ARCH_GATE_MODE: report\n\npermissions:#'; guards
+check "PLANTED a workflow-level env: ARCH_GATE_MODE=report" 1 'top-level env: that names ARCH_GATE'
+
+fresh; edit 's#^permissions:$#env:\n  BASELINE_NO_SLACK: 0\n\npermissions:#'; guards
+check "PLANTED a workflow-level env: BASELINE_NO_SLACK=0" 1 'top-level env: that names'
+
+fresh; edit 's#^permissions:$#env:\n  ARCH_GATE_ROOT: /tmp/empty\n\npermissions:#'; guards
+check "PLANTED a workflow-level env: ARCH_GATE_ROOT (the gate would scan an empty tree)" 1 'top-level env: that names'
+
+fresh; edit 's#^permissions:$#env: {ARCH_GATE_MODE: report}\n\npermissions:#'; guards
+check "PLANTED a flow-style workflow-level env: {ARCH_GATE_MODE: report}" 1 'top-level env: that names'
+
+fresh; edit 's#^permissions:$#env:\n  CARGO_TERM_COLOR: always\n\npermissions:#'; guards
+check "PASS a workflow-level env: of unrelated variables is fine (control for the cases above)" 0 'OK:'
+
+fresh; edit "$AG s#^    timeout-minutes: 40\$#&\n    permissions:\n      contents: read#"; guards
+check "PASS an unrelated job-level key on arch-gate is not refused by the env rule (control)" 0 'OK:'
+
+fresh; edit 's#^  pull_request:$#  pull_request:\n    paths-ignore: ["ci/**"]#'; guards
+check "PLANTED pull_request paths-ignore: ci/** (a change of the baseline would skip the gate)" 1 'on: block has a paths-ignore filter'
+
+fresh; edit 's#^  pull_request:$#  pull_request:\n    paths: ["rust-backend/**"]#'; guards
+check "PLANTED pull_request paths: [rust-backend/**] (a change of the baseline would skip the gate)" 1 'on: block has a paths filter'
+
+fresh; edit 's#^  push:$#  push:\n    paths-ignore:\n      - "ci/**"#'; guards
+check "PLANTED push paths-ignore (the same hole on push)" 1 'on: block has a paths-ignore filter'
+
+fresh; edit 's#^on:$#on: {pull_request: {paths-ignore: ["ci/**"]}}#'; guards
+check "PLANTED a flow-style on: with a paths-ignore filter" 1 'on: block has a paths filter'
+
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
 if [ "$failures" -ne 0 ]; then

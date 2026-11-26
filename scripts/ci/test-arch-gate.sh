@@ -15,6 +15,9 @@
 # fixtures and on the real baseline), the --refresh guard against raising a count, the waiver rules (reason,
 # owner, expiry, narrow globs), the same_layer / unmapped-crate / test-classification rules and the ratchet
 # scenarios a refactor produces (a violation moved, a file renamed or split, a baseline edited by hand).
+# QA-fix batch of slice A2 (section 15): the gate refuses report mode and BASELINE_NO_SLACK=0 in GitHub Actions
+# (GITHUB_ACTIONS=true; run_gate unsets it for every other case), a crate reached only as a path dependency, the widened
+# SQL literal and raw-query call detection, and the allowlist rules (approval is a key or URL, at most 3 files).
 #
 # ARCH_CHECK_BIN=<path> skips the build (the CI step of slice A2 builds once for gate and self-test).
 # Hooks of scripts/ci/test-arch-gate-mutants.sh (a mutant of the tool or of the gate must turn this script red):
@@ -67,7 +70,7 @@ run_gate() {
   done
   shift
   set +e
-  out=$(env ARCH_GATE_BIN="$bin" ${envs[@]+"${envs[@]}"} bash "$gate" "$@" 2>&1)
+  out=$(env -u GITHUB_ACTIONS ARCH_GATE_BIN="$bin" ${envs[@]+"${envs[@]}"} bash "$gate" "$@" 2>&1)
   rc=$?
   set -e
 }
@@ -251,20 +254,20 @@ allow() { # allow <name> <printf-body of one [[allow_sql]] table>
   printf "\n[[allow_sql]]\n$2" >>"$work/$1/architecture.toml"
   tool "$work/$1" --emit "$work/$1.txt" --mode report
 }
-allow a_ok 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "owner approval, VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
+allow a_ok 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 0 "a complete [[allow_sql]] waiver loads"
 if grep -q 'raw-sql.* crates/core-domain/src/leaky.rs$' "$work/a_ok.txt"; then fail "[[allow_sql]] did not silence the SQL of leaky.rs"; else pass "[[allow_sql]] silences the SQL of its file"; fi
 allow a_noapproval 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = ""\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 2 "an [[allow_sql]] without an approval"
-allow a_short 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance"\napproval = "owner approval, VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
+allow a_short 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 2 "an [[allow_sql]] with a reason under 20 characters"
-allow a_noowner 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "owner approval, VEZHA-29"\nexpires = "2026-08-01"\n'
+allow a_noowner 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nexpires = "2026-08-01"\n'
 expect_rc 2 "an [[allow_sql]] without an owner"
-allow a_far 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "owner approval, VEZHA-29"\nowner = "team-core"\nexpires = "2099-01-01"\n'
+allow a_far 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2099-01-01"\n'
 expect_rc 2 "an [[allow_sql]] that expires more than 180 days ahead"
-allow a_broad 'file = "crates/core-domain/**"\nreason = "maintenance statements without an ORM form"\napproval = "owner approval, VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
+allow a_broad 'file = "crates/core-domain/**"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 2 "an [[allow_sql]] glob over a whole directory"
-allow a_expired 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "owner approval, VEZHA-29"\nowner = "team-core"\nexpires = "2026-05-01"\n'
+allow a_expired 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-05-01"\n'
 if grep -q '^1 waiver-expired architecture.toml$' "$work/a_expired.txt" && grep -q '^4 raw-sql-literal crates/core-domain/src/leaky.rs$' "$work/a_expired.txt"; then pass "an expired [[allow_sql]] is a finding and stops silencing"; else fail "an expired [[allow_sql]] still applies"; fi
 # a garbled ARCH_CHECK_TODAY is refused, not ignored
 ARCH_CHECK_TODAY=yesterday tool "$fixtures/ok" --mode strict
@@ -583,6 +586,176 @@ expect_rc 0 "A2: green again after the refresh"
 # report mode stays the explicit local choice and never fails; strict is still the A4 switch
 run_gate ARCH_GATE_ROOT="$work/a2a3" ARCH_GATE_CONFIG="$work/a2a3/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" ARCH_GATE_MODE=report --
 expect_rc 0 "A2: report mode (explicit) does not fail on a planted violation"
+
+# ---- 15. VEZHA-39 A2 QA-fix batch
+# (1) the gate cannot be downgraded from the environment in GitHub Actions (finding 1): a job-level or workflow-level
+# `env: ARCH_GATE_MODE: report` (or BASELINE_NO_SLACK: 0) is refused with exit 2; locally both stay available
+fresh qa1 ok
+printf 'pub fn planted(c: &dyn X) { let _ = c.batch_execute("DROP TABLE t"); }\n' >>"$work/qa1/crates/core-domain/src/pure.rs"
+ci() { # ci <env assignments...>: the CI call (no argument) on the planted copy, GITHUB_ACTIONS=true
+  run_gate GITHUB_ACTIONS=true ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work/qa1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" "$@" --
+}
+ci ARCH_GATE_MODE=
+expect_rc 1 "QA1: in GitHub Actions the default mode (ratchet) fails on the planted violation"
+ci ARCH_GATE_MODE=report
+expect_rc 2 "QA1 planted: ARCH_GATE_MODE=report from the environment of the job is refused in GitHub Actions (exit 2, not 0)"
+expect_out 'refused in GitHub Actions' "QA1: the refusal says why"
+ci ARCH_GATE_MODE=strict
+expect_rc 1 "QA1: strict is stricter than the ratchet and stays allowed in GitHub Actions"
+ci ARCH_GATE_MODE= BASELINE_NO_SLACK=0
+expect_rc 2 "QA1 planted: BASELINE_NO_SLACK=0 from the environment of the job is refused in GitHub Actions"
+expect_out 'BASELINE_NO_SLACK=0 is for local runs' "QA1: the no-slack refusal says why"
+run_gate GITHUB_ACTIONS=false ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work/qa1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" ARCH_GATE_MODE=report --
+expect_rc 0 "QA1: report mode stays available outside GitHub Actions (GITHUB_ACTIONS is not 'true')"
+run_gate ARCH_GATE_ROOT="$work/qa1" ARCH_GATE_CONFIG="$work/qa1/architecture.toml" ARCH_GATE_BASELINE="$work/empty-baseline.txt" ARCH_GATE_MODE=report --
+expect_rc 0 "QA1: report mode stays available when GITHUB_ACTIONS is unset (local run)"
+
+# (3) a crate that is only a PATH DEPENDENCY is a workspace member by itself (finding 3): its sources must be scanned,
+# so it must be a [[crate]] of the map
+pathdep() { # pathdep <name> [members-list]: the ok fixture with an explicit member list and crates/rogue reached by a path dependency
+  fresh "$1" ok
+  printf '[workspace]\nmembers = %s\nresolver = "2"\n' "${2:-[\"crates/core-domain\", \"crates/core-app\", \"crates/core-adapter\"]}" >"$work/$1/Cargo.toml"
+  mkdir -p "$work/$1/crates/rogue/src"
+  printf '[package]\nname = "rogue"\nversion = "0.0.0"\nedition = "2024"\n' >"$work/$1/crates/rogue/Cargo.toml"
+  printf 'pub fn f() -> &'"'"'static str { "DELETE FROM users WHERE id = 1" }\n' >"$work/$1/crates/rogue/src/lib.rs"
+}
+rogue_found() { grep -q '^1 unmapped-crate crates/rogue/Cargo.toml$' "$work/$1.txt"; }
+pathdep pd1
+sed -i 's#^\[dependencies\]#[dependencies]\nrogue = { path = "../rogue" }#' "$work/pd1/crates/core-domain/Cargo.toml"
+tool "$work/pd1" --emit "$work/pd1.txt" --mode report --verbose
+if rogue_found pd1; then pass "QA3 planted: a crate reached only as a path dependency (not in members) is an unmapped-crate"; else fail "QA3: the path-only crate 'rogue' was not reported"; cat "$work/pd1.txt" >&2; fi
+expect_out 'path dependency of crates/core-domain' "QA3: the finding names the crate that depends on it"
+tool "$work/pd1" --mode ratchet --baseline "$work/empty-baseline.txt"
+expect_rc 1 "QA3: the path-only crate fails the ratchet"
+pathdep pd2
+printf '\n[dev-dependencies]\nrogue = { path = "../rogue" }\n' >>"$work/pd2/crates/core-domain/Cargo.toml"
+tool "$work/pd2" --emit "$work/pd2.txt" --mode report
+if rogue_found pd2; then pass "QA3: a path dependency in [dev-dependencies] counts (cargo makes it a member as well)"; else fail "QA3: a dev path dependency was not reported"; fi
+pathdep pd3
+printf '\n[target.'"'"'cfg(unix)'"'"'.dependencies]\nrogue = { path = "../rogue" }\n' >>"$work/pd3/crates/core-domain/Cargo.toml"
+tool "$work/pd3" --emit "$work/pd3.txt" --mode report
+if rogue_found pd3; then pass "QA3: a path dependency under [target.*.dependencies] counts"; else fail "QA3: a target path dependency was not reported"; fi
+pathdep pd4
+printf '\n[dependencies.rogue]\npath = "../rogue"\n' >>"$work/pd4/crates/core-domain/Cargo.toml"
+tool "$work/pd4" --emit "$work/pd4.txt" --mode report
+if rogue_found pd4; then pass "QA3: the [dependencies.rogue] table form counts"; else fail "QA3: the table form was not reported"; fi
+pathdep pd5
+printf '[workspace]\nmembers = ["crates/core-domain", "crates/core-app", "crates/core-adapter"]\nresolver = "2"\n\n[workspace.dependencies]\nrogue = { path = "crates/rogue" }\n' >"$work/pd5/Cargo.toml"
+tool "$work/pd5" --emit "$work/pd5.txt" --mode report
+if rogue_found pd5; then pass "QA3: a path entry of [workspace.dependencies] counts"; else fail "QA3: a workspace.dependencies path entry was not reported"; fi
+pathdep pd6
+printf '[workspace]\nmembers = ["crates/core-domain", "crates/core-app", "crates/core-adapter"]\nresolver = "2"\n\n[patch.crates-io]\nserde = { path = "crates/rogue" }\n' >"$work/pd6/Cargo.toml"
+tool "$work/pd6" --emit "$work/pd6.txt" --mode report
+if rogue_found pd6; then pass "QA3: a [patch] path entry counts"; else fail "QA3: a patch path entry was not reported"; fi
+pathdep pd7
+mkdir -p "$work/pd7/crates/rogue2/src"
+printf '[package]\nname = "rogue2"\nversion = "0.0.0"\nedition = "2024"\n' >"$work/pd7/crates/rogue2/Cargo.toml"
+printf 'pub fn g() {}\n' >"$work/pd7/crates/rogue2/src/lib.rs"
+printf '\n[dependencies]\nrogue2 = { path = "../rogue2" }\n' >>"$work/pd7/crates/rogue/Cargo.toml"
+sed -i 's#^\[dependencies\]#[dependencies]\nrogue = { path = "../rogue" }#' "$work/pd7/crates/core-domain/Cargo.toml"
+tool "$work/pd7" --emit "$work/pd7.txt" --mode report
+if grep -q '^1 unmapped-crate crates/rogue2/Cargo.toml$' "$work/pd7.txt" && rogue_found pd7; then pass "QA3: path dependencies are followed transitively (rogue -> rogue2)"; else fail "QA3: a transitive path dependency was not reported"; cat "$work/pd7.txt" >&2; fi
+pathdep pd8 '["crates/core-domain", "crates/core-app", "crates/core-adapter"]'
+printf '[workspace]\nmembers = ["crates/core-domain", "crates/core-app", "crates/core-adapter"]\nexclude = ["crates/rogue"]\nresolver = "2"\n' >"$work/pd8/Cargo.toml"
+sed -i 's#^\[dependencies\]#[dependencies]\nrogue = { path = "../rogue" }#' "$work/pd8/crates/core-domain/Cargo.toml"
+tool "$work/pd8" --emit "$work/pd8.txt" --mode report
+if rogue_found pd8; then pass "QA3: an exclude entry does not hide a crate that is built through a path dependency"; else fail "QA3: an excluded crate that is a path dependency was not reported"; fi
+# once mapped, the crate is scanned: its SQL literal is a finding of the architecture gate
+pathdep pd9
+sed -i 's#^\[dependencies\]#[dependencies]\nrogue = { path = "../rogue" }#' "$work/pd9/crates/core-domain/Cargo.toml"
+printf '\n[[crate]]\nname = "rogue"\npath = "crates/rogue"\nlayer = "domain"\n\n[[module]]\nglob = "crates/rogue/src/**"\nlayer = "domain"\n' >>"$work/pd9/architecture.toml"
+tool "$work/pd9" --emit "$work/pd9.txt" --mode report
+if grep -q '^1 raw-sql-literal crates/rogue/src/lib.rs$' "$work/pd9.txt" && ! grep -q 'unmapped-crate' "$work/pd9.txt"; then pass "QA3: mapped, the path-only crate is scanned (its SQL literal is found, no unmapped-crate)"; else fail "QA3: the mapped path-only crate was not scanned"; cat "$work/pd9.txt" >&2; fi
+pathdep pd10
+tool "$work/pd10" --emit "$work/pd10.txt" --mode report
+if grep -q 'rogue' "$work/pd10.txt"; then fail "QA3 control: a crate nobody depends on and that is not a member was reported"; else pass "QA3 control: a crate that is neither a member nor a path dependency is not reported"; fi
+fresh pd11 ok
+tool "$work/pd11" --mode strict
+expect_rc 0 "QA3 control: the compliant fixture (core-app depends on its siblings by path) stays strict-green"
+
+# (4) the SQL literal heuristic: Title-case, MERGE, one-name utility statements and the rest of the list (finding 4), and
+# the prose that must stay quiet (the unit tests of sqlshape.rs hold the full lists)
+fresh qa4 ok
+{
+  printf 'pub const SQL: &[&str] = &[\n'
+  for s in 'Select id From users Where id = $1' 'MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE' 'TRUNCATE sessions' \
+    'ANALYZE users' 'VACUUM users' 'LISTEN events' 'COMMENT ON TABLE t IS 1' 'NOTIFY events' 'CALL refresh_stats($1)' 'DO $$ BEGIN END $$' \
+    'REFRESH MATERIALIZED VIEW m' 'SAVEPOINT sp' 'RELEASE SAVEPOINT sp' 'SHOW server_version' 'RESET ALL' 'DISCARD ALL' 'SET LOCAL x = 1'; do
+    printf '    "%s",\n' "$s"
+  done
+  printf '];\n'
+} >>"$work/qa4/crates/core-domain/src/pure.rs"
+tool "$work/qa4" --emit "$work/qa4.txt" --mode report
+if grep -q '^17 raw-sql-literal crates/core-domain/src/pure.rs$' "$work/qa4.txt"; then pass "QA4 planted: all 17 statements of the widened list are SQL literals"; else fail "QA4: expected 17 raw-sql-literal in pure.rs"; cat "$work/qa4.txt" >&2; fi
+fresh qa4p ok
+{
+  printf 'pub const PROSE: &[&str] = &[\n'
+  for s in 'Select a server from the list' 'Merge into main' 'ANALYZE failed' 'LISTEN port' 'LOCK poisoned' 'Set session timeout to 30 minutes' \
+    'SHOW details' 'RESET the counter' 'DISCARD changes' 'CALL failed' 'Comment on this change'; do
+    printf '    "%s",\n' "$s"
+  done
+  printf '];\n'
+} >>"$work/qa4p/crates/core-domain/src/pure.rs"
+tool "$work/qa4p" --mode strict
+expect_rc 0 "QA4 control: the prose in the same shapes stays quiet (strict, exit 0)"
+
+# (5) raw-query spellings (finding 5)
+fresh qa5 ok
+cat >>"$work/qa5/crates/core-domain/src/pure.rs" <<'XEOF'
+pub async fn spellings(c: &dyn X, s: &str, stmt: S, p: P) {
+    c.prepare_cached(s).await;
+    c.prepare_typed_cached(s, &[]).await;
+    c.query_typed_raw(s, p).await;
+    c.execute(stmt).await;
+    Client::execute(c, s, &[]).await;
+}
+XEOF
+tool "$work/qa5" --emit "$work/qa5.txt" --mode report
+if grep -q '^5 raw-sql-call crates/core-domain/src/pure.rs$' "$work/qa5.txt"; then pass "QA5 planted: prepare_cached, prepare_typed_cached, query_typed_raw, execute(stmt) and Client::execute(c, ..) are raw-sql-call"; else fail "QA5: expected 5 raw-sql-call"; cat "$work/qa5.txt" >&2; fi
+fresh qa5q ok
+printf 'pub async fn quiet(c: &dyn X, req: R) {\n    let _ = c.execute(req).await;\n}\n' >>"$work/qa5q/crates/core-domain/src/pure.rs"
+tool "$work/qa5q" --mode strict
+expect_rc 0 "QA5 control: a one-argument execute that is not a statement (an HTTP request) stays quiet"
+
+# (6) the allowlist (finding 6): an approval is a work item key or a URL, a glob matches at most 3 files and never
+# spans crates/ or names main.rs / lib.rs / mod.rs
+allow6() { # allow6 <name> <file glob> <approval>
+  fresh "$1" ok
+  printf '\n[[allow_sql]]\nfile = "%s"\nreason = "maintenance statements without an ORM form"\napproval = "%s"\nowner = "team-core"\nexpires = "2026-08-01"\n' "$2" "$3" >>"$work/$1/architecture.toml"
+  tool "$work/$1" --mode report
+}
+allow6 al_key crates/core-domain/src/pure.rs VEZHA-29
+expect_rc 0 "QA6: an approval that is a work item key loads"
+allow6 al_url crates/core-domain/src/pure.rs https://tracker.example.invalid/items/VEZHA-29
+expect_rc 0 "QA6: an approval that is a URL loads"
+allow6 al_text crates/core-domain/src/pure.rs 'owner agreed in chat'
+expect_rc 2 "QA6 planted: a free-text approval is refused"
+expect_out 'work item key' "QA6: the refusal says what an approval is"
+allow6 al_na crates/core-domain/src/pure.rs 'n/a'
+expect_rc 2 "QA6 planted: approval 'n/a' is refused"
+allow6 al_mixed crates/core-domain/src/pure.rs 'VEZHA-29 owner decision'
+expect_rc 2 "QA6: a key followed by free text is refused (the approval is the reference, nothing else)"
+allow6 al_crates 'rust-backend/crates/**/pure.rs' VEZHA-29
+expect_rc 2 "QA6 planted: a ** directly below crates/ is refused"
+allow6 al_main crates/core-app/src/main.rs VEZHA-29
+expect_rc 2 "QA6 planted: a waiver of a main.rs is refused"
+expect_out 'crate root' "QA6: the main.rs refusal says why"
+allow6 al_lib crates/core-domain/src/lib.rs VEZHA-29
+expect_rc 2 "QA6 planted: a waiver of a lib.rs is refused"
+fresh al_wide ok
+for n in 1 2 3 4; do printf 'pub fn f%s() {}\n' "$n" >"$work/al_wide/crates/core-domain/src/wide_$n.rs"; printf 'pub mod wide_%s;\n' "$n" >>"$work/al_wide/crates/core-domain/src/lib.rs"; done
+printf '\n[[allow_sql]]\nfile = "crates/core-domain/src/wide_?.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n' >>"$work/al_wide/architecture.toml"
+tool "$work/al_wide" --mode report
+expect_rc 2 "QA6 planted: a glob that matches 4 files is refused (at most 3)"
+expect_out 'matches 4 files' "QA6: the refusal names the number of files"
+sed -i 's#wide_?\.rs#wide_1.rs#' "$work/al_wide/architecture.toml"
+tool "$work/al_wide" --mode report
+expect_rc 0 "QA6 control: the same entry narrowed to one file loads"
+fresh al_three ok
+for n in 1 2 3; do printf 'pub fn f%s() {}\n' "$n" >"$work/al_three/crates/core-domain/src/wide_$n.rs"; printf 'pub mod wide_%s;\n' "$n" >>"$work/al_three/crates/core-domain/src/lib.rs"; done
+printf '\n[[allow_sql]]\nfile = "crates/core-domain/src/wide_?.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n' >>"$work/al_three/architecture.toml"
+tool "$work/al_three" --mode report
+expect_rc 0 "QA6 control: a glob that matches exactly 3 files is allowed"
 
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2

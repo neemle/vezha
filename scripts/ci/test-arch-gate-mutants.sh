@@ -7,6 +7,10 @@
 #   test-arch-gate-mutants.sh                          all mutants
 #   ARCH_MUTANTS="1 4 13" test-arch-gate-mutants.sh    only these
 #
+# Mutants 21 to 39 (VEZHA-39 A2 QA-fix batch) also break the other guards of that batch: baseline_guard.py and
+# baseline-guard.sh (judged by test-baseline-guard.sh) and check-ci-guards.sh (judged by test-ci-guard-calls.sh), each
+# in a throw-away copy of scripts/ci with its own control run.
+#
 # CARGO_TARGET_DIR is honoured for the mutant builds (debug profile, `cargo build --locked`); the self-test runs
 # with ARCH_CHECK_BIN set and ARCH_TEST_SKIP_REAL=1 (the mutants are judged on the fixtures, not the repository).
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
@@ -96,6 +100,66 @@ add 20 "the no-slack check compares with the wrong file (the baseline with itsel
   '"$baseline" "$work/current.txt" "arch-gate"' \
   '"$baseline" "$baseline" "arch-gate"'
 
+# ---- VEZHA-39 A2 QA-fix batch: the new guards (kinds: gate / tool/... as above, bg = baseline_guard.py and bgsh =
+# baseline-guard.sh, judged by test-baseline-guard.sh; cg = check-ci-guards.sh, judged by test-ci-guard-calls.sh)
+add 21 "arch-gate.sh accepts ARCH_GATE_MODE=report in GitHub Actions (a job-level env: could switch the gate off; QA fix 1)" gate \
+  '  if [ "$mode" = report ]; then' \
+  '  if false; then'
+add 22 "arch-gate.sh accepts BASELINE_NO_SLACK=0 in GitHub Actions (QA fix 1)" gate \
+  '  if [ "${BASELINE_NO_SLACK:-1}" = 0 ]; then' \
+  '  if false; then'
+add 23 "path dependencies are not followed (a crate that is only a path dependency is not scanned; QA fix 3)" tool/src/main.rs \
+  'for target in manifest_path_deps(root, &dir) {' \
+  'for target in Vec::<String>::new() {'
+add 24 "the allowlist width limit is lifted (a glob may match any number of files; QA fix 6)" tool/src/main.rs \
+  'if *hits > config::MAX_ALLOW_SQL_FILES {' \
+  'if *hits > 100_000 {'
+add 25 "an allowlist approval may be free text (QA fix 6)" tool/src/config.rs \
+  'if !approval_is_reference(&a.approval) {' \
+  'if false {'
+add 26 "an allowlist entry may waive a main.rs / lib.rs / mod.rs (QA fix 6)" tool/src/config.rs \
+  'if matches!(parts.last().copied(), Some("main.rs" | "lib.rs" | "mod.rs")) {' \
+  'if false {'
+add 27 "the path form of a call (Client::execute(c, sql)) is not seen (QA fix 5)" tool/src/visit.rs \
+  'if !node.args.is_empty() && call_matches(&name, node.args.len() - 1, &words) {' \
+  'if false {'
+add 28 "every one-argument execute(x) counts, a request too (QA fix 5: false positives)" tool/src/visit.rs \
+  'if name == "execute" && arity == 1 {' \
+  'if false {'
+add 29 "Title-case SQL is not looked at (QA fix 4)" tool/src/sqlshape.rs \
+  'if first.is_empty() || first.chars().all(|c| c.is_ascii_uppercase()) {' \
+  'if first.is_empty() || first.chars().any(|c| c.is_ascii_uppercase()) {'
+add 30 "the prose list of one-word names is dropped (ANALYZE failed / LISTEN port become SQL; QA fix 4)" tool/src/sqlshape.rs \
+  '            && !PROSE_NAMES.contains(&n)' \
+  '            && true'
+add 31 "baseline_guard.py does not look at the architecture baseline (a hand-raised ci/arch/baseline.txt passes; QA fix 2)" bg \
+  'findings += check_arch(name, parse_counted(base_path, base_lines), head_entries)' \
+  'pass'
+add 32 "baseline_guard.py tolerates a higher count in the architecture baseline (QA fix 2)" bg \
+  '        elif now > base[key]:' \
+  '        elif now > base[key] + 1000:'
+add 33 "baseline_guard.py flags a DECREASE of the architecture baseline (over-strict; QA fix 2)" bg \
+  '        elif now > base[key]:' \
+  '        elif now != base[key]:'
+add 34 "baseline-guard.sh never copies the head arch baseline (QA fix 2)" bgsh \
+  '  cp ci/arch/baseline.txt "$work/head/$arch_name"' \
+  '  true'
+add 35 "baseline-guard.sh never reads the base arch baseline (QA fix 2)" bgsh \
+  '  git show "${base}:ci/arch/baseline.txt" >"$work/base/$arch_name"' \
+  '  true'
+add 36 "check-ci-guards.sh no longer refuses a job-level env: on arch-gate (QA fix 1)" cg \
+  '  if (jobenv) {' \
+  '  if (0 && jobenv) {'
+add 37 "check-ci-guards.sh no longer refuses a workflow-level env: naming ARCH_GATE_* (QA fix 1)" cg \
+  '  if (wfenv) {' \
+  '  if (0 && wfenv) {'
+add 38 "check-ci-guards.sh no longer refuses a paths / paths-ignore filter of the triggers (QA fix 1)" cg \
+  '  if (trigger != "") {' \
+  '  if (0) {'
+add 39 "check-ci-guards.sh never runs the env / paths check (QA fix 1)" cg \
+  '  if ! arch_env_ok arch-gate; then' \
+  '  if false; then'
+
 copy_tree() { # copy_tree <dir>: a throwaway copy of the tool sources and the gate scripts
   local d=$1
   mkdir -p "$d/tool" "$d/scripts/ci"
@@ -124,21 +188,74 @@ if ! selftest "$work/c0/scripts/ci/arch-gate.sh"; then
 fi
 echo "control: self-test green"
 
+copy_ci_tree() { # copy_ci_tree <dir>: a throwaway copy of the CI scripts and the files their self-tests read (bg / bgsh / cg mutants)
+  local d=$1
+  mkdir -p "$d/ci" "$d/scripts" "$d/docker" "$d/rust-backend/crates/vezha-backend/tests" "$d/agent/tests"
+  cp -R "$root/scripts/ci" "$d/scripts/"
+  cp -R "$root/ci/." "$d/ci/"
+  cp -R "$root/.github" "$d/"
+  cp "$root/Dockerfile.production" "$root/Dockerfile.tests" "$d/"
+  cp "$root/docker/Dockerfile.agent-linux" "$d/docker/"
+  cp "$root/rust-backend/clippy.toml" "$d/rust-backend/"
+  cp "$root/rust-backend/crates/vezha-backend/Cargo.toml" "$d/rust-backend/crates/vezha-backend/"
+  cp "$root/rust-backend/crates/vezha-backend/tests/clippy_threshold_canary.rs" "$d/rust-backend/crates/vezha-backend/tests/"
+  cp "$root/agent/clippy.toml" "$root/agent/Cargo.toml" "$d/agent/"
+  cp "$root/agent/tests/clippy_threshold_canary.rs" "$d/agent/tests/"
+}
+ci_selftest() { # ci_selftest <dir> <bg|bgsh|cg>
+  if [ "$2" = cg ]; then
+    bash "$1/scripts/ci/test-ci-guard-calls.sh" >"$work/st.log" 2>&1
+  else
+    bash "$1/scripts/ci/test-baseline-guard.sh" >"$work/st.log" 2>&1
+  fi
+}
+want_ci=0
+for i in "${!ids[@]}"; do
+  case "${files[$i]}" in bg | bgsh | cg) case " ${ARCH_MUTANTS:-${ids[$i]}} " in *" ${ids[$i]} "*) want_ci=1 ;; esac ;; esac
+done
+if [ "$want_ci" -eq 1 ]; then
+  copy_ci_tree "$work/cc"
+  for kind in bg cg; do
+    if ! ci_selftest "$work/cc" "$kind"; then
+      tail -n 20 "$work/st.log" >&2
+      echo "FAIL: the $kind self-test is red on the UNMUTATED copy; its mutants mean nothing" >&2
+      exit 1
+    fi
+  done
+  rm -rf "$work/cc"
+  echo "control: test-baseline-guard.sh and test-ci-guard-calls.sh green"
+fi
+
 survivors=0 killed=0 total=0
 for i in "${!ids[@]}"; do
   id=${ids[$i]}
   case " ${ARCH_MUTANTS:-$id} " in *" $id "*) ;; *) continue ;; esac
   total=$((total + 1))
   d="$work/m$id"
-  copy_tree "$d"
-  if [ "${files[$i]}" = gate ]; then
-    subst "$d/scripts/ci/arch-gate.sh" "${olds[$i]}" "${news[$i]}"
-    cp "$control_bin" "$bin"
-  else
-    subst "$d/${files[$i]}" "${olds[$i]}" "${news[$i]}"
-    build "$d" || { echo "FAIL: mutant $id does not compile" >&2; exit 2; }
-  fi
-  if selftest "$d/scripts/ci/arch-gate.sh"; then
+  kind=${files[$i]}
+  case "$kind" in
+    bg | bgsh | cg)
+      copy_ci_tree "$d"
+      case "$kind" in
+        bg) subst "$d/scripts/ci/baseline_guard.py" "${olds[$i]}" "${news[$i]}" ;;
+        bgsh) subst "$d/scripts/ci/baseline-guard.sh" "${olds[$i]}" "${news[$i]}" ;;
+        cg) subst "$d/scripts/ci/check-ci-guards.sh" "${olds[$i]}" "${news[$i]}" ;;
+      esac
+      if ci_selftest "$d" "$kind"; then green=1; else green=0; fi
+      ;;
+    *)
+      copy_tree "$d"
+      if [ "$kind" = gate ]; then
+        subst "$d/scripts/ci/arch-gate.sh" "${olds[$i]}" "${news[$i]}"
+        cp "$control_bin" "$bin"
+      else
+        subst "$d/${files[$i]}" "${olds[$i]}" "${news[$i]}"
+        build "$d" || { echo "FAIL: mutant $id does not compile" >&2; exit 2; }
+      fi
+      if selftest "$d/scripts/ci/arch-gate.sh"; then green=1; else green=0; fi
+      ;;
+  esac
+  if [ "$green" -eq 1 ]; then
     survivors=$((survivors + 1))
     echo "SURVIVED  mutant $id: ${whats[$i]}"
   else

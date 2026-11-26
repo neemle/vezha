@@ -69,10 +69,10 @@ plant() { # plant <label> <ideal-for-the-guard: red> <gap> <sed -E expression on
   judge "ci.yml plant: $label" red "$([ "$rc" -ne 0 ] && echo red || echo green)" "$gap"
 }
 AG='/^  arch-gate:$/,/^  test-frontend:$/'
-plant "job-level env: ARCH_GATE_MODE=report on arch-gate (the gate would never fail)" red 1 "$AG s#^    timeout-minutes: 40\$#&\n    env:\n      ARCH_GATE_MODE: report#"
-plant "job-level env: BASELINE_NO_SLACK=0 on arch-gate" red 1 "$AG s#^    timeout-minutes: 40\$#&\n    env:\n      BASELINE_NO_SLACK: 0#"
-plant "workflow-level env: ARCH_GATE_MODE=report" red 1 's#^permissions:$#env:\n  ARCH_GATE_MODE: report\n\npermissions:#'
-plant "pull_request paths-ignore ci/** (the gate is skipped for a change of the baseline)" red 1 's#^  pull_request:$#  pull_request:\n    paths-ignore: ["ci/**"]#'
+plant "job-level env: ARCH_GATE_MODE=report on arch-gate (the gate would never fail)" red 0 "$AG s#^    timeout-minutes: 40\$#&\n    env:\n      ARCH_GATE_MODE: report#"
+plant "job-level env: BASELINE_NO_SLACK=0 on arch-gate" red 0 "$AG s#^    timeout-minutes: 40\$#&\n    env:\n      BASELINE_NO_SLACK: 0#"
+plant "workflow-level env: ARCH_GATE_MODE=report" red 0 's#^permissions:$#env:\n  ARCH_GATE_MODE: report\n\npermissions:#'
+plant "pull_request paths-ignore ci/** (the gate is skipped for a change of the baseline)" red 0 's#^  pull_request:$#  pull_request:\n    paths-ignore: ["ci/**"]#'
 plant "job-level needs on arch-gate" red 0 "$AG s#^    timeout-minutes: 40\$#&\n    needs: [lint-rust]#"
 plant "job-level strategy on arch-gate" red 0 "$AG s#^    timeout-minutes: 40\$#&\n    strategy:\n      fail-fast: false#"
 plant "job-level container on arch-gate" red 0 "$AG s#^    timeout-minutes: 40\$#&\n    container: ubuntu:24.04#"
@@ -89,7 +89,7 @@ run_gate() { # run_gate [VAR=value ...]: the CI call (no argument) on the plante
 }
 judge "gate: planted violation, CI call with no environment" red "$(run_gate X=1)" 0
 judge "gate: ARCH_GATE_MODE=strict on the same plant" red "$(run_gate ARCH_GATE_MODE=strict)" 0
-judge "gate: ARCH_GATE_MODE=report from the environment (a job-level env: would do this)" red "$(run_gate ARCH_GATE_MODE=report GITHUB_ACTIONS=true)" 1
+judge "gate: ARCH_GATE_MODE=report from the environment (a job-level env: would do this; refused with exit 2 in GitHub Actions since the QA fix)" red "$(run_gate ARCH_GATE_MODE=report GITHUB_ACTIONS=true)" 0
 judge "gate: BASELINE_NO_SLACK=0 does not hide a NEW violation" red "$(run_gate BASELINE_NO_SLACK=0)" 0
 
 # ------------------------------------------------------------------ 3. allowlist: how wide can a waiver be, what counts as an approval
@@ -99,12 +99,14 @@ refused() { # refused <extra toml appended to the real config>: red when the che
   if "$bin" --root "$root" --config "$tmp/cfg.toml" --mode report >"$tmp/cfg.out" 2>&1; then echo green; else echo red; fi
 }
 allow() { printf '[[allow_sql]]\nfile = "%s"\nreason = "planted by QA to measure the width of the glob"\napproval = "%s"\nowner = "qa"\nexpires = "2027-02-25"\n' "$1" "$2"; }
-judge "allowlist: a glob of one concrete file with an approval" green "$(refused "$(allow rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs 'VEZHA-29 owner decision')")" 0
+judge "allowlist: a glob of one concrete file with an approval" green "$(refused "$(allow rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs 'VEZHA-29')")" 0
+judge "allowlist: an approval that is free text after a key ('VEZHA-29 owner decision') refused" red "$(refused "$(allow rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs 'VEZHA-29 owner decision')")" 0
 judge "allowlist: src/*.rs refused" red "$(refused "$(allow 'rust-backend/crates/vezha-backend/src/*.rs' 'VEZHA-29')")" 0
 judge "allowlist: rust-backend/**/main.rs refused" red "$(refused "$(allow 'rust-backend/**/main.rs' 'VEZHA-29')")" 0
-judge "allowlist: rust-backend/crates/**/main.rs (every main.rs, the 25k-line one included) refused" red "$(refused "$(allow 'rust-backend/crates/**/main.rs' 'VEZHA-29')")" 1
-judge "allowlist: src/*e*e*e*.rs (about 30 files) refused" red "$(refused "$(allow 'rust-backend/crates/vezha-backend/src/*e*e*e*.rs' 'VEZHA-29')")" 1
-judge "allowlist: a free-text approval 'n/a' on a file outside sql_adapter_globs refused" red "$(refused "$(allow rust-backend/crates/vezha-backend/src/main.rs 'n/a')")" 1
+judge "allowlist: rust-backend/crates/**/main.rs (every main.rs, the 25k-line one included) refused" red "$(refused "$(allow 'rust-backend/crates/**/main.rs' 'VEZHA-29')")" 0
+judge "allowlist: src/*e*e*e*.rs (about 30 files) refused (more than 3 files)" red "$(refused "$(allow 'rust-backend/crates/vezha-backend/src/*e*e*e*.rs' 'VEZHA-29')")" 0
+judge "allowlist: a free-text approval 'n/a' on a file outside sql_adapter_globs refused" red "$(refused "$(allow rust-backend/crates/vezha-backend/src/main.rs 'n/a')")" 0
+judge "allowlist: the 25k-line vezha-backend/src/main.rs with a real approval refused (a main.rs may not be waived)" red "$(refused "$(allow rust-backend/crates/vezha-backend/src/main.rs 'VEZHA-29')")" 0
 judge "allowlist: a missing approval refused" red "$(refused '[[allow_sql]]
 file = "rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs"
 reason = "planted by QA to measure the width of the glob"
@@ -120,15 +122,34 @@ printf 'pub fn f() -> &'"'"'static str { "DELETE FROM users WHERE id = 1" }\n' >
 sed -i 's#^\[dependencies\]#[dependencies]\nrogue = { path = "../rogue" }#' "$tmp/ok2/crates/core-domain/Cargo.toml"
 "$bin" --root "$tmp/ok2" --config "$tmp/ok2/architecture.toml" --emit "$tmp/ok2.emit" --mode report >"$tmp/ok2.out" 2>&1 || true
 if grep -q 'rogue' "$tmp/ok2.emit"; then seen=red; else seen=green; fi
-judge "crate map: a crate that is only a path dependency of a mapped crate (cargo makes it a workspace member) is flagged" red "$seen" 1 "emit has no rogue entry"
+judge "crate map: a crate that is only a path dependency of a mapped crate (cargo makes it a workspace member) is flagged" red "$seen" 0
 
 # ------------------------------------------------------------------ 5. the baseline raised by hand, in the same change as the violation
 "$bin" --root "$tmp/ok" --config "$tmp/ok/architecture.toml" --emit "$tmp/raised-baseline.txt" --mode report >/dev/null 2>&1 || true
 raised=$(cd "$root" && env ARCH_GATE_BIN="$bin" ARCH_GATE_ROOT="$tmp/ok" ARCH_GATE_CONFIG="$tmp/ok/architecture.toml" \
   ARCH_GATE_BASELINE="$tmp/raised-baseline.txt" bash scripts/ci/arch-gate.sh >"$tmp/raised.out" 2>&1 && echo green || echo red)
-judge "baseline: the planted violation written into ci/arch/baseline.txt by hand passes the gate (ideal: a pull request that raises it is red; baseline-guard reads ci/baselines only)" red "$raised" 1
-grep -q 'ci/baselines' "$root/scripts/ci/baseline-guard.sh" && ! grep -q 'ci/arch' "$root/scripts/ci/baseline-guard.sh" && ! grep -q 'ci/arch' "$root/scripts/ci/baseline_guard.py" && guard_scope=green || guard_scope=red
-judge "baseline: baseline-guard.sh / baseline_guard.py cover ci/arch/baseline.txt" red "$guard_scope" 1 "neither file mentions ci/arch"
+judge "baseline: the gate itself is green when the baseline was raised by hand together with the violation (by design: equal to the baseline; the control is the pull-request guard below)" green "$raised" 0
+# the pull-request guard: a throw-away repository whose base has the clean baseline and whose branch raises it by hand
+rm -rf "$tmp/pr"
+mkdir -p "$tmp/pr/scripts/ci" "$tmp/pr/ci/baselines" "$tmp/pr/ci/arch"
+cp "$root/scripts/ci/baseline-guard.sh" "$root/scripts/ci/baseline_guard.py" "$tmp/pr/scripts/ci/"
+cp "$root/ci/baselines/"* "$tmp/pr/ci/baselines/"
+printf '# base\n' >"$tmp/pr/ci/arch/baseline.txt"
+(
+  cd "$tmp/pr"
+  git init -q -b main
+  git config user.name qa
+  git config user.email qa@example.invalid
+  git add -A
+  git commit -qm base
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b pr
+  cp "$tmp/raised-baseline.txt" ci/arch/baseline.txt
+  git add -A
+  git commit -qm "raise the baseline by hand"
+)
+if (cd "$tmp/pr" && BASELINE_TREE="$tmp/pr" bash scripts/ci/baseline-guard.sh >"$tmp/pr.out" 2>&1); then guard_scope=green; else guard_scope=red; fi
+judge "baseline: baseline-guard.sh reds a pull request that raises ci/arch/baseline.txt by hand (a new group)" red "$guard_scope" 0 "$(tail -n 1 "$tmp/pr.out")"
 
 echo "test-arch-gate-qa2: $oks ok, $gaps known gap(s), $failures failure(s)"
 [ "$failures" -eq 0 ]
