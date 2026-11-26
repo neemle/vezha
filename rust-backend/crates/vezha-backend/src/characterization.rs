@@ -778,14 +778,19 @@ pub(crate) fn assert_clean_environment() {
 /// The two boolean flags are parsed by production with `is_truthy_env_flag`
 /// (1/true/yes/on), so `0`/`false` leave the defaults in place and are accepted
 /// too; the bearer token and the retention override matter whenever they are
-/// non-blank. `VEZHA_TIMESCALE_RETENTION_DAYS` (VEZHA-46) is the one variable the
-/// platform admin handlers read at request time (`disk-usage` reports it as
-/// `retentionDays`; the snapshots assume the default 7); every other
+/// non-blank. `VEZHA_TIMESCALE_RETENTION_DAYS` (VEZHA-46) was the one variable the
+/// platform admin handlers read at request time; since VEZHA-2 S3 `disk-usage` shows the
+/// schema's own 7 days and ignores it, and it stays in this list so a stale shell
+/// variable is noticed (and so `backend-tests.sh`, which rejects it, stays in step); every other
 /// `env::var` in `main.rs` is read at start-up, by code these suites do not
 /// run, or by routes of other suites.
 fn environment_problems(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut problems = Vec::new();
-    for var in ["INSECURE_DEV_COOKIES", "ALLOW_SELF_SERVE_REGISTRATION"] {
+    for var in [
+        "INSECURE_DEV_COOKIES",
+        "ALLOW_SELF_SERVE_REGISTRATION",
+        "STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS",
+    ] {
         let value = lookup(var).unwrap_or_default();
         if is_truthy_env_flag(&value) {
             problems.push(format!(
@@ -826,6 +831,7 @@ fn the_environment_check_names_every_variable_that_changes_a_response() {
         environment_problems(&env(&[
             ("INSECURE_DEV_COOKIES", "0"),
             ("ALLOW_SELF_SERVE_REGISTRATION", "false"),
+            ("STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS", "0"),
             ("PROMETHEUS_BEARER_TOKEN", "  "),
             ("VEZHA_TIMESCALE_RETENTION_DAYS", ""),
         ]))
@@ -834,6 +840,7 @@ fn the_environment_check_names_every_variable_that_changes_a_response() {
     for (name, value) in [
         ("INSECURE_DEV_COOKIES", "1"),
         ("ALLOW_SELF_SERVE_REGISTRATION", "true"),
+        ("STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS", "1"),
         ("PROMETHEUS_BEARER_TOKEN", "t"),
         ("VEZHA_TIMESCALE_RETENTION_DAYS", "30"),
     ] {
@@ -4277,11 +4284,12 @@ GET /api/other
 
     /// The stand-in copies: every place that creates `metric_samples` itself
     /// instead of running `METRICS_SCHEMA_SQL`.
-    const STAND_IN_FILES: [&str; 4] = [
+    const STAND_IN_FILES: [&str; 5] = [
         "alert_pipeline.rs",
         "cluster_fixture.rs",
         "vacuum_route_tests.rs",
         "http_characterization_admin_tests.rs",
+        "storage_health_tests.rs",
     ];
 
     #[test]

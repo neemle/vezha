@@ -96,7 +96,19 @@ fn qa_the_delete_statement_touches_no_table_but_audit_log() {
 /// `"command"`, a `"text"`, a `"message"`) is noticed.
 #[test]
 fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
-    assert_eq!(MAIN_SOURCE.matches("\"command\": cmd").count(), 1);
+    // (VEZHA-205: the metadata of the row is built by `AuditRow::metadata`, in its own module:
+    // the one writer of the key, and main.rs has none)
+    assert_eq!(MAIN_SOURCE.matches("\"command\": cmd").count(), 0);
+    assert_eq!(
+        include_str!("terminal_audit_mode.rs")
+            .matches("\"command\": command_text")
+            .count(),
+        1
+    );
+    assert_eq!(
+        MAIN_SOURCE.matches(".metadata(&cmd.command_text()").count(),
+        1
+    );
     assert_eq!(GRPC_SOURCE.matches("\"command\"").count(), 0);
     for key in [
         "\"text\":",

@@ -47,7 +47,7 @@ fn state_with_pool(app: &TestApp, pool: PgPool) -> std::sync::Arc<crate::AppStat
 
 async fn wait_until_closed(pool: &PgPool) {
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -129,18 +129,24 @@ fn the_three_remote_control_handlers_tell_the_browser_and_mark_the_row_when_the_
     }
 }
 
-/// VEZHA-22 fix batch 2 (finding 6): the identity-provider answer is cached for 30 s, the value in
-/// the code, in the module comment and in the notes; nothing says 60 s. The tick is 60 s and the
-/// cache must be shorter (`the_identity_provider_lookup_is_bounded...`), so one tick never reads
-/// the answer of the one before.
+/// VEZHA-22 fix batch 2 (finding 6), moved by the TL notes (finding 3): the identity-provider answer
+/// is the minimum interval between two lookups of one user, 10 s (it was 30 s, which let the second
+/// session of a user read an answer up to 30 s old and made a revocation take about 90 s). The
+/// value in the code and in the module comment agree; nothing says 30 s or 60 s. The tick is 60 s
+/// and the cache must be far shorter (`the_identity_provider_lookup_is_bounded...`), so one tick
+/// never reads the answer of the one before.
 #[test]
-fn the_identity_provider_answer_is_cached_for_thirty_seconds_as_documented() {
+fn the_identity_provider_answer_is_reused_for_ten_seconds_as_documented() {
     use crate::idp_standing::ACCOUNT_TTL;
-    assert_eq!(ACCOUNT_TTL, std::time::Duration::from_secs(30));
+    assert_eq!(ACCOUNT_TTL, std::time::Duration::from_secs(10));
     let module = include_str!("idp_standing.rs");
     assert!(
-        module.contains("[`ACCOUNT_TTL`] (30 s, shorter than the 60 s tick"),
-        "the module comment must say 30 s"
+        module.contains("[`ACCOUNT_TTL`] (10 s: the MINIMUM INTERVAL between two"),
+        "the module comment must say 10 s"
+    );
+    assert!(
+        !module.contains("[`ACCOUNT_TTL`] (30 s"),
+        "the old 30 s is still in the module comment"
     );
     assert_eq!(
         crate::WS_REAUTH_INTERVAL,
@@ -173,19 +179,34 @@ fn the_identity_provider_lookup_is_bounded_and_its_cache_is_shorter_than_one_tic
 }
 
 #[test]
-fn the_agent_download_is_charged_before_the_file_is_opened_and_every_user_check_charges_the_verified_user()
+fn the_agent_download_is_charged_after_the_name_is_found_and_before_it_is_streamed_and_every_user_check_charges_the_verified_user()
  {
+    // VEZHA-22 TL notes finding 1: the name is looked up FIRST (a name without a file is a 404 that
+    // charges nobody), then the limits are charged, then the file is streamed holding the permit
     let download = function_text("serve_agent_download");
+    let locate = download
+        .find("locate_agent_download(")
+        .expect("the name is looked up");
+    let not_found = download
+        .find("return StatusCode::NOT_FOUND.into_response();")
+        .expect("no file: a 404");
     let charge = download
         .find("state.abuse.charge_download(&headers, Instant::now())")
-        .expect("the agent download is charged to the client address");
-    let open = download
-        .find("agent_download_response(")
-        .expect("the file is served");
-    assert!(charge < open, "the charge comes BEFORE the file is opened");
+        .expect("the agent download is charged");
+    let stream = download
+        .find("stream_agent_download(found, Some(permit))")
+        .expect("the file is streamed holding the permit");
     assert!(
-        download[charge..open].contains("return refusal.into_response();"),
-        "a refused download returns before the file is opened"
+        locate < not_found && not_found < charge,
+        "the lookup and its 404 come BEFORE any charge"
+    );
+    assert!(
+        charge < stream,
+        "the charge comes before the file is streamed"
+    );
+    assert!(
+        download[charge..stream].contains("return refusal.into_response()"),
+        "a refused download returns before the file is streamed"
     );
 
     let auth = function_text("require_user_with");

@@ -1,11 +1,13 @@
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize, MasterPty, Child};
 use tokio::sync::mpsc;
 
-use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalAction};
+use crate::grpc::proto::AgentToServer;
 use crate::process::docker_input::{docker_exec_args, validate_container_id};
+use super::echo_mode::{self, EchoMode, ModeGate};
 use super::exec_guard::{daemon_cgroup_version, host_config_danger};
 #[cfg(test)]
 use super::exec_guard::host_config_is_dangerous;
@@ -28,7 +30,29 @@ use super::exec_guard::host_config_is_dangerous;
 /// the highest-risk window — one initial prompt byte, then 30 s of
 /// silence. Shortening to 15 s means idle middleboxes see traffic
 /// at 15, 30, 45 s regardless of operator input.
+///
+/// VEZHA-205: the heartbeat carries the echo mode of the PTY like every other frame of the
+/// session (the backend resets the mode of a session to unknown on a frame that carries none).
 const KEEPALIVE_INTERVAL_SECS: u64 = 15;
+
+/// The periods of the helper threads of a session (tests shorten them).
+#[derive(Clone, Copy)]
+struct Timing {
+    /// The heartbeat (`None`: no heartbeat thread, as for a docker exec session).
+    keepalive: Option<Duration>,
+    /// The echo-mode sampler (`None`: no sampler thread).
+    sampler: Option<Duration>,
+}
+
+/// Where the echo mode of the session comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModeSource {
+    /// The termios of the PTY (a login shell on this host).
+    Termios,
+    /// None: `UNSPECIFIED` on every frame (docker exec: the host side of its PTY is the
+    /// `docker` client's, kept raw, and says nothing about the terminal in the container).
+    Unspecified,
+}
 
 pub struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -54,20 +78,14 @@ pub struct PtySession {
     /// reaped; we want to remember it for as long as the session
     /// handle lives.
     child_pid: Option<u32>,
+    /// Every frame of the session goes through it, stamped with the echo mode of the PTY
+    /// (VEZHA-205).
+    gate: Arc<ModeGate>,
     _read_handle: std::thread::JoinHandle<()>,
 }
 
 impl PtySession {
     pub fn new(session_id: &str, tx: mpsc::Sender<AgentToServer>) -> Result<Self, Box<dyn std::error::Error>> {
-        let pty_system = native_pty_system();
-
-        let pair = pty_system.openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-
         // Determine shell
         let shell = if cfg!(windows) {
             std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
@@ -80,73 +98,97 @@ impl PtySession {
             cmd.arg("-l"); // login shell
         }
 
+        Self::spawn(
+            session_id,
+            tx,
+            cmd,
+            ModeSource::Termios,
+            Timing {
+                keepalive: Some(Duration::from_secs(KEEPALIVE_INTERVAL_SECS)),
+                // ConPTY has no termios: nothing to sample, the mode is UNSPECIFIED throughout
+                sampler: cfg!(unix).then_some(echo_mode::SAMPLE_INTERVAL),
+            },
+        )
+    }
+
+    /// Starts `cmd` on a new PTY and the threads of the session: the reader (the bytes the program
+    /// writes, relayed as DATA frames), the heartbeat and the echo-mode sampler. EVERY frame goes
+    /// through the session's [`ModeGate`], which stamps it with the mode of the PTY at the moment
+    /// it is sent (VEZHA-205), the `Started` frame included.
+    fn spawn(
+        session_id: &str,
+        tx: mpsc::Sender<AgentToServer>,
+        cmd: CommandBuilder,
+        source: ModeSource,
+        timing: Timing,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let pty_system = native_pty_system();
+
+        let pair = pty_system.openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+
         let child = pair.slave.spawn_command(cmd)?;
         let child_pid = child.process_id();
         drop(pair.slave); // Close slave after spawning
 
         let writer = pair.master.take_writer()?;
         let mut reader = pair.master.try_clone_reader()?;
+        // The master is shared with the sampler (it reads the termios through it) and with
+        // `resize`, so it is wrapped before the threads start.
+        let master: Arc<Mutex<Box<dyn MasterPty + Send>>> = Arc::new(Mutex::new(pair.master));
+
+        let gate = Arc::new(match source {
+            ModeSource::Termios => {
+                let sampled = master.clone();
+                ModeGate::new(session_id, tx.clone(), move || match sampled.lock() {
+                    Ok(master) => echo_mode::sample_master(&**master),
+                    Err(_) => EchoMode::Unspecified,
+                })
+            }
+            ModeSource::Unspecified => {
+                ModeGate::new(session_id, tx.clone(), || EchoMode::Unspecified)
+            }
+        });
+
+        // Notify session started. Sent HERE, before any thread of the session runs: it is the
+        // first frame of the session in the channel (it used to race the first output), and it
+        // carries the mode of the PTY. A full channel falls back to an async send of the same frame.
+        if let Some(frame) = gate.started() {
+            let tx_start = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx_start.send(frame).await;
+            });
+        }
 
         let sid = session_id.to_string();
-        let tx_read = tx.clone();
-        // Capture Tokio handle BEFORE spawning the thread — Handle::current()
-        // panics if called from a plain std::thread (no Tokio context).
-        let rt = tokio::runtime::Handle::current();
+        let read_gate = gate.clone();
         let read_handle = std::thread::spawn(move || {
-            let tx = tx_read;
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
                         // PTY closed
-                        let _ = rt.block_on(tx.send(AgentToServer {
-                            payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                                session_id: sid.clone(),
-                                data: Vec::new(),
-                                action: TerminalAction::Exited.into(),
-                            })),
-                        }));
+                        read_gate.send_exited();
                         break;
                     }
                     Ok(n) => {
-                        let data = buf[..n].to_vec();
-                        let _ = rt.block_on(tx.send(AgentToServer {
-                            payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                                session_id: sid.clone(),
-                                data,
-                                action: TerminalAction::Data.into(),
-                            })),
-                        }));
+                        // the frame carries the mode of the PTY as it is NOW (after the program
+                        // wrote these bytes), never the mode of an earlier frame
+                        let _ = read_gate.send_data(buf[..n].to_vec());
                     }
                     Err(e) => {
                         tracing::debug!("PTY read error for {}: {}", sid, e);
-                        let _ = rt.block_on(tx.send(AgentToServer {
-                            payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                                session_id: sid.clone(),
-                                data: Vec::new(),
-                                action: TerminalAction::Exited.into(),
-                            })),
-                        }));
+                        read_gate.send_exited();
                         break;
                     }
                 }
             }
         });
 
-        // Notify session started
-        let start_sid = session_id.to_string();
-        let tx_start = tx.clone();
-        tokio::spawn(async move {
-            let _ = tx_start.send(AgentToServer {
-                payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                    session_id: start_sid,
-                    data: Vec::new(),
-                    action: TerminalAction::Started.into(),
-                })),
-            }).await;
-        });
-
-        let writer = Arc::new(Mutex::new(writer));
         let alive = Arc::new(AtomicBool::new(true));
         let alive_cv = Arc::new((Mutex::new(()), Condvar::new()));
 
@@ -155,46 +197,44 @@ impl PtySession {
         // instead of writing to the PTY, because the real risk is a
         // stale NATS subscription / idle ingress hop, not TMOUT. An
         // empty Binary frame is a no-op for xterm.js but IS traffic
-        // on every hop of the tunnel-out pipeline.
-        let ka_tx = tx.clone();
-        let ka_sid = session_id.to_string();
-        let ka_alive = alive.clone();
-        let ka_alive_cv = alive_cv.clone();
-        let ka_rt = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
-            let interval = std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS);
-            while ka_alive.load(Ordering::Relaxed) {
+        // on every hop of the tunnel-out pipeline. The frame carries the
+        // current echo mode (VEZHA-205): the backend takes a frame without one for "unknown".
+        if let Some(interval) = timing.keepalive {
+            let ka_gate = gate.clone();
+            let ka_alive = alive.clone();
+            let ka_alive_cv = alive_cv.clone();
+            std::thread::spawn(move || {
                 // Cancellable wait — Drop signals notify_all to wake
                 // us immediately instead of waiting up to 15 s for the
                 // next sleep tick. wait_timeout returns when either
                 // the timeout elapses OR notify_all fires.
-                {
-                    let (lock, cvar) = &*ka_alive_cv;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = cvar.wait_timeout(guard, interval).unwrap_or_else(|e| e.into_inner());
+                while echo_mode::wait_alive(&ka_alive, &ka_alive_cv, interval) {
+                    if !ka_gate.send_data(Vec::new()) {
+                        break;
+                    }
                 }
-                if !ka_alive.load(Ordering::Relaxed) { break; }
-                let heartbeat = AgentToServer {
-                    payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                        session_id: ka_sid.clone(),
-                        data: Vec::new(),
-                        action: TerminalAction::Data.into(),
-                    })),
-                };
-                if ka_rt.block_on(ka_tx.send(heartbeat)).is_err() {
-                    break;
-                }
-            }
-        });
+            });
+        }
+
+        // The echo-mode sampler: a change of the mode is sent as an empty DATA frame carrying it.
+        if let Some(interval) = timing.sampler {
+            let sampler_gate = gate.clone();
+            let sampler_alive = alive.clone();
+            let sampler_alive_cv = alive_cv.clone();
+            std::thread::spawn(move || {
+                echo_mode::run_sampler(&sampler_gate, &sampler_alive, &sampler_alive_cv, interval);
+            });
+        }
 
         Ok(Self {
-            writer,
-            master: Arc::new(Mutex::new(pair.master)),
+            writer: Arc::new(Mutex::new(writer)),
+            master,
             child: Arc::new(Mutex::new(child)),
             alive,
             alive_cv,
             kill_pgroup: kill_pgroup_from_config(),
             child_pid,
+            gate,
             _read_handle: read_handle,
         })
     }
@@ -222,101 +262,33 @@ impl PtySession {
             );
         }
 
-        let pty_system = native_pty_system();
-
-        let pair = pty_system.openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-
         // Determine docker/podman executable
         let docker_cmd = if which_exists("podman") { "podman" } else { "docker" };
 
         let mut cmd = CommandBuilder::new(docker_cmd);
         cmd.args(&exec_args);
 
-        let child = pair.slave.spawn_command(cmd)?;
-        let child_pid = child.process_id();
-        drop(pair.slave);
-
-        let writer = pair.master.take_writer()?;
-        let mut reader = pair.master.try_clone_reader()?;
-
-        let sid = session_id.to_string();
-        let tx_read = tx.clone();
-        let rt = tokio::runtime::Handle::current();
-        let read_handle = std::thread::spawn(move || {
-            let tx = tx_read;
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        let _ = rt.block_on(tx.send(AgentToServer {
-                            payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                                session_id: sid.clone(),
-                                data: Vec::new(),
-                                action: TerminalAction::Exited.into(),
-                            })),
-                        }));
-                        break;
-                    }
-                    Ok(n) => {
-                        let data = buf[..n].to_vec();
-                        let _ = rt.block_on(tx.send(AgentToServer {
-                            payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                                session_id: sid.clone(),
-                                data,
-                                action: TerminalAction::Data.into(),
-                            })),
-                        }));
-                    }
-                    Err(e) => {
-                        tracing::debug!("Docker exec PTY read error for {}: {}", sid, e);
-                        let _ = rt.block_on(tx.send(AgentToServer {
-                            payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                                session_id: sid.clone(),
-                                data: Vec::new(),
-                                action: TerminalAction::Exited.into(),
-                            })),
-                        }));
-                        break;
-                    }
-                }
-            }
-        });
-
-        let start_sid = session_id.to_string();
-        let tx_start = tx.clone();
-        tokio::spawn(async move {
-            let _ = tx_start.send(AgentToServer {
-                payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
-                    session_id: start_sid,
-                    data: Vec::new(),
-                    action: TerminalAction::Started.into(),
-                })),
-            }).await;
-        });
-
-        Ok(Self {
-            writer: Arc::new(Mutex::new(writer)),
-            master: Arc::new(Mutex::new(pair.master)),
-            child: Arc::new(Mutex::new(child)),
-            // Docker exec sessions don't need TMOUT keepalive: /bin/sh
-            // inside a container rarely has the /etc/profile.d/tmout
-            // file, and if they do the user can fix it inside the
-            // container. Keep `alive` around for struct uniformity but
-            // no keepalive thread is spawned.
-            alive: Arc::new(AtomicBool::new(true)),
-            alive_cv: Arc::new((Mutex::new(()), Condvar::new())),
-            kill_pgroup: kill_pgroup_from_config(),
-            child_pid,
-            _read_handle: read_handle,
-        })
+        // Docker exec sessions don't need TMOUT keepalive: /bin/sh
+        // inside a container rarely has the /etc/profile.d/tmout
+        // file, and if they do the user can fix it inside the
+        // container. No keepalive thread, and no sampler: the termios of this PTY is
+        // the docker client's (VEZHA-205), the mode of every frame is UNSPECIFIED.
+        Self::spawn(
+            session_id,
+            tx,
+            cmd,
+            ModeSource::Unspecified,
+            Timing {
+                keepalive: None,
+                sampler: None,
+            },
+        )
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        // VEZHA-205: the mode is sampled BEFORE the bytes are written, so a password typed right
+        // after its prompt appears is covered without waiting for the sampler's next tick
+        self.gate.before_write();
         let mut writer = self.writer.lock().map_err(|e| format!("Lock error: {}", e))?;
         writer.write_all(data)?;
         writer.flush()?;
@@ -688,3 +660,8 @@ mod tests {
         );
     }
 }
+
+// VEZHA-205 slice 2: the echo mode reported on every frame, with a real PTY and real programs.
+#[cfg(all(test, unix))]
+#[path = "pty_echo_tests.rs"]
+mod echo_tests;

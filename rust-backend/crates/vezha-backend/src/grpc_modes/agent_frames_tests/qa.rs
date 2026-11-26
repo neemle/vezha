@@ -14,7 +14,20 @@ async fn many_streams_on_one_pool_never_have_more_refreshes_in_flight_than_the_p
     use super::super::agent_frames::LAST_SEEN_MAX_IN_FLIGHT as MOST;
     const STREAMS: usize = 200;
     let fake = FaultyPostgres::never_answering_a_query().await;
-    let pool = PgPool::new(fake.url(), "vezha173").await.unwrap();
+    // a connection per refresh in flight (VEZHA-33: exclusive checkout, and a refresh never opens
+    // one): the allowance's worth of connections is open and idle
+    let pool = PgPool::with_config(
+        fake.url(),
+        "vezha173",
+        crate::pg_pool::PoolConfig::new(MOST),
+    )
+    .await
+    .unwrap();
+    let mut warm = Vec::new();
+    for _ in 0..MOST {
+        warm.push(pool.get().await.unwrap());
+    }
+    drop(warm);
     let hub = AgentHub::new();
     let mut streams: Vec<LastSeenRefresher> = (0..STREAMS)
         .map(|_| LastSeenRefresher::new(pool.clone(), Uuid::new_v4(), hub.agent_frames.clone()))

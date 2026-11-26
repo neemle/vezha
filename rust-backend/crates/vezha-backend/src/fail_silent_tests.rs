@@ -28,7 +28,7 @@ fn failures() -> u64 {
 
 async fn wait_until_closed(pool: &PgPool) {
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             return;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;
@@ -144,6 +144,7 @@ async fn a_typed_line_that_cannot_be_audited_does_not_touch_the_session() {
         cmd_over: Default::default(),
         in_escape: false,
         writer: None,
+        input: Default::default(),
     };
     // two separate frames and a two-line block in a third: every row is counted by the session's
     // writer task (VEZHA-156: one task per session; it counts each row, it never skips a batch)
@@ -198,6 +199,7 @@ async fn the_end_of_a_session_does_not_wait_for_ever_for_a_stalled_audit_writer(
         cmd_over: Default::default(),
         in_escape: false,
         writer: None,
+        input: Default::default(),
     };
     audit.feed(format!("echo {SECRET}\rpwd\r").as_bytes());
     let started = Instant::now();

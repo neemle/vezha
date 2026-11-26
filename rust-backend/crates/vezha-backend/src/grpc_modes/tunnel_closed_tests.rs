@@ -107,6 +107,7 @@ impl Rig {
                         session_id: session.to_string(),
                         data: data.to_vec(),
                         action: 1,
+                        ..Default::default()
                     },
                 )),
             },

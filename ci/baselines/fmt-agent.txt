@@ -20,8 +20,8 @@
 19 rustfmt src/process/services.rs
 47 rustfmt src/service/linux.rs
 9 rustfmt src/service/windows.rs
-79 rustfmt src/terminal/mod.rs
-80 rustfmt src/terminal/pty_session.rs
+55 rustfmt src/terminal/mod.rs
+40 rustfmt src/terminal/pty_session.rs
 17 rustfmt src/upgrade.rs
 120 rustfmt src/vnc/capture.rs
 2 rustfmt src/vnc/input.rs

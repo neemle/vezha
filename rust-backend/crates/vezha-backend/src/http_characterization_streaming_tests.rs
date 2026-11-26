@@ -69,6 +69,7 @@ mod berserk_s2_g1;
 mod berserk_s2g2b;
 mod qa151;
 mod qa198;
+mod qa205;
 mod qa206;
 mod qa_run8_be_permit;
 mod qa_vezha146;
@@ -9928,6 +9929,215 @@ async fn send_and_wait(ws: &mut WsClient, built: &Built, frame: &[u8], expected:
     .await;
 }
 
+/// The metadata of the TerminalCommand rows, oldest first, parsed.
+async fn typed_metadata(built: &Built) -> Vec<serde_json::Value> {
+    let joined = scalar(
+        built,
+        "SELECT COALESCE(string_agg(metadata::text, chr(1) ORDER BY created_at), '') FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await;
+    joined
+        .split('\u{1}')
+        .filter(|row| !row.is_empty())
+        .map(|row| serde_json::from_str(row).expect("a JSON metadata"))
+        .collect()
+}
+
+/// VEZHA-205 slice 1, the whole path of the local relay: the agent reports the echo mode of its
+/// PTY (`TerminalData.input_mode`) on ordinary data frames, the hub records it for the session
+/// (only from the owning stream), and the audit parser keeps what is typed at a secret-style
+/// prompt out of the log. The bytes the browser receives are exactly the agent's (the field is
+/// never relayed), and no byte of the password is in ANY audit row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_echo_mode_keeps_a_secret_typed_at_a_prompt_out_of_the_log() {
+    const ECHO: i32 = 1;
+    const NO_ECHO: i32 = 2;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    // a shell prompt, echo on: a command is recorded as typed
+    agent.send_terminal_with_mode(&session, b"$ ", ECHO).await;
+    assert_eq!(expect_binary(&mut ws, "the prompt").await, b"$ ");
+    ws.send_binary(b"sudo -k true\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "1").await;
+    // sudo asks for a password: ECHO off. The browser got the prompt, nothing else
+    agent
+        .send_terminal_with_mode(&session, b"[sudo] password for op: ", NO_ECHO)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "the password prompt").await,
+        b"[sudo] password for op: "
+    );
+    ws.send_binary(b"correct-horse-battery\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    // the mode goes back on a frame with no data (the mode-change frame of the design)
+    agent.send_terminal_with_mode(&session, b"", ECHO).await;
+    assert!(
+        expect_binary(&mut ws, "the mode-change frame")
+            .await
+            .is_empty(),
+        "an empty frame is the keepalive it always was"
+    );
+    ws.send_binary(b"ls\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "3").await;
+    assert_eq!(
+        typed_rows(&built).await,
+        ["sudo -k true", "[input not recorded: echo off]", "ls"]
+    );
+    let meta = typed_metadata(&built).await;
+    assert_eq!(meta[0]["input_mode"], "echo");
+    assert_eq!(
+        meta[1],
+        serde_json::json!({
+            "command": "[input not recorded: echo off]",
+            "redacted": "echo_off",
+            "len_class": "17-32",
+            "input_mode": "no_echo",
+            "user_email": meta[1]["user_email"],
+        })
+    );
+    // no byte of the secret is stored anywhere in the audit log
+    for needle in ["correct", "horse", "battery"] {
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM audit_log WHERE metadata::text LIKE '%{needle}%'"
+                )
+            )
+            .await,
+            "0",
+            "{needle}"
+        );
+    }
+}
+
+/// VEZHA-205 QA-fix batch (F1/F2), the whole path: the head of a password typed BEFORE the prompt
+/// reached the backend (the PTY read it as part of the same kernel line, with the echo already
+/// off) is part of the secret. The Enter that arrives while the mode is NO_ECHO redacts the whole
+/// line: the row is the marker alone, the length class is that of the whole line, and no byte of
+/// the head is stored anywhere. A line that is still open when the mode flips back is no row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_the_head_of_a_password_typed_before_the_prompt_is_redacted_with_it()
+{
+    const ECHO: i32 = 1;
+    const NO_ECHO: i32 = 2;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    agent.send_terminal_with_mode(&session, b"$ ", ECHO).await;
+    assert_eq!(expect_binary(&mut ws, "the prompt").await, b"$ ");
+    ws.send_binary(b"sudo -k true\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "1").await;
+    // the user types the first characters of a password before the prompt turns the echo off
+    ws.send_binary(b"canaryHEAD").await;
+    agent
+        .send_terminal_with_mode(&session, b"[sudo] password for op: ", NO_ECHO)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "the password prompt").await,
+        b"[sudo] password for op: "
+    );
+    ws.send_binary(b"-tail-ZQXJ\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    assert_eq!(
+        typed_rows(&built).await,
+        ["sudo -k true", "[input not recorded: echo off]"]
+    );
+    let meta = typed_metadata(&built).await;
+    assert_eq!(
+        meta[1]["len_class"], "17-32",
+        "head and tail, 20 characters"
+    );
+    assert_eq!(meta[1]["input_mode"], "no_echo");
+    for needle in ["canary", "canaryHEAD", "-tail-", "ZQXJ"] {
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM audit_log WHERE metadata::text LIKE '%{needle}%'"
+                )
+            )
+            .await,
+            "0",
+            "{needle}"
+        );
+    }
+}
+
+/// VEZHA-205 slice 1, the compatibility half: an agent that reports no mode (every fielded agent)
+/// gets the audit of before. The rows are recorded as typed and have the shape of before, exactly
+/// `{command, user_email}`: while no agent reports a mode nothing a reader of the audit log sees
+/// has changed.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_an_agent_that_reports_no_mode_is_audited_as_before() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    agent
+        .send_terminal(&session, b"[sudo] password for op: ", 1)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "the password prompt").await,
+        b"[sudo] password for op: "
+    );
+    ws.send_binary(b"sudo -k true\rhunter2\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    assert_eq!(typed_rows(&built).await, ["sudo -k true", "hunter2"]);
+    for row in typed_metadata(&built).await {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["command", "user_email"], "the row of before");
+    }
+}
+
+/// VEZHA-205: a browser cannot set the mode. What the agent reported stays whatever the browser
+/// sends, input that looks like a mode included: the password typed after an agent-reported
+/// echo-off prompt is still redacted.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_what_a_browser_sends_cannot_change_the_reported_mode() {
+    const NO_ECHO: i32 = 2;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    agent
+        .send_terminal_with_mode(&session, b"Password: ", NO_ECHO)
+        .await;
+    assert_eq!(expect_binary(&mut ws, "the prompt").await, b"Password: ");
+    // the browser tries every way it has to say "echo is on" (binary, text, resize JSON)
+    ws.send_binary(b"input_mode=1\r").await;
+    ws.send_binary(b"\x1b[?12h\x1b[8;24;80t\r").await; // ends an empty line: no row
+    ws.send_binary(b"{\"input_mode\":1,\"echo\":true}\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "2").await;
+    ws.send_binary(b"s3cret-typed-by-the-user\r").await;
+    wait_for_count(&built, COMMAND_ROWS, "3").await;
+    assert_eq!(
+        typed_rows(&built).await,
+        [
+            "[input not recorded: echo off]",
+            "[input not recorded: echo off]",
+            "[input not recorded: echo off]"
+        ]
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE metadata::text LIKE '%s3cret%' OR metadata::text LIKE '%input_mode=1%'"
+        )
+        .await,
+        "0"
+    );
+}
+
 /// VEZHA-156 QA: a line over the hard cap (memory safety, 4096 since VEZHA-206; it was 8 KiB) is
 /// cut into rows of at most the cap, each but the last one marked, the pending tail of a frame
 /// without a newline never grows past the cap, and no typed byte is lost. VEZHA-206: the line has
@@ -15358,11 +15568,22 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
     )
     .await;
     assert_eq!(answered.status, StatusCode::OK);
-    assert!(
-        !stuck_before.is_finished(),
-        "the request stuck on the dead connection cannot be answered"
-    );
-    stuck_before.abort();
+    // VEZHA-33 S1 (flipped on purpose, architect handoff comment 180b74d4, step (f) and 2.1): with
+    // the one shared connection the request was stuck on it for good. In the pool it holds a
+    // connection of its own only when it found one idle; when it found none it waits for a
+    // connection to be MADE into the hole, and the pool ends that wait at its acquire bound
+    // (`DB_POOL_ACQUIRE_TIMEOUT`, the 60 s of a test process, which the jumps of this test's clock
+    // have passed) with its own 503. What must never happen is the answer the replacement gives:
+    // a 200 for a request whose connection is dead.
+    if stuck_before.is_finished() {
+        let line = stuck_before.await.expect("the request task");
+        assert!(
+            line.contains(" 503"),
+            "a request that could not get a connection ends with the pool's 503, never a 200: {line}"
+        );
+    } else {
+        stuck_before.abort();
+    }
 }
 
 /// A statement that is IN FLIGHT on the shared connection when the tick gives up (a long
@@ -15372,6 +15593,8 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
 /// the session, the connection is condemned and replaced, the NEXT tick ends the revoked session
 /// on the new connection while the lock is still held, and the request that was in flight is NOT
 /// cancelled by the replacement: it completes on its own connection once the lock is released.
+/// (VEZHA-33 S1: with the pool the first tick is not queued behind that statement at all; the
+/// session ends at the first tick, see the flipped assertion below.)
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_second_tick_and_is_not_cancelled()
@@ -15428,21 +15651,18 @@ async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_secon
     })
     .await;
 
-    // tick 1 waits behind the blocked statement; at its bound it gives up and keeps the session
-    let_the_watchdog_run().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(ws_is_still_open(&mut terminal).await);
-    jump(Duration::from_secs(11)).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        ws_is_still_open(&mut terminal).await,
-        "the tick that got no answer keeps the session"
-    );
-
-    // tick 2: a new connection, the lock does not concern it: the revoked session ends
+    // VEZHA-33 S1 (flipped on purpose, architect handoff comment 180b74d4, 2.1 and 2.5): the request
+    // blocked on the lock holds a connection of its own, and the tick asks on another one: it is
+    // not queued behind that statement, as it was on the one pipelined connection (where tick 1
+    // gave up at its bound, the connection was condemned and tick 2 ended the session). The
+    // revoked session now ends at the FIRST tick, while the lock is still held; the request in
+    // flight is not touched either way (checked below).
     let_the_watchdog_run().await;
     let end = terminal
-        .expect_end("the removed admin's terminal to end at the next tick", STEP)
+        .expect_end(
+            "the removed admin's terminal to end at the first tick",
+            STEP,
+        )
         .await;
     assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
     assert!(

@@ -25,7 +25,7 @@ use crate::oidc_stub::TokenSpec;
 const STATE_CHANGE_CODE: &str = "0x00010038";
 const STREAM_CODE: &str = "0x00010039";
 const DOWNLOAD_CODE: &str = "0x0001003A";
-const DOWNLOAD_GLOBAL_CODE: &str = "0x0001003B";
+const DOWNLOAD_CONCURRENCY_CODE: &str = "0x0001003B";
 
 fn settings_from(pairs: &[(&str, &str)]) -> Result<AbuseSettings, String> {
     let map: std::collections::HashMap<String, String> = pairs
@@ -44,13 +44,13 @@ fn code(response: &HttpResponse) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_defaults_are_240_32_30_600_and_eight_hours() {
+fn the_defaults_are_240_32_30_16_and_eight_hours() {
     let defaults = settings_from(&[]).unwrap();
     assert_eq!(defaults, AbuseSettings::default());
     assert_eq!(defaults.state_change_per_min, 240);
     assert_eq!(defaults.stream_max_per_user, 32);
     assert_eq!(defaults.download_per_min, 30);
-    assert_eq!(defaults.download_global_per_min, 600);
+    assert_eq!(defaults.download_max_concurrent, 16);
     assert_eq!(defaults.ws_max_session, Some(Duration::from_secs(28_800)));
     // blank is unset
     let blank = settings_from(&[
@@ -67,27 +67,27 @@ fn zero_switches_each_limit_off_and_a_value_is_taken_as_written() {
         ("STATE_CHANGE_RATE_PER_MIN", "0"),
         ("STREAM_MAX_PER_USER", "0"),
         ("AGENT_DOWNLOAD_RATE_PER_MIN", "0"),
-        ("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN", "0"),
+        ("AGENT_DOWNLOAD_MAX_CONCURRENT", "0"),
         ("WS_MAX_SESSION_SECS", "0"),
     ])
     .unwrap();
     assert_eq!(off.state_change_per_min, 0);
     assert_eq!(off.stream_max_per_user, 0);
     assert_eq!(off.download_per_min, 0);
-    assert_eq!(off.download_global_per_min, 0);
+    assert_eq!(off.download_max_concurrent, 0);
     assert_eq!(off.ws_max_session, None);
     let set = settings_from(&[
         ("STATE_CHANGE_RATE_PER_MIN", " 17 "),
         ("STREAM_MAX_PER_USER", "3"),
         ("AGENT_DOWNLOAD_RATE_PER_MIN", "5"),
-        ("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN", "77"),
+        ("AGENT_DOWNLOAD_MAX_CONCURRENT", "77"),
         ("WS_MAX_SESSION_SECS", "90"),
     ])
     .unwrap();
     assert_eq!(set.state_change_per_min, 17);
     assert_eq!(set.stream_max_per_user, 3);
     assert_eq!(set.download_per_min, 5);
-    assert_eq!(set.download_global_per_min, 77);
+    assert_eq!(set.download_max_concurrent, 77);
     assert_eq!(set.ws_max_session, Some(Duration::from_secs(90)));
 }
 
@@ -99,8 +99,8 @@ fn a_typo_stops_the_start_and_names_the_variable() {
         ("STATE_CHANGE_RATE_PER_MIN", "1000001"),
         ("STREAM_MAX_PER_USER", "3.5"),
         ("AGENT_DOWNLOAD_RATE_PER_MIN", "30x"),
-        ("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN", "many"),
-        ("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN", "1000001"),
+        ("AGENT_DOWNLOAD_MAX_CONCURRENT", "many"),
+        ("AGENT_DOWNLOAD_MAX_CONCURRENT", "1000001"),
         ("WS_MAX_SESSION_SECS", "8h"),
         ("WS_MAX_SESSION_SECS", "31536001"),
     ] {
@@ -623,14 +623,14 @@ fn assert_retry_after(response: &HttpResponse) {
 /// Behind an untrusted proxy (`TRUSTED_PROXY_COUNT` unset: the committed stack) every caller looks
 /// like ONE address. The per-address bucket would then be one bucket for the whole fleet, which
 /// anyone keeps full and a fleet upgrade of more than 30 agents exhausts: it is NOT applied (VEZHA-22
-/// fix batch 2, finding 2). Only the global ceiling bounds the route, with its own code and a
-/// `Retry-After`.
+/// fix batch 2, finding 2). Only the cap on the downloads in flight bounds the route, with its own
+/// code and a `Retry-After`; a finished download frees its slot.
 #[tokio::test]
-async fn behind_an_untrusted_proxy_only_the_global_ceiling_bounds_the_download() {
+async fn behind_an_untrusted_proxy_only_the_concurrency_cap_bounds_the_download() {
     let (dir, name) = download_dir();
     let app = TestApp::builder()
         .config_value("AGENT_DOWNLOAD_RATE_PER_MIN", "2")
-        .config_value("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN", "5")
+        .config_value("AGENT_DOWNLOAD_MAX_CONCURRENT", "3")
         .config_value("TRUSTED_PROXY_COUNT", "0")
         .agent_binary_dir(&dir)
         .build()
@@ -640,20 +640,29 @@ async fn behind_an_untrusted_proxy_only_the_global_ceiling_bounds_the_download()
             .header("x-forwarded-for", forwarded)
             .no_client_ip()
     };
-    // five downloads, more than the per-address 2: that bucket is not applied
-    for n in 1..=5 {
-        let r = app.fetch(get(&format!("203.0.113.{n}"))).await;
-        assert_eq!(r.status, StatusCode::OK, "download {n}: {}", r.text());
+    // three downloads open at once, more than the per-address 2: that bucket is not applied
+    let mut open = Vec::new();
+    for n in 1..=3 {
+        let r = app.open(get(&format!("203.0.113.{n}"))).await;
+        assert_eq!(r.status(), StatusCode::OK, "download {n}");
+        open.push(r);
     }
-    let sixth = app.fetch(get("203.0.113.6")).await;
+    assert_eq!(app.state.abuse.download_slots().active(), 3);
+    let fourth = app.fetch(get("203.0.113.4")).await;
     assert_eq!(
-        sixth.status,
+        fourth.status,
         StatusCode::TOO_MANY_REQUESTS,
         "{}",
-        sixth.text()
+        fourth.text()
     );
-    assert_eq!(code(&sixth), DOWNLOAD_GLOBAL_CODE);
-    assert_retry_after(&sixth);
+    assert_eq!(code(&fourth), DOWNLOAD_CONCURRENCY_CODE);
+    assert_retry_after(&fourth);
+    // a download that ends frees its slot: the next caller is served
+    drop(open.remove(0));
+    assert_eq!(app.state.abuse.download_slots().active(), 2);
+    assert_eq!(app.fetch(get("203.0.113.5")).await.status, StatusCode::OK);
+    drop(open);
+    assert_eq!(app.state.abuse.download_slots().active(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -680,37 +689,40 @@ async fn a_fleet_of_a_hundred_agents_behind_an_untrusted_proxy_all_download() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With proxy information the buckets are two: one per address and one for everybody. One caller
-/// cannot hold more than its own allowance of the ceiling, and past the ceiling every address is
-/// refused (with the ceiling's own code), whatever it used itself.
+/// With proxy information the bounds are two: a bucket per address and the cap on the downloads in
+/// flight for everybody. One caller cannot hold more than its own allowance, a refusal by the
+/// address bucket holds no slot, and with every slot taken every address is refused (with the cap's
+/// own code), whatever it used itself.
 #[tokio::test]
-async fn the_global_ceiling_bounds_all_addresses_together_when_the_callers_can_be_told_apart() {
+async fn the_concurrency_cap_bounds_all_addresses_together_when_the_callers_can_be_told_apart() {
     let (dir, name) = download_dir();
     let app = TestApp::builder()
         .config_value("AGENT_DOWNLOAD_RATE_PER_MIN", "2")
-        .config_value("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN", "4")
+        .config_value("AGENT_DOWNLOAD_MAX_CONCURRENT", "4")
         .agent_binary_dir(&dir)
         .build()
         .await;
     let get = |ip: &str| TestRequest::new("GET", &format!("/api/downloads/{name}")).client_ip(ip);
     let hog = next_client_ip();
-    assert_eq!(app.fetch(get(&hog)).await.status, StatusCode::OK);
-    assert_eq!(app.fetch(get(&hog)).await.status, StatusCode::OK);
-    // the hog is held at its own allowance: it did not take the whole ceiling
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let r = app.open(get(&hog)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        open.push(r);
+    }
+    // the hog is held at its own allowance, and the refusal took no slot
     let third = app.fetch(get(&hog)).await;
     assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(code(&third), DOWNLOAD_CODE);
     assert_retry_after(&third);
-    // two other addresses use the rest of the ceiling...
-    assert_eq!(
-        app.fetch(get(&next_client_ip())).await.status,
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.fetch(get(&next_client_ip())).await.status,
-        StatusCode::OK
-    );
-    // ...and a fifth address, which has used nothing, meets the ceiling
+    assert_eq!(app.state.abuse.download_slots().active(), 2);
+    // two other addresses take the rest of the slots...
+    for _ in 0..2 {
+        let r = app.open(get(&next_client_ip())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        open.push(r);
+    }
+    // ...and a fifth address, which has used nothing, meets the cap
     let late = app.fetch(get(&next_client_ip())).await;
     assert_eq!(
         late.status,
@@ -718,8 +730,150 @@ async fn the_global_ceiling_bounds_all_addresses_together_when_the_callers_can_b
         "{}",
         late.text()
     );
-    assert_eq!(code(&late), DOWNLOAD_GLOBAL_CODE);
+    assert_eq!(code(&late), DOWNLOAD_CONCURRENCY_CODE);
     assert_retry_after(&late);
+    assert_eq!(
+        app.state.abuse.download_slots().active(),
+        4,
+        "the refusal took no slot"
+    );
+    drop(open);
+    assert_eq!(app.state.abuse.download_slots().active(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// VEZHA-22 TL notes finding 1 (a cheap lock-out). A request whose name gets no file is a 404 that
+/// costs NOTHING: not a slot, not the caller's address bucket. Before, every request to
+/// `/api/downloads/*` was charged before the name was looked at, so one unauthenticated caller
+/// sending garbage names kept the global ceiling full and every agent install was refused.
+#[tokio::test]
+async fn garbage_names_and_absent_files_charge_nothing_so_they_cannot_lock_the_fleet_out() {
+    let (dir, name) = download_dir();
+    // two deployments, both with limits a garbage flood would exhaust at once: the committed stack
+    // (no proxy information: only the cap applies) and one where the callers can be told apart
+    // (the address bucket applies too)
+    for distinct in [false, true] {
+        let label = if distinct {
+            "addresses told apart"
+        } else {
+            "no proxy information"
+        };
+        let mut builder = TestApp::builder()
+            .config_value("AGENT_DOWNLOAD_RATE_PER_MIN", "3")
+            .config_value("AGENT_DOWNLOAD_MAX_CONCURRENT", "2")
+            .agent_binary_dir(&dir);
+        if !distinct {
+            builder = builder.config_value("TRUSTED_PROXY_COUNT", "0");
+        }
+        let app = builder.build().await;
+        let caller = next_client_ip();
+        let get = |path: &str| {
+            let request = TestRequest::new("GET", path);
+            if distinct {
+                request.client_ip(&caller)
+            } else {
+                request.header("x-forwarded-for", &caller).no_client_ip()
+            }
+        };
+        // a known binary name whose file is absent in this directory
+        let absent = crate::AGENT_BINARY_FILENAMES[1];
+        assert_ne!(absent, name);
+        for n in 0..200 {
+            for path in [
+                format!("/api/downloads/garbage-{n}"),
+                format!("/api/downloads/..%2f..%2fetc%2fpasswd{n}"),
+                format!("/api/downloads/{absent}"),
+            ] {
+                let r = app.fetch(get(&path)).await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "{label}: {path}");
+            }
+        }
+        assert_eq!(
+            app.state.abuse.download_slots().active(),
+            0,
+            "{label}: a 404 held a slot"
+        );
+        // the same caller still downloads: nothing was spent by the 600 requests
+        let real = format!("/api/downloads/{name}");
+        let mut open = Vec::new();
+        for n in 0..2 {
+            let r = app.open(get(&real)).await;
+            assert_eq!(r.status(), StatusCode::OK, "{label}: download {n}");
+            open.push(r);
+        }
+        assert_eq!(app.state.abuse.download_slots().active(), 2, "{label}");
+        drop(open);
+        if distinct {
+            // the address bucket counted the real downloads only: a third is served (3 allowed),
+            // the fourth is refused
+            assert_eq!(app.fetch(get(&real)).await.status, StatusCode::OK);
+            let fourth = app.fetch(get(&real)).await;
+            assert_eq!(fourth.status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(code(&fourth), DOWNLOAD_CODE);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The permit of a download is released whichever way the download ends: the last chunk read (while
+/// the body is still held), the body dropped half way, the response never polled, and a refusal by
+/// the address bucket never held one. A leak would end in a server that refuses every download.
+#[tokio::test]
+async fn a_download_releases_its_slot_on_every_path() {
+    use axum::body::Body;
+    // a file of several 64 KiB chunks
+    let dir = std::env::temp_dir().join(format!("vezha-22-dl-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = crate::AGENT_BINARY_FILENAMES[0];
+    std::fs::write(dir.join(name), vec![7u8; 200_000]).unwrap();
+    let app = TestApp::builder()
+        .config_value("AGENT_DOWNLOAD_MAX_CONCURRENT", "1")
+        .config_value("AGENT_DOWNLOAD_RATE_PER_MIN", "1000")
+        .agent_binary_dir(&dir)
+        .build()
+        .await;
+    let slots = || app.state.abuse.download_slots().active();
+    let get = || TestRequest::new("GET", &format!("/api/downloads/{name}"));
+
+    // finished: the slot is free when the last chunk was read, before the body is dropped
+    let response = app.open(get()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(slots(), 1);
+    let mut stream = response.into_body().into_data_stream();
+    let mut bytes = 0;
+    while let Some(chunk) = stream.next().await {
+        bytes += chunk.expect("a chunk").len();
+    }
+    assert_eq!(bytes, 200_000);
+    assert_eq!(slots(), 0, "the body ended but the slot is still held");
+    drop(stream);
+
+    // the client leaves half way
+    let response = app.open(get()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    assert!(stream.next().await.is_some());
+    assert_eq!(slots(), 1);
+    // the only slot is taken: the next caller is refused, and the refusal holds nothing
+    assert_eq!(app.fetch(get()).await.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(slots(), 1);
+    drop(stream);
+    assert_eq!(slots(), 0, "a body dropped half way kept its slot");
+
+    // the response is never polled
+    let response = app.open(get()).await;
+    assert_eq!(slots(), 1);
+    drop(response);
+    assert_eq!(slots(), 0, "a response never polled kept its slot");
+
+    // many cycles leave nothing behind, and a body that is only taken into a buffer ends too
+    for _ in 0..50 {
+        let response = app.open(get()).await;
+        let body: Body = response.into_body();
+        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        assert_eq!(bytes.len(), 200_000);
+    }
+    assert_eq!(slots(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -731,7 +885,7 @@ fn the_start_up_warning_says_the_per_address_download_limit_degenerates_without_
     assert!(
         warning.contains("TRUSTED_PROXY_COUNT")
             && warning.contains("degenerates")
-            && warning.contains("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN"),
+            && warning.contains("AGENT_DOWNLOAD_MAX_CONCURRENT"),
         "{warning}"
     );
     assert_eq!(download_startup_warning(&on, 1), None, "the count is set");
@@ -765,21 +919,25 @@ async fn zero_switches_the_download_limit_off() {
 }
 
 #[tokio::test]
-async fn zero_switches_the_global_download_ceiling_off_too() {
+async fn zero_switches_the_concurrency_cap_off_too() {
     let (dir, name) = download_dir();
     let app = TestApp::builder()
         .config_value("AGENT_DOWNLOAD_RATE_PER_MIN", "0")
-        .config_value("AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN", "0")
+        .config_value("AGENT_DOWNLOAD_MAX_CONCURRENT", "0")
         .agent_binary_dir(&dir)
         .build()
         .await;
     let ip = next_client_ip();
-    for n in 0..650 {
+    // far more open at once than the default cap of 16; nothing is counted
+    let mut open = Vec::new();
+    for n in 0..60 {
         let r = app
-            .fetch(TestRequest::new("GET", &format!("/api/downloads/{name}")).client_ip(&ip))
+            .open(TestRequest::new("GET", &format!("/api/downloads/{name}")).client_ip(&ip))
             .await;
-        assert_eq!(r.status, StatusCode::OK, "download {n}");
+        assert_eq!(r.status(), StatusCode::OK, "download {n}");
+        open.push(r);
     }
+    assert_eq!(app.state.abuse.download_slots().active(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -841,6 +999,51 @@ fn eviction_at_the_cap_is_oldest_first_and_costs_one_step_per_insert() {
     // an evicted key starts a new window (its count is gone); a held one keeps its count
     assert!(windows.admit("k0", 1, start + Duration::from_secs(6)));
     assert!(!windows.admit("k5999", 1, start + Duration::from_secs(6)));
+}
+
+/// VEZHA-22 TL notes finding 7: what a rotating-key flood evicts at the cap is DETERMINED, not
+/// arbitrary: the oldest windows, in the order they opened (the ones closest to expiring anyway),
+/// one per new key. A flood of N new keys into a full table removes exactly the N oldest and
+/// nothing newer; recent activity of a key does not move its window (a fixed window), so a hot key
+/// that opened early goes first. The residual (documented in the module comment): an attacker with
+/// as many distinct keys as the table holds (a /48 of /64s, a botnet) can still wipe the windows of
+/// others within one minute, which resets their counts; it needs 10 000 keys per minute, which is
+/// already 10 000 times the allowance of each.
+#[test]
+fn a_rotating_key_flood_evicts_exactly_the_oldest_windows_in_the_order_they_opened() {
+    let cap = 100;
+    let windows = KeyedWindows::new(Duration::from_secs(60), cap);
+    let start = Instant::now();
+    for n in 0..cap {
+        assert!(windows.admit(
+            &format!("old{n}"),
+            1,
+            start + Duration::from_millis(n as u64)
+        ));
+    }
+    // the oldest key is hot: it is refused over and over (that does not move its window)
+    for _ in 0..5 {
+        assert!(!windows.admit("old0", 1, start + Duration::from_secs(5)));
+    }
+    // a flood of 30 rotating keys
+    for n in 0..30 {
+        assert!(windows.admit(
+            &format!("flood{n}"),
+            1,
+            start + Duration::from_secs(10) + Duration::from_millis(n as u64)
+        ));
+    }
+    let held = windows.held_keys();
+    assert_eq!(held.len(), cap);
+    // exactly old0..old29 are gone, old30..old99 and the 30 flood keys are held, in opening order
+    let expected: Vec<String> = (30..cap)
+        .map(|n| format!("old{n}"))
+        .chain((0..30).map(|n| format!("flood{n}")))
+        .collect();
+    assert_eq!(held, expected);
+    // the hot key lost its window (its count is gone); a key that was not evicted keeps its count
+    assert!(windows.admit("old0", 1, start + Duration::from_secs(11)));
+    assert!(!windows.admit("old99", 1, start + Duration::from_secs(11)));
 }
 
 /// Expired windows leave without cap pressure and every queue entry is examined once in its life:

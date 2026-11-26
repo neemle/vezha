@@ -520,7 +520,7 @@ async fn a_cooling_metrics_pool_is_answered_as_before_and_the_failed_run_is_one_
         );
     fake.cut();
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

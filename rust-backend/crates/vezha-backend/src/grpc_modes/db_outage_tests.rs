@@ -68,7 +68,7 @@ async fn dead_pool() -> (FaultyPostgres, PgPool) {
     let pool = PgPool::new(fake.url(), "vezha182").await.unwrap();
     fake.cut();
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             break;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;
@@ -242,11 +242,7 @@ async fn the_reconnect_failure_logs_the_cause_and_never_the_connection_string() 
         ),
     ];
     for conn_str in strings {
-        let pool = PgPool {
-            conn_str: conn_str.clone(),
-            client: dead.client.clone(),
-            health: dead.health.clone(),
-        };
+        let pool = dead.with_connection_string(conn_str.clone());
         let marker = Uuid::new_v4();
         let error = async {
             let Err(error) = pool.get().await else {

@@ -315,6 +315,7 @@ fn requests() -> Vec<(&'static str, Vec<u8>)> {
                     session_id: "term-1".to_string(),
                     data: b"ls -la\r\n\x1b[0m\xff\x00".to_vec(),
                     action: grpc::TerminalAction::Data as i32,
+                    ..Default::default()
                 },
             )),
         ),
@@ -482,6 +483,7 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
                     session_id: "term-1".to_string(),
                     data: b"\x1b[2J\xe2\x82\xac".to_vec(),
                     action: grpc::TerminalAction::Resize as i32,
+                    ..Default::default()
                 },
             )),
         ),

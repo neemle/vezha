@@ -5,13 +5,13 @@
 # floor is raised in the same commit that adds tests (the gate prints the exact line to set) and lowered
 # only in the commit that removes tests on purpose. scripts/ci/test-backend-tests.sh is the self-test.
 #   plain: `cargo test --workspace`   db: `cargo test -p vezha-backend -- --ignored`
-plain 2096
-db 1419
+plain 2294
+db 1519
 # agent (VEZHA-223): the host agent, `cargo test --locked` in agent/ (scripts/ci/agent-tests.sh), the
 # Unix-only tests included (Linux). It is not read by backend-tests.sh, which looks up only plain and db.
 # The agent script still only prints the line to raise the floor to.
 
-agent 405
+agent 445
 # agent-windows-rdp (VEZHA-26 R1 QA-fix): the passing vnc::rdp:: and vnc::rdp_host:: tests the `Agent tests (Windows)` job must see
 # (scripts/ci/windows-agent-tests-check.sh, self-test in test-agent-tests.sh). Measured on a Linux run of the same modules; a Windows
 # run that counts differently sets the Windows number. Not read by backend-tests.sh or agent-tests.sh.

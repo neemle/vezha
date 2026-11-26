@@ -21229,3 +21229,1168 @@ The new planted failures (15), each red with its own message: `deny.toml` back t
 ### 7. Cleanup
 
 Container `r8p60fix-c` removed by exact name (`docker stop` then `docker rm`: the tools and `/target/r8p60fix` went with it); scratch files under the session scratchpad folder `r8p60fix` deleted by exact path. No mirror clone of the private history was made. A leftover branch `run8-p60fix-attrib` (the first commit of this batch carried an attribution trailer the project forbids; it could not be amended under the history-rewrite hook, so the commit was re-created cleanly on `run8-p60fix`) can be deleted by the owner.
+
+## VEZHA-205 slice 1
+
+Branch `run8-i205`, cut from `main` 2a579664. The typed-input audit policy of VEZHA-203 (approved by the orchestrator under the owner's delegation), backend side and the additive proto field. **Slice 2 (the agent reports the mode) and the policy decisions beyond the default are NOT in this slice; no agent sends the field yet, so every session is `unknown` and the audit behaves as before.**
+
+### What it delivers
+
+* `proto/vezha/v1/agent_control.proto`: `enum TerminalInputMode { UNSPECIFIED = 0; ECHO = 1; NO_ECHO = 2 }` and `TerminalData.input_mode = 4` (agent to server only; an empty-data Data frame is the mode-change frame). Additive: no renumbering, no removal. The agent crate only compiles against it (`..Default::default()`; its two start-failure frames moved into `terminal::exited_frame`, so the unformatted-agent rustfmt baseline did not grow).
+* `terminal_audit_mode.rs` (new, pure): `InputMode`, `InputPolicy` (`AUDIT_TERMINAL_INPUT` = `full` | `echo-aware` | `echo-strict` | `off`; UNSET and an unparsable value both give `echo-aware`, the latter with an ERROR line, never `full`; read once at start into `AppState.audit_input_policy`), `len_class` (`1-8`, `9-16`, `17-32`, `33+`), `AuditRow` (`command`, `redaction`, `input_mode`), `InputAudit` (the per-session state of the parser), and the `vezha.tunnel-mode.<session>.<server id>` subject helpers.
+* Parser (`TerminalAuditCtx::ingest_rows`, small hunks in `main.rs`): the mode is read ONCE per input frame. A printable byte (or the lead byte of a multi-byte character) typed while the policy says redact is COUNTED (`secret_len`) and never pushed to `cmd_buf`; backspace erases a counted character first; Ctrl+C resets; Enter emits ONE row: the type-ahead typed with echo on (if any), then `[input not recorded: echo off]` (`echo-strict` unknown: `[input not recorded: echo mode unknown]`; `off`: `[input not recorded: policy]`), with metadata `redacted`, `len_class`, `input_mode`. Once a line holds a redacted character the REST of the line stays redacted whatever the mode says later (fail closed). The writer caps the type-ahead (VEZHA-206, 4096 / 16 rows) and only THEN appends the marker, so the cap never cuts it off; a 5 MB secret line costs a counter, not memory.
+* Hub (`grpc_modes.rs`): `TunnelEntry.input_mode` (an `Arc<AtomicU8>` the `TunnelGuard` hands to the relay) and `NatsSession.input_mode`, both written only by `AgentHub::note_input_mode` after the same server AND stream-generation checks as the bytes of the session (a foreign or stale stream sets nothing, and cannot reset it either). The field is never relayed as bytes; a mode-only frame still relays as the empty keepalive. For a NATS-relayed session the ingress node publishes ONE byte on `vezha.tunnel-mode.<session>.<server id>` only when the mode CHANGED (a dropped publish is forgotten, so the next frame publishes it again); the browser node (`run_terminal_nats_with_audit`) subscribes to `vezha.tunnel-mode.<session>.>` BEFORE it sends the start message and admits a message only if `nats_auth::open` verifies it, the subject is exactly `<prefix><session>.<server id>` (canonical id, an owner is REQUIRED) of the server the session was opened for, and the body is one byte of 0 to 2. The mode is NEVER under `vezha.tunnel-out.*` (an older browser node relays everything there to the browser as terminal output).
+* Rows: a plain row of an unknown mode carries NO new key (`{command, user_email}` exactly as before: the existing characterization tests are unchanged and green); `input_mode` is added once an agent reported a mode, and always on a redacted row. This differs from the sentence "ALL rows get input_mode (echo|no_echo|unknown)" of the S3 handoff on purpose, to keep the old-agent path byte for byte as it was (the orchestrator's compatibility requirement); an unknown mode is visible in the one WARN per session and in the counter (`terminal_audit_mode::unknown_mode_rows_total`, per session `InputAudit::unknown_rows`). Exposing the counter as a Prometheus metric needs `metrics.rs`, which this slice must not touch: slice 3.
+* Rows already written are untouched (VEZHA-204 is the remediation).
+
+### Tests
+
+* `terminal_audit_mode_tests.rs` (plain tier): the setting (unset, every value, case and blanks, 17 invalid values, fallback never `full`, read once), `len_class` buckets and every boundary, the wire/byte conversions, the unknown-mode parser equals the old parser (characterization of today's lines and of today's row JSON), echo-off redaction (no byte of the secret in the row, the debug text, the metadata or a log line), echo on to off to on, mode flipping between frames and mid-line (fail closed), partial lines, Enter during echo-off, CRLF and CR/LF across frames, backspace (also across the length class boundary), Ctrl+C, paste (`pw\nls\n` in one frame is redacted whole; flipping between frames gives two rows), multi-byte characters (counted once, never kept, split across frames), escape sequences and tabs, the 4096 cap and the 16-row budget (type-ahead past them, a 5 MB secret), the four policies and the full decision table, the unknown-mode WARN once per session and the counter, a browser frame cannot set the mode (every byte value, escape sequences, text naming the field), the subject family (admit: other server, other session, owner-less, other spellings of an id, wildcards, bad body), and the wire (`mod wire`: the old shape of `TerminalData` reads a frame with field 4, a frame of the old shape decodes with the field absent, an unspecified mode is not on the wire so every recorded fixture is unchanged, key `0x20`, ECHO = 1, NO_ECHO = 2, a value of a later version reads as unknown).
+* `grpc_modes/input_mode_tests.rs` (plain tier, real `handle_agent_message`, the NATS stub): every state transition on the hub, an unknown value is unknown, the field never reaches the browser as bytes and the empty frame is the keepalive, a foreign agent and a stale stream of the same server set nothing, the browser-to-agent direction never writes it, only a CHANGE is published, an agent that reports no mode publishes nothing, a mode message is never under `tunnel-out` and the tunnel-out payloads are exactly the agent's bytes (an old-style subscriber on `tunnel-out.>` never sees a mode), a foreign agent publishes no mode, a dropped publish is re-published.
+* DB tier (`http_characterization_streaming_tests.rs`, real gRPC stream of the fake agent, real routes, real audit rows): `tunnel_terminal_audit_echo_mode_keeps_a_secret_typed_at_a_prompt_out_of_the_log` (no byte of the password in ANY audit row, the metadata is the documented one), `tunnel_terminal_audit_an_agent_that_reports_no_mode_is_audited_as_before` (rows recorded as typed, keys exactly `{command, user_email}`), `tunnel_terminal_audit_what_a_browser_sends_cannot_change_the_reported_mode`.
+
+### Rollout of slices 2 and 3, and what the next developer must do
+
+1. Deploy this slice (the backend) FIRST. Nothing changes for any fleet: no agent reports a mode.
+2. Slice 2 (agent): `terminal/echo_mode.rs` (pure `classify(flags)`: NO_ECHO iff `!ECHO && ICANON`; ConPTY and a failed `tcgetattr` are UNSPECIFIED, never a guess), a sampler that sends an empty-data Data frame with `input_mode` only on change, the mode on every output frame and on Started, `write_input` samples before the write; real-PTY tests (`stty -echo; read` is NO_ECHO then ECHO, bash/readline (ECHO off, ICANON off) is ECHO). Use `fake_agent.send_terminal_with_mode` for the backend side. The agent's `terminal::exited_frame` is the only place that builds the start-failure frame.
+3. Slice 3 (policy flip, owner): nothing to code; `echo-aware` is already the default. `AUDIT_TERMINAL_INPUT=echo-strict` is the owner's switch once the fleet reports (Windows and old agents then get no command text). Optional: a host variable mapped to `AUDIT_TERMINAL_INPUT` in `stack/stack.yml` (owner-only file; not touched here). Expose the unknown-mode counter in `metrics.rs`.
+4. The residual risk of VEZHA-203 point 8 stands (the mode reaches the backend one round trip after the agent sampled it; input auto-typed within about one RTT of a prompt can be recorded) and the NATS ACL note: no ACL is configured in `stack/`; an owner whose NATS server scopes subjects must allow `vezha.tunnel-mode.>` (publish for the ingress nodes, subscribe for the business nodes). Without it the session works and the mode stays unknown (today's behaviour).
+5. Known limits, not in this slice: a lost `vezha.tunnel-mode` message (NATS is at-most-once) leaves the browser node on the previous value until the next change (the browser node sets the mode back to unknown when its subscription ends); a periodic re-publish is a slice 2/3 hardening. `run_terminal_nats_with_audit`'s consumer arm is pinned by a source test and by the pure `admit_mode_message` tests, not by a socket-level test.
+
+### Gates and planted failures
+
+Docker `vezha165-live:1`, targets `/target/r8i205/be` and `/ag`, `PROTOC_INCLUDE` = the vendored protobuf include, Postgres `pg.lite` with `max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, host load 35 to 50. Measured on the final tree (the commits of this branch):
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | OK: **147 in 23** groups (equal to main; a first run had 149 in 24: two collapsible `if`s in `note_input_mode` / `forget_published_input_mode`, fixed with let chains) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=99` to read the count) | **2070 passed**, 0 failed, 1420 ignored (floor was 2001: +69 plain tests, all in `terminal_audit_mode_tests.rs` (55, the 6 `wire` tests included) and `grpc_modes/input_mode_tests.rs` (14); one existing pin, `audit_retention_qa_tests::qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command`, moved with the code). The snapshot-drift step after the counts fails only inside the container (`git` cannot read the worktree pointer); checked on the host: no `.snap` file changed. Floor set to 2070. |
+| DB tier, the slice (`tunnel_terminal_audit`, `terminal_audit`, `audit_command`, `audit_integration`) | all green: 18 / 19 / 1 / 4, the 3 new tests included |
+| DB tier, whole (`--ignored --test-threads 8`, the same test binary, 1690 s) | **1417 passed, 3 failed of 1420**: `keyed_upgrade_over_nats_is_signed`, `keyed_tunnel_out_loops_drop_forged_frames`, `sse_every_member_role_may_start_the_web_collectors_like_the_containers_one_and_nobody_else`. All three PASSED when re-run alone on the same binary (2.7 s, 1.5 s, 27.7 s): timing failures of a host at load 35 to 50 with 8 threads, none touches the audit parser (the middle one is the tunnel-out forgery test of VEZHA-174/210: it passes). The floor was 1417; it is set to **1420 = 1417 + the 3 new DB tests**, counted as "1420 tests ran, 1417 passed in the whole run, the other 3 passed alone", not as one clean green run. Re-run the tier on a quiet host before relying on it. |
+| `agent-tests.sh` | **405 passed**, 0 failed (floor 405, unchanged: the agent got no test) |
+| `clippy-gate.sh agent` | OK (nothing new against the baseline) |
+| `fmt-gate.sh agent` | OK after `terminal::exited_frame` (the first form, `..Default::default()` in the two literals of `terminal/mod.rs`, made rustfmt's diff 79 to 83 lines there: refused by the gate) |
+
+Planted failures (container copy `/mw` only, ONE build, the plant switched on by an environment variable, each plant run against the plain subset `terminal_audit_mode_tests` + `grpc_modes::input_mode_tests` (69 tests, 69 green without a plant); the DB tests for the three plants that change what the real relay stores). The worktree has none of them:
+
+| # | plant | red |
+|---|---|---|
+| 1 | the parser ignores the mode (`begin_frame` reads unknown) | 12+ (every echo-off test, `a_block_pasted_in_one_frame...`, the cap and budget tests) |
+| 2 | the echo-off marker text changed | 12 (`a_line_typed_in_echo_off_is_not_stored...`, `the_metadata_of_a_redacted_row_is_the_documented_one`, the cap tests, ...) |
+| 3 | `len_class` boundary moved (9 counts as `1-8`) | 2: `len_class_buckets_and_their_boundaries`, `backspace_moves_the_length_class_across_its_boundary` |
+| 4 | the default policy is `full` (store always) | plain 3 (`the_policy_unset_is_echo_aware...`, `the_default_context_policy...`, `an_invalid_value_at_start...`); DB 2 (`..._echo_mode_keeps_a_secret...`, `..._what_a_browser_sends...`) |
+| 5 | an unknown `AUDIT_TERMINAL_INPUT` value is accepted (as `full`) | 2: `an_unknown_blank_or_mistyped_policy_is_an_error...`, `an_invalid_value_at_start_falls_to_echo_aware...` |
+| 6 | a browser frame (`input_mode=N`) sets the mode | plain `a_browser_frame_cannot_set_the_mode_of_its_own_session`; DB `..._what_a_browser_sends_cannot_change_the_reported_mode` |
+| 7 | the mode is published under `vezha.tunnel-out.*` | 4: `a_mode_message_is_never_a_tunnel_out_message...`, `only_a_change_of_the_mode_is_published...`, `another_agents_frame_publishes_no_mode...`, `a_mode_whose_publish_was_dropped...` |
+| 8 | the row of an unknown mode gets an `input_mode` key (the old-agent path changed) | plain `the_row_of_an_unknown_mode_is_byte_for_byte_the_row_of_before`; DB `..._an_agent_that_reports_no_mode_is_audited_as_before` |
+| 9 | a foreign or stale stream sets the mode (local entry and NATS record) | 3: `a_stale_stream_of_the_same_server...`, `another_agents_frame_does_not_set...`, `another_agents_frame_publishes_no_mode...` |
+| 10 | the rest of a line is not sticky (a late flip leaks the tail of the secret) | 1: `once_a_line_holds_a_secret_the_rest_of_the_line_stays_redacted...` |
+
+A first mutation run did not compile (the container copy lacked `scripts/`, an `include_str!` target) and ran the unplanted binary, all green: a run counts only after `MUTANT BUILD FAILED` is absent, which the script now checks.
+
+### Leftovers
+
+Containers `r8i205-*` and `/target/r8i205` are removed at the end (`cargo clean`); nothing pushed, no tracker ticket filed.
+
+## VEZHA-205 slice 1, independent QA (run8-i205-qa)
+
+Branch `run8-i205-qa`, cut from `run8-i205` bd2034af; one commit of tests on top (no production code touched). Docker `vezha165-live:1`, own Postgres `pg.lite` (`max_connections=100`), `FLOOR_SLACK=0`, host load 25 to 50.
+
+**Gates on bd2034af (the tree under test).** plain `backend-tests.sh plain`: 2070 passed, 0 failed (floor 2070, exact). db `backend-tests.sh db` (8 threads, 1867 s): 1419 passed, 1 failed of 1420: `the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment` (VEZHA-82: `metadata::text NOT LIKE '%2020%'` over the random ids of the row; it passes alone 3 of 3; an old test that has nothing to do with the audit parser; the developer's three failures did not fail in this run and passed alone 3 of 3 each). `clippy-gate.sh backend` 147 in 23 groups (OK). `fmt-gate.sh backend` OK. `agent-tests.sh` 405 (floor 405). `fmt-gate.sh agent` and `clippy-gate.sh agent` OK. Snapshot files identical to the checkout (the in-container drift step cannot run `git`).
+
+**Tests added** (plain +9, DB +1; floors plain 2079, db 1421):
+
+* `terminal_audit_mode_qa_tests.rs`: a seeded fuzz (1500 seeds, up to 14 frames each, a random mode per frame) of the echo-aware parser against a reference model written from VEZHA-203 (rows, length classes, labels, pending secret); a canary fuzz (600 seeds; escape sequences split anywhere, 5 to 95 KB lines, random binary; the policies echo-aware, echo-strict and off): no byte typed with the echo off is in any row text or metadata; the frame-atomic mode read while another thread flips the cell; two sessions of one server keep two modes (local entries and NATS records); a stale stream of the same server sets nothing on a NATS session and cannot reset it; the setting is never `full` by accident; two pins of what the design lets through (below).
+* `http_characterization_streaming_tests/qa205.rs` (DB): the browser node's consumer of `vezha.tunnel-mode.<session>.>` through the real route, a real WebSocket, the in-process NATS server and the real audit rows: a mode of the session's own agent is applied (NO_ECHO, ECHO, NO_ECHO), eleven forged messages (another server, other spellings of the id, no owner, an extra token, bodies of 0, 2, 1 and 255 bytes, the ASCII `1`), another session's family and the `tunnel-out` family change nothing, and no byte of the typed canary is in the audit log.
+
+**Findings.** F1: the window is the whole type-ahead, not one round trip: bytes that left the browser before the backend learned NO_ECHO are recorded whole (pinned by `qa_pin_input_sent_before_the_flip_is_recorded_whole`). F2: the head of a password typed across the flip stays in the row as type-ahead (pinned by `qa_pin_a_password_started_before_the_mode_flip_leaves_its_head_in_the_row`); an Enter that arrives while the mode is NO_ECHO could redact the whole line, prefix included. F3: the audited user can type `stty -echo` in a shell with no line editor and every later line is redacted. F4: a lost `vezha.tunnel-mode` message is not repaired (the ingress publishes only on change). F5: an UNSPECIFIED frame, a keepalive included, resets the mode to unknown: slice 2 must stamp the mode on every frame.
+
+**Planted failures** (one plant per run of the plain subset `terminal_audit_mode`, `terminal_audit_tests`, `audit_command_tests`, `audit_retention_qa_tests`, `grpc_modes::input_mode_tests`; the DB subset `tunnel_terminal_audit` + `qa_the_browser_node` for the relay ones; ONE planted build in a container copy, the plant selected by an environment variable per run; the worktree has none): the developer's ten and 21 of mine; all killed except `m04l` (the server check of the LOCAL entry skipped: equivalent while the generation counter is per hub, so the stream that owns a session is the server's own; the same plant on the NATS record is killed by the new stale-stream test). The new `qa205` test is the only one that kills "the consumer applies any body of the subject without `admit_mode_message`".
+
+## VEZHA-205 QA-fix batch and slice 2
+
+Branch `run8-i205b`, cut from `run8-i205-qa` ba63da1a (slice 1 dev bd2034af + the independent QA tests). Two commits of code (the backend fixes, then the agent) and this section. This section supersedes the sentences of the two sections above that say a redacted row keeps its type-ahead ("type-ahead, then the marker"), that a lost mode message is not repaired, and that the unknown-mode counter needs a later slice. Docker `vezha165-live:1`, Postgres `pg.lite` `max_connections=100` on `vezha165-net`, `FLOOR_SLACK=0`, host load 10 to 25.
+
+### Findings of the slice 1 QA and what became of them
+
+| finding | status | tests |
+|---|---|---|
+| F2 (medium): the head of a password typed with the echo still on survives as type-ahead | FIXED. `InputAudit::end_line` takes `held` (what of the line was typed with the echo on, kept or counted past the cap). An Enter that arrives while the policy redacts (mode `NO_ECHO`; unknown under `echo-strict`; `off`), or a line that already holds a redacted character, gives ONE row: the marker ALONE, the length class of the WHOLE line (`secret_len + held`), `command` empty. | `qa_a_password_started_before_the_mode_flip_is_redacted_whole` (flipped from `qa_pin_a_password_started_before_the_mode_flip_leaves_its_head_in_the_row`), `the_type_ahead_of_a_line_that_ends_in_a_secret_is_redacted_with_it`, `an_enter_that_arrives_in_no_echo_redacts_a_line_typed_before_the_flip`, `echo_strict_and_off_redact_the_type_ahead_of_a_line_whose_enter_they_redact`, the cap and budget tests (the pending part and the counted characters go into the class `33+`), the reference model of the fuzz (`Model::frame`, 1500 seeds, rewritten from the decision, not from the parser), DB `tunnel_terminal_audit_the_head_of_a_password_typed_before_the_prompt_is_redacted_with_it` (no byte of head or tail in ANY audit row) |
+| F1 (medium): the leak window is the whole type-ahead | FIXED for a line that is not yet terminated when the flip arrives (the same change: the Enter in NO_ECHO redacts the line, however long it was typed ahead). RESIDUAL, not fixable here, below. | `qa_input_sent_before_the_flip_without_its_enter_is_redacted_at_the_enter`, `qa_residual_input_whose_enter_arrived_before_the_flip_is_recorded_whole` (flipped from `qa_pin_input_sent_before_the_flip_is_recorded_whole`: now pins ONLY the residual), `a_line_that_ended_in_echo_mode_before_the_flip_is_recorded_as_typed` |
+| F4 (medium): a lost NO_ECHO message is never repaired | FIXED. The node that holds an agent's stream re-publishes the CURRENT mode of every NATS session of that agent whose mode is known, every 5 s (`INPUT_MODE_REPUBLISH_INTERVAL`; `run_mode_republisher`, started with the agent's NATS listener and ended by its cancel), one byte on the same `vezha.tunnel-mode.<session>.<server id>` subject, bounded like every publish (`publish_to_nats_bounded`). Nothing is published for a session whose mode is unknown (`known_input_modes` filters it; a session that never reported a mode causes no message). The browser node applies every admitted message through `apply_mode_message` (one write of the cell, idempotent), so a repeat is harmless. | `a_lost_mode_message_is_repaired_by_the_periodic_republish` (the first message is lost by a consumer that skips it; the ticker's repeats repair it), `the_republish_carries_the_current_mode_not_the_one_that_was_published_first`, `nothing_is_republished_while_the_mode_is_unknown`, `the_republish_is_for_the_sessions_of_the_agent_whose_listener_runs_it`, `a_stream_that_does_not_own_the_session_cannot_make_the_ingress_repeat_a_mode`, `the_browser_node_tolerates_duplicates_and_keeps_the_latest_value`, `the_interval_is_five_seconds_and_the_listener_of_an_agent_runs_the_ticker`, DB `qa_the_browser_node_takes_repeats_of_the_mode_and_a_lost_first_message_is_repaired` (real route, WebSocket, in-process NATS, real rows) |
+| F6 (low): the unknown-mode counter is not exposed | DONE: counter family `vezha_terminal_audit_unknown_mode_rows_total{policy="echo-aware"}` (`metrics::UnknownModeRows`, one handle per `VezhaMetrics`, bound to the session's `InputAudit`; one registration, one increment). Per state, not process-wide, so a test's state counts alone. | `unknown_mode_rows_are_exposed_as_the_counter_family_of_the_scrape` |
+| F5 (slice 2 requirement): an UNSPECIFIED frame resets the mode | DONE in the agent: EVERY frame of a session goes through `ModeGate` and carries the mode sampled when it is sent: output, heartbeat (keepalive thread), `Started`, mode-change. Only the frame that ENDS a session carries none (the backend ignores the mode of that frame). | `every_kind_of_frame_carries_the_current_mode_and_never_an_earlier_one`, `stty_echo_off_in_a_shell_is_no_echo_and_stty_echo_brings_echo_back` (heartbeats in both modes), `a_session_with_no_mode_source_reports_nothing_whatever_the_terminal_does` |
+| F3 (design): the audited user can blind the audit with `stty -echo` | NO CODE, documented below. | |
+
+The flaky `vezha82::the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment` asserted `metadata::text NOT LIKE '%2020%'` over the random UUIDs of the row (a UUID can contain "2020"); it now asserts the structure: the exact key set of the metadata (`assignment_id,level,license_id`).
+
+**Snapshot note (merge).** The family is registered in the scrape registry, so the two `/metrics` snapshots of the health_auth suite (`metrics_with_admin_token.snap`, `db_metrics_counts_the_seeded_rows.snap`) gain two lines each (HELP and TYPE of `vezha_terminal_audit_unknown_mode_rows`; no series until a row is counted). They were edited by hand here and the DB case `database_cases_match_their_snapshots` is green with them. Another branch (run8-v2fix) also adds metric families: on the MERGED tree re-record both with `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vezha-backend http_characterization` (and `-- --ignored` for the database case) and review the diff: it must be exactly the union of the families.
+
+### Slice 2: what the agent does (`agent/src/terminal/echo_mode.rs`, `pty_session.rs`)
+
+* `classify(Option<LocalFlags>)`: `NO_ECHO` iff ECHO off AND ICANON on (`sudo`, `ssh`, `su`, `passwd`, `read -s`); ECHO off AND ICANON off (bash/readline, zsh: the shell echoes itself) is `ECHO`; `None` (ConPTY has no termios, a failed `tcgetattr`, a descriptor that is not a terminal) is `UNSPECIFIED`, never a guess. The flags are read with `tcgetattr` on the master (Unix only; on Windows `sample_master` is `UNSPECIFIED` and no sampler thread runs).
+* `ModeGate`: the ONE place that builds the frames of a session. Sampling and sending happen under one lock, so the frames reach the channel in the order of the samples (a frame is never followed by an older mode); a randomised interleaving test and a three-thread test pin it. `Started` is now sent from `PtySession::spawn` before any thread of the session runs (it is the first frame; it used to race the first output); a full channel falls back to an async send of the same frame and the sampler repeats the mode on its first tick.
+* Sampler thread: 50 ms (`SAMPLE_INTERVAL`), on the same cancellable condvar wait as the keepalive (a dropped session wakes it at once), sends an empty-data DATA frame carrying the new mode only on a change. The data path (the bytes the shell wrote) is untouched.
+* `write_input` (`PtySession::write`) samples BEFORE it takes the PTY writer and writes (`ModeGate::before_write`: `try_lock` and `try_send`, it never blocks the runtime; a busy gate or a full channel is left to the sampler).
+* `docker exec` sessions report `UNSPECIFIED` on every frame and run no sampler: the host side of that PTY is the `docker` client's, kept raw (ECHO off, ICANON off) by the client, so it would say `ECHO` whatever the terminal in the container does.
+* Cross-crate contract pinned by bytes on both sides: `the_agents_frames_are_the_bytes_the_backend_pins` (agent) and `the_frames_the_agent_encodes_decode_to_the_mode_it_reported` (backend, `mod wire`) use the same literals (`0a 04 sess 12 01 p 18 01 20 02`; field 4 is tag `0x20`); an unspecified mode is not on the wire (`a_session_whose_mode_is_unspecified_sends_the_field_nowhere...`).
+
+**Agent PTY test evidence** (real PTYs, real programs; the children wait in `read` for a line the test writes after it has SEEN the mode it expects, so load changes the duration of a test, never its outcome; canaries are obviously fake):
+
+* `stty -echo` in a shell: the modes of the frames in order are `[ECHO, NO_ECHO, ECHO]`; the output frame of `A` (printed after `stty -echo`) says NO_ECHO, of `B` and `done` (after `stty echo`) ECHO; heartbeats every 100 ms during each phase carry the phase's mode; the canary typed at the NO_ECHO prompt is not in the output (the PTY did not echo it).
+* bash `read -s -p`: NO_ECHO with the flags read straight from the PTY (ECHO off, ICANON on), `[ECHO, NO_ECHO, ECHO]`, the frame with the output after the read says ECHO.
+* bash with readline (`--norc -i`): the PTY is ECHO off AND ICANON off (asserted), every frame is ECHO, none is NO_ECHO (a readline shell is never redacted).
+* the sampler alone (nothing printed) announces the flip with an empty DATA frame; with NO sampler thread, `write()` announces it (`write_input_samples_before_it_writes_with_no_sampler_thread_at_all`), and `write_input_has_sampled_before_it_gets_the_writer` shows the ORDER by observation (the mode leaves while the writer is locked by another thread); a resize changes nothing (`40 100` read back from the PTY, modes `[ECHO, NO_ECHO]`).
+* performance: the sampler thread over 2 s of idle used under 100 ms of thread CPU time (the bound asserted, measured with `CLOCK_THREAD_CPUTIME_ID`) and ran between 10 and 41 ticks (a timer, not a spin); 2000 real `tcgetattr` calls take well under a second; the sampler ends within seconds of the session being dropped (condvar notify) and when the stream is gone.
+
+### Residual risks (what this does NOT fix; read before relying on the audit)
+
+1. **Bytes whose Enter reached the backend before the mode did are recorded as typed.** The mode reaches the backend after: the prompt turning the echo off, plus up to one sampler tick (50 ms; the frame of the prompt's own output samples at once), plus agent to ingress (gRPC), plus NATS to the browser node when they differ. A password typed AHEAD of its prompt and terminated by an Enter inside that window is a plain row (the F1 residual; the line that is not yet terminated is covered). Browser input reaches the audit parser BEFORE it reaches the agent, so `write_input` sampling covers the NEXT bytes, not the ones of the same write.
+2. **A nested terminal is not seen.** The local PTY of an `ssh` client (or `docker exec`, `kubectl exec`, `screen`, `tmux`) is raw (ECHO off, ICANON off) while the remote shell runs: a password typed at a prompt of the REMOTE host (`sudo` after `ssh`) is reported as `ECHO` and recorded. Only prompts of programs that run on the audited PTY itself are covered. `docker exec` sessions are `UNSPECIFIED` for the same reason.
+3. **A stale repeat.** The 5 s re-publish reads the last reported mode; a repeat that is read just before a change and published just after it can put the previous mode on the subject for up to 5 s (the next repeat repairs it). `NO_ECHO` is the safe direction; a stale `ECHO` can record one line typed at a prompt in that window.
+4. **F3: the audited user can blind the audit.** `stty -echo` in a shell with no line editor (`sh`, `bash --noediting`) leaves ECHO off and ICANON on: the session reads as `NO_ECHO` and every later line is a marker row. This is by design (it fails closed: the user hides their own commands, not a secret from the log) and leaves evidence: a marker row has `redacted`, `input_mode` and the coarse `len_class`. **Alerting recommendation** (no code): alert on a run of redacted rows that is not followed by an ordinary row, for example more than 5 `TerminalCommand` rows with `metadata->>'redacted' = 'echo_off'` in a session within 10 minutes, or a redacted row whose `len_class` is `33+` more than twice in a row (a password is rarely that long and is typed once per prompt); and watch `vezha_terminal_audit_unknown_mode_rows_total` after the fleet is upgraded (a rising value is a session whose agent does not report the mode, i.e. rows that are NOT being redacted).
+5. Old agents and Windows agents report nothing: `echo-aware` records them as typed (visible in the counter and the one WARN per session); `AUDIT_TERMINAL_INPUT=echo-strict` is the owner's switch once the fleet reports.
+6. `pty_session.rs` is rewritten in its head (the two constructors share `PtySession::spawn`, which is also where the tests start programs). The `docker exec` path lost its own copy of the reader loop (same frames, same order; the debug line "Docker exec PTY read error" is now "PTY read error").
+
+### Gates (committed tree, container `vezha165-live:1`, targets under `/target/r8i205b`, `PROTOC_INCLUDE` = the vendored protobuf include, `CARGO_NET_OFFLINE=true`)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | OK: **147 in 23** groups (does not grow; the committed baseline file of this branch is older, 171 in 26: not refreshed here, main's refresh is the one to keep) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **2092 passed**, 0 failed, 1423 ignored, floor 2092 EXACT (101 s). MEASURED, not derived: 2079 (QA floor) + 13 = 7 new tests in `grpc_modes/input_mode_tests.rs` (F4), 5 in `terminal_audit_mode_tests.rs` (three whole-line redaction tests, the scrape family, the wire fixture), 1 in `terminal_audit_mode_qa_tests.rs` (the open-line pin); the three flipped or renamed tests stay one test each (a first run before the wire fixture test counted 2091). |
+| `backend-tests.sh db` (`FLOOR_SLACK=0`, 8 threads, 1115 s) | **1423 passed, 0 failed**, floor 1423 EXACT (1421 + the two new DB tests `tunnel_terminal_audit_the_head_of_a_password_typed_before_the_prompt_is_redacted_with_it`, `qa_the_browser_node_takes_repeats_of_the_mode_and_a_lost_first_message_is_repaired`). One clean run, no test needed a re-run; `the_issue_leaves_one_row_...` (vezha82) is green, and `database_cases_match_their_snapshots` is green with the hand-edited `/metrics` snapshots. Before it, the audit/terminal DB subset (`tunnel_terminal_audit`, `terminal_audit`, `audit_command`, `audit_integration`, `qa_the_browser_node`, `health_auth`, `metrics`, `vezha82`): 55 passed, 0 failed. |
+| `agent-tests.sh` | **437 passed**, 0 failed, floor 437 (405 on main + 32 new tests: 22 in `echo_mode_tests.rs` (classifier, gate, wire, sampler thread), 10 in `pty_echo_tests.rs` (real PTYs and the source-order check); MEASURED 437 by `agent-tests.sh`) |
+| `fmt-gate.sh agent` | OK: 1635 in 28 groups now against this branch's older committed baseline (2017 in 30; on main it is 1699 in 28, so no growth against either); `pty_session.rs` 87 to 40 diff lines against that baseline, the new files are rustfmt-clean and absent from the baseline |
+| `clippy-gate.sh agent` | OK: 26 in 20 groups (a first run had `result_large_err` in `echo_mode.rs` and `await_holding_lock` in a test: both fixed, not baselined) |
+
+In-container, the snapshot-drift step after the counts fails exactly as in the sections above (`git` cannot resolve the worktree pointer inside the container); on the host no `.snap` file differs from the commit. Floors are MEASURED counts (plain 2092, db 1423, agent 437), not derived. A first agent run (435) preceded the last two tests added (the writer-order test and the byte-fixture test).
+
+### Planted failures
+
+Eight plants, ONE PER RUN SUBSET, on the committed tree in a container copy (`/mw`; the worktree has none of them), the plant selected by an environment variable (`R8_MUT=<n>`) in ONE planted build per crate (backend `-p vezha-backend`, agent `cargo test`), each run against its plain subset: backend `terminal_audit_mode` + `input_mode_tests` (91 tests), agent `terminal::` (62 tests). The unplanted run of each build (`R8_MUT=0`) is green (91 and 62 passed), and a run counts only after `MUTANT BUILD FAILED` is absent (the scripts check it).
+
+| # | plant | subset | red |
+|---|---|---|---|
+| 1 | whole-line redaction removed (the type-ahead stays in the row: the behaviour of slice 1) | backend plain | 10: `qa_a_password_started_before_the_mode_flip_is_redacted_whole`, `qa_input_sent_before_the_flip_without_its_enter_is_redacted_at_the_enter`, `qa_fuzz_the_echo_aware_parser_matches_the_reference_model_row_for_row`, `the_type_ahead_of_a_line_that_ends_in_a_secret_is_redacted_with_it`, `an_enter_that_arrives_in_no_echo_redacts_a_line_typed_before_the_flip`, `echo_strict_and_off_redact_...`, `backspace_with_no_secret_edits_the_type_ahead_as_before` and the three cap and budget tests |
+| 2 | the re-publish interval is ignored (the ticker waits an hour) | backend plain | 1: `a_lost_mode_message_is_repaired_by_the_periodic_republish` (the other F4 tests call one round directly; this one runs the ticker) |
+| 3 | the re-publish includes a session whose mode is unknown | backend plain | 2: `nothing_is_republished_while_the_mode_is_unknown`, `a_stream_that_does_not_own_the_session_cannot_make_the_ingress_repeat_a_mode` |
+| 4 | a heartbeat (empty data frame) without the mode | agent | 5: `every_kind_of_frame_carries_the_current_mode_and_never_an_earlier_one`, `concurrent_senders_keep_the_order_of_their_samples`, `a_randomised_interleaving_...`, `stty_echo_off_in_a_shell_is_no_echo_and_stty_echo_brings_echo_back` (real PTY, heartbeats), `a_resize_does_not_change_the_reported_mode` |
+| 5 | the classifier is inverted (ECHO and ICANON swapped) | agent | 7: `no_echo_is_echo_off_and_canonical_mode_on_and_nothing_else`, and six real-PTY tests (`stty`, `read -s`, the sampler alone, write without a sampler, resize, the writer-order test) |
+| 6 | the sampler thread is not started | agent | 1: `the_sampler_announces_a_flip_with_an_empty_frame_when_the_program_prints_nothing` (it waits its 20 s bound) |
+| 7 | the mode is stale after a change (a data frame carries the mode the server was last told) | agent | 4: `every_kind_of_frame_carries_...`, `a_randomised_interleaving_...`, `stty_echo_off_in_a_shell_...` (the output frame of `A`), `a_read_s_prompt_is_no_echo_...` |
+| 8 | the mode is sampled AFTER the write instead of before | agent | 1: `write_input_has_sampled_before_it_gets_the_writer` (the mode must leave while another thread holds the writer; the source-order test `write_input_samples_before_the_write_in_the_source` alone does NOT kill this plant, which switches the order at run time) |
+
+Not planted (not claimed): `Started` without the mode; `the_started_frame_is_the_first_frame_and_carries_the_mode` and the real-PTY `the_started_frame_is_first_and_carries_the_mode_of_the_fresh_pty` assert it.
+
+### Leftovers
+
+LEFTOVERS_PLACEHOLDER
+
+
+## VEZHA-33 S1
+
+The database pool and the transaction API (`rust-backend/crates/vezha-backend/src/pg_pool.rs`). This
+section is the pool part of the VEZHA-33 architecture (comment 180b74d4 on the ticket); the many
+"one connection" sentences in the sections above describe the sequential case, which is unchanged
+(see "Connection budget" below), and are not rewritten here.
+
+### What the pool is
+
+`PgPool` / `PgConn` / `PoolHealth` / `CallerClass` / `TICK_CONNECTION` keep their names and methods
+(`get`, `get_as`, `usable_connection`, `cooling_down`, `mark_stalled`, `generation`,
+`force_reconnect(_as)`, `with_reconnect_settings/limits`). Inside, the pool is a bounded, lazily
+grown set of `tokio_postgres::Client`s with **exclusive checkout**, built on tokio's semaphore (no new
+dependency):
+
+| Property | Value |
+|---|---|
+| Size | `DB_POOL_MAX_SIZE` (environment, at least 1); default per mode: business-api 10, ingress 6, enrollment 4, notifications 3, alert-evaluator 2, live-view 2, audit-export 2 (the metrics pool of a mode: the smaller of that and 4). `PgPool::new` in a test process: 4 (`TEST_POOL_MAX_SIZE`; the shell's `DB_POOL_MAX_SIZE` is ignored there). `PgPool::with_config(url, label, PoolConfig::new(n))` for a size of its own |
+| Idle list | last-in-first-out; the pool opens a connection only when a caller finds none free and a place is left. A sequential caller therefore uses ONE connection |
+| Wait | `DB_POOL_ACQUIRE_TIMEOUT` 5 s (60 s in a test process): the wait for a free place AND the connect that may follow share this one deadline; an unauthenticated caller keeps its own 2 s. Out of time: the pool's 503 `[0x00090001]`, one log line per window (`database pool exhausted`) |
+| Lifetime | `DB_POOL_MAX_LIFETIME` 30 min: an older connection is closed when it is released, never in the middle of use |
+| Closed, not recycled | a connection the driver reports closed; one reported stalled while a caller held it (its place is freed AT ONCE, the holder closes it when it lets go: a statement on a silent socket may never end); one whose transaction was left open; one dropped at or after the deadline of an enclosing bound (`TickScope`, VEZHA-218: the session tick and `within_db_bound_on`, which drop the step future first and report second); one older than a forced reconnect |
+| Reconnect | unchanged contract: one connect at a time, a caller that waited shares the failure of the attempt it waited for, the hold-off window after a failed connect (3 s; none in a test process), one `ERROR` line per window |
+
+Deployment rule (for DEPLOY.md): the sum of `max_size` over all replicas of all modes stays at 70 or
+below under Postgres's default `max_connections` of 100; the audit retention and the metrics vacuum
+keep private connections of their own, operators need some too.
+
+### Transactions
+
+```rust
+let mut conn = pool.get().await?;       // exclusive
+let tx = conn.begin().await?;           // BEGIN + SET LOCAL lock_timeout 5 s, statement_timeout 15 s,
+                                        // idle_in_transaction_session_timeout 30 s (the SERVER enforces them)
+tx.execute(..).await?;                  // Tx derefs to tokio_postgres::Transaction; &*tx is a GenericClient
+tx.best_effort(sql, params).await.ok(); // runs in a SAVEPOINT: its failure does not abort the transaction
+tx.commit().await?;                     // a Tx dropped without commit is rolled back AND its connection closed
+```
+
+Rules for the slices that convert multi-step writes: no nested `pool.get()` while a transaction (or any
+`PgConn`) is held (a pool of one place deadlocks on itself until the acquire bound answers 503; the
+test `a_pool_of_one_place_runs_a_transaction_but_refuses_a_nested_get_with_the_503` shows it); no
+non-database I/O (Keycloak, NATS, mail, JWKS) while a connection is held; read-backs of a write stay on
+the same `PgConn`; READ COMMITTED everywhere, serialisation with `pg_advisory_xact_lock`, not session locks.
+
+### Tests of this section
+
+| Tier | File | Tests |
+|---|---|---|
+| plain (fake server, no Postgres) | `pg_pool_tests.rs` | acquire and release, LIFO reuse, size respected, acquire timeout (standard and unauthenticated), `usable_connection` never waits, a connection dropped after the deadline of a bound is closed (and one dropped inside it is recycled), a stalled connection held by a caller frees its place and is closed on release, a report about an idle connection and a stale report, a database-closed connection is not handed out, a forced reconnect, reconnect single-flight, health (hold-off), 500-acquisition leak test, many callers never exceed the size, default sizes per mode, `DB_POOL_MAX_SIZE` parsing, production constants (source pin) |
+| db | `pg_tx_tests.rs` | commit, rollback on drop, explicit rollback, error inside a transaction, savepoint (best effort), default timeouts, statement timeout, lock timeout, idle-in-transaction timeout, planted failure on the second statement (pattern and negative control), a connection cut in the middle of a transaction, five callers on a pool of two, acquire timeout on a real pool, nested get on a pool of one, 500-acquisition leak test, concurrent transactions on one row |
+
+Reusable by the later slices: `tx_fault_harness.rs` (`plant_failure`, `assert_atomic_under_planted_failure`,
+`cuttable_pool`). To prove a converted write atomic: `assert_atomic_under_planted_failure(admin, "<table of
+the second statement>", "INSERT" | "UPDATE" | "DELETE", what, probe, action)`; for a connection that dies
+between two statements use `cuttable_pool(db.url(), n)` and `proxy.cut()` / `proxy.restore()`.
+
+Connection budget: the db tier's peak is unchanged (a sequential test uses one pooled connection); the
+new db tests open at most 4 pooled connections each, the concurrency tests 4.
+
+### Existing tests adapted to the pool (VEZHA-33 S1)
+
+The sequential contract is unchanged; what changed is that callers that OVERLAP no longer share one
+socket. Tests that pinned "N callers, one connection" now pin the exclusive-checkout form of the same
+property, and none was relaxed beyond that:
+
+| Test | Was | Now |
+|---|---|---|
+| `ws_session_recheck_tests::many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round` | 24 ticks on one connection: 1 accepted, 1 warning, then 1 reconnect | 24 ticks, a pool with room for 24: 24 connections, one warning per stalled connection (24), the next round opens 24 new ones (48 accepted, 48 warnings): a stalled connection is closed, never handed out again |
+| `ws_session_recheck_tests::callers_that_find_the_connection_lost_share_one_reconnect` | the 32 callers get the same `Arc` | the 32 callers get the same connection id (one reconnect for all; the connection goes back before the next caller asks) |
+| `ws_session_recheck_tests::a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers` | `fresh` held while another `get()` reuses the shared connection | `fresh` is given back before the next `get()` |
+| `grpc_modes::pool_cooldown_tests::enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_replace_the_connection` | 3 calls on one connection, 0 new connections, then 1 new | each call has a connection of its own (at most 2 new), every one is closed at the bound (`idle == 0`), then 1 new |
+| `grpc_modes::pool_cooldown_tests::callers_whose_connection_closed_under_them_share_one_hung_reconnect` | five statements in flight on one connection | a pool with room for five (`with_max_size(5)`); still ONE forced reconnect for the five |
+| `grpc_modes::agent_frames_tests::qa::many_streams_on_one_pool_never_have_more_refreshes_in_flight_than_the_process_allows` | 8 refreshes pipelined on the pool's one connection | the pool holds 8 idle connections (a refresh never opens one); still never more than 8 in flight |
+| `http_characterization_admin_tests::*_parked_in_keycloak_holds_no_connection_*` | `Weak` count of the replaced `Arc<Client>` reaches 0 | `pool.stats().in_use == 0` while the handler is parked, and after the pool replaced its connection |
+| 13 sites reading `pool.client.read().await.is_closed()` | the one connection | `PgPool::all_connections_closed()` (and `take_idle_unchecked()` for the driver's own `Closed` error) |
+| 4 source pins reading `main.rs` | the pool constants and the connection-task log site | the same text, in `pg_pool.rs` |
+
+## VEZHA-33 S1 completion
+
+Branch `run8-s1f`, cut from `run8-s1` a1286fda. Docker `vezha165-live:1` (Rust 1.100.0), target `/target/r8s1f`, Postgres `pg.lite`
+`max_connections=100` (`r8s1f-pg`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `PROTOC_INCLUDE` = the vendored protobuf include of the cargo
+registry. This section is step (f) of the architecture handoff (comment 180b74d4 on VEZHA-33) and the gates S1 could not finish. The test tiers
+were run on the compiled test binaries directly (`cargo test --no-run`, then the binary with the arguments `backend-tests.sh` gives it, without
+`cargo`'s stop at the first failing binary), so that a failure does not hide the count.
+
+### Step (f): no pooled connection across external I/O (the audit)
+
+Every function of `main.rs`, `grpc_modes.rs`, `alert_eval.rs`, `notify.rs`, `telemetry_ingest` and the other production modules that takes a
+pooled connection (`get`, `get_as`, `usable_connection`, `begin`) and, in the same function, calls the identity provider (JWKS, userinfo,
+Keycloak admin), a NATS publish or subscribe, the mail relay or the Telegram API was listed by a script and read by hand. The handoff said
+`send_channel_otp` takes no connection: in this tree it does (`_pool_guard`), and it held it across the SMTP relay.
+
+| site | external call | decision |
+|---|---|---|
+| `ensure_oidc_user_db` (every authenticated request; `verify_admin_role`: JWKS fetch up to `OIDC_HTTP_TIMEOUT`) | JWKS / userinfo | RELEASE-AND-REACQUIRE: the lookups of the user (by e-mail, then the legacy table) run on one connection that is given back BEFORE the verdict is asked for; the admin-flag write, the provisioning insert and the invitation acceptance each take one again, as late as possible. It takes the pool, not a connection (`accept_pending_invitations` too). Answers unchanged: a write whose connection cannot be taken after the verdict answers the 500 of the failed statement (`write_without_connection`), the first lookup keeps the pool's 503, the invitation acceptance still never fails a sign-in |
+| `sync_keycloak_users_once` (5-minute sweep) | one Keycloak admin call per user | REORDER: the rows are read in a scope, the connection is given back before the first Keycloak call (it was held for the whole sweep) |
+| `send_channel_otp` | SMTP relay (`send_verification_email`) | RELEASE-AND-REACQUIRE: the connection used for the guards and the caps is given back before the mail, the store of the code takes one again |
+| `delete_cluster`, `create_alert_rule`, `delete_alert_rule` | NATS publish (`announce_rules_changed`, 2 s bound) | REORDER: `drop(_pool_guard)` before the announcement (nothing is read after it) |
+| `update_alert_rule`, `create_alert_rule_group`, `update_alert_rule_group`, `delete_alert_rule_group` | the same publish | DOCUMENTED AS BOUNDED: the publish is a core-NATS enqueue with a hard 2 s cap, and the handler reads the row back on the SAME connection afterwards (the rule of the pool section: read-backs stay on the connection of the write). Revisit with D1 (alerts), which converts these writes to transactions and announces after the commit |
+| `change_user_role`, `customer_action` | Keycloak | already correct (VEZHA-97): the connection is given back before Keycloak |
+| `upgrade_agent`, `ws_terminal` (e-mail lookup), the Telegram poller, `record_dead_letter` | NATS / Telegram in the same function | the connection is scoped to the statement or the block, none is held across the call |
+| `alert_eval::run` / `evaluate` | core-NATS publishes of the incident events | LEFT FOR T-ALERT (the slice that owns `alert_eval.rs`): the evaluator holds one connection of each of its two private pools per message, for the statements and the publishes of that message; nothing else uses those pools |
+| `grpc_modes.rs`, `grpc_modes/*`, `telemetry_ingest*` | | none found |
+
+### The 7 tests that failed on a1286fda
+
+All seven pass (the final run of the 7 was on the binary of commit 4c1b99e4). Five were the held connection of `ensure_oidc_user_db` (the
+test's JWKS hook cuts the database and waits for `all_connections_closed()`, which a connection held by the request in the middle of the JWKS
+call never allowed). Two needed more than the reorder:
+
+| test | what else it showed | change |
+|---|---|---|
+| `db_a_first_login_during_an_outage_is_refused_and_works_after_it` | the provisioning insert now takes its connection AFTER the JWKS call, where the database is already gone: the pool's 503 instead of the 500 of the failed insert | `write_without_connection`: the write answers the 500 it always did (this test is NOT changed) |
+| `db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_first_tick_that_can_ask` | (1) three session ticks queued behind the connect an unbounded caller (the dashboard loop) made into the hole; that connect failed when the test's clock jumped past its bound and the ticks ADOPTED its failure, so the first tick after the heal was unanswered. (2) The request that met the hole is no longer "stuck on the shared connection for good" | (1) `TickScope::session_tick`: a session tick that waited for another caller's connect and saw it fail makes an attempt of its own (the hold-off window still refuses it right after a failed attempt in production; there is none in a test process). Not a test change. (2) FLIPPED, with a comment citing handoff step (f) and 2.1: when the request found no idle connection it waits for a connection to be made, and the pool ends that wait at its acquire bound with its own 503; the assertion is now "if it ended, with 503, never with a 200 the replacement answered" (it was "is not finished") |
+
+### Further findings of the whole db tier (not among the 7)
+
+The whole db tier ran for the first time on this tree (the binary of commit 4c1b99e4, `--ignored --test-threads 8`, 2022 s): **1419 passed,
+15 failed**. The 7 tests above were not among them. Classification of the 15:
+
+| test(s) | cause | status |
+|---|---|---|
+| `agent_frames_tests::many_frames_make_few_statements`, `agent_frames_tests::qa::several_streams_make_one_statement_each_per_window` | the best-effort `last_seen_at` refresh asks `usable_connection()`, which never waits and never opens: with exclusive checkout the one idle connection is often in use for a few milliseconds (the 30 s policy-refresh tick lands on the same window boundary the test creates with its clock jump), so the refresh of a window was skipped | `PgPool::usable_connection_within(250 ms)`: waits briefly for a connection another task is using, answers at once when no connection is in use (a cold pool, a database that is down), still never opens one. Re-run results in the gates section |
+| `four_concurrent_issues_leave_one_active_assignment_and_consistent_rows`, `http_characterization_clusters_tests::parallel_assignments_to_one_server_leave_one_active_assignment` | NOT a pool defect: a limit of the one-statement issue / attach (VEZHA-85 QA: the tests' own docs say a second backend's statement does not see the first one's rows) that the one shared connection hid inside one process: the statement's snapshot is taken before it waits for the server row, so two on two connections leave two active assignments | OPEN, for D3 (licences, "Tx item 3"). The fix is `pg_advisory_xact_lock` of the server inside a transaction, then the statement (tried: both tests went green), but it breaks three source pins that say "one statement, no transaction" (`the_issue_is_one_statement_and_the_handler_refuses_before_running_it`, `vezha82::each_server_write_is_one_statement_with_its_audit_row_in_it`, `the_assignment_is_one_statement_and_the_handler_has_no_second_write`), which the handoff says the OWNING slice updates and nobody relaxes: the change was reverted. The two db tests stay red until D3 |
+| `db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_second_tick_and_is_not_cancelled` | the premise was the pipelined shared connection (tick 1 queued behind the blocked statement, gave up at its bound, tick 2 ended the session). In the pool the blocked request holds a connection of its own and tick 1 asks on another | FLIPPED on purpose (the comment in the test cites handoff 2.1 and 2.5): the revoked session ends at the FIRST tick while the lock is still held; the request in flight is still not cancelled and completes after the release |
+| ten tests of `http_characterization_admin_tests` (`database_cases_match_their_snapshots`, `every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500`, `qa_vezha1::*` x4, `qa_vezha146::*` x3, `qa_vezha193::qa193_...`) | not reproduced: every one passed when re-run (alone, and as a group of 17 with `--test-threads 4`) on the same binary. They failed together in the full run, while the host was at a load of 30 to 50 and a second process of mine was also using the same Postgres. Classified as contention, not proven | none |
+
+### Gates
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK (`cargo fmt --all --check`), run on the tip |
+| `clippy-gate.sh backend` | OK: **144 warnings in 23 (lint, file) groups** (baseline file 171 / 26; a1286fda 147 / 23), nothing new, 8 groups improved (the baseline was NOT refreshed: the owner's call). Run on a snapshot of the tree that still had the licence transaction (later taken out again) and a `usable_connection_within` without the poll loop; the tip only differs by those two edits and test comments, and was not linted again |
+| plain tier (`cargo test --workspace --no-run` binaries run directly, 16 threads) on the binary of 4c1b99e4 | **2020 passed, 0 failed**, 1434 ignored, 96.7 s (the mock-agent and canary binaries run 0 tests): the floor `plain 2020` is the measured count and stays. `ws_session_recheck_tests::sessions_that_stall_on_connections_of_their_own_log_one_warning_each` ran and passed (it had never run) |
+| db tier on the same binary | 1419 passed, 15 failed (table above); the ignored count, 1434, is the tier's size, so `db 1434` stays the floor to reach. After the fixes the tier was NOT run again as a whole (a run is 34 minutes of a loaded host): the re-runs were targeted, see below. The tip's db count is therefore NOT measured |
+| re-run of the 15 on later binaries | the 7 target tests: 7 of 7 pass; `agent_frames_tests::` + `agent_hub_tests` on the tip (10 tests, 3 runs, 8 threads): 3 x 10 pass; the 10 admin tests: pass; the flipped in-flight test: passed on the intermediate binary; the two licence tests: red on the tip by decision (D3) |
+| plain tests of the pool and the agent frames on the tip (`pg_pool_tests`, `grpc_modes::agent_frames_tests`) | 28 pass. The whole plain tier was NOT re-run on the tip binary (it ran on 4c1b99e4, see above; the later edits are `usable_connection_within` and the db-tier test) |
+| floors (`ci/baselines/test-floor.txt`) | unchanged: `plain 2020`, `db 1434` (this slice adds and removes no test) |
+
+Flake classification of the two timing tests the dev saw fail (neither touches the pool):
+
+| test | dev | here (host load 30 to 55) | main 7eb455dc under the same load | verdict |
+|---|---|---|---|---|
+| `nonce_cache_tests::one_server_at_its_cap_pays_a_bounded_scan_per_insert` | 21 s against its 20 s bound | passed in 3 runs; the test's own `MEASURED` line: 5.8 s and 5.0 s for 50 000 inserts | passed (run together with the next one, 37 s for the pair) | a wall-clock bound that load-spikes can exceed (pure CPU, no pool, no database); it is NOT weakened. Needs a `nice`d or less loaded host, or a relative bound, in its own ticket |
+| `role_refusal_qa_tests::a_hundred_thousand_distinct_keys_never_grow_the_table_and_never_lose_a_line` | 187 s | passed (alone with the first: 27 to 33 s for the pair) | passed | same class |
+
+### Planted failures against the new pool and transaction code
+
+**Only 3 of the 10 planned mutants were run (M4, the fourth, was cut off)**: every build of the crate after a one-line change is 4 to 10 minutes on this host
+(a `-p` build after a `--workspace` one rebuilds the dependencies too, and two builds ran out of memory and had to be repeated), and the 150 minutes ended
+first. Each mutant is one exact-text replacement in `pg_pool.rs` (a script outside the repository, the file restored from a backup after the run), one build,
+the named tests only. KILLED = at least one of them went red.
+
+| # | planted failure | tier | result |
+|---|---|---|---|
+| M1 | a connection dropped at or after the deadline of an enclosing bound is recycled (`&& !out_of_time` removed in `PgConn::drop`) | plain | KILLED: `pg_pool_tests::a_connection_dropped_after_the_deadline_of_a_bound_is_closed_not_recycled` |
+| M2 | semaphore permit leak (the permit of a connection that goes back to the idle list is forgotten) | plain | KILLED: `pg_pool_tests::five_hundred_acquisitions_leave_the_pool_where_it_was`, `pg_pool_tests::a_caller_waits_for_a_free_place_when_the_pool_is_at_its_size` |
+| M3 | idle list FIFO instead of LIFO (`idle.remove(0)` for `idle.pop()`) | plain | KILLED: `pg_pool_tests::callers_that_overlap_get_connections_of_their_own_and_the_last_returned_is_reused_first` |
+| M4 to M10 | acquire timeout ignored (+5 s), a connection the database closed is handed out, a stalled connection's place not freed, a forced reconnect keeping the old connections, a transaction dropped without commit recycled (`Tx::drop` without `dirty`), the `SET LOCAL statement_timeout` removed (set to 0), `Tx::best_effort` committing the failed savepoint instead of rolling it back | plain (4 to 7), db (the last three) | NOT RUN (M4 was building when the time ended). The script `muts.py` (scratchpad folder `r8s1f`, with `mut.py` and `runmut.sh`) holds the exact replacements and the test filters (`pg_pool_tests::...`, `pg_tx_tests::...`); a db mutant needs the disposable Postgres. M1 ran on the tree before `usable_connection_within`, M2 and M3 on the tip |
+
+### Leftovers
+
+* container `r8s1f` (and `r8s1f-pg`, already stopped and removed), `cargo clean` of `/target/r8s1f` (its `clippy` and `main` subdirectories included),
+  the log files `/target/r8s1f-*.log` of the shared volume (deleted by name);
+* host temp files of this run: the scratchpad folder `r8s1f` (scripts and logs) and `audit_s1f.py` in the Git Bash `/tmp`; the
+  worktree `main7eb` of the first attempt was never created (the archive of 7eb455dc went into the container).
+
+## VEZHA-33 S1 completion round 2
+
+Branch `run8-s1g`, cut from `run8-s1f` 4e9d4a62. Docker `vezha165-live:1` (Rust 1.100.0), source copied into the container (`git archive HEAD`), target
+`/target/r8s1g` (seeded from a copy of another run's target directory), Postgres `pg.lite` `max_connections=100` (`r8s1g-pg`; a second one, `r8s1g-pg2`,
+for the mutants and the re-runs, so that nothing but the gate run used the first during the gate), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`,
+host load 20 to 55. This round closes the four open items of "VEZHA-33 S1 completion" (D3 to D6); the decisions D3 to D6 were taken by the orchestrator under the
+owner's delegation and are not re-opened here.
+
+### D3: licence issue and attach are atomic across connections
+
+The one-statement issue (`ISSUE_LICENSE_SQL`) and attach (`ASSIGN_LICENSE_SQL`) leave two active assignments when two of them run on two pooled connections
+(the statement takes its snapshot when it starts and only then waits for the server row; the old shared connection serialised them by accident). Approved fix,
+in `main.rs`: both handlers run the statement inside `PgConn::begin()` (the `Tx`, READ COMMITTED, the server-side `SET LOCAL` timeouts) after a
+transaction-scoped advisory lock, `lock_server_licenses(&tx, server_id, licence)`:
+
+| lock | key (the database hashes the name with `hashtextextended(name, 0)`, as `alert_eval::lock_cooldown` names its keys) | taken by |
+|---|---|---|
+| server | `'vezha:license-server:' \|\| <server uuid>` | issue and attach |
+| licence | `'vezha:license:' \|\| <licence uuid>` | attach only, always AFTER the server's (no cycle): a trial is bound to one server and two attaches of one licence to two servers must not both pass its "held elsewhere" check |
+
+Both are `pg_advisory_xact_lock` (released by the commit or the rollback, never by a connection that goes back to the pool; no session lock). The prefixes
+keep them apart from the cooldown names of the alert evaluator and from the test harness key. The pre-checks (cluster, ownership, validation, the refusals)
+still run on the pooled connection BEFORE `begin()`, so every refusal is the same answer as before; the HTTP behaviour is identical (same statuses, bodies and
+codes; a database failure of the new steps answers the 500 `db_error` of the step it belongs to). The statement text itself is unchanged and is still ONE
+statement with its audit row in it.
+
+Flipped pins (the three source pins that said "one statement, no transaction"; each now asserts the new shape, with a comment citing VEZHA-33 S1 and the approved decision):
+
+| pin test | now asserts (besides what it asserted before about the statement) |
+|---|---|
+| `http_characterization_admin_tests::the_issue_is_one_statement_and_the_handler_refuses_before_running_it` | the handler has exactly one `.begin()` and one `.commit()`, takes `lock_server_licenses(&tx, server_id, None)` once, in the order begin, lock, `ISSUE_LICENSE_SQL`, commit; `LICENSE_SERVER_LOCK_SQL` is `pg_advisory_xact_lock` (not the session lock) keyed `'vezha:license-server:' \|\| $1::uuid::text`; the refusals still come before the write; still no second `.execute(` in the body |
+| `http_characterization_clusters_tests::the_assignment_is_one_statement_and_the_handler_has_no_second_write` | one `.begin()`, one `.commit()`, `lock_server_licenses(&tx, server_id, Some(license_id))` once, in the order begin, locks, `ASSIGN_LICENSE_SQL`, commit; `LICENSE_LOCK_SQL` is the transaction-scoped lock keyed `'vezha:license:' \|\| $1::uuid::text`; no `INSERT`/`UPDATE`/`.execute(` in the handler body (the 404 on no row is still asserted) |
+| `http_characterization_admin_tests::vezha82::each_server_write_is_one_statement_with_its_audit_row_in_it` | the four statements are still one statement with their audit row; for `issue_license_to_server` and `assign_license_to_server` the handler has the transaction (one `.begin()`, one `.commit()`, one `lock_server_licenses(&tx,`, begin before the lock before the statement); the two server-flag writes (`set_server_platform_paused`, `admin_set_ip_stick_mode`) keep "no BEGIN, no transaction" |
+
+The doc of `a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap` now says what it is after the fix (its first session runs the
+bare statement without the lock, so it still shows that the statement alone cannot close the gap; it is green and otherwise unchanged).
+
+New tests (db tier, `http_characterization_admin_tests/vezha82.rs`, floor `db 1434` to `1436`): the two race tests are timing tests (without the lock they go red only
+when two statements really overlap: one single run of `four_concurrent_issues_...` against a mutant passed), so two deterministic ones were added. Another session holds
+the advisory lock of the server (and, for the attach, of the licence) under the name the handlers hash; the route must be SEEN waiting for it in `pg_stat_activity`, must
+have written nothing while it waits, and must answer 201 after the release: `the_licence_issue_waits_for_the_advisory_lock_of_its_server` and
+`the_licence_attach_waits_for_the_advisory_locks_of_its_server_and_of_its_licence`.
+
+Results on the final binary: `four_concurrent_issues_leave_one_active_assignment_and_consistent_rows` 12 of 12 green, `parallel_assignments_to_one_server_leave_one_active_assignment`
+12 of 12 green (also 12 of 12 each on the intermediate binary), the two new lock tests green.
+
+### D4: the ten admin tests that failed in the whole tier
+
+**Not reproduced; cause not proven; most probable cause: the earlier run crossed UTC midnight.** What was done and found:
+
+* The whole db tier was run twice on this branch with the production code of the final tip: once as an exploration on the binary of the D3 commit (1434 passed, 0 failed, 1820 s,
+  with mutant builds running beside it) and once as the gate (1436 passed, 0 failed, 1431 s). None of the ten failed, nor did anything else.
+* It is not a pool or connection-budget defect: the whole `http_characterization_admin_tests::` group (140 tests, `--test-threads 8`) was run in TWO processes at once on
+  one Postgres (the failing run had a second process of the dev on the same server): 140 passed in each, and the sampled peak was 42 client backends of 100. The whole tier peaks
+  at 71 rows of `pg_stat_activity` (about 65 client backends; the harness records 60 for the one-connection tier, `DB_TIER_PEAK_CONNECTIONS`): the exclusive pool costs about 5 to 10
+  connections at the peak and leaves about 30 of headroom for one process (a second whole tier on the same server would not fit, as before). `TEST_POOL_MAX_SIZE = 4` is already
+  explicit in `pg_pool.rs` and is never read from the shell (`DB_POOL_MAX_SIZE` is ignored in a test process), so no harness pool size was changed.
+* The likely cause is the clock: the dev's tier run lasted 2022 s and the commit that records it (85798876) is stamped 00:17 UTC on 2026-11-26, so the run began about 23:40 UTC
+  and crossed UTC midnight. This file already records (the VEZHA-100, VEZHA-101 and VEZHA-180 sections) that the licence and server-list db tests read the database's date in
+  separate statements and that "a run that crosses the database's midnight can flake", guarded in a few tests only; the ten are the long licence, list and sort tests of the admin
+  suite. Both runs above were on one side of midnight (01:10 to 01:41 UTC and 01:44 to 02:14 UTC). A midnight cannot be replayed on the real server, so this is a classification, not a
+  proof; if the ten fail again, record the UTC time of the run before anything else.
+* Nothing was changed for it (no timeout was raised).
+
+### D5: the agent-frames tests and the in-flight statement test, on the final binary
+
+On the binary of the final tip, against `r8s1g-pg2`, host load 25 to 40:
+
+| test(s) | runs | result |
+|---|---|---|
+| `agent_frames_tests::` + `agent_hub_tests` (10 tests, 8 threads) | 3 | 3 x 10 passed |
+| `many_frames_make_few_statements` + `qa::several_streams_make_one_statement_each_per_window` + `db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_second_tick_and_is_not_cancelled` together | 10 | 10 of 10 green; 3 more runs of the two frames tests alone and of the in-flight test alone: all green |
+| plain `usable_connection` filter (`pg_pool_tests::usable_connection_never_waits_for_a_place_nor_opens_a_connection`, the 250 ms wait of `usable_connection_within` never opens a connection) | 1 | passed |
+
+The flipped in-flight test stays as documented above: the revoked session ends at the FIRST tick while the lock is still held, the request in flight is not cancelled and
+completes after the release.
+
+### D6: planted failures (one per build, all KILLED)
+
+Each mutation is one exact-text replacement (a script outside the repository, applied to a copy of the tree, one build per mutant, the named tests only; the scripts are not
+committed). The race mutants ran each of the two race tests up to 12 times, stopping at the first red. KILLED = a named test went red.
+
+| # | planted failure | tier | result |
+|---|---|---|---|
+| M1 to M3 | (the earlier round) deadline-of-a-bound recycle, permit leak, FIFO idle list | plain | KILLED (previous section) |
+| M4 | acquire timeout ignored (`+ 5 s` on the wait for a place) | plain | KILLED: `pg_pool_tests::the_wait_for_a_free_place_ends_at_the_acquire_bound_with_the_pools_503`, `pg_pool_tests::an_unauthenticated_caller_waits_for_a_free_place_for_its_shorter_bound_only` |
+| M5 | a connection the database closed is handed out (`is_closed()` dropped from `reusable`) | plain | KILLED: `pg_pool_tests::a_connection_the_database_closed_is_not_handed_out` |
+| M6 | a stalled connection's place is not freed (`add_permits(1)` removed from `mark_stalled`) | plain | KILLED: `pg_pool_tests::a_stalled_connection_a_caller_still_holds_frees_its_place_and_is_closed_on_release` |
+| M7 | a forced reconnect keeps the old connections (`min_live_id` not set, the stale partition inverted) | plain | KILLED: `pg_pool_tests::a_forced_reconnect_replaces_every_connection_older_than_it` |
+| M8 | a transaction dropped with an open transaction is recycled (`Tx::drop` no longer marks the connection dirty) | db | KILLED: `pg_tx_tests::a_transaction_dropped_without_commit_is_rolled_back_and_its_connection_closed` (and `the_server_ends_a_statement_that_runs_past_the_statement_timeout` in the same run) |
+| M9 | `SET LOCAL statement_timeout` removed (set to 0) | db | KILLED: `pg_tx_tests::a_transaction_starts_with_the_default_server_side_timeouts_and_they_end_with_it`, `pg_tx_tests::the_server_ends_a_statement_that_runs_past_the_statement_timeout` |
+| M10 | savepoint isolation: the failed savepoint is committed instead of rolled back (`Tx::best_effort`) | db | KILLED: `pg_tx_tests::a_best_effort_statement_that_fails_is_rolled_back_alone_and_the_transaction_goes_on` |
+| M11 | D3: both advisory locks removed (`lock_server_licenses` takes nothing) | db | KILLED at run 1 by `four_concurrent_issues_...` and by `parallel_assignments_to_one_server_...` (an earlier single, filtered run of `four_concurrent_issues_...` against this mutant passed once: it is a timing test) |
+| M12 | D3: the lock key is not per server (the name gets a `gen_random_uuid()` suffix, so no two calls share a lock) | db | KILLED at run 1 by both race tests |
+| M13 | D3: the transaction does not span the lock and the statement (it is committed after the locks and the statement runs in a new one, so the lock is gone when it starts) | db | KILLED at run 1 by both race tests |
+| M11b, M12b | D3: M11 and M12 again, run against the two deterministic lock tests (written after M11 to M13 were built) | db | KILLED by both: `vezha82::the_licence_issue_waits_for_the_advisory_lock_of_its_server` and `vezha82::the_licence_attach_waits_for_the_advisory_locks_of_its_server_and_of_its_licence` (red at run 1; the route is never seen waiting, the helper's 90 s deadline ends the test). M13 is not visible to them (the route waits for the other session's lock either way); only the race tests see it |
+
+M4 to M13 were built on the tree of the D3 commit and the two lock tests were not part of M11 to M13; the production code is the same as the final tip's.
+
+### Gates (final tip, measured)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (what `fmt-gate.sh backend` runs) | OK |
+| `clippy-gate.sh backend` (`cargo clippy --workspace --all-targets --locked`, 407 s) | OK: **146 warnings in 23 (lint, file) groups**, nothing new, 8 groups improved. The committed baseline of this tree is 171 / 26, the same file as on the local `main` ref (`git diff 4e9d4a62 main -- ci/baselines/clippy-backend.txt` is empty, so the tree is not stale against that `main`); the orchestrator's current-main figure 147 / 23 is not in this repository's `main` ref, and 146 / 23 does not exceed it. The baseline was NOT refreshed |
+| plain tier (`scripts/ci/backend-tests.sh`: `cargo test --workspace --locked`) | **2020 passed, 0 failed**, 1436 ignored, 67 s of tests (floor `plain 2020`, equal) |
+| db tier (`backend-tests.sh`: `cargo test -p vezha-backend --locked -- --ignored --test-threads 8`, `FLOOR_SLACK=0`, `max_connections=100`) | **1436 passed, 0 failed**, 1431 s (floor `db 1436`, equal): the tier is fully green on the final tip |
+| snapshot drift | none: the 1096 committed `*.snap` files compared with `HEAD` after the tier (`tar --diff`; 1096 files in the container too) are unchanged, and `git diff --exit-code -- '*.snap'` on the host is clean (the script's own drift step cannot run in the container, whose source is an archive and not a repository: it ended with that step's error after both tiers had passed and their floors were checked) |
+| floors (`ci/baselines/test-floor.txt`) | `plain 2020` (measured), `db 1436` (measured: 1434 plus the two lock tests) |
+
+### Leftovers
+
+* containers `r8s1g`, `r8s1g-pg`, `r8s1g-pg2` (stopped and removed by name), `cargo clean` of `/target/r8s1g` (and its `clippy` and `mut` subdirectories), the file `/target/r8s1g-cp.log` of the shared volume;
+* the scratchpad folder `r8s1g` of the session (scripts and logs) and the temporary files `/tmp/r8s1g-*` and `/tmp/bin/*` inside the (removed) container.
+
+## VEZHA-33 S1 QA (independent, branch `run8-s1g-qa`)
+
+Branch `run8-s1g-qa`, cut from `run8-s1g` 8b65a109 (chain: main ebfd9738, run8-s1 a1286fda, run8-s1f 4e9d4a62, run8-s1g). Second reader of the pool
+(`pg_pool.rs`), the transaction API, the step (f) sites and the D3 licence transaction: the diff `ebfd9738..8b65a109` was re-derived from the code, not from
+the dev's sections above. Docker `vezha165-live:1` (Rust 1.100.0), the source copied in (`git archive`), targets `/target/r8s1gqa/gate` (gates) and
+`/target/r8s1gqa/qa` (own tests and mutants), Postgres `pg.lite` `max_connections=100` (`r8s1gqa-pg` for the gate tiers and nothing else; `-pg2` for the mutants,
+`-pg3` and `-pg4` for D4), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, host load 6 to 35. No production code, `stack/` or ticket was changed; the only
+non-test edit is `ci/baselines/test-floor.txt` (the floors of the tests below).
+
+**Verdict: PASS WITH NOTES.** No defect in the pool, the transaction API, the step (f) code or D3 was found that blocks the merge; the notes below are real
+(design risks and test gaps), none is a regression of a tested behaviour. Of 16 mutants, 7 were not caught by the dev's deterministic tests (2 only by timing tests); they are
+closed by 8 plain and 6 database tests (and 2 plain pins) added here.
+
+### Gates of the dev tip 8b65a109 (measured, not copied)
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **2020 passed**, 0 failed, 1436 ignored (floor 2020), 360 s with the build; snapshots unchanged |
+| `backend-tests.sh db` (whole tier, `--test-threads 8`) | **1436 passed**, 0 failed (floor 1436), 1393 s, run 02:43 to 03:06 UTC; snapshots unchanged |
+| `clippy-gate.sh backend` | OK: **146 warnings in 23 (lint, file) groups**, 252 s. The committed baseline of this branch is the stale 171 / 26. Computed on the exported base ebfd9738 with the same container: **147 in 23** (the one difference: `explicit_auto_deref` in `main.rs`, 90 to 89), so the tip adds no group and no warning to its own base. The orchestrator's current-main figure (146 in 22) is not in this repository: the integrator recomputes on the merge |
+| `fmt-gate.sh backend` | OK |
+| peak client connections during the db tier (`pg_stat_activity`, `backend_type = 'client backend'`, own backend excluded, idle-in-transaction counted separately) | first run (this tip, every 10 s, 138 samples): **31** of 100; second run (this tip plus the QA tests, every 5 s, 186 samples): **61** client backends (70 rows of `pg_stat_activity`), idle in transaction 0 in every sample. A run is as high as its interleaving: the dev's "about 65" is the same figure and the pool sizing claim holds (about 30 spare of 100 for ONE process; a second whole tier on the same server would not fit, as before). The harness constant `DB_TIER_PEAK_CONNECTIONS` (60) is at the edge of what a run reached: raise it or keep the "one tier per server" rule |
+
+### The pool: what was checked and how
+
+Read in full (`pg_pool.rs`, 1452 lines): exclusive checkout (`PgConn` owns the slot and the permit; the slot goes back to the idle list BEFORE the permit is
+released, as a field dropped after `Drop::drop`), LIFO idle list, lazy growth (a connection is opened only under a permit and only when `take_idle` found none: open
+connections never exceed `max_size` except for the stalled ones a holder still has, see N4), semaphore bound (tokio's semaphore is FIFO and cancel-safe; a
+waiter that is dropped takes no place), one deadline for the wait and the connect, the unauthenticated class (2 s), the closed-not-recycled rules, the forced reconnect
+(`min_live_id`), the single-flight connect, the hold-off, `DB_POOL_MAX_SIZE`, TLS and credentials (`connect_postgres_within` is byte for byte the old one: `NoTls`,
+the same error chain; nothing in the file logs the connection string or a password).
+
+Own tests (`pg_pool_qa_tests.rs`, plain, on the fake server): a seeded storm (xorshift, fixed seed) of 2000 tasks and 8 actions (acquire and release, cancel while
+waiting, cancel while holding, panic while holding, discard, the short-bound class, `usable_connection_within`, and in the second storm a report as stalled while held)
+with a monitor that samples `idle + in_use <= max_size` every 0.5 ms, a set that fails on a double hand-out, a 120 s deadlock bound and, afterwards, the strongest
+leak check there is: `max_size` callers are served at once and the next one is refused (no place lost, none made up). Both storms are green in under a second. Also: waiters
+are served in arrival order; an aborted waiter swallows nothing; the lifetime (a young connection is reused, an idle one past it is replaced, one that grows old in use
+is closed on release, never in the middle of use). The database tier: `PgConn::begin()` cancelled in flight (a positive control, one deterministic cancellation and 300
+cancellations between 0 and 1.5 ms) never leaves a recycled connection in an open transaction, and a failed COMMIT closes its connection.
+
+A first QA hypothesis was WRONG and is recorded so nobody reopens it: that a cancelled `begin()` recycles a connection inside a transaction (the BEGIN is sent, no `Tx`
+exists, `dirty` is false). `tokio_postgres::TransactionBuilder::start` queues a ROLLBACK itself when it is dropped after the send (`RollbackIfNotDone`), so the pool is
+safe, by a property of the driver version in `Cargo.lock`: the test above pins it.
+
+### Findings and notes (ranked)
+
+| # | severity | finding |
+|---|---|---|
+| N1 | medium (test gap, now closed) | The dev's two deterministic D3 tests cannot see a lock taken AFTER the statement, nor a transaction that ends between the lock and the statement (the writes of an open transaction are invisible to the probe, and the route waits for the held lock either way). Only the timing tests saw those mutants. Closed: `qa_vezha33::qa_the_issue_still_holds_...` and `qa_the_attach_still_holds_...` park the STATEMENT on a row another session holds and probe the advisory locks from a third session |
+| N2 | medium (design) | Seven handlers (`get_incident_metric_snapshots`, `get_prometheus_user_metrics`, `get_prometheus_server_metrics`, `get_metrics_range`, `get_historical_metrics`, `stream_historical_metrics`, the admin dashboard) hold a BUSINESS connection while they wait up to 5 s for a METRICS connection (the metrics pool of a mode has 4). A slow metrics database therefore drains the business pool (10) through requests that only wanted the authorisation lookup, and `admin_clear_server_metrics` takes the two pools in the opposite order (metrics, then business, through `audit_server_write`): with the metrics pool and the business pool both used up this is a wait cycle that only the 5 s bound ends. Fix: drop the business guard after the authorisation read (the same step (f) pattern), or take the metrics connection first |
+| N3 | medium (merge) | The licence routes have no rate limit of their own and an attach waits on a pooled connection for the advisory lock: N concurrent attaches to one server hold N of the 10 connections and are served one statement at a time (a few ms each), so a caller (owner, cluster admin; issue: platform admin) sending more than about 100 requests a second for one server can use the pool up for everybody (503 for 5 s). Before S1 the one shared connection pipelined them and nothing could be exhausted. `run8-be-int` adds `abuse_limits::charge_user` for state-changing requests (VEZHA-22 G, default `STATE_CHANGE_RATE_PER_MIN` 240 per user, i.e. 4 a second): once merged, one account cannot do this (it would take about 25 accounts with rights on the same server); the merge closes N3 unless the stack sets the variable to 0, which turns the limiter off |
+| N4 | low | `mark_stalled` gives the stalled connection's place back at once while its holder still holds the socket: a pool can have `max_size` plus the stalled ones open (bounded by the holders, each bounded by its own call bound) and `PoolStats::in_use` counts them. The permit accounting is exact (the second storm proves it) |
+| N5 | low | `force_reconnect_as` takes the reconnect lock and then waits for a place while `get_as` callers hold places and wait for the lock: a wait cycle that ends at the caller's bound (2 s for the enrolment class), only in the retry after an outage |
+| N6 | low | An error inside a D3 transaction (the statement fails, a lock timeout) drops the `Tx`, so the connection is closed instead of rolled back: one reconnect per refused issue or attach. `tx.rollback().await` on the error paths would keep it |
+| N7 | low (pinned) | `DB_POOL_MAX_SIZE=18446744073709551615` is accepted by `resolve_max_size` and panics in tokio's `Semaphore::new` at startup, where every other unusable value falls back to the default. `qa_pinned_defect_a_pool_size_past_the_semaphores_limit_panics_at_startup` asserts the panic; clamp the value and flip it |
+| N8 | low | A standard caller's connect is bounded by the 5 s acquire deadline (it was the 10 s connect bound): a database that needs 6 s to accept a connection is now refused. The stall warning is one line per stalled connection (up to the pool size per round) instead of one per outage |
+| N9 | note | The D3 locks cover the issue and the attach only. `cancel_license` (two statements), `delete_license`, the pause and the enrolment trial grant write the same tables with no lock and have the same shape of race (a snapshot taken before the wait for the row); one process serialised them by accident before S1. Not a regression of any test; a follow-up for the licence slice |
+| N10 | note | `alert_eval::lock_cooldown` is a SESSION advisory lock on the pooled connection: a future dropped between the lock and `unlock_cooldown` returns the connection to the pool (not dirty) with the lock held until it closes (30 min at most; before S1 for ever). The other replicas fall back to "no lock" after 5 s. Same mechanism as before, bounded now |
+| N11 | note | Idle connections are never reaped before their lifetime (LIFO leaves the bottom ones unused): a connection whose socket died silently is found on first use, by a stalled statement and the condemnation, as before |
+
+### Remaining sites that hold a pooled connection across a non-database await
+
+Found by a lexer-based script over `main.rs`, `grpc_modes.rs`, `alert_eval.rs`, `notify.rs` and `grpc_modes/*` (function bodies with a live guard and an external call), then
+read by hand. None is new in S1; each was already in the dev's table or is listed here for the first time.
+
+* `update_alert_rule`, `create_alert_rule_group`, `update_alert_rule_group`, `delete_alert_rule_group`: the core-NATS publish (2 s cap) with the connection held (dev: documented, revisit with D1).
+* `alert_eval::run` / `evaluate`: the connection of each of its two private pools (2 places each) is held for the whole message including the NATS publishes (dev: left for T-ALERT; one consumer task, so it cannot starve itself).
+* `build_admin_dashboard_snapshot*` and the seven handlers of N2: a business connection held while waiting for a metrics connection (another pool, not an external service).
+* No site holds a connection across reqwest, Keycloak, JWKS, SMTP or Telegram other than the ones the dev closed; `change_user_role`, `customer_action` (Keycloak first, VEZHA-97) and `upgrade_agent` were re-read and are correct. Nested `get()` of the SAME pool: none (the script reports only business-then-metrics pairs). The in-memory `store` lock is taken while a connection is held in the database branches, never the other way round.
+
+### Step (f): a test per site
+
+The dev proved `ensure_oidc_user_db` (5 tests) and the Keycloak writes (VEZHA-97). The others had no test; mutated and run, they were NOT caught (Q12, Q13, Q15 below). Added:
+`qa_a_send_otp_parked_in_the_mail_relay_holds_no_pooled_connection` (the SMTP stub in `MailMode::Hang`; the pool must be idle while the request is parked),
+`qa_the_keycloak_sweep_holds_no_pooled_connection_while_keycloak_is_asked` (`sync_keycloak_users_once` with the first admin call parked), and for the three NATS announcements
+(`delete_cluster`, `create_alert_rule`, `delete_alert_rule`; a core-NATS publish cannot be blocked) two source pins: `drop(_pool_guard)` comes before `announce_rules_changed`
+and is not inside a branch (the indentation of the announcement), and `send_channel_otp` gives the connection back before `send_verification_email`.
+
+### D3: the licence transaction
+
+* Keys: `hashtextextended('vezha:license-server:' || server, 0)` and `'vezha:license:' || licence`. The only other advisory users are `alert_eval::lock_cooldown` (`vezha:alert-cooldown:...`, session lock) and the test harness (a constant); the 64-bit space is shared by all of them and a collision could only serialise two unrelated requests (never break one), at a probability of about 2^-64 per pair.
+* Order: every path takes the server lock, then the licence lock (the attach only); no path takes the licence lock first, so there is no lock-order cycle among the advisory locks. The row locks of the statement (server row, the server's assignments, the licence row with FOR KEY SHARE) were compared with `delete_license` and `cancel_license`: no cycle, and Postgres's detector would end one with a 500 in any case.
+* The statement is unchanged; the audit row is a CTE of the same statement, so it is committed with the write (`parallel_attaches_leave_one_audit_row_per_created_assignment` is green).
+* A waiting request holds a pool connection for at most `lock_timeout` (5 s, then a 500 `db_error` of the lock step) and the statement for 15 s: see N3 for the exhaustion by volume.
+
+### D4: the ten admin tests
+
+Not reproduced, again. (1) The whole db tier ran twice on this tip's code (02:43 to 03:06 UTC: 1436 of 1436; the second run, with the QA tests, is in the gates below). (2) The `http_characterization_admin_tests::` group (143 tests, `--test-threads 8`) ran in THREE processes at once, two on one Postgres (the shape of the dev's failing run) and one on another: **143 passed, 0 failed in each** (277 to 318 s). The date-dependent tests found by reading: the licence tests of the admin suite compare `deactivated_at = CURRENT_DATE` (and `CURRENT_DATE - 30`, `+ 30` in `qa_vezha146`) in a statement that runs AFTER the write they check, so a run that crosses the database's midnight between the two flips them; the world fixture builds timestamps as `NOW() - interval 'N hours'` ONCE in the template, so rows with a small offset change date relative to `CURRENT_DATE` when a run starts before midnight and goes on after it (`every_start_date_form...` and the VEZHA-101 test already accept today or tomorrow). Neither run here, nor the dev's two, crossed midnight (the dev's failing run started about 23:40 UTC and lasted 2022 s). This agrees with the dev's classification (not proven); nothing here contradicts it.
+
+### Mutation testing (16 mutants, runtime switches, one active per run)
+
+Each mutant is an exact-text edit of `pg_pool.rs` or `main.rs` guarded by an environment switch (`QA_MUT=<name>`, a scratch copy, never committed), built once and run one at a time
+against the named tests, which is one mutant per run as asked but one build in all, to fit the host. KILLED = a named test went red. Baselines of every group were green first.
+
+| # | planted failure | killed by | before the QA tests |
+|---|---|---|---|
+| Q1 | the permit is released BEFORE the connection goes back | `pg_pool_tests::a_stalled_connection_a_caller_still_holds_...`, the condemned storm | killed |
+| Q2 | the lifetime check is removed | `qa_a_connection_older_than_the_lifetime_is_closed_never_recycled` | **SURVIVED** (the dev pinned the constant only) |
+| Q3 | the unauthenticated class has the standard bound | 5 tests of `pool_cooldown_tests` and `pg_pool_tests` | killed |
+| Q4 | `SET LOCAL idle_in_transaction_session_timeout` removed | `pg_tx_tests::a_transaction_starts_with_the_default_server_side_timeouts_...` and the idle test | killed |
+| Q5 | the attach takes the licence lock only | `qa_the_attach_still_holds_both_...`, `vezha82::the_licence_attach_waits_...` | killed |
+| Q6 | the issue takes its lock AFTER the statement | `qa_the_issue_still_holds_...`, `four_concurrent_issues_...` | killed only by the timing test |
+| Q7 | the hold-off is removed | 10 tests of `pool_cooldown_tests` and `pool_backoff_tests` | killed |
+| Q8 | the waiter counter is never decremented | 5 tests, the two storms and the aborted waiter among them | killed |
+| Q9 | a condemned holder's permit is not forgotten (the pool grows a place) | `a_stalled_connection_a_caller_still_holds_...`, the condemned storm | killed |
+| Q10 | the savepoint of `best_effort` is not released | `pg_tx_tests::a_best_effort_statement_that_fails_is_rolled_back_alone_...` | killed |
+| Q11 | a failed COMMIT leaves the connection clean | `qa_a_commit_that_fails_closes_its_connection` | **SURVIVED** all 17 tx tests |
+| Q12 | `send_channel_otp` keeps its connection over the mail | `qa_a_send_otp_parked_in_the_mail_relay_...` | **SURVIVED** (no test) |
+| Q13 | `delete_cluster` keeps its connection over the NATS announcement | the indentation pin (the first pin did not see a conditional `drop`) | **SURVIVED** (no test) |
+| Q14 | `ensure_oidc_user_for_profile` holds a connection over the JWKS call | 5 tests (`auth_db_outage_tests`, `fail_silent_tests`, `session_grace_tests`, `vacuum_route_tests`) | killed |
+| Q15 | the Keycloak sweep keeps its connection | `qa_the_keycloak_sweep_holds_no_pooled_connection_...` | **SURVIVED** (no test) |
+| Q18 | the transaction ends between the lock and the statement (`COMMIT; BEGIN` after the lock: the dev's M13) | `qa_the_issue_still_holds_...`, `qa_the_attach_still_holds_...`, `four_concurrent_issues_...` | killed only by the timing test |
+
+**Survivors after the QA tests: 0.** (Q13 is killed on the instrumented tree; the pin is textual, so a branch that moves the drop into a helper would need the pin updated.)
+A "nested get" mutant was not possible: there is no guard in the code (the rule is documented and one test shows the 503).
+
+### New tests (this commit)
+
+| tier | file | tests |
+|---|---|---|
+| plain (8) | `pg_pool_qa_tests.rs` | the two storms, waiters in arrival order, an aborted waiter, the lifetime, the pinned oversized `DB_POOL_MAX_SIZE` |
+| plain (2, in the alerts suite file) | `http_characterization_alerts_tests/qa_vezha33.rs` | the NATS pin, the `send_channel_otp` pin |
+| db (6) | `pg_pool_qa_tests.rs` (2): cancelled `begin()`, failed commit; `http_characterization_admin_tests/qa_vezha33.rs` (3): issue lock held during the statement, attach locks held, the Keycloak sweep; `http_characterization_alerts_tests/qa_vezha33.rs` (1): send-otp parked in the mail relay | |
+
+Floors: `plain 2020` to `2028`, `db 1436` to `1442` in `ci/baselines/test-floor.txt` (measured below).
+
+### Gates with the QA tests (tip of `run8-s1g-qa`)
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **2028 passed**, 0 failed, 1442 ignored (floor 2028 = 2020 + 8), 172 s; snapshots unchanged |
+| `backend-tests.sh db` (whole tier) | **1442 passed**, 0 failed (floor 1442 = 1436 + 6), 946 s, 03:35 to 03:51 UTC; snapshots unchanged |
+| `fmt-gate.sh backend` | the first run failed on the order of one `mod` line in the `main.rs` mod block (rustfmt sorts `pg_pool_qa_tests` before `pg_pool_tests`); fixed, see the line below |
+| `fmt-gate.sh backend` after the fix, and the QA tests rebuilt and run once more from the formatted files (plain 8, db 6) | OK (`cargo fmt --all --check`); the 8 plain and 6 db QA tests pass from the formatted files |
+
+### Integrator to-do (merge with `run8-be-int`, `run8-v2fix`, `run8-i205b`, `run8-t31fix`)
+
+* `main.rs`: the mod block takes `mod pg_pool; ... pub(crate) use pg_pool::{...}; mod pg_pool_tests; mod pg_tx_tests;` (S1) and `mod pg_pool_qa_tests;` (QA); `NoTls` is no longer imported there. `run8-be-int` also adds mod lines (`abuse_limits`, ...) in the same block: both sides kept. `http_characterization_admin_tests.rs` and `http_characterization_alerts_tests.rs` get one `mod qa_vezha33;` line each.
+* `run8-be-int` (VEZHA-22): `ensure_oidc_user_db` and `accept_pending_invitations` now take the POOL, not a client (the added lines of the four branches were grepped for `pool.client`, `PgConn(`, `connection.0`, `ensure_oidc_user_db` and `.get().await`: none of them calls into the changed API; `run8-be-int` mentions `ensure_oidc_user_db` in a doc line only, so the overlap is textual). In `stream_historical_metrics` and the other stream handlers be-int adds a stream slot (`hold_permit`) and `abuse_limits::charge_user` after `ensure_oidc_user_for_access_token`: take the slot BEFORE the business connection if it can wait, and confirm `charge_user` bounds N3. `require_allowed_ws_origin` runs first, before any connection: no conflict.
+* `PgPool.client` (the `RwLock<Arc<Client>>`) and `PgConn(Arc<Client>)` are gone: `pool.client.read().await.is_closed()` becomes `pool.all_connections_closed()` (test-only), `Arc::as_ptr(&connection.0)` becomes `connection.id()`, `pool.client.write()` becomes `pool.get()` with `&mut *conn`. Any test of the other branches that reads those fields fails to compile.
+* New code in any branch must hold no connection across Keycloak, JWKS, NATS, SMTP, Telegram (N2 for the second pool), and must not call `pool.get()` while it holds a `PgConn` of the same pool.
+* Floors: S1 raises `db 1434 -> 1436` and this QA `plain 2020 -> 2028`, `db 1436 -> 1442`: recompute `plain` and `db` on the merged tree (each branch adds its own); `FLOOR_SLACK=0` on the merge.
+* clippy: the branch baseline (171 / 26) is stale; the tip is 146 / 23 against its base 147 / 23; recompute and refresh once on the integrated tree. Snapshots: S1 changes none (the run left the 1096 `*.snap` files untouched).
+* `TESTING.md`: append order; the S1 sections and this one sit at the end. `DEPLOY.md` (`stack/`, not touched here) has no pool-size rule yet: the sum of `max_size` over all replicas of all modes, both pools of a mode counted (business-api 10 + 4, ingress 6 + 4, enrollment 4, notifications 3, alert-evaluator 2 + 2, live-view 2, audit-export 2: 39 for one replica of each), stays at 70 or below under Postgres's default `max_connections`.
+
+### Leftovers
+
+* containers `r8s1gqa-gate`, `r8s1gqa-qa`, `r8s1gqa-pg`, `-pg2`, `-pg3`, `-pg4`: stopped and removed by name; `cargo clean` of `/target/r8s1gqa/gate` and `/target/r8s1gqa/qa`;
+* the scratchpad folder `r8s1gqa` of the session (scripts, logs, copies of the main.rs diff) and, inside the removed containers, `/w`, `/w2`, `/w3`, `/tmp/r8s1gqa`.
+## VEZHA-2 code slices
+
+Epic VEZHA-2 (TASK-042, TimescaleDB and evaluator footprint). Four code slices on branch `run8-v2`; S5 (the `pg_stat_statements` extension) is not here, it needs the owner's preload library. Nothing here touches `stack/`, the VEZHA-14 index or the VEZHA-31 storage migration. No SQL of `METRICS_SCHEMA_SQL` changed and no policy of the live hypertable changed.
+
+| Slice | What changed | Where |
+|---|---|---|
+| S1 | storage-health gauges on the business API `/metrics`: TimescaleDB job lateness and age, uncompressed chunks that are overdue and their size, the size of `metric_samples` and of the aggregate, the size of the database | new `storage_health.rs`, one line in `serve_metrics`, one field in `VezhaMetrics` |
+| S2 | the comment above the continuous aggregate in `METRICS_SCHEMA_SQL` said real-time aggregation was on; it is materialized-only. Comment only | `main.rs` (comment) |
+| S3 | `disk-usage` showed `VEZHA_TIMESCALE_RETENTION_DAYS`; the real retention is the 7 days of the schema policy. The display now shows the real constant and the variable is not read | new `disk_usage.rs` (`RAW_RETENTION_DAYS`), `main.rs` (3 lines) |
+| S4 | the per-server counts of `disk-usage` come from `metric_samples_1m` plus the raw tail instead of `COUNT(*)` over the 7 days of raw rows | new `disk_usage.rs` (`PER_SERVER_USAGE_SQL`), `main.rs` (the query) |
+
+### S1: what a scrape serves
+
+`vezha_metrics_storage_up`, `vezha_metrics_database_bytes`, `vezha_metrics_job_overdue_seconds{job_id,proc_name,hypertable}` (now minus `next_start` of a scheduled job, 0 when not late: the BUG-004 signature was a `next_start` frozen in the past), `vezha_metrics_job_last_success_age_seconds{...}`, `vezha_metrics_uncompressed_chunks_overdue` (not compressed 2 days after the range ended; the policy is 1 day), `vezha_metrics_uncompressed_overdue_bytes`, `vezha_metrics_hypertable_bytes{name}` (`metric_samples` and `metric_samples_1m`). Scraped only through the existing guard (platform admin or the scrape token, VEZHA-64). Bounds: one read per 60 s however many scrapes arrive (a gate serialises readers), a failed read is retried after 15 s, every statement carries `SET LOCAL statement_timeout = 2000` in the same simple-query message (one implicit transaction: it cannot leak to the other users of the pool's one shared connection), and a backstop deadline of 8 s around the whole read.
+
+Degradation: no metrics database means no series. A database without TimescaleDB (the CI Postgres) or without `metric_samples` serves `storage_up 1` and the size only: the TimescaleDB series are ABSENT (the probe checks the four views, the two functions and the table with `to_regclass` / `to_regproc`, which answer NULL instead of raising). A failed or timed-out read serves `storage_up 0` and nothing else (no stale size beside an outage); the scrape itself still answers 200.
+
+Tests (`storage_health_tests.rs`). Plain tier (fake readings, no database): `a_full_reading_becomes_the_documented_series`, `a_database_without_timescaledb_serves_the_size_and_no_timescale_series_at_all`, `without_a_metrics_database_no_series_is_served_and_the_scrape_still_works`, `a_failed_read_removes_every_series_but_storage_up_0_and_recovery_brings_them_back`, `the_very_first_read_failing_serves_storage_up_0_only`, `a_database_that_loses_timescaledb_drops_the_timescale_series`, `a_scrape_inside_the_cache_time_reads_nothing_and_one_after_it_reads_again`, `a_failed_read_is_retried_after_the_short_time_not_every_scrape`, `concurrent_scrapes_share_one_read` (16 scrapes, one read), `a_read_that_never_answers_is_cut_at_the_deadline_and_reported_down`, `every_statement_of_a_read_is_one_read_only_statement` (with planted `DROP`, `DELETE`, a second statement and `refresh_continuous_aggregate`), `the_sql_names_what_the_gauges_promise`. Database tier: `on_a_plain_postgres_without_timescaledb_only_the_database_size_is_read` (real Postgres 18, no extension), `the_statements_read_the_standin_views_as_documented`, `the_standin_assertions_catch_a_changed_statement` (five planted changes of the statements, each must change the reading: `WHERE j.scheduled` dropped, `NOT c.is_compressed` inverted, 2 days changed to 4, the hypertable filter dropped, the aggregate's view name dropped), `a_database_with_the_views_but_not_the_functions_degrades_to_absent`, `a_statement_over_its_bound_is_cut_by_the_database_and_the_bound_does_not_leak` (`pg_sleep(5)` cut at 150 ms, `SHOW statement_timeout` outside the batch is still 0), `the_scrape_route_serves_the_series_of_a_plain_postgres_and_of_the_standin` (through the real route; a second scrape inside the cache time does not see a change of the stand-in), `a_broken_view_makes_the_scrape_report_down_and_serve_nothing_stale`. The stand-in is a schema `timescaledb_information` of plain tables plus `hypertable_size` and `chunks_detailed_size` as SQL functions over tables the test fills (the same plain-table pattern as the metrics stand-in of the HTTP snapshots). It proves the statements, joins and parsing; it does NOT prove that the real views have these columns. No test asserts on a process-global counter: every `VezhaMetrics` and `StorageGauges` in the tests is the test's own.
+
+Owner verification on production (not possible from the repo): scrape `/metrics` with the bearer token and grep `^vezha_metrics_`; expect `storage_up 1`, one `job_overdue` series per scheduled job (the aggregate's refresh job named `metric_samples_1m`), `uncompressed_chunks_overdue 0`. Alert rules from the VEZHA-2 status comment apply: `vezha_metrics_job_overdue_seconds` above 1800 for compression and retention (above 900 for the refresh) is critical, `uncompressed_chunks_overdue > 0` for 2 h a warning. If a series is missing on production although TimescaleDB runs, a column of a view differs from the statement: `storage_up` is then 0 and the log has one `storage health:` warning with the database's own message.
+
+Snapshot change: `/metrics` now lists the HELP and TYPE lines of the seven new families (a family with no series prints only its two header lines), so the two `/metrics` snapshots of the `health_auth` suite were re-recorded: `health_auth/metrics_with_admin_token` (memory tier) and `health_auth/db_metrics_counts_the_seeded_rows` (database tier). Before: the exposition ended with `vezha_telemetry_ingest_mode_dropped`. After: the 14 header lines of `vezha_metrics_storage_up`, `_database_bytes`, `_job_last_success_age_seconds`, `_job_overdue_seconds`, `_uncompressed_chunks_overdue`, `_uncompressed_overdue_bytes`, `_hypertable_bytes` follow it; no series line is added (those cases have no metrics database).
+
+### S2: the comment
+
+The comment claimed `materialized_only = false` (TSDB default). Since TimescaleDB 2.13 the default is `true`, BUG-005 recorded `true` on production, and the readers already add the raw edge themselves (`METRICS_RANGE_SQL`). The comment now says materialized-only, states the lag (up to the 5 minute schedule plus the 1 minute `end_offset`), records the decision (stay materialized-only: no raw scan on every read) and gives the owner check `SELECT view_name, materialized_only FROM timescaledb_information.continuous_aggregates`. Test `the_comment_fix_changed_no_sql_of_the_metrics_schema` pins the SHA-256 of the executable text of `METRICS_SCHEMA_SQL` (comments removed, whitespace collapsed) computed on commit ebfd9738 and equal to the one after the change (checked outside the test with a `sed` / `sha256sum` pipeline on both versions: `4aad6d48...a40a0`); `the_fingerprint_sees_a_changed_statement_but_not_a_changed_comment` plants a real-time option and a changed interval (both change the fingerprint) and a comment edit (does not); `the_comment_above_the_aggregate_says_what_the_aggregate_is`.
+
+### S3: the retention shown
+
+Decision (owner, final): do NOT change the policy SQL of a live hypertable. `disk-usage` shows `disk_usage::RAW_RETENTION_DAYS` (7) as `retentionDays` and uses it for `estimatedBytes`; `VEZHA_TIMESCALE_RETENTION_DAYS` is no longer read anywhere. Before, setting it to 30 made the page say 30 while the database kept dropping chunks at 7. Tests: `the_retention_shown_is_the_retention_the_schema_applies` (parses `add_retention_policy('metric_samples', INTERVAL 'N days')` from `METRICS_SCHEMA_SQL` and compares with the constant; planted: the same schema with 30 days, and a schema without the policy) and `no_production_code_reads_the_retention_variable` (scans every non-test source file for a non-comment mention; planted: the old two-line read is found, a comment is not). The snapshots are unchanged: they ran with the variable unset, so `retentionDays` was 7 before and after.
+
+Owner follow-up (stack/ is not in this batch): `VEZHA_TIMESCALE_RETENTION_DAYS` in `stack/stack.env`, `TIMESCALE_RETENTION_DAYS` in `stack/stack.yml` (api and alert-evaluator) and the `stack/DEPLOY.md` line "TimescaleDB metric retention" can be removed; they are harmless until then. `backend-tests.sh` and `assert_clean_environment` still reject the variable when set in the test environment (a stale shell variable is noticed).
+
+### S4: the disk-usage statement
+
+Before: `SELECT server_id, COUNT(*), MIN(recorded_at), MAX(recorded_at) FROM metric_samples GROUP BY server_id` (decompresses the 7 days). After (`disk_usage::PER_SERVER_USAGE_SQL`): the sum of `sample_count` of `metric_samples_1m` from the minute of the oldest raw row up to the newest materialised bucket, plus the raw rows at or after the end of that bucket (what real-time aggregation would add: nothing is counted twice, the freshest minutes are not missing, an aggregate with no bucket gives the old statement exactly, a stalled refresh makes the raw tail long and never the answer wrong), only for servers that still have a raw row (a LATERAL probe with `LIMIT 1` per server). `EXISTS` was the first form and the plan test found that the planner turned it into a hash over a sequential scan of the whole raw table, the thing this statement exists to avoid; the probe form cannot be planned that way.
+
+Proof on plain-table stand-ins (database tier, `disk_usage_tests.rs`; the aggregate is filled by `INSERT ... SELECT date_trunc('minute', ...)`, which is what materialisation computes): `the_new_statement_answers_what_the_old_one_answered_in_steady_state` (four servers over two days: reporting, stopped yesterday, started 3 minutes ago; equal counts and equal minute of oldest and newest), `newest_is_exact_for_a_server_with_a_raw_tail_and_a_bucket_start_for_one_without`, `with_no_aggregate_yet_the_new_statement_is_exactly_the_old_one` (exact seconds), `empty_tables_give_no_rows`, `a_stalled_refresh_makes_the_raw_tail_long_and_the_answer_still_right`, `aggregate_buckets_older_than_the_raw_table_are_not_counted` (83 days of buckets the raw table no longer has), `a_server_whose_raw_rows_were_cleared_is_left_out_as_before`, `the_new_statement_reads_the_aggregate_not_the_whole_raw_table` (EXPLAIN ANALYZE: no raw scan hands more than 2000 of 43 000 rows to the statement). Planted failures, `every_part_of_the_statement_is_needed_a_statement_without_it_differs`: six mutants of the statement (no raw tail; edge one minute early; edge one minute late; no lower bound; no per-server probe; `COUNT(*)` instead of `SUM(sample_count)`) each differ from the old answer on the same data.
+
+Two differences from the old answer, on purpose and pinned: (1) `oldestRecord` and `newestRecord` of a server whose rows are only in the aggregate are bucket starts (minute resolution; `newest` is exact whenever the raw tail has the server, `oldest` of an old server is up to 59 s early); (2) `POST .../servers/{id}/clear-metrics` deletes raw rows only, so a server that was cleared and has reported again still has its older buckets counted until they leave the 7 days (`a_server_cleared_and_reporting_again_still_counts_its_older_buckets_the_documented_difference`). A server cleared and silent is left out, as before. If (2) matters, the fix is to delete the server's buckets in the same clear (a DML on the aggregate's materialization hypertable, a production-affecting decision: not made here).
+
+Snapshots of admin disk usage: unchanged. The case `platform_admin/disk_usage_with_samples` has two raw rows and two fixture buckets dated 2026-01-01 (older than the oldest raw row, so below the lower bound); the new statement counts the two raw rows from the raw tail: `rowCount` 2 before and after (timestamps are masked). The tests above are the proof of equality; the fixture alone could not tell the statements apart.
+
+Not measured (no TimescaleDB here): the real saving. The claim is rows read: the aggregate has about 1/60 of the raw rows per server and metric at one sample a second, the raw side is the tail plus one probe per server. The owner check on production is `EXPLAIN (ANALYZE, BUFFERS)` of `PER_SERVER_USAGE_SQL` against the old statement; the probe should open one batch of one compressed chunk.
+
+### Gates (2026-11-25, Docker only, `vezha165-live:1`, Postgres `neemle/pg.lite` 18, `--test-threads 8`)
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all --check` (`fmt-gate.sh backend`) | OK |
+| clippy gate backend (`clippy-gate.sh backend`) | 147 warnings in 23 (lint, file) groups, the same as before the batch (baseline file: 171 in 26, a stale baseline, nothing new). The first run found two of mine (`needless_lifetimes` in `storage_health.rs`, `assertions_on_constants` in its tests): fixed, not baselined |
+| plain tier, `ci/baselines/test-floor.txt` `plain 2018` (2001 + 17 new) | 2016 passed, 2 failed on a host with a load average of about 100: `nonce_cache_tests::one_server_at_its_cap_pays_a_bounded_scan_per_insert` (27 s against its wall-clock bound) and `...a_whole_generation_of_expired_entries_is_dropped_once_and_costs_nothing_after` (5 s bound). Both are wall-clock bounds of code this batch does not touch; the whole `nonce_cache_tests` module passed 29 of 29 when run alone (`--test-threads 1`). So 2018 tests exist and pass, the gate itself reported the two timing failures of the loaded host |
+| db tier, `db 1434` (1417 + 17 new), `FLOOR_SLACK=0` | 1434 passed, 0 failed, floor 1434 exact. The gate's last step (`git diff` of the snapshots) cannot run inside the container (the worktree's `.git` is a pointer to a path the container does not have); on the host `git status` shows no snapshot changed after the run |
+| the new tests, 12 runs, `--test-threads 8`, beside 24 busy-loop processes (`storage_health` and `disk_usage` filters, plain and database tier together, 34 tests a run) | 12 of 12 runs green, 34 passed each, 11.6 s to 21.9 s per run |
+
+17 plain tests (12 in `storage_health_tests`, 5 in `disk_usage_tests`) and 17 database tests (7 and 10) were added. The floor file is set to the exact measured counts; other branches change it too, the integrator reconciles. Planted failures were exercised as described under each slice (the mutants inside the tests); in addition the production code was not mutated by hand.
+
+Planted-failure log of the development run, for the record: the first plan test failed on the `EXISTS` form of S4 (a hash over a sequential scan of the whole raw table) and led to the LATERAL probe; `is_read_only_single_statement` failed its own planted `refresh_continuous_aggregate` case (a word list that missed function-name prefixes) and was fixed; the timeout test failed with only "db error" in the message until the server's own text was added to `ReadError`.
+
+### Cleanup
+
+Container `r8v2` (dev) and `r8v2-pg` (Postgres, started with `--rm`) stopped; `/target/r8v2` of the volume `vezha165-target` removed with `cargo clean`; temp files (the schema extracts, the stress script) deleted. No volume or network was created.
+
+## VEZHA-2 independent QA (run8-v2-qa)
+
+Branch `run8-v2-qa`, cut from `run8-v2` tip 2d50c969 (the two commits on ebfd9738). Independent re-derivation: the diff `ebfd9738..2d50c969` was read as a reviewer, every gate of the CI backend job was re-run on the dev tip in Docker (`vezha165-live:1`, Rust 1.100.0, Postgres `neemle/pg.lite` 18, `max_connections=100`, `FLOOR_SLACK=0`, `--test-threads 8`), and, because S4 and S1 are claims about TimescaleDB that no CI tier can check, the statements were run on a REAL TimescaleDB (`timescale/timescaledb:latest-pg18`, extension 2.32.1, the production image tag, schema = the exact `METRICS_SCHEMA_SQL`, `materialized_only = t`). No production code was changed; the tests added are in `storage_health_qa_tests.rs` (child module of `storage_health_tests`) and `disk_usage_qa_tests.rs` (child of `disk_usage_tests`).
+
+### Verdict
+
+S1, S2, S3: PASS WITH NOTES. **S4: FAIL** (the statement is slower than the one it replaces on a real compressed hypertable; the stated saving does not exist). Merge S1-S3, withdraw or rework S4.
+
+### Gates of the dev tip (2d50c969), measured
+
+| Gate | Result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | 147 warnings in 23 groups, "nothing new relative to the baseline" (the baseline file says 171 / 26: stale, 8 groups improved) |
+| plain tier (`backend-tests.sh plain`, 98 s) | **2018 passed, 0 failed**, floor 2018 exact |
+| db tier (`backend-tests.sh db`, 2042 s) | **1434 passed, 0 failed**, floor 1434 exact |
+| snapshot drift | after the plain tier: no `*.snap` differs from the tree (1096 files compared by `cmp`; the gate's own `git diff` step cannot run in the container, the `.git` pointer is not mounted). After the db tier: not compared separately (the container was gone); the tests compare every snapshot and the update switches are refused by the gate, and all 1434 passed. The two re-recorded snapshots add only HELP/TYPE lines (+14 each), no series |
+| floor | the dev floors (plain 2018, db 1434) are exactly right; no correction needed |
+| `nonce_cache_tests` | the two failures the dev saw (`one_server_at_its_cap_pays_a_bounded_scan_per_insert`, `a_whole_generation_of_expired_entries_is_dropped_once_and_costs_nothing_after`) passed in the full plain run (load average 30-40) and the module passed 29 of 29 three times in a row beside three builds. They are wall-clock bounds of code that the diff does not touch (`git diff ebfd9738..2d50c969` has no line of `nonce_cache*.rs`; main 498a0082 has the same backend sources, only `Cargo.lock` differs): load-dependent flakes, not caused by VEZHA-2. Not run on a separate build of main (a 30 CPU-minute build of the crate on this host) |
+
+### Findings, ranked
+
+| # | Slice | Severity | Finding |
+|---|---|---|---|
+| 1 | S4 | HIGH | **`PER_SERVER_USAGE_SQL` decompresses the whole raw hypertable AND reads the whole 90-day aggregate; it is 3 to 10 times slower than the statement it replaces.** Measured on a real TimescaleDB 2.32.1 with the real schema, 24 compressed chunks. The edge and the lower bound are joined (`FROM metric_samples r, edge WHERE r.recorded_at >= edge.at`, `FROM metric_samples_1m a, since WHERE a.bucket >= since.at`), so they are `Join Filter`s of a nested loop, not parameters the planner can use for chunk exclusion or batch filters: the plan shows `Rows Removed by Join Filter: 648670` on the raw side (every compressed row of 7 days, decompressed to be discarded) and `449280` / `2188750` on the aggregate side (buckets older than the raw window). The plain-table stand-ins of the dev tests cannot show this (a plain table gets a parameterised index scan). Data set A: 6 servers x 5 metrics, one sample / 30 s, 7 days (648k raw rows, 24 compressed chunks), aggregate 773k buckets of which 450k are older than 7 days: old 197-307 ms, new 711-911 ms. Data set B: 2 servers x 5 metrics, one sample / 5 s (1.21M raw rows), 100k aggregate buckets in the window plus 2.28M older: old 147-150 ms, new 1.38-1.48 s. (The old statement is parallel and cheap per row; at production volume it is seconds, the new one is that plus the aggregate.) A variant with scalar subqueries (`r.recorded_at >= (SELECT at FROM edge)`, `a.bucket >= (SELECT at FROM since)`, both CTEs `MATERIALIZED`) removes the raw decompression (24 chunks `never executed`) and the old buckets (`Rows Removed by Join Filter` gone), and gives 295-435 ms on B and 605-900 ms on A: still not faster than the old statement at these ratios (the aggregate has 12:1 and 2:1 rows per raw row here, the dev's 60:1 assumes one sample a second). The slice should be dropped, or redesigned and measured on the real hypertable at production ratios (the owner check the dev left open). |
+| 2 | S4 | MEDIUM (display only) | **Two differences from the old answer that `TESTING.md` does not list**, pinned as differences by `qa_pinned_difference_a_hole_in_the_aggregate_is_not_counted` and `..._late_rows_in_a_materialised_minute_...`: (a) a HOLE in the aggregate is not counted: the refresh policy re-materialises only the last 12 hours (`start_offset`), so a scheduler stall longer than that (BUG-004 was 20 days) leaves the stalled window unmaterialised for good, and the statement misses exactly the raw rows of the hole while `edge` (the newest bucket) is past it; (b) raw rows that arrive late into an already materialised minute are missing from that bucket's `sample_count` until the next refresh. |
+| 3 | S1 | LOW-MEDIUM | **Label values are not escaped by `prometheus-client` 0.23.1**: a `"` or a newline in a job's `proc_name` or in a hypertable name (the catalog, i.e. an administrator) breaks the exposition line and a scraper rejects the WHOLE scrape (`qa_pinned_defect_hostile_label_values_are_written_unescaped`). Fix: drop or replace such characters before they become label values. |
+| 4 | S1 | LOW | The read uses the single shared connection of the metrics pool: up to four statements of 2 s each, once a minute, are head-of-line blockers for the other users of that connection (ingest, charts); a scrape is delayed by at most the 8 s deadline (`qa_scrapes_queued_behind_a_hung_read_...`: eight queued scrapes wait one deadline, not eight). Prometheus' default 10 s scrape timeout leaves 2 s. |
+| 5 | S1 | LOW | The series cover every scheduled job, system ones included (`policy_telemetry`, `policy_job_stat_history_retention`; with `telemetry_level = off` the telemetry job showed +1299 s overdue). An alert on `vezha_metrics_job_overdue_seconds` must select `proc_name` (the architect's rules do: compression, refresh). |
+| 6 | S4 | LOW | The `LIMIT 1` probe of a server that has aggregate buckets but NO raw row (a cleared server inside the 7 days) can plan as `Seq Scan ... LIMIT 1` and read the whole raw table once per such server (18 servers over 900k rows: 18 x 209 ms on plain Postgres). Rare in production. |
+| 7 | S2 | INFO | The comment stripper cuts a line at the first `--`, so a `--` inside a string literal would hide the rest of its line from the fingerprint. The schema has none (pinned by `qa_the_schema_has_no_code_before_a_line_comment_and_no_block_comment`); every policy, interval and option change, including the real-time flip written three ways, changes the hash (`qa_the_fingerprint_sees_each_policy_and_option_change`). |
+| 8 | S3 | INFO | `VEZHA_TIMESCALE_RETENTION_DAYS` is read nowhere in production code any more (only the test guards and `backend-tests.sh` name it). `stack/stack.yml` passes `TIMESCALE_RETENTION_DAYS` (no `VEZHA_` prefix) to two services and `stack.env` / `DEPLOY.md` / `ci/README.md` mention the variable; the old handler read the `VEZHA_`-prefixed name, which the stack never set into the container, so production always showed 7. |
+
+### S1 on a real TimescaleDB 2.32.1, and the privileges
+
+All four statements run unchanged on the real views and functions and return what the gauges promise: the jobs (7 on a fresh schema: telemetry, job-stat history retention, and compression / retention / refresh of both hypertables, the aggregate's jobs named by `metric_samples_1m`), the job that never ran has age `Infinity` (the parse gives "no value"), 2 deliberately decompressed old chunks are counted by the overdue statement with their size (4.25 MB), `hypertable_size` of the raw table and of the aggregate. In production the metrics database user is `POSTGRES_USER` of the `timescaledb` image (`stack/stack.yml`, `vezha`), the bootstrap SUPERUSER, so every statement is allowed; a role with only `CONNECT` and `USAGE ON SCHEMA public` also ran all four here. A role that could not run them would give one `warn` line at the transition and `vezha_metrics_storage_up 0` and no other series (the failure path is tested). `/metrics` is authenticated (bearer token, platform admin) and, with a warm cache, costs one mutex lock and a clock comparison. Label cardinality is bounded by the jobs and hypertables that exist now: the series are replaced by every read (`qa_series_of_vanished_jobs_and_hypertables_do_not_accumulate`). The statements are constants, the only interpolated value is the `u32` timeout; they only read (a read-only session runs all of them, a writing statement is refused: `qa_the_whole_read_runs_in_a_read_only_session_and_a_writing_statement_would_not`). The bound does not leak: 100 statements pipelined by another task on the same connection while bounded batches (cut and not cut) run all see `statement_timeout = 0`, and a read dropped by the deadline in the middle of a statement leaves the connection unbounded and usable.
+
+### S4 against the old statement on adversarial data
+
+`qa_the_new_statement_equals_the_old_one_on_random_deployments` (fixed seed, 24 deployments of 5 servers: long-running, stopped, started after the edge, two ranges with a hole, cleared, a random materialisation lag, a retention trim of the raw table, samples on the minute boundary, six session time zones including +05:30, -03:30, +10:30 and +12:45): equal to the old answer (counts exactly, oldest and newest to the minute) in every one, for the documented kinds of server. `qa_samples_on_the_edge_and_one_second_around_it_are_counted_once` (six edges), `qa_huge_bucket_counts_add_up_without_overflow_or_narrowing` (3e12 per bucket). The only differences beyond the documented two are findings 2 (a) and (b).
+
+### Mutation testing of the new production code
+
+One mutant per build (incremental build of the crate, then the `storage_health` and `disk_usage` filters, plain and database tier). KILLED = a test fails (or hangs, M04).
+
+| Mutant (production code) | Result | Killed by |
+|---|---|---|
+| M01 cache time ignored (`*due = None` after a read) | KILLED | `a_scrape_inside_the_cache_time_...`, `concurrent_scrapes_share_one_read`, the route test (db) |
+| M02 retry delay ignored after a failure | KILLED | `a_failed_read_is_retried_after_the_short_time_...`, `qa_scrapes_queued_behind_a_hung_read_...` |
+| M03 retry delay = cache time | KILLED | `a_failed_read_is_retried_after_the_short_time_...`, `a_failed_read_removes_every_series_...` |
+| M04 deadline removed | KILLED (hang: both hung-read tests never end; the run was stopped after 5 minutes) | `a_read_that_never_answers_...`, `qa_scrapes_queued_behind_a_hung_read_...` |
+| M05 `storage_up` stays 1 on failure | KILLED | three plain tests, `a_broken_view_makes_the_scrape_report_down_...` (db) |
+| M06 failure keeps the series | KILLED | `a_failed_read_removes_every_series_...` |
+| M07 labels `job_id` / `proc_name` swapped | KILLED | `a_full_reading_becomes_the_documented_series`, the route test (db) |
+| M08 `SET statement_timeout` (session level, leaks) | KILLED | `a_statement_over_its_bound_...` (db), `qa_the_bound_does_not_reach_statements_pipelined_...`, `qa_a_read_dropped_mid_statement_...` |
+| M09 `SET LOCAL` in a separate message | KILLED | `a_statement_over_its_bound_...` (db), `qa_the_bound_does_not_reach_statements_pipelined_...` |
+| M10 a write appended to a statement (`; DELETE ... WHERE false`) | KILLED | `every_statement_of_a_read_is_one_read_only_statement` (plain), `qa_the_whole_read_runs_in_a_read_only_session_...` (db) |
+| M11 `RAW_RETENTION_DAYS` 7 -> 30 | KILLED | `the_retention_shown_is_the_retention_the_schema_applies` |
+| M12 S4 edge without `+ 1 minute` | KILLED | six dev db tests |
+| M13 S4 `bucket >= since` -> `>` | KILLED | dev db tests, `qa_pinned_difference_a_hole_...` |
+| M14 S4 probe removed | KILLED | `a_server_whose_raw_rows_were_cleared_...`, `every_part_of_the_statement_is_needed_...`, `qa_the_new_statement_equals_the_old_one_on_random_deployments` |
+| M15 S4 probe `LIMIT 1` removed | KILLED | dev and QA db tests |
+| M16 overdue chunks: `NOT c.is_compressed` -> `c.is_compressed` | KILLED | `the_sql_names_what_the_gauges_promise`, the stand-in tests (db) |
+| M17 jobs: `WHERE j.scheduled` -> `WHERE true` | KILLED | `the_sql_names_what_the_gauges_promise`, the stand-in tests (db) |
+| M18 stale series not cleared by a read | KILLED | `a_database_that_loses_timescaledb_...`, `qa_series_of_vanished_jobs_...` |
+| M19 cache boundary `now < until` -> `<=` | KILLED | the cache and retry tests |
+| M20 `serve_metrics` does not call the refresh | KILLED | the route tests (db) |
+| M21 non-finite floats kept as values | KILLED | the stand-in tests (db) |
+| M22 overdue chunk age 2 days -> 1 day | KILLED | `the_sql_names_what_the_gauges_promise` |
+| M23 overdue seconds not clamped at 0 | KILLED | `a_full_reading_becomes_the_documented_series` |
+| M24 S4 `SUM(sample_count)` -> `COUNT(*)` | KILLED | dev and QA db tests |
+
+24 mutants, 0 survivors. The dev's tests killed every one of them on their own; the reviewer's tests add a second kill for M02, M08, M09, M10, M14, M18 and M24 (a live read-only session for M10, statements pipelined on the shared connection for M08 and M09) and cover what no mutant of the code can express: findings 2 and 3 as pinned behaviour (the real-TimescaleDB measurements of finding 1 are not a test: no CI tier has the extension).
+
+### Tests added (floor: plain 2018 -> 2025, db 1434 -> 1443)
+
+Plain (7): `qa_scrapes_queued_behind_a_hung_read_wait_for_one_deadline_not_one_each`, `qa_series_of_vanished_jobs_and_hypertables_do_not_accumulate`, `qa_pinned_defect_hostile_label_values_are_written_unescaped`, `qa_postgres_spellings_of_non_finite_floats_parse_and_are_not_values`, `qa_the_schema_has_no_code_before_a_line_comment_and_no_block_comment`, `qa_the_stripper_cuts_inside_a_literal_which_is_why_the_schema_must_have_none`, `qa_the_fingerprint_sees_each_policy_and_option_change`. Database (9): `qa_the_whole_read_runs_in_a_read_only_session_and_a_writing_statement_would_not`, `qa_the_bound_does_not_reach_statements_pipelined_on_the_same_connection`, `qa_a_read_dropped_mid_statement_leaves_the_connection_usable_and_unbounded`, `qa_the_new_statement_equals_the_old_one_on_random_deployments`, `qa_samples_on_the_edge_and_one_second_around_it_are_counted_once`, `qa_huge_bucket_counts_add_up_without_overflow_or_narrowing`, `qa_pinned_difference_a_hole_in_the_aggregate_is_not_counted`, `qa_pinned_difference_late_rows_in_a_materialised_minute_are_counted_after_the_refresh`, `qa_the_plan_on_a_million_raw_rows_discards_no_rows_in_the_raw_table`. Run of the final tree: the 7 plain and the 9 database tests pass, the 26 database tests of the `storage_health` and `disk_usage` filters pass (the whole db tier of the QA tree, 1443 tests, was not re-run: the dev tip's 1434 are the full run above).
+
+### For the integrator (run8-be, run8-s1, run8-t31)
+
+* `ci/baselines/test-floor.txt`: this branch sets plain 2025 and db 1443; on the merge the integrator adds the +7 / +9 of this branch and the +17 / +17 of the dev's commit to the other branches' totals (do not take either file whole).
+* `metrics.rs`: one new field `storage` in `VezhaMetrics` and three lines in `new()`; `main.rs`: two `mod` lines, the `serve_metrics` line `storage_health::refresh_gauges(&state).await;` after `refresh_db_gauges`, the three lines of `admin_server_disk_usage` and the S2 comment block. A branch that edits `serve_metrics` or `VezhaMetrics::new` conflicts there.
+* snapshots: `health_auth/metrics_with_admin_token` and `health_auth/db_metrics_counts_the_seeded_rows` gain 14 HELP/TYPE lines each; any other branch that adds a metric family or re-records these two must re-record them on the merged tree (the order of the families is the registration order).
+* `characterization.rs`: `STAND_IN_FILES` lists two more files; the environment guard keeps rejecting `VEZHA_TIMESCALE_RETENTION_DAYS`.
+* `TESTING.md`: sections are appended at the end; keep both of this ticket's sections.
+* S4: do not merge `PER_SERVER_USAGE_SQL` as it stands (finding 1); S1-S3 are independent of it (`disk_usage.rs` holds `RAW_RETENTION_DAYS` for S3 as well, so keep the file and drop only the statement and its db tests).
+
+### Cleanup
+
+Containers `r8v2qa-gate`, `r8v2qa-lint`, `r8v2qa-mut`, `r8v2qa-mut2`, `r8v2qa-mut3`, `r8v2qa-fin`, `r8v2qa-pg`, `r8v2qa-pg2`, `r8v2qa-ts` stopped and removed; the pulled image `timescale/timescaledb:latest-pg18` removed; `/target/r8v2qa` cleaned with `cargo clean`; scratch files in the session's `r8v2qa` folder (a recursive delete is hook-blocked) are listed in the report.
+
+## VEZHA-2 QA-fix batch
+
+Branch `run8-v2fix`, cut from `run8-v2-qa` tip 6bcbd43b (the dev's `run8-v2` 2d50c969 plus the QA tests and floors 2025 / 1443). The QA verdict was FAIL on S4 only (S1, S2, S3: PASS WITH NOTES). Decisions of the orchestrator (the owner delegated them): S4 is WITHDRAWN, and three S1 findings are fixed. Work only inside VEZHA-2; `stack/`, `agent/` and `frontend/` are untouched. Where the sections above describe S4 as live (the slice table, "S4: the disk-usage statement", the QA findings 1, 2 and 6, mutants M12 to M15 and M24, the `PER_SERVER_USAGE_SQL` lines of the integrator notes), this section supersedes them.
+
+### S4 withdrawn: the evidence and what was done
+
+QA measurement on a real TimescaleDB 2.32.1 with the real schema (24 compressed chunks): the new admin disk-usage statement was 2 to 5 times SLOWER than the one it replaces.
+
+| statement | time |
+|---|---|
+| old (`SELECT server_id, COUNT(*), MIN(recorded_at), MAX(recorded_at) FROM metric_samples GROUP BY server_id`) | 147 ms to 307 ms |
+| new (`PER_SERVER_USAGE_SQL`, the aggregate plus the raw tail) | 711 ms to 1.48 s |
+
+Why: the edge (end of the newest materialised bucket) and the lower bound (the minute of the oldest raw row) are JOIN filters (`FROM metric_samples r, edge WHERE r.recorded_at >= edge.at`, `FROM metric_samples_1m a, since WHERE a.bucket >= since.at`), so the planner cannot exclude chunks at plan time: every raw chunk is opened and decompressed, and the whole 90-day aggregate is read. The saving the dev claimed (rows read) does not exist; the dev's plan test ran on plain Postgres tables, which have no chunk exclusion and no compression. (Measured by the QA on TimescaleDB; NOT re-measured here: this batch had no TimescaleDB.)
+
+What changed:
+
+* `main.rs`, `admin_server_disk_usage`: the original statement is back, byte for byte (`git diff ebfd9738 -- main.rs` of that function shows the S3 retention lines only: `let retention_days: i64 = disk_usage::RAW_RETENTION_DAYS;`). S3 stays.
+* `disk_usage.rs` keeps `RAW_RETENTION_DAYS` (S3 lives there); `PER_SERVER_USAGE_SQL` and its module text are deleted; the file's comment records the withdrawal and the numbers above.
+* Deleted: every S4 database test of `disk_usage_tests.rs` (the stand-in rig and the dev's ten: `the_new_statement_answers_what_the_old_one_answered_in_steady_state`, `newest_is_exact_for_a_server_with_a_raw_tail_and_a_bucket_start_for_one_without`, `with_no_aggregate_yet_the_new_statement_is_exactly_the_old_one`, `empty_tables_give_no_rows`, `a_stalled_refresh_makes_the_raw_tail_long_and_the_answer_still_right`, `aggregate_buckets_older_than_the_raw_table_are_not_counted`, `a_server_whose_raw_rows_were_cleared_is_left_out_as_before`, `a_server_cleared_and_reporting_again_still_counts_its_older_buckets_the_documented_difference`, `every_part_of_the_statement_is_needed_a_statement_without_it_differs`, `the_new_statement_reads_the_aggregate_not_the_whole_raw_table`) and of `disk_usage_qa_tests.rs` (the QA's six: `qa_the_new_statement_equals_the_old_one_on_random_deployments`, `qa_samples_on_the_edge_and_one_second_around_it_are_counted_once`, `qa_huge_bucket_counts_add_up_without_overflow_or_narrowing`, `qa_pinned_difference_a_hole_in_the_aggregate_is_not_counted`, `qa_pinned_difference_late_rows_in_a_materialised_minute_are_counted_after_the_refresh`, `qa_the_plan_on_a_million_raw_rows_discards_no_rows_in_the_raw_table`). The S2 and S3 tests of both files stay (`the_comment_fix_changed_no_sql_of_the_metrics_schema`, `the_retention_shown_is_the_retention_the_schema_applies`, `no_production_code_reads_the_retention_variable`, the `qa_` schema tests, ...). `characterization.rs`: `disk_usage_tests.rs` leaves `STAND_IN_FILES` (it creates no stand-in table any more).
+* Added (plain tier), `disk_usage_tests.rs`: `the_disk_usage_handler_runs_the_original_statement_and_not_the_aggregate_one` (the source of `admin_server_disk_usage` contains the original statement literally and does not mention `metric_samples_1m`, `PER_SERVER_USAGE_SQL` or `LATERAL`; the retention constant is used) and `the_guard_of_the_disk_usage_statement_catches_the_withdrawn_statement` (the planted shapes of the withdrawn statement are rejected by the same check). The handler's behaviour against a database is the unchanged snapshot cases of `platform_admin` (`disk_usage_with_samples` and the empty cases).
+* The QA findings 2 (two differences from the old answer) and 6 (probe plan) are moot: they described the withdrawn statement.
+
+Where the storage-footprint goal goes: VEZHA-31 (dropping TimescaleDB makes the question of counting rows in a hypertable moot) and the VEZHA-14 index work. The tuning text of `stack/` stays the owner's.
+
+### S1 fixes
+
+(a) Label values. `prometheus-client` 0.23.1 writes `"`, `\` and newline in a label value raw, so a hostile job name or hypertable name (the catalog, i.e. an administrator) made a scraper reject the whole scrape. `storage_health::label_value` replaces `\`, `"`, newlines and every other control character by `_` and cuts at 128 characters (characters, never inside one); `apply` uses it for `proc_name`, `hypertable` and `name` (`job_id` is a number). Two catalog names that differ only in such characters now share one series (the last one read wins). Tests: `label_values_lose_the_characters_that_break_the_exposition`, `hostile_label_values_are_sanitised_before_they_are_served` (every `vezha_metrics_` line well formed, exact sanitised values, the 128 cap), and the QA's pinned-defect test flipped: `qa_pinned_defect_hostile_label_values_are_written_unescaped` became `qa_hostile_label_values_no_longer_break_a_line_of_the_exposition` (same hostile input, now passes).
+
+(b) Head-of-line blocking. `READ_DEADLINE` 8 s -> 5 s (Prometheus' default scrape timeout is 10 s; each statement keeps its own 2 s bound), and stale while revalidate: `refresh` takes the gate with `try_lock`; a scrape that finds a read in flight AND an earlier answer returns `Refresh::Stale` at once and serves the series it has; only the very first read (no answer yet) is waited for by the others, at most one deadline. The gate guard is dropped with the future, so a scrape cancelled mid-read does not wedge the gate. Residual, accepted: a stale scrape may encode the registry while the reading scrape replaces the series (the families are replaced one after the other, not atomically), so one scrape in a minute can show a mix of old and new values. Tests: `while_a_read_is_in_flight_the_other_scrapes_serve_the_cached_series_at_once` (eight scrapes in under 300 ms beside a 600 ms read, one read, the old values served until it ends), `a_hung_read_costs_the_scrape_that_carries_it_the_deadline_and_the_others_nothing`, `a_scrape_cancelled_in_the_middle_of_a_read_does_not_leave_the_gate_held`, the deadline bound in `the_sql_names_what_the_gauges_promise` (`READ_DEADLINE <= 5 s`; the old bound "deadline > 3 statements", true only for 8 s, is gone). `concurrent_scrapes_share_one_read` and `qa_scrapes_queued_behind_a_hung_read_wait_for_one_deadline_not_one_each` (the first-ever read: queued scrapes still wait, one deadline) are unchanged and kill a version that serves "stale" before there is an answer.
+
+(c) System jobs. EXCLUDED by default: `policy_telemetry` and `policy_job_stat_history_retention` are filtered in `JOBS_SQL` (`AND j.proc_name NOT IN (...)`); `STORAGE_HEALTH_INCLUDE_SYSTEM_JOBS=1` (1/true/yes/on, read when the metrics object is built) uses `JOBS_WITH_SYSTEM_SQL`. The alert rules select `proc_name` (compression, refresh), so they are the same either way; with `telemetry_level = off` the telemetry job used to show a permanent lateness. The variable joins the flags of `assert_clean_environment` (`characterization.rs`), because a test process that has it set would add a job to the route test's stand-in. Tests: plain `the_system_jobs_switch_reads_the_documented_variable_as_a_flag` and `the_sql_names_what_the_gauges_promise` (extended: the two statements differ by the filter only, `Statements::production(false / true)`); database tier `with_the_system_jobs_switch_the_system_job_is_read_and_by_default_it_is_not`, the planted-statement test gained the case "filter removed", and the route test asserts job 1004 (the stand-in system job) is not served.
+
+Documentation: the module comment of `storage_health.rs` carries all three. `read_storage` and `SYSTEM_JOB_PROCS` are `#[cfg(test)]` (production reads through `Statements::production`; the list only pins the SQL), which keeps the build free of dead-code warnings.
+
+### Gates (2026-11-26, Docker only, `vezha165-live:1`, Rust 1.100.0, `/target/r8v2fix`, Postgres `neemle/pg.lite` 18 with `max_connections=100`, host load average 25 to 45; the source was copied into the container, no bind mount)
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all` | applied (the new code was reformatted once; no diff afterwards) |
+| clippy gate backend (`clippy-gate.sh backend`, own target `/target/r8v2fix/clippy`, run on a copy of the final sources) | **147 warnings in 23 groups**, "nothing new relative to the baseline" (baseline file: 171 in 26, stale): not grown. The first build of this batch showed two `dead_code` warnings (`read_storage` and `SYSTEM_JOB_PROCS` used only by tests): fixed with `#[cfg(test)]`, not baselined |
+| plain tier (`backend-tests.sh plain`, 493 s with the build) | **2033 passed, 0 failed**, 1428 ignored. The floor was 2025: +8 plain tests (6 in `storage_health_tests`: `label_values_lose_the_characters_that_break_the_exposition`, `hostile_label_values_are_sanitised_before_they_are_served`, `while_a_read_is_in_flight_the_other_scrapes_serve_the_cached_series_at_once`, `a_hung_read_costs_the_scrape_that_carries_it_the_deadline_and_the_others_nothing`, `a_scrape_cancelled_in_the_middle_of_a_read_does_not_leave_the_gate_held`, `the_system_jobs_switch_reads_the_documented_variable_as_a_flag`; 2 in `disk_usage_tests`: the S4-withdrawn guard and its planted-failure test). The gate itself reported only "the floor lags" (2033 against 2025, `FLOOR_SLACK=0`); `ci/baselines/test-floor.txt` now says `plain 2033` |
+| db tier, `db 1428` in the floor file | **NOT MEASURED as a whole tier**: at about 10 tests a minute on this host the 1428 tests need more than the time box. The number is DERIVED, and it matches the count of `#[ignore]`d tests that the plain run printed (1428): 1443 - 10 (dev S4 tests) - 6 (QA S4 tests) + 1 (`with_the_system_jobs_switch_the_system_job_is_read_and_by_default_it_is_not`). The integrator must run `backend-tests.sh db` once on the merged tree |
+| db tier, measured subsets | `storage_health` (11 tests, includes the route test with the stand-in and its system job, the planted-statement test with the new case, the QA read-only and pipelining tests): **11 passed**. The filters `disk_usage` and `health_auth` of the same run matched no database test (the S4 database tests are gone; the `health_auth` snapshot cases live in an `http_characterization_*` suite), so the two `/metrics` snapshots of `health_auth` were NOT run in the database tier; no metric family was added or removed by this batch, and the plain-tier `/metrics` snapshot (`health_auth/metrics_with_admin_token`, memory tier) passed in the 2033. `http_characterization_admin` db tests (138, with `VEZHA_CASE=disk_usage_with_samples` so the `disk-usage` snapshot case runs): **138 passed, 0 failed**; the `disk-usage` snapshots are unchanged, which is what a restored statement must give |
+| snapshots | not changed by this batch (no `*.snap` file is in the diff); compared on the host with `git status` |
+
+One flake of my own in the log of the first DB run, for the record: `with_the_system_jobs_switch_...` compared two readings taken a moment apart (the ages in seconds differ: `now()` moves); it now compares the job ids, names and tables. A first DB run with the filter `characterization` was stopped by me: that filter also matches the 670 `http_characterization_*` database tests, far more than the modules of this batch.
+
+### Planted failures (one mutant per run, on the final code, in the container copy; the file restored after each run; the plain tier of `storage_health`, `disk_usage` and `characterization`)
+
+Each run is an incremental rebuild of the crate (5 to 7 minutes on this host), so the time box allowed two of the six.
+
+| Mutant | Result | Killed by |
+|---|---|---|
+| M1 label values unsanitised (`label_value` keeps `\`, `"` and control characters) | KILLED (measured) | `hostile_label_values_are_sanitised_before_they_are_served`, `label_values_lose_the_characters_that_break_the_exposition`, `qa_hostile_label_values_no_longer_break_a_line_of_the_exposition` |
+| M2 stale-while-revalidate removed (a scrape that finds a read in flight queues on the gate) | KILLED (measured) | `a_hung_read_costs_the_scrape_that_carries_it_the_deadline_and_the_others_nothing`, `while_a_read_is_in_flight_the_other_scrapes_serve_the_cached_series_at_once` |
+| M3 `READ_DEADLINE` 5 s -> 8 s | NOT RUN (time box). Expected: `the_sql_names_what_the_gauges_promise` (`deadline <= 5 s`) | not measured |
+| M4 system jobs included by default (`Statements::PRODUCTION.jobs = JOBS_WITH_SYSTEM_SQL`) | NOT RUN. Expected: `the_sql_names_what_the_gauges_promise` (`Statements::PRODUCTION.jobs == JOBS_SQL`), and in the database tier `the_statements_read_the_standin_views_as_documented`, `with_the_system_jobs_switch_...` | not measured |
+| M5 the S4 statement back (the handler reads `metric_samples_1m`) | NOT RUN. Expected: `the_disk_usage_handler_runs_the_original_statement_and_not_the_aggregate_one`; the same check on the planted shapes passes in `the_guard_of_the_disk_usage_statement_catches_the_withdrawn_statement` | not measured |
+| M6 `RAW_RETENTION_DAYS` 7 -> 30 | NOT RUN. Expected: `the_retention_shown_is_the_retention_the_schema_applies` (it was killed by this mutant in the QA's M11, on the same constant and test) | not measured |
+
+The script that plants them (one perl substitution each, run in the container copy, restore after each run, the plain filters `storage_health`, `disk_usage`, `characterization`) is not in the repository; M3 to M6 are single-token edits that the integrator or the next QA can plant in minutes.
+
+### Cleanup
+
+Containers `r8v2fix-dev` and `r8v2fix-pg` stopped and removed (explicit names); `/target/r8v2fix` cleaned with `cargo clean` (the clippy subdirectory included); no volume or network created. Scratch files of the session's `r8v2fix` folder are listed in the report (a recursive delete is hook-blocked).
+## VEZHA-31 first slices
+
+Branch `run8-t31`, cut from `main` 7eb455dc. The first additive slices of the "drop TimescaleDB" epic, built from the ARCHITECT HANDOFF comment on VEZHA-31 (`1589fc23`): plain PostgreSQL with application-owned partitioning, a rollup worker and a retention worker, side by side with the TimescaleDB code. **No production behaviour changes in this branch**: nothing starts the new code (the one entry point, `metrics_maintenance::spawn_from_lookup`, is not called by any service, and its switch `METRICS_MAINTENANCE` defaults to OFF), and the TimescaleDB schema (`METRICS_SCHEMA_SQL`), the alert evaluator, the routes and `stack/` are untouched. No tracker item was created (the orchestrator posts the tracker comments).
+
+### Slices
+
+| slice (handoff) | status | where |
+|---|---|---|
+| S2, the additive part: partition manager, storage detection, the 23514 ensure-and-retry helper, the new schema as a NEW constant | DONE | `metrics_partition.rs`, `metrics_schema_partitioned.rs` |
+| S3: rollup worker (recompute-not-increment upsert, watermark, lookback, catch-up, advisory-lock leader) | DONE | `metrics_rollup.rs` |
+| S5: retention worker (partition drop for raw and rollup, dry run, env settings with the legacy aliases, first-run report, rollup guard, lock) and the closed-partition `VACUUM (ANALYZE)` | DONE (library) | `metrics_retention.rs` |
+| S2/S5 skeleton: the switch, one cycle, the supervised loop | DONE (library, not started by anything) | `metrics_maintenance.rs` |
+| S0 (owner measurements) | owner step, not done here | |
+| S1 (VEZHA-38a, `MetricsRepo` port and the writer move) | NOT DONE | see below |
+| S2, the rest: replacing `METRICS_SCHEMA_SQL` and the 4 stand-ins, the drift test | NOT DONE | see below |
+| S4 (VEZHA-38b, reads and admin), S6 (`metrics-backfill`), S7, S8, S9 | NOT DONE | |
+
+### NOT DONE, with the hotspots and why
+
+* **Wiring.** `spawn_from_lookup(conn_str, lookup)` has to be called once next to `audit_retention::spawn_from_lookup` in the business-api start (`main.rs` around the line that starts the audit retention worker, handoff says 4362). It is a `main.rs` hunk, and `main.rs` is being edited by VEZHA-33 S1 and VEZHA-22, so it was left out of this run (this branch touches `main.rs` in ONE hunk: the ten `mod` lines after `mod metrics;`). The new modules carry `#![allow(dead_code)]` for the same reason; remove it in the wiring commit.
+* **The writer's retry.** `metrics_partition::execute_with_partition_retry(client, &PartitionSpec::raw(), sql, params)` is the helper the evaluator's multi-row `INSERT INTO metric_samples` must call (`alert_eval.rs:766`, S1, hotspot `alert_eval.rs`). Not wired: `alert_eval.rs` belongs to S1.
+* **The schema switch.** `METRICS_SCHEMA_SQL` (`main.rs` 4002-4090, applied at `run_migrate` 2313 and at the aux-mode start 4263) still creates the hypertable and the continuous aggregate. `PARTITIONED_METRICS_SCHEMA_SQL` is a new constant that nothing applies yet; choosing between the two (a config flag in the migrator, default the old one) is a `main.rs` change. The four plain-table stand-ins (`alert_pipeline.rs:39`, `cluster_fixture.rs:201-214`, `vacuum_route_tests.rs`, `http_characterization_admin_tests.rs`) and the drift test `characterization.rs:4273-4370` stay as they are: they describe the TimescaleDB schema, which is still the production one. Make the new schema idempotent on a Legacy database (all statements skipped when `detect_storage` says `Legacy`) when the migrator is changed.
+* **Reads and admin (S4):** incident `main.rs:9936`, METRICS_RANGE_SQL `16568` (+ the 15 minute raw bound), historical `16688/16709`, stream `16981`, disk usage and `hypertable_size` `14039-14264` (size from `pg_inherits` via `metrics_partition::list_partitions`, which already returns `bytes` and `est_rows`), `clear-metrics` (also the rollup), `vacuum-metrics` (`VACUUM (ANALYZE)` instead of `VACUUM FULL`).
+* **Counters.** The workers keep their counters as process-wide `Counter`s inside their own modules (`lost_samples`, `partition_retries`, `rollup_failures`, `partitions_dropped`, `retention_failures`, `retention_skips`, `maintenance_panics`), like the audit worker's, and NOT in the scrape registry, so no `/metrics` snapshot changes. Exposing them means `metrics.rs` (S5's hotspot) and the snapshots.
+* **Not tested here, needs a real TimescaleDB:** `Storage::Legacy` is decided by `classify(has_timescale, relkind)` (pure, tested); the `pg_extension` query itself cannot return a row on `pg.lite`. The schema applied over a Legacy database was not run (nothing applies it).
+
+### Tests added
+
+Plain tier (31) and database tier (34, `#[ignore]`, one database per test from the harness, so no table, schema or counter is shared; no test asserts on a process-wide counter):
+
+* `metrics_partition_tests` (plain 10, DB 9): the boundary instant belongs to the later 6 hour partition, daily partitions, names in UTC and their round trip (foreign names, 31 November, hour 7, daily-vs-hourly are not ours), year end / leap day / 2100 / pre-epoch, the US and EU clock-change days have four partitions each, the plan has no gap and no overlap, the DDL text (idempotent, explicit `+00:00`), the advisory lock first in one batch, identifier and width checks, the storage verdict, the new schema text; DB: schema twice with the BRIN-only raw table and the rollup primary key, `ensure` idempotent (created 10, then 0, three times), each row in its partition (boundary rows included, a `+05:30` offset), no dependence on the session `TimeZone` (4 zones, listing from another zone and `DateStyle`), year-end partitions take rows in the new year, two connections creating the same partitions at once (25 rounds), a DEFAULT partition is not listed, the 23514 ensure-and-retry saves a row once and a second miss is returned, the storage kinds (Absent, Unpartitioned, Partitioned).
+* `metrics_rollup_tests` (plain 6, DB 11): minute floor, lookback / open minute / clock behind the watermark / first run, the catch-up cut into 60 minute windows capped at 24, whole minutes only, the statement text (recompute, `GREATEST`, `IS DISTINCT FROM`), the waits; DB: the rollup equals a Rust oracle over 3000 random rows (fixed seed `0x5EED0031`, 6 servers, 5 keys, 3 label sets, rows exactly on `:00.000000` and `:59.999999`) and the totals match the raw count, idempotent over repeats and overlapping windows, an unchanged bucket keeps its `xmin` and a changed one does not, the open minute is rolled and recomputed and the lookback boundary is exact to the microsecond, minute-edge samples in 4 session zones, distinct labels, a rollup row of a dropped raw day is left alone, a watermark that is not on a minute never cuts a bucket, the catch-up after downtime (5 h, 2 windows per cycle, a monotonic watermark), an empty window and a clock behind the watermark, a window that cuts a minute is refused, one leader and a dead leader's lock is released.
+* `metrics_retention_tests` (plain 11, DB 11): settings (defaults 3 / 90, 0, 12 invalid shapes incl. blank, the legacy names and their precedence, the dry-run switch), the one day floor of the cutoff, due selection (a partition ending exactly at the cutoff is due, the one that holds now never, the cap takes the oldest first, the rollup guard), the report, the waits, a source guard (partitions are dropped, rows never); DB: only expired partitions are dropped and really gone (not just detached), a re-run / retention 30 d / retention off drop nothing, a dry run, at most 8 per cycle, a raw partition the rollup has not covered is held back (never-ran and partly covered), foreign tables and a name that disagrees with its bound are never touched, the rollup keeps 90 days while raw keeps its own, two workers at once drop each partition once, a held lock means `locked_out` and nothing is done, a reader that blocks the detach delays it and the next cycle finishes it, a detached leftover is found and dropped, closed partitions are vacuumed once each.
+* `metrics_maintenance_tests` (plain 4, DB 3): the switch (default OFF, unclear = OFF), nothing is spawned unless it is on, the supervisor restarts after a panic and after an end; DB: an ordinary table or an empty database makes the cycle idle (nothing created, the old row stays), one cycle ensures + rolls up + applies retention + vacuums, two connections have one rollup leader.
+
+### Planted failures (14, all red)
+
+All 14 were applied to the production files at once in ONE build (`/target/r8t31`, a script outside the repository, exact-text replacement, files restored afterwards, `git status` clean), then the plain tier and the `--ignored` tier of the four modules were run. A mutant counts as killed when its named test (the first one) went red; the failures of the other tests are the same mutants cascading. 14 of 14 killed, none survived. (A mutant that is killed here is not proof that the unmutated test passes: that is the "Gates" table below.)
+
+| # | planted failure | file | killed by |
+|---|---|---|---|
+| P1 | off-by-one boundary: the partition start is computed from `t - 1 s` | `metrics_partition.rs` | `a_boundary_instant_belongs_to_the_later_six_hour_partition` (plain), `each_row_lands_in_its_partition_and_a_boundary_row_in_the_later_one` (DB) |
+| P2 | wrong time zone: the DDL bounds lose their `+00:00` (interpreted in the session zone) | `metrics_partition.rs` | `the_session_time_zone_moves_no_boundary_and_no_name` |
+| P3 | retention drops the current partition: the cutoff is now + 2 days | `metrics_retention.rs` | `only_the_expired_partitions_are_dropped_and_they_are_really_gone` |
+| P4 | rollup double count: `sample_count = old + EXCLUDED` | `metrics_rollup.rs` | `running_again_and_over_overlapping_windows_gives_the_same_rows`, `the_statement_recomputes_and_never_increments_...` |
+| P5 | missing lock: the partition DDL batch has no advisory lock | `metrics_partition.rs` | `the_advisory_lock_comes_first_in_one_batch_with_every_statement` (plain), `two_connections_creating_the_same_partitions_at_once_never_fail` |
+| P6 | non-idempotent DDL: no `IF NOT EXISTS` | `metrics_partition.rs` | `the_ddl_is_idempotent_...` (plain), `ensure_creates_the_window_and_is_idempotent` |
+| P7 | missing leader lock: `try_become_leader` is always true | `metrics_rollup.rs` | `only_one_connection_is_the_leader_and_a_dead_one_gives_the_lock_up`, `two_connections_at_once_have_one_rollup_leader` |
+| P8 | missing retention lock: `try_lock` is always true | `metrics_retention.rs` | `two_workers_at_once_drop_each_partition_once_and_a_held_lock_means_nothing_is_done` |
+| P9 | retention ignores the rollup guard (drops raw the rollup has not covered) | `metrics_retention.rs` | `raw_partitions_the_rollup_has_not_covered_are_held_back` (plain), `a_raw_partition_the_rollup_has_not_covered_is_held_back_in_a_real_run` |
+| P10 | lookback off by one (3 -> 2 minutes) | `metrics_rollup.rs` | `the_open_minute_is_rolled_and_recomputed_and_the_lookback_boundary_is_exact`, `a_cycle_window_has_the_lookback_...` (plain) |
+| P11 | unconditional upsert (a bucket that did not change is rewritten) | `metrics_rollup.rs` | `a_bucket_that_did_not_change_is_not_rewritten_and_one_that_did_is`, `the_statement_recomputes_...` (plain) |
+| P12 | the window start is not floored to a minute (a bucket can be cut) | `metrics_rollup.rs` | `a_cycle_window_has_the_lookback_the_open_minute_and_whole_minutes` (plain), `a_watermark_that_is_not_on_a_minute_never_cuts_a_bucket` |
+| P13 | the writer does not retry after a missing partition | `metrics_partition.rs` | `a_write_with_no_partition_ensures_and_retries_once` |
+| P14 | the retention floor of one day is removed from the cutoff | `metrics_retention.rs` | `no_setting_makes_the_cutoff_later_than_now_minus_one_day` |
+
+### What the next dev must do
+
+1. Wait for the safety net and the S1 port; then wire `metrics_maintenance::spawn_from_lookup(Some(state.metrics_db.conn_str.clone()), &lookup)` beside the audit retention worker (business-api only, `main.rs`), and remove the three `#![allow(dead_code)]` lines of the library modules. The switch stays OFF in `stack/stack.env` until the owner steps O1-O5 of the handoff are done.
+2. S1 (writer): call `execute_with_partition_retry` from the evaluator's `INSERT INTO metric_samples` (the call changes nothing on a Legacy / Unpartitioned database: the first attempt succeeds).
+3. S2 (rest): the migrator picks `PARTITIONED_METRICS_SCHEMA_SQL` or `METRICS_SCHEMA_SQL` by a flag (default the old one); the 4 stand-ins and the drift test follow the schema that is in production at the time (see the handoff, section 4).
+4. S4: reads and admin through the port; use `list_partitions` (`bytes`, `est_rows`) for the disk view.
+5. Check on a real prod-sized dataset (S7): the BRIN-only raw table against the incident-snapshot query gate (2 s), the cost of `DETACH .. CONCURRENTLY` with real readers, the 15 second rollup cycle time, and the `INITIAL_LOOKBACK_MINUTES` (a day) of a fresh database.
+6. Known limits, by design: a raw row older than the 3 minute lookback that arrives after its minute was rolled is not in the rollup; `ensure` creates partitions for the instants of a window around now only (a backfill of old months, S6, must call `ensure_between` over its range first); the rollup recompute needs `lookback << raw retention` (the 1 day floor).
+
+### Gates
+
+Docker image `vezha165-live:1` (Rust 1.100.0), ONE target directory `/target/r8t31` on `vezha165-target`, registry `vezha-shared-cargo`, disposable `pg.lite` `r8t31-pg` (`-c max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), working container `r8t31-work`.
+
+| gate | result |
+|---|---|
+| `cargo test -p vezha-backend --no-run` (clean tree, the commit) | builds, no warning |
+| fmt (`cargo fmt --all -- --check`, backend) | clean (before this commit only my new files had diffs; formatted) |
+| plain tier, the whole unit-test binary of `vezha-backend`, run directly | 2032 passed, 0 failed, 1451 ignored (= floor 2001 + my 31; the DB tier is the ignored ones) |
+| the four new modules, plain | 31 passed, 0 failed |
+| the four new modules, DB tier (`--ignored --test-threads 8`) | 34 passed, 0 failed |
+| the other DB tests (1417 before) | NOT run in this session (the whole DB tier takes long on the shared host); nothing outside the new modules runs against the new code. The floor `db 1451` = 1417 + 34 is arithmetic from the unchanged old floor, not a measured whole-tier count |
+| floor `ci/baselines/test-floor.txt` | `plain 2001 -> 2032` (measured: the binary above), `db 1417 -> 1451` (1417 + the 34 measured) |
+| `cargo test --workspace` and `scripts/ci/backend-tests.sh` as scripts | NOT run (I ran the unit binary directly, which is what the tiers run; the other test binaries of the workspace are untouched) |
+| clippy gate backend (`scripts/ci/clippy-gate.sh backend`, 147 warnings in 23 groups must not grow) | first run: FAIL, 7 warnings in my new files (`collapsible_if`, `needless_lifetimes`, `cloned_ref_to_slice_refs`, 4 x `type_complexity` in tests); fixed (let-chain, elided lifetime, `slice::from_ref`, a `Rows` type alias); second run: OK, 147 in 23 groups, nothing new relative to the baseline (141 s) |
+| tests after the clippy fixes | the four modules were rebuilt and re-run after these edits: see the last paragraph |
+
+**Mutation caveat:** the planted failures were run on a build that also contained the four count fixes of this commit's tests (a first run had found three tests that expected 12 partitions where the window needs 10: my arithmetic, fixed in the tests; nothing in the code changed). The unmutated tree was then rebuilt (after `touch`, because the restored files had their old mtime and cargo would have reused the mutated build) and run clean: the numbers above.
+
+**State after the clippy fixes:** the four edits (an elided lifetime, a let-chain, `slice::from_ref`, a type alias) were type-checked by the clippy gate (`--all-targets`), and fmt is clean; the tests were last RUN on the tree before them (31 plain, 34 DB, whole unit binary 2032 passed). The first rebuild for a re-run hit `Cannot allocate memory` while reading source files (other sessions on the host); the retry built, and on the FINAL tree (the commit that carries this text) the four modules passed again: 31 plain, 34 DB, 0 failed. The whole unit binary was not re-run after the clippy edits. If you merge this, run `cargo test -p vezha-backend metrics_` and `-- --ignored metrics_partition_tests metrics_rollup_tests metrics_retention_tests metrics_maintenance_tests` once.
+
+### Cleanup
+
+Container `r8t31-work` and `r8t31-pg` stopped and removed with `docker stop` / `docker rm`; `cargo clean` of `/target/r8t31`; the log files `/target/r8t31-*.log` of the working container were removed one by one; scratch files in the session's scratchpad `r8t31/` are listed in the report of the run (recursive deletes are blocked).
+
+## VEZHA-31 first slices: independent QA (run8-t31-qa)
+
+Branch `run8-t31-qa` on `run8-t31` d378d1ae. Verdict: **PASS WITH NOTES** for what the slices claim (library code, switch OFF, nothing
+spawns it: no caller outside the four modules and their tests); **NOT SAFE TO WIRE** before findings F1 to F3 below are fixed.
+Image `vezha165-live:1`, own `pg.lite` (`max_connections=100`), `FLOOR_SLACK=0`, sources copied into the container.
+
+### Gates, measured on d378d1ae
+
+| gate | result |
+|---|---|
+| plain tier (`backend-tests.sh plain`: `cargo test --workspace --locked`) | 2032 tests: 2030 passed, 2 failed under a host load average of 25-35 (`nonce_cache_tests::a_whole_generation_of_expired_entries_...` and `::one_server_at_its_cap_pays_a_bounded_scan_per_insert`, wall-clock bounds of 5 s / 25 s measured in a debug build); both pass alone (`nonce_cache_tests`: 29 passed in 23 s). Not related to VEZHA-31. Floor `plain 2032` is right. |
+| DB tier, the unit binary run directly (`--ignored --test-threads 8`, 1661 s) | **1451 passed, 0 failed.** The derived floor `db 1451` is right (1417 + 34 measured, no hidden loss). The script form was not run (the clippy build held the target lock); the second test binary (`clippy_threshold_canary`) has no ignored test |
+| clippy gate backend | 147 warnings in 23 groups now; the baseline FILE of this branch still says 171 in 26: "OK: nothing new", 8 groups improved (tolerated). The dev's 147/23 is confirmed; a refresh of `ci/baselines/clippy-backend` is the integrator's choice |
+| fmt (my new file) / clippy with my file | clean / nothing new |
+| snapshot drift | none (no `.snap` changed or created) |
+
+### Findings, ranked (all in not-yet-wired code; the first three are pinned by tests of this branch, `metrics_t31_qa_tests.rs`)
+
+| # | severity | finding |
+|---|---|---|
+| F1 | HIGH for the wiring slice | **A rollup after a downtime longer than the ensure window never recovers.** `maintenance_cycle` ensures rollup partitions for `now - 1 day .. now + 2 days` only, and `rollup_step` is not wrapped in the 23514 retry. A worker that was off (or a database that was down) for more than a day starts at `watermark - 3 min`, hits the first bucket with raw data older than yesterday: `no partition of relation "metric_samples_1m" found for row`, every cycle, forever. The watermark stops before that window, so the raw retention guard holds every later raw partition back: disk grows until someone creates the partitions by hand. The architect's risk 4 ("catch-up on restart") is therefore false beyond a day. Test `pinned_defect_a_rollup_after_a_downtime_...` (it also shows the cure: the same cycle succeeds once the rollup partitions of the gap exist). Fix: `ensure_between(rollup, window.from, window.to)` before every window (or the retry helper around the upsert). |
+| F2 | HIGH (reachable from an agent) | **One oversized `labels_json` blocks the whole rollup.** The rollup primary key is a btree over `(server_id, bucket, metric_key, labels_json)`; a key over about 2.7 KB that does not compress fails with `index row size .. exceeds btree maximum` (SQLSTATE 54000). Ingest allows 4096 bytes per label value and 32 labels (`telemetry_ingest.rs`), the raw table has no btree so the row is accepted. The failing window is retried every 60 s, the watermark stops, the retention guard holds raw back. The Timescale aggregate had no such key. `pinned_defect_one_oversized_label_set_...`. Fix: cap `labels_json` where it is written, or key the rollup on `md5(labels_json)` / a hash column, and isolate a failing window (skip the series, count it, advance). |
+| F3 | MEDIUM (reachable) | **Two finite huge values overflow `avg()`** (`22003`, value out of range) and block the window the same way (non-finite values are filtered at ingest, finite ones near 1e308 are not). `pinned_defect_two_huge_finite_values_...`. Same cure as F2 (per-window isolation) or a range check at ingest. |
+| F4 | MEDIUM | **`ensure_between` that CREATES a partition waits for the parent**: `CREATE TABLE .. PARTITION OF` takes ACCESS EXCLUSIVE on the parent, so it queues behind any reader (an incident snapshot) and everything queues behind it. `ensure_between` itself sets no `lock_timeout`; the worker's connection has 5 s (`apply_bounds`) but the writer's retry (`execute_with_partition_retry`, the pool connection) has none. Ensure over existing partitions takes no parent lock (tested). `ensure_over_existing_partitions_never_waits_...`. Fix: `SET LOCAL lock_timeout` in the ensure batch, or create standalone and `ATTACH` (SHARE UPDATE EXCLUSIVE). |
+| F5 | LOW-MEDIUM | `metrics_rollup::run_cycle_logged` and `rollup_failures()` are dead: `maintenance_cycle` calls `rollup_cycle` directly, so the rollup failure counter never moves and a stuck rollup (F1-F3) is only a `warn!` every 60 s. |
+| F6 | LOW | The guard "never drop raw the rollup has not covered" is watermark-only: a fresh database starts the rollup a day back, so raw partitions between 1 and 3 days old (retention default 3) are dropped without ever being rolled up (by design for an empty database; wrong after a migration without S6 backfill). Default raw retention is 3 days against 7 today (`stack.env`). |
+| F7 | LOW | `is_no_partition_error` matches the English message text besides SQLSTATE 23514 (a translated `lc_messages` disables the retry); the vacuum step runs under the 30 s `statement_timeout` (a large closed partition is cancelled every hour and never recorded as vacuumed; the stale-record clean-up is skipped with it); `list_partitions` leaves a transaction open if `BEGIN; SET LOCAL ..` fails half way or the future is dropped between BEGIN and ROLLBACK (matters only if a pooled connection is passed in); `METRICS_MAINTENANCE` accepts `yes`/`no` (docs say on/true/1). |
+
+Checked and sound: identifiers are validated (`valid_identifier`, `parse_name` round trip) or come from the catalog after `parse_name`, so no injection path; every bound carries `+00:00`; half-open `[from, to)`; month and year ends, leap day, 2100, pre-epoch, the clock-change days and eight session time zones (fuzz below); no default partition; advisory keys are `hashtext` of four distinct names (distinct values asserted; the alert evaluator's `hashtextextended` keys live on a different 64-bit space); the xact lock of the ensure is released with the batch, the session locks live on the worker's own `connect_postgres_within` connection (not a pool: no leak), a dead connection gives them up; the rollup upsert recomputes, `IS DISTINCT FROM` keeps NaN stable; `METRICS_MAINTENANCE` unset/blank/off = OFF, an unknown value = OFF with an ERROR; panic restart is supervised; no secret reaches a log line (errors carry the SQLSTATE text and the label, never the connection string).
+
+### Planted failures: 26, one per run (plain subset first, then the DB subset of the module when the plain one survived)
+
+| # | change | result |
+|---|---|---|
+| P1 | partition start from `t - 1 s` | killed (plain, 11 tests) |
+| P2 | bounds lose `+00:00` | killed (plain `the_ddl_is_idempotent_...`) |
+| P3 | retention cutoff = now + 2 days | killed (plain `a_partition_is_due_when_it_ends_...`, `no_setting_makes_the_cutoff_...`) |
+| P4 | `sample_count = old + EXCLUDED` | killed (plain `the_statement_recomputes_...`) |
+| P5 | no advisory lock in the ensure batch | killed (plain `the_advisory_lock_comes_first_...`) |
+| P6 | no `IF NOT EXISTS` | killed (plain) |
+| P7 | `try_become_leader` always true | plain survived; DB killed (`only_one_connection_is_the_leader_...`) |
+| P8 | retention `try_lock` always true | plain survived; DB killed (`two_workers_at_once_drop_each_partition_once_...`) |
+| P9 | retention ignores the rollup guard | killed (plain) |
+| P10 | lookback 3 -> 2 | killed (plain `a_cycle_window_has_the_lookback_...`) |
+| P11 | unconditional upsert | plain survived; DB killed (`a_bucket_that_did_not_change_is_not_rewritten_...`) |
+| P12 | window start not floored | killed (plain) |
+| P13 | no retry after a missing partition | plain survived; DB killed (`a_write_with_no_partition_ensures_and_retries_once`) |
+| P14 | retention floor of one day removed | killed (plain `no_setting_makes_the_cutoff_...`) |
+| M1 | `list_partitions` without `SET LOCAL TimeZone = 'UTC'` | **survived, equivalent**: the bound is deparsed and cast back in the same session, the offset is in the text |
+| M2 | plan `to` exclusive (`b.from < to`) | plain survived; DB killed (`each_row_lands_in_its_partition_...`) |
+| M3 | rollup leader lock name = the partition ensure lock name | **survived the dev's plain and DB tiers**; killed by `the_session_locks_of_the_workers_never_block_...` and the fuzz test's key check (with the shared key the writer's ensure waits for the leader's whole life) |
+| M4 | retention `<` instead of `<=` | killed (plain) |
+| M5 | rollup lookback 0 | killed (plain) |
+| M6 | watermark never advanced | killed (plain) |
+| M7 | rollup step error swallowed (`unwrap_or(0)`) | **survived the dev's plain and DB tiers**; killed by the three `pinned_defect_*` tests |
+| M8 | retention cap `take(max + 1)` | killed (plain) |
+| M9 | guard `CoveredUpTo(None)` lets everything go | killed (plain) |
+| M10 | vacuum treats every partition as closed | plain survived; DB killed (`closed_partitions_are_vacuumed_once_each_...`) |
+| M11 | rollup window without the open minute | killed (plain) |
+| M12 | `METRICS_MAINTENANCE` unset = ON | killed (plain, 2 tests) |
+
+### Fuzz
+
+`the_rollup_equals_a_direct_sql_aggregate_across_clock_changes_month_ends_and_session_zones` (fixed seed `0x5EED00310A11`, 4000 rows in 10 two-hour clusters around the US and EU clock changes, 31 Jan, 28 Feb, 31 Dec, 29 Feb 2028, 28 Feb 2100 and 1999, duplicate instants, exact `:00.000000` / `:59.999999` edges, quarter-integer values (exact sums), 5 % each of +Infinity, -Infinity and NaN): the rollup of every window (two windows and an overlapping repeat) under eight session zones (UTC, New York, Kyiv, Kolkata, Kathmandu, Lord Howe, Chatham, St John's) has zero rows of difference with `date_trunc('minute') + avg/min/max/count` over the raw table, both directions of `EXCEPT`, and the counts sum to the raw row count. Result: PASS.
+
+### For the integrator and the next slice
+
+* `main.rs`: the `mod` block is one hunk (ten lines plus my two, `#[cfg(test)] mod metrics_t31_qa_tests;` after `mod metrics_schema_partitioned;`), the other branches add `mod` lines at other places; resolve by keeping both. Floors: this branch is `plain 2032`, `db 1457` (1451 measured + my 6 DB tests; the full tier was run before they were added, so 1457 is arithmetic on a measured base); on the merged tree the floors are the measured counts of that tree, not a sum of the branches'. `TESTING.md`: appends only, keep both sections.
+* The wiring slice must: ensure the rollup partitions of the window before the upsert (F1), isolate a failing window (F2, F3, F5: count it, skip the series, move the watermark), bound the writer's ensure with a `lock_timeout` (F4), keep the lock keys distinct (the M3 test), flip the three `pinned_defect_*` tests when it fixes them, and take its connection from `connect_for_run`, never from the pool, for anything that holds a session lock.
+
+## VEZHA-31 QA-fix batch
+
+Branch `run8-t31fix`, cut from `run8-t31-qa` 564dcd8c (the dev's `run8-t31` d378d1ae plus the QA commits). The fixes of the QA findings F1 to F7 for
+the first slices of the "drop TimescaleDB" epic. **Still library-only**: nothing starts the code (`metrics_maintenance::spawn_from_lookup` is
+called by no service, its switch defaults to OFF), `main.rs` is touched only in the mod block (two lines: `#[cfg(test)] mod metrics_t31_fix_tests;`),
+`stack/`, `agent/` and `frontend/` are untouched, no tracker item was created. Everything below was built and run in the image `vezha165-live:1`
+(Rust 1.100.0), target `/target/r8t31fix`, a disposable `pg.lite` (PostgreSQL 18.6, `max_connections=100`), `FLOOR_SLACK=0`, the source copied into the
+container with `git archive` / `tar`.
+
+### The findings and what was done
+
+| # | fix | tests (flipped = the QA's `pinned_defect_*`, now a normal test) |
+|---|---|---|
+| F1 HIGH | `rollup_step` ensures the ROLLUP partitions its window's buckets land in (`ensure_retrying(rollup, window.from, to - 1 min)`) before every upsert, under the advisory lock and the lock timeout of F4; a range whose partitions all exist sends no DDL, so the cost of a normal window is one catalog count. No retry around the upsert (it would hide a missing ensure) | flipped `a_rollup_after_a_downtime_longer_than_the_ensure_window_creates_its_partitions_and_recovers` (3 days, 72 windows, 3+ cycles, no error, the rows are rolled); new `a_catch_up_after_thirty_days_of_downtime_creates_its_rollup_partitions_across_a_month_end_and_the_us_clock_change` (30 days, 720 windows, the first minute of the gap, 28 Feb 23:59:30 / 1 Mar 00:00:10, the 8 Mar 06:59:59 / 07:00:01 US clock change, a worker session in `America/New_York`, 306 rows, zero difference to the direct aggregate, the watermark ends on the open minute, 31 or more rollup partitions created by the worker) |
+| F2 HIGH | the rollup primary key is `(server_id, bucket, metric_key, labels_key)` with `labels_key TEXT GENERATED ALWAYS AS (encode(sha256(replace(labels_json, chr(92), chr(92) \|\| chr(92))::bytea), 'hex')) STORED` (64 hex characters; SHA-256 and not md5, because an agent controls the labels and md5 collisions can be crafted; `convert_to` and `textsend` are not IMMUTABLE, so the bytes come from the `text` to `bytea` cast with the backslashes doubled, which is exactly the UTF-8 text, checked against `sha256(convert_to(..))`); `labels_json` stays a plain column (TOAST). The rollup still GROUPS BY `labels_json` and upserts on the key: same labels, same series; the generated column cannot be written. The column is the LAST one, so the eight columns of the continuous aggregate keep their order (a positional `INSERT` of 8 values still works). The raw table has no btree at all (BRIN only), so it needs no key | flipped `one_oversized_label_set_no_longer_blocks_the_rollup_because_the_key_is_a_digest` (6400 byte non-compressible labels, the honest series rolled, the text kept whole, the key is the SHA-256); new `labels_that_share_a_long_prefix_stay_two_series_and_equal_labels_are_one_and_the_key_is_the_sha256_of_the_text` (a 5000 byte prefix, backslashes, `\x41` vs `A`, non-ASCII, a forged key refused), `the_partitioned_schema_applies_over_a_database_twice_and_the_rollup_key_is_the_digest` (columns, generation expression, no raw btree), the plain schema text test |
+| F3 MEDIUM | no `avg()` any more: each group is `small_sum / n` (the sum of the values below 1e290 in absolute value, which is what `avg(float8)` computes, to the last bit) and, for a group with a huge, infinite or NaN value, the mean in a domain scaled by 2^-64 (a power of two: exact), CLAMPED there to `[min, max]` (a mean of finite doubles lies inside their range; the rounding of the sum must not leave it, so the result is clamped to the range of its inputs, which is inside the double range) and scaled back by 2^64 (exact, cannot overflow). NaN and +-Infinity are not clamped: NaN if any NaN or both infinities, else the infinity, as `avg(float8)` | flipped `two_huge_finite_values_no_longer_overflow_the_average_and_the_window_is_rolled_up`; new `huge_opposite_infinite_and_nan_values_average_without_overflow_and_the_clamp_holds` (pair 1e308, MAX and -MAX, three -MAX, +-Infinity mixes, NaN, 23 groups of n copies of `f64::MAX` of which several round above the scaled maximum (asserted in the test itself, so the clamp is exercised), an ordinary group bit for bit equal to `avg()`) |
+| F4 MEDIUM | every ensure batch starts with `SET LOCAL lock_timeout` (2 s, `ENSURE_LOCK_TIMEOUT`; local to the batch, the connection's own setting stays); a timeout (SQLSTATE 55P03) is `EnsureError::LockTimeout`, counted (`ensure_lock_timeouts`) and RETRYABLE: `ensure_retrying` tries 3 times with 250 ms, 500 ms pauses (`EnsurePolicy`), the writer's `execute_with_partition_retry` and the worker's `ensure_at` both go through it; when it gives up the writer returns the ORIGINAL error and counts the lost sample (as for any write error), the worker's next cycle tries again (`next_ensure` is not advanced on an ensure error) | flipped `ensure_over_existing_partitions_never_waits_for_a_reader_and_a_create_gives_up_at_its_lock_timeout`; new `a_held_reader_makes_the_ensure_give_up_with_a_counted_lock_timeout_and_the_next_try_succeeds`, `the_writer_retry_waits_out_a_short_reader_and_stores_the_row`, `a_writer_that_never_gets_the_lock_returns_the_original_error_after_its_bounded_tries`, `the_ensures_lock_timeout_ends_with_its_batch_and_the_connections_own_setting_stays`, the plain `the_ensure_batch_sets_its_own_lock_timeout_locally_and_before_the_advisory_lock`; distinct lock keys: plain `the_advisory_lock_names_of_the_leader_the_ensure_and_the_two_retentions_are_four_different_strings`, DB `the_advisory_lock_names_hash_to_four_different_keys_in_the_database`; the QA's `the_session_locks_of_the_workers_never_block_a_partition_ensure_...` (kills M3) is kept |
+| F5 LOW-MEDIUM | `maintenance_cycle` (and so the supervised loop) now calls `metrics_rollup::cycle_logged`: one failed cycle is ONE `rollup_failures` increment and ONE log line (the loop no longer logs the same error again). A failing window is isolated, never skipped silently: the watermark stays before it and the cycle is retried, **`METRICS_ROLLUP_SKIP_AFTER_FAILURES` unset / blank / 0 = retry for ever (the default)**; a number N = after N consecutive failing cycles (the same window means one that overlaps it: each cycle starts a lookback earlier) the window is rolled up MINUTE BY MINUTE, the minutes that still fail are skipped, the watermark moves past them, each skipped minute is logged at ERROR and counted (`rollup_skipped_minutes`), and the lookback of the next cycles is kept from reaching back to the skipped minute (`no_lookback_before`). Only a failure of the DATA counts toward N (SQLSTATE class 21, 22, 23, 54); a lock timeout, a cancelled statement or a lost connection never do. An invalid value is logged at ERROR and means "never skip" | new `a_failing_rollup_cycle_is_counted_each_time_and_a_stuck_window_is_never_skipped_by_default` (6 cycles, the counter moves every time, the streak is 1..6, the watermark is stuck), `after_n_failing_cycles_only_the_failing_minute_is_skipped_with_an_error_and_a_counter` (N=3: the honest series of the same window stays, the failing minute is gone, the counter moves, the next cycle is clean), `a_failure_that_says_nothing_about_the_data_never_counts_toward_a_skip` (a locked rollup table, N=1, the statement is cancelled three times, the streak stays 0, nothing is skipped), plain `the_skip_after_setting_is_off_unless_a_whole_number_says_otherwise` |
+| F6 LOW-MEDIUM | `DEFAULT_RAW_DAYS` is 7 (what the TimescaleDB schema keeps; its twin `RAW_RETENTION_DAYS` is in `disk_usage.rs` on another branch: the comment says to keep the two equal). The raw guard has two more conditions: the rollup records its FLOOR (`rollup_floor` in `metric_maintenance_state`, the first instant it covered without a gap: the start of the first window of a run that had no watermark) and a raw partition must START at or after it (`RollupGuard::CoveredRange`; a database whose rollup started a day back keeps the older raw partitions it never rolled up, instead of dropping them; no floor recorded = the old watermark-only behaviour); and a last look at the DATA before every drop: a raw table that still has a row at or after `watermark - lookback` is held back (`held_back_by_rows`), whatever its name or bounds say (the case is a detached leftover, which is judged by its name). The bounds condition (a partition that ends after `watermark - lookback`, or holds the watermark, is never due) is unchanged and now tested on its own | new plain `a_partition_is_dropped_only_when_it_ends_inside_the_covered_range_and_starts_at_or_after_the_floor`, `a_partition_inside_the_lookback_or_holding_rows_newer_than_the_watermark_is_never_due`, `the_default_raw_retention_is_what_timescale_keeps_today` and the settings test of the dev (7); DB `raw_partitions_older_than_the_rollups_floor_are_kept_and_the_covered_ones_are_dropped`, `a_raw_table_that_still_has_a_row_newer_than_the_covered_instant_is_not_dropped_whatever_its_name_says`, `the_first_rollup_cycle_records_its_floor_and_a_later_one_keeps_it` |
+| F7 LOW | `is_no_partition_error` is SQLSTATE 23514 AND no constraint name (a real CHECK violation has the same code and names its constraint; the no-partition error names none; the message, which is translated under another `lc_messages`, is never read); the vacuum step has its own bound, `VACUUM_TIMEOUT` = 15 minutes (a constant, not a setting), set before and put back after each `VACUUM (ANALYZE)` on every path (a VACUUM cannot share a batch or a transaction); `list_partitions` is ONE simple-query batch with `SET LOCAL` and no `BEGIN` (like `ensure_sql`: one implicit transaction the server ends on every path, so a failed `SET`, an error in the query or a dropped future leaves no transaction on a pooled connection) and the bounds come back as epoch microseconds | new `a_check_violation_is_not_a_missing_partition_whatever_its_message_says` (a constraint NAMED `no partition of relation`: the message contains the English text, the code is 23514, a text matcher would ensure and retry), `the_vacuum_has_its_own_timeout_and_the_connections_timeout_is_put_back_on_every_path` (an expression index with a sleeping function makes the vacuum take 2 s under a connection timeout of 800 ms), `list_partitions_leaves_no_transaction_open_on_the_success_the_error_and_the_cancelled_path` (success, refused name, a cancelled statement under a locked partition, a dropped future) |
+
+Migration notes for F2 (nothing applies `PARTITIONED_METRICS_SCHEMA_SQL` yet, so no deployed database has the old shape): every statement is
+`IF NOT EXISTS`, so applying the new constant over a database that has the EARLIER `metric_samples_1m` (key on `labels_json`, no `labels_key`)
+does nothing and leaves the old key. Only a developer database made from the QA branch can be in that state; the rollup table is derived data
+(rebuilt by the rollup from the raw table within the raw retention), so the cure is `DROP TABLE metric_samples_1m` (the partitions go with it) and
+apply the constant again. The migrator slice (S2, the rest) must still decide how it detects the old shape; on a real migration from
+TimescaleDB the table is created new, so the question does not arise. `labels_json` keeps its name, type and content: the read sites do not change.
+Adding the column in place would rewrite every partition and rebuild the key: not offered.
+
+### What changed in the surrounding code (so the next dev does not look for it)
+
+* `ensure_between` and its callers return `EnsureError` (`LockTimeout(String)` / `Failed(String)`, `Display` is the text, `From<EnsureError> for String`),
+  not `String`; `ensure_between_with`, `ensure_retrying`, `ensure_around_now_with`, `execute_with_partition_retry_policy` take the policy for tests.
+* `ensure_sql` starts with `SET LOCAL lock_timeout = 2000; ` before the advisory lock (the dev's plain test of the batch was changed to say so).
+* `rollup_cycle` is `rollup_cycle_isolating` with no memory; `Context` carries a `RollupState`; `run_loop` takes `skip_after`; `run_cycle_logged`
+  (dead before) takes the state. `RollupGuard` has a new variant `CoveredRange`; `DropOutcome` a new field `held_back_by_rows`.
+* `list_partitions` no longer decodes typed columns: it uses `simple_query` (every value is text), so its result is the same for the callers.
+* Behaviour that did not change: the rollup recomputes and never increments, a bucket that did not change is not rewritten, the watermark never moves
+  back, the lookback is 3 minutes, a window is whole minutes, the grouping is by the text of the labels.
+
+### Gates, MEASURED on the final tree
+
+| gate | result |
+|---|---|
+| fmt (`scripts/ci/fmt-gate.sh backend`) | OK |
+| clippy backend (`scripts/ci/clippy-gate.sh backend`, 147 warnings in 23 groups, must not grow) | 147 in 23 groups = the number of the QA branch, "nothing new relative to the baseline" (the baseline FILE still says 171 in 26: 8 groups improved, tolerated). The first run found ONE new finding of mine (`assertions_on_constants` on `assert!(ENSURE_ATTEMPTS >= 2)` in the new test), fixed in the last commit and re-run (48 s incremental) |
+| plain tier (`scripts/ci/backend-tests.sh plain`, `cargo test --workspace --locked`) | **2039 passed, 0 failed**, 1475 ignored, 76 s; floor 2039 = the QA's measured 2032 + 7 new plain tests, and it matches the measured count exactly (`FLOOR_SLACK=0`) |
+| DB tier (`scripts/ci/backend-tests.sh db`, `cargo test -p vezha-backend -- --ignored --test-threads 8`, the whole tier, while two other builds ran on the same host) | **1475 passed, 0 failed**, 1459 s; floor 1475 = 1457 + 18 new DB tests, and it matches the measured count exactly. This also CONFIRMS the QA's 1457 (that figure was arithmetic on a measured 1451; the whole tier now adds up) |
+| the QA fuzz `the_rollup_equals_a_direct_sql_aggregate_across_clock_changes_month_ends_and_session_zones` against the CHANGED rollup (fixed seed `0x5EED_0031_0A11`, 4000 rows, ten two-hour clusters across the US and EU clock changes, 31 Jan, 28 Feb, 31 Dec, 29 Feb 2028, 28 Feb 2100 and 1999, eight session zones, duplicate instants, exact `:00.000000` / `:59.999999` edges, 5 % each of +Infinity, -Infinity and NaN) | **0 differences** in both directions of `EXCEPT` under all eight zones, the counts sum to the raw rows: green in the `metrics_t31` run and in the whole DB tier. The F3 rewrite of the average gives NaN and the infinities as `avg(float8)` does, and for the quarter-integer values (exact sums) the same numbers |
+| the `metrics_t31` DB subset (24 tests: the QA's six and the new ones) | 24 passed, 26 s |
+| snapshot drift step of `backend-tests.sh` | NOT meaningful here: the step uses `git diff --no-index` and the source in the container is a `git archive` copy with no `.git` (the script printed the git usage text and FAILED the step AFTER both tiers had passed with their floors). No `.snap` file is in this branch's diff, so there can be no drift from it |
+
+The first DB run of the new tests had four red tests, all mistakes of the TESTS and none of the code: the poisoned series sat in a window the first cycle does not reach (a cycle is capped at 24 windows; the
+test now runs a clean warm-up cycle first), n copies of `f64::MAX` never round above the scaled maximum (the test now searches doubles a few ulps below it with the same IEEE arithmetic and asserts that it found
+some), and the "is a transaction open" probe used the extended protocol (the transaction starts at the Parse, before the statement clock: it now uses a simple query).
+
+### Planted failures (the QA's M3 and M7, and eight new ones; one per run)
+
+Each mutant was applied ALONE to a copy of the clean tree (a script outside the repository, `/tmp/mut.py`: one exact-text replacement that asserts its text exists once), built in a separate target directory
+(`/target/r8t31fix/mut`, a copy of the main one), the plain subset `metrics_` run and, when the plain one survived, the DB subset `metrics_t31` (the tests of the commit before the clippy lint fix). KILLED = a named test went red.
+
+| # | planted failure | file | result |
+|---|---|---|---|
+| M3 | the rollup leader lock name = the partition ensure lock name | `metrics_rollup.rs` | killed by the plain `the_advisory_lock_names_of_the_leader_the_ensure_and_the_two_retentions_are_four_different_strings` (it survived the dev's tiers; the QA's DB test kills it too and is kept) |
+| M7 | a failing window is swallowed: the cycle goes on and returns Ok (the QA's `unwrap_or(0)`) | `metrics_rollup.rs` | plain survived; DB killed by `a_failing_rollup_cycle_is_counted_each_time_...`, `after_n_failing_cycles_only_the_failing_minute_is_skipped_...`, `a_failure_that_says_nothing_about_the_data_never_counts_toward_a_skip` |
+| N1 | the rollup partitions are NOT ensured before the upsert (F1) | `metrics_rollup.rs` | plain survived; DB killed by `a_catch_up_after_thirty_days_of_downtime_...`, the flipped `a_rollup_after_a_downtime_longer_than_the_ensure_window_creates_its_partitions_and_recovers`, `huge_opposite_...`, `labels_that_share_a_long_prefix_...` |
+| N2 | the labels key is not hashed (`labels_key` = `labels_json`) (F2) | `metrics_schema_partitioned.rs` | killed by the plain `the_new_schema_is_a_separate_constant_...` (a text test); the DB subset on its own (run separately) kills it too: `labels_that_share_a_long_prefix_...`, the flipped `one_oversized_label_set_no_longer_blocks_the_rollup_...`, `the_partitioned_schema_applies_over_a_database_twice_and_the_rollup_key_is_the_digest` |
+| N3 | the clamp is removed from the average (F3) | `metrics_rollup.rs` | killed by the plain `the_rollup_statement_keys_on_the_digest_averages_in_scaled_sums_and_clamps` (a text test); the DB subset on its own (run separately) kills it too: `huge_opposite_infinite_and_nan_values_average_without_overflow_and_the_clamp_holds` (a group of identical huge values whose scaled mean rounds above the scaled maximum overflows when scaled back) |
+| N4 | `SET LOCAL lock_timeout` removed from the ensure batch (F4) | `metrics_partition.rs` | killed by the plain `the_advisory_lock_comes_first_in_one_batch_with_every_statement` and `the_ensure_batch_sets_its_own_lock_timeout_locally_and_before_the_advisory_lock`. NOT run on the DB tier: the held-reader tests would wait for ever with no timeout (that is the defect) |
+| N5 | the rollup failure counter is not incremented (F5) | `metrics_rollup.rs` | plain survived; DB killed by `a_failing_rollup_cycle_is_counted_each_time_and_a_stuck_window_is_never_skipped_by_default` |
+| N6 | the default raw retention is 3 days again (F6) | `metrics_retention.rs` | killed by the plain `unset_settings_are_the_defaults_7_days_...`, `zero_is_off_a_number_of_days_is_taken_...`, `the_default_raw_retention_is_what_timescale_keeps_today` |
+| N7 | the floor condition of the retention guard is removed (F6) | `metrics_retention.rs` | killed by the plain `a_partition_is_dropped_only_when_it_ends_inside_the_covered_range_and_starts_at_or_after_the_floor` |
+| N7b | the last look at the rows is blind (`has_rows_at_or_after` is always false) (F6) | `metrics_retention.rs` | plain survived; DB killed by `a_raw_table_that_still_has_a_row_newer_than_the_covered_instant_is_not_dropped_whatever_its_name_says` |
+| N8 | the no-partition match is the English message text instead of SQLSTATE and no constraint name (F7) | `metrics_partition.rs` | plain survived; DB killed by `a_check_violation_is_not_a_missing_partition_whatever_its_message_says` |
+
+A first N7b (an edit that did not compile: `Ok(true)` left uncovered) was discarded and redone. Not mutated: the vacuum timeout and `list_partitions` (F7, two parts): their tests fail on the old code by
+construction (the old `list_partitions` leaves a transaction open on the cancelled path, the old vacuum is cut by the connection's 800 ms), but no mutant of them was run.
+
+### Known limits (by design, for the wiring slice)
+
+* The rollup skip drops a whole MINUTE of every series on a failing window (the failing statement is a minute's, not a series'); only the policy `METRICS_ROLLUP_SKIP_AFTER_FAILURES` turns it on and it is off by default.
+* The floor guard holds back raw partitions older than the rollup's floor for ever when nothing backfills them (S6, `metrics-backfill`, must lower the `rollup_floor` row or run the rollup over them); the log says on
+  every cycle how many are held (`held_back_by_rollup`). With no floor row (a watermark set by hand) the guard is the old watermark-only one.
+* The writer's ensure can now wait up to about 6.75 s (three 2 s lock timeouts and the pauses) behind a reader of the parent before the sample is given up: bounded, and the evaluator's transaction should not hold
+  anything else while it waits (S1).
+* `METRICS_MAINTENANCE` still accepts `yes` / `no` (QA F7, last clause): left as is.
+* The skip, the floor and the 7 day default are library behaviour: nothing starts the worker, and the switch is OFF.
+
+### Cleanup
+
+`cargo clean` of `/target/r8t31fix`, the containers `r8t31fix-work` and `r8t31fix-pg` stopped and removed by name, the scratch files in the session's scratchpad folder `r8t31fix/` deleted one by one; leftovers, if
+any, are listed in the report of the run.
+
+## VEZHA-22 TL notes batch
+
+Branch `run8-be-tl-notes`, cut from main `97cf948f` (the merged VEZHA-22 backend work). The seven findings of the TL review (APPROVE WITH NOTES), all approved in scope; no tracker ticket was created; `stack/`, `agent/` and `frontend/` are untouched (the dev realm `docker/keycloak/vezha-realm.json` is not `stack/`). Built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy (`git archive HEAD` plus the changed files; the bind mounts of this host fail with "Cannot allocate memory"), `CARGO_HOME=/cargo-home`, target `/target/r8betn`, `--locked`, Postgres `r8betn-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`. The host was shared (load 10 to 25).
+
+### The findings
+
+| # | finding | fix | tests |
+|---|---|---|---|
+| 1 | Medium: the global download ceiling was a cheap lock-out (charged before the name was looked at; one caller sending garbage names at about 10 requests per second kept the 600/min ceiling full and every agent install got `0x0001003B`) | `serve_agent_download` now looks the name up FIRST (`locate_agent_download`: whitelist plus one file open); no file is a 404 that charges nothing. Only a request that has a file is charged: the per-address bucket (as before, only with proxy information), then a slot among the downloads IN FLIGHT. The per-minute `AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN` is REPLACED by `AGENT_DOWNLOAD_MAX_CONCURRENT` (default 16, 0 = off, max 1000000, a typo stops the start); the same code `0x0001003B` (renamed `ERR_DOWNLOAD_CONCURRENCY_LIMITED`), `Retry-After: 5`. The slot is a `DownloadPermit` owned by the response body (`stream_agent_download`): released at the last chunk, a read error, the client leaving, or a response never polled. No per-download total-time bound exists (the route has no write timeout): the residual (one caller can hold all slots with slow reads of an existing file; with proxy information the per-address bucket limits how fast one address opens them) is written in the `abuse_limits` module comment, BR-026 and here; a write timeout on `/api/downloads` at the reverse proxy is the owner's | `garbage_names_and_absent_files_charge_nothing_so_they_cannot_lock_the_fleet_out` (600 garbage and absent-file requests, with and without proxy information, then real downloads still served and the address bucket untouched), `the_concurrency_cap_bounds_all_addresses_together_when_the_callers_can_be_told_apart`, `behind_an_untrusted_proxy_only_the_concurrency_cap_bounds_the_download`, `a_download_releases_its_slot_on_every_path` (finished while the body is still held, half way, never polled, 50 cycles, a refusal holds nothing), `zero_switches_the_concurrency_cap_off_too`, the settings tests, the source pin `the_agent_download_is_charged_after_the_name_is_found_and_before_it_is_streamed_...`. The read-error path of the body is covered by reading the code only (the state is dropped), not by a test |
+| 2 | Low-Medium: the max-age tests were not paused-time tests (43 s, 28 s, 60 s of real time) | Cause: the watchdog's IMMEDIATE first `interval.tick()` is a timer of the real clock (a millisecond and one driver turn), so 20 `yield_now` did not get a freshly spawned watchdog to register its age timer before `pause()`; it registered it after the jump, relative to the moved clock, and the first jump was not honoured (the real waits 43, 28, 60 s were exactly 45-2, 30-2, 90-30 s of age after the unhonoured jump). `advance()` now sleeps 3 x 3 ms of real time first | `a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do_not`, `the_maximum_age_does_not_wait_for_the_next_tick`, `the_maximum_age_does_not_wait_for_a_tick_that_is_still_running`: 0.05 s each (measured, 3 runs each, whole process), and the 87 tests of the abuse / session / security / download modules 12 of 12 green |
+| 3 | Low: an IdP revocation could take about 90 s (the 30 s per-user cache shared by the sessions of a user) | `ACCOUNT_TTL` is now 10 s: the MINIMUM INTERVAL between two lookups of one user (a burst of sessions shares one, single flight kept); no tick reads an older answer, so the bound is one tick plus 10 s, at most about 70 s. Spec UC-009 (5.2) and BR-026 reworded (`spec_update`) | `the_second_session_of_a_user_does_not_read_an_answer_older_than_the_minimum_interval` (session A looks up at 60 s, account disabled, session B ticks at 89 s and ends there; with the 30 s cache it kept the session), `the_lookups_of_one_user_are_at_least_ten_seconds_apart_and_no_answer_outlives_that`, `the_identity_provider_answer_is_reused_for_ten_seconds_as_documented` |
+| 4 | Low: any 404 of the Keycloak user lookup ended the session (a wrong realm name would end every session at the next tick) | a 404 is `Gone` only while the realm also answers other lookups: the 200 and 404 answers of the last 3 minutes (`ANSWER_WINDOW`, three ticks) are counted, and a 404 that makes the 404s MORE than half is `Unknown` (fail open) with one ERROR line per minute. Residual: a deployment whose first lookups since the start are all deleted users, or a realm purge, fails open with the ERROR line | `a_realm_that_answers_404_for_every_user_ends_no_session_and_says_so_once`, `a_deleted_user_among_healthy_ones_is_gone_and_a_majority_of_404s_is_not` (1/5 to 4/8 gone, 5/9 not, recovers after the window), the case `realm answers 404 for every user` of `an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_count_as_unanswered` (8 ticks, session kept); the existing disabled / missing session test still ends the sessions. The once-a-minute repeat of the ERROR line is not tested (the gate runs on the real clock) |
+| 5 | Low: the DB-tier legacy-hello test read a process-global counter | the test scopes its OWN counter (`LEGACY_HELLO_TEST_COUNTER`, a test-only task-local in `grpc_modes`, fed by `note_legacy_hello_admitted`), asserts exactly 0, 1, 1 and 1 on it and the outcome of each hello; the process-wide counter and its test accessor `legacy_hello_admitted()` are no longer read by any test | `the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets` (DB tier) |
+| 6 | Low: dev realm redirect `http://localhost:*` could match `localhost:1@evil...` | `docker/keycloak/vezha-realm.json`: six explicit patterns, `http://{localhost,127.0.0.1}:{4200,5100,8080}/*` (ng serve, the backend that serves the SPA in `docker-compose.yml`, and the e2e `BASE_URL`; the SPA's `redirect_uri` is `origin + /auth/callback`, so the e2e callback `http://localhost:8080/auth/callback` is under `.../8080/*`). The test checker no longer accepts a `:*` port | `the_dev_realm_has_no_wildcard_redirect_uri` (checker rejects `localhost:*`, `localhost:1@evil.example`), `the_dev_realm_lists_the_dev_stack_origins_explicitly_and_the_e2e_callback_matches` (exact list, the e2e callback matches, hostile `@` and `80801` URIs match nothing). The e2e login itself was not run |
+| 7 | Low: rotating-key eviction at the 10 000-key cap | the eviction already took the OLDEST window first (a time-ordered queue, `make_room`); pinned by a new test and the residual written in the module comment: a caller with as many distinct keys as the table holds (a /48 of /64s, a botnet) can push others' windows out within a minute, which resets their counts | `a_rotating_key_flood_evicts_exactly_the_oldest_windows_in_the_order_they_opened` (30 flood keys into a full table remove exactly the 30 oldest, a hot early key goes first), `eviction_at_the_cap_is_oldest_first_and_costs_one_step_per_insert` |
+
+### Gates (measured on the final tree, as committed apart from this file)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` | OK (after `cargo fmt --all`) |
+| `scripts/ci/clippy-gate.sh backend` | **146 warnings in 22 (lint, file) groups**, equal to the baseline, no slack; 152 s |
+| `scripts/ci/backend-tests.sh plain` | **2104 passed, 0 failed, 1419 ignored**, 3 test binaries, 242 s; derived 2096 + 8 new tests = 2104, so measured equals derived; `ci/baselines/test-floor.txt` `plain 2104` (`FLOOR_SLACK=0` passed: "2104 passed (floor 2104)") |
+| `scripts/ci/backend-tests.sh db` (the whole tier) | **1419 passed, 0 failed**, 2 test binaries, 940 s; the floor `db 1419` is unchanged (a test was rewritten, none added) |
+| the 12x loop | the 87 tests of `abuse_limits_tests`, `session_idp_age_tests`, `security_fix_batch_tests`, `qa_run8_be_tests` and `agent_download_tests`: 12 runs of 12, 0 failures, 14.6 to 15.9 s each |
+| snapshot drift | none: the gate's own `git diff` step cannot run in the container (no `.git`; it prints its usage and exits 1 after both tiers have passed their floors); no `*.snap*` file of the container copy is newer than the start of the run and `git status` on the host shows no snapshot changed |
+
+### Planted failures
+
+All six were applied TOGETHER (one build, by an exact-text script outside the repository, in a copy of the tree with its own copy of the target directory), not one per run: the host was too loaded for six builds. Result: 14 plain tests and 1 DB test red, every mutant killed.
+
+| mutant | red tests |
+|---|---|
+| garbage name charges (the charge before the lookup) | `garbage_names_and_absent_files_charge_nothing_so_they_cannot_lock_the_fleet_out`, `the_agent_download_is_limited_per_address`, the source pin `the_agent_download_is_charged_after_the_name_is_found_...` |
+| concurrent cap ignored (`if true` before the slot) | `the_concurrency_cap_bounds_all_addresses_together_...`, `behind_an_untrusted_proxy_only_the_concurrency_cap_bounds_the_download`, `a_download_releases_its_slot_on_every_path` |
+| tick uses the stale cache (`ACCOUNT_TTL` 30 s) | `the_second_session_of_a_user_does_not_read_an_answer_older_than_the_minimum_interval`, `the_lookups_of_one_user_are_at_least_ten_seconds_apart_...`, `the_identity_provider_answer_is_reused_for_ten_seconds_as_documented` |
+| 404 storm ends sessions (the majority test never true) | `a_realm_that_answers_404_for_every_user_ends_no_session_and_says_so_once`, `a_deleted_user_among_healthy_ones_is_gone_and_a_majority_of_404s_is_not`, the `realm answers 404 for every user` case of `an_identity_provider_that_cannot_answer_keeps_the_session_...` |
+| the test counter is not fed (a test would have to read the global) | DB `the_legacy_hello_policy_decides_what_a_secretless_seen_server_gets` (`counted() == 1` fails) |
+| eviction takes the newest window (`pop_back`) | `a_rotating_key_flood_evicts_exactly_the_oldest_windows_in_the_order_they_opened`, `eviction_at_the_cap_is_oldest_first_and_costs_one_step_per_insert` |
+
+### Not run
+
+The agent build and tests (no `agent/` or `proto/` change), the e2e login against the changed dev realm, `scripts/ci/check-ci-guards.sh`, a second full DB run on the mutated tree (only the one DB test the mutant concerns). Owner follow-ups: the live stack sets no `AGENT_DOWNLOAD_GLOBAL_RATE_PER_MIN` (it was never in `stack/`), so nothing in `stack/` changes; `agent/src/upgrade.rs` still ignores `Retry-After` (an agent that meets the cap fails that upgrade until the cloud sends the command again).
+
+## Backend integration 2 (VEZHA-205, 33, 2, 31)
+
+Branch `run8-be-int2`, cut from main `97cf948f` (run8-be-int, VEZHA-22 backend). Five merges, each `git merge --no-ff`, in this order: `run8-i205-tl` (VEZHA-205 slices 1 and 2 with the TL review), `run8-s1g-qa` (VEZHA-33 S1), `run8-v2fix` (VEZHA-2 storage health), `run8-t31fix` (VEZHA-31 library modules), and, added by the orchestrator while the measurement was being prepared, `run8-be-tl-notes` (a446ed21, the VEZHA-22 TL notes batch). Everything below was built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy of the committed tree (`git archive HEAD`, the bind mounts of this host fail with "Cannot allocate memory"), `CARGO_HOME=/cargo-home`, targets under `/target/r8beint2/{fmt,clippy,agent,gate,win}`, `--locked`, Postgres `r8beint2-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` (network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0` for the final runs, host load 7 to 60. The numbers are MEASURED on the final tree (each was printed by the gate script, none is derived). The measurement was restarted twice: when `run8-be-tl-notes` arrived, and after the test fixes below; the last full run (plain, whole DB tier, fmt, clippy, snapshots) is on the final tree.
+
+### Merge conflicts and their resolution
+
+| merge | conflicts | resolution |
+|---|---|---|
+| `run8-i205-tl` | `ci/baselines/test-floor.txt`, `rust-backend/TESTING.md` | floors: main's lines kept as a placeholder (recomputed at the end, below); TESTING.md: both sides kept. The TL notes were applied in the merge commit: a plain-tier guard `bind_mode_is_called_exactly_twice_in_main_rs` (`terminal_audit_mode_tests.rs`), and `#[cfg_attr(not(unix), allow(dead_code))]` on `LocalFlags`, `classify` and the `Echo` / `NoEcho` variants of `agent/src/terminal/echo_mode.rs` |
+| `run8-s1g-qa` | the same two files; `main.rs` merged without a textual conflict | semantic check of the stream handlers VEZHA-22 touched (`acquire_stream`): only `stream_historical_metrics` held a business connection (`_biz_guard`, an exclusive checkout since S1) from its gate to the end of the handler, while it took the stream slot and ran the metrics queries. The connection now lives in a block that covers the gate only, so it is back in the pool before the slot is taken (no order change: the gate still runs first, so a non-member still gets its 404 before any 429). The other stream handlers take the slot before they hold a connection or after a call that returns it |
+| `run8-v2fix` | floors, TESTING.md, both `health_auth` metrics snapshots, `metrics.rs` | `metrics.rs`: both sides kept (the `unknown_mode_rows` field and registration of VEZHA-205, the `storage` gauges and `storage.register(..)` of VEZHA-2); snapshots: union of the HELP/TYPE lines, confirmed by a re-record on the merged tree (below) |
+| `run8-t31fix` | floors, TESTING.md; the `mod` block of `main.rs` merged cleanly | none beyond the usual two |
+| `run8-be-tl-notes` | TESTING.md (the floor file merged cleanly, then was recomputed) | both sides kept |
+
+No error code collided: `no_error_code_of_codes_rs_is_used_twice` passes (the 0x00010037-3B of VEZHA-22 included).
+
+### Fixes made on the merged tree (test or baseline side; the only production edit is the handler block above)
+
+| file | what | why |
+|---|---|---|
+| `pg_pool_qa_tests.rs` | the storm helper ended in `let counts = *done.lock().unwrap(); counts` | the one NEW clippy group of the merge (`let_and_return`, 0 -> 1); rewritten as `done.lock().map(|counts| *counts).unwrap()` (no temporary outlives `done`) |
+| `disk_usage_tests.rs`, `metrics_retention.rs` | `no_production_code_reads_the_retention_variable` (VEZHA-2: "the variable is read nowhere") failed on the merged tree: `metrics_retention.rs` (VEZHA-31) names `VEZHA_TIMESCALE_RETENTION_DAYS` as the legacy fallback of `METRICS_RAW_RETENTION_DAYS`. The two branches made opposite decisions and neither knew of the other | the module is library code that nothing calls, so no running code reads the variable: the test exempts that one file, and a new test `the_t31_retention_module_is_not_wired_and_agrees_with_the_storage_health_constant` pins both halves of the exemption (no `metrics_retention::` call in `main.rs`; `DEFAULT_RAW_DAYS == disk_usage::RAW_RETENTION_DAYS`, the "keep the two equal" note of the T31 code). Owner decision, by reference: when VEZHA-31 wires the module, whether the legacy variable comes back as a production read (VEZHA-2 withdrew it) has to be decided and the exemption removed or kept on purpose |
+| `pg_pool_qa_tests.rs` | `qa_a_begin_cancelled_in_flight_never_recycles_a_connection_inside_a_transaction` failed in the first whole DB run (1518 passed, 1 failed: "the plan cancels begin() calls (12)") and 3 of 3 times alone (4, 6, 6 of 300 cancelled) | a LOAD-SENSITIVE PRECONDITION in the other direction: the plan cancelled `begin()` with `tokio::time::timeout` at 0 to 1.5 ms, and the tokio timer rounds every bound up to its 1 ms tick, so on a quiet host a whole `begin()` (about 0.1 ms) was nearly always finished before the bound; it passed in the QA run only because that host was loaded. The test is now a multi-thread test that spin-polls `begin()` on the test thread and drops it at a bound scaled to the median latency of nine uncancelled `begin()` calls of the same host (0 to 1.5 times that latency): the cancellation lands inside the exchange at any speed. 3 of 3 green alone after the change, green in the final whole run. Its assertions (more than 20 cancelled, zero connections recycled inside a transaction) are unchanged. Not re-mutated: the planted failure of the QA section (a begin that leaves its transaction open) was not re-run against the new cancellation plan |
+| `ci/baselines/fmt-agent.txt` | refreshed: 1699 -> 1635 in 28 groups | `src/terminal/mod.rs` 79 -> 55 and `src/terminal/pty_session.rs` 80 -> 40 (the VEZHA-205 agent changes are formatted); the gate has no slack, so the baseline must be refreshed (the script fails otherwise) |
+| `ci/baselines/clippy-backend.txt` | refreshed: 146 -> 145 in 22 groups | `clippy::explicit_auto_deref` in `main.rs` 90 -> 89; no group grew, none is new |
+| `ci/baselines/test-floor.txt` | plain 2294, db 1519, agent 445 | the measured counts below |
+
+### Measured gates (final tree)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `fmt-gate.sh agent` | 1635 in 28 groups, equal to the refreshed baseline, no slack |
+| `clippy-gate.sh backend` | 145 in 22 (the committed baseline was 146 in 22): equal or better in every group |
+| `clippy-gate.sh agent` | 26 in 20, equal to the baseline, no slack |
+| `agent-tests.sh` | 445 passed, 0 failed (floor 445, the `agent` line equals the measured count) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | 2294 passed, 0 failed, 1519 ignored (floor 2294) |
+| `backend-tests.sh db` (`FLOOR_SLACK=0`, the WHOLE tier) | 1519 passed, 0 failed (floor 1519), 572 s |
+| `check-ci-guards.sh`, `test-baseline-guard.sh` (71 cases, 41 planted failures red), `test-backend-tests.sh`, `test-agent-tests.sh` | all OK |
+| Windows compile of the agent tests (`cargo check --locked --target x86_64-pc-windows-gnu --tests` in `agent/`, `gcc-mingw-w64-x86-64`) | exit 0; 4 warnings, all in files this merge did not touch (`integrity/policy.rs`, `integrity/walk.rs`, `metrics/webstats.rs`, `vnc/capture.rs`); none in `terminal/echo_mode.rs` (the `cfg_attr` allows work) |
+
+The plain count is 24 (a second test binary) plus 2270 (the backend binary). The first whole DB run, before the cancelled-begin fix, had 1518 passed and 1 failed; the final run has all 1519. The derived estimates of the branch notes were not used: the branches were measured on different bases, and the real sum differs. `baseline-guard.sh` itself was not run (it needs the git history and python3, neither is in the container copy or on this host); every baseline change of this merge is stricter (floors raised to the measured count, fmt and clippy counts lower).
+
+The `snapshot drift check` step of `backend-tests.sh` printed FAIL after both tiers in the container because the copy has no `.git` (as recorded in earlier sections); it is not meaningful there. The drift was checked as below.
+
+### Snapshots
+
+The merged tree was re-recorded with `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vezha-backend http_characterization` and again with `-- --ignored`: the snapshot directory after the run is identical to the one before it (`diff -r` empty), i.e. the hand-merged union of the two branches IS what the merged code records. The snapshot diff of the branch against main is exactly two files, +16 lines each: `health_auth/metrics_with_admin_token.snap` and `health_auth/db_metrics_counts_the_seeded_rows.snap`, every added line a `# HELP` or `# TYPE` line (2 for `vezha_terminal_audit_unknown_mode_rows`, 14 for the seven `vezha_metrics_*` families of VEZHA-2), no series line added or changed. `route_inventory.snap` was not touched: no route or layer changed and the route-inventory test is green. `git status` on the host shows no snapshot drift (the tests ran in the container copy).
+
+### Connections of the DB tier (the pool sizing claim)
+
+`pg_stat_activity` (`backend_type = 'client backend'`) was sampled every second during the whole tier. Peak: 71 in the final run and in the earlier whole run, each including the sampler's own connection, so **70 backends of the tests**, below `max_connections = 100` (S1 alone peaks about 61, the tests of the other branches bring it to 70). The margin is 30.
+
+### Owner items (by reference only)
+
+The decision on the legacy retention variable when VEZHA-31 is wired (above). The owner items of the sections `VEZHA-205 QA-fix batch and slice 2` (the alerting recommendation for F3, rollout of slice 3), `VEZHA-33 S1 completion`, `VEZHA-2 QA-fix batch` (S4 withdrawn, `stack.yml` still passes the retention variable), `VEZHA-31 QA-fix batch` (the switch stays OFF) and `VEZHA-22 TL notes batch` (`AGENT_DOWNLOAD_MAX_CONCURRENT`, the dev realm redirect ports) are unchanged by this integration and are not repeated. No tracker ticket was created.

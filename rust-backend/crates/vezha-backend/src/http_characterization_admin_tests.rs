@@ -67,9 +67,10 @@
 //! are normalised (`snapshot::Normalizer`); every case that writes has its own
 //! database. Bodies of licence creation always give `startDate`: without it the
 //! start is "tomorrow" (still normalised to `<date>`, but the case would
-//! describe a moving target). `VEZHA_TIMESCALE_RETENTION_DAYS` is read by the
-//! disk-usage handler at request time; `assert_clean_environment` fails the
-//! run when it is set.
+//! describe a moving target). `VEZHA_TIMESCALE_RETENTION_DAYS` is NOT read by the
+//! disk-usage handler any more (VEZHA-2 S3: it shows the 7 days the schema
+//! applies, `disk_usage::RAW_RETENTION_DAYS`); `assert_clean_environment` still
+//! fails the run when it is set, so a stale shell variable is noticed.
 //!
 //! # TimescaleDB
 //!
@@ -103,6 +104,7 @@ use super::pg_test_harness::{TestDb, wait_for_a_queued_statement};
 mod qa_vezha1;
 mod qa_vezha146;
 mod qa_vezha193;
+mod qa_vezha33;
 mod qa_vezha80;
 mod qa_vezha84;
 mod qa_vezha88;
@@ -4932,22 +4934,24 @@ async fn keycloak_call_parked_pins_no_connection(
             .business_db
             .as_ref()
             .expect("a database app");
-        let old = {
-            let current = pool.raw().read().await;
-            std::sync::Arc::downgrade(&*current)
-        };
+        // every connection of the pool is idle: a handler that kept its `PgConn` would hold a
+        // place of the pool (and its connection) until Keycloak answered, up to 20 s
+        assert_eq!(
+            pool.stats().in_use,
+            0,
+            "{label}: a connection is still held (by the parked handler)"
+        );
+        let old = pool.generation();
         pool.force_reconnect().await;
-        let mut released = false;
-        for _ in 0..60 {
-            if old.strong_count() == 0 {
-                released = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(
-            released,
-            "{label}: the connection the pool replaced is still held (by the parked handler)"
+        assert_eq!(
+            pool.generation(),
+            old + 1,
+            "{label}: the pool replaced its connection"
+        );
+        assert_eq!(
+            pool.stats().in_use,
+            0,
+            "{label}: nothing is held after the replacement either"
         );
         hold.release();
     };
@@ -7068,7 +7072,37 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
     let body = &body[..body.find("\n}\n").unwrap()];
     assert_eq!(body.matches("ISSUE_LICENSE_SQL").count(), 1);
     assert_eq!(body.matches(".execute(").count(), 0, "no second write");
-    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    // FLIPPED (VEZHA-33 S1, D3, the owner-delegated decision): this pin said "no transaction"
+    // because the pool shared ONE connection. With a pool of its own connections the one statement
+    // is not enough for two issues on two connections (the known-gap test below, and
+    // `four_concurrent_issues_leave_one_active_assignment_...`), so the handler runs the statement
+    // inside a transaction that first takes the server's advisory lock. The statement itself is
+    // still ONE statement (asserted above); the transaction is the handler's.
+    assert_eq!(body.matches(".begin()").count(), 1, "one transaction");
+    assert_eq!(body.matches(".commit()").count(), 1, "committed once");
+    assert_eq!(
+        body.matches("lock_server_licenses(&tx, server_id, None)")
+            .count(),
+        1,
+        "the server's advisory lock, taken in the transaction"
+    );
+    assert!(
+        body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
+            && body.find("lock_server_licenses(").unwrap()
+                < body.find("ISSUE_LICENSE_SQL").unwrap()
+            && body.find("ISSUE_LICENSE_SQL").unwrap() < body.find(".commit()").unwrap(),
+        "BEGIN, then the lock, then the statement, then COMMIT"
+    );
+    let lock_sql = crate::LICENSE_SERVER_LOCK_SQL;
+    assert!(lock_sql.contains("pg_advisory_xact_lock("), "{lock_sql}");
+    assert!(
+        !lock_sql.contains("pg_advisory_lock("),
+        "transaction-scoped, never a session lock: {lock_sql}"
+    );
+    assert!(
+        lock_sql.contains("'vezha:license-server:' || $1::uuid::text"),
+        "keyed on the server: {lock_sql}"
+    );
     let run = body.find("ISSUE_LICENSE_SQL").unwrap();
     for refusal in [
         "is_valid_license_level(&payload.level)",
@@ -7104,6 +7138,12 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
 /// servers that already hold two: VEZHA-86). This test pins the gap as it is, so that adding
 /// either guard flips it on purpose: it documents a KNOWN GAP and goes RED when a guard lands
 /// (then it is rewritten to expect one active assignment, not deleted).
+///
+/// VEZHA-33 S1 (D3): the guard that landed is the lock BEFORE the statement, taken by the route
+/// (`lock_server_licenses` inside the handler's transaction). This test still stands: its first
+/// session runs the bare statement WITHOUT the lock (it stands for a writer that does not take it),
+/// so it shows that the statement alone cannot close the gap and the lock is what does; the route
+/// against the route is `four_concurrent_issues_leave_one_active_assignment_and_consistent_rows`.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap()
