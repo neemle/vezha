@@ -339,11 +339,18 @@ docker exec -w /work -e VEZHA_E2E_GRPC_ENDPOINT=http://localhost:5001 \
   from (re-signed when it is older than 2 minutes); the cluster, a join OTP per agent and the licence go
   through the product's API with the session cookies and the `X-CSRF-Token` header, using Node's
   `fetch`, which Playwright never records. Remote control needs a licence (the Free level has none).
-  **The users are deleted**: global teardown deletes every user the fixtures recorded (by id, even when
-  tests failed) plus any `r3-*` user newer than the run's start, and global setup sweeps `r3-*`
-  users older than the run's start that a crashed run left (`VEZHA_E2E_SWEEP_GRACE_MIN` widens the
-  window on a Keycloak that other runs share: without it a concurrent run's user is "older than the
-  run" and goes too). `npm run check:users` counts what is left and fails when it is not zero.
+  **The users are deleted**, and only the suite's own: every user has the name `r3-...`, the e-mail
+  `...@example.test` and the attribute `vezha_e2e_run=<run id>` (the id is generated in global setup).
+  Global teardown deletes every user the fixtures recorded (by id, even when tests failed) plus the
+  users that carry THIS run's id, tries all of them and fails at the end with the ids it could not
+  delete. Global setup sweeps the users that carry another run's id and are older than the grace
+  period (`VEZHA_E2E_SWEEP_GRACE_MIN`, default 30 minutes, never 0: a smaller number than 1 is refused),
+  so a concurrent run on a shared Keycloak and a user someone made by hand with an `r3-` name are
+  left alone. Keycloak 24+ keeps only attributes the realm's user profile declares: global setup
+  declares `vezha_e2e_run` there (an admin-only attribute, added once, nothing else in the profile is
+  touched) and the fixture fails loudly if Keycloak still did not keep it. `npm run check:users` counts
+  what is left and fails when it is not zero (`--delete` removes what the sweeper would, `--delete-all`
+  every `r3-*` user).
 * **The simulator** logs what the viewer sent to a JSON-lines file (`--rdp-log`; the password only as
   SHA-256 and length) and takes commands on its standard input (`end`, `error <text>`, `audio <ms>`,
   `mic-open`, `mic-close`, `frame <w> <h>`, `raw <hex>`...): `MockAgentHandle.readLog()` and `.send()`.
@@ -399,17 +406,38 @@ flags. What the suite does about it (VEZHA-26 R3 QA-fix):
   join OTPs, the admin token, the admin password) in a private directory outside every artifact
   directory (`VEZHA_E2E_STATE_DIR`, default `<tmpdir>/vezha-e2e-state`, mode 0700), and **masked** (`***`)
   in the text of errors the fixtures throw (agent logs, API response bodies).
+  **Where the secrets are on disk:** `<tmpdir>/vezha-e2e-state/secrets.txt` (`VEZHA_E2E_STATE_DIR`
+  overrides the directory), PLAINTEXT, one value per line, created with mode 0600 in a 0700 directory
+  (owner only; on Windows `chmod` does nothing and the per-user temp directory's ACL is the protection).
+  The Keycloak admin password is never written there (the scan reads it from the environment). The file
+  does not outlive the run: **global teardown deletes it** (pass or fail, also when deleting a user
+  failed), so a plain `npm test` leaves nothing; `npm run test:checked` sets
+  `VEZHA_E2E_DEFER_SECRETS_CLEANUP=1`, which keeps only this file for the scan that must read it, and
+  the scan removes it with `--cleanup` on every outcome. A crashed run's file is removed at the start of
+  the next run.
 * **The scan** `scripts/scan-artifacts.sh` (`npm run scan:artifacts`) greps `test-results/` and
-  `playwright-report/` for every registered secret and for `VEZHA_E2E_KC_ADMIN_PASSWORD`, raw,
-  URL-encoded and base64, inside plain files, inside zip archives (a trace is one) and inside the base64
-  blocks of the HTML report. It prints the file and the secret's number, never the value. Exit 1: a secret
-  was found or an archive could not be read; exit 2: there is nothing to look for (no secrets file and no
-  admin password: a scan that cannot find anything must not pass). `--purge` deletes the files that hold a
-  secret (CI then uploads what is left), `--cleanup` removes the state directory after the scan. It cannot
-  see text drawn inside a screenshot or a video frame.
+  `playwright-report/` for every registered secret and for `VEZHA_E2E_KC_ADMIN_PASSWORD` in these forms:
+  as is, `encodeURIComponent`, form-encoded (what a form POST writes: the generated passwords end with
+  `!`, which a form body writes `%21`; upper- and lower-case hex) and base64 (standard and URL-safe) of
+  each of those at all three alignments of the bytes inside a larger payload (offset 0, 1 and 2), inside
+  plain files, inside zip archives (a trace is one) and inside the base64 blocks of the HTML report. It
+  prints the file, the secret's number and the form, never the value. The default directories are
+  resolved next to the script (`VEZHA_E2E_ARTIFACT_ROOT` overrides), not against the current directory.
+  Exit 1: a secret was found or an archive could not be read; exit 2: there is nothing to look for (no
+  secrets file and no admin password: a scan that cannot find anything must not pass); **exit 3: nothing
+  was scanned** (a directory named on the command line is missing, or no file at all: a scan of zero
+  files proves nothing). `--allow-empty` turns the zero-file case into exit 0 for a run that produces no
+  artifact by design; `npm run test:checked` does not use it, the config always writes the HTML report, so
+  `playwright-report/` exists after every run. `--purge` deletes the files that hold a secret (CI then
+  uploads what is left), `--cleanup` removes the state directory after the scan, whatever its outcome. It
+  cannot see text drawn inside a screenshot or a video frame.
 * **The user check** `npm run check:users` (`scripts/count-test-users.mjs`) counts the `r3-*` users still in
   the realm and exits 1 if there are any; `--delete` removes them.
 * `npm run test:checked` is the run, then the purging scan, then the user check, with one exit code.
+* `npm run test:guards` (no stack needed; Node 22.18+ or 24, which run `fixtures/lifecycle.ts` and
+  `fixtures/secrets.ts` directly by type stripping) tests all of the above: the scan against built artifacts
+  (encoded forms, every base64 alignment, zero files), the sweeper, the teardown and its removal of
+  `secrets.txt` against a fake Keycloak admin API.
 
 A CI step that uploads artifacts runs the scan before the upload (`sh scripts/scan-artifacts.sh --purge`;
 the step fails when it finds something, and `if: always()` upload then sees only clean files) and the user

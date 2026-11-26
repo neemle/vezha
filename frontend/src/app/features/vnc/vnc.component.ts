@@ -77,9 +77,12 @@ type RdpState = 'idle' | 'connecting' | 'connected' | 'error';
 /**
  * Why a Windows session cannot start although the socket is up:
  * `legacy` = raw JPEG frames arrived (pre-bridge agent), `no_ack` = no login
- * acknowledgement and no frames in time, `timeout` = acknowledged but no desktop in time.
+ * acknowledgement and no frames in time for the FIRST login (the agent may be too old),
+ * `no_ack_retry` = no acknowledgement for a login sent on a connection whose bridge already
+ * answered (it is alive but busy or hung: a second `rdp_login` is ignored, so "too old" would
+ * be wrong), `timeout` = acknowledged but no desktop in time.
  */
-export type RdpProblem = 'none' | 'legacy' | 'no_ack' | 'timeout';
+export type RdpProblem = 'none' | 'legacy' | 'no_ack' | 'no_ack_retry' | 'timeout';
 
 /**
  * Agent-supplied text (an error code and message) as bounded display text: only
@@ -94,10 +97,44 @@ function agentText(value: unknown): string {
     // eslint-disable-next-line no-control-regex
     .replace(/[\u{0}-\u{1f}\u{7f}-\u{9f}\u{2028}\u{2029}]+/gu, ' ')
     // invisible formatting that reorders or hides text: zero-width (U+200B-200F, U+2060,
-    // U+FEFF) and bidi overrides, embeddings and isolates (U+202A-202E, U+2066-2069)
-    .replace(/[\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}]/gu, '')
+    // U+FEFF), bidi overrides, embeddings and isolates (U+202A-202E, U+2066-2069), the Arabic
+    // letter mark (U+061C), the invisible operators (U+2061-2064), the deprecated formatting
+    // controls (U+206A-206F), the soft hyphen (U+00AD) and the tag characters (U+E0000-E007F)
+    .replace(
+      /[\u{ad}\u{61c}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{206a}-\u{206f}\u{feff}\u{e0000}-\u{e007f}]/gu,
+      '',
+    )
     .trim();
-  return clean.length > MAX_AGENT_TEXT ? `${clean.slice(0, MAX_AGENT_TEXT)}...` : clean;
+  if (clean.length <= MAX_AGENT_TEXT) return clean;
+  // the cap counts UTF-16 units: never cut between the halves of a surrogate pair
+  let end = MAX_AGENT_TEXT;
+  const last = clean.charCodeAt(end - 1);
+  const next = clean.charCodeAt(end);
+  if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+  return `${clean.slice(0, end)}...`;
+}
+
+const MIC_RATE_MIN = 8_000;
+const MIC_RATE_MAX = 192_000;
+const MIC_PACKET_MIN = 64;
+const MIC_PACKET_MAX = 65_536;
+
+function intIn(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
+/**
+ * The format of a `mic_open` status, or `null` when a number is missing or out of range: the
+ * agent's numbers size a buffer and drive the resampler, so a bad one (1e9, NaN, negative, a
+ * string) must not reach them. Integers only: `rate` 8000..192000, `channels` 1 or 2,
+ * `packet_size` 64..65536.
+ */
+function validMicFormat(status: RdpStatus): MicFormat | null {
+  const { rate, channels, packet_size: packetSize } = status;
+  if (!intIn(rate, MIC_RATE_MIN, MIC_RATE_MAX)) return null;
+  if (!intIn(channels, 1, 2)) return null;
+  if (!intIn(packetSize, MIC_PACKET_MIN, MIC_PACKET_MAX)) return null;
+  return { rate, channels, packetSize };
 }
 
 interface MicFormat {
@@ -110,9 +147,9 @@ interface RdpStatus {
   type: string;
   message?: unknown;
   code?: unknown;
-  rate?: number;
-  channels?: number;
-  packet_size?: number;
+  rate?: unknown;
+  channels?: unknown;
+  packet_size?: unknown;
 }
 
 @Component({
@@ -176,6 +213,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
 
   /** VEZHA-26 R4v: login acknowledgement / connect deadlines (cleared on every outcome). */
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True once the agent sent any bridge status on the CURRENT socket connection. */
+  private bridgeAnswered = false;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -258,8 +297,10 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.clearLoginTimers();
     this.ackTimer = setTimeout(() => {
       this.ackTimer = null;
-      // No status and no frames: an agent that predates the bridge ignores rdp_login.
-      this.failLogin('no_ack');
+      // No status and no frames. On a connection whose bridge has answered before, this is a
+      // retry the live bridge ignores (it handles one login), not an agent that predates the
+      // bridge: do not tell the user to update the agent.
+      this.failLogin(this.bridgeAnswered ? 'no_ack_retry' : 'no_ack');
     }, RDP_LOGIN_ACK_TIMEOUT_MS);
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
@@ -402,6 +443,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         clientKeepaliveMs: VNC_CLIENT_KEEPALIVE_MS,
         onOpen: () => {
           this.connected.set(true);
+          // a new connection is a new tunnel session: the bridge has not answered on it yet
+          this.bridgeAnswered = false;
           // After a reconnect the agent has a fresh session and the password
           // is gone (not kept past the login frame, VEZHA-26 R4v): show the
           // login form again with the user name filled in.
@@ -466,6 +509,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     // `null`, a number or an array parses but is not a status: not an ack either
     if (status === null || typeof status !== 'object' || Array.isArray(status)) return;
     // Any bridge status is the login acknowledgement: the agent is new enough.
+    this.bridgeAnswered = true;
     if (this.ackTimer) {
       clearTimeout(this.ackTimer);
       this.ackTimer = null;
@@ -498,15 +542,15 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         this.rdpState.set('error');
         this.rdpError.set(this.agentErrorText(status));
         break;
-      case 'mic_open':
-        this.micFormat = {
-          rate: status.rate ?? 44100,
-          channels: status.channels ?? 1,
-          packetSize: status.packet_size ?? 0,
-        };
+      case 'mic_open': {
+        const format = validMicFormat(status);
+        // out of range or not a number: ignore the message, keep whatever state there was
+        if (!format) break;
+        this.micFormat = format;
         this.micPending = [];
         this.micWanted.set(true);
         break;
+      }
       case 'mic_close':
         this.micFormat = null;
         this.micWanted.set(false);

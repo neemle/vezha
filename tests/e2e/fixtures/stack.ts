@@ -1,6 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import { chromium, expect } from '@playwright/test';
-import { createdUserIds, mask, readRunStart, registerSecret, recordCreatedUser } from './secrets';
+import {
+  RUN_ATTRIBUTE,
+  USER_EMAIL_DOMAIN,
+  USER_PREFIX,
+  cleanUpRun as cleanUpRunWith,
+  runIdOf,
+  sweepGraceMs,
+  sweepStale,
+  withRunAttribute,
+} from './lifecycle';
+import type { AdminApi, KcUserRecord } from './lifecycle';
+import { createdUserIds, mask, readRunId, registerSecret, recordCreatedUser } from './secrets';
 
 /**
  * Seeding and sign-in for specs that need a real user, cluster, server and licence
@@ -31,7 +42,7 @@ import { createdUserIds, mask, readRunStart, registerSecret, recordCreatedUser }
 export const BASE_URL = process.env.VEZHA_E2E_BASE_URL || 'http://localhost:8080';
 const KC_URL = process.env.VEZHA_E2E_KC_URL || 'http://localhost:8180';
 const KC_REALM = process.env.VEZHA_E2E_KC_REALM || 'vezha';
-export const USER_PREFIX = 'r3-';
+export { USER_PREFIX };
 
 /** The Keycloak admin pair from the environment; a clear failure when it is not there. */
 export function kcAdminCredentials(): { user: string; password: string } {
@@ -44,7 +55,8 @@ export function kcAdminCredentials(): { user: string; password: string } {
         'there is no default in the source).',
     );
   }
-  registerSecret(password);
+  // masked in this process, never written to the secrets file: the scan reads it from the environment
+  registerSecret(password, false);
   return { user, password };
 }
 
@@ -52,17 +64,24 @@ export interface TestUser {
   username: string;
   email: string;
   password: string;
+  /** The id of the run, stored as the user's `vezha_e2e_run` attribute (the marker teardown and the sweeper go by). */
+  runId: string;
 }
 
 /** A user unique to this run (a rerun against the same Keycloak never collides), random password. */
 export function newTestUser(tag: string): TestUser {
+  const runId = readRunId();
+  if (!runId) {
+    throw new Error('no run id in the state directory: global setup did not run (or VEZHA_E2E_STATE_DIR differs)');
+  }
   const id = randomBytes(4).toString('hex');
   const password = `Pw-${randomBytes(18).toString('hex')}!`;
   registerSecret(password);
   return {
     username: `${USER_PREFIX}${tag}-${id}`,
-    email: `${USER_PREFIX}${tag}-${id}@example.test`,
+    email: `${USER_PREFIX}${tag}-${id}${USER_EMAIL_DOMAIN}`,
     password,
+    runId,
   };
 }
 
@@ -91,9 +110,28 @@ async function kcAuth(): Promise<Record<string, string>> {
 }
 
 /**
- * Create the user in the `vezha` realm with the platform-admin realm role. The id is recorded
- * the moment Keycloak returns it, so global teardown deletes the user even when a later step of
- * this function, or any test, fails.
+ * Declare the `vezha_e2e_run` attribute in the realm's user profile when it is not declared (and
+ * the realm does not keep unmanaged attributes): Keycloak 24+ drops undeclared attributes. Global
+ * setup calls it once; it is idempotent and touches nothing else in the profile. A Keycloak
+ * without the declarative user profile (no such endpoint) needs nothing.
+ */
+export async function ensureRunAttribute(): Promise<void> {
+  const auth = await kcAuth();
+  const url = `${KC_URL}/admin/realms/${KC_REALM}/users/profile`;
+  const res = await fetch(url, { headers: auth });
+  if (res.status === 404) return;
+  if (!res.ok) throw new Error(mask(`Keycloak user profile: ${res.status} ${await res.text()}`));
+  const { changed, profile } = withRunAttribute((await res.json()) as Parameters<typeof withRunAttribute>[0]);
+  if (!changed) return;
+  const put = await fetch(url, { method: 'PUT', headers: auth, body: JSON.stringify(profile) });
+  if (!put.ok) throw new Error(mask(`Keycloak user profile update: ${put.status} ${await put.text()}`));
+}
+
+/**
+ * Create the user in the `vezha` realm with the platform-admin realm role and the run's marker
+ * attribute `vezha_e2e_run` (teardown deletes the users of the current run by it, the sweeper only
+ * the users of other, older runs). The id is recorded the moment Keycloak returns it, so global
+ * teardown deletes the user even when a later step of this function, or any test, fails.
  */
 export async function createPlatformAdmin(user: TestUser): Promise<string> {
   const auth = await kcAuth();
@@ -108,6 +146,7 @@ export async function createPlatformAdmin(user: TestUser): Promise<string> {
       enabled: true,
       emailVerified: true,
       requiredActions: [],
+      attributes: { [RUN_ATTRIBUTE]: [user.runId] },
       credentials: [{ type: 'password', value: user.password, temporary: false }],
     }),
   });
@@ -117,6 +156,16 @@ export async function createPlatformAdmin(user: TestUser): Promise<string> {
   const location = create.headers.get('location') ?? '';
   const userId = location.substring(location.lastIndexOf('/') + 1);
   recordCreatedUser(userId);
+  // the marker is what teardown and the sweeper rely on: a Keycloak that silently dropped it is a
+  // failure now (the user is recorded, so it is deleted), not a user nobody can recognise later
+  const check = await fetch(`${KC_URL}/admin/realms/${KC_REALM}/users/${userId}`, { headers: auth });
+  if (!check.ok) throw new Error(mask(`Keycloak read user: ${check.status} ${await check.text()}`));
+  if (runIdOf((await check.json()) as KcUserRecord) !== user.runId) {
+    throw new Error(
+      `Keycloak did not keep the ${RUN_ATTRIBUTE} attribute of the new user: declare it in the realm's user ` +
+        'profile (global setup does this for a realm that allows it) or enable unmanaged attributes.',
+    );
+  }
   const roleRes = await fetch(`${KC_URL}/admin/realms/${KC_REALM}/roles/platform-admin`, {
     headers: auth,
   });
@@ -146,66 +195,37 @@ export async function deleteUser(id: string): Promise<void> {
   }
 }
 
-interface KcUser {
-  id: string;
-  username: string;
-  createdTimestamp?: number;
-}
-
-/** Every `r3-*` user in the realm. */
-export async function listTestUsers(): Promise<KcUser[]> {
+/** Every user whose name starts with `r3-`, with its attributes (the lifecycle filters further). */
+export async function listTestUsers(): Promise<KcUserRecord[]> {
   const auth = await kcAuth();
-  const found: KcUser[] = [];
+  const found: KcUserRecord[] = [];
   for (let first = 0; ; first += 100) {
     const res = await fetch(
-      `${KC_URL}/admin/realms/${KC_REALM}/users?search=${encodeURIComponent(USER_PREFIX)}&first=${first}&max=100`,
+      `${KC_URL}/admin/realms/${KC_REALM}/users?search=${encodeURIComponent(USER_PREFIX)}&briefRepresentation=false&first=${first}&max=100`,
       { headers: auth },
     );
     if (!res.ok) throw new Error(mask(`Keycloak list users: ${res.status} ${await res.text()}`));
-    const page = (await res.json()) as KcUser[];
+    const page = (await res.json()) as KcUserRecord[];
     found.push(...page.filter((u) => u.username.startsWith(USER_PREFIX)));
     if (page.length < 100) return found;
   }
 }
 
+/** The lifecycle's view of the real Keycloak admin API. */
+export const adminApi: AdminApi = { deleteUser, listTestUsers };
+
 /**
- * Delete `r3-*` users left behind by an earlier run that crashed before its teardown: every one
- * created before `olderThanMs` minus the grace period (`VEZHA_E2E_SWEEP_GRACE_MIN`, default 0).
- * On a Keycloak that other runs share, set the grace period to cover the longest run, or the
- * sweeper deletes a concurrent run's user. Returns how many it deleted.
+ * Global setup's sweep: delete the suite's users of OTHER runs that are older than the grace
+ * period (`VEZHA_E2E_SWEEP_GRACE_MIN`, default 30 minutes, never 0) and carry the run attribute.
+ * The errors of single deletions are returned, not thrown: a leftover must not stop a new run.
  */
-export async function sweepStaleUsers(olderThanMs: number): Promise<number> {
-  const grace = Number(process.env.VEZHA_E2E_SWEEP_GRACE_MIN || '0') * 60_000;
-  const cutoff = olderThanMs - grace;
-  let deleted = 0;
-  for (const u of await listTestUsers()) {
-    if ((u.createdTimestamp ?? Number.MAX_SAFE_INTEGER) < cutoff) {
-      await deleteUser(u.id);
-      deleted++;
-    }
-  }
-  return deleted;
+export async function sweepStaleUsers(runId: string, now: number): Promise<{ deleted: number; errors: string[] }> {
+  return sweepStale(adminApi, { runId, now, graceMs: sweepGraceMs() });
 }
 
-/** What global teardown does: delete what this run created, then whatever else this run made. */
-export async function cleanUpRun(): Promise<{ deleted: number }> {
-  let deleted = 0;
-  for (const id of createdUserIds()) {
-    await deleteUser(id);
-    deleted++;
-  }
-  // a user created but not yet recorded (a crash between the two calls) is still ours: it is
-  // newer than the start of the run
-  const start = readRunStart();
-  if (start !== undefined) {
-    for (const u of await listTestUsers()) {
-      if ((u.createdTimestamp ?? 0) >= start) {
-        await deleteUser(u.id);
-        deleted++;
-      }
-    }
-  }
-  return { deleted };
+/** The ids of the users this run recorded, plus its marker: what global teardown deletes. */
+export async function cleanUpRun(runId: string | undefined): Promise<{ deleted: number }> {
+  return cleanUpRunWith(adminApi, { runId, recordedIds: createdUserIds() });
 }
 
 export interface StorageState {

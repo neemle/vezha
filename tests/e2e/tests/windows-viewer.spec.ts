@@ -830,7 +830,9 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     await eventually(page, 'no no-answer message', absent(page, '[data-testid="rdp-no-ack"]'));
     await eventually(page, 'no timeout yet', absent(page, '[data-testid="rdp-timeout"]'));
     // 55 s in: still waiting (the agent has up to 20 s of host preparation and 30 s of connecting). The
-    // margins are wide on purpose: the fake clock also runs in real time, so a loaded host adds seconds.
+    // clock is paused after the submit (`pauseAt`) and moves only by `fastForward` / `runFor` (100 ms
+    // per `eventually` attempt), never in real time, so a loaded host adds no seconds here: the margin
+    // (55 s against the 75 s deadline) is the spec's own choice, not a guard against a running clock.
     await page.clock.fastForward(35_000);
     await eventually(page, 'no timeout at 55 s', absent(page, '[data-testid="rdp-timeout"]'));
     await eventually(page, 'still connecting', submitDisabled(page));

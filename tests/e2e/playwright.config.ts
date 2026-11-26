@@ -31,7 +31,9 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
   workers: process.env.CI ? 2 : undefined,
-  reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
+  // The HTML report is always written (also locally): `playwright-report/` then exists after every
+  // run, which is what lets scripts/scan-artifacts.sh treat "scanned zero files" as a failure.
+  reporter: [['list'], ['html', { open: 'never' }]],
   use: {
     baseURL: BASE_URL,
     // Artifacts are SENSITIVE (README "Artifacts are sensitive"): the sign-in runs in a browser
