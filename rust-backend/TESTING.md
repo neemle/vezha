@@ -22628,4 +22628,21 @@ The target was out-of-sample recall of 75% or more with precision of 95% or more
 
 ### Gates (all measured on this tree)
 
-@@GATES@@
+Disposable `neemle/pg.lite:18` (PostgreSQL 18.6, the repository's pinned image) with the `postgres:17-alpine` psql 17 as client, Git Bash with GNU awk on the host, and the gate image `vezha165-live:1` (`bash -c`, mawk 1.3.4) for the static layer; the host was heavily shared (other sessions' containers ran at the same time), so the times are for comparison only.
+
+| Gate | Result |
+|---|---|
+| self-test `bash scripts/ops/test-terminal-audit-secrets.sh` (was 143 `ok:` lines, 99 static + 44 database) | PASS, **176 `ok:` lines (120 static, 56 database)**, the count the documentation states; 3 consecutive runs (3 of 3 PASS, 375 s / 465 s / 557 s on the shared host): 0 flakes |
+| corpus test (QA corpus 150 + extra 66 + corpus2 82 + corpus3 30 = 328 lines) | PASS x3: QA corpus recall 100% (60 of 60 with the window rule) and precision 100%, extra corpus 34 of 34, corpus2 38 of 39 / 0 false positives (pinned), corpus3 12 of 20 / 0 false positives (pinned), detection, dry run and per-row classification agree on 144 rows, the apply changes exactly the 144 flagged rows and nothing matches afterwards |
+| STRICT bypass test (was 49 plants) | PASS x3: **62 plants caught, 0 missed**, 0 known gaps, 0 bad controls (13 new plants: the INSERT shapes, the stricter-limit and outer-transaction guards, the AuditRedaction checks) |
+| `bash -n` of the four scripts, `scripts/ci/check-ci-guards.sh` (inside `vezha165-live:1`) | PASS; the static layer (120 `ok:`) and the bypass test (61 plants at that commit) also PASS under mawk |
+| performance, 200,000 `TerminalCommand` rows (a realistic mix, 1% secret rows, the new 29-class table plus the wider key-body scan) | dry run 26 s cold and 11 s warm (limit: 40 s), detection 11 s; `EXPECTED_ROWS=2000` |
+| planted failures of this batch (`test-terminal-audit-secrets-mutants.sh all "m17 m18 m19 m20 m21 m22 m23 m24"`) | all red, 12 red results |
+
+The eight planted failures, each red for the expected reason: m17 a new class dropped from the redact table only (static: the CLASSIFY blocks differ; corpus: `counts differ: per-row 144, detection 144, dry run 135`); m18 the path-valued exclusion removed (corpus: corpus2 false positives `Y47 Y52`); m19 a pattern that matches the marker row (corpus: 144 leftover matches after the apply, i.e. a second run would change the rows again); m20 the `EXPECTED_ROWS` line missing (static, and dynamic: the dry run does not report 15 rows); m21 the AuditRedaction INSERT removed (static: 0 INSERT statements); m22 the static checker lets a second INSERT through (the bypass test goes red on `r-insert-duplicate-in-cte`, a duplicate of the exact INSERT that only the INSERT count stops); m23 a stricter operator limit raised (static, and dynamic: with `statement_timeout=7s` the tool printed another value); m24 the outer-transaction guard replaced by `true` (static, and dynamic: a dry run under `psql -1` was not refused).
+
+**Open items.** (1) Out-of-sample recall is 60%, below the 75% target: the positional-password shapes listed above are the next round, to be measured on a corpus4 written first. (2) The `file_write_secret` class is a heuristic (a 8+ character single token with a letter and a digit written to `/etc`, a home dotfile or a file named like a secret) and will flag some config values; its precision on production lines is unknown. (3) `key_body_line` still needs a header or a redacted row within 10 minutes. (4) The self-test is not wired into CI. (5) The detection output of the owner's run is operator-only; the AuditRedaction rows make the edit visible to the cluster Owners, which is a change of what they see in the audit view (no application change is needed, and none was made).
+
+### Status of the controls after this batch
+
+Unchanged in production: the files are tools, run only by the OWNER; the production counts, the rotation, the redaction, the backup / WAL / log decisions and the VEZHA-205 rollout remain NOT done and NOT in force until the owner does them. The `AuditRedaction` action, which the table above called "not built", now exists in the tool (it is written when the owner applies).

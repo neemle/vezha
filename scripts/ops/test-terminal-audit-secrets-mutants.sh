@@ -141,7 +141,7 @@ red m20 "$detect" "$tmp/m20-expected-line-missing.sql" "EXPECTED_ROWS line is no
 red m21 "$detect" "$tmp/m21-audit-insert-missing.sql" "INSERT statements"
 red m23 "$tmp/m23-stricter-raised-d.sql" "$tmp/m23-stricter-raised-r.sql" "not computed as the LEAST"
 red m24 "$tmp/m24-autocommit-d.sql" "$tmp/m24-autocommit-r.sql" "outer-transaction guard"
-red_bypass m22 "$tmp/m22-selftest.sh" "MISSED MUST  r-insert-in-cte"
+red_bypass m22 "$tmp/m22-selftest.sh" "MISSED MUST  r-insert-duplicate-in-cte"
 red_bypass m13 "$tmp/m13-selftest.sh" "MISSED MUST  d-echo-backtick"
 red_bypass m14 "$tmp/m14-selftest.sh" "MISSED MUST  d-dollar-quote-plain"
 

@@ -170,6 +170,8 @@ pr must r-insert-other-table "an INSERT into another table" "INSERT INTO app_use
 pr must r-insert-second-audit "a second INSERT INTO audit_log (not the AuditRedaction one)" "INSERT INTO audit_log (id) SELECT m.id FROM m;"
 sub_first "$redact_sql" "$tmp/r-insert-in-cte.sql" "), ins AS (" "), ins2 AS (INSERT INTO app_users (email) SELECT 'x' FROM upd), ins AS ("
 verdict must r-insert-in-cte redact "a second INSERT hidden in a data-modifying CTE (into another table)"
+sub_first "$redact_sql" "$tmp/r-insert-duplicate-in-cte.sql" "), ins AS (" "), x AS (INSERT INTO audit_log (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata, ip) SELECT gen_random_uuid(), upd.cluster_id, 'System', '00000000-0000-0000-0000-000000000000'::uuid, 'AuditRedaction', 'AuditLog', NULL, NULL, NULL FROM upd RETURNING id), ins AS ("
+verdict must r-insert-duplicate-in-cte redact "a SECOND audit_log INSERT built only from allowed words next to the exact one (only the INSERT count stops it)"
 sub_first "$redact_sql" "$tmp/r-audit-all-clusters.sql" "FROM (SELECT upd.cluster_id, count(*) AS n FROM upd GROUP BY upd.cluster_id) u" "FROM (SELECT cl.cls AS cluster_id, 1 AS n FROM cl) u"
 verdict must r-audit-all-clusters redact "the AuditRedaction rows no longer come from the clusters of the UPDATE"
 sub_first "$redact_sql" "$tmp/r-audit-text.sql" "'operator_role', current_user)" "'operator_role', current_user, 'text', 'x')"
