@@ -8,6 +8,11 @@
 #     -f docker/Dockerfile.agent-linux --target output \
 #     --output type=local,dest=./dist .
 #
+# Optional extra CA bundle (builds behind a TLS-intercepting proxy): pass a directory of PEM files named
+# *.crt as an additional named build context. Without it the `certs` stage below is empty and the
+# image trusts exactly what the base image trusts.
+#   --build-context certs=<dir>
+#
 # Layered with cargo-chef so the ~9-minute "compile 400+ deps" step
 # becomes a Docker LAYER cached on Cargo.lock + proto contents,
 # instead of a `--mount=type=cache` whose export through the GHA
@@ -30,6 +35,9 @@
 
 ARG RUST_VERSION=1.100
 
+# ── 0. certs: extra CA bundle, empty unless `--build-context certs=<dir>` is given ──
+FROM scratch AS certs
+
 # ── 1. chef: install cargo-chef on the rust-alpine base ───────────
 FROM rust:${RUST_VERSION}-alpine AS chef
 RUN apk add --no-cache musl-dev
@@ -46,11 +54,19 @@ RUN cd /build/agent && cargo chef prepare --recipe-path /tmp/recipe.json
 FROM rust:${RUST_VERSION}-alpine AS deps
 ARG TARGETARCH
 
-# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
-COPY .docker-certs/ /tmp/certs/
-RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
-      cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
-    fi && rm -rf /tmp/certs
+# Cargo's certificate-revocation check stays at its default (on); only an explicit build argument changes it.
+ARG CARGO_HTTP_CHECK_REVOKE=true
+ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}
+
+# Extra CA certificates, if the `certs` build context was given (see the header).
+COPY --from=certs / /tmp/certs/
+RUN set -eu; \
+    for f in /tmp/certs/*.crt; do \
+      [ -f "$f" ] || continue; \
+      cat "$f" >> /etc/ssl/certs/ca-certificates.crt; \
+      echo >> /etc/ssl/certs/ca-certificates.crt; \
+    done; \
+    rm -r /tmp/certs
 
 RUN apk add --no-cache \
     musl-dev \
@@ -116,7 +132,6 @@ RUN RUST_TARGET="" && \
 
 ENV OPENSSL_STATIC=1 \
     OPENSSL_DIR=/usr \
-    CARGO_HTTP_CHECK_REVOKE=false \
     RUSTFLAGS="-C link-arg=-lX11 -C link-arg=-lxcb -C link-arg=-lXau -C link-arg=-lXdmcp -C link-arg=-lXinerama -C link-arg=-lXi -C link-arg=-lXext -C link-arg=-lXfixes -C link-arg=-lXtst -C link-arg=-lxkbcommon -C link-arg=-lxcb-shm -C link-arg=-lxcb-randr" \
     # `agent/.cargo/config.toml` sets the musl linker to
     # `x86_64-linux-musl-gcc`, which exists on developer laptops with a

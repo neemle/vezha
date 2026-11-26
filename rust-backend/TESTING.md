@@ -19750,3 +19750,307 @@ Branch `run8-ci184fix`, cut from `run8-ci184-qa` (`1a9018e7`). CI tooling only (
 ### Verified, and what only GitHub can verify
 
 Run in `vezha165-live:1` (script copies of the worktree): `test-baseline-guard.sh`, `test-check-rust-version.sh`, `test-start-postgres.sh`, `test-ci-paths.sh`, `test-ci-guard-calls.sh`, `test-toolchain-pin.sh`, `test-verify-action-pins.sh`, `check-ci-guards.sh`, `check-toolchain-pin.sh`, `verify-action-pins.sh --parse`; `bash -n` of every `scripts/ci/*.sh`; `START_POSTGRES_REAL=1` on the host Docker. Not verifiable here: the second `actions/checkout` of the base commit into `base/` next to the PR checkout (the fetch of `base.sha`, the path), `git` seeing the merge base from `BASELINE_TREE` in the Actions workspace, the bootstrap branch on the PR that first introduces the guard, the real check names in the branch-protection picker and that a skipped matrix job reports the unexpanded name, the aggregate's `needs.<job>.result` values for a cancelled run, and the first CI run of `clippy-gate.sh agent` against the refreshed baseline.
+
+## VEZHA-58 S1/S2
+
+Public-client export tooling for the epic VEZHA-58 (slices S1 export allow-list and scan, S2 licence tooling). New files only, no Cargo, agent, backend or workflow file is touched, no test tier changes. Nothing was pushed or published; no secret value appears in this section (the scan prints rule ids and `file:line`, never a match).
+
+### What was added
+
+| Path | Purpose |
+|---|---|
+| `ci/public-export/allowlist.txt` | Deny-by-default allow-list of the public tree (git pathspec globs, `!` excludes win): `agent/**`, `proto/**`, toolchain pin, agent baselines, the agent subset of `scripts/ci`, the three agent Dockerfiles and build scripts, `.gitattributes`, `dependabot.yml`, and the licence tooling. The export tooling itself (this file, `export.sh`, `scan.sh`, the denylist, the exceptions) is NOT listed: it carries the patterns it hunts. |
+| `scripts/public-export/export.sh` | Builds the tree into an EMPTY directory from the COMMITTED files of a revision (`git archive` over a private index, never the working tree, never untracked files, no `.git`), refuses symlinks and submodules, then runs the scan and exits with its result. `--list`, `--rev`, `--strict`, `--no-scan`, `--no-identities`. |
+| `scripts/public-export/scan.sh` | The scan (rules below), `--selftest` with a planted fixture per rule. |
+| `ci/public-export/denylist.patterns` | PLACEHOLDER for the owner: `RULE-ID  ERE` lines (employer domain, personal names). No real value is committed. Besides it the scan derives, at run time and without printing them, the author and committer e-mail addresses of the history (and the domains of those that are not a public mail provider or placeholder): this covers the employer domain of the 2026-03-11 commits (VEZHA-60 F-04) without writing it down. |
+| `ci/public-export/scan-exceptions.txt` | Reviewed exceptions, `RULE PATH LINE reason`, line-pinned (5 entries, see below). |
+| `scripts/public-export/licences.sh`, `licence_report.py` | `cargo metadata --format-version 1 --locked --all-features` (all targets, all features) in the `vezha165-live:1` container (or locally), then an SPDX evaluator (AND / OR / WITH, legacy `/`) against the policy; TSV, report and a NOTICE skeleton. |
+| `ci/public-export/licence-policy.toml` | allow / deny / `unknown = "deny"`, duties (MPL-2.0), five per-crate exceptions (F-06). |
+| `scripts/public-export/test-public-export.sh`, `test-licences.sh` | Self-tests with planted failures (701). |
+
+### Scan rules (rule id: what; WARN unless FAIL)
+
+Names (FAIL): N01 env files, N02 key material, N03 `*.mmdb`, N04 `.claude/`, `.mcp.json`, N05 `claude.md`/`agents.md`/`task.md` (any case), N06 `docs/`, `stack/`, N07 internal trees (`rust-backend/`, `frontend/`, `docker/geoip|keycloak`, compose, `Dockerfile.{production,services,tests,assemble}`, `*.drawio`, realm json, `cleanup-ghcr`), S02 symlink, S03 `.git`; S01 file over 1 MB (WARN).
+Secrets by shape (FAIL): C01 private key header, C02 Telegram bot token, C03 GitHub tokens, C04 AWS key id, C05 Slack/Google/Stripe/AI-provider tokens, C07 `VEZHA_*PASSWORD|SECRET|TOKEN|KEY` assignment with a value; C06 JWT triple; WARN: C08 credential-like name with a long quoted literal, C09 URL with `user:password@`.
+Identity and infrastructure: I01 personal org and image names (FAIL), I02 any `vezha.io` mention (WARN: the documented default endpoint), I03 any other `*.vezha.io` host (FAIL), I04 corporate-proxy CA injection (`.docker-certs`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE`) (FAIL), I05 private IP outside test paths (FAIL), I06 e-mail address that is not a placeholder (FAIL), I07/I08 history author e-mail / domain (FAIL), I09 AI-assistant attribution (WARN), `DENY-*` owner denylist (FAIL), R01 reference to an internal path or process file (WARN), T01 tracker tags `VEZHA-n|TASK-n|BUG-n` (WARN; failure only with `--strict`).
+
+### Current scan result (real allow-list, HEAD `869d307e`, 100 files exported)
+
+`bash scripts/public-export/export.sh <empty dir>`: exit 1 (one real finding class). The tree is NOT publishable yet.
+
+| Rule | Sev | Findings | Files | Excepted | What |
+|---|---|---|---|---|---|
+| I04 | FAIL | 19 | 3 | 0 | `docker/Dockerfile.agent-linux` (5), `-macos` (9), `-windows` (5): `COPY .docker-certs/`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE=false` (VEZHA-60 F-14; needs a Dockerfile change, not part of this slice). Resolved by B1 below: 0 findings at `f39e4fd9` |
+| C01 | FAIL | 0 | 0 | 1 | `agent/src/integrity/qa23_tests.rs:84`: test marker string, no key body (F-16), excepted by path and line |
+| I05 | FAIL | 0 | 0 | 4 | `agent/src/grpc/client.rs:676,677`, `agent/src/grpc/stream.rs:1158,1161`: `10.0.0.1` unit-test literals inside `#[cfg(test)]` modules, excepted by path and line |
+| I02 | WARN | 4 | 1 | 0 | `agent/src/main.rs`: the default endpoint `grpc.app.vezha.io` (F-10, intentional) |
+| R01 | WARN | 35 | 14 | 0 | internal path references: `scripts/ci` 24, `agent/src` 4, `ci/baselines` 2, `agent/clippy.toml` 2, `.gitattributes`, `agent/README.md`, `agent/tests` 1 each |
+| T01 | WARN | 206 | 60 | 0 | tracker tags: `agent/src` 120 lines, `scripts/ci` 52, `proto` 10, `ci/baselines` 9, `.gitattributes` 4, `agent/README.md` 3, `agent/clippy.toml` 3, `agent/tests` 3, `dependabot.yml` 1, `agent/Cargo.toml` 1 |
+
+No hit of C02..C09 (no token, key, JWT, URL credential, `VEZHA_*` secret), I01 (no personal org or image name), I03, I06 (no stray e-mail), I07/I08 (no author e-mail or domain of the history, 2 non-public domains derived) or `N*` (no forbidden path). `--strict` would add the 245 WARN lines (I02 4, R01 35, T01 206). The 19 I04 lines are what stops the export today.
+
+### Licence report of the agent (`agent/Cargo.lock`, `--all-features`, 2026-11-25)
+
+`bash scripts/public-export/licences.sh --docker` (container `vezha165-live:1`, cargo registry volume): 527 third-party crates (lock has 528 entries: the workspace crate is the 528th), 495 normal, 32 build-only, 0 dev-only. Result: PASS, 0 blocking, 0 stale exceptions. Verdicts: ALLOW 522, EXCEPTION 5; no DENY, no UNKNOWN; no GPL, AGPL, LGPL-only, SSPL or BUSL crate.
+
+| Chosen licence | Crates |
+|---|---|
+| MIT | 476 |
+| Unicode-3.0 | 18 |
+| Apache-2.0 | 12 |
+| BSD-3-Clause | 8 |
+| ISC | 4 |
+| Zlib | 2 |
+| MIT-0 | 1 |
+| MIT AND Unicode-3.0 (`unicode-ident`) | 1 |
+| Apache-2.0 AND ISC (`ring`) | 1 |
+| ISC AND Apache-2.0 (`aws-lc-rs`) | 1 |
+| ISC AND Apache-2.0 AND MIT AND BSD-3-Clause AND MIT-0 (`aws-lc-sys`) | 1 |
+| CDLA-Permissive-2.0 (`webpki-roots`) | 1 |
+| MPL-2.0 (`option-ext`) | 1 |
+
+Flagged crates (everything that is not a plain ALLOW):
+
+| Crate | Licence (metadata) | Verdict | Why |
+|---|---|---|---|
+| `option-ext` 0.2.0 | MPL-2.0 | EXCEPTION | only MPL crate; file-level copyleft is met by an unmodified dependency, licence text and source pointer in the notices |
+| `webpki-roots` 1.0.12 | CDLA-Permissive-2.0 | EXCEPTION | permissive data licence, not on the general allow list; ship its text with the root-store data |
+| `ring` 0.17.14 | Apache-2.0 AND ISC | EXCEPTION | SPDX is permissive; the attribution sits in three files of the crate (LICENSE, LICENSE-BoringSSL = Apache-2.0, LICENSE-other-bits = ISC) that must travel with the binary (wording corrected in the QA-fix batch) |
+| `aws-lc-rs` 1.19.0 | ISC AND (Apache-2.0 OR ISC) | EXCEPTION | licence texts must travel with the binary; the crate ships no NOTICE file (corrected in the QA-fix batch) |
+| `aws-lc-sys` 0.47.0 | ISC AND ... AND MIT AND BSD-3-Clause AND ... | EXCEPTION | vendored C of AWS-LC; texts in LICENSE, aws-lc/LICENSE and third_party/fiat/LICENSE (corrected in the QA-fix batch) |
+| `r-efi` 5.3.0 and 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | ALLOW | MIT is chosen, the LGPL alternative is not taken (listed so the choice is visible) |
+
+Corrections to the VEZHA-60 F-06 candidates (from this run, previously UNVERIFIED): `foldhash` is Zlib and `bytemuck`, `tinyvec` are Zlib OR Apache-2.0 OR MIT (MIT is chosen); `ironrdp-*`, `sspi`, `picky`, `curve25519-dalek`, `ed25519-dalek`, `icu_*`, `rsa` (0.10 rc), `neli` (BSD-3-Clause) resolve to allowed licences; two versions each of `curve25519-dalek` and `ed25519-dalek` are in the graph (BSD-3-Clause). `NOTICE` skeleton: `--out-dir DIR` writes `NOTICE` (copyright holder and year are placeholders for the owner), `licences.tsv` (one row per crate) and `licence-report.txt`; the full texts of THIRD_PARTY_NOTICES are generated at release time (cargo-about), the skeleton lists the duties.
+
+### Self-tests
+
+Run in the container (offline, git and python3 3.11): `docker run --rm -v <repo>:/work:ro vezha165-live:1 bash /work/scripts/public-export/test-public-export.sh`.
+
+| Suite | Result |
+|---|---|
+| `bash -n` of all five shell scripts | pass (shellcheck is not installed in the container or on the host: not run) |
+| `scan.sh --selftest` (a planted fixture per rule, clean tree passes, exceptions, `--strict`, fail-closed on a missing tree and an unreadable history, no planted value in the output, symlink case) | 64 passed, 0 failed since B1 added three I04 fixtures (was 61; 63 on a host that cannot create symlinks, S02 is then skipped) |
+| `export.sh` on synthetic repositories (allow-list refuses unlisted, excluded and tooling paths, untracked and uncommitted content not exported, non-empty output refused, empty or missing allow-list fails, token / forbidden names / author domain committed under an allow-listed path stop the export with exit 1 and the value is not printed, `--strict`, symlink refused, `--rev`) | 50 passed, 0 failed (same count on the Git Bash host; the host run takes about 5.5 minutes, the container about 70 s) |
+| `test-licences.sh` (canned metadata under the REAL policy: permissive graph passes; GPL-3.0-only, GPL-2.0-or-later, `GPL-2.0+`, LGPL-2.1-only, AGPL, SSPL, BUSL, CC-BY-NC, `MIT AND GPL`, LGPL OR GPL, no licence, unknown id, unparseable expression block; OR picks the permissive branch; MPL carries its duty; exceptions are per crate and per version; build-only copyleft blocks, dev-only copyleft does not unless `--strict`; deny wins over allow; TSV and NOTICE outputs; wrapper exit codes) | 68 passed, 0 failed |
+
+Mutation check (container, mutants applied to a scratch copy of the scripts): 15 mutants, 15 killed: broken C03 regex, deleted N05, I06, T01 and I08 rules, `--strict` ignored, FAIL findings not fatal (scan self-test); export excludes ignored, allow-list widened to everything, scan skipped (export tests); GPL allowed in the policy, deny list ignored, AND evaluated as OR, exception version pin ignored, report never failing (licence tests). One equivalent mutant survived the first round (deny list ignored) and exposed a missing case, the deny-wins-over-allow test, which now kills it.
+
+### Cleanup
+
+Every container of this work ran with `--rm` on `vezha165-live:1` (named `r8pub-*` or `licences-<pid>`; none is left); the first licence run populated the `vezha-shared-cargo` registry cache. The export trees and report files were written to a scratch directory outside the repository and deleted file by file afterwards; the self-tests clean their own `mktemp` directories on exit.
+
+
+## VEZHA-58 QA-fix batch
+
+Fixes for the independent QA of the S1/S2 slices (branch `run8-pub-fix`, on `run8-pub-qa` tip `2935ac1f`). Tooling and policy files only: no agent, `docker/`, `stack/`, workflow or I04 change. Nothing pushed or published; no secret value appears here (the scan prints rule id and `file:line`, never a match).
+
+### Findings and fixes
+
+| # | Sev | Finding | Fix | Tests (fail on the old scan, pass now) |
+|---|---|---|---|---|
+| 1 | High | a secret in a file with a NUL byte was invisible (`grep -I`) | every content rule now runs `grep -a`; new rule B01 (FAIL) on any file with a NUL byte unless `ci/public-export/scan-policy.txt` lists `binary PATH SHA256` (no wildcard; a changed file is B01 again) | B01 on plain, changed-hash and secret NUL files, quiet on the listed one; token on line 2 of a NUL file; token in line 1 of a file whose NUL comes after 100 KB; export-level: NUL file fails, listed binary still scanned, hash mismatch fails |
+| 2 | High | a secret in a file whose name contains `:` was dropped | `grep -Z` (NUL after the path), records are tab separated; new rule N08 (FAIL) for a newline or tab in a name; the old `path:line:` parsing is gone | `a:b.rs` and `c:12:d.rs` with a token, a path with a space, N08 on a newline name (skipped where the file system refuses the name: NTFS, so the Git Bash host skips them and the container runs them); export-level colon case |
+| 3 | High | an exception hid any later content on the same rule+path+line | the exception format is now `RULE PATH LINE hash=SHA256 reason`: the sha256 of the exact line bytes (whole file for a line-0 name finding). A changed or moved line is not excepted (`NOTE excepted line changed`), an entry without a valid `hash=` and the old `*` line are ignored and counted. `scan.sh --suggest-exception DIR` prints the hash-completed line for every hash-less entry (and a template for other FAIL findings) | private-key header and a second token appended to excepted lines bring the findings back, moved line, hash-less and wildcard entries ignored, helper output carries the right hash and no value; the 5 real entries were filled with the helper |
+| 4 | Med | unfilled/placeholder denylist passed silently | banner `!!! WARN: the owner denylist is UNFILLED (missing / no active pattern / only placeholder patterns)` always; exit 1 under `--strict` and `--require-denylist`; `export.sh` passes `--require-denylist` unless `--allow-unfilled-denylist` is given | missing file, comments-only file, placeholder-only file: banner + exit 0 plain, exit 1 with `--strict` / `--require-denylist`, exit 0 with `--allow-unfilled-denylist`; filled file: no banner, exit 0; same at export level |
+| 5 | Med | I03 masked by a same-line exclusion | I03 is evaluated per match (`grep -o`): only a match equal to the whole host `grpc.app.vezha.io` passes; a longer host does not | line with the default endpoint and `admin.vezha.io`; `evil.grpc.app.vezha.io` |
+| 6 | Med | I06 whitelisted every `git@...` | only the hosts listed as `git-host` in the policy (today `github.com`, the host of `git remote -v`; the agent sources contain no `git@` address) | `git@` fixture host quiet, other host and `git@github.com` (not in the fixture policy) flagged |
+| 7 | Med | I05 skipped any path with `test`/`fixture` | skips whole directory names `tests/`, `fixtures/` and file names `*_tests.rs`, `test_*.rs`, `*.test.*` only | `src/latest.rs`, `src/contest/`, `src/my_fixtures/` flagged; `tests/deep/`, `fixtures/`, `net_tests.rs`, `test_net.rs`, `net.test.ts` quiet |
+| 8 | Med | unfixed-defect markers and internal topology not covered | D01 (FAIL) `STILL VULNERABLE`, `pinned_defect`, `pinned-defect`, `OWNER DECISION` (case-insensitive); D02 (WARN, so FAIL under `--strict`) the `topology` words of the policy (Swarm, replicas, stack files, internal service names, internal hosts); D03 (WARN) `TODO(owner)`. `ci/public-export/known-findings.txt` is the ratchet: `RULE PATH COUNT`, up to COUNT finding lines are "known" (own column in the summary, they do not fail, not even under `--strict`), one more fails the whole group, a lower real count prints `ratchet can be lowered` | each marker, D02/D03 fixtures; ratchet at the count passes (also `--strict`), one over fails and says so, above the count passes with the lower-it note, no ratchet fails; export level: D01 fails, the ratchet accepts the count, a second marker fails |
+| 9 | Med | flaky `printf \| grep -q` under pipefail | no instance is left: the QA fixed the scan self-test, this batch converted the four in `test-licences.sh` to here-strings and wrote none in the new code (`grep -nE '\| *grep [^\|]*-[a-zA-Z]*q' scripts/public-export/*.sh` is empty) | see the flake runs below |
+| 10 | Low | N02 names | added `.netrc`, `.ppk`, `credentials.json`, `.npmrc` (`id_rsa*`, `*.pem`, `*.p12`, `*.pfx`, `*.keystore` were there); the allow-list excludes the same names | one fixture per name |
+| 11 | Low | allow-list entries unvalidated | `export.sh` normalises (`./a//b/./c` to `a/b/c`) and refuses (exit 2) an entry with `..`, an absolute path, a backslash, a leading `:`, or a literal prefix in `stack/ docs/ rust-backend/ frontend/ agent-downloads/ .claude/ .git/ docker/geoip|keycloak/ tests/e2e/`; the same trees are checked on the SELECTED paths, which catches `**` or `*/stack.env` | 14 refused entries (each exits 2, nothing exported) and one normalised entry that exports exactly its files |
+| 12 | Low | exported files reference paths that are not exported | list below (no content change) | n/a |
+
+Licence notes: `ring` now names its three files (`LICENSE`, `LICENSE-BoringSSL` = Apache-2.0, `LICENSE-other-bits` = ISC); `aws-lc-sys` names `LICENSE`, `aws-lc/LICENSE`, `third_party/fiat/LICENSE`; `aws-lc-rs` says it ships no NOTICE file; none of the three exception texts mentions OpenSSL or SSLeay any more (a test reads the policy and checks this). The NOTICE skeleton now says that it IS a skeleton without licence texts or copyright lines and no longer promises a generator ("for example cargo-about" is gone). The report (and the NOTICE) carries one owner item, printed before the RESULT line:
+
+`TODO(owner): release-time step` - produce THIRD_PARTY_NOTICES (full texts, copyright lines and the NOTICE files the crates ship, for every crate listed, including the files named by the policy exceptions) with a tool of the owner's choice and ship it with every release asset; until then NOTICE is not a complete third-party notice. No cargo-about (or other) wiring was added. The copyright holder and year in NOTICE are still owner placeholders.
+
+### Files added or changed
+
+`scripts/public-export/scan.sh`, `export.sh` (new options `--policy`, `--known`, `--require-denylist` / `--allow-unfilled-denylist`, `--suggest-exception`), `test-public-export.sh`, `test-licences.sh`, `licence_report.py`, `ci/public-export/licence-policy.toml`, `allowlist.txt`, `scan-exceptions.txt` (hash-bound), and two new private files: `ci/public-export/scan-policy.txt` (git hosts, binary allow-list, topology words) and `ci/public-export/known-findings.txt` (the ratchet). Neither is exported. The scan output now has a `known` column in the SUMMARY and `NOTE` lines for ignored entries, changed excepted lines and the ratchet.
+
+### Suites (container `vezha165-live:1`)
+
+| Suite | Before (QA tip) | Now |
+|---|---|---|
+| `scan.sh --selftest` | 73 | 148 |
+| `test-public-export.sh` (includes the two others, `[3b]` is new) | 52 | 83 |
+| `test-licences.sh` | 71 | 76 |
+
+Flake runs (each suite 10 times, 5 containers in parallel on a loaded machine): 30 runs, 10 per suite, 0 failures, 0 flakes (scan 148/148, export 83/83, licences 76/76 every time). Host (Git Bash, one run, 24 min under load): the first run was green except the colon-in-path export case (Git Bash maps `:` in a name, but `git archive | tar` cannot extract it, so that case is now skipped on MINGW/MSYS; the scan self-test creates and finds such names there: 147 passed, the S02 symlink case skipped as before); the re-run after that change: 82 passed, 0 failed (the 83rd, the colon case, skipped), 22 min.
+
+### Planted failures (12, on a copy of the real export tree, container)
+
+The unmodified tree is red only for the 19 I04 lines (baseline). Then each plant was added and the scan re-run (`-v --allow-unfilled-denylist`); every one showed up:
+
+| # | Planted | Result |
+|---|---|---|
+| 1 | token in a file with a NUL byte (`agent/p1.bin`) | B01 on the file and C02 on line 2 |
+| 2 | token in `agent/src/p2:colon.rs` | C02 at `p2:colon.rs:1` |
+| 3 | text appended to the excepted line `qa23_tests.rs:84` | C01 back (the hash no longer matches), `NOTE excepted line changed` |
+| 4 | clean tree, `--strict`, denylist missing | exit 1, `RESULT: FAIL (... denylist unfilled)` |
+| 5 | grpc default endpoint and `admin.` host on one line | I03 |
+| 6 | `git@gitlab.corp.example:x/y.git` in a comment | I06 |
+| 7 | private IP in `agent/src/latest.rs` | I05 |
+| 8 | `STILL VULNERABLE` in a new doc | D01 |
+| 9 | one more Swarm/replicas line in `process/docker.rs` (5 known) | D02 group reported, `NOTE ratchet exceeded ... has 6` (D02 is a WARN: red under `--strict`) |
+| 10 | `agent/.netrc` | N02 |
+| 11 | allow-list entries `../x/**` and `agent/../stack/**` | `export.sh` exit 2, "contains '..'" |
+| 12 | AWS key id shape in a source file | C04 |
+
+### Real export, tip of this branch, counts by rule
+
+`scan.sh -v --require-denylist` on the real export (100 files, allow-list unchanged apart from the extra name excludes): exit 1.
+
+| Rule | Sev | Findings | Files | Excepted | Known (ratchet) | What |
+|---|---|---|---|---|---|---|
+| I04 | FAIL | 19 | 3 | 0 | 0 | the three agent Dockerfiles (`-linux` 5, `-macos` 9, `-windows` 5): corporate-proxy CA injection; fix is on branch `run8-pub-b1`, deliberately not held by the ratchet |
+| C01 | FAIL | 0 | 0 | 1 | 0 | `agent/src/integrity/qa23_tests.rs:84`, excepted by path, line and hash |
+| I05 | FAIL | 0 | 0 | 4 | 0 | `agent/src/grpc/client.rs` 676, 677 and `stream.rs` 1158, 1161, excepted by path, line and hash |
+| D01 | FAIL | 0 | 0 | 0 | 24 | `STILL VULNERABLE` / `pinned_defect` / `OWNER DECISION`: `agent/README.md` 1, `qa2_tests.rs` 2, `qa_tests.rs` 1, `integrity/qa23_tests.rs` 9, `webstats/qa23_tests.rs` 4, `terminal/pty_session.rs` 7. Goes away with the content wave (VEZHA-60) and the test renames (VEZHA-23). |
+| D02 | WARN | 0 | 0 | 0 | 19 | internal topology words: `agent/README.md` 2, `metrics/streamweb.rs` 6, `metrics/webstats.rs` 3, `process/docker.rs` 5 (real Swarm label handling of the agent), `terminal/mod.rs` 1, `terminal/pty_session.rs` 1, `proto/vezha/v1/events.proto` 1 |
+| D03 | WARN | 0 | 0 | 0 | 2 | `TODO(owner)`: `scripts/ci/baseline.py` 1, `scripts/public-export/licence_report.py` 1 (the release-time notice step) |
+| I02 | WARN | 4 | 1 | 0 | 0 | the default endpoint in `agent/src/main.rs` |
+| R01 | WARN | 35 | 14 | 0 | 0 | internal path references (unchanged) |
+| T01 | WARN | 206 | 60 | 0 | 0 | tracker tags (unchanged) |
+
+No B01, N*, C02..C09, I01, I03, I06, I07, I08, D-rule finding beyond the ratchet. The export is red today for exactly two reasons: the 19 I04 lines (Dockerfile change on `run8-pub-b1`) and, in `export.sh`, the unfilled owner denylist (pass `--allow-unfilled-denylist` for a dry run; the real run needs `ci/public-export/denylist.patterns` filled on the export machine). `--strict` additionally counts the 245 WARN lines of I02, R01 and T01 (D02 and D03 are held by the ratchet). Ratchet: 24 + 19 + 2 = 45 known finding lines.
+
+### Exported files that mention paths that are not exported (R01-style note, no content change)
+
+Found by scanning the 100 exported files for `.github/`, `ci/`, `scripts/`, `docker/` paths that are not in the export:
+
+- `.github/workflows/*` (and `.github/workflows` as a directory, `.github/actions`): `.github/dependabot.yml`, `scripts/ci/check-ci-guards.sh`, `check-toolchain-pin.sh`, `test-toolchain-pin.sh`, `test-verify-action-pins.sh`, `test-unused-deps.sh` (`ci.yml`, `release.yml`, `cleanup-ghcr.yml` by name). The workflows are private (`.github/workflows` is not allow-listed), so the pin and guard scripts that read them cannot run in the public repo as they are.
+- `ci/README.md`: `.github/dependabot.yml`, `ci/baselines/clippy-agent.txt`, `fmt-agent.txt`, `scripts/ci/agent-tests.sh`, `baseline.py`, `check-ci-guards.sh`, `clippy-gate.sh`, `fmt-gate.sh`, `unused-deps.sh`.
+- `scripts/ci/backend-tests.sh`, `scripts/ci/test-backend-tests.sh`: `ci/baselines/test-floor.txt`, `scripts/ci/test-agent-tests.sh` (backend scripts, not exported).
+- `docker/macos-sdk/MacOSX*`: `docker/Dockerfile.agent-macos`, `scripts/build-agent-macos.sh` (an SDK directory that is not tracked, by design).
+- `docker/Dockerfile.agent-*`, `scripts/build-agent-*` are glob mentions in `.gitattributes`, `check-toolchain-pin.sh`: fine, the files are exported.
+- fixtures planted by the test scripts themselves (`.github/workflows/planted.yml`, `ci/evil/...`, `scripts/crlf-planted.sh`) are not references.
+
+### Cleanup
+
+Containers: `r8pubfix-*` (all `--rm`). Scratch under the session scratchpad subfolder `r8pubfix` (export trees, flake outputs, helper scripts; removed file by file at the end, hook-blocked leftovers are listed in the report). Nothing outside the worktree was touched.
+
+## VEZHA-58 B1: agent Dockerfiles without corporate-CA specifics (finding F-14)
+
+The only rule that failed the real export scan was I04: 19 lines in `docker/Dockerfile.agent-linux` (5), `-macos` (9), `-windows` (5), all corporate-proxy CA artefacts (`COPY .docker-certs/`, `custom-ca.crt`, `CARGO_HTTP_CHECK_REVOKE=false`). After B1 the scan of the real allow-listed tree (HEAD `f39e4fd9`, 100 files) is `RESULT: PASS (0 FAIL, 245 WARN, 5 excepted)`: I04 0, C01 0 (1 excepted), I05 0 (4 excepted), WARN unchanged (I02 4, R01 35, T01 206).
+
+### Who builds these Dockerfiles
+
+`ci.yml` job `build-agent-linux` (every push) and `release.yml` job `build-agent-linux` build `docker/Dockerfile.agent-linux` with `docker/build-push-action`, after a step `mkdir -p .docker-certs` (so the old `COPY` found an empty directory: the CI build always ran WITHOUT an extra CA). The macOS and Windows agents are built natively in both workflows (`macos-14` and `windows-latest` runners); `docker/Dockerfile.agent-macos` and `-windows` are used only by `scripts/build-agent-{macos,windows}.sh` (developer cross-builds), and `scripts/build-agent-linux.sh` builds the Linux one the same way. `release.yml` also hashes `docker/Dockerfile.agent-linux` for its change detection (unchanged mechanism; the hash changes once with this commit, so the first release after it rebuilds the Linux agent, as intended). All three Dockerfiles ARE on the allow-list (the public repository builds the agent from source), which is why they must be clean.
+
+### Decision: one optional named build context, not replacement files
+
+Chosen: **the extra CA bundle is an optional named build context `certs`**. Each Dockerfile has `FROM scratch AS certs` (an empty stage) and installs with `COPY --from=certs / /tmp/certs/` plus a loop over `/tmp/certs/*.crt`. Without `--build-context certs=<dir>` the stage is empty, the loop does nothing and the image trusts exactly what the base image trusts; with it, every `*.crt` in `<dir>` is appended (Alpine: to `/etc/ssl/certs/ca-certificates.crt`) or installed with `update-ca-certificates` (Debian). No name of the internal setup appears in the Dockerfiles, so the scan needs no exception.
+
+Why not the alternative (exclude the three files and ship `docker/public/Dockerfile.agent-*`): it forks three long recipes, so the public ones would drift from what CI and releases build (the toolchain pin guard, the cargo-chef layering and the `--features enigo` cook would each need a second copy kept in sync, and nothing would test the public copy). With one file the public repository builds exactly what the owner builds. Costs of the chosen option: it needs BuildKit named contexts (`docker buildx build` / BuildKit `docker build`; `build-push-action` has the `build-contexts` input), and the internal developer must now pass the CA explicitly.
+
+`CARGO_HTTP_CHECK_REVOKE` is kept only as `ARG CARGO_HTTP_CHECK_REVOKE=true` plus `ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}` (the ENV keeps the value for later stages, as the old ENV did). The default is Cargo's own default (revocation checking on); a build that needs it off says so with `--build-arg CARGO_HTTP_CHECK_REVOKE=false`. The setting only affects Cargo's Windows (schannel) HTTP backend, so on these Linux containers the old `false` was inert; it is nevertheless no longer weakened by default. No other TLS setting was touched.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `docker/Dockerfile.agent-{linux,macos,windows}` | `certs` stage, optional CA install (macOS: both stages), `ARG CARGO_HTTP_CHECK_REVOKE=true`, header documents `--build-context certs=<dir>` |
+| `scripts/build-agent-{linux,macos,windows}.sh` | optional `EXTRA_CA_DIR=<dir>` environment variable, passed as `--build-context certs=$EXTRA_CA_DIR` (error if not a directory); unset = the old CI behaviour |
+| `scripts/public-export/scan.sh` | I04 no longer matches the bare variable name: it fires on `.docker-certs`, `custom-ca.crt`, `corporate proxy`, and on `CARGO_HTTP_CHECK_REVOKE` assigned false/FALSE/0/no/off; the self-test grew three fixtures (64 passed) |
+| `scripts/public-export/check-agent-dockerfiles.sh` (new) | the contract the scan cannot see: the `certs` stage, `COPY --from=certs`, exactly one `ARG ...=true`, no other assignment of the variable, no TLS-off switch (`-k`, `--insecure`, `--no-check-certificate`, `GIT_SSL_NO_VERIFY`, ...), the build scripts pass the context |
+| `scripts/public-export/test-public-export.sh` | new section [6]: contract and scan on the real files, and seven planted failures |
+
+CI: **no workflow change is needed.** The workflows never supplied a CA (empty `.docker-certs`), and an unset `certs` context is that same empty set. The `mkdir -p .docker-certs` steps before the agent-linux builds are now dead (harmless; the root `Dockerfile.production/.services/.tests` still COPY the directory, and they are not exported); they were left alone to keep this change out of the workflows and the CI guard scripts.
+
+Internal developer builds behind the proxy: `EXTRA_CA_DIR=<repo>/.docker-certs scripts/build-agent-linux.sh` (same for macos and windows), or by hand `docker buildx build --build-context certs=.docker-certs ...`. Before B1 the CA was picked up automatically when `.docker-certs/custom-ca.crt` existed; now the directory is passed explicitly and every `*.crt` file in it is used (the file name no longer matters).
+
+### Evidence
+
+Docker 29.9.3, BuildKit 0.34.2, tags `vezha-r8pubb1-*` (removed afterwards). A self-signed throw-away CA (`CN=vezha-r8pubb1-test-ca`) was the extra bundle.
+
+| What | Result |
+|---|---|
+| `docker build --check` of the three Dockerfiles | "Check complete, no warnings found." (3 of 3) |
+| Linux Dockerfile, the real file cut after the CA step (`rust:1.100-alpine`), certificates in `/etc/ssl/certs/ca-certificates.crt` | 118 without the context, 119 with it; `/tmp/certs` removed; `CARGO_HTTP_CHECK_REVOKE=true` |
+| Windows Dockerfile, real file cut after the CA step (`rust:1.100-bookworm`), `--no-cache` | 148 bundle certificates and 0 `extra-*` without the context; 149 and 1 with it |
+| macOS Dockerfile, both CA blocks (osxcross stage and build stage), `--no-cache` | 0 extra without the context, 1 with it, in both stages |
+| the real `ARG`/`ENV` lines of each Dockerfile, effective value in a `RUN` | `true` by default, `false` only with `--build-arg CARGO_HTTP_CHECK_REVOKE=false` (3 of 3) |
+| Linux Dockerfile, FULL build to the `output` stage, default (no context) | built successfully on the host Docker (`docker build -f docker/Dockerfile.agent-linux --target output`, about 30 minutes cold: cargo-chef install 7 min, cook 17 min, agent crate 12 min), exit 0, `vezha-agent` produced; no context passed, so the `certs` stage was empty |
+
+NOT done: the full Windows and macOS builds (the macOS one needs an SDK tarball that is not in the repository; the Windows one is a long cross-compile), and a full Linux build WITH the extra CA (the CA step sits before the cook layer, so it repeats the whole cook; the CA step itself is shown above). Windows and macOS were proven up to and including the CA step plus `--check`; the rest of those files is unchanged text.
+
+### Planted failures (`test-public-export.sh` section [6]; container run: 60 passed, 0 failed; `scan.sh --selftest` 64 passed; `test-licences.sh` 68 passed)
+
+| Planted in a copy of the real files | Checker exit | Scan exit | Turns red |
+|---|---|---|---|
+| `custom-ca.crt` reference re-added to the Linux Dockerfile | 0 | 1 | scan: `FAIL I04 docker/Dockerfile.agent-linux:<line>` |
+| `ARG CARGO_HTTP_CHECK_REVOKE=false` (revocation off by default) in the Windows Dockerfile | 1 | 1 | checker and scan I04 |
+| `ARG CARGO_HTTP_CHECK_REVOKE` without its default (macOS) | 1 | 0 | checker only (an empty value is invisible to a text scan) |
+| the old `COPY .docker-certs/ /tmp/certs/` back in the macOS Dockerfile | 1 | 1 | checker and scan I04 |
+| `curl -k` appended to the Linux Dockerfile | 1 | 0 | checker |
+| a build script without the optional context argument | 1 | 0 | checker |
+| `certs` stage no longer `FROM scratch` (not empty by default) | 1 | 0 | checker |
+
+The fourth requested plant (the file added back to the allow-list) belongs to the replacement-file option and does not exist here: the allow-list keeps listing the three Dockerfiles, and the test checks (in a git checkout) that the real allow-list selects all three. Its analogue, the old unconditional `COPY` coming back, is the fourth row.
+
+## VEZHA-58 integration
+
+Branch `run8-pub-int`, cut from main `498a0082`. It brings together the S1/S2 export tooling with its QA-fix batch (`run8-pub-fix` `dfb322bf`, which carries `run8-pub` `b5520f25` and the independent QA tests) and the B1 public-safe agent Dockerfiles with their QA (`run8-pub-b1-qa` `bde930e7`), and fixes the two open B1 QA notes. Nothing was pushed or published. No stack, workflow, agent source or backend file is touched. `run8-p62fix` (workflows, repo-files, `check-workflows.sh`, overlay) is NOT in this branch; it is merged later.
+
+### Merge order and conflict resolutions
+
+1. `git merge --no-ff run8-pub-fix`: one conflict, `rust-backend/TESTING.md` (both sides appended after the same line); both appends kept, in order. No code conflict: the S1/S2 files are all new on main.
+2. `git merge --no-ff run8-pub-b1-qa`: two conflicts.
+   - `rust-backend/TESTING.md`: again two appended sections; both kept.
+   - `scripts/public-export/scan.sh`, the identity block: the QA-fix batch rewrote I01 to I05 (new argument layout, per-match I03, `match_rule`, I05 test-path directories) while B1 narrowed I04 on the OLD layout. Resolved as: the QA-fix block stays whole; only the I04 pattern is taken from B1 (flagging `CARGO_HTTP_CHECK_REVOKE` only when it is assigned false, 0, no or off, case-insensitive through the existing flag), in the new argument layout. `test-public-export.sh`, `check-agent-dockerfiles.sh` (the B1 QA rewrite, 36 of 36 mutants) and the three selftest fixtures of B1 merged without a conflict.
+3. The I04 narrowing coexists with the hash-bound exceptions: the four reviewed I05/C01 entries keep their hashes; the scan has no I04 exception at all. I04 on the three Dockerfiles is 0 (checker and scan).
+
+### The two B1 QA notes, fixed in `docker/Dockerfile.agent-{linux,macos,windows}`
+
+| Note | Before | After |
+|---|---|---|
+| 1. a `.crt` without a trailing newline fuses with the next appended certificate | Linux: one `cat` onto the bundle per file | `cat` onto the bundle, then `echo >>` the bundle, per file; the Debian files (macOS, both stages, and Windows) write `echo >>` onto the installed `extra-N.crt` after the `cp` |
+| 2. `done; rm -r /tmp/certs` and `fi; rm -r /tmp/certs` make the exit status that of `rm` and mask a failed `cat`, `cp` or `update-ca-certificates` | no `set -e` | the RUN starts with `set -eu;` and ends with `rm -r /tmp/certs` as its last command; a failure anywhere stops the shell, so the build fails (the layer of a failed RUN is discarded, so no `/tmp/certs` stays behind) |
+
+Proof by slice builds: `docker build` of ONLY the CA step, cut verbatim out of the real Dockerfile (the `COPY --from=certs` line and its RUN) on a throwaway base (`alpine:3` for Linux, `node:24`, which is Debian, for macOS and Windows; the rust bases are not needed for this step), with a throwaway certificate pair made by `openssl` inside a container (`a.crt` without trailing newline, `b.crt`). "Before" is the file at the merge commit `a215a1f5`; images `vezha-r8pubint-*`, removed afterwards.
+
+| Case | Linux before | Linux after | Debian after (Windows, macOS stage 1 and stage 2) |
+|---|---|---|---|
+| no `certs` context | 118 certificates, `/tmp/certs` removed | the same | 148, removed |
+| two certificates, first without trailing newline | 120 markers, **1 fused line**, build exit 0 | 120, **0 fused lines**, `/tmp/certs` removed | 150, 0 fused, removed |
+| the bundle cannot be appended to (a directory in its place), or `update-ca-certificates` exits 1 (stub) | **build exit 0** (masked) | **build exit 1** | **build exit 1** (all three slices); the Debian "before" with the stub also built with exit 0 |
+
+Findings on the way: (a) the Debian `update-ca-certificates` already normalises a missing trailing newline (the "before" Debian slice showed no fusion), so for macOS and Windows the added `echo` is defence in depth, pinned by the checker so that it cannot silently go; the Linux fusion is real and is fixed. (b) A file that is not a certificate at all is appended or installed without complaint by both tools (`cat` and Debian's bundle build do not parse): it is NOT rejected, before or after; validating would need `openssl` in the base image. Left as it was. `docker build --check` on the three real files: "Check complete, no warnings found." (3 of 3).
+
+Static pin and planted regressions: `check-agent-dockerfiles.sh` gained `ca_step`: every RUN over `/tmp/certs/*.crt` (one per Dockerfile, two in macOS) must start with `set -e...`, contain no `|| true` or `|| :`, end with `rm -r /tmp/certs` as its last command, and carry the newline write after the `cat` (Linux) or the `cp` (Debian). `test-public-export.sh` section [6] gained nine planted regressions (all red, each reported with its reason) and one green guard: `set -eu` replaced (Linux: the `; rm -r` masking is back; Windows: the `fi; rm -r` masking; macOS: both stages), `set -u` alone, the newline write removed (Linux, Windows, macOS stage 1), `update-ca-certificates || true`, a command after the final `rm`; and an unrelated `RUN ... || true` outside the CA step stays green.
+
+### Real export after the integration (container `vezha165-live:1`, `bash -c`)
+
+The tree is main plus the agent hardening of VEZHA-23 that landed after the S1/S2 baseline (146 exported files, was 100), so the scan found new content that is not a result of the merge. Handled in the policy files only (`ci/public-export/`), each delta documented there:
+
+- `scan-exceptions.txt`: the two `stream.rs` I05 entries only moved (same line bytes, same hash, new line numbers 1163 and 1166); three new I05 unit-test literals in `enrol.rs` and ten I06 userinfo-URL test inputs (`x@host.example` shapes, reserved placeholder host) in `enrol.rs` and `qa8_tests.rs` were reviewed line by line and excepted with their hashes. A rule change was rejected: the self-test uses a `.example` address as the positive I06 case.
+- `known-findings.txt` (ratchet): D01 24 to 17. Lowered: `integrity/qa23_tests.rs` 9 to 3, `webstats/qa23_tests.rs` 4 to 1, `pty_session.rs` 7 to 5. Added (new on main): `integrity/fix23_tests/qa8.rs` 1, `integrity/policy.rs` 1, `terminal/exec_guard.rs` 2 (names and comments that still say "pinned_defect" or "finding C"). D02 and D03 unchanged. No D, R or T line lives in a Dockerfile, so the Dockerfile changes alter no count.
+
+Scan result of the real export: `scan.sh` exit 0, `RESULT: PASS (0 FAIL, 343 WARN, 18 excepted, 38 known)`; `export.sh` exits 1 because the owner denylist is unfilled (the `DENY-*` rules did not run), by design. By rule: C01 0 (1 excepted), C09 4 WARN, D01 0 (17 known), D02 0 (19 known), D03 0 (2 known), I02 14 WARN, **I04 0**, I05 0 (7 excepted), I06 0 (10 excepted), R01 39 WARN, T01 286 WARN. WARN total 14 + 4 + 39 + 286 = 343.
+
+### Suites
+
+Container `vezha165-live:1` (`bash -c`, tracked tree of the branch tip, Python 3.11):
+
+| Suite | Result | 10 consecutive runs |
+|---|---|---|
+| `scan.sh --selftest` | 151 passed, 0 failed (148 of the QA-fix batch + the 3 I04 fixtures of B1) | 10 of 10 green, 0 flakes |
+| `test-public-export.sh` | 128 passed, 0 failed (includes the B1 section [6] and the new `ca_step` pins and planted regressions) | 10 of 10 green, 0 flakes |
+| `test-licences.sh` | 76 passed, 0 failed | 10 of 10 green, 0 flakes |
+| `bash -n`, all nine scripts of `scripts/public-export/` and `scripts/build-agent-*.sh` | ok | |
+| `docker build --check`, the three Dockerfiles | "Check complete, no warnings found." (3 of 3) | |
+
+Host Git Bash run of `test-public-export.sh` (the host cannot create a symlink, so S02 is skipped there and the self-test counts 150): 126 passed, 0 failed (55 minutes wall time on the shared host; the host skips shellcheck (not installed), the colon-in-path case and the licence suite (no Python 3.11) that the container runs).
+
+### What remains
+
+- Merge `run8-p62fix` (workflows, repo-files, `check-workflows.sh`, overlay) after this branch; the shared files (`scan.sh`, `export.sh`, `test-public-export.sh`, the allow-list, this file) were kept minimal for that.
+- The owner denylist is unfilled: the `DENY-*` rules did not run and `export.sh` stays red until the owner fills `ci/public-export/denylist.patterns`.
+- Content cleanup (VEZHA-60): the 17 D01, 19 D02 and 2 D03 known lines, the 18 excepted lines (review again when the text is rewritten), and the WARN families I02, R01, T01, C09.
+- Noted, not changed: the `mkdir -p .docker-certs` steps in the workflows are dead since B1 (workflows were out of scope).
+
+### Cleanup
+
+Containers all `--rm`; images `vezha-r8pubint-*` removed by exact name. Scratch under the session scratchpad subfolder `r8pubint`; two partial local clones there (`clone`, `clone2`) could not be removed because recursive deletion is hook-blocked.

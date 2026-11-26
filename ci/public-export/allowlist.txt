@@ -1,0 +1,80 @@
+# Export allow-list of the public client repository (VEZHA-58, slice S1).
+#
+# DENY BY DEFAULT: a tracked file reaches the public tree only if a line below matches its path.
+# scripts/public-export/export.sh reads this file; it never copies an untracked file and never
+# looks at the working tree (it exports the committed tree of a revision).
+#
+# Syntax, one entry per line:
+#   path-or-glob      include (git pathspec "glob" magic: `*` stays inside one directory,
+#                     `**` crosses directories; `dir/**` is everything below dir)
+#   !path-or-glob     exclude; an exclude always wins over every include
+#   # comment         and blank lines are ignored
+#
+# Add a path here ONLY after reading it for secrets, identities and internal vocabulary; run
+# `scripts/public-export/export.sh --rev HEAD <empty dir>` afterwards: the scan must stay green.
+# The export tooling itself (this file, export.sh, scan.sh, denylist.patterns, the scan exceptions)
+# is private-side tooling and is deliberately NOT listed: it carries the very patterns it hunts.
+
+# --- the host agent and the wire contract -----------------------------------------------------
+agent/**
+proto/**
+
+# --- toolchain pin, baselines and the agent subset of the CI scripts --------------------------
+ci/RUST_VERSION
+ci/baselines/audit-agent.txt
+ci/baselines/clippy-agent.txt
+ci/baselines/fmt-agent.txt
+ci/baselines/banned-crates.txt
+ci/baselines/test-floor.txt
+scripts/ci/agent-tests.sh
+scripts/ci/test-agent-tests.sh
+scripts/ci/audit-gate.sh
+scripts/ci/baseline.py
+scripts/ci/check-ci-guards.sh
+scripts/ci/check-toolchain-pin.sh
+scripts/ci/test-toolchain-pin.sh
+scripts/ci/clippy-gate.sh
+scripts/ci/fmt-gate.sh
+scripts/ci/rust-version.sh
+scripts/ci/setup-rust.sh
+scripts/ci/unused-deps.sh
+scripts/ci/test-unused-deps.sh
+scripts/ci/verify-action-pins.sh
+scripts/ci/test-verify-action-pins.sh
+
+# --- agent build recipes ----------------------------------------------------------------------
+docker/Dockerfile.agent-linux
+docker/Dockerfile.agent-macos
+docker/Dockerfile.agent-windows
+scripts/build-agent-linux.sh
+scripts/build-agent-macos.sh
+scripts/build-agent-windows.sh
+
+# --- repository metadata ----------------------------------------------------------------------
+.gitattributes
+.github/dependabot.yml
+
+# --- licence tooling (VEZHA-58 S2): the public repo keeps it to regenerate NOTICE ---------------
+ci/public-export/licence-policy.toml
+scripts/public-export/licences.sh
+scripts/public-export/licence_report.py
+scripts/public-export/test-licences.sh
+
+# --- never, whatever a glob above says -------------------------------------------------------
+!**/*.env
+!**/.env
+!**/.env.*
+!**/*.pem
+!**/*.key
+!**/*.mmdb
+!**/.claude/**
+!**/.mcp.json
+!**/target/**
+!**/*.ppk
+!**/*.p12
+!**/*.pfx
+!**/*.keystore
+!**/.netrc
+!**/.npmrc
+!**/credentials.json
+!**/id_rsa*

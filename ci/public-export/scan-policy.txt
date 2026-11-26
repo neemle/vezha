@@ -1,0 +1,32 @@
+# Scan policy of scripts/public-export/scan.sh (VEZHA-58, QA-fix batch). Private-side tooling: NOT exported.
+#
+# One entry per line, "KEY value":
+#
+#   git-host HOST        a host whose `git@HOST` address (scp-style git remote) rule I06 does not report.
+#                        Only hosts the repository itself refers to belong here; every other `git@...`
+#                        address is an e-mail-shaped string and is reported.
+#   binary PATH SHA256   a binary file (one with a NUL byte) that may be in the public tree: path relative
+#                        to the export root and the sha256 of the file. A changed file is reported again
+#                        by rule B01. There is no wildcard on purpose.
+#   topology ERE         an internal-topology word for rule D02 (grep -E, case-insensitive): service layout,
+#                        replica counts and hosts of the private deployment. D02 is a WARN (a FAIL under
+#                        --strict); the known findings of the real tree are held by known-findings.txt.
+#
+# Comments and blank lines are ignored.
+
+# the only git host the repository refers to (git remote -v: https://github.com/<owner>/<repo>.git)
+git-host github.com
+
+# no binary file is allow-listed: the agent tree is text only.
+
+# the deployment layout of the private stack (stack/stack.yml, DEPLOY.md): never part of the public docs
+topology docker[ -]?swarm
+topology \bswarm\b
+topology \breplicas\b
+topology stack/stack\.yml|stack\.env|stack/DEPLOY
+# the internal service names of the stack (backend modes and infrastructure containers)
+topology \b(business-api|alert-evaluator|audit-export|live-view|keycloak-db|minio-init|timescaledb|vezha-realm)\b
+# the internal host names of the private deployment (the documented public endpoint grpc.app.vezha.io is
+# not among them; rule I03 reports every other vezha.io host as a FAIL)
+topology \b(auth\.app|mail|grafana\.app)\.vezha\.io\b
+topology VEZHA_(GRPC_|AUTH_|SMTP_)?HOST\b

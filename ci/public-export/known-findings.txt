@@ -1,0 +1,48 @@
+# Ratchet of ACCEPTED findings of scripts/public-export/scan.sh (VEZHA-58, QA-fix batch). Private-side
+# tooling: NOT exported.
+#
+#   RULE  PATH  COUNT
+#
+# COUNT is the number of finding LINES of RULE in PATH (relative to the export root) that exist today and are
+# waiting for a content change that is not part of the export slice. Up to COUNT findings of that rule in that
+# file are reported as "known" and do not fail the scan (also not under --strict). ONE more, or a finding in a
+# file that is not listed, fails the whole group: the gate is red only for NEW findings. The number must never
+# be raised to make a scan pass: lower it when the content is fixed (the scan prints "ratchet can be lowered"
+# when the file has fewer findings than recorded) and delete the line at zero.
+#
+# What is held here today (2026-11-25, tip of run8-pub-fix, 100 exported files):
+#   D01  unfixed-defect markers in comments, docs and test names: the content wave (VEZHA-60) rewrites the
+#        agent docs, the test renames come with VEZHA-23.
+#   D02  internal-topology words (Swarm label handling is a real feature of the agent; the other lines name
+#        internal services or the stack files in comments and docs).
+#   D03  an owner TODO.
+# I04 (corporate-proxy CA injection in the three agent Dockerfiles) is deliberately NOT held here: B1 fixed it
+# (0 findings), so no line is needed.
+#
+# VEZHA-58 integration delta (2026-11-26, on main 498a0082 with the agent hardening of VEZHA-23, 146 exported
+# files): D01 total 24 -> 17. Lowered because the content improved: integrity/qa23_tests.rs 9 -> 3,
+# metrics/webstats/qa23_tests.rs 4 -> 1, terminal/pty_session.rs 7 -> 5. Added, new on main and not in the
+# S1/S2 baseline (test names and doc comments that still say "pinned_defect" or "finding C"; the VEZHA-60
+# content wave renames them): integrity/fix23_tests/qa8.rs 1, integrity/policy.rs 1, terminal/exec_guard.rs 2.
+# D02, D03 unchanged. Neither delta comes from the Dockerfile change (no D, R or T line is in a Dockerfile).
+
+D01  agent/README.md                          1
+D01  agent/src/grpc/renewal/qa2_tests.rs      2
+D01  agent/src/grpc/renewal/qa_tests.rs       1
+D01  agent/src/integrity/fix23_tests/qa8.rs   1
+D01  agent/src/integrity/policy.rs            1
+D01  agent/src/integrity/qa23_tests.rs        3
+D01  agent/src/metrics/webstats/qa23_tests.rs 1
+D01  agent/src/terminal/exec_guard.rs         2
+D01  agent/src/terminal/pty_session.rs        5
+
+D02  agent/README.md                          2
+D02  agent/src/metrics/streamweb.rs           6
+D02  agent/src/metrics/webstats.rs            3
+D02  agent/src/process/docker.rs              5
+D02  agent/src/terminal/mod.rs                1
+D02  agent/src/terminal/pty_session.rs        1
+D02  proto/vezha/v1/events.proto              1
+
+D03  scripts/ci/baseline.py                   1
+D03  scripts/public-export/licence_report.py  1
