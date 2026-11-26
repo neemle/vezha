@@ -554,7 +554,7 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
         if round == "no connection" {
             fake.cut();
             for _ in 0..500 {
-                if pool.client.read().await.is_closed() {
+                if pool.all_connections_closed() {
                     break;
                 }
                 tokio::time::sleep(StdDuration::from_millis(10)).await;
@@ -976,10 +976,12 @@ async fn a_statement_stuck_on_a_stalled_connection_does_not_hold_back_its_replac
     stuck.abort();
 }
 
-/// An outage is logged once, not once per open session: two sessions whose ticks wait on the same
-/// connection give up together and only the first one warns (the second is at debug).
+/// An outage is logged once per STALLED CONNECTION, not once per report: since VEZHA-33 every tick
+/// has a connection of its own (exclusive checkout), so two sessions whose ticks give up together
+/// warn once each, and a second report about the same connection is at debug (see
+/// `a_report_about_a_replaced_connection_does_not_condemn_its_replacement`).
 #[tokio::test]
-async fn sessions_that_wait_on_the_same_stalled_connection_log_one_warning() {
+async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let fake = FaultyPostgres::never_answering_a_query().await;
     let (state, _, server) = state_on(&fake).await;
@@ -998,11 +1000,22 @@ async fn sessions_that_wait_on_the_same_stalled_connection_log_one_warning() {
         .filter(|line| line.contains(&first.to_string()) || line.contains(&second.to_string()))
         .map(str::to_string)
         .collect();
-    assert_eq!(warnings.len(), 1, "one warning per outage: {warnings:#?}");
+    assert_eq!(
+        warnings.len(),
+        2,
+        "one warning per stalled connection, each session's own: {warnings:#?}"
+    );
+    for warning in &warnings {
+        assert!(
+            warning.contains("no answer from the database within its bound")
+                && warning.contains("keeping the session"),
+            "{warnings:#?}"
+        );
+    }
     assert!(
-        warnings[0].contains("no answer from the database within its bound")
-            && warnings[0].contains("keeping the session"),
-        "{warnings:#?}"
+        warnings.iter().any(|w| w.contains(&first.to_string()))
+            && warnings.iter().any(|w| w.contains(&second.to_string())),
+        "each session's own line: {warnings:#?}"
     );
 }
 
@@ -1169,11 +1182,7 @@ async fn callers_that_find_the_connection_lost_share_one_reconnect() {
     for _ in 0..32 {
         let pool = pool.clone();
         // the identity of the connection a caller got
-        callers.spawn(async move {
-            pool.get()
-                .await
-                .map(|connection| Arc::as_ptr(&connection.0) as usize)
-        });
+        callers.spawn(async move { pool.get().await.map(|connection| connection.id() as usize) });
     }
     let mut generations = Vec::new();
     while let Some(done) = callers.join_next().await {
@@ -1225,10 +1234,12 @@ async fn a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers() {
         .expect("the replacement must not wait for the holder of the old connection")
         .expect("the pool recovers");
     assert_eq!(pool.generation(), first_generation + 1);
-    assert!(pool.get().await.is_ok());
-    assert_eq!(fake.accepted(), 1 + 3 + 1, "one successful reconnect");
     let err = fresh.query_opt("SELECT 1", &[]).await.unwrap_err();
     assert!(err.as_db_error().is_some(), "the new connection answers");
+    // (a connection of its own per holder since VEZHA-33: given back, it is the one the next get reuses)
+    drop(fresh);
+    assert!(pool.get().await.is_ok());
+    assert_eq!(fake.accepted(), 1 + 3 + 1, "one successful reconnect");
 }
 
 /// Callers that queue on a reconnect that FAILS share its failure (VEZHA-218 TL review): against a
@@ -1279,7 +1290,9 @@ async fn callers_that_wait_for_a_reconnect_that_fails_share_its_failure() {
 async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let fake = FaultyPostgres::never_answering_a_query().await;
-    let (state, _, server) = state_on(&fake).await;
+    let (mut state, _, server) = state_on(&fake).await;
+    // a connection of its own per tick (VEZHA-33: exclusive checkout): room for all 24
+    state.business_db = state.business_db.take().map(|pool| pool.with_max_size(24));
     let users: Vec<Uuid> = (0..24).map(|_| Uuid::new_v4()).collect();
     let mine = |log: &str| {
         log.lines()
@@ -1298,23 +1311,27 @@ async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warn
     assert!(verdicts.iter().all(|v| *v == KEEP));
     assert_eq!(
         fake.accepted(),
-        1,
-        "all 24 ticks used the pool's one connection"
+        24,
+        "each of the 24 ticks took a connection of its own (the pool had one)"
     );
     assert!(fake.swallowed() >= 24, "{}", fake.swallowed());
     assert_eq!(
         mine(&log.text()),
-        1,
-        "one warning for the stalled connection"
+        24,
+        "one warning per stalled connection (each tick's own), however many callers report it"
     );
 
     let verdicts = round().await;
     assert!(verdicts.iter().all(|v| *v == KEEP));
-    assert_eq!(fake.accepted(), 2, "one reconnect for 24 ticks");
+    assert_eq!(
+        fake.accepted(),
+        48,
+        "the stalled connections were closed, not handed out again: 24 new ones, one per tick"
+    );
     assert_eq!(
         mine(&log.text()),
-        2,
-        "the second connection stalled too: one more warning, not 24"
+        48,
+        "the second round's connections stalled too: one warning each"
     );
 }
 
@@ -2463,7 +2480,7 @@ async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
 
 async fn wait_until_closed(pool: &PgPool) {
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             return;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;

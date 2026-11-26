@@ -15568,11 +15568,22 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
     )
     .await;
     assert_eq!(answered.status, StatusCode::OK);
-    assert!(
-        !stuck_before.is_finished(),
-        "the request stuck on the dead connection cannot be answered"
-    );
-    stuck_before.abort();
+    // VEZHA-33 S1 (flipped on purpose, architect handoff comment 180b74d4, step (f) and 2.1): with
+    // the one shared connection the request was stuck on it for good. In the pool it holds a
+    // connection of its own only when it found one idle; when it found none it waits for a
+    // connection to be MADE into the hole, and the pool ends that wait at its acquire bound
+    // (`DB_POOL_ACQUIRE_TIMEOUT`, the 60 s of a test process, which the jumps of this test's clock
+    // have passed) with its own 503. What must never happen is the answer the replacement gives:
+    // a 200 for a request whose connection is dead.
+    if stuck_before.is_finished() {
+        let line = stuck_before.await.expect("the request task");
+        assert!(
+            line.contains(" 503"),
+            "a request that could not get a connection ends with the pool's 503, never a 200: {line}"
+        );
+    } else {
+        stuck_before.abort();
+    }
 }
 
 /// A statement that is IN FLIGHT on the shared connection when the tick gives up (a long
@@ -15582,6 +15593,8 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
 /// the session, the connection is condemned and replaced, the NEXT tick ends the revoked session
 /// on the new connection while the lock is still held, and the request that was in flight is NOT
 /// cancelled by the replacement: it completes on its own connection once the lock is released.
+/// (VEZHA-33 S1: with the pool the first tick is not queued behind that statement at all; the
+/// session ends at the first tick, see the flipped assertion below.)
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_second_tick_and_is_not_cancelled()
@@ -15638,21 +15651,18 @@ async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_secon
     })
     .await;
 
-    // tick 1 waits behind the blocked statement; at its bound it gives up and keeps the session
-    let_the_watchdog_run().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(ws_is_still_open(&mut terminal).await);
-    jump(Duration::from_secs(11)).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        ws_is_still_open(&mut terminal).await,
-        "the tick that got no answer keeps the session"
-    );
-
-    // tick 2: a new connection, the lock does not concern it: the revoked session ends
+    // VEZHA-33 S1 (flipped on purpose, architect handoff comment 180b74d4, 2.1 and 2.5): the request
+    // blocked on the lock holds a connection of its own, and the tick asks on another one: it is
+    // not queued behind that statement, as it was on the one pipelined connection (where tick 1
+    // gave up at its bound, the connection was condemned and tick 2 ended the session). The
+    // revoked session now ends at the FIRST tick, while the lock is still held; the request in
+    // flight is not touched either way (checked below).
     let_the_watchdog_run().await;
     let end = terminal
-        .expect_end("the removed admin's terminal to end at the next tick", STEP)
+        .expect_end(
+            "the removed admin's terminal to end at the first tick",
+            STEP,
+        )
         .await;
     assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
     assert!(

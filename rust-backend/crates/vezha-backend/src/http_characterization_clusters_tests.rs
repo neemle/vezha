@@ -2003,6 +2003,8 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
     // the whole file: `grpc_modes.rs` has `#[cfg(test)]` items before its production log sites, and
     // each site is found by its message, the first occurrence of which is the production one
     let grpc = GRPC_MODES_SOURCE;
+    // the connection task of every database connection lives in `pg_pool.rs` since VEZHA-33 S1
+    let pool = include_str!("pg_pool.rs");
     let sites: [(&str, &str); 8] = [
         (main, "\"db error looking up server\""),
         (main, "\"cluster membership lookup failed\""),
@@ -2010,7 +2012,7 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
             main,
             "\"account status lookup failed; refusing the request\"",
         ),
-        (main, "\"postgres connection task ended with error\""),
+        (pool, "\"postgres connection task ended with error\""),
         (grpc, "\"persist identity secret\""),
         (grpc, "\"grpc database operation failed\""),
         (grpc, "\"ensure_ca_credentials failed\""),
@@ -3960,7 +3962,32 @@ fn the_assignment_is_one_statement_and_the_handler_has_no_second_write() {
     assert_eq!(body.matches(".execute(").count(), 0, "no second write");
     assert_eq!(body.matches("INSERT").count(), 0, "no second write");
     assert_eq!(body.matches("UPDATE").count(), 0, "no second write");
-    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    // FLIPPED (VEZHA-33 S1, D3, the owner-delegated decision): the pin said "no transaction" for
+    // the shared single connection. The statement is still ONE statement (asserted above), but two
+    // attaches to one server on two pooled connections left two active assignments
+    // (`parallel_assignments_to_one_server_leave_one_active_assignment`), so the handler runs it in
+    // a transaction that first takes the server's advisory lock and the licence's (the trial rule).
+    assert_eq!(body.matches(".begin()").count(), 1, "one transaction");
+    assert_eq!(body.matches(".commit()").count(), 1, "committed once");
+    assert_eq!(
+        body.matches("lock_server_licenses(&tx, server_id, Some(license_id))")
+            .count(),
+        1,
+        "the server's and the licence's advisory locks, taken in the transaction"
+    );
+    assert!(
+        body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
+            && body.find("lock_server_licenses(").unwrap()
+                < body.find("ASSIGN_LICENSE_SQL").unwrap()
+            && body.find("ASSIGN_LICENSE_SQL").unwrap() < body.find(".commit()").unwrap(),
+        "BEGIN, then the locks, then the statement, then COMMIT"
+    );
+    assert!(
+        crate::LICENSE_LOCK_SQL.contains("pg_advisory_xact_lock(")
+            && crate::LICENSE_LOCK_SQL.contains("'vezha:license:' || $1::uuid::text"),
+        "{}",
+        crate::LICENSE_LOCK_SQL
+    );
     assert!(
         body.contains("0x00080039"),
         "no row from the statement is the licence's 404"

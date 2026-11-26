@@ -26,18 +26,19 @@ async fn closed_connection() -> (FaultyPostgres, PgPool, tokio_postgres::Error) 
     let pool = PgPool::new(fake.url(), "vezha231").await.unwrap();
     fake.cut();
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             break;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
-    let err = pool
-        .client
-        .read()
-        .await
+    let closed = pool
+        .take_idle_unchecked()
+        .expect("the pool still holds the connection the database closed");
+    let err = closed
         .query_opt("SELECT 1", &[])
         .await
         .expect_err("a closed connection answers with an error");
+    drop(closed);
     (fake, pool, err)
 }
 
@@ -123,7 +124,7 @@ async fn a_statement_error_the_bare_text_and_a_pool_refusal_are_not_a_closed_con
     let pool = PgPool::new(fake.url(), "vezha231-down").await.unwrap();
     fake.cut();
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             break;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;
@@ -454,7 +455,7 @@ fn the_retry_wraps_the_code_check_and_nothing_that_writes() {
 /// Waits until the pool's connection is seen closed (the fake was cut).
 async fn wait_until_closed(pool: &PgPool) {
     for _ in 0..500 {
-        if pool.client.read().await.is_closed() {
+        if pool.all_connections_closed() {
             return;
         }
         tokio::time::sleep(StdDuration::from_millis(10)).await;

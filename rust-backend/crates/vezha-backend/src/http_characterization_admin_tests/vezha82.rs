@@ -784,6 +784,122 @@ async fn rows_of_actor(built: &Built, actor: &str) -> i64 {
     .expect("a count")
 }
 
+/// VEZHA-33 S1 (D3), the deterministic half of the licence race tests (`four_concurrent_issues_...`
+/// and `parallel_assignments_to_one_server_...` are timing tests: without the lock they go red
+/// only when the two statements really overlap). Runs `route` while ANOTHER session holds the
+/// advisory lock named `lock_name` (the name the handlers hash with `hashtextextended`), and
+/// reports the state of the data while the route was waiting. The route must be seen waiting in
+/// `pg_stat_activity` on that lock, which is only true when it takes a lock of exactly that name
+/// (a lock that is gone, or keyed on something else, is not waited for).
+async fn while_another_session_holds_the_lock<F: std::future::Future>(
+    built: &Built,
+    lock_name: &str,
+    route: F,
+) -> (F::Output, String) {
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let holder = connect_postgres(&url, "vezha33-licence-lock-holder")
+        .await
+        .unwrap();
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder
+        .execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&lock_name],
+        )
+        .await
+        .unwrap();
+    let probe = connect_postgres(&url, "vezha33-licence-lock-probe")
+        .await
+        .unwrap();
+    let release = async {
+        let waited = crate::pg_test_harness::wait_for_a_queued_statement(
+            &probe,
+            "SELECT pg_advisory_xact_lock(",
+        )
+        .await;
+        let during = state_of(built).await;
+        holder.batch_execute("COMMIT").await.unwrap();
+        (waited, during)
+    };
+    let (out, (waited, during)) = futures_util::future::join(route, release).await;
+    assert!(
+        waited.is_ok(),
+        "the route must wait for the advisory lock `{lock_name}`: {}",
+        waited.unwrap_err()
+    );
+    (out, during)
+}
+
+/// VEZHA-33 S1 (D3): the issue waits for the advisory lock of its SERVER (and writes nothing while
+/// it waits), and goes on when the other session lets go.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_issue_waits_for_the_advisory_lock_of_its_server() {
+    let built = database_app().await;
+    let server = fixture_id(&built, "other_server_id").await;
+    let before = state_of(&built).await;
+    let (answer, during) = while_another_session_holds_the_lock(
+        &built,
+        &format!("vezha:license-server:{server}"),
+        call(&built, Some(Who::Admin), "POST", ISSUE_B, Some(ISSUE_BODY)),
+    )
+    .await;
+    assert_eq!(during, before, "nothing is written while the lock is held");
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
+    assert_ne!(
+        state_of(&built).await,
+        before,
+        "the issue ran after the release"
+    );
+    assert_eq!(rows_of(&built, "LicenseIssue").await, 1);
+}
+
+/// VEZHA-33 S1 (D3): the attach waits for the advisory lock of its SERVER, and, separately, for the
+/// advisory lock of its LICENCE (a trial is bound to one server: two attaches of one licence to two
+/// servers must not both pass its "held elsewhere" check), writing nothing while it waits.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_attach_waits_for_the_advisory_locks_of_its_server_and_of_its_licence() {
+    let built = database_app().await;
+    let server = fixture_id(&built, "server_id").await;
+    let spare = fixture_id(&built, "spare_license_id").await;
+    let other_spare = fixture_id(&built, "license_id").await;
+    let body = |license: &str| format!(r#"{{"licenseId":"{license}"}}"#);
+    let attach = |license: String| {
+        let built = &built;
+        async move {
+            call(
+                built,
+                Some(Who::Admin),
+                "POST",
+                ASSIGN_A,
+                Some(&body(&license)),
+            )
+            .await
+        }
+    };
+
+    let before = state_of(&built).await;
+    let (answer, during) = while_another_session_holds_the_lock(
+        &built,
+        &format!("vezha:license-server:{server}"),
+        attach(spare.clone()),
+    )
+    .await;
+    assert_eq!(during, before, "server lock held: nothing is written");
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
+
+    let before = state_of(&built).await;
+    let (answer, during) = while_another_session_holds_the_lock(
+        &built,
+        &format!("vezha:license:{other_spare}"),
+        attach(other_spare.clone()),
+    )
+    .await;
+    assert_eq!(during, before, "licence lock held: nothing is written");
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
+}
+
 /// The write and its row are one statement: when the audit insert fails the write is not done and
 /// the answer is the 500 of the write (nothing is half done, a retry is safe).
 #[tokio::test]
@@ -910,10 +1026,30 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
             !body.contains("audit_server_write"),
             "{handler}: no second, best-effort write of the row"
         );
-        assert!(
-            !body.contains("BEGIN") && !body.contains("transaction"),
-            "{handler}"
-        );
+        // FLIPPED for the two licence handlers (VEZHA-33 S1, D3, the owner-delegated decision):
+        // the statement is still ONE statement with its audit row in it (asserted above for all
+        // four), but a licence issue / attach runs it inside a transaction that first takes an
+        // advisory lock (two on two pooled connections left two active assignments). The two
+        // server-flag writes keep "no transaction".
+        if statement == "ISSUE_LICENSE_SQL" || statement == "ASSIGN_LICENSE_SQL" {
+            assert_eq!(body.matches(".begin()").count(), 1, "{handler}");
+            assert_eq!(body.matches(".commit()").count(), 1, "{handler}");
+            assert_eq!(
+                body.matches("lock_server_licenses(&tx,").count(),
+                1,
+                "{handler}"
+            );
+            assert!(
+                body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
+                    && body.find("lock_server_licenses(").unwrap() < body.find(statement).unwrap(),
+                "{handler}: BEGIN, the advisory lock, then the statement"
+            );
+        } else {
+            assert!(
+                !body.contains("BEGIN") && !body.contains("transaction"),
+                "{handler}"
+            );
+        }
     }
 }
 

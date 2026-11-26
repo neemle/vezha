@@ -362,11 +362,7 @@ async fn a_refresh_does_not_reconnect_a_pool_whose_connection_is_gone() {
     let mut rig = rig(FaultyPostgres::answering_every_query_with_an_error().await).await;
     rig.fake.cut();
     poll_until("the connection to close", || {
-        rig.pool
-            .client
-            .try_read()
-            .map(|c| c.is_closed())
-            .unwrap_or(false)
+        rig.pool.all_connections_closed()
     })
     .await;
     let attempts = rig.fake.accepted();

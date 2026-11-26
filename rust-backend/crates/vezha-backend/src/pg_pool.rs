@@ -1,0 +1,1452 @@
+//! The database pool of every backend mode (VEZHA-33 S1): a bounded, lazily grown pool of
+//! exclusive-checkout `tokio_postgres::Client`s, built in-tree on tokio's semaphore (no new
+//! dependency: a library pool would be thrown away with the ORM decision of VEZHA-30).
+//!
+//! The contract the rest of the backend was built around is unchanged: `PgPool` /
+//! `PgConn` / `PoolHealth` / `ReconnectBackoff` / `CallerClass` / `TICK_CONNECTION`, the
+//! single-flight reconnect with its shared failure answer and hold-off (VEZHA-214, VEZHA-251),
+//! the condemnation of a stalled connection (VEZHA-218). What is new inside:
+//!
+//! * a caller gets a connection of its own (exclusive checkout): [`PgConn`] owns the client and
+//!   the pool's permit, so `&mut Client` exists and a transaction ([`PgConn::begin`]) is possible;
+//! * the pool holds at most `max_size` connections (`DB_POOL_MAX_SIZE`, per mode); a caller waits
+//!   for a free one, never longer than `DB_POOL_ACQUIRE_TIMEOUT`, which it shares with the connect
+//!   it may have to make (one deadline, not two);
+//! * idle connections are reused last-in-first-out and the pool grows only on demand, so a
+//!   sequential caller (every test) keeps using ONE connection;
+//! * a connection dropped after the deadline of an enclosing bound (`TICK_CONNECTION`), one with a
+//!   transaction left open, a closed or condemned one, and one past its maximum lifetime are CLOSED
+//!   on release, never put back (VEZHA-218: the statement that did not answer may still sit in front
+//!   of every later one).
+//!
+//! The transaction API (`PgConn::begin`, `Tx`, `TxOptions`) and the pool's own readings (`stats`) are
+//! used by the transactions of the next slices (D1-D3, T-ALERT, T-START) and by the tests of this
+//! one; until then a production build does not call them.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration as StdDuration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::time::Instant as TokioInstant;
+use tokio_postgres::NoTls;
+use tracing::{error, info, warn};
+
+use crate::log_gate::LogGate;
+use crate::{ApiError, error_chain, normalize_pg_connection_string};
+
+/// How long a caller of [`PgPool::get`] may wait for a connection: for a free one when the pool is
+/// at its maximum size, for the connect it makes when it has to open one, together (VEZHA-33). Strictly
+/// below `SESSION_TICK_TIMEOUT` (10 s) and `ENROLMENT_DB_CALL_TIMEOUT` (15 s): the pool's 503 arrives
+/// before the caller's own bound runs out, so a tick is "unanswered" through its bound only when a
+/// statement stalls, not when the pool is merely busy. A caller that has not authenticated keeps the
+/// shorter `UNAUTHENTICATED_CONNECT_TIMEOUT` (2 s). The owner may change it here (one place).
+#[cfg(not(test))]
+pub(crate) const DB_POOL_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// Long enough never to fire by itself in a test process under the CPU load of the database tier (the reason
+/// `POSTGRES_CONNECT_TIMEOUT` has the same value there); the bound is tested with its own value
+/// (`PgPool::with_reconnect_settings`) and the production value is pinned by a source check.
+#[cfg(test)]
+pub(crate) const DB_POOL_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(60);
+
+/// How long a connection lives: one that is older is closed when it is released (never in the
+/// middle of use), so a pool does not hold the sockets of a deployment that has moved on (a failed-over
+/// node, a changed address of the service) for ever.
+pub(crate) const DB_POOL_MAX_LIFETIME: StdDuration = StdDuration::from_secs(30 * 60);
+
+/// The environment variable that overrides the size of every pool of the process.
+pub(crate) const DB_POOL_MAX_SIZE_ENV: &str = "DB_POOL_MAX_SIZE";
+
+/// The size of the pool of a test process (and of `PgPool::new` there): small enough to show an
+/// exhaustion, large enough for the tests that run a few statements at once.
+#[cfg(test)]
+pub(crate) const TEST_POOL_MAX_SIZE: usize = 4;
+
+/// The size and lifetime of one pool.
+#[derive(Debug, Clone)]
+pub(crate) struct PoolConfig {
+    /// At most this many connections are open at the same time.
+    pub(crate) max_size: usize,
+    /// A connection older than this is closed when it is released.
+    pub(crate) max_lifetime: StdDuration,
+}
+
+impl PoolConfig {
+    pub(crate) fn new(max_size: usize) -> Self {
+        Self {
+            max_size: max_size.max(1),
+            max_lifetime: DB_POOL_MAX_LIFETIME,
+        }
+    }
+
+    /// The default size of the pools of one mode (VEZHA-33): the architect's estimate from what the
+    /// mode runs, under Postgres's default `max_connections` of 100 with one container per mode (the
+    /// rule for the deployment notes: the sum of `max_size` over all replicas stays at 70 or below, the
+    /// rest is for the private connections of the audit retention and the vacuum, and for operators).
+    pub(crate) fn default_max_size(mode: crate::ServiceMode) -> usize {
+        use crate::ServiceMode::{
+            AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,
+            Notifications,
+        };
+        match mode {
+            BusinessApi => 10,
+            Ingress => 6,
+            Enrollment => 4,
+            Notifications => 3,
+            AlertEvaluator | LiveView | AuditExport | DbMigrator => 2,
+        }
+    }
+
+    /// The size from the environment value of `DB_POOL_MAX_SIZE` (`None` or an unusable value: the
+    /// mode's default). A pool of zero connections would never hand one out.
+    pub(crate) fn resolve_max_size(mode_default: usize, env_value: Option<&str>) -> usize {
+        match env_value.map(str::trim).filter(|value| !value.is_empty()) {
+            None => mode_default,
+            Some(value) => match value.parse::<usize>() {
+                Ok(size) if size >= 1 => size,
+                _ => {
+                    warn!(
+                        value,
+                        default = mode_default,
+                        "{DB_POOL_MAX_SIZE_ENV} is not a number of at least 1; using the default"
+                    );
+                    mode_default
+                }
+            },
+        }
+    }
+
+    /// The configuration of a pool built by `PgPool::new`: in production the mode's default (or
+    /// `DB_POOL_MAX_SIZE`); the metrics pool of a mode is the smaller of the mode's default and 4 (it
+    /// serves the metrics reads of the dashboards, not the request path). In a test process always
+    /// `TEST_POOL_MAX_SIZE`: the environment of a developer's shell must not change a test.
+    #[cfg(not(test))]
+    pub(crate) fn process_default(label: &str) -> Self {
+        let mode = crate::ServiceMode::from_env().unwrap_or(crate::ServiceMode::BusinessApi);
+        let mut size = Self::default_max_size(mode);
+        if label.contains("metrics") {
+            size = size.min(4);
+        }
+        Self::new(Self::resolve_max_size(
+            size,
+            std::env::var(DB_POOL_MAX_SIZE_ENV).ok().as_deref(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_default(_label: &str) -> Self {
+        Self::new(TEST_POOL_MAX_SIZE)
+    }
+}
+
+/// What the pool says about itself (for a log line, a gauge and the tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoolStats {
+    pub(crate) max_size: usize,
+    /// Connections waiting in the pool for a caller.
+    pub(crate) idle: usize,
+    /// Connections a caller holds now.
+    pub(crate) in_use: usize,
+    /// Callers waiting for a free connection.
+    pub(crate) waiters: usize,
+}
+
+/// One open connection and what the pool knows about it.
+struct Slot {
+    /// Never reused: the generation the pool had when the connection was made (`PgPool::generation`).
+    id: u64,
+    client: tokio_postgres::Client,
+    opened_at: Instant,
+}
+
+#[derive(Default)]
+struct PoolState {
+    /// Waiting for a caller; the last one in is the first one out (LIFO), so that a sequential caller
+    /// keeps using one connection and the others age out unused.
+    idle: Vec<Slot>,
+    /// The ids of the connections callers hold now.
+    checked_out: HashSet<u64>,
+    /// Checked out and reported stalled: closed, not put back, when its holder lets go of it.
+    condemned: HashSet<u64>,
+    /// The ids of the connections that were reported stalled (the most recent ones): a report is
+    /// a FIRST report only when its id is not in here, whether the connection is still open or not
+    /// (a tick reports after its future, and the connection with it, is gone).
+    reported: HashSet<u64>,
+    reported_order: std::collections::VecDeque<u64>,
+}
+
+/// How many reported ids the pool remembers (ids are never reused; the oldest are forgotten first).
+const REMEMBERED_REPORTS: usize = 4096;
+
+impl PoolState {
+    /// Remembers that `id` was reported stalled; `true` when it was not remembered yet.
+    fn record_report(&mut self, id: u64) -> bool {
+        if !self.reported.insert(id) {
+            return false;
+        }
+        self.reported_order.push_back(id);
+        if self.reported_order.len() > REMEMBERED_REPORTS
+            && let Some(oldest) = self.reported_order.pop_front()
+        {
+            self.reported.remove(&oldest);
+        }
+        true
+    }
+}
+
+/// What every clone of a [`PgPool`] shares.
+pub(crate) struct PoolShared {
+    max_size: usize,
+    max_lifetime: StdDuration,
+    /// One permit per connection a caller may hold at the same time: `max_size` of them.
+    permits: Arc<Semaphore>,
+    state: std::sync::Mutex<PoolState>,
+    waiters: AtomicUsize,
+    /// A connection with a smaller id is never reused (set by a forced reconnect: everything that was
+    /// open before it is suspect).
+    min_live_id: AtomicU64,
+}
+
+impl PoolShared {
+    fn new(config: &PoolConfig) -> Arc<Self> {
+        Arc::new(Self {
+            max_size: config.max_size,
+            max_lifetime: config.max_lifetime,
+            permits: Arc::new(Semaphore::new(config.max_size)),
+            state: std::sync::Mutex::new(PoolState::default()),
+            waiters: AtomicUsize::new(0),
+            min_live_id: AtomicU64::new(0),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// May this connection be handed out (again)?
+    fn reusable(&self, slot: &Slot) -> bool {
+        !slot.client.is_closed()
+            && slot.id >= self.min_live_id.load(Ordering::SeqCst)
+            && slot.opened_at.elapsed() < self.max_lifetime
+    }
+}
+
+/// Counts a waiting caller for as long as it waits.
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Postgres connection pool: a bounded set of connections, reconnecting when one is lost or
+/// found stalled (see [`PgPool::mark_stalled`]).
+///
+/// A caller gets a [`PgConn`], a connection of its own for as long as it holds it; there is no
+/// lock held while a statement runs, and replacing a connection never waits for the statements in
+/// flight on the old one (VEZHA-218: on a connection that has stopped answering they may never end,
+/// and they must not hold the replacement back: the stalled connection is condemned, its place in the
+/// pool is free at once, and its holder closes it when it lets go).
+#[derive(Clone)]
+pub(crate) struct PgPool {
+    pub(crate) conn_str: String,
+    pub(crate) shared: Arc<PoolShared>,
+    /// The identity of the newest connection and whether one is known to be stalled (VEZHA-218), the
+    /// single-flight reconnect and its hold-off.
+    pub(crate) health: Arc<PoolHealth>,
+}
+
+/// The identity of the newest connection a [`PgPool`] has opened, as a number that changes with
+/// every one it opens, the highest id a caller reported as stalled, and the state of the reconnect.
+pub(crate) struct PoolHealth {
+    /// The id of the newest connection: bumped each time the pool opens one (each connection has
+    /// its own id, which is never reused). Starts at 1, the id of the first connection.
+    pub(crate) generation: std::sync::atomic::AtomicU64,
+    /// The highest id a caller reported as stalled; 0 = none. Which connections are condemned is the
+    /// pool's own state (`PoolState::condemned`); this keeps the report of a connection that is gone
+    /// already a no-op (`PgPool::mark_stalled`) and is what a test reads to see that a refusal is not
+    /// a stall.
+    pub(crate) stalled: std::sync::atomic::AtomicU64,
+    /// One connect at a time: callers that need a new connection queue here and the first one
+    /// opens it (a caller that waited gets the pool's idle connection, or the failure of the attempt
+    /// it waited for, instead of an attempt of its own).
+    pub(crate) reconnecting: tokio::sync::Mutex<()>,
+    /// Counts the reconnects of `get()` that FAILED. A caller that queued on `reconnecting`
+    /// while one of them ran gets its answer (the same error) instead of making an attempt of
+    /// its own: against a database that does not answer an attempt lasts the whole connect
+    /// bound (10 s), and callers that each made their own would be served one bound apart,
+    /// the last of them minutes late (VEZHA-218: a condemned connection makes every caller
+    /// try, and the database it stalled on is likely to be the one that does not answer).
+    pub(crate) connect_failures: std::sync::atomic::AtomicU64,
+    /// The short hold-off after a reconnect that FAILED (VEZHA-214, see [`ReconnectBackoff`]).
+    pub(crate) backoff: ReconnectBackoff,
+    /// The bound of one reconnect attempt: `POSTGRES_CONNECT_TIMEOUT`, except in a test that
+    /// needs a short one (`PgPool::with_reconnect_settings`). A caller of the pool never waits
+    /// longer than `acquire_limit`, which is never longer than this one (`limit_for`).
+    pub(crate) connect_limit: StdDuration,
+    /// How long a standard caller waits for everything it may have to wait for: a free place in
+    /// the pool and the connect that may follow (one deadline): `DB_POOL_ACQUIRE_TIMEOUT`, never longer
+    /// than `connect_limit`.
+    pub(crate) acquire_limit: StdDuration,
+    /// The same bound for a caller that has not authenticated (`CallerClass::Unauthenticated`,
+    /// VEZHA-251): `UNAUTHENTICATED_CONNECT_TIMEOUT`, never longer than `connect_limit`.
+    pub(crate) unauthenticated_limit: StdDuration,
+    /// The failures of attempts that stopped at the SHORT bound of an unauthenticated caller
+    /// (VEZHA-251 QA). Such an attempt proves nothing about a database that needs longer than
+    /// that bound, which a standard caller would have served, so it must not turn standard
+    /// callers away (anybody on the network can make one every few seconds: the hold-off every
+    /// class shares would be a way to keep an authenticated request from a slow-but-alive
+    /// database). It is held against the unauthenticated class only: `unauthenticated_backoff`
+    /// is its window, this counter lets the unauthenticated callers that queued on the attempt
+    /// share its failure (`PoolHealth::failures_for`). A failure that does not depend on the
+    /// short bound (refused, closed, a standard attempt's own timeout) is every class's:
+    /// `backoff` and `connect_failures`.
+    pub(crate) unauthenticated_failures: std::sync::atomic::AtomicU64,
+    pub(crate) unauthenticated_backoff: ReconnectBackoff,
+    /// One `ERROR` line of the pool per hold-off window, with the count of the failures it
+    /// stands for (VEZHA-251): the line of a reconnect that failed.
+    pub(crate) reconnect_log: LogGate,
+    /// The same for the line a CALLER logs when the pool could not hand it a connection
+    /// (`PgPool::admit_unavailable_log`): without it every call that is turned away during the
+    /// hold-off would add a line of its own.
+    pub(crate) unavailable_log: LogGate,
+    /// The same for the line of a caller that found the pool used up (every place taken for as long
+    /// as its bound).
+    pub(crate) exhausted_log: LogGate,
+}
+
+impl PoolHealth {
+    pub(crate) fn new() -> Arc<PoolHealth> {
+        Self::with_backoff(
+            ReconnectBackoff::new(RECONNECT_BACKOFF, Arc::new(Instant::now)),
+            POSTGRES_CONNECT_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn with_backoff(
+        backoff: ReconnectBackoff,
+        connect_limit: StdDuration,
+    ) -> Arc<PoolHealth> {
+        Self::with_limits(
+            backoff,
+            connect_limit,
+            connect_limit.min(UNAUTHENTICATED_CONNECT_TIMEOUT),
+        )
+    }
+
+    pub(crate) fn with_limits(
+        backoff: ReconnectBackoff,
+        connect_limit: StdDuration,
+        unauthenticated_limit: StdDuration,
+    ) -> Arc<PoolHealth> {
+        Self::with_limits_and_acquire(
+            backoff,
+            connect_limit,
+            unauthenticated_limit,
+            DB_POOL_ACQUIRE_TIMEOUT.min(connect_limit),
+        )
+    }
+
+    pub(crate) fn with_limits_and_acquire(
+        backoff: ReconnectBackoff,
+        connect_limit: StdDuration,
+        unauthenticated_limit: StdDuration,
+        acquire_limit: StdDuration,
+    ) -> Arc<PoolHealth> {
+        Arc::new(PoolHealth {
+            connect_limit,
+            acquire_limit,
+            unauthenticated_limit,
+            unauthenticated_failures: std::sync::atomic::AtomicU64::new(0),
+            unauthenticated_backoff: backoff.sibling(),
+            generation: std::sync::atomic::AtomicU64::new(1),
+            stalled: std::sync::atomic::AtomicU64::new(0),
+            reconnecting: tokio::sync::Mutex::new(()),
+            connect_failures: std::sync::atomic::AtomicU64::new(0),
+            reconnect_log: LogGate::new(),
+            unavailable_log: LogGate::new(),
+            exhausted_log: LogGate::new(),
+            backoff,
+        })
+    }
+
+    /// The deadline of a caller of this class for everything it may have to wait for: a free
+    /// place in the pool, the attempt of another caller, its own attempt (VEZHA-33: one deadline).
+    pub(crate) fn limit_for(&self, class: CallerClass) -> StdDuration {
+        match class {
+            CallerClass::Standard => self.acquire_limit,
+            CallerClass::Unauthenticated => self.unauthenticated_limit,
+        }
+    }
+
+    /// Is a caller of this class inside the hold-off window of a failed reconnect? Every class
+    /// is held off by a failure of every class; the unauthenticated class is also held off by
+    /// its own short-bound failures, which the other class never sees (VEZHA-251 QA).
+    pub(crate) fn holding_off_for(&self, class: CallerClass) -> bool {
+        self.backoff.holding_off()
+            || (class == CallerClass::Unauthenticated && self.unauthenticated_backoff.holding_off())
+    }
+
+    /// The count of failed attempts a caller of this class would share the answer of, read before
+    /// it queues for the reconnect lock and again after it got it: a change in between means the
+    /// attempt it waited for failed, and that is its answer too.
+    pub(crate) fn failures_for(&self, class: CallerClass) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        let shared = self.connect_failures.load(SeqCst);
+        match class {
+            CallerClass::Standard => shared,
+            CallerClass::Unauthenticated => shared + self.unauthenticated_failures.load(SeqCst),
+        }
+    }
+
+    /// An attempt made for a caller of `class` failed with `error`. It is held against the
+    /// unauthenticated class alone when the attempt stopped at that class's bound and the bound
+    /// is shorter than the standard one (a database that is merely slow); against everybody
+    /// otherwise.
+    pub(crate) fn attempt_failed(&self, class: CallerClass, error: &anyhow::Error) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let cut_short = class == CallerClass::Unauthenticated
+            && self.unauthenticated_limit < self.connect_limit
+            && error.downcast_ref::<ConnectTimedOut>().is_some();
+        if cut_short {
+            self.unauthenticated_failures.fetch_add(1, SeqCst);
+            self.unauthenticated_backoff.failed();
+        } else {
+            self.connect_failures.fetch_add(1, SeqCst);
+            self.backoff.failed();
+        }
+    }
+}
+
+/// Who is asking `PgPool` for a connection (VEZHA-251). It decides how long the caller may wait
+/// for a reconnect, its own or another caller's: a caller that has not authenticated is not
+/// worth a long wait (anybody on the network can make one, and each holds a request open while
+/// it waits), so against a database that does not answer it is let go after
+/// `UNAUTHENTICATED_CONNECT_TIMEOUT` and not after `POSTGRES_CONNECT_TIMEOUT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallerClass {
+    /// Everything else (an authenticated request, a background task): `PgPool::get`.
+    Standard,
+    /// A gRPC method an agent calls before it has any credential (`JoinWithOtp`,
+    /// `ReconnectWithOtp`, `MintCert`, the hello admission of `AgentStream`).
+    Unauthenticated,
+}
+
+/// How long `PgPool::get` refuses to try the database again after a reconnect FAILED
+/// (VEZHA-214; 1 s then, 3 s since VEZHA-251, which asked for 2-5 s). The callers that queued on
+/// the failing attempt already share its failure (`PoolHealth::connect_failures`); this covers
+/// the ones that ask just AFTER it: against a database that does not answer each of them would
+/// make an attempt of its own, a whole connect bound (10 s) long, one after another under the
+/// reconnect lock (N callers: about N x 10 s, the last of them minutes late). Within this window
+/// they get the pool's 503 at once instead, and the first caller after it tries for all. It
+/// is also the window of the pool's log lines about an outage (`PoolHealth::reconnect_log`,
+/// `PgPool::admit_unavailable_log`): one line per window, with a count of those held back.
+/// Short on purpose: a database that comes back is never masked for longer than this (the
+/// `Retry-After` of the 503, 5 s, is longer, so a client that obeys it finds the pool willing
+/// to try). The owner may change it here (one place).
+#[cfg(not(test))]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(3);
+/// No hold-off in a test process, unless the test asks for one (`PgPool::with_reconnect_settings`):
+/// the suites cut a database and restore it and expect the very next request to reconnect, which
+/// the production window would refuse for a second (the same remedy as `POSTGRES_CONNECT_TIMEOUT`).
+/// The window itself is tested with its own value and a clock the test moves; a source check pins
+/// the production value.
+#[cfg(test)]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::ZERO;
+
+/// The source of time of [`ReconnectBackoff`]: `Instant::now` in production, a test's own
+/// clock in the tests (they move it by hand instead of waiting).
+pub(crate) type BackoffClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// A negative cache for the reconnect of a [`PgPool`]: remembers when the last reconnect failed
+/// and says, for `window` after that, that no new attempt should be made. A success clears it
+/// (`succeeded`), so a recovered database is used at once.
+pub(crate) struct ReconnectBackoff {
+    pub(crate) window: StdDuration,
+    pub(crate) clock: BackoffClock,
+    pub(crate) failed_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl ReconnectBackoff {
+    pub(crate) fn new(window: StdDuration, clock: BackoffClock) -> Self {
+        Self {
+            window,
+            clock,
+            failed_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Is the last failure younger than the window?
+    pub(crate) fn holding_off(&self) -> bool {
+        let now = (self.clock)();
+        let failed_at = self.failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        failed_at.is_some_and(|at| now.saturating_duration_since(at) < self.window)
+    }
+
+    /// A reconnect failed just now.
+    pub(crate) fn failed(&self) {
+        let now = (self.clock)();
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+
+    /// A connection was made: no memory of failures.
+    pub(crate) fn succeeded(&self) {
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A hold-off of its own with this one's window and clock (VEZHA-251 QA).
+    pub(crate) fn sibling(&self) -> Self {
+        Self::new(self.window, self.clock.clone())
+    }
+
+    /// Lets `gate` pass one log line per window of this hold-off, by this hold-off's clock:
+    /// `Some(held_back)` = log now, `held_back` lines were swallowed since the last one.
+    pub(crate) fn admit_log(&self, gate: &LogGate) -> Option<u64> {
+        gate.admit((self.clock)(), self.window)
+    }
+}
+
+/// The connection a caller of [`PgPool::get`] uses: its own for as long as it holds it, `Deref`s to
+/// the driver's client (`DerefMut` too: a transaction needs `&mut Client`, see [`PgConn::begin`]). It
+/// holds one of the pool's permits. Dropping it hands the connection back to the pool, unless it must
+/// not be used again, in which case the connection is CLOSED and the pool opens a new one when it
+/// is needed:
+///
+/// * the driver says it is closed;
+/// * it was reported stalled while this caller held it (`PgPool::mark_stalled`);
+/// * a transaction on it was left open (dropped without `commit` or `rollback`);
+/// * it was dropped at or after the deadline of an enclosing bound (`TICK_CONNECTION`, VEZHA-218):
+///   the statement that ran out of time may still sit unanswered in front of every later one;
+/// * it is older than the pool's maximum lifetime, or older than a forced reconnect.
+pub(crate) struct PgConn {
+    slot: Option<Slot>,
+    shared: Arc<PoolShared>,
+    /// Dropped (so given back to the pool) AFTER the connection is put back, which is why it is a field
+    /// and not taken in `drop`.
+    permit: Option<OwnedSemaphorePermit>,
+    /// A transaction was left open, or a statement of the connection failed in a way that leaves its
+    /// state unknown: the connection is closed on release.
+    dirty: bool,
+}
+
+impl std::ops::Deref for PgConn {
+    type Target = tokio_postgres::Client;
+
+    fn deref(&self) -> &tokio_postgres::Client {
+        &self.slot.as_ref().expect("a live connection").client
+    }
+}
+
+impl std::ops::DerefMut for PgConn {
+    fn deref_mut(&mut self) -> &mut tokio_postgres::Client {
+        &mut self.slot.as_mut().expect("a live connection").client
+    }
+}
+
+impl PgConn {
+    /// The id of this connection (`PgPool::generation` when it was made).
+    pub(crate) fn id(&self) -> u64 {
+        self.slot.as_ref().expect("a live connection").id
+    }
+
+    /// Do not put this connection back: close it when it is released.
+    pub(crate) fn discard(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Starts a transaction with the server-side timeouts of [`TxOptions::default`].
+    pub(crate) async fn begin(&mut self) -> Result<Tx<'_>, tokio_postgres::Error> {
+        self.begin_with(TxOptions::default()).await
+    }
+
+    /// Starts a transaction (`BEGIN`, READ COMMITTED) and sets the timeouts for it with `SET LOCAL`:
+    /// the SERVER enforces them, so they hold even when the client future is dropped (a request that
+    /// went away, a bound that ran out). The transaction is rolled back when the [`Tx`] is dropped
+    /// without `commit`, and the connection is then closed instead of reused.
+    pub(crate) async fn begin_with(
+        &mut self,
+        options: TxOptions,
+    ) -> Result<Tx<'_>, tokio_postgres::Error> {
+        let PgConn { slot, dirty, .. } = self;
+        let client = &mut slot.as_mut().expect("a live connection").client;
+        let tx = match client.transaction().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                *dirty = true;
+                return Err(e);
+            }
+        };
+        if let Err(e) = tx.batch_execute(&options.set_local_sql()).await {
+            *dirty = true;
+            return Err(e);
+        }
+        Ok(Tx {
+            tx: Some(tx),
+            dirty,
+        })
+    }
+}
+
+impl Drop for PgConn {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        // dropped by a step that ran out of its bound (the future is dropped inside the scope of the
+        // bound, see `TickScope`): the connection is not put back, whatever it was doing
+        let out_of_time = TICK_CONNECTION
+            .try_with(|scope| scope.out_of_time())
+            .unwrap_or(false);
+        let mut state = self.shared.lock();
+        state.checked_out.remove(&slot.id);
+        if state.condemned.remove(&slot.id) {
+            // its place was given back to the pool when it was condemned (`mark_stalled`)
+            if let Some(permit) = self.permit.take() {
+                permit.forget();
+            }
+            drop(state);
+            drop(slot);
+            return;
+        }
+        if !self.dirty && !out_of_time && self.shared.reusable(&slot) {
+            state.idle.push(slot);
+            return;
+        }
+        drop(state);
+        drop(slot);
+    }
+}
+
+/// The server-side limits of a transaction (`SET LOCAL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TxOptions {
+    /// How long a statement waits for a lock.
+    pub(crate) lock_timeout: StdDuration,
+    /// How long a statement may run.
+    pub(crate) statement_timeout: StdDuration,
+    /// How long the transaction may sit between two statements before the server ends the
+    /// connection (the guard against a client that began and went away).
+    pub(crate) idle_in_transaction_timeout: StdDuration,
+}
+
+impl Default for TxOptions {
+    fn default() -> Self {
+        Self {
+            lock_timeout: StdDuration::from_secs(5),
+            statement_timeout: StdDuration::from_secs(15),
+            idle_in_transaction_timeout: StdDuration::from_secs(30),
+        }
+    }
+}
+
+impl TxOptions {
+    fn set_local_sql(&self) -> String {
+        format!(
+            "SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
+             SET LOCAL idle_in_transaction_session_timeout = {}",
+            self.lock_timeout.as_millis(),
+            self.statement_timeout.as_millis(),
+            self.idle_in_transaction_timeout.as_millis(),
+        )
+    }
+}
+
+/// A transaction on a [`PgConn`]. `Deref`s to the driver's transaction, so `query`, `execute` and the
+/// rest are there and `&*tx` is a `GenericClient` for the helpers that run inside one. Rolled back
+/// when dropped without [`commit`](Tx::commit), and then the connection is closed, not reused. An
+/// error of a statement aborts the transaction (Postgres), so a statement whose failure must not end
+/// it (a best-effort one) runs in a savepoint: [`Tx::best_effort`].
+pub(crate) struct Tx<'a> {
+    tx: Option<tokio_postgres::Transaction<'a>>,
+    dirty: &'a mut bool,
+}
+
+impl<'a> std::ops::Deref for Tx<'a> {
+    type Target = tokio_postgres::Transaction<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.tx.as_ref().expect("an open transaction")
+    }
+}
+
+impl<'a> std::ops::DerefMut for Tx<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.tx.as_mut().expect("an open transaction")
+    }
+}
+
+impl Tx<'_> {
+    /// Commits. A failed commit leaves the state of the connection unknown: it is closed on release.
+    pub(crate) async fn commit(mut self) -> Result<(), tokio_postgres::Error> {
+        let tx = self.tx.take().expect("an open transaction");
+        let result = tx.commit().await;
+        if result.is_err() {
+            *self.dirty = true;
+        }
+        result
+    }
+
+    /// Rolls back at once (and waits for the answer); the connection stays usable.
+    pub(crate) async fn rollback(mut self) -> Result<(), tokio_postgres::Error> {
+        let tx = self.tx.take().expect("an open transaction");
+        let result = tx.rollback().await;
+        if result.is_err() {
+            *self.dirty = true;
+        }
+        result
+    }
+
+    /// Runs one statement the transaction does not depend on (the best-effort cleanup of a
+    /// legacy table, a swallowed upsert) inside a SAVEPOINT: when it fails, the savepoint is rolled
+    /// back, the error is returned and the transaction goes on as if the statement had not run.
+    pub(crate) async fn best_effort(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<u64, tokio_postgres::Error> {
+        let savepoint = self.savepoint("vezha_best_effort").await?;
+        match savepoint.execute(sql, params).await {
+            Ok(rows) => {
+                savepoint.commit().await?;
+                Ok(rows)
+            }
+            Err(e) => {
+                // the server may have aborted the connection with it: then the rollback fails too
+                // and the first error is the one to report
+                let _ = savepoint.rollback().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Tx<'_> {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            // not committed: the driver rolls it back (it queues a ROLLBACK ahead of whatever the
+            // connection is asked next), and the connection is closed rather than reused, because the
+            // statement the transaction was in the middle of may still be running on the server
+            *self.dirty = true;
+        }
+    }
+}
+
+/// What an enclosing bound (the session tick, `within_db_bound_on`) knows about the connections its
+/// step took (VEZHA-218): which one it asked last, and when it runs out of time. When the bound runs
+/// out the step's future is dropped, and a connection dropped with it is closed (`PgConn::drop`:
+/// `out_of_time`) and not put back, so the next caller does not queue behind the statement that did
+/// not answer; the connection is then reported (`PgPool::mark_stalled`) by its id.
+pub(crate) struct TickScope {
+    asked: AtomicU64,
+    deadline: TokioInstant,
+    /// A session tick: a caller that waited for another caller's connect and saw it fail still makes
+    /// an attempt of its own (see `PgPool::get_as`).
+    own_attempt: bool,
+}
+
+impl TickScope {
+    /// The scope of a step that has `limit` from now.
+    pub(crate) fn within(limit: StdDuration) -> Arc<Self> {
+        Arc::new(Self {
+            asked: AtomicU64::new(0),
+            deadline: TokioInstant::now() + limit,
+            own_attempt: false,
+        })
+    }
+
+    /// The scope of a session tick (the re-check of a revoked user's session): [`within`](Self::within),
+    /// and the tick does not adopt the failure of a connect another caller made (VEZHA-33 S1: one
+    /// caller's connect into a database that does not answer holds the single-flight lock for the
+    /// caller's whole bound, and a tick that queued behind it must not be turned away when the
+    /// database is back by the time the lock is free: it is the one question that ends a revoked
+    /// session).
+    pub(crate) fn session_tick(limit: StdDuration) -> Arc<Self> {
+        Arc::new(Self {
+            asked: AtomicU64::new(0),
+            deadline: TokioInstant::now() + limit,
+            own_attempt: true,
+        })
+    }
+
+    /// The id of the connection the step asked last (0 = none yet).
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    fn record(&self, id: u64) {
+        self.asked.store(id, Ordering::SeqCst);
+    }
+
+    fn out_of_time(&self) -> bool {
+        TokioInstant::now() >= self.deadline
+    }
+}
+
+tokio::task_local! {
+    /// Set by the session tick and by `within_db_bound_on` (VEZHA-218): the connection `PgPool::get`
+    /// handed out last inside the step (so that the one that did not answer is the one condemned, not
+    /// whichever the pool holds by then) and the step's deadline (a connection dropped at or after it
+    /// is closed, not recycled).
+    pub(crate) static TICK_CONNECTION: Arc<TickScope>;
+}
+
+impl PgPool {
+    /// A pool with the default size of this process (`PoolConfig::process_default`) and its first
+    /// connection open.
+    pub(crate) async fn new(conn_str: &str, label: &str) -> Result<Self> {
+        Self::with_config(conn_str, label, PoolConfig::process_default(label)).await
+    }
+
+    /// [`new`](Self::new) with a size of its own.
+    pub(crate) async fn with_config(
+        conn_str: &str,
+        label: &str,
+        config: PoolConfig,
+    ) -> Result<Self> {
+        let client = connect_postgres(conn_str, label).await?;
+        let health = PoolHealth::new();
+        let shared = PoolShared::new(&config);
+        shared.lock().idle.push(Slot {
+            id: health.generation.load(Ordering::SeqCst),
+            client,
+            opened_at: Instant::now(),
+        });
+        Ok(Self {
+            conn_str: conn_str.to_string(),
+            shared,
+            health,
+        })
+    }
+
+    /// TEST-ONLY: the same pool with its own reconnect bound, hold-off window and clock (a test
+    /// cannot wait 10 s per attempt, nor wait out the window, and moves the clock by hand).
+    #[cfg(test)]
+    pub(crate) fn with_reconnect_settings(
+        mut self,
+        connect_limit: StdDuration,
+        backoff_window: StdDuration,
+        clock: BackoffClock,
+    ) -> Self {
+        self.health =
+            PoolHealth::with_backoff(ReconnectBackoff::new(backoff_window, clock), connect_limit);
+        self
+    }
+
+    /// TEST-ONLY: [`with_reconnect_settings`](Self::with_reconnect_settings) and a bound of
+    /// its own for `CallerClass::Unauthenticated` (VEZHA-251).
+    #[cfg(test)]
+    pub(crate) fn with_reconnect_limits(
+        mut self,
+        connect_limit: StdDuration,
+        unauthenticated_limit: StdDuration,
+        backoff_window: StdDuration,
+        clock: BackoffClock,
+    ) -> Self {
+        self.health = PoolHealth::with_limits(
+            ReconnectBackoff::new(backoff_window, clock),
+            connect_limit,
+            unauthenticated_limit,
+        );
+        self
+    }
+
+    /// TEST-ONLY: the same pool (its connections, its health) that dials another address when it
+    /// has to open a connection.
+    #[cfg(test)]
+    pub(crate) fn with_connection_string(&self, conn_str: String) -> Self {
+        Self {
+            conn_str,
+            shared: self.shared.clone(),
+            health: self.health.clone(),
+        }
+    }
+
+    /// TEST-ONLY: the same pool with a bound of its own for the wait for a free connection and
+    /// the connect that may follow it (`DB_POOL_ACQUIRE_TIMEOUT` is 300 s in a test process).
+    #[cfg(test)]
+    pub(crate) fn with_acquire_limit(mut self, acquire_limit: StdDuration) -> Self {
+        let health = &self.health;
+        self.health = PoolHealth::with_limits_and_acquire(
+            health.backoff.sibling(),
+            health.connect_limit,
+            health.unauthenticated_limit,
+            acquire_limit,
+        );
+        self
+    }
+
+    /// Whether the caller of `get_as` that could not get a connection should write its own log
+    /// line about it NOW (VEZHA-251): `Some(held_back)` once per hold-off window, with the
+    /// number of such failures swallowed since the last line, `None` for the rest. The pool
+    /// logs its own cause once per attempt; a caller that is turned away logs through this so
+    /// that an outage is one line per window and not one per call.
+    pub(crate) fn admit_unavailable_log(&self) -> Option<u64> {
+        self.health.backoff.admit_log(&self.health.unavailable_log)
+    }
+
+    /// The identity of the newest connection the pool has opened (it changes with every
+    /// replacement; with a pool that holds one connection it is the identity of that one).
+    pub(crate) fn generation(&self) -> u64 {
+        self.health.generation.load(Ordering::SeqCst)
+    }
+
+    /// What the pool holds and who waits for it.
+    pub(crate) fn stats(&self) -> PoolStats {
+        let state = self.shared.lock();
+        PoolStats {
+            max_size: self.shared.max_size,
+            idle: state.idle.len(),
+            in_use: state.checked_out.len(),
+            waiters: self.shared.waiters.load(Ordering::SeqCst),
+        }
+    }
+
+    /// The connections that are open now (idle and held), whatever their state.
+    pub(crate) fn open_connections(&self) -> usize {
+        let state = self.shared.lock();
+        state.idle.len() + state.checked_out.len()
+    }
+
+    /// TEST-ONLY: is every connection of the pool closed (the database went away and the driver
+    /// noticed)? A connection a caller holds counts as open: its state is not the pool's to read.
+    #[cfg(test)]
+    pub(crate) fn all_connections_closed(&self) -> bool {
+        let state = self.shared.lock();
+        state.checked_out.is_empty() && state.idle.iter().all(|slot| slot.client.is_closed())
+    }
+
+    /// TEST-ONLY: the same pool with room for `size` connections (the connections it holds stay):
+    /// a test that needs more callers at once than the 4 places of a test pool.
+    #[cfg(test)]
+    pub(crate) fn with_max_size(self, size: usize) -> Self {
+        let shared = PoolShared::new(&PoolConfig::new(size));
+        {
+            let mut old = self.shared.lock();
+            let mut new = shared.lock();
+            new.idle.append(&mut old.idle);
+        }
+        Self { shared, ..self }
+    }
+
+    /// TEST-ONLY: the most recently used idle connection, WITHOUT looking at whether it may be used
+    /// (a test that needs the driver's own error of a connection the database closed).
+    #[cfg(test)]
+    pub(crate) fn take_idle_unchecked(&self) -> Option<PgConn> {
+        let permit = self.shared.permits.clone().try_acquire_owned().ok()?;
+        let slot = self.shared.lock().idle.pop()?;
+        Some(self.hand_out(slot, permit))
+    }
+
+    /// A caller waited for a statement for as long as it was willing to and got no answer (a
+    /// database or a network that drops packets: the socket stays open, so `is_closed()` stays
+    /// false), and gave the statement up by dropping its future. That is safe for the protocol
+    /// (the driver discards the late answer) but leaves the connection behind a request that
+    /// may never be answered: every later statement on it queues there too. So that connection
+    /// is not handed out again: an idle one is closed now, one a caller still holds is closed when
+    /// it lets go of it, and its place in the pool is free at once, so the next `get()` opens a
+    /// replacement, for all callers.
+    ///
+    /// `asked` is the id of the connection the statement was on (`TICK_CONNECTION`); 0 = unknown,
+    /// then the newest one. A connection that is gone already (it has been replaced, or closed
+    /// with the future that dropped it) is not touched, and nothing that replaced it is condemned
+    /// for it: ids are never reused. Returns whether this is the FIRST report about that
+    /// connection, so that an outage is logged once, not once per caller.
+    pub(crate) fn mark_stalled(&self, asked: u64) -> bool {
+        let id = if asked == 0 { self.generation() } else { asked };
+        self.health.stalled.fetch_max(id, Ordering::SeqCst);
+        let mut state = self.shared.lock();
+        let first = state.record_report(id);
+        if let Some(position) = state.idle.iter().position(|slot| slot.id == id) {
+            let slot = state.idle.remove(position);
+            drop(state);
+            drop(slot);
+            return first;
+        }
+        if state.checked_out.contains(&id) {
+            let newly_condemned = state.condemned.insert(id);
+            drop(state);
+            if newly_condemned {
+                // the holder may never let go (a statement that never ends): its place in the pool
+                // is given back now, and its permit is forgotten when it does
+                self.shared.permits.add_permits(1);
+            }
+            return first;
+        }
+        // gone already (closed with the future that dropped it, or replaced): nothing to close
+        first
+    }
+
+    /// A connection made by this pool is about to be used: the next id.
+    fn next_id(&self) -> u64 {
+        self.health.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Hands out `slot` to a caller that holds `permit`. Inside a bounded step the id is remembered
+    /// (`TICK_CONNECTION`).
+    fn hand_out(&self, slot: Slot, permit: OwnedSemaphorePermit) -> PgConn {
+        let id = slot.id;
+        let _ = TICK_CONNECTION.try_with(|scope| scope.record(id));
+        self.shared.lock().checked_out.insert(id);
+        PgConn {
+            slot: Some(slot),
+            shared: self.shared.clone(),
+            permit: Some(permit),
+            dirty: false,
+        }
+    }
+
+    /// The most recently used idle connection that may still be used, handed out under `permit`; the
+    /// permit comes back when there is none. Connections that are closed, too old or from before a forced
+    /// reconnect are closed here, not handed out.
+    fn take_idle(&self, permit: OwnedSemaphorePermit) -> Result<PgConn, OwnedSemaphorePermit> {
+        let mut unusable = Vec::new();
+        let found = {
+            let mut state = self.shared.lock();
+            let mut found = None;
+            while let Some(slot) = state.idle.pop() {
+                if self.shared.reusable(&slot) {
+                    state.checked_out.insert(slot.id);
+                    found = Some(slot);
+                    break;
+                }
+                unusable.push(slot);
+            }
+            found
+        };
+        drop(unusable);
+        match found {
+            Some(slot) => {
+                let id = slot.id;
+                let _ = TICK_CONNECTION.try_with(|scope| scope.record(id));
+                Ok(PgConn {
+                    slot: Some(slot),
+                    shared: self.shared.clone(),
+                    permit: Some(permit),
+                    dirty: false,
+                })
+            }
+            None => Err(permit),
+        }
+    }
+
+    /// Waits for one of the pool's places until `deadline`. `None` when it ran out: the pool is
+    /// used up.
+    async fn acquire_permit(&self, deadline: TokioInstant) -> Option<OwnedSemaphorePermit> {
+        match self.shared.permits.clone().try_acquire_owned() {
+            Ok(permit) => return Some(permit),
+            Err(TryAcquireError::Closed) => return None,
+            Err(TryAcquireError::NoPermits) => {}
+        }
+        let _waiting = WaiterGuard::new(&self.shared.waiters);
+        match tokio::time::timeout_at(deadline, self.shared.permits.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => None,
+        }
+    }
+
+    /// The pool answers 503 because it is used up: one line per window, not one per caller.
+    fn exhausted(&self, class: CallerClass) -> ApiError {
+        let stats = self.stats();
+        if stats.in_use < stats.max_size {
+            // the places are taken by callers that are waiting for a connection to be MADE (a
+            // database that does not answer): the pool's own line about that is the reconnect one
+            tracing::debug!(?class, "no free place in the pool: a connect is pending");
+            return ApiError::pool_unavailable();
+        }
+        match self.health.backoff.admit_log(&self.health.exhausted_log) {
+            Some(held_back) => {
+                warn!(
+                    ?class,
+                    max_size = stats.max_size,
+                    in_use = stats.in_use,
+                    waiters = stats.waiters,
+                    held_back,
+                    "database pool exhausted: no connection was free within the bound"
+                );
+            }
+            None => tracing::debug!(?class, "database pool exhausted (line held back)"),
+        }
+        ApiError::pool_unavailable()
+    }
+
+    /// Get a working connection, opening one if the pool has none free and room for one.
+    pub(crate) async fn get(&self) -> Result<PgConn, ApiError> {
+        self.get_as(CallerClass::Standard).await
+    }
+
+    /// [`get`](Self::get) for a caller of the given class (VEZHA-251). With an idle connection the class
+    /// changes nothing. The caller has ONE deadline (`PoolHealth::limit_for`: `DB_POOL_ACQUIRE_TIMEOUT`,
+    /// or the shorter bound of an unauthenticated caller) for everything it may have to wait for:
+    ///
+    /// * a free place in the pool, when it is at its maximum size (the pool's 503 when it runs out);
+    /// * when no idle connection is left, a new one:
+    ///   * inside the hold-off window of a failed connect: not at all (the pool's error at once);
+    ///   * for the connect another caller is making: until the deadline, then the same error (the
+    ///     attempt itself has the deadline of ITS caller, which may be later);
+    ///   * for an attempt of its own: what is left of the deadline.
+    ///
+    /// No lock is held for longer than that: the one `reconnecting` lock is the single-attempt
+    /// token, and a caller that cannot have it by its deadline gives up instead of queueing.
+    pub(crate) async fn get_as(&self, class: CallerClass) -> Result<PgConn, ApiError> {
+        let limit = self.health.limit_for(class);
+        let deadline = TokioInstant::now() + limit;
+        // read BEFORE the wait for a place: a caller that waits (for a place, then for the connect
+        // lock) while an attempt fails shares that failure instead of making one of its own; with
+        // a pool smaller than the crowd the later callers would otherwise each make an attempt
+        // (`PoolHealth::connect_failures`)
+        let failures_before = self.health.failures_for(class);
+        let Some(permit) = self.acquire_permit(deadline).await else {
+            return Err(self.exhausted(class));
+        };
+        // Fast path: a connection that is open and unused
+        let permit = match self.take_idle(permit) {
+            Ok(conn) => return Ok(conn),
+            Err(permit) => permit,
+        };
+        // Slow path: open one, one caller at a time
+        if self.health.holding_off_for(class) {
+            // a connect failed a moment ago: this caller does not even queue for the attempt
+            // another caller may be making (it fails at once, as it would after waiting for it)
+            tracing::debug!("database reconnect held off after a recent failure");
+            return Err(ApiError::pool_unavailable());
+        }
+        let Ok(_reconnecting) =
+            tokio::time::timeout_at(deadline, self.health.reconnecting.lock()).await
+        else {
+            // another caller's attempt outlasted this caller's bound (a database that does not
+            // answer, an attempt made for a longer-lived caller): no attempt of its own either
+            tracing::debug!(
+                ?class,
+                "gave up waiting for another caller's database reconnect"
+            );
+            return Err(ApiError::pool_unavailable());
+        };
+        // somebody else may have opened one, or given one back, while this caller waited its turn
+        let permit = match self.take_idle(permit) {
+            Ok(conn) => return Ok(conn),
+            Err(permit) => permit,
+        };
+        // a session tick does not adopt the failure (it makes an attempt of its own below, which the
+        // hold-off window still refuses right after a failed one): see `TickScope::session_tick`
+        let own_attempt = TICK_CONNECTION
+            .try_with(|scope| scope.own_attempt)
+            .unwrap_or(false);
+        if !own_attempt && self.health.failures_for(class) != failures_before {
+            // the connect this caller waited for failed: that is its answer too (see
+            // `PoolHealth::connect_failures`); the next caller after it tries again. (An
+            // unauthenticated attempt that stopped at its short bound is not the answer of a
+            // standard caller: it counts for its own class only, `failures_for`.)
+            return Err(ApiError::pool_unavailable());
+        }
+        if self.health.holding_off_for(class) {
+            // a connect failed a moment ago (`RECONNECT_BACKOFF`): no attempt of this caller's
+            // own, which against a database that does not answer would last the whole connect
+            // bound; the first caller after the window tries for everybody
+            tracing::debug!("database reconnect held off after a recent failure");
+            return Err(ApiError::pool_unavailable());
+        }
+        let remaining = deadline.saturating_duration_since(TokioInstant::now());
+        if remaining.is_zero() {
+            return Err(ApiError::pool_unavailable());
+        }
+        info!("reconnecting to database");
+        match connect_postgres_within(&self.conn_str, "reconnect", remaining).await {
+            Ok(new_client) => {
+                self.health.backoff.succeeded();
+                self.health.unauthenticated_backoff.succeeded();
+                let slot = Slot {
+                    id: self.next_id(),
+                    client: new_client,
+                    opened_at: Instant::now(),
+                };
+                info!("database reconnected");
+                Ok(self.hand_out(slot, permit))
+            }
+            Err(e) => {
+                // The whole chain (`{e:#}`): the context says WHAT failed, the causes say WHY
+                // (connection refused, a refused password, a missing database). The chain of a
+                // connect error carries the driver's and the server's messages, never the
+                // connection string or the password; a test pins it (VEZHA-182 TL review).
+                // One line per hold-off window, with the count of the failures it stands for
+                // (VEZHA-251; an attempt is made at most once per window, so this only holds
+                // back the attempts of `force_reconnect` that come on top).
+                match self.health.backoff.admit_log(&self.health.reconnect_log) {
+                    Some(0) => {
+                        error!(e = %format_args!("{e:#}"), "database reconnect failed");
+                    }
+                    Some(held_back) => {
+                        error!(
+                            e = %format_args!("{e:#}"),
+                            held_back,
+                            "database reconnect failed"
+                        );
+                    }
+                    None => {
+                        tracing::debug!(e = %format_args!("{e:#}"), "database reconnect failed (line held back)");
+                    }
+                }
+                self.health.attempt_failed(class, &e);
+                Err(ApiError::pool_unavailable())
+            }
+        }
+    }
+
+    /// Is the pool in its hold-off after a failed reconnect (VEZHA-214)? A caller that does not
+    /// need an answer (the `last_seen_at` refresh of an agent stream, VEZHA-173) asks this first
+    /// and does not touch the pool while it is true.
+    pub(crate) fn cooling_down(&self) -> bool {
+        self.health.backoff.holding_off()
+    }
+
+    /// An idle connection, only if the pool has one that may be used now; `None` otherwise. Unlike
+    /// [`PgPool::get`] it NEVER waits and never opens a connection: for the callers that must not make
+    /// an attempt of their own (a best-effort statement of an agent stream, VEZHA-173), so that they
+    /// can never queue on the reconnect lock or add attempts against a database that is down.
+    pub(crate) async fn usable_connection(&self) -> Option<PgConn> {
+        let permit = self.shared.permits.clone().try_acquire_owned().ok()?;
+        self.take_idle(permit).ok()
+    }
+
+    /// [`usable_connection`](Self::usable_connection) for a caller that may wait up to `wait` for a
+    /// place when every place of the pool is taken by a caller that is USING its connection (VEZHA-33
+    /// S1: with one shared connection the best-effort statement of an agent stream always found it;
+    /// with exclusive checkout it can meet a statement of another task, which lasts milliseconds on
+    /// a healthy database). Like `usable_connection` it never opens a connection and never queues
+    /// on the reconnect lock: a pool with no idle connection (a database that is down, a cold
+    /// pool) answers `None` as before, and so does one whose places stay taken for `wait`.
+    pub(crate) async fn usable_connection_within(&self, wait: StdDuration) -> Option<PgConn> {
+        let deadline = TokioInstant::now() + wait;
+        loop {
+            match self.shared.permits.clone().try_acquire_owned() {
+                Ok(permit) => match self.take_idle(permit) {
+                    Ok(conn) => return Some(conn),
+                    // no idle connection: the pool's places may all be unopened (a cold pool, a
+                    // database that is down: nothing will come back, answer at once) or the
+                    // connections may all be in use (one comes back in a moment)
+                    Err(permit) => drop(permit),
+                },
+                Err(TryAcquireError::NoPermits) => {}
+                Err(TryAcquireError::Closed) => return None,
+            }
+            if self.stats().in_use == 0 || TokioInstant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    }
+
+    /// Force-reconnect the pool regardless of current is_closed() state.
+    /// Used as recovery after a transient query failure (e.g. "Closed"
+    /// error from a connection that died mid-operation).
+    ///
+    /// Only the tests call it (the standard class); production's one caller, the enrolment
+    /// retry, asks for its own class through `force_reconnect_as` (VEZHA-251).
+    #[cfg(test)]
+    pub async fn force_reconnect(&self) {
+        self.force_reconnect_as(CallerClass::Standard).await;
+    }
+
+    /// [`force_reconnect`](Self::force_reconnect) for a caller of the given class (VEZHA-251).
+    /// Callers that found a connection closed at the same moment (a database that goes away
+    /// takes every statement in flight with it) must not make one attempt each, one after the
+    /// other, against a database that does not answer (5 callers x the connect bound, the last
+    /// of them 50 s late):
+    ///
+    /// * the wait for the attempt another caller is making, and the attempt itself, have the
+    ///   bound of the class (`CallerClass`);
+    /// * a caller that waited for an attempt that FAILED does not make one of its own: that
+    ///   failure is its answer too (as in `get_as`; the step it retries then meets the
+    ///   hold-off and fails at once);
+    /// * an `Unauthenticated` caller makes no attempt inside the hold-off window of a failed
+    ///   one. A `Standard` caller still does: forcing is the point of this call (the recovery
+    ///   after a statement failed on a connection the pool had not noticed was dead), and the
+    ///   callers of this class are few and authenticated.
+    ///
+    /// When the new connection is made, every connection that was open before it is dropped from the
+    /// pool: the idle ones now, the ones callers hold when they let go.
+    pub(crate) async fn force_reconnect_as(&self, class: CallerClass) {
+        if class == CallerClass::Unauthenticated && self.health.holding_off_for(class) {
+            tracing::debug!("database force-reconnect held off after a recent failure");
+            return;
+        }
+        let failures_before = self.health.failures_for(class);
+        let generation_before = self.generation();
+        let limit = self.health.limit_for(class);
+        let deadline = TokioInstant::now() + limit;
+        let Ok(_reconnecting) =
+            tokio::time::timeout_at(deadline, self.health.reconnecting.lock()).await
+        else {
+            tracing::debug!(
+                ?class,
+                "gave up waiting for another caller's database reconnect"
+            );
+            return;
+        };
+        if self.health.failures_for(class) != failures_before {
+            return;
+        }
+        if self.generation() != generation_before {
+            // the caller it waited for replaced the connection, which is what this caller came
+            // for: N callers that found the connection closed together make ONE reconnect, not
+            // N one after the other (each replacing the connection the one before it just made)
+            tracing::debug!("database force-reconnect not needed: another caller reconnected");
+            return;
+        }
+        // the new connection takes a place of the pool like any other, so the pool never holds more
+        // than its size
+        let Some(permit) = self.acquire_permit(deadline).await else {
+            tracing::debug!(
+                ?class,
+                "database force-reconnect found no free place in the pool"
+            );
+            return;
+        };
+        let remaining = deadline.saturating_duration_since(TokioInstant::now());
+        match connect_postgres_within(&self.conn_str, "force-reconnect", remaining).await {
+            Ok(new_client) => {
+                self.health.backoff.succeeded();
+                self.health.unauthenticated_backoff.succeeded();
+                let id = self.next_id();
+                self.shared.min_live_id.store(id, Ordering::SeqCst);
+                let stale = {
+                    let mut state = self.shared.lock();
+                    let (stale, fresh): (Vec<Slot>, Vec<Slot>) =
+                        state.idle.drain(..).partition(|slot| slot.id < id);
+                    state.idle = fresh;
+                    state.idle.push(Slot {
+                        id,
+                        client: new_client,
+                        opened_at: Instant::now(),
+                    });
+                    stale
+                };
+                drop(stale);
+                drop(permit);
+                info!("database force-reconnected");
+            }
+            Err(e) => {
+                drop(permit);
+                self.health.attempt_failed(class, &e);
+                match self.health.backoff.admit_log(&self.health.reconnect_log) {
+                    Some(0) => {
+                        warn!(e = %format_args!("{e:#}"), "database force-reconnect failed");
+                    }
+                    Some(held_back) => {
+                        warn!(
+                            e = %format_args!("{e:#}"),
+                            held_back,
+                            "database force-reconnect failed"
+                        );
+                    }
+                    None => {
+                        tracing::debug!(e = %format_args!("{e:#}"), "database force-reconnect failed (line held back)");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How long `connect_postgres` waits for the TCP connect, the startup handshake and the
+/// authentication together (VEZHA-96 tech lead review). Without a bound, a database that
+/// drops packets (a blackhole) or accepts TCP and never answers held every request that
+/// needed the pool for the OS connect timeout (about 2 minutes on Linux): `PgPool::get`
+/// reconnects under the pool's write lock, so the requests queued behind it wait too. A
+/// refused connection or a "starting up" answer still fails at once; this only bounds a
+/// silence.
+#[cfg(not(test))]
+const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+/// The same bound in a test process, long enough never to fire by itself (VEZHA-228, the same
+/// reason and the same remedy as `OIDC_HTTP_TIMEOUT`): the database tier opens hundreds of
+/// connections, the test helpers' own among them, to a disposable server that shares the CPU
+/// with the test threads, and under CPU load a connect that waits for the postmaster longer
+/// than 10 s failed the case with `timed out after 10s connecting to ... database`
+/// (`auth-fixture`, in the `alerts` and `platform_admin` database tiers). The bound itself is
+/// tested through `connect_postgres_within` with its own short limit, not through this value.
+#[cfg(test)]
+const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
+/// The same bound for a RECONNECT made for, or waited for by, a caller that has not
+/// authenticated (`CallerClass::Unauthenticated`: `JoinWithOtp`, `ReconnectWithOtp`, `MintCert`
+/// and the hello admission of the agent stream; VEZHA-251). Anybody on the network can make
+/// such a call, and each one holds a request open for as long as the pool makes it wait: against
+/// a database that accepts TCP and never answers, 10 s per call is a cheap way to tie up the
+/// enrolment service. A healthy database answers a connect in milliseconds, so 2 s is generous
+/// there. A consequence the QA of VEZHA-251 took out again: an attempt that an unauthenticated
+/// caller makes and gives up on at THIS bound (a database that needs 3 s to answer) is held
+/// against the unauthenticated class only (`PoolHealth::attempt_failed`). Were it to start the
+/// hold-off of every caller, anybody on the network could keep that window open with a call every
+/// few seconds and turn every authenticated request away from a slow-but-alive database. The
+/// owner may change it here (one place).
+#[cfg(not(test))]
+const UNAUTHENTICATED_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(2);
+/// No shorter than `POSTGRES_CONNECT_TIMEOUT` in a test process, for the reason that one has
+/// (CPU load of the database tier); the bound is tested with its own value
+/// (`PgPool::with_reconnect_limits`) and the production value is pinned by a source check.
+#[cfg(test)]
+const UNAUTHENTICATED_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
+pub(crate) async fn connect_postgres(
+    connection: &str,
+    label: &str,
+) -> Result<tokio_postgres::Client> {
+    connect_postgres_within(connection, label, POSTGRES_CONNECT_TIMEOUT).await
+}
+
+/// A connect that ran out of its bound (as opposed to one that failed before it: refused,
+/// refused password, closed). The pool tells the two apart (`PoolHealth::attempt_failed`); the
+/// text is the one the error always had.
+#[derive(Debug)]
+struct ConnectTimedOut {
+    pub(crate) limit: StdDuration,
+    pub(crate) label: String,
+}
+
+impl std::fmt::Display for ConnectTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timed out after {:?} connecting to {} database",
+            self.limit, self.label
+        )
+    }
+}
+
+impl std::error::Error for ConnectTimedOut {}
+
+/// `connect_postgres` with the bound as a parameter (the tests use a short one).
+pub(crate) async fn connect_postgres_within(
+    connection: &str,
+    label: &str,
+    limit: StdDuration,
+) -> Result<tokio_postgres::Client> {
+    let normalized = normalize_pg_connection_string(connection)?;
+    let (client, task) = tokio::time::timeout(limit, tokio_postgres::connect(&normalized, NoTls))
+        .await
+        .map_err(|_| {
+            anyhow::Error::new(ConnectTimedOut {
+                limit,
+                label: label.to_string(),
+            })
+        })?
+        .with_context(|| format!("failed to connect to {label} database"))?;
+
+    tokio::spawn(async move {
+        if let Err(err) = task.await {
+            error!(error = %error_chain(&err), "postgres connection task ended with error");
+        }
+    });
+
+    Ok(client)
+}
