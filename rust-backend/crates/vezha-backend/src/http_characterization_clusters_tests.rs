@@ -1903,7 +1903,9 @@ fn the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_
         ),
         (
             "generate_reconnect_otp",
-            "create_alert_rule",
+            // VEZHA-37: the function that follows it in the source corpus now (it was `create_alert_rule`
+            // while both lived in main.rs, with the alert code between them)
+            "get_cluster_my_role",
             "server_id",
             "RECONNECT_OTP_UNIFIED_UPSERT_SQL",
             crate::RECONNECT_OTP_UNIFIED_UPSERT_SQL,

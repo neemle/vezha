@@ -189,6 +189,18 @@ fn production_sources() -> Vec<(String, String)> {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).expect("read source");
+                // VEZHA-37: the modules the main.rs split moves code into are `main.rs` for this scan (the
+                // handlers it classifies as deciders / not deciders live there now)
+                let in_main_family = rel == "app_state.rs"
+                    || rel == "compat.rs"
+                    || ["bootstrap/", "http/", "integration/", "mcp/"]
+                        .iter()
+                        .any(|dir| rel.starts_with(dir));
+                let rel = if in_main_family {
+                    "main.rs".to_string()
+                } else {
+                    rel
+                };
                 out.push((rel, text));
             }
         }

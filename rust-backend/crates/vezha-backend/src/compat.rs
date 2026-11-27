@@ -64,3 +64,6 @@ pub(crate) use crate::http::auth::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::auth_support::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::clusters::*;
