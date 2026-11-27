@@ -1805,6 +1805,18 @@ async fn tick_and_settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// How many events of a live-telemetry stream (one per second of REAL time, `telemetry_event_stream`)
+/// may still come out between a tick of the session watchdog and the end of the stream
+/// (VEZHA-37 TL review). The jump of the clock returns before the tick's database round trips have
+/// run, and the stream keeps producing an event a second meanwhile, so the number of events that
+/// slip out is the time the tick takes, which depends on the load of the host: a fixed `6` (six
+/// seconds) failed three of these tests on a host with Postgres on one CPU and a CPU burner next
+/// to it. The tick is bounded by `SESSION_TICK_TIMEOUT` (10 s): an answer later than that keeps
+/// the session, so a stream that is still going after this many events is really not ended by
+/// the tick (it would never end by itself: this bound still fails the test then).
+const LIVE_EVENTS_WHILE_A_TICK_RUNS: usize =
+    crate::http::ws_session::SESSION_TICK_TIMEOUT.as_secs() as usize + 10;
+
 /// Is the stream still open? Drains what is already buffered (without waiting) and reports
 /// whether the server ended it.
 async fn sse_is_still_open(stream: &mut SseStream) -> bool {
@@ -2436,10 +2448,12 @@ async fn the_sse_stream_ends_at_the_next_tick_when(revoke: Revoke, who: Who, use
     let fixture = built.fixture.as_ref().unwrap();
     run_sql(&built, "sse-revoke", &revoke.sql(fixture, user)).await;
     let_the_watchdog_run().await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    let leftovers = stream
+        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
+        .await;
     assert!(stream.ended(), "{revoke:?}: the stream must have ended");
     assert!(
-        leftovers.len() <= 5,
+        leftovers.len() < LIVE_EVENTS_WHILE_A_TICK_RUNS,
         "{revoke:?}: events kept coming after the tick"
     );
 }
@@ -2488,7 +2502,9 @@ async fn sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted() {
     )
     .await;
     let_the_watchdog_run().await;
-    marker.read_to_end(STEP, 6).await;
+    marker
+        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
+        .await;
     assert!(marker.ended(), "the removed manager's stream must end");
     for tick in 1..=4 {
         // a REAL wait after each tick (see `tick_and_settle`): without it the checks of
@@ -2764,7 +2780,9 @@ async fn sse_live_telemetry_of_a_demoted_platform_admin_ends_at_the_next_tick() 
 
     demote_through_the_route(&built, &second_token, victim).await;
     let_the_watchdog_run().await;
-    demoted.read_to_end(STEP, 6).await;
+    demoted
+        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
+        .await;
     assert!(
         demoted.ended(),
         "the demoted platform admin's stream must end"
@@ -5660,7 +5678,9 @@ async fn sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_i
     }
     // the tick ends it
     let_the_watchdog_run().await;
-    stream.read_to_end(STEP, 6).await;
+    stream
+        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
+        .await;
     assert!(
         stream.ended(),
         "the tick must end the blocked user's stream"

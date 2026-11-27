@@ -1849,7 +1849,7 @@ async fn db_unanswered_ticks_end_a_members_session_at_the_limit_an_answer_resets
     assert!(!member_stream.is_finished(), "2 unanswered ticks: kept");
 
     endpoint.restore();
-    tick().await;
+    answered_tick(&endpoint).await;
     assert!(
         !member_stream.is_finished(),
         "the database answered: the member is still a member, the session stays"
@@ -1864,10 +1864,13 @@ async fn db_unanswered_ticks_end_a_members_session_at_the_limit_an_answer_resets
         "2 unanswered ticks after an answered one: the count was reset, not 4 in a row"
     );
     tick().await;
-    assert!(
-        member_stream.is_finished(),
-        "the 3rd unanswered tick in a row ends the member's session"
-    );
+    // a POLLED wait, not the fixed 500 ms of `tick`: on a loaded host (Postgres on one CPU, a CPU
+    // burner next to it) the third tick did not finish within 500 ms (VEZHA-37 TL review)
+    wait_until(
+        || member_stream.is_finished(),
+        "the 3rd unanswered tick in a row to end the member's session",
+    )
+    .await;
     let log = log.text();
     assert!(
         log.contains("SESSION_UNANSWERED_TICK_LIMIT")
@@ -2325,7 +2328,9 @@ async fn advance_the_clock(by: StdDuration) {
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
-    for _ in 0..500 {
+    // 30 s of polling (it returns at once when the condition holds): the work waited for is a tick of
+    // database round trips, whose time depends on the load of the host (VEZHA-37 TL review)
+    for _ in 0..3000 {
         if condition() {
             return;
         }
@@ -2333,6 +2338,44 @@ async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
     }
     panic!("timed out waiting for {what}");
 }
+
+/// A tick of the sessions that the database ANSWERS (VEZHA-37 TL review): the jump of the clock,
+/// then a wait for the tick to have really run through `endpoint` instead of a fixed 500 ms. A test
+/// that cuts the database again right after the tick needs the answer to have been had first: on a
+/// loaded host (Postgres on one CPU, a CPU burner next to it) the reconnect of the pool and the round
+/// trips of six sessions took longer than 500 ms, the next `cut` then landed inside the tick, the
+/// tick counted as unanswered and the "a tick that is answered resets the count" premise of the test
+/// was false (a failure on the pre-split tree too). Progress-based: it waits until the endpoint has
+/// relayed at least one answered statement (two chunks; the six sessions share the pool, their
+/// statements may travel in the same chunk, so the count of sessions is not asked for) since the
+/// jump, and then until nothing has been relayed for [`ANSWERED_TICK_QUIET`]; it fails when that
+/// does not happen within 60 s.
+async fn answered_tick(endpoint: &FaultyPostgres) {
+    let before = endpoint.relayed();
+    let_the_watchdog_run().await;
+    let started = Instant::now();
+    let mut last = endpoint.relayed();
+    let mut last_change = Instant::now();
+    loop {
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+        let now = endpoint.relayed();
+        if now != last {
+            last = now;
+            last_change = Instant::now();
+        }
+        if last >= before + 2 && last_change.elapsed() >= ANSWERED_TICK_QUIET {
+            return;
+        }
+        assert!(
+            started.elapsed() < StdDuration::from_secs(60),
+            "the tick was not answered through the endpoint within 60 s: {} chunks relayed since the jump, at least 2 expected",
+            last - before
+        );
+    }
+}
+
+/// How long the endpoint must have relayed nothing for an answered tick to count as over.
+const ANSWERED_TICK_QUIET: StdDuration = StdDuration::from_millis(400);
 
 async fn wait_until_closed(pool: &PgPool) {
     for _ in 0..500 {
