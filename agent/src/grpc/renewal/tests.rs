@@ -979,6 +979,14 @@ fn captured_log() -> &'static Sink {
     })
 }
 
+/// Installs the process-wide capture above (once). The ONE global subscriber of the test process: a
+/// test elsewhere that captures its own log on its thread calls this first, so that no call site is
+/// cached as disabled (the flake class above), and never installs a global of its own, which would
+/// take the place of this capture and leave the test below with an empty log.
+pub(crate) fn install_global_capture() {
+    let _ = captured_log();
+}
+
 #[tokio::test]
 async fn no_secret_proof_or_nonce_reaches_a_log_line_on_any_path() {
     let sink = captured_log();

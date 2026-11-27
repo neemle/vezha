@@ -450,4 +450,4 @@ mod qa2_tests;
 #[cfg(test)]
 mod qa_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

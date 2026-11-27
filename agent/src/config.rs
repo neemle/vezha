@@ -555,14 +555,12 @@ mod tests {
     /// Planted failure: remove the WARN from `parse_with_placement_check`.
     #[test]
     fn a_key_inside_a_table_is_warned_about_not_rejected() {
-        // A process-wide subscriber that records nothing, installed once (the pattern of the RDP log
-        // capture and of `mcp::config::tests::load_logged`): without it a call site first reached by
-        // a test with no subscriber of its own is cached as "disabled" and the thread-local capture
-        // below loses its WARN.
-        static GLOBAL: std::sync::Once = std::sync::Once::new();
-        GLOBAL.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-        });
+        // The process-wide capture first (the one global subscriber of the test process, shared with
+        // the renewal test): without a global subscriber a call site first reached by a test with no
+        // subscriber of its own is cached as "disabled" and the thread-local capture below loses
+        // its WARN. A global of this test's own would be installed BEFORE the renewal test's
+        // (`config::` sorts before `grpc::`), and that test then captures nothing.
+        crate::grpc::renewal::tests::install_global_capture();
         let buf = LogBuf(Default::default());
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()
