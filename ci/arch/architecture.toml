@@ -126,6 +126,40 @@ glob = "rust-backend/crates/vezha-backend/src/main.rs"
 layer = "backend"
 note = "bootstrap and, today, every handler, repository function and helper that has not been split out"
 
+# -- the main.rs split (VEZHA-37 H0): the module files the slices H1..H10 move code into ------------------------
+# All of them are the `backend` layer like main.rs, whose code they receive verbatim; the moves change which FILE
+# a finding is keyed to (the ratchet is per rule and file), not the layer of the code. integration/** is the
+# interim home of the Keycloak client (adapters, until VEZHA-36 O3). mcp/** is reserved for VEZHA-25 A3.
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/app_state.rs"
+layer = "backend"
+note = "AppState, the entities and OidcConfig (VEZHA-37 H1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/bootstrap/**"
+layer = "backend"
+note = "the composition root: main(), the MODE dispatch, AppConfig, the state assembly (VEZHA-37 H2, C1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/compat.rs"
+layer = "backend"
+note = "the pub(crate) re-export facades of the split (VEZHA-37; made test-only by F1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/http/**"
+layer = "backend"
+note = "the inbound HTTP adapters of the business API, one module per domain (VEZHA-37 H1..H10)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/integration/**"
+layer = "adapters"
+note = "interim home of the Keycloak client until VEZHA-36 O3"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/**"
+layer = "backend"
+note = "the MCP endpoint (VEZHA-25 A3): the module and its mod line are reserved by VEZHA-37 H0"
+
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/startup.rs"
 layer = "backend"

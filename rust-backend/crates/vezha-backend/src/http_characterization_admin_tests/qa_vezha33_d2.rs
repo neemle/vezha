@@ -9,7 +9,7 @@
 /// the pool. (A planted failure that removed the `drop` survived the dev's suite and the whole tier.)
 #[test]
 fn delete_cluster_gives_the_connection_back_before_the_nats_publish() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source
         .find("async fn delete_cluster(")
         .expect("the handler is in main.rs");

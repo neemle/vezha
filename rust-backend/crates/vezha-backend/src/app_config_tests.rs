@@ -531,11 +531,9 @@ fn no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header()
         "its definition and the upgrade route"
     );
 
-    let main = &sources
-        .iter()
-        .find(|(name, _)| name == "main.rs")
-        .unwrap()
-        .1;
+    // VEZHA-37 H9b: `upgrade_agent` and its helpers left main.rs: the scan reads the source corpus of the business
+    // API (main.rs and the modules of the split), in which a moved item still starts at the beginning of a line
+    let main: &str = crate::source_corpus::MAIN;
     let call = main
         .find("Ok(external_base_url_from_headers(")
         .expect("the call");

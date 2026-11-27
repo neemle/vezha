@@ -189,7 +189,7 @@ fn a_refusal_is_a_400_with_its_own_code_in_the_servers_group_and_names_nothing_i
         assert!(!error.message.contains("web/json"), "{}", error.message);
     }
     // each code is written once in the backend (no other error shares it)
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     for code in ["0x00030027", "0x00030028", "0x00030029"] {
         assert_eq!(source.matches(code).count(), 1, "{code}");
     }

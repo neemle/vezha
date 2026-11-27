@@ -571,7 +571,7 @@ fn the_production_acquire_bound_is_five_seconds_and_the_lifetime_thirty_minutes(
         grpc.contains("StdDuration::from_secs(15)"),
         "ENROLMENT_DB_CALL_TIMEOUT is 15 s"
     );
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     assert!(
         main.contains("const SESSION_TICK_TIMEOUT"),
         "the tick bound exists"

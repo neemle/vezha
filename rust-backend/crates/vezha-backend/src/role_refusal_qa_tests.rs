@@ -623,7 +623,7 @@ async fn the_audit_api_lists_the_mint_rows_with_the_actor_the_ip_and_never_the_c
 /// goes through `refuse_role` instead).
 #[test]
 fn no_handler_answers_403_by_a_spelling_the_role_sweep_cannot_see() {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let end = full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs");

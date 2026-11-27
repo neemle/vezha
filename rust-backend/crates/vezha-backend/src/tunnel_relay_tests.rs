@@ -432,7 +432,7 @@ async fn a_browser_whose_tunnel_the_hub_closed_is_sent_a_close_frame_with_the_re
 #[test]
 fn the_business_api_serves_on_the_listener_that_sets_the_lowat_and_the_relays_send_through_the_guard()
  {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     assert!(
         main.contains("axum::serve(browser_socket::browser_listener(listener), service)"),
         "the business API must serve through BrowserListener (TCP_NOTSENT_LOWAT, VEZHA-241)"

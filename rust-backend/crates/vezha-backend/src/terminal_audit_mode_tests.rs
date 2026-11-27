@@ -138,7 +138,7 @@ fn an_invalid_value_at_start_falls_to_echo_aware_never_to_full() {
 #[test]
 fn the_policy_is_read_once_at_start_into_the_app_state() {
     // `build_app_state` calls `policy_from_lookup(&env_lookup)` once; the session copies it
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let reads = source
         .matches("terminal_audit_mode::policy_from_lookup")
         .count();
@@ -155,7 +155,7 @@ fn the_policy_is_read_once_at_start_into_the_app_state() {
 /// as commands), so the count is pinned: a change to it is a decision.
 #[test]
 fn bind_mode_is_called_exactly_twice_in_main_rs() {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     assert_eq!(
         source.matches("bind_mode(").count(),
         2,
@@ -922,7 +922,7 @@ fn the_audit_context_has_no_way_to_write_the_mode() {
         .nth(1)
         .unwrap();
     assert!(apply.contains(".store("), "the one write is the consumer's");
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let writers: Vec<&str> = main
         .lines()
         .filter(|l| l.contains("mode_cell.store("))
@@ -1063,7 +1063,7 @@ fn the_browser_node_subscribes_to_its_session_on_the_mode_family_only() {
     assert_eq!(mode_subscription("abc"), "vezha.tunnel-mode.abc.>");
     // the wiring of the NATS relay: subscribed before the start message, to the mode family,
     // never to the tunnel-out family's mode
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let nats = main
         .split("async fn run_terminal_nats_with_audit")
         .nth(1)

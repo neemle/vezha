@@ -248,7 +248,7 @@ fn the_codes_retired_by_vezha_151_are_not_registered() {
 /// has no literal of a code the registry names for the VEZHA-64 / 151 / 189 / 198 answers.
 #[test]
 fn the_answers_of_run_2_use_the_named_constants_not_literals() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let production = &main[..main
         .find("\nmod tests {")
         .expect("the test module of main.rs")];

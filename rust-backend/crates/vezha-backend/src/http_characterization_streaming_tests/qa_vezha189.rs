@@ -240,7 +240,7 @@ async fn a_cluster_owner_and_a_platform_admin_get_the_fixed_400_for_a_malformed_
  {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let fixture = built.fixture.as_ref().unwrap();
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let mut driven = 0;
     for line in crate::route_inventory_tests::inventory().lines() {
         let Some(rest) = line.strip_prefix("route ") else {

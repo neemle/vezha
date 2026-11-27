@@ -153,7 +153,7 @@ fn is_infrastructure(name: &str) -> bool {
 
 /// The code of `main.rs` without the comments (a comment may name a sender or an action).
 fn code_without_comments() -> String {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs")];
@@ -513,7 +513,18 @@ fn only_main_rs_and_the_hub_module_touch_the_agent_hub() {
                 .to_string_lossy()
                 .trim_end_matches(".rs")
                 .to_string();
+            // VEZHA-37: the modules the main.rs split moves code into are part of the source corpus
+            // (`crate::source_corpus::MAIN`, main.rs last) that the sweep reads: they are swept with main.rs
             if module == "main"
+                || [
+                    "app_state",
+                    "bootstrap",
+                    "compat",
+                    "http",
+                    "integration",
+                    "mcp",
+                ]
+                .contains(&module.as_str())
                 || module == "grpc_modes"
                 || test_modules.contains(&module)
                 || module.ends_with("_tests")

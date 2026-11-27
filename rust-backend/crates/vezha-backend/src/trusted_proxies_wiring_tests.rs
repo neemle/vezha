@@ -132,7 +132,7 @@ async fn a_malformed_value_stops_the_ingress_runtime_and_is_not_read_by_the_enro
 /// place of the process builds a `GrpcRuntimeState`, so none can leave the set out.
 #[test]
 fn both_sites_build_the_runtime_through_the_one_function() {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     assert_eq!(
         source.matches("grpc_modes::GrpcRuntimeState::new(").count(),
         1,

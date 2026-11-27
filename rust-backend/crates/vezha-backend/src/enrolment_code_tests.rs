@@ -24,7 +24,7 @@ use crate::oidc_stub::SeedUser;
 use crate::pg_test_harness::TestDb;
 
 const GRPC_MODES_SOURCE: &str = include_str!("grpc_modes.rs");
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 // ---------------------------------------------------------------------------
 // the alphabet and the generator

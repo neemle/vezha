@@ -1863,7 +1863,7 @@ async fn a_reconnect_otp_replaces_the_stored_code_in_both_tables() {
 // failed, the legacy row was fresh, the unified one stale and nothing said so. The routes keep the
 // write (the hydration reads it, and the characterization snapshots pin the rows) and log a failure.
 
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 /// The production part of `main.rs` (what lies before its inline test module).
 fn main_production_source() -> &'static str {
@@ -1903,7 +1903,9 @@ fn the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_
         ),
         (
             "generate_reconnect_otp",
-            "create_alert_rule",
+            // VEZHA-37: the function that follows it in the source corpus now (it was `create_alert_rule`
+            // while both lived in main.rs, with the alert code between them)
+            "get_cluster_my_role",
             "server_id",
             "RECONNECT_OTP_UNIFIED_UPSERT_SQL",
             crate::RECONNECT_OTP_UNIFIED_UPSERT_SQL,
@@ -3923,7 +3925,7 @@ fn the_assignment_is_one_statement_and_the_handler_has_no_second_write() {
     );
     assert!(!sql.to_uppercase().contains("BEGIN"));
 
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source.find("async fn assign_license_to_server(").unwrap();
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
@@ -5906,7 +5908,7 @@ const OTPS_EXCEPT_CLUSTER_JOIN_OF_C: &str = "SELECT coalesce(string_agg(otp_type
 
 /// The body of the first `async fn <name>(` of main.rs, up to its closing brace.
 fn handler_source(name: &str) -> &'static str {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source.find(&format!("async fn {name}(")).unwrap();
     let body = &source[start..];
     &body[..body.find("\n}\n").unwrap()]

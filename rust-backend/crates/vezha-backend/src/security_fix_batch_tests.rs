@@ -196,7 +196,7 @@ fn no_error_code_of_codes_rs_is_used_twice() {
 /// `ApiError` of the crate spells a code of `codes.rs` as a literal for a different meaning.
 #[test]
 fn register_answers_two_refusals_with_two_codes() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let register = main
         .split("\nasync fn register(")
         .nth(1)

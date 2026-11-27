@@ -519,7 +519,7 @@ async fn the_geo_block_routes_follow_the_database_and_no_mirror() {
 /// writers take the licence lock inside one transaction, before their first statement.
 #[test]
 fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let body_of = |name: &str| -> &str {
         let head = format!("async fn {name}(");
         let start = source.find(&head).unwrap_or_else(|| panic!("`{name}`"));

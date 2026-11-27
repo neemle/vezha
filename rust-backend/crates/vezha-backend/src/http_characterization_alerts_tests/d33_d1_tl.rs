@@ -561,7 +561,7 @@ async fn two_concurrent_link_mints_over_a_backlog_sweep_different_rows() {
 /// cluster row is locked before the group row and the write, and the sweep skips locked rows.
 #[test]
 fn the_cluster_row_is_locked_before_the_group_row_in_both_rule_writes() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     for name in ["create_alert_rule", "update_alert_rule"] {
         let start = source
             .find(&format!("\nasync fn {name}("))
@@ -697,7 +697,7 @@ async fn twenty_forced_rounds_of_a_group_delete_against_its_clusters_delete_neve
 /// before the group row is locked `FOR UPDATE`, before the detach and the audited delete.
 #[test]
 fn the_group_delete_locks_the_cluster_row_before_the_group_row() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source
         .find("\nasync fn delete_alert_rule_group(")
         .expect("the group delete handler");

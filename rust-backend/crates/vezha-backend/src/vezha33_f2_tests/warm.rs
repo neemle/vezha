@@ -47,12 +47,8 @@ async fn warming_a_pool_that_cannot_connect_opens_nothing_and_is_not_an_error() 
 /// pool is returned. The size is the one this change decided (4, and never more than the pool).
 #[test]
 fn the_start_warms_the_business_pool_after_the_preparation_and_never_fails_on_it() {
-    let main = std::fs::read_to_string(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("main.rs"),
-    )
-    .unwrap();
+    // VEZHA-37: the start function left main.rs for `bootstrap/config.rs`: read the source corpus
+    let main = crate::source_corpus::MAIN;
     let at = main
         .find("async fn open_business_pool(")
         .expect("open_business_pool");

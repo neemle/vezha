@@ -227,7 +227,7 @@ async fn the_end_of_a_session_does_not_wait_for_ever_for_a_stalled_audit_writer(
 /// `if let Ok(db) = pool.get()`.
 #[test]
 fn every_terminal_audit_site_uses_the_counting_helper() {
-    let main = include_str!("main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     for action in [
         "\"TerminalOpen\"",
         "\"TerminalClose\"",
@@ -337,7 +337,7 @@ fn the_static_scrape_token_is_compared_with_the_helper() {
 /// observed on a loopback test, as for the enrolment code).
 #[test]
 fn the_scrape_auth_does_not_compare_the_token_with_a_plain_equals() {
-    let main = include_str!("main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let start = main
         .find("async fn require_prometheus_auth(")
         .expect("require_prometheus_auth exists");

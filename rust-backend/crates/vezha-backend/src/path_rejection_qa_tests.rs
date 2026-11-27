@@ -33,7 +33,7 @@ const WORDING: [&str; 11] = [
 /// `(METHOD, template)` of every route whose handler extracts with `ApiPath<..>`, from the
 /// inventory and the signatures of `main.rs`.
 fn converted_routes() -> Vec<(String, String)> {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let mut routes = Vec::new();
     for line in crate::route_inventory_tests::inventory().lines() {
         let Some(rest) = line.strip_prefix("route ") else {
@@ -94,7 +94,7 @@ fn assert_no_wording(what: &str, answer: &HttpResponse) {
 #[test]
 fn the_converted_routes_are_the_27_handlers_of_the_source() {
     let routes = converted_routes();
-    let signatures = include_str!("main.rs").matches("ApiPath<").count();
+    let signatures = crate::source_corpus::MAIN.matches("ApiPath<").count();
     assert_eq!(routes.len(), signatures, "{routes:?}");
     assert!(routes.len() >= 27, "{}", routes.len());
     let mut seen = routes.clone();
