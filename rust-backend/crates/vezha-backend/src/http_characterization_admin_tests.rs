@@ -749,7 +749,12 @@ fn memory_cases() -> Vec<Case> {
         )
         .bearer_of(admin)
         .json(LICENSE_BODY),
-        case("block_server_unconnected_unknown_server", "PUT", SERVER_BLOCK).bearer_of(admin),
+        case(
+            "block_server_unconnected_unknown_server",
+            "PUT",
+            SERVER_BLOCK,
+        )
+        .bearer_of(admin),
         case("create_global_geo_block_unconnected", "POST", GLOBAL_GEO)
             .bearer_of(admin)
             .json(GLOBAL_GEO_BODY),
