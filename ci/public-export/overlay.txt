@@ -15,3 +15,8 @@ ci/public-export/repo-files/CODEOWNERS       .github/CODEOWNERS
 ci/public-export/repo-files/dependabot.yml   .github/dependabot.yml
 ci/public-export/repo-files/SECURITY.md      SECURITY.md
 ci/public-export/repo-files/CONTRIBUTING.md  CONTRIBUTING.md
+ci/public-export/repo-files/DCO              DCO
+ci/public-export/repo-files/PULL_REQUEST_TEMPLATE.md  .github/PULL_REQUEST_TEMPLATE.md
+ci/public-export/repo-files/ISSUE_TEMPLATE/bug_report.yml  .github/ISSUE_TEMPLATE/bug_report.yml
+ci/public-export/repo-files/ISSUE_TEMPLATE/feature_request.yml  .github/ISSUE_TEMPLATE/feature_request.yml
+ci/public-export/repo-files/ISSUE_TEMPLATE/config.yml  .github/ISSUE_TEMPLATE/config.yml

@@ -53,7 +53,7 @@ D03  scripts/public-export/licence_report.py  1
 # fills it in. Not defects of the export. Counts as measured on the real export of the integrated tree.
 D03  .github/CODEOWNERS                       1
 D03  .github/workflows/ci.yml                 5
-D03  .github/workflows/release.yml            12
+D03  .github/workflows/release.yml            8
 D03  CONTRIBUTING.md                          2
 D03  SECURITY.md                              5
 D03  scripts/public-export/xsfx-pack.sh       2

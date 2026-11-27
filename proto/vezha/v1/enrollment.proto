@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package vezha.v1;
 
-option csharp_namespace = "Vezha.Proto.V1";
-
 import "google/protobuf/timestamp.proto";
 
 // Enrollment service for OTP join, reconnect, and certificate minting

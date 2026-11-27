@@ -27940,3 +27940,401 @@ Commit `3938e2be`: author Pavlo Ratushnyi, no attribution lines, 3 files (`main.
 
 Containers `r8v14r-work` and `r8v14r-pg` stopped and removed by name; `cargo clean` of `/target/r8v14r`; the scratchpad files `r8v14r_*` removed by explicit name.
 
+## VEZHA-59 round 1 (M4, M6, M7)
+
+Branch `run8-m59b` on main `f2b8813c`. Nothing is published, nothing is armed: no push, no repository created, no CI job added, no ticket created, no tracker status moved. M0 to M3 (standalone export proof, `agent/build.rs`, the `export-standalone` job, the overlay test floor) are another developer's. Not touched: `agent/build.rs`, `agent/Cargo.*`, `.github/workflows/ci.yml`, `ci/baselines`, `rust-backend/` code, `stack/`, `frontend/`.
+
+### What was done
+
+**M4, proto mirror tooling (`scripts/proto-mirror/`, `proto.lock`).**
+- `hash.sh [--list] [DIR]`: tree hash = sha256 of the sorted `path<TAB>sha256` list of every file below `proto/` (relative paths, `LC_ALL=C` order, a text file read with CRLF as LF, a file with a NUL byte hashed raw, a symlink or special file or a path outside `[A-Za-z0-9._/-]` refused with exit 2).
+- `proto.lock` (repository root, plain `key=value` plus `file PATH SHA256` lines, no YAML parser needed): `mode=monorepo`, `source_repo=UNSET`, `public_commit=UNSET`, `tree_sha256=56b102bad62b239dc4ace28db2a010b08bcc9e930d7f53b0b98460c666086cf8`, five file lines.
+- `check-mirror.sh [--root --lock --proto]`: exit 0 when `proto/` is exactly what the lock pins; exit 1 with one line per changed, added or removed file, when the lock is missing, malformed, or disagrees with itself (the tree hash must be the hash of its own file lines: a hand edit of either is caught before `proto/` is read); `mode=mirror` additionally needs a 40-hex `public_commit` and a `source_repo`; exit 2 for a tree it cannot hash.
+- `sync.sh PUBLIC_CHECKOUT --expect-commit SHA [--source-repo URL] [--arm]` and `sync.sh --relock`: the checkout must be a git checkout at exactly the expected commit with a clean `proto/`; what is copied is `git archive HEAD proto` (the committed tree), verified with `hash.sh` in a scratch directory before the private `proto/` and `proto.lock` are swapped; any refusal changes nothing. `--arm` sets `mode=mirror`. `--relock` (mode=monorepo only) re-pins the lock to the current `proto/`: used for the pin in this very change.
+- Self-test `test-proto-mirror.sh`: 61 cases in the container (58 where symlinks cannot be created): known-answer hash, order and mtime independence, bytewise sort, CRLF = LF, lone CR and binary kept, edit / rename / added empty file, refused trees; the check against the real tree and its planted failures (edited byte, appended newline, added, removed, renamed file; lock hash edited by hand, lock file line edited by hand, missing lock, empty lock, key twice, unknown line, bad mode, bad commit, URL with credentials, mirror mode with an `UNSET` commit, missing `proto/`, symlink); CRLF everywhere stays green; sync happy path, `--arm`, wrong commit, no `--expect-commit`, short commit, credential URL, non-git source, dirty and untracked public `proto/`, a public commit without `proto/`, a committed symlink: each refused sync leaves `proto/` and `proto.lock` byte-identical and no scratch directory behind.
+
+**M6, content wave.**
+- `option csharp_namespace` removed from the five protos (the option and its blank line). Nothing reads it: a grep for `csharp` and `Vezha.Proto` finds only the scrub tooling. `proto.lock` re-pinned in the same commit.
+- **Wire neutrality proof** (descriptor sets, not a rust test): `git archive HEAD proto` (old) and the working tree (new) compiled with `protoc --include_imports --descriptor_set_out` by two compilers, the image's libprotoc 3.21.12 and the vendored protoc 36.2 of `protoc-bin-vendored-3.3.0` that the backend's `build.rs` uses, both with the well-known types from the vendored `include/`. Decoded with `protoc --decode=google.protobuf.FileDescriptorSet`: the raw text diff is exactly five hunks, each the file-level `options { csharp_namespace: "Vezha.Proto.V1" }`; with the file-level `options` blocks cut out of both, the texts are byte-identical (`cmp`), for both compilers. Serialised size 16743 -> 16648 bytes (5 x 19). Compile proof in the gate table.
+- `ci/public-export/workflows/release.yml`: the `sign` job, the `release-signing` environment and the key secret are gone (a grep for the secret name in `ci/public-export` is empty). The `# UNSIGNED-RELEASE:` marker stays (validator rule W18 requires it while no signing job exists). The header now describes the real v2 scheme (a signed bundle per binary as sidecar `<binary>.sig`, specified in `agent/src/upgrade/signing.rs`), no longer the v1 `.sig` text, and carries a `MANUAL SIGNING STEP`: the owner downloads the draft binaries to an offline machine, checks them against `SHA256SUMS`, makes the sidecars with the offline key and the signer tool, uploads them to the draft by hand and publishes. `publish` lists no `.sig`. Everything else is unchanged.
+- `scripts/public-export/test-public-workflows.sh`: the W04 and W18 signing cases used to switch the draft's `sign` job on; they now insert their own planted signing job (`signjob`), so the validator is still proven to refuse every half-built signing job. Two new cases pin the decision (no signing job, secret or environment in `release.yml`; the marker and the manual step are present). 207 -> 209 cases, 0 failed. The overlay copy of the self-test (`cp`) became `cp -R` (it met the new `ISSUE_TEMPLATE` directory).
+- New overlay files (`overlay.txt` +5 lines, nothing else of the shared allow-list or overlay touched): `DCO` (Developer Certificate of Origin 1.1, verbatim), `.github/PULL_REQUEST_TEMPLATE.md` (DCO sign-off, the local gates, no secrets, wire-contract consumer impact NONE / ADDITIVE / BREAKING, security-relevant areas), `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml` (blank issues off, no security reports); `CONTRIBUTING.md` gains "Changing the wire contract (`proto/`)" (additive in place only, breaking = new package version beside the old, consumers pin by content hash, code owners approve) and "Issues and pull requests", and points to the `DCO` file. `CODEOWNERS` already has `/proto/`.
+- `known-findings.txt`: `D03 .github/workflows/release.yml` 12 -> 8 (scan.sh said the ratchet can be lowered after the sign job went).
+
+**M7, client fetch (`scripts/client/`, `client.lock`).**
+- `client.lock` (root): `release_tag=UNSET`, `source_repo=UNSET`, `signature_required=yes`, `key_id=UNSET`, four `asset NAME UNSET NAME.sig` lines (the four release asset names). Not armed: the script refuses it.
+- `fetch-client-artifacts.sh --from DIR --out DIR [--lock] [--expect-tag] [--asset NAME]...`: no network (the download is a visible separate step, `gh release download`); copies each asset to a private staging directory inside `--out`, hashes the COPY, compares with the pinned sha256, runs the verifier on the staged copies, and moves everything into `--out` only after every selected asset passed. Fails closed (exit 1, nothing staged in `--out`) on: missing, malformed or unarmed lock, wrong `--expect-tag`, unknown `--asset`, asset missing or a symlink or sha256 mismatch, a non-plain name in the lock (`/`, `..`, leading dot or dash), a sidecar missing / a symlink / empty / over 64 KiB when a signature is needed, a verifier that rejects, `signature_required=yes` without a verifier, a verifier that is not an executable file, an UNSET `key_id` when a signature is needed, a symlinked `--out` or destination, `--from` = `--out`.
+- Self-test `test-fetch-client-artifacts.sh` (a throwaway directory is the release, a generated lock the pin, a small script the verifier): 58 cases in the container (50 where symlinks cannot be created): good paths, lock cases, name and unknown-asset cases (7 traversal names), file cases, signature cases, symlink cases (the link targets stay untouched), and 2 on the committed `client.lock`.
+
+### Signature verifier contract (for the signer tool, VEZHA-61 slice E)
+
+`VEZHA_VERIFY_CMD` = the path of ONE executable file, never run through a shell. Called per asset, after its sha256 matched, as `VEZHA_VERIFY_CMD ARTEFACT SIDECAR` (the private staged copies) with the environment `VEZHA_VERIFY_ASSET` (os and arch derive from it), `VEZHA_VERIFY_TAG` (scope version = tag without `v`), `VEZHA_VERIFY_SHA256` (the pinned hash of the file as served), `VEZHA_VERIFY_KEY_ID` (the pinned kid). Exit 0 = valid for exactly that scope and not expired (the verifier decides expiry); any other status, failing to start, or 120 s (`timeout`, when present) = rejected. It must not modify its arguments. A configured verifier is mandatory for every selected asset. `signature_required=yes` in the lock makes it mandatory even when the variable is unset (fail closed); `no` with no verifier = sha256 only, said on stderr, sidecar not staged. The sidecar name per asset is a column of the lock (`<asset>.sig` today); slice E can change it there.
+
+### Gate results (container `vezha165-live:1`, `bash -c`, tree streamed through stdin)
+
+| Gate | Result |
+|---|---|
+| `test-proto-mirror.sh`, 3 consecutive runs | 61 ok, 0 failed (x3) |
+| `test-fetch-client-artifacts.sh`, 3 consecutive runs | 58 ok, 0 failed (x3) |
+| `bash -n` on every `*.sh` of `scripts`, `ci`, `docker`, `tools` | 67 scripts (the 6 new ones included), 0 failed |
+| `scripts/ci/check-ci-guards.sh` | OK (3 guard steps, 90 `uses:` pinned) |
+| `scripts/ci/test-ci-guard-calls.sh` | 99 cases, 88 planted failures red, 0 unexpected |
+| `scripts/ci/test-ci-paths.sh` | 56 cases, 17 planted failures red, 0 unexpected |
+| `scripts/ci/test-baseline-guard.sh` | 128 cases, 76 planted failures red, 0 unexpected |
+| `scripts/public-export/test-public-workflows.sh` | 209 passed, 0 failed |
+| `scripts/public-export/test-public-export.sh` | 133 passed, 0 failed |
+| `scripts/public-export/scan.sh --selftest` | 151 passed, 0 failed |
+| `check-workflows.sh` on the drafts | 2 files, 0 FAIL, 0 WARN, 13 owner-TODO markers |
+| `cargo check -p vezha-backend --locked` (rust-backend, target `r8m59b`) | Finished, 1 m 23 s |
+| `cargo build --locked` in `agent/` | Finished (2 pre-existing warnings), 29 s |
+| `scripts/ci/agent-tests.sh` | 546 passed (floor 546), unchanged |
+| YAML of the new `.yml` files | PyYAML is not in the image: the two workflows are read by the repository's own reader (`check-workflows.sh`, 0 FAIL); the three issue-form files were NOT machine-parsed, only read |
+| `actionlint` / `shellcheck` | not in the image, not run |
+
+Environment note: the image has `protoc` but not the well-known-type `.proto` files (no `libprotobuf-dev`), so `agent/build.rs` (system protoc) fails with "google/protobuf/timestamp.proto: File not found" until `PROTOC_INCLUDE` points at the vendored crate's `include/` (`/cargo-home/registry/src/index.crates.io-*/protoc-bin-vendored-linux-x86_64-3.3.0/include`); that is what the agent build and the 546 run used. M1 (`protoc-bin-vendored` in `agent/build.rs`) removes the need.
+
+### Scan of the export (`export.sh --no-scan --no-identities` of the branch HEAD, then `scan.sh --allow-unfilled-denylist -v`)
+
+165 files + 11 overlay files (was 6). The overlay files (`.github/workflows`, `.github/{CODEOWNERS,dependabot.yml,PULL_REQUEST_TEMPLATE.md,ISSUE_TEMPLATE/*}`, `SECURITY.md`, `CONTRIBUTING.md`, `DCO`) and the five protos: **0 FAIL**. WARNs on them: `proto/vezha/v1/agent_control.proto` T01 x4 (lines 68, 119, 184, 199) and `enrollment.proto` T01 x5 (16, 19, 56, 78, 88), tracker tags in comments (F-13 of the audit, unchanged by this round); `release.yml` D03 (TODO(owner)) 8 under the lowered ratchet; the new templates and `DCO`: none.
+
+**The whole tree does NOT pass: 32 FAIL, all in `agent/` and not caused by this round** (reproduced on the host and in the container): I05 (private IP outside tests) x7 in `agent/src/enrol.rs` (593, 610, 697), `agent/src/grpc/client.rs` (683, 684), `agent/src/grpc/stream.rs` (1166, 1169); I06 (e-mail address) x25 in `agent/src/enrol.rs`, `agent/src/enrol/run_tests.rs`, `agent/src/upgrade/tests/qa61.rs`, `agent/src/vezha61bq_tests.rs`, `agent/tests/vezha61bq_run_refusal.rs`. They come from the VEZHA-61 slice A and B code and tests merged after the last scan; they need an exception entry or a rewrite before any publication (and for M0's `export.sh` run).
+
+**`ci/public-export/scrub-checklist.txt` was already stale at the base** (a fresh `gen-scrub-checklist.sh --tree <export>` differs in 401 lines, nearly all agent line numbers; `P02` 5 entries would become `P02 0` and the `M01` line numbers of `test-public-workflows.sh` and the `K01` lines of `release.yml` moved with this round). Not regenerated here: it would bury this change under another round's drift and collide with the M0 to M3 work on the same export; regenerate in one commit after those land.
+
+### Planted failures of my own (container; every one went RED, the real tree is green again afterwards)
+
+1. `check-mirror.sh` no longer compares the bytes of a listed file: 2 cases red (edited byte, appended newline).
+2. `hash.sh` without the CRLF normalisation: red (CRLF equivalence cases).
+3. `sync.sh` ignores `--expect-commit`: red (a wrong commit syncs, `proto/` changed).
+4. `check-mirror.sh` without the lock self-consistency test: red (hand-edited lock hash and file line accepted).
+5. `fetch-client-artifacts.sh` skips the sha256 comparison: red (flipped byte, appended byte).
+6. `fetch-client-artifacts.sh` accepts any name: red (the traversal names).
+7. `fetch-client-artifacts.sh` ignores the verifier's exit status: red (bad signature, other key id).
+8. `fetch-client-artifacts.sh` follows a symlinked asset: red.
+9. `release.yml` regains a key-secret mention: `test-public-workflows.sh` red.
+10. `release.yml` loses the manual signing step text: red.
+
+### How to arm at the cutover (full steps in `ci/README.md`, "Public client repository: the proto mirror and the client fetch")
+
+1. Mirror: clone the public repository, check out the reviewed commit, run `sync.sh <checkout> --expect-commit <sha> --source-repo https://github.com/<org>/<repo> --arm`, add the `proto-mirror` job (self-test and `check-mirror.sh`, text in the README) to `ci.yml` and bind its steps in `check-ci-guards.sh` in the same pull request, add it to the aggregator's `needs`.
+2. Fetch: the owner pins `release_tag`, `source_repo`, the sha256 of each asset as served, `key_id` and `signature_required` in `client.lock` in a reviewed commit; the release step downloads with `gh release download` and runs `fetch-client-artifacts.sh --from ... --out .docker-assembly/downloads --expect-tag` with `VEZHA_VERIFY_CMD` set; `LATEST_AGENT_VERSION` must come from the pinned release (not done here).
+
+### Owner items
+
+- Key ceremony and the signer / verifier tool (`VEZHA_VERIFY_CMD` contract above, slice E); until then a release is unsigned and `client.lock` must say `signature_required=no` for it, in its own commit.
+- The manual signing step of `release.yml` (offline machine, upload of the `.sig` sidecars to the draft).
+- `scan.sh` I05 / I06 FAILs in `agent/` (above) and a decision on the stale `scrub-checklist.txt`.
+- Proto comments still carry tracker tags (T01, 9 lines): reword before publication; any such change re-pins `proto.lock` with `sync.sh --relock` in the same commit.
+- Issue-form and template texts, `DCO` and `CONTRIBUTING.md` wording (licence, holder, code of conduct stay owner items).
+
+### Leftovers
+
+Test containers were run with `--rm` (none left); `cargo clean` of `/target/r8m59b` done; scratchpad files `r8m59b-*` removed by explicit path.
+
+### QA-fix batch
+
+Branch `run8-m59bfix` (on `run8-m59b-qa`, tip `2b834363` = developer `fe4908ef` + QA tests). Orchestrator-approved fixes of the findings N1 to N9 of the QA section below. Nothing pushed, published or armed; no ticket created. Not touched: `rust-backend/` code, `stack/`, `frontend/`, `agent/`, `ci.yml`, `ci/baselines`, `scan-exceptions.txt`, `scrub-checklist.txt`, `allowlist.txt`, `overlay.txt`. The 14 open GAP cases of the QA scripts are now plain assertions (`fixed` / `want`): a regression fails the run, no `QA_STRICT` needed (and `QA_STRICT=1` has no open gap left to fail on).
+
+| # | Fix | Where proven |
+|---|---|---|
+| N1 | `sync.sh` no longer uses `git archive` (it obeys `.gitattributes`). It lists the committed entries with `git ls-tree -r -z`, refuses a non-blob (submodule), a symlink (120000), any mode but 100644 / 100755, a name outside `[A-Za-z0-9._/-]` or outside `proto/`, writes each blob with `git cat-file blob` (no attribute, filter or eol applies), then checks the copy: same number of files and every file `cmp`-equal to `git cat-file blob` of its entry; `hash.sh` of the copy is then the hash of the committed blobs. | QA `[4]`: `export-ignore` (all 5 files mirrored), `export-subst` (the `$Format:%H$` text stays), `eol=crlf` (no CR in the mirror); gitlink, a name with a space, a 100755 file, a commit without `proto/` |
+| N2 | `ci/public-export/repo-files/DCO` is the canonical Developer Certificate of Origin 1.1 (developercertificate.org, fetched and compared line by line): clause (b) "under the same open source license (unless I am permitted to submit under a different license)" with the original wrapping. | `test-public-content-qa.sh` `[3]`: sha256 of the file equals the sha256 of the canonical text embedded in the test (no network), plus a non-vacuity case |
+| N3 | `fetch`: `VEZHA_VERIFY_CMD` with a slash is the path (made absolute); a bare name is resolved ONCE through `PATH` (`command -v`) and must resolve to an absolute path, which is then tested and executed. A bare name that exists only in the current directory (not on `PATH`, or only through a `.` entry) is refused and never run. | QA `[2]`: PATH verifier runs, cwd verifier does not; cwd-only name refused; `.` in `PATH` refused; `./verifier` runs as written |
+| N4 | `fetch` hashes the staged artefact AND sidecar again after the verifier returns; a changed, removed or replaced file is a failure (nothing lands in `--out`). | QA `[2]`: verifier appends to the artefact, to the sidecar, deletes the artefact |
+| N5 | `fetch`: `--asset` twice is refused; the lock parser refuses a name used twice among all asset and sidecar names (sidecar = another asset, sidecar = its own asset), before anything is staged; the final moves park an old file of `--out` in the stage and roll back every move when one fails; `--out` created by the run is removed again on a failure. | QA `[3]`: three duplicate cases (exit 1, `--out` untouched); a verifier that turns the second destination into a symlink during verification: the old first file is restored, no sidecar left |
+| N6 | `hash.sh` refuses any file or directory name with a character outside `[A-Za-z0-9._-]` (find's own `-name` glob, before any listing) with exit 2 and a clear message (first line of the name shown). | QA `[2]`: newline in a file name (two shapes), in a directory name, `--list` prints nothing |
+| N7 | `hash.sh`: the CRLF normalisation is plain bash (`${c//$'\r\n'/$'\n'}` on the file read with a guard byte): only a CR directly before an LF is dropped; a lone CR, also at the very end, is content. No sed dialect (BSD sed reads `\r` as the letter r), no trailing-newline behaviour of a sed. | QA `[2]`: `foo<CR>` vs `foo`, `foo<CR><CR>`, CRLF line then a last line ending in CR, a file that is one CR; the awkward name set of the python cross-check now holds four CR-at-end files |
+| N8 | `check-mirror.sh` and `fetch`: a key given twice is refused whatever the first value was (a separate "seen" flag per key, not "value is non-empty"). | QA `[3]` / `[1]`: `mode=` then `mode=monorepo`; `source_repo`, `public_commit`, `tree_sha256` the same; `release_tag=` then the real tag |
+| N9 | `sync.sh` swap: refuses (exit 1, nothing changed) when `proto.lock` is not a regular file or `proto/` is a symlink or file, also in `--relock`; checks the new lock against the new `proto/` with `check-mirror.sh` before the swap; parks the old `proto/` and `proto.lock` in the stage, renames the new ones in, runs `check-mirror.sh --root` as the final step and puts the old state back when anything fails (the stage with the old copy is kept if even the rollback fails, and the path is printed). An existing lock with no `mode=` line or two is refused. | QA `[4]`: lock is a directory (sync and `--relock`); a copy of the scripts whose `check-mirror.sh` passes the first call and fails the second: old `proto/` and lock byte-identical afterwards, no scratch directory; control with the real check: syncs |
+
+`ci/README.md` (verifier contract) says the bare-name rule and the re-hash. The portability remark of the QA (BSD sed and `\r`) is closed by N7: `hash.sh` uses no sed on file content any more (still `sed` for `--help` and path trimming only). Not run on macOS.
+
+Gate results (container `vezha165-live:1`, `bash -c`, tree streamed through stdin; scripts and the in-container git init for the export are in a script file):
+
+| Gate | Result |
+|---|---|
+| `test-proto-mirror.sh` / `test-fetch-client-artifacts.sh` (developer suites, unchanged) | 61 ok / 58 ok, 0 failed |
+| `test-proto-mirror-qa.sh` (QA_STRICT=1) | 69 ok, 0 failed, 0 open gaps (was 46 + 7 gaps) |
+| `test-fetch-client-artifacts-qa.sh` (QA_STRICT=1) | 75 ok, 0 failed, 0 open gaps (was 63 + 6 gaps) |
+| `test-public-content-qa.sh` (QA_STRICT=1) | 48 ok, 0 failed, 0 open gaps (was 45 + 1 gap) |
+| the six scripts above, 3 consecutive rounds | see "Repeat runs" below |
+| python re-computation of the proto tree hash (`pyhash` of the QA script, independent of `hash.sh`) | equals `hash.sh` and `tree_sha256` of `proto.lock` (cases in the QA script, run in every round); `proto/` and `proto.lock` are unchanged by this batch |
+| `bash -n` on every `*.sh` of `scripts`, `ci`, `docker`, `tools` | 70 scripts, 0 failed |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| `scripts/ci/test-ci-guard-calls.sh` | 99 cases, 88 planted failures red, 0 unexpected |
+| `scripts/ci/test-ci-paths.sh` | 56 cases, 17 planted failures red, 0 unexpected |
+| `scripts/ci/test-baseline-guard.sh` | 128 cases, 76 planted failures red, 0 unexpected |
+| `test-public-workflows.sh` / `test-public-export.sh` / `scan.sh --selftest` | 209 / 136 / 151 passed, 0 failed |
+| `scan.sh` on `proto/`, `.github/`, `DCO`, `CONTRIBUTING.md`, `SECURITY.md` of the export | 0 FAIL, 9 WARN (the T01 tracker tags of the protos, as before) |
+| `scan.sh` on the whole export | 32 FAIL, all in `agent/` (I05 x7, I06 x25), the other developer's; unchanged by this batch |
+
+Planted failures of my own (a mutant of the fixed code, the QA suite must go red; run on a copy in the container): see "Mutants" below.
+
+**Repeat runs**: all six scripts, three consecutive rounds in one container: 61 / 58 ok (developer suites), 69 / 75 / 48 ok (QA suites, `QA_STRICT=1`), 0 failed, 0 open gaps, every round identical.
+
+**Mutants** (12 planted failures of my own, one change each on a copy of the fixed tree; each must turn the QA suite red; all 12 killed):
+
+| Mutant | Killed by |
+|---|---|
+| `hash.sh` back to `sed 's/\r$//'` | 5 cases (python cross-check, CR at EOF, ...) |
+| `sync.sh` without the final `check-mirror.sh` | rollback case |
+| `fetch` without the re-hash after the verifier | 2 cases (artefact, sidecar write) |
+| `fetch` accepts `--asset` twice | duplicate-asset case |
+| `fetch` accepts a relative (current directory) bare-name resolution | N3 case |
+| `DCO`: "same open source license" -> "same license" | 2 cases (clause (b), sha256) |
+| `check-mirror.sh` back to "first value is empty" duplicate test | N8 case |
+| `sync.sh` back to `git archive` for the copy | 3 cases (export-ignore, export-subst, eol) |
+| `hash.sh` without the name check | 4 cases (newline names, `--list`) |
+| `fetch` accepts a sidecar name used by an asset | N5 sidecar cases |
+| `fetch` without the rollback of the final moves | rollback case |
+| `sync.sh` without the rollback after a failed final check | rollback case |
+
+Leftovers: containers `r8m59bf-1`, `-2`, `-3` ran with `--rm` (none left); scratchpad files `r8m59bf-*` removed by explicit path; the QA branch `run8-m59b-qa` is untouched.
+
+### TL-notes batch
+
+Branch `run8-m59btlfix`, cut from `run8-m59b-tl` (`d60583c0`), applies the orchestrator-approved patches of the section "VEZHA-59 M4 M6 M7 TL review" below. Nothing is armed, published or pushed; no ticket was created. Files outside the allowed set (`ci/public-export/expected-files.txt`, `scan-exceptions`, `scrub-checklist`, `allowlist`, `agent/`, `.github/workflows`, backend code, `stack/`, `frontend/`) are untouched.
+
+| Finding | Status | What changed |
+|---|---|---|
+| P1 / F6 | done | `hash.sh`: `|| true` on the two `find ... \| head -n 1` assignments. A tree with thousands of refused names or special files now gives exit 2 and ONE message (before: exit 141, empty). |
+| P2 / F2 | done | `check-mirror.sh --require-mode monorepo\|mirror` and `sync.sh --require-mode` (the mode the lock must have AFTER the run: `--arm` gives mirror, `--relock` gives monorepo, else the existing mode; a mismatch is refused before anything is touched). `ci/README.md`: the armed job runs `check-mirror.sh --require-mode mirror`. |
+| P3 / F5 | done | `fetch-client-artifacts.sh` sets `VEZHA_VERIFY_OS` (`linux\|macos\|windows`) and `VEZHA_VERIFY_ARCH` (`x86_64\|aarch64`), derived from the asset name, never taken from the caller's environment; an asset name that yields no os/arch is a failure (the verifier is not called with an empty scope; stricter than the TL text, which passed empty strings). Documented in the script header and in the verifier contract of `ci/README.md`. Also `${runner[@]+"${runner[@]}"}` (bash 4.0 to 4.3 with `set -u`). |
+| P3 / F7 | done | `BASH_VERSINFO` guard (message plus `brew install bash`, exit 2) in `check-mirror.sh`, `fetch-client-artifacts.sh` and `sync.sh` (the last one runs `check-mirror.sh`; added beyond the TL text). Tested with a copy whose threshold is raised (no bash 3.2 here: NOT RUN on macOS). |
+| P4 / F4 | done | `client.lock`: `signature_required=no` needs `unsigned_ack=<release_tag>` (exact tag, once), else exit 1 before anything is staged; header of `client.lock` and `ci/README.md` updated. The generated locks of the two existing fetch suites (the 10 cases with `no`, through their `mklock` helpers) carry the ack line; new cases for a missing, wrong-tag, tag-without-`v`, empty and duplicate ack, an ack under `yes`, and "a verifier does not waive the ack". |
+| F3 | done | `proto/CONTRACT_VERSION` (`1.0.0`, one line, hashed and mirrored) and `contract_version=` in `proto.lock`: `sync.sh` copies it (and refuses a tree without it or with a non-SemVer value), `check-mirror.sh` requires the key once, SemVer, equal to the file, and the file present. `proto.lock` re-pinned in the same commit with `sync.sh --relock` in the container: only `CONTRACT_VERSION` is added, the five `.proto` files and their hashes are unchanged (`git diff` of `proto/vezha` is empty). `ci/public-export/repo-files/CONTRIBUTING.md` (published as the public `CONTRIBUTING.md`) states the expand/contract rolling-deploy rule (new fields optional, numbers never reused, server first, agents tolerate unknown fields, removal only after N = 2 published agent releases after deprecation, then `reserved`), how a breaking change bumps the MAJOR (new package `vezha.v2` side by side), and how the version is recorded and checked. NOT done: the public `proto` job failing when a `.proto` changes and `CONTRACT_VERSION` does not (a change of the public workflow, out of this batch; reviewer rule in CONTRIBUTING for now). No `format=` line was added (the TL "cheap now" note; not requested). |
+| F9 | done | `.gitattributes`: `proto/** text eol=lf`, `/proto.lock text eol=lf`, `/client.lock text eol=lf` (appended at the end: the line numbers that the scrub checklist cites for `.gitattributes` do not move; the comment carries no ticket id, so the export scan finds nothing new). `.gitattributes` is itself exported, so the public repository gets the proto rule. A temporary git repository with CRLF working files shows `i/lf attr/text eol=lf` for the three paths, and `hash.sh` gives one hash for the CRLF copy and the LF copy. |
+| F8 | done | The TL mutant killers stay. H1 (`LC_ALL=C`): the case with a REAL foreign locale runs when `locale -a` has one with a different collation (the image has only C, C.utf8, POSIX: SKIP printed), and a pinned-source case (`export LC_ALL=C` exists and precedes the first sort/find/sed/hash use in all four scripts) is a witness on any host. |
+| F1, F10, F11, F12 | merge-order notes (not done here) | F1: in the merge commit with `run8-m59afix` run `bash scripts/ci/export-standalone.sh --update-manifest` (the golden list gains the five overlay files of this branch and now also `proto/CONTRACT_VERSION`: it is exported through `proto/**`; the manifest after the merge has 6 added lines, not 5). F10: `public_proto_tree=` in the lock at the cutover. F11: regenerate the scrub checklist after the merge (this batch adds one exported file and edits `CONTRIBUTING.md` and `.gitattributes`). F12: not this branch. |
+
+`test-mirror-fetch-tl.sh` is now strict by default (`TL_STRICT=0` reports instead): all six former gaps are closed and each is a regression test; it has a new section [5] with 55 cases (P1 to P4, F3, F9) and 25 in [1] to [4].
+
+**Gates** (container `vezha165-live:1`, `bash -c`, tree of the index streamed through stdin with `git archive`, `env -i`, `HOME=/nonexistent`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`; `QA_STRICT=1`, `TL_STRICT=1`), 3 rounds, identical: `test-proto-mirror.sh` 61 ok; `test-fetch-client-artifacts.sh` 63 ok (58 + 5 new); `test-proto-mirror-qa.sh` 69 ok, 0 gaps; `test-fetch-client-artifacts-qa.sh` 75 ok, 0 gaps; `test-mirror-fetch-tl.sh` 80 ok, 0 failed, 0 gaps (was 15 ok, 6 gaps); `test-public-workflows.sh` 209 passed. Single run: `bash -n` on all 73 tracked `*.sh` 0 failures; `check-ci-guards.sh` OK; `test-ci-guard-calls.sh` 99 cases, 0 unexpected; `test-ci-paths.sh` 56 cases, 0 unexpected; `test-baseline-guard.sh` 128 cases, 0 unexpected; `test-public-export.sh` 136 passed; `test-public-content-qa.sh` 48 ok. `scan.sh` over the exported `proto/` (6 files), the overlay `CONTRIBUTING.md` and `.gitattributes`: 0 FAIL (16 WARN: 15 T01, 1 R01; all WARN rules, no new FAIL rule). The independent python hash (my own implementation: LF-normalise unless NUL, sort bytewise, sha256 of `path<TAB>sha256` list) equals `tree_sha256` of `proto.lock` (`5505f301...8cb6`) and every file line. `cargo check -p vezha-backend --locked` OK (1m20s: `build.rs` names its four proto files explicitly and passes the directory as include path, so the new non-`.proto` file does not matter); `cargo check --locked` in `agent/` OK with stub well-known-type includes (the image has `protoc` but not `google/protobuf/*.proto`: without `PROTOC_INCLUDE` the agent build fails the same way on the unchanged baseline; environment, not this batch). NOT green here, and identical on the unchanged base `run8-m59b-tl` in this container (a fresh single-commit git repository, no real denylist): `test-audit-artefacts.sh` 27 passed, 5 failed (planted identity and token cases) and the full export scan (`export.sh --allow-unfilled-denylist --no-identities`) 32 FAIL on 165 -> 177 files: same counts before and after this batch (the one added file is `proto/CONTRACT_VERSION`).
+
+**Planted failures of my own** (a sed mutant on a copy of the tree, run against the TL suite and the two developer suites; every one went red, none is a no-op): M1 `|| true` removed from the `odd=` assignment (3 TL cases red); M2 `--require-mode` ignored by `check-mirror.sh` (1); M3 the `unsigned_ack` check disabled (6 TL cases and the developer fetch suite); M4 macOS reported as linux to the verifier (2); M5 `export LC_ALL=C` removed from `hash.sh` (3: shim, tree hash, pinned source); M6 the `contract_version` against `CONTRACT_VERSION` comparison disabled (1); M7 the `proto/**` rule removed from `.gitattributes` (2); M8 `--require-mode` ignored by `sync.sh` (1); M9 the bash guard threshold removed (2); M10 `sync.sh` writes `contract_version=0.0.0` (7 TL cases and the developer proto suite).
+
+**Not verified:** bash 3.2 and macOS (guard tested through a raised threshold only); a real foreign locale (none in the image; the pinned-source and shim cases stand in); GitHub's rendering of `CONTRIBUTING.md`; the Windows host (Git Bash) was not re-run after this batch.
+
+Leftovers: containers `r8m59bx-*` ran with `--rm` (none left); scratchpad files `r8m59bx-*` removed by explicit path; no scratch branch.
+
+## VEZHA-59 M4 M6 M7 QA
+
+Independent QA of branch `run8-m59b` (tip `fe4908ef`, 5 commits on main `f2b8813c`) on `run8-m59b-qa`. Container `vezha165-live:1`, `bash -c`, tree streamed through stdin; nothing pushed or published, no ticket created. Production scripts, `agent/`, `stack/`, `frontend/`, `ci/baselines` and backend code are untouched; QA added three self-tests only.
+
+**Verdict: PASS WITH NOTES.** No blocker. The trust boundary holds where it matters: the lock is read strictly, no shell ever sees a lock value or `VEZHA_VERIFY_CMD`, `signature_required=yes` without a verifier fails, the sha256 is checked before the verifier runs, `csharp_namespace` is wire-neutral, the public workflows hold no secret. Nine findings below; none changes a verdict on the files that exist today, two (N1, N2) should be fixed before the mirror and the fetch are armed.
+
+### Findings (severity-ranked)
+
+| # | Sev | Where | Finding and repro |
+|---|---|---|---|
+| N1 | MEDIUM | `sync.sh` | What is copied is `git archive`, and `git archive` obeys the public repository's `.gitattributes`: `export-ignore` silently drops a committed file (4 of 5 files mirrored, sync exits 0, lock and check green); `export-subst` rewrites a `$Format:%H$` placeholder, so the mirrored bytes differ from the reviewed commit; `eol=crlf` writes CRLF into the mirror (the hash hides it). The header promise "what is copied is what is committed" is false for these. Repro: `test-proto-mirror-qa.sh` [4], two GAP lines. Fix: compare the extracted file list with `git ls-tree -r --name-only $head proto` and each blob with `git rev-parse $head:path` (or read blobs with `git cat-file`), refuse on a difference. |
+| N2 | MEDIUM | `DCO` | `ci/public-export/repo-files/DCO` is not the verbatim DCO 1.1: clause (b) says "under the same license" where the canonical text (developercertificate.org, confirmed by fetch) says "under the same open source license". The file is called the full text and CONTRIBUTING points to it. Clauses (a), (c), (d), the header and the copyright line are canonical. Repro: `test-public-content-qa.sh` [3], one GAP. Fix: restore the two words and the original line wrapping. |
+| N3 | LOW | `fetch-client-artifacts.sh` | A bare verifier name passes the `-f`/`-x` test against `./name` but is executed by name, so `timeout` resolves it through `PATH`: a rejecting `./verifier` and an accepting `$PATH/verifier` gives exit 0. Fix: require a `/` in the value (absolute path). Repro: `test-fetch-client-artifacts-qa.sh` [2], GAP. |
+| N4 | LOW | `fetch-client-artifacts.sh` | "the bytes cannot change any more" is false for a verifier that writes: one that appends to its argument changes the staged artefact after the sha256 check and the changed bytes land in `--out` (24 bytes out, 18 in). The contract only says "must not". Fix: hash the staged copy again after the verifier returns. GAP [2]. |
+| N5 | LOW | `fetch-client-artifacts.sh` | All-or-nothing is not kept when the staged list has duplicates: `--asset A --asset A`, a sidecar named like another asset, a sidecar named like its own asset all exit 1 (a failed `mv`) after 1 or 2 files were already moved into `--out`. Fix: refuse duplicates in the selection and a sidecar name equal to any asset or sidecar name, up front. Three GAP lines [3]. |
+| N6 | LOW | `hash.sh` | The path check works on lines. A file name with a newline (`x<LF>y.proto`) is split: `x` and `y.proto` are listed twice and its content is never hashed; a lone `a<LF>b` fails with exit 1 and a read error instead of the documented exit 2. With `sync.sh` the sync reports success and writes a lock that `check-mirror.sh` then refuses ("file x listed twice"): fails closed, cause mis-reported. Fix: refuse any name matched by `find -name '*[!A-Za-z0-9._/-]*'` before listing. Two GAP lines [2]. |
+| N7 | LOW | `hash.sh` | A CR at the very end of a file with no LF after it is dropped (`foo<CR>` hashes as `foo`); CR before LF and CR CR LF behave as documented (one CR dropped). No proto semantics are hidden (a CRLF copy of the protos compiles to a byte-identical descriptor set, checked). GAP [2]. |
+| N8 | LOW | `check-mirror.sh`, `fetch-client-artifacts.sh` | A key given twice is caught only when the first value is non-empty: `mode=` then `mode=monorepo` (and `release_tag=` then `release_tag=v1.2.3`) is accepted. Fix: track "seen" separately from the value. Two GAP lines. |
+| N9 | LOW | `sync.sh` | The swap is three `mv` steps with no final check: when `proto.lock` is a directory the new lock is moved INTO it, the script prints "proto.lock rewritten" and exits 0 with a replaced `proto/` and the old lock; a failing last `mv` would also let the EXIT trap delete `proto.old`, the only copy outside git. Fix: run `check-mirror.sh` as the last step, restore on failure. GAP [4]. |
+
+Notes (no action required, pinned by `ok` cases where cheap):
+- Not verified: `hash.sh` uses `sed 's/\r$//'`; BSD sed (macOS) reads `\r` as the letter `r`. The header names `shasum` for macOS, so a macOS run was contemplated; use `sed $'s/\r$//'`. No macOS here.
+- The tree hash ignores permission bits and empty directories (git tracks neither in a way that matters for `.proto`). Names that differ only by case are both listed; a case-insensitive checkout loses one and the check then says "removed".
+- `check-mirror.sh` cannot know that a 40-hex `public_commit` exists upstream; `UNSET` is accepted only in `mode=monorepo` (mirror + UNSET is red, tested).
+- `fetch` trusts the verifier's exit status alone: any executable that exits 0 (`true`) accepts garbage. The README should say the verifier path must come from a pinned location, not from a job input. Nothing hashes the verifier itself.
+- An old sidecar in `--out` stays next to a new binary under `signature_required=no`; `--out` is never cleaned; a symlink in the PARENT of `--out` is followed (only the last component is refused).
+- The "first unsigned release" path (`signature_required=no`, no verifier) is reachable only by editing `client.lock`: no flag, no environment variable. A configured verifier is enforced even under `no`.
+- None of the new self-tests (the developer's or QA's) is run by a CI gate (unarmed by design, ci/README.md says so); `check-ci-guards.sh` is green.
+- YAML: no parser in the image; the three issue-form files were read by eye (unique ids, quoted `"No"`, valid element types), not machine-parsed.
+
+### What was checked and how
+
+- **Independent hash**: a Python re-implementation (NUL = binary, CRLF to LF, bytewise path sort, sha256 of `path<TAB>sha256` lines) gives `56b102ba...6cf8` for `proto/`, equal to `proto.lock` and to `hash.sh`, and agrees on an awkward name set (case, `-` `.` `_` `/` neighbours, hidden file, binary, CRLF). `LC_ALL=C.utf8` gives the same list; a CRLF copy of every file of `proto/` and of the lock stays green; check-mirror works from another working directory.
+- **Wire neutrality (M6)**: the five protos at `f2b8813c` and at the tip compiled with `protoc` 3.21.12 (`--include_imports`; stub `timestamp.proto`/`duration.proto`, the image has no well-known-type files); a hand-written wire parser of the `FileDescriptorSet` shows each file differs only in file-level field 8 (`options`), whose only content is `csharp_namespace = "Vezha.Proto.V1"`; the size difference is 16471 - 16376 = 5 x 19 bytes; with field 8 removed every file is byte-identical. No other consumer: no `csharp`, `Vezha.Proto`, `.csproj` or `Grpc.Tools` in `rust-backend/`, `frontend/`, `agent/`, `tests/` (matches only the scrub tooling and notes).
+- **Signing and secrets**: `UPDATE_SIGNING_KEY`, `release-signing`, a `sign` job: none in `ci/public-export` or `.github` (only planted-job strings of `test-public-workflows.sh`). Every secret or variable reference in the public drafts: none; only `github.token` (7 uses). Both drafts: top-level `permissions: contents: read`; the only job-level write is `publish` (`contents: write`, environment `release`, `draft: true`, no `.sig` in `files`); every `uses:` pinned by a 40-hex SHA; `persist-credentials: false` on every checkout; no `pull_request_target` or `workflow_dispatch` trigger. Templates and `DCO`: no tracker id, host, employee name, e-mail (except `you@example.com`) or link other than developercertificate.org. CONTRIBUTING's proto section matches the repository (`proto` job in `ci.yml`, `/proto/` in CODEOWNERS, package `vezha.v1`, `vezha-agent --version` exists).
+- **Injection**: `VEZHA_VERIFY_CMD` = `ok.sh; touch f`, `ok.sh $(touch f)`, `$(touch f)`, backticks, `&&`, `|`, `ok.sh --flag`: each refused as "not an executable file", nothing ran; a path with a space runs as one file. It is executed as an argv (`"${runner[@]}" "$verifier" "$art" "$sig"`), no `eval`. Lock values (asset names with `$(...)`, `..`, `/`, leading dot or dash, 130 characters, sidecar traversal, absolute sidecar) are refused before any use. Upper-case, 60-, 63+z and 65-digit sha256, unknown key, repeated asset, repeated `release_tag`, `Yes`, missing `signature_required`, tag without `v`, URL with credentials: refused. `signature_required=yes` with the verifier unset, empty, blank, a directory, not executable or with a bad interpreter fails; exit 3 and 124 are rejections; the verifier gets two arguments and the four `VEZHA_VERIFY_*` variables; the `timeout 120` wrapper is used; SIGTERM during a hanging verifier leaves no `.fetch.*` behind; a sidecar of 0 and of 65537 bytes is refused, 65536 accepted.
+- **Scan**: `export.sh --no-scan --no-identities`, then `scan.sh --allow-unfilled-denylist -v`: the overlay (`.github`, `SECURITY.md`, `CONTRIBUTING.md`, `DCO`) and `proto/`: 0 FAIL. The whole export: 32 FAIL (7 I05 + 25 I06), all in `agent/`, exactly as the developer reported: `agent/src/enrol.rs` 10 (I05 593, 610, 697; I06 21, 628-632, 714), `agent/src/vezha61bq_tests.rs` 10 (I06 51-54, 114-117, 240, 241), `agent/src/upgrade/tests/qa61.rs` 4 (I06 574-576, 644), `agent/src/enrol/run_tests.rs` 3 (I06 122, 123, 136), `agent/src/grpc/client.rs` 2 (I05 683, 684), `agent/src/grpc/stream.rs` 2 (I05 1166, 1169), `agent/tests/vezha61bq_run_refusal.rs` 1 (I06 138): private IPs outside tests and e-mail addresses from the VEZHA-61 slice A/B code and tests, for the M0 developer.
+- **Hygiene**: 5 commits, author and committer Pavlo Ratushnyi, no attribution or `Co-Authored-By` lines, nothing under `.claude/`, nothing outside the stated scope (`rust-backend/` only `TESTING.md`); scripts are 100755 with `#!/usr/bin/env bash`, no CRLF, and refuse `sh`/`dash` with a clear message. Manual quoting review found no unquoted expansion of file-controlled data; glob characters are excluded by the name regexes before any loop over names.
+
+### Self-tests added (offline, 5 runs each, no flake)
+
+| File | Result | Content |
+|---|---|---|
+| `scripts/proto-mirror/test-proto-mirror-qa.sh` | 46 ok, 0 failed, 7 GAP | python cross-check, canonical-form cases, check-mirror lock and mode cases, sync cases |
+| `scripts/client/test-fetch-client-artifacts-qa.sh` | 63 ok, 0 failed, 6 GAP | lock spelling, 7 injection payloads, verifier behaviour, out/from, SIGTERM, sidecar sizes |
+| `scripts/public-export/test-public-content-qa.sh` | 45 ok, 0 failed, 1 GAP | secrets, permissions, pins, templates, DCO, csharp removal |
+
+A GAP case states the behaviour that should hold and does not today; it is counted, not failed; `QA_STRICT=1` fails on an open GAP (14 today), so the same file becomes the regression test when a finding is fixed. The developer's suites are unchanged and green (61 and 58 ok; `test-public-workflows.sh` 209; `test-public-export.sh`, `check-ci-guards.sh` and `scan.sh --selftest` (151) green with the QA files present).
+
+### Mutation run (48 planted mutants, each against the developer's suite and the QA suite)
+
+Planted: `hash.sh` 9 (locale pin, CR via `tr`, binary detection, symlink refusal, space in names, hidden files, `sort -f`, `sort -r`, separator); `check-mirror.sh` 12 (added-file report, lock self-hash, final tree compare, lock symlink, `mode` twice, duplicate file line, upper-case hex, hash-failure exit, mirror needs a commit, `finish` exit code, a no-op); `sync.sh` 7 (relock mode check, dirty check, expect-commit, stage hash, `--arm` needs a repo, stage cleanup, `proto` exists in commit); `fetch` 20 (`..` in names, sha compare, sidecar size min and max, expect-tag, `yes` without verifier, key id UNSET, verifier status, executable test, asset symlink, out symlink, stage cleanup, key id and sha env values, tag UNSET, duplicate asset, asset sha UNSET, `timeout`, no sidecar column, verifier implies signature check).
+
+Killed by the developer's suite: 38. Killed only by the QA suite (the developer's suite stayed green): 4, now covered: CR stripped anywhere in a line (H2), hidden files skipped (H7), a lock that is a symlink accepted (C4), the `timeout 120` wrapper removed (F17). Survivors: 5, all equivalent or redundant: H1 (locale pin removed: the image has only C and C.utf8, both collate bytewise for ASCII; unkillable here), C3 (final tree-hash compare, implied by the per-file compare plus the lock self-hash), C6 (duplicate file line: the self-hash then fails), C7 (upper-case hex in a lock file line: such a lock cannot agree with the real tree), F10 (first `--out` symlink test: the second one after `mkdir -p` covers it). One mutant (C12) turned out to be a no-op and is discarded.
+
+### Leftovers
+
+Containers `r8m59bq-*` ran with `--rm` (none left); no cargo target built; scratchpad files are under `.../scratchpad/r8m59bq/`.
+
+## VEZHA-59 M4 M6 M7 TL review
+
+Tech-lead review of branch `run8-m59bfix` (tip `0272bde1` = developer `fe4908ef` + QA `2b834363` + QA-fix batch; cut from main `f2b8813c`) on `run8-m59b-tl`. Container `vezha165-live:1`, `bash -c`, tree streamed through stdin (`git archive | docker run -i ... tar -x`), clean environment (`env -i`, `HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null`). Nothing pushed, published or armed, no ticket created. Production scripts, `agent/`, `stack/`, `frontend/`, `ci/baselines`, `ci.yml` and backend code are untouched; the review adds one self-test (`scripts/proto-mirror/test-mirror-fetch-tl.sh`) and this section.
+
+**Verdict: APPROVE WITH NOTES.** Nothing blocks merging this branch. One thing MUST be done in the merge commit (F1: the golden file list of `run8-m59afix`), and four design points should be settled before the cutover, not before the merge (F2 to F5). The branch does what the architect decision `f199f53e` and the orchestrator decision `55effdd1` accepted: proto mirror pinned by `proto.lock` and a byte check, `client.lock` and a fetch script that fails closed, a public `release.yml` without a signing secret, and round 1 not armed.
+
+### (a) Conformance, and is anything armed?
+
+- NOT ARMED, proven: `git grep` for `proto-mirror`, `proto.lock`, `client.lock`, `fetch-client-artifacts`, `VEZHA_VERIFY` outside the new files, `ci/README.md` and `TESTING.md` finds nothing: no workflow, no Dockerfile, no hook, no `check-ci-guards.sh` binding. `.github/` is byte-identical to main (`git diff --stat f2b8813c..0272bde1 -- .github stack frontend agent ci/baselines rust-backend/crates` is empty); the only files outside `ci/`, `scripts/`, `proto*`, `client.lock` are `rust-backend/TESTING.md`. The two QA-only scripts and the TL script are not in `allowlist.txt` (not exported). `check-ci-guards.sh` is green.
+- Deviation from the architect text (not from the orchestrator's one-line acceptance): the architect specified `proto.lock = {source_repo, public_commit, contract_version, tree_sha256}` and a `proto/CONTRACT_VERSION` file, and the scripts under `scripts/proto/` and `scripts/release/`. The branch has no `contract_version` and no `CONTRACT_VERSION` (F3) and uses `scripts/proto-mirror/` and `scripts/client/` (harmless, the README names them).
+- Hygiene: 8 commits, author and committer Pavlo Ratushnyi, no attribution lines (`git log --format=%B | grep -ciE 'co-authored|generated with|claude|anthropic|noreply'` = 0), nothing under `.claude/`, scripts 100755 with `#!/usr/bin/env bash`, no CR (`.gitattributes` has `*.sh text eol=lf`, `ci/** text eol=lf`).
+
+### Findings (ranked)
+
+| # | Sev | Finding | Repro / evidence | Fix |
+|---|---|---|---|---|
+| F1 | MEDIUM (merge, not this branch) | Merging `run8-m59afix` (golden list `ci/public-export/expected-files.txt`, job `export-standalone`) with this branch makes the golden list STALE: this branch publishes 5 new files through the overlay. The `export-standalone` job is ARMED in the private `ci.yml` of `run8-m59a`, so it would turn red on the merge, and `test-export-standalone.sh` has 1 unexpected result. | Trial merge (below) + `export-standalone.sh --check-only` on the merged tree: `+ published, not in the golden list:` `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, `DCO`; `test-export-standalone.sh` 11 cases, 1 unexpected (0 on `run8-m59afix` alone). | In the merge commit run `bash scripts/ci/export-standalone.sh --update-manifest` and commit `expected-files.txt` (5 added lines above, sorted). |
+| F2 | MEDIUM (design, before arming) | `mode=` of `proto.lock` is covered by no hash. After the cutover a one-line edit `mode=mirror` -> `mode=monorepo` keeps `check-mirror.sh` green (the tree hash covers only the file lines), and `sync.sh --relock` then re-pins any private proto edit: the mirror guarantee is a convention, not a check. | Run in the container: `sync.sh <public clone> --expect-commit C --source-repo URL --arm`; edit `proto/vezha/v1/common.proto` (check-mirror red, `--relock` refused); edit `mode=mirror` to `mode=monorepo` in `proto.lock` and run `sync.sh --relock`: exit 0, `check-mirror.sh` green with `mode=monorepo` and `public_commit=UNSET`. `check-mirror.sh --require-mode mirror` does not exist (rc 2): `test-mirror-fetch-tl.sh` [4] GAP. | Patch P2 (option `--require-mode`); the armed job calls `check-mirror.sh --require-mode mirror`, and `CODEOWNERS` of the private repo lists `/proto/` and `/proto.lock`. |
+| F3 | MEDIUM (design, before arming) | The version of the wire contract is recorded nowhere (architect: `contract_version` in the lock, SemVer in `proto/CONTRACT_VERSION`, 605.9). The rolling-deploy rule (old agents against a new backend and the reverse) is written only as "additive in place, a peer that has not been updated must cope" in `CONTRIBUTING.md`; the expand/contract order of the architect (section 3) is in no file. | `grep -rn CONTRACT_VERSION\|contract_version` finds only the test and this section. GAP in the TL test. | Text under "Contract version and rolling-deploy rule" below. Not a code patch: add `proto/CONTRACT_VERSION` (a hashed, mirrored file), have `sync.sh` copy its value to a `contract_version=` line of the lock, and let the public `proto` job fail when a `.proto` changes and `CONTRACT_VERSION` does not. Do it before the first arming, while the lock has no consumer. |
+| F4 | MEDIUM (process, before the first release) | `signature_required=no` is enforced only by documentation ("in its own commit"). Any edit of `client.lock` (and the `yes` -> `no` flip is one word) lets an unsigned release through with a stderr warning, also on a tag build. | `test-mirror-fetch-tl.sh` [4]: `GITHUB_REF_TYPE=tag`, `signature_required=no`, no verifier: exit 0. | Patch P4: `signature_required=no` needs `unsigned_ack=<release_tag>`; the acknowledgement names the tag, so it lapses when `release_tag` moves, and the review of the dedicated commit is the one place it can appear. The existing self-tests build locks with `no` and must gain the ack line (10 cases, measured: `test-fetch-client-artifacts.sh` 2, QA suite 8). Alternative that needs no format change: `check-ci-guards.sh` refuses `signature_required=no` when `GITHUB_REF_TYPE=tag`. |
+| F5 | LOW to MEDIUM (design, before slice E) | `VEZHA_VERIFY_CMD` contract against VEZHA-61 slice E (Ed25519 over the v2 bundle `{v, kid, scope{version, os, arch, sha256}, expiry, signature}`, `agent/src/upgrade/signing.rs`): carries `kid` (pinned), version (tag without `v`), sha256 (as served), artefact and sidecar: sufficient for the message. Not carried or not specified: (1) os and arch must be derived from the asset name by every verifier (the agent signs `std::env::consts` names `linux|macos|windows`, `x86_64|aarch64`); (2) `key_id` is a label: nothing pins the KEY, the trusted public key set lives in the verifier and is not tied to the lock (a verifier that has another key under the same kid passes); (3) the agent's deny lists (`VEZHA_UPDATE_REVOKED_KIDS`, `_SHA256`) are not consulted at fetch time; (4) the verifier file itself is not pinned (QA note, the README says "pinned location"). | Reading `signing.rs` and `fetch-client-artifacts.sh`. | P3 passes `VEZHA_VERIFY_OS` and `VEZHA_VERIFY_ARCH` (additive, the existing suites stay green). For (2) add a `key_fpr=` line (sha256 of the raw public key) to the lock and pass it as `VEZHA_VERIFY_KEY_FPR`, the verifier compares the key it uses with it; for (3) pass the deny lists as environment or have the verifier read the same build-time set as the agent; decide with slice E, record in VEZHA-61. |
+| F6 | LOW | `hash.sh` exits 141 with an EMPTY message on a tree with thousands of refused names or special files: `odd=$(find ... \| head -n 1)` and `badname=$(...)` die of SIGPIPE under `set -o pipefail`. Fail-closed, but not the documented exit 2 with a reason; `check-mirror.sh` then prints "cannot be hashed (see above)" with nothing above. | `test-mirror-fetch-tl.sh` [4] G1 (3000 files named `a b N.proto`: rc 141, stderr empty; 4000 symlinks the same). | Patch P1 (`\|\| true` on the two assignments); the TL case turns green. |
+| F7 | LOW | `check-mirror.sh` and `fetch-client-artifacts.sh` need bash >= 4 (`declare -A`) and say so only in a comment. On macOS `/bin/bash` 3.2 the script dies at `declare -A` with `invalid option` and a non-zero status (fails closed, cryptic). Everything else in the four scripts is bash 3.2 safe by grep (no `${var,,}`, `mapfile`, `readarray`, `&>>`, `[[ -v`, `wait -n`); `hash.sh` and `sync.sh` parse on 3.2 but `sync.sh` calls `check-mirror.sh`. `"${runner[@]}"` (empty without `timeout`) is not guarded for bash < 4.4 `set -u`. | Static grep; no macOS available (NOT RUN on macOS or bash 3.2). | Patch P3 (`BASH_VERSINFO` guard with a message). State the supported shells: bash >= 4 (Linux, Git Bash 5.x, Homebrew bash); the ci/README already says "bash 4+". |
+| F8 | LOW (test quality) | Two of the five survivors that QA called equivalent are NOT: H1 (the `LC_ALL=C` pin of `hash.sh`) and C6 (duplicate `file` line). H1: the image has no locale with another collation, so the mutant survived for lack of a witness; on a developer host with `en_US.UTF-8` the order of `B.proto` and `a.proto` changes and so does the hash. C6: an IDENTICAL duplicate line is collapsed by the associative array, the self-hash still matches, the lock is accepted without the check. C3, C7, F10 are equivalent (proof below). | Mutants replayed: both survive both QA suites; killed by the new TL cases (below). | `test-mirror-fetch-tl.sh` [1] (a case-folding `sort` shim stands for a foreign collation) and [2]: added, green on the branch, red on the mutants. |
+| F9 | LOW | `proto/**`, `proto.lock`, `client.lock` have no eol attribute. A Windows checkout with `core.autocrlf=true` gives CRLF files; the tooling tolerates it by design (cases exist) and the tree hash is LF-normalised, so the pin accepts two byte-different trees ("byte for byte" in the docs means "LF-normalised"). | `git ls-files --eol`: `attr/` empty for these files. | Add to `.gitattributes`: `proto/** text eol=lf`, `/proto.lock text eol=lf`, `/client.lock text eol=lf` (editing `.gitattributes` re-exports it; scan is unaffected). |
+| F10 | INFO | `check-mirror.sh` cannot tie `public_commit` to `tree_sha256` offline (it only checks the form). | Reading the script. | At the cutover also record `public_proto_tree=<git rev-parse COMMIT:proto>` in the lock (sync.sh already has `$head:proto`): a reviewer proves in one command that the tree hash belongs to that commit. |
+| F11 | INFO | `ci/public-export/scrub-checklist.txt` is stale after this branch (P02 five entries become 0, `release.yml` K01 and `test-public-workflows.sh` M01 line numbers moved). Both authors already say: regenerate last. | The merge keeps the `run8-m59a` copy. | After the merge: `gen-scrub-checklist.sh --tree <export>` in one commit. |
+| F12 | INFO | `run8-m59afix` alone shows `test-ci-guard-calls.sh`: 153 cases, 138 red, 1 unexpected in this container (reproduced without this branch; its tip commit is titled WIP). Not caused by this branch. | Run on `git archive run8-m59afix`. | For the owner of that branch. |
+| F13 | LOW (test portability) | The QA proto suite is not portable to the developers' own host (Git Bash on Windows): `test-proto-mirror-qa.sh` there gives 62 ok, **7 failed**: the 3 python cross-check cases (`command -v python3` finds the Microsoft Store stub, which prints "Python was not found" and fails), "names that differ only by case" (case-insensitive NTFS), and the 3 symlink cases (`ln -s` makes no link, the cases do not SKIP as the developer suites do). Not a defect of the scripts under test: `check-mirror.sh` and `test-proto-mirror.sh` (58 ok), `test-fetch-client-artifacts.sh` (50 ok), the fetch QA suite (71 ok) and the content QA suite (48 ok) are green there. | Run on the host: `QA_STRICT=1 bash scripts/proto-mirror/test-proto-mirror-qa.sh`. | In the QA script: probe python with `python3 -c 'import sys' >/dev/null 2>&1` instead of `command -v python3`; probe symlinks once (`ln -s x "$tmp/l" 2>/dev/null && [ -L "$tmp/l" ]`) and SKIP the three symlink cases; probe the case-sensitivity of `$tmp` and SKIP the case-only names case. |
+
+### (b) Design, in detail
+
+**proto.lock format.** Plain `key=value` plus `file PATH SHA256`, no parser dependency; `tree_sha256` over the sorted `path<TAB>sha256` list is unambiguous (TAB sorts below every allowed path character, so path order and line order agree: that is why C3 is equivalent). Extensibility: the parser REJECTS unknown lines, so a new key (`contract_version`, `public_proto_tree`, `key_fpr`) needs a lockstep change of `check-mirror.sh` and `sync.sh`, which is right for a fail-closed pin, and both live in the same repository. There is no `format=` line: add `format=1` together with the first new key so that a future parser can dispatch on it (cheap now, a flag day later).
+
+**monorepo vs mirror switch at the cutover.** `mode=monorepo`: `proto/` is edited here, `sync.sh --relock` re-pins in the same commit (the check is a tripwire for forgetting that). `mode=mirror`: `proto/` equals the public repository at `public_commit`; `sync.sh <checkout> --expect-commit SHA` is the only writer and `--relock` is refused. See F2 for why mode must be REQUIRED by the armed job.
+
+**Failure modes.**
+- A public proto change not yet mirrored: NOT detected by `check-mirror.sh` (it compares the private tree with the private lock; the public repository is not consulted, by design: no network). The private build keeps working on the old contract, which is the safe direction. Detection is a separate, advisory, scheduled job: clone public `main`, `hash.sh <clone>/proto` compared with `tree_sha256` of the lock; report, never block. Add it with the cutover.
+- A private-only proto edit by mistake after the cutover: caught by `check-mirror.sh` (changed/added/removed file, exit 1, report names the files) and `--relock` is refused in mirror mode; the way out is a public PR plus `sync.sh`. With F2 not fixed, caught only if nobody flips `mode=`.
+- Before the cutover (monorepo): a proto edit without `--relock` is caught; a proto edit WITH `--relock` is legitimate, and the divergence from the public export base is invisible (the architect's divergence job compares `export.sh --rev HEAD` with public `main`; not in round 1).
+
+**Contract version and rolling-deploy rule (text to add; F3).** In `proto/CONTRACT_VERSION` (one line `MAJOR.MINOR.PATCH`, inside `proto/`, so it is hashed, mirrored and shows in every proto diff) and copied by `sync.sh` to `contract_version=` of the lock: PATCH = comment or documentation only, MINOR = additive (new optional field, message, enum value, RPC), MAJOR = a new package `vezha.v2` side by side with `vezha.v1`, never in place. The public `proto` job fails when a `.proto` changes and `CONTRACT_VERSION` does not. Rolling-deploy rule, for `CONTRIBUTING.md` and the pull request template (expand, then contract): (1) the public pull request adds the field; (2) the backend release that carries the mirror bump accepts the field but MUST NOT require it; (3) an agent release that sends it ships in the backend image through `client.lock`; (4) the backend may rely on the field only after the fleet floor is at that agent (no fleet-floor metric exists today: until it does, never rely on it); an agent must tolerate a backend one release older (protobuf skips unknown fields), and the backend must accept every agent still in the field; a removal is never made in place: the field is marked `deprecated`, later `reserved`, in a MINOR/MAJOR step of its own.
+
+**client.lock semantics.** `release_tag` (vMAJOR.MINOR.PATCH, checked against `--expect-tag`), `source_repo` (https, no credentials), per asset `NAME SHA256 SIDECAR` (sha256 of the file AS SERVED, after packing; sidecar `<asset>.sig` today, `-` = none, plain names only, all names unique), `key_id` (kid label), `signature_required` (`yes`|`no`). The first release is unsigned: today only a commit that edits one word separates it from a signed one (F4). The sidecar name `<asset>.sig` matches `release.yml` ("the owner uploads the `.sig` sidecars by hand") and the agent ("the backend forwards the `<binary>.sig` sidecar verbatim", `signing.rs`); the bundle is at most 4096 bytes in the agent, the fetch accepts up to 65536: harmless.
+
+### (c) Robustness on the supported environments
+
+Supported: bash >= 4 on Linux (container proof), Git Bash 5.x on Windows (proof below), Homebrew bash on macOS (not run). Not supported: macOS `/bin/bash` 3.2 (F7), `sh`/`dash` (refused with a message). Tools: GNU and BSD both fine by grep: `sha256sum` or `shasum -a 256`, no `stat`, `readlink -f`, `date`, `find -printf`, `sort -z`, `sed -i` (only the test scripts use `sed -i`, GNU form); `mktemp -d DIR/X.XXXXXX`, `find -mindepth`, `cp --`, `wc -c <` (padding does not matter, both sides come from `wc`) work on BSD; `timeout` is optional (absent on stock macOS: a hung verifier then hangs, said in no document). Locale: every script exports `LC_ALL=C` (and is now proven by the TL cases). CRLF: `*.sh text eol=lf`; the lock parsers drop a trailing CR.
+
+**Git Bash on Windows, run here** (host, Git for Windows bash 5.3.15 cygwin, no container): `check-mirror.sh` exit 0 on the real tree; `test-proto-mirror.sh` 58 ok, 0 failed (symlink case SKIPped), `test-fetch-client-artifacts.sh` 50 ok, 0 failed (the 8 symlink cases SKIPped). The QA suites there: fetch 71 ok, content 48 ok, proto QA 62 ok and 7 failed (F13: python stub, case-insensitive file system, symlinks; the suite does not skip them). No path-conversion problem: all paths are resolved with `cd && pwd`.
+
+### (d) Test quality
+
+- Six scripts of the branch (developer 61 and 58, QA 69, 75 and 48, plus `test-public-workflows.sh` 209), 3 rounds in one container, clean environment (`env -i`, `HOME=/nonexistent`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), `QA_STRICT=1` on the QA scripts: every round identical, 0 failed, 0 open gaps. The QA proto suite sets its own `GIT_CONFIG_GLOBAL`; the developer suites create their own git identity: no dependence on `HOME`, network or `/tmp` names (every scratch is `mktemp -d` and removed on exit). The python cross-check ran (python3 is in the image).
+- Mutants replayed by me (a sed mutant on a copy, developer suite and QA suite, 19 mutants, each against both suites of its family): killed, as the QA batch says: tree hash CR handling (QA only), sync without the final check (QA only), fetch without the re-hash (QA only), expect-tag, `added:` report, sha compare, `signature_required=yes` without verifier, mirror needs a commit, binary detection, sync expect-commit, verifier implies signature check, `--relock` in mirror mode, key id env, sidecar size floor, tag UNSET, self-hash check (developer suite only). SURVIVED: `export LC_ALL=C` removed (H1), duplicate `file` line message removed (C6, named M17 in my run), and `VEZHA_VERIFY_SHA256=$got` for `=${pin[$a]}` (equivalent: `got` equals the pin at that point). One of my own sed mutants was a no-op and was redone by hand (killed, QA only).
+- The "equivalent" verdicts: C3 equivalent (above, TAB sorts first), C7 equivalent (an upper-case line either breaks the self-hash or, if the lock hash was re-made over it, reports `changed:` against the real lower-case tree), F10 equivalent (a symlinked `--out` that exists passes `-d`, `mkdir -p` is a no-op, the second check refuses before anything is staged; a dangling one fails in `mkdir -p`, and the cleanup `rmdir` of a symlink fails harmlessly), H1 and C6 NOT equivalent (F8).
+- New: `scripts/proto-mirror/test-mirror-fetch-tl.sh`, 15 ok, 0 failed, 6 open gaps (3 runs identical; `TL_STRICT=1` fails on the 6 gaps): [1] locale independence (shim sort), [2] identical duplicate file line, [3] script and lock hygiene, [4] the open findings F2, F3, F4, F5, F6 as GAP cases. With patches P1 to P4 applied the gaps close except F3 (`contract_version`): 20 ok, 0 failed, 1 open gap.
+
+### (e) M6
+
+- **Wire neutrality, reproduced** (system protoc 3.21.12, stub `timestamp.proto`/`duration.proto`, `--include_imports`, a wire parser of the `FileDescriptorSet` of my own, independent of QA's): `git archive f2b8813c proto` against the tip. 7 files each; for every `vezha/v1/*.proto` the descriptor differs only in file-level field 8 (`options`), whose only content in the old set is field 37 `csharp_namespace = "Vezha.Proto.V1"`; with field 8 removed every file descriptor is byte-identical; sizes 16471 -> 16376 (5 x 19). The proto diff of the branch is five pure line removals (`option csharp_namespace` + its blank line). No consumer: `file_descriptor_set` / `descriptor_set` appears in no Rust file or `build.rs` of `agent/` and `rust-backend/crates`; `grep csharp` finds only the scrub tooling and notes.
+- **Public `release.yml`**: secrets: none (`GH_TOKEN`/`github.token` only); `permissions: contents: read` top level, `release-gate` adds `actions: read`, `publish` alone has `contents: write` behind environment `release`; `draft: true`; no `.sig` in `files`; no `workflow_dispatch`/`pull_request_target`; `persist-credentials: false` on every checkout; every `uses:` pinned by a 40-hex SHA. **Each of the 9 pinned SHAs was checked against GitHub (`gh api`, public repositories): all 9 commits exist and 8 equal the commit of the tag in the comment** (rust-cache v2.9.3, checkout v4.4.0, download-artifact v4.3.0, upload-artifact v4.6.2, setup-protoc v3.0.0, build-push-action v6.19.2, setup-buildx-action v3.12.0, action-gh-release v2.6.2); `dtolnay/rust-toolchain@df2a88e9...` is pinned to a commit of `master` (the comment says `master`, there is no tag; the commit exists). Gaps already known to the author: `XSFX_SHA256_*` empty (owner), macOS runner `macos-14`, `ratushnyi-labs/xsfx` is an owner-named third party (`XSFX_REPO`, pinned by sha256 once filled).
+- **Templates, CONTRIBUTING, DCO**: `DCO` equals the canonical Developer Certificate of Origin 1.1 (sha256 `f7ac75b4...fa90`; clause (b) "under the same open source license (unless I am permitted to submit under a different license)" present). The three YAML issue forms (and both workflow drafts and the three private workflows) were PARSED here with the `yaml` 2.8.1 package (strict, unique keys) in a `node:24` container: 0 errors; each form has unique ids, valid element types (`markdown|input|textarea|dropdown|checkboxes`), unique dropdown options, a `label` on every non-markdown element; PyYAML is not in the image. GitHub's own form schema was not run (the labels `bug` and `enhancement` must exist in the public repository or GitHub drops them silently: owner setting). `CONTRIBUTING.md` and the pull request template agree (consumer impact NONE/ADDITIVE/BREAKING, DCO, no secret).
+
+### (f) Trial merge with `run8-m59a` (and `run8-m59afix`)
+
+`git merge --no-ff --no-commit` on a detached HEAD at `0272bde1`, aborted afterwards (no scratch branch left). `run8-m59a`: 3 textual conflicts; `run8-m59afix` (superset, adds `expected-files.txt`, `export-standalone.sh` golden list, `scan.sh`, ci.yml and guard changes): the same 3.
+
+| File | Conflict | Resolution |
+|---|---|---|
+| `ci/public-export/overlay.txt` | both sides append lines at the end | keep BOTH: the 5 lines of this branch (DCO, PR template, 3 issue forms) and `ci/public-export/repo-files/test-floor.txt   ci/baselines/test-floor.txt` |
+| `ci/README.md` | both append a section after the same paragraph | keep both sections (this branch: "Public client repository: the proto mirror and the client fetch"; theirs: "Standalone export (VEZHA-59 M3)") |
+| `rust-backend/TESTING.md` | both append sections at the end | keep both, this branch's sections first |
+| `ci/public-export/allowlist.txt`, `known-findings.txt`, `scan-exceptions.txt`, `scrub-checklist.txt`, `scripts/ci/check-ci-guards.sh`, `scripts/ci/test-ci-guard-calls.sh`, `.github/workflows/ci.yml`, `scripts/public-export/test-public-workflows.sh`, `ci/public-export/repo-files/CONTRIBUTING.md` | auto-merged (no overlap) | `test-public-workflows.sh` and `CONTRIBUTING.md` merged cleanly and were run (below); `scrub-checklist.txt` is the stale `run8-m59a` copy (F11) |
+
+Resolved tree, run in the container: `check-ci-guards.sh` OK; `test-public-workflows.sh` 209 passed; `test-public-export.sh` 136 passed; `scan.sh --selftest` 168 passed; `check-mirror.sh` exit 0; `test-proto-mirror.sh` 61 ok; `test-audit-artefacts.sh` 32 passed; export of the merged tree: 176 files, scan 0 FAIL. NOT green on the merged `run8-m59afix` tree: `export-standalone.sh --check-only` (F1) and `test-export-standalone.sh` (1 unexpected, F1); `test-ci-guard-calls.sh` 1 unexpected is F12 (also without this branch). Order: this branch, then `run8-m59afix` (or `run8-m59a`) with the three resolutions, then `--update-manifest` (F1), then the scrub checklist regenerated (F11).
+
+### Cutover checklist (the PR that arms the mirror and the fetch; headline)
+
+Precondition: the public repository exists, its first release is published, and `bash scripts/proto-mirror/hash.sh <public clone>/proto` equals `tree_sha256` of `proto.lock` (no divergence); no open private branch touches `proto/`.
+1. `sync.sh <public clone> --expect-commit <release commit> --source-repo https://github.com/<org>/<repo> --arm`; `git diff --stat` must show `proto.lock` only (a changed `proto/` is a divergence to review).
+2. `ci.yml`: add the `proto-mirror` job (README snippet) with `check-mirror.sh --require-mode mirror` (P2), add it to the aggregator `needs`, bind its steps in `check-ci-guards.sh` and its cases in `test-ci-guard-calls.sh`; `CODEOWNERS` for `/proto/` and `/proto.lock`; `.gitattributes` lines of F9.
+3. `client.lock` in its own reviewed commit: `release_tag`, `source_repo`, the four sha256 as served, `key_id`, `signature_required`; for the unsigned first release `signature_required=no` + `unsigned_ack=<tag>` (P4) in a commit of its own, never in the same commit as anything else; the release step downloads with `gh release download` and runs `fetch-client-artifacts.sh --expect-tag` with `VEZHA_VERIFY_CMD` from a pinned location; `LATEST_AGENT_VERSION` read from the lock with a test that both agree.
+4. Delete the moved code in the same PR (`agent/`, `docker/Dockerfile.agent-*`, `scripts/build-agent-*`, agent baselines, agent and carry-forward jobs); `proto/` stays; floors unchanged (plain 2259 / db 1766 at `f2b8813c`).
+5. Add the advisory drift job (public `main` hash against the lock) and update the two "NOT ARMED" sections of `ci/README.md`.
+Accept: `check-mirror.sh --require-mode mirror` 0; backend plain and DB tiers green; `docker build -f Dockerfile.assemble` serves the fetched binaries; a flipped byte in a downloaded asset fails closed; a hand edit of `mode=` fails the job.
+
+### Patches (exact text; verified on a copy: the suites of this branch stay green with P1 to P3, P4 needs the ack line in the generated locks of the self-tests)
+
+Not applied in this branch (the review does not change production script logic). P1 hash.sh SIGPIPE (F6), P2 `--require-mode` (F2), P3 bash guard and signed scope variables (F7, F5), P4 `unsigned_ack` (F4):
+
+```diff
+--- a/scripts/proto-mirror/hash.sh
++++ b/scripts/proto-mirror/hash.sh
+-odd=$(find . -mindepth 1 ! -type f ! -type d -print | head -n 1)
++odd=$(find . -mindepth 1 ! -type f ! -type d -print | head -n 1 || true)
+-badname=$(find . -mindepth 1 -name '*[!A-Za-z0-9._-]*' -print | head -n 1)
++badname=$(find . -mindepth 1 -name '*[!A-Za-z0-9._-]*' -print | head -n 1 || true)
+--- a/scripts/proto-mirror/check-mirror.sh
++++ b/scripts/proto-mirror/check-mirror.sh
+ [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
++[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "$0: needs bash >= 4 (associative arrays); this is bash $BASH_VERSION (macOS: brew install bash)" >&2; exit 2; }
+ set -euo pipefail
+@@
+ proto=""
++require_mode=""
+ while [ $# -gt 0 ]; do
+@@
+     --proto) shift; [ $# -gt 0 ] || { echo "check-mirror: --proto needs a directory" >&2; exit 2; }; proto=$1 ;;
++    --require-mode) shift; [ $# -gt 0 ] || { echo "check-mirror: --require-mode needs monorepo or mirror" >&2; exit 2; }; require_mode=$1 ;;
+@@
+ done
++case "$require_mode" in "" | monorepo | mirror) ;; *) echo "check-mirror: --require-mode must be monorepo or mirror" >&2; exit 2 ;; esac
+ [ -n "$lock" ] || lock="$root/proto.lock"
+@@
+ case "$mode" in monorepo | mirror) ;; *) bad "proto.lock: mode must be monorepo or mirror (got '${mode:-<missing>}')" ;; esac
++[ -z "$require_mode" ] || [ "$mode" = "$require_mode" ] || bad "proto.lock: mode is '${mode:-<missing>}' but this job requires mode=$require_mode (mode is covered by no hash: a hand edit of it must not pass)"
+--- a/scripts/client/fetch-client-artifacts.sh
++++ b/scripts/client/fetch-client-artifacts.sh
+ [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
++[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "$0: needs bash >= 4 (associative arrays); this is bash $BASH_VERSION (macOS: brew install bash)" >&2; exit 2; }
+ set -euo pipefail
+@@
+ key_id=""
+-seen_tag=0; seen_repo=0; seen_sig=0; seen_key=0
++ack=""
++seen_tag=0; seen_repo=0; seen_sig=0; seen_key=0; seen_ack=0
+@@
+     key_id=*) [ "$seen_key" = 0 ] || fail "client.lock line $n: key_id given twice"; seen_key=1; key_id=${line#key_id=} ;;
++    unsigned_ack=*) [ "$seen_ack" = 0 ] || fail "client.lock line $n: unsigned_ack given twice"; seen_ack=1; ack=${line#unsigned_ack=} ;;
+@@
+ [[ "$key_id" == UNSET || "$key_id" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "client.lock: key_id '${key_id:-<missing>}' is malformed"
++if [ "$sigreq" = no ] && [ "$ack" != "$tag" ]; then
++  fail "client.lock: signature_required=no needs unsigned_ack=$tag on its own line (the disclosed, unsigned first release, set in its own commit); an acknowledgement names the tag, so it lapses when release_tag moves"
++fi
+ if [ -n "$expect_tag" ] && [ "$expect_tag" != "$tag" ]; then fail
+@@
+     vrc=0
++    vos=""; varch=""
++    case "$a" in vezha-agent-linux-*) vos=linux ;; vezha-agent-macos-*) vos=macos ;; vezha-agent-windows-*) vos=windows ;; esac
++    case "$a" in *-x86_64 | *-x86_64.exe) varch=x86_64 ;; *-aarch64 | *-aarch64.exe) varch=aarch64 ;; esac
++    VEZHA_VERIFY_OS=$vos VEZHA_VERIFY_ARCH=$varch \
+     VEZHA_VERIFY_ASSET=$a VEZHA_VERIFY_TAG=$tag VEZHA_VERIFY_SHA256=${pin[$a]} VEZHA_VERIFY_KEY_ID=$key_id \
+```
+
+Also document `VEZHA_VERIFY_OS`, `VEZHA_VERIFY_ARCH` in the verifier contract (header of the script, `ci/README.md`) and `unsigned_ack` in the `client.lock` header; add `proto/** text eol=lf`, `/proto.lock text eol=lf`, `/client.lock text eol=lf` to `.gitattributes` (F9); golden-list lines for F1:
+
+```
+.github/ISSUE_TEMPLATE/bug_report.yml
+.github/ISSUE_TEMPLATE/config.yml
+.github/ISSUE_TEMPLATE/feature_request.yml
+.github/PULL_REQUEST_TEMPLATE.md
+DCO
+```
+
+### Not verified
+
+Anything on macOS or bash 3.2 (static grep only); GitHub's issue-form schema and the existence of the labels; `actionlint` and `shellcheck` (not in the image); the real `fetch` against a real release and a real signer (none exists); `cargo` builds (not needed: the review touches no code); the `export-standalone` cargo step on the merged tree.
+
+### Leftovers
+
+Containers `r8m59bt-1` to `r8m59bt-11` ran with `--rm` (none left); scratchpad files `r8m59bt-*` (tars of the tree, merged trees, scripts, patch directory) removed by explicit path at the end of the review; the detached trial merges were aborted (`git merge --abort`), no scratch branch exists.

@@ -4,29 +4,25 @@
 # .github/workflows/release.yml of the public tree by the export; checked offline by
 # scripts/public-export/check-workflows.sh.
 #
-# UNSIGNED-RELEASE: this draft publishes UNSIGNED assets. The job `sign` below is switched off, so no `.sig`
-# file is produced and the release is verifiable only by SHA256SUMS (integrity of a download, not
-# authenticity: the checksums sit next to the files they cover). The marker line above is what the
-# validator (rule W18) reads: it is removed together with `if: ${{ false }}` when signing is enabled, and
-# then every published binary must have a `.sig` entry in the `publish` file list.
+# UNSIGNED-RELEASE: this workflow publishes UNSIGNED build artefacts, on purpose. It holds no signing key and no
+# signing secret, and no job of it signs anything: the draft it creates is verifiable by SHA256SUMS only (integrity
+# of a download, not authenticity: the checksums sit next to the files they cover) until the owner has signed it
+# by hand, offline (below). The marker line above is what the validator (rule W18) reads: a signing job that is
+# switched on would have to remove it and list a `<binary>.sig` entry per binary. The project does not do that:
+# the private key never enters any CI.
 #
-# The signature scheme is the one the agent and the backend really verify (agent/src/upgrade.rs, the
-# backend's update command), NOT a manifest signature:
-#   * one detached `<asset>.sig` file per binary, the base64 (standard alphabet) of a 64-byte Ed25519
-#     signature; the backend reads `<asset>.sig` next to the binary it serves and hands the trimmed text to
-#     the agent;
-#   * the current agent verifies the signature over the message
-#       "vezha-agent-update/v1\n" version "\n" os "\n" arch "\n" sha256_hex_lowercase "\n" expiry_unix_decimal
-#     (version without the leading v, os and arch as Rust's std::env::consts, the SHA-256 of the binary AS
-#     SERVED, the expiry in unix seconds), with `verify_strict` against the public key embedded at build time
-#     (SIGNING_PUBKEY_HEX). Older agents verified the raw 32 SHA-256 bytes instead.
-#   * the expiry is not in the `.sig` file: the agent takes it from the update command
-#     (`signature_expires`, with `target_os` and `target_arch`), and the backend does not send those fields
-#     yet. Until it does, a keyed agent refuses every update ("carries no expiry"). TODO(owner): decide
-#     where the expiry lives (a backend change) before the first signed release; the release workflow
-#     cannot fix that.
-# The key is NOT in this repository and never leaves the protected environment `release-signing`; the signer
-# itself is not written here (TODO(owner), see the job `sign`).
+# MANUAL SIGNING STEP (the owner, per release, between "the draft exists" and "the draft is published"):
+#   1. download the four binaries of the DRAFT release to the offline machine and check them against SHA256SUMS;
+#   2. with the offline key (hardware token) and the project's signer tool, make the signature sidecar of each
+#      binary, `<binary>.sig`. It is one signed bundle (a JSON object with the key id, the scope version, os, arch
+#      and sha256 of the file AS SERVED, an expiry and the Ed25519 signature); the format and the signed message
+#      are specified in agent/src/upgrade/signing.rs. The signer tool is an owner item and is not part of this
+#      repository yet: until it exists a release stays unsigned;
+#   3. upload the four `.sig` files to the draft by hand (the GitHub web page or `gh release upload`), check
+#      each one against the public key, then publish the release.
+# The agent embeds the PUBLIC key set when it is built (public data), so this workflow needs no secret for that.
+# TRANSITION: a build without an embedded key set keeps accepting unsigned updates; the first release that embeds
+# a key set accepts signed and unsigned ones, the next one enforces signed ones only (see SECURITY.md).
 #
 # What it does NOT do, on purpose:
 #   * it never publishes: the release stays a draft until the owner has looked at it;
@@ -44,8 +40,8 @@
 # Asset names are exactly what the backend's fetch step expects, do not rename them:
 #   vezha-agent-linux-musl-x86_64   vezha-agent-macos-x86_64   vezha-agent-macos-aarch64
 #   vezha-agent-windows-x86_64.exe  SHA256SUMS  manifest.json  sbom.cdx.json  THIRD_PARTY_NOTICES.txt
-# (and `<binary>.sig` for each binary once signing is enabled). manifest.json is an informational listing,
-# unsigned: nothing in the agent or the backend reads it.
+# (and `<binary>.sig`, uploaded by the owner after the manual signing step above, never by this workflow).
+# manifest.json is an informational listing, unsigned: nothing in the agent or the backend reads it.
 # Open owner steps are marked TODO(owner).
 name: Release
 
@@ -412,38 +408,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # -- Signature: PLACEHOLDER, switched off ------------------------------------------------------------------
-  # Produces the per-binary `<asset>.sig` files the agent and the backend verify (the header describes the
-  # message). The only acceptable shape: a job behind the protected environment `release-signing` (required
-  # reviewer, restricted to the tags `v*`), the key only from that environment's secret, passed through `env:`
-  # and never echoed, no write permission, the `.sig` files uploaded as the artifact `release-signatures`.
-  # It does not run: `if: ${{ false }}`, and `publish` does not need it, so the release is UNSIGNED.
-  # ORDER TRAP: ship SIGNING_PUBKEY_HEX in an UNSIGNED release first: an agent without the key refuses an update
-  # that carries a `.sig` (agent/src/upgrade.rs), so the first signed release would strand every keyless agent.
-  # TO ENABLE (all of it, the validator refuses a half-enabled state, rule W18):
-  #   1. TODO(owner): supply the signer. No tool exists in this repository (an earlier draft named a
-  #      `tools/vezha-sign`; it was never written). It must read the key from UPDATE_SIGNING_KEY, build the
-  #      message of the header for each binary and write `<asset>.sig` (base64, one line);
-  #   2. delete the line `if: ${{ false }}` and the line `UNSIGNED-RELEASE` of the header;
-  #   3. `publish`: add `sign` to its `needs`, a download step for `release-signatures` into `bundle`, and
-  #      one `bundle/<asset>.sig` line per binary to `files`.
-  sign:
-    name: Ed25519 signatures (placeholder, OFF)
-    if: ${{ false }}
-    needs: [assemble]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: release-signing
-    steps:
-      - name: Sign every binary (signer not supplied)
-        timeout-minutes: 2
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: |
-          test -n "$UPDATE_SIGNING_KEY" || { echo "::error::the signing key is not available in this environment"; exit 1; }
-          echo "::error::no signer is supplied yet (TODO(owner)); refusing to publish an unsigned release as signed"
-          exit 1
-
   # -- Draft release ------------------------------------------------------------------------------------------
   # The only job with a write permission, behind the protected environment `release` and, through the build
   # jobs, behind `release-gate`. The release is a DRAFT: the owner looks at it and publishes by hand.
@@ -472,8 +436,8 @@ jobs:
           draft: true
           generate_release_notes: true
           fail_on_unmatched_files: true
-          # UNSIGNED today: no `.sig` line. With the job `sign` enabled there is one `bundle/<binary>.sig` line
-          # per binary below (rule W18 checks it).
+          # Unsigned build artefacts: no `.sig` line, on purpose. The owner uploads the `.sig` sidecars to the draft
+          # by hand after signing offline (see the header); rule W18 refuses a `.sig` entry here while unsigned.
           files: |
             bundle/vezha-agent-linux-musl-x86_64
             bundle/vezha-agent-macos-x86_64

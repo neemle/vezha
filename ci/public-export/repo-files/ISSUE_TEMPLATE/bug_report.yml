@@ -1,0 +1,68 @@
+# Bug report form of the public client repository (placed at .github/ISSUE_TEMPLATE/bug_report.yml by the export).
+name: Bug report
+description: The agent does something it should not, or fails to do something it should.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. **Do not report a security problem here**: a public issue discloses it to
+        everyone. Follow `SECURITY.md` (private vulnerability reporting) instead.
+
+        Do not paste secrets, tokens, enrolment codes, real host names, IP addresses of your network or customer
+        data. Replace them with placeholders before you submit.
+  - type: input
+    id: version
+    attributes:
+      label: Agent version
+      description: The output of `vezha-agent --version`, or the release tag you installed.
+      placeholder: "0.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux (x86_64)
+        - macOS (Intel)
+        - macOS (Apple silicon)
+        - Windows (x86_64)
+        - Other (say which below)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: One problem per issue. Say what you did, what you saw and what you expected to see.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest sequence that shows the problem, starting from a fresh install if you can.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log output
+      description: Relevant lines only, with secrets, tokens and host names removed.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: This is not a security vulnerability (those go through `SECURITY.md`).
+          required: true
+        - label: I removed secrets, tokens, enrolment codes and real host names from everything above.
+          required: true
+        - label: I searched the existing issues and did not find this one.
+          required: true

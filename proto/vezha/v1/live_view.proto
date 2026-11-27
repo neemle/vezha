@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package vezha.v1;
 
-option csharp_namespace = "Vezha.Proto.V1";
-
 import "google/protobuf/timestamp.proto";
 import "vezha/v1/common.proto";
 import "vezha/v1/events.proto";

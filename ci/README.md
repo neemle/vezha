@@ -928,6 +928,104 @@ one that reaches into an adapter module, a SQL literal, a raw-query call outside
 not on the allowlist, an allowlist entry without (or with a blank) approval, and an improvement without a refresh. The
 compliant fixture is green in the same mode.
 
+## Public client repository: the proto mirror and the client fetch (VEZHA-59, NOT ARMED)
+
+Two pieces of tooling prepare the split into a public client repository (agent and `proto/`) and this private one. Neither
+is a CI job today, neither is called by a workflow or a Dockerfile, and nothing they check can fail a pull request. Their
+self-tests are not CI steps either (`check-ci-guards.sh` binds the step lists of the jobs it knows; a new step would need
+that binding changed in the same commit as the job). Run them by hand, in the `vezha165-live:1` container or any bash 4+
+with GNU userland and git:
+
+```sh
+bash scripts/proto-mirror/test-proto-mirror.sh          # hash.sh, check-mirror.sh, sync.sh: 61 cases in the container (58 where symlinks cannot be made)
+bash scripts/client/test-fetch-client-artifacts.sh      # fetch-client-artifacts.sh: 63 cases (55 where symlinks cannot be made)
+```
+
+### Arming the proto mirror check
+
+`proto.lock` (repository root) pins `proto/`: `mode`, `source_repo`, `public_commit`, `contract_version`, `tree_sha256` and one
+`file PATH SHA256` line per file. `contract_version` is the SemVer of the wire contract, copied by `sync.sh` from the one line of
+`proto/CONTRACT_VERSION` (a file inside `proto/`, so it is hashed and mirrored like the `.proto` files; the bump rule and the
+expand/contract rolling-deploy rule are in `CONTRIBUTING.md` of the public repository); `check-mirror.sh` fails when the two differ,
+when either is not `MAJOR.MINOR.PATCH`, or when `proto/CONTRACT_VERSION` is missing. The tree hash is the sha256 of the sorted `path<TAB>sha256` list (`scripts/proto-mirror/hash.sh`: relative paths,
+bytewise sort, CRLF read as LF, a file with a NUL byte hashed as it is, symlinks refused). `scripts/proto-mirror/check-mirror.sh`
+recomputes it and exits 1, naming every changed, added or removed file, when `proto/` and the lock disagree, when the lock
+disagrees with itself (a hand edit), is missing or is malformed.
+
+Today `mode=monorepo` and `public_commit=UNSET`: `proto/` is edited here and the pin is remade in the SAME commit with
+`bash scripts/proto-mirror/sync.sh --relock`. At the cutover (after the public repository exists, has a published release and
+its `proto/` is what this repository holds):
+
+1. `git clone` the public repository next to this one and check out the reviewed commit (the one the release tag points to);
+2. `bash scripts/proto-mirror/sync.sh <public checkout> --expect-commit <that 40-hex commit> --source-repo https://github.com/<org>/<repo> --arm`
+   (replaces `proto/` by the committed tree of that commit, writes the lock, `mode=mirror`; a wrong commit, a dirty or foreign
+   checkout, a symlink, credentials in the URL are refused and change nothing);
+3. add the job below to `ci.yml`, in the same pull request, and bind its step list in `check-ci-guards.sh` like the other jobs;
+4. from then on `proto/` changes only through `sync.sh <public checkout> --expect-commit ...` (`--relock` is refused in `mode=mirror`).
+
+`mode=` is covered by no hash (the tree hash covers the file lines only), so a one-line edit `mode=mirror` to `mode=monorepo` would keep a
+plain `check-mirror.sh` green and let `sync.sh --relock` re-pin a private proto edit. After the cutover therefore REQUIRE the mode:
+the CI job runs `bash scripts/proto-mirror/check-mirror.sh --require-mode mirror` (red, rc 1, when the lock says anything else), and
+the operator runs `sync.sh <checkout> --expect-commit ... --require-mode mirror` (refused, nothing changed, when the resulting mode would
+not be mirror; `--arm --require-mode mirror` is the cutover itself, `--relock --require-mode mirror` is always refused).
+
+```yaml
+  proto-mirror:
+    name: proto/ equals proto.lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@<pinned sha> # as the other jobs
+        with:
+          persist-credentials: false
+      - name: Self-test of the mirror tooling
+        timeout-minutes: 3
+        run: bash scripts/proto-mirror/test-proto-mirror.sh
+      - name: proto/ is exactly what proto.lock pins
+        timeout-minutes: 1
+        run: bash scripts/proto-mirror/check-mirror.sh --require-mode mirror
+```
+
+Add `proto-mirror` to the `needs` of the aggregator job. `check-mirror.sh` needs only bash 4+, find, sed, sort and sha256sum (on
+macOS the stock `/bin/bash` is 3.2: `brew install bash`; the scripts say so and exit 2 on a bash older than 4). Before the cutover
+(`mode=monorepo`) the job runs without `--require-mode`, or with `--require-mode monorepo`.
+
+### Arming the client fetch
+
+`client.lock` (repository root) pins the public release the private image ships: `release_tag`, `source_repo`,
+`signature_required`, `key_id` and one `asset NAME SHA256 SIDECAR` line per binary. It is UNSET today and
+`scripts/client/fetch-client-artifacts.sh` refuses to run against it. At the cutover the owner pins a real release in a reviewed
+commit: tag, repository, the sha256 of each asset AS SERVED (after packing), `key_id`, and `signature_required=yes` (set `no`
+only for a first, disclosed, unsigned release, in its own commit, together with the line `unsigned_ack=<release_tag>`: the fetch
+refuses `signature_required=no` without an `unsigned_ack` that equals the exact `release_tag` of the same lock, so flipping one word
+is not enough, and the acknowledgement lapses by itself when `release_tag` moves). The release step of the private workflow then becomes:
+
+```sh
+gh release download "$release_tag" --repo "$source_repo" --dir "$dl"          # untrusted until the next line passes
+VEZHA_VERIFY_CMD=<path of the signer tool's verify command> \
+  bash scripts/client/fetch-client-artifacts.sh --from "$dl" --out .docker-assembly/downloads --expect-tag "$release_tag"
+docker build -f Dockerfile.assemble ...                                          # copies /app/downloads as today
+```
+
+The script fails closed (exit 1, nothing written to `--out`) on a missing or unarmed lock, a wrong tag, an unknown asset, a
+missing, symlinked or altered asset (sha256 mismatch), a path-traversal name in the lock, a missing or oversized sidecar when a
+signature is required or a verifier is configured, a rejected signature, `signature_required=yes` without a verifier, a verifier
+that is not an executable file, and a symlinked `--out` or destination.
+
+**Signature verifier contract** (`VEZHA_VERIFY_CMD`, the signer tool of the signing work plugs in here without changing the
+script): ONE executable file, never run through a shell: a path, or a bare name that is resolved once through `PATH` to an absolute
+path (a file of the current directory is never run unless `PATH` names it; the resolved path is the one that is tested and run).
+For every asset whose sha256 matched it is called as
+`"$VEZHA_VERIFY_CMD" ARTEFACT SIDECAR` (the private, already hashed copies) with `VEZHA_VERIFY_ASSET`, `VEZHA_VERIFY_OS`
+(`linux`, `macos` or `windows`), `VEZHA_VERIFY_ARCH` (`x86_64` or `aarch64`), `VEZHA_VERIFY_TAG`
+(scope version = tag without the `v`), `VEZHA_VERIFY_SHA256` (the pinned hash) and `VEZHA_VERIFY_KEY_ID` (the pinned kid) in the
+environment. `VEZHA_VERIFY_OS` and `VEZHA_VERIFY_ARCH` use the names of Rust's `std::env::consts` (what the agent signs and checks),
+are derived by the fetch script from the asset name (`vezha-agent-<os>[-<libc>]-<arch>[.exe]`), so no verifier parses names, and
+are never taken from the caller's environment; an asset name that yields no os or arch is a failure (the verifier is not called
+with an empty scope). Exit 0 = the signature is valid for exactly that scope and not expired; anything else, a start failure or a 120 s
+timeout = rejected. It must not modify its arguments: the script hashes the staged artefact and sidecar again after the
+verifier returns and fails if either changed. A configured verifier is mandatory for every asset.
+
 ## Running the scripts locally
 
 They need bash, `cargo` (pinned toolchain), `python3` (standard library only) and, for the

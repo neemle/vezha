@@ -1,0 +1,4 @@
+# Issue chooser of the public client repository (placed at .github/ISSUE_TEMPLATE/config.yml by the export).
+# Blank issues are off: every issue is a bug report or a feature request, and security reports never start here
+# (SECURITY.md: private vulnerability reporting).
+blank_issues_enabled: false
