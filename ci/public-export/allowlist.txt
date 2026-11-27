@@ -31,6 +31,9 @@ ci/baselines/banned-crates.txt
 scripts/ci/agent-tests.sh
 scripts/ci/audit-gate.sh
 scripts/ci/baseline.py
+# baseline_guard.py: clippy-gate.sh and fmt-gate.sh (exported, called by the public workflow) run it for the no-slack
+# check; without it both gates exit 2 in the public tree (found by running clippy-gate.sh in the export, VEZHA-59 QA Q4)
+scripts/ci/baseline_guard.py
 scripts/ci/check-toolchain-pin.sh
 scripts/ci/clippy-gate.sh
 scripts/ci/fmt-gate.sh

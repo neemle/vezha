@@ -148,7 +148,7 @@ grep -v '^agent/Cargo.lock$' "$src/ci/public-export/expected-files.txt" >"$tmp/g
 run --manifest "$tmp/golden-less.txt"; check "Q2: the golden list lacks a published file" 1 'published, not in the golden list: agent/Cargo.lock'
 run --manifest "$tmp/no-such-golden.txt"; check "Q2: no golden list at all" 1 'no golden file list'
 rc=0; out=$(cd "$src" && bash "$S" --update-manifest --manifest "$tmp/golden-regen.txt" 2>&1) || rc=$?
-check "Q2: --update-manifest writes a list" 0 'wrote 171 paths'
+check "Q2: --update-manifest writes a list" 0 'wrote 172 paths'
 rc=0; cmp -s "$tmp/golden-regen.txt" "$src/ci/public-export/expected-files.txt" || rc=1
 check "Q2: the committed golden list is exactly what --update-manifest writes (no drift, header included)" 0
 # a list written by hand with comments and blank lines in other places is still compared by its paths only
@@ -159,7 +159,7 @@ run --manifest "$tmp/golden-comments.txt"; check "Q2: comments and blank lines o
 # detection that is off by design while the owner denylist is empty, or only a WARN
 reset; append agent/README.md 'Build host: build01.corp.acme-internal.net'; commit; run
 gap "X: an internal host name is not seen while the owner denylist is unfilled"
-reset; append agent/src/qa_planted_tests.rs 'const QA: &str = "http://10.20.30.40:50051";'; commit; run
+reset; append agent/src/integrity/fix23_tests.rs 'const QA: &str = "http://10.20.30.40:50051";'; commit; run
 gap "X: a private address in a *_tests.rs file is not reported (rule I05 exempts test paths by name)"
 reset; append agent/src/main.rs 'const QA_API_KEY: &str = "k3J9xQ2mZpL8vN4rT7wY1bC6dF0gH5sA";'; commit; run
 gap "X: a generic credential-like literal is only a WARN (C08)"
@@ -223,6 +223,8 @@ echo "CARGO cwd=$PWD args=$* PROTOC=${PROTOC-<unset>} TARGET=${CARGO_TARGET_DIR-
 case "$1" in
   build) [ -n "${CARGO_TARGET_DIR:-}" ] && : >"$CARGO_TARGET_DIR/qa-stamp"; exit "${QA_BUILD_RC:-0}" ;;
   test) echo "running 1 test"; echo "test result: ok. ${QA_PASSED:-546} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s"; exit "${QA_TEST_RC:-0}" ;;
+  # the lint gates of the export (Q4) run the real cargo: they read the real sources and baselines of the export
+  clippy|fmt) PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$(dirname "$0")" | paste -sd: -); exec cargo "$@" ;;
 esac
 exit 0
 EOF

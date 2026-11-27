@@ -33,6 +33,7 @@
 #   3. the self-tests of the exported tooling that run without a network (verify-action-pins, licences, workflows)
 #   4. in TREE only: `cargo build --locked` and scripts/ci/agent-tests.sh (the agent tests with their floor).
 #      PROTOC is unset and a `protoc` that fails is put first on PATH: the build has to bring its own protoc.
+#      Then (QA Q4) fmt-gate.sh agent and clippy-gate.sh agent of the export: the gates the public workflow runs.
 # TARGET DIRECTORY (VEZHA-59 QA Q1): step 4 builds into a FRESH per-run directory (mktemp -d, removed by the exit
 # trap) and ignores a CARGO_TARGET_DIR of the caller. The export is made by `git archive`, so every exported file carries
 # the COMMIT time as mtime, and cargo's freshness check compares mtimes: a target directory that outlives the run can
@@ -181,4 +182,12 @@ if ! (cd "$tree" && PATH="$work/noprotoc:$PATH" bash scripts/ci/agent-tests.sh) 
 fi
 grep -q '^agent-tests: OK: ' "$work/agent-tests.log" || fail "agent-tests.sh exited 0 without its OK line"
 echo "export-standalone: $(grep '^agent-tests: OK: ' "$work/agent-tests.log") in $((SECONDS - test_started)) s"
+
+# the lint gates the PUBLIC workflow runs, in the export (VEZHA-59 QA Q4): they read agent/clippy.toml, the baselines,
+# clippy-gate.sh, fmt-gate.sh, baseline.py and baseline_guard.py, files that neither the build nor the tests touch.
+# Measured: about 1 minute on a 24-core host, cold, in the same fresh target directory (the build above is shared).
+lint_started=$SECONDS
+(cd "$tree" && PATH="$work/noprotoc:$PATH" bash scripts/ci/fmt-gate.sh agent) >"$work/fmt-gate.log" 2>&1 || { tail -20 "$work/fmt-gate.log" >&2; fail "fmt-gate.sh agent failed in the export (the tail is above)"; }
+(cd "$tree" && PATH="$work/noprotoc:$PATH" timeout --kill-after=15 1200 bash scripts/ci/clippy-gate.sh agent) >"$work/clippy-gate.log" 2>&1 || { tail -20 "$work/clippy-gate.log" >&2; fail "clippy-gate.sh agent failed in the export (the tail is above)"; }
+echo "export-standalone: fmt-gate and clippy-gate of the export ok in $((SECONDS - lint_started)) s"
 echo "export-standalone: OK: ${files} files; built and tested standalone."

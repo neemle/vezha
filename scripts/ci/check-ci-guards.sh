@@ -1000,6 +1000,10 @@ else
   exp_pin "the agent tests run inside the export, with the failing protoc first on PATH" '(cd "$tree" && PATH="$work/noprotoc:$PATH" bash scripts/ci/agent-tests.sh)'
   exp_pin "a failing agent test run must be fatal" 'fail "the agent tests of the export are not green'
   exp_pin "an agent-tests run without its OK line (floor) must be fatal" "grep -q '^agent-tests: OK: ' \"\$work/agent-tests.log\" || fail"
+  exp_pin "the exported fmt gate must run and be fatal (it reads fmt-agent.txt, baseline.py, baseline_guard.py)" 'bash scripts/ci/fmt-gate.sh agent) >"$work/fmt-gate.log" 2>&1 || {'
+  exp_pin "a failing fmt gate must fail the script" 'fail "fmt-gate.sh agent failed in the export'
+  exp_pin "the exported clippy gate must run and be fatal (it reads clippy.toml, clippy-agent.txt, clippy-gate.sh, baseline_guard.py)" 'bash scripts/ci/clippy-gate.sh agent) >"$work/clippy-gate.log" 2>&1 || {'
+  exp_pin "a failing clippy gate must fail the script" 'fail "clippy-gate.sh agent failed in the export'
   exp_pin "the target directory is fresh per run (QA Q1: a stale artefact must not decide the verdict)" 'target_dir=$(mktemp -d)'
   exp_pin "the build uses the fresh target directory, not the caller's" 'export CARGO_TARGET_DIR="$target_dir"'
   exp_pin "the fresh target directory is removed by the exit trap" 'cleanup() { rm -rf "$work" "$target_dir"; }'

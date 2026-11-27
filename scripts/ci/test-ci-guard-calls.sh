@@ -306,7 +306,7 @@ check "PLANTED a flow-style workflow-level env: {ARCH_GATE_MODE: report}" 1 'top
 fresh; edit 's#^permissions:$#env:\n  CARGO_TERM_COLOR: always\n\npermissions:#'; guards
 check "PASS a workflow-level env: of unrelated variables is fine (control for the cases above)" 0 'OK:'
 
-fresh; edit "$AG s#^    timeout-minutes: 40\$#&\n    permissions:\n      contents: read#"; guards
+fresh; edit "$AG s#^    timeout-minutes: 40\$#&\n    concurrency: arch-gate-x#"; guards
 check "PASS an unrelated job-level key on arch-gate is not refused by the env rule (control)" 0 'OK:'
 
 fresh; edit 's#^  pull_request:$#  pull_request:\n    paths-ignore: ["ci/**"]#'; guards
@@ -515,6 +515,10 @@ fresh; edit_xs 's#PATH="\$work/noprotoc:\$PATH" timeout#timeout#'; guards
 check "PLANTED the failing protoc shim no longer first on PATH for the build" 1 'lost required text: PATH='
 fresh; edit_xs 's#fail "export.sh failed#echo "export.sh failed#'; guards
 check "PLANTED a failed export.sh (scan FAIL) that no longer fails the script" 1 'lost required text: fail "export.sh failed'
+fresh; edit_xs 's#fail "clippy-gate\.sh agent failed in the export#echo "clippy-gate.sh agent failed in the export#'; guards
+check "PLANTED the exported clippy gate no longer fatal (clippy.toml, the baseline and the gate scripts unexercised)" 1 'lost required text: fail "clippy-gate\.sh agent failed'
+fresh; edit_xs 's#bash scripts/ci/fmt-gate\.sh agent\)#true)#'; guards
+check "PLANTED the exported fmt gate call removed" 1 'lost required text: bash scripts/ci/fmt-gate\.sh agent'
 fresh; edit_xs 's#cmp -s "\$work/files.expected" "\$work/files.actual"#true#'; guards
 check "PLANTED the golden file list comparison removed" 1 'lost required text: cmp -s'
 fresh; edit_xs 's#^echo "export-standalone: OK: .*$#cargo clippy --all-targets\n&#'; guards
