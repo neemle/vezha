@@ -170,10 +170,6 @@ fn pinned_defect_the_config_error_log_quotes_the_file() {
         "server_id = \"LEAKED-SERVER-ID-123\" garbage\n",
     )
     .unwrap();
-    // the one global subscriber of the test process first: without it this capture lost its lines in
-    // 9 to 11 of 25 runs of a filtered `cargo test config` (a call site first reached by another
-    // test with no subscriber of its own is cached as disabled)
-    crate::grpc::renewal::tests::install_global_capture();
     let buf = LogBuf(Default::default());
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()
