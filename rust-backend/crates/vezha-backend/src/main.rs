@@ -1986,102 +1986,6 @@ use codes::ERR_ACCOUNT_STATUS_UNAVAILABLE;
 
 // ── TASK-028-D: Update member role ──────────────────────────────
 
-async fn list_servers_by_cluster(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(cluster_id): AxumPath<String>,
-) -> Result<Json<Vec<ServerResponse>>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let cluster_id = parse_uuid(&cluster_id)?;
-
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for server list", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00030001, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
-
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-    if !has_access {
-        return Err(ApiError::forbidden(0x00030002, "cluster access denied"));
-    }
-
-    let rows = client
-        .query(
-            "SELECT * FROM servers WHERE cluster_id = $1 ORDER BY created_at ASC",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to list servers", err))?;
-
-    let mut servers = Vec::new();
-    for row in &rows {
-        let server = server_from_row(row);
-        let mut resp = server_to_response(&server);
-        resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
-        servers.push(resp);
-    }
-    Ok(Json(servers))
-}
-
-async fn get_server(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
-) -> Result<Json<ServerResponse>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let server_row = client
-        .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
-        .await
-        .map_err(|err| db_error("failed to load server", err))?;
-    let Some(server_row) = server_row else {
-        return Err(ApiError::not_found(0x00030005, "server not found"));
-    };
-    let server = server_from_row(&server_row);
-    // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
-    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-        return Err(ApiError::not_found(0x00030005, "server not found"));
-    }
-
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&server.cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load server cluster", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00030006, "server cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
-
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-    if !has_access {
-        return Err(ApiError::forbidden(0x00030007, "server access denied"));
-    }
-
-    let mut resp = server_response_db(client, &server).await;
-    // VEZHA-33 D2 QA-fix: the connection goes back BEFORE the Redis read of the telemetry sample.
-    drop(_pool_guard);
-    enrich_web_discovery(&mut resp, &state, server.id).await;
-    Ok(Json(resp))
-}
-
 /// The unified `otps` row of a reconnect code (VEZHA-33 D2 QA-fix, finding 3). It is written only
 /// while the server row still exists: `otps` is polymorphic and has no foreign key, so a mint
 /// overtaken by the server delete would leave an orphan row. `FOR KEY SHARE` is the lock a foreign
@@ -2229,34 +2133,8 @@ async fn get_server(
 /// `$1`..`$5` the favourite (id, user, cluster, pattern, display name), `$6` the client
 /// address. `ON CONFLICT DO NOTHING` inserts nothing for a duplicate and then writes no audit
 /// row; the number of rows written (`0` or `1`) is the route's "was it inserted".
-const CREATE_PROCESS_FAVORITE_SQL: &str = "\
-WITH ins AS ( \
-  INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name) \
-  VALUES ($1, $2, $3, $4, $5) \
-  ON CONFLICT DO NOTHING \
-  RETURNING id, user_id, cluster_id, display_name \
-), audit AS ( \
-  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
-  SELECT gen_random_uuid(), ins.cluster_id, ins.user_id, 'CreateProcessFavorite', 'ProcessFavorite', ins.id, \
-         jsonb_build_object('name', left(ins.display_name, 64)), $6::text \
-  FROM ins \
-  RETURNING id \
-) \
-SELECT count(*)::bigint AS written FROM ins";
 
 /// `$1` the favourite, `$2` the actor, `$3` the client address.
-const DELETE_PROCESS_FAVORITE_SQL: &str = "\
-WITH del AS ( \
-  DELETE FROM process_favorites WHERE id = $1::uuid \
-  RETURNING id, cluster_id, display_name \
-), audit AS ( \
-  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
-  SELECT gen_random_uuid(), del.cluster_id, $2::uuid, 'DeleteProcessFavorite', 'ProcessFavorite', del.id, \
-         jsonb_build_object('name', left(del.display_name, 64)), $3::text \
-  FROM del \
-  RETURNING id \
-) \
-SELECT count(*)::bigint AS written FROM audit";
 
 /// The row the answer of `update_alert_rule` is built from: on the transaction of the UPDATE when
 /// the request wrote, on the pool's connection when it did not (one statement either way).
@@ -3088,6 +2966,9 @@ macro_rules! licence_in_force_today {
         )
     };
 }
+// VEZHA-37 H8: the licence routes moved to `http/licences.rs`, which is declared before this macro: a
+// `macro_rules!` is in scope by TEXT only below its definition, so the three macros are also importable by path.
+pub(crate) use licence_in_force_today;
 
 /// A `licenses` row's label: not paused, cancelled or deleted, and today within its dates.
 macro_rules! license_is_active_today {
@@ -3096,6 +2977,7 @@ macro_rules! license_is_active_today {
           AND start_date <= CURRENT_DATE AND end_date >= CURRENT_DATE) AS is_active_today"
     };
 }
+pub(crate) use license_is_active_today;
 
 /// A `server_license_assignments sla` row's label: not deactivated and not yet activated.
 macro_rules! assignment_is_pending_today {
@@ -3103,6 +2985,7 @@ macro_rules! assignment_is_pending_today {
         "(sla.deactivated_at IS NULL AND sla.activates_at > CURRENT_DATE) AS is_pending_today"
     };
 }
+pub(crate) use assignment_is_pending_today;
 
 async fn admin_list_server_license_assignments(
     State(state): State<Arc<AppState>>,
@@ -5010,139 +4893,6 @@ async fn get_prometheus_server_metrics(
 
 // ── TASK-029-B: Server CRUD parity ──────────────────────────────
 
-async fn update_server(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
-    Json(payload): Json<UpdateServerRequest>,
-) -> Result<Json<ServerResponse>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-
-    if let Some(ref mode) = payload.ingest_mode {
-        if !is_valid_ingest_mode(mode) {
-            return Err(ApiError::bad_request(0x00030015, "invalid ingest mode"));
-        }
-    }
-
-    // VEZHA-169: a name or alias an admin types is bounded and cleaned like the text an agent
-    // sends (control and bidi characters dropped, cut at 253 bytes on a character boundary): it
-    // is never rejected, so a client that sent a plain name sees no change.
-    let mut payload = payload;
-    payload.name = payload
-        .name
-        .map(|n| sanitize_label_text(&n, SERVER_LABEL_MAX_BYTES));
-    // Normalize empty alias (also one that is empty once cleaned) to None
-    let alias_value: Option<Option<String>> = payload.alias.take().map(|a| {
-        let clean = sanitize_label_text(&a, SERVER_LABEL_MAX_BYTES);
-        if clean.is_empty() { None } else { Some(clean) }
-    });
-
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
-
-    // Build nullable alias for SQL
-    let alias_param: Option<&str> = match &alias_value {
-        Some(Some(a)) => Some(a.as_str()),
-        Some(None) => None, // explicit null
-        None => None,       // no change
-    };
-    let set_alias_null = matches!(&alias_value, Some(None));
-
-    let sql = if set_alias_null {
-        "UPDATE servers SET \
-             name = COALESCE($2, name), \
-             ingest_mode = COALESCE($3, ingest_mode), \
-             alias = NULL \
-         WHERE id = $1 \
-         RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                   platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                   agent_version, arch, last_ip, last_seen_at, has_gui"
-    } else {
-        "UPDATE servers SET \
-             name = COALESCE($2, name), \
-             ingest_mode = COALESCE($3, ingest_mode), \
-             alias = COALESCE($4, alias) \
-         WHERE id = $1 \
-         RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                   platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                   agent_version, arch, last_ip, last_seen_at, has_gui"
-    };
-
-    // The set-null statement has three placeholders (id, name, ingest_mode): passing the
-    // alias as a fourth parameter made the driver refuse it and the call answered 500
-    // (VEZHA-169), so an empty alias never cleared.
-    let updated = if set_alias_null {
-        client
-            .query_opt(sql, &[&server_id, &payload.name, &payload.ingest_mode])
-            .await
-    } else {
-        client
-            .query_opt(
-                sql,
-                &[
-                    &server_id,
-                    &payload.name,
-                    &payload.ingest_mode,
-                    &alias_param,
-                ],
-            )
-            .await
-    }
-    .map_err(|e| db_error("failed to update server", e))?;
-    // VEZHA-33 D2 QA-fix (finding 5): a row deleted between the role check and the update is the
-    // same uniform not-found the role check gives, not a 500 ("no rows").
-    let Some(updated) = updated else {
-        return Err(ApiError::not_found(0x00FF0003, "server not found"));
-    };
-    let server = server_from_row(&updated);
-    // VEZHA-71: the answer is the one `get_server` gives (the connection goes back before the
-    // Redis read of the telemetry sample, VEZHA-33 D2 QA-fix).
-    let mut resp = server_response_db(client, &server).await;
-    drop(_pool_guard);
-    enrich_web_discovery(&mut resp, &state, server.id).await;
-    Ok(Json(resp))
-}
-
-async fn pause_server(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
-    Json(payload): Json<PauseServerRequest>,
-) -> Result<Json<ServerResponse>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
-    let row = client
-        .query_opt(
-            "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
-             RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch, last_ip, last_seen_at, has_gui",
-            &[&server_id, &payload.platform_paused],
-        )
-        .await
-        .map_err(|e| db_error("failed to pause server", e))?;
-    // VEZHA-33 D2 QA-fix (finding 5): a row deleted between the role check and the update is the
-    // same uniform not-found the role check gives, not a 500 ("no rows").
-    let Some(row) = row else {
-        return Err(ApiError::not_found(0x00FF0003, "server not found"));
-    };
-    let server = server_from_row(&row);
-    // VEZHA-71: the answer is the one `get_server` gives (the connection goes back before the
-    // Redis read of the telemetry sample, VEZHA-33 D2 QA-fix).
-    let mut resp = server_response_db(client, &server).await;
-    drop(_pool_guard);
-    enrich_web_discovery(&mut resp, &state, server.id).await;
-    Ok(Json(resp))
-}
-
 /// The one statement of `delete_server` (VEZHA-68), the dependents in the order the handler
 /// always used: the events of the server's incidents, the incidents, the server's
 /// `server_reconnect` code of the unified `otps` table (polymorphic, no foreign key can reach
@@ -5150,28 +4900,17 @@ async fn pause_server(
 /// nothing deleted. No `BEGIN`: the pool's one connection is shared by every task (the
 /// precedent is `ISSUE_LICENSE_SQL`). The rest of the server (its licence assignments, its
 /// per-table reconnect code, the incident snapshots) goes by foreign-key cascade, as before.
-const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
-       DELETE FROM incident_events \
-       WHERE incident_id IN (SELECT id FROM incidents WHERE server_id = $1) RETURNING 1 \
-     ), dead_incidents AS ( \
-       DELETE FROM incidents WHERE server_id = $1 RETURNING 1 \
-     ), dead_otps AS ( \
-       DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1 RETURNING 1 \
-     ) \
-     DELETE FROM servers WHERE id = $1";
 
 /// The first statement of the server delete's transaction (VEZHA-33 D2 QA-fix): takes the row lock
 /// that a reconnect mint's `FOR KEY SHARE` waits on (see `generate_reconnect_otp`).
-const LOCK_SERVER_ROW_SQL: &str = "SELECT 1 FROM servers WHERE id = $1 FOR UPDATE";
 
 /// Is the legacy `enrollment_otps` table there? Only a database created by the retired .NET
 /// migrations (`InitialCreate`) has it: this repository's schema script never creates it. The
 /// probe keeps the statement below from ever naming a table that is missing (VEZHA-68 TL).
-const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str = "SELECT to_regclass('enrollment_otps') IS NOT NULL";
+
 /// `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON DELETE action), so a
 /// leftover row would fail the server's delete: the row goes first, as in the handler before
 /// VEZHA-68. (`server_certificates.server_id` cascades; `enrollment_otps.cluster_id` cascades.)
-const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHERE server_id = $1";
 
 /// Best effort and OUTSIDE the one statement of `DELETE_SERVER_SQL` (a missing table cannot be
 /// part of it), but INSIDE the transaction of the server delete (VEZHA-33 D2, handoff item 8): when
@@ -5179,67 +4918,6 @@ const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHE
 /// database without the legacy table nothing runs but the probe; an error of the delete is
 /// logged and ignored (it runs in a savepoint, so it does not end the transaction), like the old
 /// handler's ignored deletes.
-async fn delete_legacy_enrollment_otps(tx: &mut pg_pool::Tx<'_>, server_id: Uuid) {
-    let present = match tx.query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[]).await {
-        Ok(row) => row.get::<_, bool>(0),
-        Err(err) => {
-            warn!(error = %err, "legacy enrollment_otps probe failed; skipping its cleanup");
-            return;
-        }
-    };
-    if !present {
-        return;
-    }
-    if let Err(err) = tx
-        .best_effort(LEGACY_ENROLLMENT_OTPS_DELETE_SQL, &[&server_id])
-        .await
-    {
-        warn!(error = %err, %server_id, "legacy enrollment_otps cleanup failed");
-    }
-}
-
-async fn delete_server(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-
-    let pool = &state.business_db;
-    let mut conn = pool.get().await?;
-    require_server_cluster_admin_db(&conn, Some(&cluster_id), server_id, &auth).await?;
-
-    let mut tx = conn
-        .begin()
-        .await
-        .map_err(|e| db_error("failed to delete server", e))?;
-    // a database built by the retired .NET migrations may still hold the legacy table that
-    // blocks the server's row (best effort, before the one statement, as it always was; inside
-    // the transaction, so a failing statement below gives the row back: VEZHA-33 D2)
-    delete_legacy_enrollment_otps(&mut tx, server_id).await;
-
-    // VEZHA-33 D2 QA-fix (finding 3): lock the server's row FIRST (the lock a reconnect mint's
-    // `FOR KEY SHARE` conflicts with). A mint that holds the row finishes before the statement
-    // below takes its snapshot, so its unified `otps` row is swept with the server; a mint that
-    // comes after finds no row and writes nothing. No lock order is reversed: the mint takes
-    // the server row, then its own `otps` row; this transaction takes the server row before any
-    // `otps` row. A missing row (a concurrent delete won) is not an error here: the statement
-    // below deletes nothing and the answer stays 204, as it always was.
-    tx.query(LOCK_SERVER_ROW_SQL, &[&server_id])
-        .await
-        .map_err(|e| db_error("failed to delete server", e))?;
-
-    // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
-    tx.execute(DELETE_SERVER_SQL, &[&server_id])
-        .await
-        .map_err(|e| db_error("failed to delete server", e))?;
-    tx.commit()
-        .await
-        .map_err(|e| db_error("failed to delete server", e))?;
-
-    Ok(StatusCode::NO_CONTENT)
-}
 
 // ── TASK-029-E: Notification channel display-name ───────────────
 
@@ -5259,68 +4937,6 @@ async fn delete_server(
 
 // ── TASK-029-D: Process favorites CRUD ──────────────────────────
 
-async fn list_process_favorites(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(cluster_id): AxumPath<String>,
-) -> Result<Json<Vec<ProcessFavoriteResponse>>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let cluster_id = parse_uuid(&cluster_id)?;
-
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load cluster", e))?;
-    let owner_id = cluster_row
-        .map(|r| r.get::<_, Uuid>("owner_id"))
-        .ok_or_else(|| ApiError::not_found(0x000F0001, "cluster not found"))?;
-    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
-    if !has_access {
-        return Err(ApiError::forbidden(0x000F0002, "cluster access denied"));
-    }
-
-    // VEZHA-215: a favourite stored before the fix may hold a FULL command line (the page used
-    // to save `cmdline || exe || name`), and the list is read by every member. Below
-    // `FULL_COMMAND_LINE_MIN_ROLE` such a pattern is shown as its executable only.
-    let full_command_lines = get_caller_cluster_role_db(client, cluster_id, &auth)
-        .await?
-        .is_some_and(|rank| rank <= cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE));
-
-    let rows = client
-        .query(
-            "SELECT id, user_id, cluster_id, cmdline_pattern, display_name, \
-                    created_at \
-             FROM process_favorites WHERE cluster_id = $1 \
-             ORDER BY created_at ASC",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to list favorites", e))?;
-
-    let favorites = rows
-        .iter()
-        .map(|row| ProcessFavoriteResponse {
-            id: row.get::<_, Uuid>("id").to_string(),
-            user_id: row.get::<_, Uuid>("user_id").to_string(),
-            cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
-            cmdline_pattern: favorite_pattern_for_reader(
-                row.get::<_, String>("cmdline_pattern"),
-                full_command_lines,
-            ),
-            display_name: row.get("display_name"),
-            created_at: to_rfc3339(row.get("created_at")),
-        })
-        .collect();
-    Ok(Json(favorites))
-}
-
 /// Whether a stored favourite pattern looks like a command line WITH arguments (VEZHA-215)
 /// rather than a name or an executable: an absolute path followed by anything, or a later word
 /// that is an option (`-x`, `--password=...`), an assignment (`KEY=value`), an address
@@ -5328,435 +4944,15 @@ async fn list_process_favorites(
 /// a bare positional argument is not recognised (the reviewed cleanup of TESTING.md is for
 /// those). Titles such as `nginx: master` carry no argument and are left alone: alert rules
 /// are keyed by the pattern.
-fn favorite_pattern_carries_arguments(pattern: &str) -> bool {
-    let mut words = pattern.split_whitespace();
-    let Some(first) = words.next() else {
-        return false;
-    };
-    let rest: Vec<&str> = words.collect();
-    if rest.is_empty() {
-        return false;
-    }
-    first.starts_with('/')
-        || rest.iter().any(|word| {
-            word.starts_with('-')
-                || word.contains('=')
-                || word.contains('@')
-                || word.contains("://")
-        })
-}
 
 /// The pattern of a favourite as the reader of the list may see it (VEZHA-215): as stored for
 /// Owner, Admin and platform admin (`full`), and for everyone below only its first word (the
 /// executable) when it looks like a command line with arguments. Its id, name, owner and
 /// date stay, so the entry can still be listed and deleted.
-fn favorite_pattern_for_reader(pattern: String, full: bool) -> String {
-    if full || !favorite_pattern_carries_arguments(&pattern) {
-        return pattern;
-    }
-    pattern
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_string()
-}
-
-async fn create_process_favorite(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(cluster_id): AxumPath<String>,
-    Json(payload): Json<CreateProcessFavoriteRequest>,
-) -> Result<(StatusCode, Json<ProcessFavoriteResponse>), ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let cluster_id = parse_uuid(&cluster_id)?;
-
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load cluster", e))?;
-    if owner_row.is_none() {
-        return Err(ApiError::not_found(0x000F0004, "cluster not found"));
-    }
-    // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
-    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth).await?;
-    if !caller_may_create_cluster_objects(caller_rank) {
-        return Err(refuse_role(
-            &auth,
-            GateResource::Cluster(cluster_id),
-            CLUSTER_OBJECT_CREATE_MIN_ROLE,
-            role_label(caller_rank),
-            0x000F0005,
-            "cluster access denied",
-        ));
-    }
-
-    let existing = client
-        .query_opt(
-            "SELECT id FROM process_favorites \
-             WHERE cluster_id = $1 AND cmdline_pattern = $2 LIMIT 1",
-            &[&cluster_id, &payload.cmdline_pattern],
-        )
-        .await
-        .map_err(|e| db_error("failed to check duplicate", e))?;
-    if existing.is_some() {
-        return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
-    }
-
-    // VEZHA-135: the SELECT above answers the sequential duplicate (and the one a database
-    // without the unique index still gets, LIMIT 1 because such a database may hold the pair
-    // several times and `query_opt` fails on a second row); the insert is the check for the
-    // concurrent one: a request that lost the race inserts nothing (no conflict target: it
-    // works with or without the index) and is refused with the same answer.
-    let id = Uuid::new_v4();
-    // VEZHA-106: the insert and its audit row are one statement; `written` is 1 only when the
-    // row was inserted (a duplicate inserts nothing and writes no audit row).
-    let inserted: i64 = client
-        .query_one(
-            CREATE_PROCESS_FAVORITE_SQL,
-            &[
-                &id,
-                &auth.user_id,
-                &cluster_id,
-                &payload.cmdline_pattern,
-                &payload.display_name,
-                &extract_client_ip(&headers),
-            ],
-        )
-        .await
-        .map_err(|e| db_error("failed to create favorite", e))?
-        .get("written");
-    if inserted == 0 {
-        return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
-    }
-
-    let row = client
-        .query_one(
-            "SELECT id, user_id, cluster_id, cmdline_pattern, display_name, \
-                    created_at \
-             FROM process_favorites WHERE id = $1",
-            &[&id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load favorite", e))?;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(ProcessFavoriteResponse {
-            id: row.get::<_, Uuid>("id").to_string(),
-            user_id: row.get::<_, Uuid>("user_id").to_string(),
-            cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
-            cmdline_pattern: row.get("cmdline_pattern"),
-            display_name: row.get("display_name"),
-            created_at: to_rfc3339(row.get("created_at")),
-        }),
-    ))
-}
-
-async fn delete_process_favorite(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((path_cluster, favorite_id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let favorite_id = parse_uuid(&favorite_id)?;
-
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let meta = client
-        .query_opt(
-            "SELECT pf.user_id, pf.cluster_id \
-             FROM process_favorites pf \
-             WHERE pf.id = $1",
-            &[&favorite_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load favorite", e))?
-        .ok_or_else(|| ApiError::not_found(0x000F0008, "favorite not found"))?;
-
-    let fav_user_id: Uuid = meta.get("user_id");
-    let fav_cluster: Uuid = meta.get("cluster_id");
-    // VEZHA-121: a favourite of another cluster is an unknown id of this one
-    require_object_in_path_cluster(&path_cluster, fav_cluster, || {
-        ApiError::not_found(0x000F0008, "favorite not found")
-    })?;
-    // VEZHA-125: the one ownership rule of rules, groups and favorites
-    require_may_modify_cluster_object_db(client, fav_cluster, fav_user_id, &auth, || {
-        ApiError::forbidden(codes::ERR_FAVORITE_DELETE_DENIED, "favorite delete denied")
-    })
-    .await?;
-
-    // VEZHA-106: the delete and its audit row are one statement
-    client
-        .execute(
-            DELETE_PROCESS_FAVORITE_SQL,
-            &[&favorite_id, &auth.user_id, &extract_client_ip(&headers)],
-        )
-        .await
-        .map_err(|e| db_error("failed to delete favorite", e))?;
-    Ok(StatusCode::NO_CONTENT)
-}
 
 // ── TASK-029-F: Platform admin license lifecycle ────────────────
 
 /// The 400 of a refused licence duration: a fixed text per cause, never the value (VEZHA-130).
-fn license_duration_error(refusal: license_duration::DurationRefusal) -> ApiError {
-    match refusal {
-        license_duration::DurationRefusal::MonthsOutOfRange => ApiError::bad_request(
-            0x0008003A,
-            format!(
-                "durationMonths must be between {} and {}",
-                license_duration::MIN_DURATION_MONTHS,
-                license_duration::MAX_DURATION_MONTHS
-            ),
-        ),
-        license_duration::DurationRefusal::EndDateOutOfRange => {
-            ApiError::bad_request(0x0008003B, "license end date is out of range")
-        }
-    }
-}
-
-async fn create_license(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<CreateLicenseRequest>,
-) -> Result<(StatusCode, Json<LicenseResponse>), ApiError> {
-    let auth = require_admin(&headers, &state).await?;
-    let customer_id = parse_uuid(&payload.customer_id)?;
-
-    if !is_valid_license_level(&payload.level) {
-        return Err(ApiError::bad_request(0x0008002A, "invalid license level"));
-    }
-    // a client-controlled count: checked before anything else is touched (VEZHA-130)
-    license_duration::months(payload.duration_months).map_err(license_duration_error)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let start_date = if let Some(ref sd) = payload.start_date {
-        datetime::parse_day(sd)
-            .ok_or_else(|| ApiError::bad_request(0x0008002C, "invalid start_date"))?
-    } else {
-        // the day after the DATABASE's today, the date every licence check uses (VEZHA-180)
-        client
-            .query_one("SELECT CURRENT_DATE + 1", &[])
-            .await
-            .map_err(|e| db_error("failed to read the database date", e))?
-            .get::<_, Day>(0)
-    };
-    // a start date near the last supported date can still push the end date out of range
-    let end_date = license_duration::end_date(start_date, payload.duration_months)
-        .map_err(license_duration_error)?;
-
-    let id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO licenses \
-             (id, customer_id, level, start_date, duration_months, end_date, \
-              created_by_user_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            &[
-                &id,
-                &customer_id,
-                &payload.level,
-                &start_date,
-                &payload.duration_months,
-                &end_date,
-                &auth.user_id,
-            ],
-        )
-        .await
-        .map_err(license_insert_error)?;
-
-    let row = client
-        .query_one(
-            concat!(
-                "SELECT id, customer_id, level, start_date, duration_months, \
-                        end_date, paused_at, pause_reason, created_by_user_id, \
-                        created_at, is_active, cancelled_at, cancel_reason, \
-                        cancel_comment, deleted_at, ",
-                license_is_active_today!(),
-                " FROM licenses WHERE id = $1"
-            ),
-            &[&id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load license", e))?;
-
-    Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
-}
-
-async fn pause_license(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(license_id): AxumPath<String>,
-    Json(payload): Json<PauseLicenseRequest>,
-) -> Result<Json<LicenseResponse>, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
-    let license_id = parse_uuid(&license_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    // the licence's advisory lock first (D3, `lock_license`): the pause does not overtake an
-    // attach or a cancel of the same licence that is running
-    let tx = _pool_guard
-        .begin()
-        .await
-        .map_err(|e| db_error("failed to begin the license pause", e))?;
-    lock_license(&tx, license_id)
-        .await
-        .map_err(|e| db_error("failed to lock the license for the pause", e))?;
-    let row = tx
-        .query_opt(
-            concat!(
-                "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
-                 WHERE id = $1 AND paused_at IS NULL AND deleted_at IS NULL \
-                   AND cancelled_at IS NULL \
-                 RETURNING id, customer_id, level, start_date, duration_months, \
-                           end_date, paused_at, pause_reason, created_by_user_id, \
-                           created_at, is_active, cancelled_at, cancel_reason, \
-                           cancel_comment, deleted_at, ",
-                license_is_active_today!()
-            ),
-            &[&license_id, &payload.reason],
-        )
-        .await
-        .map_err(|e| db_error("failed to pause license", e))?;
-
-    let Some(row) = row else {
-        // Nothing was written (the guard `cancelled_at IS NULL` is part of the UPDATE, VEZHA-86).
-        // A licence that is cancelled and not deleted is a conflict; an unknown or deleted one,
-        // and one that is already paused, keep the 404 they always had (cancel answers a deleted
-        // licence 404 as well).
-        let cancelled = tx
-            .query_opt(
-                "SELECT 1 FROM licenses \
-                 WHERE id = $1 AND deleted_at IS NULL AND cancelled_at IS NOT NULL",
-                &[&license_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to look up license", e))?;
-        tx.rollback()
-            .await
-            .map_err(|e| db_error("failed to end the license pause", e))?;
-        if cancelled.is_some() {
-            return Err(ApiError::conflict(
-                0x00080095,
-                "license is cancelled and cannot be paused",
-            ));
-        }
-        return Err(ApiError::not_found(
-            0x0008002E,
-            "license not found or already paused",
-        ));
-    };
-    tx.commit()
-        .await
-        .map_err(|e| db_error("failed to commit the license pause", e))?;
-
-    Ok(Json(license_response_from_row(&row)))
-}
-
-async fn unpause_license(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(license_id): AxumPath<String>,
-) -> Result<Json<LicenseResponse>, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
-    let license_id = parse_uuid(&license_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    // under the licence's advisory lock, as the pause (D3, `lock_license`)
-    let tx = _pool_guard
-        .begin()
-        .await
-        .map_err(|e| db_error("failed to begin the license unpause", e))?;
-    lock_license(&tx, license_id)
-        .await
-        .map_err(|e| db_error("failed to lock the license for the unpause", e))?;
-    let row = tx
-        .query_opt(
-            concat!(
-                "UPDATE licenses SET paused_at = NULL, pause_reason = NULL \
-                 WHERE id = $1 AND paused_at IS NOT NULL AND deleted_at IS NULL \
-                 RETURNING id, customer_id, level, start_date, duration_months, \
-                           end_date, paused_at, pause_reason, created_by_user_id, \
-                           created_at, is_active, cancelled_at, cancel_reason, \
-                           cancel_comment, deleted_at, ",
-                license_is_active_today!()
-            ),
-            &[&license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to unpause license", e))?;
-    let Some(row) = row else {
-        tx.rollback()
-            .await
-            .map_err(|e| db_error("failed to end the license unpause", e))?;
-        return Err(ApiError::not_found(
-            0x00080030,
-            "license not found or not paused",
-        ));
-    };
-    tx.commit()
-        .await
-        .map_err(|e| db_error("failed to commit the license unpause", e))?;
-
-    Ok(Json(license_response_from_row(&row)))
-}
-
-async fn delete_license(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(license_id): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
-    let license_id = parse_uuid(&license_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    // The licence's advisory lock first (D3, `lock_license`): the statement takes its snapshot
-    // when it starts and only then waits for the rows, so an attach that is running (it holds the
-    // lock) would otherwise leave its new assignment active under a deleted licence.
-    let tx = _pool_guard
-        .begin()
-        .await
-        .map_err(|e| db_error("failed to begin the license delete", e))?;
-    lock_license(&tx, license_id)
-        .await
-        .map_err(|e| db_error("failed to lock the license for the delete", e))?;
-    let deleted = tx
-        .query_opt(DELETE_LICENSE_SQL, &[&license_id])
-        .await
-        .map_err(|e| db_error("failed to delete license", e))?;
-    if deleted.is_none() {
-        tx.rollback()
-            .await
-            .map_err(|e| db_error("failed to end the license delete", e))?;
-        return Err(ApiError::not_found(0x00080032, "license not found"));
-    }
-    tx.commit()
-        .await
-        .map_err(|e| db_error("failed to commit the license delete", e))?;
-    Ok(StatusCode::NO_CONTENT)
-}
 
 /// The one statement of `delete_license` (VEZHA-86). Deleting a licence deactivates its server
 /// assignments exactly as `cancel_license` does (`deactivated_at = CURRENT_DATE` on the ones not
@@ -5767,14 +4963,6 @@ async fn delete_license(
 /// licence was deleted now (an unknown or an already deleted one returns nothing and writes
 /// nothing). The licence's `is_active` is left alone, as before; the server's effective level
 /// does not change (the resolver already ignores a deleted licence).
-const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
-       UPDATE licenses SET deleted_at = NOW() \
-       WHERE id = $1 AND deleted_at IS NULL RETURNING id \
-     ), released AS ( \
-       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
-       WHERE license_id IN (SELECT id FROM deleted) AND deactivated_at IS NULL RETURNING id \
-     ) \
-     SELECT id FROM deleted";
 
 /// The statement of `issue_license_to_server`. Parameters: `$1` server, `$2` licence id, `$3`
 /// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
@@ -5809,49 +4997,12 @@ const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
 /// The one row returned is the licence as the response shows it (its columns and
 /// `is_active_today`, judged on the database's date); it exists if and only if the assignment
 /// was inserted.
-const ISSUE_LICENSE_SQL: &str = concat!(
-    "WITH locked AS ( \
-       UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id, cluster_id \
-     ), released AS ( \
-       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
-       WHERE server_id = (SELECT id FROM locked) AND deactivated_at IS NULL \
-       RETURNING id \
-     ), new_license AS ( \
-       INSERT INTO licenses \
-         (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
-       SELECT $2::uuid, $3::uuid, $4::text, $5::date, $6::int4, $7::date, $8::uuid \
-       FROM locked \
-       RETURNING * \
-     ), new_assignment AS ( \
-       INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
-       SELECT $9::uuid, locked.id, new_license.id, $5::date FROM locked, new_license \
-       RETURNING id \
-     ), audit AS ( \
-       INSERT INTO audit_log \
-         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
-       SELECT gen_random_uuid(), locked.cluster_id, $8::uuid, 'LicenseIssue', 'Server', locked.id, \
-              jsonb_build_object('license_id', new_license.id, 'level', new_license.level, \
-                                 'assignment_id', new_assignment.id), \
-              $10::text \
-       FROM locked, new_license, new_assignment \
-       RETURNING id \
-     ) \
-     SELECT id, customer_id, level, start_date, duration_months, end_date, paused_at, \
-            pause_reason, created_by_user_id, created_at, is_active, cancelled_at, \
-            cancel_reason, cancel_comment, deleted_at, ",
-    license_is_active_today!(),
-    " FROM new_license WHERE EXISTS (SELECT 1 FROM new_assignment)"
-);
 
 /// The advisory lock keys of the licence writes (VEZHA-33 S1, D3): the name of the lock, hashed by
 /// the database to the 64-bit key (`hashtextextended`, the way `alert_eval::lock_cooldown` names its
 /// keys; the prefixes keep the families of keys apart). Transaction-scoped
 /// (`pg_advisory_xact_lock`): released by the commit or the rollback, never by a connection that
 /// goes back to the pool.
-const LICENSE_SERVER_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
-     hashtextextended('vezha:license-server:' || $1::uuid::text, 0))";
-const LICENSE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
-     hashtextextended('vezha:license:' || $1::uuid::text, 0))";
 
 /// Serialises the licence writes of one server: the issue (`ISSUE_LICENSE_SQL`) and the attach
 /// (`ASSIGN_LICENSE_SQL`) are each one statement, but a statement takes its snapshot when it starts
@@ -5860,17 +5011,6 @@ const LICENSE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
 /// writer waits here and its statement starts after the first one committed. The licence's lock
 /// (the attach only; always taken after the server's, so there is no cycle) serialises two attaches
 /// of one licence to two servers (the trial rule reads the assignments held elsewhere).
-async fn lock_server_licenses(
-    tx: &pg_pool::Tx<'_>,
-    server_id: Uuid,
-    license_id: Option<Uuid>,
-) -> Result<(), tokio_postgres::Error> {
-    tx.execute(LICENSE_SERVER_LOCK_SQL, &[&server_id]).await?;
-    if let Some(license_id) = license_id {
-        tx.execute(LICENSE_LOCK_SQL, &[&license_id]).await?;
-    }
-    Ok(())
-}
 
 /// The licence's advisory lock alone (VEZHA-33 D3): what the writers of ONE licence's own rows take
 /// (cancel, delete, pause, unpause) so that they serialise with the attach of that licence
@@ -5878,136 +5018,8 @@ async fn lock_server_licenses(
 /// transaction and BEFORE its first statement. LOCK ORDER: these writers take no server lock, so
 /// the order "the server's lock, then the licence's" of the issue and the attach is the only order
 /// there is and no cycle among the advisory locks can form.
-async fn lock_license(tx: &pg_pool::Tx<'_>, license_id: Uuid) -> Result<(), tokio_postgres::Error> {
-    tx.execute(LICENSE_LOCK_SQL, &[&license_id]).await?;
-    Ok(())
-}
-
-async fn issue_license_to_server(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
-    Json(payload): Json<IssueLicenseToServerRequest>,
-) -> Result<(StatusCode, Json<LicenseResponse>), ApiError> {
-    let auth = require_admin(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let server_meta = client
-        .query_opt(
-            "SELECT s.cluster_id, c.owner_id FROM servers s \
-             JOIN clusters c ON c.id = s.cluster_id WHERE s.id = $1",
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load server", e))?
-        .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
-    let customer_id: Uuid = server_meta.get("owner_id");
-
-    // every refusal comes before the first write (VEZHA-85); the level is one of the set the
-    // create route accepts
-    if !is_valid_license_level(&payload.level) {
-        return Err(ApiError::bad_request(0x00080040, "invalid license level"));
-    }
-    let start_date = datetime::parse_day(&payload.start_date)
-        .ok_or_else(|| ApiError::bad_request(0x00080035, "invalid start_date"))?;
-    let end_date = datetime::parse_day(&payload.end_date)
-        .ok_or_else(|| ApiError::bad_request(0x00080036, "invalid end_date"))?;
-    // the same day is a licence of 0 months, as the create route's 0 months is; only an end
-    // BEFORE the start is refused
-    if end_date < start_date {
-        return Err(ApiError::bad_request(
-            0x00080041,
-            "end_date must not be before start_date",
-        ));
-    }
-    let (end_year, end_month) = datetime::year_month(end_date);
-    let (start_year, start_month) = datetime::year_month(start_date);
-    let duration_months = (end_year - start_year) * 12 + (end_month as i32 - start_month as i32);
-
-    let license_id = Uuid::new_v4();
-    let assignment_id = Uuid::new_v4();
-    // VEZHA-33 S1 (D3, the owner-delegated decision): the statement runs in a transaction that
-    // first takes the server's advisory lock, so two issues for one server on two pooled
-    // connections serialise and the second one's statement (whose snapshot is taken AFTER the lock)
-    // sees and deactivates the first one's assignment
-    let tx = _pool_guard
-        .begin()
-        .await
-        .map_err(|e| db_error("failed to begin the license issue", e))?;
-    lock_server_licenses(&tx, server_id, None)
-        .await
-        .map_err(|e| db_error("failed to lock the server for the license issue", e))?;
-    let ip = extract_client_ip(&headers);
-    let row = tx
-        .query_opt(
-            ISSUE_LICENSE_SQL,
-            &[
-                &server_id,
-                &license_id,
-                &customer_id,
-                &payload.level,
-                &start_date,
-                &duration_months,
-                &end_date,
-                &auth.user_id,
-                &assignment_id,
-                &ip,
-            ],
-        )
-        .await
-        .map_err(issue_license_error)?;
-    tx.commit()
-        .await
-        .map_err(|e| db_error("failed to commit the license issue", e))?;
-    // the server was deleted between the lookup and the statement: nothing was written
-    let row = row.ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
-
-    Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
-}
 
 // ── TASK-029-C: Server license assignments + log ────────────────
-
-async fn list_server_license_assignments(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
-) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
-
-    let rows = client
-        .query(
-            concat!(
-                "SELECT sla.id, sla.server_id, sla.license_id, \
-                        sla.activates_at, sla.deactivated_at, ",
-                assignment_is_pending_today!(),
-                ", l.level, l.duration_months, l.end_date \
-                 FROM server_license_assignments sla \
-                 JOIN licenses l ON l.id = sla.license_id \
-                 WHERE sla.server_id = $1 \
-                 ORDER BY sla.activates_at DESC"
-            ),
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to list license assignments", e))?;
-
-    Ok(Json(
-        rows.iter().map(assignment_response_from_row).collect(),
-    ))
-}
 
 /// The statement of `assign_license_to_server` (VEZHA-67). Parameters: `$1` server, `$2` licence
 /// id, `$3` the new assignment's id, `$4` the CALLER who attaches (an owner, an Admin of the
@@ -6051,199 +5063,6 @@ async fn list_server_license_assignments(
 /// that another server holds right now: a trial is bound to ONE server, so the attach is refused
 /// the way an unknown licence is (nothing was changed). A trial nobody holds (its server was
 /// deleted) can still be attached, to one server at a time.
-const ASSIGN_LICENSE_SQL: &str = concat!(
-    "WITH new_assignment AS ( \
-       INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
-       SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE FROM licenses l WHERE l.id = $2::uuid \
-         AND (NOT l.is_trial OR NOT EXISTS ( \
-               SELECT 1 FROM server_license_assignments held \
-               WHERE held.license_id = l.id AND held.deactivated_at IS NULL \
-                 AND held.server_id <> $1::uuid)) \
-       RETURNING id, server_id, license_id, activates_at, deactivated_at \
-     ), released AS ( \
-       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
-       WHERE server_id = $1::uuid AND deactivated_at IS NULL \
-         AND EXISTS (SELECT 1 FROM new_assignment) \
-         AND EXISTS (SELECT 1 FROM licenses nl WHERE nl.id = $2::uuid AND ",
-    licence_in_force_today!("nl"),
-    ") \
-       RETURNING id \
-     ), audit AS ( \
-       INSERT INTO audit_log \
-         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
-       SELECT gen_random_uuid(), s.cluster_id, $4::uuid, 'LicenseAssign', 'Server', s.id, \
-              jsonb_build_object('license_id', new_assignment.license_id, \
-                                 'assignment_id', new_assignment.id), \
-              $5::text \
-       FROM new_assignment JOIN servers s ON s.id = new_assignment.server_id \
-       RETURNING id \
-     ) \
-     SELECT sla.id, sla.server_id, sla.license_id, sla.activates_at, sla.deactivated_at, ",
-    assignment_is_pending_today!(),
-    ", l.level, l.duration_months, l.end_date \
-     FROM new_assignment sla JOIN licenses l ON l.id = sla.license_id"
-);
-
-async fn assign_license_to_server(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
-    Json(payload): Json<AssignLicenseRequest>,
-) -> Result<(StatusCode, Json<ServerLicenseAssignmentResponse>), ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-    let license_id = parse_uuid(&payload.license_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 400 "license
-    // assignments require database")
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
-    // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
-    require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
-
-    // ONE statement (VEZHA-67): the licence's existence, the new assignment and the closing of
-    // the current ones stand or fall together. No row at all means the licence does not exist
-    // and nothing was written (the answer owners and Admins already get from the check above).
-    let assignment_id = Uuid::new_v4();
-    // VEZHA-194: every successful attach leaves one audit row, the caller (owner, cluster Admin
-    // or platform admin) as the actor.
-    let ip = extract_client_ip(&headers);
-    // VEZHA-33 S1 (D3): the same transaction and advisory locks as the issue (the server's, then
-    // the licence's: a trial is bound to one server, and two attaches of it to two servers must
-    // not both pass its "held elsewhere" check), then the one statement
-    let tx = _pool_guard
-        .begin()
-        .await
-        .map_err(|e| db_error("failed to begin the license assignment", e))?;
-    lock_server_licenses(&tx, server_id, Some(license_id))
-        .await
-        .map_err(|e| db_error("failed to lock the server for the license assignment", e))?;
-    // the server's row FOR KEY SHARE BEFORE the statement (D3 TL review F1): the attach then takes
-    // its locks in the order of `delete_server` (the server's row first, the assignments after), and
-    // a server that is being deleted is the not-found, not a deadlock between the two
-    let present = tx
-        .query_opt(
-            "SELECT 1 FROM servers WHERE id = $1 FOR KEY SHARE",
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| {
-            db_error(
-                "failed to lock the server's row for the license assignment",
-                e,
-            )
-        })?;
-    if present.is_none() {
-        tx.rollback()
-            .await
-            .map_err(|e| db_error("failed to end the license assignment", e))?;
-        return Err(ApiError::not_found(0x00FF0003, "server not found"));
-    }
-    let row = tx
-        .query_opt(
-            ASSIGN_LICENSE_SQL,
-            &[&server_id, &license_id, &assignment_id, &auth.user_id, &ip],
-        )
-        .await
-        .map_err(|e| db_error("failed to create license assignment", e))?;
-    tx.commit()
-        .await
-        .map_err(|e| db_error("failed to commit the license assignment", e))?;
-    let row = row.ok_or_else(|| ApiError::not_found(0x00080039, "license not found"))?;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(assignment_response_from_row(&row)),
-    ))
-}
-
-async fn get_server_license_log(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<Vec<DailyLicenseLogResponse>>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
-    let server_id = parse_uuid(&server_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
-
-    // Check if daily_license_logs table exists
-    if !table_exists(client, "daily_license_logs").await? {
-        return Ok(Json(vec![]));
-    }
-
-    let from_date = params.get("from").and_then(|s| datetime::parse_day(s));
-    let to_date = params.get("to").and_then(|s| datetime::parse_day(s));
-
-    let rows = match (from_date, to_date) {
-        (Some(f), Some(t)) => {
-            client
-                .query(
-                    "SELECT dll.id, dll.server_id, s.name AS server_name, \
-                            dll.license_id, dll.date, dll.level \
-                     FROM daily_license_logs dll \
-                     JOIN servers s ON s.id = dll.server_id \
-                     WHERE dll.server_id = $1 \
-                       AND dll.date >= $2 AND dll.date <= $3 \
-                     ORDER BY dll.date DESC",
-                    &[&server_id, &f, &t],
-                )
-                .await
-        }
-        (Some(f), None) => {
-            client
-                .query(
-                    "SELECT dll.id, dll.server_id, s.name AS server_name, \
-                            dll.license_id, dll.date, dll.level \
-                     FROM daily_license_logs dll \
-                     JOIN servers s ON s.id = dll.server_id \
-                     WHERE dll.server_id = $1 AND dll.date >= $2 \
-                     ORDER BY dll.date DESC",
-                    &[&server_id, &f],
-                )
-                .await
-        }
-        _ => {
-            client
-                .query(
-                    "SELECT dll.id, dll.server_id, s.name AS server_name, \
-                            dll.license_id, dll.date, dll.level \
-                     FROM daily_license_logs dll \
-                     JOIN servers s ON s.id = dll.server_id \
-                     WHERE dll.server_id = $1 \
-                     ORDER BY dll.date DESC \
-                     LIMIT 90",
-                    &[&server_id],
-                )
-                .await
-        }
-    }
-    .map_err(|e| db_error("failed to load license log", e))?;
-
-    let results = rows
-        .iter()
-        .map(|row| DailyLicenseLogResponse {
-            id: row.get::<_, Uuid>("id").to_string(),
-            server_id: row.get::<_, Uuid>("server_id").to_string(),
-            server_name: row.get("server_name"),
-            license_id: row
-                .get::<_, Option<Uuid>>("license_id")
-                .map(|u| u.to_string()),
-            date: datetime::day_to_string(row.get::<_, Day>("date")),
-            level: row.get("level"),
-        })
-        .collect();
-    Ok(Json(results))
-}
 
 // ── TASK-036: Metrics date range ────────────────────────────────
 

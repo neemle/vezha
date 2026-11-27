@@ -76,3 +76,12 @@ pub(crate) use crate::http::notifications::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::audit::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::servers::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::favorites::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::licences::*;
