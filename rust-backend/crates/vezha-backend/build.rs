@@ -40,7 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// moves that code into `app_state.rs`, `bootstrap/`, `http/`, `integration/` and `mcp/`. The corpus is the
 /// concatenation of those files in a fixed order with `main.rs` LAST (the tests that cut the text at the inline test
 /// module of main.rs keep every other file), so a file that a slice adds is picked up without a list to maintain.
-/// The file is only rewritten when its content changes.
+/// The file is only rewritten when its content changes. The `pub(crate)` the mover adds is left out of the text (see
+/// below).
 fn source_corpus(manifest_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let src = manifest_dir.join("src");
     println!("cargo:rerun-if-changed={}", src.display());
@@ -57,9 +58,24 @@ fn source_corpus(manifest_dir: &Path) -> Result<(), Box<dyn std::error::Error>> 
     }
     files.push(src.join("main.rs"));
 
+    let main_rs = src.join("main.rs");
     let mut corpus = String::new();
     for file in &files {
-        corpus.push_str(&std::fs::read_to_string(file)?);
+        let text = std::fs::read_to_string(file)?;
+        if *file == main_rs {
+            corpus.push_str(&text);
+        } else {
+            // The mover adds `pub(crate)` to the items, fields and methods it moves (siblings and tests are no
+            // longer descendants of the module that defined them). The scans were written against the text main.rs
+            // had (they find `\nasync fn name(` at the start of a line), so the corpus shows the moved code
+            // without that visibility.
+            for line in text.split_inclusive('\n') {
+                let body = line.trim_start_matches(' ');
+                let indent = &line[..line.len() - body.len()];
+                corpus.push_str(indent);
+                corpus.push_str(body.strip_prefix("pub(crate) ").unwrap_or(body));
+            }
+        }
         if !corpus.ends_with('\n') {
             corpus.push('\n');
         }
