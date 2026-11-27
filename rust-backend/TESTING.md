@@ -28003,3 +28003,116 @@ CI (`.github/workflows/ci.yml`, job `export-standalone`, between `test-agent` an
 ### Hygiene
 
 Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path; no `.claude/`, no `rust-backend/` code, no `stack/`, `frontend/`, `proto/`. Containers `r8m59a-*` stopped and removed by name; `cargo clean` of the `r8m59a*` target subdirectories; the throwaway export directory and the scratchpad files `r8m59a-*` removed by explicit name.
+
+## VEZHA-59 M0-M3 QA
+
+Independent QA of `run8-m59a` (tip `3565f9ef`, 6 commits on `f2b8813c`), branch `run8-m59a-qa`. Nothing pushed or published, no ticket created. Everything below was run on Linux in the image `vezha165-live:1` (Debian 13, rustc 1.100.0), with the tree copied in through `git archive | tar` (no bind mounts). The new suite is `scripts/ci/test-export-standalone-qa.sh` (79 cases: 52 red as planted, 18 known gaps, 0 unexpected, about 5 minutes on the loaded host). The mutation rounds that fed it are in the tables below.
+
+**Verdict: PASS WITH NOTES.** M0 to M3 do what the developer reports, the export has no secret and no private path in it, and every planted leak that the gate has a rule for was caught by the right layer. One MEDIUM finding (a stale-artefact false green of the cargo step) and a list of LOW gaps; no FAIL-class finding.
+
+### Findings, severity ranked
+
+| # | Sev | Finding | Repro / fix idea |
+|---|-----|---------|-------|
+| Q1 | MEDIUM | The cargo step of `export-standalone.sh` can be GREEN on a stale artefact (and the other way round falsely RED). The export is made with `git archive`, so every exported file carries the COMMIT time as mtime; the script builds into one `CARGO_TARGET_DIR` that outlives the run (default `agent/target`, the directory the CI job caches). Cargo's freshness check compares file mtimes with the previous build, and the hash of its build script does not contain the (random) export path, so a second export whose files are not newer than the first run's artefacts reuses the first run's compiled build script and crate. Measured: (a) baseline export green into a fresh target dir; then the old `agent/build.rs` (needs a system protoc, the shim must turn it red) committed with a committer date 3 hours in the past and exported into the SAME target dir: `export-standalone: OK: 171 files; built and tested standalone.` (false green); the same tree with a fresh target dir: `FAIL: cargo build --locked failed in the export` (`a system protoc was used`). (b) the opposite, in the developer's own order of work: B5 (old build.rs, red), then B1 (a harmless change, correct build.rs): B1 failed with B5's build-script error until a fresh target dir was used. | Fix (production script, not done): build into a per-run target directory, or run `cargo clean -p vezha-agent` before step 4, or touch every exported file. In CI the exposure is limited by `Swatinem/rust-cache`, which drops the workspace crate's own artefacts before it saves (not verified against the real action) and by a `pull_request` checkout being a fresh merge commit (new mtimes); a `push` of an old commit gets neither protection. |
+| Q2 | LOW | No shape check of the export: an allow-list that adds a private build file nothing has a rule for goes green. Caught: `rust-backend/**`, `stack/**`, `frontend/*`, `CLAUDE.md`, `task.md`, `docker-compose.yml`, `Dockerfile.production` (scan rules N05, N06, N07, I04). NOT caught: `tools/arch-check/Cargo.toml`, `scripts/ci/arch-gate.sh`, `ci/arch/architecture.toml` (the architect's "private, never exported" list in `f199f53e` has no counterpart in the script). Only the review of the allow-list stops these. | cases `X:` of the new suite. Fix idea: a prefix deny-list (the architect's list) or a golden file list in step 2 of `export-standalone.sh`. |
+| Q3 | LOW | The developer's self-test (`test-export-standalone.sh`) covers steps 1 and 2 only; steps 3 and 4 (the cargo steps) of `export-standalone.sh` itself are guarded by nothing: removing `--locked`, `unset PROTOC`, or ignoring a build failure (`|| true`) leaves `check-ci-guards.sh` GREEN (it binds the workflow call, not the script). | Now covered: part D of the new suite runs the whole script against fake `cargo`/`rustc` programs and asserts `--locked` on build and test, cwd inside the export, a caller-set `PROTOC` dropped, a failing `protoc` first on `PATH`, `CARGO_TARGET_DIR` honoured, red on a failed build, a failed test run and 545 < 546. |
+| Q4 | LOW | Exported files that neither the build nor the tests read can disappear unseen: `agent/clippy.toml`, `agent/.cargo/config.toml`, `ci/public-export/deny.toml`, `ci/baselines/audit-agent.txt`, `scripts/ci/clippy-gate.sh`, `docker/Dockerfile.agent-linux`, `.gitattributes`, `proto/vezha/v1/live_view.proto` (not named by `build.rs`: dropping it builds and tests green on a fresh target dir). The exported `clippy-gate`, `fmt-gate`, `audit-gate` and `cargo deny` are not run in the export. | cases `X:`. Fix idea: run `fmt-gate.sh agent` (no network) in step 3. |
+| Q5 | LOW | `check-ci-guards.sh` binds the job's call, env, step list and `setup-rust.sh` but not `runs-on` (`self-hosted` and `macos-latest` stay green) nor job-level `permissions: write-all`; same freedom as `arch-gate`. The job is not part of an aggregate job in the workflow (making it a required check is a repository setting). Job timeouts are not bound (a timeout of 1 is fail-safe). | cases `E:` (gaps). |
+| Q6 | LOW | `agent/build.rs` treats an EMPTY `PROTOC=` as "caller set it" (`var_os("PROTOC").is_none()` is false), so prost reports `Could not find protoc` (with an `apt-get install` hint) instead of falling back to the vendored binary. A bogus path gives the same message, which is clear enough. | `PROTOC= cargo build --locked` after touching `build.rs`. |
+| Q7 | LOW | The scan sees an `I05` private address only outside test paths: a real one in `*_tests.rs` or `tests/` is not reported (by design, documented in the rule). An internal host name, a person name and any employer string are invisible while the owner denylist is unfilled; a generic credential literal (`C08`) and an attribution trailer (`I09`) are WARN only. `export-standalone.sh` passes `--allow-unfilled-denylist` on purpose, so the private CI never exercises the denylist. | cases `X:`. |
+| Q8 | NOTE | Public-tree hits that are owner decisions, not defects of M0-M3: `release.yml` names the org `ratushnyi-labs/xsfx` twice (a personal name; no rule sees it while the denylist is empty) and still holds the `UPDATE_SIGNING_KEY` secret job (finding R1 of the architect, M6 of the other branch); 13 mentions of `grpc.app.vezha.io` (the documented default endpoint, intended, rule I03 allows exactly that host); 319 tracker ids `VEZHA-n` (rule T01, WARN); comments and the README of the agent name `rust-backend/TESTING.md`, `stack/stack.yml` and `task.md`. | leak hunt below. |
+| Q9 | NOTE | Licence accuracy of the new notice lines: the nine `protoc-bin-vendored*` crates declare `MIT` and ship no licence file, so cargo-about files them in the generic `MIT License (MIT)` block next to `asn1-rs-impl` and `tonic-prost-build` (no copyright line, as for those). The binary inside is Google's protoc (BSD-3-Clause) and the crate carries Google's `include/*.proto`; it is a build-time tool and is not linked into the agent. The notice is accurate for what the crates declare; whether the owner wants a Google notice added is a legal call. | crate directory listing; `gen-notices.sh --check` below. |
+| Q10 | NOTE | The notice exceptions (7 third-party author e-mails) are bound to LINE NUMBERS of the generated 9,900-line `THIRD_PARTY_NOTICES.md`: every regeneration that shifts them fails the export until `gen-notices.sh --update-exceptions` is run. Documented by the developer; `--check-exceptions` exists. | n/a |
+
+### M0 reproduction (clean container, nothing but the export)
+
+`export.sh --no-identities --allow-unfilled-denylist` of the committed tree (re-created in a container with `git archive` and a fresh repository) into a directory outside it: exit 0, 171 files (164 + 7 overlay), 1.6 s, scan `RESULT: PASS (0 FAIL, 339 WARN, 43 excepted, 65 known)`, workflow validator PASS. The export was tarred out and extracted into a second container whose `/usr/bin/protoc` was moved away (no protoc anywhere, no `PROTOC`), `cargo fetch --locked` with the network, then `docker network disconnect bridge` (`getent hosts crates.io` fails) and `CARGO_NET_OFFLINE=true`:
+
+- `cargo build --locked --offline`: exit 0 (44 s on 24 loaded cores); `bash scripts/ci/agent-tests.sh`: `agent-tests: OK: 546 passed (floor 546) in 4 test binaries`.
+- `PROTOC=/nonexistent/protoc`: exit 101, `Could not find protoc`. `PROTOC=/bin/false`: exit 101, `protoc failed`. The caller wins in both. `PROTOC=` (empty): same failure as the nonexistent path (Q6).
+- vendored binary missing (a patched copy of the linux crate without `bin/protoc`, no `--locked` for that one run): exit 101, `internal: protoc not found <path>/bin/protoc`: clear.
+- generated code: `vezha.v1.rs` sha256 `f862026df731e8e36d1edb592a081e4be37c82fcc65202b967c90d86e045097d` with the vendored protoc (the crate ships libprotoc 36.2), with the system `libprotoc 3.21.12` (needs `PROTOC_INCLUDE` pointing at the vendored `include/`, as the developer noted) and again with the vendored one: identical, the developer's hash reproduced.
+- the vendored Linux protoc is `ELF 64-bit LSB executable, x86-64, statically linked`, `not a dynamic executable`; run inside `alpine:3` (3.24, no glibc loader, `--network none`): `libprotoc 36.2`, compiled all five protos (descriptor 16,231 bytes). The crate maps linux x86/x86_64/aarch64/ppc64/s390x, macOS x86_64/aarch64 and every Windows host to a bundled binary (`ArchCrate::detect` in its `src/lib.rs`); other targets (riscv64, FreeBSD) fail with a clear `protoc binary cannot be found for platform` error. NOT run: `docker buildx build` of `Dockerfile.agent-linux` (needs `rust:1.100-alpine`, cargo-chef and static X11 libraries over the network; the developer did not run it either), no macOS or Windows build.
+- the whole `export-standalone.sh` in the container (system protoc present, failing shim first on `PATH`): `OK: 171 files; built and tested standalone`, build 60 s, tests 104 s on a host with load average 50.
+
+### Cargo.lock, deny, audit, notices
+
+- `agent/Cargo.lock`: +65 lines, 0 removed, exactly 9 added packages (`protoc-bin-vendored` and its 8 platform crates), and the version AND checksum of every one equals the entry in `rust-backend/Cargo.lock` (3.3.0).
+- `cargo deny` 0.22.1 (installed for this run, not in the image) with `ci/public-export/deny.toml` on the exported tree: `bans ok, licenses ok, sources ok`.
+- `cargo audit` with the advisory database already in the cargo volume (`--no-fetch`; its age is whatever the volume holds): one vulnerability (`RUSTSEC-2023-0071`, `rsa`, waived in the baseline) and 12 warnings; the SAME set, id for id, on the lock of `f2b8813c` and on the new lock: the nine crates add no advisory.
+- `gen-notices.sh --check` (cargo-about 0.9.3, installed): `THIRD_PARTY_NOTICES.md is byte-identical to a fresh generation`; `--check-exceptions` ok (7 entries); `gen-scrub-checklist.sh --check` ok (511 entry lines). The nine crates are listed with their repository URL under `MIT License (MIT)`; the MIT count went 474 to 483.
+
+### Leak hunt on the 171 exported files
+
+The scanner passes. A second hunt with other patterns than `scan.sh` has: PEM and `-----`, `ghp_`/`gho_`/`github_pat_`/`AKIA`/`xox`/`sk-`/`AIza`/`eyJ`, strings of 60 or more base64-ish characters, 32 or more hex characters, `/Users/`, `C:\Users`, `/home/`, the maintainer's first and last name, the employer domain, `leasevibe`, `vezha.(io|dev|app|com|tech)`, `stack.env`, `keycloak`, `traefik`, `task.md`, `CLAUDE`, `.claude`, `.mcp`, e-mails, IPv4, every URL host, `postgres://` and `user:pass@`, `Co-Authored`/`Claude`/`anthropic`. Hits, classified:
+
+- PEM, token shapes, `/Users/`, `C:\Users`, personal name, employer domain, `leasevibe`, `.claude`, `.mcp`, `Co-Authored`, `anthropic`: none (the personal name only as the org in `release.yml`, see Q8).
+- Long strings: the repeated `-` rule lines of two scripts, the all-zero hash of a test, an Ed25519 golden vector and a base64 signature in `agent/src/upgrade/tests/bundle.rs`, the small-order-point constants of `qa61.rs`, test function names: all public test data.
+- E-mails: test literals at `example.com`, `*.example`, `evil.example`, `h.example`; third-party authors in the notices (7 lines: licence copyright lines); `you@example.com` in CONTRIBUTING. No real employer or personal address.
+- IPv4: `203.0.113.x` (TEST-NET-3), `10.0.0.x`, `10.1.2.3`, `192.168.1.10`, `172.16.0.1` (RFC 1918 test inputs of the endpoint checks), `169.254.169.254` (metadata endpoint refusal test), `127.x`, version strings. No real address.
+- Hosts: `github.com` (lock and notices), `grpc.app.vezha.io` (documented default endpoint), `www.apache.org`, `developercertificate.org`, `rustsec.org`, `docs.rs`, `xorg.freedesktop.org`, `raw.githubusercontent.com`, `mozilla.org`, `gitlab.redox-os.org`, `www.apple.com`, the placeholder hosts, and the org in `release.yml` (Q8). No private host, no internal DNS name.
+- Credential-like literals: `user:pw@`, `hunter2`, `tok3n-secret`, `p4ss-secret`, `/etc/passwd`: test inputs of URL-userinfo and path-traversal refusals.
+- Internal vocabulary: see Q8 (tracker ids, `rust-backend/TESTING.md`, `stack/stack.yml`, `task.md`, `UPDATE_SIGNING_KEY`).
+
+### The 43 scan exceptions, each read
+
+Entries: C01 1, I05 7, I06 35 (28 in `agent/`, 7 in `THIRD_PARTY_NOTICES.md`). I printed every excepted line next to its entry and re-hashed it: all 43 hashes match the exported line, and every line is a genuine test literal or doc comment: the C01 line is a `write_atomic(.., b"-----BEGIN PRIVATE KEY-----")` marker with no body (finding F-16); the I05 lines are `10.0.0.1`, `10.0.0.5`, `10.1.2.3` as endpoint-scheme inputs; the I06 lines are `user@` / `a:b@` URL-userinfo inputs with `.example` placeholder hosts (`evil.example`, `h.example`, `enrol.example`, `grpc.example`) and dummy secrets (`hunter2`, `tok3n-secret`); the 7 notice lines are copyright lines of third-party crates. None names a person or an organisation of the project.
+
+Binding is sound (new suite, part B): one byte changed in an excepted line (`10.0.0.5` to `10.0.0.6`) brings the finding back (`NOTE excepted line changed, finding stays`); a second e-mail appended to an excepted line comes back; an excepted line replaced by a real address comes back; a new private literal appended to a file that has exceptions is reported (an exception is per rule, path, line and line hash, so it cannot mask a LATER secret in the same file); a key header on the line after the excepted C01 line is a new C01 finding; a line inserted above moves the entries and every moved finding comes back (noisy, safe); an entry names a rule, so another rule on an excepted line is reported too. The one structural weakness is the `I05` test-path exemption (Q7), independent of the exception file.
+
+### Planted failures: which layer caught what
+
+Round 1 (`export-standalone.sh --check-only` on a scratch repository, one mutation per commit; export, overlay, scan, workflow validator):
+
+| Planted | Layer | Result |
+|---|---|---|
+| GitHub token, AWS key id, payment key, JWT, bot token shape, `VEZHA_*PASSWORD=`, RSA / OPENSSH key header (new file and README), e-mail, private IP in `config.rs`, `postgres://u:p@` | scan C03 C04 C05 C06 C02 C07 C01 I06 I05 I06 | red, rc 1, rule and line named |
+| `.env.production`, `.pem`, `.mmdb` under `agent/` | allow-list exclusions | not exported (the safe outcome) |
+| employer host, person name, generic `API_KEY` literal, `Co-Authored-By` | denylist unfilled, C08 / I09 WARN | GREEN (Q7) |
+| allow-list adds `rust-backend/Cargo.toml`, `stack/stack.yml`, `CLAUDE.md`, `task.md`, `docker-compose.yml`, `frontend/package.json`, `Dockerfile.production`, `rust-backend/**`, `stack/**`, `**` | scan N05 N06 N07 I04 | red |
+| allow-list adds `tools/arch-check/Cargo.toml`, `scripts/ci/arch-gate.sh`, `ci/arch/architecture.toml` | none | GREEN (Q2) |
+| allow-list drops `agent/Cargo.toml`, a proto that `build.rs` names, `agent-tests.sh`, `ci/RUST_VERSION` | step 2 structure | red |
+| allow-list drops `clippy.toml`, `.cargo/config.toml`, `deny.toml`, `audit-agent.txt`, `clippy-gate.sh`, `Dockerfile.agent-linux`, `.gitattributes` | none | GREEN (Q4) |
+| overlay maps `CLAUDE.md` or `stack/stack.env` into the export, destination `../escape.md`, overwrites `main.rs`, no floor line | export.sh / structure | red |
+| overlay publishes `denylist.patterns` | none (a filled denylist would match itself) | GREEN (Q7) |
+| exception byte change, appended e-mail, replaced line, new literal in the same file, key header after the excepted line, shifted lines | hash-bound exceptions | all red |
+
+Round 2 (the whole `export-standalone.sh`, fresh target dir unless stated):
+
+| Planted | Result |
+|---|---|
+| baseline | OK, 171 files, 546 passed (floor 546) |
+| old `build.rs` without the vendored protoc | red: `a system protoc was used: agent/build.rs must bring its own` (the shim) |
+| `agent/src/main.rs` dropped | `cargo build` passes (no binary target), tests red: `CARGO_BIN_EXE_vezha-agent not defined` |
+| one integration test file dropped | red: `passed 540 tests, below the committed floor of 546` |
+| lock: a checksum changed / `tokio` set to 1.0.0 / a package removed / `Cargo.toml` requirement 99.0.0 | red, all four, by `cargo build --locked` (`unable to verify ... same as when the lockfile was generated`; `cannot update the lock file ... --locked`) |
+| exported floor 547 only in the overlay file | red: `floor drift: 'agent' is 547 ... but 546` |
+| both floors 547 | red: `passed 546 tests, below the committed floor of 547` |
+| a planted failing test | red |
+| old `build.rs` committed with an old date, exported into a REUSED target dir | GREEN (Q1); red with a fresh target dir |
+
+Round 3 (`check-ci-guards.sh` on a copy with an edited `ci.yml`, 19 cases other than the developer's): red for step-level `continue-on-error`, `if: false`, `shell: bash {0}`, step `env`, the call changed to `--check-only`, `; exit 0`, a multi-line `run:` ending in `true`, the job deleted, job `needs: [no-such-job]`, `container:`, `defaults:`, `paths:` on `pull_request`, narrowed `push.branches`. Green (survivors, Q5): `runs-on: self-hosted`, `runs-on: macos-latest`, job `permissions: write-all`, a job timeout of 1 or 600, `save-if: true` on the cache. Green (survivors, Q3): `cargo build` without `--locked`, `unset PROTOC` removed, build failure ignored, all inside `export-standalone.sh`. `check-ci-guards.sh`, `test-ci-guard-calls.sh` (116 cases, 103 red as planted) and `test-export-standalone.sh` (8 cases, 7 planted) pass unchanged.
+
+Round 4 (`scan.sh` itself weakened, then its own `--selftest`, 8 mutants, each confirmed applied by a diff):
+
+| Mutant of `scripts/public-export/scan.sh` | `scan.sh --selftest` |
+|---|---|
+| rule C04 (AWS key id) deleted | red (`C04 did NOT fire`) |
+| rule I06 (e-mail) deleted | red |
+| exception hash comparison replaced by `true` | red |
+| rule C06 (JWT) made unreachable | red |
+| rule D01 downgraded to WARN | red |
+| rule C01 (private key header) downgraded to WARN | GREEN (survivor Q11) |
+| rule C07 (`VEZHA_*PASSWORD=`) downgraded to WARN | GREEN (survivor Q11) |
+| rule I05 loses its `10.x.x.x` alternative (a `10.20.30.40` literal in a non-test file then passes: `RESULT: PASS`) | GREEN (survivor Q11) |
+
+Q11 (LOW): the self-test of `scan.sh` proves that a rule fires, not that the FAIL ones stay FAIL or that every alternative of a regex is alive; a downgrade of C01 or C07 and a dropped `10/8` alternative of I05 pass it. The new suite catches all three, because its part A commits a real key header, a `VEZHA_*PASSWORD=` line and a `10.20.30.40` literal and requires the export to go red (and part A asserts the rule id).
+
+### CI job read
+
+`export-standalone` in `.github/workflows/ci.yml` (lines 255 to 289): `ubuntu-latest`, `timeout-minutes: 40`, on `push` (`branches: ["**"]`) and `pull_request` like every job, no `if:`, no `needs:`, no job `env:`, no `continue-on-error`, no secrets (workflow `permissions: contents: read`, checkout `persist-credentials: false`), `actions/checkout` and `Swatinem/rust-cache` pinned by full SHA, cache `save-if: github.ref == 'refs/heads/main'` and `key: export-standalone` like `agent-tests` and the other jobs, so a fork or branch run cannot write a cache that main reads. Runtime: the cold agent build on this host was about 7 min of user CPU for the dependencies and 8 min for the tests on 24 cores; a hosted runner has 2 to 4 vCPUs, so I expect 10 to 15 minutes cold and 4 to 6 with the main cache, against the 40-minute limit (the developer's 229 s is a 24-core number). Not run on GitHub.
+
+### Hygiene
+
+`git log f2b8813c..3565f9ef`: 6 commits, all by Pavlo Ratushnyi, no `Co-Authored-By`, no generated-by line (the matches of "generated" in subjects are "regenerated"). `git diff --stat`: 22 files, 802 insertions, 202 deletions, in `agent/` (`build.rs`, `Cargo.toml`, `Cargo.lock`), `ci/`, `scripts/` and `rust-backend/TESTING.md`; no `.claude/`, no `rust-backend/` code, `stack/`, `frontend/`, `proto/` or `ci/baselines` change. This QA adds `scripts/ci/test-export-standalone-qa.sh` and this section only; no production script was edited.
