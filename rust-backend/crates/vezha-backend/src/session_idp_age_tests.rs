@@ -312,6 +312,10 @@ async fn one_lookup_per_user_per_tick_and_none_for_a_session_the_database_ended(
     );
     advance(StdDuration::from_secs(61)).await;
     assert!(finished_within_a_second(&below_gate).await);
+    // a POLLED wait for the first lookup, then the settle (VEZHA-37 TL review): the tick of five sessions
+    // is database round trips before it reaches the stub, and a fixed settle of 200 ms was too short on
+    // a loaded host (Postgres on half a CPU: "five sessions of one user: one lookup: []")
+    wait_for_gets(&world.app.stub, world.owner, 1).await;
     settle().await;
     let calls = world.app.stub.admin_calls();
     let gets = |user: Uuid| {
