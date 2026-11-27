@@ -5139,65 +5139,14 @@ async fn get_prometheus_server_metrics(
 
 // ─────────────────────────────────────────────────────────────────
 
-async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
-    let token = extract_bearer_token(headers).ok_or_else(|| {
-        ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
-    })?;
-    require_user_from_token(state, token).await
-}
-
-async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
-    require_user_with(state, token, PausedRule::Refuse)
-        .await
-        .map(|(auth, _)| auth)
-}
-
 /// The one authenticated-request entry point (VEZHA-91): the user of the access token, then the
 /// standing check under `paused` (`PausedRule::Refuse` for every request, `Allow` for
 /// `GET /api/auth/me` alone). It answers the context AND the row it read (VEZHA-33 F1: `auth_me`
 /// names the identity from it instead of asking a second authority).
-async fn require_user_with(
-    state: &AppState,
-    token: &str,
-    paused: PausedRule,
-) -> Result<(AuthContext, User), ApiError> {
-    let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
-    // VEZHA-22 (G): the identity provider has vouched for the token, so this is the verified user:
-    // the per-user limit on state-changing requests is charged here (inside the scope the router
-    // layer opened for a POST / PUT / PATCH / DELETE; a no-op for any other request).
-    abuse_limits::charge_user(user.id)?;
-    reject_by_standing(state, &user.id, paused).await?;
-    let auth = AuthContext {
-        user_id: user.id,
-        is_admin: user.is_admin,
-    };
-    Ok((auth, user))
-}
 
 /// `require_user` for `GET /api/auth/me` alone: a platform-paused user passes (VEZHA-91);
 /// blocked, deleted and a database that cannot answer are refused as in `require_user`. It also
 /// answers the row the authentication read.
-async fn require_user_allowing_paused(
-    headers: &HeaderMap,
-    state: &AppState,
-) -> Result<(AuthContext, User), ApiError> {
-    let token = extract_bearer_token(headers).ok_or_else(|| {
-        ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
-    })?;
-    require_user_with(state, token, PausedRule::Allow).await
-}
-
-async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
-    let auth = require_user(headers, state).await?;
-    if !auth.is_admin {
-        return Err(ApiError::forbidden(
-            0x00080038,
-            "platform admin role is required",
-        ));
-    }
-
-    Ok(auth)
-}
 
 // ─────────────────────────────────────────────────────────────────
 // TASK-039-G — per-IP rate limit on unauthenticated auth endpoints.
@@ -5209,72 +5158,26 @@ async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthCont
 // modest, but worth migrating to Redis if we ever shard.
 // ─────────────────────────────────────────────────────────────────
 
-const AUTH_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(5);
 /// Hard cap on tracked (route, client) buckets. Capped to stop a
 /// rotating-IP attacker from bloating memory; oldest entries are
 /// evicted past this point. 10k is well above realistic legitimate
 /// concurrent unique-IP login traffic.
-const AUTH_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
 
 /// The bucket of one `(route, client)`: when its window opened and how many requests it let in.
-type AuthRateBucket = (Instant, u32);
-
-static AUTH_RATE_LIMIT: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<(&'static str, String), AuthRateBucket>>,
-> = std::sync::OnceLock::new();
-
-fn auth_rate_limit_map()
--> &'static std::sync::Mutex<HashMap<(&'static str, String), AuthRateBucket>> {
-    AUTH_RATE_LIMIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
 
 /// Requests one client may make per [`AUTH_RATE_LIMIT_WINDOW`] on `route`. The password-bearing
 /// routes (`login`, `register`, `refresh`) keep the one request per window. The three cookie-flow
 /// routes added by VEZHA-64 (`refresh-cookie`, `oidc-exchange`, `logout`) take a burst: several
 /// open tabs silently refresh at once and a redirect loop retries within seconds, which a limit
 /// of one per window broke before (the reason they were left out).
-fn auth_rate_limit_allowance(route: &str) -> u32 {
-    if is_cookie_flow_route(route) { 20 } else { 1 }
-}
 
 /// The three cookie-flow routes (VEZHA-64): called by every signed-in browser, anonymously.
-fn is_cookie_flow_route(route: &str) -> bool {
-    matches!(route, "refresh-cookie" | "oidc-exchange" | "logout")
-}
 
 /// At most one "the cookie routes are not limited" line per this long.
-const AUTH_RATE_INDISTINCT_WARN_INTERVAL: StdDuration = StdDuration::from_secs(600);
-
-static AUTH_RATE_INDISTINCT_GATE: IntervalGate =
-    IntervalGate::new(AUTH_RATE_INDISTINCT_WARN_INTERVAL);
-static AUTH_RATE_INDISTINCT_LOGGED: AtomicUsize = AtomicUsize::new(0);
 
 /// Says (rate limited by `gate`: one line per interval) that a cookie route was let through
 /// unlimited because its callers cannot be told apart. Returns whether a line was logged. Never
 /// carries anything the caller sent.
-fn note_cookie_route_unlimited(
-    gate: &IntervalGate,
-    logged: &AtomicUsize,
-    route: &'static str,
-    reason: client_ip::IndistinctPeer,
-    now: Instant,
-) -> bool {
-    if gate.due(now).is_none() {
-        return false;
-    }
-    let occurrence = logged.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-    warn!(
-        occurrence,
-        route,
-        reason = reason.as_str(),
-        "the auth rate limit is NOT applied to this cookie route: the callers cannot be told apart \
-         (a reverse proxy is the TCP peer and TRUSTED_PROXY_COUNT does not name it), so one shared \
-         bucket would let a single caller lock every user's silent refresh out; set \
-         TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md). Logged at most once \
-         every 10 minutes"
-    );
-    true
-}
 
 /// Enforce 1-request-per-AUTH_RATE_LIMIT_WINDOW per (route, client_ip).
 /// `route` is a static label (`"login"`, `"register"`, `"refresh"`)
@@ -5289,86 +5192,11 @@ fn note_cookie_route_unlimited(
 /// information (a served connection always has one; only a request that did not come over a
 /// socket, as in the in-process tests, lacks it) is counted in the one shared `unknown` bucket
 /// of its route, so a path that strips the address gets the strictest treatment, not none.
-fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
-    // Behind a proxy the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset or wrong: the
-    // TCP peer is the proxy): the same client-key policy as the other limiters (`ClientIpPolicy::
-    // limit_key`) applies. The three cookie routes are called by every signed-in browser, so one
-    // shared bucket would let ONE anonymous caller 429 everybody's silent refresh (and the
-    // frontend turns a 429 on oidc-exchange into a navigation to /auth/login: a redirect loop):
-    // they are not limited then, and the line says so once per interval. login, register and
-    // refresh keep their one request per window (they carry a secret the caller must know).
-    if is_cookie_flow_route(route)
-        && let Some(reason) = client_ip::indistinct_peer(headers)
-    {
-        note_cookie_route_unlimited(
-            &AUTH_RATE_INDISTINCT_GATE,
-            &AUTH_RATE_INDISTINCT_LOGGED,
-            route,
-            reason,
-            Instant::now(),
-        );
-        return Ok(());
-    }
-    let client = match extract_client_ip(headers) {
-        Some(ip) => client_ip::throttle_key(&ip),
-        None => client_ip::UNKNOWN_THROTTLE_KEY.to_string(),
-    };
-    let mut map = match auth_rate_limit_map().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    auth_rate_limit_check(&mut map, route, client, Instant::now())
-}
 
 /// The counting of [`enforce_auth_rate_limit`] on a map and a clock it is handed (a test seam of
 /// the BERSERK run 2 stage 2: the process-global map and `Instant::now()` made the burst, the
 /// window reset, the sweep and the entry cap untestable; the behaviour is unchanged, the
 /// production caller passes the global map and the real clock).
-fn auth_rate_limit_check(
-    map: &mut HashMap<(&'static str, String), AuthRateBucket>,
-    route: &'static str,
-    client: String,
-    now: Instant,
-) -> Result<(), ApiError> {
-    // Periodic sweep: every 100th call drops anything older than 2×window.
-    // Keeps the map bounded without paying eviction cost on every call.
-    if map.len().is_multiple_of(100) {
-        let stale = AUTH_RATE_LIMIT_WINDOW * 2;
-        map.retain(|_, (opened, _)| now.duration_since(*opened) < stale);
-        // Hard cap as a backstop against an attacker rotating IPs to
-        // skip eviction. Drop oldest first.
-        while map.len() >= AUTH_RATE_LIMIT_MAX_ENTRIES {
-            let oldest = map
-                .iter()
-                .min_by_key(|(_, (opened, _))| *opened)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => {
-                    map.remove(&k);
-                }
-                None => break,
-            }
-        }
-    }
-    // IPv6 clients are keyed on their /64 (VEZHA-209); the audit log keeps the full address.
-    let key = (route, client);
-    let allowance = auth_rate_limit_allowance(route);
-    match map.get_mut(&key) {
-        Some((opened, count)) if now.duration_since(*opened) < AUTH_RATE_LIMIT_WINDOW => {
-            if *count >= allowance {
-                return Err(ApiError::too_many_requests(
-                    codes::ERR_AUTH_RATE_LIMITED,
-                    "rate limit: try again in a few seconds",
-                ));
-            }
-            *count += 1;
-        }
-        _ => {
-            map.insert(key, (now, 1));
-        }
-    }
-    Ok(())
-}
 
 async fn write_audit_log(
     db: &tokio_postgres::Client,
@@ -6024,41 +5852,16 @@ fn escape_like(input: &str) -> String {
 /// allocate. We re-borrow the header value's lifetime; the cookie
 /// path borrows from the Cookie header. Either way the caller's
 /// `&HeaderMap` lifetime bounds the result.
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    authorization_bearer_token(headers).or_else(|| extract_cookie_token(headers, "auth_token"))
-}
 
 /// The token of an `Authorization: Bearer <token>` header and nothing else: a header of another
 /// scheme (`Basic`, ...) is not taken, and neither is the cookie. This is the ONE place that says
 /// whether authentication takes the Authorization header (the CSRF guard skips its check only
 /// then, F6; `/metrics` reads its credential only from here, F5).
-fn authorization_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    value.strip_prefix("Bearer ")
-}
 
 /// Read a cookie by name from the Cookie header. Cookie syntax is a
 /// `; ` separated list of `name=value` pairs (RFC 6265). We don't
 /// handle quoted-string values because Keycloak's bearer tokens are
 /// base64url-safe — no whitespace, semicolons, or quotes.
-fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    // Every Cookie header line is read: HTTP/2 clients may send the cookie pairs as several
-    // "crumb" lines, which the first-line-only read missed (F7). A line that is not text is skipped.
-    for raw in headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-    {
-        for piece in raw.split(';') {
-            if let Some(value) = piece.trim().strip_prefix(&format!("{cookie_name}="))
-                && !value.is_empty()
-            {
-                return Some(value);
-            }
-        }
-    }
-    None
-}
 
 /// Build the `Set-Cookie` header set attached to login / refresh
 /// responses (TASK-040-K). Returns a HeaderMap rather than a `Cookie`
@@ -6084,79 +5887,15 @@ fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option
 /// the cookies to flow over plain HTTP, so we omit `Secure` when
 /// `INSECURE_DEV_COOKIES=1`. The flag is opt-in so the production
 /// default stays Secure even if someone forgets to set it.
-fn set_auth_cookies(resp: &AuthResponse) -> HeaderMap {
-    let mut h = HeaderMap::new();
-    let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());
-    let secure_attr = if secure { "; Secure" } else { "" };
-    // Compute access-token Max-Age from the AuthResponse's
-    // `expires_at` (RFC 3339). Falls back to 5 minutes if parsing
-    // fails — Keycloak's default access-token TTL is 5 minutes
-    // anyway.
-    let access_ttl = parse_rfc3339_to_max_age(&resp.expires_at).unwrap_or(300);
-    // Refresh tokens last much longer (Keycloak default 30 min for
-    // refresh, but configurable up to days). Set Max-Age slightly
-    // shorter than the SSO session to be safe; 7 days is fine.
-    let refresh_ttl: i64 = 7 * 24 * 3600;
-
-    let access_cookie = format!(
-        "auth_token={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
-        resp.access_token, access_ttl, secure_attr,
-    );
-    let refresh_cookie = format!(
-        "auth_refresh_token={}; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age={}{}",
-        resp.refresh_token, refresh_ttl, secure_attr,
-    );
-    // CSRF synchronizer. Random 32 bytes, URL-safe-base64, scoped
-    // same as auth_token so it's sent on every API call. NOT
-    // HttpOnly — JS needs to read it to mirror in the X-CSRF-Token
-    // header.
-    let csrf_value = generate_csrf_token();
-    let csrf_cookie = format!(
-        "csrf_token={csrf_value}; SameSite=Strict; Path=/; Max-Age={access_ttl}{secure_attr}",
-    );
-    if let Ok(v) = HeaderValue::from_str(&access_cookie) {
-        h.append(header::SET_COOKIE, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&refresh_cookie) {
-        h.append(header::SET_COOKIE, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&csrf_cookie) {
-        h.append(header::SET_COOKIE, v);
-    }
-    h
-}
 
 /// Random URL-safe-base64-encoded 32-byte token used as the CSRF
 /// synchronizer value. Uniqueness comes from `rand::rng`; we don't
 /// need cryptographic strength — synchroniser tokens just need to
 /// be unguessable by a cross-origin script and stable across a
 /// session.
-fn generate_csrf_token() -> String {
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
 
 /// Build the `Set-Cookie` headers that clear the auth cookies. Used
 /// by logout. Same attributes as `set_auth_cookies` plus `Max-Age=0`.
-fn clear_auth_cookies() -> HeaderMap {
-    let mut h = HeaderMap::new();
-    let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());
-    let secure_attr = if secure { "; Secure" } else { "" };
-    for (name, path, http_only) in [
-        ("auth_token", "/", "HttpOnly; "),
-        ("auth_refresh_token", "/api/auth", "HttpOnly; "),
-        ("csrf_token", "/", ""),
-    ] {
-        let v =
-            format!("{name}=; {http_only}SameSite=Strict; Path={path}; Max-Age=0{secure_attr}",);
-        if let Ok(value) = HeaderValue::from_str(&v) {
-            h.append(header::SET_COOKIE, value);
-        }
-    }
-    h
-}
 
 /// CSRF synchronizer enforcement (TASK-040-K cookie-cutover finale).
 ///
@@ -6170,65 +5909,6 @@ fn clear_auth_cookies() -> HeaderMap {
 /// refresh-cookie / oidc-config) bypass this check because no
 /// auth_token cookie is in play yet on those calls; the legacy
 /// rate limiter is the only protection there.
-async fn csrf_guard(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let method = request.method().clone();
-    let path = request.uri().path().to_string();
-    let unsafe_method = matches!(
-        method,
-        axum::http::Method::POST
-            | axum::http::Method::PUT
-            | axum::http::Method::PATCH
-            | axum::http::Method::DELETE,
-    );
-    if !unsafe_method || !path_is_at_or_under(&path, "/api") || is_csrf_exempt_path(&path) {
-        return next.run(request).await;
-    }
-    let headers = request.headers();
-    // Only enforce CSRF when the request is using cookie auth.
-    // A request with a Bearer Authorization header is a programmatic
-    // API consumer (CLI / curl / CI) that isn't subject to CSRF.
-    // VEZHA-64 (4): the cookie is read by its exact name from the parsed `name=value` pairs
-    // (`xauth_token=` is another cookie), as `extract_bearer_token` reads it.
-    // F6: only a Bearer header exempts the request. Authentication ignores an Authorization
-    // header of another scheme and falls back to the cookie, so `Authorization: Basic x` plus the
-    // cookie is cookie auth and is checked.
-    let using_cookie = authorization_bearer_token(headers).is_none()
-        && extract_cookie_token(headers, "auth_token").is_some();
-    if !using_cookie {
-        return next.run(request).await;
-    }
-
-    let header_token = headers.get("X-CSRF-Token").and_then(|v| v.to_str().ok());
-    let cookie_token = extract_cookie_token(headers, "csrf_token");
-    let ok = match (header_token, cookie_token) {
-        (Some(h), Some(c)) => !h.is_empty() && constant_time_eq(h.as_bytes(), c.as_bytes()),
-        _ => false,
-    };
-    if !ok {
-        let body = serde_json::json!({
-            "error": "missing or invalid X-CSRF-Token header",
-            "code": "0x00010027",
-        });
-        return (StatusCode::FORBIDDEN, Json(body)).into_response();
-    }
-    next.run(request).await
-}
-
-fn is_csrf_exempt_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/auth/login"
-            | "/api/auth/register"
-            | "/api/auth/refresh"
-            | "/api/auth/refresh-cookie"
-            | "/api/auth/oidc-exchange"
-            | "/api/auth/oidc-config"
-            | "/api/auth/logout"
-    )
-}
 
 /// Equality of two secrets without an early exit on the first differing byte (the lengths are
 /// compared first: they are not secret). Used for the emailed channel code (VEZHA-102) and,

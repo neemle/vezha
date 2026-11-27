@@ -928,3 +928,282 @@ pub(crate) const LEGACY_PASSWORD_HASH_LEN: usize = 32;
 pub(crate) const LEGACY_PASSWORD_TOTAL_LEN: usize = 1 + LEGACY_PASSWORD_SALT_LEN + LEGACY_PASSWORD_HASH_LEN;
 
 pub(crate) const LEGACY_PASSWORD_ITERATIONS: u32 = 100_000;
+
+pub(crate) async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
+    })?;
+    require_user_from_token(state, token).await
+}
+
+pub(crate) async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
+    require_user_with(state, token, PausedRule::Refuse)
+        .await
+        .map(|(auth, _)| auth)
+}
+
+pub(crate) async fn require_user_with(
+    state: &AppState,
+    token: &str,
+    paused: PausedRule,
+) -> Result<(AuthContext, User), ApiError> {
+    let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
+    // VEZHA-22 (G): the identity provider has vouched for the token, so this is the verified user:
+    // the per-user limit on state-changing requests is charged here (inside the scope the router
+    // layer opened for a POST / PUT / PATCH / DELETE; a no-op for any other request).
+    abuse_limits::charge_user(user.id)?;
+    reject_by_standing(state, &user.id, paused).await?;
+    let auth = AuthContext {
+        user_id: user.id,
+        is_admin: user.is_admin,
+    };
+    Ok((auth, user))
+}
+
+pub(crate) async fn require_user_allowing_paused(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<(AuthContext, User), ApiError> {
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
+    })?;
+    require_user_with(state, token, PausedRule::Allow).await
+}
+
+pub(crate) async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
+    let auth = require_user(headers, state).await?;
+    if !auth.is_admin {
+        return Err(ApiError::forbidden(
+            0x00080038,
+            "platform admin role is required",
+        ));
+    }
+
+    Ok(auth)
+}
+
+pub(crate) const AUTH_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(5);
+
+pub(crate) const AUTH_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
+
+pub(crate) type AuthRateBucket = (Instant, u32);
+
+pub(crate) static AUTH_RATE_LIMIT: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(&'static str, String), AuthRateBucket>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn auth_rate_limit_map()
+-> &'static std::sync::Mutex<HashMap<(&'static str, String), AuthRateBucket>> {
+    AUTH_RATE_LIMIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn auth_rate_limit_allowance(route: &str) -> u32 {
+    if is_cookie_flow_route(route) { 20 } else { 1 }
+}
+
+pub(crate) fn is_cookie_flow_route(route: &str) -> bool {
+    matches!(route, "refresh-cookie" | "oidc-exchange" | "logout")
+}
+
+pub(crate) const AUTH_RATE_INDISTINCT_WARN_INTERVAL: StdDuration = StdDuration::from_secs(600);
+
+pub(crate) static AUTH_RATE_INDISTINCT_GATE: IntervalGate =
+    IntervalGate::new(AUTH_RATE_INDISTINCT_WARN_INTERVAL);
+
+pub(crate) static AUTH_RATE_INDISTINCT_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_cookie_route_unlimited(
+    gate: &IntervalGate,
+    logged: &AtomicUsize,
+    route: &'static str,
+    reason: client_ip::IndistinctPeer,
+    now: Instant,
+) -> bool {
+    if gate.due(now).is_none() {
+        return false;
+    }
+    let occurrence = logged.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    warn!(
+        occurrence,
+        route,
+        reason = reason.as_str(),
+        "the auth rate limit is NOT applied to this cookie route: the callers cannot be told apart \
+         (a reverse proxy is the TCP peer and TRUSTED_PROXY_COUNT does not name it), so one shared \
+         bucket would let a single caller lock every user's silent refresh out; set \
+         TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md). Logged at most once \
+         every 10 minutes"
+    );
+    true
+}
+
+pub(crate) fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
+    // Behind a proxy the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset or wrong: the
+    // TCP peer is the proxy): the same client-key policy as the other limiters (`ClientIpPolicy::
+    // limit_key`) applies. The three cookie routes are called by every signed-in browser, so one
+    // shared bucket would let ONE anonymous caller 429 everybody's silent refresh (and the
+    // frontend turns a 429 on oidc-exchange into a navigation to /auth/login: a redirect loop):
+    // they are not limited then, and the line says so once per interval. login, register and
+    // refresh keep their one request per window (they carry a secret the caller must know).
+    if is_cookie_flow_route(route)
+        && let Some(reason) = client_ip::indistinct_peer(headers)
+    {
+        note_cookie_route_unlimited(
+            &AUTH_RATE_INDISTINCT_GATE,
+            &AUTH_RATE_INDISTINCT_LOGGED,
+            route,
+            reason,
+            Instant::now(),
+        );
+        return Ok(());
+    }
+    let client = match extract_client_ip(headers) {
+        Some(ip) => client_ip::throttle_key(&ip),
+        None => client_ip::UNKNOWN_THROTTLE_KEY.to_string(),
+    };
+    let mut map = match auth_rate_limit_map().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    auth_rate_limit_check(&mut map, route, client, Instant::now())
+}
+
+pub(crate) fn auth_rate_limit_check(
+    map: &mut HashMap<(&'static str, String), AuthRateBucket>,
+    route: &'static str,
+    client: String,
+    now: Instant,
+) -> Result<(), ApiError> {
+    // Periodic sweep: every 100th call drops anything older than 2×window.
+    // Keeps the map bounded without paying eviction cost on every call.
+    if map.len().is_multiple_of(100) {
+        let stale = AUTH_RATE_LIMIT_WINDOW * 2;
+        map.retain(|_, (opened, _)| now.duration_since(*opened) < stale);
+        // Hard cap as a backstop against an attacker rotating IPs to
+        // skip eviction. Drop oldest first.
+        while map.len() >= AUTH_RATE_LIMIT_MAX_ENTRIES {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, (opened, _))| *opened)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+    // IPv6 clients are keyed on their /64 (VEZHA-209); the audit log keeps the full address.
+    let key = (route, client);
+    let allowance = auth_rate_limit_allowance(route);
+    match map.get_mut(&key) {
+        Some((opened, count)) if now.duration_since(*opened) < AUTH_RATE_LIMIT_WINDOW => {
+            if *count >= allowance {
+                return Err(ApiError::too_many_requests(
+                    codes::ERR_AUTH_RATE_LIMITED,
+                    "rate limit: try again in a few seconds",
+                ));
+            }
+            *count += 1;
+        }
+        _ => {
+            map.insert(key, (now, 1));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    authorization_bearer_token(headers).or_else(|| extract_cookie_token(headers, "auth_token"))
+}
+
+pub(crate) fn authorization_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    value.strip_prefix("Bearer ")
+}
+
+pub(crate) fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    // Every Cookie header line is read: HTTP/2 clients may send the cookie pairs as several
+    // "crumb" lines, which the first-line-only read missed (F7). A line that is not text is skipped.
+    for raw in headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+    {
+        for piece in raw.split(';') {
+            if let Some(value) = piece.trim().strip_prefix(&format!("{cookie_name}="))
+                && !value.is_empty()
+            {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn set_auth_cookies(resp: &AuthResponse) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());
+    let secure_attr = if secure { "; Secure" } else { "" };
+    // Compute access-token Max-Age from the AuthResponse's
+    // `expires_at` (RFC 3339). Falls back to 5 minutes if parsing
+    // fails — Keycloak's default access-token TTL is 5 minutes
+    // anyway.
+    let access_ttl = parse_rfc3339_to_max_age(&resp.expires_at).unwrap_or(300);
+    // Refresh tokens last much longer (Keycloak default 30 min for
+    // refresh, but configurable up to days). Set Max-Age slightly
+    // shorter than the SSO session to be safe; 7 days is fine.
+    let refresh_ttl: i64 = 7 * 24 * 3600;
+
+    let access_cookie = format!(
+        "auth_token={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        resp.access_token, access_ttl, secure_attr,
+    );
+    let refresh_cookie = format!(
+        "auth_refresh_token={}; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age={}{}",
+        resp.refresh_token, refresh_ttl, secure_attr,
+    );
+    // CSRF synchronizer. Random 32 bytes, URL-safe-base64, scoped
+    // same as auth_token so it's sent on every API call. NOT
+    // HttpOnly — JS needs to read it to mirror in the X-CSRF-Token
+    // header.
+    let csrf_value = generate_csrf_token();
+    let csrf_cookie = format!(
+        "csrf_token={csrf_value}; SameSite=Strict; Path=/; Max-Age={access_ttl}{secure_attr}",
+    );
+    if let Ok(v) = HeaderValue::from_str(&access_cookie) {
+        h.append(header::SET_COOKIE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&refresh_cookie) {
+        h.append(header::SET_COOKIE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&csrf_cookie) {
+        h.append(header::SET_COOKIE, v);
+    }
+    h
+}
+
+pub(crate) fn generate_csrf_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub(crate) fn clear_auth_cookies() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());
+    let secure_attr = if secure { "; Secure" } else { "" };
+    for (name, path, http_only) in [
+        ("auth_token", "/", "HttpOnly; "),
+        ("auth_refresh_token", "/api/auth", "HttpOnly; "),
+        ("csrf_token", "/", ""),
+    ] {
+        let v =
+            format!("{name}=; {http_only}SameSite=Strict; Path={path}; Max-Age=0{secure_attr}",);
+        if let Ok(value) = HeaderValue::from_str(&v) {
+            h.append(header::SET_COOKIE, value);
+        }
+    }
+    h
+}

@@ -88,3 +88,6 @@ pub(crate) use crate::http::licences::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::metrics_routes::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::middleware::*;
