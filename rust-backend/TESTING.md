@@ -28031,6 +28031,66 @@ Environment note: the image has `protoc` but not the well-known-type `.proto` fi
 
 Test containers were run with `--rm` (none left); `cargo clean` of `/target/r8m59b` done; scratchpad files `r8m59b-*` removed by explicit path.
 
+### QA-fix batch
+
+Branch `run8-m59bfix` (on `run8-m59b-qa`, tip `2b834363` = developer `fe4908ef` + QA tests). Orchestrator-approved fixes of the findings N1 to N9 of the QA section below. Nothing pushed, published or armed; no ticket created. Not touched: `rust-backend/` code, `stack/`, `frontend/`, `agent/`, `ci.yml`, `ci/baselines`, `scan-exceptions.txt`, `scrub-checklist.txt`, `allowlist.txt`, `overlay.txt`. The 14 open GAP cases of the QA scripts are now plain assertions (`fixed` / `want`): a regression fails the run, no `QA_STRICT` needed (and `QA_STRICT=1` has no open gap left to fail on).
+
+| # | Fix | Where proven |
+|---|---|---|
+| N1 | `sync.sh` no longer uses `git archive` (it obeys `.gitattributes`). It lists the committed entries with `git ls-tree -r -z`, refuses a non-blob (submodule), a symlink (120000), any mode but 100644 / 100755, a name outside `[A-Za-z0-9._/-]` or outside `proto/`, writes each blob with `git cat-file blob` (no attribute, filter or eol applies), then checks the copy: same number of files and every file `cmp`-equal to `git cat-file blob` of its entry; `hash.sh` of the copy is then the hash of the committed blobs. | QA `[4]`: `export-ignore` (all 5 files mirrored), `export-subst` (the `$Format:%H$` text stays), `eol=crlf` (no CR in the mirror); gitlink, a name with a space, a 100755 file, a commit without `proto/` |
+| N2 | `ci/public-export/repo-files/DCO` is the canonical Developer Certificate of Origin 1.1 (developercertificate.org, fetched and compared line by line): clause (b) "under the same open source license (unless I am permitted to submit under a different license)" with the original wrapping. | `test-public-content-qa.sh` `[3]`: sha256 of the file equals the sha256 of the canonical text embedded in the test (no network), plus a non-vacuity case |
+| N3 | `fetch`: `VEZHA_VERIFY_CMD` with a slash is the path (made absolute); a bare name is resolved ONCE through `PATH` (`command -v`) and must resolve to an absolute path, which is then tested and executed. A bare name that exists only in the current directory (not on `PATH`, or only through a `.` entry) is refused and never run. | QA `[2]`: PATH verifier runs, cwd verifier does not; cwd-only name refused; `.` in `PATH` refused; `./verifier` runs as written |
+| N4 | `fetch` hashes the staged artefact AND sidecar again after the verifier returns; a changed, removed or replaced file is a failure (nothing lands in `--out`). | QA `[2]`: verifier appends to the artefact, to the sidecar, deletes the artefact |
+| N5 | `fetch`: `--asset` twice is refused; the lock parser refuses a name used twice among all asset and sidecar names (sidecar = another asset, sidecar = its own asset), before anything is staged; the final moves park an old file of `--out` in the stage and roll back every move when one fails; `--out` created by the run is removed again on a failure. | QA `[3]`: three duplicate cases (exit 1, `--out` untouched); a verifier that turns the second destination into a symlink during verification: the old first file is restored, no sidecar left |
+| N6 | `hash.sh` refuses any file or directory name with a character outside `[A-Za-z0-9._-]` (find's own `-name` glob, before any listing) with exit 2 and a clear message (first line of the name shown). | QA `[2]`: newline in a file name (two shapes), in a directory name, `--list` prints nothing |
+| N7 | `hash.sh`: the CRLF normalisation is plain bash (`${c//$'\r\n'/$'\n'}` on the file read with a guard byte): only a CR directly before an LF is dropped; a lone CR, also at the very end, is content. No sed dialect (BSD sed reads `\r` as the letter r), no trailing-newline behaviour of a sed. | QA `[2]`: `foo<CR>` vs `foo`, `foo<CR><CR>`, CRLF line then a last line ending in CR, a file that is one CR; the awkward name set of the python cross-check now holds four CR-at-end files |
+| N8 | `check-mirror.sh` and `fetch`: a key given twice is refused whatever the first value was (a separate "seen" flag per key, not "value is non-empty"). | QA `[3]` / `[1]`: `mode=` then `mode=monorepo`; `source_repo`, `public_commit`, `tree_sha256` the same; `release_tag=` then the real tag |
+| N9 | `sync.sh` swap: refuses (exit 1, nothing changed) when `proto.lock` is not a regular file or `proto/` is a symlink or file, also in `--relock`; checks the new lock against the new `proto/` with `check-mirror.sh` before the swap; parks the old `proto/` and `proto.lock` in the stage, renames the new ones in, runs `check-mirror.sh --root` as the final step and puts the old state back when anything fails (the stage with the old copy is kept if even the rollback fails, and the path is printed). An existing lock with no `mode=` line or two is refused. | QA `[4]`: lock is a directory (sync and `--relock`); a copy of the scripts whose `check-mirror.sh` passes the first call and fails the second: old `proto/` and lock byte-identical afterwards, no scratch directory; control with the real check: syncs |
+
+`ci/README.md` (verifier contract) says the bare-name rule and the re-hash. The portability remark of the QA (BSD sed and `\r`) is closed by N7: `hash.sh` uses no sed on file content any more (still `sed` for `--help` and path trimming only). Not run on macOS.
+
+Gate results (container `vezha165-live:1`, `bash -c`, tree streamed through stdin; scripts and the in-container git init for the export are in a script file):
+
+| Gate | Result |
+|---|---|
+| `test-proto-mirror.sh` / `test-fetch-client-artifacts.sh` (developer suites, unchanged) | 61 ok / 58 ok, 0 failed |
+| `test-proto-mirror-qa.sh` (QA_STRICT=1) | 69 ok, 0 failed, 0 open gaps (was 46 + 7 gaps) |
+| `test-fetch-client-artifacts-qa.sh` (QA_STRICT=1) | 75 ok, 0 failed, 0 open gaps (was 63 + 6 gaps) |
+| `test-public-content-qa.sh` (QA_STRICT=1) | 48 ok, 0 failed, 0 open gaps (was 45 + 1 gap) |
+| the six scripts above, 3 consecutive rounds | see "Repeat runs" below |
+| python re-computation of the proto tree hash (`pyhash` of the QA script, independent of `hash.sh`) | equals `hash.sh` and `tree_sha256` of `proto.lock` (cases in the QA script, run in every round); `proto/` and `proto.lock` are unchanged by this batch |
+| `bash -n` on every `*.sh` of `scripts`, `ci`, `docker`, `tools` | 70 scripts, 0 failed |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| `scripts/ci/test-ci-guard-calls.sh` | 99 cases, 88 planted failures red, 0 unexpected |
+| `scripts/ci/test-ci-paths.sh` | 56 cases, 17 planted failures red, 0 unexpected |
+| `scripts/ci/test-baseline-guard.sh` | 128 cases, 76 planted failures red, 0 unexpected |
+| `test-public-workflows.sh` / `test-public-export.sh` / `scan.sh --selftest` | 209 / 136 / 151 passed, 0 failed |
+| `scan.sh` on `proto/`, `.github/`, `DCO`, `CONTRIBUTING.md`, `SECURITY.md` of the export | 0 FAIL, 9 WARN (the T01 tracker tags of the protos, as before) |
+| `scan.sh` on the whole export | 32 FAIL, all in `agent/` (I05 x7, I06 x25), the other developer's; unchanged by this batch |
+
+Planted failures of my own (a mutant of the fixed code, the QA suite must go red; run on a copy in the container): see "Mutants" below.
+
+**Repeat runs**: all six scripts, three consecutive rounds in one container: 61 / 58 ok (developer suites), 69 / 75 / 48 ok (QA suites, `QA_STRICT=1`), 0 failed, 0 open gaps, every round identical.
+
+**Mutants** (12 planted failures of my own, one change each on a copy of the fixed tree; each must turn the QA suite red; all 12 killed):
+
+| Mutant | Killed by |
+|---|---|
+| `hash.sh` back to `sed 's/\r$//'` | 5 cases (python cross-check, CR at EOF, ...) |
+| `sync.sh` without the final `check-mirror.sh` | rollback case |
+| `fetch` without the re-hash after the verifier | 2 cases (artefact, sidecar write) |
+| `fetch` accepts `--asset` twice | duplicate-asset case |
+| `fetch` accepts a relative (current directory) bare-name resolution | N3 case |
+| `DCO`: "same open source license" -> "same license" | 2 cases (clause (b), sha256) |
+| `check-mirror.sh` back to "first value is empty" duplicate test | N8 case |
+| `sync.sh` back to `git archive` for the copy | 3 cases (export-ignore, export-subst, eol) |
+| `hash.sh` without the name check | 4 cases (newline names, `--list`) |
+| `fetch` accepts a sidecar name used by an asset | N5 sidecar cases |
+| `fetch` without the rollback of the final moves | rollback case |
+| `sync.sh` without the rollback after a failed final check | rollback case |
+
+Leftovers: containers `r8m59bf-1`, `-2`, `-3` ran with `--rm` (none left); scratchpad files `r8m59bf-*` removed by explicit path; the QA branch `run8-m59b-qa` is untouched.
+
 ## VEZHA-59 M4 M6 M7 QA
 
 Independent QA of branch `run8-m59b` (tip `fe4908ef`, 5 commits on main `f2b8813c`) on `run8-m59b-qa`. Container `vezha165-live:1`, `bash -c`, tree streamed through stdin; nothing pushed or published, no ticket created. Production scripts, `agent/`, `stack/`, `frontend/`, `ci/baselines` and backend code are untouched; QA added three self-tests only.
