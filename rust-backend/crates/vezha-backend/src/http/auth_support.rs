@@ -22,7 +22,10 @@ pub(crate) enum PausedRule {
     Allow,
 }
 
-pub(crate) async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
+pub(crate) async fn reject_if_blocked_or_deleted(
+    state: &AppState,
+    user_id: &Uuid,
+) -> Result<(), ApiError> {
     reject_by_standing(state, user_id, PausedRule::Allow).await
 }
 
@@ -925,18 +928,25 @@ pub(crate) const LEGACY_PASSWORD_SALT_LEN: usize = 16;
 
 pub(crate) const LEGACY_PASSWORD_HASH_LEN: usize = 32;
 
-pub(crate) const LEGACY_PASSWORD_TOTAL_LEN: usize = 1 + LEGACY_PASSWORD_SALT_LEN + LEGACY_PASSWORD_HASH_LEN;
+pub(crate) const LEGACY_PASSWORD_TOTAL_LEN: usize =
+    1 + LEGACY_PASSWORD_SALT_LEN + LEGACY_PASSWORD_HASH_LEN;
 
 pub(crate) const LEGACY_PASSWORD_ITERATIONS: u32 = 100_000;
 
-pub(crate) async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
+pub(crate) async fn require_user(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<AuthContext, ApiError> {
     let token = extract_bearer_token(headers).ok_or_else(|| {
         ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
     })?;
     require_user_from_token(state, token).await
 }
 
-pub(crate) async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
+pub(crate) async fn require_user_from_token(
+    state: &AppState,
+    token: &str,
+) -> Result<AuthContext, ApiError> {
     require_user_with(state, token, PausedRule::Refuse)
         .await
         .map(|(auth, _)| auth)
@@ -970,7 +980,10 @@ pub(crate) async fn require_user_allowing_paused(
     require_user_with(state, token, PausedRule::Allow).await
 }
 
-pub(crate) async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
+pub(crate) async fn require_admin(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<AuthContext, ApiError> {
     let auth = require_user(headers, state).await?;
     if !auth.is_admin {
         return Err(ApiError::forbidden(
@@ -1036,7 +1049,10 @@ pub(crate) fn note_cookie_route_unlimited(
     true
 }
 
-pub(crate) fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
+pub(crate) fn enforce_auth_rate_limit(
+    headers: &HeaderMap,
+    route: &'static str,
+) -> Result<(), ApiError> {
     // Behind a proxy the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset or wrong: the
     // TCP peer is the proxy): the same client-key policy as the other limiters (`ClientIpPolicy::
     // limit_key`) applies. The three cookie routes are called by every signed-in browser, so one
@@ -1122,7 +1138,10 @@ pub(crate) fn authorization_bearer_token(headers: &HeaderMap) -> Option<&str> {
     value.strip_prefix("Bearer ")
 }
 
-pub(crate) fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+pub(crate) fn extract_cookie_token<'a>(
+    headers: &'a HeaderMap,
+    cookie_name: &str,
+) -> Option<&'a str> {
     // Every Cookie header line is read: HTTP/2 clients may send the cookie pairs as several
     // "crumb" lines, which the first-line-only read missed (F7). A line that is not text is skipped.
     for raw in headers

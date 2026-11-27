@@ -140,7 +140,11 @@ pub(crate) async fn request_keycloak_admin_token(
         .ok_or_else(|| ApiError::internal(0x00010004, "identity provider admin token missing"))
 }
 
-pub(crate) fn keycloak_registration_payload(email: &str, first: &str, last: &str) -> serde_json::Value {
+pub(crate) fn keycloak_registration_payload(
+    email: &str,
+    first: &str,
+    last: &str,
+) -> serde_json::Value {
     serde_json::json!({
         "username": email,
         "email": email,

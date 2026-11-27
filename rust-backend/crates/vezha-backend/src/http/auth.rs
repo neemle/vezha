@@ -136,7 +136,10 @@ pub(crate) fn vouched_email_is_submitted(vouched: &str, submitted: &str) -> bool
     vouched.trim().eq_ignore_ascii_case(submitted)
 }
 
-pub(crate) async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResponse, ApiError> {
+pub(crate) async fn login_oidc(
+    state: &AppState,
+    payload: &LoginRequest,
+) -> Result<AuthResponse, ApiError> {
     let email = payload.email.trim().to_lowercase();
     if email.is_empty() || payload.password.trim().is_empty() {
         return Err(ApiError::bad_request(

@@ -440,7 +440,11 @@ pub(crate) async fn reserve_user_verify_send(
     .await
 }
 
-pub(crate) async fn refund_user_verify_send(client: &tokio_postgres::Client, user_id: Uuid, now: Timestamp) {
+pub(crate) async fn refund_user_verify_send(
+    client: &tokio_postgres::Client,
+    user_id: Uuid,
+    now: Timestamp,
+) {
     if let Err(e) = client
         .execute(
             // Exactly ONE entry of that time (array_remove would take every equal one).

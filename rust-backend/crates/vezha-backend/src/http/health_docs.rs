@@ -51,7 +51,10 @@ pub(crate) async fn open_regular_file(path: &Path) -> Option<(tokio::fs::File, u
     meta.is_file().then_some((file, meta.len()))
 }
 
-pub(crate) fn agent_download_candidates(base: &Path, filename: &str) -> Option<[(PathBuf, String); 2]> {
+pub(crate) fn agent_download_candidates(
+    base: &Path,
+    filename: &str,
+) -> Option<[(PathBuf, String); 2]> {
     AGENT_BINARY_FILENAMES.contains(&filename).then(|| {
         [
             (

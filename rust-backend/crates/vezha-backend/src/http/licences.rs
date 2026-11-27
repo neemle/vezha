@@ -313,7 +313,10 @@ pub(crate) async fn lock_server_licenses(
     Ok(())
 }
 
-pub(crate) async fn lock_license(tx: &pg_pool::Tx<'_>, license_id: Uuid) -> Result<(), tokio_postgres::Error> {
+pub(crate) async fn lock_license(
+    tx: &pg_pool::Tx<'_>,
+    license_id: Uuid,
+) -> Result<(), tokio_postgres::Error> {
     tx.execute(LICENSE_LOCK_SQL, &[&license_id]).await?;
     Ok(())
 }

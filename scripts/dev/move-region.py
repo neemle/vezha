@@ -471,7 +471,14 @@ def cmd_move(a):
             write(cpath, ctext)
 
 
-def tree_items(root):
+def loosen(body):
+    """rustfmt-proof text: whitespace outside string / char literals dropped, trailing commas dropped."""
+    m = mask(body)
+    out = [ch for ch, mc in zip(body, m) if not (ch.isspace() and mc.isspace())]
+    return re.sub(r",(?=[)\]}])", "", "".join(out))
+
+
+def tree_items(root, loose=False):
     res = {}
     for dp, dn, fn in os.walk(root):
         dn[:] = [d for d in dn if d not in ("target", ".git")]
@@ -486,13 +493,15 @@ def tree_items(root):
                 body = item_text(text, it)
                 norm = re.sub(r"\bpub\((?:crate|super)\)\s+", "", body)
                 norm = re.sub(r'(include_(?:str|bytes)!\(\s*)"(?:\.\./)+', r'\1"', norm)
+                if loose:
+                    norm = loosen(norm)
                 key = (it["kind"], it["name"], hashlib.sha256(norm.encode()).hexdigest())
                 res.setdefault(key, []).append(os.path.relpath(os.path.join(dp, f), root).replace("\\", "/"))
     return res
 
 
 def cmd_verify(a):
-    b, c = tree_items(a.before), tree_items(a.after)
+    b, c = tree_items(a.before, a.loose), tree_items(a.after, a.loose)
     bad = 0
     for key in sorted(set(b) | set(c)):
         nb, nc = len(b.get(key, [])), len(c.get(key, []))
@@ -529,6 +538,7 @@ def main():
     p = sub.add_parser("verify")
     p.add_argument("--before", required=True)
     p.add_argument("--after", required=True)
+    p.add_argument("--loose", action="store_true", help="ignore whitespace outside literals and trailing commas (after rustfmt)")
     p.set_defaults(fn=cmd_verify)
     a = ap.parse_args()
     a.fn(a)

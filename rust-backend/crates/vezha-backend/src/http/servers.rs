@@ -243,9 +243,11 @@ pub(crate) const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
 
 pub(crate) const LOCK_SERVER_ROW_SQL: &str = "SELECT 1 FROM servers WHERE id = $1 FOR UPDATE";
 
-pub(crate) const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str = "SELECT to_regclass('enrollment_otps') IS NOT NULL";
+pub(crate) const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str =
+    "SELECT to_regclass('enrollment_otps') IS NOT NULL";
 
-pub(crate) const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHERE server_id = $1";
+pub(crate) const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str =
+    "DELETE FROM enrollment_otps WHERE server_id = $1";
 
 pub(crate) async fn delete_legacy_enrollment_otps(tx: &mut pg_pool::Tx<'_>, server_id: Uuid) {
     let present = match tx.query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[]).await {

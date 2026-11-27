@@ -96,7 +96,9 @@ pub(crate) fn trusted_proxies_from_lookup(
     Ok(Arc::new(proxies))
 }
 
-pub(crate) fn proxy_chain_warning_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn proxy_chain_warning_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
     let count =
         client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref()).unwrap_or(0);
     client_ip::proxy_chain_warning(count, lookup(client_ip::TRUSTED_PROXY_CIDRS_KEY).as_deref())

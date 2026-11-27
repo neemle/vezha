@@ -164,7 +164,9 @@ pub(crate) async fn aux_mode_readyz() -> &'static str {
     "ready"
 }
 
-pub(crate) async fn aux_mode_info(State(state): State<Arc<AuxModeState>>) -> Json<AuxModeInfoResponse> {
+pub(crate) async fn aux_mode_info(
+    State(state): State<Arc<AuxModeState>>,
+) -> Json<AuxModeInfoResponse> {
     Json(AuxModeInfoResponse {
         mode: state.mode,
         description: state.description,

@@ -2,9 +2,11 @@
 
 use crate::*;
 
-pub(crate) const BUSINESS_DB_KEYS: &[&str] = &["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"];
+pub(crate) const BUSINESS_DB_KEYS: &[&str] =
+    &["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"];
 
-pub(crate) const METRICS_DB_KEYS: &[&str] = &["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"];
+pub(crate) const METRICS_DB_KEYS: &[&str] =
+    &["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"];
 
 pub(crate) const MISSING_BUSINESS_DB_MESSAGE: &str = "missing business DB connection string; set ConnectionStrings__BusinessDb or BUSINESS_DB_CONNECTION";
 
@@ -95,7 +97,8 @@ pub(crate) fn upgrade_base_notice(
 
 pub(crate) const AGENT_BINARY_DIR: &str = "/app/downloads";
 
-pub(crate) const PRODUCTION_KEYS: &[&str] = &["produnction", "production", "PRODUNCTION", "PRODUCTION"];
+pub(crate) const PRODUCTION_KEYS: &[&str] =
+    &["produnction", "production", "PRODUNCTION", "PRODUCTION"];
 
 pub(crate) fn parse_public_base_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
@@ -374,7 +377,9 @@ pub(crate) async fn assemble_app_state(
     }))
 }
 
-pub(crate) fn compute_agent_binary_checksums_in(base: &std::path::Path) -> HashMap<String, (String, u64)> {
+pub(crate) fn compute_agent_binary_checksums_in(
+    base: &std::path::Path,
+) -> HashMap<String, (String, u64)> {
     let mut out: HashMap<String, (String, u64)> = HashMap::new();
     for name in AGENT_BINARY_FILENAMES {
         let path = base.join(name);
