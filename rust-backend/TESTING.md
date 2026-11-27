@@ -29180,3 +29180,95 @@ H7 platform admin (lists and operations, the macros, `ROLE_CHANGE_LOCK`, the cus
 ### Leftovers
 
 Containers `r8h37a-work`, `r8h37a-pg` stopped and removed by name; `cargo clean` of `/target/r8h37a`, `/target/r8h37a-clippy`, `/target/r8h37a-arch` and the `r8h37a-*` files of the target volume; scratchpad files `r8h37a_*` listed in the report (a recursive / wildcard remove is hook-blocked).
+
+## VEZHA-37 H0-H9a QA
+
+Branch `run8-h37a-qa`, cut from `run8-h37a` (`1787e433`, main `a26877bb`); one commit on top (`64d6e52a`, tests only: `src/source_corpus.rs`). Independent second reader of the claim "ZERO behaviour change" of H0, S0, H1, H2abc, H3, H3b, H4, H5, H6, H8, H9a. The dev's verifier (`scripts/dev/move-region.py`) was NOT used. Everything ran in `vezha165-live:1` (Rust 1.100.0) from `git archive` tar copies (no bind mount), `CARGO_HOME=/cargo-home`, targets `/target/r8h37aq*`, offline, `--locked`; the plain tier in a container with `--network none` and 0 `VEZHA_TEST_*` variables, the DB tier against `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0`, `PROTOC_INCLUDE` per `## VEZHA-178 / VEZHA-181 integration`.
+
+**Verdict: PASS WITH NOTES.** No behaviour change found in the production code. One MEDIUM finding in the test scaffolding (a source-scan pin that went partly blind, closed here by a new test) and four LOW / INFO notes. Nothing in `stack/`, `frontend/`, `agent/`, `ci/baselines/` was touched by this QA; no production code was changed.
+
+### Findings (severity-ranked)
+
+| # | severity | finding | repro / evidence |
+|---|---|---|---|
+| 1 | MEDIUM (test coverage, not behaviour) | `vezha33_f2_tests::qa_f2::qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it` reads `main.rs` and the TOP-LEVEL files `<module>.rs` of the production modules (`let Ok(text) = read_to_string(..) else { continue }`). The split's directories (`bootstrap/`, `http/`, `integration/`, `mcp/`) have no `bootstrap.rs` / `http.rs` / ..., so they are silently skipped: code that moved there is no longer scanned for a call of the test-only `PgPool::unconnected()` (the `scanned > 20` self-check still holds). The dev adapted the other `main.rs` reader of that file (`qa_the_health_handler_is_database_only`) but not this one. | MUTATION: `pub(crate) fn zz() { let _ = crate::pg_pool::PgPool::unconnected(); }` appended to `http/favorites.rs` -> the pin stays GREEN (before the split the same line in `main.rs` made it red). Closed by the new `corpus_guard_tests::no_file_of_the_main_family_names_the_test_only_unconnected_pool` (red on the same mutation). The old pin itself is left as the dev wrote it: the clean fix is to make it walk the directories (owner / next slice). |
+| 2 | LOW (prospective vacuity) | The corpus is a fixed list of inputs (`app_state.rs`, `compat.rs`, `bootstrap/`, `http/`, `integration/`, `mcp/`, `main.rs`). Every pin that ASSERTS a handler's shape fails loudly when the handler leaves the list (`expect`), but the ABSENCE pins (`!main.contains("struct Store")`, `"_in_memory"`, `"bind_mode("` count, `let _ =` ...) pass vacuously for code in a directory the list does not name (G1 `grpc/`, the persistence adapters of VEZHA-35). Same scope as before the split (they only ever read `main.rs`), so not a regression of this change. | CONTROL: `zz_in_memory_twin()` in a new `src/zz_outside_corpus.rs` -> `auth_f1_tests::main_has_no_store_no_in_memory_twin_...` stays GREEN. New guards: `a_new_production_module_is_a_decision_about_the_corpus` (a `mod x;` in `main.rs` that is neither in the family nor in an explicit list fails and names `build.rs`), `every_handler_the_router_names_is_defined_in_the_corpus` (>= 100 routed handler names, all `fn name(` in the corpus), `the_corpus_holds_every_file_of_the_main_family_and_main_rs_last` (every family file byte for byte, `main.rs` last). The first red on the control file. |
+| 3 | LOW (observable, inherent to a move) | The `target` of every tracing event of the moved code changes (`vezha_backend` -> `vezha_backend::http::clusters`, `::bootstrap::config`, ...) and so do panic locations (`src/main.rs:N` -> new file). `RUST_LOG` directives that name `vezha_backend` still match (prefix); nothing in the repository (`stack/`, `log_filter.rs`, the code) reads an event target or `module_path!` / `type_name`. A log pipeline that keys on the exact target `vezha_backend` would see a change. | Release binary of `a26877bb` against `1787e433`, same inputs: every line identical after replacing the target (`WARN vezha_backend: web root path is missing` / `INFO vezha_backend: migrate command completed` against `vezha_backend::bootstrap::config` / `::bootstrap::utility`). |
+| 4 | INFO | The dev's report says "five scans adapted", the diff has SIX adapted test functions: `only_main_rs_and_the_hub_module_touch_the_agent_hub`, `production_sources`, `no_other_source_file_writes_rules_or_groups`, `qa_the_health_handler_is_database_only`, `the_start_warms_the_business_pool_...`, `the_unified_otps_row_of_a_join_or_reconnect_mint_...` (the section itself names the six). Each is stronger or equal (see below). | the syn comparison below. |
+| 5 | INFO | Release binary is 29.09 MB before, 30.35 MB after (+4.3 %) for identical code (longer module paths in every tracing callsite and panic location, different codegen unit placement). Not a behaviour change. | `ls -l` of the two release builds. |
+| 6 | INFO | The new guard tests add 4 plain tests: the plain floor of `ci/baselines/test-floor.txt` must be raised 2265 -> 2269 by the integrator (`ci/baselines/` is out of this QA's scope; measured 2269 with `FLOOR_SLACK=4`). | below. |
+
+### Independent purity proof (syn, not the dev's tool)
+
+A throwaway cargo project (`syn 2.0.119` with `full` + `visit-mut`, `proc-macro2`, `quote`, `sha2`) parses EVERY `.rs` file of `src/` of `a26877bb` (357 files) and of `1787e433` (400 files) and walks every item (fn, impl and its fns / consts / types, trait and its items, struct, enum, union, const, static, type, macro_rules, mod, use, extern crate), recursing into inline modules. For each: `(kind, qualified name, sha256 of the token stream)` with visibility removed everywhere (also on fields and nested items) and doc attributes replaced by a placeholder (and hashed separately); fns also get a signature hash and a BODY hash. All other attributes (`cfg`, `cfg_attr`, `derive`, `allow`, `tracing::instrument`, `utoipa`) are part of the item tokens. The multisets (13740 items before, 13848 after) are compared:
+
+| result | count |
+|---|---|
+| items removed (in the old tree only), expected cases below | 105 |
+| items added (in the new tree only), expected cases below | 213 (of which 108 are the new `mod` / `use` skeleton) |
+| items whose token stream, DOC comments included, differs for any other reason | **0** |
+| fn BODIES that differ other than by the declared test adaptations | **0** |
+
+The 105 changed items are exactly: 84 test fns / consts whose `include_str!("main.rs")` became `crate::source_corpus::MAIN` (S0); the `SWAGGER_SPEC_JSON` const (`include_str!("swagger.json")` -> `"../swagger.json"`, the file is the same); 14 production fns whose only token difference is a trailing comma in the parameter list added by rustfmt (SIGNATURE only, the BODY hash is equal in each: `proxy_chain_warning_from_lookup`, `keycloak_registration_payload`, `aux_mode_info`, `compute_agent_binary_checksums_in`, `agent_download_candidates`, `login_oidc`, `reject_if_blocked_or_deleted`, `refund_user_verify_send`, `lock_license`, `require_user`, `require_user_from_token`, `require_admin`, `enforce_auth_rate_limit`, `extract_cookie_token`); and the 6 adapted scans (each diff read: `only_main_rs_and_the_hub_module_touch_the_agent_hub`, `production_sources`, `no_other_source_file_writes_rules_or_groups` count the family files as `main.rs`, i.e. equal; `qa_the_health_handler_is_database_only` and `the_start_warms_the_business_pool_...` read the corpus instead of `src/main.rs`, equal or wider; `the_unified_otps_row_...` changes the end marker from `create_alert_rule` to `get_cluster_my_role`, which in the corpus is 100 lines after `generate_reconnect_otp`: a tight interval, so the claim "tighter" holds). The 213 added items are the 105 new forms of the changed items above plus 108 to 112 skeleton items (the multiset arithmetic counts 108, the row listing 112): 33 `use crate::*;` (30 in moved files, 3 in test files), 44 `mod` lines (the `mod.rs` files of `bootstrap/`, `http/`, `http/dto/`, `integration/` and the new ones in `main.rs`), the 30 `#[allow(unused_imports)] use crate::<module>::*;` lines of `compat.rs`, `use compat::*;` and the three `use <licence macro>;` lines of `main.rs`, and `source_corpus::MAIN`. Nothing else: no function, struct, enum, const, static, impl, trait, macro or attribute was added, dropped or altered; the multiset of macro names (`licence_in_force_today`, `license_is_active_today`, `assignment_is_pending_today` in `main.rs`, the others in unmoved test files and `owner_standing.rs` / `storage_health.rs`) is identical, so there is no macro-name collision (the three licence macros keep their text order in `main.rs`; the moved licence code reaches them by the `pub(crate) use <name>;` path import, not by text order).
+
+A line-multiset cross-check (every non-blank trimmed line of every `.rs` file, `pub(crate) ` removed): 278868 lines before, 279142 after; no comment line is lost (63 added, all header comments of the new files and the three adapted tests; 0 removed); the other differences are the rustfmt line wraps of the same tokens.
+
+Router and middleware: `build_router` of `a26877bb` (`main.rs`, 398 lines) and of `http/router.rs` (after removing `pub(crate) `) are byte-identical (`diff` empty): the 108 `.route(` calls, the `.fallback(spa_fallback)` and the five `.layer(..)` calls (`from_fn_with_state` x3, `from_fn` x2, `csrf_guard` among them) and `.with_state` in the same order. The route inventory, the swagger document and all snapshots / wire fixtures are unchanged: `git diff a26877bb..1787e433 --stat -- snapshots wire_fixtures route_inventory.snap swagger.json` is empty, `route_inventory_tests` is green.
+
+### Glob / shadowing (name resolution)
+
+The split adds `use crate::*;` to every moved file (30), `use compat::*;` to `main.rs` and 30 `pub(crate) use crate::<module>::*;` to `compat.rs`; no moved file has any other `use`. The old namespace was ONE flat module (no two items of the same name per namespace, or `main.rs` did not compile), and every item still exists exactly once: the list of top-level names defined by more than one file of the main family is only the nested `mod` names (`alerts`, `audit`, `auth`, `clusters`, `favorites`, `licences`, `notifications`, `servers` in `http/` and `http/dto/`; `metrics` in `main.rs` and `http/dto/`), which are not reachable through `crate::*`. So a name used by moved code resolves either to its own file's item (the same item as before) or, through the one glob, to the same item of the flat old namespace; a local item shadowing a glob import cannot change the meaning. The only NEW names in the crate root are the modules `app_state`, `bootstrap`, `compat`, `http`, `integration`, `mcp` (and `source_corpus`, test-only): `http` is not a direct dependency (axum's is reached as `axum::http::..`), no file spells `http::` / `integration::` / `mcp::` / `bootstrap::` outside `crate::`, no test file defines such an item. The files that define a name also defined by a moved item (48 pairs against 41 before) are all nested-module false hits, not new shadowing.
+
+### Behaviour proofs, measured numbers
+
+| gate | result |
+|---|---|
+| plain tier, `1787e433`, no network, 0 `VEZHA_TEST_*`, `FLOOR_SLACK=0` | **2265 passed**, 0 failed, 1783 ignored, floor 2265, 362 s with the build; snapshot drift check (a real `git` repository in the container) clean |
+| whole DB tier, `1787e433`, Postgres `max_connections=100` | **1783 passed**, 0 failed, floor 1783, 1145 s, snapshots unchanged |
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | 129 in 31 groups = the baseline of the tree; per-lint sums against `a26877bb` (129 in 18 groups) EQUAL for all 12 lints (`collapsible_if` 20, `doc_overindented_list_items` 10, `explicit_auto_deref` 82, `too_many_arguments` 4, `unnecessary_map_or` 4, `type_complexity` 3, six with 1): the 13 new groups are the same warnings under their new files |
+| `arch-gate.sh` | exit 0, 24260 in 167 groups = baseline |
+| `check-ci-guards.sh` | OK |
+| release build (`cargo build --release --locked -p vezha-backend`), `a26877bb` and `1787e433` | both build; same inputs, same output after the target rewrite: `MODE` unset (exit 1, the missing `OIDC_ISSUER_URL` message), `MODE=nonsense` (exit 1, the same list of allowed values), `MODE=business-api` without a database string, `live-view`, `audit-export`, `notifications`, `alert-evaluator` (the stubs), `MODE=db-migrator` against the disposable Postgres (88 lines of log, exit 0); the post-split `MODE=business-api` against it answers `GET /api/health` 200 `ok` and `GET /api/clusters` 401 |
+| `cargo doc` | not run (nothing documents differently: no doc comment differs, see the DOC multiset) |
+| plain tier with the 4 new tests (`FLOOR_SLACK=4`) | **2269 passed**, 0 failed; snapshots unchanged |
+
+### Source-scan pins: mutation results (S0 corpus)
+
+Corpus inputs (`build.rs`): `app_state.rs`, `compat.rs`, every `.rs` of `bootstrap/`, `http/`, `integration/`, `mcp/` (sorted by path), `main.rs` last; every file that holds handler code today is in it, and every routed handler name (>= 100) is `fn name(` in the corpus. The corpus drops `pub(crate) ` at the start of a line only (no line in the moved files starts with `pub(crate) ` inside a string literal). 12 mutations were applied to ONE copy of the tree (all compile; one build, the pins run by name), each planted in a MOVED file:
+
+| # | pin | mutation (file) | result |
+|---|---|---|---|
+| 1 | `delete_cluster_gives_the_connection_back_before_the_nats_publish` | `announce_rules_changed` before `drop(_pool_guard)` (`http/clusters.rs`) | red |
+| 2 | `the_cluster_row_is_locked_before_the_group_row_in_both_rule_writes` | group lock before cluster lock in `create_alert_rule` (`http/alerts.rs`) | red |
+| 3 | `the_start_warms_the_business_pool_after_the_preparation_...` | `pool.warm(..)` removed (`bootstrap/config.rs`) | red |
+| 4 | `the_issue_is_one_statement_and_the_handler_refuses_before_running_it` and `each_server_write_is_one_statement_with_its_audit_row_in_it` | advisory lock call removed from `issue_license_to_server` (`http/licences.rs`) | both red |
+| 5 | `the_unified_otps_row_of_a_join_or_reconnect_mint_...` | `let _ = client.query_opt(..)` in `generate_reconnect_otp` (`http/clusters.rs`) | red |
+| 6 | `bind_mode_is_called_exactly_twice_in_main_rs` | a third `"bind_mode("` (`http/auth.rs`) | red |
+| 7 | `no_handler_takes_a_uuid_from_the_path_with_the_axum_extractor` | `AxumPath<Uuid>` handler (`http/clusters.rs`) | red |
+| 8 | `the_incident_metrics_handler_gives_its_business_connection_back_...` | `drop(_pool_guard)` removed from `get_incident_metric_snapshots` (`http/alerts.rs`) | red |
+| 9 | `every_update_and_delete_route_decides_through_the_one_helper` | the 403 code of `delete_alert_rule` changed (`http/alerts.rs`) | red |
+| 10 | `qa_the_channel_pairs_run_inside_one_transaction_each` | the otp statement of `delete_notification_channel` altered (`http/notifications.rs`) | red |
+| 11 | `qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it` | `PgPool::unconnected()` call (`http/favorites.rs`) | **GREEN: finding 1** (the new guard is red) |
+| 12 | control: `main_has_no_store_no_in_memory_twin_...` | `zz_in_memory_twin()` in `src/zz_outside_corpus.rs`, a module outside the corpus | GREEN by design (finding 2; the new `a_new_production_module_...` guard is red) |
+
+Ten of the twelve pins (eleven tests) went red as they must; the two that stayed green are findings 1 and 2.
+
+### Decisions of the dev: opinion
+
+1. The three licence macros stay in `main.rs` with `pub(crate) use <name>;`: ACCEPT. A `macro_rules!` is in scope by text below its definition; a path import (valid for `macro_rules!` since 2018, `use` after the definition) makes it reachable from `http/licences.rs`, which is declared before it. No macro name is defined twice in the crate (see above). Move them with the licence code in H7 as planned.
+2. The corpus drops `pub(crate)`: ACCEPT as an interim seam (documented, retired with F1). The price is a corpus that does not show a visibility (a pin that wanted "this stays private" cannot see it); no existing pin asserts one. A tolerant matcher in the scans would be cleaner; not worth doing before F1.
+3. The clippy baseline refreshed by script (18 -> 31 groups): ACCEPT, verified: the total and every per-lint sum are equal, and a fresh clippy run on the tip gives 129 = the baseline.
+4. `scripts/dev/move-region.py` is committed as a dev tool: fine. It is not exported: `ci/public-export/allowlist.txt` is a deny-by-default list that names `scripts/ci/*`, `scripts/build-agent-*`, `scripts/public-export/*` only (and `rust-backend/` is not in the export at all); `export.sh --list --rev 1787e433` selects no `scripts/dev` and no `vezha-backend` path.
+
+### Hygiene
+
+20 commits `a26877bb..1787e433`, all authored and committed by `Pavlo Ratushnyi <p.ratushnyi@umber.tech>`; no `Co-Authored-By`, no "Generated with", no `claude` / `anthropic` in any message; no `.claude/` path in the diff; the history keeps comments in the wrong place in the intermediate commits (known, `d92c9f45` relocates them; not rewritten). `git diff --name-status` touches outside `vezha-backend/src` only `ci/arch/architecture.toml`, `ci/arch/baseline.txt`, `ci/baselines/clippy-backend.txt`, `build.rs`, `TESTING.md` and `scripts/dev/move-region.py`. `agent/`, `proto/`, `stack/`, `frontend/` and `ci/baselines/test-floor.txt` untouched.
+
+### What this QA added
+
+`src/source_corpus.rs` gains `corpus_guard_tests` (4 plain tests, tests only, `fmt` and `clippy` clean): `the_corpus_holds_every_file_of_the_main_family_and_main_rs_last`, `every_handler_the_router_names_is_defined_in_the_corpus`, `a_new_production_module_is_a_decision_about_the_corpus` (a list of the 51 production modules outside the corpus: a new one, e.g. `grpc/`, fails until someone decides), `no_file_of_the_main_family_names_the_test_only_unconnected_pool`. The plain floor must go 2265 -> 2269.
+
+### Leftovers
+
+Containers `r8h37aq-work`, `r8h37aq-db`, `r8h37aq-pg` stopped and removed by name; `cargo clean` of `/target/r8h37aq`, `/target/r8h37aq-ast`, `/target/r8h37aq-clippy`, `/target/r8h37aq-rel`; the throwaway syn project and the scratchpad files `r8h37aq_*` removed by explicit name. The local branch `run8-h37a-qa-already` (created by a slip, same commit as `1787e433`) is left: `git branch -d` is hook-blocked.
