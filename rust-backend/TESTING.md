@@ -29180,3 +29180,104 @@ H7 platform admin (lists and operations, the macros, `ROLE_CHANGE_LOCK`, the cus
 ### Leftovers
 
 Containers `r8h37a-work`, `r8h37a-pg` stopped and removed by name; `cargo clean` of `/target/r8h37a`, `/target/r8h37a-clippy`, `/target/r8h37a-arch` and the `r8h37a-*` files of the target volume; scratchpad files `r8h37a_*` listed in the report (a recursive / wildcard remove is hook-blocked).
+
+### H7-H10 and remaining steps
+
+Branch `run8-h37b`, cut from `run8-h37a` (`1787e433`, `main.rs` 12319 lines). The same mover (`scripts/dev/move-region.py`, the version that carries the leading comments with an item) and the same rules: whole top-level items, `pub(crate)` on the item / the named fields / the inherent methods and nothing else, `use crate::*;` at the head of a new file, one `pub(crate) use <module>::*;` per module in `src/compat.rs`. Built and run in `vezha165-live:1` from a tar copy (`git archive`, no bind mount), `CARGO_HOME=/cargo-home`, targets `/target/r8h37b*`, offline, `--locked`; the plain tier in a container with NO network and no `VEZHA_TEST_*` variable (counted: 0), the DB tier in a second container on `vezha165-net` against `r8h37b-pg` (`max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`). No ticket was created; `agent/`, `proto/`, `stack/`, `frontend/`, `src/mcp/mod.rs` and the floor files are untouched.
+
+#### Steps (commit order)
+
+| step | commit | what | items |
+|---|---|---|---|
+| dev | `25c9d0f5` | the verifier now also hashes the unnamed `other` items (a `tokio::task_local!` block is one; the earlier verifier skipped them) and skips comment-only stub headers; no production file | - |
+| H7 | `529a1036` | platform admin: lists, dashboard, customer / server / geo-block lists and the three licence macros (with their `pub(crate) use <macro>;` lines, now in the lists file: `licences.rs` and the ops file reach them by path through the facade) -> `http/platform_admin_lists.rs`; server block / pause / IP-stick, licence cancel, geo-block create / delete, user licence / pause / IP policy / role, `ROLE_CHANGE_LOCK`, customer actions and locks, disk usage, clear metrics, vacuum -> `http/platform_admin_ops.rs` | 35 + 38 |
+| H9b | `cd48c27d` | live telemetry (stream DTOs, the SSE stream, the Redis read, the converters) -> `http/telemetry_live.rs`; container / service validators, services, containers, forensics, integrity watches, `upgrade_agent`, `execute_agent_command` and its NATS path, the audited agent write helpers -> `http/server_ops.rs` | 41 + 79 |
+| H10 | `e3f7d843` | `require_remote_session_allowed`, `ws_terminal`, `ws_vnc`, `ws_docker_exec`, the tunnels, the browser close helpers, the origin check -> `http/ws.rs`; `TerminalAuditCtx` and the three terminal runners -> `http/ws_terminal.rs` (new); the session tick, watchdog and unanswered-tick counter -> `http/ws_session.rs` (new); the `verify_server_*` gates, server role helpers, path-cluster ownership, `lookup_server_cluster`, `has_cluster_membership_with` -> `http/access.rs`; two `mod` lines in `http/mod.rs` | 38 + 14 + 23 + 26 |
+| H11a | `b16f0bdb` | `OidcSettings`, the connect helpers, the connection-string parsers, the GeoIP reader loader -> `bootstrap/config.rs`; the schema SQL constants, the legacy user sync, the legacy-table probes -> `bootstrap/schema.rs` (new); the mail client (SMTP bounds, `send_email*`, address redaction) -> `integration/mail.rs` (new); the signal waiter -> `bootstrap/business_api.rs`; the agent version / binary-name constants -> `http/health_docs.rs` | 20 + 11 + 18 + 1 + 2 |
+| H11b | `e2f05599` | Prometheus routes -> `http/metrics_routes.rs`; the audit insert -> `http/audit.rs`; the legacy password helpers and `load_user_by_*` -> `http/auth_support.rs`; row and response converters -> `http/dto/convert.rs` (new); the cluster / server role gates and `get_caller_cluster_role_db` -> `http/access.rs`; the role-refusal log, SPA fallback, static file serving, security headers -> `http/middleware.rs`; the DB-error and validation helpers -> `http/support.rs` (new); `ApiError` with its impls and the 503 constants -> `http/api_error.rs` (new) | 6 + 4 + 5 + 28 + 14 + 19 + 30 + 8 |
+| baseline | `83ead9f3` | clippy baseline refreshed BY SCRIPT (`clippy-gate.sh --refresh backend`) | see below |
+| docs | this commit | this section | - |
+| baseline | the LAST commit | arch baseline refreshed BY SCRIPT (`arch-gate.sh --refresh --allow-increase`) | see below |
+
+Every step was a mover run followed by `cargo fmt --all` (the `pub(crate)` pushes some signatures over the width; line wraps only; the verifier runs with `--loose`, which ignores whitespace and trailing commas but hashes comments). The new modules are listed in `http/mod.rs`, `http/dto/mod.rs`, `bootstrap/mod.rs` and `integration/mod.rs`; the `mod` block of `main.rs` is untouched. The `ci/arch/architecture.toml` globs (`http/**`, `bootstrap/**`, `integration/**`) cover the new files.
+
+#### What stays in `main.rs` (869 lines: AC1 met, limit 2000)
+
+The `use` block, the sorted `mod` block of H0, `use compat::*;`, `main()` with the `MODE` dispatch (`init_tracing`, `run_utility_command`, `ServiceMode::from_env`, `run_mode`), three documented `use codes::...;` lines and the inline `mod tests` (457 lines).
+
+#### File table (production lines)
+
+| file | before (`1787e433`) | after |
+|---|---|---|
+| `main.rs` | 12319 | **869** (of which the inline `mod tests` 457) |
+| `http/platform_admin_lists.rs`, `platform_admin_ops.rs` | 2 + 2 | 1040, 1207 |
+| `http/telemetry_live.rs`, `server_ops.rs` | 2 + 2 | 716, 1660 |
+| `http/ws.rs`, `ws_terminal.rs`, `ws_session.rs`, `access.rs` | 2, -, -, 2 | 1084, 814, 702, 946 |
+| `http/api_error.rs`, `support.rs`, `dto/convert.rs` | - | 202, 265, 433 |
+| `http/middleware.rs`, `audit.rs`, `metrics_routes.rs`, `auth_support.rs`, `health_docs.rs` | 75, 137, 525, 1488, 309 | 456, 242, 832, 1567, 323 |
+| `bootstrap/config.rs`, `schema.rs`, `business_api.rs` | 506, -, 60 | 867, 863, 90 |
+| `integration/mail.rs` | - | 364 |
+| `compat.rs` | 93 | 132 |
+| **the family** (`main.rs`, `app_state.rs`, `compat.rs`, `bootstrap/`, `http/`, `integration/`, `mcp/`) | 24206 | 24363 (+157: file headers, `use crate::*;`, 13 compat blocks, rustfmt wraps) |
+
+The largest new file is `http/alerts.rs` (1871, from H5); no production file of the family is over 2000 lines. `grpc_modes.rs` (8269) and `alert_eval.rs` (2532) are the only file-size offenders left.
+
+#### Verification of "pure move" (per step and over the series)
+
+* **Item multiset** (`move-region.py verify --loose`, which now also hashes the unnamed items; 9671 items, tests included): H7, H9b, H10, H11a and H11b each compared with the tree before the step: **0 differing** (H9b: 2 lines, the adapted scan below); the series (the source tree of `1787e433` against the final one): **2 differing lines = the one scan adapted on purpose**. Nothing else changed in any item, comments included.
+* **Line multiset** of the whole series (`pub(crate)` removed, blank lines ignored): 153 lines added-not-removed and 32 removed-not-added. The added ones are 13 `use crate::*;` + 13 `#[allow(unused_imports)]` + 13 compat `use` lines, the re-wrapped halves of the 32 signatures that `rustfmt` broke after the `pub(crate)` was added (the 32 removed lines are their one-line forms) and the 3 lines of the adapted scan; no statement was added or removed.
+* **The `other` item**: `integration/mail.rs` carries the `#[cfg(test)] tokio::task_local!` block (the unnamed chunk also holds `smtp_dialogue_timeout` and `MAIL_FAILURE_TEXT`); its static got `pub(crate)` BY HAND (tests name it `crate::TEST_SMTP_DIALOGUE_TIMEOUT`), the only manual visibility edit; the verifier hashes the block without the `pub(crate)`.
+* **Snapshots**: SHA-256 over the 1072 files of `snapshots/`, `wire_fixtures/`, `route_inventory.snap` and `swagger.json`, computed in the container: `b5ad394d5d5a3c20464a281c8dff8a2cea92f20eba97f1d9c9fbb7c722bec4e6` on the base, after H7, H9b, H10, H11a, H11b and after the DB tier: unchanged (the snapshot-drift step of `backend-tests.sh` cannot run without `.git`, as before).
+* **One scan adapted** (the only test edit): `app_config_tests::no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header` found `upgrade_agent` and `upgrade_download_base` in `main.rs`; it now reads `crate::source_corpus::MAIN` (the corpus of the business API, where a moved item still starts at the beginning of a line); every assertion is unchanged. It was RED in the first H9b run (2262 passed, 1 failed: the scan could not find the call) and green after the edit.
+* **A stale binary caught**: my first H10 run printed 2265 with no `Compiling vezha-backend` line: the sources came in by `cp -a` with their old modification times and cargo kept the previous binary. The run script now `touch`es every source and prints how many times the crate compiled; H10, H11a and H11b were run again that way (one compile each) and those are the numbers below. H7 and the second H9b run had compiled (their logs have the line).
+
+#### Measured gates (final code tree = `e2f05599`; the later commits touch baselines and this file only)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK (`cargo fmt --all --check`) |
+| clippy (`clippy-gate.sh backend`) | total **129** = the baseline; 31 -> 38 (lint, file) groups: the lints moved with their code (`collapsible_if` 20, `explicit_auto_deref` 82, `doc_overindented_list_items` 10, `too_many_arguments` 4, `type_complexity` 3, `unnecessary_map_or` 4, `manual_range_contains`, `needless_borrow`, `redundant_locals`, `format_in_format_args`, `manual_is_multiple_of`, `while_let_loop` 1 each): **per-lint sums equal**, nothing new; refreshed by `clippy-gate.sh --refresh backend` in its own commit (`83ead9f3`) |
+| plain tier (no `VEZHA_TEST_*`, no network; counted against the floor 2265, floor file not edited) | **2265 passed**, 0 failed, 1783 ignored on the base (`1787e433`, 259 s), after H7 (294 s), H9b (245 s, after the scan fix), H10 (266 s), H11a (333 s) and H11b (252 s) |
+| whole DB tier (`cargo test -p vezha-backend -- --ignored --test-threads 8`, Postgres `max_connections=100`) | **1783 passed**, 0 failed, no `LEAKED DATABASE`, 1156 s on the final code tree |
+| `check-ci-guards.sh` | OK |
+| arch gate | ratchet exits 0 with the baseline of the last commit (it exits 1 on the unrefreshed baseline: new groups of moved findings); delta below |
+| floors | `plain 2265`, `db 1783`: unchanged and not edited (a pure move changes no count) |
+
+#### Arch delta by rule (the last commit; `arch-gate.sh --refresh --allow-increase`)
+
+Total **24260 -> 11941**, groups **167 -> 190**. Without `file-size` the total is **1140 -> 1140**: every rule keeps its count; only the files changed.
+
+| rule | count before -> after | groups before -> after | why |
+|---|---|---|---|
+| `file-size` | 23120 -> 10801 | 3 -> 2 | the `main.rs` finding (12319) is gone; `grpc_modes.rs` 8269 and `alert_eval.rs` 2532 unchanged |
+| `db-handle-outside-adapter` | 287 -> 287 | 34 -> 42 | the handlers moved with their code (platform admin, server ops, ws, access, support) |
+| `raw-sql-call` | 330 -> 330 | 31 -> 36 | the same |
+| `raw-sql-literal` | 333 -> 333 | 33 -> 39 | `platform_admin_ops.rs` 24, `server_ops.rs`, `ws.rs`, ... |
+| `sql-interpolated` | 46 -> 46 | 14 -> 17 | `platform_admin_lists.rs` 5, `platform_admin_ops.rs` 2, `metrics_routes.rs` and `access.rs` 1 each |
+| `infra-literal-nats` | 39 -> 39 | 9 -> 11 | the literals that were in `main.rs` are in `bootstrap/` and `integration/` files |
+| the rest (`infra-literal-redis` / `-url`, `layer-edge`, `forbidden-crate-use`, `unmapped-file`, `architecture`) | equal | equal | |
+
+Every increase is a pure relocation (the same count left `main.rs`): accepted as such in the task, nothing new.
+
+#### Planted failures
+
+| # | planted | killed by |
+|---|---|---|
+| 1a | one byte in a moved text (`PEER_ADMIN_REFUSED_TEXT` in `http/platform_admin_ops.rs`, `cannot` -> `cannoT`) | `move-region.py verify --loose` exit 1: `DIFF const PEER_ADMIN_REFUSED_TEXT` before 1 (`main.rs`) after 0, and the changed text once (4 differing against the 2 of the unplanted series) |
+| 1b | a moved function deleted (`escape_like` of `http/support.rs`; the cut also took the neighbour) | verifier exit 1: 9670 items after against 9671 before, `DIFF fn escape_like` before 1 after 0 |
+| 2 | the route `GET /api/platform-admin/customers` removed from `http/router.rs` | `route_inventory_tests::route_inventory_is_unchanged` red (`cargo test` exit 101; the tree compiled, so it is the inventory that caught it) |
+| 3 | the `pub(crate) mod ws_terminal;` line of `http/mod.rs` dropped (the verifier cannot see this one: it walks files, not modules) | compile error: `cargo test --no-run` exit 101, `E0432 unresolved import crate::http::ws_terminal` and the `super::TERMINAL_AUDIT_*` imports of its tests (10 error lines) |
+
+The working tree was restored after each plant (`diff -r` against the committed source: identical).
+
+#### Remaining steps and deviations (listed, NOT done)
+
+* **G1 (`grpc_modes.rs` -> `grpc/`)**: not done. (a) Its prerequisite is not in place: slice S0 built the source corpus for the `main` family only, and 25+ test files read `include_str!("grpc_modes.rs")` directly; a move needs the `GRPC` corpus and a mechanical re-pointing of those files first. (b) `impl AgentHub` is ONE item of 2323 lines (`grpc_modes.rs` lines 1148 to 3470): a pure move of items cannot bring that file under the 2000-line limit; splitting an `impl` block is not a move (the verifier compares items). (c) The plan runs G1 after VEZHA-34 D2, which edits the policy functions. Proposal: S0b (the corpus for `grpc_modes`), then G1 with the facade in `grpc_modes.rs` (its 28 test modules `use super::*` of it), then a separate, reviewed split of `impl AgentHub`.
+* **C1 (composition root with per-MODE dependencies)**: not done and not a move: it builds `bootstrap::Deps` from `build_deps(mode, &AppConfig)` and needs PG0 and O0 to O4 (the VEZHA-35 / VEZHA-36 ports) that do not exist yet; its AC3 test (counting fakes per MODE) is new work. `main()` and the `MODE` dispatch stay in `main.rs` as the plan says.
+* **F1 (`compat.rs` test-only, the size ratchet)**: not done: the production modules reach each other through `use crate::*;` and the compat facade, so making it `#[cfg(test)]` means replacing that glob with explicit imports in about 60 files (behaviour-neutral but not mechanical), and the VEZHA-39 C6 ratchet is a CI step. The corpus `pub(crate)` stripping (decision 1 of H0-H9a) retires with it.
+* The three `use codes::...;` lines and the `#[allow(unused_imports)] use compat::*;` stay in `main.rs` until F1.
+* Test code (the inline `mod tests` of `main.rs`, 457 lines, and the `*_tests` modules) stays where it is; tests are not part of the production size limit in this story.
+
+#### Leftovers
+
+Containers `r8h37b-work` (stopped and removed by name at the end; `r8h37b-db` and `r8h37b-pg` were removed after the DB tier); `cargo clean` of `/target/r8h37b`, `/target/r8h37b-clippy`, `/target/r8h37b-arch`; scratchpad files `r8h37b_*` listed in the report (a recursive / wildcard remove is hook-blocked).
