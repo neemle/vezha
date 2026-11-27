@@ -450,7 +450,9 @@ fn run(mode: ResolveMode, seed: u64, n: u32) -> Stats {
 #[test]
 fn twenty_thousand_random_requests_never_leave_the_roots_and_every_success_matches_the_oracle() {
     let started = std::time::Instant::now();
-    let stats = run(ResolveMode::Auto, 0x9E37_79B9_7F4A_7C15, 20_000);
+    let stats = within(300, || {
+        run(ResolveMode::Auto, 0x9E37_79B9_7F4A_7C15, 20_000)
+    });
     eprintln!(
         "fuzz auto: {} reads ({} ok, {} refused, {} bytes), {} stats ok, {} lists ok, in {:?}",
         stats.reads,
@@ -475,7 +477,7 @@ fn twenty_thousand_random_requests_never_leave_the_roots_and_every_success_match
 
 #[test]
 fn the_same_fuzz_with_the_component_walk_fallback() {
-    let stats = run(ResolveMode::Walk, 0xD1B5_4A32_D192_ED03, 6_000);
+    let stats = within(300, || run(ResolveMode::Walk, 0xD1B5_4A32_D192_ED03, 6_000));
     eprintln!(
         "fuzz walk: {} reads ({} ok, {} refused)",
         stats.reads, stats.read_ok, stats.refused
@@ -485,6 +487,6 @@ fn the_same_fuzz_with_the_component_walk_fallback() {
 
 #[test]
 fn a_third_seed_of_the_fuzz() {
-    let stats = run(ResolveMode::Auto, 0x2545_F491_4F6C_DD1D, 6_000);
+    let stats = within(300, || run(ResolveMode::Auto, 0x2545_F491_4F6C_DD1D, 6_000));
     assert!(stats.read_ok > 500);
 }

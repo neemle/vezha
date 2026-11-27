@@ -18,6 +18,9 @@ pub const RESOLVE_NO_XDEV: u64 = 0x01;
 pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 pub const RESOLVE_BENEATH: u64 = 0x08;
 
+/// How often `openat2` is retried on `EAGAIN` (a concurrent rename on the host).
+const OPENAT2_RETRIES: usize = 200;
+
 #[repr(C)]
 struct OpenHow {
     flags: u64,
@@ -62,21 +65,31 @@ pub fn openat2(dirfd: RawFd, path: &CStr, flags: i32, resolve: u64) -> Result<Ow
         mode: 0,
         resolve,
     };
-    // SAFETY: `how` outlives the call and its size is passed; `path` is NUL-terminated.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dirfd,
-            path.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if ret < 0 {
-        return Err(last_errno());
+    // `RESOLVE_BENEATH` can fail with `EAGAIN` when the kernel sees ANY rename or mount change on the
+    // system while it walks (a global sequence counter, openat2(2): "the caller should retry"): a
+    // busy host must not turn a legitimate read into an error, so the call is retried a bounded
+    // number of times (found by the planted-failure runs, where a test raced a renaming thread).
+    for _attempt in 0..OPENAT2_RETRIES {
+        // SAFETY: `how` outlives the call and its size is passed; `path` is NUL-terminated.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dirfd,
+                path.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if ret >= 0 {
+            // SAFETY: a fresh descriptor returned by the kernel.
+            return Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) });
+        }
+        let errno = last_errno();
+        if errno != libc::EAGAIN {
+            return Err(errno);
+        }
     }
-    // SAFETY: a fresh descriptor returned by the kernel.
-    Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) })
+    Err(libc::EAGAIN)
 }
 
 pub fn fstat(fd: RawFd) -> Result<libc::stat, Errno> {
