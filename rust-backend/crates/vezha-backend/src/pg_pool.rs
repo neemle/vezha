@@ -829,6 +829,62 @@ impl PgPool {
         })
     }
 
+    /// Pre-opens connections until the pool holds `wanted` (at most `max_size`), so that a process
+    /// that has just started meets its first crowd with more than the one connection `with_config`
+    /// opened (VEZHA-33 TL review of F2: a cold pool serves a burst through one single-flight
+    /// connect at a time, and the callers queued for a permit run out of their acquire bound while
+    /// it does). Best effort and never fatal: the start has already proved the database
+    /// reachable, so a connection that cannot be opened ends the warm-up with a warning, and the
+    /// pool goes on with what it has (the first callers open the rest, as before). The whole
+    /// warm-up, not each connect, is bounded by `POSTGRES_CONNECT_TIMEOUT`. A place of the pool
+    /// that a caller holds is never taken: the warm-up only adds connections for the idle list.
+    /// Returns the number of connections the pool holds afterwards.
+    pub(crate) async fn warm(&self, wanted: usize) -> usize {
+        let wanted = wanted.min(self.shared.max_size);
+        let deadline = TokioInstant::now() + POSTGRES_CONNECT_TIMEOUT;
+        while self.open_connections() < wanted {
+            // a place of the pool for the connect, as a caller has: the pool never holds more
+            // connections than it has places
+            let Ok(permit) = self.shared.permits.clone().try_acquire_owned() else {
+                break;
+            };
+            // one connect at a time, like `get_as` (the same single-attempt lock)
+            let Ok(_reconnecting) =
+                tokio::time::timeout_at(deadline, self.health.reconnecting.lock()).await
+            else {
+                break;
+            };
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match connect_postgres_within(&self.conn_str, "warm-up", remaining).await {
+                Ok(client) => {
+                    let mut state = self.shared.lock();
+                    if state.idle.len() + state.checked_out.len() >= self.shared.max_size {
+                        break;
+                    }
+                    state.idle.push(Slot {
+                        id: self.next_id(),
+                        client,
+                        opened_at: Instant::now(),
+                    });
+                }
+                Err(e) => {
+                    warn!(
+                        e = %format_args!("{e:#}"),
+                        open = self.open_connections(),
+                        wanted,
+                        "database pool warm-up stopped: the pool starts with the connections it has"
+                    );
+                    break;
+                }
+            }
+            drop(permit);
+        }
+        self.open_connections()
+    }
+
     /// TEST-ONLY (VEZHA-33 F2): a pool with no database behind it and never any: it holds no
     /// connection and its connection string is empty, so every `get()` fails at once, without a
     /// socket, with the pool's 503 `0x00090001` (what a database that is down answers). It lets a

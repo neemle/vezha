@@ -4465,8 +4465,16 @@ async fn open_business_pool(connection: &str) -> Result<PgPool> {
         let limits = startup::StartupLimits::production();
         startup::prepare_business_database(&mut conn, "business", &limits).await?;
     }
+    // VEZHA-33 F2 TL review: a pool that starts with one connection meets its first crowd (the
+    // dashboards of a restarted deployment) through one connect at a time. Open a few more now:
+    // best effort, bounded by the connect timeout, never an error (the database was just proved
+    // reachable; what cannot be opened now is opened by the first callers, as before).
+    pool.warm(BUSINESS_POOL_WARM).await;
     Ok(pool)
 }
+
+/// How many connections the business pool opens at start (at most its size).
+const BUSINESS_POOL_WARM: usize = 4;
 
 /// Everything after the business pool: the state of the process around it. Split out so the
 /// tests can put a pool of their own (a fault endpoint, one that never connects) under the real

@@ -19,6 +19,8 @@ use futures_util::future::join_all;
 // `QA_F2_DUMP`) and the QA tests (`qa_f2`).
 mod qa_f2;
 mod qa_side;
+// Backend integration 9: the warm-up of the business pool at start.
+mod warm;
 
 fn lookup() -> impl Fn(&str) -> Option<String> {
     |key: &str| match key {

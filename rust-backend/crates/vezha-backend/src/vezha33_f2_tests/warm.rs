@@ -1,0 +1,322 @@
+//! VEZHA-33 F2, backend integration 9 (TL review finding 6): the business pool opens a few
+//! connections at start instead of one (`PgPool::warm`, called at the end of `open_business_pool`).
+//!
+//! * plain tier: a warm-up over a pool that cannot connect is not an error and opens nothing; the
+//!   start function calls it as a statement that cannot fail the start (a source pin);
+//! * database tier: the pool is warm after the start (and no larger than its size, and no place of
+//!   a caller is taken); a warm-up that cannot connect does not stop the start; the cold burst of
+//!   2000 gate calls at the production pool size (10, 5 s acquire bound) over connects that take
+//!   400 ms each, measured with a cold and with a warm pool.
+
+use super::caller;
+use crate::db_fault_harness::FaultyPostgres;
+use crate::http_harness::TestApp;
+use crate::oidc_stub::*;
+use crate::pg_pool::PoolConfig;
+use crate::*;
+use futures_util::future::join_all;
+use std::time::Duration as StdDur;
+
+// ---------------------------------------------------------------------------
+// plain tier
+// ---------------------------------------------------------------------------
+
+/// A pool that cannot connect (no database behind it) is warmed to nothing, at once, without an
+/// error, and is the same pool afterwards: it still answers its own 503.
+#[tokio::test]
+async fn warming_a_pool_that_cannot_connect_opens_nothing_and_is_not_an_error() {
+    let pool = PgPool::unconnected();
+    let started = Instant::now();
+    assert_eq!(pool.warm(4).await, 0);
+    assert_eq!(pool.warm(0).await, 0);
+    assert!(
+        started.elapsed() < StdDur::from_secs(5),
+        "a failing warm-up does not wait: {:?}",
+        started.elapsed()
+    );
+    let stats = pool.stats();
+    assert_eq!((stats.idle, stats.in_use, stats.waiters), (0, 0, 0));
+    match pool.get().await {
+        Ok(_) => panic!("a pool with no database handed out a connection"),
+        Err(refused) => assert_eq!(refused.code, 0x00090001),
+    }
+}
+
+/// The start function warms the pool as a statement: nothing that goes wrong in the warm-up can
+/// end the start (no `?`, no `unwrap`), and it comes after the schema preparation and before the
+/// pool is returned. The size is the one this change decided (4, and never more than the pool).
+#[test]
+fn the_start_warms_the_business_pool_after_the_preparation_and_never_fails_on_it() {
+    let main = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("main.rs"),
+    )
+    .unwrap();
+    let at = main
+        .find("async fn open_business_pool(")
+        .expect("open_business_pool");
+    let body = &main[at..];
+    let body = &body[..body.find("\n}\n").expect("the end of the function")];
+    let prepared = body
+        .find("prepare_business_database(")
+        .expect("the preparation");
+    let warmed = body
+        .find("    pool.warm(BUSINESS_POOL_WARM).await;\n")
+        .expect("a warm-up statement with no `?` and no unwrap");
+    let returned = body.find("    Ok(pool)").expect("the pool is returned");
+    assert!(prepared < warmed && warmed < returned, "{body}");
+    assert_eq!(
+        main.matches("const BUSINESS_POOL_WARM: usize = 4;").count(),
+        1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// database tier
+// ---------------------------------------------------------------------------
+
+/// After the start the pool holds `min(its size, 4)` connections, all idle: the first crowd does
+/// not meet a pool of one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_business_pool_is_warm_after_the_start() {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let pool = open_business_pool(db.url()).await.unwrap();
+    let stats = pool.stats();
+    assert_eq!(stats.max_size, 4, "the pool of a test");
+    assert_eq!(
+        (stats.idle, stats.in_use, stats.waiters),
+        (stats.max_size.min(BUSINESS_POOL_WARM), 0, 0),
+        "{stats:?}"
+    );
+    assert_eq!(pool.open_connections(), 4);
+    // and they are connections that work: four callers at once, each with one of them
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(pool.get().await.unwrap());
+    }
+    for conn in &held {
+        let row = conn.query_one("SELECT 1::int", &[]).await.unwrap();
+        assert_eq!(row.get::<_, i32>(0), 1);
+    }
+    assert_eq!(pool.open_connections(), 4, "no fifth connection was opened");
+}
+
+/// `warm(n)` brings the pool to `min(n, size)` connections, never more, and a second call changes
+/// nothing; the pool it was called on works as before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_warm_opens_up_to_the_wanted_number_and_never_beyond_the_size_of_the_pool() {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    for (size, wanted, expected) in [(10, 4, 4), (10, 100, 10), (2, 4, 2), (10, 1, 1), (3, 0, 1)] {
+        let pool = PgPool::with_config(db.url(), "business", PoolConfig::new(size))
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.warm(wanted).await,
+            expected,
+            "size {size} wanted {wanted}"
+        );
+        assert_eq!(
+            pool.warm(wanted).await,
+            expected,
+            "a second call is a no-op"
+        );
+        assert_eq!(pool.open_connections(), expected);
+        assert_eq!(pool.stats().idle, expected);
+    }
+}
+
+/// The warm-up opens connections for the idle list and takes no place from a caller: with every
+/// place held it opens nothing and returns at once; with one held it opens the rest around it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_warm_takes_no_place_from_a_caller_that_holds_one() {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let pool = PgPool::with_config(db.url(), "business", PoolConfig::new(3))
+        .await
+        .unwrap();
+    let first = pool.get().await.unwrap();
+    assert_eq!(
+        pool.warm(3).await,
+        3,
+        "the held one counts, two more are opened"
+    );
+    let stats = pool.stats();
+    assert_eq!((stats.idle, stats.in_use), (2, 1), "{stats:?}");
+    // all three places are held now: a warm-up has nothing to open and does not wait
+    let second = pool.get().await.unwrap();
+    let third = pool.get().await.unwrap();
+    let started = Instant::now();
+    assert_eq!(pool.warm(10).await, 3);
+    assert!(started.elapsed() < StdDur::from_secs(2));
+    drop((first, second, third));
+    let stats = pool.stats();
+    assert_eq!((stats.idle, stats.in_use), (3, 0), "{stats:?}");
+}
+
+/// A warm-up that cannot connect does not stop the start: the server takes the first connection
+/// (the preparation runs on it) and then closes every new one, which is what the warm-up meets.
+/// The start returns the pool with the one connection it has, which works; once the server takes
+/// connections again the pool opens more, as a cold pool always did.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_failing_warm_up_does_not_stop_the_start() {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let endpoint = FaultyPostgres::forwarding(db.url()).await;
+    endpoint.serve_only(1);
+    let pool = open_business_pool(endpoint.url())
+        .await
+        .expect("the start goes on without the warm-up");
+    assert!(
+        endpoint.accepted() >= 2,
+        "the warm-up did try a second connection: {}",
+        endpoint.accepted()
+    );
+    assert_eq!(
+        pool.open_connections(),
+        1,
+        "only the first connection exists"
+    );
+    {
+        let conn = pool.get().await.unwrap();
+        let row = conn.query_one("SELECT 1::int", &[]).await.unwrap();
+        assert_eq!(row.get::<_, i32>(0), 1);
+    }
+    endpoint.restore();
+    let (a, b) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+    assert_eq!(pool.open_connections(), 2, "the pool grows on demand again");
+    drop((a, b));
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Burst {
+    right: usize,
+    refused_503: usize,
+    refused_deny: usize,
+    /// an answer that is not the right one (a false positive or negative)
+    wrong: usize,
+    /// an error that is neither of the two refusals above, with the status and code of the last one
+    other_error: usize,
+    other_seen: (u16, u64),
+    took: StdDur,
+}
+
+/// 2000 gate calls at once at the production pool size (10) and acquire bound (5 s), on a pool
+/// that has `warmed` connections (1 = the pool a start opened before the warm-up) and a database
+/// that takes `connect_delay` to establish a NEW connection (a loaded host).
+async fn burst(warmed: usize, connect_delay: StdDur) -> Burst {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let fixture = AuthFixture::seed(&db).await;
+    let sql = connect_postgres(db.url(), "warm-probe").await.unwrap();
+    let server = Uuid::new_v4();
+    sql.execute(
+        "INSERT INTO servers (id, cluster_id, name) VALUES ($1, $2, 'web-01')",
+        &[&server, &fixture.cluster_id],
+    )
+    .await
+    .unwrap();
+    let endpoint = FaultyPostgres::forwarding(db.url()).await;
+    let pool = PgPool::with_config(endpoint.url(), "business", PoolConfig::new(10))
+        .await
+        .unwrap()
+        .with_acquire_limit(StdDur::from_secs(5));
+    if warmed > 1 {
+        assert_eq!(pool.warm(warmed).await, warmed);
+    }
+    // the host gets loaded after the start
+    endpoint.delay_new_connections(connect_delay);
+    let app = TestApp::builder()
+        .database(db)
+        .business_pool(pool)
+        .build()
+        .await;
+    let state = &*app.state;
+    let (cluster, f) = (fixture.cluster_id, &fixture);
+    let started = Instant::now();
+    let answers = join_all((0..2000usize).map(|n| async move {
+        let answer = match n % 5 {
+            0 => lookup_server_cluster(state, server, None)
+                .await
+                .map(|c| c == cluster),
+            1 => server_role_rank_with(state, server, &caller(f.manager.id), LookupFailure::Deny)
+                .await
+                .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Manager")),
+            2 => has_cluster_membership_with(
+                state,
+                cluster,
+                &caller(f.outsider.id),
+                LookupFailure::Deny,
+            )
+            .await
+            .map(|member| !member),
+            3 => {
+                has_cluster_membership_with(
+                    state,
+                    cluster,
+                    &caller(f.viewer.id),
+                    LookupFailure::Deny,
+                )
+                .await
+            }
+            _ => server_role_rank_with(state, server, &caller(f.owner.id), LookupFailure::Deny)
+                .await
+                .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Owner")),
+        };
+        (n % 5, answer)
+    }))
+    .await;
+    let mut result = Burst {
+        took: started.elapsed(),
+        ..Burst::default()
+    };
+    for (kind, answer) in answers {
+        match (kind, answer) {
+            (_, Ok(true)) => result.right += 1,
+            // the membership gate under `Deny` answers false when the pool could not give a connection
+            (3, Ok(false)) => result.refused_deny += 1,
+            (_, Err(e)) if e.code == 0x00090001 => result.refused_503 += 1,
+            (_, Err(e)) if e.code == 0x00030022 => result.refused_deny += 1,
+            (_, Ok(false)) => result.wrong += 1,
+            (_, Err(e)) => {
+                result.other_error += 1;
+                result.other_seen = (e.status.as_u16(), e.code);
+            }
+        }
+    }
+    assert_eq!(app.state.business_db.stats().in_use, 0, "{result:?}");
+    result
+}
+
+/// The cold burst, before and after the warm-up, on the same tree: 2000 gate calls at once at pool
+/// 10 and the 5 s bound, every new connection taking 400 ms (a loaded host). The numbers are
+/// printed (`R8_COLD_BURST`); the assertions are that no answer is WRONG (a refusal is the pool's
+/// 503 or the gate's fail-closed 403, never a wrong positive) and that the warm pool refuses no
+/// more than the cold one plus a tenth of the crowd (the two runs are two real races on a shared
+/// host: the claim is "not worse", which a strict comparison of two noisy runs cannot make).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one() {
+    let delay = StdDur::from_millis(400);
+    let cold = burst(1, delay).await;
+    let warm = burst(BUSINESS_POOL_WARM, delay).await;
+    eprintln!(
+        "R8_COLD_BURST pool=10 acquire=5s connect_delay=400ms cold[{cold:?}] warm[{warm:?}] wall_cold_ms={} wall_warm_ms={}",
+        cold.took.as_millis(),
+        warm.took.as_millis()
+    );
+    for (label, run) in [("cold", cold), ("warm", warm)] {
+        assert_eq!(run.wrong, 0, "{label}: {run:?}");
+        assert_eq!(
+            run.right + run.refused_503 + run.refused_deny + run.wrong + run.other_error,
+            2000,
+            "{label}: {run:?}"
+        );
+    }
+    let refused = |run: Burst| run.refused_503 + run.refused_deny;
+    assert!(
+        refused(warm) <= refused(cold) + 200,
+        "warm {warm:?} refused more than cold {cold:?}"
+    );
+}

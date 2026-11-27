@@ -35,7 +35,7 @@
 
 use super::*;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// What the endpoint does with a connection it accepts.
@@ -64,6 +64,12 @@ struct Shared {
     mode: AtomicU8,
     /// Connections accepted so far, up, cut or blackholed.
     accepted: AtomicUsize,
+    /// Connections (by the `accepted` count) from this one on are accepted and closed at once while
+    /// the mode is up, as in `MODE_CUT`; `usize::MAX`: no limit ([`FaultyPostgres::serve_only`]).
+    serve_limit: AtomicUsize,
+    /// A forwarding endpoint waits this long (milliseconds) before it relays a NEW connection: the
+    /// connect of a loaded host ([`FaultyPostgres::delay_new_connections`]).
+    connect_delay_ms: AtomicU64,
     /// Chunks of bytes read from a client (or a server) and dropped on purpose: by a
     /// blackhole, or by a fake server that never answers. A test reads it to know that a
     /// statement really reached the dead end.
@@ -153,6 +159,8 @@ impl FaultyPostgres {
             role,
             mode: AtomicU8::new(MODE_UP),
             accepted: AtomicUsize::new(0),
+            serve_limit: AtomicUsize::new(usize::MAX),
+            connect_delay_ms: AtomicU64::new(0),
             swallowed: AtomicUsize::new(0),
             relayed: AtomicUsize::new(0),
             release: tokio::sync::watch::channel(false).0,
@@ -205,6 +213,26 @@ impl FaultyPostgres {
         self.shared.mode.store(MODE_CUT, Ordering::SeqCst);
     }
 
+    /// A forwarding endpoint takes `delay` to establish every NEW connection from now on (what a
+    /// connect costs on a loaded host: the TCP accept, the authentication round trips); the live
+    /// connections are not slowed.
+    pub(crate) fn delay_new_connections(&self, delay: std::time::Duration) {
+        self.shared
+            .connect_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Serves the next `n` connections (counted from now) and accepts and closes every one after
+    /// them, until [`restore`](Self::restore): a server that took the first connection(s) and is at
+    /// its limit. Deterministic, where a poll that calls `refuse_new_connections` after the first
+    /// accept would race with the next connect.
+    pub(crate) fn serve_only(&self, n: usize) {
+        let _connections = self.shared.connections.lock().unwrap();
+        self.shared
+            .serve_limit
+            .store(self.accepted() + n, Ordering::SeqCst);
+    }
+
     /// The network drops every packet (VEZHA-218): no connection is closed and none is
     /// refused. Every relayed connection stops relaying (what the client sends is read and
     /// dropped, what the server sends is read and dropped) and every new one is accepted,
@@ -224,6 +252,7 @@ impl FaultyPostgres {
     /// swallowed by a blackhole stay swallowed (their packets are gone).
     pub(crate) fn restore(&self) {
         self.shared.mode.store(MODE_UP, Ordering::SeqCst);
+        self.shared.serve_limit.store(usize::MAX, Ordering::SeqCst);
     }
 
     /// Chunks the endpoint has read and dropped on purpose (a blackhole, or a fake that
@@ -253,10 +282,14 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         let Ok((socket, _)) = listener.accept().await else {
             return;
         };
-        shared.accepted.fetch_add(1, Ordering::SeqCst);
+        let seen = shared.accepted.fetch_add(1, Ordering::SeqCst);
         let mut connections = shared.connections.lock().unwrap();
         let frozen = Arc::new(AtomicBool::new(false));
-        let handle = match shared.mode.load(Ordering::SeqCst) {
+        let mode = match shared.mode.load(Ordering::SeqCst) {
+            MODE_UP if seen >= shared.serve_limit.load(Ordering::SeqCst) => MODE_CUT,
+            other => other,
+        };
+        let handle = match mode {
             MODE_CUT => {
                 drop(connections);
                 drop(socket); // accepted and closed: what a dead server looks like
@@ -308,6 +341,11 @@ async fn forward(
     frozen: Arc<AtomicBool>,
     shared: Arc<Shared>,
 ) {
+    // a loaded host: every new connection takes this long to be established (zero: no delay)
+    let delay = shared.connect_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
         return;
     };
