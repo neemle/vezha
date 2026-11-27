@@ -292,9 +292,9 @@ enum CommandType {
   // different code than the body. On disagreement the reader reports the failure and logs it. An unknown
   // FsEntryType is read as OTHER. The set of codes grows only by adding new enum values (new numbers, a
   // number is never reused), so a reader treats an unknown "mcp_fs_*" text or number as a failure.
-  // The string "mcp_fs_not_implemented" is the answer of an agent of slice A1 (the contract and scaffolding
-  // before the read engine); it has NO enum value and no body, and the engine of the next slice deletes it.
-  // A reader must not depend on it: it is just one more unknown failure text.
+  // The string "mcp_fs_not_implemented" was the answer of an agent of slice A1 (the contract and scaffolding
+  // before the read engine); it had NO enum value and no body, and the engine of slice A2 deleted it. A
+  // reader must not depend on it: it is just one more unknown failure text.
   // base64 is the standard alphabet with padding, no blanks or line breaks. The request text is at most
   // 393216 characters (384 KiB: the largest legal request, 64 roots of 4096 bytes with a path and a cursor,
   // is 356616) and the answer text at most 400000 characters, inside the gRPC message cap of 4 MiB and the
@@ -364,6 +364,7 @@ message FsListResponse {
   string detail = 2;              // short reason, <= 256 bytes, never a path and never file content
   repeated FsEntry entries = 3;   // sorted by name (bytewise), a stable order across pages
   string next_cursor = 4;         // "" = the last page
+  uint32 skipped = 5;             // contract 1.3.0: entries of the directory that are never listed (a name that is not valid UTF-8, or a name on the agent's deny-list); the same number on every page of one directory
 }
 
 // FS_STAT: never follows a final symlink (reports type SYMLINK).
@@ -398,6 +399,8 @@ message FsReadResponse {
   uint64 next_offset = 6;         // where the next chunk starts; meaningful only while eof is false
   bool eof = 7;                   // data reaches the end of the file
   string sha256 = 8;              // lower-case hex SHA-256 of `data` (not of the whole file)
+  int64 mtime_unix = 9;           // contract 1.3.0: change marker: the file's modification time (seconds) when this chunk was read; a client that sees it, total_size or the offsets move between two chunks knows the file changed
+  uint32 mtime_nsec = 10;         // contract 1.3.0: the nanoseconds of mtime_unix
 }
 
 // MCP_PROBE: what this host allows, without touching any file. Answered only while the feature is active

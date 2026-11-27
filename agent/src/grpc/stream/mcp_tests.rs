@@ -34,6 +34,16 @@ async fn results_of(
     mcp_fs: McpFsConfig,
     items: Vec<Result<ServerToAgent, tonic::Status>>,
 ) -> Vec<CommandResult> {
+    let expected = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                Ok(ServerToAgent { payload: Some(server_to_agent::Payload::Command(c)) })
+                    if (35..=38).contains(&c.command_type)
+            )
+        })
+        .count();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentToServer>(64);
     let session = StreamSession {
         tx: tx.clone(),
@@ -53,12 +63,25 @@ async fn results_of(
         .await
         .expect("the loop answered within a second")
         .expect("the loop ended cleanly");
+    // The file commands are answered from tasks of their own (VEZHA-25 A2: no file work in the
+    // loop), so a result may arrive after the loop ended. Exactly one result is expected per file
+    // command (types 35 to 38; the channel itself never closes: the VNC manager keeps a sender).
+    // The results come back in command-id order.
     let mut out = Vec::new();
-    while let Ok(message) = rx.try_recv() {
-        if let Some(agent_to_server::Payload::CommandResult(result)) = message.payload {
-            out.push(result);
+    let collect = async {
+        while out.len() < expected {
+            let Some(message) = rx.recv().await else {
+                break;
+            };
+            if let Some(agent_to_server::Payload::CommandResult(result)) = message.payload {
+                out.push(result);
+            }
         }
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(5), collect)
+        .await
+        .expect("every command was answered within 5 seconds");
+    out.sort_by(|a, b| a.command_id.cmp(&b.command_id));
     out
 }
 
@@ -135,7 +158,7 @@ async fn an_active_agent_answers_through_the_loop() {
     let results = results_of(active, all_four()).await;
     assert_eq!(results.len(), 4);
     for result in &results[..3] {
-        assert_eq!(result.error, "mcp_fs_not_implemented");
+        assert_eq!(result.error, "mcp_fs_denied");
     }
     assert!(results[3].success && results[3].error.is_empty() && !results[3].output.is_empty());
 }

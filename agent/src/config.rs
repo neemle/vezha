@@ -193,6 +193,8 @@ impl AgentConfig {
             tracing::warn!("{warning}");
         }
         config.mcp_fs = assessment.config;
+        // a kernel without openat2(2) cannot serve the file access: one ERROR, once per process
+        crate::mcp::startup_error(&config.mcp_fs);
         Ok(config)
     }
 
@@ -209,7 +211,7 @@ impl AgentConfig {
         Ok(config)
     }
 
-    fn active_config_path() -> PathBuf {
+    pub(crate) fn active_config_path() -> PathBuf {
         active_path_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

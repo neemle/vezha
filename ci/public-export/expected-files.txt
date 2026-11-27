@@ -54,7 +54,16 @@ agent/src/integrity/walk.rs
 agent/src/main.rs
 agent/src/mcp/config.rs
 agent/src/mcp/config/tests.rs
+agent/src/mcp/deny.rs
+agent/src/mcp/fs.rs
+agent/src/mcp/fs_fuzz_tests.rs
+agent/src/mcp/fs_kit_tests.rs
+agent/src/mcp/fs_tests.rs
+agent/src/mcp/live.rs
 agent/src/mcp/mod.rs
+agent/src/mcp/runner.rs
+agent/src/mcp/runner_tests.rs
+agent/src/mcp/sys.rs
 agent/src/mcp/tests.rs
 agent/src/mcp/wire_tests.rs
 agent/src/metrics/cpu.rs

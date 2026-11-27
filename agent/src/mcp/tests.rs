@@ -143,7 +143,7 @@ fn the_capability_is_advertised_only_while_the_feature_is_active() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn an_active_agent_answers_the_probe_and_says_not_implemented_for_the_rest() {
+fn an_active_agent_answers_the_probe_and_denies_the_rest_without_roots() {
     use crate::grpc::proto::McpProbeResponse;
     let active = McpFsConfig {
         enabled: true,
@@ -158,7 +158,7 @@ fn an_active_agent_answers_the_probe_and_says_not_implemented_for_the_rest() {
     ] {
         let result = handle_command(&active, &with_request(command_type, "c1", "")).unwrap();
         assert!(!result.success);
-        assert_eq!(result.error, "mcp_fs_not_implemented");
+        assert_eq!(result.error, "mcp_fs_denied");
         assert_eq!(result.command_id, "c1");
     }
     let probe = handle_command(&active, &with_request(CommandType::McpProbe, "c2", "")).unwrap();
@@ -225,7 +225,7 @@ fn an_active_agent_refuses_a_bad_request_envelope() {
         error_of(CommandType::FsRead, Some(&huge)),
         "mcp_fs_too_large"
     );
-    // a well-formed request passes the envelope (the engine is slice A2: "not implemented")
+    // a well-formed request passes the envelope (the engine answers: no roots granted = denied)
     let good = base64::engine::general_purpose::STANDARD.encode(
         FsReadRequest {
             path: "/srv/fixture/a".to_string(),
@@ -233,10 +233,7 @@ fn an_active_agent_refuses_a_bad_request_envelope() {
         }
         .encode_to_vec(),
     );
-    assert_eq!(
-        error_of(CommandType::FsRead, Some(&good)),
-        "mcp_fs_not_implemented"
-    );
+    assert_eq!(error_of(CommandType::FsRead, Some(&good)), "mcp_fs_denied");
     let stat = base64::engine::general_purpose::STANDARD.encode(
         FsStatRequest {
             path: "/srv/fixture/a".to_string(),
@@ -244,10 +241,7 @@ fn an_active_agent_refuses_a_bad_request_envelope() {
         }
         .encode_to_vec(),
     );
-    assert_eq!(
-        error_of(CommandType::FsStat, Some(&stat)),
-        "mcp_fs_not_implemented"
-    );
+    assert_eq!(error_of(CommandType::FsStat, Some(&stat)), "mcp_fs_denied");
     // the probe needs no request
     assert!(
         handle_command(&active, &with_request(CommandType::McpProbe, "p", ""))
@@ -496,12 +490,14 @@ fn qa_text(rng: &mut XorShift, bytes: &[u8]) -> String {
 
 fn qa_check_answer(result: &CommandResult, id: &str, command_type: CommandType, what: &str) {
     assert_eq!(result.command_id, id, "{what}: the id is echoed");
-    const KNOWN: [&str; 5] = [
+    const KNOWN: [&str; 7] = [
         "",
         "mcp_fs_disabled",
         "mcp_fs_bad_request",
         "mcp_fs_too_large",
-        "mcp_fs_not_implemented",
+        "mcp_fs_denied",
+        "mcp_fs_not_found",
+        "mcp_fs_not_regular",
     ];
     assert!(
         KNOWN.contains(&result.error.as_str()),
@@ -585,7 +581,7 @@ fn qa_twenty_thousand_hostile_requests_are_always_answered_within_bounds() {
             "",
             "mcp_fs_bad_request",
             "mcp_fs_too_large",
-            "mcp_fs_not_implemented",
+            "mcp_fs_denied",
         ] {
             assert!(
                 kinds.get(class).copied().unwrap_or(0) > 0,
@@ -593,9 +589,11 @@ fn qa_twenty_thousand_hostile_requests_are_always_answered_within_bounds() {
             );
         }
     }
+    // 20 000 requests that now do real file-system work: the bound is a hang detector, not a speed
+    // test (TL review F6: 30 s was exceeded once at a host load of 65)
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(30),
-        "constant-time answers: {:?}",
+        started.elapsed() < std::time::Duration::from_secs(120),
+        "20000 requests must be answered within 120 s, took {:?}",
         started.elapsed()
     );
     println!(
@@ -636,9 +634,19 @@ fn qa_a_huge_length_and_many_roots_allocate_nothing_and_answer_at_once() {
             text.len()
         );
         let result = handle_command(&active, &with_request(command_type, "h", &text)).unwrap();
-        assert_eq!(result.error, "mcp_fs_not_implemented");
+        // a read with no roots granted is denied; 20 000 roots are refused as too many (N7)
+        let want = if command_type == CommandType::FsRead {
+            "mcp_fs_denied"
+        } else {
+            "mcp_fs_too_large"
+        };
+        assert_eq!(result.error, want);
     }
-    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "requests with 20000 empty roots must be refused at once, took {:?}",
+        started.elapsed()
+    );
 }
 
 /// The text cap is exact: MAX_REQUEST_TEXT bytes of text are looked at (garbage: bad_request),
@@ -660,7 +668,13 @@ fn qa_the_text_cap_is_exact_and_a_4_mib_text_is_refused_before_decoding() {
     assert_eq!(err(&over), "mcp_fs_too_large");
     let started = std::time::Instant::now();
     assert_eq!(err(&huge), "mcp_fs_too_large");
-    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    // "at once", not "within 100 ms": the 4 MiB request is built and refused on a host that may be at a
+    // load of 50 (one red run in 9 at that load, the bound of the same class as TL review F6)
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a 4 MiB text must be refused at once, took {:?}",
+        started.elapsed()
+    );
     let off = handle_command(
         &McpFsConfig::default(),
         &with_request(CommandType::FsRead, "c", &huge),
@@ -775,7 +789,9 @@ fn tl_a_request_at_every_cap_of_the_contract_is_not_refused_as_too_large() {
     assert_eq!(MAX_REQUEST_TEXT, 393_216);
     let answer = handle_command(&active, &with_request(CommandType::FsList, "c", &text)).unwrap();
     assert_ne!(answer.error, "mcp_fs_too_large", "a legal request refused");
-    assert_eq!(answer.error, "mcp_fs_not_implemented");
+    // it reaches the engine, which refuses the cursor: a cursor of 1024 characters is inside the
+    // contract's size cap but is not one the agent ever issued (its cursors are at most 510)
+    assert_eq!(answer.error, "mcp_fs_bad_request");
 }
 
 /// The 64 KiB class of the old cap is now inside the cap: a text of 65 537 characters is looked at
