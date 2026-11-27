@@ -28668,3 +28668,105 @@ macOS, bash 3.2, a GitHub-hosted run of the job, `docker buildx build` of `Docke
 ### Leftovers
 
 Containers `r8int8-*` ran with `--rm` (none left). The target subdirectories `/target/r8int8/ag` and `/target/r8int8/be` were `cargo clean`ed and the empty `/target/r8int8/tmp` (the `TMPDIR` of the export run) removed in a last container. Scratchpad files `r8i8-*` removed by explicit name (see the report for anything that could not be).
+
+## VEZHA-25 wave A slice A1
+
+Branch `run8-v25a1`, cut from main `db739908`. Slice A1 of the epic VEZHA-25 (MCP access to managed servers), wave A (read-only file access): the WIRE CONTRACT and the AGENT SCAFFOLDING for `FS_LIST`, `FS_STAT`, `FS_READ`, `MCP_PROBE`, as the BA slice text (comment 4e0b137b, section 4) and the architect design (90d9c82a, D4) say, with the orchestrator decisions (28abf3c7). Exec is NOT on the wire (39 and 40 stay free). The read engine (path resolution, the sandbox, listing, reading) is slice A2: nothing here opens, lists or reads a path. No tracker ticket was created. Not touched: `stack/`, `frontend/`, `ci/baselines`, `scripts/ci/check-ci-guards.sh`, `rust-backend/.../main.rs`. Built and run in `vezha165-live:1` (Rust 1.100.0), `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), target `/target/r8v25a1`, from a copy of the tree streamed through `tar -x -C /w` (no bind mount).
+
+### What was done
+
+**Proto (`proto/vezha/v1/agent_control.proto`), additive only, `CONTRACT_VERSION` 1.0.0 -> 1.1.0, `proto.lock` re-pinned in the same commit (`sync.sh --relock`).** New enum values, new messages and ONE new field (`Hello.capabilities = 16`); no existing field, number or value is touched.
+
+| Item | Number | Notes |
+|---|---|---|
+| `CommandType.COMMAND_TYPE_FS_LIST` | 35 | request `FsListRequest`, answer `FsListResponse` |
+| `CommandType.COMMAND_TYPE_FS_STAT` | 36 | `FsStatRequest` / `FsStatResponse` (never follows a final symlink) |
+| `CommandType.COMMAND_TYPE_FS_READ` | 37 | `FsReadRequest` / `FsReadResponse` (chunked: offset, length, `next_offset`, `eof`, `sha256` of the chunk) |
+| `CommandType.COMMAND_TYPE_MCP_PROBE` | 38 | `McpProbeRequest` / `McpProbeResponse` (counts and limits, never a path) |
+| 39, 40 | reserved in a comment | exec wave; NOT defined |
+| `Hello.capabilities` (repeated string) | 16 | `"mcp_fs_v1"` only while the file commands answer with content |
+| `FsErrorCode` | 0 unspecified (ok), 1 disabled, 2 denied, 3 not_found, 4 too_large, 5 not_regular, 6 binary, 7 io_error, 8 unsupported_platform, 9 bad_request | the lead's six codes plus `disabled` (the gate), `unsupported_platform` (BA A2: Windows) and `bad_request` (an unreadable request envelope) |
+| `FsEntryType` | 0 unspecified, 1 file, 2 directory, 3 symlink, 4 other | symlinks are reported, never followed, the target is never reported |
+| `FsEntry` | name 1, type 2, size 3, mtime_unix 4, mode 5 | `name` is a last component, never a path |
+| `FsListRequest` | path 1, cursor 2, limit 3, roots 4 | `roots` only NARROWS the agent's roots (intersection), at most 64, each <= 4096 bytes |
+| `FsListResponse` | error 1, detail 2, entries 3, next_cursor 4 | <= 1000 entries per page, sorted bytewise, stable across pages |
+| `FsStatRequest` / `FsStatResponse` | path 1, roots 2 / error 1, detail 2, entry 3 | |
+| `FsReadRequest` | path 1, offset 2, length 3, allow_binary 4, roots 5 | <= 262144 bytes per call (256 KiB), <= 65536 (64 KiB) with `allow_binary`; a text read never splits a UTF-8 sequence |
+| `FsReadResponse` | error 1, detail 2, data 3, offset 4, total_size 5, next_offset 6, eof 7, sha256 8 | |
+| `McpProbeRequest` / `McpProbeResponse` | contract_minor 1 / error 1, root_count 2, max_read_bytes 3, max_list_entries 4, platform_supported 5, capabilities 6 | |
+
+Caps in the message comments: path <= 4096 bytes, no NUL, no `..`; cursor <= 1024; `detail` <= 256 bytes and never a path or file content.
+
+**Carriage (the same for all four, written in the proto comment).** The request is the protobuf bytes of the `Fs*`/`McpProbe` request, standard base64 with padding, in `Command.params["req"]` (the `params` map and `CommandResult.output` are strings, and `Command` / `CommandResult` have exact struct literals in the backend, so no field was added to them); the answer is the matching response, base64, in `CommandResult.output`. A refusal is `success=false` with `CommandResult.error` = `mcp_fs_` + the lower-case code name (`mcp_fs_disabled`, `mcp_fs_denied`, ...). An agent from before 1.1.0 answers NOTHING to the new values (the backend waits its 30 s), so the server must check `Hello.capabilities` first.
+
+**Agent.**
+- `agent/src/mcp/config.rs`: the `[mcp_fs]` table (serde defaults, an absent table = disabled): `enabled = false`, `roots = []`, `max_read_bytes = 262144` (1..=262144), `max_list_entries = 1000` (1..=1000). Validated by `AgentConfig::load` (the `run` path): a root must be non-empty, free of NUL, <= 4096 bytes, ABSOLUTE, with no `..`, NORMALISED (no trailing or doubled separator, no `.` component: refused, not silently rewritten) and never a filesystem root (`/`, `//`, a drive root, a UNC share root); at most 64 roots. The error text names the key and the index (`mcp_fs.roots[1] ...`), never the path. `is_active()` = enabled AND at least one root AND a Unix platform AND the configuration validates (re-checked on every call, so a value built in code cannot open `/`). The default table is not written when the file is saved again (a legacy file stays without it).
+- `agent/src/mcp/mod.rs`: `handle_command(cfg, cmd)`: not active -> `success=false`, `error="mcp_fs_disabled"`, empty output, WITHOUT looking at `params`; active -> the request envelope is checked (missing `req` for the three file commands, not base64, not the expected message: `mcp_fs_bad_request`; over 64 KiB of text: `mcp_fs_too_large`), then `MCP_PROBE` answers a typed `McpProbeResponse` (counts and limits), the three file commands answer `mcp_fs_not_implemented` (A2 replaces it). Every command is answered.
+- `agent/src/grpc/stream.rs`: ONE arm group in the message loop (through `send_command_result`, a small formatted helper, so the file's rustfmt count does not grow), `StreamSession.mcp_fs`, and `Hello.capabilities = crate::mcp::capabilities(&config.mcp_fs)` (`["mcp_fs_v1"]` only while active). `agent/src/main.rs`: `mod mcp;`. `agent/src/config.rs`: the field and its load-time validation.
+- Not done on purpose (the BA text lists them, the lead's brief did not): the agent version is NOT bumped (a hotspot of the integration; `agent/Cargo.toml` and `Cargo.lock` unchanged), and no backend wire fixture or old/new matrix test (the fixtures are the agent's, `agent/tests/fixtures/mcp_fs`).
+
+**Config key shape.** The BA text names a flat `mcp_fs_roots`; the brief of this slice names the `[mcp_fs]` table with `enabled`, `roots` and the limits, and that is what is built. BA AC (4) ("an agent.toml without the key and one with `mcp_fs_roots = []` both parse and both mean disabled") is covered by the table form: no table, an empty table, `enabled = false`, `roots = []`, and `enabled = true` with `roots = []` all mean disabled (`an_absent_table_and_the_default_mean_disabled`, `the_feature_needs_enabled_and_a_root`).
+
+**Fixtures (`agent/tests/fixtures/mcp_fs/*.hex`, 18 files, one lower-case hex line each, no real path, host or secret).** New messages: `fs_list_request`, `fs_list_response`, `fs_list_response_denied`, `fs_stat_request`, `fs_stat_response`, `fs_read_request`, `fs_read_response`, `fs_read_response_too_large`, `mcp_probe_request`, `mcp_probe_response`; as they travel: `agent_hello_capability` (a Hello with `mcp_fs_v1`), `server_command_fs_read` (the command with the base64 request inside), `agent_command_result_disabled`, `agent_command_result_probe` (the base64 response inside). Old peer (`old_*`): the Hello, the TerminalStop command, the admitted Welcome and a CommandResult recorded by the build BEFORE 1.1.0 (the message bytes of the backend's recorded `wire_fixtures` frames, 5-byte frame header cut). They are the conformance fixtures of the future public repository (the export carries them: the golden list has them). Recording: `VEZHA_WIRE_FIXTURES_RECORD=1 cargo test mcp::wire_tests` rewrites the new ones; a normal run only compares.
+
+### Tests and measured numbers
+
+| Measure | Before (main) | After | Delta |
+|---|---|---|---|
+| Whole agent suite, `scripts/ci/agent-tests.sh`, 3 runs in a row | 546 (floor) | **580 passed**, 0 failed, in each of 3 runs (17 to 30 s) | +34 |
+| `cargo test mcp` alone | | 34 passed (`mcp::config` 11, `mcp::tests` 11, `mcp::wire_tests` 8, the stream loop 4) | |
+| clippy agent (`clippy-gate.sh agent`) | 26 in 20 groups | 26 in 20 groups, no slack | 0, nothing new |
+| fmt agent (`fmt-gate.sh agent`) | 1623 in 28 groups | 1623 in 28 groups, no slack | 0: every file of the slice rustfmt-clean (checked with `rustfmt --check`), no new group |
+| fmt backend (strict `cargo fmt --all --check`) | OK | OK | |
+| clippy backend (`clippy-gate.sh backend`) | 129 in 18 | 129 in 18, no slack | 0 (see the dead_code note below) |
+| `cargo check -p vezha-backend --locked` | | Finished | |
+| `cargo check -p vezha-backend -p mock-agent --locked --tests` | | Finished | |
+| backend `wire_compat` (11) and `ip_resolution` (4), the two modules whose Hello literal changed | | 11 and 4 passed | |
+| `check-mirror.sh --require-mode monorepo` | | `proto/ matches proto.lock (mode=monorepo, 6 files, tree 154616d8...)`, contract 1.1.0 | |
+| `test-proto-mirror.sh` / `test-proto-mirror-qa.sh` / `test-mirror-fetch-tl.sh` | 61 / 69 / 80 | 61 ok / 69 ok, 0 gaps / 80 ok (see the next paragraph) | |
+| `scripts/ci/check-ci-guards.sh` | OK | OK | |
+| `scan.sh` on the proto files and the fixtures | | `PASS (0 FAIL, 12 WARN)`; the scan of the whole export `PASS (0 FAIL, 361 WARN, 43 excepted, 61 known)` | |
+| `export-standalone.sh` (full) | 178 files | `OK: 202 files; built and tested standalone`: build 69 s, `agent-tests: OK: 580 passed (floor 546)`, fmt and clippy gates of the export ok | +24 files |
+| `gen-scrub-checklist.sh --check` | 510 lines | reproduced exactly, 523 entry lines | |
+
+**Floor line to set (integrator): `agent 580` in `ci/baselines/test-floor.txt`** (the gate prints it; I did not edit `ci/baselines`). The backend floors are unchanged (no backend test added).
+
+**Contract version and the mirror.** CONTRIBUTING.md (the public repository): additive = MINOR, so 1.0.0 -> 1.1.0 in the same commit as the `.proto` change, `proto.lock` re-pinned by `sync.sh --relock`, `check-mirror.sh --require-mode monorepo` green. `test-mirror-fetch-tl.sh` had three cases that assumed the real tree is at 1.0.0 (`P2: the armed lock records the contract version`, `F3: bumping ... without re-pinning is red`, `F3: a CRLF CONTRACT_VERSION ... re-pins to the same contract_version`): they now read the version of the real tree (`cvnow`) and the bump case uses 9.9.9, so the next bump does not break them again; 3 failed before the edit, 80 ok after.
+
+**Generated-code side effects of the new messages (the backend is otherwise unchanged).** (1) `Hello` got a field, and three exact `Hello { .. }` literals no longer compiled (`mock-agent/src/main.rs`, `grpc_modes/ip_resolution_tests.rs`, `wire_compat_tests.rs`): each got `capabilities: Vec::new()` (the recorded frame is the Hello of an agent before 1.1.0, so the wire test still compares the recorded bytes). (2) The four request structs are never constructed in the backend and the mock, which would add four `dead_code` findings per crate to the clippy baseline (and the path of a generated file carries a build hash, so the finding could not even be baselined stably): `#[allow(dead_code)]` on the generated `proto` module in `vezha-backend/src/proto.rs` and in the mock agent (a later backend slice builds the requests). The agent's own count of the same four needed no attribute: its envelope check decodes them. No `match` on the command enum is exhaustive (comparisons with `as i32` only), so no wildcard arm was needed and **`main.rs` was not touched**.
+
+**Scan exceptions followed the moved lines.** `ci/public-export/scan-exceptions.txt`: the two `I05` entries of the unit-test literals of `agent/src/grpc/stream.rs` moved from lines 1166 and 1169 to 1192 and 1195 (same line bytes, same hashes; the earlier VEZHA-58 and VEZHA-59 batches did the same). Without it the scan of the export had 2 FAIL. If `stream.rs` gets another line added above line 1192 these two numbers move again.
+
+### Planted failures (a mutation in a container copy, `cargo test mcp`, restored afterwards; each is red as intended)
+
+| # | Plant | Red tests |
+|---|---|---|
+| 1 | `enabled = false` still answers: `is_active` ignores `enabled` | 4: `enabled_false_and_enabled_without_roots_are_answered_disabled` (stream loop), `enabled_false_still_answers_disabled_even_with_roots`, `the_feature_needs_enabled_and_a_root`, `the_capability_is_advertised_only_while_the_feature_is_active` |
+| 2 | the root `/` accepted (the filesystem-root refusal removed) | 4: `a_root_of_slash_never_activates_the_feature_even_when_built_in_code`, `the_unix_roots_that_name_everything_or_are_not_normalised_are_refused`, `an_invalid_root_answers_disabled_for_every_command`, `the_load_refuses_a_bad_table_and_accepts_a_good_one` |
+| 3 | the capability advertised while disabled (`capabilities` returns it always) | 5: `an_absent_table_and_the_default_mean_disabled`, `a_root_of_slash_never_activates_the_feature_even_when_built_in_code`, `the_feature_needs_enabled_and_a_root`, `the_unix_roots_that_name_everything_or_are_not_normalised_are_refused`, `the_capability_is_advertised_only_while_the_feature_is_active` |
+| 4 | a renumbered field in the proto (`FsEntry.size = 3` -> `6`) | 2: `the_new_messages_match_their_golden_bytes_and_round_trip`, `the_bytes_of_a_few_messages_are_known_by_hand` |
+
+Every restore was followed by a green run (34 passed). **Measurement trap:** after a proto edit, cargo did not always re-run `agent/build.rs` (the build-script freshness check missed the changed `.proto` once in a container whose files were extracted from a tar), so a plant of the proto, or its restore, must `touch agent/build.rs` to be sure the generated code follows; with the touch, plant 4 is red and the restored tree green (measured twice).
+
+### Cross-check of the fixtures by a second decoder
+
+`protoc --decode_raw` on every new fixture shows the field numbers and values the proto comments promise (for instance `agent_hello_capability`: field 16 `"mcp_fs_v1"`; `fs_list_response`: entries in field 3, `next_cursor` in 4; `fs_read_response`: data 3, total 5, eof 7, sha256 8), and `the_bytes_of_a_few_messages_are_known_by_hand` pins eight messages from the encoding rules (not from the encoder). The `sha256` in `fs_read_response` is the SHA-256 of `hello fixture\n` (`1c8eb852...3828`).
+
+### Residuals and decisions for the integrator
+
+1. **Windows compile not run** (no Windows target in the image). By reading: the new tests are platform-neutral (`abs()` builds an absolute path for the platform) or `cfg(unix)` (`an_enabled_table_with_a_valid_root_is_active`, the unix-root cases, the active-agent cases), no `/tmp`, no unused import on Windows (`McpProbeResponse` is imported inside the unix test), `CARGO_MANIFEST_DIR` for the fixture path. On Windows `is_active()` is false (no file access there in wave A), so a Windows agent never advertises `mcp_fs_v1` and answers `mcp_fs_disabled`; A2 decides whether it should answer `unsupported_platform` instead.
+2. **Agent version not bumped.** The BA text lists `agent/Cargo.toml`; the backend gate "agent version >= first MCP release" (A5) needs the integrator's number. The capability, not the version, is the gate of this slice.
+3. **No backend old/new matrix or backend fixtures** (the BA text lists them; the brief of this slice says the backend is not changed). The agent side proves both directions: the old messages decode (`the_messages_of_an_old_peer_still_decode_and_re_encode_unchanged`), an old reader decodes the new Hello (`an_old_reader_decodes_the_new_hello`), extra fields before and after are skipped for every new message (`a_message_with_extra_fields_still_decodes`), unknown enum values decode (`an_unknown_enum_value_decodes`). The backend's recorded `agent_hello` frame still matches byte for byte (`wire_compat` 11 passed).
+4. **Reuse of `integrity::walk` helpers** (`O_NOFOLLOW`, the opened handle's real path) needs the extraction the BA text marks as its own commit in A2.
+5. **No log line carries a path or content** in this slice (the existing "Command received" line logs the type and id only); the A2 log-capture test of the BA text is still to be written there.
+
+### What A2 builds on
+
+- `crate::mcp::handle_command` is the single entry; `check_request` already decodes the request: A2 changes it to return the decoded message and replaces `not_implemented` by the engine in a new `agent/src/mcp/fs.rs`.
+- The configuration is `McpFsConfig` (`roots`, `max_read_bytes`, `max_list_entries`, all validated); the cloud's `roots` in each request must be INTERSECTED with them, never widen them.
+- Answers: use `error_text(FsErrorCode)` for `CommandResult.error` and put the typed response (with `error` set) in `output` as base64; `success=false` for every refusal. The caps (256 KiB, 64 KiB binary, 1000 entries, 4096-byte paths) are in the proto comments and `config.rs` constants.
+- The fixtures are the contract: a change of any of them is a wire change (`the_fixture_directory_holds_exactly_the_known_files` lists the set).
+
+### Leftovers
+
+Containers `r8v25a1-*` ran without `--rm` and were removed by name with `docker rm` after each run (the runner does it; none left). The target subdirectory `/target/r8v25a1` (volume `vezha165-target`) was `cargo clean`ed at the end. The scratchpad files `r8v25a1-*` (scripts, logs, `*-out` directories) are listed in the hand-back message by exact path.
