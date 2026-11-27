@@ -489,8 +489,11 @@ def tree_items(root, loose=False):
             text = read(os.path.join(dp, f))
             items, _ = parse_items(text)
             for it in items:
-                if it["kind"] in ("use", "other") or (it["kind"] == "mod" and item_text(text, it).rstrip().endswith(";")):
+                # (VEZHA-37 H7-H10: unnamed `other` items, such as a `tokio::task_local!` block, are hashed too)
+                if it["kind"] == "use" or (it["kind"] == "mod" and item_text(text, it).rstrip().endswith(";")):
                     continue
+                if it["kind"] == "other" and not mask(item_text(text, it)).strip():
+                    continue  # a comment-only file header (the scaffold stubs of H0)
                 body = item_text(text, it)
                 norm = re.sub(r"\bpub\((?:crate|super)\)\s+", "", body)
                 norm = re.sub(r'(include_(?:str|bytes)!\(\s*)"(?:\.\./)+', r'\1"', norm)
