@@ -1,0 +1,21 @@
+# client.lock: the pin of the agent release this repository ships (VEZHA-59 M7). NOT ARMED: nothing is published yet,
+# so the release and the hashes are UNSET and scripts/client/fetch-client-artifacts.sh refuses to run against it.
+#
+# At the cutover the OWNER pins one real public release here, in a reviewed commit (never by an automatic job):
+#   release_tag         the public release tag, vMAJOR.MINOR.PATCH (the release whose assets are listed below)
+#   source_repo         https URL of the public repository (the download source: `gh release download`)
+#   signature_required  yes = the fetch fails unless VEZHA_VERIFY_CMD verifies a signature for every asset;
+#                       no  = sha256 only (for an UNSIGNED release, said on stderr). The safe value is yes: flip it to no
+#                       only for a first, disclosed, unsigned release, in its own visible commit.
+#   key_id              the id (kid) of the OFFLINE public key whose signature the verifier must find
+#   asset NAME SHA256 SIDECAR   per asset: the file name in the release, the sha256 of the file AS SERVED (after any
+#                       packing), the signature sidecar file name next to it (- = none). Plain file names only.
+# Contract of the verifier (VEZHA_VERIFY_CMD) and the failure list: header of scripts/client/fetch-client-artifacts.sh.
+release_tag=UNSET
+source_repo=UNSET
+signature_required=yes
+key_id=UNSET
+asset vezha-agent-linux-musl-x86_64 UNSET vezha-agent-linux-musl-x86_64.sig
+asset vezha-agent-macos-x86_64 UNSET vezha-agent-macos-x86_64.sig
+asset vezha-agent-macos-aarch64 UNSET vezha-agent-macos-aarch64.sig
+asset vezha-agent-windows-x86_64.exe UNSET vezha-agent-windows-x86_64.exe.sig
