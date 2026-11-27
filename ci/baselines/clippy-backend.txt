@@ -10,7 +10,7 @@
 1 clippy::type_complexity crates/vezha-backend/src/grpc_ingress_tests.rs
 4 clippy::unnecessary_map_or crates/vezha-backend/src/grpc_modes.rs
 1 clippy::while_let_loop crates/vezha-backend/src/grpc_modes.rs
-17 clippy::collapsible_if crates/vezha-backend/src/main.rs
+16 clippy::collapsible_if crates/vezha-backend/src/main.rs
 10 clippy::doc_overindented_list_items crates/vezha-backend/src/main.rs
 82 clippy::explicit_auto_deref crates/vezha-backend/src/main.rs
 1 clippy::manual_range_contains crates/vezha-backend/src/main.rs
