@@ -76,6 +76,41 @@ fn the_metrics_schema_comment_names_vezha_31_and_no_concurrent_index_is_in_the_s
     );
 }
 
+/// VEZHA-14 review: the pin above finds "VEZHA-31" anywhere before the index, so the note could move to
+/// an unrelated comment higher up and stay green. This one binds the note to the comment block that is
+/// DIRECTLY above the composite index (the contiguous `--` lines before the statement) and checks that
+/// the section of TESTING.md the block points at exists (a renamed heading leaves a dangling pointer).
+#[test]
+fn the_vezha_31_note_is_in_the_comment_block_directly_above_the_composite_index() {
+    let lines: Vec<&str> = crate::METRICS_SCHEMA_SQL.lines().collect();
+    let index_at = lines
+        .iter()
+        .position(|line| {
+            line.trim_start()
+                .starts_with("CREATE INDEX IF NOT EXISTS idx_metric_samples_server_metric_time")
+        })
+        .expect("the composite index stays until the VEZHA-31 cutover");
+    let block: Vec<&str> = lines[..index_at]
+        .iter()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("--"))
+        .copied()
+        .collect();
+    assert!(
+        block.iter().any(|line| line.contains("VEZHA-31")),
+        "the comment block directly above idx_metric_samples_server_metric_time must name VEZHA-31 (VEZHA-14)"
+    );
+    let section = "VEZHA-14 index decision and measurement recipe";
+    assert!(
+        block.iter().any(|line| line.contains(section)),
+        "the comment block above the composite index must point at the TESTING.md section {section:?}"
+    );
+    assert!(
+        include_str!("../../../TESTING.md").contains(&format!("\n## {section}\n")),
+        "rust-backend/TESTING.md has no section {section:?}: the pointer of the index comment dangles"
+    );
+}
+
 #[test]
 fn the_fingerprint_sees_a_changed_statement_but_not_a_changed_comment() {
     let real = executable_text(crate::METRICS_SCHEMA_SQL);

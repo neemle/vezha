@@ -59,7 +59,7 @@
 2 layer-edge rust-backend/crates/vezha-backend/src/ip_stick.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/ip_stick.rs
 155 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/main.rs
-24198 file-size rust-backend/crates/vezha-backend/src/main.rs
+24204 file-size rust-backend/crates/vezha-backend/src/main.rs
 21 infra-literal-nats rust-backend/crates/vezha-backend/src/main.rs
 1 infra-literal-redis rust-backend/crates/vezha-backend/src/main.rs
 3 infra-literal-url rust-backend/crates/vezha-backend/src/main.rs

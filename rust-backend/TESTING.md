@@ -28046,3 +28046,60 @@ Containers `r8d33f2-work`, `r8d33f2-pg`, `r8d33f2-pgm` and `r8d33f2-burn` stoppe
 `/target/r8d33f2-arch`; the scratchpad files `r8d33f2_*` and the worktree-local temporary `f2_measure_tests.rs` (never committed) removed by explicit name. The measurement test was a ~100-line temporary test (not kept): it seeds the
 VEZHA-43 cast and one server, mints a Manager token, fires 1000 sequential and 200 parallel `GET`s on the three routes through `TestApp::fetch`, and brackets each phase with a marker statement in the Postgres
 log (`-c log_statement=all`, count the `LOG:  execute` lines between the markers). No push, no ticket, no `.claude/` file committed.
+
+## VEZHA-14 review
+
+Branch `run8-v14-rev`, cut from main `6031f7b6`. Independent review (QA and tech lead in one pass) of VEZHA-14 round 1 (commit `3938e2be`, merged in `e7755091`). Verdict: **APPROVE WITH NOTES**. No production logic changed; one plain
+test and the plain floor (`plain 2258` -> `2259`, by count: the whole plain tier was NOT re-run) were added. Built in `vezha165-live:1` from a container-local copy (`git archive`), Postgres `pg.lite` 18.6 (container `r8v14r-pg`); no TimescaleDB was available, so every plan below is plain
+PostgreSQL 18.6 on ONE ordinary table (no chunks, no compression) with the composite index taken verbatim from `METRICS_SCHEMA_SQL` and the time-only index `create_hypertable` adds by default created by hand
+(`(recorded_at DESC)`; that the production hypertable has it is the comment's and the BA's claim, NOT verified here). 200 000 rows: 20 servers x 20 keys x 500 ticks of 5 minutes, rows of one message share `recorded_at`.
+
+### Claims of the new index comment, EXPLAINed (two indexes present, as in production; then one index only)
+
+| claim | site | result on plain PG 18 |
+|---|---|---|
+| exact for the incident snapshot | `alert_eval.rs:1348` `copy_metric_snapshots` (query at 1366) | HOLDS: `Index Scan Backward` on the composite, all three columns in the index condition, no sort (0.15 ms); a 1 h window is a bitmap scan plus a 26 kB sort |
+| exact for the incident detail | `main.rs:8670` | HOLDS: bitmap scan on the composite, three columns in the condition, 0.27 ms |
+| the DELETE by server uses the server prefix | `main.rs:12426` | HOLDS: bitmap scan on the composite with `server_id =` only (10 000 rows); on a time-only table it is a seq scan (32 ms vs 12 ms) |
+| the Prometheus reads use only the server prefix | `main.rs:12656` (per user), `main.rs:12780` (per server) | **IMPRECISE**: with both indexes present the planner uses the TIME index for 5 and 60 minute windows (`Index Scan using metric_samples_recorded_at_idx`, server as a filter); the composite is not touched. Composite only: a bitmap scan on the composite whose condition holds `server_id` AND `recorded_at` (21 index searches, one per `metric_key`): on PostgreSQL 18 the btree SKIP SCAN makes the third column usable, so "only its server_id prefix" is the PG 17 and older behaviour. Production runs `timescale/timescaledb:latest-pg18` (VEZHA-31 handoff), so the sentence is a statement about a capability on older versions, not about what runs |
+| the MIN/MAX probe of the range query cannot use it at all | `main.rs:14883` `METRICS_RANGE_SQL` raw leg | **FALSE as written**: for a server WITH rows the planner uses the time index (two `Limit 1` index scans, filter on the server, 0.16 ms), as the comment's last sentence implies; composite only, it is an `Index Only Scan` over the server's whole prefix (10 000 entries, 107 buffers, 3.4 ms). For a server WITHOUT rows the planner picks the composite even with the time index present (`Index Only Scan`, 0 entries, 0.39 ms); on a time-only table that case is a seq scan of the whole table (26 ms at 200k rows, growing with the table). It cannot be an END-POINT probe (the key sits before the time), which is what the BA meant |
+| time-only predicates use the default `recorded_at` index | `main.rs:11388` online count | HOLDS: `Index Scan using metric_samples_recorded_at_idx`, 400 rows, 0.38 ms |
+| (not claimed) admin disk usage | `main.rs:12332` | a full-table `GROUP BY server_id`: parallel seq scan, no index (51 ms) |
+
+Other raw readers: the only one the comment and the BA table do not name is `metrics_rollup.rs:180` (time-bounded, library only, not wired). The comment's list of query sites is otherwise complete for the wired code.
+
+### Source pin and schema hash
+
+`the_metrics_schema_comment_names_vezha_31_and_no_concurrent_index_is_in_the_script` is not tautological: mutation M1 (delete the three `-- ...VEZHA-31` lines) and M2 (`CREATE INDEX CONCURRENTLY`) turn it red. It is WEAK in one way (mutation M3: the three
+lines removed and one `-- VEZHA-31 stray mention` added to the unrelated `-- Convert to hypertable` comment far above: the pin stays GREEN, because both assertions only look for the first occurrence of "VEZHA-31" anywhere before the index). Added
+`the_vezha_31_note_is_in_the_comment_block_directly_above_the_composite_index`: the contiguous `--` block directly above the index must name VEZHA-31 and the TESTING.md section, and that section must exist. M1, M2, M3, M6 (heading renamed) and
+M7 (an extra SQL line above the index) turn it red; M4 (a harmless comment line) leaves it green. The `INDEX CONCURRENTLY` check does not see `REINDEX ... CONCURRENTLY` (not an index definition; left alone).
+The schema fingerprint is unchanged: `disk_usage_tests` plain 12/12 on the tip (13/13 with the new test), red on M2 and M7 (`the_comment_fix_changed_no_sql_of_the_metrics_schema`, and `qa_the_fingerprint_sees_each_policy_and_option_change` on M2), green on the comment-only M4.
+The DB tier has no test in `disk_usage_tests` (`--ignored` filter: 0 tests), so the pin is a plain-tier property; `characterization.rs` compares columns only.
+
+### Recipe R0 to R8
+
+Faithful to the BA comment `c91a09ba`, statement for statement (R0 to R4 SQL, R5 variants, R6 parameters, R7 DDL, R8). Nothing in R0 to R4 mutates: SELECTs and `EXPLAIN (ANALYZE)` of SELECTs. Run on the throwaway: R0 (first two statements and `\d+`), R2 (the table in
+place of the chunk), R3, an R5-style variant, an R6-style pgbench script with `md5(:sid::text)::uuid::text`: all parse and return sensible rows. TimescaleDB-only and fail on plain PostgreSQL (correct, but NOT marked per statement in the section; only the
+header and finding 4 say a real TimescaleDB is needed): `timescaledb_information.jobs` and `.chunks`, `hypertable_detailed_size`, `hypertable_index_size`, `chunks_detailed_size`, `hypertable_compression_stats`, `approximate_row_count`, `timescaledb_pre_restore()` / `post_restore()`,
+`run_job`, and `WITH (timescaledb.transaction_per_chunk)` (plain PG: `unrecognized parameter namespace "timescaledb"`; the section already says its behaviour is unverified). `pgstatindex` needs `pgstattuple` (not in `pg_available_extensions` on `pg.lite`).
+Notes on the recipe: (a) R2 on production reads a full chunk (a quarter of the quoted 1 GB if the chunks are 6 h): the section says a copy is preferred, but gives no `statement_timeout`; (b) R4 Q9 on S0 and S-none is the case the plans above show to be the expensive one when the
+composite is not chosen, and a decompressing one on compressed chunks: run it in `BEGIN READ ONLY` with a `statement_timeout`; (c) R5 compares index bytes "on the same data": the build order matters as much as the key set (composite grown by INSERT 29.9 MB, the same rows built by `CREATE INDEX`
+17 MB, narrow with deduplication 2.0 MB on the same 200k rows), so every variant must be built the same way; the section does not say so.
+
+### Decision record
+
+The TESTING.md section, comment `0c3e4b5f`, the code comment and VEZHA-31 D9 (`1589fc23`) agree on: no DDL now, the composite stays until the VEZHA-31 production cutover, (a) is interim only if the owner's measurements show a problem, the end state is D9. Differences, none blocking:
+1. `0c3e4b5f` item 2 says "re-pin the schema hash in the same commit"; the commit changed comments only and correctly did NOT re-pin (the TESTING.md section says why). The ticket text and the commit differ; the section is right.
+2. The code comment and the section say D9 is "BRIN only"; D9 also has the fallback "btree `(server_id, recorded_at)` on the NEWEST partitions only if the incident-snapshot query on 3 days exceeds about 2 s". "VEZHA-14 closes as the drop" is D9's own wording.
+3. The BA's open question Q-E (order against VEZHA-31 D8(a)) is not answered by the decision. It matters: the plans above show the composite is what keeps Q9 cheap for a server without raw rows; D8(a) (a 15 minute bound on the raw leg) must land before or with the drop.
+4. The section header says "Nothing was measured": true of the dev round; this review measured only plain PostgreSQL stand-ins, which prove nothing about TimescaleDB chunk plans (VEZHA-2 QA, 2.32.1).
+
+### Hygiene
+
+Commit `3938e2be`: author Pavlo Ratushnyi, no attribution lines, 3 files (`main.rs` comment only, `disk_usage_tests.rs`, `TESTING.md`), no `stack/`, `agent/`, `frontend/` or `proto/`.
+
+### Leftovers
+
+Containers `r8v14r-work` and `r8v14r-pg` stopped and removed by name; `cargo clean` of `/target/r8v14r`; the scratchpad files `r8v14r_*` removed by explicit name.
+
