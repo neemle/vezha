@@ -1,9 +1,9 @@
 //! Start-up of the business database (VEZHA-33, slice T-START): the schema script, the sync of the
-//! legacy users into `app_users`, and the load of what is still mirrored in memory, run on the pool
+//! legacy users into `app_users`, run on the pool
 //! (or, for the auxiliary modes and the `migrate` command, on one private connection) inside
 //! transactions, under ONE advisory lock, and bounded.
 //!
-//! Why each of the three:
+//! Why each of the three (nothing is loaded into memory at start since VEZHA-33 F1):
 //!
 //! * Transactions. The legacy-user sync was a loop of autocommits (`remap_app_user_id` deleted a
 //!   user's memberships and refresh tokens, moved the row, then re-inserted the memberships one by
@@ -202,8 +202,7 @@ pub(crate) async fn apply_business_schema_at_start(connection: &str) -> Result<(
 }
 
 /// What the business API does with its pool before it serves: the schema script, then the sync of
-/// the legacy users (a transaction each, both behind the lock). The in-memory mirror is loaded by the
-/// caller afterwards ([`load_mirror`]).
+/// the legacy users (a transaction each, both behind the lock).
 pub(crate) async fn prepare_business_database(
     conn: &mut PgConn,
     label: &str,
@@ -243,26 +242,6 @@ pub(crate) async fn sync_legacy_users(
         tx.commit()
             .await
             .context("failed to commit the legacy user sync")?;
-        Ok(())
-    })
-    .await
-}
-
-/// Loads what is still mirrored in memory (the users: slice F1 owns them) in one read-only
-/// transaction (READ COMMITTED: each of the reads has its own snapshot; the maps are independent).
-pub(crate) async fn load_mirror(
-    conn: &mut PgConn,
-    store: &mut crate::Store,
-    label: &str,
-    limits: &StartupLimits,
-) -> Result<()> {
-    bounded(limits.phase, label, "loading the in-memory mirror", async {
-        let tx = conn
-            .begin_with(limits.tx)
-            .await
-            .map_err(|e| unreachable_at_start(label, e.into()))?;
-        crate::hydrate_store_from_business_db(&tx, store).await?;
-        tx.commit().await.context("failed to end the load")?;
         Ok(())
     })
     .await

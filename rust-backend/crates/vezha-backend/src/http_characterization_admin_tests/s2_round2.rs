@@ -361,9 +361,10 @@ async fn a_role_change_that_meets_a_dead_database_after_its_sign_in_is_503_and_c
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_role_change_with_a_malformed_user_id_is_a_400_and_asks_nobody() {
     // VEZHA-84: the id is parsed before the lock, the guard, the store and Keycloak.
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let (root, _) = super::s2_vezha88::memory_user(&app, "root@vezha.test", true).await;
     let response = super::s2_vezha88::memory_call(
         &app,

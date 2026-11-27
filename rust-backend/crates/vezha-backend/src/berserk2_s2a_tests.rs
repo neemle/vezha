@@ -14,7 +14,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::characterization::{
     Built, Env, TestDirs, Who, assert_clean_environment, build_database_app,
-    build_database_app_behind_faults, build_memory_app, call, scalar,
+    build_database_app_behind_faults, build_memory_app, build_unseeded_database_app, call, scalar,
+    stored_user_emails,
 };
 use crate::http_characterization_clusters_tests::SUITE;
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
@@ -74,9 +75,10 @@ fn run_child(test: &str, envs: &[(&str, &str)]) {
 /// signed-in user is the 403 `0x000A0004`, a platform admin reads the exposition. HEAD is the
 /// same decision with no body (the route is a GET route: HEAD must not be a way round the gate).
 #[tokio::test]
-async fn metrics_is_for_a_platform_admin_and_head_is_gated_the_same() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_metrics_is_for_a_platform_admin_and_head_is_gated_the_same() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     let app = &built.app;
     let user = app.stub.mint(&TokenSpec::user("plain@vezha.test"));
     let admin = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
@@ -122,9 +124,10 @@ async fn metrics_is_for_a_platform_admin_and_head_is_gated_the_same() {
 /// The refusal of an ordinary user does not depend on the token arriving in the cookie instead
 /// of the header; an admin claim on a token that is no good (expired) is the 401 of the route.
 #[tokio::test]
-async fn metrics_refuses_a_user_whose_token_arrives_in_the_cookie_too() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_metrics_refuses_a_user_whose_token_arrives_in_the_cookie_too() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     let app = &built.app;
     let user = app.stub.mint(&TokenSpec::user("plain@vezha.test"));
     let by_cookie = app
@@ -200,18 +203,21 @@ async fn child_metrics_with_the_static_scrape_token() {
         );
     }
 
-    // the scrape token is not "any bearer": an ordinary user is still refused, an admin served
-    let user = app.stub.mint(&TokenSpec::user("plain@vezha.test"));
-    let denied = app
-        .fetch(fresh(TestRequest::new("GET", "/metrics").bearer(&user)))
-        .await;
-    assert_eq!(denied.status, StatusCode::FORBIDDEN);
-    assert_eq!(code(&denied), "0x000A0004");
-    let admin = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
-    let served = app
-        .fetch(fresh(TestRequest::new("GET", "/metrics").bearer(&admin)))
-        .await;
-    assert_eq!(served.status, StatusCode::OK);
+    // the scrape token is not "any bearer": a user's token is judged as an OIDC token, which needs
+    // the user store, so without a business database it is the pool's 503 and nothing is served
+    // (VEZHA-33 F1: the half "an ordinary user is 403, an admin served" ran on the in-memory
+    // store; the database form of both is `db_metrics_is_for_a_platform_admin_and_head_is_gated_the_same`
+    // and `metrics_on_the_database_tier_is_for_the_platform_admin_row_only`, without the variable)
+    for token in [
+        app.stub.mint(&TokenSpec::user("plain@vezha.test")),
+        app.stub.mint(&TokenSpec::user("root@vezha.test").admin()),
+    ] {
+        let response = app
+            .fetch(fresh(TestRequest::new("GET", "/metrics").bearer(&token)))
+            .await;
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code(&response), "0x00090001");
+    }
 }
 
 /// An empty `PROMETHEUS_BEARER_TOKEN` (a variable that is set but blank) is no scrape token: an
@@ -499,17 +505,22 @@ async fn login_with(built: &Built, email: &str, spec: &TokenSpec) -> HttpRespons
         .await
 }
 
-/// What the in-memory store holds of users and memberships: it must not change by a refused
-/// login.
+/// What the database holds of users and memberships: it must not change by a refused login.
 async fn store_summary(built: &Built) -> (Vec<String>, usize, usize) {
-    let store = built.app.state.store.read().await;
-    let mut emails: Vec<String> = store.users.values().map(|u| u.email.clone()).collect();
-    emails.sort();
-    (
-        emails,
-        store.users_by_email.len(),
-        store.cluster_members.values().map(|m| m.len()).sum(),
+    let emails = stored_user_emails(built).await;
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "s2a-members-probe",
     )
+    .await
+    .expect("connect the probe");
+    let members: i64 = client
+        .query_one("SELECT count(*) FROM cluster_members", &[])
+        .await
+        .expect("probe query")
+        .get(0);
+    let users = emails.len();
+    (emails, users, members as usize)
 }
 
 fn assert_invalid_credentials(response: &HttpResponse, context: &str) {
@@ -526,9 +537,10 @@ fn assert_invalid_credentials(response: &HttpResponse, context: &str) {
 /// caller typed, not the one the IdP vouched for. The same login with the matching identity
 /// stores the user (so the empty store is the refusal's doing).
 #[tokio::test]
-async fn a_login_whose_email_is_not_the_idp_identity_stores_nothing() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_login_whose_email_is_not_the_idp_identity_stores_nothing() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     let before = store_summary(&built).await;
 
     let idp = TokenSpec::verified("victim@vezha.test");
@@ -554,9 +566,10 @@ async fn a_login_whose_email_is_not_the_idp_identity_stores_nothing() {
 /// The names that are NOT the identity: a longer name, a shorter one, a `+tag`, another domain.
 /// None is accepted by a prefix, suffix or substring match.
 #[tokio::test]
-async fn a_login_email_that_only_contains_or_extends_the_identity_is_refused() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_login_email_that_only_contains_or_extends_the_identity_is_refused() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     let before = store_summary(&built).await;
     let idp = TokenSpec::verified("victim@vezha.test");
     for typed in [
@@ -578,9 +591,10 @@ async fn a_login_email_that_only_contains_or_extends_the_identity_is_refused() {
 /// e-mail in any case with blanks, the IdP's e-mail in another case with blanks. The user is
 /// stored under the lower-case identity and the IdP is asked for the normalised username.
 #[tokio::test]
-async fn a_login_email_matches_the_idp_identity_ignoring_case_and_blanks() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_login_email_matches_the_idp_identity_ignoring_case_and_blanks() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     let spec = TokenSpec::verified("victim@vezha.test");
     let accepted = login_with(&built, "  ViCtIm@VEZHA.Test \t", &spec).await;
     assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
@@ -595,7 +609,7 @@ async fn a_login_email_matches_the_idp_identity_ignoring_case_and_blanks() {
     );
 
     // the IdP's own spelling has a different case and blanks around it
-    let other = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let other = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     other.app.stub.set_userinfo_mode(UserinfoMode::Fixed {
         status: 200,
         body: r#"{"sub":"7c9e6679-7425-40de-944b-e07fc1f90ae7","email":"  Victim@Vezha.TEST  "}"#,
@@ -609,9 +623,10 @@ async fn a_login_email_matches_the_idp_identity_ignoring_case_and_blanks() {
 /// A userinfo without an e-mail is the IdP's own refusal (401 `0x00010021`) before any
 /// comparison, and stores nothing; an empty typed e-mail is the 400 of the route.
 #[tokio::test]
-async fn a_login_whose_idp_identity_has_no_email_stores_nothing() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_login_whose_idp_identity_has_no_email_stores_nothing() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     built.app.stub.set_userinfo_mode(UserinfoMode::Fixed {
         status: 200,
         body: r#"{"sub":"7c9e6679-7425-40de-944b-e07fc1f90ae7","name":"No Mail"}"#,

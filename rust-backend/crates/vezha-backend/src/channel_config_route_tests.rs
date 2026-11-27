@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use super::channel_config::MAX_CONFIG_JSON_BYTES;
 use super::characterization::{
     Built, Env, TestDirs, Who, assert_clean_environment, build_database_app, build_memory_app,
-    call, code_of, scalar, token_spec,
+    build_unseeded_database_app, call, code_of, scalar, token_spec,
 };
 use super::enrolment_otp_tests::capture_warnings;
 use super::http_characterization_alerts_tests::SUITE;
@@ -145,11 +145,12 @@ async fn valid_inputs_are_answered_as_before() {
 /// The refusals: status, stable code, fixed text, and nothing of what was submitted in the answer
 /// or in any log line.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn refusals_have_stable_codes_and_echo_nothing_in_the_answer_or_the_logs() {
     assert_clean_environment();
     let marker = format!("m{}", uuid::Uuid::new_v4().simple());
     let address = format!("{marker}@leak.test");
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unseeded_database_app(Env::Plain, &TestDirs::create()).await;
     let cases: Vec<(String, &str, &str)> = vec![
         (
             body("Webhook", None, Some(&format!(r#"{{"url":"{marker}"}}"#))),

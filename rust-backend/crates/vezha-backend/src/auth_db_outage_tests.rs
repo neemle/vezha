@@ -72,220 +72,6 @@ async fn wait_until_closed(pool: &PgPool) {
 // plain tier: the function itself
 // ---------------------------------------------------------------------------
 
-/// An in-memory `User` with the given standing (the shape `ensure_oidc_user_in_memory` stores).
-pub(crate) fn memory_user(blocked: bool, deleted: bool, paused: bool, admin: bool) -> User {
-    User {
-        id: Uuid::new_v4(),
-        email: format!("{}@vezha.test", Uuid::new_v4()),
-        password: "oidc:x".to_string(),
-        name: "memory".to_string(),
-        is_admin: admin,
-        created_at: datetime::now(),
-        license_level: "Total".to_string(),
-        license_expires_at: None,
-        platform_paused: paused,
-        ip_mismatch_policy: "Allow".to_string(),
-        blocked_at: blocked.then(datetime::now),
-        deleted_at: deleted.then(datetime::now),
-    }
-}
-
-/// Situation (a): no business database (the in-memory mode of the dev and test builds).
-/// VEZHA-55 (the pin `no_business_database_means_no_status_lookup` flipped on purpose): the
-/// check no longer passes whoever the user is. The in-memory store answers with the same
-/// codes as the database does, and a user it does not hold is refused with the fixed 503
-/// `0x00010028` (nothing leaks: no cause in the body).
-#[tokio::test]
-async fn in_memory_standing_comes_from_the_store_and_fails_closed_without_it() {
-    let app = TestApp::in_memory().await;
-    assert!(app.state.business_db.is_none());
-
-    // a user the store cannot answer for: refused, the fixed 503
-    let err = reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
-        .await
-        .expect_err("fails closed");
-    assert_eq!(
-        (err.status, err.code, err.message.as_str()),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            0x0001_0028,
-            "account status temporarily unavailable"
-        )
-    );
-
-    // the other wrapper fails closed alike; the watchdog's read says "no row" (it keeps its rule)
-    let unknown = Uuid::new_v4();
-    let err = reject_if_blocked_deleted_or_paused(&app.state, &unknown)
-        .await
-        .expect_err("fails closed");
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::SERVICE_UNAVAILABLE, 0x0001_0028)
-    );
-    assert_eq!(
-        read_account_standing(&app.state, &unknown, PausedRule::Refuse)
-            .await
-            .expect("no verdict"),
-        AccountRow::Missing
-    );
-
-    // (blocked, deleted, paused, admin) -> (allow-paused rule, refuse-paused rule)
-    let ok = None;
-    let cases = [
-        ("active", (false, false, false, false), ok, ok),
-        (
-            "blocked",
-            (true, false, false, false),
-            Some(0x0001_0017),
-            Some(0x0001_0017),
-        ),
-        (
-            "deleted",
-            (false, true, false, false),
-            Some(0x0001_0016),
-            Some(0x0001_0016),
-        ),
-        (
-            "blocked and deleted",
-            (true, true, false, false),
-            Some(0x0001_0016),
-            Some(0x0001_0016),
-        ),
-        ("paused", (false, false, true, false), ok, Some(0x0001_0029)),
-        ("paused admin", (false, false, true, true), ok, ok),
-        (
-            "blocked admin",
-            (true, false, false, true),
-            Some(0x0001_0017),
-            Some(0x0001_0017),
-        ),
-    ];
-    for (label, (blocked, deleted, paused, admin), allow, refuse) in cases {
-        let user = memory_user(blocked, deleted, paused, admin);
-        app.state
-            .store
-            .write()
-            .await
-            .users
-            .insert(user.id, user.clone());
-        for (rule, want) in [(PausedRule::Allow, allow), (PausedRule::Refuse, refuse)] {
-            let got = read_account_standing(&app.state, &user.id, rule).await;
-            match want {
-                None => assert_eq!(
-                    got.expect(label),
-                    AccountRow::Stored { is_admin: admin },
-                    "{label} {rule:?}"
-                ),
-                Some(code) => {
-                    let err = got.expect_err(label);
-                    assert_eq!(
-                        (err.status, err.code),
-                        (StatusCode::FORBIDDEN, code),
-                        "{label} {rule:?}"
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            reject_if_blocked_or_deleted(&app.state, &user.id)
-                .await
-                .err()
-                .map(|e| e.code),
-            allow,
-            "{label}"
-        );
-    }
-}
-
-/// Through the router in the in-memory mode: a user the IdP vouches for who is marked
-/// blocked, deleted or paused in the store is refused as the database mode refuses them
-/// (it used to pass: the in-memory mode failed open), on the login-time route
-/// (`/api/auth/me`, paused allowed) and on an ordinary one. The ordinary one is `/api/clusters`:
-/// without a business database its handler answers the pool's 503 (VEZHA-33 D2), AFTER the
-/// extractor, so a user the standing check lets through reaches that 503 and one it refuses never
-/// does (403 with the standing code). The test needs no second in-memory route.
-#[tokio::test]
-async fn in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router() {
-    let app = TestApp::in_memory().await;
-    let token = app.stub.mint(&TokenSpec::user("standing@vezha.test"));
-    let me = app
-        .fetch(TestRequest::new("GET", ME_ROUTE).bearer(&token))
-        .await;
-    assert_eq!(me.status, StatusCode::OK, "{}", me.text());
-    let id = *app
-        .state
-        .store
-        .read()
-        .await
-        .users_by_email
-        .get("standing@vezha.test")
-        .expect("provisioned in the store");
-
-    // the answer of the ordinary route of a user the standing check lets through: the pool's 503
-    const THROUGH: (StatusCode, Option<&str>) =
-        (StatusCode::SERVICE_UNAVAILABLE, Some("0x00090001"));
-    for (label, blocked, deleted, paused, me_code, route_want) in [
-        (
-            "blocked",
-            true,
-            false,
-            false,
-            Some(ERR_BLOCKED),
-            (StatusCode::FORBIDDEN, Some(ERR_BLOCKED)),
-        ),
-        (
-            "deleted",
-            false,
-            true,
-            false,
-            Some(ERR_DELETED),
-            (StatusCode::FORBIDDEN, Some(ERR_DELETED)),
-        ),
-        (
-            "paused",
-            false,
-            false,
-            true,
-            None,
-            (StatusCode::FORBIDDEN, Some("0x00010029")),
-        ),
-        ("active again", false, false, false, None, THROUGH),
-    ] {
-        {
-            let mut store = app.state.store.write().await;
-            let user = store.users.get_mut(&id).expect("user");
-            user.blocked_at = blocked.then(datetime::now);
-            user.deleted_at = deleted.then(datetime::now);
-            user.platform_paused = paused;
-        }
-        for (route, want) in [
-            (
-                ME_ROUTE,
-                match me_code {
-                    Some(code) => (StatusCode::FORBIDDEN, Some(code)),
-                    None => (StatusCode::OK, None),
-                },
-            ),
-            (USER_ROUTE, route_want),
-        ] {
-            let response = app
-                .fetch(TestRequest::new("GET", route).bearer(&token))
-                .await;
-            let code = response.json()["code"].as_str().map(str::to_string);
-            match want {
-                (StatusCode::OK, _) => {
-                    assert_eq!(response.status, StatusCode::OK, "{label} {route}")
-                }
-                (status, code_want) => assert_eq!(
-                    (response.status, code.as_deref()),
-                    (status, code_want),
-                    "{label} {route}"
-                ),
-            }
-        }
-    }
-}
-
 /// Collects what is logged at warn level or above on THIS thread (the tests run
 /// on a current-thread runtime, so the whole call is on it).
 #[derive(Clone, Default)]
@@ -501,18 +287,65 @@ async fn a_configuration_503_carries_no_retry_after_and_the_transient_ones_do() 
 }
 
 // ---------------------------------------------------------------------------
-// plain tier: the in-memory mode through the router (nothing may change)
+// plain tier: no business database (VEZHA-33 F1: there is no in-memory user store to answer)
 // ---------------------------------------------------------------------------
 
+/// Situation (a): no business database. Before F1 the in-memory store answered the standing (and a
+/// user it did not hold got the fixed 503 `0x00010028`); the store is gone, so the lookup is the
+/// pool's 503 `0x00090001` for every user and every rule (nothing leaks: no cause in the body), and
+/// the watchdog's read is the same error, never "no row". Twin of the deleted
+/// `in_memory_standing_comes_from_the_store_and_fails_closed_without_it`, whose decision table
+/// (blocked, deleted, paused, admin; both paused rules) is the database's:
+/// `db_with_a_healthy_database_the_decisions_are_unchanged`, `db_a_missing_row_passes_and_the_seeded_rows_get_their_own_codes`
+/// here and `the_database_standing_follows_the_decision_table_of_the_paused_rule` in the platform-admin suite.
 #[tokio::test]
-async fn in_memory_mode_authenticates_as_before() {
+async fn without_a_business_database_the_standing_is_the_pools_503() {
+    let app = TestApp::in_memory().await;
+    assert!(app.state.business_db.is_none());
+    let unknown = Uuid::new_v4();
+    for rule in [PausedRule::Allow, PausedRule::Refuse] {
+        let err = read_account_standing(&app.state, &unknown, rule)
+            .await
+            .expect_err("no database, no verdict");
+        assert_eq!(
+            (err.status, err.code),
+            (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001),
+            "{rule:?}"
+        );
+    }
+    for result in [
+        reject_if_blocked_or_deleted(&app.state, &unknown).await,
+        reject_if_blocked_deleted_or_paused(&app.state, &unknown).await,
+    ] {
+        let err = result.expect_err("fails closed");
+        assert_eq!(
+            (err.status, err.code),
+            (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001)
+        );
+    }
+}
+
+/// The routes that decide before any user lookup answer as ever without a business database; a
+/// valid token, which needs the user store, gets the pool's 503 `0x00090001` AFTER the identity
+/// provider vouched for it (a forged token is still the 401 of the provider). Twin of the deleted
+/// `in_memory_mode_authenticates_as_before`, whose authenticated half (the user is provisioned in
+/// memory) is the database one: `auth_f1_tests` (first request provisions, `/api/auth/me`).
+#[tokio::test]
+async fn without_a_business_database_a_token_gets_the_pools_503_and_the_anonymous_routes_answer_as_before()
+ {
     let app = TestApp::in_memory().await;
     let token = app.stub.mint(&TokenSpec::user("memory@vezha.test"));
-    let me = app
-        .fetch(TestRequest::new("GET", ME_ROUTE).bearer(&token))
-        .await;
-    assert_eq!(me.status, StatusCode::OK, "{}", me.text());
-    assert_eq!(me.json()["email"], "memory@vezha.test");
+    for route in [ME_ROUTE, USER_ROUTE, ADMIN_ROUTE] {
+        let response = app
+            .fetch(TestRequest::new("GET", route).bearer(&token))
+            .await;
+        assert_eq!(
+            (response.status, response.json()["code"].as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some(ERR_POOL_UNAVAILABLE)),
+            "{route}: {}",
+            response.text()
+        );
+    }
     // anonymous: refused before any lookup
     let anonymous = app.fetch(TestRequest::new("GET", ME_ROUTE)).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);

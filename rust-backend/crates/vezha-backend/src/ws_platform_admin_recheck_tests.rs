@@ -17,8 +17,7 @@
 //!
 //! The end-to-end proof, with real sockets and the demotion route, is in the streaming suite
 //! (`a_platform_admin_demoted_through_the_route_*` and its neighbours); here the DECISION is
-//! pinned by calling `session_tick` directly on both storage paths (the in-memory `Store`, and
-//! Postgres), plus the real watchdog on a paused clock and a database that drops packets.
+//! pinned by calling `session_tick` directly on Postgres (VEZHA-33 F1 removed the in-memory `Store` path), plus the real watchdog on a paused clock and a database that drops packets.
 //!
 //! The bound, stated plainly: the stored flag is written by the demotion route
 //! (`update_user_role`, at once) and by an authenticated request of THAT user whose token's admin
@@ -27,7 +26,6 @@
 //! A platform admin whose role is withdrawn only in the identity provider and who makes no further
 //! request keeps their sessions until the flag is written.
 
-use super::cluster_fixture::{in_memory_cluster, in_memory_server};
 use super::db_fault_harness::FaultyPostgres;
 use super::http_harness::TestApp;
 use super::pg_test_harness::TestDb;
@@ -249,191 +247,6 @@ async fn run_unknown_user_holds_nothing<W: World>(world: W) {
         "without a row",
     )
     .await;
-}
-
-// ---------------------------------------------------------------------------
-// plain tier: no business database
-// ---------------------------------------------------------------------------
-
-fn stored_user(id: Uuid, name: &str, is_admin: bool) -> User {
-    User {
-        id,
-        email: format!("{name}@platform-flag.test"),
-        password: "x".into(),
-        name: name.into(),
-        is_admin,
-        created_at: datetime::now(),
-        license_level: "Total".into(),
-        license_expires_at: None,
-        platform_paused: false,
-        ip_mismatch_policy: "Allow".into(),
-        blocked_at: None,
-        deleted_at: None,
-    }
-}
-
-struct MemoryWorld {
-    app: TestApp,
-    users: HashMap<&'static str, Uuid>,
-    server: Uuid,
-}
-
-impl MemoryWorld {
-    async fn new() -> MemoryWorld {
-        let app = TestApp::in_memory().await;
-        assert!(app.state.business_db.is_none());
-        let users: HashMap<&'static str, Uuid> =
-            ALL.iter().map(|p| (p.name(), Uuid::new_v4())).collect();
-        let (cluster, server) = (Uuid::new_v4(), Uuid::new_v4());
-        {
-            let mut store = app.state.store.write().await;
-            for person in ALL {
-                let id = users[person.name()];
-                store.users.insert(
-                    id,
-                    stored_user(id, person.name(), person.starts_as_platform_admin()),
-                );
-            }
-            store
-                .clusters
-                .insert(cluster, in_memory_cluster(cluster, users["owner_admin"]));
-            store
-                .servers
-                .insert(server, in_memory_server(server, cluster));
-            let mut members = HashMap::new();
-            members.insert(users["viewer_admin"], "Viewer".to_string());
-            members.insert(users["member_admin"], "Admin".to_string());
-            store.cluster_members.insert(cluster, members);
-        }
-        MemoryWorld { app, users, server }
-    }
-}
-
-impl World for MemoryWorld {
-    fn state(&self) -> &Arc<AppState> {
-        &self.app.state
-    }
-
-    fn user(&self, who: Person) -> Uuid {
-        self.users[who.name()]
-    }
-
-    fn server(&self) -> Uuid {
-        self.server
-    }
-
-    async fn set_flag(&self, who: Person, admin: bool) {
-        let mut store = self.app.state.store.write().await;
-        store.users.get_mut(&self.user(who)).unwrap().is_admin = admin;
-    }
-
-    async fn drop_row(&self, who: Person) {
-        let mut store = self.app.state.store.write().await;
-        store.users.remove(&self.user(who));
-    }
-}
-
-#[tokio::test]
-async fn memory_a_withdrawn_platform_flag_ends_the_sessions_it_alone_held_and_keeps_the_ones_the_cluster_holds()
- {
-    run_flag_table(MemoryWorld::new().await).await;
-}
-
-#[tokio::test]
-async fn memory_a_session_captured_without_the_platform_flag_never_reads_it() {
-    run_uncaptured_flag_is_not_read(MemoryWorld::new().await).await;
-}
-
-#[tokio::test]
-async fn memory_a_user_the_store_does_not_know_holds_no_platform_authority() {
-    run_unknown_user_holds_nothing(MemoryWorld::new().await).await;
-}
-
-/// The real watchdog on a paused clock, without a business database: a demotion is noticed at the
-/// NEXT tick and not before, the sessions that only the flag held end together at that tick (the
-/// dashboard, the tunnel and the stream of a platform admin of no cluster, and the dashboard of the
-/// Owner), the ones the cluster holds (the Owner's tunnel) and a platform admin nobody demoted go on
-/// through twenty more ticks.
-#[tokio::test]
-async fn memory_the_watchdog_ends_a_demoted_platform_admins_sessions_at_the_first_tick_after_the_demotion()
- {
-    let world = MemoryWorld::new().await;
-    let spawn_ws = |who: Person, kind: Kind| {
-        tokio::spawn(run_ws_with_session_watchdog(
-            world.app.state.clone(),
-            world.user(who),
-            recheck(&world, who, kind, true),
-            std::future::pending::<()>(),
-        ))
-    };
-    let platform_dashboard = spawn_ws(Person::Platform, Kind::Dashboard);
-    let platform_tunnel = spawn_ws(Person::Platform, Kind::Tunnel);
-    let platform_stream = tokio::spawn(session_watchdog(
-        world.app.state.clone(),
-        world.user(Person::Platform),
-        recheck(&world, Person::Platform, Kind::Stream, true),
-    ));
-    let owner_dashboard = spawn_ws(Person::OwnerAdmin, Kind::Dashboard);
-    let owner_tunnel = spawn_ws(Person::OwnerAdmin, Kind::Tunnel);
-    let bystander_dashboard = spawn_ws(Person::Bystander, Kind::Dashboard);
-    let bystander_tunnel = spawn_ws(Person::Bystander, Kind::Tunnel);
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    let settle = || async {
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-    };
-    settle().await;
-    let everyone = [
-        ("platform dashboard", &platform_dashboard),
-        ("platform tunnel", &platform_tunnel),
-        ("platform stream", &platform_stream),
-        ("owner dashboard", &owner_dashboard),
-        ("owner tunnel", &owner_tunnel),
-        ("bystander dashboard", &bystander_dashboard),
-        ("bystander tunnel", &bystander_tunnel),
-    ];
-
-    // the first tick finds everybody authorised
-    tokio::time::advance(StdDuration::from_secs(61)).await;
-    settle().await;
-    for (name, task) in everyone {
-        assert!(
-            !task.is_finished(),
-            "{name} was closed by a tick that found it authorised"
-        );
-    }
-
-    // the demotions are noticed at the next tick, not before
-    world.set_flag(Person::Platform, false).await;
-    world.set_flag(Person::OwnerAdmin, false).await;
-    tokio::time::advance(StdDuration::from_secs(30)).await;
-    settle().await;
-    for (name, task) in everyone {
-        assert!(!task.is_finished(), "{name}: noticed before the tick");
-    }
-    tokio::time::advance(StdDuration::from_secs(31)).await;
-    settle().await;
-    for (name, task) in [
-        ("platform dashboard", &platform_dashboard),
-        ("platform tunnel", &platform_tunnel),
-        ("platform stream", &platform_stream),
-        ("owner dashboard", &owner_dashboard),
-    ] {
-        assert!(task.is_finished(), "{name} outlived the demotion");
-    }
-    for _ in 0..20 {
-        tokio::time::advance(StdDuration::from_secs(60)).await;
-        settle().await;
-    }
-    for (name, task) in [
-        ("owner tunnel", &owner_tunnel),
-        ("bystander dashboard", &bystander_dashboard),
-        ("bystander tunnel", &bystander_tunnel),
-    ] {
-        assert!(!task.is_finished(), "{name} was closed with no reason");
-    }
 }
 
 /// A tick that gets no answer keeps the sessions of a platform admin like any other
@@ -759,11 +572,6 @@ async fn run_demotion_undone_between_ticks<W: World>(world: W) {
 }
 
 #[tokio::test]
-async fn memory_a_demotion_undone_before_the_tick_ends_nothing() {
-    run_demotion_undone_between_ticks(MemoryWorld::new().await).await;
-}
-
-#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_demotion_undone_before_the_tick_ends_nothing() {
     run_demotion_undone_between_ticks(DatabaseWorld::new().await).await;
@@ -793,55 +601,7 @@ fn current_authority_only_ever_takes_the_platform_flag_away() {
 /// How many sessions of each sort the crowd tests open for the demoted user.
 const CROWD: usize = 60;
 
-/// Many sessions of ONE demoted platform admin (every kind, many of each) all end at the same
-/// tick, with the sessions of the same user that a cluster holds (the Owner's tunnels) and of a
-/// platform admin nobody demoted going on through several more ticks. Paused clock.
-#[tokio::test]
-async fn memory_every_session_of_one_demoted_admin_ends_at_the_same_tick() {
-    let world = MemoryWorld::new().await;
-    let (mut doomed, mut kept) = (Vec::new(), Vec::new());
-    for i in 0..CROWD {
-        doomed.push(spawn_session(&world, Person::Platform, KINDS[i % 3]));
-        doomed.push(spawn_session(&world, Person::OwnerAdmin, Kind::Dashboard));
-        kept.push(spawn_session(&world, Person::OwnerAdmin, Kind::Tunnel));
-        kept.push(spawn_session(&world, Person::Bystander, KINDS[i % 3]));
-    }
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    let settle = || async {
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
-        }
-    };
-    settle().await;
-    tokio::time::advance(StdDuration::from_secs(61)).await;
-    settle().await;
-    assert!(
-        doomed.iter().chain(kept.iter()).all(|t| !t.is_finished()),
-        "a tick that found everyone authorised closed a session"
-    );
-
-    world.set_flag(Person::Platform, false).await;
-    world.set_flag(Person::OwnerAdmin, false).await;
-    tokio::time::advance(StdDuration::from_secs(60)).await;
-    settle().await;
-    let still_open = doomed.iter().filter(|t| !t.is_finished()).count();
-    assert_eq!(
-        still_open, 0,
-        "sessions of the demoted admins outlived the tick"
-    );
-    for _ in 0..5 {
-        tokio::time::advance(StdDuration::from_secs(60)).await;
-        settle().await;
-    }
-    let closed = kept.iter().filter(|t| t.is_finished()).count();
-    assert_eq!(
-        closed, 0,
-        "sessions the cluster or the flag still holds were closed"
-    );
-}
-
-/// The same on Postgres, on the single shared connection of the pool: every session of the
+/// On Postgres: every session of the
 /// demoted admin ends within a few real seconds of the first tick that follows the demotion.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]

@@ -288,8 +288,9 @@ async fn a_database_without_timescaledb_serves_the_size_and_no_timescale_series_
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn without_a_metrics_database_no_series_is_served_and_the_scrape_still_works() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     let response = scrape(&app, &token).await;
     assert_eq!(response.status, StatusCode::OK);
@@ -1132,7 +1133,15 @@ async fn a_statement_over_its_bound_is_cut_by_the_database_and_the_bound_does_no
 async fn the_scrape_route_serves_the_series_of_a_plain_postgres_and_of_the_standin() {
     // plain Postgres: the size, storage_up 1, nothing of TimescaleDB
     let (db, _client) = fresh(RAW_TABLE).await;
-    let app = TestApp::builder().metrics_database(db).build().await;
+    let app = TestApp::builder()
+        .database(
+            crate::pg_test_harness::TestDb::create()
+                .await
+                .expect("create the business database"),
+        )
+        .metrics_database(db)
+        .build()
+        .await;
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     let response = scrape(&app, &token).await;
     assert_eq!(response.status, StatusCode::OK);
@@ -1147,7 +1156,15 @@ async fn the_scrape_route_serves_the_series_of_a_plain_postgres_and_of_the_stand
 
     // the stand-in: the full documented set through the route
     let (db, client) = fresh(&format!("{RAW_TABLE}{STAND_IN}")).await;
-    let app = TestApp::builder().metrics_database(db).build().await;
+    let app = TestApp::builder()
+        .database(
+            crate::pg_test_harness::TestDb::create()
+                .await
+                .expect("create the business database"),
+        )
+        .metrics_database(db)
+        .build()
+        .await;
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     let response = scrape(&app, &token).await;
     let all = series(&response.text());
@@ -1201,7 +1218,15 @@ async fn a_broken_view_makes_the_scrape_report_down_and_serve_nothing_stale() {
         .batch_execute("ALTER TABLE timescaledb_information.job_stats DROP COLUMN next_start")
         .await
         .unwrap();
-    let app = TestApp::builder().metrics_database(db).build().await;
+    let app = TestApp::builder()
+        .database(
+            crate::pg_test_harness::TestDb::create()
+                .await
+                .expect("create the business database"),
+        )
+        .metrics_database(db)
+        .build()
+        .await;
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     let response = scrape(&app, &token).await;
     assert_eq!(

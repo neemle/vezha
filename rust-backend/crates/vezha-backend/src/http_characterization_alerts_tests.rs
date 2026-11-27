@@ -277,10 +277,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "for a caller WITH a credential the refusals of the body and query extractors are text/plain, not the `{code,error}` envelope; FIXED for the anonymous caller by VEZHA-94 (layer auth_first.rs: the *_before_authentication snapshots are 401 now); a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots (VEZHA-94)",
     ),
     (
-        "matrix_memory_plain_user_every_route / send_otp_without_smtp_is_refused_before_anything_else",
-        "FIXED by VEZHA-33 D1 (the VEZHA-131 entry: without a business database the group / favorite / incident-write routes answered 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answered [], channel creation WORKED in memory only, and the Telegram link route handed out a token that was stored nowhere and could never be redeemed; the in-memory twins of the alert rule, incident and notification channel routes are deleted, and so are their case snapshots, see TESTING.md): every alert, incident, rule group, favourite and notification channel route now needs the database and answers the pool's 503 (`0x00090001`) without one, the Telegram link token included (it is stored in `telegram_link_tokens` or the route fails: the database tests `the_telegram_link_token_is_stored_in_the_database_and_survives_a_restart` and `the_state_of_the_alert_and_channel_routes_survives_a_restart` prove it). Send-otp still checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the matrix snapshot and the database tests (VEZHA-33 D1)",
-    ),
-    (
         "alert_eval::tests::a_still_breaching_incident_stays_open_while_the_window_is_warming_up_after_a_reconnect",
         "FIXED by VEZHA-133 (this entry used to pin the flapping: auto-resolve closed an incident when the CURRENT message did not trigger its rule, so on the first two messages of a new agent session, when the window has no average yet, a metric still far past the threshold closed an incident older than the rule's cooldown, and it was reopened when the window was warm). An incident is now auto-resolved only when this message POSITIVELY found its condition clear (`Verdicts`): the series was evaluated and is under every enabled threshold. An evaluation that is indeterminate (the window reports no average: a new session or a gap in the sequence; the message carries no sample of the metric or of the dimension, which is also what ingest screening leaves; the rule's dimension filter does not match) resolves nothing. What stays, by design: (1) an incident whose series is never evaluated again (the rule's metric or filter was edited, a mount that no longer reports) is not auto-resolved; (2) a group incident, and an incident of a deleted rule or with no readable metadata, has no rule to evaluate and is closed as before (VEZHA-111, VEZHA-113); (3) an open incident older than its cooldown still lets the next warm message open another one, as in steady state; (4) a rule with several label sets resolves per label set: a label set that is clear closes its own incident while another label set of the rule still breaches. Proven by the evaluator tests in `alert_eval/tests/dev133.rs` (VEZHA-133)",
     ),
@@ -716,7 +712,6 @@ const ACTORS: &[Actor] = &[
 ];
 
 const ANONYMOUS_ONLY: &[Actor] = &[Actor::Anonymous];
-const MEMORY_USER_ONLY: &[Actor] = &[Actor::As(Who::User)];
 
 /// Every in-scope route with a body that gets past the extractor, for the two
 /// in-memory sweeps.
@@ -785,28 +780,8 @@ fn cases() -> Vec<Case> {
 /// are gone; `matrix_memory_plain_user_every_route` records their 503 without a database); what is
 /// left is the SMTP check that comes first, the extractor refusals and the server proxies.
 fn memory_cases() -> Vec<Case> {
-    let user = Who::User;
     vec![
         case("list_my_alert_rules_without_token", "GET", MY_RULES),
-        case(
-            "send_otp_without_smtp_is_refused_before_anything_else",
-            "POST",
-            SEND_OTP,
-        )
-        .bearer_of(user),
-        case(
-            "forensic_start_in_memory_server_not_found",
-            "POST",
-            FORENSIC,
-        )
-        .bearer_of(user)
-        .json(FORENSIC_BODY),
-        case(
-            "integrity_watch_list_in_memory_server_not_found",
-            "GET",
-            WATCHES,
-        )
-        .bearer_of(user),
         // extractors run before authentication: no token at all
         case(
             "create_alert_rule_bad_body_is_rejected_before_authentication",
@@ -2305,20 +2280,17 @@ fn proxy_cases() -> Vec<Case> {
 
 fn matrices() -> Vec<Matrix> {
     let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
-    let mut sweep_user = matrix("memory_plain_user_every_route", MEMORY_USER_ONLY, Db::None);
     for (method, path, body) in ALL_ROUTES {
         match body {
             Some(body) => {
                 sweep_anonymous = sweep_anonymous.route_with(method, path, body);
-                sweep_user = sweep_user.route_with(method, path, body);
             }
             None => {
                 sweep_anonymous = sweep_anonymous.route(method, path);
-                sweep_user = sweep_user.route(method, path);
             }
         }
     }
-    let mut all = vec![sweep_anonymous, sweep_user];
+    let mut all = vec![sweep_anonymous];
     all.extend(read_matrices());
     all.extend(proxy_matrices());
     all.extend(write_matrices());

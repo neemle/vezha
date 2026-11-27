@@ -12,7 +12,8 @@
 //! the role, or a failed authentication) still demotes; `Admin` still promotes.
 //!
 //! * the plain tier tests the verifier's mapping (each error class), the cache, the
-//!   warning and the in-memory store through the router;
+//!   warning (the router tests over the in-memory store moved to the database tier or were
+//!   dropped for their `db_*` twins in VEZHA-33 F1);
 //! * the `db_*` tests (`#[ignore]`, see `rust-backend/TESTING.md`) drive the router
 //!   over a disposable Postgres and read the stored flag back.
 
@@ -31,10 +32,6 @@ use futures_util::future::join_all;
 const ADMIN_ROUTE: &str = "/api/platform-admin/servers/disk-usage";
 /// A route any authenticated user may call (`require_user`).
 const USER_ROUTE: &str = "/api/clusters";
-/// An authenticated route that answers from memory without a business database (the in-memory
-/// tests): `/api/clusters` answers the pool's 503 there since VEZHA-33 D2 and `/api/alert-rules`
-/// since VEZHA-33 D1, `/api/auth/me` in both worlds.
-const MEMORY_USER_ROUTE: &str = "/api/auth/me";
 const ME_ROUTE: &str = "/api/auth/me";
 
 const ERR_NOT_ADMIN: &str = "0x00080038";
@@ -413,152 +410,25 @@ fn the_warning_throttle_lets_one_line_through_per_window_and_counts_the_rest() {
 }
 
 // ---------------------------------------------------------------------------
-// plain tier: the router over the in-memory store
+// database helpers of the router tests below (VEZHA-33 F1: the in-memory store they ran on is gone)
 // ---------------------------------------------------------------------------
 
-/// The stored flag of the in-memory store (there is no database in this mode: the
-/// store IS the stored flag).
-async fn in_memory_admin_flag(app: &TestApp, email: &str) -> Option<bool> {
-    let store = app.state.store.read().await;
-    let id = store.users_by_email.get(email)?;
-    store.users.get(id).map(|user| user.is_admin)
+/// A router over a disposable database with the schema and no users (a first request provisions
+/// its user, as the in-memory world did).
+async fn db_app() -> TestApp {
+    let db = TestDb::create().await.expect("create the test database");
+    TestApp::with_database(db).await
 }
 
-/// The in-memory path of `ensure_oidc_user_in_memory`, end to end: a stored admin whose
-/// request meets an unusable JWKS is not elevated for that request (403 on the admin
-/// route, `/api/auth/me` says so too, the request is still authenticated) and the stored
-/// flag stays; the next request that can verify the token is admin again.
-#[tokio::test]
-async fn app_in_memory_an_unknown_verdict_denies_the_request_and_keeps_the_stored_flag() {
-    let app = TestApp::in_memory().await;
-    assert!(app.state.business_db.is_none(), "in-memory mode");
-    let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
-    assert_eq!(
-        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        in_memory_admin_flag(&app, "root@vezha.test").await,
-        Some(true)
-    );
-
-    for (failure, mode) in JWKS_FAILURES {
-        app.stub.set_jwks_mode(mode);
-        expire_jwks_cache(&app).await;
-        let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
-        assert_not_admin_but_authenticated(status, &body, failure);
-        let (status, me) = app.request("GET", ME_ROUTE, Some(&token)).await;
-        assert_eq!(
-            (status, me["isPlatformAdmin"].clone()),
-            (StatusCode::OK, serde_json::json!(false)),
-            "{failure}: the answer does not claim an elevation the request lacks"
-        );
-        assert_eq!(
-            app.request("GET", MEMORY_USER_ROUTE, Some(&token)).await.0,
-            StatusCode::OK,
-            "{failure}: still authenticated"
-        );
-        assert_eq!(
-            in_memory_admin_flag(&app, "root@vezha.test").await,
-            Some(true),
-            "{failure}: the stored flag is left alone"
-        );
-    }
-
-    app.stub.set_jwks_mode(JwksMode::Serve);
-    expire_jwks_cache(&app).await;
-    assert_eq!(
-        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
-        StatusCode::OK
-    );
-    let (_, me) = app.request("GET", ME_ROUTE, Some(&token)).await;
-    assert_eq!(me["isPlatformAdmin"], true);
-}
-
-/// No promotion on an unverifiable token (the stored flag was false), no promotion for a
-/// first login either; the verified answers decide in memory as ever: the role promotes,
-/// its absence demotes.
-#[tokio::test]
-async fn app_in_memory_only_verified_answers_change_the_stored_flag() {
-    let app = TestApp::in_memory().await;
-    let plain = app.stub.mint(&TokenSpec::user("user@vezha.test"));
-    let claims_admin = app.stub.mint(&TokenSpec::user("user@vezha.test").admin());
-    assert_eq!(
-        app.request("GET", MEMORY_USER_ROUTE, Some(&plain)).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        in_memory_admin_flag(&app, "user@vezha.test").await,
-        Some(false)
-    );
-
-    // unverifiable: not promoted
-    app.stub.set_jwks_mode(JwksMode::Status(500));
-    expire_jwks_cache(&app).await;
-    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&claims_admin)).await;
-    assert_not_admin_but_authenticated(status, &body, "claim without a key set");
-    assert_eq!(
-        in_memory_admin_flag(&app, "user@vezha.test").await,
-        Some(false)
-    );
-
-    // a first login that cannot be verified is an ordinary user
-    let newcomer = app.stub.mint(&TokenSpec::user("new@vezha.test").admin());
-    expire_jwks_cache(&app).await;
-    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&newcomer)).await;
-    assert_not_admin_but_authenticated(status, &body, "first login");
-    assert_eq!(
-        in_memory_admin_flag(&app, "new@vezha.test").await,
-        Some(false)
-    );
-
-    // verified: promoted ...
-    app.stub.set_jwks_mode(JwksMode::Serve);
-    expire_jwks_cache(&app).await;
-    assert_eq!(
-        app.request("GET", ADMIN_ROUTE, Some(&claims_admin)).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        in_memory_admin_flag(&app, "user@vezha.test").await,
-        Some(true)
-    );
-    // ... and a verified token without the role demotes
-    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&plain)).await;
-    assert_not_admin_but_authenticated(status, &body, "verified non-admin");
-    assert_eq!(
-        in_memory_admin_flag(&app, "user@vezha.test").await,
-        Some(false)
-    );
-}
-
-/// A userinfo failure is not a verification outcome at all: the request is refused
-/// before the verifier runs (no JWKS call), so there is nothing to write.
-#[tokio::test]
-async fn app_a_userinfo_failure_refuses_the_request_before_the_verifier() {
-    let app = TestApp::in_memory().await;
-    let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
-    assert_eq!(
-        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
-        StatusCode::OK
-    );
-    let hits = app.stub.jwks_hits();
-    expire_jwks_cache(&app).await;
-    for (status, code) in [(500, ERR_USERINFO_FAILED), (401, ERR_USERINFO_REJECTED)] {
-        app.stub
-            .set_userinfo_mode(UserinfoMode::Fixed { status, body: "{}" });
-        let (got, body) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
-        assert_eq!(
-            (got, body["code"].as_str()),
-            (StatusCode::UNAUTHORIZED, Some(code)),
-            "userinfo {status}: {body}"
-        );
-    }
-    assert_eq!(app.stub.jwks_hits(), hits, "the verifier never ran");
-    assert_eq!(
-        in_memory_admin_flag(&app, "root@vezha.test").await,
-        Some(true)
-    );
+/// The stored flag of the user with `email` (`None` = no row).
+async fn stored_admin_flag_of(app: &TestApp, email: &str) -> Option<bool> {
+    let db = app.db.as_ref().expect("database-backed app");
+    let client = connect_postgres(db.url(), "probe").await.unwrap();
+    client
+        .query_opt("SELECT is_admin FROM app_users WHERE email = $1", &[&email])
+        .await
+        .unwrap()
+        .map(|row| row.get(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -880,8 +750,9 @@ async fn a_slow_jwks_fetch_does_not_block_requests_the_fresh_cache_can_answer() 
 /// same admin whose role cannot be verified is refused before the upgrade (403) by the bearer
 /// form (the query form is a missing credential, 401), and the stored flag stays.
 #[tokio::test]
-async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
-    let app = TestApp::in_memory().await;
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_dashboard_socket_refuses_an_unverified_admin() {
+    let app = db_app().await;
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     assert_eq!(
         app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
@@ -939,7 +810,7 @@ async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
         );
     }
     assert_eq!(
-        in_memory_admin_flag(&app, "root@vezha.test").await,
+        stored_admin_flag_of(&app, "root@vezha.test").await,
         Some(true),
         "the stored flag is untouched"
     );
@@ -979,8 +850,9 @@ const BODYLESS_ADMIN_ROUTES: [(&str, &str); 20] = [
 ];
 
 #[tokio::test]
-async fn app_in_memory_every_bodyless_platform_admin_route_refuses_an_unverified_admin() {
-    let app = TestApp::in_memory().await;
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_every_bodyless_platform_admin_route_refuses_an_unverified_admin() {
+    let app = db_app().await;
     let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     let send = |method: &'static str, template: &'static str| {
         let path = template.replace("{id}", &Uuid::new_v4().to_string());
@@ -1022,7 +894,7 @@ async fn app_in_memory_every_bodyless_platform_admin_route_refuses_an_unverified
         );
     }
     assert_eq!(
-        in_memory_admin_flag(&app, "root@vezha.test").await,
+        stored_admin_flag_of(&app, "root@vezha.test").await,
         Some(true)
     );
 }
@@ -1086,8 +958,9 @@ fn every_platform_admin_route_is_in_the_sweep() {
 /// `refresh-cookie` answer): a stored admin whose role cannot be verified is not told it
 /// is one (the SPA caches this profile), and the stored flag stays; a verified request is.
 #[tokio::test]
-async fn app_in_memory_the_exchange_and_refresh_answers_claim_no_unverified_elevation() {
-    let app = TestApp::in_memory().await;
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_exchange_and_refresh_answers_claim_no_unverified_elevation() {
+    let app = db_app().await;
     let spec = TokenSpec::user("root@vezha.test").admin();
     let token = app.stub.mint(&spec);
     assert_eq!(
@@ -1119,7 +992,7 @@ async fn app_in_memory_the_exchange_and_refresh_answers_claim_no_unverified_elev
             );
         }
         assert_eq!(
-            in_memory_admin_flag(&app, "root@vezha.test").await,
+            stored_admin_flag_of(&app, "root@vezha.test").await,
             Some(true),
             "{jwks:?}"
         );
@@ -1247,51 +1120,6 @@ async fn db_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes() 
     assert!(
         !stored_admin_flag(&app, admin.id).await,
         "a verified role list without the role demotes"
-    );
-}
-
-/// The in-memory twin of the test above (the in-memory store follows the same rule).
-#[tokio::test]
-async fn app_in_memory_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes() {
-    let app = TestApp::in_memory().await;
-    let admin = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
-    assert_eq!(
-        app.request("GET", ADMIN_ROUTE, Some(&admin)).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        in_memory_admin_flag(&app, "root@vezha.test").await,
-        Some(true)
-    );
-    let silent = app
-        .stub
-        .mint(&TokenSpec::user("root@vezha.test").no_realm_access());
-    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&silent)).await;
-    assert_not_admin_but_authenticated(status, &body, "a silent token of a stored admin");
-    assert_eq!(
-        in_memory_admin_flag(&app, "root@vezha.test").await,
-        Some(true),
-        "a token that says nothing must not demote a stored admin"
-    );
-    // nobody is promoted by it either, and a first login through it is an ordinary user
-    let fresh = app
-        .stub
-        .mint(&TokenSpec::user("fresh@vezha.test").no_realm_access());
-    assert_eq!(
-        app.request("GET", MEMORY_USER_ROUTE, Some(&fresh)).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        in_memory_admin_flag(&app, "fresh@vezha.test").await,
-        Some(false)
-    );
-    // a role list without the role is a decision
-    let withdrawn = app.stub.mint(&TokenSpec::user("root@vezha.test"));
-    let (status, _) = app.request("GET", ADMIN_ROUTE, Some(&withdrawn)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        in_memory_admin_flag(&app, "root@vezha.test").await,
-        Some(false)
     );
 }
 

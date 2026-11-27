@@ -1,12 +1,13 @@
 GET /api/auth/me
 > auth: auth_token cookie of a valid user, no CSRF token
+> database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
 
 200 OK
 content-type: application/json
 
 {
-  "email": "user@vezha.test",
+  "email": "outsider@vezha.test",
   "id": "<uuid-1>",
   "isPlatformAdmin": false,
-  "name": "user@vezha.test"
+  "name": "outsider@vezha.test"
 }

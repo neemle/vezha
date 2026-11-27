@@ -489,9 +489,10 @@ async fn the_csrf_guard_reads_both_cookie_lines() {
 
 /// A browser session whose token is in the second Cookie line authenticates.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_session_cookie_in_the_second_cookie_line_authenticates() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let token = app.stub.mint(&TokenSpec::user("crumbs@vezha.test"));
     let r = app
         .fetch(
@@ -511,9 +512,10 @@ async fn a_session_cookie_in_the_second_cookie_line_authenticates() {
 /// token": the structure of the route answers a missing credential with 401, not 403); the same
 /// token as a Bearer header is accepted; the browser endpoints still take the cookie.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn metrics_ignores_the_cookie_and_takes_the_bearer_header() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let admin = app
         .stub
         .mint(&TokenSpec::user("metrics-admin@vezha.test").admin());

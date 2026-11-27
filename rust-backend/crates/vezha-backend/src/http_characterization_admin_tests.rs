@@ -249,7 +249,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "body and query extractors run before the handler, and for a caller WITH a credential their refusals are text/plain, not the {code,error} envelope (also pinned for suite 2). FIXED for the anonymous caller by VEZHA-94 (layer auth_first.rs): an anonymous or invalid-token request with a malformed body or query gets the 401 of the route, the *_before_authentication snapshots were re-recorded as 401; a plain user (authenticated, not admin) on an admin route still gets the extractor's text, see TESTING.md",
     ),
     (
-        "matrix_memory_plain_user_every_route / block_customer_in_memory_needs_a_database / create_license_in_memory_needs_a_database / cancel_license_in_memory_needs_a_database",
+        "block_customer_in_memory_needs_a_database / create_license_in_memory_needs_a_database / cancel_license_in_memory_needs_a_database",
         "without a business database every platform-admin route that reads or writes business data answers the pool's 503 `0x00090001` (VEZHA-33 D3; VEZHA-95, whose 500 'DB required' of block / unblock / delete / licence create / pause / unpause / delete / issue, 400 of cancel, caller-only user and customer lists and in-memory server and geo-block routes are all unreachable now, is NOT closed by this slice); what still answers without one: the metrics routes (no metrics database: empty or 500), the role change (F1) and the checks that come before the database (validation, extractors, the admin gate)",
     ),
 ];
@@ -663,7 +663,6 @@ const ADMIN_ACTORS: &[Actor] = &[
 ];
 
 const ANONYMOUS_ONLY: &[Actor] = &[Actor::Anonymous];
-const MEMORY_USER_ONLY: &[Actor] = &[Actor::As(Who::User)];
 
 /// Every in-scope route with a body that gets past the extractor, for the two
 /// in-memory sweeps.
@@ -743,7 +742,6 @@ fn memory_cases() -> Vec<Case> {
             ASSIGNMENTS,
         )
         .bearer_of(admin),
-        case("disk_usage_in_memory_is_empty", "GET", DISK_USAGE).bearer_of(admin),
         case(
             "update_user_license_in_memory_unknown_user",
             "PUT",
@@ -751,9 +749,6 @@ fn memory_cases() -> Vec<Case> {
         )
         .bearer_of(admin)
         .json(LICENSE_BODY),
-        case("update_user_role_in_memory_unknown_user", "PUT", USER_ROLE)
-            .bearer_of(admin)
-            .json(ROLE_BODY),
         case("block_server_in_memory_unknown_server", "PUT", SERVER_BLOCK).bearer_of(admin),
         case("create_global_geo_block_in_memory", "POST", GLOBAL_GEO)
             .bearer_of(admin)
@@ -792,15 +787,7 @@ fn memory_cases() -> Vec<Case> {
         )
         .bearer_of(admin)
         .json(CANCEL_BODY),
-        case(
-            "clear_metrics_without_a_metrics_database",
-            "POST",
-            CLEAR_METRICS,
-        )
-        .bearer_of(admin),
-        case("vacuum_metrics_without_a_metrics_database", "POST", VACUUM).bearer_of(admin),
         case("list_users_without_token", "GET", USERS),
-        case("list_users_as_plain_user_is_denied", "GET", USERS).bearer_of(Who::User),
         case(
             "ip_stick_mode_bad_body_is_rejected_before_authentication",
             "PUT",
@@ -2228,20 +2215,17 @@ fn metrics_cases() -> Vec<Case> {
 
 fn matrices() -> Vec<Matrix> {
     let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
-    let mut sweep_user = matrix("memory_plain_user_every_route", MEMORY_USER_ONLY, Db::None);
     for (method, path, body) in ALL_ROUTES {
         match body {
             Some(body) => {
                 sweep_anonymous = sweep_anonymous.route_with(method, path, body);
-                sweep_user = sweep_user.route_with(method, path, body);
             }
             None => {
                 sweep_anonymous = sweep_anonymous.route(method, path);
-                sweep_user = sweep_user.route(method, path);
             }
         }
     }
-    let mut all = vec![sweep_anonymous, sweep_user];
+    let mut all = vec![sweep_anonymous];
     all.extend(read_matrices());
     all.extend(write_matrices());
     all
@@ -4731,14 +4715,16 @@ async fn the_configured_keycloak_admin_password_reaches_the_admin_token_request(
     }
 }
 
-/// A deleted customer is dropped from the in-memory user cache (`users` and
-/// `users_by_email`) AFTER the identity provider confirmed the deletion; when
-/// Keycloak fails the cache keeps the tombstoned customer.
+/// A deleted customer is refused on the VERY NEXT request, and only when the identity provider
+/// confirmed the deletion (VEZHA-33 F1: there is no in-memory user cache to evict it from; the
+/// tombstone `deleted_at` is what the request reads). When Keycloak fails the row is untouched and
+/// the customer goes on. Twin of the deleted
+/// `deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keycloak_agrees`.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keycloak_agrees() {
+async fn deleting_a_customer_refuses_it_on_the_next_request_only_when_keycloak_agrees() {
     assert_clean_environment();
-    for (mode, evicted) in [
+    for (mode, deleted_for_good) in [
         (AdminMode::Ok, true),
         (AdminMode::UsersStatus(404), true),
         (AdminMode::UsersStatus(500), false),
@@ -4746,27 +4732,28 @@ async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keyclo
     ] {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
         let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
-        // the outsider's own request puts it into the cache
         let own = call(&built, Some(Who::Outsider), "GET", "/api/clusters", None).await;
-        assert_eq!(own.status, StatusCode::OK);
-        {
-            let store = built.app.state.store.read().await;
-            assert!(
-                store.users.contains_key(&outsider),
-                "cached before the delete"
-            );
-        }
+        assert_eq!(own.status, StatusCode::OK, "before the delete");
         built.app.stub.set_admin_mode(mode);
         let deleted = call(&built, Some(Who::Admin), "DELETE", CUSTOMER, None).await;
-        let store = built.app.state.store.read().await;
-        let email_cached = store.users_by_email.contains_key("outsider@vezha.test");
+        let columns = user_columns(&built, outsider).await;
         assert_eq!(
-            (store.users.contains_key(&outsider), email_cached),
-            (!evicted, !evicted),
-            "{mode:?}: the delete answered {} {}",
+            !columns.ends_with(" | -"),
+            deleted_for_good,
+            "{mode:?}: the delete answered {} {}; {columns}",
             deleted.status,
             deleted.text()
         );
+        let next = call(&built, Some(Who::Outsider), "GET", "/api/clusters", None).await;
+        if deleted_for_good {
+            assert_eq!(
+                (next.status, next.json()["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("0x00010016")),
+                "{mode:?}: the very next request of a deleted customer is refused"
+            );
+        } else {
+            assert_eq!(next.status, StatusCode::OK, "{mode:?}: nothing was written");
+        }
     }
 }
 
@@ -4775,7 +4762,7 @@ async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keyclo
 /// Plain tier: in the one skeleton of the customer block / unblock / delete handlers
 /// (`customer_action`) the connection is taken
 /// ONCE, inside a block that has closed before the first Keycloak call, and is not taken again
-/// (nothing after Keycloak needs the database: delete's eviction is the in-memory store). Keeping
+/// (nothing after Keycloak needs the database: the delete's cache eviction is gone). Keeping
 /// the binding alive across the calls again (`let _pool_guard = pool.get().await?;` in the body of
 /// the handler) fails here without a database; the behaviour is the DB tests below.
 #[test]
@@ -5624,65 +5611,6 @@ async fn a_failing_audit_write_does_not_fail_the_clear_and_is_counted() {
         "the failed row is counted"
     );
     assert_eq!(scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await, "0");
-}
-
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn clear_metrics_without_a_business_database_checks_the_id_and_answers_the_pools_503() {
-    assert_clean_environment();
-    let metrics_db = TestDb::create_empty()
-        .await
-        .expect("create the metrics stand-in database");
-    let probe = connect_postgres(metrics_db.url(), "vezha90-memory-metrics")
-        .await
-        .expect("connect the metrics stand-in");
-    probe
-        .batch_execute(
-            "CREATE TABLE metric_samples (
-                 server_id TEXT NOT NULL, metric_key TEXT NOT NULL,
-                 metric_value DOUBLE PRECISION NOT NULL,
-                 recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                 labels_json TEXT NOT NULL DEFAULT '')",
-        )
-        .await
-        .expect("create the stand-in table");
-    let unknown = Uuid::new_v4().to_string();
-    plant_sentinel(&probe, &unknown).await;
-    plant_sentinel(&probe, "not-a-uuid").await;
-    plant_delete_trap(&probe).await;
-    let app = TestApp::builder()
-        .metrics_database(metrics_db)
-        .build()
-        .await;
-    let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
-    for (id, status, code) in [
-        ("not-a-uuid", StatusCode::BAD_REQUEST, "0x00FF0006"),
-        // VEZHA-33 D2: the server is looked up in the business database only; without one the
-        // pool's 503 (the in-memory store no longer holds servers)
-        (
-            unknown.as_str(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "0x00090001",
-        ),
-    ] {
-        let response = app
-            .fetch(
-                TestRequest::new(
-                    "POST",
-                    &format!("/api/platform-admin/servers/{id}/clear-metrics"),
-                )
-                .bearer(&token)
-                .client_ip(&next_client_ip()),
-            )
-            .await;
-        assert_eq!(
-            (response.status, response.json()["code"].as_str()),
-            (status, Some(code)),
-            "{id}: {}",
-            response.text()
-        );
-    }
-    assert_eq!(sample_count(&probe, None).await, 2, "nothing was deleted");
 }
 
 #[tokio::test]
@@ -7342,17 +7270,6 @@ async fn user_columns(built: &Built, id: Uuid) -> String {
     .await
 }
 
-/// The user's entry of the in-memory cache (`None` = no entry).
-async fn cached_user(built: &Built, id: Uuid) -> Option<crate::User> {
-    built.app.state.store.read().await.users.get(&id).cloned()
-}
-
-/// The entry as the JSON an admin answer carries.
-fn cached_json(user: &Option<crate::User>) -> Option<serde_json::Value> {
-    user.as_ref()
-        .map(|user| serde_json::to_value(crate::admin_user_to_response(user)).unwrap())
-}
-
 /// `PUT route` as the platform admin while its UPDATE is held at the row lock of user `id` by
 /// another session; once the handler's UPDATE (a statement starting with `waiting_statement`) is
 /// queued behind the lock, the other session runs `rival_sql` and commits. Deterministic: the
@@ -7397,7 +7314,7 @@ async fn put_held_at_the_row_lock(
 /// carries the same two values, not the defaults of a row that was never asked for them.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_cache_it() {
+async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account() {
     assert_clean_environment();
     for (suffix, body, _, _) in USER_PUTS {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -7425,22 +7342,6 @@ async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_
         assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
         assert_eq!(json["id"].as_str(), Some(blocked.to_string().as_str()));
 
-        // (VEZHA-33 D3 QA F5: the license, pause and ip-policy PUTs write the row into the cache
-        // again, as before D3)
-        let cached = cached_user(&built, blocked)
-            .await
-            .unwrap_or_else(|| panic!("{suffix}: no cache entry"));
-        assert_eq!(
-            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
-            Some(listed.as_str()),
-            "{suffix}: the cache entry carries the real blocked_at"
-        );
-        assert!(cached.deleted_at.is_none(), "{suffix}");
-        assert_eq!(
-            cached_json(&Some(cached)).unwrap(),
-            json,
-            "{suffix}: the cache entry is the row the answer was built from"
-        );
         assert!(
             blocked_at_is_first_block(&built, blocked).await,
             "{suffix}: the write left the stored time alone"
@@ -7463,7 +7364,6 @@ async fn a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the
         !before.ends_with(" | -"),
         "the fixture user is deleted: {before}"
     );
-    assert!(cached_user(&built, deleted).await.is_none());
     let unknown = "00000000-0000-4000-8000-00000000dead";
 
     for (suffix, body, _, code) in USER_PUTS {
@@ -7500,10 +7400,6 @@ async fn a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the
             before,
             "{suffix}: the deleted row is untouched"
         );
-        assert!(
-            cached_user(&built, deleted).await.is_none(),
-            "{suffix}: no cache entry for a deleted account"
-        );
     }
 }
 
@@ -7511,7 +7407,7 @@ async fn a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the
 /// deletedAt, the row has it, and the cache entry is the answer.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_is_the_row() {
+async fn an_active_account_is_updated_by_the_four_user_puts() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
@@ -7536,9 +7432,9 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_
         assert!(json["blockedAt"].is_null(), "{suffix}: {json}");
         assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
         assert_eq!(
-            cached_json(&cached_user(&built, outsider).await),
-            Some(json),
-            "{suffix}: the cache entry is the answer"
+            json["id"].as_str(),
+            Some(outsider.to_string().as_str()),
+            "{suffix}"
         );
     }
     let columns = user_columns(&built, outsider).await;
@@ -7555,7 +7451,7 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_
 /// from a row read before the lock, shows no block).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_user_put_held_at_the_row_lock_answers_and_caches_the_block_committed_meanwhile() {
+async fn a_user_put_held_at_the_row_lock_answers_the_block_committed_meanwhile() {
     assert_clean_environment();
     for (suffix, body, waiting, _) in USER_PUTS {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -7582,12 +7478,6 @@ async fn a_user_put_held_at_the_row_lock_answers_and_caches_the_block_committed_
             Some(listed.as_str()),
             "{suffix}: the answer shows the block that committed first"
         );
-        let cached = cached_user(&built, outsider).await.expect("cache entry");
-        assert_eq!(
-            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
-            Some(listed.as_str()),
-            "{suffix}: the cache entry shows it too"
-        );
         assert!(
             blocked_at_is_first_block(&built, outsider).await,
             "{suffix}: the PUT did not move the block time"
@@ -7605,7 +7495,6 @@ async fn a_user_put_held_at_the_row_lock_does_not_touch_an_account_deleted_meanw
     for (suffix, body, waiting, code) in USER_PUTS {
         let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
         let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
-        let cache_before = cached_json(&cached_user(&built, outsider).await);
         let columns_before = user_columns(&built, outsider).await;
         let answer = put_held_at_the_row_lock(
             &built,
@@ -7630,11 +7519,6 @@ async fn a_user_put_held_at_the_row_lock_does_not_touch_an_account_deleted_meanw
             after.strip_suffix(deleted_at),
             columns_before.strip_suffix("-"),
             "{suffix}: the PUT wrote nothing: {columns_before} -> {after}"
-        );
-        assert_eq!(
-            cached_json(&cached_user(&built, outsider).await),
-            cache_before,
-            "{suffix}: the cache entry was not written"
         );
     }
 }
@@ -7661,76 +7545,6 @@ async fn the_license_pause_and_ip_policy_puts_without_a_database_answer_the_pool
             answer.text()
         );
         assert_eq!(answer.json()["code"], "0x00090001", "{suffix}");
-    }
-}
-
-/// Without a database the role PUT (F1: its in-memory path is still there) shows a blocked user's
-/// blockedAt, and a deleted one is the route's own 404 and is left as it was.
-#[tokio::test]
-async fn the_role_put_without_a_database_shows_blocked_at_and_skips_a_deleted_user() {
-    assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
-    let token = built.app.stub.mint(&token_spec(Who::Admin, None));
-    let at = crate::datetime::from_unix(1_700_000_000, 0).expect("a valid instant");
-    let user = |name: &str, blocked_at, deleted_at| crate::User {
-        id: Uuid::new_v4(),
-        email: format!("{name}@vezha.test"),
-        password: String::new(),
-        name: name.to_string(),
-        is_admin: false,
-        created_at: at,
-        license_level: "Total".to_string(),
-        license_expires_at: None,
-        platform_paused: false,
-        ip_mismatch_policy: "Allow".to_string(),
-        blocked_at,
-        deleted_at,
-    };
-    let blocked = user("blocked", Some(at), None);
-    let deleted = user("deleted", None, Some(at));
-    let (blocked_id, deleted_id) = (blocked.id, deleted.id);
-    {
-        let mut store = built.app.state.store.write().await;
-        store.users.insert(blocked_id, blocked);
-        store.users.insert(deleted_id, deleted);
-    }
-    let put = |id: Uuid, suffix: &str, body: &str| {
-        let request = TestRequest::new("PUT", &user_put_path(id, suffix))
-            .client_ip(&next_client_ip())
-            .bearer(&token)
-            .json_body(body);
-        built.app.fetch(request)
-    };
-    for (suffix, body, _, _) in USER_PUTS.into_iter().skip(3) {
-        let answer = put(blocked_id, suffix, body).await;
-        assert_eq!(answer.status, StatusCode::OK, "{suffix}: {}", answer.text());
-        assert_eq!(
-            answer.json()["blockedAt"].as_str(),
-            Some("2023-11-14T22:13:20+00:00"),
-            "{suffix}"
-        );
-        assert!(answer.json()["deletedAt"].is_null(), "{suffix}");
-    }
-    let in_memory_code = |_suffix: &str| "0x0008001F";
-    let before = cached_json(&cached_user(&built, deleted_id).await);
-    for (suffix, body, _, _) in USER_PUTS.into_iter().skip(3) {
-        let answer = put(deleted_id, suffix, body).await;
-        assert_eq!(
-            answer.status,
-            StatusCode::NOT_FOUND,
-            "{suffix}: {}",
-            answer.text()
-        );
-        assert_eq!(
-            answer.text(),
-            user_not_found_body(in_memory_code(suffix)),
-            "{suffix}"
-        );
-        assert_eq!(
-            cached_json(&cached_user(&built, deleted_id).await),
-            before,
-            "{suffix}: the deleted user is as it was"
-        );
     }
 }
 

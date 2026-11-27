@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 
 use super::s2_vezha88::{memory_call, memory_user};
 use crate::http_harness::TestApp;
-use crate::oidc_stub::{AdminHoldPoint, AdminMode};
+use crate::oidc_stub::AdminHoldPoint;
 use crate::{OidcConfig, get_keycloak_admin_token, keycloak_set_platform_admin_role};
 
 /// One request the one-shot server saw: `(METHOD path, authorization, body)`.
@@ -269,112 +269,12 @@ async fn the_admin_token_uses_the_service_account_grant_when_one_is_configured()
 }
 
 #[tokio::test]
-async fn in_memory_the_role_is_changed_in_keycloak_first_and_a_failure_stores_nothing() {
-    // VEZHA-84, the in-memory path (no business database): promote, demote, a Keycloak failure,
-    // an unknown user. The flag moves in the store only after Keycloak accepted.
-    let app = TestApp::in_memory().await;
-    let (root, _) = memory_user(&app, "root@vezha.test", true).await;
-    let (_, user) = memory_user(&app, "someone@vezha.test", false).await;
-    let route = format!("/api/platform-admin/users/{user}/role");
-    let calls = |app: &TestApp| -> Vec<String> {
-        app.stub
-            .admin_calls()
-            .iter()
-            .map(|c| format!("{} {}", c.method, c.path))
-            .collect()
-    };
-    let flag = |app: &TestApp| {
-        let state = app.state.clone();
-        async move { state.store.read().await.users[&user].is_admin }
-    };
-
-    // a failing role call: 500, flag untouched
-    app.stub.set_admin_mode(AdminMode::RoleMappingStatus(500));
-    app.stub.clear_admin_calls();
-    let failed = memory_call(
-        &app,
-        &root,
-        "PUT",
-        &route,
-        Some(r#"{"isPlatformAdmin":true}"#),
-    )
-    .await;
-    assert_eq!(
-        failed.status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "{}",
-        failed.text()
-    );
-    assert_eq!(failed.json()["code"], "0x00010035");
-    assert!(!flag(&app).await, "nothing stored after a Keycloak failure");
-
-    // promote
-    app.stub.set_admin_mode(AdminMode::Ok);
-    app.stub.clear_admin_calls();
-    let promoted = memory_call(
-        &app,
-        &root,
-        "PUT",
-        &route,
-        Some(r#"{"isPlatformAdmin":true}"#),
-    )
-    .await;
-    assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.text());
-    assert_eq!(promoted.json()["isPlatformAdmin"], true);
-    assert!(flag(&app).await);
-    let made = calls(&app);
-    assert_eq!(made.len(), 3, "{made:?}");
-    assert!(
-        made[0].starts_with("POST ") && made[0].contains("/token"),
-        "{made:?}"
-    );
-    assert!(
-        made[1].starts_with("GET ") && made[1].ends_with("/roles/platform-admin"),
-        "{made:?}"
-    );
-    assert!(
-        made[2].starts_with("POST ")
-            && made[2].ends_with(&format!("/users/{user}/role-mappings/realm")),
-        "{made:?}"
-    );
-
-    // the user is a peer admin now: the role route refuses it (VEZHA-88), so the removal is
-    // proved on a second plain user
-    let (_, other) = memory_user(&app, "other@vezha.test", false).await;
-    app.stub.clear_admin_calls();
-    let kept = memory_call(
-        &app,
-        &root,
-        "PUT",
-        &format!("/api/platform-admin/users/{other}/role"),
-        Some(r#"{"isPlatformAdmin":false}"#),
-    )
-    .await;
-    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text());
-    let made = calls(&app);
-    assert!(made[2].starts_with("DELETE "), "{made:?}");
-
-    // an unknown user: 404 before any Keycloak call
-    app.stub.clear_admin_calls();
-    let unknown = memory_call(
-        &app,
-        &root,
-        "PUT",
-        &format!("/api/platform-admin/users/{}/role", uuid::Uuid::new_v4()),
-        Some(r#"{"isPlatformAdmin":true}"#),
-    )
-    .await;
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
-    assert_eq!(unknown.json()["code"], "0x0008001F");
-    assert!(calls(&app).is_empty(), "{:?}", calls(&app));
-}
-
-#[tokio::test]
-async fn role_changes_are_serialised_one_after_the_other() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_role_changes_are_serialised_one_after_the_other() {
     // VEZHA-84: `ROLE_CHANGE_LOCK`. While the first change is parked in its Keycloak token call,
     // a second change on ANOTHER user makes no Keycloak call at all; after the release both
     // complete, one after the other.
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let (root, _) = memory_user(&app, "root@vezha.test", true).await;
     let (_, first) = memory_user(&app, "first@vezha.test", false).await;
     let (_, second) = memory_user(&app, "second@vezha.test", false).await;
@@ -426,13 +326,14 @@ async fn role_changes_are_serialised_one_after_the_other() {
 }
 
 #[tokio::test]
-async fn a_request_dropped_after_the_keycloak_call_started_still_stores_the_role() {
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_request_dropped_after_the_keycloak_call_started_still_stores_the_role() {
     // BERSERK fix batch 2 (VEZHA-84): the Keycloak call and the store are two steps with the
     // identity provider ahead after the first. A client that disconnects in between drops the
     // request future (axum drops the handler future of a closed connection); the change now
     // runs as a spawned task, so it still reaches Keycloak's role mapping and the store, and
     // the lock is released. Here the request is dropped while its Keycloak token call is parked.
-    let app = TestApp::in_memory().await;
+    let app = TestApp::on_database().await;
     let (root, _) = memory_user(&app, "root@vezha.test", true).await;
     let (_, target) = memory_user(&app, "target@vezha.test", false).await;
     app.stub.clear_admin_calls();
@@ -453,9 +354,16 @@ async fn a_request_dropped_after_the_keycloak_call_started_still_stores_the_role
     drop(request.take());
     hold.release();
 
+    let probe = crate::connect_postgres(app.db.as_ref().unwrap().url(), "role-probe")
+        .await
+        .unwrap();
     let stored = async {
         loop {
-            if app.state.store.read().await.users[&target].is_admin {
+            let row = probe
+                .query_one("SELECT is_admin FROM app_users WHERE id = $1", &[&target])
+                .await
+                .unwrap();
+            if row.get::<_, bool>(0) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

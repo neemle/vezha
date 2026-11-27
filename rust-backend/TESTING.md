@@ -27055,3 +27055,550 @@ Only `rust-backend/TESTING.md`: both branches appended their sections at the sam
 ### Leftovers
 
 Containers `r8ag6-w` and `r8ag6-burn` stopped and removed by name; `cargo clean` of `/target/r8ag6` and `/target/r8ag6-be`; scratchpad files `r8ag6_*` and the directory `r8ag6_s/` (scripts, bind mounted read-only) are listed in the hand-back report (recursive deletion is blocked by the hook).
+
+## VEZHA-33 wave C F1
+
+Branch `run8-d33f1`, cut from main `4ee7e7f3` (waves A and B merged). Users, authentication and sessions leave the in-memory `Store`: the database is the only user store. Built and run in `vezha165-live:1`
+(Rust 1.100.0) from a container-local copy (`git archive HEAD | tar -x`, then the changed files synced into the container), `CARGO_HOME=/cargo-home`, target `/target/r8d33f1` (tiers, flake runs), `-clippy`, `-arch`;
+Postgres `pg.lite` (`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`, container `r8d33f1-pg`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`. No tracker ticket was created. `stack/`, `agent/`,
+`frontend/`, `proto/`, `ci/baselines` and `ci/arch` are untouched (floors and baselines are the integrator's: the measured numbers are below).
+
+### What moved (production code)
+
+| what | before | after |
+|---|---|---|
+| `Store` | 5 maps (`users`, `users_by_email`, `clusters`, `cluster_members`, `servers`) | **3** (`clusters`, `cluster_members`, `servers`: F2's no-database tails); `store.read()/write()` sites in `main.rs`: 13 -> **3** |
+| start-up | `startup::load_mirror` + `hydrate_store_from_business_db` read `app_users` into the Store | both deleted: the start loads **nothing** into memory (`prepare_business_database` only) |
+| `auth_me` | read `store.users` (a second authority, mirrored by the previous request) | answers from the row the request's own authentication read (`require_user_with` now returns `(AuthContext, User)`; **no extra database round trip**) |
+| `ensure_oidc_user_for_profile` | upserted the user and the accepted invitations into the Store | no mirror write; no business pool = the pool's 503 `0x00090001` (after the identity provider vouched for the token); `accept_pending_invitations` returns `()` |
+| `ensure_oidc_user_in_memory`, `in_memory_account_standing`, `require_an_answer`, `refresh_store_user` | the in-memory auth path | deleted; `read_account_standing` without a pool = 503 `0x00090001` |
+| `change_user_role`, `target_is_platform_admin`, `customer_action` | the Store fallback after the database said "not admin"; the eviction after a delete | database only (`pool_unavailable` without a pool); no eviction (the tombstone `deleted_at` is read by the next request). `change_user_role` also gives its connection back before the peer re-check on the no-row branch |
+| `require_total_license_or_refuse` | skipped the check without a pool | 503 `0x00090001` |
+| no-database tails of the cluster gates | `cluster_owner_hidden_in_store` read `store.users` | the function and the test-only `has_cluster_access` are deleted; `get_caller_cluster_role_mem` / `has_cluster_membership_with` keep reading `clusters` / `cluster_members` (F2 deletes them) without the owner clause |
+| `codes::ERR_ROLE_CHANGE_USER_NOT_FOUND_IN_STORE` (`0x0008001F`) | the in-memory 404 of the role change | deleted (unreachable) |
+
+**Declared behaviour changes (database mode: none besides these).** (1) A user blocked, deleted, paused or demoted out of band in SQL is seen by the VERY NEXT request on every route, `/api/auth/me`
+included (the stale-Store class of D3 QA F5 cannot occur: nothing to go stale); the peer-admin guard no longer falls through to a mirror after the row said "not an admin". (2) `auth_me` no longer has the
+404 `0x00010013` "user not found" (it was reachable only when the mirror was missing the user). (3) Without a business database every authenticated route is the pool's 503 `0x00090001` at the first
+user lookup, before the route's own gate (a non-admin on an admin route is 503, not 403, in that mode; unreachable in production, where every mode has its database). (4) `update_user_role` without a database answers
+503 like its three siblings (it used to answer 200 from the Store: D3 TL F6).
+
+### Authenticated hot path: cost
+
+The per-request cost of authentication was not changed by this slice and is not made higher: a request already read the user by e-mail (`load_user_by_email`) and the standing by id (`read_account_standing`) from
+the pool, and wrote a blind copy into the Store; the copy is gone, nothing is added. Each connection is taken for one group of statements and given back BEFORE the identity provider's userinfo / JWKS call (S1
+step (f)); the pool is bounded (a test app: 4). Measured by `auth_f1_tests::f1_bench_authenticated_request_latency_with_a_seeded_database` (debug build, a shared host, the OIDC stub in the same process,
+seeded database of the VEZHA-43 fixture, 20 warm-up requests, `--test-threads 1`): 1000 sequential then 200 parallel requests (`join_all` over the router, so bounded by the pool of 4), `GET /api/auth/me` (a viewer)
+and `GET /api/platform-admin/servers/disk-usage` (an admin, no database part beyond the authentication).
+
+| route | run | sequential p50 / p99 / max | parallel x200 p50 / p99 / max (whole run) |
+|---|---|---|---|
+| `/api/auth/me` | BEFORE, first measurement (base `4ee7e7f3`, 3 rounds, quiet host) | 2.70 to 3.05 ms / 4.4 to 5.6 ms / 8.3 ms | 358 to 459 ms / 370 to 490 ms (whole run 391 to 530 ms) |
+| `/api/auth/me` | BEFORE, same window as AFTER (base rebuilt in `/wb`, 3 runs x 3 rounds) | 4.3 to 6.6 ms / 6.9 to 15.3 ms | 555 to 869 ms / 569 to 882 ms |
+| `/api/auth/me` | AFTER (this branch, 3 runs: 5.3, 5.5, 4.2 ms p50) | 4.2 to 5.5 ms / 6.9 to 9.6 ms | 491 to 749 ms / 519 to 763 ms |
+| `.../servers/disk-usage` | BEFORE, first measurement | 2.90 to 3.12 ms / 5.2 to 5.3 ms / 8.4 ms | 377 to 390 ms / 387 to 400 ms |
+| `.../servers/disk-usage` | BEFORE, same window | 4.2 to 6.6 ms / 7.2 to 12.3 ms | 498 to 714 ms / 517 to 760 ms |
+| `.../servers/disk-usage` | AFTER (3 runs) | 5.0 to 5.8 ms / 8.7 to 10.6 ms | 533 to 682 ms / 544 to 698 ms |
+
+The host is shared and was about 1.7 times slower for the whole second half of the session than during the first measurement (the base tree itself measured 4 to 6 ms in the later window), so the two BEFORE rows are
+the honest pair: **no difference between base and this branch beyond the noise of the window** (p50 within 1 ms, p99 not higher). The parallel x200 figure is the queue behind the pool of 4 (every request holds a
+connection for its two groups of statements and none across the identity-provider call), identical before and after. To reproduce: `cargo test -p vezha-backend f1_bench -- --ignored --nocapture --test-threads 1`
+(the base tree needs the same test copied in: it uses only the harness).
+
+### Tests
+
+**Deleted tests, each with its database twin** (plain tests that ran on the in-memory user store; "moved" = the same test, same assertions, now on a database, see below):
+
+| deleted | twin |
+|---|---|
+| `cluster_owner_deleted_tests::in_memory_a_deleted_owners_cluster_has_no_role_for_a_member_and_a_platform_admin_keeps_it` | `on_the_database_every_resolver_helper_refuses_members_of_a_deleted_owners_cluster` (and `_without_the_grants_table_the_same_holds`) |
+| `auth_admin_sync_tests::app_in_memory_an_unknown_verdict_denies_the_request_and_keeps_the_stored_flag` | `db_a_jwks_failure_never_demotes_a_stored_admin`, `db_a_jwks_failure_leaves_the_flag_whatever_the_token_claims` |
+| `auth_admin_sync_tests::app_in_memory_only_verified_answers_change_the_stored_flag` | `db_the_stored_flag_follows_verified_answers_only` |
+| `auth_admin_sync_tests::app_a_userinfo_failure_refuses_the_request_before_the_verifier` | `db_a_userinfo_failure_refuses_the_request_and_touches_nothing` |
+| `auth_admin_sync_tests::app_in_memory_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes` | `db_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes` |
+| `auth_audience_tests::the_in_memory_standing_that_cannot_answer_is_logged_and_refused` | `auth_db_outage_tests::without_a_business_database_the_standing_is_the_pools_503` (new, plain) and the `db_*` outage tests of `auth_db_outage_tests` |
+| `auth_db_outage_tests::in_memory_standing_comes_from_the_store_and_fails_closed_without_it` | the table is the database's: `db_with_a_healthy_database_the_decisions_are_unchanged`, `db_a_missing_row_passes_and_the_seeded_rows_get_their_own_codes`, `the_database_standing_follows_the_decision_table_of_the_paused_rule`; the no-database half is `without_a_business_database_the_standing_is_the_pools_503` |
+| `auth_db_outage_tests::in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router` | `db_with_a_healthy_database_the_decisions_are_unchanged` and the new `auth_f1_tests::db_a_user_changed_in_sql_is_refused_on_the_very_next_request` (blocked, deleted, paused, restored: stronger: out of band, same token) |
+| `auth_db_outage_tests::in_memory_mode_authenticates_as_before` | `without_a_business_database_a_token_gets_the_pools_503_and_the_anonymous_routes_answer_as_before` (new, plain; the anonymous half) and `auth_f1_tests::db_auth_me_answers_the_row_and_sees_a_change_made_in_sql` (the authenticated half) |
+| `http_characterization_admin_tests::s2_vezha84::in_memory_the_role_is_changed_in_keycloak_first_and_a_failure_stores_nothing` | the role-change tests of the suite on the database (`http_characterization_admin_tests.rs` `RoleMappingStatus(500)` cases, `qa_vezha84.rs`) |
+| `http_characterization_admin_tests::s2_vezha88::in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_reaches_keycloak` | `a_promotion_through_the_role_api_holds_block_and_delete_back_and_keycloak_is_never_ahead`, `a_refused_admin_carries_on_and_a_stale_admin_flag_decides_until_the_next_sync` and the new `auth_f1_tests::db_a_role_change_is_visible_to_the_peer_admin_guard_at_once` |
+| `http_characterization_admin_tests::the_role_put_without_a_database_shows_blocked_at_and_skips_a_deleted_user` | `the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account` and `a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the_unknown_user_404` (the role PUT is one of the four) |
+| `http_characterization_admin_tests::deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keycloak_agrees` | rewritten on the database: `deleting_a_customer_refuses_it_on_the_next_request_only_when_keycloak_agrees` (same four Keycloak modes; asserts the tombstone and the very next request) |
+| `ws_platform_admin_recheck_tests::memory_a_withdrawn_platform_flag_ends_the_sessions_it_alone_held_and_keeps_the_ones_the_cluster_holds`, `memory_a_session_captured_without_the_platform_flag_never_reads_it`, `memory_a_user_the_store_does_not_know_holds_no_platform_authority`, `memory_a_demotion_undone_before_the_tick_ends_nothing`, `memory_every_session_of_one_demoted_admin_ends_at_the_same_tick`, `memory_the_watchdog_ends_a_demoted_platform_admins_sessions_at_the_first_tick_after_the_demotion` | the `db_*` runs of the same `World` functions: `db_a_withdrawn_platform_flag_...`, `db_a_session_captured_without_...`, `db_a_user_without_a_row_holds_no_platform_authority`, `db_a_demotion_undone_before_the_tick_ends_nothing`, `db_every_session_of_one_demoted_admin_ends_at_the_same_tick` (the last also covers the paused-clock test: nobody closed by a tick that found them authorised, everybody of the demoted ends at one tick, the cluster-held ones stay). Lost: "the demotion is NOT noticed before the tick" (30 s after) of the deleted watchdog test |
+| `ws_session_recheck_tests::the_recheck_decides_from_the_store_without_a_business_database`, `the_tick_lowers_the_command_line_flag_of_a_demoted_caller_from_the_store` | `db_the_recheck_decides_every_case_of_the_table_with_the_grants_table` / `..._without_the_grants_table`, `db_the_tick_lowers_the_command_line_flag_of_a_demoted_caller_with_the_grants_table` / `..._without_...` |
+| `session_grace_tests::in_memory_a_user_the_store_does_not_hold_has_no_authority_at_the_watchdog` | `ws_platform_admin_recheck_tests::db_a_user_without_a_row_holds_no_platform_authority` |
+| `qa_vezha33_d2::without_a_business_database_every_route_of_the_remote_gate_answers_the_pools_503`, `..._the_admin_server_writes_answer_the_pools_503` (D2 QA, plain sockets with an in-memory user) | `without_a_business_database_a_token_gets_the_pools_503_...` (every authenticated route is 503 at the user lookup now); the gate itself is pinned on the database tier. NO twin for the 403-before-503 ordering of the second: unreachable without a user store |
+| `pagination_route_tests` (the file: one test of the in-memory page windows of the incident, audit and customer lists) | the page window of the database routes: `pagination_tests` and the three suites' database cases (the file's own header says so) |
+| `http_characterization_admin_tests::clear_metrics_without_a_business_database_checks_the_id_and_answers_the_pools_503` | none needed: with no business database the route is the 503 at the user lookup; the id check and the delete are in `clear_metrics_takes_every_uuid_spelling_...` |
+| `startup_tests::the_load_takes_the_users_and_nothing_else` | renamed and inverted: `a_start_on_a_database_with_rows_loads_nothing_into_memory`; `the_start_up_load_reads_only_the_users` -> `the_start_up_loads_nothing_into_memory` (plain source pin) |
+| 22 characterization snapshot cases of the memory tier (a signed-in user against an app with no database: the three `matrix_memory_plain_user_every_route`, 6 `platform_admin`, 6 `clusters_servers`, 4 `alerts`, 6 `streaming` cases) | their routes' database cases and matrices; the memory tier keeps the anonymous matrices and the cases that need no user |
+| 11 `health_auth` memory-tier cases (`login_ok`, `login_ok_admin`, `me_with_{user,admin,cookie}_token`, `metrics_with_{user,admin}_token`, `oidc_exchange_ok`, `refresh_ok`, `refresh_snake_case_field_is_accepted`, `refresh_cookie_ok`) | **no snapshot twin** (see Residuals): the wire behaviour is held by the converted `login_*`, `cookies_from_login_authenticate_and_satisfy_the_csrf_guard` and the `db_*` tests below; the `covers` of the three routes moved to the neighbouring cases `login_invalid_credentials`, `refresh_empty_token`, `oidc_exchange_empty_code` |
+
+Also deleted, not tests: `Store` helpers `cluster_owner_hidden_in_store`, `has_cluster_access`; test helpers `memory_user` (`auth_db_outage_tests`), `handshake` (`qa_vezha33_d2`), `MemoryWorld` x2.
+
+**Moved to the database tier** (same name unless noted, `#[ignore]`d, now on `TestApp::on_database()` / `build_unseeded_database_app` / a seeded `World`; assertions on the Store replaced by SQL probes): `abuse_limits_tests` x4
+(`a_valid_user_is_not_charged_by_address`, `another_user_and_the_safe_methods_are_not_counted`, `behind_an_untrusted_proxy_...`, `only_what_nobody_vouched_for_...`), `auth_qa64b_tests` x2 (`refresh_reads_the_*_spelling_...`),
+`auth_tests` x4 (`app_*`), `auth_audience_tests` x2, `berserk2_fix64_tests` x2, `berserk2_qa64_tests` x3 (`db_the_login_comparison_agrees_...` renamed), `berserk2_s2a_tests` x6 (`db_metrics_*`, `db_a_login_*`),
+`channel_config_*` x2, `datetime_tests` x1 (a valid bound is now served: 200), `qa_vezha193` x3, `s2_round2` x1, `http_characterization_tests` x4 (`login_*`, `the_idp_is_called_exactly_once_...`, `cookies_from_login_...`),
+`path_rejection_qa_tests` x1, `storage_health_tests` x3 (a business database was added to the app: the metrics-only apps could not sign in), `vacuum_route_tests` x10, `session_idp_age_tests` x12 (the world is seeded in Postgres),
+`ws_session_recheck_tests::db_the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session` (the paused-clock test of the in-memory world, on real I/O with 9 s margins; its interval constant is the plain test
+`the_watchdog_reauthenticates_every_60_seconds`), `auth_admin_sync_tests` x3 (`db_the_dashboard_socket_...`, `db_every_bodyless_platform_admin_route_...`, `db_the_exchange_and_refresh_answers_...`), `s2_vezha84` x2
+(`db_role_changes_are_serialised_one_after_the_other`, `db_a_request_dropped_after_the_keycloak_call_started_still_stores_the_role`).
+
+**Rewritten around the removed mirror**: `the_peer_admin_check_reads_the_row_and_fails_closed` (no mirror section; demoted and promoted out of band, deleted), `a_user_put_refreshes_the_entry_the_peer_admin_guard_reads` ->
+`a_user_demoted_in_sql_can_be_blocked_after_a_user_put_as_before` (the same 204), the three cache assertions of the user-PUT tests (blocked / deleted / active / held at the row lock) dropped, `cluster_owner_deleted_tests`
+lists (the in-memory tails are `NOT_DECIDERS` with the reason), `startup_qa_tests` (no `load_mirror`).
+
+**New** (`auth_f1_tests.rs`): `the_store_holds_no_users_and_main_has_no_user_mirror` (plain), `db_a_user_changed_in_sql_is_refused_on_the_very_next_request`, `db_auth_me_answers_the_row_and_sees_a_change_made_in_sql`,
+`db_a_first_sign_in_that_races_itself_ends_in_one_row_and_no_failure` (12 parallel first requests x 3 rounds; the VEZHA-233 retry), `db_a_token_for_a_user_deleted_elsewhere_is_refused_and_writes_nothing`,
+`db_a_role_change_is_visible_to_the_peer_admin_guard_at_once`, `f1_bench_authenticated_request_latency_with_a_seeded_database`; `auth_db_outage_tests::without_a_business_database_*` x2 (plain);
+`ws_session_recheck_tests::the_watchdog_reauthenticates_every_60_seconds` (plain); `startup_tests` x2 (renamed).
+
+### Measured (`FLOOR_SLACK=0` semantics; the floors are NOT edited: the integrator sets them)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` | clean (rustfmt applied to the touched files) |
+| `clippy-gate.sh backend` | **129 in 18** (lint, file) groups against the baseline 130 in 18: nothing new (a `type_complexity` of the new test file was fixed with a type alias); `clippy::collapsible_if` `main.rs` 17 -> 16 (the baseline needs `--refresh`, no-slack) |
+| plain tier (`cargo test --workspace`) | **2258 passed** (24 + 2234), 0 failed, 1746 ignored; floor is 2336: **plain -78** (the deleted and moved tests above, +4 new plain tests) |
+| DB tier (`cargo test -p vezha-backend -- --ignored --test-threads 8`) | **1746 tests**; whole-tier run on the tree before the last fixes: 1723 passed, 25 failed, 696 s (the 25 were the in-memory-to-database conversions that needed more than a builder swap: fixed one by one, see the test sections); the groups that touched them were re-run on the final tree: 113 passed, 0 failed; the final tree's WHOLE DB tier was **not** re-run. Floor is 1683: **db +63** (1746 - 2 deleted + moved + new, counted as listed) |
+| `arch-gate.sh` (report mode) | no raise, no new group (the two `unmapped-file` lines of the container are stale copies there, not in the repository); `db-handle-outside-adapter` `main.rs` 156 -> 155, `startup.rs` 5 -> 4; `file-size` `main.rs` 24428 -> 24171 (-257); `raw-sql-call` `main.rs` 227 -> 226; `raw-sql-literal` `main.rs` 229 -> 228; total 36371 -> 36110 in 122 groups. The integrator refreshes the baseline (lowered only) |
+| snapshots | 33 `.snap` files deleted (22 memory-tier cases of the other suites, 11 `health_auth` sign-in cases); no snapshot changed; `swagger.json` / route inventory unchanged |
+
+**Flake runs** (the groups the slice touches: `auth_`, `session_`, `ws_session_recheck`, `ws_platform_admin_recheck`, `startup`, `berserk2`, `s2_vezha8`, `vezha33_d3`, `abuse_limits`: 546 tests, plain and
+database, `--include-ignored --test-threads 8`): **5 / 5 green normal** (86 to 163 s), **3 / 3 green loaded** (work container `--cpus 2`, Postgres `--cpus 1`, a 40-process busy-loop container `--cpus 20`: 163 to 219 s).
+No fixed sleep was added to order anything: the new race test accepts every legitimate outcome (the winner is not asserted), the 60 s watchdog test moves the clock by jumps with 9 s margins and `wait_until`
+for every positive assertion (the negative ones, "not closed yet", are 400 ms looks inside those margins).
+
+**Planted failures** (mutants of `main.rs` in the container, `auth_f1_tests` run each time, the file restored after): P1 the peer-admin guard never sees an admin -> `db_a_role_change_is_visible_to_the_peer_admin_guard_at_once`
+RED; P2 a blocked account passes the standing check -> `db_a_user_changed_in_sql_is_refused_on_the_very_next_request` RED; P3 `/api/auth/me` answers a constant name -> `db_auth_me_answers_the_row_and_sees_a_change_made_in_sql` RED;
+P5 a `users` map put back into `Store` -> `the_store_holds_no_users_and_main_has_no_user_mirror` RED; **P4 the first sign-in upsert not retried on 23505 survived `auth_f1_tests`**: a race that needs the loser to
+pass the e-mail check together with the winner is not forced by 12 parallel requests every time. The retry is held by `vezha70::parallel_first_sign_ins_accept_once` and the QA barrier test of
+`## VEZHA-233 QA-fix batch and OIDC upsert race` (it failed 2 in 20 there with the retry off); they were not re-run for this plant. `db_a_first_sign_in_that_races_itself_...` pins the outcome (one row, no failure), not the interleaving.
+
+### Residuals and deviations from the handoff
+
+* **Item 11 (`ensure_oidc_user_db`) is not a transaction.** After S1 step (f) the function holds no connection across the identity provider's call, so the upsert, the admin-flag UPDATE and the invitation CTE are three
+  separate groups of statements by design (a transaction cannot span the verdict); each is a single statement (the upsert retried once on 23505, VEZHA-233), so there is no multi-statement write left to make atomic.
+* **The 11 `health_auth` sign-in snapshot cases are gone, not moved.** Recorded on the database tier they differ from the memory-tier snapshots (the fixture's user and admin e-mails are not the ones the cases type, 401 for the
+  login ones), and re-recording a different answer is not a "byte-for-byte" move. Owed: database-tier cases with the fixture's own identities for login / refresh / exchange / me (a follow-up for the suite owner).
+* **Lost coverage, named:** the plain "the watchdog notices a demotion at the NEXT tick and not 30 s before" assertion for the dashboard / tunnel sessions (kept for the role-removal tunnel in the new
+  `db_the_watchdog_ticks_every_60_seconds_...`); the 403-before-503 ordering of the remote gate and admin server writes without a database (unreachable).
+* `Store.clusters`, `cluster_members`, `servers`, the three no-database gate tails and `AppState.business_db: Option` stay for F2, as planned. `TestApp::in_memory()`, `build_memory_app` and `Tier::Memory` stay
+  (the anonymous cases and the "state shell" tests use them); F2 removes them.
+* The whole DB tier ran ONCE on the tree before the last fixes (below); the groups touched afterwards were re-run (113 tests), and the plain tier re-run whole. The final tree's whole DB tier was NOT re-run.
+
+### Leftovers
+
+Containers `r8d33f1-work`, `r8d33f1-pg`, `r8d33f1-burn` stopped and removed by name; `cargo clean` of `/target/r8d33f1`, `/target/r8d33f1b`, `/target/r8d33f1-clippy`, `/target/r8d33f1-arch`; the scratchpad
+files named `r8d33f1_*` removed by explicit name.
+
+## VEZHA-33 F1 QA
+
+Branch `run8-d33f1-qa`, cut from the F1 tip `run8-d33f1` d48bdf1e (main 4ee7e7f3 + the slice). Independent QA: the dev's report was not trusted, every number below was measured. Built and run in
+`vezha165-live:1` (Rust 1.100.0) from container-local copies (`git archive`), `CARGO_HOME=/cargo-home`, target `/target/r8d33f1q`, Postgres `pg.lite` `max_connections=100` (`r8d33f1q-pg`,
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0`, `PROTOC_INCLUDE` = the vendored include of the registry. No tracker ticket was created; no production code, `stack/`, `agent/`, `frontend/`, `proto/`,
+`ci/baselines` or `ci/arch` was touched (the QA tests, six new snapshots, two `mod` lines in `main.rs` and this section are the whole commit).
+
+**Verdict: PASS WITH NOTES.** No security regression found: a user blocked, deleted, paused, demoted or removed from a cluster in SQL is refused by the very next request on every route class tried, the
+pool holds no connection across the identity provider, an outage in the middle of a burst is 503 for everybody and heals on the same pool, and the hot path costs exactly the statements it cost on the base.
+One declared behaviour change was verified side by side (finding 4). The three gaps the dev left are closed (below). Notes: findings 1 to 3 (two of them old behaviour that F1 neither causes nor fixes).
+
+### Gap A: the whole tiers on the branch tip (d48bdf1e, unmodified tree, `scripts/ci/backend-tests.sh`, `FLOOR_SLACK=0`)
+
+| tier | result | wall clock |
+|---|---|---|
+| plain (`cargo test --workspace --locked`) | **2258 passed** (24 + 2234), 0 failed, 1746 ignored | 310 s (cold build included) |
+| DB (`cargo test -p vezha-backend --locked -- --ignored --test-threads 8`) | **1746 passed**, 0 failed, 0 ignored; no leaked database; the last test standing was `role_refusal_qa_tests::ten_thousand_probes_of_one_route_...` (10 000 sequential authenticated probes, minutes on this loaded host) | 885 s tests, 1110 s with the build |
+| snapshot drift (`git diff --exit-code -- '*.snap'`, untracked `.snap`) | none | |
+
+Both counts equal the dev's; the script's floor lines fail as announced (plain 2258 < floor 2336; db 1746 > floor 1683): the integrator sets the floors. With this QA commit: **plain 2259 (+1), db 1759 (+13)**
+(the six new snapshot cases are cases of the existing `database_cases_match_their_snapshots`, no count change).
+
+### Gap B: the retry-once on SQLSTATE 23505 of `ensure_oidc_user_db`, planted and proven
+
+The retry removed (a switch `QA_MUT=12` compiled into a scratch copy, `&& !qa_mut(12)` on the `is_unique_violation` test; the file is not in the commit), each test run alone 20 times on the same binary, same loaded host:
+
+| test | retry removed | retry present (control) |
+|---|---|---|
+| `vezha70::parallel_first_sign_ins_accept_once` | **8 of 20 red** | 20 of 20 green |
+| `qa_first_sign_in_race::parallel_first_requests_..._even_when_their_upserts_start_together` (the barrier test) | **20 of 20 red** | 20 of 20 green |
+| `auth_f1_tests::db_a_first_sign_in_that_races_itself_ends_in_one_row_and_no_failure` (the dev's) | **17 of 20 red** | 20 of 20 green |
+| NEW `auth_f1_qa_tests::db_a_first_sign_in_whose_upsert_hits_one_unique_violation_is_retried_and_succeeds` | **20 of 20 red** | 20 of 20 green |
+
+So the dev's "survived" is a probabilistic miss of ONE run (3 of 20 pass without the retry), not a blind test; but a race test cannot be a gate, so three DETERMINISTIC tests were added: a `BEFORE INSERT` trigger on `app_users`
+for one e-mail raises SQLSTATE `23505` for the first N inserts, counted by a SEQUENCE (a failed statement does not roll a sequence back, so the attempts are countable): (a) N = 1: the request is 200, the row exists and the
+trigger ran exactly twice (one failure, one retry); (b) N = 1000: 500 `0x00FF0002` after exactly two attempts, no row (ONE retry, not a loop); (c) SQLSTATE `40001` once: 500 after exactly one attempt (only 23505 is
+retried) and the next request provisions the user. No timing, no sleep decides anything.
+
+### Gap C: the eleven deleted `health_auth` sign-in snapshots
+
+Read from `git show 4ee7e7f3:.../snapshots/health_auth/*.snap`. The dev's "no snapshot twin" is wrong for five of the eleven: `login_ok` -> `db_login_seeded_user`, `me_with_user_token` -> `db_me_seeded_user`, `me_with_admin_token` ->
+`db_me_platform_admin`, `metrics_with_admin_token` -> `db_metrics_counts_the_seeded_rows`, `oidc_exchange_ok` -> `db_oidc_exchange_seeded_user` already existed in the database tier (and the 400 / 401 / 403 / 409 error shapes, the
+blocked and deleted users, the audience and issuer mismatches never were memory-tier cases: they are the cases `login_*`, `db_login_blocked_user`, `db_login_deleted_user`, `db_me_*`, `auth_audience_tests`). The six that had
+no twin are now cases of `db_cases()` in `http_characterization_tests.rs`, recorded fresh on the VEZHA-43 fixture and read against the old files: `db_login_platform_admin` (`login_ok_admin`), `db_me_cookie_token`
+(`me_with_cookie_token`), `db_metrics_with_user_token` (`metrics_with_user_token`: 403 `0x000A0004`), `db_refresh_seeded_user` (`refresh_ok`), `db_refresh_snake_case_field_is_accepted`, `db_refresh_cookie_seeded_user`
+(`refresh_cookie_ok`). Status, headers (the three cookies with their attributes), body shape and codes are identical to the old files; what differs, legitimately: the extra `> database:` note line, and the identity
+(`outsider@vezha.test` / `root@vezha.test`, the fixture's rows, instead of the memory tier's `user@vezha.test` / `admin@vezha.test`). Also NEW, an assertion test for what the memory cases did implicitly:
+`db_the_sign_in_routes_provision_a_first_time_person_and_answer_with_its_row` (login, refresh, refresh-cookie and oidc-exchange of a person the database never saw: 200, the documented body keys, the three cookies, the row
+provisioned, an admin token provisions an admin and the exchange answers the row's id; a platform-paused person signs in, a blocked or deleted one gets 403).
+
+### Findings, severity-ranked (none blocks)
+
+1. **MEDIUM, old behaviour, not caused by F1 (code unchanged since 4ee7e7f3): a person whose e-mail changes at the identity provider can no longer use the product.** The token keeps the old `sub`; the lookup is by the NEW
+   e-mail (no row), the provisioning insert reuses the `sub` as `app_users.id` and collides on the primary key; the retry collides again: a permanent `500 0x00FF0002` on every request, until the row's e-mail is changed or the
+   provider's reverted (VEZHA-233 documents it). What F1 does NOT do wrong, asserted by `db_a_token_with_the_sub_of_another_account_does_not_touch_that_account`: the old account is neither renamed, nor promoted by an admin
+   claim, nor revived (deleted stays deleted), and nothing is written for the new address. Suggested owner decision: look the row up by `sub` first. Repro: that test.
+2. **LOW, old behaviour: an `app_users.email` that is not stored lower-case is not found** (`WHERE email = $1` against the token's lower-cased address): the sign-in creates a SECOND account for the person
+   (`Legacy.Spelling@Vezha.Test` and `legacy.spelling@vezha.test` both exist after one request; printed `QA-F1` line of `db_email_spellings_map_to_one_row_by_case_and_to_another_by_plus_address`). Case variants of a
+   lower-case row fold to one account (asserted), a plus-address is another person (asserted), and a blocked person stays blocked under every spelling. Rows are lower-case when they come from sign-ins; only a legacy
+   import or SQL can make one.
+3. **LOW, new and declared (3), F2 removes it: a `MODE=business-api` started without `BusinessDb` / `BUSINESS_DB_CONNECTION` (blank counts as absent) now starts, answers `/api/health` 200 `ok_in_memory` and answers 503
+   `0x00090001` to every authenticated request** (it used to run the in-memory store). It is the only way to reach the "503 instead of 403 for a non-admin on an admin route" of the F1 section: no other mode builds the
+   `AppState` (`run_business_api` alone), and `stack/stack.yml` sets `ConnectionStrings__BusinessDb` for it. The frontend is safe against it: `refresh-policy.ts` classifies 401 and 403 as "denied" and every 5xx as
+   transient (kept session, bounded backoff).
+4. **INFO, declared change (1) verified side by side on the base and the tip** (`auth_f1_qa_compare_tests`, the same test source run on both trees, 28 observed lines each, see below): identical except one line. After a
+   platform admin is demoted in SQL out of band, `PUT .../users/{id}/role` for that user is `403 0x00080042` on the base (the peer-admin guard fell through to the stale in-memory copy that still said admin, no Keycloak call
+   was made) and `200` on the tip (the row is the only authority, Keycloak is asked). Not a regression: the base answer is the stale-Store defect D3 QA F5 described.
+5. **INFO, the dev's report:** "the final tree's whole DB tier was not re-run" is closed (Gap A: green). The statement "11 cases have no twin" is wrong for five (Gap C). Everything else measured agrees with the report (counts,
+   arch, the latency table is plausible: the statement counts below are identical on both trees, so the latency cannot differ by more than noise).
+6. **INFO, test hygiene:** the plain-tier line "the demotion is NOT noticed before the next tick" of the deleted watchdog test is kept only for the role-removal tunnel; the watchdog code (`ask_the_session_gates`,
+   `session_tick_outcome_within`, the 60 s `WS_REAUTH_INTERVAL`) is byte-identical to the base, so the property is unchanged and the loss is acceptable (item 4 of the brief: fine).
+
+### Check 1: the front door, route class by route class
+
+`auth_f1_qa_tests::db_every_route_class_refuses_a_user_changed_in_sql_on_the_next_request` asks one route of each class with one token before and after each SQL change, asserting the account's own code on the VERY NEXT
+request: `/api/auth/me`, an ordinary route (`/api/clusters`), a cluster-scoped route, the live-telemetry SSE stream, and (an admin token) `/api/platform-admin/servers/disk-usage`, `/api/platform-admin/users`:
+blocked -> 403 `0x00010017`, deleted -> 403 `0x00010016`, both -> deleted wins, platform-paused -> 403 `0x00010029` everywhere except `/api/auth/me` (VEZHA-91) and except for a platform admin, restoring the row restores the
+answer, a member removed from the cluster loses the cluster-scoped route at once while the other routes keep working. `db_the_role_of_the_token_of_the_request_decides_and_the_flag_follows`: the identity provider's role,
+read from the token of THIS request, decides (a token without the admin role is refused on an admin route by the next request and the stored flag follows; the admin token restores it; a token with no role list neither
+demotes nor elevates and `/api/auth/me` claims no elevation). A demotion "in SQL" alone does not demote a user whose token still carries the admin role: the next request writes the flag back (by design: the provider is
+the authority). The existing matrices (`Actor::As(Who::Blocked / Deleted)` over every route of the suites) pin the same refusals per route; the WebSocket and SSE sessions are re-checked by the watchdog, which reads
+the database (`read_account_standing`, then the gate of the upgrade) and did so BEFORE F1 as well: a block / delete / demotion ends an open terminal, VNC, docker exec, live-telemetry or dashboard session at the next tick,
+**at most `WS_REAUTH_INTERVAL` = 60 s after the change, before and after** (the function is untouched; `db_the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session`, the `ws_*_recheck` tests and the outage ones
+are green in Gap A). Agent-facing tokens (enrolment, mint, Hello) never touched the user map; their owner check is `owner_standing`, unchanged.
+Other spellings and identities: case folds to one row, plus-addresses are separate accounts, a blocked person stays blocked under every spelling, the `sub` of another account is no key (finding 1). Role escalation through
+the paths that used to consult the map (`change_user_role`, `target_is_platform_admin`, `update_user_role`, the customer block / unblock / delete), same seeded database, base and tip, one observed line per step:
+peer admin demoted / promoted -> 403 `0x00080042`, self-demotion -> 400 `0x0008001D`, plain user promoted -> 200, the promoted one demoted -> 403 `0x00080042`, a deleted or unknown target -> 404 `0x0008001E`, block of a peer
+admin -> 403 `0x00080042`, block -> 204 and the next request 403 `0x00010017`, unblock -> 204 and the next request 200, delete -> 204 and the next request 403 `0x00010016`; the Keycloak admin calls recorded per step
+(`kc=`: 3 for a role change, 2 for block / unblock / delete, 0 for every refusal) and the final `app_users` rows are the same on both trees (the one difference: finding 4). Nobody can demote an admin through the API (the peer
+guard refuses, the self-demotion is refused): the "last admin" cannot be removed by a route. Refresh, logout and revocation code is untouched by the diff; their wire behaviour is held by the snapshot cases (Gap C).
+Per-user rate limits (`abuse_limits_tests` x4) are green in Gap A and killed mutant M14.
+
+### Check 3: pool and hot path
+
+* **Statements per authenticated request, counted on the wire** (a counting TCP proxy between the pool and Postgres counts the `Bind` / `Query` messages; `auth_f1_qa_compare_tests::db_statements_per_authenticated_request_are_counted_on_the_wire`,
+  the SAME source on 4ee7e7f3 and on the tip, 10 requests each after warm-up): `GET /api/auth/me` **2 per request** (the user by e-mail, then the standing; `auth_me` adds none), an ordinary route 3, an admin route 2, a refused
+  (blocked) request 2, the first request of a new person 4 (lookup, provisioning insert, reload, standing), the same person again 2. **Identical on the base and the tip, line for line.**
+* **No connection is held across external I/O:** `db_requests_waiting_for_the_identity_provider_hold_no_pooled_connection`: 12 requests (the pool of a test app is 4) wait for the identity provider's key set (one parked
+  inside the fetch, the rest behind its single flight); while they wait all four pool connections can be taken at once and `/api/health` (which reads the database) answers 200; released, all 12 are served. Mutant M16
+  (a connection held across the fetch) is killed by it. Order in the code: userinfo (network, no connection) -> user lookup (a connection, given back) -> JWKS / role verdict (network, none held) -> the admin-flag write or the
+  provisioning (a connection again) -> the standing (a connection). Not measured: the production pool of 10 with 200 concurrent requests and 50 stalled for real seconds; the ratio tested (12 waiting on 4) is
+  harsher than 50 on 10, and the dev's latency table (sequential and 200 parallel, pool 4) shows no difference to the base.
+* **Outage in the middle of a burst:** `db_a_burst_during_an_outage_is_all_503_and_the_same_pool_recovers`: 60 concurrent requests of five users while the database is gone are ALL 503 (never 401 / 403, which would log
+  users out: the frontend treats 5xx as transient), polling accepts only 503 while the pool reconnects, then the same pool serves the same burst, all 200, no restart.
+
+### Check 5: tests deleted without a twin, judged
+
+* `pagination_route_tests` (one test): its in-memory fallbacks went with the Store; its other half (the query extractor refuses `page=abc`, `1.5`, `1e3`, a repeated parameter, `u32` overflows, negatives before the
+  window is computed) ran with an in-memory user. The DB tier has the incident-list half and the audit / customer u32 cases, not the whole list, and authentication runs BEFORE the extractor's refusal (`auth_first`), so
+  it cannot be a plain test any more. Twin added: `db_the_page_parameters_the_extractor_refuses_never_reach_the_window` (the whole list, on the incident, audit and customer lists, with real users).
+* D2 QA socket tests (`without_a_business_database_every_route_of_the_remote_gate_..._the_pools_503`, `..._the_admin_server_writes_...`): acceptable. Without a database every authenticated route is 503 at the first user
+  lookup; the gate and the ordering are pinned on the database tier. But the helpers that used to skip or fall back (`require_total_license_or_refuse`, `target_is_platform_admin`, `change_user_role`) were pinned by no
+  plain test: mutant M8 (the "skip the licence check without a database" line put back) SURVIVED everything. Twin added: `without_a_business_database_the_licence_gate_and_the_peer_guard_fail_closed` (plain).
+* `clear_metrics_without_a_business_database_checks_the_id_and_answers_the_pools_503`: fine as the dev says (the id check is in `clear_metrics_takes_every_uuid_spelling_...`; without a database the route is the 503 of the
+  user lookup).
+
+### Check 6: mutation (18 defects of my own in the new auth code, one switch each, one build, `QA_MUT=n`)
+
+Run against `auth_f1`, `auth_db_outage`, `auth_admin_sync`, `abuse_limits`, `ws_platform_admin_recheck`, `auth_tests`, `auth_audience` (plain and database, 179 tests; 180 with the new plain one): the unmutated build is green.
+
+| # | defect | killed by (count of red tests) |
+|---|---|---|
+| M1 | a blocked account passes the standing | `db_with_a_healthy_database_the_decisions_are_unchanged`, the compare test, ... (13) |
+| M2 | a stale cache of the user row by e-mail | the `auth_admin_sync` tests, ... (23) |
+| M3 | blocked answers 401 instead of 403 | (12) |
+| M4 | the admin flag is never refreshed from the token | `db_the_role_of_the_token_of_the_request_decides_and_the_flag_follows`, ... (8) |
+| M5 | an unverified admin claim elevates the request | the `auth_admin_sync` tests (12) |
+| M6 | the peer-admin guard never sees an admin | `db_a_role_change_is_visible_to_the_peer_admin_guard_at_once`, the compare test (2) |
+| M7 | the role change skips the peer check | the compare test (1) |
+| **M8** | **no licence check without a database** | **SURVIVED; killed by the new plain test** |
+| M9 | a platform pause is not refused | `db_a_user_changed_in_sql_is_refused_on_the_very_next_request`, the new route-class test (2) |
+| M10 | the whole standing check skipped | (20) |
+| M11 | the token's e-mail is not lower-cased | only the new spelling test (1) |
+| M12 | the 23505 retry removed | the two new deterministic tests that expect a retry (the third pins that nothing else is retried); the probabilistic ones (Gap B) were not in this selection |
+| M13 | a provisioned user is an admin | (8) |
+| M14 | the per-user limit is not charged | `abuse_limits_tests` x4 |
+| M16 | a connection held across the key-set fetch | the new pool test, `auth_db_outage` (5) |
+| M17 | the admin flag verdict is not written | (7) |
+| M20 | the watchdog gives a missing row platform authority | `db_a_user_without_a_row_holds_no_platform_authority` (1) |
+| M21 | self-demotion allowed | the compare test (1) |
+
+One survivor (M8), closed; M7, M11, M21 and the deterministic M12 tests are killed only by tests of this QA among the ones run (the older suites of the role routes, not in the selection, pin M7 and M21 as well).
+
+### Check 7: arch
+
+`ARCH_GATE_MODE=report BASELINE_NO_SLACK=0 scripts/ci/arch-gate.sh` on the tip: 36110 in 122 groups against the baseline 36371 in 122; nothing new, 5 groups improved (`db-handle-outside-adapter` `main.rs` 156 -> 155 and
+`startup.rs` 5 -> 4, `file-size` `main.rs` 24428 -> 24171, `raw-sql-call` 227 -> 226, `raw-sql-literal` 229 -> 228): lowered only, as the dev says. The integrator refreshes. (The QA test files add test-only raw SQL, which the
+gate counts but never baselines.)
+
+### What was added (database tier unless stated; `#[ignore]`d)
+
+`auth_f1_qa_tests.rs` (11 database tests and 1 plain): the three deterministic retry tests, `db_every_route_class_...`, `db_the_role_of_the_token_...`, `db_the_sign_in_routes_provision_...`,
+`db_the_page_parameters_...`, `db_email_spellings_...`, `db_a_token_with_the_sub_of_another_account_...`, `db_requests_waiting_for_the_identity_provider_...`, `db_a_burst_during_an_outage_...`, and the plain
+`without_a_business_database_the_licence_gate_and_the_peer_guard_fail_closed`; `auth_f1_qa_compare_tests.rs` (2, written to run unchanged on the base: the role / customer scenario and the statement count); six snapshot
+cases. No fixed-sleep race: ordering is forced (a sequence-counted trigger, a parked key-set fetch, a cut endpoint); the only waits are bounded polls that accept every legitimate intermediate answer (a pool that has not
+yet noticed a cut connection, or has not yet reconnected, answers 503) and say so. Nothing asserts equality or a delta on a process-global counter (the statement counter is a per-test proxy).
+
+### Leftovers
+
+Containers `r8d33f1q-work` and `r8d33f1q-pg` stopped and removed by name; `cargo clean` of the targets `/target/r8d33f1q` and `/target/r8d33f1q-arch`; scratchpad files named `r8d33f1q_*` removed by explicit name.
+
+## VEZHA-33 F1 TL review
+
+Branch `run8-d33f1-tl`, cut from the QA tip `run8-d33f1-qa` 1c8e8542 (main 4ee7e7f3 + dev d48bdf1e + QA). Independent technical review: the dev's and the QA's reports were not trusted; the diff
+`4ee7e7f3..1c8e8542` was read (every auth-critical line of `main.rs`, `startup.rs`, `codes.rs`, the harness), the architecture handoff (leasevibe comment `180b74d4`, F1 slice and risks) and the VEZHA-233 sections were
+re-read, and every number below was measured. Built and run in `vezha165-live:1` (Rust 1.100.0) from container-local copies of a `git archive`, `CARGO_HOME=/cargo-home`, targets `/target/r8d33f1t*`, Postgres `pg.lite`
+`max_connections=100` (a fresh container per flake run), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, `PROTOC_INCLUDE` = the vendored include of the registry. No tracker ticket was created. No production code was
+changed; `stack/`, `agent/`, `frontend/`, `proto/`, `ci/` are untouched. The commit holds one new test file (4 database-tier tests), its `mod` line in `main.rs`, and this section.
+
+**Verdict: APPROVE WITH NOTES.** No defect in the slice: nothing to fix before merge. The notes are (1) the floors and the two baselines the integrator sets, (2) three decisions on the QA findings (residuals, one validated
+follow-up patch), (3) one new pinned residual of the identity model (an e-mail given to another person), (4) two LOW observations.
+
+### (a) Conformance to the handoff, arch
+
+F1 of the handoff asked for: the `Store` user maps and `ensure_oidc_user_in_memory`, `in_memory_account_standing` and the mirror upsert gone; `auth_me` answering from the row `require_user` already resolved;
+`target_is_platform_admin` database only; a database test of `auth_me` after a row was changed in SQL (handoff 4, item 6). All met: `grep` finds no `store.users`, `users_by_email`,
+`_in_memory` or `refresh_store_user` in non-test code; the three remaining `store.read()` sites are the no-database tails of the cluster gates, which the handoff leaves to F2. Deviation accepted: item 11 (a
+transaction for `ensure_oidc_user_db`) is not made, because since S1 step (f) no connection is held across the identity provider and each of the three groups is one statement (the dev's reasoning stands: the verdict
+cannot be inside a transaction). The F1 deletion list also covers `change_user_role`, `update_user_*`, `customer_action` (no eviction), `require_total_license_or_refuse` (503 instead of a skipped check).
+
+Arch (`ARCH_GATE_MODE=report BASELINE_NO_SLACK=0 scripts/ci/arch-gate.sh` on the tip): 36114 in 122 groups against baseline 36371 in 122; **lowered only**: `db-handle-outside-adapter` main.rs 156 -> 155 and
+startup.rs 5 -> 4, `file-size` main.rs 24428 -> 24175, `raw-sql-call` 227 -> 226, `raw-sql-literal` 229 -> 228; no new group, no raise. (24175, not the dev's 24171: the QA's four `mod` lines.)
+
+### (b) Auth correctness: the decision table, derived independently, run
+
+`auth_f1_tl_tests::db_the_decision_table_token_by_identity_provider_by_row_by_route` (database tier): 7 token kinds (valid admin, valid plain, no role list, other audience with `OIDC_AUDIENCE` set, expired,
+rogue-signed, wrong issuer) x 2 identity-provider modes (strict = Keycloak-like userinfo, lenient = vouches for any token) x 8 rows (absent, plain, blocked, deleted, blocked+deleted, paused, stored admin, paused stored
+admin) x 5 route classes (`/api/auth/me`, an ordinary route, a platform-admin route, a cluster-scoped route, an SSE stream) = **560 cells**, each against a model written in the test from the rules below, not from the code;
+the stored `is_admin` flag after the request is checked per cell. **560 of 560 agree** (the first run had 41 differences, all my guess of what a ghost server's stream answers after authentication: 404, not 403
+`0x00020001`; fixed in the model, no auth answer was ever different).
+
+The rules the model states (and the code does):
+
+1. The identity provider authenticates. A token its userinfo refuses is 401 before any database access (a database that is down changes nothing for it: 401, not 503).
+2. The backend's own verification of the token yields a verdict: `Admin` (valid, role present), `NotAdmin` (a role list without it, or a failed local verification: expired, rogue key, wrong issuer, no `kid`),
+   `NoClaim` (no role list, or a token for another audience when `OIDC_AUDIENCE` is set). **Only `Admin` elevates the request. `Admin` and `NotAdmin` are decisions and rewrite the stored flag; `NoClaim` and `Unknown`
+   (key set unreachable) write nothing and do not elevate.** A new person starts at the verdict.
+3. The standing of the stored row, read after the sync: deleted (403 `0x00010016`) before blocked (`0x00010017`) before platform-paused (`0x00010029`; not for `/api/auth/me`, not for a row whose stored flag is
+   true). The standing is checked before the route's own gate, so a blocked admin on an admin route is `0x00010017`, not `0x00080038`.
+4. Then the route: ordinary and `me` answer; the admin route needs the request to be elevated (403 `0x00080038` otherwise).
+5. Database down (`db_with_the_database_down_...`, a forwarding endpoint cut): an unauthenticated token (strict mode) is still 401 on every route class, everything else is 503 `0x00090001` only, never a 401 or 403.
+
+**Which role wins, the IdP claim or the DB?** The verified claim of THIS request wins and overwrites the stored flag; the stored flag wins only where the token says nothing (`NoClaim`, `Unknown`), and then it
+still never elevates a request. Where the stored flag is the authority, not the claim: the pause exemption, the peer-admin guard (`target_is_platform_admin`: block, delete, role change of another admin), and the session
+watchdog's platform-flag re-check. **Precedence is identical to the base**: `ensure_oidc_user_db`, `verify_admin_role` and `account_row_for` are unchanged by the diff (the only edit in `ensure_oidc_user_db` is that
+`accept_pending_invitations` no longer returns a list), and `auth_me` already answered `isPlatformAdmin` from `auth.is_admin`. What the Store removed is the second authority: nothing can go stale any more (the class
+that hid D3 QA F5).
+
+Planted defects against the table (a scratch build, switch `TL_MUT`, file not in the commit): A a deleted row passes the standing: **110 cells red**; B the pause refuses stored admins too: **32**; C an unverified verdict
+keeps the stored admin elevation: **8**; D a `NotAdmin` verdict never lowers the stored flag: **50**. All killed. Unmutated: 0.
+
+**The QA's declared change (finding 4), `PUT users/{id}/role` 403 -> 200 after an out-of-band demotion: correct.** The base answered from a stale in-memory copy that said admin while the row (the authority) said not; no
+Keycloak call was made, so the 403 protected a state that no longer existed. The tip asks the row. The residual both trees share (a target that is an admin at the IdP but not yet synced in the row is not protected until its
+own next request) is the old documented one (`a_refused_admin_carries_on_and_a_stale_admin_flag_decides_until_the_next_sync`), not F1's.
+
+LOW observations, both old behaviour, both visible in the table and not blocking: (L1) the admin-flag sync runs before the standing check, so a **blocked or deleted** row's `is_admin` is rewritten by a decided verdict
+while the request is refused (a blocked admin presenting an admin token stays flagged; a deleted one can flip); `is_live()` keeps a deleted row out of the peer guard, so nothing is exposed that I could find. A `AND deleted_at IS NULL` on
+that UPDATE would close it; not worth a slice of its own. (L2) A token the identity provider vouches for but that fails local verification (a Keycloak issuer URL form the config does not list) is `NotAdmin` and
+demotes a stored admin: VEZHA-213 chose this on purpose ("failed authentication"); the lenient-mode cells document it.
+
+### (c) The QA findings, decided
+
+**F1 (an e-mail changed at the identity provider is a permanent 500 `0x00FF0002`): RECOMMEND a documented residual for this merge; a follow-up patch is validated below.** Reasons: it is old behaviour (the lookup is by
+e-mail on the base; the QA proved the code unchanged and the old row untouched), F1 neither causes nor worsens it, and the fix changes the identity model (the row stops being keyed by e-mail alone), which belongs to its
+own slice with the owner's decision (VEZHA-233 recorded it as a known limit). Fail-safe today: nothing is written for the new address, the old account is neither renamed, promoted nor revived.
+
+The proposed fix (key the lookup on the `sub`, the row's id, when the e-mail finds nothing; move the address in place) **is safe from account takeover under four conditions, all in the patch**: (1) the e-mail lookup stays
+FIRST, so a row that holds the address is never displaced and no two rows are ever merged; (2) the `sub` is consulted only when the e-mail finds nothing, so the statements of an ordinary request are unchanged (2 for
+`/api/auth/me`); (3) the address is moved only when the identity provider asserts `email_verified` for it (else the request authenticates as the account of the `sub`, which is the stronger identity, and the address
+stays), and never onto an address another row holds (the unique index refuses, the request goes on under the old address); (4) a blocked or deleted row is returned to the standing check as it is (403) and never
+touched, which also closes the one place where the base was safe by accident (a blocked person who changes the e-mail at the IdP gets a 500 on the base, so the block cannot be evaded; with the patch it is a 403). The
+attack to rule out is squatting: a person who changes their IdP address to somebody else's not-yet-provisioned address cannot make that address theirs, because an unverified address is never moved and a verified one proves
+control of the mailbox. Validated on this tip in a scratch build: the three tests below green; `auth_f1_tests`, `auth_f1_qa_tests` (except the one pinned 500 below), `vezha70`, `qa_first_sign_in_race`,
+`auth_admin_sync_tests`, the decision table (560 of 560) green with the patch.
+
+Patch (`main.rs`; three hunks):
+
+```diff
+@@ ensure_oidc_user_db: the first lookups
+         match load_user_by_email(client, &profile.email).await? {
+             Some(user) => (Some(user), None),
+-            None => (
+-                None,
+-                load_legacy_user_by_email(client, &profile.email).await?,
+-            ),
++            // No row under this address: the same person under a new one? The identity provider's
++            // `sub` is the row's id (`ensure_oidc_user_db` provisions it so). Only reached when the
++            // e-mail finds nothing, so the statements of an ordinary request are unchanged.
++            None => match load_user_of_sub(client, &profile.sub).await? {
++                Some(user) => (Some(user), None),
++                None => (
++                    None,
++                    load_legacy_user_by_email(client, &profile.email).await?,
++                ),
++            },
+         }
+@@ ensure_oidc_user_db: after the admin-flag sync, before the invitations
+             user.is_admin = kc_admin;
+         }
++        // The row was found by `sub` under another address: move the address only when the identity
++        // provider VERIFIED the new one, the account is live, and no other row holds it (the unique
++        // index refuses otherwise and the request goes on under the old address: an address is never
++        // taken from another account, a blocked or deleted account is never touched).
++        if user.email != profile.email
++            && profile.email_verified
++            && user.blocked_at.is_none()
++            && user.deleted_at.is_none()
++            && let Ok(conn) = pool.get().await
++            && let Ok(1) = conn
++                .execute(
++                    "UPDATE app_users SET email = $2 \
++                     WHERE id = $1 AND blocked_at IS NULL AND deleted_at IS NULL",
++                    &[&user.id, &profile.email],
++                )
++                .await
++        {
++            user.email = profile.email.clone();
++        }
+         if acceptance == InvitationAcceptance::AtSignIn {
+@@ next to load_user_by_id
++/// The row whose id is the identity provider's `sub` (a UUID; any other `sub` names no row).
++async fn load_user_of_sub(
++    client: &tokio_postgres::Client,
++    sub: &str,
++) -> Result<Option<User>, ApiError> {
++    match Uuid::parse_str(sub) {
++        Ok(id) => load_user_by_id(client, id).await,
++        Err(_) => Ok(None),
++    }
++}
+```
+
+The tests (database tier, a new file `auth_f1_patch_tests.rs` with its `mod`; with the patch the QA test `db_a_token_with_the_sub_of_another_account_does_not_touch_that_account` must be rewritten: its first
+assertion, a 500 for the moved token, becomes a 200 as the old account with the old address kept (that token's address is not verified); the admin-claim half becomes a 200 whose claim reaches the row of the `sub`
+(same person: the verdict is the IdP's, and the table shows it is the same path as any other token of that row); its "deleted stays deleted" half becomes a 403 `0x00010016`, the address still the old one):
+
+```rust
+#[tokio::test] #[ignore = "needs VEZHA_TEST_DATABASE_URL ..."]
+async fn db_a_person_whose_email_changed_at_the_idp_keeps_the_account() {
+    let app = TestApp::on_database().await;
+    let old = app.stub.mint(&TokenSpec::user("old-address@vezha.test"));
+    let (status, first) = answer(&app, &old).await;               // GET /api/auth/me -> (status, json)
+    assert_eq!(status, StatusCode::OK);
+    let id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    // an address the identity provider did NOT verify: the same account answers, nothing is moved
+    let unverified = app.stub.mint(&TokenSpec::user("new-address@vezha.test").sub(id));
+    let (status, me) = answer(&app, &unverified).await;
+    assert_eq!((status, &me["id"], &me["email"]), (StatusCode::OK, &first["id"], &"old-address@vezha.test".into()));
+    // a verified address: moved in place, one row, the same id
+    let verified = app.stub.mint(&TokenSpec::verified("new-address@vezha.test").sub(id));
+    let (status, me) = answer(&app, &verified).await;
+    assert_eq!((status, &me["id"], &me["email"]), (StatusCode::OK, &first["id"], &"new-address@vezha.test".into()));
+    assert_eq!(scalar(&app, "SELECT string_agg(email, ',') FROM app_users").await, "new-address@vezha.test");
+    // an address another account holds is found by e-mail first, as before: never taken
+    let other = app.stub.mint(&TokenSpec::user("held@vezha.test"));
+    assert_eq!(answer(&app, &other).await.0, StatusCode::OK);
+    sql(&app, &format!("UPDATE app_users SET email = 'third@vezha.test' WHERE id = '{id}'")).await;
+    let held = app.stub.mint(&TokenSpec::verified("held@vezha.test").sub(id));
+    assert_ne!(answer(&app, &held).await.1["id"], first["id"]);
+}
+// plus: db_a_blocked_or_deleted_account_under_a_new_address_is_refused_and_not_touched
+//       (blocked -> 403 0x00010017, deleted -> 403 0x00010016, the address unchanged), and
+//       db_the_admin_claim_of_a_moved_person_reaches_the_row_of_the_sub (is_admin written on the row
+//       of the sub, one row in all).
+```
+
+The full scratch test file is reproducible from the three descriptions above (the `answer` / `sql` / `scalar` helpers are the ones of `auth_f1_tl_tests.rs`). Not applied: the patch is a decision for the owner.
+
+**New, pinned (NF1): an e-mail given to another person is that person's old account.** `auth_f1_tl_tests::db_residual_an_email_reassigned_to_a_new_sub_signs_in_as_the_old_account`: a second IdP account (another
+`sub`) that holds the address of a first one signs in as the FIRST account: its id, its memberships, its role (the verdict overwrites the flag). The identity is the e-mail, not the `sub`. Old behaviour (base lookup by
+e-mail), by design of the model so far, and the reason the patch above keeps the e-mail lookup first (it must not claim to fix it). The mitigation that exists is the IdP's own: unique, verified e-mail per realm. A real
+fix needs the owner: refuse (or log) when a row provisioned for another `sub` (`password = 'oidc:<sub>'`) is found by e-mail for a different `sub`, with a migration path for legacy rows. Flag for the owner; no ticket
+created here.
+
+**F2 (a non-lower-case stored e-mail is not found; a duplicate account on sign-in): RECOMMEND no code change in F1; an operator check and, later, a data fix plus a CHECK.** Where non-lower-case e-mails come from: not
+from this code. Every production write of `app_users.email` lower-cases: the OIDC upsert (the profile e-mail is trimmed and lower-cased in `fetch_oidc_profile`), the legacy import (`LOWER(u.email)`), the reconcile
+(`LOWER` both sides), `add_cluster_member` (`trim().to_lowercase()`); the invitation match is `lower(i.email) = lower($2)`. So only SQL, an older import or a hand edit can plant one, and the QA's repro needed a raw
+INSERT. A `lower()` comparison on the hot lookup would not use the `UNIQUE(email)` index (a sequential scan per authenticated request) unless a functional unique index is added, and that index fails to build when two
+spellings already exist and would run in the DDL of seven concurrently starting modes (VEZHA-29's area). Recommended, in order: the operator runs `SELECT lower(email), count(*) FROM app_users GROUP BY 1 HAVING
+count(*) > 1` and `SELECT count(*) FROM app_users WHERE email <> lower(email)` on production (I have no production access: **not verified live**); if rows exist, a one-off data fix in a migration (VEZHA-29), then
+`ALTER TABLE app_users ADD CONSTRAINT app_users_email_lower CHECK (email = lower(email)) NOT VALID` + `VALIDATE`; the unique index then needs no change and no query changes.
+
+**F3 (`business-api` without a business DB string starts, `/api/health` 200 `ok_in_memory`, every authenticated request 503): recommend NOW nothing, in F2 the fail-fast; not later than F2.** It is unreachable in
+production (`stack/stack.yml` sets `ConnectionStrings__BusinessDb` in three services, lines 132, 208, 246) and the only way to see it is a misconfiguration, which then fails loudly at the first request but not at start,
+and a health probe that says "ok" while nothing works is the wrong signal. F2 deletes the `Option` and its handoff DoD already says: start without the business DB URL fails fast with one clear message, `/api/health` never
+answers `ok_in_memory`. Doing a half step now (`health` -> 503 for `None`) would touch the memory-tier health snapshot and the harness F2 deletes anyway. If F2 slips past the next release, the one-line interim is
+`None => (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable")` in `health` plus the snapshot case.
+
+**F4 (declared change, `update_user_role` 503 without a database): fine.** **F5/F6 are the QA's info items: agreed.**
+
+### (d) Performance and the pool
+
+The statement count of the hot path is unchanged: `ensure_oidc_user_db` is untouched in its decisions, `auth_me` adds none (read in the diff; the QA's wire counter on both trees, in the database tier, is green on the tip:
+2 per `/api/auth/me`). The measurement the QA did not make: `auth_f1_tl_tests::db_a_production_sized_pool_serves_200_requests_while_50_wait_for_the_identity_provider`: a business-API pool of **10** (the test
+pool is 4; this test builds the state and swaps in `with_max_size(10)`), 40 people, 200 concurrent `/api/auth/me` (4 worker threads), then the same while **50** requests are parked inside the identity provider's key-set
+fetch (a token under an unknown `kid` forces a fetch, the stub parks every fetch, single flight), then after the release. Debug build, shared host:
+
+| run | burst of 200, no waiters p50 / p99 | 200 while 50 wait for the IdP p50 / p99 | after the release p50 / p99 | errors |
+|---|---|---|---|---|
+| alongside the whole DB tier (host loaded) | 308 / 325 ms | 195 / 213 ms | 162 / 182 ms | 0 |
+| quiet | 190 to 251 / 198 to 262 ms | 98 to 113 / 109 to 124 ms | 106 to 126 / 116 to 143 ms | 0 |
+| loaded (work `--cpus 2`, Postgres `--cpus 1`, 40 busy loops on `--cpus 20`) | 918 / 1011 ms | 660 / 732 ms | 601 / 709 ms | 0 |
+
+Zero errors in every burst (600 requests per run), the 50 waiters all answer 200 after the release, and while they wait **all 10 connections can be taken at once** and the ordinary burst is not slower (the first burst
+carries the pool's lazy growth; the later ones are faster): no connection is held across the identity provider, so 50 stalled fetches cost the pool nothing. Under the production pool the ordinary p99 is the queue
+behind ten connections, as the dev's table said, and the same before and after the stall.
+
+### (e) Test quality, flake runs, gates
+
+* The deterministic retry tests (a `BEFORE INSERT` trigger that fails the first N inserts of one e-mail with 23505, attempts counted by a sequence that a failed statement does not roll back): sound. (a) N=1 is 200 with
+  exactly two attempts, (b) N=1000 is 500 after exactly two (one retry, not a loop), (c) SQLSTATE `40001` once is 500 after one attempt (only 23505 is retried). No timing, no sleep. The QA's measurement (8 of 20 red
+  without the retry for `vezha70`, 20 of 20 for the barrier and the new tests) is plausible and consistent with the code (the retry is one `if`).
+* Fixed sleeps in the new tests, listed: `auth_f1_qa_tests` 50 ms / 100 ms inside bounded poll loops (200 iterations, accept only 503 while the pool reconnects), no fixed sleep orders anything;
+  `ws_session_recheck_tests::db_the_watchdog_ticks_every_60_seconds_...` has `settle()` = 400 ms between clock jumps, used for the NEGATIVE looks ("not closed yet"): a slow tick makes a negative look pass more easily,
+  it cannot make it fail, and every positive assertion uses `wait_until`. My own tests: one 500 ms look inside the pool test (the stalled tasks are still pending), bounded polls elsewhere.
+* Flake runs of the groups F1 touches (`auth_`, `session_`, `ws_session_recheck`, `ws_platform_admin_recheck`, `startup`, `berserk2`, `s2_vezha8`, `vezha33_d3`, `abuse_limits`: 560 tests, plain and database,
+  `--include-ignored --test-threads 8`, tip tree 1c8e8542): **3 of 3 green on a fresh Postgres each** (93 s, 106 s, 80 s); **1 of 1 green loaded** (work `--cpus 2`, Postgres `--cpus 1`, busy-loop container `--cpus 20`:
+  262 s). My new file, 4 tests: 3 of 3 fresh (22 to 25 s) and 1 loaded (75 s) green.
+* The 18 QA mutants: the table is credible (the deterministic M12, M8 closed by a plain test, M7/M11/M21 killed only by new tests, each plausible against the code); my four independent mutants (above) are all killed
+  by a test written from the rules.
+* **Whole tiers on the tip** (`scripts/ci/backend-tests.sh`, `FLOOR_SLACK=0`, tree 1c8e8542): plain **2259 passed** (24 + 2235), 0 failed, 1759 ignored, 281 s with a cold build; database **1759 passed**, 0 failed, 807 s of
+  tests (1037 s with the build); no snapshot drift (`git status` clean after both tiers). Both scripts then fail only on the floor lines, as the dev and QA announced (plain 2259 < 2336; db 1759 > 1683): the integrator
+  sets them. With this review commit: **plain 2259, db 1763** (+4 database tests; the whole tier was run on the tip WITHOUT them, the four were run on their own: 3 fresh, 1 loaded, and the file is clippy- and fmt-clean).
+* `cargo fmt --all --check` clean (tip; the new file is rustfmt-formatted). `clippy-gate.sh backend` on the tip and on the tip plus my file: **129 in 18** (baseline 130 in 18: `clippy::collapsible_if` `main.rs` 17 -> 16),
+  nothing new; the gate (no slack) then asks for `scripts/ci/clippy-gate.sh --refresh backend` in the integrator's commit.
+
+### (f) The 33 deleted snapshot files
+
+22 memory-tier cases of the other suites and 11 `health_auth` sign-in cases. Read against the base: the memory-tier cases asked, as a signed-in user, a route of an app with no database; with no in-memory mode the
+only answer left is the pool's 503 at the first user lookup, which the plain tests `without_a_business_database_*` and the router-wide ones pin, and the same routes with real users are pinned by the database-tier
+per-route matrices and cases (for example `platform_admin/list_users_as_cluster_owner_is_denied`, `matrix_get_users`, the `live_telemetry_*` and `add_member_*` families are all still there). The QA's finding that five of the
+eleven `health_auth` cases have database-tier twins and six were re-recorded on the VEZHA-43 fixture is right: I checked the six against the old files by the QA's list (status, headers, body keys and codes; the
+identity differs). The whole database tier is green with zero drift. **No behaviour is lost**; the "lost plain assertion" (the watchdog's "not noticed before the next tick" for the dashboard / tunnel sessions) is
+acceptable: `ask_the_session_gates`, `session_tick_outcome_within` and `WS_REAUTH_INTERVAL` are byte-identical to the base and the property is kept for the role-removal tunnel.
+
+### (g) Hygiene
+
+`git log --format=%B` of the two commits: no `Co-Authored-By`, no tool or model name; both authored and committed by Pavlo Ratushnyi <p.ratushnyi@umber.tech>; the diff touches `rust-backend/` only (no `stack/`, `agent/`,
+`frontend/`, `proto/`, `ci/`).
+
+### What the integrator does
+
+`ci/baselines/test-floor.txt`: `plain 2259`, `db 1763` (with this commit; 1759 without); `scripts/ci/clippy-gate.sh --refresh backend` (129 in 18); `scripts/ci/arch-gate.sh --refresh` (36114 in 122, lowered only).
+F1 itself needs no change before merge.
+
+### Leftovers
+
+Containers `r8d33f1t-work`, `r8d33f1t-pg`, `r8d33f1t-pg2`, `r8d33f1t-pgf1..3`, `r8d33f1t-pgm1..3`, `r8d33f1t-burn` stopped and removed by name; `cargo clean` of `/target/r8d33f1t`, `/target/r8d33f1t2`, `/target/r8d33f1t-clippy`;
+the log files `/target/r8d33f1t-*` and the scratchpad files `r8d33f1t_*` removed by explicit name.

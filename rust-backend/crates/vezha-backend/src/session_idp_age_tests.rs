@@ -8,18 +8,19 @@
 //!   `WS_MAX_SESSION_SECS` (default 8 h, 0 = off); the dashboard and the SSE streams have none;
 //! * the access token's expiry is NOT a bound (owner decision, pinned below).
 //!
-//! Plain tier: the in-memory world, the real watchdog on a clock that is paused for each jump only
-//! (the identity-provider stub is real I/O), a fake identity provider that answers per user.
+//! Database tier since VEZHA-33 F1 (the world is seeded in a disposable Postgres; the in-memory
+//! world it used to be is gone): the real watchdog on a clock that is paused for each jump only
+//! (the identity-provider stub and the database are real I/O), a fake identity provider that
+//! answers per user.
 
-use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
 use uuid::Uuid;
 
-use crate::cluster_fixture::{in_memory_cluster, in_memory_server};
 use crate::http_harness::TestApp;
 use crate::idp_standing::{ACCOUNT_TTL, IdpAccount, IdpStanding, account_of_body};
 use crate::oidc_stub::{AdminHoldPoint, AdminMode, IdpUser, OidcStub};
+use crate::pg_test_harness::TestDb;
 use crate::*;
 
 struct World {
@@ -32,42 +33,48 @@ struct World {
 
 impl World {
     async fn new(config: &[(&str, &str)]) -> World {
-        let mut builder = TestApp::builder();
+        let db = TestDb::create().await.expect("a test database");
+        let (owner, manager, platform) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (cluster, server) = (Uuid::new_v4(), Uuid::new_v4());
+        {
+            let client = connect_postgres(db.url(), "idp-age-seed")
+                .await
+                .expect("connect to the test database");
+            for (id, name, admin) in [
+                (owner, "owner", false),
+                (manager, "manager", false),
+                (platform, "platform", true),
+            ] {
+                client
+                    .batch_execute(&format!(
+                        "INSERT INTO app_users (id, email, password, name, is_admin) \
+                         VALUES ('{id}', '{name}@idp.test', 'x', '{name}', {admin})"
+                    ))
+                    .await
+                    .unwrap();
+            }
+            client
+                .batch_execute(&format!(
+                    "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+                       VALUES ('{cluster}', '{owner}', 'c', 300); \
+                     INSERT INTO servers (id, cluster_id, name) VALUES ('{server}', '{cluster}', 's'); \
+                     INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
+                       VALUES ('{licence}', '{owner}', 'Level360', '2020-01-01', 12, '2099-12-31', '{owner}'); \
+                     INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+                       VALUES (gen_random_uuid(), '{server}', '{licence}', '2020-01-01'); \
+                     INSERT INTO cluster_members (cluster_id, user_id, role) \
+                       VALUES ('{cluster}', '{manager}', 'Manager')",
+                    // a licence in force: the remote-control sessions need one since VEZHA-146
+                    licence = Uuid::new_v4(),
+                ))
+                .await
+                .unwrap();
+        }
+        let mut builder = TestApp::builder().database(db);
         for (key, value) in config {
             builder = builder.config_value(key, value);
         }
         let app = builder.build().await;
-        let (owner, manager, platform) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let (cluster, server) = (Uuid::new_v4(), Uuid::new_v4());
-        {
-            let mut store = app.state.store.write().await;
-            store
-                .clusters
-                .insert(cluster, in_memory_cluster(cluster, owner));
-            store
-                .servers
-                .insert(server, in_memory_server(server, cluster));
-            let mut members = HashMap::new();
-            members.insert(manager, "Manager".to_string());
-            store.cluster_members.insert(cluster, members);
-            store.users.insert(
-                platform,
-                User {
-                    id: platform,
-                    email: "platform@idp.test".into(),
-                    password: "x".into(),
-                    name: "platform".into(),
-                    is_admin: true,
-                    created_at: datetime::now(),
-                    license_level: "Total".into(),
-                    license_expires_at: None,
-                    platform_paused: false,
-                    ip_mismatch_policy: "Allow".into(),
-                    blocked_at: None,
-                    deleted_at: None,
-                },
-            );
-        }
         World {
             app,
             owner,
@@ -174,6 +181,7 @@ async fn settle() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_account_disabled_at_the_identity_provider_ends_every_kind_of_session_at_the_next_tick()
 {
     for status in [IdpUser::Disabled, IdpUser::Missing] {
@@ -212,6 +220,7 @@ async fn an_account_disabled_at_the_identity_provider_ends_every_kind_of_session
 /// An identity provider that cannot answer keeps every session, for more ticks than the
 /// unanswered-tick limit allows (5 by default): that limit is about OUR database.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_count_as_unanswered()
  {
     for failure in [
@@ -258,6 +267,7 @@ async fn an_identity_provider_that_cannot_answer_keeps_the_session_and_does_not_
 
 /// A lookup that never answers is given up on after its bound, the session is kept.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_lookup_that_never_answers_is_given_up_on_and_keeps_the_session() {
     let world = World::new(&[]).await;
     let hold = world.app.stub.hold_admin_call(AdminHoldPoint::User);
@@ -282,6 +292,7 @@ async fn a_lookup_that_never_answers_is_given_up_on_and_keeps_the_session() {
 /// A session that OUR database already ends does not cost a lookup, and several sessions of one user
 /// share one lookup per tick (and one admin token).
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn one_lookup_per_user_per_tick_and_none_for_a_session_the_database_ended() {
     let world = World::new(&[]).await;
     world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
@@ -360,6 +371,7 @@ async fn wait_for_gets(stub: &OidcStub, user: Uuid, n: usize) {
 /// the account is disabled, and session B, which ticks at 89 s (29 s later, past the 10 s of the
 /// cache), is ended at that tick, not one tick later.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_second_session_of_a_user_does_not_read_an_answer_older_than_the_minimum_interval() {
     let world = World::new(&[]).await;
     world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
@@ -503,6 +515,7 @@ async fn run_ready_tasks() {
 /// on the paused clock: no tick, no I/O, and nothing left to be slow. The jump is the only thing
 /// that moves time.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do_not() {
     let world = World::new(&[("WS_MAX_SESSION_SECS", "45")]).await;
     for (_, user, _) in world.sessions() {
@@ -548,6 +561,7 @@ async fn a_remote_control_session_ends_at_its_maximum_age_and_the_other_kinds_do
 /// The others go on far past that age: five minutes, five ticks (the ticks are real I/O, so this
 /// part only settles for a moment and asserts that nothing ended).
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_other_kinds_of_session_go_on_far_past_the_age_of_a_tunnel() {
     let world = World::new(&[("WS_MAX_SESSION_SECS", "45")]).await;
     for (_, user, _) in world.sessions() {
@@ -576,6 +590,7 @@ async fn the_other_kinds_of_session_go_on_far_past_the_age_of_a_tunnel() {
 /// The default is eight hours and only the three tunnels have an age (the clock tests above use a
 /// short age: a jump of eight hours would be 480 missed ticks at once, which is no test of the age).
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_default_maximum_age_is_eight_hours_for_the_tunnels_only() {
     let world = World::new(&[]).await;
     for (name, _, recheck) in world.sessions() {
@@ -592,6 +607,7 @@ async fn the_default_maximum_age_is_eight_hours_for_the_tunnels_only() {
 /// `WS_MAX_SESSION_SECS=0` switches the age off: no tunnel is ended by it however long it runs
 /// (three hours here, in 20-minute jumps; the tick still asks the account every minute).
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn zero_switches_the_maximum_age_off() {
     let world = World::new(&[("WS_MAX_SESSION_SECS", "0")]).await;
     world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
@@ -609,6 +625,7 @@ async fn zero_switches_the_maximum_age_off() {
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_maximum_age_does_not_wait_for_the_next_tick() {
     // 30 s: the session ends at 30 s, not at the first tick (60 s); no tick ever ran, so the
     // identity provider was never asked
@@ -637,6 +654,7 @@ async fn the_maximum_age_does_not_wait_for_the_next_tick() {
 /// session ends at 90 s (the tick at 60 s was real I/O and is over or in flight: the age is raced
 /// against the whole tick, so a slow tick cannot hold the session past it).
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_maximum_age_does_not_wait_for_a_tick_that_is_still_running() {
     let world = World::new(&[("WS_MAX_SESSION_SECS", "90")]).await;
     world.app.stub.set_idp_user(world.owner, IdpUser::Enabled);
@@ -662,6 +680,7 @@ async fn the_maximum_age_does_not_wait_for_a_tick_that_is_still_running() {
 /// watchdog never reads a token; what bounds it is the account (database + identity provider)
 /// and the maximum age.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_session_is_not_ended_by_its_tokens_expiry() {
     use crate::oidc_stub::TokenSpec;
     let world = World::new(&[]).await;

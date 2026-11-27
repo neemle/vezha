@@ -12,7 +12,7 @@ use super::*;
 use crate::pg_pool::{PoolConfig, TxOptions};
 use crate::startup::{
     STARTUP_LOCK_SQL, StartupLimits, apply_business_schema, apply_business_schema_at_start,
-    load_mirror, prepare_business_database, sync_legacy_users,
+    prepare_business_database, sync_legacy_users,
 };
 use std::time::{Duration, Instant};
 
@@ -201,34 +201,28 @@ fn the_auxiliary_workers_end_the_start_when_their_database_is_gone() {
     );
 }
 
-/// What the in-memory mirror is loaded from (a source pin: the readers of the other maps are the
-/// tails of the no-database twins, which no database path reaches).
+/// The start reads NOTHING into memory (VEZHA-33 F1 deleted the last load, the users': every
+/// request that needs a user reads the row). A source pin: the load and its caller are gone, and
+/// no function of `main.rs` or `startup.rs` fills a `Store` map from a query at start.
 #[test]
-fn the_start_up_load_reads_only_the_users() {
-    let source = include_str!("main.rs");
-    let from = source
-        .find("async fn hydrate_store_from_business_db(")
-        .expect("the load");
-    let to = from
-        + source[from..]
-            .find("\nfn resolve_web_root")
-            .expect("the next function");
-    let body = &source[from..to];
-    assert!(
-        body.contains("app_users"),
-        "the load no longer reads app_users"
-    );
-    for gone in [
-        "global_geo_blocks",
-        "FROM clusters",
-        "FROM cluster_members",
-        "FROM servers",
-        "FROM refresh_tokens",
-        "FROM otps",
-        "cluster_join_otps",
-    ] {
-        assert!(!body.contains(gone), "the load reads `{gone}` again");
+fn the_start_up_loads_nothing_into_memory() {
+    let main = include_str!("main.rs");
+    let startup = include_str!("startup.rs");
+    for (file, source) in [("main.rs", main), ("startup.rs", startup)] {
+        for gone in ["hydrate_store_from_business_db", "load_mirror"] {
+            // the words may only appear in comments that say the load is gone (a `.rs` line
+            // starting with `//`), never in code
+            let in_code = source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains(gone));
+            assert!(!in_code, "{file} has code about `{gone}` again");
+        }
     }
+    assert!(
+        main.contains("startup::prepare_business_database(&mut conn"),
+        "the start still prepares the database"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -736,7 +730,10 @@ async fn a_sync_on_a_database_without_the_legacy_tables_does_nothing_and_succeed
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_load_takes_the_users_and_nothing_else() {
+async fn a_start_on_a_database_with_rows_loads_nothing_into_memory() {
+    // twin of the deleted `the_load_takes_the_users_and_nothing_else`: that one asserted the three
+    // users were loaded and the rest not; now NOTHING is loaded, and the users are read by the
+    // request that needs them (`auth_f1_tests`)
     let world = legacy_world().await;
     world
         .admin
@@ -750,22 +747,32 @@ async fn the_load_takes_the_users_and_nothing_else() {
         ))
         .await
         .unwrap();
-    let pool = world.pool(2).await;
-    let mut conn = pool.get().await.unwrap();
-    let mut store = Store::default();
-    load_mirror(
-        &mut conn,
-        &mut store,
-        "business",
-        &limits(Duration::from_secs(30)),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(store.users.len(), 3, "the three app_users rows");
-    assert_eq!(store.users_by_email.len(), 3);
+    let lookup = |key: &str| -> Option<String> {
+        match key {
+            "OIDC_ISSUER_URL" => Some("http://idp.test/realms/vz/".to_string()),
+            "OIDC_CLIENT_ID" => Some("vezha".to_string()),
+            "KEYCLOAK_ADMIN" => Some("admin".to_string()),
+            _ => None,
+        }
+    };
+    let mut config = AppConfig::from_lookup(&lookup).unwrap();
+    config.business_db_url = Some(world.db.url().to_string());
+    let state = build_app_state_from(config, PathBuf::from("."), grpc_modes::AgentHub::new())
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let store = state.store.read().await;
     assert!(
         store.clusters.is_empty() && store.cluster_members.is_empty() && store.servers.is_empty(),
-        "the clusters, the members and the servers are not loaded: no database path reads them (the global geo blocks left the Store in D3)"
+        "the start loads no clusters, members or servers"
+    );
+    let users: i64 = world
+        .scalar("SELECT count(*)::text FROM app_users")
+        .await
+        .parse()
+        .unwrap();
+    assert!(
+        users >= 3,
+        "the users are in the database, where every request reads them: {users}"
     );
 }
 

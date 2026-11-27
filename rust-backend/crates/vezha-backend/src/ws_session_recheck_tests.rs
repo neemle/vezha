@@ -12,11 +12,10 @@
 //!
 //! The end-to-end proof, with real sockets and a paused clock, is in the streaming suite
 //! (`tunnel_watchdog_*`, `sse_live_telemetry_*`); here the DECISION is pinned as a table, by calling
-//! `session_tick` directly, on both storage paths:
+//! `session_tick` directly (VEZHA-33 F1 removed the in-memory `Store` path):
 //!
-//! * the plain tier: no business database (the in-memory `Store`), the table, the answers of the
-//!   gate that are not refusals (`gate_verdict`), a failed membership lookup (`LookupFailure`),
-//!   and the real watchdog on a paused clock (the interval is 60 s and nothing closes early);
+//! * the plain tier: the answers of the gate that are not refusals (`gate_verdict`), a failed
+//!   membership lookup (`LookupFailure`) and the interval constant;
 //! * the database tier: the same table on Postgres (membership, roles, grants with and without the
 //!   legacy grants table, blocked, deleted, a deleted or moved server), and an outage: a tick
 //!   that cannot reach the database keeps the session, the next one that can ends it.
@@ -28,7 +27,6 @@
 //! (`FaultyPostgres::never_answering_a_query`), the database tests a blackholing proxy in front
 //! of the real Postgres (`FaultyPostgres::blackhole`).
 
-use super::cluster_fixture::{in_memory_cluster, in_memory_server};
 use super::db_fault_harness::FaultyPostgres;
 use super::http_harness::TestApp;
 use super::pg_test_harness::TestDb;
@@ -314,150 +312,6 @@ async fn run_table<W: World, F: std::future::Future<Output = W>>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// plain tier: no business database
-// ---------------------------------------------------------------------------
-
-struct MemoryWorld {
-    app: TestApp,
-    users: HashMap<&'static str, Uuid>,
-    cluster: Uuid,
-    other_cluster: Uuid,
-    server: Uuid,
-}
-
-impl MemoryWorld {
-    async fn new() -> MemoryWorld {
-        let app = TestApp::in_memory().await;
-        assert!(app.state.business_db.is_none());
-        let names = [
-            "owner",
-            "admin",
-            "manager",
-            "viewer",
-            "outsider",
-            "platform",
-            "other_owner",
-        ];
-        let users: HashMap<&'static str, Uuid> =
-            names.iter().map(|n| (*n, Uuid::new_v4())).collect();
-        let (cluster, other_cluster, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        {
-            let mut store = app.state.store.write().await;
-            for (cluster_id, owner) in [(cluster, "owner"), (other_cluster, "other_owner")] {
-                store
-                    .clusters
-                    .insert(cluster_id, in_memory_cluster(cluster_id, users[owner]));
-            }
-            store
-                .servers
-                .insert(server, in_memory_server(server, cluster));
-            let mut members = HashMap::new();
-            for (name, role) in [
-                ("admin", "Admin"),
-                ("manager", "Manager"),
-                ("viewer", "Viewer"),
-            ] {
-                members.insert(users[name], role.to_string());
-            }
-            store.cluster_members.insert(cluster, members);
-            // the platform admin is STORED as one (VEZHA-219: the tick reads the flag)
-            store.users.insert(
-                users["platform"],
-                User {
-                    id: users["platform"],
-                    email: "platform@recheck.test".into(),
-                    password: "x".into(),
-                    name: "platform".into(),
-                    is_admin: true,
-                    created_at: datetime::now(),
-                    license_level: "Total".into(),
-                    license_expires_at: None,
-                    platform_paused: false,
-                    ip_mismatch_policy: "Allow".into(),
-                    blocked_at: None,
-                    deleted_at: None,
-                },
-            );
-        }
-        MemoryWorld {
-            app,
-            users,
-            cluster,
-            other_cluster,
-            server,
-        }
-    }
-
-    fn user(&self, who: Who) -> Uuid {
-        let name = match who {
-            Who::Owner => "owner",
-            Who::Admin => "admin",
-            Who::Manager => "manager",
-            Who::Viewer => "viewer",
-            Who::Outsider => "outsider",
-            Who::Platform => "platform",
-            Who::OtherOwner => "other_owner",
-            Who::GrantOnly | Who::GrantViewer => panic!("no grants without a database"),
-        };
-        self.users[name]
-    }
-}
-
-impl World for MemoryWorld {
-    fn state(&self) -> &Arc<AppState> {
-        &self.app.state
-    }
-
-    fn auth(&self, who: Who) -> AuthContext {
-        AuthContext {
-            user_id: self.user(who),
-            is_admin: who == Who::Platform,
-        }
-    }
-
-    fn server(&self) -> Uuid {
-        self.server
-    }
-
-    async fn apply(&self, change: Change) {
-        let mut store = self.app.state.store.write().await;
-        match change {
-            Change::None => {}
-            Change::RemoveMember(who) => {
-                store
-                    .cluster_members
-                    .get_mut(&self.cluster)
-                    .unwrap()
-                    .remove(&self.user(who));
-            }
-            Change::SetRole(who, role) => {
-                store
-                    .cluster_members
-                    .get_mut(&self.cluster)
-                    .unwrap()
-                    .insert(self.user(who), role.to_string());
-            }
-            Change::DeleteServer => {
-                store.servers.remove(&self.server);
-            }
-            Change::MoveServerToTheOtherCluster => {
-                store.servers.get_mut(&self.server).unwrap().cluster_id = self.other_cluster;
-            }
-            Change::Block(_) | Change::Delete(_) | Change::DeleteGrant(_) => {
-                panic!("{change:?} needs a database")
-            }
-        }
-    }
-}
-
-/// Without a business database the same gates decide from the in-memory store (the dev and test
-/// builds; not a production mode). The table is the database's, minus what only a database has.
-#[tokio::test]
-async fn the_recheck_decides_from_the_store_without_a_business_database() {
-    run_table(MemoryWorld::new, false, false).await;
-}
-
 /// The answers of a gate, as the watchdog sees them: only a REFUSAL (403, 404) ends the session.
 /// A failed lookup (500) and an unavailable status (503), or anything else, keeps it; so does an
 /// answer of "yes".
@@ -628,15 +482,23 @@ async fn a_tick_that_cannot_read_the_status_keeps_every_kind_of_session() {
         assert_eq!(session_tick(&state, user, &recheck).await, KEEP);
     }
 }
-
-/// The real watchdog on a paused clock, without a business database: it ticks every 60 s (the
-/// production constant), a revocation is noticed at the NEXT tick and not before, an authorised
-/// session is never closed however many ticks pass, and both wrappers (the WebSocket one and the
-/// bare future of the SSE stream) behave the same.
-#[tokio::test]
-async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
+/// The production re-authentication interval of the watchdog (the pin the paused-clock test below
+/// and every other watchdog test rely on).
+#[test]
+fn the_watchdog_reauthenticates_every_60_seconds() {
     assert_eq!(WS_REAUTH_INTERVAL, StdDuration::from_secs(60));
-    let world = MemoryWorld::new().await;
+}
+
+/// The real watchdog on Postgres, the clock moved by jumps (the I/O is real): it ticks every 60 s
+/// (the production constant), a revocation is noticed at the NEXT tick and not before, an
+/// authorised session is never closed however many ticks pass, and both wrappers (the WebSocket
+/// one and the bare future of the SSE stream) behave the same. (VEZHA-33 F1: it ran on the
+/// in-memory `Store` on a fully paused clock before; the margins below are 9 s, so the real time
+/// that passes between the jumps cannot move a tick.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
+    let world = DatabaseWorld::new(true).await;
     let remote = |who| SessionRecheck::RemoteControl {
         server_id: world.server,
         auth: world.auth(who),
@@ -671,19 +533,14 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
     ));
     // a Manager holds a tunnel only in this test (it could not open one): it is the "demoted
     // below Admin" row, ended by the very first tick
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    let settle = || async {
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-    };
+    let settle = || tokio::time::sleep(StdDuration::from_millis(400));
+    // the watchdogs create their intervals before the clock moves
     settle().await;
 
     // no tick yet: nothing is checked per frame or per second, and not at the start either: the
     // Manager's tunnel is already below the gate and must live until the first tick (a watchdog
     // that ticked immediately would end it here: VEZHA-139 tech lead review)
-    tokio::time::advance(StdDuration::from_secs(59)).await;
+    advance_the_clock(StdDuration::from_secs(50)).await;
     settle().await;
     for task in [
         &removed_tunnel,
@@ -696,12 +553,13 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
         assert!(!task.is_finished(), "closed before the first tick");
     }
     // the first tick: the Manager's tunnel (rank below Admin) ends, everyone else is fine
-    tokio::time::advance(StdDuration::from_secs(2)).await;
+    advance_the_clock(StdDuration::from_secs(11)).await;
+    wait_until(
+        || removed_tunnel.is_finished(),
+        "the Manager's tunnel (below the Admin gate) to end at the first tick",
+    )
+    .await;
     settle().await;
-    assert!(
-        removed_tunnel.is_finished(),
-        "a Manager is below the Admin gate"
-    );
     for task in [
         &owner_tunnel,
         &admin_stream,
@@ -718,29 +576,30 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
     // revocations between two ticks are noticed at the next one, not earlier
     world.apply(Change::SetRole(Who::Admin, "Viewer")).await;
     world.apply(Change::RemoveMember(Who::Viewer)).await;
-    tokio::time::advance(StdDuration::from_secs(30)).await;
+    advance_the_clock(StdDuration::from_secs(30)).await;
     settle().await;
     assert!(!demoted_tunnel.is_finished(), "noticed before the tick");
     assert!(!removed_stream.is_finished(), "noticed before the tick");
-    tokio::time::advance(StdDuration::from_secs(31)).await;
-    settle().await;
-    assert!(
-        demoted_tunnel.is_finished(),
-        "a demoted Admin keeps its tunnel"
-    );
-    assert!(
-        removed_stream.is_finished(),
-        "a removed member keeps its stream"
-    );
+    advance_the_clock(StdDuration::from_secs(31)).await;
+    wait_until(
+        || demoted_tunnel.is_finished(),
+        "a demoted Admin's tunnel to end at the next tick",
+    )
+    .await;
+    wait_until(
+        || removed_stream.is_finished(),
+        "a removed member's stream to end at the next tick",
+    )
+    .await;
     // a demotion does NOT end a stream: the Admin's stream (membership only) is still there
     assert!(
         !admin_stream.is_finished(),
         "a demotion ended a membership-only stream"
     );
 
-    // twenty more ticks: the Owner, the platform admin and the demoted Admin's stream stay
-    for _ in 0..20 {
-        tokio::time::advance(StdDuration::from_secs(60)).await;
+    // five more ticks: the Owner, the platform admin and the demoted Admin's stream stay
+    for _ in 0..5 {
+        advance_the_clock(StdDuration::from_secs(60)).await;
         settle().await;
     }
     for (name, task) in [
@@ -752,14 +611,17 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
     }
     // and the server's deletion ends them all, a platform admin included
     world.apply(Change::DeleteServer).await;
-    tokio::time::advance(StdDuration::from_secs(60)).await;
-    settle().await;
+    advance_the_clock(StdDuration::from_secs(61)).await;
     for (name, task) in [
         ("owner tunnel", &owner_tunnel),
         ("platform admin tunnel", &platform_tunnel),
         ("admin's stream", &admin_stream),
     ] {
-        assert!(task.is_finished(), "{name} outlived its server");
+        wait_until(
+            || task.is_finished(),
+            &format!("{name} to end with its server"),
+        )
+        .await;
     }
 }
 
@@ -2296,11 +2158,6 @@ async fn command_line_flag_table<W: World, F: std::future::Future<Output = W>>(
             );
         }
     }
-}
-
-#[tokio::test]
-async fn the_tick_lowers_the_command_line_flag_of_a_demoted_caller_from_the_store() {
-    command_line_flag_table(MemoryWorld::new, false, false).await;
 }
 
 #[tokio::test]

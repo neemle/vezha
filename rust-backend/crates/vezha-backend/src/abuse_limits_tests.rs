@@ -280,6 +280,19 @@ async fn app_with(pairs: &[(&str, &str)]) -> TestApp {
     builder.build().await
 }
 
+/// `app_with` over a disposable database (VEZHA-33 F1: the tests that sign a user in need one).
+async fn app_with_db(pairs: &[(&str, &str)]) -> TestApp {
+    assert_clean_environment();
+    let db = crate::pg_test_harness::TestDb::create()
+        .await
+        .expect("create the test database");
+    let mut builder = TestApp::builder().database(db);
+    for (key, value) in pairs {
+        builder = builder.config_value(key, value);
+    }
+    builder.build().await
+}
+
 /// A state-changing request that reaches the handler's authentication and then answers 404 (no
 /// such cluster): whatever it answers, it is not a 429 while the caller is inside the limit.
 fn delete_cluster(token: &str) -> TestRequest {
@@ -318,8 +331,9 @@ async fn a_verified_user_is_limited_per_minute_with_the_429_envelope() {
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn another_user_and_the_safe_methods_are_not_counted() {
-    let app = app_with(&[("STATE_CHANGE_RATE_PER_MIN", "3")]).await;
+    let app = app_with_db(&[("STATE_CHANGE_RATE_PER_MIN", "3")]).await;
     let busy = app.stub.mint(&TokenSpec::user("busy2@vezha.test"));
     let calm = app.stub.mint(&TokenSpec::user("calm2@vezha.test"));
     for _ in 0..3 {
@@ -475,8 +489,9 @@ async fn a_request_with_no_address_shares_the_unknown_bucket() {
 /// apart, the per-address bucket is not applied (one caller would lock everybody out), the
 /// per-user bucket still is.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn behind_an_untrusted_proxy_the_address_bucket_is_skipped_and_the_user_bucket_is_not() {
-    let app = app_with(&[
+    let app = app_with_db(&[
         ("STATE_CHANGE_RATE_PER_MIN", "3"),
         ("TRUSTED_PROXY_COUNT", "0"),
     ])
@@ -1214,8 +1229,9 @@ async fn a_bogus_auth_cookie_flood_is_limited_per_address() {
 /// requests than the address allowance from one address (the user's own limit is higher) leave the
 /// address bucket empty, and a second user at the same address is not touched.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_valid_user_is_not_charged_by_address() {
-    let app = app_with(&[("STATE_CHANGE_RATE_PER_MIN", "5")]).await;
+    let app = app_with_db(&[("STATE_CHANGE_RATE_PER_MIN", "5")]).await;
     let ip = next_client_ip();
     let first = app.stub.mint(&TokenSpec::user("first@vezha.test"));
     let second = app.stub.mint(&TokenSpec::user("second@vezha.test"));
@@ -1261,9 +1277,10 @@ async fn a_valid_user_is_not_charged_by_address() {
 /// refused until the window is over (a request with a credential cannot be told apart before the
 /// identity provider is asked, and asking is what the bucket protects).
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn only_what_nobody_vouched_for_fills_the_address_bucket_and_a_full_bucket_refuses_that_address()
  {
-    let app = app_with(&[("STATE_CHANGE_RATE_PER_MIN", "4")]).await;
+    let app = app_with_db(&[("STATE_CHANGE_RATE_PER_MIN", "4")]).await;
     let ip = next_client_ip();
     let token = app.stub.mint(&TokenSpec::user("mixed@vezha.test"));
     let forged = forged_token(&app);
