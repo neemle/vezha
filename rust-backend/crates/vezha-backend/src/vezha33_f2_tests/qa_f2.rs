@@ -107,6 +107,40 @@ fn qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it() {
         scanned > 20,
         "the scan covered the production modules: {scanned}"
     );
+    // VEZHA-37 QA finding 1: the modules of the main.rs split live in DIRECTORIES (`bootstrap/`, `http/`,
+    // `http/dto/`, `integration/`, `mcp/`) and in `app_state.rs` / `compat.rs`: there is no `<module>.rs` for the
+    // loop above to read. Walk the files the source corpus holds (the list `build.rs` generates, the single source
+    // of truth: a directory it learns is scanned here without an edit). Only a `#[cfg(test)] mod ...` tail is cut
+    // off (a `#[cfg(test)]` item in the middle of a file is production-adjacent and stays scanned).
+    let mut walked = 0;
+    let mut in_directories = 0;
+    for relative in crate::source_corpus::FILES.lines() {
+        if relative == "main.rs" {
+            continue; // scanned above
+        }
+        let text = std::fs::read_to_string(src_dir().join(relative)).unwrap_or_else(|error| {
+            panic!("the corpus names {relative}, which cannot be read: {error}")
+        });
+        walked += 1;
+        if relative.contains('/') {
+            in_directories += 1;
+        }
+        let production = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        for (number, line) in production.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            assert!(
+                !line.contains("unconnected"),
+                "{relative}:{}: a production file of the main family names the test-only `unconnected` pool: {line}",
+                number + 1
+            );
+        }
+    }
+    assert!(
+        walked >= 30 && in_directories >= 28,
+        "the walk of the corpus files covered {walked} files, {in_directories} of them in directories"
+    );
 }
 
 /// The `health` handler is the database and nothing else: a connection from the pool, a

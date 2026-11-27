@@ -81,9 +81,26 @@ fn source_corpus(manifest_dir: &Path) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
 
-    let out = PathBuf::from(std::env::var("OUT_DIR")?).join("source_corpus_main.txt");
-    if std::fs::read_to_string(&out).ok().as_deref() != Some(corpus.as_str()) {
-        std::fs::write(&out, corpus)?;
+    // The list of the files the corpus holds (paths below `src/`, `/` separated, one per line, the same order,
+    // `main.rs` last): the single source of truth for a test that has to walk the production files of the main
+    // family one by one (`crate::source_corpus::FILES`), so that it cannot go blind to a directory the corpus has.
+    let mut listing = String::new();
+    for file in &files {
+        let relative = file.strip_prefix(&src)?;
+        listing.push_str(&relative.to_string_lossy().replace('\\', "/"));
+        listing.push('\n');
+    }
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    write_if_changed(&out_dir.join("source_corpus_main.txt"), &corpus)?;
+    write_if_changed(&out_dir.join("source_corpus_files.txt"), &listing)?;
+    Ok(())
+}
+
+/// Writes `content` to `path` unless the file already holds exactly that (no needless rebuild of the crate).
+fn write_if_changed(path: &Path, content: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(content) {
+        std::fs::write(path, content)?;
     }
     Ok(())
 }
