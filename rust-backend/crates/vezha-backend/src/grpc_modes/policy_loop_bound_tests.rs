@@ -179,3 +179,13 @@ fn the_pin_of_a_refresh_comes_last_in_its_step_and_has_a_bound_of_its_own() {
     // and the update is sent after the step
     assert!(pin < body.find("send_policy_update(").expect("the send"));
 }
+
+impl AgentHub {
+    /// TEST ONLY: how many stop debounces are still pending (a debounce leaves the map AFTER its
+    /// config push has been sent), so 0 means the hub owes no push to anybody. It lives in a child
+    /// of the hub's module because it reads the private field and the module root is at its size
+    /// baseline (the web-collector role test of the streaming tier waits on it).
+    pub(crate) async fn pending_stop_debounces(&self) -> usize {
+        self.stop_debounce.read().await.len()
+    }
+}

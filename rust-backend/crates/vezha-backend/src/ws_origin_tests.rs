@@ -611,7 +611,7 @@ fn assert_passed_without_credential(route: &str, label: &str, code: &str, reply:
     assert_eq!(body["code"], code, "{route} / {label}");
 }
 
-async fn in_memory_server(config: &[(&str, &str)]) -> (SocketServer, TestApp) {
+async fn unconnected_server(config: &[(&str, &str)]) -> (SocketServer, TestApp) {
     let mut builder = TestApp::builder();
     for (key, value) in config {
         builder = builder.config_value(key, value);
@@ -629,7 +629,7 @@ fn route_path(template: &str) -> String {
 
 #[tokio::test]
 async fn routes_a_configured_base_gates_all_four_upgrade_routes() {
-    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let (server, _app) = unconnected_server(&[("PUBLIC_BASE_URL", BASE)]).await;
     for (route, template, code) in ROUTES {
         let path = route_path(template);
         for (label, headers, gate) in configured_rows(false) {
@@ -646,7 +646,7 @@ async fn routes_a_configured_base_gates_all_four_upgrade_routes() {
 #[tokio::test]
 async fn routes_the_dev_mode_adds_the_dev_origins_and_only_them() {
     let (server, _app) =
-        in_memory_server(&[("PUBLIC_BASE_URL", BASE), ("INSECURE_DEV_COOKIES", "1")]).await;
+        unconnected_server(&[("PUBLIC_BASE_URL", BASE), ("INSECURE_DEV_COOKIES", "1")]).await;
     for (route, template, code) in ROUTES {
         let path = route_path(template);
         for (label, headers, gate) in configured_rows(true) {
@@ -678,7 +678,7 @@ async fn routes_the_dev_origins_are_refused_when_dev_mode_is_off_even_with_produ
         ],
         vec![],
     ] {
-        let (server, _app) = in_memory_server(&config).await;
+        let (server, _app) = unconnected_server(&config).await;
         for (route, template, _) in ROUTES {
             let reply = handshake(
                 server.addr(),
@@ -693,7 +693,7 @@ async fn routes_the_dev_origins_are_refused_when_dev_mode_is_off_even_with_produ
 
 #[tokio::test]
 async fn routes_without_a_public_base_url_the_origin_must_be_the_host_of_the_request() {
-    let (server, _app) = in_memory_server(&[]).await;
+    let (server, _app) = unconnected_server(&[]).await;
     let addr = server.addr();
     let own = format!("http://{addr}");
     let own_upper = format!("HTTP://{addr}");
@@ -780,7 +780,7 @@ async fn routes_a_refusal_is_the_same_for_a_valid_looking_credential_and_comes_b
     // the Origin is read BEFORE the credential: a bad token and a foreign origin is the 403 of
     // the origin (no oracle on the token from another site), a bad token and no origin is the
     // 401 of the route
-    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let (server, _app) = unconnected_server(&[("PUBLIC_BASE_URL", BASE)]).await;
     for (route, template, _) in ROUTES {
         let path = route_path(template);
         let foreign = handshake(
@@ -1210,7 +1210,7 @@ async fn exchange(addr: SocketAddr, head: &[u8]) -> Reply {
 
 #[tokio::test]
 async fn routes_qa_the_name_of_the_header_is_case_free_and_duplicates_in_any_case_are_refused() {
-    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let (server, _app) = unconnected_server(&[("PUBLIC_BASE_URL", BASE)]).await;
     for (route, template, code) in ROUTES {
         let path = route_path(template);
         for name in ["ORIGIN", "Origin", "oRiGiN"] {
@@ -1235,7 +1235,7 @@ async fn routes_qa_control_bytes_in_the_origin_are_never_an_upgrade() {
     // whatever hyper makes of a NUL, a bare CR or a bare LF in the value (a 400 of its own, or the
     // value as it is, which the rule refuses), the answer is not an upgrade and not the route's
     // own 401 of an accepted origin, and it never echoes the value
-    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let (server, _app) = unconnected_server(&[("PUBLIC_BASE_URL", BASE)]).await;
     for (route, template, _) in ROUTES {
         let path = route_path(template);
         for (label, value) in [
@@ -1260,7 +1260,7 @@ async fn routes_qa_control_bytes_in_the_origin_are_never_an_upgrade() {
 
 #[tokio::test]
 async fn routes_qa_a_very_long_origin_is_not_an_upgrade() {
-    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let (server, _app) = unconnected_server(&[("PUBLIC_BASE_URL", BASE)]).await;
     let long = format!("https://{}.example", "a".repeat(60_000));
     for (route, template, _) in ROUTES {
         let reply = handshake(server.addr(), &route_path(template), &[h("origin", &long)]).await;
@@ -1278,7 +1278,7 @@ async fn routes_qa_a_very_long_origin_is_not_an_upgrade() {
 async fn routes_qa_the_origin_of_a_request_that_is_no_upgrade_changes_nothing() {
     // the upgrade extractor answers first: with or without a foreign Origin the answer is the
     // same bytes (so the Origin is no oracle on a route, and a plain GET is not a 403 of ours)
-    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let (server, _app) = unconnected_server(&[("PUBLIC_BASE_URL", BASE)]).await;
     for (route, template, _) in ROUTES {
         let path = route_path(template);
         let request = |origin: Option<&str>| {
@@ -1310,10 +1310,10 @@ async fn routes_qa_the_origin_of_a_request_that_is_no_upgrade_changes_nothing() 
 async fn routes_qa_a_plain_http_route_ignores_the_origin() {
     // no CORS, no Origin rule outside the four upgrade routes: the health route answers the same
     // with a foreign Origin as without one
-    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let (server, _app) = unconnected_server(&[("PUBLIC_BASE_URL", BASE)]).await;
     let request = |origin: Option<&str>| {
         let mut head = format!(
-            "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            "GET /healthz HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
             server.addr()
         );
         if let Some(origin) = origin {
@@ -1334,7 +1334,7 @@ async fn routes_qa_a_plain_http_route_ignores_the_origin() {
 
 #[tokio::test]
 async fn routes_qa_without_a_base_the_forwarded_headers_and_the_scheme_of_a_proxy_decide_nothing() {
-    let (server, _app) = in_memory_server(&[]).await;
+    let (server, _app) = unconnected_server(&[]).await;
     let addr = server.addr();
     for (route, template, code) in ROUTES {
         let path = route_path(template);

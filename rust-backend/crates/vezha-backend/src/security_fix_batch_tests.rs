@@ -35,7 +35,7 @@ fn sse(route: &str) -> TestRequest {
 #[tokio::test]
 async fn a_foreign_origin_is_refused_on_both_sse_routes_before_the_credential_is_read() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for (route, _) in SSE_ROUTES {
         for origin in [
             "https://evil.example",
@@ -79,7 +79,7 @@ async fn a_foreign_origin_is_refused_on_both_sse_routes_before_the_credential_is
 #[tokio::test]
 async fn no_origin_or_the_own_origin_passes_the_check_and_meets_the_credential_gate() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for (route, missing_token_code) in SSE_ROUTES {
         // a non-browser client sends no Origin: allowed, and then it has no credential
         let r = app.fetch(sse(route)).await;

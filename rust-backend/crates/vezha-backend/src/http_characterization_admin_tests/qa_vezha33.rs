@@ -181,7 +181,7 @@ async fn qa_the_keycloak_sweep_holds_no_pooled_connection_while_keycloak_is_aske
         tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
             .await
             .expect("the sweep reached the identity provider");
-        let pool = state.business_db.as_ref().expect("a database app");
+        let pool = &state.business_db;
         let mut idle = false;
         for _ in 0..150 {
             if pool.stats().in_use == 0 {

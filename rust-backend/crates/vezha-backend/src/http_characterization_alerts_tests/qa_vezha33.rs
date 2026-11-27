@@ -15,12 +15,7 @@ async fn qa_a_send_otp_parked_in_the_mail_relay_holds_no_pooled_connection() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Mail(MailMode::Hang), &TestDirs::create()).await;
     let parked = send_parked_in_the_mail(&built).await;
-    let pool = built
-        .app
-        .state
-        .business_db
-        .as_ref()
-        .expect("a database app");
+    let pool = &built.app.state.business_db;
     // other tasks (a session tick) may use a connection for a moment: wait for the pool to be idle,
     // which a handler that kept its connection would never allow
     let mut idle = false;

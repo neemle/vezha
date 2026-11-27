@@ -1028,7 +1028,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_real_router_is_served_over_a_socket() {
-        let app = TestApp::in_memory().await;
+        let app = TestApp::unconnected().await;
         let server = SocketServer::start(app.router.clone()).await;
         let response = http_request(server.addr(), "GET", "/healthz", &[], &[]).await;
         assert_eq!(response.status, StatusCode::OK);

@@ -336,8 +336,8 @@ fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
 }
 
 #[tokio::test]
-async fn in_memory_cases_match_their_snapshots() {
-    run_suite(&SUITE, Tier::Memory).await;
+async fn plain_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Plain).await;
 }
 
 #[tokio::test]
@@ -7488,7 +7488,7 @@ async fn sse_historical_stream_of_a_member_who_keeps_access_is_the_whole_history
     // the same history held after three chunks, with ticks and changes behind it
     rewind_the_gate(&gate).await;
     allow_chunks(&gate, 3).await;
-    let generation = built.app.state.business_db.as_ref().unwrap().generation();
+    let generation = built.app.state.business_db.generation();
     let mut stream = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
     let mut got = Vec::new();
     for _ in 0..3 {
@@ -7521,7 +7521,7 @@ async fn sse_historical_stream_of_a_member_who_keeps_access_is_the_whole_history
         );
     }
     assert_eq!(
-        built.app.state.business_db.as_ref().unwrap().generation(),
+        built.app.state.business_db.generation(),
         generation,
         "a long history held on the metrics pool made the ticks replace the business connection"
     );
@@ -9576,6 +9576,18 @@ async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_
         drop(containers);
         agent_config_is(&built, mark, &[FEATURE_CPU]).await;
     }
+    // The hub owes no push any more: the two stops of the last round (web, containers) are two
+    // debounce tasks of 5 s each, and the second one can push AFTER the first one's config was seen
+    // above; a mark taken before it would count that push as the refused callers' (a flake under
+    // load). A debounce leaves the map after its push, so an empty map is a quiet hub (bounded).
+    let quiet_by = Instant::now() + Duration::from_secs(30);
+    while built.app.state.agent_hub.pending_stop_debounces().await != 0 {
+        assert!(
+            Instant::now() < quiet_by,
+            "the hub still owes a stop push 30 s after the last stream closed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     // the refused: no config at all
     let mark = agent.mark();
     let addr = built.socket().await.addr();
@@ -9593,11 +9605,18 @@ async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_
     }
     let missing = sse_open(addr, &unknown, &auth(&built, Who::Owner)).await;
     assert_eq!(missing.head.status, StatusCode::NOT_FOUND);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        config_lists(agent.received_since(mark)).is_empty(),
+    // Instead of a fixed sleep: a barrier on the agent's one ordered stream. A refused caller's
+    // push (the hub sends it before the handler answers) is logged before the config this
+    // legitimate processes viewer (a feature none of the refused requests asks for) makes the hub
+    // push; so when that config is in the log, everything owed to the refused callers is too.
+    let sentinel = open_sse(&built, Who::Owner, &live_with("includeProcesses=true")).await;
+    agent_config_is(&built, mark, &[FEATURE_CPU, FEATURE_PROCESSES]).await;
+    assert_eq!(
+        config_lists(agent.received_since(mark)),
+        vec![vec![FEATURE_CPU, FEATURE_PROCESSES]],
         "a refused caller made the hub push a config"
     );
+    drop(sentinel);
 }
 
 /// `(command, count)` of the TerminalCommand rows, oldest first.

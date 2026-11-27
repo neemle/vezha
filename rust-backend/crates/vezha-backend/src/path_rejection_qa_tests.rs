@@ -107,7 +107,7 @@ fn the_converted_routes_are_the_27_handlers_of_the_source() {
 /// no parser wording, whatever the method, and whether the body is missing or not.
 #[tokio::test]
 async fn a_valid_caller_gets_the_fixed_400_on_every_converted_route() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa189@vezha.test"));
     let mut cells = 0;
     for (method, template) in converted_routes() {
@@ -144,7 +144,7 @@ async fn a_valid_caller_gets_the_fixed_400_on_every_converted_route() {
 /// (the 401 of the route), never the 400 (so the layer of VEZHA-94 still recognises the refusal).
 #[tokio::test]
 async fn anonymous_and_bad_token_callers_get_the_401_of_the_route_not_the_400() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for (method, template) in converted_routes() {
         for credential in [None, Some("not-a-jwt"), Some("")] {
             let ask = |server: &str| {
@@ -194,7 +194,7 @@ async fn anonymous_and_bad_token_callers_get_the_401_of_the_route_not_the_400() 
 /// it is JSON (a 403 / 404 of the route, not a mapped refusal).
 #[tokio::test]
 async fn an_unknown_valid_id_is_not_taken_for_a_malformed_one() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa189b@vezha.test"));
     for (method, template) in converted_routes() {
         let path = concrete(&template, "00000000-0000-4000-8000-00000000dead");
@@ -328,7 +328,7 @@ fn percent_decode(text: &str) -> Option<String> {
 /// NUL, an empty segment, an extra segment, a trailing slash, a double slash.
 #[tokio::test]
 async fn odd_segments_are_the_fixed_400_or_a_route_miss_and_never_a_parser_text() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa189d@vezha.test"));
     let long = "a".repeat(1000);
     let very_long = "b".repeat(20_000);
@@ -418,7 +418,7 @@ async fn odd_segments_are_the_fixed_400_or_a_route_miss_and_never_a_parser_text(
 /// for an anonymous one.
 #[tokio::test]
 async fn invalid_utf8_in_a_string_segment_of_a_converted_route_is_the_same_fixed_400() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa189e@vezha.test"));
     for (method, template) in converted_routes() {
         let strings: Vec<&str> = template
@@ -553,7 +553,7 @@ async fn a_mismatched_extractor_is_a_fixed_500_without_the_rejection_text() {
 /// handlers that take a `String` and call `parse_uuid`), one parameter at a time set to `bad`, all
 /// the others a valid id, a valid caller: the paths whose answer is a plain-text refusal.
 async fn text_refusals_of_the_other_routes(bad: &str) -> Vec<String> {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa189f@vezha.test"));
     let converted = converted_routes();
     let mut offenders = Vec::new();
@@ -627,7 +627,7 @@ async fn the_routes_that_parse_the_id_themselves_answer_json_to_invalid_utf8() {
     let offenders = text_refusals_of_the_other_routes("%FF").await;
     assert!(offenders.is_empty(), "{offenders:#?}");
 
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa189g@vezha.test"));
     let answer = app
         .fetch(TestRequest::new("GET", "/api/clusters/%FF/members").bearer_fresh(&token))

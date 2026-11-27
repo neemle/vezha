@@ -20,7 +20,7 @@
 //!   whose name contains the substring (read once, by [`case_filter`]). The
 //!   guards are not affected. A filter that matches nothing in a tier simply
 //!   runs nothing there; the count of selected cases is printed.
-//! * **Tiers.** [`Tier::Memory`] cases need no database and run in every
+//! * **Tiers.** [`Tier::Plain`] cases need no database and run in every
 //!   `cargo test`; [`Tier::Database`] cases need `VEZHA_TEST_DATABASE_URL`
 //!   and are `#[ignore]`d at the test-function level.
 //! * **Databases.** A database case is [`Db::Shared`] (one fixture database
@@ -79,6 +79,7 @@ use futures_util::stream::{self, StreamExt};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::PgPool;
 use crate::fake_agent::{self, AgentScript, FakeAgent, Ingress, Received};
 use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use crate::is_truthy_env_flag;
@@ -235,8 +236,8 @@ pub(crate) fn seed_auth_fixture(db: &TestDb) -> LocalBoxFuture<'_, Fixture> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tier {
-    /// No database.
-    Memory,
+    /// No database behind the app (a pool that never connects: `PgPool::unconnected`).
+    Plain,
     /// Needs the disposable Postgres.
     Database,
 }
@@ -473,8 +474,8 @@ pub(crate) enum Body {
 /// Which database a case runs against.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Db {
-    /// No database (memory tier).
-    None,
+    /// No database: the app is built over a pool that never connects (plain tier).
+    Unconnected,
     /// One fixture database shared by every `Shared` case of the run: only
     /// for cases that do not change it.
     Shared,
@@ -528,7 +529,7 @@ pub(crate) fn case(name: &'static str, method: &'static str, path: &'static str)
         kc: None,
         env: Env::Plain,
         transport: Transport::InProcess,
-        db: Db::None,
+        db: Db::Unconnected,
         probes: Vec::new(),
         view: BodyView::Full,
         needs_no_app_downloads: false,
@@ -647,7 +648,7 @@ impl Case {
 
     pub(crate) fn tier(&self) -> Tier {
         match self.db {
-            Db::None => Tier::Memory,
+            Db::Unconnected => Tier::Plain,
             Db::Shared | Db::Own => Tier::Database,
         }
     }
@@ -680,8 +681,8 @@ pub(crate) struct MatrixRoute {
 }
 
 /// A matrix of `actors` over the routes added with [`Matrix::route`]. `db`
-/// says how the cells get their application: a fresh in-memory app per cell
-/// (`None`), one shared fixture database per matrix (`Shared`: the routes only
+/// says how the cells get their application: a fresh app over a pool that never connects per cell
+/// (`Unconnected`), one shared fixture database per matrix (`Shared`: the routes only
 /// read) or a fresh fixture database per cell (`Own`: the routes write).
 pub(crate) fn matrix(name: &'static str, actors: &'static [Actor], db: Db) -> Matrix {
     Matrix {
@@ -748,7 +749,7 @@ impl Matrix {
 
     pub(crate) fn tier(&self) -> Tier {
         match self.db {
-            Db::None => Tier::Memory,
+            Db::Unconnected => Tier::Plain,
             Db::Shared | Db::Own => Tier::Database,
         }
     }
@@ -1107,14 +1108,17 @@ pub(crate) const MAIL_USER: &str = "smtp-user-placeholder";
 pub(crate) const MAIL_PASS: &str = "smtp-pass-placeholder";
 pub(crate) const MAIL_FROM: &str = "Vezha <vezha@alerts.test>";
 
-pub(crate) async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
+pub(crate) async fn build_unconnected_app(env: Env, dirs: &TestDirs) -> Built {
     assert!(
         !matches!(env, Env::Agent(_)),
         "Env::Agent needs the database tier: the agent is admitted against the servers table"
     );
     let stubs = start_stubs(env).await;
     Built {
-        app: builder_for(env, dirs, &stubs).build().await,
+        app: builder_for(env, dirs, &stubs)
+            .business_pool(PgPool::unconnected())
+            .build()
+            .await,
         fixture: None,
         agent_rx: None,
         mail: stubs.mail,
@@ -1126,7 +1130,7 @@ pub(crate) async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
 }
 
 /// An app on a database that has the schema and NO seed (VEZHA-33 F1): the home of the tests that
-/// need a signed-in user and nothing else, which used to run on the in-memory store. A user is
+/// need a signed-in user and nothing else, which used to run on the in-memory store (gone, VEZHA-33 F2). A user is
 /// provisioned by its first request, as in production.
 pub(crate) async fn build_unseeded_database_app(env: Env, dirs: &TestDirs) -> Built {
     assert!(
@@ -1301,7 +1305,7 @@ pub(crate) async fn build_database_app_in_zone(
 // ---------------------------------------------------------------------------
 
 /// The token the identity provider issues for `who` (the fixture's user, or
-/// the in-memory defaults without a fixture).
+/// the defaults without a fixture).
 pub(crate) fn token_spec(who: Who, fixture: Option<&Fixture>) -> TokenSpec {
     let Some(f) = fixture.map(|f| &f.auth) else {
         return match who {
@@ -1618,7 +1622,7 @@ fn snap_notes(suite: &Suite, case: &Case) -> Vec<String> {
         notes.push("no Content-Type header".to_string());
     }
     notes.extend(env_notes(suite, case.env));
-    if case.db != Db::None {
+    if case.db != Db::Unconnected {
         notes.push(suite.db_note.to_string());
     }
     notes.extend(transport_note(case.transport));
@@ -2239,7 +2243,8 @@ async fn render_matrix(
 ) -> String {
     let mut out = format!("matrix: {}\n", matrix.name);
     match matrix.db {
-        Db::None => out.push_str("> every cell runs on a fresh in-memory app (no database)\n"),
+        Db::Unconnected => out
+            .push_str("> every cell runs on a fresh app over a pool with no database behind it\n"),
         Db::Shared => {
             out.push_str(
                 "> every cell reads one shared fixture database; the routes do not change it\n",
@@ -2249,7 +2254,7 @@ async fn render_matrix(
             out.push_str("> every cell runs on its own fresh copy of the fixture database\n")
         }
     }
-    if matrix.db != Db::None {
+    if matrix.db != Db::Unconnected {
         out.push_str(&format!("> {}\n", suite.db_note));
     }
     for note in env_notes(suite, matrix.env) {
@@ -2273,9 +2278,9 @@ async fn render_matrix(
                     let built = shared.get(suite, matrix.env, dirs).await;
                     matrix_row(route, *actor, &built, matrix.kc_calls, matrix.transport).await
                 }
-                Db::None | Db::Own => {
-                    let built = if matrix.db == Db::None {
-                        build_memory_app(matrix.env, dirs).await
+                Db::Unconnected | Db::Own => {
+                    let built = if matrix.db == Db::Unconnected {
+                        build_unconnected_app(matrix.env, dirs).await
                     } else {
                         build_database_app(suite, matrix.env, dirs).await
                     };
@@ -2432,8 +2437,8 @@ async fn run_work(
             }
             let fut = async {
                 match case.db {
-                    Db::None => {
-                        let built = build_memory_app(case.env, dirs).await;
+                    Db::Unconnected => {
+                        let built = build_unconnected_app(case.env, dirs).await;
                         execute(suite, case, &built).await
                     }
                     Db::Shared => {
@@ -3467,7 +3472,7 @@ fn matrix_row_outcome(line: &str) -> Option<(&str, u16)> {
 /// listed as uncovered) has a recorded denial (401 / 403) that comes from the
 /// DATABASE tier and from an authenticated caller - a database case that sends
 /// a token, or a non-anonymous cell of a matrix that runs on a database. The
-/// anonymous in-memory sweep alone proves nothing about the role checks that
+/// anonymous sweep over a pool with no database alone proves nothing about the role checks that
 /// run against real users, so it does not satisfy this guard.
 pub(crate) fn assert_every_route_has_a_database_tier_denial(suite: &Suite) {
     let inventory = inventory_routes();
@@ -3818,7 +3823,7 @@ mod tests {
     #[test]
     fn finish_fails_once_with_the_count_and_every_failure() {
         let suite = &crate::http_characterization_tests::SUITE;
-        finish(suite, Tier::Memory, Vec::new(), 3);
+        finish(suite, Tier::Plain, Vec::new(), 3);
         // (VEZHA-78 QA) a run of no case is green only when a VEZHA_CASE filter explains it
         let empty = std::panic::catch_unwind(|| finish(suite, Tier::Database, Vec::new(), 0));
         if case_filter().is_none() {
@@ -3831,7 +3836,7 @@ mod tests {
         let payload = std::panic::catch_unwind(|| {
             finish(
                 suite,
-                Tier::Memory,
+                Tier::Plain,
                 vec!["first problem".to_string(), "second problem".to_string()],
                 5,
             )
@@ -4196,7 +4201,14 @@ GET /api/other
         let dbs: Vec<Db> = cases.iter().map(|c| c.db).collect();
         assert_eq!(
             dbs,
-            vec![Db::Shared, Db::Own, Db::None, Db::Own, Db::Own, Db::Own]
+            vec![
+                Db::Shared,
+                Db::Own,
+                Db::Unconnected,
+                Db::Own,
+                Db::Own,
+                Db::Own
+            ]
         );
         // nothing left to move
         assert_eq!(promote_writes_to_own_databases(&mut cases), 0);

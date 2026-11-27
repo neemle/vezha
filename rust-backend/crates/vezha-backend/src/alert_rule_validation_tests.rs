@@ -1,15 +1,15 @@
 //! VEZHA-107: the alert-rule create and update routes refuse a comparator the evaluator does not
 //! know, a cooldown outside 1 .. 86400 seconds, and an enabled level without an explicit
-//! threshold, on both storage paths (in memory and the business database).
+//! threshold.
 //!
 //! Before the fix `POST .../alert-rules` stored any comparator text (an unknown one made a rule
 //! that never fires, silently), any cooldown (0 and negative included; the evaluator raises it to
 //! 60 s at firing time) and, for a level that was enabled without a threshold, a threshold of 0
 //! (a default rule fired as soon as the average reached 0). `PUT` did the same.
 //!
-//! The same checks run against the in-memory store (every `cargo test`) and against a database
-//! (`#[ignore]`d, needs `VEZHA_TEST_DATABASE_URL`: see rust-backend/TESTING.md). The database
-//! tier also records the refusals as snapshots in the alerts characterization suite.
+//! The checks run against a database (`#[ignore]`d, needs `VEZHA_TEST_DATABASE_URL`: see
+//! rust-backend/TESTING.md; VEZHA-33 F2 removed the in-memory run). The database tier also records
+//! the refusals as snapshots in the alerts characterization suite.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -332,9 +332,8 @@ impl World {
         let token = app
             .stub
             .mint(&TokenSpec::user("rules-owner@validation.test"));
-        // the database app creates its cluster through the route; the in-memory app has no such route
-        // since VEZHA-33 D2 and gets the cluster in its store
-        let cluster = if app.state.business_db.is_some() {
+        // the app creates its cluster through the route
+        let cluster = {
             let created = app
                 .fetch(
                     TestRequest::new("POST", "/api/clusters")
@@ -345,8 +344,6 @@ impl World {
                 .await;
             assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
             created.json()["id"].as_str().unwrap().to_string()
-        } else {
-            crate::cluster_fixture::seed_memory_cluster(&app, &token, "validation").await
         };
         World {
             app,

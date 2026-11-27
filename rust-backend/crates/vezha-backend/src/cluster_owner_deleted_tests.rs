@@ -107,10 +107,6 @@ const DECIDERS: &[&str] = &[
 ];
 const NOT_DECIDERS: &[(&str, &str)] = &[
     (
-        "get_caller_cluster_role_mem",
-        "the no-database tail (VEZHA-33 F1: the Store holds no users, so it cannot ask the owner's standing; no request reaches it, F2 deletes it)",
-    ),
-    (
         "list_cluster_members",
         "lists after has_cluster_access_db answered",
     ),
@@ -601,7 +597,6 @@ async fn world(with_grants_table: bool) -> World {
         callers.push(("grant holder", caller(grant_only, false), Some(OWNER_RANK)));
     }
     let app = TestApp::with_database(db).await;
-    assert!(app.state.business_db.is_some());
     World {
         client,
         state: app.state.clone(),
@@ -640,7 +635,7 @@ async fn set_owner_marks(world: &World, deleted: bool, blocked: bool) {
 }
 
 async fn assert_every_helper(world: &World, deleted: bool, label: &str) {
-    let pool = world.state.business_db.as_ref().unwrap();
+    let pool = &world.state.business_db;
     let guard = pool.get().await.unwrap();
     let db: &tokio_postgres::Client = &guard;
     for (who, auth, fine) in &world.callers {

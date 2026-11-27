@@ -625,9 +625,9 @@ pub(crate) async fn ingress_without_a_database()
 -> (FaultyPostgres, TestApp, Ingress, crate::AppState) {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha192").await.unwrap();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut state = (*app.state).clone();
-    state.business_db = Some(pool);
+    state.business_db = pool;
     let ingress = Ingress::start(&state).await;
     (fake, app, ingress, state)
 }

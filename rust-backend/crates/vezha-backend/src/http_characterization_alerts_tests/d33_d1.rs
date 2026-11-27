@@ -14,7 +14,7 @@ use super::{
     Env, MailMode, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call,
     code_of, run_sql, scalar,
 };
-use crate::characterization::{Built, build_memory_app, token_spec};
+use crate::characterization::{Built, build_unconnected_app, token_spec};
 use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 
 const TELEGRAM_LINK: &str = "/api/notifications/telegram/link";
@@ -166,7 +166,7 @@ async fn the_link_mint_deletes_expired_tokens_a_hundred_at_a_time() {
 #[tokio::test]
 async fn without_a_database_the_telegram_link_route_hands_out_no_token() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     let token = built.app.stub.mint(&token_spec(Who::User, None));
     let response = built
         .app

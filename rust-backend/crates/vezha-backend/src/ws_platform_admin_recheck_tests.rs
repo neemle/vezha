@@ -259,8 +259,8 @@ async fn a_tick_that_gets_no_answer_keeps_the_sessions_of_a_platform_admin() {
     let pool = PgPool::new(fake.url(), "platform-flag-tick-bound")
         .await
         .unwrap();
-    let mut state = (*TestApp::in_memory().await.state).clone();
-    state.business_db = Some(pool);
+    let mut state = (*TestApp::unconnected().await.state).clone();
+    state.business_db = pool;
     let (user, server) = (Uuid::new_v4(), Uuid::new_v4());
     let auth = AuthContext {
         user_id: user,
@@ -308,7 +308,6 @@ impl DatabaseWorld {
     async fn new() -> DatabaseWorld {
         let (db, client, users, server) = Self::seed().await;
         let app = TestApp::with_database(db).await;
-        assert!(app.state.business_db.is_some());
         DatabaseWorld {
             app,
             client,
@@ -826,8 +825,13 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
         ))
     };
     let demoted = stream_of(viewer);
-    let control = stream_of(bystander);
-    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    // This runtime has one thread, so a spawned watchdog is polled (its interval created, its timer
+    // registered) the first time this test yields, whatever the load: a few yields are all it takes
+    // for the clock jump below not to overtake it (a missed registration shows as the bounded wait
+    // for the tick to begin timing out, never as a pass).
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
 
     // demoted: an ANSWERED tick sees it and keeps the stream (a Viewer member may watch)
     client
@@ -836,9 +840,43 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
         ))
         .await
         .unwrap();
+    let before = endpoint.relayed();
     let_the_watchdog_run().await;
-    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    // That tick is the one the outage below must find already finished (the stream has to have
+    // learned the demotion before the network drops; a fixed sleep after the clock jump was a race
+    // that a loaded host lost, the blackhole then swallowed the very tick that saw the flag).
+    // It has a beginning and an end this test can see. It BEGINS when its first statement is
+    // relayed to the real server (the endpoint counts relayed chunks). It is FINISHED when it holds
+    // no connection any more: on this single thread the watchdog is, whenever the test runs, either
+    // waiting for the reply of a statement it has sent (holding a pooled connection, which is
+    // checked out before the statement is written and handed back in the same poll in which the
+    // last reply is read) or waiting for its next timer, so "begun and no connection held" is
+    // "answered and learned". Only this watchdog runs here (the control one starts below), so no
+    // other tick can be what is seen.
+    wait_until(
+        || endpoint.relayed() > before,
+        "the tick that sees the demotion to begin",
+    )
+    .await;
+    let mut settled = 0;
+    for _ in 0..500 {
+        let idle = state.business_db.stats().in_use == 0;
+        settled = if idle { settled + 1 } else { 0 };
+        // twice in a row, a poll apart: belt and braces over the argument above
+        if settled == 2 {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert_eq!(settled, 2, "the tick that sees the demotion never finished");
     assert!(!demoted.is_finished(), "membership keeps the stream");
+
+    // the administrator nobody demoted (it is only needed from here on: its stream must outlive
+    // the outage that ends the demoted one)
+    let control = stream_of(bystander);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
 
     // the network drops everything: three ticks in a row go unanswered
     endpoint.blackhole();
@@ -850,13 +888,30 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
             "the tick to reach the black hole",
         )
         .await;
-        advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
-        tokio::time::sleep(StdDuration::from_millis(300)).await;
-        assert_eq!(
-            demoted.is_finished(),
-            n == 3,
-            "tick {n} of 3 unanswered: a demoted admin's stream is an ordinary member's"
+        // A tick that is already out and has not timed out yet cannot have ended the stream: the
+        // ticks BEFORE it (n - 1 of them, answered by silence and processed, the watchdog having
+        // gone on to this one) are what the stream has met, and fewer than three never end it. This
+        // is the deterministic form of "the stream is still open after tick n - 1" (a fixed sleep
+        // after the clock jump was a race: under load the watchdog had not run in 300 ms).
+        assert!(
+            !demoted.is_finished(),
+            "tick {n} is out, {} unanswered before it: a demoted admin's stream is an ordinary member's",
+            n - 1
         );
+        advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+        if n == 3 {
+            // the limit's tick: the stream ends, whenever the watchdog gets to run (bounded wait)
+            for _ in 0..3000 {
+                if demoted.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+            assert!(
+                demoted.is_finished(),
+                "tick 3 of 3 unanswered: a demoted admin's stream is an ordinary member's, it ends"
+            );
+        }
         assert!(
             !control.is_finished(),
             "an administrator nobody demoted is exempt"

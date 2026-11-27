@@ -1,5 +1,5 @@
-matrix: memory_anonymous_every_route
-> every cell runs on a fresh in-memory app (no database)
+matrix: unconnected_anonymous_every_route
+> every cell runs on a fresh app over a pool with no database behind it
 
 GET /api/alert-rules
   anonymous       401 0x00010023 missing bearer token
