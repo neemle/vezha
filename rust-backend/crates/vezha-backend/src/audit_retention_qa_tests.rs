@@ -136,7 +136,10 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
     let inserts_grpc = GRPC_SOURCE.matches("INSERT INTO audit_log").count();
     assert_eq!(
         (inserts, inserts_grpc),
-        (14, 3),
+        // 15: the MCP call row of VEZHA-25 A3 (`mcp/repo.rs`, `insert_audit_row`), read for unbounded text:
+        // its metadata is built from the typed `mcp::audit::CallRecord`, which has no field for content
+        // (the path is bounded to 1024 characters and cleaned, `reason` is a `&'static str`)
+        (15, 3),
         "the set of audit writers changed: read the new one for unbounded text"
     );
 }

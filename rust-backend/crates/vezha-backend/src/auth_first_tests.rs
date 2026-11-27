@@ -27,6 +27,9 @@ fn is_public(method: &str, path: &str) -> bool {
         || path.starts_with("/api/downloads/")
         || path.starts_with("/swagger")
         || (path.starts_with("/api/auth/") && path != "/api/auth/me")
+        // (VEZHA-25 A3) `/mcp` is outside `/api`: `Gate::of` is `None` for it and the endpoint
+        // authenticates itself with its own bearer token (header only), so the layer has nothing to answer
+        || path == "/mcp"
 }
 
 /// The 401 (code, text) a well-formed request without a credential gets on a route.

@@ -25,7 +25,7 @@ directories below. Every moved item is `pub(crate)` and reachable through `crate
 | request / response structs by domain; row converters | `http/dto/` (`convert.rs` = the row-to-entity converters) |
 | error type and helpers shared by the handlers | `http/api_error.rs`, `http/support.rs` |
 | outbound clients (interim home until VEZHA-36) | `integration/` (`keycloak.rs`, `mail.rs`) |
-| MCP endpoint (VEZHA-25) | `mcp/` |
+| MCP access to managed servers (VEZHA-25 A3): tokens, per-call authorisation, audit, limits, the `/mcp` and admin route stubs; SQL only in `mcp/repo.rs`, module map in `mcp/mod.rs` | `mcp/` (its tests are `mcp_*_tests.rs`, outside the corpus) |
 | gRPC ingress, the agent hub, enrolment | `grpc_modes.rs` and `grpc_modes/` (not split yet: VEZHA-37 G1) |
 | old paths (`crate::name`) | `compat.rs`: `pub(crate) use` facades, to become test-only (VEZHA-37 F1) |
 

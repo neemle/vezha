@@ -628,10 +628,16 @@ fn no_handler_answers_403_by_a_spelling_the_role_sweep_cannot_see() {
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs");
     let source = &full[..end];
-    let allowed: [(&str, &str); 4] = [
+    let allowed: [(&str, &str); 5] = [
         (
             "status: StatusCode::FORBIDDEN,",
             "the one constructor, ApiError::forbidden",
+        ),
+        (
+            "_ => StatusCode::FORBIDDEN,",
+            "VEZHA-25 A3 `mcp::authz::Denial::status`: the status of a refused MCP CALL, decided by the token's grant, \
+             the minting user's role and the server's mode, with its own stable codes (0x0010xxxx); not a cluster role \
+             refusal of a signed-in caller, which goes through `refuse_role`",
         ),
         (
             "return (StatusCode::FORBIDDEN, Json(body)).into_response();",

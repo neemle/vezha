@@ -252,7 +252,8 @@ pub(crate) async fn spa_fallback(
 }
 
 /// The roots the process answers itself; the SPA fallback never serves the shell under them.
-pub(crate) const INTERNAL_PATH_ROOTS: &[&str] = &["/api", "/swagger", "/metrics", "/healthz"];
+pub(crate) const INTERNAL_PATH_ROOTS: &[&str] =
+    &["/api", "/swagger", "/metrics", "/healthz", "/mcp"];
 
 /// Is `path` the root or below it, on a path-segment boundary (VEZHA-64 (2): `/apiary` and
 /// `/healthzzz` are not under `/api` and `/healthz`; they are SPA routes).

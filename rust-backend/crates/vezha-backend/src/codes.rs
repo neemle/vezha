@@ -167,6 +167,61 @@ pub(crate) const ERR_AGENT_RELAY_TIMED_OUT: u64 = 0x000D0015;
 // connected", a 502). The upgrade route shares 0x000D000B, the hub error mapping and 0x000D0011.
 
 // ---------------------------------------------------------------------------------------------
+// 0x0010: MCP access to managed servers (VEZHA-25 A3). Each refusal of a call has its own code and
+// its own stable reason word (`mcp::authz::Denial::reason`); the HTTP answers of the REST admin
+// routes and of `/mcp` use these numbers, and the JSON-RPC layer of A5 carries the reason word.
+// ---------------------------------------------------------------------------------------------
+
+/// 404: MCP is not enabled on this deployment (`MCP_ENABLED` unset or false): the admin routes say
+/// so to a signed-in caller; `POST /mcp` itself answers a bare 404 like an unknown path.
+pub(crate) const ERR_MCP_DISABLED: u64 = 0x0010000F;
+/// 401: the credential of `/mcp` is missing, malformed or unknown (one answer for all three).
+pub(crate) const ERR_MCP_INVALID_TOKEN: u64 = 0x00100001;
+/// 401: the token's `expires_at` has passed.
+pub(crate) const ERR_MCP_TOKEN_EXPIRED: u64 = 0x00100002;
+/// 401: the token was revoked (by a person, by `revoke-all`, or because its minting user was removed
+/// from the cluster or had his role changed).
+pub(crate) const ERR_MCP_TOKEN_REVOKED: u64 = 0x00100003;
+/// 403: the minting user is blocked, deleted, platform-paused or gone.
+pub(crate) const ERR_MCP_USER_INACTIVE: u64 = 0x00100004;
+/// 403: the minting user holds no EXPLICIT role in the token's cluster (a platform admin without a
+/// member row and a legacy grant holder are not members here, decision Q3).
+pub(crate) const ERR_MCP_NOT_A_MEMBER: u64 = 0x00100005;
+/// 403: the minting user's CURRENT role is below what the tool needs.
+pub(crate) const ERR_MCP_ROLE_TOO_LOW: u64 = 0x00100006;
+/// 404: no such server in the token's cluster (a server of another cluster answers the same).
+pub(crate) const ERR_MCP_SERVER_NOT_FOUND: u64 = 0x00100007;
+/// 403: the token has no grant on the server, or a grant below the tool's level.
+pub(crate) const ERR_MCP_NOT_GRANTED: u64 = 0x00100008;
+/// 403: the grant is marked `requires_approval` (reserved for the exec wave; refused until it exists).
+pub(crate) const ERR_MCP_APPROVAL_REQUIRED: u64 = 0x00100009;
+/// 403: the server's MCP mode is `off`.
+pub(crate) const ERR_MCP_MODE_OFF: u64 = 0x0010000A;
+/// 403: the server's MCP mode is below the tool's level.
+pub(crate) const ERR_MCP_MODE_TOO_LOW: u64 = 0x0010000B;
+/// 403: the time box of mode `full` has ended (the server is back to `read`).
+pub(crate) const ERR_MCP_FULL_EXPIRED: u64 = 0x0010000C;
+/// 403: the platform paused the server.
+pub(crate) const ERR_MCP_SERVER_PAUSED: u64 = 0x0010000D;
+/// 403: the server has no identity secret (it is admitted on its id alone), decision Q5.
+pub(crate) const ERR_MCP_IDENTITY_MISSING: u64 = 0x0010000E;
+/// 409: the agent did not advertise the capability the tool needs (an old agent answers nothing).
+pub(crate) const ERR_MCP_AGENT_INCAPABLE: u64 = 0x00100010;
+/// 403: the server's effective licence is below level 720 (BR-004), decision Q4.
+pub(crate) const ERR_MCP_LICENCE_INSUFFICIENT: u64 = 0x00100011;
+/// 503: the licence could not be read; MCP fails closed.
+pub(crate) const ERR_MCP_LICENCE_UNAVAILABLE: u64 = 0x00100012;
+/// 429: the token's rate limit, or the global brake on credentials that are not tokens.
+pub(crate) const ERR_MCP_RATE_LIMITED: u64 = 0x00100013;
+/// 503: the database could not answer; nothing was decided and nothing is performed.
+pub(crate) const ERR_MCP_UNAVAILABLE: u64 = 0x00100014;
+/// 503: the audit row of a call could not be written, so the call was NOT performed (fail closed).
+pub(crate) const ERR_MCP_AUDIT_UNAVAILABLE: u64 = 0x00100015;
+/// 501: the route exists as a stub of slice A3; the behaviour is owned by A4 (administration) and A5
+/// (the protocol).
+pub(crate) const ERR_MCP_NOT_IMPLEMENTED: u64 = 0x00100016;
+
+// ---------------------------------------------------------------------------------------------
 // 0x00FF: shared helpers (VEZHA-189)
 // ---------------------------------------------------------------------------------------------
 

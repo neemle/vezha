@@ -75,6 +75,8 @@ pub(crate) struct AppConfig {
     /// `VERIFICATION_MAIL_DAILY_CEILING`, `VERIFICATION_MAIL_PER_IP_PER_HOUR` and
     /// `VERIFICATION_MAIL_PER_DOMAIN_PER_DAY` (VEZHA-235); a typo stops the start.
     pub(crate) verification_mail_limits: verification_mail_guard::VerificationMailLimits,
+    /// `MCP_ENABLED` (default off) and the `MCP_*` limits (VEZHA-25 A3); a typo stops the start.
+    pub(crate) mcp: mcp::McpSettings,
 }
 
 /// What the start-up says about where the agents download their upgrade from.
@@ -196,6 +198,7 @@ impl AppConfig {
                 .map_err(|message| anyhow!(message))?;
         let abuse =
             abuse_limits::AbuseSettings::from_lookup(lookup).map_err(|message| anyhow!(message))?;
+        let mcp = mcp::McpSettings::from_lookup(lookup).map_err(|message| anyhow!(message))?;
         Ok(Self {
             oidc,
             trusted_proxy_count,
@@ -215,6 +218,7 @@ impl AppConfig {
             dev_upgrade_url_from_headers,
             ws_dev_origins,
             production,
+            mcp,
         })
     }
 }
@@ -298,6 +302,7 @@ pub(crate) async fn assemble_app_state(
         session_unanswered_tick_limit,
         abuse,
         verification_mail_limits,
+        mcp,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -401,6 +406,7 @@ pub(crate) async fn assemble_app_state(
         otp_sends_in_flight: Arc::default(),
         metrics_vacuum: vacuum_gate::VacuumGate::production(),
         audit_input_policy: terminal_audit_mode::policy_from_lookup(&env_lookup),
+        mcp: Arc::new(mcp::McpRuntime::new(mcp)),
     }))
 }
 

@@ -130,3 +130,9 @@ pub(crate) use crate::http::support::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::api_error::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::mcp::admin::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::mcp::endpoint::*;

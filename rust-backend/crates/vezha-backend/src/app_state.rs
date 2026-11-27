@@ -67,6 +67,9 @@ pub(crate) struct AppState {
     /// `AUDIT_TERMINAL_INPUT` (VEZHA-205), read once at start: what the terminal audit does with
     /// input typed while the PTY echoes nothing. Unset = `echo-aware`.
     pub(crate) audit_input_policy: terminal_audit_mode::InputPolicy,
+    /// MCP access to managed servers (VEZHA-25 A3): the `MCP_ENABLED` switch, the per-token and the
+    /// global negative limiters, the coalescer of denied-call audit rows. Off by default.
+    pub(crate) mcp: Arc<mcp::McpRuntime>,
 }
 
 #[derive(Clone)]

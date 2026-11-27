@@ -23,7 +23,8 @@
     {"name": "Services", "description": "Linux service monitoring and control"},
     {"name": "Containers", "description": "Docker/Podman container monitoring and control"},
     {"name": "Terminal", "description": "Remote terminal sessions (WebSocket)"},
-    {"name": "VNC", "description": "Remote desktop sessions (WebSocket)"}
+    {"name": "VNC", "description": "Remote desktop sessions (WebSocket)"},
+    {"name": "MCP", "description": "MCP access to managed servers (VEZHA-25)"}
   ],
   "components": {
     "securitySchemes": {
@@ -1788,6 +1789,97 @@
         "responses": {
           "101": {"description": "WebSocket upgrade for bidirectional VNC data"},
           "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions. Code 0x000B0004: the Origin header is not the application's own (refused before the credential is read; a request with no Origin header is not refused)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/mcp/tokens": {
+      "post": {
+        "summary": "Mint an MCP access token (stub: slice A3; the behaviour is slice A4)",
+        "description": "VEZHA-25. Signed-in users only (the Keycloak session; an MCP token is no credential here). Until slice A4 the route answers 404 with code 0x0010000F while MCP_ENABLED is unset and 501 with code 0x00100016 once it is set. Decision Q3 for A4: only an explicit cluster owner may create a grant.",
+        "tags": ["MCP"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "get": {
+        "summary": "List the MCP tokens of a cluster (stub: slice A3; the behaviour is slice A4)",
+        "description": "VEZHA-25. A4 lists the prefix of each token, never the token. Same stub answers as the POST.",
+        "tags": ["MCP"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/mcp/tokens/{token_id}": {
+      "delete": {
+        "summary": "Revoke one MCP token (stub: slice A3; the behaviour is slice A4)",
+        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "tags": ["MCP"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"name": "token_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/mcp/revoke-all": {
+      "post": {
+        "summary": "Revoke every MCP token of a cluster (stub: slice A3; the behaviour is slice A4)",
+        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "tags": ["MCP"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/mcp": {
+      "get": {
+        "summary": "Read the MCP settings of a server (stub: slice A3; the behaviour is slice A4)",
+        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "tags": ["MCP"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "put": {
+        "summary": "Set the MCP mode, time box and roots of a server (stub: slice A3; the behaviour is slice A4)",
+        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "tags": ["MCP"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/mcp/probe": {
+      "get": {
+        "summary": "Ask the agent of a server what it allows over MCP (stub: slice A3; the behaviour is slice A4)",
+        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "tags": ["MCP"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "summary": "MCP endpoint (Streamable HTTP, JSON-RPC 2.0) (stub: slice A3; the protocol is slice A5)",
+        "description": "VEZHA-25. Outside /api: it is authenticated by its own bearer token (an MCP token, header only, never the cookie), not by the Keycloak session. While MCP_ENABLED is unset the route answers a bare 404 (nothing says that it exists); once it is set the stub answers 501 with code 0x00100016 until slice A5. It never answers 200 in slice A3.",
+        "tags": ["MCP"],
+        "responses": {
+          "404": {"description": "MCP is not enabled on this deployment (empty body)"},
+          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     }

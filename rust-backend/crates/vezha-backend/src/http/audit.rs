@@ -111,11 +111,16 @@ pub(crate) async fn get_audit_by_cluster(
             let metadata_raw: String = row.get("metadata");
             let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
                 .unwrap_or(serde_json::Value::Null);
+            let actor_type = row.get::<_, Option<String>>("actor_type");
+            // VEZHA-25 A3 (decision Q8): a row of an MCP token shows the TOKEN's name as its actor, never
+            // the e-mail of the human the token acts as (its `actor_id` is that human's id)
+            let token_actor = (actor_type.as_deref() == Some("McpToken"))
+                .then(|| mcp_token_actor_label(&metadata));
             let actor_email: Option<String> = row.try_get("actor_email").ok().flatten();
             serde_json::json!({
                 "id": row.get::<_, String>("id"),
-                "actorType": row.get::<_, Option<String>>("actor_type"),
-                "actorId": actor_email.as_deref()
+                "actorType": actor_type,
+                "actorId": token_actor.as_deref().or(actor_email.as_deref())
                     .unwrap_or_else(|| row.get::<_, Option<&str>>("actor_id").unwrap_or("—")),
                 "action": row.get::<_, String>("action"),
                 "resourceType": row.get::<_, Option<String>>("resource_type"),
@@ -134,6 +139,18 @@ pub(crate) async fn get_audit_by_cluster(
         items,
     };
     Ok(Json(response))
+}
+
+/// The actor shown for a row of an MCP token: `MCP token: <name>` (the name the minting owner chose,
+/// stored in the row's metadata, bounded to 64 characters), or `MCP token` when the row has none.
+pub(crate) fn mcp_token_actor_label(metadata: &serde_json::Value) -> String {
+    match metadata
+        .get("tokenName")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(name) if !name.is_empty() => format!("MCP token: {name}"),
+        _ => "MCP token".to_string(),
+    }
 }
 
 pub(crate) async fn write_audit_log(

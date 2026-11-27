@@ -361,6 +361,28 @@ pub(crate) fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router
         )
         .route("/api/clusters/{cluster_id}/servers/{server_id}/terminal", get(ws_terminal))
         .route("/api/clusters/{cluster_id}/servers/{server_id}/vnc", get(ws_vnc))
+        // -- MCP access to managed servers (VEZHA-25 A3: stubs; A4 fills the admin ones, A5 `/mcp`) --
+        .route(
+            "/api/clusters/{cluster_id}/mcp/tokens",
+            post(create_mcp_token).get(list_mcp_tokens),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/mcp/tokens/{token_id}",
+            delete(revoke_mcp_token),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/mcp/revoke-all",
+            post(revoke_all_mcp_tokens),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/mcp",
+            get(get_server_mcp).put(put_server_mcp),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/mcp/probe",
+            get(probe_server_mcp),
+        )
+        .route("/mcp", post(mcp_endpoint))
         .fallback(spa_fallback);
 
     if expose_swagger {

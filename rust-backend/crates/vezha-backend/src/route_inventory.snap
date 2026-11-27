@@ -102,6 +102,12 @@ route /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id
 route /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk => get:integrity_diff_fetch
 route /api/clusters/{cluster_id}/servers/{server_id}/terminal => get:ws_terminal
 route /api/clusters/{cluster_id}/servers/{server_id}/vnc => get:ws_vnc
+route /api/clusters/{cluster_id}/mcp/tokens => post:create_mcp_token,get:list_mcp_tokens
+route /api/clusters/{cluster_id}/mcp/tokens/{token_id} => delete:revoke_mcp_token
+route /api/clusters/{cluster_id}/mcp/revoke-all => post:revoke_all_mcp_tokens
+route /api/clusters/{cluster_id}/servers/{server_id}/mcp => get:get_server_mcp,put:put_server_mcp
+route /api/clusters/{cluster_id}/servers/{server_id}/mcp/probe => get:probe_server_mcp
+route /mcp => post:mcp_endpoint
 fallback spa_fallback
 cond expose_swagger
 route /swagger => get:swagger_ui

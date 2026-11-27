@@ -1,0 +1,439 @@
+//! The limits of `/mcp` (VEZHA-25 A3: the primitives; the endpoint that charges them is A5).
+//!
+//! `/mcp` is outside `/api`, where the BR-026 limits stop (`abuse_limits`: "everything outside `/api`
+//! is exempt"), so it needs its own. Two limiters, both in process and per replica (the same stance as
+//! BR-026: with several replicas the effective limit is multiplied, accepted and documented):
+//!
+//! * [`TokenLimiter`], per TOKEN (decision of the A2 QA, QA-I5: the agent's own bucket is per agent, so
+//!   one hostile token could starve the others; the token is limited before the agent is asked):
+//!   a token bucket of calls per minute and a bucket of file bytes per hour;
+//! * [`NegativeLimiter`], GLOBAL, for credentials that are not tokens: per-address limits are
+//!   unreliable behind an unset `TRUSTED_PROXY_COUNT`, so the failures of the whole process are
+//!   counted. Past the failure budget of a minute only a few lookups per second get through (a
+//!   valid client retries and is served, a flood of garbage costs the database at most that rate).
+//!
+//! Neither is a process-global static: they live in the `AppState` (`McpRuntime`), so a test owns its
+//! own and a counter of one test cannot move the answer of another. The clock is a parameter (`Instant`),
+//! so every rule is a plain-tier test.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
+
+/// How long a refused caller should wait, for `Retry-After`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Retry {
+    pub(crate) after_secs: u64,
+}
+
+/// The settings (`MCP_*` variables; unset = the default). A value that is not a whole number of at
+/// least 1 stops the start: a typo must not become "no limit" (there is no off switch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LimitSettings {
+    /// `MCP_CALLS_PER_MIN`: calls per minute of one token (burst = the same number).
+    pub(crate) calls_per_min: u32,
+    /// `MCP_READ_BYTES_PER_HOUR`: file bytes per hour of one token (burst = the same number).
+    pub(crate) read_bytes_per_hour: u64,
+    /// `MCP_INVALID_TOKENS_PER_MIN`: credentials that are not tokens the whole process tolerates a
+    /// minute before it brakes.
+    pub(crate) invalid_per_min: u32,
+    /// `MCP_BRAKED_LOOKUPS_PER_SEC`: lookups per second that still pass while braked.
+    pub(crate) braked_lookups_per_sec: u32,
+}
+
+impl Default for LimitSettings {
+    fn default() -> Self {
+        Self {
+            calls_per_min: 120,
+            read_bytes_per_hour: 20 * 1024 * 1024,
+            invalid_per_min: 60,
+            braked_lookups_per_sec: 10,
+        }
+    }
+}
+
+fn read_positive(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+) -> Result<u64, String> {
+    let Some(raw) = lookup(name) else {
+        return Ok(default);
+    };
+    let text = raw.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{name} is not a whole number (unset = {default})"));
+    }
+    match text.parse::<u64>() {
+        Ok(value) if value >= 1 => Ok(value),
+        _ => Err(format!("{name} must be at least 1 (unset = {default})")),
+    }
+}
+
+impl LimitSettings {
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let default = Self::default();
+        let small = |name: &str, value: u32| -> Result<u32, String> {
+            let read = read_positive(lookup, name, u64::from(value))?;
+            u32::try_from(read).map_err(|_| format!("{name} is too large"))
+        };
+        Ok(Self {
+            calls_per_min: small("MCP_CALLS_PER_MIN", default.calls_per_min)?,
+            read_bytes_per_hour: read_positive(
+                lookup,
+                "MCP_READ_BYTES_PER_HOUR",
+                default.read_bytes_per_hour,
+            )?,
+            invalid_per_min: small("MCP_INVALID_TOKENS_PER_MIN", default.invalid_per_min)?,
+            braked_lookups_per_sec: small(
+                "MCP_BRAKED_LOOKUPS_PER_SEC",
+                default.braked_lookups_per_sec,
+            )?,
+        })
+    }
+}
+
+/// A token bucket: `capacity` units, refilled at `per_sec` units a second.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn full(capacity: f64, now: Instant) -> Self {
+        Self {
+            tokens: capacity,
+            at: now,
+        }
+    }
+
+    fn refill(&mut self, capacity: f64, per_sec: f64, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * per_sec).min(capacity);
+        self.at = now;
+    }
+
+    /// Takes `cost` units, or says in how many seconds they will be there (a cost over the capacity
+    /// waits for the whole refill and is refused as such).
+    fn take(&mut self, cost: f64, capacity: f64, per_sec: f64, now: Instant) -> Result<(), Retry> {
+        self.refill(capacity, per_sec, now);
+        if cost <= self.tokens {
+            self.tokens -= cost;
+            return Ok(());
+        }
+        let missing = (cost.min(capacity) - self.tokens).max(0.0);
+        // (the small subtraction keeps a refill that is exactly due from rounding up by one)
+        let secs = (missing / per_sec - 1e-9).ceil().max(1.0);
+        Err(Retry {
+            after_secs: secs as u64,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenState {
+    calls: Bucket,
+    bytes: Bucket,
+    seen: Instant,
+}
+
+/// Most tokens tracked at once. Past it the idle ones go, then the least recently seen.
+const MAX_TRACKED_TOKENS: usize = 10_000;
+/// A token not seen for this long is forgotten when the table is full (its buckets would be full again).
+const IDLE_FORGET: Duration = Duration::from_secs(10 * 60);
+
+/// The per-token limits (calls per minute, file bytes per hour).
+#[derive(Debug)]
+pub(crate) struct TokenLimiter {
+    settings: LimitSettings,
+    tokens: Mutex<HashMap<Uuid, TokenState>>,
+}
+
+impl TokenLimiter {
+    pub(crate) fn new(settings: LimitSettings) -> Self {
+        Self {
+            settings,
+            tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn with<T>(
+        &self,
+        token: Uuid,
+        now: Instant,
+        f: impl FnOnce(&mut TokenState, &LimitSettings) -> T,
+    ) -> T {
+        let mut map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&token) && map.len() >= MAX_TRACKED_TOKENS {
+            map.retain(|_, state| now.saturating_duration_since(state.seen) < IDLE_FORGET);
+            if map.len() >= MAX_TRACKED_TOKENS
+                && let Some(oldest) = map.iter().min_by_key(|(_, s)| s.seen).map(|(id, _)| *id)
+            {
+                map.remove(&oldest);
+            }
+        }
+        let calls_cap = f64::from(self.settings.calls_per_min);
+        let bytes_cap = self.settings.read_bytes_per_hour as f64;
+        let state = map.entry(token).or_insert_with(|| TokenState {
+            calls: Bucket::full(calls_cap, now),
+            bytes: Bucket::full(bytes_cap, now),
+            seen: now,
+        });
+        state.seen = now;
+        f(state, &self.settings)
+    }
+
+    /// Charges one call to `token`.
+    pub(crate) fn try_call(&self, token: Uuid, now: Instant) -> Result<(), Retry> {
+        self.with(token, now, |state, settings| {
+            let cap = f64::from(settings.calls_per_min);
+            state.calls.take(1.0, cap, cap / 60.0, now)
+        })
+    }
+
+    /// Charges `bytes` of file content to `token` (after the agent answered, or before when the size
+    /// is known). A request larger than the whole hourly budget can never pass and waits an hour.
+    pub(crate) fn try_read_bytes(
+        &self,
+        token: Uuid,
+        bytes: u64,
+        now: Instant,
+    ) -> Result<(), Retry> {
+        self.with(token, now, |state, settings| {
+            let cap = settings.read_bytes_per_hour as f64;
+            state.bytes.take(bytes as f64, cap, cap / 3600.0, now)
+        })
+    }
+
+    /// Forgets a token (it was revoked or expired): its buckets are of no use any more.
+    pub(crate) fn forget(&self, token: Uuid) {
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&token);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[derive(Debug)]
+struct NegativeState {
+    window_start: Instant,
+    failures: u32,
+    probes: Bucket,
+}
+
+const NEGATIVE_WINDOW: Duration = Duration::from_secs(60);
+
+/// The global brake on credentials that are not tokens (see the module comment).
+#[derive(Debug)]
+pub(crate) struct NegativeLimiter {
+    settings: LimitSettings,
+    state: Mutex<NegativeState>,
+}
+
+impl NegativeLimiter {
+    pub(crate) fn new(settings: LimitSettings, now: Instant) -> Self {
+        Self {
+            settings,
+            state: Mutex::new(NegativeState {
+                window_start: now,
+                failures: 0,
+                probes: Bucket::full(f64::from(settings.braked_lookups_per_sec), now),
+            }),
+        }
+    }
+
+    fn roll(state: &mut NegativeState, now: Instant) {
+        if now.saturating_duration_since(state.window_start) >= NEGATIVE_WINDOW {
+            state.window_start = now;
+            state.failures = 0;
+        }
+    }
+
+    /// May this request look its credential up? Always, while the process is within its failure budget;
+    /// past it, only the few lookups per second of the braked state.
+    pub(crate) fn check(&self, now: Instant) -> Result<(), Retry> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::roll(&mut state, now);
+        if state.failures < self.settings.invalid_per_min {
+            return Ok(());
+        }
+        let cap = f64::from(self.settings.braked_lookups_per_sec);
+        if state.probes.take(1.0, cap, cap, now).is_ok() {
+            return Ok(());
+        }
+        let left = NEGATIVE_WINDOW
+            .saturating_sub(now.saturating_duration_since(state.window_start))
+            .as_secs()
+            .max(1);
+        Err(Retry {
+            after_secs: left.min(5),
+        })
+    }
+
+    /// A credential that is not a token (malformed, or unknown to the database) was presented.
+    pub(crate) fn record_failure(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::roll(&mut state, now);
+        state.failures = state.failures.saturating_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failures(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small() -> LimitSettings {
+        LimitSettings {
+            calls_per_min: 6,
+            read_bytes_per_hour: 3600,
+            invalid_per_min: 3,
+            braked_lookups_per_sec: 2,
+        }
+    }
+
+    #[test]
+    fn a_token_has_its_burst_then_waits_for_the_refill() {
+        let t0 = Instant::now();
+        let limiter = TokenLimiter::new(small());
+        let token = Uuid::from_u128(1);
+        for _ in 0..6 {
+            assert_eq!(limiter.try_call(token, t0), Ok(()));
+        }
+        // 6 per minute: one token every 10 seconds
+        assert_eq!(limiter.try_call(token, t0), Err(Retry { after_secs: 10 }));
+        assert_eq!(
+            limiter.try_call(token, t0 + Duration::from_secs(9)),
+            Err(Retry { after_secs: 1 })
+        );
+        assert_eq!(
+            limiter.try_call(token, t0 + Duration::from_secs(10)),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.try_call(token, t0 + Duration::from_secs(10)),
+            Err(Retry { after_secs: 10 })
+        );
+    }
+
+    #[test]
+    fn one_token_cannot_starve_another() {
+        let t0 = Instant::now();
+        let limiter = TokenLimiter::new(small());
+        let hostile = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        while limiter.try_call(hostile, t0).is_ok() {}
+        assert_eq!(limiter.try_call(other, t0), Ok(()));
+    }
+
+    #[test]
+    fn the_read_budget_is_in_bytes_per_hour_and_a_whole_hour_refills_it() {
+        let t0 = Instant::now();
+        let limiter = TokenLimiter::new(small());
+        let token = Uuid::from_u128(3);
+        assert_eq!(limiter.try_read_bytes(token, 3000, t0), Ok(()));
+        assert_eq!(limiter.try_read_bytes(token, 600, t0), Ok(()));
+        // 3600 per hour is 1 byte a second: 1 more byte is 1 second away
+        assert_eq!(
+            limiter.try_read_bytes(token, 1, t0),
+            Err(Retry { after_secs: 1 })
+        );
+        assert_eq!(
+            limiter.try_read_bytes(token, 100, t0 + Duration::from_secs(100)),
+            Ok(())
+        );
+        // more than the whole budget can never pass: it waits for the full refill and still fails
+        let huge = limiter.try_read_bytes(token, 10_000, t0 + Duration::from_secs(7200));
+        assert!(huge.is_err(), "{huge:?}");
+        // the calls and the bytes are separate buckets
+        assert_eq!(limiter.try_call(token, t0), Ok(()));
+    }
+
+    #[test]
+    fn the_table_of_tokens_is_bounded_and_a_forgotten_token_starts_full() {
+        let t0 = Instant::now();
+        let limiter = TokenLimiter::new(small());
+        for i in 0..(MAX_TRACKED_TOKENS as u128 + 50) {
+            let _ = limiter.try_call(
+                Uuid::from_u128(i + 10),
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(limiter.tracked(), MAX_TRACKED_TOKENS);
+        let token = Uuid::from_u128(1);
+        while limiter.try_call(token, t0).is_ok() {}
+        limiter.forget(token);
+        assert_eq!(limiter.try_call(token, t0), Ok(()));
+    }
+
+    #[test]
+    fn the_negative_limiter_lets_everything_through_within_its_budget() {
+        let t0 = Instant::now();
+        let limiter = NegativeLimiter::new(small(), t0);
+        for _ in 0..3 {
+            assert_eq!(limiter.check(t0), Ok(()));
+        }
+        limiter.record_failure(t0);
+        limiter.record_failure(t0);
+        assert_eq!(limiter.check(t0), Ok(()));
+        assert_eq!(limiter.failures(), 2);
+    }
+
+    #[test]
+    fn past_the_budget_only_a_few_lookups_per_second_pass_and_the_minute_rolls_over() {
+        let t0 = Instant::now();
+        let limiter = NegativeLimiter::new(small(), t0);
+        for _ in 0..3 {
+            limiter.record_failure(t0);
+        }
+        // braked: 2 lookups of burst, then refused until the bucket refills at 2 a second
+        assert_eq!(limiter.check(t0), Ok(()));
+        assert_eq!(limiter.check(t0), Ok(()));
+        assert!(limiter.check(t0).is_err());
+        assert_eq!(limiter.check(t0 + Duration::from_millis(500)), Ok(()));
+        // the window is a minute: past it the count starts again and nothing is braked
+        let later = t0 + Duration::from_secs(61);
+        assert_eq!(limiter.check(later), Ok(()));
+        assert_eq!(limiter.check(later), Ok(()));
+        assert_eq!(limiter.check(later), Ok(()));
+        assert_eq!(limiter.failures(), 0);
+    }
+
+    #[test]
+    fn the_settings_default_and_a_typo_stops_the_start() {
+        let none = |_: &str| None;
+        assert_eq!(
+            LimitSettings::from_lookup(&none).unwrap(),
+            LimitSettings::default()
+        );
+        let set = |key: &'static str, value: &'static str| {
+            move |name: &str| (name == key).then(|| value.to_string())
+        };
+        assert_eq!(
+            LimitSettings::from_lookup(&set("MCP_CALLS_PER_MIN", "30"))
+                .unwrap()
+                .calls_per_min,
+            30
+        );
+        for bad in ["0", "", " ", "-1", "1.5", "ten", "99999999999999"] {
+            let err = LimitSettings::from_lookup(&set("MCP_CALLS_PER_MIN", bad)).expect_err(bad);
+            assert!(err.contains("MCP_CALLS_PER_MIN"), "{err}");
+        }
+        assert!(LimitSettings::from_lookup(&set("MCP_READ_BYTES_PER_HOUR", "0")).is_err());
+    }
+}
