@@ -4,3 +4,255 @@
 //! `main.rs` comes last in the text.
 
 pub(crate) const MAIN: &str = include_str!(concat!(env!("OUT_DIR"), "/source_corpus_main.txt"));
+
+/// VEZHA-37 QA: guards of the corpus itself. A source-scanning test reads `MAIN` and can only see the files
+/// `build.rs` concatenates; a handler (or a forbidden pattern) that a later slice moves to a file outside that list
+/// would make every "absence" pin pass for the wrong reason. These tests fail when the list and the tree drift.
+#[cfg(test)]
+mod corpus_guard_tests {
+    use super::MAIN;
+    use std::path::{Path, PathBuf};
+
+    fn src_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    }
+
+    /// The directories and files `build.rs` (`source_corpus`) reads, mirrored here on purpose: a change to one
+    /// list without the other is what the first test below catches.
+    const FAMILY_FILES: [&str; 2] = ["app_state.rs", "compat.rs"];
+    const FAMILY_DIRS: [&str; 4] = ["bootstrap", "http", "integration", "mcp"];
+
+    fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                rs_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The text of a file the way `build.rs` puts it into the corpus (without the `pub(crate) ` the mover adds).
+    fn as_in_the_corpus(text: &str) -> String {
+        let mut out = String::new();
+        for line in text.split_inclusive('\n') {
+            let body = line.trim_start_matches(' ');
+            let indent = &line[..line.len() - body.len()];
+            out.push_str(indent);
+            out.push_str(body.strip_prefix("pub(crate) ").unwrap_or(body));
+        }
+        out
+    }
+
+    /// Every file of the main family on disk is in the corpus, byte for byte, and `main.rs` closes it.
+    #[test]
+    fn the_corpus_holds_every_file_of_the_main_family_and_main_rs_last() {
+        let src = src_dir();
+        let mut files: Vec<PathBuf> = FAMILY_FILES
+            .iter()
+            .map(|name| src.join(name))
+            .filter(|path| path.is_file())
+            .collect();
+        for dir in FAMILY_DIRS {
+            if src.join(dir).is_dir() {
+                rs_files(&src.join(dir), &mut files);
+            }
+        }
+        assert!(
+            files.len() >= 30,
+            "the scan found {} family files: the walk is broken, not the corpus",
+            files.len()
+        );
+        for file in &files {
+            let text = std::fs::read_to_string(file).expect("read family file");
+            assert!(
+                MAIN.contains(&as_in_the_corpus(&text)),
+                "{} is not in the source corpus (build.rs `source_corpus`)",
+                file.display()
+            );
+        }
+        let main_rs = std::fs::read_to_string(src.join("main.rs")).expect("read main.rs");
+        assert!(
+            MAIN.ends_with(&main_rs),
+            "main.rs is not the last file of the corpus"
+        );
+    }
+
+    /// Every handler the router registers by a plain name is DEFINED in the corpus: a handler a slice moves to a
+    /// directory that `build.rs` does not read makes the presence pins panic and the absence pins pass vacuously.
+    #[test]
+    fn every_handler_the_router_names_is_defined_in_the_corpus() {
+        let at = MAIN.find("fn build_router(").expect("build_router");
+        let router = &MAIN[at..at + MAIN[at..].find("\n}\n").expect("end of build_router")];
+        let mut handlers: Vec<String> = Vec::new();
+        for verb in ["get", "post", "put", "delete", "patch"] {
+            let needle = format!("{verb}(");
+            let mut from = 0;
+            while let Some(found) = router[from..].find(&needle) {
+                let start = from + found;
+                from = start + needle.len();
+                let before = router[..start].chars().next_back().unwrap_or(' ');
+                if before.is_alphanumeric() || before == '_' {
+                    continue;
+                }
+                let Some(end) = router[from..].find(')') else {
+                    continue;
+                };
+                let inner = router[from..from + end].trim();
+                if !inner.is_empty() && inner.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    handlers.push(inner.to_string());
+                }
+            }
+        }
+        handlers.sort();
+        handlers.dedup();
+        assert!(
+            handlers.len() >= 100,
+            "the router scan found {} handlers",
+            handlers.len()
+        );
+        let missing: Vec<&String> = handlers
+            .iter()
+            .filter(|name| !MAIN.contains(&format!("fn {name}(")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "handlers the router names that are not defined in the source corpus (a module `build.rs` does not read?): {missing:?}"
+        );
+    }
+
+    /// The production modules `main.rs` declares are exactly the main family plus the list below. A NEW one
+    /// (`grpc/`, a persistence adapter, ...) fails here: decide whether its text belongs in the corpus
+    /// (`build.rs`) before the pins that scan "main.rs" stop seeing code that moved there, then add it to a list.
+    #[test]
+    fn a_new_production_module_is_a_decision_about_the_corpus() {
+        const OUTSIDE_THE_CORPUS: &[&str] = &[
+            "abuse_limits",
+            "admin_server_sort",
+            "alert_eval",
+            "alert_window",
+            "audit_command",
+            "audit_retention",
+            "auth_first",
+            "browser_socket",
+            "ca",
+            "channel_config",
+            "client_cert_header",
+            "client_ip",
+            "codes",
+            "datetime",
+            "disk_usage",
+            "enrolment_code",
+            "enrolment_guard",
+            "fixed_status",
+            "grpc_modes",
+            "hello_text",
+            "idp_standing",
+            "incident_visibility",
+            "ingest_gate",
+            "ingress_guard",
+            "integrity_input",
+            "ip_stick",
+            "licence_resolver",
+            "license_duration",
+            "log_filter",
+            "log_gate",
+            "metrics",
+            "metrics_maintenance",
+            "metrics_partition",
+            "metrics_retention",
+            "metrics_rollup",
+            "metrics_schema_partitioned",
+            "nats_auth",
+            "nonce_cache",
+            "notify",
+            "owner_standing",
+            "pagination",
+            "path_rejection",
+            "pg_pool",
+            "prom_text",
+            "proto",
+            "startup",
+            "storage_health",
+            "telemetry_ingest",
+            "terminal_audit_mode",
+            "vacuum_gate",
+            "verification_mail_guard",
+        ];
+        let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
+        let mut production: Vec<String> = Vec::new();
+        let mut previous = "";
+        for line in main_rs.lines().take(500) {
+            if let Some(name) = line
+                .strip_prefix("mod ")
+                .and_then(|rest| rest.strip_suffix(';'))
+                && previous != "#[cfg(test)]"
+            {
+                production.push(name.to_string());
+            }
+            previous = line;
+        }
+        let family: Vec<String> = FAMILY_DIRS
+            .iter()
+            .map(|dir| dir.to_string())
+            .chain(["app_state".to_string(), "compat".to_string()])
+            .collect();
+        let unknown: Vec<&String> = production
+            .iter()
+            .filter(|name| !family.contains(name) && !OUTSIDE_THE_CORPUS.contains(&name.as_str()))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "new production module(s) in main.rs: {unknown:?}: add their directory to the corpus in build.rs (source_corpus) or to OUTSIDE_THE_CORPUS in this test"
+        );
+        let gone: Vec<&&str> = OUTSIDE_THE_CORPUS
+            .iter()
+            .filter(|name| !production.iter().any(|p| p == **name))
+            .collect();
+        assert!(
+            gone.is_empty(),
+            "OUTSIDE_THE_CORPUS names a module main.rs no longer declares: {gone:?}"
+        );
+        for name in family {
+            assert!(
+                production.contains(&name),
+                "the family module {name} is not declared in main.rs"
+            );
+        }
+    }
+
+    /// `qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it` (vezha33_f2_tests) reads `main.rs`
+    /// and the TOP-LEVEL FILES `<module>.rs` of the production modules: the directories of the split (`bootstrap/`,
+    /// `http/`, `integration/`, `mcp/`) have no `<module>.rs`, so code that moved there is skipped by it. This test
+    /// closes that gap: no non-comment line of a file of the main family names the test-only `unconnected` pool.
+    #[test]
+    fn no_file_of_the_main_family_names_the_test_only_unconnected_pool() {
+        let src = src_dir();
+        let mut files: Vec<PathBuf> = FAMILY_FILES
+            .iter()
+            .map(|name| src.join(name))
+            .filter(|path| path.is_file())
+            .collect();
+        for dir in FAMILY_DIRS {
+            if src.join(dir).is_dir() {
+                rs_files(&src.join(dir), &mut files);
+            }
+        }
+        assert!(files.len() >= 30, "the walk found {} files", files.len());
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("read family file");
+            for (number, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !line.contains("unconnected"),
+                    "{}:{}: production code names the test-only `unconnected` pool: {line}",
+                    file.display(),
+                    number + 1
+                );
+            }
+        }
+    }
+}
