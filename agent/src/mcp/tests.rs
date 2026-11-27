@@ -306,7 +306,7 @@ fn the_stream_is_wired_to_the_module() {
     }
 }
 
-// ── QA (run8, VEZHA-25 A1): hostile requests against the envelope check ──────────────────────────
+// ── QA (slice A1 review): hostile requests against the envelope check ──────────────────────────
 // A deterministic fuzz (no external seed): mutated, truncated, repeated and random requests reach
 // `handle_command` of an active and of a disabled agent. The contract: always answered, the command
 // id echoed, only the known error texts, a bounded answer, no root path in any answer. Planted

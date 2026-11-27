@@ -248,7 +248,7 @@ fn the_default_table_is_not_written_and_a_configured_one_round_trips() {
     assert_eq!(again.mcp_fs, cfg.mcp_fs);
 }
 
-// ── QA (run8, VEZHA-25 A1): hostile configuration ───────────────────────────────────────────────
+// ── QA (slice A1 review): hostile configuration ───────────────────────────────────────────────
 
 /// Roots a Windows or shell habit produces, on a Unix agent: none is absolute here, none is
 /// accepted, and none activates the feature (a verbatim path, a UNC share, a drive path, `~`, an
