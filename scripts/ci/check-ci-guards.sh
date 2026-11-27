@@ -24,6 +24,9 @@
 #      run something else. The job may have no job-level if / continue-on-error / needs /
 #      strategy / container / defaults, nor may the workflow have top-level defaults, and the job
 #      key may appear once;
+#      VEZHA-59 M3: job export-standalone (the public export builds and tests standalone) is held the same way: a
+#      setup-rust.sh step, the plain call `bash scripts/ci/export-standalone.sh`, no job-level env: and exactly the bound
+#      step list checkout, setup-rust.sh, rust-cache, export-standalone.sh (the shared awk programs take the list as a parameter);
 #   2. scripts/ci/setup-rust.sh: before the first command that does anything else, `set -euo
 #      pipefail`, then the exact lines `bash "$root/scripts/ci/check-toolchain-pin.sh"` and
 #      `bash "$root/scripts/ci/check-ci-guards.sh"`, and nothing but the bash check, `set -euo
@@ -430,6 +433,7 @@ BEGIN {
   SQ = "\047"; jobind = -1; jkind = -1; stepind = -1; keyind = -1
   want[1] = "uses actions/checkout"; want[2] = "run bash scripts/ci/setup-rust.sh"; want[3] = "uses Swatinem/rust-cache"
   want[4] = "run bash scripts/ci/test-arch-gate.sh"; want[5] = "run bash scripts/ci/arch-gate.sh"; nwant = 5
+  if (wants != "") { for (q in want) delete want[q]; nwant = split(wants, wl, "|"); for (q = 1; q <= nwant; q++) want[q] = wl[q] }
   ok["name"] = 1; ok["id"] = 1; ok["timeout-minutes"] = 1; ok["run"] = 1; ok["uses"] = 1; ok["with"] = 1
 }
 {
@@ -471,16 +475,20 @@ END {
   flush()
   if (!jobseen) { print "job " job " not found"; exit 1 }
   if (jobseen > 1) { print "job " job " is defined more than once"; exit 1 }
+  bound = ""
+  for (j = 1; j <= nwant; j++) bound = bound (j > 1 ? ", " : "") want[j]
   for (j = 1; j <= n || j <= nwant; j++) {
     if (step[j] != want[j]) {
-      print "step " j " of job " job " is `" (j <= n ? step[j] : "(none)") "` but the bound step list expects `" (j <= nwant ? want[j] : "(nothing)") "` there (the list is: checkout, setup-rust.sh, rust-cache, test-arch-gate.sh, arch-gate.sh; any other step could write GITHUB_ENV / GITHUB_PATH or edit the scripts before the gate)"
+      print "step " j " of job " job " is `" (j <= n ? step[j] : "(none)") "` but the bound step list expects `" (j <= nwant ? want[j] : "(nothing)") "` there (the list is: " bound "; any other step could write GITHUB_ENV / GITHUB_PATH or edit the scripts before the gate)"
       exit 1
     }
   }
 }'
 
-arch_steps_ok() { # arch_steps_ok JOB: 0 when the step list of the job is exactly the bound one; reason in $arch_steps_why
-  arch_steps_why=$(awk -v job="$1" "$arch_steps_awk" "$workflow") && return 0 || return 1
+# arch_steps_ok JOB [WANTS]: 0 when the step list of the job is exactly the bound one; reason in $arch_steps_why.
+# WANTS is the bound list as `sig|sig|...` (default: the list of job arch-gate); job export-standalone passes its own.
+arch_steps_ok() {
+  arch_steps_why=$(awk -v job="$1" -v wants="${2:-}" "$arch_steps_awk" "$workflow") && return 0 || return 1
 }
 
 # VEZHA-184 (QA fix): the three jobs that make the pull-request checks mean something stay in ci.yml and stay fatal:
@@ -599,7 +607,7 @@ else
   # the audit gate and the waiver-scope checks (VEZHA-224 / VEZHA-191, merged 7eb455dc) are only as good as the
   # step that calls them: job:script pairs (+ the architecture gate and its self-test, VEZHA-39 A2: arch-gate.sh is
   # called without an option, its default mode IS the ratchet, so the one-line call cannot be weakened by an env or flag)
-  for pair in audit-rust:audit-gate.sh audit-rust:check-waiver-scope.sh lint-rust:test-waiver-scope.sh arch-gate:arch-gate.sh arch-gate:test-arch-gate.sh; do
+  for pair in audit-rust:audit-gate.sh audit-rust:check-waiver-scope.sh lint-rust:test-waiver-scope.sh arch-gate:arch-gate.sh arch-gate:test-arch-gate.sh export-standalone:export-standalone.sh; do
     if call_ok "${pair%%:*}" "${pair#*:}"; then
       audit_calls=$((audit_calls + 1))
     else
@@ -613,6 +621,14 @@ else
   # the step list of the job is exactly the bound one: nothing may run before the gate that edits its environment or scripts
   if ! arch_steps_ok arch-gate; then
     report "$workflow: $arch_steps_why [job arch-gate: see ci/README.md, Architecture gate]"
+  fi
+  # VEZHA-59 M3: the standalone-export job is held the same way: no env:, an exact step list (nothing may change what
+  # the one-line step exports or builds), an unconditional fatal call (the pair above), and the setup-rust.sh step (below)
+  if ! arch_env_ok export-standalone; then
+    report "$workflow: $arch_env_why [job export-standalone: see ci/README.md, Standalone export]"
+  fi
+  if ! arch_steps_ok export-standalone "uses actions/checkout|run bash scripts/ci/setup-rust.sh|uses Swatinem/rust-cache|run bash scripts/ci/export-standalone.sh"; then
+    report "$workflow: $arch_steps_why [job export-standalone: see ci/README.md, Standalone export]"
   fi
   # the pull-request jobs of VEZHA-184 (see job_awk): present, fatal, no expression interpolated into a run: text
   pr_if="github.event_name == 'pull_request'"
@@ -641,7 +657,7 @@ WINDOWS_RESULT: ${{ needs.build-agent-windows.result }}'
   pr_job_ok agent-builds-ok '${{ always() }}' "changes build-agent-macos build-agent-windows" "$must_aggregate"
   # every job that installs the toolchain runs setup-rust.sh, which runs the guards: that step is
   # part of the guarantee, so a job that stops calling it (a new or edited Rust job) is flagged too
-  for job in test-backend lint-rust test-agent audit-rust arch-gate; do
+  for job in test-backend lint-rust test-agent audit-rust arch-gate export-standalone; do
     if step_ok "$job" setup-rust.sh; then
       setups=$((setups + 1))
     else

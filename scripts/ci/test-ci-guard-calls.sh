@@ -72,7 +72,7 @@ guards() {
 }
 
 fresh; guards
-check "PASS the real tree: 5 audit / waiver-scope / architecture-gate calls found" 0 '5 audit / waiver-scope / architecture-gate calls'
+check "PASS the real tree: 6 audit / waiver-scope / architecture-gate / export-standalone calls found" 0 "6 audit / waiver-scope / architecture-gate calls"
 
 fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate.sh backend#'; guards
 check "PASS a call with another plain argument (backend) still counts" 0 'OK:'
@@ -393,6 +393,63 @@ check "PASS another rust-cache key is fine (control: only the list of steps is b
 fresh; edit "$AG s#^        timeout-minutes: 15\$#        timeout-minutes: 14#"; guards
 check "PASS a changed timeout-minutes on the gate step is fine (control)" 0 'OK:'
 
+
+# ---------------------------------------------------------------- VEZHA-59 M3: the standalone-export job (export-standalone)
+# One-line call, setup-rust.sh step, no job-level env:, exactly the bound step list checkout, setup-rust.sh, rust-cache,
+# export-standalone.sh. Like arch-gate (the awk programs are shared; the list is a parameter).
+EX='/^  export-standalone:$/,/^  arch-gate:$/'
+EXCALL='^(        run: bash scripts/ci/export-standalone\.sh)$'
+fresh; edit "$EX s#$EXCALL#\\1 || true#"; guards
+check "PLANTED '|| true' after export-standalone.sh (the export could rot unseen)" 1 '\[export-standalone\.sh in job export-standalone'
+
+fresh; edit "$EX s#$EXCALL#\\1 --check-only#"; guards
+check "PLANTED --check-only on the call (no cargo build would run)" 1 '\[export-standalone\.sh in job export-standalone'
+
+fresh; edit "$EX s#^(        timeout-minutes: 30)\$#\\1\n        continue-on-error: true#"; guards
+check "PLANTED continue-on-error on the export-standalone.sh step" 1 '\[export-standalone\.sh in job export-standalone'
+
+fresh; edit "$EX s#^(        timeout-minutes: 30)\$#\\1\n        if: \${{ github.event_name == 'never' }}#"; guards
+check "PLANTED an if: on the export-standalone.sh step" 1 '\[export-standalone\.sh in job export-standalone'
+
+fresh; edit 's#(run: bash scripts/ci/)export-standalone\.sh$#\1export-standalone-x.sh#'; guards
+check "PLANTED the export-standalone.sh call renamed away (job step missing)" 1 'no step of job export-standalone calls `bash scripts/ci/export-standalone\.sh`'
+
+fresh; edit "$EX{/^      - name: Export the public tree, then build/,/run: bash scripts\\/ci\\/export-standalone\\.sh\$/d}"; guards
+check "PLANTED the whole export-standalone step deleted from the job" 1 'no step of job export-standalone calls'
+
+fresh; edit "$EX{/^      - name: Install pinned Rust toolchain/,/run: bash scripts\\/ci\\/setup-rust\\.sh\$/d}"; guards
+check "PLANTED the setup-rust.sh step deleted from export-standalone (the pin guard would not run there)" 1 'setup-rust\.sh in job export-standalone'
+
+fresh; edit 's#^(  export-standalone:)$#  export-standalone-x:#'; guards
+check "PLANTED the export-standalone job renamed away" 1 'job export-standalone not found'
+
+fresh; edit "$EX s#^    timeout-minutes: 40\$#&\n    env:\n      CARGO_TARGET_DIR: /nonexistent#"; guards
+check "PLANTED a job-level env: on export-standalone (it reaches the one-line step)" 1 'job export-standalone has a job-level env'
+
+fresh; edit "$EX s#^    timeout-minutes: 40\$#&\n    continue-on-error: true#"; guards
+check "PLANTED continue-on-error on the whole export-standalone job" 1 'job export-standalone has a job-level continue-on-error'
+
+fresh; edit "$EX s#^    timeout-minutes: 40\$#&\n    if: \${{ github.ref == 'refs/heads/never' }}#"; guards
+check "PLANTED a job-level if: on the whole export-standalone job" 1 'job export-standalone has a job-level if'
+
+EXSTEP='^(      - name: Export the public tree, then build and test it standalone)$'
+fresh; edit "$EX s#$EXSTEP#      - name: tweak\n        run: echo \"PATH=/tmp/fake-bin:\$PATH\" >> \"\$GITHUB_ENV\"\n\n\\1#"; guards
+check "PLANTED a step before the export step that writes a fake PATH to \$GITHUB_ENV" 1 'step 4 of job export-standalone is `run echo'
+
+fresh; edit "$EX s#$EXSTEP#      - name: tweak\n        run: sed -i 's/proto/proto-x/' scripts/public-export/export.sh\n\n\\1#"; guards
+check "PLANTED a step before the export step that edits export.sh" 1 'step 4 of job export-standalone is `run sed -i'
+
+fresh; edit "$EX s#^(        run: bash scripts/ci/export-standalone\\.sh)\$#\\1\n\n      - name: after\n        run: echo done#"; guards
+check "PLANTED a step AFTER the export step" 1 'step 5 of job export-standalone is `run echo done` but the bound step list expects `\(nothing\)`'
+
+fresh; edit "$EX s#^(      - uses: Swatinem/rust-cache@[0-9a-f]{40}.*)\$#\\1\n        env:\n          CARGO_TARGET_DIR: /nonexistent#"; guards
+check "PLANTED an env: key on the rust-cache step of export-standalone" 1 'step 3 of job export-standalone is `a step with a key'
+
+fresh; edit "$EX s#^(          key: export-standalone)\$#\\1-x#"; guards
+check "PASS another rust-cache key is fine on export-standalone (control)" 0 'OK:'
+
+fresh; edit "$EX s#^        timeout-minutes: 30\$#        timeout-minutes: 29#"; guards
+check "PASS a changed timeout-minutes on the export step is fine (control)" 0 'OK:'
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
 if [ "$failures" -ne 0 ]; then
