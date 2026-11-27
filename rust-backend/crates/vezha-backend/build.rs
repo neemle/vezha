@@ -73,7 +73,10 @@ fn source_corpus(manifest_dir: &Path) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 /// Every `.rs` file below `dir` (when it exists), sorted by path, appended to `files`.
-fn collect_rs_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+fn collect_rs_files(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if !dir.is_dir() {
         return Ok(());
     }
