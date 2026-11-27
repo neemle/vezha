@@ -21,7 +21,8 @@ C01  agent/src/integrity/qa23_tests.rs  84  hash=aa6aba3bc3765ed8232878e55331135
 
 # VEZHA-58 integration (the agent hardening of VEZHA-23 landed after the S1/S2 branches were cut): the two
 # stream.rs entries above only moved (same line bytes, same hash, new line numbers); the same kind of
-# endpoint-scheme test literals arrived in enrol.rs.
+# endpoint-scheme test literals arrived in enrol.rs. (VEZHA-25 A1 QA-fix: the two stream.rs entries are gone, the
+# test moved to agent/src/grpc/stream/transport_tests.rs, a test file that rule I05 skips: no line-bound entry.)
 
 # Userinfo-in-URL test inputs of the enrolment endpoint checks (the host after the at-sign is a reserved
 # `.example` placeholder, the user part is a dummy such as `x` or `localhost`; the checks must refuse these).
@@ -38,8 +39,6 @@ I05  agent/src/enrol.rs  610  hash=aa0e912ccb4f3e030f27191e74e23e5030b5faee7495a
 I05  agent/src/enrol.rs  697  hash=f1b81c747e3bbdf5cf4921431089b926750c52aacd6f4d11cdf24d66de249c1d  unit-test literal for the plain-http endpoint refusal (private address as test input)
 I05  agent/src/grpc/client.rs  683  hash=f1900910e0a7aba0993d0472a3a5f49c1514965b3ee419526498214c81ff0cbe  unit-test literal for the plain-http endpoint refusal (private address as test input)
 I05  agent/src/grpc/client.rs  684  hash=a3f8350dde70041102858ebf0d1dae9d3a408875a0a93e7f5c05262a51c71e86  unit-test literal for the plain-http endpoint refusal (private address as test input)
-I05  agent/src/grpc/stream.rs  1192  hash=11c40660d019c1ead0ed3d71516830215dcecccb8ca9199b9b4951cd98b0f412  unit-test literal for the plain-http endpoint refusal (private address as test input)
-I05  agent/src/grpc/stream.rs  1195  hash=2393b0866db017bfd7a66e72fb45de4647c71d572eafe38c5f8b9d4cb650c2c7  unit-test literal for the plain-http endpoint refusal (private address as test input)
 
 I06  agent/src/enrol.rs  21  hash=96a5150bf6997429783e65eca1acea32b3116b0f0902ebf9ba5bc1c7d85defc3  userinfo URL test input or doc comment, placeholder host (reserved .example name, dummy user part)
 I06  agent/src/enrol.rs  628  hash=68b459adba650a15c54177bc59aeabe3c4eeaa93fc06f5361c44386cdc6f06b6  userinfo URL test input or doc comment, placeholder host (reserved .example name, dummy user part)
