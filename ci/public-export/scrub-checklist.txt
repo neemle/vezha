@@ -51,6 +51,7 @@ D01 agent/src/integrity/policy.rs:188
 D01 agent/src/integrity/qa23_tests.rs:2
 D01 agent/src/integrity/qa23_tests.rs:135
 D01 agent/src/integrity/qa23_tests.rs:158
+D01 agent/src/mcp/fs_tests.rs:4594
 D01 agent/src/metrics/webstats/qa23_tests.rs:16
 D01 agent/src/terminal/exec_guard.rs:8
 D01 agent/src/terminal/exec_guard.rs:673
@@ -371,6 +372,7 @@ T01 agent/src/mcp/fs_tests.rs:1
 T01 agent/src/mcp/fs_tests.rs:643
 T01 agent/src/mcp/fs_tests.rs:2315
 T01 agent/src/mcp/fs_tests.rs:3528
+T01 agent/src/mcp/fs_tests.rs:4546
 T01 agent/src/mcp/live.rs:1
 T01 agent/src/mcp/mod.rs:1
 T01 agent/src/mcp/runner.rs:1
@@ -627,6 +629,7 @@ X02 agent/src/mcp/fs_tests.rs:4242
 X02 agent/src/mcp/fs_tests.rs:4243
 X02 agent/src/mcp/fs_tests.rs:4265
 X02 agent/src/mcp/fs_tests.rs:4266
+X02 agent/src/mcp/fs_tests.rs:4612
 X02 agent/src/terminal/exec_guard.rs:549
 X02 agent/src/terminal/exec_guard.rs:550
 X02 agent/src/terminal/qa8_tests.rs:559

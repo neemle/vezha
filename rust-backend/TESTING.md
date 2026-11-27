@@ -29876,3 +29876,123 @@ Red from the first pass (with the first red test): M03 `NO_XDEV` (my bind-mount 
 ### Leftovers
 
 Containers `r8v25a2q-dev` and `r8v25a2q-fb` stopped and removed by name; the cargo target subdirectories `/target/r8v25a2q` and `/target/r8v25a2q-m` of the volume `vezha165-target` cleaned with `cargo clean`; the export ran in a `mktemp` directory inside the container (gone with it); scratchpad files `r8v25a2q-*` removed by exact name.
+
+## VEZHA-25 A2 TL review
+
+Tech-lead review of slice A2 (the agent read engine for `FS_STAT`, `FS_LIST`, `FS_READ`), branch `run8-v25a2-tl` on `run8-v25a2fix` tip `26212f6b` (dev `fe9325a7` + QA `156b8c37` + QA-fix batch; cut from main `69b2c447`). Nothing pushed, no tracker ticket created. Read in full: `agent/src/mcp/{sys,fs,deny,runner,live,mod}.rs`, the stream arm, the proto diff, the A1 TL requirement list, the A2 and QA sections; the dev and the QA were not taken on trust. Run in `vezha165-live:1` (Rust 1.100.0, kernel 6.18 WSL2, a host at load average 50 to 70: wall times are 3 to 4 times the QA's) from `git archive` streams, `CARGO_HOME=/cargo-home`, targets `r8v25a2t`, `r8v25a2t-tl`. Added: the module `tl_a2` at the end of `agent/src/mcp/fs_tests.rs` (2 passing tests, 2 `#[ignore]`d findings that are RED on purpose, 1 `#[ignore]`d probe) and the 3 regenerated lines of `scrub-checklist.txt` they cause. No production code, `rust-backend/` code, `stack/`, `frontend/` or `ci/baselines` was changed.
+
+**Verdict: APPROVE WITH NOTES.** The sandbox is sound: every decision after the open is re-derived from the descriptor, the kernel enforces `RESOLVE_BENEATH`, and I found no way out of a root, no panic or unbounded allocation on hostile data, and no unsound `unsafe`. Nothing blocks the merge of the code. Before the A3 backend exposes the feature to AI clients two things should be decided: the deny-list gaps (F1: a one-table patch below) and the case-insensitive-mount rule (F2).
+
+### Findings, ranked
+
+| # | Sev | Finding | Repro / evidence | Fix |
+|---|---|---|---|---|
+| F1 | MEDIUM (policy, cheap) | The deny-list `TABLE` has false negatives for credential files a ROOT agent can read: Debian's `/var/backups/shadow.bak` and `gshadow.bak`, `/etc/shadow.dpkg-old`, `/etc/security/opasswd`, `/etc/mysql/debian.cnf`, `/etc/pki/tls/private/*` (RHEL, names without `.key`), `/etc/ipsec.secrets`, `/etc/ldap.secret`, `/etc/docker/key.json`, `/etc/rancher/**` (k3s admin kubeconfig `k3s.yaml`), `/etc/containers/auth.json`, `/run/secrets/*` (Docker and Compose secrets), `/var/run/secrets/kubernetes.io/serviceaccount/token`. None is in the QA's documented gap list. A root of `/var` or `/etc` or `/run` serves them. | `tl_deny_list_false_negatives_of_the_review` (`--ignored`): 13 of 13 READABLE, the 4 controls (`.ssh/id_rsa`, `/etc/shadow`, `/etc/ssh/ssh_host_*`, `/var/lib/vezha`) denied | Patch P1 (table lines + the matching lines of the approved-list test) |
+| F2 | LOW-MEDIUM (untested here) | Name matching folds ASCII case and trailing dots and spaces only. On a case-insensitive file system (ext4/f2fs/tmpfs casefold, vfat, exFAT, NTFS) the kernel also folds Unicode: `.ſsh` (U+017F), `.ßh` (full casefold), `id_rſa`, the Kelvin sign. The "resolved path" second line of defence relies on `/proc/self/fd` showing the STORED name; on a case-insensitive file system the dentry keeps the spelling of the first lookup, so the resolved path can carry the attacker's spelling too. `FS_STAT` of a leaf judges the lexical name only. Applies only to a root that sits on such a mount. | Could not be run: the kernel has no `CONFIG_UNICODE` (a tmpfs `casefold` mount fails) and loop-device tooling is blocked by the repository hook; by reading `deny.rs` and the dcache rules only | Decision D2; sketch P2 |
+| F3 | LOW | "Live narrowing can only narrow" holds for SPELLED paths only. `live::narrow` intersects lexically (`Path::starts_with`); a live root that is a symlink below a startup root (`<startup>/lnk -> /elsewhere`) passes, is pinned at its first sight as `/elsewhere` and is served. Also `repin()` clears EVERY pin on any change of `agent.toml` and the next request pins "what the root is now", so a root swapped for a symlink before an unrelated edit of the file is blessed (the pin protects only between two edits). The file is operator-owned: a template or a mistake, not a remote attacker. | `tl_a_live_root_below_a_startup_root_through_a_symlink_does_not_widen_the_policy` (`--ignored`): RED, `the canary leaked` | Patch P3 (stop-gap) and decision D3 (design) |
+| F4 | LOW | Without `/proc` the engine fails closed (proved: read, stat and list of a pinned-nothing root all answer `denied`, `reason=no_roots`; no byte served), but (a) the reason is misleading (`no_roots`, not `io_error` `no_proc`: `Pins::get_or_pin` swallows the `readlink` error), and (b) the agent still advertises `mcp_fs_v1` and the probe says `platform_supported = true` on a host (a chroot, a minimal container) where every request will fail. | `tl_without_proc_every_file_command_fails_closed` (passes: re-runs itself in `unshare -m` with `/proc` unmounted; skipped with a message without `CAP_SYS_ADMIN`) | Patch P4 |
+| F5 | LOW (robustness) | The root pin compares `(st_dev, st_ino)`. Observed on overlayfs (this container; lower layers on one file system, no `index`, no `xino`): STABLE (see the observation below). The pin can still give a false `root_changed` where inode numbers are not stable: FUSE without `use_ino` (sshfs, rclone, s3fs), an automounted NFS or CIFS home (a remount may give a new anonymous `st_dev`), overlayfs with layers on different file systems. Then the feature is dead for that root until `agent.toml` changes or the agent restarts. The path check (`fd_path == canonical path`, `O_NOFOLLOW`, pinned canonical path equality) already covers the symlink swap that QA-F1 was about; `(dev, ino)` adds only "a different real directory at the same path". | `tl_overlay_lower_layer_root_survives_copy_up` (`--ignored`, passes here) | Decision D4 |
+| F6 | LOW (test) | `mcp::tests::qa_twenty_thousand_hostile_requests_are_always_answered_within_bounds` asserts a 30 s wall clock for 20 000 requests that now do real file-system work; it failed once in 3 runs with caps dropped at a load of 65 (`30.9 s`). The test is not `cfg(linux)` and its `KNOWN` list would fail on macOS too (not run in CI: macOS only builds). | `/tmp` log of the run: `constant-time answers: 30.876s` | Raise to 120 s or count the operations instead of the clock |
+| F7 | INFO | Hung-read model (document in the A3 docs): a permit is held by the blocking closure, so 4 reads hung on a dead NFS/FUSE mount turn every later command into `busy` (`reason=concurrency`) until the call returns or the agent restarts (the SIGTERM watchdog forces the exit); `Pins::get_or_pin` holds its mutex across `canonicalize` and `open`, so a hung root can also stall the requests that need a pin. Bounded, fails closed, never blocks the message loop. | reading `runner.rs`, `fs.rs` | none |
+| F8 | INFO | The live file stamp is `(mtime, len, inode)`: an in-place edit of the same length inside one mtime tick of the previous write is not seen (no `ctime`). A torn file reads as "off" and the stamp changes when the write completes. | reading `live.rs` | optional: add `ctime_nsec` |
+
+### Review notes, by the points of the brief
+
+**(a) The algorithm end to end.** Order of a request: gate and capability (`disabled` before `params` is read) -> token bucket (before any decode) -> base64 and protobuf decode (text capped at 384 KiB, strict canonical base64) -> path caps, absolute, no NUL, no `..` -> effective roots (request roots intersected component-wise with the host roots, each canonicalised NOW, checked against the host root's PIN, dropped when `/` or denied) -> longest-root pick -> lexical deny on the requested path -> `open_root` (`O_NOFOLLOW|O_DIRECTORY`, then `readlink /proc/self/fd/N` must equal the canonical root, `(dev, ino)` must equal the pin, the path is read again after the compare) -> `openat2(RESOLVE_BENEATH|NO_MAGICLINKS|NO_XDEV)` with `O_PATH` -> `fstat` (regular only; FIFO, device, socket, directory never opened for reading) -> reopen through `/proc/self/fd/N` and `fstat` again (same device and inode) -> `fstatfs` (no procfs, sysfs, cgroup...) -> real path of the OPENED descriptor must lie under the canonical root and is judged by the deny-list ("canonicalise, then match") -> hard-link identity against the protected files -> sniff of the head (8 KiB), then `pread` of at most 256 KiB, then the sniff of the chunk plus 16 KiB before it -> response. Every check after the open reads the descriptor, never a path string; the only path strings that are walked again are the root (`open_abs`, compared with the pin and its `fd_path`) and the `canonicalize` calls of the root step, both re-verified from the descriptor. Races: a rename of the root or any ancestor after `open_root` makes the target's `/proc/self/fd` path leave the canonical root (fail closed, `path_escape`); a rename of the file out of the root or onto a denied name between the open and the check is a denial, between the check and the `pread` is harmless (the inode was verified; content cannot change identity); the remaining residual is the documented hard link. `readlink` of `/proc/self/fd/N` is a snapshot of the dentry's current path and is safe against renames in exactly that way. Without `/proc` the engine fails closed (F4). `RESOLVE_NO_XDEV` also refuses a legitimate mount below a root (document for operators).
+Arithmetic: `offset <= i64::MAX` and `offset < size` guard every `as i64` cast; `offset + filled` cannot exceed the file size; the look-behind subtracts `min(16 KiB, offset)`; `want <= 262 144`; `scanned`, `budget` and the counters cannot overflow; the cursor is hex of at most 255 bytes. Hostile-data panics: none found (`unhex` pairs are even by construction, every slice in `deny.rs` is guarded by a length check, `from_utf8_lossy` for names).
+**32-bit result.** Not compiled: the image has only `x86_64-unknown-linux-gnu`, and no 32-bit Linux target is built anywhere (`release.yml`, `docker/Dockerfile.agent-linux`: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`; `SYS_openat2` exists in `libc` 0.2.191 for both musl targets, checked in the registry source). By reading: on `i686-gnu` `libc::off_t` is `i32` and `libc::stat` is the 32-bit one, so `offset as off_t` would truncate, but it is unreachable with wrong data: `fstat` fails with `EOVERFLOW` for a file of 2 GiB or more (fail closed, `io_error`), and a pread offset is always below the size. Files over 2 GiB would be unreadable on such a target; musl 32-bit has a 64-bit `off_t`. No action unless a 32-bit Linux agent is ever released.
+**Unsafe blocks (all in `sys.rs`), each sound:** `open`, `openat2` (struct outlives the call, size passed, retried on `EAGAIN` 200 times without back-off: spins on a very busy host, bounded), `fstat`, `fstatat`, `stat`, `fstatfs` (zeroed `MaybeUninit`, read only after success), `readlink` (8192 buffer, `n >= len` refused), `pread` (slice and length), `fcntl(F_DUPFD_CLOEXEC)`, `fdopendir` (ownership transferred only on success, `mem::forget` after), `readdir` (errno zeroed first, name copied before the next call), `dirfd`, `closedir` in `Drop` (once). `unsafe impl Send for DirStream` is sound: the stream is created and used inside one blocking job.
+**(b) Deny-list.** Matching is component-wise, ASCII-case-insensitive, trailing dots and spaces trimmed, on both the requested path and the resolved path; the per-listing `ChildJudge` agrees with the whole-path judgement on 300 000 random (directory, name) pairs built from every word of the table with its case, dot and space variants plus two extra agent subtrees (`tl_the_listing_judge_agrees_with_the_whole_path_judgement_on_random_directories`: up to 1.2 million comparisons, 0 disagreements; it asserts more than 100 000 comparisons and more than 5 000 denied names so it cannot pass vacuously). False negatives: F1. Case folding beyond ASCII: F2. Existence oracle: a denied or outside path answers the same whether it exists or not; inside a root a symlink alias to a denied file answers `deny_list` for an existing target and `not_found` otherwise (an oracle inside the root only, harmless).
+**The `root_changed` pin on overlayfs (observed, this container, kernel 6.18, overlay with 8 lower layers on one file system, no `index`/`xino`):** `/usr/share/misc` (lower layer) `st_dev=89 st_ino=63112` before and after creating and removing a file in it, after `chmod` to its own mode (copy-up of the directory itself) and after `touch` of `/etc`, `/var/lib` and `/usr/share/zoneinfo`; a root created in the upper layer is also stable after writes. The engine itself (`tl_overlay_lower_layer_root_survives_copy_up`) read a file and statted the root before and after the copy-up with no `root_changed`. So the dev's note ("a root in an overlay lower layer can get a new inode after its first copy-up") does NOT hold on this kernel and layer layout; it can hold on a layout with layers on different file systems and no `xino`. Fallback proposal (D4): keep the path-based checks always; compare `(dev, ino)` only when `fstatfs` says a file system with stable numbers (ext4, xfs, btrfs, zfs, tmpfs) and compare the canonical path alone on `overlay`, `fuse*`, `nfs*`, `cifs`, `autofs`.
+**(c) Concurrency and resources.** Runner: 4 operations, 2 of them listings, bucket 40 with 20 per second, hard deadline 20 s over the engine's 18 s; permits live in the blocking closure (F7). A task is spawned per command in the stream loop and the token is the first thing it pays, so a flood costs one atomic step each. Memory worst case per request: a 256 KiB read holds the chunk (256 KiB), the head (8 KiB), the look-behind window (16 KiB + a copy of the chunk, about 272 KiB), the encoded response (262 KB) and its base64 text (350 KB) plus tonic's encode buffer (350 KB), about 1.5 MB; four at once about 6 MB; a listing (2 at once) holds at most 1000 names of 255 bytes, 1000 entries, the encoded page (289 KB) and its base64 (385 KB), about 1.3 MB; worst case about 9 MB for the whole feature. A directory over 1 000 000 entries answers `too_large` after one scan (O(n) time, O(limit) memory). SIGTERM: the process exit is forced by the existing watchdog, so a hung read does not hold the exit.
+**(d) Live narrowing.** Per command: one `stat` of `agent.toml`, re-parse only when `(mtime, len, inode)` changed; missing, unreadable, unparsable or invalid `[mcp_fs]` is OFF (`McpFsConfig::default()`); `enabled = false` is OFF live; setting it back to `true` is ON again, within the startup roots (`narrow` requires the startup config enabled): acceptable, and it is the right semantics (a restart is needed only to widen). The effective roots are `narrow(startup, live)` then, per request, the intersection with the request's roots; widening is impossible for spelled paths and possible through a symlink (F3). It polls per command; there is no inotify, which is simpler and cannot miss an event.
+**(e) Contract.** Proto 1.3.0 is additive (`FsListResponse.skipped = 5`, `FsReadResponse.mtime_unix = 9`, `mtime_nsec = 10`, no number reused), `check-mirror.sh` matches `proto.lock`, the golden fixtures re-encode byte-identical (the new fields are zero in them). Every `FsErrorCode` (11) is reachable and maps to `mcp_fs_<name>`; the string is authoritative, `answer()` turns an unknown code into `io_error`, an answer over 400 000 characters into a body-less `too_large`. The capability gate checks Linux and `openat2`; the non-Linux and no-`openat2` answers are typed and tested.
+**(f) Tests and gates**: see the numbers table. **(g) Hygiene**: 19 commits `69b2c447..26212f6b`, all authored and committed by Pavlo Ratushnyi `<p.ratushnyi@umber.tech>`, no attribution lines (the `git log --format=%B` hits of "generated" are the word "regenerated" in four scrub-checklist subjects), no path under `rust-backend/crates` or `rust-backend/src`, `stack/`, `frontend/`, `.claude/`; no dependency added (`agent/Cargo.toml` and `Cargo.lock` untouched). Windows: not compiled (no target in the image); read: `fs`, `sys`, the pin and warn code are `cfg(target_os = "linux")`, `live.rs` has a `cfg(unix)` inode and a `0` fallback, `deny.rs` and `runner.rs` are portable (dead-code warnings at most; the Windows job runs `cargo test vnc::rdp` without `-D warnings`), no new dependency so nothing to cfg-gate in `Cargo.toml`.
+
+### Numbers (tip `26212f6b`, container load average 50 to 70)
+
+| Check | Result |
+|---|---|
+| `scripts/ci/agent-tests.sh`, 3 runs | 749 passed, 0 failed, in each (113, 178, 158 s); floor 749 |
+| `cargo test mcp` as root (staged binary), runs completed when the review closed | 203 passed in every completed run (7 of the 10 asked for had finished when I stopped waiting, 95 to 169 s each); none failed |
+| the same with `CAP_SYS_ADMIN` dropped (`setpriv --bounding-set=-sys_admin`), 3 runs | 2 x 203 passed; 1 x 202 passed, 1 failed: the wall-clock bound of F6 (`30.876s`), at load 65 |
+| the same as uid 65534, 5 runs asked | 5 of 5 green, 203 passed each (92 to 174 s) |
+| `openat2` answering `ENOSYS` (seccomp profile), 1 run | 199 passed in the first run, which had no work tree in its container (the 4 `wire_tests` read their fixture files from the tree: my setup, not the code); with the tree streamed in, `mcp::wire_tests` 8 of 8 passed: 203 in all, as the dev and QA measured |
+| `fmt-gate.sh agent` / `clippy-gate.sh agent` | clean, "no slack" in both (the baselines 1623 in 28 and 26 in 20 unchanged) |
+| `check-mirror.sh --require-mode monorepo` | `proto/ matches proto.lock (mode=monorepo, 6 files, tree fd07b7fd...)` |
+| `check-ci-guards.sh` | OK |
+| `gen-scrub-checklist.sh --check` | RED on the tip plus my tests (3 differing lines); regenerated: 608 entry lines (605 on the dev tip) and reproduced exactly; the regenerated file is committed |
+| my tests (`tl_` filter): normal | 3 passed (the 2 new ones and the earlier `tl_` test of A1); `--ignored`: F1 RED (`the canary leaked`), F2 RED (13 READABLE), overlay probe green |
+| NOT RUN (time and a host at load 60+; `rust-backend/` untouched except this file) | `cargo check -p vezha-backend --locked`, `export-standalone.sh` full (211 files), `scan.sh` of the export, the last 3 of the 10 root runs; the QA measured all of them on the same code (export: `OK: 211 files`, scan `PASS`) |
+| Trial merge | local `main` (`02254453`) is an ANCESTOR of `69b2c447` (stale); `refactor/backend-hexagonal` and `origin/main` are `69b2c447`, the cut point. `git merge-tree` of this branch with it is clean (tree `a17919fe`). A future main will conflict only in `TESTING.md` (both append) and the agent line of the two floor files (`agent 749`), as in A1 |
+| Windows `cargo check --tests --target x86_64-pc-windows-gnu` | not possible offline: the toolchain has only the Linux gnu std |
+
+### Patches (NOT applied: production code is not mine to change in this review; none is a merge blocker)
+
+P1, `agent/src/mcp/deny.rs` `TABLE` (and one line each in the approved-list test, as the table's `policy:` comment asks):
+
+```diff
+     subtrees: &[
+@@
+         &["root", ".bash_history"],
++        &["etc", "security", "opasswd"],
++        &["etc", "mysql", "debian.cnf"],
++        &["etc", "pki", "tls", "private"],
++        &["etc", "pki", "CA", "private"],
++        &["etc", "ipsec.secrets"],
++        &["etc", "ipsec.d", "private"],
++        &["etc", "docker", "key.json"],
++        &["etc", "rancher"],
++        &["etc", "containers", "auth.json"],
++        &["run", "secrets"],
++        &["var", "run", "secrets"],
++        &["var", "backups"],
+     ],
+@@ names: &[
++        "shadow.bak",
++        "gshadow.bak",
++        "shadow.dpkg-old",
++        "shadow~",
+@@ name_suffixes: &[
++        ".secret",
++        ".secrets",
+```
+
+(`/var/backups` as a whole subtree because Debian keeps `shadow.bak`, `gshadow.bak`, `passwd.bak` and dpkg state there; remove the line if the owner wants it readable. The `_history`-style breadth warning of owner note 4 applies to `.secret`.) Then un-`ignore` `tl_deny_list_false_negatives_of_the_review`.
+
+P3, `agent/src/mcp/live.rs`, stop-gap (a lexical `l` below `s` must also be below `s` really; un-`ignore` the F1 test; not run):
+
+```diff
+-            let inner = if Path::new(l).starts_with(s) {
++            let inner = if Path::new(l).starts_with(s) && really_inside(l, s) {
+                 l
+@@
++/// `inner` really lies inside `outer` (symlinks resolved). A path that cannot be resolved now is judged
++/// lexically: the engine refuses it until it exists, and pins it when it does.
++fn really_inside(inner: &str, outer: &str) -> bool {
++    match (std::fs::canonicalize(inner), std::fs::canonicalize(outer)) {
++        (Ok(i), Ok(o)) => i.starts_with(o),
++        _ => true,
++    }
++}
+```
+
+The design that closes F3 completely (D3): pin ONLY the startup roots (they are pinned at stream start), never re-pin on a narrowing, and in `effective_roots` verify every narrowed host root by the real-path containment against a startup root's pin. That also removes the "re-trust on any edit of `agent.toml`" half of F3 and the first-sight pin of a root added live.
+
+P4, F4: `sys.rs` `pub fn proc_available() -> bool { std::fs::read_dir("/proc/self/fd").is_ok() }` and `mod.rs` `host_openat2()` (the non-test Linux arm) `-> sys::openat2_supported() && sys::proc_available()` (its doc comment and the start ERROR text say "or `/proc` is not mounted"); in `Pins::get_or_pin` keep the `fd_path` error visible (return a `Result`) so the answer is `io_error`, `no_proc`.
+
+P2 (F2, a sketch, needs a Linux with casefold to test): in `sys.rs` `is_special_fs` add `MSDOS 0x4d44`, `NTFS_SB 0x5346544e`, `NTFS3 0x7366746e`, `EXFAT 0x2011bab0`; add `fn is_casefold_dir(fd) -> bool` (`ioctl(fd, FS_IOC_GETFLAGS)`, bit `FS_CASEFOLD_FL = 0x4000_0000`) and refuse in `verify` when the root, the parent or the directory is case-folded (`special_fs`). The fix is about 30 lines plus tests; the alternative is to document "roots must be on a case-sensitive file system".
+
+### Decisions for the owner
+
+- **D1 (F1)**: extend `deny::TABLE` as in P1 (recommended before A3 puts a model in front of the agent; reversible by deleting lines).
+- **D2 (F2)**: refuse case-insensitive mounts (P2) or document the limitation. Recommended: refuse; it is a rare configuration and the refusal is cheap.
+- **D3 (F3)**: P3 now, and the pin-the-startup-roots-only design in a follow-up, or accept the finding as "operator-owned file".
+- **D4 (F5)**: pin `(dev, ino)` only on file systems with stable numbers, path-only elsewhere; or keep as is and document "put roots on a real data directory, not on FUSE or an automounted NFS".
+- **D5 (F4)**: add the `/proc` probe to the capability gate (P4).
+- **D6 (A1 R11, still open)**: reading as an unprivileged user (`setfsuid` in the blocking thread) was an optional hardening of the A1 review and is not implemented. With the deny-list gaps of F1 in mind, it is the only barrier that does not depend on the list being complete; decide before the feature is enabled on customer hosts.
+- **D7 (F6)**: the wall-clock bound of the 20 000-request test; and a floor raise to the measured count when the integrator merges (my two normal tests add 2).
+
+### Leftovers
+
+Containers `r8v25a2t-a` and `r8v25a2t-sc` stopped and removed by name; cargo target subdirectories `/target/r8v25a2t`, `/target/r8v25a2t-tl` cleaned with `cargo clean` and the staged binary `/target/r8v25a2t-bin` removed by name; scratchpad files `r8v25a2t-*` (listed in the hand-back message).

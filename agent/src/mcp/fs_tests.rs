@@ -4542,3 +4542,351 @@ mod fix_a2 {
         });
     }
 }
+
+// ── VEZHA-25 A2 TL review: the tests of the tech-lead review (findings, probes, a property test) ──────
+mod tl_a2 {
+    use super::super::config::McpFsConfig;
+    use super::super::deny;
+    use super::super::fs::{self, ResolveMode, SystemEnv};
+    use super::super::fs_kit_tests::*;
+    use super::super::live;
+    use crate::grpc::proto::{FsErrorCode, FsListRequest, FsStatRequest};
+
+    fn cfg(roots: &[&str]) -> McpFsConfig {
+        McpFsConfig {
+            enabled: true,
+            roots: roots.iter().map(|r| r.to_string()).collect(),
+            max_read_bytes: 262_144,
+            max_list_entries: 1000,
+        }
+    }
+
+    /// TL-F1: `live::narrow` intersects LEXICALLY, so a live root that is a symlink below a startup
+    /// root (pointing outside it) is "inside" the startup set; the engine then pins and serves what the
+    /// symlink points to. "Widening is impossible" holds for spelled paths, not for real ones. RED
+    /// today (`--ignored`); the configuration is operator-owned, so the exposure is a misconfiguration
+    /// or a config-management template, not a remote attacker.
+    #[test]
+    #[ignore = "TL finding F1: the live narrowing is lexical, a symlink below a startup root widens the policy"]
+    fn tl_a_live_root_below_a_startup_root_through_a_symlink_does_not_widen_the_policy() {
+        let s = Sandbox::new();
+        s.symlink("lnk", &s.outside);
+        let startup = cfg(&[&s.root_str()]);
+        let link = s.path("lnk");
+        let narrowed = live::narrow(&startup, &cfg(&[&link]));
+        let roots: Vec<&str> = narrowed.roots.iter().map(String::as_str).collect();
+        let policy = policy_for(&roots, ResolveMode::Auto);
+        let r = read_with(
+            &policy,
+            &SystemEnv,
+            &narrowed.roots,
+            &format!("{link}/canary.txt"),
+            0,
+            0,
+            false,
+        );
+        assert_no_canary_read(&r);
+    }
+
+    /// TL-F2: names and subtrees a root agent should not serve and the table does not hold. The
+    /// documented gaps of QA (`.config/gh`, `.s3cfg`, ...) are not repeated here.
+    #[test]
+    #[ignore = "TL finding F2: deny-list false negatives (owner decision: extend deny::TABLE)"]
+    fn tl_deny_list_false_negatives_of_the_review() {
+        let gaps: &[&str] = &[
+            "/var/backups/shadow.bak",
+            "/var/backups/gshadow.bak",
+            "/etc/shadow.dpkg-old",
+            "/etc/security/opasswd",
+            "/etc/mysql/debian.cnf",
+            "/etc/pki/tls/private/server",
+            "/etc/ipsec.secrets",
+            "/etc/ldap.secret",
+            "/etc/docker/key.json",
+            "/etc/rancher/k3s/k3s.yaml",
+            "/etc/containers/auth.json",
+            "/run/secrets/db_password",
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        ];
+        let controls: &[&str] = &[
+            "/home/u/.ssh/id_rsa",
+            "/etc/shadow",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/var/lib/vezha/x",
+        ];
+        let mut open = Vec::new();
+        for path in gaps.iter().chain(controls) {
+            let parts: Vec<&[u8]> = path
+                .split('/')
+                .filter(|c| !c.is_empty())
+                .map(str::as_bytes)
+                .collect();
+            let denied = deny::denied(&parts, &[]);
+            eprintln!("{} {path}", if denied { "denied  " } else { "READABLE" });
+            if !denied {
+                open.push(*path);
+            }
+        }
+        assert!(open.is_empty(), "readable: {open:?}");
+    }
+
+    const CHILD_ENV: &str = "VEZHA_TL_NO_PROC_CHILD";
+
+    /// TL (a): where `/proc` is not mounted (a chroot, a minimal container) the engine must fail closed.
+    /// The test re-runs itself in a new mount namespace with `/proc` unmounted (needs `unshare` and
+    /// `CAP_SYS_ADMIN`; skipped, with a message, where it cannot).
+    #[test]
+    fn tl_without_proc_every_file_command_fails_closed() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            return without_proc_child();
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let name = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+        let name = format!("{name}::tl_without_proc_every_file_command_fails_closed");
+        let out = std::process::Command::new("unshare")
+            .args([
+                "-m",
+                "sh",
+                "-c",
+                "umount -l /proc || exit 77; exec \"$@\"",
+                "sh",
+            ])
+            .arg(&exe)
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output();
+        let Ok(out) = out else {
+            eprintln!("SKIPPED: no unshare");
+            return;
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains("panicked"), "the child failed:\n{text}");
+        if text.contains("TL_CHILD_OK") {
+            return;
+        }
+        eprintln!("SKIPPED: cannot unmount /proc here (needs CAP_SYS_ADMIN):\n{text}");
+    }
+
+    fn without_proc_child() {
+        if std::fs::read_link("/proc/self/fd/0").is_ok() {
+            println!("TL_PROC_STILL_THERE");
+            return;
+        }
+        let s = Sandbox::new();
+        s.write("f.txt", b"hello");
+        s.mkdir("d");
+        let policy = s.policy(ResolveMode::Auto);
+        let r = read_with(
+            &policy,
+            &SystemEnv,
+            &s.roots(),
+            &s.path("f.txt"),
+            0,
+            0,
+            false,
+        );
+        println!("read: error={} detail={}", r.error, r.detail);
+        assert_ne!(r.error, 0, "a read without /proc must fail");
+        assert!(r.data.is_empty());
+        let st = fs::stat(
+            &policy,
+            &SystemEnv,
+            &FsStatRequest {
+                path: s.path("f.txt"),
+                roots: s.roots(),
+            },
+        );
+        println!("stat: error={} detail={}", st.error, st.detail);
+        assert_ne!(st.error, 0, "a stat without /proc must fail");
+        let l = fs::list(
+            &policy,
+            &SystemEnv,
+            &FsListRequest {
+                path: s.path("d"),
+                cursor: String::new(),
+                limit: 0,
+                roots: s.roots(),
+            },
+        );
+        println!("list: error={} detail={}", l.error, l.detail);
+        assert_ne!(l.error, 0, "a listing without /proc must fail");
+        // without /proc nothing can be pinned, so every root is dropped: the refusal is `denied`,
+        // `no_roots` (the diagnosis `io_error`, `no_proc` is only reached by a root that was pinned
+        // before /proc went away)
+        assert!(
+            [
+                (FsErrorCode::Denied as i32, "reason=no_roots"),
+                (FsErrorCode::IoError as i32, "reason=no_proc")
+            ]
+            .contains(&(r.error, r.detail.as_str())),
+            "{} {}",
+            r.error,
+            r.detail
+        );
+        println!("TL_CHILD_OK");
+    }
+
+    /// TL (b): a root that lives in a LOWER layer of an overlay root file system (a container image
+    /// directory) keeps its device and inode when the directory is copied up. Probe: it modifies the
+    /// directory (creates and removes a file, chmods it to its own mode), so it needs root and is
+    /// `--ignored`. It prints the identity before and after.
+    #[test]
+    #[ignore = "probe: needs root and a directory of a lower overlay layer (a container); run with --ignored"]
+    fn tl_overlay_lower_layer_root_survives_copy_up() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = ["/usr/share/misc", "/usr/share/zoneinfo", "/usr/share/doc"]
+            .into_iter()
+            .find(|d| std::path::Path::new(d).is_dir())
+            .expect("a directory of the image");
+        let id = |p: &str| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        let file = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .next()
+            .expect("a regular file in the directory");
+        let file = file.to_string_lossy().into_owned();
+        let roots = vec![dir.to_string()];
+        let policy = policy_for(&[dir], ResolveMode::Auto);
+        policy.pin_roots();
+        let read = |policy: &fs::Policy| read_with(policy, &SystemEnv, &roots, &file, 0, 16, true);
+        let stat_root = |policy: &fs::Policy| {
+            fs::stat(
+                policy,
+                &SystemEnv,
+                &FsStatRequest {
+                    path: dir.to_string(),
+                    roots: roots.clone(),
+                },
+            )
+        };
+        println!("before: {:?}", id(dir));
+        assert_eq!(read(&policy).error, 0);
+        assert_eq!(stat_root(&policy).error, 0);
+        let probe = format!("{dir}/tl-probe-{}", std::process::id());
+        std::fs::write(&probe, b"x").unwrap();
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::remove_file(&probe).unwrap();
+        println!("after copy-up: {:?}", id(dir));
+        let r = read(&policy);
+        assert_eq!(r.error, 0, "root_changed after a copy-up: {}", r.detail);
+        let st = stat_root(&policy);
+        assert_eq!(st.error, 0, "root_changed after a copy-up: {}", st.detail);
+    }
+
+    struct Xor(u64);
+    impl Xor {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn vocabulary() -> Vec<Vec<u8>> {
+        let t = &deny::TABLE;
+        let mut base: Vec<String> = Vec::new();
+        for s in t.subtrees {
+            base.extend(s.iter().map(|c| c.to_string()));
+        }
+        base.extend(t.dir_components.iter().map(|c| c.to_string()));
+        for (a, b) in t.pairs {
+            base.push(a.to_string());
+            base.push(b.to_string());
+        }
+        base.extend(t.names.iter().map(|c| c.to_string()));
+        for p in t.key_prefixes.iter().chain(t.name_prefixes) {
+            base.extend([
+                p.to_string(),
+                format!("{p}x"),
+                format!("{p}.pub"),
+                format!("{p}_old"),
+            ]);
+        }
+        for p in t.component_prefixes {
+            base.extend([p.to_string(), format!("{p}rc"), format!("{p}s")]);
+        }
+        for s in t.name_suffixes {
+            base.extend([s.to_string(), format!("x{s}")]);
+        }
+        for (p, s) in t.name_globs {
+            base.extend([format!("{p}{s}"), format!("{p}-prod{s}"), format!("{p}x")]);
+        }
+        for filler in [
+            "a", "b", "etc", "var", "lib", "home", "root", "srv", "data", "opt", "vezha", "x", "y",
+        ] {
+            base.push(filler.to_string());
+        }
+        let mut out = Vec::new();
+        for word in base {
+            out.push(word.clone().into_bytes());
+            out.push(word.to_ascii_uppercase().into_bytes());
+            out.push(format!("{word}.").into_bytes());
+            out.push(format!("{word} ").into_bytes());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// TL (c): the per-listing judge and the whole-path judgement agree on random (directory, name)
+    /// pairs drawn from every word of the table (and its case, trailing-dot and trailing-space
+    /// variants), with extra agent subtrees. The dev's test walks every table entry; this one mixes
+    /// them.
+    #[test]
+    fn tl_the_listing_judge_agrees_with_the_whole_path_judgement_on_random_directories() {
+        let vocab = vocabulary();
+        let extra: Vec<Vec<Vec<u8>>> = vec![
+            vec![b"opt".to_vec(), b"vezha".to_vec(), b"data".to_vec()],
+            vec![b"srv".to_vec(), b"x".to_vec(), b"y".to_vec()],
+        ];
+        let mut rng = Xor(0x9e37_79b9_7f4a_7c15);
+        let (mut denied_names, mut checked) = (0u64, 0u64);
+        for _ in 0..300_000 {
+            let len = rng.below(6);
+            let dir: Vec<&[u8]> = (0..len)
+                .map(|_| vocab[rng.below(vocab.len())].as_slice())
+                .collect();
+            if deny::denied(&dir, &extra) {
+                continue; // the engine never lists a denied directory
+            }
+            let judge = deny::ChildJudge::new(&dir, &extra);
+            for _ in 0..4 {
+                let name = vocab[rng.below(vocab.len())].as_slice();
+                let mut whole = dir.clone();
+                whole.push(name);
+                let (a, b) = (judge.denied(name), deny::denied(&whole, &extra));
+                assert_eq!(
+                    a,
+                    b,
+                    "judge {a} vs whole {b} for dir {:?} name {:?}",
+                    dir.iter()
+                        .map(|c| String::from_utf8_lossy(c))
+                        .collect::<Vec<_>>(),
+                    String::from_utf8_lossy(name)
+                );
+                checked += 1;
+                denied_names += u64::from(b);
+            }
+        }
+        assert!(
+            checked > 100_000 && denied_names > 5_000,
+            "{checked} {denied_names}"
+        );
+    }
+}
