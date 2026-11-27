@@ -200,7 +200,7 @@ pub fn is_special_fs(f_type: i64) -> bool {
     .contains(&low)
 }
 
-/// Case-insensitive file systems (TL review F2, owner decision D2): the kernel folds names by itself
+/// Case-insensitive file systems (TL review F2, decision D2): the kernel folds names by itself
 /// there (Unicode folding included), so a name that the deny-list does not match LEXICALLY can still
 /// reach a denied file (`.ſsh`, `id_rſa`), and the "resolved path" second line of defence may show the
 /// spelling of the request. They are refused (`case_insensitive_fs`); such a mount needs its own
@@ -262,7 +262,7 @@ pub fn is_casefold_dir(fd: RawFd) -> Result<bool, Errno> {
     Ok(flags_say_casefold(flags[0]))
 }
 
-/// File systems whose inode numbers and device numbers are NOT stable over time (TL review F5, owner
+/// File systems whose inode numbers and device numbers are NOT stable over time (TL review F5,
 /// decision D4): FUSE without `use_ino` (sshfs, rclone, s3fs), NFS, an autofs mount, CIFS and SMB2/3.
 /// A root there is pinned by its real path (and mount id, where the kernel tells it), not by
 /// `(st_dev, st_ino)`: a re-lookup must not read as "the root changed". overlayfs, ext4, xfs, btrfs,
@@ -305,7 +305,7 @@ pub fn mount_id(fd: RawFd) -> Option<u64> {
     (stx.stx_mask & STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
 }
 
-/// `/proc` is mounted (TL review F4, owner decision D5): every decision after the open reads
+/// `/proc` is mounted (TL review F4, decision D5): every decision after the open reads
 /// `/proc/self/fd/N`, so without it nothing can be served. Cheap (one `stat`): asked at the start and
 /// for every request.
 pub fn proc_available() -> bool {

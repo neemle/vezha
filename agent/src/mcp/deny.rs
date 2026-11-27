@@ -65,7 +65,7 @@ pub const TABLE: Table = Table {
         &["var", "lib", "kubelet"],
         &["var", "lib", "cloud"],
         &["root", ".bash_history"],
-        // TL review F1 (VEZHA-25 A2): credential files a root agent could still serve
+        // TL review F1 (slice A2): credential files a root agent could still serve
         &["etc", "security", "opasswd"],
         &["etc", "mysql", "debian.cnf"],
         &["etc", "pki", "tls", "private"],

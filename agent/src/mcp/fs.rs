@@ -143,7 +143,7 @@ pub struct Policy {
     pub pins: Arc<Pins>,
 }
 
-/// What identifies a pinned directory besides its real path (TL review F5, owner decision D4).
+/// What identifies a pinned directory besides its real path (TL review F5, decision D4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Identity {
     /// Device and inode: a file system with stable numbers (ext4, xfs, btrfs, tmpfs, overlayfs).
@@ -785,7 +785,7 @@ fn verify(policy: &Policy, fd: &OwnedFd, root: &Root) -> Result<Vec<u8>, Fail> {
 }
 
 /// A directory with the casefold attribute (ext4, f2fs) folds names like a case-insensitive file system
-/// (TL review F2, owner decision D2): refused. `dir` is the directory a name is looked up IN (an open
+/// (TL review F2, decision D2): refused. `dir` is the directory a name is looked up IN (an open
 /// directory descriptor, not `O_PATH`): the root, the parent of a leaf, or the directory of a listing.
 fn refuse_casefold(dir: &OwnedFd) -> Result<(), Fail> {
     match sys::is_casefold_dir(dir.as_raw_fd()) {
