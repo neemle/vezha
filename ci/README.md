@@ -13,6 +13,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | `Agent tests (Windows)` (`test-agent-windows`, VEZHA-26 R1) | `cargo test --locked` for the agent on `windows-latest` (default features, not `enigo`), then the checks of the log: a `test result:` line, no failure, a passing test of `vnc::rdp::wire_tests::` and of `vnc::rdp_host::tests::`, and a floor on the number of passing `vnc::rdp::` plus `vnc::rdp_host::` tests (the `agent-windows-rdp` line of `test-floor.txt`). **Guarded by `if: github.event_name != 'pull_request'`**: it has never run on a Windows runner (it could not be run where it was written), so it is skipped on pull requests and cannot block one; it runs on pushes to branches and on main. **Not a required check until it has been green once on `windows-latest`**; then delete the `if:` line and add it to the required checks (see "Owner decisions" below). Windows runners count 2x against the quota | `windows-agent-tests-check.sh` (self-test: `test-agent-tests.sh`, in `lint-rust`) |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines; the `cargo-audit` binary is cached by its pinned version (VEZHA-184, see "cargo-audit cache and when the audit runs") | `audit-gate.sh` |
 | `arch-gate` (VEZHA-39 A2) | pinned toolchain (`setup-rust.sh`); the self-test of the architecture gate (`test-arch-gate.sh`: unit tests and build of `tools/arch-check`, a planted dependency violation, a planted SQL literal and a planted raw-query call each shown red, the modes, no slack, the waiver and allowlist rules); then the gate on the repository: the dependency-direction check and the raw-SQL-outside-the-adapter check against `ci/arch/baseline.txt`, a NEW violation fails (see "Architecture gate" below) | `arch-gate.sh`, `test-arch-gate.sh` (and, by hand, `test-arch-gate-qa.sh`, `test-arch-gate-mutants.sh`) |
+| `export-standalone` (VEZHA-59 M3) | pinned toolchain (`setup-rust.sh`); `scripts/ci/export-standalone.sh`: the allow-list export of the committed tree (export, overlay, secret and identity scan, workflow validator) into a temp directory outside the checkout, its structure and floors (the exported `ci/baselines/test-floor.txt` has the agent lines only, equal to the private ones), the self-tests of the exported tooling, then `cargo build --locked` and `agent-tests.sh` in the export alone, with `PROTOC` unset and a failing `protoc` first on `PATH` | `setup-rust.sh`, `export-standalone.sh` |
 | `unused-deps` | **report only** (VEZHA-244): pinned toolchain, `cargo-machete` 0.10.1 installed `--locked`, then a source-text scan of `rust-backend/` and `agent/`; findings go to the log and the step summary and never fail the workflow (see "Unused dependencies (report only)" below) | `setup-rust.sh`, `unused-deps.sh` |
 | `baseline-guard` | **pull requests only** (VEZHA-184): diffs `ci/baselines/*`, `ci/arch/baseline.txt` and the config `ci/arch/architecture.toml` against the base branch and fails when any of them got weaker (see "Baseline governance" and "Architecture gate" below); the PR label `baseline-accepted` is the owner's override | `baseline-guard.sh`, `baseline_guard.py` |
 | `changes` | **pull requests only** (VEZHA-184): says whether the PR touches what the macOS / Windows agent builds depend on; both builds `need` it and run only on `agent=true` (see "Path filter and the `Dockerfile.tests` decision" below) | `changed-paths.sh` |
@@ -1025,6 +1026,29 @@ are never taken from the caller's environment; an asset name that yields no os o
 with an empty scope). Exit 0 = the signature is valid for exactly that scope and not expired; anything else, a start failure or a 120 s
 timeout = rejected. It must not modify its arguments: the script hashes the staged artefact and sidecar again after the
 verifier returns and fails if either changed. A configured verifier is mandatory for every asset.
+
+## Standalone export (VEZHA-59 M3)
+
+Job `export-standalone` proves that the public client tree (`scripts/public-export/export.sh`, allow-list
+`ci/public-export/allowlist.txt` plus the overlay `ci/public-export/overlay.txt`) builds and tests by itself, so the
+export cannot rot before the owner publishes it. The one-line step `bash scripts/ci/export-standalone.sh` exports
+the COMMITTED tree (HEAD of the checkout) into a temp directory outside the checkout, checks its structure (no `.git`,
+every `.proto` that `agent/build.rs` names is there, the exported `ci/baselines/test-floor.txt` carries only the
+`agent` and `agent-windows-rdp` lines and they equal the private ones: raise both in one commit), runs the exported
+self-tests, then `cargo build --locked` and `scripts/ci/agent-tests.sh` inside the export only. `PROTOC` is unset and
+a `protoc` that fails is put first on `PATH`: the agent build has to bring its own (`protoc-bin-vendored`).
+`check-ci-guards.sh` binds the job like `arch-gate`: the plain call, no `if:` / `continue-on-error` / `env:`, a
+`setup-rust.sh` step and exactly the step list checkout, `setup-rust.sh`, rust-cache, `export-standalone.sh`
+(`test-ci-guard-calls.sh` plants the failures). The job is unconditional (no path filter, no `changes` gate).
+The exported file list must equal the golden list `ci/public-export/expected-files.txt` (a file that starts or stops
+being published is a diff of that file: the review point; regenerate with
+`bash scripts/ci/export-standalone.sh --update-manifest`), the build goes into a fresh per-run target directory (a
+`CARGO_TARGET_DIR` of the caller is ignored; cold compile each run), the exported `fmt-gate.sh agent` and
+`clippy-gate.sh agent` run as well, and `check-ci-guards.sh` pins the commands of the script itself and the `runs-on`
+and the job-level `permissions: contents: read` of this job and of `arch-gate`.
+Locally, in a Linux container with this repository as a git checkout:
+`bash scripts/ci/export-standalone.sh [--keep DIR] [--check-only]`; `scripts/ci/test-export-standalone.sh` is the
+self-test of the structural checks (planted broken allow-list, overlay and floor).
 
 ## Running the scripts locally
 

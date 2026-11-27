@@ -1,0 +1,10 @@
+# Test floor of scripts/ci/agent-tests.sh: the number of passed tests the agent test run must report, summed
+# over all test binaries. A run BELOW the floor fails (tests compiled out, a deleted module, a filter that
+# matched nothing: a green job that ran no test). The script also prints the line to raise the floor to when a
+# run is above it: raise the floor in the same commit that adds tests, and lower it only in the commit that
+# removes tests on purpose.
+#   agent: `cargo test --locked` in agent/ (default features, Unix-only tests included: run it on Linux or macOS)
+agent 546
+# agent-windows-rdp: the passing vnc::rdp:: and vnc::rdp_host:: tests a Windows run of the agent tests must see.
+# Measured on a Linux run of the same modules; a Windows run that counts differently sets the Windows number.
+agent-windows-rdp 81

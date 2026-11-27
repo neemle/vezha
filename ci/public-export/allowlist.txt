@@ -25,10 +25,15 @@ ci/baselines/audit-agent.txt
 ci/baselines/clippy-agent.txt
 ci/baselines/fmt-agent.txt
 ci/baselines/banned-crates.txt
-ci/baselines/test-floor.txt
+# ci/baselines/test-floor.txt is NOT listed: the private file carries the backend floors (plain, db) too. The public
+# tree gets an agent-only copy through the overlay (ci/public-export/repo-files/test-floor.txt, see overlay.txt);
+# scripts/ci/export-standalone.sh requires its agent lines to equal the private ones.
 scripts/ci/agent-tests.sh
 scripts/ci/audit-gate.sh
 scripts/ci/baseline.py
+# baseline_guard.py: clippy-gate.sh and fmt-gate.sh (exported, called by the public workflow) run it for the no-slack
+# check; without it both gates exit 2 in the public tree (found by running clippy-gate.sh in the export, VEZHA-59 QA Q4)
+scripts/ci/baseline_guard.py
 scripts/ci/check-toolchain-pin.sh
 scripts/ci/clippy-gate.sh
 scripts/ci/fmt-gate.sh

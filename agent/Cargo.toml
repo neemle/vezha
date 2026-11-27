@@ -85,6 +85,8 @@ mimalloc = { version = "0.1.50", default-features = false }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
+# A vendored protoc: the agent build needs no system protoc (build.rs; a PROTOC in the environment still wins).
+protoc-bin-vendored = "3.1.0"
 
 [dev-dependencies]
 tempfile = "3"

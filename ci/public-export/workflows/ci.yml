@@ -122,10 +122,6 @@ jobs:
           toolchain: ${{ steps.rust-version.outputs.version }}
           components: clippy, rustfmt
 
-      - name: Install protoc (agent build script)
-        timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
           workspaces: agent
@@ -169,10 +165,6 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
           toolchain: ${{ steps.rust-version.outputs.version }}
-
-      - name: Install protoc (agent build script)
-        timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
@@ -252,11 +244,6 @@ jobs:
         with:
           toolchain: ${{ steps.rust-version.outputs.version }}
           targets: ${{ matrix.target }}
-
-      - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
-        with:
-          repo-token: ${{ github.token }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         continue-on-error: true
@@ -456,9 +443,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # An independent protoc for this job (the agent build brings its own, a vendored one): the contracts are
+      # compiled by a second, separately installed compiler as well.
       - name: Install protoc
-        timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
+        with:
+          repo-token: ${{ github.token }}
 
       - name: Compile every contract and check the headers
         timeout-minutes: 3

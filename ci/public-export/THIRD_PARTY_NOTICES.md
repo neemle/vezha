@@ -10,7 +10,7 @@ are byte-identical); do not edit by hand (regenerate it when the lockfile change
 
 | Licence | Crate licence files (a crate that ships several files counts once per file) |
 |---|---|
-| MIT License | 474 |
+| MIT License | 483 |
 | ISC License | 25 |
 | Unicode License v3 | 19 |
 | Apache License 2.0 | 14 |
@@ -2704,6 +2704,15 @@ Used by:
 - objc-sys 0.3.5 (https://github.com/madsmtm/objc2)
 - objc2 0.5.3 (https://github.com/madsmtm/objc2)
 - objc2-encode 4.1.0 (https://github.com/madsmtm/objc2)
+- protoc-bin-vendored 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-linux-aarch_64 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-linux-ppcle_64 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-linux-s390_64 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-linux-x86_32 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-linux-x86_64 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-macos-aarch_64 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-macos-x86_64 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
+- protoc-bin-vendored-win32 3.3.0 (https://github.com/stepancheg/rust-protoc-bin-vendored/)
 - r-efi 5.3.0 (https://github.com/r-efi/r-efi)
 - r-efi 6.0.0 (https://github.com/r-efi/r-efi)
 - scrap 0.5.0 (https://github.com/quadrupleslap/scrap)

@@ -24,6 +24,9 @@
 #      run something else. The job may have no job-level if / continue-on-error / needs /
 #      strategy / container / defaults, nor may the workflow have top-level defaults, and the job
 #      key may appear once;
+#      VEZHA-59 M3: job export-standalone (the public export builds and tests standalone) is held the same way: a
+#      setup-rust.sh step, the plain call `bash scripts/ci/export-standalone.sh`, no job-level env: and exactly the bound
+#      step list checkout, setup-rust.sh, rust-cache, export-standalone.sh (the shared awk programs take the list as a parameter);
 #   2. scripts/ci/setup-rust.sh: before the first command that does anything else, `set -euo
 #      pipefail`, then the exact lines `bash "$root/scripts/ci/check-toolchain-pin.sh"` and
 #      `bash "$root/scripts/ci/check-ci-guards.sh"`, and nothing but the bash check, `set -euo
@@ -430,6 +433,7 @@ BEGIN {
   SQ = "\047"; jobind = -1; jkind = -1; stepind = -1; keyind = -1
   want[1] = "uses actions/checkout"; want[2] = "run bash scripts/ci/setup-rust.sh"; want[3] = "uses Swatinem/rust-cache"
   want[4] = "run bash scripts/ci/test-arch-gate.sh"; want[5] = "run bash scripts/ci/arch-gate.sh"; nwant = 5
+  if (wants != "") { for (q in want) delete want[q]; nwant = split(wants, wl, "|"); for (q = 1; q <= nwant; q++) want[q] = wl[q] }
   ok["name"] = 1; ok["id"] = 1; ok["timeout-minutes"] = 1; ok["run"] = 1; ok["uses"] = 1; ok["with"] = 1
 }
 {
@@ -471,16 +475,20 @@ END {
   flush()
   if (!jobseen) { print "job " job " not found"; exit 1 }
   if (jobseen > 1) { print "job " job " is defined more than once"; exit 1 }
+  bound = ""
+  for (j = 1; j <= nwant; j++) bound = bound (j > 1 ? ", " : "") want[j]
   for (j = 1; j <= n || j <= nwant; j++) {
     if (step[j] != want[j]) {
-      print "step " j " of job " job " is `" (j <= n ? step[j] : "(none)") "` but the bound step list expects `" (j <= nwant ? want[j] : "(nothing)") "` there (the list is: checkout, setup-rust.sh, rust-cache, test-arch-gate.sh, arch-gate.sh; any other step could write GITHUB_ENV / GITHUB_PATH or edit the scripts before the gate)"
+      print "step " j " of job " job " is `" (j <= n ? step[j] : "(none)") "` but the bound step list expects `" (j <= nwant ? want[j] : "(nothing)") "` there (the list is: " bound "; any other step could write GITHUB_ENV / GITHUB_PATH or edit the scripts before the gate)"
       exit 1
     }
   }
 }'
 
-arch_steps_ok() { # arch_steps_ok JOB: 0 when the step list of the job is exactly the bound one; reason in $arch_steps_why
-  arch_steps_why=$(awk -v job="$1" "$arch_steps_awk" "$workflow") && return 0 || return 1
+# arch_steps_ok JOB [WANTS]: 0 when the step list of the job is exactly the bound one; reason in $arch_steps_why.
+# WANTS is the bound list as `sig|sig|...` (default: the list of job arch-gate); job export-standalone passes its own.
+arch_steps_ok() {
+  arch_steps_why=$(awk -v job="$1" -v wants="${2:-}" "$arch_steps_awk" "$workflow") && return 0 || return 1
 }
 
 # VEZHA-184 (QA fix): the three jobs that make the pull-request checks mean something stay in ci.yml and stay fatal:
@@ -599,7 +607,7 @@ else
   # the audit gate and the waiver-scope checks (VEZHA-224 / VEZHA-191, merged 7eb455dc) are only as good as the
   # step that calls them: job:script pairs (+ the architecture gate and its self-test, VEZHA-39 A2: arch-gate.sh is
   # called without an option, its default mode IS the ratchet, so the one-line call cannot be weakened by an env or flag)
-  for pair in audit-rust:audit-gate.sh audit-rust:check-waiver-scope.sh lint-rust:test-waiver-scope.sh arch-gate:arch-gate.sh arch-gate:test-arch-gate.sh; do
+  for pair in audit-rust:audit-gate.sh audit-rust:check-waiver-scope.sh lint-rust:test-waiver-scope.sh arch-gate:arch-gate.sh arch-gate:test-arch-gate.sh export-standalone:export-standalone.sh; do
     if call_ok "${pair%%:*}" "${pair#*:}"; then
       audit_calls=$((audit_calls + 1))
     else
@@ -613,6 +621,14 @@ else
   # the step list of the job is exactly the bound one: nothing may run before the gate that edits its environment or scripts
   if ! arch_steps_ok arch-gate; then
     report "$workflow: $arch_steps_why [job arch-gate: see ci/README.md, Architecture gate]"
+  fi
+  # VEZHA-59 M3: the standalone-export job is held the same way: no env:, an exact step list (nothing may change what
+  # the one-line step exports or builds), an unconditional fatal call (the pair above), and the setup-rust.sh step (below)
+  if ! arch_env_ok export-standalone; then
+    report "$workflow: $arch_env_why [job export-standalone: see ci/README.md, Standalone export]"
+  fi
+  if ! arch_steps_ok export-standalone "uses actions/checkout|run bash scripts/ci/setup-rust.sh|uses Swatinem/rust-cache|run bash scripts/ci/export-standalone.sh"; then
+    report "$workflow: $arch_steps_why [job export-standalone: see ci/README.md, Standalone export]"
   fi
   # the pull-request jobs of VEZHA-184 (see job_awk): present, fatal, no expression interpolated into a run: text
   pr_if="github.event_name == 'pull_request'"
@@ -641,7 +657,7 @@ WINDOWS_RESULT: ${{ needs.build-agent-windows.result }}'
   pr_job_ok agent-builds-ok '${{ always() }}' "changes build-agent-macos build-agent-windows" "$must_aggregate"
   # every job that installs the toolchain runs setup-rust.sh, which runs the guards: that step is
   # part of the guarantee, so a job that stops calling it (a new or edited Rust job) is flagged too
-  for job in test-backend lint-rust test-agent audit-rust arch-gate; do
+  for job in test-backend lint-rust test-agent audit-rust arch-gate export-standalone; do
     if step_ok "$job" setup-rust.sh; then
       setups=$((setups + 1))
     else
@@ -905,6 +921,107 @@ if [ ! -f scripts/ci/check-rust-version.sh ]; then
   report "scripts/ci/check-rust-version.sh is missing (the Dockerfile Rust tags were not compared with ci/RUST_VERSION)"
 elif ! bash scripts/ci/check-rust-version.sh; then
   report "check-rust-version.sh failed (listed above; the Dockerfile Rust tags must match ci/RUST_VERSION)"
+fi
+
+# 7. (VEZHA-59 QA Q5) the runner and the token of the jobs that gate the public export: `runs-on` is a GitHub-hosted
+# Linux label (a `self-hosted` or macOS runner would run the gate on a machine whose tools and network are not the
+# reviewed ones) and the job has its OWN `permissions:` block with exactly `contents: read` (a job-level `write-all`
+# or any write scope would give the job, and every action it uses, a writable token even though the workflow default is
+# read-only). Block style only, like the checks above; a missing key, a flow-style value or any other content fails.
+# shellcheck disable=SC2016
+job_cfg_awk='
+function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+BEGIN { jobind = -1; jkind = -1 }
+{
+  sub(/\r$/, "")
+  if (match($0, /^[ \t]+/)) { lead = substr($0, 1, RLENGTH); gsub(/\t/, " ", lead); $0 = lead substr($0, RLENGTH + 1) }
+}
+/^[[:space:]]*(#.*)?$/ { next }
+{
+  i = ind($0)
+  if (i == 0) { injobs = ($0 ~ /^jobs:[ \t]*$/); isjob = 0; next }
+  if (!injobs) next
+  if (jobind < 0) jobind = i
+  if (i == jobind) { k = $0; sub(/^ +/, "", k); sub(/[ \t]*:.*$/, "", k); isjob = (k == job); if (isjob) seen++; inperm = 0; next }
+  if (!isjob) next
+  if (jkind < 0) jkind = i
+  if (i == jkind) {
+    inperm = 0
+    k = $0; sub(/^ +/, "", k); v = k; sub(/[ \t]*:.*$/, "", k)
+    sub(/^[^:]*:[ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
+    if (k == "runs-on") { nruns++; runs = v }
+    if (k == "permissions") { nperm++; permval = v; inperm = 1 }
+    next
+  }
+  if (inperm) { t = $0; sub(/^ +/, "", t); sub(/[ \t]+#.*$/, "", t); sub(/[ \t]+$/, "", t); perm = perm t ";" }
+}
+END {
+  if (!seen) { print "job " job " not found"; exit 1 }
+  if (nruns != 1 || runs !~ /^(ubuntu-latest|ubuntu-24\.04|ubuntu-22\.04)$/) { print "job " job " must have exactly one job-level runs-on that is a GitHub-hosted Ubuntu label (ubuntu-latest, ubuntu-24.04 or ubuntu-22.04), it has: " (nruns ? runs : "none")  " (a self-hosted or macOS runner is not the reviewed environment)"; exit 1 }
+  if (nperm != 1 || permval != "" || perm != "contents: read;") { print "job " job " must have its own block-style job-level `permissions:` with exactly `contents: read` (a missing block inherits the workflow default, anything wider gives the job a writable token); it has: " (nperm ? (permval != "" ? permval : perm) : "none"); exit 1 }
+}'
+job_cfg_ok() { # job_cfg_ok JOB: 0 when runs-on and permissions of the job are the bound ones; reason in $job_cfg_why
+  job_cfg_why=$(awk -v job="$1" "$job_cfg_awk" "$workflow") && return 0 || return 1
+}
+if [ -f "$workflow" ]; then
+  for job in export-standalone arch-gate; do
+    if ! job_cfg_ok "$job"; then
+      report "$workflow: $job_cfg_why [job $job: see ci/README.md, Standalone export]"
+    fi
+  done
+fi
+
+# 8. (VEZHA-59 QA Q3) the SCRIPT that the job calls is bound, not only the call: scripts/ci/export-standalone.sh keeps the
+# commands that make its verdict mean something. Comment lines do not count (a commented-out command is no command).
+# Each pin is a fixed string that must appear, or a pattern that must not. A deliberate change of the script changes
+# the pin in the same commit (the pins ARE the review point). The self-test plants one defect per pin
+# (test-ci-guard-calls.sh).
+exp_script=scripts/ci/export-standalone.sh
+if [ ! -f "$exp_script" ]; then
+  report "$exp_script is missing (the standalone export gate was not checked)"
+else
+  exp_body=$(grep -vE '^[[:space:]]*#' "$exp_script" || true)
+  exp_pin() { # exp_pin WHY FIXED-STRING: the string must be in the script
+    printf '%s\n' "$exp_body" | grep -qF -- "$2" || report "$exp_script lost required text: $2 ($1)"
+  }
+  exp_forbid() { # exp_forbid WHY ERE: no line of the script may match
+    if printf '%s\n' "$exp_body" | grep -qE -- "$2"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
+  }
+  exp_pin "a failing script must stop at the first error" 'set -euo pipefail'
+  exp_pin "the export step must be fatal" 'fail "export.sh failed'
+  exp_pin "the golden file list must be compared and a difference must be fatal" 'cmp -s "$work/files.expected" "$work/files.actual"'
+  exp_pin "a different file set than the reviewed one must be fatal" 'fail "the export publishes another file set'
+  exp_pin "a floor drift must be fatal" 'fail "floor drift:'
+  exp_pin "the pinned toolchain must be required" 'fail "rustc is'
+  exp_pin "a caller PROTOC must be dropped so that the vendored protoc is what is tested" 'unset PROTOC'
+  exp_pin "step 4 builds with --locked and a build error is fatal" 'cargo build --locked) || fail "cargo build --locked failed in the export"'
+  exp_pin "a failing protoc must be first on PATH for the build" 'PATH="$work/noprotoc:$PATH" timeout --kill-after=15 1500 cargo build --locked'
+  exp_pin "the shim protoc must fail" 'exit 99'
+  exp_pin "the agent tests run inside the export, with the failing protoc first on PATH" '(cd "$tree" && PATH="$work/noprotoc:$PATH" bash scripts/ci/agent-tests.sh)'
+  exp_pin "a failing agent test run must be fatal" 'fail "the agent tests of the export are not green'
+  exp_pin "an agent-tests run without its OK line (floor) must be fatal" "grep -q '^agent-tests: OK: ' \"\$work/agent-tests.log\" || fail"
+  exp_pin "the exported fmt gate must run and be fatal (it reads fmt-agent.txt, baseline.py, baseline_guard.py)" 'bash scripts/ci/fmt-gate.sh agent) >"$work/fmt-gate.log" 2>&1 || {'
+  exp_pin "a failing fmt gate must fail the script" 'fail "fmt-gate.sh agent failed in the export'
+  exp_pin "the exported clippy gate must run and be fatal (it reads clippy.toml, clippy-agent.txt, clippy-gate.sh, baseline_guard.py)" 'bash scripts/ci/clippy-gate.sh agent) >"$work/clippy-gate.log" 2>&1 || {'
+  exp_pin "a failing clippy gate must fail the script" 'fail "clippy-gate.sh agent failed in the export'
+  exp_pin "the target directory is fresh per run (QA Q1: a stale artefact must not decide the verdict)" 'target_dir=$(mktemp -d)'
+  exp_pin "the build uses the fresh target directory, not the caller's" 'export CARGO_TARGET_DIR="$target_dir"'
+  exp_pin "the fresh target directory is removed by the exit trap" 'cleanup() { rm -rf "$work" "$target_dir"; }'
+  exp_pin "the cleanup trap must be installed" 'trap cleanup EXIT'
+  if printf '%s\n' "$exp_body" | grep -E '(^|[^A-Za-z_-])cargo[[:space:]]+(build|test|clippy|check|run)([[:space:]]|\)|$)' | grep -vq -- '--locked'; then
+    report "$exp_script runs a cargo build/test/clippy/check/run without --locked (QA Q3: the exported Cargo.lock must be what is built)"
+  fi
+  # the two reviewed greps that may end in `|| true`: the proto list and the golden list with no entry
+  if printf '%s\n' "$exp_body" | grep -E '\|\|[[:space:]]*true' | grep -vqE '^protos=|files\.expected'; then
+    report "$exp_script ignores a failure with || true (only the proto-list grep and the golden-list grep may; QA Q3)"
+  fi
+  exp_forbid "set +e switches off the error exit" 'set \+e'
+  exp_forbid "a CARGO_TARGET_DIR default taken from the caller (stale artefacts) or another value" 'CARGO_TARGET_DIR=("?\$\{CARGO_TARGET_DIR|[^"$])'
+  exp_forbid "a PROTOC value set for the build" '(^|[[:space:];])(export[[:space:]]+)?PROTOC='
+  exp_forbid "cargo must not be told to skip the lock or the network checks (--offline hides a missing dependency, --frozen is not --locked)" 'cargo[^|;&]*(--frozen|--offline)'
+  exp_forbid "a bare true line (a no-op that hides a failure)" '^[[:space:]]*true[[:space:]]*$'
+  exit0=$(printf '%s\n' "$exp_body" | grep -cE '^[[:space:]]*exit 0[[:space:]]*$' || true)
+  [ "$exit0" -le 2 ] || report "$exp_script has $exit0 bare 'exit 0' lines (the reviewed ones are --check-only and --update-manifest)"
 fi
 
 if [ "$status" -ne 0 ]; then

@@ -20,3 +20,4 @@ ci/public-export/repo-files/PULL_REQUEST_TEMPLATE.md  .github/PULL_REQUEST_TEMPL
 ci/public-export/repo-files/ISSUE_TEMPLATE/bug_report.yml  .github/ISSUE_TEMPLATE/bug_report.yml
 ci/public-export/repo-files/ISSUE_TEMPLATE/feature_request.yml  .github/ISSUE_TEMPLATE/feature_request.yml
 ci/public-export/repo-files/ISSUE_TEMPLATE/config.yml  .github/ISSUE_TEMPLATE/config.yml
+ci/public-export/repo-files/test-floor.txt   ci/baselines/test-floor.txt
