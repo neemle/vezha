@@ -84,6 +84,8 @@ mod auth_f1_qa_compare_tests;
 mod auth_f1_qa_tests;
 #[cfg(test)]
 mod auth_f1_tests;
+#[cfg(test)]
+mod auth_f1_tl_tests;
 mod auth_first;
 #[cfg(test)]
 mod auth_first_qa_tests;
