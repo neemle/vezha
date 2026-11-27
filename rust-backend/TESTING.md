@@ -28612,3 +28612,59 @@ Brittleness of the existing pins (harmless refactors that turn the guard red; ea
 ### Hygiene of this review
 
 Containers `r8m59at-*` stopped and removed by name; the cargo target directories lived inside the containers (nothing on the volumes); scratchpad files `r8m59at-*` removed by explicit name except the directory `r8m59at-guard` (recursive removal is hooked, 39 MB, a copy of the tree). The scratch branch `run8-m59-trial` (merge commit plus one regeneration commit, not for merging) stays. No production script was edited; the review adds this section only.
+
+## Integration 8 (VEZHA-59 round 1)
+
+Integration of VEZHA-59 round 1 onto main `f2b8813c` (CI green there), branch `run8-int8`: `run8-m59btlfix` (tip `9af6447d`: M4, M6, M7 with QA, QA-fix, TL review and the TL-notes batch) then `run8-m59a-tl` (tip `0eac56fa`: M0 to M3 with QA, QA-fix and TL review), each with `git merge --no-ff` (merge commits `5dc1eafd` and `2ce29235`), then five small commits. Nothing pushed, published or armed (the only armed piece is the private CI job `export-standalone`); no tracker ticket; `rust-backend/` code, `stack/`, `frontend/`, `ci/baselines/*`, `ci/arch/*` untouched (the VEZHA-33 F2 integration owns those). The branch sections are the evidence and are not repeated here: `## VEZHA-59 round 1 (M4, M6, M7)` with its QA, `### TL-notes batch` and TL review, and `## VEZHA-59 round 1 (M0-M3)` with its QA, QA-fix and `## VEZHA-59 M0-M3 TL review`.
+
+### Conflicts and their resolution
+
+The first merge was clean. The second had three textual conflicts, all "keep both" (as the TL reviews predicted): `ci/README.md` (both sections kept, one blank line between: "Public client repository: the proto mirror and the client fetch", then "Standalone export (VEZHA-59 M3)"); `ci/public-export/overlay.txt` (the five M6 lines DCO, PR template, three issue forms, plus `repo-files/test-floor.txt`); `rust-backend/TESTING.md` (git interleaved the two appended blocks of the same file at equal headings, so the file was rebuilt as main + the M4/M6/M7 sections + the M0-M3 sections; both branch files were pure appends to main, checked with `cmp`; no conflict marker, all six `## VEZHA-59` headings present once).
+
+### Items (each its own commit)
+
+| # | Commit | Status |
+|---|---|---|
+| 1 | `4ff53c39` | TL patch P1 applied to `scripts/ci/check-ci-guards.sh` section 8 (forbids `--no-scan` / `--no-overlay`, `\|\| :` / `\|\| [ 1 ]` / `&& false`, an `exit 0` that is not a bare line, any branch on `GITHUB_ACTIONS` / `CI`, `set +o`, `cp` / `mv` / `ln` / `tee` onto the golden-list copies; exactly one `target_dir=`; three more pinned fatal messages) and the `\|\| true` exemption tightened from the file name `files.expected` to the two reviewed greps (the `protos=$(grep ` line and the `grep -vE ... "$manifest" \|` line). `test-ci-guard-calls.sh` gained the TL's 11 weakenings as planted cases, each RED with the message of the new rule: 155 -> 166 cases, 140 -> 151 planted, 0 unexpected. The pristine script is green. |
+| 2a | `774fae4b` | `export-standalone.sh --update-manifest` (in the container, in a one-commit git repository made from `git archive HEAD`): 172 -> 178 paths; the diff by hand is exactly `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, `DCO`, `proto/CONTRACT_VERSION` (+6, nothing removed). |
+| 2b | `fbabd896` | `gen-scrub-checklist.sh` LAST, from the committed export: 510 entry lines, 74 differing lines (32 added, 42 removed), `--check` reproduces it. |
+| 3 | no change | CI limits: the job `export-standalone` already has `timeout-minutes: 40` and its export step 30 (rustup step 10), at or above the 30/40 the orchestrator set, so they stay. FINAL: job 40, step 30. Measured here (quota 6 CPUs, shared host, cold target, warm registry): the whole script 212 s, so the TL estimate of 15 to 22 minutes cold on a hosted runner leaves room. The first GitHub run decides: if it takes over 20 minutes raise the step to 40 and the job to 50, together with the pins of `check-ci-guards.sh` (the 1500 s build and clippy limits are inside pinned strings). `check-ci-guards.sh` and `test-ci-guard-calls.sh` are green with the values as they are. |
+| 4 | no change | Proto check (`proto/` gained `CONTRACT_VERSION`, five files lost `csharp_namespace`): `cargo check -p vezha-backend --locked` OK (64 s, cold); agent `cargo build --locked` OK (58 s, cold) with `PROTOC` unset (the vendored protoc), and again OK with the system `protoc` and `PROTOC_INCLUDE` at the vendored include directory (`protoc-bin-vendored-linux-x86_64-3.3.0/include`; the first attempt of this run had an empty include variable from a wrong `find` in my runner and the build script said so: harness error, not a finding); `check-mirror.sh --require-mode monorepo` OK (6 files, tree `5505f301...8cb6`); an independent python hash (LF-normalise unless NUL, sort bytewise, sha256 of the `path<TAB>sha256` list) equals `tree_sha256` and all six file lines of `proto.lock` (`PYHASH OK`). |
+| 5 | `09de88e9` | Consequence of 2a, found by the gate: `test-export-standalone-qa.sh` case Q2 hard-coded `wrote 172 paths`; it now matches `wrote [0-9]+ paths` (the case checks that the mode writes a list and exits 0; the golden list itself pins the count). |
+
+### Measured on the merged tree
+
+Container `vezha165-live:1`, `--cpus 6`, `bash -c`, tree streamed in with `git archive | tar` (the runner script added with `--add-file`, no bind mounts), `CARGO_HOME=/cargo-home` on the volume `vezha-shared-cargo`, targets in `/target/r8int8` on `vezha165-target`, host shared with two other build containers. The gates ran on tip `09de88e9`'s content except that the first pass was on `fbabd896` (the only difference is the Q2 pattern of item 5; the TESTING.md of this section is not an input of any gate).
+
+| Gate | Result |
+|---|---|
+| `export-standalone.sh` (full) | `OK: 178 files; built and tested standalone`, 212 s; export 1 s, scan `PASS (0 FAIL, 348 WARN, 43 excepted, 61 known)`, workflow check 0 FAIL, build 51 s, `agent-tests: OK: 546 passed (floor 546)` in 86 s, fmt and clippy gates of the export 58 s |
+| private tree, agent | `agent-tests.sh` 546 passed (floor 546), 103 s; `fmt-gate.sh agent` 1623 in 28 groups, baseline 1623 in 28, no slack; `clippy-gate.sh agent` 26 in 20 groups, baseline 26 in 20, no slack (no improvement and nothing new: the baselines stay) |
+| `check-ci-guards.sh` | OK |
+| `test-ci-guard-calls.sh` | 166 cases, 151 planted, 0 unexpected (33 s) |
+| `test-ci-paths.sh` | 56 cases, 17 planted, 0 unexpected |
+| `test-baseline-guard.sh` | 128 cases, 76 planted, 0 unexpected |
+| `test-export-standalone.sh` | 11 cases, 10 planted, 0 unexpected |
+| `test-export-standalone-qa.sh` | first pass: 95 cases, 72 red as planted, 4 known gaps, 1 unexpected (the hard-coded 172 of item 5). After the fix: 95 cases, 72 red as planted, 4 known gaps still open (the four by decision), 0 unexpected, OK (356 s) |
+| the six M4/M6/M7 scripts, `QA_STRICT=1` (`TL_STRICT=1` for the TL one) | proto 61 ok, fetch 63 ok, proto QA 69 ok and 0 gaps, fetch QA 75 ok and 0 gaps, TL 80 ok and 0 gaps, `test-public-workflows.sh` 209 passed |
+| `test-public-export.sh` | 136 passed (includes `scan.sh --selftest`, 168 passed, and the workflow suite, 209) |
+| `bash -n` | 76 tracked `*.sh`, 0 failures |
+| `gen-scrub-checklist.sh --check` | reproduced exactly |
+
+### Not run
+
+macOS, bash 3.2, a GitHub-hosted run of the job, `docker buildx build` of `Dockerfile.agent-linux` (all named as not run in the branch sections); `cargo deny` and `cargo about` (not in the image; `agent/Cargo.lock` and the notices were not changed by this integration). A host (Git Bash) run of `test-ci-guard-calls.sh` managed about 50 cases in ten minutes and was stopped, so the gates were run in the container only.
+
+### What the owner must do (an index into the branch sections, in the order of use; nothing is repeated)
+
+1. Before any publication: the secret rotation and the choice of a fresh history (F-01 to F-03, F-15), the employer IP position for the 653 lines (F-04), the licence choice and holder (F-05, F-06 notices), and filling `ci/public-export/denylist.patterns` (M0-M3 TL review F5: the scan is the only control of the initial export): `## VEZHA-60 pre-publication audit`, section 5. Also the owner review of the golden list (M0-M3 TL review (d) and F4: `baseline_guard.py`, tracker ids in 88 files, `SECURITY.md` and `CODEOWNERS` placeholders).
+2. Create the public organisation and repository (F-08), and the labels `bug` and `enhancement` that the issue forms name (M4 M6 M7 TL review (e)); set the three `XSFX_SHA256_*` pins and the `XSFX_REPO` owner of the public `release.yml` (M4 M6 M7 QA and TL review (e)).
+3. The key ceremony (two keys, offline, a signed dry run on a canary host before the fleet is offered a keyed build) and the `SECURITY.md` `TODO(owner)` markers: `## Agent integration 6 (VEZHA-61 round 1)`, `### Owner items` 2 and 3.
+4. The release note for agents with an `http://` endpoint (one release of grace, then removal, tripwire test in place): `## Agent integration 6`, `### Owner items` 1.
+5. The BSD-3-Clause notice for Google's protoc: optional, one line if counsel wants completeness (M0-M3 TL review F6).
+6. The cutover (arming), in this order, from `### Cutover checklist` of `## VEZHA-59 M4 M6 M7 TL review`: precondition (the public repository exists with a first release and its `proto/` hash equals `tree_sha256` of `proto.lock`); (1) `sync.sh ... --arm`; (2) the `proto-mirror` job with `check-mirror.sh --require-mode mirror`, bound in `check-ci-guards.sh`, CODEOWNERS for `/proto/` and `/proto.lock`, `public_proto_tree=` in the lock (F10); (3) `client.lock` in its own reviewed commit (`signature_required=no` needs `unsigned_ack=<tag>` for the unsigned first release); (4) delete the moved code; (5) the advisory drift job. Until then nothing of M4, M6 and M7 is called by a workflow.
+7. The first GitHub run of `export-standalone`: look at the minutes (item 3 above) and decide the limits; run `docker buildx build` of the agent Dockerfiles by hand or in the first public run.
+
+### Leftovers
+
+Containers `r8int8-*` ran with `--rm` (none left). The target subdirectories `/target/r8int8/ag` and `/target/r8int8/be` were `cargo clean`ed and the empty `/target/r8int8/tmp` (the `TMPDIR` of the export run) removed in a last container. Scratchpad files `r8i8-*` removed by explicit name (see the report for anything that could not be).
