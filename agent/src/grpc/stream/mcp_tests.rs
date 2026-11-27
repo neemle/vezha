@@ -124,7 +124,7 @@ async fn an_unknown_command_type_is_still_skipped() {
     assert_eq!(results[0].command_id, "y");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_active_agent_answers_through_the_loop() {
     let active = McpFsConfig {
@@ -181,7 +181,7 @@ fn the_hello_advertises_the_capability_only_while_the_feature_is_active() {
         ..McpFsConfig::default()
     };
     let hello = hello_for(active);
-    if cfg!(unix) {
+    if cfg!(target_os = "linux") {
         assert_eq!(hello.capabilities, vec!["mcp_fs_v1".to_string()]);
     } else {
         assert!(
@@ -246,7 +246,7 @@ fn a_hello_built_from_a_loaded_file_follows_the_fail_safe_load() {
                 "[mcp_fs]\nenabled = true\nroots = [{}]\n",
                 toml::Value::String(a_root())
             ),
-            cfg!(unix),
+            cfg!(target_os = "linux"),
         ),
         (
             "[mcp_fs]\nenabled = true\nroots = [\"relative\"]\n".to_string(),

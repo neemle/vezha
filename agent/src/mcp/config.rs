@@ -11,8 +11,9 @@
 //!
 //! Default deny: an absent table, `enabled = false` and an empty `roots` list all mean "off". The
 //! feature is active only when `enabled` is true AND at least one valid root is configured AND the
-//! platform can offer it ([`McpFsConfig::gate_on`]). On Windows (not offered in wave A) an enabled
-//! table with a valid root is `UnsupportedPlatform`: the file commands answer
+//! platform can offer it ([`McpFsConfig::gate_on`]). Wave A is LINUX ONLY (the read engine of slice
+//! A2 is built on `openat2` and `/proc/self/fd`): on macOS, the BSDs, Windows and every other
+//! platform an enabled table with a valid root is `UnsupportedPlatform`: the file commands answer
 //! `mcp_fs_unsupported_platform` and the probe says `platform_supported = false`.
 //!
 //! FAIL-SAFE (an optional feature must never take a managed host offline): a bad `[mcp_fs]` (a
@@ -72,14 +73,16 @@ impl Default for McpFsConfig {
     }
 }
 
-/// This build runs on Windows (a constant of the build; every decision takes it as a parameter so
-/// that the Windows behaviour is testable on any platform).
-pub const IS_WINDOWS: bool = cfg!(windows);
+/// The operating system of this build, as `std::env::consts::OS` names it (`"linux"`, `"macos"`,
+/// `"windows"`, `"freebsd"`, ...). A constant of the build; every decision takes the OS as a
+/// parameter so that the behaviour of each platform is testable on any host.
+pub const OS: &str = std::env::consts::OS;
 
-/// True when the operating system can offer the file commands: everything but Windows in wave A
-/// (architect decision D4).
-pub const fn platform_supported_on(is_windows: bool) -> bool {
-    !is_windows
+/// True when the operating system can offer the file commands: LINUX ONLY in wave A (architect
+/// decision D4: `openat2`, `/proc/self/fd`; TL review F4). Any other name, known or not, is
+/// unsupported until that platform is implemented and tested.
+pub fn platform_supported_on(os: &str) -> bool {
+    os == "linux"
 }
 
 /// What the file commands do on this host (see [`McpFsConfig::gate_on`]).
@@ -88,7 +91,7 @@ pub enum Gate {
     /// Off: the operator did not enable it or gave no valid root. `mcp_fs_disabled`.
     Disabled,
     /// The operator enabled it with a valid root but this operating system cannot offer it
-    /// (Windows in wave A): `mcp_fs_unsupported_platform`, the probe says so.
+    /// (anything but Linux in wave A): `mcp_fs_unsupported_platform`, the probe says so.
     UnsupportedPlatform,
     /// The file commands answer with content.
     Active,
@@ -120,9 +123,9 @@ pub struct Assessment {
     pub warnings: Vec<String>,
 }
 
-/// Reads the `[mcp_fs]` value of the parsed `agent.toml` (`None` = no table) on a platform that is
-/// Windows or not. Never fails; see the module comment for the semantics.
-pub fn assess_on(value: Option<&toml::Value>, is_windows: bool) -> Assessment {
+/// Reads the `[mcp_fs]` value of the parsed `agent.toml` (`None` = no table) on the given operating
+/// system (`std::env::consts::OS` names). Never fails; see the module comment for the semantics.
+pub fn assess_on(value: Option<&toml::Value>, os: &str) -> Assessment {
     let mut out = Assessment {
         config: McpFsConfig::default(),
         errors: Vec::new(),
@@ -182,7 +185,7 @@ pub fn assess_on(value: Option<&toml::Value>, is_windows: bool) -> Assessment {
                 .to_string(),
         );
     }
-    if config.gate_on(is_windows) == Gate::UnsupportedPlatform {
+    if config.gate_on(os) == Gate::UnsupportedPlatform {
         out.warnings.push(
             "mcp_fs is enabled but this platform does not offer file access in this release: \
              the commands answer mcp_fs_unsupported_platform"
@@ -237,10 +240,10 @@ impl McpFsConfig {
     /// built in code or changed after the load cannot open `/`) is `Active`, or
     /// `UnsupportedPlatform` where the platform cannot offer it; anything else is `Disabled` (an
     /// operator who did not switch it on, or gave no usable root, gets the plain "off").
-    pub fn gate_on(&self, is_windows: bool) -> Gate {
+    pub fn gate_on(&self, os: &str) -> Gate {
         if !self.enabled || self.roots.is_empty() || self.validate().is_err() {
             Gate::Disabled
-        } else if !platform_supported_on(is_windows) {
+        } else if !platform_supported_on(os) {
             Gate::UnsupportedPlatform
         } else {
             Gate::Active
@@ -250,7 +253,7 @@ impl McpFsConfig {
     /// The file commands answer with content on this build.
     #[cfg(test)]
     pub fn is_active(&self) -> bool {
-        self.gate_on(IS_WINDOWS) == Gate::Active
+        self.gate_on(OS) == Gate::Active
     }
 }
 

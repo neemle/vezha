@@ -7,8 +7,9 @@
 //! The rule of the whole module: DEFAULT DENY. Every command of the family is answered, never left
 //! silent (a silent agent makes the backend wait its 30 s command budget), and while the feature is
 //! not active (`[mcp_fs] enabled = true` and at least one valid root, see [`config::McpFsConfig`]) the
-//! answer is the stable `mcp_fs_disabled`, whatever the cloud sends. On Windows (wave A offers no file
-//! access there, architect D4) an ENABLED agent answers `mcp_fs_unsupported_platform` to the three file
+//! answer is the stable `mcp_fs_disabled`, whatever the cloud sends. Wave A is Linux only (architect D4,
+//! TL review F4): on any other OS (Windows, macOS, the BSDs) an ENABLED agent answers
+//! `mcp_fs_unsupported_platform` to the three file
 //! commands and its probe says `platform_supported = false`; it never advertises the capability.
 
 use base64::Engine as _;
@@ -35,12 +36,12 @@ pub const ERROR_NOT_IMPLEMENTED: &str = "mcp_fs_not_implemented";
 /// The capability list of a `Hello`: `["mcp_fs_v1"]` only while the feature is active, else empty
 /// (an agent with no `[mcp_fs]` table sends exactly what a release before contract 1.1.0 sent).
 pub fn capabilities(cfg: &McpFsConfig) -> Vec<String> {
-    capabilities_on(cfg, config::IS_WINDOWS)
+    capabilities_on(cfg, config::OS)
 }
 
-/// [`capabilities`] on a platform that is Windows or not (pure, for the tests of both).
-pub fn capabilities_on(cfg: &McpFsConfig, is_windows: bool) -> Vec<String> {
-    if cfg.gate_on(is_windows) == Gate::Active {
+/// [`capabilities`] on the given operating system (pure, for the tests of every platform).
+pub fn capabilities_on(cfg: &McpFsConfig, os: &str) -> Vec<String> {
+    if cfg.gate_on(os) == Gate::Active {
         vec![CAPABILITY_FS_V1.to_string()]
     } else {
         Vec::new()
@@ -66,25 +67,25 @@ pub fn is_mcp_command(command_type: CommandType) -> bool {
 /// The answer to `cmd`, or `None` when it is not one of the four file commands. Pure and
 /// synchronous: the stream loop sends the result. Never inspects `params` while the feature is off.
 pub fn handle_command(cfg: &McpFsConfig, cmd: &Command) -> Option<CommandResult> {
-    handle_command_on(cfg, cmd, config::IS_WINDOWS)
+    handle_command_on(cfg, cmd, config::OS)
 }
 
-/// [`handle_command`] on a platform that is Windows or not (pure, for the tests of both).
+/// [`handle_command`] on the given operating system (pure, for the tests of every platform).
 pub fn handle_command_on(
     cfg: &McpFsConfig,
     cmd: &Command,
-    is_windows: bool,
+    os: &str,
 ) -> Option<CommandResult> {
     let command_type = cmd.command_type();
     if !is_mcp_command(command_type) {
         return None;
     }
     let command_id = cmd.command_id.clone();
-    match cfg.gate_on(is_windows) {
+    match cfg.gate_on(os) {
         Gate::Disabled => return Some(refusal(command_id, ERROR_DISABLED)),
         // like `Disabled`, `params` is never looked at; the probe tells what this host can do
         Gate::UnsupportedPlatform if command_type == CommandType::McpProbe => {
-            return Some(probe(cfg, command_id, is_windows));
+            return Some(probe(cfg, command_id, os));
         }
         Gate::UnsupportedPlatform => {
             let code = FsErrorCode::UnsupportedPlatform;
@@ -98,14 +99,15 @@ pub fn handle_command_on(
         return Some(refusal(command_id, &error_text(code)));
     }
     Some(match command_type {
-        CommandType::McpProbe => probe(cfg, command_id, is_windows),
+        CommandType::McpProbe => probe(cfg, command_id, os),
         _ => not_implemented(command_id),
     })
 }
 
-/// The base64 text of a request may be at most this long (a request holds a path, a cursor and up to
-/// 64 roots of at most 4096 bytes, so 64 KiB of text is generous and bounds the work of a bad sender).
-const MAX_REQUEST_TEXT: usize = 64 * 1024;
+/// The base64 text of a request may be at most this long. The largest request the proto allows (a path
+/// of 4096 bytes, a cursor of 1024, 64 roots of 4096 bytes: 267 462 protobuf bytes) is 356 616
+/// characters of base64, so 384 KiB; it still bounds the work of a bad sender.
+const MAX_REQUEST_TEXT: usize = 384 * 1024;
 
 /// `params["req"]` of `command_type` is a well-formed request of the matching message. `MCP_PROBE`
 /// may come without one (it has nothing to say); the three file commands need it.
@@ -154,14 +156,14 @@ fn not_implemented(command_id: String) -> CommandResult {
 }
 
 /// `MCP_PROBE`: what the host allows. Reports counts and limits only, never a path.
-fn probe(cfg: &McpFsConfig, command_id: String, is_windows: bool) -> CommandResult {
+fn probe(cfg: &McpFsConfig, command_id: String, os: &str) -> CommandResult {
     let response = McpProbeResponse {
         error: FsErrorCode::Unspecified as i32,
         root_count: u32::try_from(cfg.roots.len()).unwrap_or(u32::MAX),
         max_read_bytes: cfg.max_read_bytes,
         max_list_entries: cfg.max_list_entries,
-        platform_supported: config::platform_supported_on(is_windows),
-        capabilities: capabilities_on(cfg, is_windows),
+        platform_supported: config::platform_supported_on(os),
+        capabilities: capabilities_on(cfg, os),
     };
     CommandResult {
         command_id,

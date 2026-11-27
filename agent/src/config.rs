@@ -186,7 +186,7 @@ impl AgentConfig {
         // problem is logged here, at the run path, naming the key and never a path.
         let table = content.parse::<toml::Table>().unwrap_or_default();
         let assessment =
-            crate::mcp::config::assess_on(table.get("mcp_fs"), crate::mcp::config::IS_WINDOWS);
+            crate::mcp::config::assess_on(table.get("mcp_fs"), crate::mcp::config::OS);
         for error in &assessment.errors {
             tracing::error!("{error}");
         }

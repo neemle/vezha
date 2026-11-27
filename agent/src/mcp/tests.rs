@@ -85,7 +85,7 @@ fn an_invalid_root_answers_disabled_for_every_command() {
         &cfg(true, vec![abs("srv/fixture"), String::new()]),
         "empty root",
     );
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     assert_disabled(&cfg(true, vec!["/".to_string()]), "slash root");
 }
 
@@ -131,7 +131,7 @@ fn the_capability_is_advertised_only_while_the_feature_is_active() {
     assert!(capabilities(&cfg(true, vec!["relative".to_string()])).is_empty());
     assert_eq!(CAPABILITY_FS_V1, "mcp_fs_v1");
     let active = capabilities(&cfg(true, vec![abs("srv/fixture")]));
-    if cfg!(unix) {
+    if cfg!(target_os = "linux") {
         assert_eq!(active, vec!["mcp_fs_v1".to_string()]);
     } else {
         assert!(
@@ -141,7 +141,7 @@ fn the_capability_is_advertised_only_while_the_feature_is_active() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn an_active_agent_answers_the_probe_and_says_not_implemented_for_the_rest() {
     use crate::grpc::proto::McpProbeResponse;
@@ -178,7 +178,7 @@ fn an_active_agent_answers_the_probe_and_says_not_implemented_for_the_rest() {
 }
 
 /// A command carrying `req` as its request text.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn with_request(command_type: CommandType, id: &str, req: &str) -> Command {
     Command {
         command_id: id.to_string(),
@@ -190,7 +190,7 @@ fn with_request(command_type: CommandType, id: &str, req: &str) -> Command {
 /// An active agent checks the envelope of every request: a missing, oversize, non-base64 or
 /// non-protobuf request is refused with its own code, a well-formed one passes (the probe also
 /// without a request). A disabled agent never looks (the first tests of this file).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn an_active_agent_refuses_a_bad_request_envelope() {
     use crate::grpc::proto::{FsReadRequest, FsStatRequest};
@@ -275,6 +275,8 @@ fn the_error_texts_follow_the_code_names() {
             "mcp_fs_unsupported_platform",
         ),
         (FsErrorCode::BadRequest, "mcp_fs_bad_request"),
+        (FsErrorCode::Busy, "mcp_fs_busy"),
+        (FsErrorCode::Timeout, "mcp_fs_timeout"),
     ];
     for (code, text) in table {
         assert_eq!(error_text(code), text);
@@ -288,14 +290,14 @@ fn the_error_texts_follow_the_code_names() {
 ///
 /// Windows (architect D4): an ENABLED agent with a valid root answers `mcp_fs_unsupported_platform`
 /// to the three file commands without looking at the request, never advertises the capability, and
-/// its probe says `platform_supported = false`. The platform is a parameter (`*_on(.., is_windows)`),
-/// so this runs on every host. Planted failure: `gate_on` that ignores `is_windows` (an enabled
+/// its probe says `platform_supported = false`. The platform is a parameter (`*_on(.., os)`),
+/// so this runs on every host. Planted failure: `gate_on` that ignores `os` (an enabled
 /// Windows agent answers a read): red.
 #[test]
 fn an_enabled_windows_agent_answers_unsupported_platform() {
     use crate::grpc::proto::McpProbeResponse;
     let enabled = cfg(true, vec![abs("srv/fixture")]);
-    assert_eq!(enabled.gate_on(true), Gate::UnsupportedPlatform);
+    assert_eq!(enabled.gate_on("windows"), Gate::UnsupportedPlatform);
     for command_type in [
         CommandType::FsList,
         CommandType::FsStat,
@@ -303,7 +305,7 @@ fn an_enabled_windows_agent_answers_unsupported_platform() {
     ] {
         // garbage request: nothing may look at it
         let id = format!("win-{}", command_type as i32);
-        let result = handle_command_on(&enabled, &command(command_type, &id), true).unwrap();
+        let result = handle_command_on(&enabled, &command(command_type, &id), "windows").unwrap();
         assert_eq!(result.command_id, id);
         assert!(!result.success, "{command_type:?}");
         assert_eq!(
@@ -313,7 +315,7 @@ fn an_enabled_windows_agent_answers_unsupported_platform() {
         assert!(result.output.is_empty(), "{command_type:?}");
     }
     // the probe is answered: success, platform_supported = false, no capability, counts only
-    let probe = handle_command_on(&enabled, &command(CommandType::McpProbe, "p"), true).unwrap();
+    let probe = handle_command_on(&enabled, &command(CommandType::McpProbe, "p"), "windows").unwrap();
     assert!(probe.success && probe.error.is_empty(), "{probe:?}");
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&probe.output)
@@ -324,11 +326,11 @@ fn an_enabled_windows_agent_answers_unsupported_platform() {
     assert_eq!(response.root_count, 1);
     assert!(!bytes.windows(7).any(|w| w == b"fixture"));
     // never advertised on Windows, whatever the table says
-    assert!(capabilities_on(&enabled, true).is_empty());
+    assert!(capabilities_on(&enabled, "windows").is_empty());
     // the same configuration is active elsewhere (the platform is the only difference)
-    assert_eq!(enabled.gate_on(false), Gate::Active);
+    assert_eq!(enabled.gate_on("linux"), Gate::Active);
     assert_eq!(
-        capabilities_on(&enabled, false),
+        capabilities_on(&enabled, "linux"),
         vec!["mcp_fs_v1".to_string()]
     );
     // (the probe of an ACTIVE agent looks at its request: none is fine for a probe)
@@ -337,7 +339,7 @@ fn an_enabled_windows_agent_answers_unsupported_platform() {
         command_type: CommandType::McpProbe as i32,
         params: HashMap::new(),
     };
-    let on_unix = handle_command_on(&enabled, &no_request, false).expect("answered");
+    let on_unix = handle_command_on(&enabled, &no_request, "linux").expect("answered");
     assert!(on_unix.success, "{on_unix:?}");
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&on_unix.output)
@@ -360,11 +362,11 @@ fn a_windows_agent_that_is_not_enabled_answers_disabled() {
         ("bad root", cfg(true, vec!["relative".to_string()])),
     ] {
         for command_type in FS_COMMANDS {
-            let result = handle_command_on(&config, &command(command_type, "w"), true).unwrap();
+            let result = handle_command_on(&config, &command(command_type, "w"), "windows").unwrap();
             assert_eq!(result.error, "mcp_fs_disabled", "{why}: {command_type:?}");
             assert!(!result.success && result.output.is_empty(), "{why}");
         }
-        assert!(capabilities_on(&config, true).is_empty(), "{why}");
+        assert!(capabilities_on(&config, "windows").is_empty(), "{why}");
     }
 }
 
@@ -568,14 +570,14 @@ fn qa_twenty_thousand_hostile_requests_are_always_answered_within_bounds() {
         assert_eq!(off.error, "mcp_fs_disabled");
         assert!(off.output.is_empty() && !off.success);
         qa_check_answer(&off, &id, command_type, "disabled");
-        if cfg!(unix) {
+        if cfg!(target_os = "linux") {
             let on = handle_command(&active, &command).expect("active: answered");
             qa_check_answer(&on, &id, command_type, "active");
             *kinds.entry(on.error.clone()).or_default() += 1;
         }
     }
     // the corpus reaches every refusal class and the success path, or it proves nothing
-    if cfg!(unix) {
+    if cfg!(target_os = "linux") {
         for class in [
             "",
             "mcp_fs_bad_request",
@@ -601,7 +603,7 @@ fn qa_twenty_thousand_hostile_requests_are_always_answered_within_bounds() {
 
 /// A 4 GiB length, an offset of 2^64-1 and 20000 empty roots in one request: the request is only
 /// decoded, nothing is sized from it, the answer is immediate. The text cap bounds the decode.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn qa_a_huge_length_and_many_roots_allocate_nothing_and_answer_at_once() {
     use crate::grpc::proto::{FsListRequest, FsReadRequest};
@@ -639,7 +641,7 @@ fn qa_a_huge_length_and_many_roots_allocate_nothing_and_answer_at_once() {
 /// The text cap is exact: MAX_REQUEST_TEXT bytes of text are looked at (garbage: bad_request),
 /// one more is refused before any decoding; a 4 MiB text (the largest gRPC message tonic accepts by
 /// default) is refused at once, and a disabled agent never looks at it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn qa_the_text_cap_is_exact_and_a_4_mib_text_is_refused_before_decoding() {
     let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
@@ -666,7 +668,7 @@ fn qa_the_text_cap_is_exact_and_a_4_mib_text_is_refused_before_decoding() {
 
 /// A probe answer is counts and limits only: the same bytes whatever the roots are called (only
 /// their number changes the answer).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn qa_the_probe_answer_depends_on_the_number_of_roots_not_on_their_names() {
     let a = cfg(
@@ -690,7 +692,7 @@ fn qa_the_probe_answer_depends_on_the_number_of_roots_not_on_their_names() {
 /// Every file command refuses a request that is not ITS message (a field-1 varint where a string is
 /// expected), not only the ones another test happens to pick. Planted failure: the `FsList` decode
 /// replaced by `true` in `check_request`: red.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn qa_each_command_refuses_a_request_that_is_not_its_message() {
     let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
@@ -715,7 +717,7 @@ fn qa_each_command_refuses_a_request_that_is_not_its_message() {
 }
 
 /// The generated code reads an enum field of a response as a raw `i32`: a value from a LATER contract
-/// (an `FsErrorCode` 10, an `FsEntryType` 9) decodes, but the generated accessor then answers the
+/// (an `FsErrorCode` 99, an `FsEntryType` 9) decodes, but the generated accessor then answers the
 /// DEFAULT (`Unspecified` = "no error"). A reader of these responses (the backend, a later slice)
 /// must test the raw field (`error != 0`), never `response.error() == Unspecified`. Pinned here so the
 /// trap is a test, not a discovery.
@@ -723,12 +725,12 @@ fn qa_each_command_refuses_a_request_that_is_not_its_message() {
 fn qa_an_unknown_error_code_decodes_as_a_raw_number_and_the_accessor_hides_it() {
     use crate::grpc::proto::{FsEntry, FsReadResponse};
     let future = FsReadResponse {
-        error: 10,
+        error: 99,
         ..Default::default()
     };
     let decoded = FsReadResponse::decode(future.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded.error, 10, "the raw field keeps the unknown code");
-    assert!(FsErrorCode::try_from(10).is_err());
+    assert_eq!(decoded.error, 99, "the raw field keeps the unknown code");
+    assert!(FsErrorCode::try_from(99).is_err());
     assert_eq!(
         decoded.error(),
         FsErrorCode::Unspecified,
@@ -743,14 +745,13 @@ fn qa_an_unknown_error_code_decodes_as_a_raw_number_and_the_accessor_hides_it() 
     assert!(crate::grpc::proto::FsEntryType::try_from(9).is_err());
 }
 
-/// TL review, finding F1: a request that sits exactly at every cap the proto states (a path of 4096
-/// bytes, a cursor of 1024, 64 roots of 4096 bytes each) is a LEGAL request, but its base64 text is
-/// about 356 000 characters and the agent's text cap (`MAX_REQUEST_TEXT`) is 65 536, so the agent
-/// answers `mcp_fs_too_large`. Run it with `cargo test -- --ignored tl_a_request`: it is red until
-/// the cap is raised (about 384 KiB) or the caps of the proto are lowered; then drop the `ignore`.
-#[cfg(unix)]
+/// TL review, finding F1 (fixed by P1): a request that sits exactly at every cap the proto states (a
+/// path of 4096 bytes, a cursor of 1024, 64 roots of 4096 bytes each) is a LEGAL request; its base64
+/// text is 356 616 characters and the agent's text cap (`MAX_REQUEST_TEXT`, 384 KiB) must admit it.
+/// It was refused as `mcp_fs_too_large` while the cap was 64 KiB. Planted failure: the cap lowered
+/// again (to 64 KiB): red.
+#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "TL review finding F1: the text cap is below the text of a request within the proto caps"]
 fn tl_a_request_at_every_cap_of_the_contract_is_not_refused_as_too_large() {
     use crate::grpc::proto::FsListRequest;
     let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
@@ -763,8 +764,123 @@ fn tl_a_request_at_every_cap_of_the_contract_is_not_refused_as_too_large() {
             .collect(),
     };
     assert!(request.roots.iter().all(|r| r.len() == 4096));
+    assert_eq!(request.encode_to_vec().len(), 267_462);
     let text = base64::engine::general_purpose::STANDARD.encode(request.encode_to_vec());
-    assert!(text.len() > MAX_REQUEST_TEXT, "{} chars", text.len());
+    assert_eq!(text.len(), 356_616);
+    assert!(text.len() <= MAX_REQUEST_TEXT, "{} chars", text.len());
+    // the cap is the documented 384 KiB (proto comment: request text <= 393216 characters)
+    assert_eq!(MAX_REQUEST_TEXT, 393_216);
     let answer = handle_command(&active, &with_request(CommandType::FsList, "c", &text)).unwrap();
     assert_ne!(answer.error, "mcp_fs_too_large", "a legal request refused");
+    assert_eq!(answer.error, "mcp_fs_not_implemented");
+}
+
+/// The 64 KiB class of the old cap is now inside the cap: a text of 65 537 characters is looked at
+/// (it is not base64 of a request: `bad_request`), one byte over the NEW cap is refused as too
+/// large before any decoding, and so is a 4 MiB text.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_old_64_kib_cap_is_gone_and_the_new_one_refuses_before_decoding() {
+    let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
+    let err = |s: &str| {
+        handle_command(&active, &with_request(CommandType::FsRead, "c", s))
+            .unwrap()
+            .error
+    };
+    assert_eq!(err(&"A".repeat(64 * 1024 + 1)), "mcp_fs_bad_request");
+    assert_eq!(err(&"A".repeat(384 * 1024)), "mcp_fs_bad_request");
+    assert_eq!(err(&"A".repeat(384 * 1024 + 1)), "mcp_fs_too_large");
+    assert_eq!(err(&"A".repeat(4 * 1024 * 1024)), "mcp_fs_too_large");
+}
+
+/// TL review, finding F4: wave A is Linux only (the design of D4 is `openat2` and `/proc/self/fd`).
+/// The platform is a parameter, so every OS name is tried on every host: only `"linux"` is
+/// supported; macOS, the BSDs, Windows, Android, an unknown name and the empty string answer
+/// `mcp_fs_unsupported_platform` to the three file commands, say `platform_supported = false` in the
+/// probe and never advertise the capability. Planted failure: `platform_supported_on` widened to
+/// `os != "windows"` (the old rule): red for macos, freebsd and the others.
+#[test]
+fn only_linux_offers_file_access_and_every_other_os_is_unsupported() {
+    use crate::grpc::proto::McpProbeResponse;
+    let enabled = cfg(true, vec![abs("srv/fixture")]);
+    for os in [
+        "linux",
+        "macos",
+        "windows",
+        "freebsd",
+        "openbsd",
+        "netbsd",
+        "dragonfly",
+        "solaris",
+        "android",
+        "ios",
+        "",
+    ] {
+        let supported = os == "linux";
+        assert_eq!(config::platform_supported_on(os), supported, "{os:?}");
+        let gate = enabled.gate_on(os);
+        assert_eq!(
+            gate,
+            if supported {
+                Gate::Active
+            } else {
+                Gate::UnsupportedPlatform
+            },
+            "{os:?}"
+        );
+        assert_eq!(
+            capabilities_on(&enabled, os),
+            if supported {
+                vec!["mcp_fs_v1".to_string()]
+            } else {
+                Vec::new()
+            },
+            "{os:?}"
+        );
+        // not enabled stays plain disabled whatever the platform
+        let off = McpFsConfig::default();
+        assert_eq!(off.gate_on(os), Gate::Disabled, "{os:?}");
+        let refused = handle_command_on(&off, &command(CommandType::FsRead, "d"), os).unwrap();
+        assert_eq!(refused.error, "mcp_fs_disabled", "{os:?}");
+        // the probe is answered everywhere and tells the truth
+        let probe = handle_command_on(&enabled, &command(CommandType::McpProbe, "p"), os).unwrap();
+        assert!(probe.success, "{os:?}: {probe:?}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&probe.output)
+            .expect("base64");
+        let response = McpProbeResponse::decode(bytes.as_slice()).expect("a McpProbeResponse");
+        assert_eq!(response.platform_supported, supported, "{os:?}");
+        assert_eq!(response.capabilities.is_empty(), !supported, "{os:?}");
+        if !supported {
+            for command_type in [
+                CommandType::FsList,
+                CommandType::FsStat,
+                CommandType::FsRead,
+            ] {
+                let result = handle_command_on(&enabled, &command(command_type, "u"), os).unwrap();
+                assert!(!result.success, "{os:?} {command_type:?}");
+                assert_eq!(
+                    result.error, "mcp_fs_unsupported_platform",
+                    "{os:?} {command_type:?}"
+                );
+                assert!(result.output.is_empty(), "{os:?}");
+            }
+        }
+    }
+    // the report of the start-up says it once, on every platform but Linux
+    let value: toml::Value = toml::from_str(&format!(
+        "enabled = true\nroots = [{}]\n",
+        toml::Value::String(abs("srv/fixture"))
+    ))
+    .unwrap();
+    for os in ["macos", "freebsd", "windows"] {
+        let out = config::assess_on(Some(&value), os);
+        assert!(out.errors.is_empty(), "{os}: {out:?}");
+        assert_eq!(out.warnings.len(), 1, "{os}: {out:?}");
+    }
+    let linux = config::assess_on(Some(&value), "linux");
+    assert!(
+        linux.errors.is_empty() && linux.warnings.is_empty(),
+        "{linux:?}"
+    );
 }

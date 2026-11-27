@@ -102,7 +102,7 @@ fn the_feature_needs_enabled_and_a_root() {
     assert!(crate::mcp::capabilities(&with_roots(false, a_root)).is_empty());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn an_enabled_table_with_a_valid_root_is_active() {
     let cfg = parse("[mcp_fs]\nenabled = true\nroots = [\"/srv/fixture\", \"/etc/fixture\"]\nmax_read_bytes = 1000\nmax_list_entries = 50\n");
@@ -165,7 +165,7 @@ fn a_bad_root_is_refused_with_a_message_that_names_the_index_and_no_path() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_unix_roots_that_name_everything_or_are_not_normalised_are_refused() {
     for (root, class) in [
@@ -189,7 +189,7 @@ fn the_unix_roots_that_name_everything_or_are_not_normalised_are_refused() {
 /// `is_active` re-checks the configuration: a value built in code (or edited after the load) with
 /// the root `/` never opens the feature. Planted failure: drop `self.validate().is_ok()` from
 /// `is_active`: red (and the capability test with it).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_root_of_slash_never_activates_the_feature_even_when_built_in_code() {
     let cfg = with_roots(true, vec!["/".to_string()]);
@@ -346,9 +346,9 @@ fn a_bad_table_never_stops_the_agent_the_feature_is_forced_off_with_one_error() 
     ));
     let good = good.expect("a valid table loads");
     assert_eq!(good.mcp_fs.roots, vec![abs("srv/fixture")]);
-    assert_eq!(good.mcp_fs.is_active(), cfg!(unix));
-    // (on Windows the load says once that the platform offers no file access)
-    assert_eq!(log.contains("mcp_fs"), cfg!(windows), "{log}");
+    assert_eq!(good.mcp_fs.is_active(), cfg!(target_os = "linux"));
+    // (on a platform other than Linux the load says once that the platform offers no file access)
+    assert_eq!(log.contains("mcp_fs"), !cfg!(target_os = "linux"), "{log}");
     assert!(level_lines(&log, "ERROR").is_empty(), "{log}");
 
     // no table: loads, disabled, silent (the config of every agent in the field)
@@ -409,11 +409,11 @@ fn an_enabled_table_without_a_root_and_a_misspelt_key_are_warned_about_once() {
     ));
     let cfg = cfg.unwrap();
     assert_eq!(cfg.mcp_fs.roots, vec![abs("srv/fixture")]);
-    assert_eq!(cfg.mcp_fs.is_active(), cfg!(unix));
+    assert_eq!(cfg.mcp_fs.is_active(), cfg!(target_os = "linux"));
     // (plus the one platform warning on Windows)
     assert_eq!(
         level_lines(&log, "WARN").len(),
-        1 + usize::from(cfg!(windows)),
+        1 + usize::from(!cfg!(target_os = "linux")),
         "{log}"
     );
     assert!(log.contains("unknown key \"future_key\""), "{log}");
@@ -438,27 +438,27 @@ fn the_windows_report_warns_and_a_bad_table_is_the_same_error_everywhere() {
         toml::Value::String(abs("srv/fixture"))
     ))
     .unwrap();
-    let win = assess_on(Some(&value), true);
+    let win = assess_on(Some(&value), "windows");
     assert!(win.errors.is_empty(), "{win:?}");
     assert_eq!(win.warnings.len(), 1, "{win:?}");
     assert!(win.warnings[0].contains("unsupported_platform"), "{win:?}");
-    assert_eq!(win.config.gate_on(true), Gate::UnsupportedPlatform);
-    let other = assess_on(Some(&value), false);
+    assert_eq!(win.config.gate_on("windows"), Gate::UnsupportedPlatform);
+    let other = assess_on(Some(&value), "linux");
     assert!(
         other.errors.is_empty() && other.warnings.is_empty(),
         "{other:?}"
     );
-    assert_eq!(other.config.gate_on(false), Gate::Active);
+    assert_eq!(other.config.gate_on("linux"), Gate::Active);
 
     let bad: toml::Value = toml::from_str("enabled = true\nroots = [\"relative\"]\n").unwrap();
-    for is_windows in [true, false] {
-        let out = assess_on(Some(&bad), is_windows);
+    for os in ["windows", "linux", "macos"] {
+        let out = assess_on(Some(&bad), os);
         assert_eq!(out.errors.len(), 1, "{out:?}");
         assert_eq!(out.config, McpFsConfig::default());
-        assert_eq!(out.config.gate_on(is_windows), Gate::Disabled);
+        assert_eq!(out.config.gate_on(os), Gate::Disabled);
     }
     // no table at all
-    let none = assess_on(None, true);
+    let none = assess_on(None, "windows");
     assert!(none.errors.is_empty() && none.warnings.is_empty());
     assert_eq!(none.config, McpFsConfig::default());
 }
@@ -496,7 +496,7 @@ fn the_default_table_is_not_written_and_a_configured_one_round_trips() {
 /// Roots a Windows or shell habit produces, on a Unix agent: none is absolute here, none is
 /// accepted, and none activates the feature (a verbatim path, a UNC share, a drive path, `~`, an
 /// environment variable, a URL, a leading blank).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn qa_foreign_and_shell_spellings_of_a_root_are_refused_on_unix() {
     for root in [
@@ -622,7 +622,7 @@ fn qa_wrong_types_and_out_of_range_limits_switch_the_feature_off_and_never_stop_
 /// Keys are case-sensitive and a misspelt one is ignored: the feature then stays OFF (fail closed),
 /// whatever else the table says (an operator typo cannot switch the feature on). The warning that
 /// names the key is pinned by `an_enabled_table_without_a_root_and_a_misspelt_key_are_warned_about_once`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn qa_a_misspelt_key_leaves_the_feature_off() {
     for body in [
