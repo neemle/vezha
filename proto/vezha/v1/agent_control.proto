@@ -280,6 +280,25 @@ enum CommandType {
   // response message with its `error` set, or is empty when the agent refuses before decoding (disabled).
   // An agent that does not know these values (before contract 1.1.0) answers NOTHING (the server waits for
   // its command timeout): the server must check Hello.capabilities for "mcp_fs_v1" first.
+  // Reader rules (normative, contract 1.2.0). CommandResult.success and CommandResult.error are the
+  // AUTHORITY for pass/fail and for the code: the string "mcp_fs_<code>" is always present when success is
+  // false, also when the agent refuses before it decodes anything, so the relay, the audit and the log can
+  // carry it without decoding protobuf. The FsErrorCode in the response body is its typed echo and MUST
+  // agree with it. A reader trusts an answer only when success is true AND the response message decodes AND
+  // its raw `error` field is 0. FAILURE is: success=false; success=true with a body whose raw `error` field
+  // is not 0, an unknown value too (read the RAW field: the generated accessor of an unknown value answers
+  // UNSPECIFIED = 0 = "no error"); a missing or undecodable body where one is required (a truncated
+  // response is a valid EMPTY message and reads as "ok" otherwise); a CommandResult.error text that names a
+  // different code than the body. On disagreement the reader reports the failure and logs it. An unknown
+  // FsEntryType is read as OTHER. The set of codes grows only by adding new enum values (new numbers, a
+  // number is never reused), so a reader treats an unknown "mcp_fs_*" text or number as a failure.
+  // The string "mcp_fs_not_implemented" is the answer of an agent of slice A1 (the contract and scaffolding
+  // before the read engine); it has NO enum value and no body, and the engine of the next slice deletes it.
+  // A reader must not depend on it: it is just one more unknown failure text.
+  // base64 is the standard alphabet with padding, no blanks or line breaks. The request text is at most
+  // 393216 characters (384 KiB: the largest legal request, 64 roots of 4096 bytes with a path and a cursor,
+  // is 356616) and the answer text at most 400000 characters, inside the gRPC message cap of 4 MiB and the
+  // NATS default payload of 1 MiB.
   COMMAND_TYPE_FS_LIST = 35;     // params: {req: FsListRequest}  -> FsListResponse
   COMMAND_TYPE_FS_STAT = 36;     // params: {req: FsStatRequest}  -> FsStatResponse
   COMMAND_TYPE_FS_READ = 37;     // params: {req: FsReadRequest}  -> FsReadResponse
@@ -290,10 +309,16 @@ enum CommandType {
 // ── MCP read-only file access (VEZHA-25 wave A, contract 1.1.0) ──
 // Paths are absolute, UTF-8, at most 4096 bytes, no NUL byte, no ".." component. The agent resolves and
 // checks every path itself against ITS OWN configured roots; `roots` below can only narrow that set
-// (the effective set is the intersection), never widen it. Nothing here carries a secret: file CONTENT
-// travels only in FsReadResponse.data.
+// (the effective set is the intersection), never widen it. `roots` is what the SENDER grants for this one
+// command: EMPTY `roots` means NO ACCESS AT ALL (every path is denied), it never means "the host roots"
+// (as a proto3 repeated field "absent" and "empty" are the same bytes, so a sender that forgot the roots
+// must get a refusal, not the widest access). A non-empty `roots` is intersected with the host roots, and
+// an empty intersection is DENIED. A sender that has no roots to grant does not send the command at all.
+// Nothing here carries a secret: file CONTENT travels only in FsReadResponse.data.
 
-// Error codes of the file messages. UNSPECIFIED (0) = no error.
+// Error codes of the file messages. UNSPECIFIED (0) = no error. The reader rules (which channel is
+// authoritative, what counts as a failure) are in the comment of COMMAND_TYPE_FS_LIST above. Only ever
+// ADD values (new numbers); a reader treats a number it does not know as a failure.
 enum FsErrorCode {
   FS_ERROR_CODE_UNSPECIFIED = 0;
   FS_ERROR_CODE_DISABLED = 1;              // the feature is off or has no root on this host
@@ -303,8 +328,10 @@ enum FsErrorCode {
   FS_ERROR_CODE_NOT_REGULAR = 5;           // FIFO, device, socket, or a directory where a file was asked
   FS_ERROR_CODE_BINARY = 6;                // binary content and allow_binary was not set
   FS_ERROR_CODE_IO_ERROR = 7;
-  FS_ERROR_CODE_UNSUPPORTED_PLATFORM = 8;  // this OS cannot offer the feature (Windows in wave A)
+  FS_ERROR_CODE_UNSUPPORTED_PLATFORM = 8;  // this OS cannot offer the feature (every OS but Linux in wave A)
   FS_ERROR_CODE_BAD_REQUEST = 9;           // params["req"] is missing, not base64, not the expected message
+  FS_ERROR_CODE_BUSY = 10;                 // contract 1.2.0: the agent is serving its maximum of file commands, retry later
+  FS_ERROR_CODE_TIMEOUT = 11;              // contract 1.2.0: the agent gave up after its own deadline
 }
 
 enum FsEntryType {
@@ -329,7 +356,7 @@ message FsListRequest {
   string path = 1;                // the directory
   string cursor = 2;              // "" = first page, else the next_cursor of the previous page (opaque, <= 1024 bytes)
   uint32 limit = 3;               // 0 = the agent's maximum; a larger value is clamped, not refused
-  repeated string roots = 4;      // narrows the agent's roots; at most 64 entries, each <= 4096 bytes
+  repeated string roots = 4;      // the roots granted for this command, intersected with the agent's roots; EMPTY = NO access (never "host roots"); at most 64 entries, each <= 4096 bytes
 }
 
 message FsListResponse {
