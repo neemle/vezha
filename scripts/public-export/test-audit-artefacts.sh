@@ -457,8 +457,12 @@ m_gpl_allowed() { sed -i 's/^    "Zlib",/    "Zlib",\n    "GPL-3.0-only",/' "$1/
 m_gpl_crate_in_lock() { printf '\n[[package]]\nname = "planted-gpl"\nversion = "0.1.0"\n' >>"$1/agent/Cargo.lock"; }
 m_notice_missing_crate() { sed -i '/^- ring 0\.17\.14 /d' "$1/$pub/THIRD_PARTY_NOTICES.md"; }
 m_notice_missing_all_of_one() { sed -i '/^- option-ext 0\.2\.0 /d' "$1/$pub/THIRD_PARTY_NOTICES.md"; }
-m_secret_in_report() { printf '\nbot token for the record: %s\n' "$(tg)" >>"$1/rust-backend/TESTING.md"; }
-m_secret_gh_in_report() { printf '\nSecret: %s\n' "$(ghtok)" >>"$1/rust-backend/TESTING.md"; }
+# in_audit FILE TEXT: TEXT on its own line directly below the heading of the VEZHA-60 audit section. (The report check
+# reads the `## VEZHA-60` sections only, so a line appended at the END of TESTING.md is outside them as soon as another
+# section is appended after the audit: the planted cases below would stay green for the wrong reason.)
+in_audit() { T="$2" awk '{ print } /^## VEZHA-60 pre-publication audit/ { print ""; print ENVIRON["T"] }' "$1" >"$1.new" && mv "$1.new" "$1"; }
+m_secret_in_report() { in_audit "$1/rust-backend/TESTING.md" "bot token for the record: $(tg)"; }
+m_secret_gh_in_report() { in_audit "$1/rust-backend/TESTING.md" "Secret: $(ghtok)"; }
 m_key_in_notice() { printf '\n%s\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n' "$(pk)" >>"$1/$pub/THIRD_PARTY_NOTICES.md"; }
 m_exception_removed() { sed -i '/crate = "option-ext@0.2.0"/d' "$1/$pub/deny.toml"; }
 m_policy_drift() { sed -i 's/^    "Zlib",/    "Zlib",\n    "MPL-1.1",/' "$1/$pub/licence-policy.toml"; }
@@ -487,13 +491,13 @@ m_chk_value_in_path() { printf 'T01 agent/%s:12\n' "$(printf 'x7%.0s' $(seq 1 20
 m_chk_email_comment() { printf '# reviewed by %s@%s\n' jane.doe private-corp.net >>"$1/$pub/scrub-checklist.txt"; }
 m_chk_family_deleted() { sed -i '/^T01 /d' "$1/$pub/scrub-checklist.txt"; }
 m_chk_family_zero_and_entries() { printf 'T01 0\n' >>"$1/$pub/scrub-checklist.txt"; }
-m_report_private_email() { printf '\nContact for the employer question: %s@%s\n' jane.doe private-corp.net >>"$1/rust-backend/TESTING.md"; }
+m_report_private_email() { in_audit "$1/rust-backend/TESTING.md" "Contact for the employer question: jane.doe@private-corp.net"; }
 mkidrepo() { # mkidrepo DEST ADDRESS: a git repository whose only commit is authored by ADDRESS
   git init -q "$1" >/dev/null 2>&1
   git -C "$1" -c user.name=planted -c user.email="$2" commit -q --allow-empty -m planted >/dev/null 2>&1
 }
-m_report_git_address() { mkidrepo "$1/idrepo" "ci-dev@internal-corp.test" && idrepo="$1/idrepo"; printf '\nwritten by ci-dev@internal-corp.test\n' >>"$1/rust-backend/TESTING.md"; }
-m_report_git_domain() { mkidrepo "$1/idrepo" "ci-dev@internal-corp.test" && idrepo="$1/idrepo"; printf '\nmailbox domain internal-corp.test noted\n' >>"$1/rust-backend/TESTING.md"; }
+m_report_git_address() { mkidrepo "$1/idrepo" "ci-dev@internal-corp.test" && idrepo="$1/idrepo"; in_audit "$1/rust-backend/TESTING.md" "written by ci-dev@internal-corp.test"; }
+m_report_git_domain() { mkidrepo "$1/idrepo" "ci-dev@internal-corp.test" && idrepo="$1/idrepo"; in_audit "$1/rust-backend/TESTING.md" "mailbox domain internal-corp.test noted"; }
 m_policy_version_drift() { sed -i 's/crate = "webpki-roots@1.0.12"/crate = "webpki-roots@1.0.99"/' "$1/$pub/deny.toml"; }
 
 if [ "$selftest" = 1 ]; then
