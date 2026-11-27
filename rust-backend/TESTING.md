@@ -29076,3 +29076,107 @@ Fields **12 -> 0**; the type and `AppState.store` are deleted.
 ### Leftovers
 
 Containers `r8be9-work`, `r8be9-plain`, `r8be9-pg`, `r8be9-burn` stopped and removed by name; `cargo clean` of `/target/r8be9`, `/target/r8be9p`, `/target/r8be9c` (and the `r8be9-*.log` files of the target volume); scratchpad files `r8be9_*` of this session, listed in the report (a recursive / wildcard remove is hook-blocked).
+
+
+## VEZHA-37 H0-Hn
+
+Branch `run8-h37a`, cut from main `a26877bb` (CI green; `main.rs` 23881 lines after VEZHA-33). Slices H0, S0 (the prerequisite the architect handoff names and the repository did not have), H1 and the region moves H2 (a, b, c), H3 (and its remainder H3b), H4, H5, H6, H8 and H9a of the plan on VEZHA-37 (comment 8105f489, with the VEZHA-30 plan 443e43f3 and its approval 2b960d77). Every move is a PURE move made by `scripts/dev/move-region.py` (committed in H0, throwaway, not part of CI): whole top-level items with their leading comments, `pub(crate)` on the item, on the named fields of a moved struct and on the methods of an inherent `impl` and nothing else, `include_str!` paths re-based, `pub(crate) use <module>::*;` in `src/compat.rs` (one block per module), `use crate::*;` at the head of the new file. No tracker ticket was created; `agent/`, `proto/`, `stack/`, `frontend/` and `ci/baselines/test-floor.txt` are untouched. Built and run in `vezha165-live:1` (Rust 1.100.0) from a tar copy of the committed tree (`git archive`, no bind mount), `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), targets `/target/r8h37a*`, `--locked`, offline, Postgres `r8h37a-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`), `FLOOR_SLACK=0`, `PROTOC_INCLUDE` per `## VEZHA-178 / VEZHA-181 integration`. The work container had NO network attached for every plain-tier run (counted `VEZHA_TEST_*` variables: 0) and was joined to `vezha165-net` only for the whole DB tier.
+
+### What was done (commit order)
+
+| step | commit | what | result |
+|---|---|---|---|
+| H0 | `f0f91bd0` | scaffold: `app_state.rs`, `bootstrap/{mod,modes,business_api,enrolment_ingress,utility,config}.rs`, `http/{mod,router,middleware,auth,auth_support,clusters,alerts,notifications,audit,platform_admin_lists,platform_admin_ops,servers,licences,favorites,metrics_routes,telemetry_live,server_ops,ws,access,health_docs}.rs`, `http/dto/{mod,alerts,audit,auth,clusters,favorites,licences,metrics,notifications,platform_admin,servers}.rs`, `integration/{mod,keycloak}.rs`, `mcp/mod.rs` (reserved for VEZHA-25 A3: its `mod mcp;` line is in the block, nobody else needs to touch the block), `compat.rs`, and the 8 `mod` lines + `use compat::*;` in `main.rs` (the block stays sorted: `cargo fmt` is clean); the `[[module]]` entries of `ci/arch/architecture.toml`; `scripts/dev/move-region.py` | plain 2265 (the base number) |
+| S0 | `964f63d7`, `e4b95a7c`, `d8966031` | the source corpus the scanning tests read: `build.rs` concatenates `app_state.rs`, `compat.rs`, `bootstrap/**`, `http/**`, `integration/**`, `mcp/**` and LAST `main.rs` into `OUT_DIR/source_corpus_main.txt` (rewritten only when the content changes), `src/source_corpus.rs` exposes it as `crate::source_corpus::MAIN`; the 86 `include_str!("main.rs")` / `("../main.rs")` / `("../../main.rs")` in 58 test files read it; the corpus leaves out the `pub(crate)` the mover adds (the scans find `\nasync fn name(` at the start of a line: 26 test files do) | tests and `build.rs` only |
+| H1 | `3acb4570` | types: `SmtpConfig`, `AppState`, `OidcConfig`, `User`, `Cluster`, `Server`, `AlertRule`, `Incident`, `NotificationChannel`, `GeoBlock`, `GlobalGeoBlock` -> `app_state.rs`; the 80 request / response / query structs with their serde helpers (`present_or_null`, `channels_json_change`, `deserialize_email_verified`, `default_interval_minutes`) -> `http/dto/{auth,clusters,servers,notifications,alerts,favorites,licences,audit,platform_admin,metrics}.rs` | 11 + 80 items |
+| H2a | `fb368da4` | health, agent downloads, metrics export, swagger document -> `http/health_docs.rs` (`SWAGGER_SPEC_JSON` keeps reading `src/swagger.json`: `include_str!("../swagger.json")`) | 20 items |
+| H2b | `9d86a695` | `AppConfig` and its impl, `build_app_state*`, `open_business_pool`, `assemble_app_state`, the checksums, web root / bind address / port, the connection-string requirements -> `bootstrap/config.rs` | 26 items |
+| H2c | `f96e1613` | `ServiceMode` and its impl, the auxiliary modes, `run_mode` -> `bootstrap/modes.rs`; the utility commands -> `bootstrap/utility.rs`; enrolment / ingress modes and the embedded gRPC -> `bootstrap/enrolment_ingress.rs`; `run_business_api` -> `bootstrap/business_api.rs`; `build_router` -> `http/router.rs` (`main()` and `init`-time `main` stay in `main.rs`) | 35 items |
+| H3 | `4e7b6cc6` | the Keycloak client -> `integration/keycloak.rs`; the auth handlers -> `http/auth.rs`; account standing, OIDC exchange, admin role, JWKS cache and its constants, `AuthContext` -> `http/auth_support.rs` | 16 + 11 + 56 items |
+| H3b | `04f54326` | `require_user*`, the auth rate limit, token / cookie / CSRF helpers -> `http/auth_support.rs`; `csrf_guard`, `is_csrf_exempt_path` -> `http/middleware.rs` | 26 + 2 items |
+| H4 | `327a4f6b` | clusters, members, invitations, cluster stats, the join and reconnect one-time codes -> `http/clusters.rs` | 20 items |
+| H5 | `69a5b542` | alert rules, groups, incidents (validation, SQL constants, routes) -> `http/alerts.rs` | 42 items |
+| H6 | `41ab42c0` | notification channels, verification-mail and OTP guards and routes -> `http/notifications.rs`; `get_audit_by_cluster` -> `http/audit.rs` | 42 + 1 items |
+| H8 | `7cae67ac` | servers -> `http/servers.rs`; process favorites -> `http/favorites.rs`; licences -> `http/licences.rs` | 10 + 7 + 16 items |
+| H9a | `ca3c3222` | the historical metrics routes -> `http/metrics_routes.rs` | 16 items |
+| fmt | `dbbf88e7` | `rustfmt`: the `pub(crate)` pushes some declarations over the line width; line wraps only | `fmt` clean |
+| comments | `d92c9f45` | see "A defect found late" | code identical, comments relocated |
+| baselines | the last two commits | clippy and arch baselines refreshed BY SCRIPT | see "Measured gates" |
+
+### File table (production lines; before = `a26877bb`)
+
+| file | before | after |
+|---|---|---|
+| `main.rs` | 23881 | **12319** (of which the inline `mod tests` 457) |
+| `app_state.rs` | - | 229 |
+| `compat.rs` | - | 93 |
+| `bootstrap/{config,modes,enrolment_ingress,utility,business_api,mod}.rs` | - | 506, 337, 225, 155, 60, 6 |
+| `http/alerts.rs`, `auth_support.rs`, `clusters.rs`, `notifications.rs`, `licences.rs`, `metrics_routes.rs`, `servers.rs`, `favorites.rs`, `router.rs`, `health_docs.rs`, `auth.rs`, `audit.rs`, `middleware.rs` | - | 1871, 1488, 1185, 1175, 747, 525, 335, 283, 410, 309, 265, 137, 75 |
+| `http/dto/*.rs` (10 files + `mod.rs`) | - | 175, 22, 112, 99, 23, 91, 66, 40, 218, 76 (+ 11) |
+| `integration/keycloak.rs` | - | 501 |
+| the empty scaffold files (`http/{access,platform_admin_lists,platform_admin_ops,server_ops,telemetry_live,ws}.rs`, `mcp/mod.rs`, `integration/mod.rs`) | - | 1 to 2 each |
+| **the family** | 23881 | 24206 (+325: the file headers, `use crate::*;`, the `mod` files, the compat lines) |
+
+No production file is over 2000 lines except the ones the arch baseline already records (`grpc_modes.rs` 8269, `alert_eval.rs` 2532 and `main.rs` 12319); the largest new file is `http/alerts.rs` (1871).
+
+### Verification of "pure move"
+
+* **Item multiset** (`move-region.py verify`): the multiset of `(kind, name, sha256 of the text)` of every top-level item of every `.rs` file of the source tree (9666 items, tests included), with `pub(crate)` / `pub(super)` removed, the `include_str!` re-basing undone and, after `rustfmt`, whitespace outside literals and trailing commas ignored (`--loose`), is IDENTICAL before (`e4b95a7c`, after S0) and after: the only items that differ are the **5 test functions that were adapted on purpose** (below). Run after every commit (0 differing until a test was adapted; each adaptation shows up as exactly its own two lines) and on the whole series at the end (10 lines = those 5 pairs).
+* **Line multiset** of a commit (`git diff -U0`, `pub(crate) ` removed, sorted, `comm`): H1 removed 1004 lines and added 1037; the 33 added-not-removed lines are exactly the 11 `use crate::*;` headers, the 11 `#[allow(unused_imports)]` and the 11 compat `use` lines.
+* **Code identity across the comment fix**: for all 400 `.rs` files, the text with comments and whitespace removed is byte-identical between `dbbf88e7` and `d92c9f45`.
+* **Snapshots**: a SHA-256 over all 1072 files of `snapshots/`, `wire_fixtures/`, `route_inventory.snap` and `swagger.json`, computed in the container after the plain run and on the host worktree, is the same line (`b5ad394d5d5a3c20464a281c8dff8a2cea92f20eba97f1d9c9fbb7c722bec4e6`) after H0, S0+H1 and after every later step I checked; the in-container snapshot-drift step of `backend-tests.sh` cannot run (no `.git`), as in the earlier sections, and was replaced by this host-side comparison. No snapshot, `route_inventory.snap` or `swagger.json` line changed: nothing in this change is a behaviour change.
+
+### Decisions the move forced (for the orchestrator)
+
+1. **The corpus hides the `pub(crate)` the mover adds** (`build.rs`, one `strip_prefix("pub(crate) ")` per line of the moved files, `main.rs` untouched). Without it each of the 20 or so scanning test files that find a handler by `"\nasync fn name("` would have to be edited in every slice. The price: an item that was ALREADY `pub(crate)` in `main.rs` and moved shows up without it in the corpus (no test failed on this). Retire it with F1 together with `compat.rs`, or change the scans to a tolerant matcher first.
+2. **Five scans were adapted** (the only test edits besides the `include_str` replacement); each keeps its assertion and its strength: `remote_action_audit_tests::only_main_rs_and_the_hub_module_touch_the_agent_hub` and `cluster_owner_deleted_tests::production_sources` and `alert_eval::tests::qa114::no_other_source_file_writes_rules_or_groups` count the modules of the split as `main.rs` (they list files by name); `vezha33_f2_tests::qa_f2::qa_the_health_handler_is_database_only` and `vezha33_f2_tests::warm::the_start_warms_the_business_pool_...` read the corpus instead of `src/main.rs`; `http_characterization_clusters_tests::the_unified_otps_row_...` names `get_cluster_my_role` (the function that now follows `generate_reconnect_otp`) instead of `create_alert_rule` (an interval that included the whole alert code), a TIGHTER range.
+3. **The three licence macros stay in `main.rs`** with one `pub(crate) use <name>;` line each (`macro_rules!` is in scope by TEXT only below its definition and `http/licences.rs` is declared before them; a path import is the visibility-only fix). Moving them with the licence code is for H7 (their other users, the admin lists).
+4. **The clippy baseline is keyed by file**: the lints moved with their code (below), so the baseline is refreshed by script; per-lint sums are equal.
+
+### A defect found late (and fixed): comments
+
+My mover took an item from its first CODE token, so the comment lines above a moved item (doc comments, section comments) stayed in `main.rs`: code was moved correctly, the verifier (items only) and all tests were green, and `clippy` found it: 12 new `empty_line_after_doc_comments` / `doc_lazy_continuation` in `main.rs`, 10 `doc_overindented_list_items` that had left with their file. Fixed in the mover (`text[q]`, not the mask) and the whole series re-run from the pre-split `main.rs` (scratch regeneration, not a rewrite of history; the earlier commits keep the comments in the wrong place and say so); `d92c9f45` relocates the comments only: the code without comments is identical in all 400 files, the item multiset (which now INCLUDES the leading comments) equals the pre-split tree except the 5 adapted tests. Lesson for the next slices: a verifier of items must hash the comments; `--loose` does (it only drops whitespace).
+
+### Measured gates (final code tree; `d92c9f45`, the later commits touch baselines and this file only)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (`fmt-gate.sh backend`) | clean |
+| clippy (`clippy-gate.sh backend`) | total **129** = the baseline; **31 (lint, file) groups** against 18: the lints moved with the code (`collapsible_if` 16 = 8 `main.rs` + 8; `explicit_auto_deref` 82 = 29 + 53; `doc_overindented_list_items` 10 = 0 + 10), per-lint sums equal, nothing new; baseline refreshed by `clippy-gate.sh --refresh backend` (the gate fails on a new file group otherwise) |
+| plain tier (`backend-tests.sh plain`, no `VEZHA_TEST_*` (0), container without network, `FLOOR_SLACK=0`) | **2265 passed**, 0 failed, 1783 ignored, equal to the floor, on H0, on every step of the series (the table above) and on the final tree (110 to 267 s) |
+| whole DB tier (`backend-tests.sh db`, Postgres `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`) | **1783 passed**, 0 failed (1782 in the backend binary + 1 `qa_f2_binary_with_database`), equal to the floor, 956 s, on `d92c9f45` (the final code); the host-side snapshot hash after the run is unchanged |
+| `check-ci-guards.sh` | OK |
+| arch gate (ratchet) | exits 0 with the baseline of the last commit; see the delta below |
+| floors | `plain 2265`, `db 1783`: unchanged (a pure move changes no count) |
+
+### Arch delta by rule (the last commit, `baseline:`; `arch-gate.sh --refresh --allow-increase`)
+
+Total **35822 -> 24260**, groups **122 -> 167** (+45: the findings of a file are keyed to the new file). Without `file-size` the total is **1140 -> 1140**: every rule has the SAME count, only its files changed.
+
+| rule | count before -> after | groups before -> after | why |
+|---|---|---|---|
+| `file-size` | 34682 -> 23120 (-11562) | 3 -> 3 | `main.rs` 23881 -> 12319 lines in the committed baseline of this tree; `grpc_modes.rs` 8269 and `alert_eval.rs` 2532 unchanged; no new file is over the limit |
+| `db-handle-outside-adapter` | 287 -> 287 | 19 -> 34 | `main.rs` 157 -> 70, 14 new groups (`http/alerts.rs` 21, `clusters.rs` 15, `notifications.rs` 14, `auth_support.rs` 7, ...) |
+| `raw-sql-call` | 330 -> 330 | 19 -> 31 | `main.rs` 226 -> 72; the SQL moved with its handlers |
+| `raw-sql-literal` | 333 -> 333 | 21 -> 33 | `main.rs` 228 -> 79 |
+| `sql-interpolated` | 46 -> 46 | 10 -> 14 | `main.rs` 24 -> 9 |
+| `infra-literal-nats` / `-url` / `-redis` | 39 / 3 / 4 -> same | 8 -> 9 / 1 -> 2 / 3 -> 3 | `modes.rs` 8, `config.rs` 1 |
+| `layer-edge`, `forbidden-crate-use`, `unmapped-file` | 37, 48, 13 -> same | 13, 12, 13 -> same | the new files are the `backend` layer like `main.rs` |
+
+Every increase is a pure relocation (the same count was removed from `main.rs`): accepted as such in the task, nothing new.
+
+### Planted failures
+
+| # | planted | killed by |
+|---|---|---|
+| 1 | one byte in a moved function (`healthz` answers `"oK"`, in `http/health_docs.rs`) | `move-region.py verify --loose` exit 1: `DIFF fn healthz` before 1 (`main.rs`) after 0, and the changed body once (12 differing against the 10 of the unplanted tree); a whole moved function deleted (`stream_historical_metrics`): 9665 items after against 9666, exit 1 |
+| 2 | the `mod http;` line of `main.rs` dropped | compile error: `cargo test --no-run` exit 101 with 656 errors (`E0432 unresolved import`, `E0433 cannot find http in the crate root`) |
+| 3 | the route `/api/clusters` (POST create / GET list) removed from `http/router.rs` | `route_inventory_tests::route_inventory_is_unchanged` red (`cargo test` exit 101; the same scratch copy compiled, so it is the inventory that caught it) |
+
+### Remaining steps
+
+H7 platform admin (lists and operations, the macros, `ROLE_CHANGE_LOCK`, the customer actions: about 2500 lines still in `main.rs`), H9b live telemetry / services / containers and the server operations / integrity / upgrade (`execute_agent_command`), H10 WS tunnels, the session tick and `verify_server_access` (about 4000 lines), the helpers between them (audit insert, row converters, role gates, refusal log, mail: `access.rs`, `auth_support.rs`), `OidcSettings` and the connect helpers, the schema constants and the legacy user sync (the persistence slices), G1 (`grpc_modes.rs` -> `grpc/`), C1 (the composition root with the per-MODE dependencies), F1 (`compat.rs` test-only, the size ratchet). `main.rs` is still 12319 lines: AC1 is not met yet.
+
+### Leftovers
+
+Containers `r8h37a-work`, `r8h37a-pg` stopped and removed by name; `cargo clean` of `/target/r8h37a`, `/target/r8h37a-clippy`, `/target/r8h37a-arch` and the `r8h37a-*` files of the target volume; scratchpad files `r8h37a_*` listed in the report (a recursive / wildcard remove is hook-blocked).
