@@ -1130,7 +1130,7 @@ pub(crate) async fn build_unconnected_app(env: Env, dirs: &TestDirs) -> Built {
 }
 
 /// An app on a database that has the schema and NO seed (VEZHA-33 F1): the home of the tests that
-/// need a signed-in user and nothing else, which used to run on the in-memory store. A user is
+/// need a signed-in user and nothing else, which used to run on the in-memory store (gone, VEZHA-33 F2). A user is
 /// provisioned by its first request, as in production.
 pub(crate) async fn build_unseeded_database_app(env: Env, dirs: &TestDirs) -> Built {
     assert!(
@@ -1305,7 +1305,7 @@ pub(crate) async fn build_database_app_in_zone(
 // ---------------------------------------------------------------------------
 
 /// The token the identity provider issues for `who` (the fixture's user, or
-/// the in-memory defaults without a fixture).
+/// the defaults without a fixture).
 pub(crate) fn token_spec(who: Who, fixture: Option<&Fixture>) -> TokenSpec {
     let Some(f) = fixture.map(|f| &f.auth) else {
         return match who {
@@ -3472,7 +3472,7 @@ fn matrix_row_outcome(line: &str) -> Option<(&str, u16)> {
 /// listed as uncovered) has a recorded denial (401 / 403) that comes from the
 /// DATABASE tier and from an authenticated caller - a database case that sends
 /// a token, or a non-anonymous cell of a matrix that runs on a database. The
-/// anonymous in-memory sweep alone proves nothing about the role checks that
+/// anonymous sweep over a pool with no database alone proves nothing about the role checks that
 /// run against real users, so it does not satisfy this guard.
 pub(crate) fn assert_every_route_has_a_database_tier_denial(suite: &Suite) {
     let inventory = inventory_routes();
