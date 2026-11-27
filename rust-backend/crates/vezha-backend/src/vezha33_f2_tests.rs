@@ -15,6 +15,11 @@ use super::oidc_stub::*;
 use super::*;
 use futures_util::future::join_all;
 
+// VEZHA-33 F2 QA: the side-by-side dump (runs on main and on the branch; a no-op without
+// `QA_F2_DUMP`) and the QA tests (`qa_f2`).
+mod qa_f2;
+mod qa_side;
+
 fn lookup() -> impl Fn(&str) -> Option<String> {
     |key: &str| match key {
         "OIDC_ISSUER_URL" => Some("http://idp.test/realms/vz/".to_string()),
