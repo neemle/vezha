@@ -270,7 +270,6 @@ fn mem_cases() -> Vec<Case> {
         case("healthz", "GET", "/healthz").covers(&["GET /healthz"]),
         case("healthz_head", "HEAD", "/healthz"),
         case("healthz_rejects_post", "POST", "/healthz"),
-        case("health_in_memory", "GET", "/api/health").covers(&["GET /api/health"]),
         case("health_rejects_put", "PUT", "/api/health"),
         case(
             "downloads_unknown_filename",
@@ -582,7 +581,7 @@ fn db_cases() -> Vec<Case> {
     use Creds::*;
     use Idp::*;
     vec![
-        case("db_health_ok", "GET", "/api/health"),
+        case("db_health_ok", "GET", "/api/health").covers(&["GET /api/health"]),
         case("db_metrics_counts_the_seeded_rows", "GET", "/metrics")
             .creds(Bearer)
             .who(Who::Admin),
@@ -671,8 +670,8 @@ fn db_cases() -> Vec<Case> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn in_memory_cases_match_their_snapshots() {
-    run_suite(&SUITE, Tier::Memory).await;
+async fn plain_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Plain).await;
 }
 
 #[tokio::test]
@@ -761,7 +760,7 @@ fn code(response: &HttpResponse) -> String {
 #[tokio::test]
 async fn rate_limit_allows_one_request_per_window_per_route_and_ip() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let ip = next_client_ip();
 
     let first = app.fetch(login(&ip)).await;
@@ -824,7 +823,7 @@ async fn rate_limit_allows_one_request_per_window_per_route_and_ip() {
 #[tokio::test]
 async fn rate_limit_runs_after_body_parsing_so_a_malformed_body_does_not_use_the_window() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let ip = next_client_ip();
     let malformed = app
         .fetch(
@@ -846,7 +845,7 @@ async fn rate_limit_runs_after_body_parsing_so_a_malformed_body_does_not_use_the
 #[tokio::test]
 async fn rate_limit_does_not_apply_to_refresh_cookie_oidc_exchange_or_logout() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let ip = next_client_ip();
     for _ in 0..3 {
         let r = app
@@ -881,7 +880,7 @@ async fn rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_f
     // The harness plays one trusted proxy (TRUSTED_PROXY_COUNT=1): the key is the entry
     // that proxy appended, the LAST one (VEZHA-209; before it, the first, which the
     // client wrote). `client_ip_tests` covers the other counts and the forged cases.
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
 
     // The last X-Forwarded-For entry is the key; what precedes it is ignored...
     let a = next_client_ip();

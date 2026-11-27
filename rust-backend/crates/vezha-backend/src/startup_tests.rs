@@ -203,7 +203,7 @@ fn the_auxiliary_workers_end_the_start_when_their_database_is_gone() {
 
 /// The start reads NOTHING into memory (VEZHA-33 F1 deleted the last load, the users': every
 /// request that needs a user reads the row). A source pin: the load and its caller are gone, and
-/// no function of `main.rs` or `startup.rs` fills a `Store` map from a query at start.
+/// no function of `main.rs` or `startup.rs` loads rows from a query at start (there is no `Store`).
 #[test]
 fn the_start_up_loads_nothing_into_memory() {
     let main = include_str!("main.rs");
@@ -760,10 +760,13 @@ async fn a_start_on_a_database_with_rows_loads_nothing_into_memory() {
     let state = build_app_state_from(config, PathBuf::from("."), grpc_modes::AgentHub::new())
         .await
         .unwrap_or_else(|e| panic!("{e:#}"));
-    let store = state.store.read().await;
-    assert!(
-        store.clusters.is_empty() && store.cluster_members.is_empty() && store.servers.is_empty(),
-        "the start loads no clusters, members or servers"
+    // nothing was loaded (there is no store to load into): the first request that needs the
+    // server of the old data asks the database and finds its cluster (VEZHA-33 F2)
+    assert_eq!(
+        lookup_server_cluster(&state, Uuid::from_u128(0x5e), None)
+            .await
+            .expect("the gate reads the server from the database"),
+        CLUSTER
     );
     let users: i64 = world
         .scalar("SELECT count(*)::text FROM app_users")
@@ -796,7 +799,7 @@ async fn four_business_apis_starting_at_once_on_an_empty_database_all_come_up_wi
         async move {
             build_app_state_from(config, PathBuf::from("."), grpc_modes::AgentHub::new())
                 .await
-                .map(|state| state.business_db.is_some())
+                .map(|_state| true)
         }
     }))
     .await;

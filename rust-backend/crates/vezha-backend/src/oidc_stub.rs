@@ -54,8 +54,7 @@
 //!    side asks the same question about a cluster owner; a platform-paused account is not
 //!    refused here); deleted -> **403 0x00010016**, blocked ->
 //!    **403 0x00010017**. (reads: DB only; NO claim is involved; the stored `is_admin`
-//!    it also returns is only used by the session watchdog, VEZHA-219. With no
-//!    business DB - the in-memory mode - nothing is checked and it passes.
+//!    it also returns is only used by the session watchdog, VEZHA-219.
 //!    When the pool cannot get a connection or the query fails the request is
 //!    REFUSED: **503 0x00010028**, for every user (VEZHA-96; it used to pass,
 //!    see `auth_db_outage_tests.rs`).)
@@ -876,7 +875,7 @@ impl OidcStub {
     /// reset connect), which made two cases cost 4 seconds. Only new
     /// connections are affected: a keep-alive connection the client already
     /// holds keeps being served, so switch the mode before the first request
-    /// of an app (the suites build a fresh app per in-memory case).
+    /// of an app (the suites build a fresh app per case).
     pub(crate) fn drop_connections(&self) {
         self.state.dropping.store(true, Ordering::SeqCst);
     }

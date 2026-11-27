@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::audit_retention::{
     DEFAULT_RETENTION_DAYS, DELETE_BATCH_SQL, ENV_DRY_RUN, MAX_RETENTION_DAYS, Retention,
     RunLimits, RunOutcome, Settings, connect_for_run, count_due, dry_run_from_value,
-    retention_from_value, run_cycle, run_once, spawn_from_lookup, start, supervise, wait_after,
+    retention_from_value, run_cycle, run_once, start, supervise, wait_after,
 };
 use super::pg_test_harness::TestDb;
 use super::{PgPool, connect_postgres};
@@ -735,17 +735,6 @@ fn lookup2(days: &'static str, dry_run: &'static str) -> impl Fn(&str) -> Option
         "AUDIT_DB_RETENTION_DRY_RUN" => Some(dry_run.to_string()),
         _ => None,
     }
-}
-
-#[test]
-fn without_a_business_database_the_worker_says_so_once_and_starts_nothing() {
-    // F6: the in-memory mode has no pool; the worker must not be silently absent
-    let (buffer, _guard) = capture();
-    assert!(spawn_from_lookup(None, &|_: &str| None).is_none());
-    let text = buffer.text();
-    let lines = lines_with(&text, "audit retention is not running");
-    assert_eq!(lines.len(), 1, "{text}");
-    assert!(lines[0].contains("WARN"), "{}", lines[0]);
 }
 
 #[tokio::test]

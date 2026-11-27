@@ -829,6 +829,22 @@ impl PgPool {
         })
     }
 
+    /// TEST-ONLY (VEZHA-33 F2): a pool with no database behind it and never any: it holds no
+    /// connection and its connection string is empty, so every `get()` fails at once, without a
+    /// socket, with the pool's 503 `0x00090001` (what a database that is down answers). It lets a
+    /// test build the real router and state for everything the router decides before its first
+    /// database access (anonymous and invalid-token refusals, the CSRF and rate-limit layers, path
+    /// and body refusals) without a Postgres, and for the state a test needs only as a shell around
+    /// a pool of its own. It is not a store: nothing can be read from it or written to it.
+    #[cfg(test)]
+    pub(crate) fn unconnected() -> Self {
+        Self {
+            conn_str: String::new(),
+            shared: PoolShared::new(&PoolConfig::new(1)),
+            health: PoolHealth::new(),
+        }
+    }
+
     /// TEST-ONLY: the same pool with its own reconnect bound, hold-off window and clock (a test
     /// cannot wait 10 s per attempt, nor wait out the window, and moves the clock by hand).
     #[cfg(test)]

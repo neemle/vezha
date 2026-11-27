@@ -5,16 +5,14 @@
 //! `verify_server_integrity_admin_access` for the three of them that can blind the monitoring:
 //! VEZHA-211,
 //! `verify_server_forensics_read_access` for their seven read routes: VEZHA-216)
-//! against the documented ladder Owner > Admin > Manager > Viewer, on both storage paths.
-//!
-//! The HTTP characterization suites only reach these gates through the database tier, so the
-//! in-memory path (no business database: `get_caller_cluster_role_mem`) and the platform-admin /
-//! grant-holder combinations are pinned here, by calling the gates directly. Both gates share
+//! against the documented ladder Owner > Admin > Manager > Viewer, on the database (VEZHA-33 F2: the
+//! in-memory path is gone with the Store). The HTTP characterization suites only reach these gates
+//! through the database tier, so the platform-admin / grant-holder combinations are pinned here,
+//! by calling the gates directly. Both gates share
 //! `server_role_allows_with`; a change of the ladder, of the membership-first order or of the
 //! platform-admin / grant rules shows up in both tables below.
 
 use super::*;
-use crate::cluster_fixture::{in_memory_cluster, in_memory_server};
 use crate::http_harness::TestApp;
 use crate::pg_test_harness::TestDb;
 
@@ -183,97 +181,56 @@ const MEMBER_ROLES: [(&str, &str, Expect); 7] = [
     ("member with an empty role", "", Expect::Neither),
 ];
 
-#[tokio::test]
-async fn role_gates_follow_the_ladder_without_a_business_database() {
-    let app = TestApp::in_memory().await;
-    let state = app.state.clone();
-    assert!(state.business_db.is_none());
+/// A disposable database with one cluster (owner `owner`), one server of it and a member row per
+/// `(user, role)`; the users exist as `app_users` rows (the foreign keys).
+async fn small_world(members: &[(Uuid, &str)]) -> (TestApp, Uuid, Uuid, Uuid) {
+    let db = TestDb::create().await.expect("a test database");
+    let client = connect_postgres(db.url(), "server-role-gates")
+        .await
+        .expect("connect to the test database");
     let (owner, cluster, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let mut cases = vec![
-        Case {
-            label: "cluster owner",
-            auth: caller(owner, false),
-            expect: Expect::Both,
-        },
-        Case {
-            label: "platform admin, not a member",
-            auth: caller(Uuid::new_v4(), true),
-            expect: Expect::Both,
-        },
-        Case {
-            label: "outsider",
-            auth: caller(Uuid::new_v4(), false),
-            expect: Expect::Outsider,
-        },
-    ];
-    {
-        let mut store = state.store.write().await;
-        store
-            .clusters
-            .insert(cluster, in_memory_cluster(cluster, owner));
-        store
-            .servers
-            .insert(server, in_memory_server(server, cluster));
-        let mut members = HashMap::new();
-        for (label, role, expect) in MEMBER_ROLES {
-            let id = Uuid::new_v4();
-            members.insert(id, role.to_string());
-            cases.push(Case {
-                label,
-                auth: caller(id, false),
-                expect,
-            });
-        }
-        // A platform admin passes whatever role the member row says.
-        let id = Uuid::new_v4();
-        members.insert(id, "Viewer".to_string());
-        cases.push(Case {
-            label: "platform admin who is a Viewer member",
-            auth: caller(id, true),
-            expect: Expect::Both,
-        });
-        store.cluster_members.insert(cluster, members);
+    let user = |id: Uuid| {
+        format!(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ('{id}', '{id}@gate.test', 'x', 'u', false)"
+        )
+    };
+    client.batch_execute(&user(owner)).await.unwrap();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+             VALUES ('{cluster}', '{owner}', 'c', 300)"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO servers (id, cluster_id, name) VALUES ('{server}', '{cluster}', 's')"
+        ))
+        .await
+        .unwrap();
+    for (id, role) in members {
+        client.batch_execute(&user(*id)).await.unwrap();
+        client
+            .batch_execute(&format!(
+                "INSERT INTO cluster_members (cluster_id, user_id, role) \
+                 VALUES ('{cluster}', '{id}', '{role}')"
+            ))
+            .await
+            .unwrap();
     }
-    assert_gates(&state, server, cluster, &cases).await;
-    // With no business database the audit helper of the integrity / forensic writes is silent:
-    // it neither panics nor fails (VEZHA-104 QA: a planted `panic!` there survived the suite).
-    audit_server_write(
-        &state,
-        &HeaderMap::new(),
-        cluster,
-        &caller(owner, false),
-        server,
-        "IntegrityWatchCreate",
-        serde_json::json!({ "path": "/srv" }),
-    )
-    .await;
+    (TestApp::with_database(db).await, owner, cluster, server)
 }
 
 /// The refusal of the integrity / forensic READ gate (VEZHA-216) is a 403 with a code and a text of
 /// its own: 0x000B000B says "change integrity watches or run forensic scans", which is not what a
 /// Viewer did on a read route, and no other gate may share the code.
 #[tokio::test]
-async fn the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
-    let app = TestApp::in_memory().await;
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
+    let (viewer, manager) = (Uuid::new_v4(), Uuid::new_v4());
+    let (app, _owner, cluster, server) = small_world(&[(viewer, "Viewer")]).await;
     let state = app.state.clone();
-    let (owner, cluster, server, viewer) = (
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    );
-    {
-        let mut store = state.store.write().await;
-        store
-            .clusters
-            .insert(cluster, in_memory_cluster(cluster, owner));
-        store
-            .servers
-            .insert(server, in_memory_server(server, cluster));
-        store
-            .cluster_members
-            .insert(cluster, HashMap::from([(viewer, "Viewer".to_string())]));
-    }
     let denied = verify_server_forensics_read_access(&state, server, &caller(viewer, false))
         .await
         .unwrap_err();
@@ -290,16 +247,20 @@ async fn the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
         .unwrap_err();
     assert_ne!(denied.code, write.code);
     assert_ne!(denied.message, write.message);
-    // the lowest role that passes is Manager, not Admin
-    let manager = Uuid::new_v4();
-    state
-        .store
-        .write()
+    // the lowest role that passes is Manager, not Admin: a member row added in SQL after the
+    // refusal is seen by the very next call (there is no map to go stale)
+    let probe = connect_postgres(app.db.as_ref().unwrap().url(), "server-role-gates-add")
         .await
-        .cluster_members
-        .get_mut(&cluster)
-        .unwrap()
-        .insert(manager, "Manager".to_string());
+        .unwrap();
+    probe
+        .batch_execute(&format!(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ('{manager}', '{manager}@gate.test', 'x', 'u', false); \
+             INSERT INTO cluster_members (cluster_id, user_id, role) \
+             VALUES ('{cluster}', '{manager}', 'Manager')"
+        ))
+        .await
+        .unwrap();
     assert_eq!(
         verify_server_forensics_read_access(&state, server, &caller(manager, false))
             .await
@@ -312,34 +273,12 @@ async fn the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
 /// of its own: a Manager keeps the other write gate but is refused here, Admin and Owner pass, and
 /// neither of the two codes it could be confused with (0x000B000B, 0x000B0009) is used.
 #[tokio::test]
-async fn the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_text() {
-    let app = TestApp::in_memory().await;
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_text() {
+    let (manager, admin, viewer) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (app, owner, cluster, server) =
+        small_world(&[(manager, "Manager"), (admin, "Admin"), (viewer, "Viewer")]).await;
     let state = app.state.clone();
-    let (owner, cluster, server, manager, admin, viewer) = (
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    );
-    {
-        let mut store = state.store.write().await;
-        store
-            .clusters
-            .insert(cluster, in_memory_cluster(cluster, owner));
-        store
-            .servers
-            .insert(server, in_memory_server(server, cluster));
-        store.cluster_members.insert(
-            cluster,
-            HashMap::from([
-                (manager, "Manager".to_string()),
-                (admin, "Admin".to_string()),
-                (viewer, "Viewer".to_string()),
-            ]),
-        );
-    }
     let denied = verify_server_integrity_admin_access(&state, server, &caller(manager, false))
         .await
         .unwrap_err();
@@ -798,7 +737,6 @@ async fn database_world(with_grants_table: bool) {
         });
     }
     let app = TestApp::with_database(db).await;
-    assert!(app.state.business_db.is_some());
     assert_gates(&app.state, server, cluster, &cases).await;
 }
 

@@ -91,7 +91,7 @@ use super::characterization::{
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
     assert_no_orphan_snapshots, assert_reasons_documented, build_database_app,
-    build_database_app_in_zone, build_memory_app, call, case, code_of, matrix,
+    build_database_app_in_zone, build_unconnected_app, call, case, code_of, matrix,
     read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
     write_matrix as own_write_matrix,
 };
@@ -337,8 +337,8 @@ fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
 }
 
 #[tokio::test]
-async fn in_memory_cases_match_their_snapshots() {
-    run_suite(&SUITE, Tier::Memory).await;
+async fn plain_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Plain).await;
 }
 
 #[tokio::test]
@@ -2214,7 +2214,11 @@ fn metrics_cases() -> Vec<Case> {
 // ---------------------------------------------------------------------------
 
 fn matrices() -> Vec<Matrix> {
-    let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
+    let mut sweep_anonymous = matrix(
+        "unconnected_anonymous_every_route",
+        ANONYMOUS_ONLY,
+        Db::Unconnected,
+    );
     for (method, path, body) in ALL_ROUTES {
         match body {
             Some(body) => {
@@ -4893,12 +4897,7 @@ async fn keycloak_call_parked_pins_no_connection(
         .unwrap_or_else(|_| panic!("{label}: the customer list was not served within 3 s"));
         assert_eq!(listed.status, StatusCode::OK, "{label}: {}", listed.text());
 
-        let pool = built
-            .app
-            .state
-            .business_db
-            .as_ref()
-            .expect("a database app");
+        let pool = &built.app.state.business_db;
         // every connection of the pool is idle: a handler that kept its `PgConn` would hold a
         // place of the pool (and its connection) until Keycloak answered, up to 20 s
         assert_eq!(
@@ -5285,7 +5284,7 @@ async fn the_customer_action_lock_is_per_customer_and_cleans_up() {
 #[tokio::test]
 async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let plain = app
         .fetch(
@@ -7530,7 +7529,7 @@ async fn a_user_put_held_at_the_row_lock_does_not_touch_an_account_deleted_meanw
 #[tokio::test]
 async fn the_license_pause_and_ip_policy_puts_without_a_database_answer_the_pools_503() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     let token = built.app.stub.mint(&token_spec(Who::Admin, None));
     for (suffix, body, _, _) in USER_PUTS.into_iter().take(3) {
         let request = TestRequest::new("PUT", &user_put_path(Uuid::new_v4(), suffix))

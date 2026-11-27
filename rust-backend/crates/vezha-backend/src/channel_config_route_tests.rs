@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 
 use super::channel_config::MAX_CONFIG_JSON_BYTES;
 use super::characterization::{
-    Built, Env, TestDirs, Who, assert_clean_environment, build_database_app, build_memory_app,
+    Built, Env, TestDirs, Who, assert_clean_environment, build_database_app, build_unconnected_app,
     build_unseeded_database_app, call, code_of, scalar, token_spec,
 };
 use super::enrolment_otp_tests::capture_warnings;
@@ -315,7 +315,7 @@ async fn the_size_cap_is_exact_at_the_route() {
 #[tokio::test]
 async fn authorisation_is_decided_before_the_body() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     for request in [
         body("Webhook", None, None),
         body("Email", Some("nope"), None),

@@ -264,7 +264,7 @@ fn only_the_refusal_of_an_extractor_is_recognised() {
 /// Acceptance 1: no credential at all.
 #[tokio::test]
 async fn an_anonymous_request_gets_the_401_of_its_route_whatever_it_sends() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut calls = 0usize;
     for (method, template) in authenticated_routes() {
         let (code, text) = expected_missing(&template);
@@ -306,7 +306,7 @@ fn assert_upgrade_refusal(answer: &HttpResponse, what: &str) {
 /// request from a foreign origin still gets that refusal, malformed or not.
 #[tokio::test]
 async fn an_anonymous_upgrade_from_a_foreign_origin_gets_the_origin_refusal() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut seen = 0;
     for (method, template) in authenticated_routes() {
         if !is_origin_first(&template) {
@@ -348,7 +348,7 @@ async fn an_anonymous_upgrade_from_a_foreign_origin_gets_the_origin_refusal() {
 /// request (`GET /api/auth/me` with the same token), also for a malformed body or query.
 #[tokio::test]
 async fn a_request_with_an_invalid_token_gets_the_401_of_its_route_whatever_it_sends() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for token in ["not-a-token", "a.b.c"] {
         let reference = app
             .fetch(
@@ -389,7 +389,7 @@ async fn a_request_with_an_invalid_token_gets_the_401_of_its_route_whatever_it_s
 /// An expired token and a token of a rogue key are credentials that are not valid either.
 #[tokio::test]
 async fn an_expired_token_is_no_credential_for_a_malformed_request_either() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let expired = app
         .stub
         .mint(&TokenSpec::user("expired@vezha.test").expired());
@@ -422,7 +422,7 @@ async fn an_expired_token_is_no_credential_for_a_malformed_request_either() {
 /// converted to the envelope beside it.
 #[tokio::test]
 async fn the_marked_path_400_passes_the_envelope_layer_untouched() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let user = app.stub.mint(&TokenSpec::user("user@vezha.test"));
     let uri = format!("/api/clusters/{VALID_ID}/servers/{BAD_ID}/services");
     let answer = app
@@ -461,7 +461,7 @@ async fn the_marked_path_400_passes_the_envelope_layer_untouched() {
 /// Acceptance 2: a caller with a valid credential keeps the extractor's own answer.
 #[tokio::test]
 async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let user = app.stub.mint(&TokenSpec::user("user@vezha.test"));
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
 
@@ -538,7 +538,7 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
 /// Acceptance 3: the public routes keep their own answers (their extractors are THEIR gate).
 #[tokio::test]
 async fn the_public_routes_are_unchanged() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for (path, body, text) in [
         ("/api/auth/login", "{}", "0x00FF0013"),
         ("/api/auth/register", "{}", "0x00FF0013"),

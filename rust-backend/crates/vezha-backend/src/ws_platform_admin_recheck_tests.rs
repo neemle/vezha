@@ -259,8 +259,8 @@ async fn a_tick_that_gets_no_answer_keeps_the_sessions_of_a_platform_admin() {
     let pool = PgPool::new(fake.url(), "platform-flag-tick-bound")
         .await
         .unwrap();
-    let mut state = (*TestApp::in_memory().await.state).clone();
-    state.business_db = Some(pool);
+    let mut state = (*TestApp::unconnected().await.state).clone();
+    state.business_db = pool;
     let (user, server) = (Uuid::new_v4(), Uuid::new_v4());
     let auth = AuthContext {
         user_id: user,
@@ -308,7 +308,6 @@ impl DatabaseWorld {
     async fn new() -> DatabaseWorld {
         let (db, client, users, server) = Self::seed().await;
         let app = TestApp::with_database(db).await;
-        assert!(app.state.business_db.is_some());
         DatabaseWorld {
             app,
             client,

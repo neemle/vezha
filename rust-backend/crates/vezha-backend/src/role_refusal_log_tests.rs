@@ -1290,11 +1290,7 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
             "the lookup behind the gates (they log)",
         ),
     ];
-    for marker in [
-        "get_caller_cluster_role_db(",
-        "get_caller_cluster_role_mem(",
-        "get_member_role_db(",
-    ] {
+    for marker in ["get_caller_cluster_role_db(", "get_member_role_db("] {
         for (open, _) in calls_of(&source, marker.trim_end_matches('(')) {
             let function = enclosing_fn(&source, open);
             if only_reads.iter().any(|(name, _)| *name == function) {

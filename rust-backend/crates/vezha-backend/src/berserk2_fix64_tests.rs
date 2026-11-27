@@ -371,7 +371,7 @@ const CSRF_REFUSED: &str = "0x00010027";
 #[tokio::test]
 async fn a_non_bearer_authorization_header_does_not_skip_the_csrf_check() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for scheme in ["Basic eDp4", "Digest x", "bearer lower", "Bearer"] {
         let r = app
             .fetch(
@@ -401,7 +401,7 @@ async fn a_non_bearer_authorization_header_does_not_skip_the_csrf_check() {
 #[tokio::test]
 async fn a_bearer_authorization_header_still_skips_the_csrf_check() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let r = app
         .fetch(
             TestRequest::new("POST", "/api/clusters")
@@ -464,7 +464,7 @@ fn a_cookie_in_a_later_cookie_line_is_found() {
 #[tokio::test]
 async fn the_csrf_guard_reads_both_cookie_lines() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let refused = app
         .fetch(
             TestRequest::new("POST", "/api/clusters")

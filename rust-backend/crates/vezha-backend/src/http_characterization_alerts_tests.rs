@@ -396,8 +396,8 @@ fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
 }
 
 #[tokio::test]
-async fn in_memory_cases_match_their_snapshots() {
-    run_suite(&SUITE, Tier::Memory).await;
+async fn plain_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Plain).await;
 }
 
 #[tokio::test]
@@ -2279,7 +2279,11 @@ fn proxy_cases() -> Vec<Case> {
 // ---------------------------------------------------------------------------
 
 fn matrices() -> Vec<Matrix> {
-    let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
+    let mut sweep_anonymous = matrix(
+        "unconnected_anonymous_every_route",
+        ANONYMOUS_ONLY,
+        Db::Unconnected,
+    );
     for (method, path, body) in ALL_ROUTES {
         match body {
             Some(body) => {

@@ -98,7 +98,7 @@ async fn one_shot(script: Script) -> (String, Arc<Mutex<Vec<Seen>>>) {
 }
 
 async fn config_for(base: &str) -> OidcConfig {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut config = OidcConfig::clone(&app.state.oidc);
     config.admin_base_url = base.to_string();
     config
