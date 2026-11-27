@@ -22,6 +22,7 @@ fn hello_with(agent_ip: &str) -> grpc::Hello {
         identity_hmac_hex: String::new(),
         identity_nonce_hex: String::new(),
         identity_timestamp: 0,
+        capabilities: Vec::new(),
     }
 }
 

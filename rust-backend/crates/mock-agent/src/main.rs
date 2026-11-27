@@ -26,6 +26,8 @@
 // VEZHA-253: tonic's generated client builds `Status::unknown(format!(..))` itself (4 sites): generated
 // code, not ours, and not an answer of the backend; the guard of `clippy.toml` is for the backend.
 #[allow(clippy::disallowed_methods)]
+// the contract carries messages the mock never builds (the MCP file requests of VEZHA-25 wave A)
+#[allow(dead_code)]
 mod proto {
     tonic::include_proto!("vezha.v1");
 }
@@ -252,6 +254,8 @@ async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
         identity_hmac_hex,
         identity_nonce_hex,
         identity_timestamp,
+        // the mock advertises no optional feature (Hello.capabilities, contract 1.1.0)
+        capabilities: Vec::new(),
     };
     tx.send(AgentToServer {
         payload: Some(agent_to_server::Payload::Hello(hello)),

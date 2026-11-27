@@ -222,6 +222,8 @@ fn requests() -> Vec<(&'static str, Vec<u8>)> {
                 identity_hmac_hex: "ab".repeat(32),
                 identity_nonce_hex: "cd".repeat(16),
                 identity_timestamp: 1_700_000_000,
+                // none: the recorded frame is the Hello of an agent before contract 1.1.0
+                capabilities: Vec::new(),
             })),
         ),
         (
