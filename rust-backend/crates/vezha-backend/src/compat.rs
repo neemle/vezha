@@ -37,3 +37,6 @@ pub(crate) use crate::http::dto::metrics::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::health_docs::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::bootstrap::config::*;
