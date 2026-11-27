@@ -29493,3 +29493,190 @@ The shared log capture installer and the `pub(crate) mod tests` change are alrea
 ### Leftovers
 
 Containers `r8v25a1t-a`, `-b`, `-e` removed by name; the cargo target subdirectories `r8v25a1t`, `r8v25a1t-old`, `r8v25a1t-be` cleaned (`cargo clean`); the kept export lived inside a container (`/keep/exp`, gone with it). Scratchpad files `r8v25a1t-scripts/*`, `r8v25a1t-out/*` are listed in the hand-back message.
+
+## VEZHA-25 wave A slice A2
+
+Branch `run8-v25a2`, cut from main `69b2c447` (A1 merged). Slice A2 of the epic VEZHA-25 (MCP access to managed servers), wave A (read-only file access): the AGENT-SIDE READ ENGINE for `FS_STAT`, `FS_LIST` and `FS_READ` behind the A1 scaffolding, as the architect design (90d9c82a, D4), the BA slice text (4e0b137b, A2) and the orchestrator decisions (28abf3c7, Q6) say, with every A2 requirement of `## VEZHA-25 A1 TL review` and `### Requirements carried to A2/A3/A5` (checklist below). No tracker ticket was created. Not touched: `rust-backend/` code (A3 is the backend), `stack/`, `frontend/`, `ci/baselines` except the agent line of the two floor files. Built and run in `vezha165-live:1` (Rust 1.100.0, `CARGO_HOME=/cargo-home`, targets `/target/r8v25a2*`) from `git archive` streams and a `tar`-synced work copy (no bind mount of the tree). The agent runs as root, so this is the security boundary of the feature: the engine is a library with a pure interface, tested hostile-first.
+
+### What was built
+
+| File | Role |
+|---|---|
+| `agent/src/mcp/fs.rs` (Linux) | the engine: `Policy`, `stat`, `list`, `read`, the `Env` seam (clock and test hooks) |
+| `agent/src/mcp/sys.rs` (Linux) | every `unsafe` block: `openat2` (retried on `EAGAIN`), `fstat`, `fstatat`, `fstatfs`, `readlink` of `/proc/self/fd/N`, `pread`, `fdopendir` |
+| `agent/src/mcp/deny.rs` | the deny-list (pure, on path components) and the private-key content sniff |
+| `agent/src/mcp/runner.rs` | the blocking-pool runner: concurrency caps, token bucket, hard deadline |
+| `agent/src/mcp/live.rs` | `agent.toml` is followed: the live file can only NARROW the startup configuration |
+| `agent/src/mcp/mod.rs` | the request envelope, routing, typed answers, counters, the one log line per request, `handle_command_async` |
+| `agent/src/grpc/stream.rs` | the arm of the four commands spawns a task per command (file work never runs in the loop); `live::follow` at stream start |
+| `proto/` | contract `1.2.0` -> `1.3.0`, two additive fields (below); `proto.lock` re-pinned in the same commit |
+| tests | `fs_kit_tests.rs`, `fs_tests.rs` (68), `fs_fuzz_tests.rs` (3), `runner_tests.rs` (18), plus the A1 tests updated (the stub text `mcp_fs_not_implemented` is gone) |
+
+The stream handler calls the engine only when the A1 gate says `Active` (`enabled = true`, a valid root, Linux): default off, unchanged. Another OS answers `mcp_fs_unsupported_platform` as before; the engine is `cfg(target_os = "linux")`, the platform decision stays a string parameter.
+
+### The contract change (1.3.0, additive)
+
+`FsListResponse.skipped = 5` (uint32: entries of the directory never listed, a name that is not valid UTF-8 or a name on the deny-list; the same number on every page) and `FsReadResponse.mtime_unix = 9` / `mtime_nsec = 10` (the change marker of the file when the chunk was read). The A1 TL notes F7 and F8 were "decide before publication"; the brief asked for both, so they are in. No existing field moved, no golden fixture changed (a default field is not encoded; `git diff 69b2c447 -- agent/tests` lists nothing). `proto.lock` re-pinned with `sync.sh --relock`, `check-mirror.sh --require-mode monorepo` green, the mirror suites 61 / 69 / 80 and the fetch suites 63 / 75 green (they read the contract version of the tree, as the A1 batch made them).
+
+### The sandbox, step by step (what the engine does for every request)
+
+1. **Caps first** (N7): path <= 4096 bytes (`too_large`/`path_too_long`), at most 64 roots of at most 4096 bytes (`too_large`/`roots_too_many`), cursor <= 1024 (`too_large`/`cursor_invalid`), a cursor that is not lower-case hex of a name <= 255 bytes (`bad_request`/`cursor_invalid`). The envelope (base64, message, 384 KiB text) was A1's.
+2. **Path syntax**: absolute, no NUL, no `..` component (`denied`/`path_invalid`); `//` and `.` components fold away. `%2e%2e`, fullwidth dots, NFD forms are plain names (the kernel sees bytes).
+3. **Effective roots, canonicalised NOW** (R6, N4): EMPTY request roots = `denied`/`no_roots` (never the host roots); each sent root is intersected with each host root (the inner of two nested ones); each candidate is `canonicalize`d at this request (a root retargeted or renamed after the start is followed or lost at once); dropped when its real path is `/`, inside a denied subtree (`/proc`, `/sys`, `/dev`, the agent's own config and data directory, a secret directory) or, for a root cut from a host root through a symlink, outside the host root's real path; exact duplicates keep the first, a root inside another (lexically and really) is folded. Nothing left: `denied`/`no_roots`.
+4. **Which root, and the lexical deny**: the path must lie under one effective root (longest lexical match), else `denied`/`outside_roots` WITHOUT touching the file system (same answer whether the path exists: no existence oracle outside the roots); then the deny-list on the requested path (so a denied name is denied whether or not it exists).
+5. **Open the root** (`O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC`) and check that the real path of that descriptor is still the canonical root (`root_changed`), then open the target RELATIVE to it with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`: the kernel refuses an escape (`..`, an absolute symlink, a magic link such as `/proc/self/root`, a mount crossing) atomically while it walks, so there is no window between check and use (the symlink-swap race). A symlink that stays inside the root and is relative IS followed; an absolute one is not even when it points inside. `EAGAIN` (a concurrent rename anywhere on the host) is retried 200 times. If the kernel has no `openat2` (before 5.6, or a seccomp profile that hides it) the fallback walks the components with `openat(O_NOFOLLOW)` and the device of the root enforced: EVERY symlink on the way is refused (stricter, never looser). Files are opened `O_RDONLY|O_NONBLOCK|O_NOCTTY`.
+6. **Examine the OPENED descriptor** (R4: open, then `fstat`, never `stat` then `open`): a read needs `S_IFREG` (FIFO, socket, device, directory: `not_regular`, a FIFO never blocks the call; a listing opens with `O_DIRECTORY`); `fstatfs` refuses procfs, sysfs, cgroup, debugfs, tracefs, securityfs, selinuxfs, pstore, bpf, binfmt, fusectl, configfs, efivarfs (`special_fs`); the real path of the descriptor (`/proc/self/fd/N`; no `/proc` = refuse, `no_proc`, never skip) must lie under the canonical root (`path_escape`), a path ending `(deleted)` is `not_found`; then the deny-list on that RESOLVED path (canonicalise, THEN match: an innocent alias of `.ssh/id_rsa` is denied by what it resolves to).
+7. **Hard links** (R5): a regular file with `st_nlink > 1` whose (device, inode) equals a protected file (`/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, the agent's configuration file) is refused (`hard_link_protected`). A hard link to any other outside file is NOT detectable (residual 1).
+8. **Content** (read): the first 8 KiB decide text or binary (a NUL, or invalid UTF-8; a character cut by the end of the window is not a reason) and are sniffed for a private key (`-----BEGIN ... PRIVATE KEY-----` of every flavour, a PuTTY key file: `denied`/`sensitive_content`, also with `allow_binary`); binary without `allow_binary` is `binary`. The chunk is `pread` (never `mmap`, never an allocation by file size: `vec![0; want]` with `want` <= 256 KiB), a text chunk is cut at a UTF-8 boundary (the cut bytes belong to the next chunk; a cap smaller than one character reads the up to 3 bytes that complete it), a chunk that is not UTF-8 or holds a NUL is `binary` (never converted), the chunk plus the 48 bytes before it are sniffed again (a header cannot hide on a chunk boundary). The answer carries the size AFTER the read, `eof`, `next_offset`, the chunk's sha256 and the change marker (`mtime_unix`, `mtime_nsec`).
+9. **List**: a `DirStream` over the opened directory descriptor, names sorted bytewise, a page is the `limit` smallest names greater than the cursor (a bounded max-heap: memory O(limit), time O(n) per page), the cursor is the lower-case hex of the last name consumed, the page is cut at 256 KiB, entries are `fstatat(AT_SYMLINK_NOFOLLOW)`: a symlink is reported as `SYMLINK` with size 0 and its target is never resolved or shown; a name that is not UTF-8 or is on the deny-list is left out and counted in `skipped`; more than 1 000 000 entries is `too_large`/`dir_too_large`.
+10. **Stat**: the parent is resolved as above, the final name is `fstatat(AT_SYMLINK_NOFOLLOW)` (never followed), the deny-list is matched on the resolved parent plus the name.
+11. **Every answer** carries `detail = "reason=<code>"` (a stable reason, never a path, a root, a content byte or an errno text); the engine's own deadline (18 s, an injectable clock) returns `timeout`/`deadline`.
+
+Reason codes (the `detail` of a refusal): `path_invalid`, `path_too_long`, `roots_invalid`, `roots_too_many`, `cursor_invalid`, `no_roots`, `outside_roots`, `deny_list`, `path_escape`, `symlink`, `root_changed`, `special_fs`, `no_proc`, `sensitive_content`, `hard_link_protected`, `permission`, `not_found`, `not_regular`, `not_a_directory`, `is_a_directory`, `binary`, `dir_too_large`, `deadline`, `io`, `resource`, and from the runner `rate`, `concurrency`, `lists`, `internal`.
+
+### The deny-list (`deny.rs`; matched ASCII case-insensitively, on the resolved path and on the requested one)
+
+| Kind | Entries |
+|---|---|
+| Subtrees from `/` | `/proc` (so `/proc/*/environ`), `/sys`, `/dev`, `/etc/vezha`, `/var/lib/vezha`, `/etc/shadow`, `/etc/shadow-`, `/etc/gshadow`, `/etc/gshadow-`, `/etc/sudoers`, `/etc/sudoers.d`, `/etc/ssl/private`, `/etc/ssh` (host private keys live there) |
+| Added at run time | the agent's configuration directory, data directory and active `agent.toml` (and their real paths) |
+| Directory name, any depth | `.ssh`, `.gnupg`, `.aws`, `.kube`, `.azure` |
+| Two adjacent components | `.docker/config.json`, `.config/gcloud` |
+| File name | `.env*` (`.env`, `.env.local`, `.envrc`), `.netrc`, `.pgpass`, `.git-credentials`, `.npmrc`, `.pypirc`, `.bash_history`, `.zsh_history`, `.sh_history`, `.mysql_history`, `.psql_history`, `.rediscli_history`, `kubeconfig`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` (+ `_sk`, and any suffix but `.pub`), `ssh_host_*` (not `.pub`) |
+| File name suffix | `.pem`, `.key`, `.p12`, `.pfx`, `.kdbx`, `.ppk`, `.jks`, `.keystore` |
+| Content | a private key armor line or a PuTTY key file in the first 8 KiB or in a chunk (+ 48 bytes before it) |
+| Identity | a hard link (device, inode) of `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `agent.toml` |
+
+"The deny-list wins": a root of `/etc` is allowed and its `shadow` is not (tested against the real `/etc`); a root under a denied subtree or a secret directory gives no access at all. Redaction of content stays OFF (Q6); nothing rewrites a byte.
+
+### The limits (numbers)
+
+| Limit | Value | Where |
+|---|---|---|
+| Request text (A1) | 393 216 characters | `mcp/mod.rs` |
+| Path | 4096 bytes | engine |
+| Roots in a request | 64, each 4096 bytes | engine |
+| Cursor | 1024 characters accepted; the agent issues at most 510 (hex of a name <= 255 bytes) | engine |
+| Read chunk, text | `max_read_bytes` (default and hard cap 262 144) | policy |
+| Read chunk with `allow_binary` | 65 536 | engine |
+| `length` 0 / above the cap | the cap / clamped to the cap (not refused) | engine |
+| Head sniff / chunk overlap | 8192 / 48 bytes | engine |
+| List page | `max_list_entries` (default and hard cap 1000) AND 256 KiB of entries | engine |
+| Directory scan | 1 000 000 entries, over it `too_large` | engine |
+| Engine deadline | 18 s (injectable clock), `timeout` | engine |
+| Runner hard deadline | 20 s (under the backend's 30 s), `timeout` | runner |
+| Concurrent operations per agent | 4 (a hung one keeps its slot until it really ends), listings 2; over: `busy`, at once | runner |
+| Token bucket (commands per agent) | burst 40, refill 20 per second; empty: `busy` | runner |
+| `openat2` retries on `EAGAIN` | 200 | sys |
+| Answer text | 400 000 characters (never reached: 256 KiB of data is 349 668) | `mcp/mod.rs` |
+
+### The test matrix (each hostile case a named test; `cargo test mcp`: 141 tests, of which the engine's are `mcp::fs_tests` 68, `mcp::fs_fuzz_tests` 3, `mcp::runner_tests` 18)
+
+| Area | Tests (names abbreviated) |
+|---|---|
+| Path traversal | `traversal_with_dotdot_is_denied_everywhere`, `percent_encoded_dots_are_a_plain_name...`, `an_absolute_path_outside_the_root_is_denied_whether_or_not_it_exists` (also a sibling `root2`), `double_slashes_and_dot_components_fold_and_never_escape`, `trailing_dots_are_part_of_the_name`, `a_nul_byte_in_a_path_or_in_a_root_is_refused`, `very_long_paths_and_names...` (4096 / 4097, a 300-byte name, 1000 components), `a_relative_or_empty_path_is_denied`, `unicode_tricks_...` (NFC/NFD, fullwidth dots and solidus, RTL override, a Cyrillic lookalike of `.ssh` is not denied), `no_existence_oracle_outside_the_roots` |
+| Symlinks | `a_symlink_to_etc_passwd_is_refused_...` (read refused, stat and list report a symlink of size 0), `a_directory_symlink_to_the_file_system_root_...`, `a_relative_symlink_out_of_the_root_is_refused`, `a_symlink_chain_that_ends_outside...` (and a loop), `a_relative_symlink_that_stays_inside_is_followed_with_openat2_and_refused_by_the_walk`, `an_absolute_symlink_is_refused_even_when_it_points_inside_the_root` |
+| TOCTOU | `a_symlink_swapped_in_between_the_checks_and_the_open_is_refused` and `a_directory_swapped_for_a_symlink_to_outside_between_root_and_open_is_refused` (the engine's hook runs the swap at the named point: deterministic), `a_file_swapped_after_it_was_opened_still_reads_the_opened_file`, `a_racing_thread_swapping_a_symlink_never_makes_the_reader_see_outside_bytes` (a thread flips file and directory symlinks with atomic `rename`, a barrier starts both, 3000 rounds x 2 paths x 2 modes: accepted outcomes "the file's own bytes or a refusal") |
+| Roots | `a_root_that_is_a_symlink_is_canonicalised_at_use_time_not_at_start`, `a_root_renamed_away_or_swapped_for_a_symlink_to_slash_after_start_is_denied`, `a_root_whose_real_path_is_the_file_system_root_proc_sys_or_dev_gives_no_access` (12 roots incl. symlinks to them), `the_slash_root_in_a_policy_built_in_code...`, `empty_roots_in_a_request_is_no_access_for_every_command_and_no_oracle`, `empty_host_roots...`, `the_roots_of_a_request_can_only_narrow_never_widen...`, `a_request_root_reached_through_a_symlink_that_leaves_the_host_root_is_dropped`, `duplicate_and_nested_roots_fold...`, `the_request_caps_are_enforced_before_the_engine` |
+| /proc | `proc_self_root_proc_pid_cwd_and_the_fd_magic_links_are_refused` (`/proc/self/root`, `/proc/<pid>/cwd`, `/proc/self/fd/N` of a held descriptor, `/proc/self/environ`, `/dev/stdin`, symlinks inside the root to the magic links), `the_pseudo_file_system_check_knows_proc_sys_and_cgroup_and_not_ext4` (and the real `/proc` by `fstatfs`) |
+| Special files | `a_fifo_is_refused_without_blocking_for_read_stat_and_list` (under a 10 s guard), `a_fifo_with_a_writer_waiting...`, `a_device_node_is_refused_when_one_can_be_made` (`/dev/null` and `/dev/zero` numbers via `mknod`; needs root, skipped with a message otherwise), `a_unix_socket_is_refused...`, `a_directory_is_not_a_file_and_a_file_is_not_a_directory` |
+| Sizes | `a_sparse_ten_terabyte_file_...` (a 10 TiB sparse file: stat at once, a 64 KiB chunk, the tail, offset = size), `the_read_cap_holds_exactly_at_the_cap_and_one_over`, `the_binary_chunk_is_capped_at_64_kib...`, `offsets_beyond_the_end_zero_lengths_and_overflows...` (22 offsets incl. `i64::MAX`, `i64::MAX + 1`, `u64::MAX` x 4 lengths incl. `u32::MAX`), `a_text_chunk_never_splits_a_utf8_character_and_reassembles_to_the_file` (chunk sizes 1 to 65 535 with 2, 3 and 4 byte characters), `a_later_chunk_that_is_not_text_is_binary_never_converted`, `the_text_or_binary_decision_looks_at_the_head...` |
+| Change during read | `a_file_that_grows_during_the_read...`, `a_file_that_shrinks_during_the_read...` (hook at `BeforeRead`), `the_change_marker_moves_when_the_file_is_rewritten` |
+| Deny-list | `every_deny_list_pattern_is_refused_and_the_neighbours_are_not` (33 denied paths, 12 allowed neighbours, read and stat), `denied_variants_...` (`.ssh/./id_rsa`, `//`, trailing slash, case), `an_alias_symlink_to_a_denied_file_is_denied_by_what_it_resolves_to` (file and directory aliases), `etc_as_a_root_still_hides_shadow_gshadow_sudoers_and_the_agent_directory` (the real `/etc`), `the_agents_own_directory_and_config_file_are_denied...`, `a_root_under_a_secret_directory_gives_no_access`, `a_file_named_notes_txt_that_holds_a_private_key_is_refused_as_sensitive` (7 flavours; public key and certificate are readable), `a_private_key_deep_in_a_large_file_is_found_in_the_chunk_even_across_a_chunk_boundary`, `a_hard_link_to_a_protected_file_is_refused_by_identity`, `hard_link_to_an_outside_file_is_a_documented_residual_and_is_read` |
+| Listing | `a_listing_is_sorted_bytewise_and_symlinks_are_reported_never_followed`, `a_cursor_walks_a_directory_page_by_page...` (1234 names, limits 1/7/100/1000/0, a deleted cursor name, past the end), `a_directory_of_a_hundred_thousand_entries_pages_deterministically_under_a_deadline` (100 000 files, 100 pages), `a_directory_above_the_scan_cap_answers_too_large_and_the_cap_is_exact`, `a_page_is_cut_by_its_byte_budget...`, `names_with_newlines_invalid_utf8_and_deny_patterns_are_handled_and_counted` |
+| Deadline | `the_deadline_is_checked_with_an_injected_clock_and_answers_timeout` (read, list, stat; a clock that jumps 10 s per reading) |
+| Answers | `nothing_in_an_answer_names_a_path_or_a_root`, `a_read_through_the_command_entry_is_a_typed_success_and_a_refusal_follows_the_authority_rule` |
+| Runner | `a_fifth_operation_is_busy_at_once_and_a_slot_comes_back...`, `a_third_listing_is_busy_while_reads_still_run`, `the_token_bucket_refills_with_the_clock_and_never_above_its_burst` (injected clock), `a_panicking_job_is_a_failed_outcome...`, `a_job_that_hangs_is_answered_timeout_at_the_deadline_and_keeps_its_slot_until_it_ends`, `hung_jobs_fill_the_cap_and_further_commands_are_busy_not_queued`, `busy_and_timeout_answers_are_typed...`, `a_read_that_hangs_inside_the_engine_is_answered_timeout_through_the_real_path`, `the_engine_runs_off_the_async_thread`, `the_production_limits_are_the_documented_numbers`, `the_async_entry_answers_every_kind_of_command` |
+| Live narrowing | `narrowing_is_live_roots_limits_and_the_switch_follow_the_file_and_only_downwards`, `a_missing_unreadable_or_invalid_file_fails_closed_and_recovers_when_fixed`, `the_narrowing_rule_is_a_pure_intersection`, `a_root_removed_from_the_file_stops_the_next_read` |
+| Log (R10) | `no_log_line_carries_a_path_a_root_a_byte_of_content_or_an_errno_text` (8 requests; the log is captured with the shared global installer of the A1 flake lesson), `the_path_fingerprint_is_stable_and_is_not_the_path` |
+
+The deadline tests that need a blocked job do not use a paused clock: tokio's auto-advance is switched off while a `spawn_blocking` job runs (measured: the first version of these tests ran 30 s and got `Done`). They use a runner with a 100 ms deadline and a job that blocks on a channel until the test releases it after the timeout was seen, so "the deadline passed" is not a race; the production 20 s is asserted separately.
+
+### Fuzz (`fs_fuzz_tests.rs`)
+
+20 000 random READ requests (path from a weighted mix: half are valid paths mutated 0 to 2 times, half are built from traps and absolute prefixes; offsets from 22 edge values and random; lengths from 15 edge values and random; roots from 14 shapes including empty, `/`, the parent of the root, a symlink to the outside, the wrong order) plus about 5 000 stats and lists (an iteration is a read in 80 % of the cases), against a sandbox with 14 symlink traps (to the canary by an absolute and a relative link, `/etc/passwd`, `/`, `/proc/self`, a chain, a loop, an alias of `.ssh/id_rsa`, an alias of the `.ssh` directory, an up-and-back link), a FIFO, a 1 TiB sparse file, denied names, a PEM file, names with spaces and newlines; a canary outside holds a unique marker. For every request: no panic; every success equals the oracle (the path is resolved independently with `canonicalize`, the real file must lie under the root, must not be on the deny-list, must be a regular file; the bytes are read with `pread` at the offset and compared; `total_size`, `offset`, `next_offset`, the hash length); no answer, success or refusal, contains the marker (a listing never names the canary). The whole run is under a 300 s guard so a blocking open fails the test instead of hanging it.
+
+Result (root, container): auto mode 20 000 reads: **2 779 ok, 17 221 refused, 12 135 363 bytes compared with the oracle**, 625 stats ok, 170 lists ok, 1.6 s; the same in the component-walk mode (6 000 reads: 628 ok); a third seed (6 000). Zero panics, zero mismatches, zero marker hits, in 10 of 10 runs of `cargo test mcp`. The race test: 3 661 reads of the file's own bytes and 2 339 refusals (openat2), 1 484 / 4 516 (walk).
+
+### Planted failures (a mutation in a container copy of the tree, `cargo test mcp`, restored afterwards; each is red as intended)
+
+| # | Plant | Red tests |
+|---|---|---|
+| 1 | deny-list matched before canonicalisation (the resolved path is no longer matched) | `an_alias_symlink_to_a_denied_file_is_denied_by_what_it_resolves_to`, the two fuzz tests that run in the auto mode (the oracle finds a denied file read) |
+| 2 | `O_NOFOLLOW` removed (component walk) | `a_relative_symlink_that_stays_inside_is_followed_with_openat2_and_refused_by_the_walk`, `a_directory_symlink_to_the_file_system_root_is_refused_for_read_stat_and_list`, `an_absolute_symlink_is_refused_even_when_it_points_inside_the_root` |
+| 3 | symlink swap accepted (`RESOLVE_BENEATH` and the real-path containment check removed) | 10 red: `a_symlink_swapped_in_between_the_checks_and_the_open_is_refused`, `a_directory_swapped_for_a_symlink_to_outside_...`, `a_racing_thread_swapping_a_symlink_...`, `a_symlink_to_etc_passwd_...`, `a_relative_symlink_out_of_the_root_is_refused`, `a_symlink_chain_...`, `a_directory_symlink_to_the_file_system_root_...`, `an_absolute_symlink_...` and two fuzz tests |
+| 4 | FIFO opened blocking (`O_NONBLOCK` removed) | `a_fifo_is_refused_without_blocking_for_read_stat_and_list` (10 s guard) and the three fuzz tests (300 s guard: the whole run took 300 s, red, not hung) |
+| 5 | read cap off by one | `the_read_cap_holds_exactly_at_the_cap_and_one_over`, `the_binary_chunk_is_capped_at_64_kib...`, `a_sparse_ten_terabyte_file_...` |
+| 6 | the `/proc` rule removed from the deny-list | `a_root_whose_real_path_is_the_file_system_root_proc_sys_or_dev_gives_no_access` (the `special_fs` check alone would still refuse the file; the test pins the reason `no_roots`) |
+| 7 | empty roots allowed (they mean the host roots) | `empty_roots_in_a_request_is_no_access_for_every_command_and_no_oracle`, `a_read_through_the_command_entry_is_a_typed_success_and_a_refusal_follows_the_authority_rule`, and (see the next paragraph) `a_relative_symlink_out_of_the_root_is_refused` |
+| 8 | canary leaked: a sender's root WIDER than the host's is accepted (and the host-root containment check removed) | `the_roots_of_a_request_can_only_narrow_never_widen_the_host_roots`, `a_request_root_reached_through_a_symlink_that_leaves_the_host_root_is_dropped`, the fuzz tests of both modes (the marker or an outside file appeared) |
+
+Control after the last plant: 141 passed. **A real bug found by the plant runs**: `a_relative_symlink_out_of_the_root_is_refused` went red in plants 1 and 7, which have nothing to do with it. Cause: `openat2` with `RESOLVE_BENEATH` returns `EAGAIN` when the kernel sees ANY rename or mount change on the system during the walk (openat2(2): "retry"); the racing-thread test and the parallel test threads rename constantly. The engine answered `io_error` for a legitimate read. Fixed in `sys::openat2` (retry up to 200 times); 10 of 10 runs of `cargo test mcp` and 3 of 3 whole-suite runs are green after the fix. On a real host the same would have shown as a spurious read error on a busy machine.
+
+### Measured numbers (root, `vezha165-live:1`; `ci/baselines` not edited except the agent line of the two floor files)
+
+| Check | Result |
+|---|---|
+| `cargo test mcp`, 10 runs in a row | 141 passed, 0 failed in every run (20 to 33 s) |
+| The same as an unprivileged user (`uid 65534`, 3 runs) | 141 passed (the `mknod` device test skips itself: it needs root) |
+| Whole agent suite, `scripts/ci/agent-tests.sh`, 3 runs | **687 passed**, 0 failed, 0 ignored, in each (28 to 31 s); floor 598 -> 687 (both floor files, the exported one too: `export-standalone.sh` refuses a drift) |
+| `fmt-gate.sh agent` | 1623 in 28 (baseline 1623 in 28): no growth, no slack change; every file of `agent/src/mcp/` and `grpc/stream/mcp_tests.rs` is `rustfmt --check` clean |
+| `clippy-gate.sh agent` (`--all-targets`) | 26 in 20 (baseline 26 in 20): no growth. The new code first had 16 findings (`is_multiple_of`, `map_or`, `cloned_ref_to_slice_refs`, dead code under the test cfg, ...): all fixed or `cfg(test)` |
+| `agent-windows-rdp` (`vnc::rdp::` + `vnc::rdp_host::`, the floor's definition) | 49 + 33 = 82 on Linux, floor 81 unchanged (nothing under `vnc/` touched) |
+| `cargo check -p vezha-backend --locked` | Finished (the contract change is additive; the generated types gained fields the backend never builds by literal) |
+| `check-mirror.sh --require-mode monorepo` | `proto/ matches proto.lock (mode=monorepo, 6 files, tree fd07b7fd...)`, contract 1.3.0 |
+| mirror suites / fetch suites | 61 ok, 69 ok, 80 ok / 63 ok, 75 ok |
+| `check-ci-guards.sh` | OK |
+| `export-standalone.sh --update-manifest` | the golden list grows by 9 paths (202 -> 211 files): `agent/src/mcp/{deny,fs,fs_fuzz_tests,fs_kit_tests,fs_tests,live,runner,runner_tests,sys}.rs`, in its own commit |
+| `export-standalone.sh` (full) | `OK: 211 files; built and tested standalone`: build 54 s, `agent-tests: OK: 687 passed (floor 687)` in 100 s, fmt and clippy gates of the export ok. The first attempt failed in the scan: 8 findings of rule C01 (a literal private key armor line in `fs_tests.rs` and `fs_fuzz_tests.rs`, test data): the armor lines are now built at run time (`pem_line` in the kit) |
+| `scan.sh` on the kept export | `PASS (0 FAIL, 376 WARN, 41 excepted, 61 known)` |
+| `gen-scrub-checklist.sh` | regenerated LAST in its own commit: 535 entry lines (the line moves of `config.rs` and `stream.rs` and the new files), `--check` reproduces it exactly |
+| 100 000-entry directory | 100 pages in 14.8 s (single-threaded run), 1000 entries and 148 ms per page |
+
+### A1-TL requirement checklist (R1..R11 of `## VEZHA-25 A1 TL review`, with the A1 notes N4, N7, F7, F8, F9)
+
+| Req | Status | Where / test |
+|---|---|---|
+| R1 file I/O off the message loop: a task per command, `spawn_blocking`, 20 s deadline (`timeout`), per-agent cap 4 counted on OUTSTANDING operations, `busy` | DONE | `runner.rs`, `stream.rs` arm; `a_fifth_operation_is_busy...`, `hung_jobs_fill_the_cap...`, `a_job_that_hangs_is_answered_timeout...`, `the_engine_runs_off_the_async_thread` |
+| R2 Linux only, the OS is a parameter | DONE (A1) | `only_linux_offers_file_access...` of A1 stays green; the engine is `cfg(linux)` |
+| R3 narrowing is live (F9) | DONE | `live.rs`; narrowing and "off" take effect on the next command, widening and turning on need a restart; unreadable or invalid file = off (fail closed) |
+| R4 open-then-fstat, `openat2` BENEATH + NO_MAGICLINKS (+ NO_XDEV), `O_NOFOLLOW`/`O_NONBLOCK`/`O_CLOEXEC`/`O_NOCTTY`, `pread` not `mmap`, real path of the opened fd checked, no `/proc` or no `openat2` = refuse or fall back stricter, `fstatfs`, a lying `st_size` bounded by the length asked | DONE | steps 5 and 6; `the_pseudo_file_system_check...`, the symlink and TOCTOU tests in both modes. A file system that LIES small (`st_size` 0 with data, some FUSE) reads as empty: bounded, documented |
+| R5 canonicalise, THEN deny-match; hard links; no existence oracle; case-folded | DONE with residual 1 | `an_alias_symlink_to_a_denied_file...`, `no_existence_oracle_outside_the_roots`; matching is ASCII case-insensitive everywhere |
+| R6 empty `roots` = `denied` for the three commands (a test per command), non-empty = intersection, empty intersection = denied; N4 list (roots canonicalised at use, `/`, `/proc`, `/dev`, `/sys`, the agent's directories refused, symlink escapes, duplicates and nested roots, a root renamed after the start) | DONE | the Roots tests |
+| R7 list: sort and cursor, bounded selection, byte budget 256 KiB, a directory above a stated count answers `too_large`, F7 non-UTF-8 names | DONE (F7 as "skip and count", `skipped`) | the Listing tests |
+| R8 text chunks: UTF-8 boundary look-back, a later non-UTF-8 chunk is `binary`, never converted | DONE | `a_text_chunk_never_splits...`, `a_later_chunk_that_is_not_text...` |
+| R9 per-agent token bucket on the file commands | DONE | `the_token_bucket_refills...` |
+| R10 no path, no content, no errno text in any log line or `detail` (log-capture test with the shared installer) | DONE | `no_log_line_carries...`, `nothing_in_an_answer_names_a_path_or_a_root`; the log line carries a SHA-256 fingerprint of the path (12 hex), the length, counts and the reason |
+| R11 optional hardening: read as an unprivileged user (`setfsuid`) | NOT DONE, decided | The main use is `/var/log` (root:adm 0640): a `setfsuid(nobody)` would make the feature useless there and a per-thread fsuid on a reused blocking pool is a footgun (a leaked fsuid is a privilege confusion in the other direction). The deny-list, the roots and the kernel-enforced containment are the barriers; revisit with a per-root `run_as` in a later wave if the owner wants it |
+| N7 caps before the engine (20 000 empty roots, path, cursor, `length`, `limit`) | DONE | `the_request_caps_are_enforced_before_the_engine`, the A1 tests updated |
+| F8 change marker across chunks | DONE | contract 1.3.0 `mtime_unix`/`mtime_nsec`, `the_change_marker_moves...`, the size is the size AFTER the read |
+
+### Residuals (documented, not fixed)
+
+1. **Hard links.** A hard link inside a root to a file outside it is the same inode and cannot be told from a regular file; only the identity of the protected files (shadow, gshadow, sudoers, `agent.toml`) is checked. Pinned by `hard_link_to_an_outside_file_is_a_documented_residual_and_is_read`. Operators: do not put roots on a file system where an untrusted user can link files they do not own (`fs.protected_hardlinks=1`, the default on current kernels, stops a user linking a file they cannot read, but not root's).
+2. **Race windows owned by root.** The root directory is canonicalised and then opened; between the two someone with write access to the parents can swap the directory (the opened descriptor's real path must still equal the canonical root, which narrows the window to "swapped for another directory with the same real path" = no change; a swap for a symlink is refused by `O_NOFOLLOW`). A root that is replaced by a symlink to another allowed place is followed (the root is canonicalised on every request by design, N4). Whoever can do that already owns the files.
+3. **Bind mounts inside a root** are refused by `RESOLVE_NO_XDEV` (a nested mount point answers `path_escape`); the operator names the mount as its own root. The fallback walk refuses a device change the same way.
+4. **Content sniff**: a private key in the MIDDLE of a large file, in a chunk that does not contain its header or the 48 bytes before it, is not detected (the base64 body has no marker). The deny-list by name, the minimal roots and "binary refused" are the barriers. Prompt injection steering a valid token to a secret inside the allowed roots stays reduced, not eliminated (Q6).
+5. **Windows, macOS, BSD**: `unsupported_platform` (A1); the engine does not compile there (`cfg(linux)`), the shared code does.
+6. **`/etc/ssh` is denied as a subtree**: the public `sshd_config` is not readable through the feature (the price of not enumerating host key names).
+7. **A listing hides denied names and counts them**; a client sees `skipped` > 0 and learns that something is there, not what.
+8. The Windows compile of the tests was not run (no Windows target in the image): by reading, everything new is `cfg(target_os = "linux")` (the engine, `sys`, the kit, the fuzz, the runner tests) and `live.rs`, `runner.rs`, `deny.rs` use no Unix-only item except `MetadataExt::ino` under `cfg(unix)`.
+
+### What A3 (backend) and A5 build on
+
+* The wire is the contract 1.3.0: the answer to every file command is `CommandResult` with `success`, `error` = `mcp_fs_<code>` (authoritative) and the typed body with the same code and `detail = "reason=<code>"`; the reasons are stable strings the audit may store (never a path). Read the RAW `error` field and treat `busy` and `timeout` as retryable, `denied` as final.
+* The backend must send the granted `roots` on EVERY file command (empty = `denied`/`no_roots`), within 64 x 4096 bytes; a cursor is opaque (hex of a name, at most 510 characters), the chunk size and `allow_binary` follow the caps above, `next_offset` and the change marker let the tool detect a file that changed between chunks, `skipped` is the number of entries hidden from a listing.
+* Counters and the log line per request are on the agent (`mcp::counters()`, the `mcp_fs request ...` line with kind, outcome, reason, bytes, entries, ms, `path_fp`); the audit rows are the backend's (A3): `path_fp` is the SHA-256 prefix of the path the BACKEND already has, so a row and a log line can be matched.
+* The agent never trusts the cloud: `agent.toml` is the ceiling and can only be narrowed live; an agent without `mcp_fs_v1` in its Hello answers nothing to the new values (A1).
+
+### Owner notes
+
+1. The fallback for a kernel without `openat2` is stricter, not equal: no symlink at all below a root. Linux 5.6 (2020) has `openat2`; some container runtimes with an old seccomp profile hide it (then `EPERM` or `ENOSYS`: the engine probes once and falls back).
+2. `RESOLVE_NO_XDEV` means a root such as `/var` does not reach `/var/log` when `/var/log` is its own mount: list the mount point as a root of its own.
+3. A root under `/etc/ssh`, `/proc`, `/sys`, `/dev` or a directory named `.ssh`, `.gnupg`, `.aws`, `.kube`, `.azure` gives NO access, silently (`no_roots`), by design.
+4. The 100 000-entry listing costs about 150 ms per page (a full scan per page, memory O(limit)); the cap is 1 000 000 entries (about 1.5 s per page).
+5. R11 (reading as an unprivileged user) was decided against, see the checklist.
+
+### Leftovers
+
+Containers `r8v25a2-dev`, `r8v25a2-ex` and `r8v25a2-ex2` stopped and removed by name (the export run built in a throwaway directory inside `r8v25a2-ex2`, gone with it); the cargo target subdirectories `/target/r8v25a2` and `/target/r8v25a2-be` of the volume `vezha165-target` cleaned with `cargo clean`; the scratchpad files `r8v25a2-*` are listed in the hand-back message by exact path.
