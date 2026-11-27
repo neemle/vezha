@@ -450,6 +450,84 @@ check "PASS another rust-cache key is fine on export-standalone (control)" 0 'OK
 
 fresh; edit "$EX s#^        timeout-minutes: 30\$#        timeout-minutes: 29#"; guards
 check "PASS a changed timeout-minutes on the export step is fine (control)" 0 'OK:'
+
+# ---------------------------------------------------------------- VEZHA-59 QA Q5: runner and token of the gate jobs
+# runs-on is a GitHub-hosted Ubuntu label and the job has its own block `permissions:` with exactly `contents: read`.
+AG='/^  arch-gate:$/,/^  [a-z][a-z0-9-]*:$/'
+for jobname in export-standalone arch-gate; do
+  if [ "$jobname" = export-standalone ]; then R=$EX; else R=$AG; fi
+  fresh; edit "$R s#^    runs-on: ubuntu-latest\$#    runs-on: self-hosted#"; guards
+  check "PLANTED runs-on: self-hosted on $jobname" 1 "job $jobname must have exactly one job-level runs-on"
+  fresh; edit "$R s#^    runs-on: ubuntu-latest\$#    runs-on: macos-latest#"; guards
+  check "PLANTED runs-on: macos-latest on $jobname" 1 "job $jobname must have exactly one job-level runs-on"
+  fresh; edit "$R s#^    runs-on: ubuntu-latest\$#    runs-on: \${{ matrix.runner }}#"; guards
+  check "PLANTED runs-on from an expression on $jobname" 1 "job $jobname must have exactly one job-level runs-on"
+  fresh; edit "$R s#^    runs-on: ubuntu-latest\$#    runs-on: ubuntu-24.04#"; guards
+  check "PASS a pinned hosted label (ubuntu-24.04) on $jobname (control)" 0 'OK:'
+  fresh; edit "$R{/^    permissions:\$/d;/^      contents: read\$/d}"; guards
+  check "PLANTED the job-level permissions block removed from $jobname (the workflow default would apply)" 1 "job $jobname must have its own block-style job-level .permissions:."
+  fresh; edit "$R s#^      contents: read\$#      contents: write#"; guards
+  check "PLANTED contents: write on $jobname" 1 "job $jobname must have its own block-style job-level .permissions:."
+  fresh; edit "$R s#^      contents: read\$#      contents: read\n      id-token: write#"; guards
+  check "PLANTED a second scope (id-token: write) on $jobname" 1 "job $jobname must have its own block-style job-level .permissions:."
+  fresh; edit "$R{s#^    permissions:\$#    permissions: write-all#;/^      contents: read\$/d}"; guards
+  check "PLANTED permissions: write-all on $jobname" 1 "job $jobname must have its own block-style job-level .permissions:."
+  fresh; edit "$R{s#^    permissions:\$#    permissions: { contents: read }#;/^      contents: read\$/d}"; guards
+  check "PLANTED a flow-style permissions value on $jobname (not readable here: fails closed)" 1 "job $jobname must have its own block-style job-level .permissions:."
+done
+
+# ---------------------------------------------------------------- VEZHA-59 QA Q3: the SCRIPT export-standalone.sh is bound
+# One planted defect per required command of its steps 1, 3 and 4; the real script passes (the first case of this file).
+XS="$tmp/g/scripts/ci/export-standalone.sh"
+edit_xs() { # edit_xs SED-EXPRESSION on the copy of export-standalone.sh; fails loudly when nothing changed
+  local before after
+  before=$(cat "$XS")
+  sed -i -E "$1" "$XS"
+  after=$(cat "$XS")
+  if [ "$before" = "$after" ]; then
+    echo "FAIL: the test edit '$1' changed nothing in export-standalone.sh (the script moved?)"
+    exit 2
+  fi
+}
+fresh; edit_xs 's#cargo build --locked\)#cargo build)#'; guards
+check "PLANTED cargo build without --locked in export-standalone.sh" 1 'export-standalone\.sh lost required text: cargo build --locked'
+fresh; edit_xs 's#^unset PROTOC$#true#'; guards
+check "PLANTED unset PROTOC removed (a caller PROTOC would decide what is tested)" 1 'lost required text: unset PROTOC'
+fresh; edit_xs 's#^unset PROTOC$#\# unset PROTOC#'; guards
+check "PLANTED unset PROTOC commented out (a comment is no command)" 1 'lost required text: unset PROTOC'
+fresh; edit_xs 's#(cargo build --locked\)) \|\| fail "cargo build --locked failed in the export"#\1 || true#'; guards
+check "PLANTED a build failure ignored (|| true after the cargo build)" 1 'lost required text: cargo build --locked\) \|\| fail'
+fresh; edit_xs 's#fail "the agent tests of the export are not green#echo "the agent tests of the export are not green#'; guards
+check "PLANTED a failed agent test run that no longer fails the script" 1 'lost required text: fail "the agent tests of the export are not green'
+fresh; edit_xs 's#\|\| fail "agent-tests\.sh exited 0#|| echo "agent-tests.sh exited 0#'; guards
+check "PLANTED the agent-tests OK-line (floor) check removed" 1 'lost required text: grep -q'
+fresh; edit_xs 's#^set -euo pipefail$#set -uo pipefail#'; guards
+check "PLANTED set -e dropped from export-standalone.sh" 1 'lost required text: set -euo pipefail'
+fresh; edit_xs 's#^set -euo pipefail$#set -euo pipefail\nset +e#'; guards
+check "PLANTED set +e after set -euo pipefail" 1 'forbidden line matching /set'
+fresh; edit_xs 's#^export CARGO_TARGET_DIR="\$target_dir"$#export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/agent/target}"#'; guards
+check "PLANTED the target directory taken from the caller again (stale artefacts, QA Q1)" 1 'lost required text: export CARGO_TARGET_DIR='
+fresh; edit_xs 's#^target_dir=\$\(mktemp -d\)$#target_dir=/var/tmp/export-standalone-target#'; guards
+check "PLANTED a fixed, long-lived target directory instead of mktemp -d" 1 'lost required text: target_dir=\$\(mktemp -d\)'
+fresh; edit_xs 's#rm -rf "\$work" "\$target_dir"#rm -rf "$work"#'; guards
+check "PLANTED the per-run target directory no longer removed by the trap" 1 'lost required text: cleanup\(\)'
+fresh; edit_xs 's#PATH="\$work/noprotoc:\$PATH" timeout#timeout#'; guards
+check "PLANTED the failing protoc shim no longer first on PATH for the build" 1 'lost required text: PATH='
+fresh; edit_xs 's#fail "export.sh failed#echo "export.sh failed#'; guards
+check "PLANTED a failed export.sh (scan FAIL) that no longer fails the script" 1 'lost required text: fail "export.sh failed'
+fresh; edit_xs 's#cmp -s "\$work/files.expected" "\$work/files.actual"#true#'; guards
+check "PLANTED the golden file list comparison removed" 1 'lost required text: cmp -s'
+fresh; edit_xs 's#^echo "export-standalone: OK: .*$#cargo clippy --all-targets\n&#'; guards
+check "PLANTED a cargo clippy without --locked added" 1 'runs a cargo build/test/clippy/check/run without --locked'
+fresh; edit_xs 's#^echo "export-standalone: OK: .*$#bash scripts/ci/missing.sh \|\| true\n&#'; guards
+check "PLANTED a new command whose failure is ignored (|| true)" 1 'ignores a failure with \|\| true'
+fresh; edit_xs 's#^echo "export-standalone: \[2\] structure.*$#exit 0\n&#'; guards
+check "PLANTED an extra exit 0 before the build steps" 1 "bare 'exit 0' lines"
+fresh; edit_xs 's#^unset PROTOC$#export PROTOC=/bin/true#'; guards
+check "PLANTED PROTOC set to a stub instead of unset" 1 'forbidden line matching'
+fresh; edit_xs 's#cargo build --locked\)#cargo build --locked --offline)#'; guards
+check "PLANTED cargo --offline on the build (hides a dependency that needs the network)" 1 'forbidden line matching'
+
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
 if [ "$failures" -ne 0 ]; then

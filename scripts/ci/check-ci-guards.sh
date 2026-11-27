@@ -923,6 +923,103 @@ elif ! bash scripts/ci/check-rust-version.sh; then
   report "check-rust-version.sh failed (listed above; the Dockerfile Rust tags must match ci/RUST_VERSION)"
 fi
 
+# 7. (VEZHA-59 QA Q5) the runner and the token of the jobs that gate the public export: `runs-on` is a GitHub-hosted
+# Linux label (a `self-hosted` or macOS runner would run the gate on a machine whose tools and network are not the
+# reviewed ones) and the job has its OWN `permissions:` block with exactly `contents: read` (a job-level `write-all`
+# or any write scope would give the job, and every action it uses, a writable token even though the workflow default is
+# read-only). Block style only, like the checks above; a missing key, a flow-style value or any other content fails.
+# shellcheck disable=SC2016
+job_cfg_awk='
+function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+BEGIN { jobind = -1; jkind = -1 }
+{
+  sub(/\r$/, "")
+  if (match($0, /^[ \t]+/)) { lead = substr($0, 1, RLENGTH); gsub(/\t/, " ", lead); $0 = lead substr($0, RLENGTH + 1) }
+}
+/^[[:space:]]*(#.*)?$/ { next }
+{
+  i = ind($0)
+  if (i == 0) { injobs = ($0 ~ /^jobs:[ \t]*$/); isjob = 0; next }
+  if (!injobs) next
+  if (jobind < 0) jobind = i
+  if (i == jobind) { k = $0; sub(/^ +/, "", k); sub(/[ \t]*:.*$/, "", k); isjob = (k == job); if (isjob) seen++; inperm = 0; next }
+  if (!isjob) next
+  if (jkind < 0) jkind = i
+  if (i == jkind) {
+    inperm = 0
+    k = $0; sub(/^ +/, "", k); v = k; sub(/[ \t]*:.*$/, "", k)
+    sub(/^[^:]*:[ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
+    if (k == "runs-on") { nruns++; runs = v }
+    if (k == "permissions") { nperm++; permval = v; inperm = 1 }
+    next
+  }
+  if (inperm) { t = $0; sub(/^ +/, "", t); sub(/[ \t]+#.*$/, "", t); sub(/[ \t]+$/, "", t); perm = perm t ";" }
+}
+END {
+  if (!seen) { print "job " job " not found"; exit 1 }
+  if (nruns != 1 || runs !~ /^(ubuntu-latest|ubuntu-24\.04|ubuntu-22\.04)$/) { print "job " job " must have exactly one job-level runs-on that is a GitHub-hosted Ubuntu label (ubuntu-latest, ubuntu-24.04 or ubuntu-22.04), it has: " (nruns ? runs : "none")  " (a self-hosted or macOS runner is not the reviewed environment)"; exit 1 }
+  if (nperm != 1 || permval != "" || perm != "contents: read;") { print "job " job " must have its own block-style job-level `permissions:` with exactly `contents: read` (a missing block inherits the workflow default, anything wider gives the job a writable token); it has: " (nperm ? (permval != "" ? permval : perm) : "none"); exit 1 }
+}'
+job_cfg_ok() { # job_cfg_ok JOB: 0 when runs-on and permissions of the job are the bound ones; reason in $job_cfg_why
+  job_cfg_why=$(awk -v job="$1" "$job_cfg_awk" "$workflow") && return 0 || return 1
+}
+if [ -f "$workflow" ]; then
+  for job in export-standalone arch-gate; do
+    if ! job_cfg_ok "$job"; then
+      report "$workflow: $job_cfg_why [job $job: see ci/README.md, Standalone export]"
+    fi
+  done
+fi
+
+# 8. (VEZHA-59 QA Q3) the SCRIPT that the job calls is bound, not only the call: scripts/ci/export-standalone.sh keeps the
+# commands that make its verdict mean something. Comment lines do not count (a commented-out command is no command).
+# Each pin is a fixed string that must appear, or a pattern that must not. A deliberate change of the script changes
+# the pin in the same commit (the pins ARE the review point). The self-test plants one defect per pin
+# (test-ci-guard-calls.sh).
+exp_script=scripts/ci/export-standalone.sh
+if [ ! -f "$exp_script" ]; then
+  report "$exp_script is missing (the standalone export gate was not checked)"
+else
+  exp_body=$(grep -vE '^[[:space:]]*#' "$exp_script" || true)
+  exp_pin() { # exp_pin WHY FIXED-STRING: the string must be in the script
+    printf '%s\n' "$exp_body" | grep -qF -- "$2" || report "$exp_script lost required text: $2 ($1)"
+  }
+  exp_forbid() { # exp_forbid WHY ERE: no line of the script may match
+    if printf '%s\n' "$exp_body" | grep -qE -- "$2"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
+  }
+  exp_pin "a failing script must stop at the first error" 'set -euo pipefail'
+  exp_pin "the export step must be fatal" 'fail "export.sh failed'
+  exp_pin "the golden file list must be compared and a difference must be fatal" 'cmp -s "$work/files.expected" "$work/files.actual"'
+  exp_pin "a different file set than the reviewed one must be fatal" 'fail "the export publishes another file set'
+  exp_pin "a floor drift must be fatal" 'fail "floor drift:'
+  exp_pin "the pinned toolchain must be required" 'fail "rustc is'
+  exp_pin "a caller PROTOC must be dropped so that the vendored protoc is what is tested" 'unset PROTOC'
+  exp_pin "step 4 builds with --locked and a build error is fatal" 'cargo build --locked) || fail "cargo build --locked failed in the export"'
+  exp_pin "a failing protoc must be first on PATH for the build" 'PATH="$work/noprotoc:$PATH" timeout --kill-after=15 1500 cargo build --locked'
+  exp_pin "the shim protoc must fail" 'exit 99'
+  exp_pin "the agent tests run inside the export, with the failing protoc first on PATH" '(cd "$tree" && PATH="$work/noprotoc:$PATH" bash scripts/ci/agent-tests.sh)'
+  exp_pin "a failing agent test run must be fatal" 'fail "the agent tests of the export are not green'
+  exp_pin "an agent-tests run without its OK line (floor) must be fatal" "grep -q '^agent-tests: OK: ' \"\$work/agent-tests.log\" || fail"
+  exp_pin "the target directory is fresh per run (QA Q1: a stale artefact must not decide the verdict)" 'target_dir=$(mktemp -d)'
+  exp_pin "the build uses the fresh target directory, not the caller's" 'export CARGO_TARGET_DIR="$target_dir"'
+  exp_pin "the fresh target directory is removed by the exit trap" 'cleanup() { rm -rf "$work" "$target_dir"; }'
+  exp_pin "the cleanup trap must be installed" 'trap cleanup EXIT'
+  if printf '%s\n' "$exp_body" | grep -E '(^|[^A-Za-z_-])cargo[[:space:]]+(build|test|clippy|check|run)([[:space:]]|\)|$)' | grep -vq -- '--locked'; then
+    report "$exp_script runs a cargo build/test/clippy/check/run without --locked (QA Q3: the exported Cargo.lock must be what is built)"
+  fi
+  # the two reviewed greps that may end in `|| true`: the proto list and the golden list with no entry
+  if printf '%s\n' "$exp_body" | grep -E '\|\|[[:space:]]*true' | grep -vqE '^protos=|files\.expected'; then
+    report "$exp_script ignores a failure with || true (only the proto-list grep and the golden-list grep may; QA Q3)"
+  fi
+  exp_forbid "set +e switches off the error exit" 'set \+e'
+  exp_forbid "a CARGO_TARGET_DIR default taken from the caller (stale artefacts) or another value" 'CARGO_TARGET_DIR=("?\$\{CARGO_TARGET_DIR|[^"$])'
+  exp_forbid "a PROTOC value set for the build" '(^|[[:space:];])(export[[:space:]]+)?PROTOC='
+  exp_forbid "cargo must not be told to skip the lock or the network checks (--offline hides a missing dependency, --frozen is not --locked)" 'cargo[^|;&]*(--frozen|--offline)'
+  exp_forbid "a bare true line (a no-op that hides a failure)" '^[[:space:]]*true[[:space:]]*$'
+  exit0=$(printf '%s\n' "$exp_body" | grep -cE '^[[:space:]]*exit 0[[:space:]]*$' || true)
+  [ "$exit0" -le 2 ] || report "$exp_script has $exit0 bare 'exit 0' lines (the reviewed ones are --check-only and --update-manifest)"
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1

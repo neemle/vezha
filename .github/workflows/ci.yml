@@ -256,6 +256,9 @@ jobs:
     name: Public export builds and tests standalone (no protoc, no private files)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # least privilege, bound by check-ci-guards.sh (runs-on and this block): the job only reads the checkout
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
@@ -265,8 +268,9 @@ jobs:
         timeout-minutes: 10
         run: bash scripts/ci/setup-rust.sh
 
-      # the registry and the dependency artefacts of agent/ (the script builds the exported agent into agent/target,
-      # whose Cargo.lock is the same as the exported one); cargo registry cached by the same action
+      # only the cargo registry is reused: the script builds the exported agent into a FRESH per-run target directory
+      # (VEZHA-59 QA Q1: a target directory that outlives the run can decide the verdict on a stale artefact), so
+      # every run compiles the agent cold (10-15 minutes on a hosted runner, inside the 40-minute job limit)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
           workspaces: agent
@@ -290,6 +294,9 @@ jobs:
     name: Architecture (dependency direction, no raw SQL outside the adapter)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # least privilege, bound by check-ci-guards.sh (runs-on and this block): the job only reads the checkout
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:

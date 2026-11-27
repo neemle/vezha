@@ -118,6 +118,11 @@ run_selftest() {
     # and the check reads "no match" (observed as a random missing rule in 1 of 8 loaded runs)
     if grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)" <<<"$out"; then ok "$1 fires on $2"; else bad "$1 did NOT fire on $2"; fi
   }
+  # expectfail RULE PATH: the finding is reported with FAIL severity. `expect` accepts a WARN too, so a FAIL rule that was
+  # downgraded to WARN would pass it (VEZHA-59 QA Q11: C01 and C07 as WARN survived the first self-test)
+  expectfail() {
+    if grep -qE "^FAIL  $1  $2([: ]|\$)" <<<"$out"; then ok "$1 is a FAIL on $2"; else bad "$1 is NOT a FAIL on $2 (downgraded to WARN?)"; fi
+  }
   refute() {
     if grep -qE "^(FAIL|WARN)  $1  $2([: ]|\$)" <<<"$out"; then bad "$1 fired on $2 (it must not)"; else ok "$1 stays quiet on $2"; fi
   }
@@ -197,6 +202,9 @@ run_selftest() {
   plant 'docker/Dockerfile.agent-ok' 'ARG CARGO_HTTP_CHECK_REVOKE=true
 ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}'
   plant 'src/i05.rs' 'let h = "192.168.4.17";'
+  # VEZHA-59 QA Q11: one planted literal per alternative of I05 (a dropped 10/8 or 172.16/12 branch must not pass)
+  plant 'src/i05_10.rs' 'let h = "10.20.30.40";'
+  plant 'src/i05_172.rs' 'let h = "172.20.1.9";'
   plant 'tests/i05_test_fixture.rs' 'let h = "192.168.4.17";'
   plant 'src/i06.rs' '// contact real.person@corp-employer.example'
   plant 'src/i06_ok.rs' '// contact someone@example.com, bot@users.noreply.github.com, url http://u:p@downloads.example.com/x'
@@ -297,6 +305,12 @@ ENV CARGO_HTTP_CHECK_REVOKE=${CARGO_HTTP_CHECK_REVOKE}'
   expect I04 'docker/Dockerfile.agent-x:1'; expect I04 'docker/Dockerfile.agent-y:1'; expect I04 'docker/Dockerfile.agent-z:1'
   refute I04 'docker/Dockerfile.agent-ok'
   expect I05 'src/i05.rs:1'; refute I05 'tests/i05_test_fixture.rs'
+  # VEZHA-59 QA Q7/Q11: every alternative of I05 fires, and the secret rules keep FAIL severity (a downgrade to WARN stays red here)
+  expect I05 'src/i05_10\.rs:1'; expect I05 'src/i05_172\.rs:1'
+  expectfail C01 'src/c01\.rs:1'; expectfail C02 'src/c02\.rs:1'; expectfail C03 'src/c03\.rs:1'; expectfail C04 'src/c04\.rs:1'
+  expectfail C05 'src/c05a\.rs:1'; expectfail C06 'src/c06\.rs:1'; expectfail C07 'src/c07\.sh:1'; expectfail C07 'src/c07_key\.sh:1'
+  expectfail I01 'src/i01\.yml:1'; expectfail I03 'src/i03\.rs:1'; expectfail I04 'docker/Dockerfile\.agent-x:1'
+  expectfail I05 'src/i05\.rs:1'; expectfail I05 'src/i05_10\.rs:1'; expectfail I05 'src/i05_172\.rs:1'; expectfail I06 'src/i06\.rs:1'
   expect I06 'src/i06.rs:1'; refute I06 'src/i06_ok.rs'
   expect I07 'src/i07.rs:1'; expect I07 'src/i07b.rs:1'
   expect I08 'src/i08.rs:1'; refute I08 'src/i08_gmail.rs'; refute I07 'src/i06_ok.rs'
@@ -623,7 +637,13 @@ match_rule I03 FAIL '([A-Za-z0-9-]+\.)+vezha\.io(\.[A-Za-z0-9-]+)*' '^grpc\.app\
 # or assignment); the safe default form `ARG CARGO_HTTP_CHECK_REVOKE=true` is allowed (VEZHA-58 B1).
 content_rule I04 FAIL '\.docker-certs|custom-ca\.crt|corporate[ -]proxy|CARGO_HTTP_CHECK_REVOKE[[:space:]=]+["'"'"']?(false|0|no|off)([^A-Za-z0-9]|$)' '' 1
 # a private address is a finding anywhere except in a test path: a whole `tests` or `fixtures` directory, a
-# `*_tests.rs`, `test_*.rs` or `*.test.*` file name (a substring such as `latest` or `contest` does not count)
+# `*_tests.rs`, `test_*.rs` or `*.test.*` file name (a substring such as `latest` or `contest` does not count).
+# KNOWN BLIND SPOT, decided (VEZHA-59 QA Q7): a REAL private address inside such a test path is not reported. The agent's
+# tests carry RFC 1918 literals as endpoint-scheme inputs by the dozen (10.0.0.1, 192.168.1.10, 172.16.0.1); widening the
+# rule to test paths would flood the scan with findings, each needing a hash-bound exception line. What covers the gap: the
+# 7 reviewed I05 entries of scan-exceptions.txt (literals in non-test files), and the QA leak hunt over the 171 exported
+# files (every IPv4 literal read: TEST-NET and RFC 1918 test inputs only, no real address).
+# (test-export-standalone-qa.sh keeps the gap as a case: a *_tests.rs literal stays unreported.)
 content_rule I05 FAIL '(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9]|$)' '(^|/)(tests|fixtures)/|(^|/)[^/]*_tests\.rs$|(^|/)test_[^/]*\.rs$|(^|/)[^/]*\.test\.[^/]*$'
 email_rule I06 FAIL
 content_rule I09 WARN 'Co-Authored-By|Generated with \[?Claude|claude\.ai/code' '' 1

@@ -80,6 +80,18 @@ sed -E 's/^agent-windows-rdp ([0-9]+)$/agent-windows-rdp 1\1/' "$floor" >"$tmp/f
 run --private-floor "$tmp/floor-drift2.txt"
 check "PLANTED a private agent-windows-rdp floor that differs from the exported one" 1 "floor drift: 'agent-windows-rdp'"
 
+# the golden file list (QA Q2/Q4): the exported file set is the reviewed one, nothing more, nothing less
+golden="$root/ci/public-export/expected-files.txt"
+{ cat "$allow"; echo 'tools/arch-check/Cargo.toml'; } >"$tmp/allow-extra.txt"
+run --allowlist "$tmp/allow-extra.txt"
+check "PLANTED the allow-list publishes one more file (a private build file): the golden list is not edited" 1 'published, not in the golden list: tools/arch-check/Cargo\.toml'
+{ cat "$allow"; echo '!agent/clippy.toml'; } >"$tmp/allow-less.txt"
+run --allowlist "$tmp/allow-less.txt"
+check "PLANTED a file that neither build nor tests read (agent/clippy.toml) dropped from the export" 1 'in the golden list, not exported: agent/clippy\.toml'
+grep -v '^agent/build\.rs$' "$golden" >"$tmp/golden-less.txt"
+run --manifest "$tmp/golden-less.txt"
+check "PLANTED a golden list that lacks a published file" 1 'published, not in the golden list: agent/build\.rs'
+
 # the export directory must be outside the repository
 rc=0
 out=$(bash "$script" --check-only --keep "$root/export-standalone-x" 2>&1) || rc=$?
