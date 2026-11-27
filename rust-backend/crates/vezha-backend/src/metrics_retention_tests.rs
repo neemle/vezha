@@ -843,6 +843,16 @@ async fn two_workers_at_once_drop_each_partition_once_and_a_held_lock_means_noth
     for _ in 0..50 {
         let probe = worker(&db, &big).await;
         if try_lock(&probe, &raw).await.unwrap() {
+            // release the probe's lock at once: dropping the client ends its session on the server
+            // only some time later, and on a slow host the two workers below would still see the
+            // lock held and both be locked out
+            probe
+                .query_one(
+                    "SELECT pg_advisory_unlock(hashtext($1))",
+                    &[&super::metrics_retention::lock_name(&raw)],
+                )
+                .await
+                .unwrap();
             ready = true;
             break;
         }
