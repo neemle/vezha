@@ -70,6 +70,10 @@
 # not plain block style (a flow-style step `- {run: ...}` or an anchor/alias counts as missing, which
 # fails closed).
 #
+#   (7 to 9, in the body below: the runner and token of the two export-gating jobs, the pins of
+#   export-standalone.sh, and, VEZHA-59 M5, scripts/proto-mirror/check-conformance-copy.sh: the backend's recorded wire
+#   fixtures and proto/conformance must be byte-identical.)
+#
 # The self-test (test-toolchain-pin.sh) plants each of these deletions in a copy of the tree.
 # Fails closed: a missing file is an error. Exit 0 and a summary line otherwise. Needs bash, grep,
 # sed and awk only; plain bash 3.2 compatible (the macOS runners), POSIX awk (mawk, gawk, BSD).
@@ -1033,6 +1037,21 @@ else
   exp_pin "step 2: a leak of other floor tiers must be fatal" 'fail "the exported ci/baselines/test-floor.txt carries lines of other tiers'
   exit0=$(printf '%s\n' "$exp_body" | grep -cE '^[[:space:]]*exit 0[[:space:]]*$' || true)
   [ "$exit0" -le 2 ] || report "$exp_script has $exit0 bare 'exit 0' lines (the reviewed ones are --check-only and --update-manifest)"
+fi
+
+# 9. (VEZHA-59 M5) the two copies of the wire conformance fixtures are byte-identical: the backend records them
+# (rust-backend/crates/vezha-backend/wire_fixtures), proto/conformance ships with the contract and is what the agent test
+# (agent/tests/conformance.rs) reads. Until the backend tests read the mirrored copy, this is what keeps them one set.
+# setup-rust.sh runs this script in every Rust job, so the check runs in CI. Remove it together with the backend copy.
+# It runs when either directory exists: the other self-tests of this script run it on a partial copy of the tree that
+# holds neither (nothing to compare there), and the agent test fails on its own when proto/conformance is gone.
+conf_script=scripts/proto-mirror/check-conformance-copy.sh
+if [ ! -d rust-backend/crates/vezha-backend/wire_fixtures ] && [ ! -d proto/conformance ]; then
+  :
+elif [ ! -f "$conf_script" ]; then
+  report "$conf_script is missing (the two copies of the wire fixtures were not compared)"
+elif ! conf_out=$(bash "$conf_script" 2>&1); then
+  report "the wire fixtures of the backend and proto/conformance differ: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
 fi
 
 if [ "$status" -ne 0 ]; then

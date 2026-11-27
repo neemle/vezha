@@ -942,6 +942,19 @@ bash scripts/proto-mirror/test-proto-mirror.sh          # hash.sh, check-mirror.
 bash scripts/client/test-fetch-client-artifacts.sh      # fetch-client-artifacts.sh: 63 cases (55 where symlinks cannot be made)
 ```
 
+### Wire conformance fixtures (VEZHA-59 M5)
+
+`proto/conformance/` holds the 29 recorded gRPC frames (format and rules in its `README.md`); the agent test
+`agent/tests/conformance.rs` decodes each with the agent's client types and encodes it again to the same bytes (it also
+pins the sha256 of every frame and fails on a fixture file that no case names or a case without its file). The files
+are part of `proto/`, so `proto.lock` pins them: after any change here run `bash scripts/proto-mirror/sync.sh
+--relock --require-mode monorepo` (the `.proto` files and `CONTRACT_VERSION` do not change: test data is not contract).
+The RECORDING stays with the backend (`rust-backend/crates/vezha-backend/wire_fixtures`, rewritten by
+`VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_compat -- --include-ignored`); the two directories are kept identical by
+`scripts/proto-mirror/check-conformance-copy.sh`, which `check-ci-guards.sh` (section 9) runs in every Rust job, so a
+re-recording has to be copied (`cp .../wire_fixtures/*.frame.hex proto/conformance/`, then the agent pin and `--relock`).
+When the backend tests read the mirrored copy, delete the backend directory and that guard section together.
+
 ### Arming the proto mirror check
 
 `proto.lock` (repository root) pins `proto/`: `mode`, `source_repo`, `public_commit`, `contract_version`, `tree_sha256` and one

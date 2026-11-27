@@ -54,6 +54,11 @@ fresh() {
   cp "$root/rust-backend/crates/vezha-backend/tests/clippy_threshold_canary.rs" "$tmp/g/rust-backend/crates/vezha-backend/tests/"
   cp "$root/agent/clippy.toml" "$root/agent/Cargo.toml" "$tmp/g/agent/"
   cp "$root/agent/tests/clippy_threshold_canary.rs" "$tmp/g/agent/tests/"
+  # the wire conformance fixtures and the script that compares their two copies (VEZHA-59 M5, section 9 of the guard)
+  mkdir -p "$tmp/g/scripts/proto-mirror" "$tmp/g/proto/conformance" "$tmp/g/rust-backend/crates/vezha-backend/wire_fixtures"
+  cp "$root/scripts/proto-mirror/check-conformance-copy.sh" "$tmp/g/scripts/proto-mirror/"
+  cp "$root/proto/conformance/"* "$tmp/g/proto/conformance/"
+  cp "$root/rust-backend/crates/vezha-backend/wire_fixtures/"* "$tmp/g/rust-backend/crates/vezha-backend/wire_fixtures/"
 }
 wf() { echo "$tmp/g/.github/workflows/ci.yml"; }
 edit() { # edit SED-EXPRESSION on the copy's ci.yml; fails loudly when nothing changed
@@ -555,6 +560,35 @@ fresh; edit_xs 's#^if ! cmp -s "\$work/files\.expected"#cp "$work/files.actual" 
 check "PLANTED the golden list overwritten from the export before the compare" 1 'golden list copies must not be overwritten'
 fresh; edit_xs 's#^if \[ "\$check_only" = 1 \]; then$#if [ "$check_only" = 1 ] \|\| :; then#'; guards
 check "PLANTED every run made --check-only (if [ ... ] || :; then)" 1 'dead condition hides a failure'
+
+# ---------------------------------------------------------------- VEZHA-59 M5: the two copies of the wire fixtures are one set
+# (the real pair passes: the first case of this file runs it on the copy made by fresh())
+CF="$tmp/g/proto/conformance"
+BF="$tmp/g/rust-backend/crates/vezha-backend/wire_fixtures"
+fresh; guards
+check "PASS the two copies of the wire fixtures are identical (control)" 0 'OK:'
+fresh; printf 'x\n' >>"$CF/agent_hello.frame.hex"; guards
+check "PLANTED a changed byte (one more line) in the proto/conformance copy" 1 'agent_hello\.frame\.hex differs'
+fresh; printf '%s\n' "$(sed 's/^00000000/00000001/' "$CF/agent_command_result.frame.hex")" >"$CF/agent_command_result.frame.hex"; guards
+check "PLANTED one digit of a CommandResult frame changed in the proto/conformance copy" 1 'agent_command_result\.frame\.hex differs'
+fresh; printf '%s\n' "$(sed 's/^00000000/00000001/' "$BF/server_welcome_full.frame.hex")" >"$BF/server_welcome_full.frame.hex"; guards
+check "PLANTED one digit of a frame changed in the backend recording (a re-recording that was not copied)" 1 'server_welcome_full\.frame\.hex differs'
+fresh; rm "$CF/server_command.frame.hex"; guards
+check "PLANTED a fixture file missing from proto/conformance" 1 'lacks the recorded frame server_command\.frame\.hex'
+fresh; rm "$BF/server_command.frame.hex"; guards
+check "PLANTED a fixture file only in proto/conformance" 1 'does not record: server_command\.frame\.hex'
+fresh; : >"$CF/extra.frame.hex"; guards
+check "PLANTED an unlisted extra file in proto/conformance" 1 'does not record: extra\.frame\.hex'
+fresh; : >"$BF/notes.txt"; guards
+check "PLANTED a file that is not a frame in the backend directory" 1 'not a frame: notes\.txt'
+fresh; rm "$CF/README.md"; guards
+check "PLANTED the README of proto/conformance removed" 1 'README\.md is missing'
+fresh; rm "$tmp/g/scripts/proto-mirror/check-conformance-copy.sh"; guards
+check "PLANTED the comparison script removed while the fixtures exist" 1 'check-conformance-copy\.sh is missing'
+fresh; sed -i 's/\r$//; s/$/\r/' "$CF/agent_hello.frame.hex"; guards
+check "PASS a CRLF checkout of one copy is the same fixture (control)" 0 'OK:'
+fresh; mv "$CF" "$tmp/conformance-gone"; guards
+check "PLANTED proto/conformance removed while the backend copy exists" 1 'not a plain directory'
 
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"

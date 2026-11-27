@@ -91,6 +91,13 @@ reviewer rejects a proto change without a bump. The consumers record the version
 (`contract_version` in their lock file) and their check fails when the recorded version and
 `proto/CONTRACT_VERSION` disagree, so a version cannot drift from the content it describes.
 
+### Conformance fixtures
+
+`proto/conformance/` holds recorded gRPC frames that every implementation of the contract must decode and encode again
+to the same bytes (format and rules: `proto/conformance/README.md`; the agent's test is `agent/tests/conformance.rs`).
+They are test data, so adding a frame does not bump `CONTRACT_VERSION`. Changing the bytes of an existing frame is a
+wire change: it is reviewed like one, and the test pins the sha256 of every frame so that no edit passes unnoticed.
+
 ## Workflows and the supply chain
 
 Third-party GitHub Actions are pinned by commit SHA with a version comment (`# v4.4.0 (v4), 2026-07-16`);
