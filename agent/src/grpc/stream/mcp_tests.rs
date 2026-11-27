@@ -153,7 +153,6 @@ fn hello_for(mcp_fs: McpFsConfig) -> Hello {
         &config,
         "sess-hello",
         HelloFacts {
-            agent_public_ip: String::new(),
             local_ips: vec!["192.0.2.7".to_string()],
             has_gui: false,
             identity: ("hmac".to_string(), "nonce".to_string(), 1_800_000_000),
@@ -230,6 +229,8 @@ fn the_hello_advertises_the_capability_only_while_the_feature_is_active() {
         ("hmac", "nonce")
     );
     assert_eq!(hello.identity_timestamp, 1_800_000_000);
+    // the agent never sends a self-discovered public IP (TASK-040-D)
+    assert!(hello.agent_public_ip.is_empty());
 }
 
 /// The whole path from the file: a table that does not validate is forced off at the load, so the
@@ -260,7 +261,6 @@ fn a_hello_built_from_a_loaded_file_follows_the_fail_safe_load() {
             &config,
             "s",
             HelloFacts {
-                agent_public_ip: String::new(),
                 local_ips: Vec::new(),
                 has_gui: false,
                 identity: (String::new(), String::new(), 0),

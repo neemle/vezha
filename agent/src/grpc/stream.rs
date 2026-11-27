@@ -182,7 +182,6 @@ fn handle_welcome(
 /// What `run_stream` measures about the host for its `Hello` (everything else is read from the
 /// configuration or the build).
 struct HelloFacts {
-    agent_public_ip: String,
     local_ips: Vec<String>,
     has_gui: bool,
     /// The signature of the Hello: `(hmac_hex, nonce_hex, timestamp)` from `sign_hello_identity`.
@@ -193,6 +192,15 @@ struct HelloFacts {
 /// configuration and read what the agent advertises.
 fn build_hello(config: &AgentConfig, session_id: &str, facts: HelloFacts) -> Hello {
     let (identity_hmac_hex, identity_nonce_hex, identity_timestamp) = facts.identity;
+    // TASK-040-D — public IP is no longer self-discovered. The cloud
+    // derives it from `x-forwarded-for` (Traefik / any reverse proxy)
+    // with a fallback to the gRPC peer address (`effective_ip_for_*`
+    // in grpc_modes.rs). Sending empty string here lets the existing
+    // backend fallback chain take over. Stops the agent leaking its
+    // public IP to a third-party SaaS (api.ipify.org) and respects
+    // operator proxy configs that don't want any direct egress to
+    // unrelated origins.
+    let agent_public_ip = String::new();
     Hello {
         server_id: config.server_id.clone(),
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -204,7 +212,7 @@ fn build_hello(config: &AgentConfig, session_id: &str, facts: HelloFacts) -> Hel
         arch: std::env::consts::ARCH.to_string(),
         proxy_in_use: config.proxy.enabled,
         proxy_type: config.proxy.proxy_type.clone(),
-        agent_public_ip: facts.agent_public_ip,
+        agent_public_ip,
         local_ips: facts.local_ips,
         session_id: session_id.to_string(),
         has_gui: facts.has_gui,
@@ -248,15 +256,6 @@ async fn run_stream(
 
     // Send Hello as first message
     let local_ips = get_local_ips();
-    // TASK-040-D — public IP is no longer self-discovered. The cloud
-    // derives it from `x-forwarded-for` (Traefik / any reverse proxy)
-    // with a fallback to the gRPC peer address (`effective_ip_for_*`
-    // in grpc_modes.rs). Sending empty string here lets the existing
-    // backend fallback chain take over. Stops the agent leaking its
-    // public IP to a third-party SaaS (api.ipify.org) and respects
-    // operator proxy configs that don't want any direct egress to
-    // unrelated origins.
-    let agent_public_ip = String::new();
     let has_gui = detect_gui_available();
 
     // TASK-039-A residual — sign the Hello with the per-agent
@@ -274,7 +273,6 @@ async fn run_stream(
         config,
         &session_id,
         HelloFacts {
-            agent_public_ip,
             local_ips,
             has_gui,
             identity: (identity_hmac_hex, identity_nonce_hex, identity_timestamp),
