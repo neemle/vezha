@@ -97,3 +97,9 @@ pub(crate) use crate::http::platform_admin_lists::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::platform_admin_ops::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::telemetry_live::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::server_ops::*;
