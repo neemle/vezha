@@ -56,7 +56,6 @@ async fn assert_mcp_admin_gate(state: &AppState, cluster: Uuid, case: &Case) {
         "platform admin who is a Viewer member",
         "grant holder without a member row",
     ];
-    let conn = state.business_db.get().await.expect("a connection");
     for need in [Need::Manage, Need::Grant, Need::GrantFull] {
         let label = case.label;
         let ladder = explicit_owner.contains(&label)
@@ -73,7 +72,7 @@ async fn assert_mcp_admin_gate(state: &AppState, cluster: Uuid, case: &Case) {
         } else {
             Ok(())
         };
-        let got = admin_gate(&conn, &case.auth, cluster, need)
+        let got = admin_gate(state, &case.auth, cluster, need)
             .await
             .map_err(|e| (e.status, e.code));
         assert_eq!(got, want, "MCP administration gate {need:?} for {label}");
@@ -821,7 +820,7 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
         ("verify_server_container_logs_access", &[15]),
         ("verify_server_manager_access", &[18]),
         // VEZHA-25 A4: the probe of the MCP administration (`MCP_PROBE`), after the gate of that administration
-        ("verify_mcp_admin_access", &[38]),
+        ("admin_gate", &[38]),
     ];
     let overrides: [(&str, &str); 1] = [(
         "integrity_watch_update",

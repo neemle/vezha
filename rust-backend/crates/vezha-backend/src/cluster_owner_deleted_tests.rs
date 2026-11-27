@@ -427,9 +427,8 @@ const RESOLVER_NAMES: &[&str] = &[
     "require_server_cluster_admin_db",
     "cluster_visible_to_members_sql!",
     // VEZHA-25 A4 (`mcp/admin.rs`): the one gate of the MCP administration, which asks
-    // `get_caller_cluster_role_db`, and its wrapper for the probe (which sends an agent command)
+    // `get_caller_cluster_role_db` (the gate of the probe, which sends an agent command, too)
     "admin_gate",
-    "verify_mcp_admin_access",
 ];
 
 /// Routes that are not about one cluster's data (no cluster id in the path): the prefix, and why

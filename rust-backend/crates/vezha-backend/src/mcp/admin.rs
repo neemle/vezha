@@ -94,15 +94,21 @@ pub(crate) enum Need {
 /// The one gate of the administration: the central resolver of cluster access first (an outsider, an
 /// unknown cluster and a cluster whose owner is deleted are refused alike, with the role `none`), then
 /// the ladder of [`Need`]. A refusal is built by `refuse_role`, so it is logged like every role refusal.
+///
+/// The gate takes a connection of its own from the pool and gives it back before it answers (called as
+/// `admin_gate(&state, ..)`, the way the gates of the routes that send a command are; the probe, which puts
+/// a command on the wire, is classified by it in `server_role_gate_tests`): the handlers hold no connection
+/// while they are asked, and this file names no database type (TL-A3-07).
 pub(crate) async fn admin_gate(
-    db: &crate::pg_pool::PgConn,
+    state: &AppState,
     auth: &AuthContext,
     cluster_id: Uuid,
     need: Need,
 ) -> Result<(), ApiError> {
+    let db = state.business_db.get().await?;
     let resource = GateResource::Cluster(cluster_id);
     let admin_rank = cluster_role_rank("Admin");
-    let rank = get_caller_cluster_role_db(db, cluster_id, auth).await?;
+    let rank = get_caller_cluster_role_db(&db, cluster_id, auth).await?;
     if rank.unwrap_or(u8::MAX) > admin_rank {
         return Err(refuse_role(
             auth,
@@ -117,7 +123,7 @@ pub(crate) async fn admin_gate(
         return Ok(());
     }
     // creating access: the EXPLICIT role (decision Q3), not the rank the ladder derives
-    let explicit = repo::explicit_role(&**db, cluster_id, auth.user_id)
+    let explicit = repo::explicit_role(&*db, cluster_id, auth.user_id)
         .await
         .map_err(|err| db_error("failed to check the membership for MCP access", err))?;
     let explicit_rank = explicit.as_deref().map(cluster_role_rank);
@@ -132,7 +138,7 @@ pub(crate) async fn admin_gate(
         ));
     }
     if need == Need::GrantFull {
-        let owner = authz::explicit_owner_may_grant(db, cluster_id, auth.user_id)
+        let owner = authz::explicit_owner_may_grant(&db, cluster_id, auth.user_id)
             .await
             .map_err(|err| db_error("failed to check the cluster owner for MCP access", err))?;
         if !owner {
@@ -147,20 +153,6 @@ pub(crate) async fn admin_gate(
         }
     }
     Ok(())
-}
-
-/// [`admin_gate`] on a connection of its own, for the one route of the administration that puts a command
-/// on the wire (the probe). It is called as `verify_mcp_admin_access(&state, ..)`, the way the gates of
-/// the other routes that send a command are, and `server_role_gate_tests` classifies command 38 by it:
-/// the gate comes before the send, after the sign-in.
-async fn verify_mcp_admin_access(
-    state: &AppState,
-    auth: &AuthContext,
-    cluster_id: Uuid,
-    need: Need,
-) -> Result<(), ApiError> {
-    let conn = state.business_db.get().await?;
-    admin_gate(&conn, auth, cluster_id, need).await
 }
 
 /// 404 while the platform switch is off (after the sign-in: nothing is said to an anonymous caller).
@@ -454,8 +446,8 @@ pub(crate) async fn create_mcp_token(
     let auth = require_user(&headers, &state).await?;
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
+    admin_gate(&state, &auth, cluster_id, Need::Grant).await?;
     let mut conn = state.business_db.get().await?;
-    admin_gate(&conn, &auth, cluster_id, Need::Grant).await?;
 
     let name = validate_name(&payload.name)?;
     let ttl_secs = validate_ttl(payload.expires_in_seconds)?;
@@ -568,8 +560,8 @@ pub(crate) async fn list_mcp_tokens(
     let auth = require_user(&headers, &state).await?;
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
+    admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
     let conn = state.business_db.get().await?;
-    admin_gate(&conn, &auth, cluster_id, Need::Manage).await?;
 
     let items = repo::list_tokens(&conn, cluster_id)
         .await
@@ -637,8 +629,8 @@ pub(crate) async fn revoke_mcp_token(
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
     let token_id = parse_uuid(&token_id)?;
+    admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
     let mut conn = state.business_db.get().await?;
-    admin_gate(&conn, &auth, cluster_id, Need::Manage).await?;
     let ip = extract_client_ip(&headers);
 
     let tx = conn
@@ -697,8 +689,8 @@ pub(crate) async fn revoke_all_mcp_tokens(
     let auth = require_user(&headers, &state).await?;
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
+    admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
     let mut conn = state.business_db.get().await?;
-    admin_gate(&conn, &auth, cluster_id, Need::Manage).await?;
     let ip = extract_client_ip(&headers);
 
     let tx = conn
@@ -753,8 +745,8 @@ pub(crate) async fn get_server_mcp(
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
     let server_id = parse_uuid(&server_id)?;
+    admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
     let conn = state.business_db.get().await?;
-    admin_gate(&conn, &auth, cluster_id, Need::Manage).await?;
     let server = repo::server_mcp(&*conn, cluster_id, server_id, CAP_MCP_FS_V1)
         .await
         .map_err(|err| db_error("failed to load the MCP settings of the server", err))?
@@ -785,14 +777,14 @@ pub(crate) async fn put_server_mcp(
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
     let server_id = parse_uuid(&server_id)?;
-    let mut conn = state.business_db.get().await?;
     admin_gate(
-        &conn,
+        &state,
         &auth,
         cluster_id,
         need_for(&payload.mode, payload.roots.is_some()),
     )
     .await?;
+    let mut conn = state.business_db.get().await?;
     if repo::server_mcp(&*conn, cluster_id, server_id, CAP_MCP_FS_V1)
         .await
         .map_err(|err| db_error("failed to load the MCP settings of the server", err))?
@@ -931,7 +923,7 @@ pub(crate) async fn probe_server_mcp(
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
     let server_id = parse_uuid(&server_id)?;
-    verify_mcp_admin_access(&state, &auth, cluster_id, Need::Manage).await?;
+    admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
     let server = {
         let conn = state.business_db.get().await?;
         repo::server_mcp(&*conn, cluster_id, server_id, CAP_MCP_FS_V1)
