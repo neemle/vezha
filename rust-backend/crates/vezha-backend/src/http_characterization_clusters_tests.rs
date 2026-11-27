@@ -233,7 +233,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "the audit item field `actorId` carries the actor's EMAIL (falling back to the id, then to an em dash) while `resourceId` carries an id",
     ),
     (
-        "stats_in_memory_needs_a_database",
+        "stats_unconnected_needs_a_database",
         "without a business database (a dev fallback) several routes skip authorisation entirely (invitations, licence assignments, licence log, metrics answer 200 empty to any signed-in user), stats answers 500 'no database', invitation updates answer 404 'not supported'",
     ),
     (
@@ -579,7 +579,7 @@ fn cases() -> Vec<Case> {
 fn memory_cases() -> Vec<Case> {
     let user = Who::User;
     vec![
-        case("create_cluster_in_memory", "POST", CLUSTERS)
+        case("create_cluster_unconnected", "POST", CLUSTERS)
             .bearer_of(user)
             .json(NEW_CLUSTER),
         case("create_cluster_without_token", "POST", CLUSTERS).json(NEW_CLUSTER),
@@ -589,23 +589,23 @@ fn memory_cases() -> Vec<Case> {
             CLUSTERS,
         )
         .json("{}"),
-        case("list_clusters_in_memory", "GET", CLUSTERS).bearer_of(user),
+        case("list_clusters_unconnected", "GET", CLUSTERS).bearer_of(user),
         case(
-            "get_cluster_in_memory_unknown_id_is_forbidden",
+            "get_cluster_unconnected_unknown_id_is_forbidden",
             "GET",
             CLUSTER,
         )
         .bearer_of(user),
-        case("members_in_memory_unknown_cluster", "GET", MEMBERS).bearer_of(user),
-        case("stats_in_memory_needs_a_database", "GET", STATS).bearer_of(user),
+        case("members_unconnected_unknown_cluster", "GET", MEMBERS).bearer_of(user),
+        case("stats_unconnected_needs_a_database", "GET", STATS).bearer_of(user),
         case(
-            "license_assignment_in_memory_needs_a_database",
+            "license_assignment_unconnected_needs_a_database",
             "POST",
             ASSIGNMENTS,
         )
         .bearer_of(user)
         .json(r#"{"licenseId":"00000000-0000-0000-0000-000000000000"}"#),
-        case("upgrade_in_memory_unknown_server", "POST", UPGRADE).bearer_of(user),
+        case("upgrade_unconnected_unknown_server", "POST", UPGRADE).bearer_of(user),
     ]
 }
 

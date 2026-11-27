@@ -249,7 +249,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "body and query extractors run before the handler, and for a caller WITH a credential their refusals are text/plain, not the {code,error} envelope (also pinned for suite 2). FIXED for the anonymous caller by VEZHA-94 (layer auth_first.rs): an anonymous or invalid-token request with a malformed body or query gets the 401 of the route, the *_before_authentication snapshots were re-recorded as 401; a plain user (authenticated, not admin) on an admin route still gets the extractor's text, see TESTING.md",
     ),
     (
-        "block_customer_in_memory_needs_a_database / create_license_in_memory_needs_a_database / cancel_license_in_memory_needs_a_database",
+        "block_customer_unconnected_needs_a_database / create_license_unconnected_needs_a_database / cancel_license_unconnected_needs_a_database",
         "without a business database every platform-admin route that reads or writes business data answers the pool's 503 `0x00090001` (VEZHA-33 D3; VEZHA-95, whose 500 'DB required' of block / unblock / delete / licence create / pause / unpause / delete / issue, 400 of cancel, caller-only user and customer lists and in-memory server and geo-block routes are all unreachable now, is NOT closed by this slice); what still answers without one: the metrics routes (no metrics database: empty or 500), the role change (F1) and the checks that come before the database (validation, extractors, the admin gate)",
     ),
 ];
@@ -715,73 +715,73 @@ fn cases() -> Vec<Case> {
 fn memory_cases() -> Vec<Case> {
     let admin = Who::Admin;
     vec![
-        case("list_users_in_memory_answers_the_pools_503", "GET", USERS).bearer_of(admin),
-        case("list_clusters_in_memory", "GET", CLUSTERS).bearer_of(admin),
+        case("list_users_unconnected_answers_the_pools_503", "GET", USERS).bearer_of(admin),
+        case("list_clusters_unconnected", "GET", CLUSTERS).bearer_of(admin),
         case(
-            "list_clusters_in_memory_invalid_owner_id",
+            "list_clusters_unconnected_invalid_owner_id",
             "GET",
             "/api/platform-admin/clusters?ownerId=nope",
         )
         .bearer_of(admin),
-        case("list_servers_in_memory", "GET", SERVERS).bearer_of(admin),
+        case("list_servers_unconnected", "GET", SERVERS).bearer_of(admin),
         case(
-            "list_customers_in_memory_answers_the_pools_503",
+            "list_customers_unconnected_answers_the_pools_503",
             "GET",
             CUSTOMERS,
         )
         .bearer_of(admin),
         case(
-            "customer_licenses_in_memory_answer_the_pools_503",
+            "customer_licenses_unconnected_answer_the_pools_503",
             "GET",
             CUSTOMER_LICENSES,
         )
         .bearer_of(admin),
         case(
-            "server_license_assignments_in_memory_answer_the_pools_503",
+            "server_license_assignments_unconnected_answer_the_pools_503",
             "GET",
             ASSIGNMENTS,
         )
         .bearer_of(admin),
         case(
-            "update_user_license_in_memory_unknown_user",
+            "update_user_license_unconnected_unknown_user",
             "PUT",
             USER_LICENSE,
         )
         .bearer_of(admin)
         .json(LICENSE_BODY),
-        case("block_server_in_memory_unknown_server", "PUT", SERVER_BLOCK).bearer_of(admin),
-        case("create_global_geo_block_in_memory", "POST", GLOBAL_GEO)
+        case("block_server_unconnected_unknown_server", "PUT", SERVER_BLOCK).bearer_of(admin),
+        case("create_global_geo_block_unconnected", "POST", GLOBAL_GEO)
             .bearer_of(admin)
             .json(GLOBAL_GEO_BODY),
         case(
-            "delete_global_geo_block_in_memory_unknown",
+            "delete_global_geo_block_unconnected_unknown",
             "DELETE",
             GLOBAL_GEO_DELETE,
         )
         .bearer_of(admin),
         case(
-            "create_geo_block_in_memory_unknown_user",
+            "create_geo_block_unconnected_unknown_user",
             "POST",
             GEO_CREATE,
         )
         .bearer_of(admin)
         .json(GEO_BODY),
         case(
-            "block_customer_in_memory_needs_a_database",
+            "block_customer_unconnected_needs_a_database",
             "POST",
             CUSTOMER_BLOCK,
         )
         .bearer_of(admin)
         .kc(AdminMode::Ok),
         case(
-            "create_license_in_memory_needs_a_database",
+            "create_license_unconnected_needs_a_database",
             "POST",
             LICENSES,
         )
         .bearer_of(admin)
         .json(CREATE_LICENSE_BODY),
         case(
-            "cancel_license_in_memory_needs_a_database",
+            "cancel_license_unconnected_needs_a_database",
             "PUT",
             LICENSE_CANCEL,
         )
