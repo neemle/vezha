@@ -49,6 +49,14 @@ impl std::io::Write for LogBuf {
 /// `AgentConfig::load` of `text` with the log of the load captured (the log capture pattern of the
 /// other agent tests: a thread-local subscriber, the load is synchronous).
 fn load_logged(text: &str) -> (Result<AgentConfig, String>, String) {
+    // A process-wide subscriber that records nothing, installed once (the pattern of the RDP log
+    // capture, `vnc::rdp`). Without it a call site that is first reached by a test with no
+    // subscriber of its own is cached as "disabled" for the threads that capture below, and the
+    // ERROR of the load goes missing in about one run in three (measured: 8 of 25).
+    static GLOBAL: std::sync::Once = std::sync::Once::new();
+    GLOBAL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    });
     let buf = LogBuf(Default::default());
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()
