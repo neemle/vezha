@@ -393,111 +393,33 @@ const AGENT_BINARY_FILENAMES: &[&str] = &[
 ];
 
 /// One "could not verify the admin role" warning per this long (VEZHA-213).
-const ADMIN_UNVERIFIED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 /// One "accepting pending cluster invitations failed" warning per this long (VEZHA-70 batch 4).
-const ACCEPTANCE_FAILED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
-
-struct JwksCacheInner {
-    /// kid -> decoding key. Empty until first refresh.
-    keys: HashMap<String, jsonwebtoken::DecodingKey>,
-    /// Instant of last successful fetch. None means "never fetched".
-    fetched_at: Option<Instant>,
-    /// Start of the current window of forced refetches for unknown kids, and how many of
-    /// them it has used (VEZHA-55: a flood of unknown kids must not hammer the IdP).
-    unknown_kid_window: Option<(Instant, u32)>,
-    /// When the last fetch FAILED and why (VEZHA-55 batch 4: the negative cache). Within
-    /// `JWKS_FAILURE_BACKOFF` of it no fetch is made: a verification that needs one is `Unknown`
-    /// at once. Cleared by the next successful fetch. The keys and `fetched_at` are not touched.
-    last_failure: Option<(Instant, String)>,
-    /// Single flight: whoever holds it is the only one fetching. Held across the network call
-    /// INSTEAD of the cache's write lock, so the readers of a fresh cache are never queued
-    /// behind a slow or blackholed identity provider.
-    flight: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl JwksCacheInner {
-    fn empty() -> Self {
-        Self {
-            keys: HashMap::new(),
-            fetched_at: None,
-            unknown_kid_window: None,
-            last_failure: None,
-            flight: Arc::new(tokio::sync::Mutex::new(())),
-        }
-    }
-}
 
 /// After a FAILED fetch of the key set the identity provider is not asked again for this long
 /// (VEZHA-55 batch 4): while it is slow or down every authenticated request that reaches
 /// `verify_admin_role` would otherwise retry the fetch (10 s each) one after the other.
-const JWKS_FAILURE_BACKOFF: StdDuration = StdDuration::from_secs(10);
 
 /// The DEFAULT lifetime of the cached key set (VEZHA-55: it was 1 h): a key withdrawn at
 /// the identity provider stops verifying admin tokens after this long. `OIDC_JWKS_TTL_SECONDS`
 /// overrides it within `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
-const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(300);
+
 /// Floor and ceiling of `OIDC_JWKS_TTL_SECONDS` (a value outside is clamped).
-const JWKS_TTL_MIN: StdDuration = StdDuration::from_secs(60);
-const JWKS_TTL_MAX: StdDuration = StdDuration::from_secs(3600);
+
 /// A kid the fresh cache lacks forces a refetch (a key rotation), but at most this many
 /// times per `JWKS_UNKNOWN_KID_WINDOW` per process; past it the token is "could not verify"
 /// (`AdminVerdict::Unknown`: not elevated, nothing written) without a call to the IdP.
-const JWKS_UNKNOWN_KID_BURST: u32 = 8;
-const JWKS_UNKNOWN_KID_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 /// The clock of the JWKS cache: the monotonic clock plus an offset that only a test moves
 /// (`advance`), so a test ages the cache past its lifetime without sleeping.
-#[derive(Default)]
-struct JwksClock {
-    offset_millis: std::sync::atomic::AtomicU64,
-}
-
-impl JwksClock {
-    fn now(&self) -> Instant {
-        Instant::now()
-            + StdDuration::from_millis(self.offset_millis.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    #[cfg(test)]
-    fn advance(&self, by: StdDuration) {
-        self.offset_millis.fetch_add(
-            u64::try_from(by.as_millis()).unwrap_or(u64::MAX),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    }
-}
 
 /// `OIDC_JWKS_TTL_SECONDS` as a lifetime: absent or unparsable -> the default (an
 /// unparsable value is logged), anything else clamped to `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
-fn jwks_ttl_from_setting(raw: Option<&str>) -> StdDuration {
-    let Some(raw) = raw else {
-        return JWKS_CACHE_TTL;
-    };
-    match raw.trim().parse::<u64>() {
-        Ok(seconds) => StdDuration::from_secs(seconds).clamp(JWKS_TTL_MIN, JWKS_TTL_MAX),
-        Err(_) => {
-            warn!("OIDC_JWKS_TTL_SECONDS is not a whole number of seconds; using the default");
-            JWKS_CACHE_TTL
-        }
-    }
-}
 
 /// `OIDC_AUDIENCE`: comma-separated, blanks dropped.
-fn audiences_from_setting(raw: Option<&str>) -> Vec<String> {
-    raw.map(|list| {
-        list.split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
-    .unwrap_or_default()
-}
 
 /// The bound on one call to the identity provider (userinfo, JWKS, token, admin API).
-#[cfg(not(test))]
-const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
 /// The same bound in a test process, long enough never to fire by itself: the suites run
 /// hundreds of apps and identity-provider stubs on a handful of threads, so under CPU load
 /// (a busy CI runner, a loaded laptop) a loopback round trip to the in-process stub can wait
@@ -505,8 +427,6 @@ const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 /// transport error, `0x0001001D` instead of the recorded answer (the `/metrics` cases of the
 /// `health_auth` snapshots failed 3 runs of 5 under 48 busy loops; VEZHA-182 TL review).
 /// A real IdP that never answers is not modelled by any test.
-#[cfg(test)]
-const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
 struct ApiError {
     status: StatusCode,
@@ -534,12 +454,6 @@ impl std::fmt::Debug for ApiError {
     }
 }
 
-#[derive(Clone)]
-struct AuthContext {
-    user_id: Uuid,
-    is_admin: bool,
-}
-
 /// `true` only for the JSON boolean `true` or the string `"true"` (some providers send the
 /// claim as a string); every other value, including a missing or malformed one, is `false`.
 
@@ -552,11 +466,6 @@ struct AuthContext {
 /// whitespace, which the dispatch reads as no selection too) clear it, so the column is NULL;
 /// any other text is stored as sent. `None`: the field was absent, keep the stored value.
 
-const LEGACY_PASSWORD_PREFIX: u8 = 0x01;
-const LEGACY_PASSWORD_SALT_LEN: usize = 16;
-const LEGACY_PASSWORD_HASH_LEN: usize = 32;
-const LEGACY_PASSWORD_TOTAL_LEN: usize = 1 + LEGACY_PASSWORD_SALT_LEN + LEGACY_PASSWORD_HASH_LEN;
-const LEGACY_PASSWORD_ITERATIONS: u32 = 100_000;
 const VALID_CHART_IDS: [&str; 14] = [
     "cpu",
     "cpu_cores",
@@ -621,52 +530,13 @@ async fn main() -> Result<()> {
 /// The business connection string of an [`AppConfig`], or the start-up refusal (VEZHA-33 F2): a
 /// blank value counts as absent, and the error names the variables and prints no value.
 
-fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {
-    if let Some(idx) = issuer.find("/realms/") {
-        let base = issuer[..idx].to_string();
-        let realm = issuer[idx + 8..].to_string();
-        (base, realm)
-    } else {
-        (issuer.to_string(), "vezha".to_string())
-    }
-}
-
 /// How one exchange with the Keycloak admin API fails: what is logged and what the caller is
 /// told, for the two ways it can go wrong (BERSERK run 1, stage 3, P2: this was written out in
 /// each of the calls below). Every answer is a 500 and the text is public: the log line
 /// names the call, never a body (see [`keycloak_exchange`]).
-struct KeycloakFailure {
-    /// Logged when no answer came (connection, timeout).
-    transport_log: &'static str,
-    transport_code: u64,
-    /// Logged, with the status, when the answer was not a success.
-    status_log: &'static str,
-    status_code: u64,
-    status_text: &'static str,
-}
 
 /// The request of one Keycloak admin API call: `method` on `/admin/realms/{realm}{path}` with
 /// the admin bearer token and, when given, a JSON body.
-fn keycloak_admin_request(
-    oidc: &OidcConfig,
-    method: reqwest::Method,
-    path: &str,
-    admin_token: &str,
-    body: Option<&serde_json::Value>,
-) -> reqwest::RequestBuilder {
-    let url = format!(
-        "{}/admin/realms/{}{}",
-        oidc.admin_base_url, oidc.realm, path
-    );
-    let request = oidc
-        .http_client
-        .request(method, &url)
-        .bearer_auth(admin_token);
-    match body {
-        Some(body) => request.json(body),
-        None => request,
-    }
-}
 
 /// Sends `request` and checks the answer: a transport failure or a status that is neither a
 /// success nor one of `pass` is logged by `failure` and answered with its 500. A status in
@@ -674,271 +544,29 @@ fn keycloak_admin_request(
 /// that means "exists"). The body of a refused answer is read and thrown away: Keycloak can
 /// echo client-secret hints, tokens or the password just sent, and only the status is of use
 /// to an operator; the rest is leak surface.
-async fn keycloak_exchange(
-    request: reqwest::RequestBuilder,
-    failure: &KeycloakFailure,
-    pass: &[reqwest::StatusCode],
-) -> Result<reqwest::Response, ApiError> {
-    let response = request.send().await.map_err(|err| {
-        error!(?err, "{}", failure.transport_log);
-        ApiError::internal(failure.transport_code, "identity provider unavailable")
-    })?;
-    let status = response.status();
-    if !status.is_success() && !pass.contains(&status) {
-        let _ = response.text().await;
-        error!(status = %status.as_u16(), "{}", failure.status_log);
-        return Err(ApiError::internal(failure.status_code, failure.status_text));
-    }
-    Ok(response)
-}
 
 /// The JSON body of an answer that was a success; a body that is not JSON is logged by
 /// `log` and answered with the 500 of `code`.
-async fn keycloak_json(
-    response: reqwest::Response,
-    log: &'static str,
-    code: u64,
-) -> Result<serde_json::Value, ApiError> {
-    response.json().await.map_err(|err| {
-        error!(?err, "{log}");
-        ApiError::internal(code, "identity provider unavailable")
-    })
-}
-
-async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError> {
-    request_keycloak_admin_token(oidc)
-        .await
-        .map(|(token, _expires_in)| token)
-}
 
 /// The admin token and the `expires_in` (seconds) the identity provider gave it, if it said (the
 /// session watchdog caches the token for part of that time, see `idp_standing`).
-async fn request_keycloak_admin_token(
-    oidc: &OidcConfig,
-) -> Result<(String, Option<u64>), ApiError> {
-    // Prefer service account (client credentials) over admin user/password
-    let (token_url, form_params) = if let (Some(cid), Some(csecret)) =
-        (&oidc.service_client_id, &oidc.service_client_secret)
-    {
-        let url = format!(
-            "{}/realms/{}/protocol/openid-connect/token",
-            oidc.admin_base_url, oidc.realm,
-        );
-        (
-            url,
-            vec![
-                ("grant_type", "client_credentials"),
-                ("client_id", cid.as_str()),
-                ("client_secret", csecret.as_str()),
-            ],
-        )
-    } else {
-        let url = format!(
-            "{}/realms/master/protocol/openid-connect/token",
-            oidc.admin_base_url,
-        );
-        (
-            url,
-            vec![
-                ("grant_type", "password"),
-                ("client_id", "admin-cli"),
-                ("username", oidc.admin_username.as_str()),
-                ("password", oidc.admin_password.as_str()),
-            ],
-        )
-    };
-
-    // Body intentionally NOT logged (see `keycloak_exchange`): the answer of a failed token
-    // request can echo client_secret hints, tokens or stack traces.
-    let response = keycloak_exchange(
-        oidc.http_client.post(&token_url).form(&form_params),
-        &KeycloakFailure {
-            transport_log: "failed to obtain Keycloak admin token",
-            transport_code: 0x00010001,
-            status_log: "Keycloak admin token request failed",
-            status_code: 0x00010002,
-            status_text: "failed to authenticate with identity provider admin",
-        },
-        &[],
-    )
-    .await?;
-    let body = keycloak_json(
-        response,
-        "failed to parse Keycloak admin token response",
-        0x00010003,
-    )
-    .await?;
-    let expires_in = body.get("expires_in").and_then(|v| v.as_u64());
-    body.get("access_token")
-        .and_then(|v| v.as_str())
-        .map(|s| (s.to_string(), expires_in))
-        .ok_or_else(|| ApiError::internal(0x00010004, "identity provider admin token missing"))
-}
 
 /// The Keycloak user representation of a self-serve registration. `emailVerified` is FALSE: the
 /// registrant never proved that the address is theirs (BERSERK run 2 fix batch, F3; it was
 /// `true`), and an invitation sent to that address is accepted only for a token whose
 /// `email_verified` claim is true (VEZHA-70), so a registrant must not be able to claim somebody
 /// else's invitation just by typing their address.
-fn keycloak_registration_payload(email: &str, first: &str, last: &str) -> serde_json::Value {
-    serde_json::json!({
-        "username": email,
-        "email": email,
-        "emailVerified": false,
-        "enabled": true,
-        "firstName": first,
-        "lastName": last,
-    })
-}
-
-async fn create_keycloak_user(
-    oidc: &OidcConfig,
-    admin_token: &str,
-    email: &str,
-    password: &str,
-    name: &str,
-) -> Result<(), ApiError> {
-    let parts: Vec<&str> = name.splitn(2, ' ').collect();
-    let first = parts.first().copied().unwrap_or(name);
-    let last = if parts.len() > 1 && !parts[1].is_empty() {
-        parts[1]
-    } else {
-        first
-    };
-
-    let user_payload = keycloak_registration_payload(email, first, last);
-
-    let response = keycloak_exchange(
-        keycloak_admin_request(
-            oidc,
-            reqwest::Method::POST,
-            "/users",
-            admin_token,
-            Some(&user_payload),
-        ),
-        &KeycloakFailure {
-            transport_log: "failed to create user in Keycloak",
-            transport_code: 0x00010005,
-            status_log: "Keycloak user creation failed",
-            status_code: 0x00010007,
-            status_text: "failed to create user in identity provider",
-        },
-        &[reqwest::StatusCode::CONFLICT],
-    )
-    .await?;
-    if response.status() == reqwest::StatusCode::CONFLICT {
-        return Err(ApiError::conflict(
-            0x00010006,
-            "user with this email already exists",
-        ));
-    }
-
-    let location = response
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let kc_user_id = location.rsplit('/').next().unwrap_or("");
-    if kc_user_id.is_empty() {
-        return Err(ApiError::internal(
-            0x00010008,
-            "identity provider did not return user id",
-        ));
-    }
-
-    let pwd_payload = serde_json::json!({
-        "type": "password",
-        "value": password,
-        "temporary": false,
-    });
-    // The body of a refused answer stays out of the log: a misconfigured Keycloak can echo
-    // the password we just sent.
-    keycloak_exchange(
-        keycloak_admin_request(
-            oidc,
-            reqwest::Method::PUT,
-            &format!("/users/{kc_user_id}/reset-password"),
-            admin_token,
-            Some(&pwd_payload),
-        ),
-        &KeycloakFailure {
-            transport_log: "failed to set password in Keycloak",
-            transport_code: 0x00010009,
-            status_log: "Keycloak password reset failed",
-            status_code: 0x0001000A,
-            status_text: "failed to set password in identity provider",
-        },
-        &[],
-    )
-    .await?;
-
-    Ok(())
-}
 
 /// Set the `enabled` flag on a Keycloak user (block/unblock).
 /// Performs `PUT /admin/realms/{realm}/users/{id}` with `{ "enabled": <bool> }`.
 /// A 404 Not Found from Keycloak is treated as a success for block/unblock
 /// (the Vezha-side state is still authoritative for login rejection).
-async fn keycloak_set_user_enabled(
-    oidc: &OidcConfig,
-    admin_token: &str,
-    keycloak_user_id: &str,
-    enabled: bool,
-) -> Result<(), ApiError> {
-    let payload = serde_json::json!({ "enabled": enabled });
-    // A 404 passes: the user is already gone from Keycloak, nothing to do.
-    keycloak_exchange(
-        keycloak_admin_request(
-            oidc,
-            reqwest::Method::PUT,
-            &format!("/users/{keycloak_user_id}"),
-            admin_token,
-            Some(&payload),
-        ),
-        &KeycloakFailure {
-            transport_log: "failed to update user enabled in Keycloak",
-            transport_code: 0x0001000B,
-            status_log: "Keycloak set user enabled failed",
-            status_code: 0x0001000C,
-            status_text: "failed to update user in identity provider",
-        },
-        &[reqwest::StatusCode::NOT_FOUND],
-    )
-    .await?;
-    Ok(())
-}
 
 /// Delete a user in Keycloak (`DELETE /admin/realms/{realm}/users/{id}`).
 /// A 404 is treated as success (already deleted).
-async fn keycloak_delete_user(
-    oidc: &OidcConfig,
-    admin_token: &str,
-    keycloak_user_id: &str,
-) -> Result<(), ApiError> {
-    keycloak_exchange(
-        keycloak_admin_request(
-            oidc,
-            reqwest::Method::DELETE,
-            &format!("/users/{keycloak_user_id}"),
-            admin_token,
-            None,
-        ),
-        &KeycloakFailure {
-            transport_log: "failed to delete user in Keycloak",
-            transport_code: 0x0001000D,
-            status_log: "Keycloak delete user failed",
-            status_code: 0x0001000E,
-            status_text: "failed to delete user in identity provider",
-        },
-        &[reqwest::StatusCode::NOT_FOUND],
-    )
-    .await?;
-    Ok(())
-}
 
 /// The realm role whose presence in a token's `realm_access.roles` makes a platform admin
 /// (see `verify_admin_role`, which reads the same name).
-const PLATFORM_ADMIN_REALM_ROLE: &str = "platform-admin";
 
 /// Grants (`grant = true`) or removes the realm role [`PLATFORM_ADMIN_REALM_ROLE`] of a
 /// Keycloak user (VEZHA-84): the platform-admin role is owned by the identity provider, the
@@ -951,169 +579,16 @@ const PLATFORM_ADMIN_REALM_ROLE: &str = "platform-admin";
 /// Unlike block / unblock / delete, a 404 is NOT a success here: a user Keycloak does not
 /// know cannot hold the role, and the caller stores nothing on an `Err`. Response bodies are
 /// kept out of the logs, as in the calls above.
-async fn keycloak_set_platform_admin_role(
-    oidc: &OidcConfig,
-    admin_token: &str,
-    keycloak_user_id: &str,
-    grant: bool,
-) -> Result<(), ApiError> {
-    let response = keycloak_exchange(
-        keycloak_admin_request(
-            oidc,
-            reqwest::Method::GET,
-            &format!("/roles/{PLATFORM_ADMIN_REALM_ROLE}"),
-            admin_token,
-            None,
-        ),
-        &KeycloakFailure {
-            transport_log: "failed to read the platform-admin role in Keycloak",
-            transport_code: codes::ERR_IDP_ROLE_LOOKUP_UNAVAILABLE,
-            status_log: "Keycloak platform-admin role lookup failed",
-            status_code: codes::ERR_IDP_ROLE_LOOKUP_FAILED,
-            status_text: "failed to update user in identity provider",
-        },
-        &[],
-    )
-    .await?;
-    let role = keycloak_json(
-        response,
-        "failed to parse the Keycloak platform-admin role",
-        codes::ERR_IDP_ROLE_UNREADABLE,
-    )
-    .await?;
-    let Some(role_id) = role.get("id").and_then(|id| id.as_str()) else {
-        error!("Keycloak platform-admin role has no id");
-        return Err(ApiError::internal(
-            codes::ERR_IDP_ROLE_HAS_NO_ID,
-            "failed to update user in identity provider",
-        ));
-    };
-
-    let payload = serde_json::json!([{ "id": role_id, "name": PLATFORM_ADMIN_REALM_ROLE }]);
-    let method = if grant {
-        reqwest::Method::POST
-    } else {
-        reqwest::Method::DELETE
-    };
-    keycloak_exchange(
-        keycloak_admin_request(
-            oidc,
-            method,
-            &format!("/users/{keycloak_user_id}/role-mappings/realm"),
-            admin_token,
-            Some(&payload),
-        ),
-        &KeycloakFailure {
-            transport_log: "failed to change the platform-admin role in Keycloak",
-            transport_code: codes::ERR_IDP_ROLE_MAPPING_UNAVAILABLE,
-            status_log: "Keycloak platform-admin role mapping failed",
-            status_code: codes::ERR_IDP_ROLE_MAPPING_FAILED,
-            status_text: "failed to update user in identity provider",
-        },
-        &[],
-    )
-    .await?;
-    Ok(())
-}
 
 /// Runs every 5 minutes: for each non-deleted `app_users` row, query the
 /// Keycloak admin API and LOG a warning if the user is missing.
 /// Does NOT auto-tombstone — admins must delete users manually via the UI
 /// to prevent accidental mass deletion during Keycloak restarts/outages.
-async fn sync_keycloak_users_loop(state: Arc<AppState>) {
-    let interval = StdDuration::from_secs(5 * 60);
-    tokio::time::sleep(StdDuration::from_secs(30)).await;
-    loop {
-        if let Err(err) = sync_keycloak_users_once(&state).await {
-            warn!(?err, "Keycloak user sync iteration failed");
-        }
-        tokio::time::sleep(interval).await;
-    }
-}
-
-async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
-    let pool = &state.business_db;
-    // VEZHA-33 S1, step (f): the connection is given back before the identity provider is asked
-    // (one admin call per user, minutes in all), it is not held for the whole sweep.
-    let rows = {
-        let guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &guard;
-        client
-            .query(
-                "SELECT id, email FROM app_users WHERE deleted_at IS NULL",
-                &[],
-            )
-            .await
-            .map_err(|err| db_error("failed to list app_users for sync", err))?
-    };
-    if rows.is_empty() {
-        return Ok(());
-    }
-
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-
-    let mut missing = 0usize;
-    let mut errors = 0usize;
-
-    for row in &rows {
-        let id: Uuid = row.get("id");
-        let email: String = row.get("email");
-        match keycloak_user_exists(&state.oidc, &admin_token, &id.to_string()).await {
-            Ok(true) => {}
-            Ok(false) => {
-                missing += 1;
-                // the account's address is personal data: the id finds the user, the domain tells
-                // which tenant (VEZHA-239)
-                warn!(%id, email_domain = %mail_log_recipient(&email), "user exists in Vezha but not in Keycloak (use admin UI to delete)");
-            }
-            Err(_) => {
-                errors += 1;
-                if errors >= 3 {
-                    // Keycloak is likely down — stop checking
-                    break;
-                }
-            }
-        }
-    }
-
-    if missing > 0 {
-        info!(
-            missing,
-            "Keycloak sync found users missing from identity provider"
-        );
-    }
-    Ok(())
-}
 
 /// Check if a user still exists in Keycloak.
 /// Returns `Ok(true)` on 2xx, `Ok(false)` on 404, and Err on all other
 /// failures (including transport/5xx), so callers can distinguish a true
 /// "gone" from a transient error.
-async fn keycloak_user_exists(
-    oidc: &OidcConfig,
-    admin_token: &str,
-    keycloak_user_id: &str,
-) -> Result<bool, ApiError> {
-    let response = keycloak_exchange(
-        keycloak_admin_request(
-            oidc,
-            reqwest::Method::GET,
-            &format!("/users/{keycloak_user_id}"),
-            admin_token,
-            None,
-        ),
-        &KeycloakFailure {
-            transport_log: "failed to query Keycloak user",
-            transport_code: 0x0001000F,
-            status_log: "Keycloak user lookup failed",
-            status_code: 0x00010010,
-            status_text: "failed to query user in identity provider",
-        },
-        &[reqwest::StatusCode::NOT_FOUND],
-    )
-    .await?;
-    Ok(response.status() != reqwest::StatusCode::NOT_FOUND)
-}
 
 /// Explicit OIDC / Keycloak settings. Every field maps 1:1 to one
 /// environment variable (`OIDC_*`, `KEYCLOAK_*`); optional URLs fall back
@@ -2305,190 +1780,21 @@ async fn import_missing_legacy_users(client: &tokio_postgres::Transaction<'_>) -
 /// Production if ANY spelling of the flag says so ([`PRODUCTION_KEYS`]: the real key and the
 /// legacy `produnction` typo that `docker-compose.yml` still passes and tests pin).
 
-async fn register(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<RegisterRequest>,
-) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
-    enforce_auth_rate_limit(&headers, "register")?;
-    // TASK-039-I — self-serve registration is off by default. Set
-    // `ALLOW_SELF_SERVE_REGISTRATION=1` in the environment to enable.
-    // Without this, anyone reachable could create Keycloak accounts
-    // without email verification, captcha, or rate limit — every call
-    // also costs a Keycloak admin-token round-trip.
-    if !is_truthy_env_flag(&std::env::var("ALLOW_SELF_SERVE_REGISTRATION").unwrap_or_default()) {
-        return Err(ApiError::forbidden(
-            0x00010012,
-            "self-serve registration is disabled; ask an administrator to invite you",
-        ));
-    }
-
-    let email = payload.email.trim().to_lowercase();
-    let password = payload.password.trim();
-    let name = payload.name.trim();
-
-    if email.is_empty() || password.is_empty() || name.is_empty() {
-        return Err(ApiError::bad_request(
-            0x00010011,
-            "email, password and name are required",
-        ));
-    }
-    if password.len() < 8 {
-        return Err(ApiError::bad_request(
-            codes::ERR_REGISTER_PASSWORD_TOO_SHORT,
-            "password must be at least 8 characters",
-        ));
-    }
-
-    let oidc = &state.oidc;
-    let admin_token = get_keycloak_admin_token(oidc).await?;
-    create_keycloak_user(oidc, &admin_token, &email, password, name).await?;
-
-    let login_req = LoginRequest {
-        email: email.clone(),
-        password: password.to_string(),
-    };
-    let response = login_oidc(&state, &login_req).await?;
-    Ok((set_auth_cookies(&response), Json(response)))
-}
-
-async fn login(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<LoginRequest>,
-) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
-    enforce_auth_rate_limit(&headers, "login")?;
-    let response = login_oidc(&state, &payload).await?;
-    Ok((set_auth_cookies(&response), Json(response)))
-}
-
-async fn refresh(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<RefreshRequest>,
-) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
-    enforce_auth_rate_limit(&headers, "refresh")?;
-    let (response, _user) = refresh_oidc(&state, &payload).await?;
-    Ok((set_auth_cookies(&response), Json(response)))
-}
-
 /// TASK-040-K cookie-cutover finale — refresh using only the
 /// refresh cookie, no body. Used by the SPA's silentRefresh after
 /// the v1.11.29 oidc-exchange flow stopped putting tokens in
 /// localStorage. Rotates both cookies, returns minimal user info.
-async fn refresh_cookie(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
-    // VEZHA-64 (5): limited again, but with a burst (`auth_rate_limit_allowance`), not the 1
-    // request / 5s / route / IP of TASK-039-G, which 429'd every tab but one of a silent refresh
-    // from several open tabs. The cookie is HttpOnly + SameSite=Strict and signed by the
-    // provider, so the limit only bounds what an address can drive through the provider.
-    enforce_auth_rate_limit(&headers, "refresh-cookie")?;
-    let refresh_token = extract_cookie_token(&headers, "auth_refresh_token")
-        .ok_or_else(|| ApiError::unauthorized(0x00010026, "missing refresh cookie"))?;
-    let payload = RefreshRequest {
-        refresh_token: refresh_token.to_string(),
-    };
-    // `refresh_oidc` already synced the user for this very access token (and accepted the pending
-    // invitations at this sign-in): its user is the body of the answer. A second sync of the same
-    // token would repeat the userinfo call, the JWKS verification and the acceptance statements
-    // of every silent refresh (VEZHA-70 batch 4).
-    let (auth_resp, user) = refresh_oidc(&state, &payload).await?;
-    let me = AuthMeResponse {
-        id: user.id.to_string(),
-        email: user.email.clone(),
-        name: user.name.clone(),
-        is_platform_admin: user.is_admin,
-    };
-    let cookies = set_auth_cookies(&auth_resp);
-    Ok((cookies, Json(OidcExchangeResponse { user: me })))
-}
 
 /// TASK-040-K — clear the httpOnly auth cookies. Must be called
 /// from the SPA before navigating to Keycloak's end-session endpoint
 /// because the SPA can't clear httpOnly cookies itself.
-async fn logout(headers: HeaderMap) -> Result<(HeaderMap, StatusCode), ApiError> {
-    // VEZHA-64 (5): counted in the burst bucket of the address like the other cookie routes.
-    enforce_auth_rate_limit(&headers, "logout")?;
-    Ok((clear_auth_cookies(), StatusCode::NO_CONTENT))
-}
-
-async fn auth_me(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<AuthMeResponse>, ApiError> {
-    // The one authenticated route a platform-paused user is let into (VEZHA-91): the frontend
-    // reads the identity to show the paused state. Blocked and deleted are refused as ever.
-    // VEZHA-33 F1: the identity is the row the request's own authentication read (one lookup by
-    // e-mail, as for every route), not a second authority: a user changed in the database is
-    // changed here by the very next request.
-    let (auth, user) = require_user_allowing_paused(&headers, &state).await?;
-    Ok(Json(AuthMeResponse {
-        id: user.id.to_string(),
-        email: user.email,
-        name: user.name,
-        // What THIS request was authorised as (`auth.is_admin`), not the stored flag: when the
-        // admin role could not be verified the two differ (VEZHA-213) and the answer must not
-        // claim an elevation the request lacks.
-        is_platform_admin: auth.is_admin,
-    }))
-}
 
 /// Returns the OIDC configuration the frontend needs for Authorization Code + PKCE.
 /// This endpoint is unauthenticated so the login page can call it.
-async fn oidc_config(State(state): State<Arc<AppState>>) -> Json<OidcConfigResponse> {
-    Json(OidcConfigResponse {
-        issuer_url: state.oidc.external_issuer_url.clone(),
-        client_id: state.oidc.client_id.clone(),
-    })
-}
 
 /// VEZHA-64 (3), as a pure function: is the e-mail the identity provider vouches for the one the
 /// caller named? Case-insensitive (ASCII, as the submitted e-mail is lower-cased), the vouched
 /// value trimmed; `submitted` is the caller's already trimmed and lower-cased e-mail.
-fn vouched_email_is_submitted(vouched: &str, submitted: &str) -> bool {
-    vouched.trim().eq_ignore_ascii_case(submitted)
-}
-
-async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResponse, ApiError> {
-    let email = payload.email.trim().to_lowercase();
-    if email.is_empty() || payload.password.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            0x00010014,
-            "email and password are required",
-        ));
-    }
-
-    let oidc = &state.oidc;
-    let mut form = vec![
-        ("grant_type".to_string(), "password".to_string()),
-        ("username".to_string(), email.clone()),
-        ("password".to_string(), payload.password.clone()),
-        ("scope".to_string(), oidc.scope.clone()),
-    ];
-    let submitted_email = email;
-    let token_response = exchange_oidc_token(oidc, &mut form, "invalid credentials").await?;
-    // VEZHA-64 (3): the identity the provider vouches for must be the one the caller named. A
-    // mismatch (case-insensitive) is refused exactly like bad credentials, before anything is
-    // stored or any invitation is accepted for the other identity.
-    let profile = fetch_oidc_profile(oidc, &token_response.access_token).await?;
-    if !vouched_email_is_submitted(&profile.email, &submitted_email) {
-        return Err(ApiError::unauthorized(
-            codes::ERR_INVALID_CREDENTIALS,
-            "invalid credentials",
-        ));
-    }
-    let user = ensure_oidc_user_for_profile(
-        state,
-        &profile,
-        &token_response.access_token,
-        InvitationAcceptance::AtSignIn,
-    )
-    .await?;
-    reject_if_blocked_or_deleted(state, &user.id).await?;
-    Ok(oidc_token_to_auth_response(token_response))
-}
 
 /// TASK-040-K phase 2 — server-side OIDC code exchange.
 ///
@@ -2503,79 +1809,8 @@ async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResp
 /// and returns only minimal user info to the SPA. The browser
 /// holds the secrets; JS never sees them.
 
-async fn oidc_exchange(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<OidcExchangeRequest>,
-) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
-    // VEZHA-64 (5): limited with a burst (`auth_rate_limit_allowance`), not the 1 request / 5 s
-    // that permanently broke a redirect loop, a back-button retry or two tabs racing to log in.
-    // The `code` is a single-use, short-lived provider-signed token; the limit only bounds what
-    // an address can drive through the provider.
-    enforce_auth_rate_limit(&headers, "oidc-exchange")?;
-    if payload.code.trim().is_empty() || payload.code_verifier.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            0x00010025,
-            "code and code_verifier are required",
-        ));
-    }
-
-    let oidc = &state.oidc;
-    let mut form = vec![
-        ("grant_type".to_string(), "authorization_code".to_string()),
-        ("code".to_string(), payload.code.clone()),
-        ("code_verifier".to_string(), payload.code_verifier.clone()),
-        ("redirect_uri".to_string(), payload.redirect_uri.clone()),
-    ];
-    let token_response = exchange_oidc_token(oidc, &mut form, "code exchange failed").await?;
-    let user = ensure_oidc_user_for_access_token(
-        &state,
-        &token_response.access_token,
-        InvitationAcceptance::AtSignIn,
-    )
-    .await?;
-    reject_if_blocked_or_deleted(&state, &user.id).await?;
-
-    let auth_resp = oidc_token_to_auth_response(token_response);
-    let cookies = set_auth_cookies(&auth_resp);
-
-    let me = AuthMeResponse {
-        id: user.id.to_string(),
-        email: user.email.clone(),
-        name: user.name.clone(),
-        is_platform_admin: user.is_admin,
-    };
-    Ok((cookies, Json(OidcExchangeResponse { user: me })))
-}
-
 /// The refreshed tokens and the user they belong to (synced once, invitations accepted at this
 /// sign-in).
-async fn refresh_oidc(
-    state: &AppState,
-    payload: &RefreshRequest,
-) -> Result<(AuthResponse, User), ApiError> {
-    if payload.refresh_token.trim().is_empty() {
-        return Err(ApiError::unauthorized(0x00010015, "invalid refresh token"));
-    }
-
-    let oidc = &state.oidc;
-    let mut form = vec![
-        ("grant_type".to_string(), "refresh_token".to_string()),
-        (
-            "refresh_token".to_string(),
-            payload.refresh_token.trim().to_string(),
-        ),
-    ];
-    let token_response = exchange_oidc_token(oidc, &mut form, "invalid refresh token").await?;
-    let user = ensure_oidc_user_for_access_token(
-        state,
-        &token_response.access_token,
-        InvitationAcceptance::AtSignIn,
-    )
-    .await?;
-    reject_if_blocked_or_deleted(state, &user.id).await?;
-    Ok((oidc_token_to_auth_response(token_response), user))
-}
 
 /// `ERR_ACCOUNT_STATUS_UNAVAILABLE` (`codes.rs`) is the code of the refusal
 /// `reject_if_blocked_or_deleted` answers (503) when it cannot read the account status
@@ -2584,30 +1819,13 @@ use codes::ERR_ACCOUNT_STATUS_UNAVAILABLE;
 
 /// The uniform answer when the account status cannot be read: no cause in the
 /// body (the cause goes to the log), the same for every user and every route.
-fn account_status_unavailable() -> ApiError {
-    ApiError::service_unavailable(
-        ERR_ACCOUNT_STATUS_UNAVAILABLE,
-        "account status temporarily unavailable",
-    )
-}
 
 /// The fixed text of the refusal (403 `0x00010029`, the next free code of the auth family) a
 /// platform-paused non-admin account gets on every authenticated request but `GET /api/auth/me`
 /// (VEZHA-91): the same for every user and route.
-const ACCOUNT_PAUSED_MESSAGE: &str = "account has been paused";
 
 /// What a platform-paused account (`app_users.platform_paused`) meets in
 /// `read_account_standing` (VEZHA-91).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PausedRule {
-    /// Refuse it with 403 `0x00010029`, unless the stored row is a platform admin's
-    /// (the flag never refuses an admin). Every authenticated request and the session
-    /// watchdog.
-    Refuse,
-    /// Let it through: login, code exchange, refresh and `GET /api/auth/me`, so that a paused
-    /// user can still sign in and the frontend can read the paused state from the identity.
-    Allow,
-}
 
 /// Refuse authentication flows for users whose `app_users` row is marked
 /// blocked or deleted. Called from login, code exchange, refresh and `GET /api/auth/me`
@@ -2632,302 +1850,42 @@ enum PausedRule {
 ///
 /// No retry: nothing nearby retries a lookup, and the pool already reconnects once
 /// per `get()`. The caller decides what a 503 means for it.
-async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
-    reject_by_standing(state, user_id, PausedRule::Allow).await
-}
 
 /// The one standing check of a request (VEZHA-91): the row under `paused`; a row that is not
 /// there passes (nothing marks the account blocked, and `ensure_oidc_user_db` has just created or
 /// loaded it). `reject_if_blocked_or_deleted` is `Allow`, the authenticated request
 /// (`require_user_with`) passes its own rule. (The session watchdog reads `read_account_standing`
 /// itself and treats a missing row as "no platform authority".)
-async fn reject_by_standing(
-    state: &AppState,
-    user_id: &Uuid,
-    paused: PausedRule,
-) -> Result<(), ApiError> {
-    read_account_standing(state, user_id, paused).await?;
-    Ok(())
-}
 
 /// `reject_if_blocked_or_deleted` that also refuses a platform-paused non-admin account with
 /// 403 `0x00010029` (VEZHA-91): what every authenticated request but `GET /api/auth/me` asks
 /// (`require_user_with` passes `PausedRule::Refuse`; the tests name this one).
-#[cfg(test)]
-async fn reject_if_blocked_deleted_or_paused(
-    state: &AppState,
-    user_id: &Uuid,
-) -> Result<(), ApiError> {
-    reject_by_standing(state, user_id, PausedRule::Refuse).await
-}
 
 /// The row `reject_if_blocked_or_deleted` read, as far as the session watchdog needs it
 /// (VEZHA-219): the STORED platform-admin flag, read with the status in the same statement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AccountRow {
-    /// No `app_users` row for the id.
-    Missing,
-    /// The row: `app_users.is_admin`.
-    Stored { is_admin: bool },
-}
 
 /// `reject_if_blocked_or_deleted` that also says what it read (see there for the answers).
-async fn read_account_standing(
-    state: &AppState,
-    user_id: &Uuid,
-    paused: PausedRule,
-) -> Result<AccountRow, ApiError> {
-    // A pool that cannot give a connection fails the request CLOSED with its 503 `0x00090001`, as
-    // every route that needs the database does (VEZHA-33 F2: there is no other store to read).
-    let pool = &state.business_db;
-    let guard = pool.get().await.map_err(|err| {
-        warn!(
-            %user_id,
-            cause_code = format_args!("0x{:08X}", err.code),
-            cause = %err.message,
-            "account status lookup: no database connection; refusing the request"
-        );
-        account_status_unavailable()
-    })?;
-    let client: &tokio_postgres::Client = &*guard;
-    // The statement and the classification are the shared ones (`owner_standing`, VEZHA-163):
-    // the agent side asks the same question about the owner of a cluster. This side refuses
-    // deleted and blocked accounts, and (VEZHA-91, `PausedRule::Refuse`) a platform-paused one
-    // that is not a platform admin (the stored `is_admin` of the same row decides).
-    let standing = owner_standing::read_user(client, user_id)
-        .await
-        .map_err(|err| {
-            warn!(
-                %user_id,
-                error = %error_chain(&err),
-                "account status lookup failed; refusing the request"
-            );
-            account_status_unavailable()
-        })?;
-    account_row_for(standing.state, standing.is_admin, paused)
-}
 
 /// What an account's standing means for a request: the ONE mapping of [`owner_standing::OwnerState`]
 /// to the answer, made of the database row (`read_account_standing`). Deleted -> 403 `0x00010016`,
 /// blocked -> 403 `0x00010017`, platform-paused under `PausedRule::Refuse` and not an admin ->
 /// 403 `0x00010029` (the code is spelled as a literal HERE, once: the role-refusal source scan
 /// classifies by it); `Missing` is `AccountRow::Missing`.
-fn account_row_for(
-    state: owner_standing::OwnerState,
-    is_admin: bool,
-    paused: PausedRule,
-) -> Result<AccountRow, ApiError> {
-    match state {
-        owner_standing::OwnerState::Missing => Ok(AccountRow::Missing),
-        owner_standing::OwnerState::Deleted => {
-            Err(ApiError::forbidden(0x00010016, "account has been deleted"))
-        }
-        owner_standing::OwnerState::Blocked => {
-            Err(ApiError::forbidden(0x00010017, "account has been blocked"))
-        }
-        owner_standing::OwnerState::PlatformPaused if paused == PausedRule::Refuse && !is_admin => {
-            Err(ApiError::forbidden(
-                codes::ERR_ACCOUNT_PAUSED,
-                ACCOUNT_PAUSED_MESSAGE,
-            ))
-        }
-        owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
-            Ok(AccountRow::Stored { is_admin })
-        }
-    }
-}
-
-async fn exchange_oidc_token(
-    oidc: &OidcConfig,
-    form: &mut Vec<(String, String)>,
-    invalid_message: &str,
-) -> Result<OidcTokenResponse, ApiError> {
-    form.push(("client_id".to_string(), oidc.client_id.clone()));
-    if let Some(secret) = &oidc.client_secret {
-        form.push(("client_secret".to_string(), secret.clone()));
-    }
-
-    let response = oidc
-        .http_client
-        .post(&oidc.token_url)
-        .form(form)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to call OIDC token endpoint");
-            ApiError::internal(0x00010018, "identity provider token exchange failed")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::unauthorized(
-            codes::ERR_INVALID_CREDENTIALS,
-            invalid_message,
-        ));
-    }
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "OIDC token endpoint returned non-success"
-        );
-        return Err(ApiError::internal(
-            0x0001001A,
-            "identity provider token exchange failed",
-        ));
-    }
-
-    let token_response = response.json::<OidcTokenResponse>().await.map_err(|err| {
-        error!(?err, "failed to parse OIDC token response");
-        ApiError::internal(0x0001001B, "identity provider token payload is invalid")
-    })?;
-
-    if token_response.access_token.trim().is_empty()
-        || token_response.refresh_token.trim().is_empty()
-    {
-        return Err(ApiError::internal(
-            0x0001001C,
-            "identity provider returned incomplete token payload",
-        ));
-    }
-
-    Ok(token_response)
-}
-
-fn oidc_token_to_auth_response(token_response: OidcTokenResponse) -> AuthResponse {
-    let expires_in = token_response.expires_in.max(0);
-    let expires_at = datetime::plus_seconds(datetime::now(), expires_in);
-    AuthResponse {
-        access_token: token_response.access_token,
-        refresh_token: token_response.refresh_token,
-        expires_at: to_rfc3339(expires_at),
-    }
-}
 
 /// When pending cluster invitations (VEZHA-70) are accepted: at sign-in and at provisioning,
 /// never on every authenticated request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InvitationAcceptance {
-    /// The sync of a token exchange (login, code exchange, refresh): a user who already exists
-    /// takes the invitations addressed to the verified e-mail now.
-    AtSignIn,
-    /// The sync of an ordinary authenticated request: an existing user is not asked again (the
-    /// statement is a lookup the request does not need). A user PROVISIONED by this very request
-    /// always takes the invitations, whichever kind of request it is.
-    Skip,
-}
-
-async fn ensure_oidc_user_for_access_token(
-    state: &AppState,
-    token: &str,
-    acceptance: InvitationAcceptance,
-) -> Result<User, ApiError> {
-    let profile = fetch_oidc_profile(&state.oidc, token).await?;
-    ensure_oidc_user_for_profile(state, &profile, token, acceptance).await
-}
 
 /// `ensure_oidc_user_for_access_token` for a profile the caller already read (the login reads it
 /// first to compare the identity with the submitted e-mail before anything is stored).
-async fn ensure_oidc_user_for_profile(
-    state: &AppState,
-    profile: &OidcUserInfoResponse,
-    token: &str,
-    acceptance: InvitationAcceptance,
-) -> Result<User, ApiError> {
-    let oidc = &state.oidc;
-
-    // The pool's 503 `0x00090001` when it has no connection, after the identity provider vouched for
-    // the token (the profile is read first).
-    let pool = &state.business_db;
-    // VEZHA-33 S1, step (f): no pooled connection is held across the identity provider's JWKS
-    // call (`ensure_oidc_user_db` takes and gives one back around each group of statements).
-    let OidcUserSync {
-        user: stored,
-        admin_unverified,
-    } = ensure_oidc_user_db(pool, oidc, profile, token, acceptance).await?;
-
-    // What THIS request may do: an unverified admin claim grants no elevation, whatever
-    // the stored flag says (the answer is for this request only; nothing is written).
-    let mut user = stored;
-    if admin_unverified {
-        user.is_admin = false;
-    }
-    Ok(user)
-}
 
 /// The user an OIDC token maps to, as stored, and whether the token's admin role
 /// could be checked for this request (VEZHA-213).
-struct OidcUserSync {
-    /// The user as stored: `is_admin` is the stored flag, synced from the token only
-    /// when the verdict was a decision (`AdminVerdict::Admin` / `NotAdmin`).
-    user: User,
-    /// `verify_admin_role` gave no decision (`AdminVerdict::Unknown` or `NoClaim`): the request is not
-    /// elevated and the stored flag was not written.
-    admin_unverified: bool,
-}
-
-async fn fetch_oidc_profile(
-    oidc: &OidcConfig,
-    token: &str,
-) -> Result<OidcUserInfoResponse, ApiError> {
-    let response = oidc
-        .http_client
-        .get(&oidc.userinfo_url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to call OIDC userinfo endpoint");
-            ApiError::unauthorized(0x0001001D, "invalid access token")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(ApiError::unauthorized(0x0001001E, "invalid access token"));
-    }
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "OIDC userinfo endpoint returned non-success"
-        );
-        return Err(ApiError::unauthorized(0x0001001F, "invalid access token"));
-    }
-
-    let mut profile = response
-        .json::<OidcUserInfoResponse>()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to parse OIDC userinfo response");
-            ApiError::unauthorized(0x00010020, "invalid access token")
-        })?;
-    profile.email = profile.email.trim().to_lowercase();
-
-    if profile.email.is_empty() {
-        return Err(ApiError::unauthorized(
-            0x00010021,
-            "access token email claim is required",
-        ));
-    }
-
-    Ok(profile)
-}
 
 /// The answer of a write of `ensure_oidc_user_db` whose connection could not be taken again after
 /// the verdict: the 500 of the statement that failed on the old single connection (`db_error`),
 /// not the pool's 503 (the first lookup, before the verdict, keeps the 503).
-fn write_without_connection(message: &str, cause: ApiError) -> ApiError {
-    error!(code = cause.code, "{message}: no database connection");
-    ApiError::internal(0x00FF0002, message)
-}
 
 /// The provisioning upsert of `ensure_oidc_user_db` (see the retry there).
-const UPSERT_OIDC_USER_SQL: &str = "INSERT INTO app_users \
-     (id, email, password, name, is_admin, created_at, license_level, \
-      license_expires_at, platform_paused, ip_mismatch_policy) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-     ON CONFLICT (email) DO UPDATE SET \
-     name = EXCLUDED.name";
 
 /// The user an OIDC token maps to, stored or provisioned.
 ///
@@ -2937,125 +1895,6 @@ const UPSERT_OIDC_USER_SQL: &str = "INSERT INTO app_users \
 /// verdict is asked for; what the verdict decides (the admin-flag write, the provisioning insert,
 /// the invitations) takes a connection again, as late as possible. The order of the statements and
 /// of the verdict is the one of the single-connection code, and so is every answer.
-async fn ensure_oidc_user_db(
-    pool: &PgPool,
-    oidc: &OidcConfig,
-    profile: &OidcUserInfoResponse,
-    token: &str,
-    acceptance: InvitationAcceptance,
-) -> Result<OidcUserSync, ApiError> {
-    let (stored, legacy) = {
-        let conn = pool.get().await?;
-        let client: &tokio_postgres::Client = &conn;
-        match load_user_by_email(client, &profile.email).await? {
-            Some(user) => (Some(user), None),
-            None => (
-                None,
-                load_legacy_user_by_email(client, &profile.email).await?,
-            ),
-        }
-    };
-    if let Some(mut user) = stored {
-        // The token's admin claim is authoritative, but only when it was VERIFIED
-        // (VEZHA-213): `Unknown` (the JWKS could not be fetched or parsed) writes
-        // nothing, so an identity-provider hiccup never demotes (or promotes) anyone.
-        let verdict = verify_admin_role(oidc, token).await;
-        if let Some(kc_admin) = verdict.decided()
-            && user.is_admin != kc_admin
-        {
-            let conn = pool
-                .get()
-                .await
-                .map_err(|err| write_without_connection("sync admin role", err))?;
-            let client: &tokio_postgres::Client = &conn;
-            client
-                .execute(
-                    // A deleted row is a tombstone: the request is refused by the standing
-                    // check that follows, and a token must not rewrite what it leaves behind
-                    // (VEZHA-33 F1 TL review, L1).
-                    "UPDATE app_users SET is_admin = $2 WHERE id = $1 AND deleted_at IS NULL",
-                    &[&user.id, &kc_admin],
-                )
-                .await
-                .map_err(|e| db_error("sync admin role", e))?;
-            user.is_admin = kc_admin;
-        }
-        if acceptance == InvitationAcceptance::AtSignIn {
-            accept_pending_invitations(pool, oidc, &user, profile).await;
-        }
-        return Ok(OidcUserSync {
-            user,
-            admin_unverified: verdict.decided().is_none(),
-        });
-    }
-
-    let mut admin_unverified = false;
-    let user = if let Some(legacy_user) = legacy {
-        legacy_user
-    } else {
-        // Use the Keycloak `sub` as the app_users.id so the row is
-        // identifiable in Keycloak admin calls (block/unblock/delete/sync).
-        let kc_id = Uuid::parse_str(&profile.sub).unwrap_or_else(|_| Uuid::new_v4());
-        // A brand-new account starts as an ordinary user unless the role is
-        // VERIFIED; an unverified claim (VEZHA-213) leaves it unelevated, and the
-        // next request that can verify the token syncs it.
-        let verdict = verify_admin_role(oidc, token).await;
-        admin_unverified = verdict.decided().is_none();
-        User {
-            id: kc_id,
-            email: profile.email.clone(),
-            password: format!("oidc:{}", profile.sub),
-            name: oidc_display_name(profile),
-            is_admin: verdict.is_admin(),
-            created_at: datetime::now(),
-            license_level: "Total".to_string(),
-            license_expires_at: None,
-            platform_paused: false,
-            ip_mismatch_policy: "Allow".to_string(),
-            blocked_at: None,
-            deleted_at: None,
-        }
-    };
-
-    let conn = pool
-        .get()
-        .await
-        .map_err(|err| write_without_connection("failed to upsert OIDC user", err))?;
-    let client: &tokio_postgres::Client = &conn;
-    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
-        &user.id,
-        &user.email,
-        &user.password,
-        &user.name,
-        &user.is_admin,
-        &user.created_at,
-        &user.license_level,
-        &user.license_expires_at,
-        &user.platform_paused,
-        &user.ip_mismatch_policy,
-    ];
-    // The statement arbitrates the `email` index only; two first requests of one new person share
-    // the id (the token's `sub`), so the loser of a race that passed the check together with the
-    // winner fails on the primary key (23505). The winner's row is committed by then: the same
-    // statement again finds it by e-mail and updates the name. Only that SQLSTATE is retried, once.
-    let mut upserted = client.execute(UPSERT_OIDC_USER_SQL, &params).await;
-    if let Err(err) = &upserted
-        && is_unique_violation(err)
-    {
-        upserted = client.execute(UPSERT_OIDC_USER_SQL, &params).await;
-    }
-    upserted.map_err(|err| db_error("failed to upsert OIDC user", err))?;
-
-    let user = load_user_by_email(client, &profile.email)
-        .await?
-        .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
-    drop(conn);
-    accept_pending_invitations(pool, oidc, &user, profile).await;
-    Ok(OidcUserSync {
-        user,
-        admin_unverified,
-    })
-}
 
 /// VEZHA-70: turns every PENDING invitation addressed to the signed-in user's VERIFIED e-mail
 /// into a cluster membership with the invited role, and consumes the invitation, in ONE
@@ -3071,109 +1910,9 @@ async fn ensure_oidc_user_db(
 /// * It never fails the sign-in: any database error is logged at warn with the user id and the
 ///   SQLSTATE only (never the e-mail, never the server's message); the invitation stays pending
 ///   and the next request tries again.
-async fn accept_pending_invitations(
-    pool: &PgPool,
-    oidc: &OidcConfig,
-    user: &User,
-    profile: &OidcUserInfoResponse,
-) {
-    if !profile.email_verified || user.blocked_at.is_some() || user.deleted_at.is_some() {
-        return;
-    }
-    // A connection of its own (VEZHA-33 S1, step (f): none is held across the JWKS call before
-    // this). A pool that cannot give one fails like the statement does: the sign-in goes on.
-    let result = match pool.get().await {
-        Ok(conn) => conn
-            .query(ACCEPT_PENDING_INVITATIONS_SQL, &[&user.id, &profile.email])
-            .await
-            .map_err(|err| err.code().map(|code| code.code().to_string())),
-        Err(_) => Err(None),
-    };
-    match result {
-        // the memberships are rows of `cluster_members` now: nothing mirrors them in memory
-        Ok(_) => {}
-        Err(err) => {
-            // One line per window (VEZHA-70 batch 4): while the statement fails (a table
-            // problem, an outage) EVERY sign-in and every first request of a user fails it, so
-            // an unbounded warn would be one line per sign-in. The text is unchanged; the line
-            // carries how many were held back since the last.
-            if let Some(held_back) = oidc
-                .acceptance_failed_warn
-                .admit(Instant::now(), ACCEPTANCE_FAILED_WARN_WINDOW)
-            {
-                warn!(
-                    user_id = %user.id,
-                    sqlstate = err.as_deref().unwrap_or("none"),
-                    similar_warnings_held_back = held_back,
-                    "accepting pending cluster invitations failed; the sign-in goes on"
-                );
-            }
-        }
-    }
-}
 
 /// The acceptance statement (VEZHA-70). `$1` the user id, `$2` the verified, lower-cased
 /// e-mail of the token. Rank: lower is higher (Owner 1, Admin 2, Manager 3, Viewer 4).
-const ACCEPT_PENDING_INVITATIONS_SQL: &str = "\
-WITH me AS ( \
-    SELECT id FROM app_users \
-    WHERE id = $1 AND blocked_at IS NULL AND deleted_at IS NULL \
-), pending AS ( \
-    SELECT DISTINCT ON (i.cluster_id) i.cluster_id, i.role \
-    FROM cluster_invitations i CROSS JOIN me \
-    WHERE lower(i.email) = lower($2) AND i.role IN ('Admin', 'Manager', 'Viewer') \
-    ORDER BY i.cluster_id, \
-             CASE i.role WHEN 'Admin' THEN 2 WHEN 'Manager' THEN 3 ELSE 4 END, \
-             i.created_at, i.id \
-), granted AS ( \
-    INSERT INTO cluster_members (cluster_id, user_id, role) \
-    SELECT p.cluster_id, me.id, p.role FROM pending p CROSS JOIN me \
-    ON CONFLICT (cluster_id, user_id) DO UPDATE SET role = CASE \
-        WHEN (CASE EXCLUDED.role WHEN 'Owner' THEN 1 WHEN 'Admin' THEN 2 \
-                                 WHEN 'Manager' THEN 3 WHEN 'Viewer' THEN 4 ELSE 9 END) \
-           < (CASE cluster_members.role WHEN 'Owner' THEN 1 WHEN 'Admin' THEN 2 \
-                                        WHEN 'Manager' THEN 3 WHEN 'Viewer' THEN 4 ELSE 9 END) \
-        THEN EXCLUDED.role ELSE cluster_members.role END \
-    RETURNING cluster_id, role \
-), consumed AS ( \
-    DELETE FROM cluster_invitations c USING me \
-    WHERE lower(c.email) = lower($2) AND c.role IN ('Admin', 'Manager', 'Viewer') \
-    RETURNING c.id \
-) \
-SELECT cluster_id, role FROM granted";
-
-async fn load_legacy_user_by_email(
-    client: &tokio_postgres::Client,
-    email: &str,
-) -> Result<Option<User>, ApiError> {
-    let row = match client
-        .query_opt(
-            "SELECT u.id AS id, LOWER(u.email) AS email, u.password_hash AS password, \
-                    u.name AS name, u.is_platform_admin AS is_admin, u.created_at AS created_at, \
-                    c.license_level AS license_level, c.license_expires_at AS license_expires_at, \
-                    c.platform_paused AS platform_paused, 'Allow'::TEXT AS ip_mismatch_policy \
-             FROM users u \
-             JOIN customers c ON c.id = u.customer_id \
-             WHERE LOWER(u.email) = LOWER($1)",
-            &[&email],
-        )
-        .await
-    {
-        Ok(row) => row,
-        Err(err) if is_undefined_table(&err) => return Ok(None),
-        Err(err) => return Err(db_error("failed to load legacy user by email", err)),
-    };
-
-    Ok(row.map(|value| user_from_row(&value)))
-}
-
-fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
-    if !profile.name.trim().is_empty() {
-        return profile.name.trim().to_string();
-    }
-
-    profile.email.clone()
-}
 
 /// What `verify_admin_role` established about a token's admin claim (VEZHA-213).
 ///
@@ -3181,47 +1920,6 @@ fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
 /// could not be checked" are different facts and the caller must not treat them alike:
 /// demoting a stored admin because the identity provider's key set was unreachable for
 /// a moment is a false demotion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdminVerdict {
-    /// Verified: the signature, issuer and expiry check out and
-    /// `realm_access.roles` contains `platform-admin`.
-    Admin,
-    /// A decision against admin: the token was checked and does not carry the role,
-    /// OR it failed authentication (no `kid`, a `kid` the key set does not publish,
-    /// a bad signature, an expired token, the wrong issuer, ...). Either way this
-    /// request is not elevated, and the stored flag follows (a verified non-admin is
-    /// demoted, as ever).
-    NotAdmin,
-    /// Could not verify: the JWKS endpoint could not be fetched or parsed, so the token
-    /// was never checked. This request is not elevated, and nothing is written: the
-    /// stored flag is neither cleared nor set.
-    Unknown,
-    /// Verified, and silent: the token authenticates but carries no `realm_access.roles`
-    /// claim at all (VEZHA-219: a client of the same realm whose scope leaves the realm
-    /// roles out, such as a CLI or service client). It says nothing about the role either
-    /// way, so this request is not elevated (fail closed) and nothing is written: only a
-    /// token that carries the role list may grant or take the stored flag, otherwise a
-    /// narrower-scope client of an admin would end their dashboard and tunnels at the next
-    /// tick. A role list that is present and lacks `platform-admin` is `NotAdmin`.
-    NoClaim,
-}
-
-impl AdminVerdict {
-    /// Only a verified admin elevates the request.
-    fn is_admin(self) -> bool {
-        self == AdminVerdict::Admin
-    }
-
-    /// The verdict as a decision to act on (`Some(is_admin)`), `None` for `Unknown` and
-    /// `NoClaim`.
-    fn decided(self) -> Option<bool> {
-        match self {
-            AdminVerdict::Admin => Some(true),
-            AdminVerdict::NotAdmin => Some(false),
-            AdminVerdict::Unknown | AdminVerdict::NoClaim => None,
-        }
-    }
-}
 
 /// Verify the token's signature against Keycloak's JWKS, then check
 /// for the `platform-admin` role inside `realm_access.roles`.
@@ -3254,282 +1952,30 @@ impl AdminVerdict {
 /// client_id, so an unset variable keeps the old behaviour): a token for none of the
 /// configured audiences is `NoClaim` (not elevated, nothing written). The exp
 /// check is automatic via jsonwebtoken's `validate_exp = true`.
-async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
-    let header = match jsonwebtoken::decode_header(token) {
-        Ok(h) => h,
-        Err(_) => return AdminVerdict::NotAdmin,
-    };
-    let Some(kid) = header.kid else {
-        return AdminVerdict::NotAdmin;
-    };
-
-    // Try the cache once; on miss, refresh and try again. We don't
-    // refresh on every call — only when the kid isn't in the cache or
-    // the cache is older than JWKS_CACHE_TTL.
-    let key = match get_jwks_key(oidc, &kid).await {
-        Ok(Some(k)) => k,
-        // The key set answered and does not publish this kid.
-        Ok(None) => return AdminVerdict::NotAdmin,
-        Err(unavailable) => {
-            warn_admin_unverified(oidc, &unavailable);
-            return AdminVerdict::Unknown;
-        }
-    };
-
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    validation.set_issuer(&[oidc.issuer_url.as_str(), oidc.external_issuer_url.as_str()]);
-    // The library does not enforce `aud` — Keycloak puts client_id there only for
-    // tokens issued for this client, but tokens issued for other
-    // realm clients (CLI, kcadm, service accounts) won't match. When `OIDC_AUDIENCE`
-    // is set it is checked below, from the claims, once the signature has verified
-    // (VEZHA-55).
-    validation.validate_aud = false;
-
-    #[derive(serde::Deserialize)]
-    struct Claims {
-        #[serde(default)]
-        realm_access: Option<RealmAccess>,
-        #[serde(default)]
-        aud: Option<serde_json::Value>,
-        #[serde(default)]
-        azp: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct RealmAccess {
-        #[serde(default)]
-        roles: Option<Vec<String>>,
-    }
-
-    match jsonwebtoken::decode::<Claims>(token, &key, &validation) {
-        Ok(data) => {
-            // `OIDC_AUDIENCE` set (VEZHA-55): the token must be for one of those audiences
-            // (`aud` is, or lists, one of them) or issued to one of those clients (`azp`).
-            // Anything else gets no elevation and, like a client whose scope leaves the roles
-            // out, writes nothing: `NoClaim` (a token of another client of the realm must not
-            // demote a stored admin). It never grants authentication.
-            if !oidc.audiences.is_empty()
-                && !token_audience_matches(
-                    &oidc.audiences,
-                    data.claims.aud.as_ref(),
-                    data.claims.azp.as_deref(),
-                )
-            {
-                return AdminVerdict::NoClaim;
-            }
-            // No `realm_access.roles` at all (VEZHA-219): the token is silent, not a "no".
-            let Some(roles) = data.claims.realm_access.and_then(|ra| ra.roles) else {
-                return AdminVerdict::NoClaim;
-            };
-            if roles.iter().any(|r| r == PLATFORM_ADMIN_REALM_ROLE) {
-                AdminVerdict::Admin
-            } else {
-                AdminVerdict::NotAdmin
-            }
-        }
-        // A failed authentication (signature, expiry, issuer, ...): not Unknown.
-        Err(_) => AdminVerdict::NotAdmin,
-    }
-}
 
 /// Whether a token's `aud` (a string or a list of strings) holds one of the configured
 /// audiences, or its `azp` is one of them (VEZHA-55). A missing or malformed claim matches
 /// nothing.
-fn token_audience_matches(
-    configured: &[String],
-    aud: Option<&serde_json::Value>,
-    azp: Option<&str>,
-) -> bool {
-    let in_aud = match aud {
-        Some(serde_json::Value::String(one)) => configured.iter().any(|c| c == one),
-        Some(serde_json::Value::Array(list)) => list
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .any(|one| configured.iter().any(|c| c == one)),
-        _ => false,
-    };
-    in_aud || azp.is_some_and(|azp| configured.iter().any(|c| c == azp))
-}
 
 /// Why the JWKS could not be used: the endpoint did not give a key set (VEZHA-213).
 /// Carries the cause for the log only; it never holds a token or a claim.
-struct JwksUnavailable(String);
 
 /// The one warning of an `AdminVerdict::Unknown` (rate limited per config). Names
 /// the consequence for the operator and logs the cause (the JWKS URL and the fetch
 /// or parse error); never the token, never a claim.
-fn warn_admin_unverified(oidc: &OidcConfig, cause: &JwksUnavailable) {
-    let Some(held_back) = oidc
-        .admin_unverified_warn
-        .admit(Instant::now(), ADMIN_UNVERIFIED_WARN_WINDOW)
-    else {
-        return;
-    };
-    warn!(
-        jwks_url = %oidc.jwks_url,
-        cause = %cause.0,
-        similar_warnings_held_back = held_back,
-        "could not verify the admin role (JWKS unavailable); this request is not elevated \
-         and the stored admin flag is left unchanged"
-    );
-}
 
 /// Whether a key set fetched at `fetched_at` is still inside the configured lifetime.
-fn jwks_is_fresh(oidc: &OidcConfig, fetched_at: Option<Instant>) -> bool {
-    fetched_at.is_some_and(|t| oidc.jwks_clock.now().saturating_duration_since(t) < oidc.jwks_ttl)
-}
 
 /// Look up a JWK by `kid`. On cache miss or stale cache, refetch the
 /// JWKS once and look again. `Ok(None)`: the key set (fresh or just fetched)
 /// publishes no such key. `Err`: the JWKS endpoint could not be fetched or its
 /// body parsed; the cache is left exactly as it was.
-async fn get_jwks_key(
-    oidc: &OidcConfig,
-    kid: &str,
-) -> Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable> {
-    {
-        let cache = oidc.jwks_cache.read().await;
-        let fresh = jwks_is_fresh(oidc, cache.fetched_at);
-        if fresh {
-            if let Some(k) = cache.keys.get(kid) {
-                return Ok(Some(k.clone()));
-            }
-            // Cache fresh but kid missing — Keycloak rotated keys.
-            // Fall through to refresh.
-        }
-    }
-
-    // Slow path, single flight (VEZHA-55 batch 4). The write lock of the cache is held only to
-    // DECIDE and to SWAP, never across the network call: the single-flight mutex is what is held
-    // while the identity provider is asked, so a slow or blackholed endpoint blocks the callers
-    // that need a fetch (one fetch at a time, each of them then sees its outcome) and nobody
-    // else. A caller that gets its turn first re-decides: the fetch before it may have refreshed
-    // the keys (it returns them) or failed (the negative cache answers `Unknown` at once, so a
-    // failing endpoint is asked once per `JWKS_FAILURE_BACKOFF`, not once per request).
-    let flight = oidc.jwks_cache.read().await.flight.clone();
-    let _turn = flight.lock().await;
-    {
-        let mut cache = oidc.jwks_cache.write().await;
-        match jwks_plan(oidc, &mut cache, kid) {
-            JwksStep::Done(answer) => return answer,
-            JwksStep::Fetch => {}
-        }
-    }
-    let fetched = refresh_jwks(&oidc.http_client, &oidc.jwks_url).await;
-    let mut cache = oidc.jwks_cache.write().await;
-    match fetched {
-        Ok(new_keys) => {
-            cache.keys = new_keys;
-            cache.fetched_at = Some(oidc.jwks_clock.now());
-            cache.last_failure = None;
-            Ok(cache.keys.get(kid).cloned())
-        }
-        // The keys are not touched: a failed fetch neither empties the cache nor marks it
-        // fresh. It is remembered for `JWKS_FAILURE_BACKOFF`.
-        Err(err) => {
-            let cause = format!("{err:#}");
-            cache.last_failure = Some((oidc.jwks_clock.now(), cause.clone()));
-            Err(JwksUnavailable(cause))
-        }
-    }
-}
 
 /// What `get_jwks_key` does next, decided under the cache's write lock.
-enum JwksStep {
-    /// The answer is known without asking the identity provider.
-    Done(Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable>),
-    /// The key set has to be fetched.
-    Fetch,
-}
-
-fn jwks_plan(oidc: &OidcConfig, cache: &mut JwksCacheInner, kid: &str) -> JwksStep {
-    let fresh = jwks_is_fresh(oidc, cache.fetched_at);
-    if fresh && let Some(key) = cache.keys.get(kid) {
-        // refreshed by the fetch that held the flight before this caller
-        return JwksStep::Done(Ok(Some(key.clone())));
-    }
-    // the negative cache: the last fetch failed a moment ago, do not ask again yet
-    let now = oidc.jwks_clock.now();
-    if let Some((failed_at, cause)) = &cache.last_failure
-        && now.saturating_duration_since(*failed_at) < JWKS_FAILURE_BACKOFF
-    {
-        return JwksStep::Done(Err(JwksUnavailable(format!(
-            "{cause} (not asked again for {} s after this failure)",
-            JWKS_FAILURE_BACKOFF.as_secs()
-        ))));
-    }
-    if fresh {
-        // A fresh key set without this kid (a rotation, or a flood of made-up kids): the
-        // refetch is allowed a bounded number of times per window (VEZHA-55).
-        let (started, used) = match cache.unknown_kid_window {
-            Some((started, used))
-                if now.saturating_duration_since(started) < JWKS_UNKNOWN_KID_WINDOW =>
-            {
-                (started, used)
-            }
-            _ => (now, 0),
-        };
-        if used >= JWKS_UNKNOWN_KID_BURST {
-            cache.unknown_kid_window = Some((started, used));
-            return JwksStep::Done(Err(JwksUnavailable(
-                "unknown key id: the forced refetch budget of this window is used up".into(),
-            )));
-        }
-        cache.unknown_kid_window = Some((started, used + 1));
-    }
-    JwksStep::Fetch
-}
 
 /// Fetch and parse Keycloak's JWKS endpoint. Only RSA RS256 keys are
 /// extracted; other types are ignored (Keycloak ships HS, ES, and EdDSA
 /// JWKs in its rotation set, but our token alg pin is RS256).
-async fn refresh_jwks(
-    http: &HttpClient,
-    url: &str,
-) -> Result<HashMap<String, jsonwebtoken::DecodingKey>, anyhow::Error> {
-    #[derive(serde::Deserialize)]
-    struct Jwks {
-        keys: Vec<JwkEntry>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct JwkEntry {
-        kid: Option<String>,
-        kty: Option<String>,
-        // RSA modulus + exponent, base64url-encoded. Skipped for non-RSA.
-        n: Option<String>,
-        e: Option<String>,
-    }
-    let response = http.get(url).send().await.context("fetch JWKS")?;
-    if !response.status().is_success() {
-        return Err(anyhow!("JWKS HTTP {}", response.status()));
-    }
-    let jwks: Jwks = response.json().await.context("parse JWKS body")?;
-    let mut out = HashMap::new();
-    for jwk in jwks.keys {
-        let (Some(kid), Some(kty)) = (jwk.kid, jwk.kty) else {
-            continue;
-        };
-        if kty != "RSA" {
-            continue;
-        }
-        let (Some(n), Some(e)) = (jwk.n, jwk.e) else {
-            continue;
-        };
-        if let Ok(key) = jsonwebtoken::DecodingKey::from_rsa_components(&n, &e) {
-            out.insert(kid, key);
-        }
-    }
-    // A key set with no usable key (`{"keys":[]}`, only non-RSA keys, ...) cannot verify
-    // any token. A realm always publishes an active RSA signing key, so this is a broken
-    // answer (a proxy, a half-started identity provider), not a statement about the
-    // token: it is "could not verify", the same as a failed fetch (VEZHA-213 TL review).
-    // Accepting it would also overwrite the cached keys with nothing and mark the empty
-    // set fresh, and every stored admin would be demoted on the strength of it.
-    if out.is_empty() {
-        return Err(anyhow!("JWKS has no usable RSA key"));
-    }
-    Ok(out)
-}
 
 async fn create_cluster(
     State(state): State<Arc<AppState>>,

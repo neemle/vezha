@@ -55,3 +55,12 @@ pub(crate) use crate::bootstrap::business_api::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::router::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::integration::keycloak::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::auth::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::auth_support::*;

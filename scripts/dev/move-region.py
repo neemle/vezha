@@ -335,8 +335,9 @@ def add_pub_crate(text, kind, trait):
             # `struct X { a: u8 }` on one line is not changed (none exists in this code base)
         else:
             hl = lines[hp_line]
-            mt = re.search(r"\(([^)]*)\)", hl)
-            if mt and "(" in hl:
+            # the field list follows `struct Name` (the head line may start with `pub(crate)`)
+            mt = re.search(r"\bstruct\s+\w+(?:<[^>]*>)?\s*\(([^)]*)\)", hl)
+            if mt:
                 inner = mt.group(1)
                 parts = [p for p in inner.split(",")]
                 newp = []
