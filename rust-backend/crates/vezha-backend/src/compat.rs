@@ -34,3 +34,6 @@ pub(crate) use crate::http::dto::platform_admin::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::dto::metrics::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::health_docs::*;

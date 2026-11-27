@@ -113,7 +113,8 @@ fn qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it() {
 /// `SELECT 1`, 200 `ok` only when both worked, 503 `db_unavailable` otherwise.
 #[test]
 fn qa_the_health_handler_is_database_only() {
-    let main = std::fs::read_to_string(src_dir().join("main.rs")).unwrap();
+    // VEZHA-37: the handler left main.rs for `http/health_docs.rs`: read the source corpus
+    let main = crate::source_corpus::MAIN;
     let at = main
         .find("async fn health(State(state): State<Arc<AppState>>)")
         .expect("the health handler");
