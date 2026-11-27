@@ -674,12 +674,16 @@ async fn db_qa_no_gated_route_needs_a_second_connection_while_it_holds_one() {
         ("PUT", format!("{base}/pause")),
     ];
     let mut nested = Vec::new();
-    for who in [
-        &fixture.owner,
-        &fixture.cluster_admin,
-        &fixture.manager,
-        &fixture.viewer,
-        &fixture.outsider,
+    // (caller, may legitimately be refused with 0x00030022): an outsider is refused with that code
+    // by design; for a member it is the fail-closed answer of the membership gate
+    // (`LookupFailure::Deny`) to a pool that could not give a connection, i.e. the signature of a
+    // nested checkout inside a Deny gate, which `0x00090001` alone does not show (TL finding 4).
+    for (who, refused_by_design) in [
+        (&fixture.owner, false),
+        (&fixture.cluster_admin, false),
+        (&fixture.manager, false),
+        (&fixture.viewer, false),
+        (&fixture.outsider, true),
     ] {
         let token = app.stub.mint(&who.token_spec());
         for (method, route) in &routes {
@@ -695,8 +699,9 @@ async fn db_qa_no_gated_route_needs_a_second_connection_while_it_holds_one() {
                 nested.push(format!("{method} {route}: no answer in 20 s"));
                 continue;
             };
-            if response.text().contains("0x00090001") {
-                nested.push(format!("{method} {route}: {}", response.text()));
+            let text = response.text();
+            if text.contains("0x00090001") || (!refused_by_design && text.contains("0x00030022")) {
+                nested.push(format!("{method} {route}: {text}"));
             }
         }
     }
