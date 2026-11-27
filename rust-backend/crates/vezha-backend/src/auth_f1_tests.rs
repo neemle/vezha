@@ -60,8 +60,15 @@ fn main_has_no_store_no_in_memory_twin_and_a_business_pool_that_is_not_optional(
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    // the tests module of main.rs starts at `#[cfg(test)]`; only production code is scanned
-    let production = &code[..code.find("#[cfg(test)]\nmod ").unwrap_or(code.len())];
+    // the inline tests module of main.rs is the LAST `#[cfg(test)] mod tests {` (the declarations of
+    // the test files near the top are `#[cfg(test)] mod name;`, so the first `#[cfg(test)]` is not
+    // its start); only production code is scanned
+    let marker = "\n#[cfg(test)]\nmod tests {";
+    let production = &code[..code.rfind(marker).expect("the tests module of main.rs")];
+    assert!(
+        production.len() > main.len() / 2,
+        "the scan covers the production code, not a prefix of it"
+    );
     for gone in [
         "struct Store",
         "Store::default",
