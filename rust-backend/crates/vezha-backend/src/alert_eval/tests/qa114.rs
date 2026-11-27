@@ -226,6 +226,18 @@ fn no_other_source_file_writes_rules_or_groups() {
                 walk(&path, found);
             } else if name.ends_with(".rs")
                 && !name.ends_with("/main.rs")
+                // VEZHA-37: the modules the main.rs split moves the handlers into are `main.rs` here (the
+                // census of the writers above reads them through the source corpus)
+                && ![
+                    "/src/app_state.rs",
+                    "/src/compat.rs",
+                    "/src/bootstrap/",
+                    "/src/http/",
+                    "/src/integration/",
+                    "/src/mcp/",
+                ]
+                .iter()
+                .any(|part| name.contains(part))
                 && !name.contains("test")
                 && !name.contains("fixture")
             {
