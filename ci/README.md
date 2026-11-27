@@ -942,6 +942,12 @@ a `protoc` that fails is put first on `PATH`: the agent build has to bring its o
 `check-ci-guards.sh` binds the job like `arch-gate`: the plain call, no `if:` / `continue-on-error` / `env:`, a
 `setup-rust.sh` step and exactly the step list checkout, `setup-rust.sh`, rust-cache, `export-standalone.sh`
 (`test-ci-guard-calls.sh` plants the failures). The job is unconditional (no path filter, no `changes` gate).
+The exported file list must equal the golden list `ci/public-export/expected-files.txt` (a file that starts or stops
+being published is a diff of that file: the review point; regenerate with
+`bash scripts/ci/export-standalone.sh --update-manifest`), the build goes into a fresh per-run target directory (a
+`CARGO_TARGET_DIR` of the caller is ignored; cold compile each run), the exported `fmt-gate.sh agent` and
+`clippy-gate.sh agent` run as well, and `check-ci-guards.sh` pins the commands of the script itself and the `runs-on`
+and the job-level `permissions: contents: read` of this job and of `arch-gate`.
 Locally, in a Linux container with this repository as a git checkout:
 `bash scripts/ci/export-standalone.sh [--keep DIR] [--check-only]`; `scripts/ci/test-export-standalone.sh` is the
 self-test of the structural checks (planted broken allow-list, overlay and floor).
