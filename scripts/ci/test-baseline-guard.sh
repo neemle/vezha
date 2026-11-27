@@ -24,7 +24,15 @@ trap 'rm -rf "$tmp"' EXIT
 # never write them down. QA of VEZHA-184 (run8-ci184-qa).
 bl() { awk -v l="$2" -v f="$3" '$1 ~ /^[0-9]+$/ && $2 == l && $3 == f { print $1 }' "$root/ci/baselines/$1"; }
 floor() { awk -v t="$1" '$1 == t { print $2 }' "$root/ci/baselines/test-floor.txt"; }
-N=$(bl clippy-backend.txt clippy::explicit_auto_deref crates/vezha-backend/src/main.rs)
+# N is the crate total of explicit_auto_deref in vezha-backend (the guard compares per (lint, crate)); the planted edits
+# change ONE group of that lint: G is the count of the group with the highest count that no other group shares (a sed
+# edit matches a line by its count, so it must be unique) and GF its file. After the main.rs split (VEZHA-37) the
+# warnings are spread over many files and no `main.rs` group exists any more; reading the file from the baseline keeps
+# the test independent of where the next move puts them.
+EA=clippy::explicit_auto_deref
+GF=$(awk -v l="$EA" '$2 == l && $3 ~ /^crates\/vezha-backend\// { n[$1]++; f[$1] = $3 } END { m = 0; for (c in n) if (n[c] == 1 && c + 0 > m) { m = c + 0; file = f[c] } print file }' "$root/ci/baselines/clippy-backend.txt")
+G=$(bl clippy-backend.txt "$EA" "$GF")
+N=$(awk -v l="$EA" '$2 == l && $3 ~ /^crates\/vezha-backend\// { s += $1 } END { print s + 0 }' "$root/ci/baselines/clippy-backend.txt")
 S=$(bl fmt-agent.txt rustfmt src/grpc/stream.rs)
 P=$(floor plain)
 D=$(floor db)
@@ -40,10 +48,10 @@ AF=$(awk '$2 == "raw-sql-call" { print $3; exit }' "$root/ci/arch/baseline.txt")
 A=$(awk '$2 == "raw-sql-call" { print $1; exit }' "$root/ci/arch/baseline.txt")
 case "$A" in '' | *[!0-9]*) echo "test-baseline-guard: no raw-sql-call group in ci/arch/baseline.txt (the baseline changed shape): fix the test" >&2; exit 2 ;; esac
 [ "$A" -gt 1 ] || { echo "test-baseline-guard: the arch group is too small for the planted edits" >&2; exit 2; }
-for v in "$N" "$S" "$P" "$D"; do
+for v in "$N" "$G" "$S" "$P" "$D"; do
   case "$v" in '' | *[!0-9]*) echo "test-baseline-guard: a value the cases need is missing from ci/baselines (the baselines changed shape): fix the test" >&2; exit 2 ;; esac
 done
-[ "$N" -gt 6 ] && [ "$P" -gt 1 ] && [ "$D" -gt 1 ] || { echo "test-baseline-guard: the baseline values are too small for the planted edits" >&2; exit 2; }
+[ "$N" -gt 6 ] && [ "$G" -gt 6 ] && [ "$P" -gt 1 ] && [ "$D" -gt 1 ] || { echo "test-baseline-guard: the baseline values are too small for the planted edits" >&2; exit 2; }
 
 failures=0
 cases=0
@@ -119,14 +127,14 @@ guard
 check "PASS unchanged baselines" 0 "OK: ${nfiles} baseline file\\(s\\) checked"
 
 fresh
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref) (crates/vezha-backend/src/main.rs)#$((N - 5)) \\1 \\2#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref) (${GF})#$((G - 5)) \\1 \\2#"
 echo "5 clippy::explicit_auto_deref crates/vezha-backend/src/main_split.rs" >>"$(b clippy-backend.txt)"
 commit
 guard
 check "PASS move-invariant refresh: 5 warnings move from main.rs to a new file of the same crate" 0 'a move, fine'
 
 fresh
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 4)) \\1#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref)#$((G - 4)) \\1#"
 commit
 guard
 check "PASS an improvement that is refreshed (${N} -> $((N - 4)))" 0 'OK:'
@@ -168,7 +176,7 @@ check "PLANTED an uncommitted refresh is read from the working tree too" 1 'need
 
 # --- PLANTED failures
 fresh
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N + 1)) \\1#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref)#$((G + 1)) \\1#"
 commit
 guard
 check "PLANTED clippy: one more explicit_auto_deref in main.rs (${N} -> $((N + 1)))" 1 "explicit_auto_deref in crate vezha-backend rose ${N} -> $((N + 1))"
@@ -180,14 +188,14 @@ guard
 check "PLANTED clippy: a new lint in a crate (new group, rise from 0)" 1 'needless_return in crate vezha-backend rose 0 -> 1'
 
 fresh
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 5)) \\1#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref)#$((G - 5)) \\1#"
 echo "5 clippy::explicit_auto_deref crates/new-crate/src/lib.rs" >>"$(b clippy-backend.txt)"
 commit
 guard
 check "PLANTED clippy: a move into ANOTHER crate rises there (needs the label)" 1 'explicit_auto_deref in crate new-crate rose 0 -> 5'
 
 fresh
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 5)) \\1#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref)#$((G - 5)) \\1#"
 echo "6 clippy::explicit_auto_deref crates/vezha-backend/src/main_split.rs" >>"$(b clippy-backend.txt)"
 commit
 guard
@@ -324,7 +332,7 @@ check "PASS an empty BASE_REF still means origin/main" 0 'OK:'
 # after the branch was cut; the branch, which still has the old count, is not "weaker" than what it was cut from
 fresh
 git -C "$tmp/r" checkout -q main
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 4)) \\1#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref)#$((G - 4)) \\1#"
 commit
 git -C "$tmp/r" update-ref refs/remotes/origin/main HEAD
 git -C "$tmp/r" checkout -q pr
@@ -469,7 +477,7 @@ neuter() { # the pull request replaces the guard's rules by 'always pass', in th
 }
 
 fresh
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N + 3)) \\1#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref)#$((G + 3)) \\1#"
 commit
 guard
 check "PLANTED a weakened baseline is red with the tree's own guard (control)" 1 'rose'
@@ -491,7 +499,7 @@ base_guard
 check "PASS the base's guard code: the lowered floor is RED although the PR replaced the script" 1 'floor plain lowered'
 
 fresh
-edit clippy-backend.txt "s#^${N} (clippy::explicit_auto_deref)#$((N - 4)) \\1#"
+edit clippy-backend.txt "s#^${G} (clippy::explicit_auto_deref)#$((G - 4)) \\1#"
 commit
 base_guard
 check "PASS the base's guard code against a clean improvement of the pull request tree" 0 'OK:'
