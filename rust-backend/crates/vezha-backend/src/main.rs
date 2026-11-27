@@ -5824,7 +5824,10 @@ async fn ensure_oidc_user_db(
             let client: &tokio_postgres::Client = &conn;
             client
                 .execute(
-                    "UPDATE app_users SET is_admin = $2 WHERE id = $1",
+                    // A deleted row is a tombstone: the request is refused by the standing
+                    // check that follows, and a token must not rewrite what it leaves behind
+                    // (VEZHA-33 F1 TL review, L1).
+                    "UPDATE app_users SET is_admin = $2 WHERE id = $1 AND deleted_at IS NULL",
                     &[&user.id, &kc_admin],
                 )
                 .await

@@ -269,8 +269,10 @@ fn model(kind: Kind, strict: bool, row: Option<Row>, route: Route) -> (Want, Opt
     if !kind.authenticates(strict) {
         return (Want::Unauthorized, row.map(|r| r.admin));
     }
-    // a decided verdict rewrites the stored flag (whatever the account's standing: the sync is
-    // before the standing check); an undecided one leaves it; a new row starts at the verdict
+    // a decided verdict rewrites the stored flag of a live or blocked row (the sync is before the
+    // standing check, so a blocked row follows the identity provider too); a DELETED row is a
+    // tombstone and is never rewritten (L1 of the TL review, closed by the integrator); an
+    // undecided verdict leaves the flag; a new row starts at the verdict
     let decided = match kind.verdict() {
         Verdict::Admin => Some(true),
         Verdict::NotAdmin => Some(false),
@@ -278,6 +280,7 @@ fn model(kind: Kind, strict: bool, row: Option<Row>, route: Route) -> (Want, Opt
     };
     let stored_after = match (row, decided) {
         (None, d) => d.unwrap_or(false),
+        (Some(r), _) if r.deleted => r.admin,
         (Some(_), Some(d)) => d,
         (Some(r), None) => r.admin,
     };
@@ -705,4 +708,94 @@ async fn db_residual_an_email_reassigned_to_a_new_sub_signs_in_as_the_old_accoun
             .as_deref(),
         Some("1")
     );
+}
+
+/// L1 of the TL review (old behaviour, closed by the integrator): the admin-flag sync runs before
+/// the standing check, so a token used to rewrite the `is_admin` of a DELETED row while the request
+/// was refused with 403. The UPDATE now leaves a tombstone alone. A blocked row is NOT guarded (the
+/// TL text asks for `deleted_at IS NULL` only): its flag still follows the identity provider's
+/// decided verdict, so the demotion of a blocked admin is recorded, and the request is 403 either way.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_token_never_rewrites_the_admin_flag_of_a_deleted_row_and_the_request_is_still_refused()
+ {
+    let app = TestApp::on_database().await;
+    let row = |blocked: bool, deleted: bool, admin: bool| Row {
+        blocked,
+        deleted,
+        paused: false,
+        admin,
+    };
+    let cases: [(&str, Row, Kind, &str, &str); 5] = [
+        // a deleted plain row, an admin token: not promoted, 403 deleted
+        (
+            "del-plain@vezha.test",
+            row(false, true, false),
+            Kind::Admin,
+            ERR_DELETED,
+            "false",
+        ),
+        // a deleted admin row, a plain token: not demoted, 403 deleted
+        (
+            "del-admin@vezha.test",
+            row(false, true, true),
+            Kind::Plain,
+            ERR_DELETED,
+            "true",
+        ),
+        // blocked and deleted: the tombstone wins both ways
+        (
+            "del-blocked@vezha.test",
+            row(true, true, true),
+            Kind::Plain,
+            ERR_DELETED,
+            "true",
+        ),
+        // a blocked admin row, a plain token: the demotion IS recorded (pinned, not guarded)
+        (
+            "blocked-admin@vezha.test",
+            row(true, false, true),
+            Kind::Plain,
+            ERR_BLOCKED,
+            "false",
+        ),
+        // a blocked plain row, an admin token: the promotion is recorded too, the request refused
+        (
+            "blocked-plain@vezha.test",
+            row(true, false, false),
+            Kind::Admin,
+            ERR_BLOCKED,
+            "true",
+        ),
+    ];
+    for (email, stored, kind, refusal, flag_after) in cases {
+        let id = Uuid::new_v4();
+        seed_row(&app, email, id, stored).await;
+        let token = app.stub.mint(&kind.spec(email, id));
+        for route in [ME, ADMIN_ROUTE] {
+            let (status, code) = status_of(&app, route, &token).await;
+            assert_eq!(
+                (status, code.as_deref()),
+                (StatusCode::FORBIDDEN, Some(refusal)),
+                "{email} on {route}"
+            );
+        }
+        let stored_flag = scalar(
+            &app,
+            &format!("SELECT is_admin::text FROM app_users WHERE email = '{email}'"),
+        )
+        .await;
+        assert_eq!(stored_flag.as_deref(), Some(flag_after), "{email}");
+    }
+    // the control: a live row still follows the verified verdict, and the request is served
+    let id = Uuid::new_v4();
+    seed_row(&app, "live@vezha.test", id, row(false, false, false)).await;
+    let token = app.stub.mint(&Kind::Admin.spec("live@vezha.test", id));
+    assert_eq!(status_of(&app, ADMIN_ROUTE, &token).await.0, StatusCode::OK);
+    let live_flag = scalar(
+        &app,
+        "SELECT is_admin::text FROM app_users WHERE email = 'live@vezha.test'",
+    )
+    .await;
+    assert_eq!(live_flag.as_deref(), Some("true"));
 }
