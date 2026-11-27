@@ -30,7 +30,7 @@ committed by `dependabot[bot]`, nothing else: a name or e-mail address in a comm
       bash scripts/ci/check-toolchain-pin.sh
       bash scripts/ci/fmt-gate.sh agent
       bash scripts/ci/clippy-gate.sh agent
-      bash scripts/ci/agent-tests.sh        # Linux or macOS; needs protoc
+      bash scripts/ci/agent-tests.sh        # Linux or macOS
 
   `fmt-gate.sh` and `clippy-gate.sh` compare with the committed baselines in `ci/baselines/`: a change may not add
   findings. Tests must not need a network, a Docker daemon or a secret.

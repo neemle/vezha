@@ -9,7 +9,8 @@
 # fake Docker API on a unix socket, VEZHA-196). They need no Docker daemon, no network and no
 # root; they do need Linux (or macOS): on Windows those tests are compiled out and the count
 # would fall under the floor, so run the script in a Linux container there (ci/README.md).
-# `protoc` must be installed (agent/build.rs runs tonic-prost-build).
+# No system `protoc` is needed: agent/build.rs runs tonic-prost-build with a vendored protoc
+# (protoc-bin-vendored; a PROTOC in the environment still wins).
 #
 # The run is only green when it really ran tests (the VEZHA-54 failure class was a "green" job
 # that ran none): the `test result:` lines must exist, no test may have failed, and the summed

@@ -1,4 +1,10 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The build needs no system protoc: protoc-bin-vendored ships one (the backend's build.rs does the
+    // same). A PROTOC set by the caller still wins (a distribution that builds against its own protoc).
+    if std::env::var_os("PROTOC").is_none() {
+        let protoc = protoc_bin_vendored::protoc_bin_path()?;
+        std::env::set_var("PROTOC", protoc);
+    }
     tonic_prost_build::configure()
         .build_server(false)
         .build_client(true)

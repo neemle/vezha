@@ -32,10 +32,7 @@ case "$target" in
   agent)
     dir="$root/agent"
     cargo_args=(--all-targets --locked)
-    if ! command -v protoc >/dev/null 2>&1 && [ -z "${PROTOC:-}" ]; then
-      echo "clippy-gate: agent needs protoc (apt-get install protobuf-compiler); build.rs runs tonic-prost-build." >&2
-      exit 1
-    fi
+    # no protoc check: agent/build.rs brings a vendored protoc (a PROTOC in the environment still wins)
     ;;
   *)
     echo "usage: $0 [--refresh] backend|agent" >&2
