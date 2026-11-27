@@ -70,3 +70,9 @@ pub(crate) use crate::http::clusters::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::alerts::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::notifications::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::audit::*;
