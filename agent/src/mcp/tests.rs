@@ -315,7 +315,8 @@ fn an_enabled_windows_agent_answers_unsupported_platform() {
         assert!(result.output.is_empty(), "{command_type:?}");
     }
     // the probe is answered: success, platform_supported = false, no capability, counts only
-    let probe = handle_command_on(&enabled, &command(CommandType::McpProbe, "p"), "windows").unwrap();
+    let probe =
+        handle_command_on(&enabled, &command(CommandType::McpProbe, "p"), "windows").unwrap();
     assert!(probe.success && probe.error.is_empty(), "{probe:?}");
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&probe.output)
@@ -362,7 +363,8 @@ fn a_windows_agent_that_is_not_enabled_answers_disabled() {
         ("bad root", cfg(true, vec!["relative".to_string()])),
     ] {
         for command_type in FS_COMMANDS {
-            let result = handle_command_on(&config, &command(command_type, "w"), "windows").unwrap();
+            let result =
+                handle_command_on(&config, &command(command_type, "w"), "windows").unwrap();
             assert_eq!(result.error, "mcp_fs_disabled", "{why}: {command_type:?}");
             assert!(!result.success && result.output.is_empty(), "{why}");
         }
