@@ -165,6 +165,14 @@ fn pinned_defect_the_config_error_log_quotes_the_file() {
     let root = TestRoot::new();
     let t = tree();
     let w = make_watch(t.path());
+    // Re-arm the once-per-text log FIRST, deterministically: `policy::LAST_LOGGED` is a process-wide
+    // static that holds the error text last logged, and a test run before this one (with the same
+    // torn file, in a filtered run such as `cargo test config`) leaves exactly this text in it, so the
+    // `check` below would log nothing and the capture would be empty (the flake of the TL review of
+    // VEZHA-25 A1: 5 to 11 of 25 filtered runs, never a whole-binary run, whose order differs). A
+    // configuration that LOADS clears the slot (`log_config_error_once(None)`).
+    root.write_agent_toml(&[]);
+    let _ = policy::check(t.path());
     fs::write(
         root.agent_toml_path(),
         "server_id = \"LEAKED-SERVER-ID-123\" garbage\n",
@@ -177,7 +185,7 @@ fn pinned_defect_the_config_error_log_quotes_the_file() {
         .with_writer(move || writer.clone())
         .finish();
     let guard = tracing::subscriber::set_default(subscriber);
-    // re-arm the once-per-text log (a global), whatever a test before left
+    // the one `check` that logs (the slot was cleared above); the two calls below repeat the text
     let _ = policy::check(t.path());
     assert!(run_cycle(&w).is_err());
     let r = cmd_watch_set("", t.path().to_str().unwrap(), "n", "", "");
