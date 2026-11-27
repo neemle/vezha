@@ -1,0 +1,46 @@
+# vezha-backend: source map
+
+One binary, eight `MODE` values (`main()` in `main.rs` reads `MODE` and dispatches to `bootstrap/`). Since the
+VEZHA-37 split `main.rs` is the composition root plus its inline tests; the business API lives in the
+directories below. Every moved item is `pub(crate)` and reachable through `crate::*` (`compat.rs`, see below).
+
+## Domain to file
+
+| Domain | Where |
+|---|---|
+| start-up, `MODE` dispatch, `AppConfig`, `build_app_state`, aux modes, utility commands | `bootstrap/` (`modes.rs`, `config.rs`, `business_api.rs`, `enrolment_ingress.rs`, `utility.rs`, `schema.rs` = the business schema SQL) |
+| `AppState`, the entities, `OidcConfig` | `app_state.rs` |
+| router and the layers (`csrf_guard`, client IP, refusal log) | `http/router.rs`, `http/middleware.rs` |
+| login, OIDC exchange, JWKS, admin role check; cookies, CSRF, auth helpers | `http/auth.rs`, `http/auth_support.rs` |
+| clusters, members, invitations | `http/clusters.rs` |
+| alert rules, groups, incidents (evaluation itself: `alert_eval.rs`, outside the family) | `http/alerts.rs` |
+| notification channels, OTP; audit read | `http/notifications.rs`, `http/audit.rs` |
+| platform admin (lists; geo-blocks, customers, vacuum) | `http/platform_admin_lists.rs`, `http/platform_admin_ops.rs` |
+| servers, cluster role, pause, delete; licences; process favorites | `http/servers.rs`, `http/licences.rs`, `http/favorites.rs` |
+| historical metrics, live telemetry (SSE), server operations (integrity, upgrades, containers) | `http/metrics_routes.rs`, `http/telemetry_live.rs`, `http/server_ops.rs` |
+| WebSocket tunnels (terminal, VNC, docker exec), the dashboard socket | `http/ws.rs`, `http/ws_terminal.rs` |
+| the session watchdog (the 60 s re-check of a long-lived session) | `http/ws_session.rs` |
+| access gates (`verify_server_access`, ownership, roles) | `http/access.rs` |
+| health, web root, downloads, metrics export, swagger | `http/health_docs.rs` |
+| request / response structs by domain; row converters | `http/dto/` (`convert.rs` = the row-to-entity converters) |
+| error type and helpers shared by the handlers | `http/api_error.rs`, `http/support.rs` |
+| outbound clients (interim home until VEZHA-36) | `integration/` (`keycloak.rs`, `mail.rs`) |
+| MCP endpoint (VEZHA-25) | `mcp/` |
+| gRPC ingress, the agent hub, enrolment | `grpc_modes.rs` and `grpc_modes/` (not split yet: VEZHA-37 G1) |
+| old paths (`crate::name`) | `compat.rs`: `pub(crate) use` facades, to become test-only (VEZHA-37 F1) |
+
+## Source scans and the corpus
+
+Many tests assert the SHAPE of production code by reading its text. They read `crate::source_corpus::MAIN`
+(`source_corpus.rs`), the concatenation `build.rs` writes of `app_state.rs`, `compat.rs`, `bootstrap/`,
+`http/`, `integration/`, `mcp/` and `main.rs` (last), with `pub(crate) ` removed at the start of a line. A new
+file in one of those directories is in the corpus without an edit. A NEW production module (a `mod x;` in
+`main.rs`) must be decided in `source_corpus.rs` (`a_new_production_module_is_a_decision_about_the_corpus`).
+
+## Rules for a new file
+
+* One domain per file, at most 2000 lines of production code (the size rule of VEZHA-39, ratcheted by
+  `ci/arch`); a handler file holds its handlers, its row mapping stays in `http/dto/convert.rs`.
+* Keep an item private unless a sibling or a test needs it (the split made everything `pub(crate)`; narrowing
+  is part of F1).
+* `use crate::*;` is the current import style of the family; F1 replaces it with explicit imports.
