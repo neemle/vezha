@@ -450,6 +450,9 @@ async fn run_stream(
         events::watch_events(tx_events, &server_id_events, &sid_events).await;
     });
 
+    // Narrowing is live (VEZHA-25 A2, R3): the file commands follow `agent.toml` as it is now, never
+    // wider than the configuration this agent started with.
+    crate::mcp::live::follow(Some(AgentConfig::active_config_path()));
     serve_messages(
         &mut stream,
         StreamSession {
@@ -918,9 +921,19 @@ where
                     | CommandType::FsStat
                     | CommandType::FsRead
                     | CommandType::McpProbe => {
-                        if let Some(result) = crate::mcp::handle_command(&mcp_fs, &cmd) {
-                            send_command_result(&tx, result).await;
-                        }
+                        // The file work never runs in this loop (a hung read of an NFS mount or a
+                        // FIFO would stop the heartbeats, the terminals and every other command):
+                        // a task per command, the work on the blocking pool under the limits of
+                        // `mcp::runner` (VEZHA-25 A2, R1).
+                        let tx_cmd = tx.clone();
+                        let startup = mcp_fs.clone();
+                        tokio::spawn(async move {
+                            if let Some(result) =
+                                crate::mcp::handle_command_async(&startup, cmd).await
+                            {
+                                send_command_result(&tx_cmd, result).await;
+                            }
+                        });
                     }
                     _ => {}
                 }

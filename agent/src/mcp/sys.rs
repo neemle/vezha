@@ -1,0 +1,252 @@
+//! The system calls of the file engine (VEZHA-25 A2), Linux only. Every `unsafe` block of the module
+//! is here, each a thin wrapper over one libc call with the errno returned as a value.
+//!
+//! The central call is `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`:
+//! the KERNEL refuses, atomically while it walks the path, any `..` or absolute symlink that leaves the
+//! directory the walk started from, any `/proc` magic link and any mount point crossing. There is no
+//! window between a check and the open, which is what makes the symlink-swap race harmless. The
+//! fallback for a kernel without `openat2` (before 5.6) walks the components itself with
+//! `O_NOFOLLOW` and so refuses EVERY symlink on the way (stricter, never looser).
+
+use std::ffi::CStr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+/// An errno value.
+pub type Errno = i32;
+
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+pub fn last_errno() -> Errno {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+fn cvt(ret: libc::c_int) -> Result<libc::c_int, Errno> {
+    if ret < 0 {
+        Err(last_errno())
+    } else {
+        Ok(ret)
+    }
+}
+
+/// `open(path, flags)` for an absolute path (the root of a walk). `O_CLOEXEC` is always added.
+pub fn open_abs(path: &CStr, flags: i32) -> Result<OwnedFd, Errno> {
+    // SAFETY: `path` is a valid NUL-terminated string for the duration of the call.
+    let fd = cvt(unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) })?;
+    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `openat(dirfd, name, flags)`; `O_CLOEXEC` is always added.
+pub fn openat(dirfd: RawFd, name: &CStr, flags: i32) -> Result<OwnedFd, Errno> {
+    // SAFETY: valid descriptor and NUL-terminated string for the duration of the call.
+    let fd = cvt(unsafe { libc::openat(dirfd, name.as_ptr(), flags | libc::O_CLOEXEC) })?;
+    // SAFETY: a fresh descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `openat2` with the given RESOLVE bits; `Err(ENOSYS)` when the kernel does not have it.
+pub fn openat2(dirfd: RawFd, path: &CStr, flags: i32, resolve: u64) -> Result<OwnedFd, Errno> {
+    let how = OpenHow {
+        flags: (flags | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve,
+    };
+    // SAFETY: `how` outlives the call and its size is passed; `path` is NUL-terminated.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dirfd,
+            path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if ret < 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: a fresh descriptor returned by the kernel.
+    Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) })
+}
+
+pub fn fstat(fd: RawFd) -> Result<libc::stat, Errno> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `st` is a valid out-pointer.
+    cvt(unsafe { libc::fstat(fd, st.as_mut_ptr()) })?;
+    // SAFETY: fstat succeeded and filled it.
+    Ok(unsafe { st.assume_init() })
+}
+
+/// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`: the entry itself, a final symlink is not followed.
+pub fn lstat_at(dirfd: RawFd, name: &CStr) -> Result<libc::stat, Errno> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: valid pointers for the duration of the call.
+    cvt(unsafe {
+        libc::fstatat(
+            dirfd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    // SAFETY: fstatat succeeded and filled it.
+    Ok(unsafe { st.assume_init() })
+}
+
+/// `stat(path)` (follows symlinks): used for the protected-file identity table only.
+pub fn stat_path(path: &CStr) -> Result<libc::stat, Errno> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: valid pointers for the duration of the call.
+    cvt(unsafe { libc::stat(path.as_ptr(), st.as_mut_ptr()) })?;
+    // SAFETY: stat succeeded and filled it.
+    Ok(unsafe { st.assume_init() })
+}
+
+/// The file system type (`f_type`) of the descriptor.
+pub fn fs_type(fd: RawFd) -> Result<i64, Errno> {
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `st` is a valid out-pointer.
+    cvt(unsafe { libc::fstatfs(fd, st.as_mut_ptr()) })?;
+    // SAFETY: fstatfs succeeded and filled it.
+    // `f_type` is 32 bits wide on some targets: the cast is needed there
+    #[allow(clippy::unnecessary_cast)]
+    let f_type = unsafe { st.assume_init() }.f_type as i64;
+    Ok(f_type)
+}
+
+/// Pseudo file systems whose files lie about their size, block, or expose the kernel: refused.
+pub fn is_special_fs(f_type: i64) -> bool {
+    const PROC: i64 = 0x9fa0;
+    const SYSFS: i64 = 0x6265_6572;
+    // devtmpfs reports the tmpfs magic: /dev is refused by the path rule, not here
+    const CGROUP: i64 = 0x27e0eb;
+    const CGROUP2: i64 = 0x6367_7270;
+    const DEBUGFS: i64 = 0x6462_6720;
+    const TRACEFS: i64 = 0x7472_6163;
+    const SECURITYFS: i64 = 0x7365_6375;
+    const SELINUX: i64 = 0xf97c_ff8c;
+    const PSTORE: i64 = 0x6165_676c;
+    const BPF: i64 = 0xcafe_4a11;
+    const BINFMT: i64 = 0x4249_4e4d;
+    const FUSECTL: i64 = 0x6573_5543;
+    const CONFIGFS: i64 = 0x6265_6570;
+    const EFIVARFS: i64 = 0xde5e_81e4;
+    // `f_type` is a signed 32-bit value on some targets: compare the low 32 bits
+    let low = f_type & 0xffff_ffff;
+    [
+        PROC, SYSFS, CGROUP, CGROUP2, DEBUGFS, TRACEFS, SECURITYFS, SELINUX, PSTORE, BPF, BINFMT,
+        FUSECTL, CONFIGFS, EFIVARFS,
+    ]
+    .contains(&low)
+}
+
+/// The path the kernel reports for an open descriptor (`/proc/self/fd/N`). `Err` when `/proc` is not
+/// mounted: the engine refuses rather than skip the check.
+pub fn fd_path(fd: RawFd) -> Result<Vec<u8>, Errno> {
+    let link = format!("/proc/self/fd/{fd}\0");
+    let link = CStr::from_bytes_with_nul(link.as_bytes()).map_err(|_| libc::EINVAL)?;
+    let mut buf = vec![0u8; 8192];
+    // SAFETY: `buf` is a valid writable buffer of the given length.
+    let n = unsafe { libc::readlink(link.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return Err(last_errno());
+    }
+    let n = n as usize;
+    if n >= buf.len() {
+        return Err(libc::ENAMETOOLONG);
+    }
+    buf.truncate(n);
+    Ok(buf)
+}
+
+/// `pread(fd, buf, offset)`, retried on `EINTR`; returns the number of bytes read (0 = end of file).
+pub fn pread(fd: RawFd, buf: &mut [u8], offset: i64) -> Result<usize, Errno> {
+    loop {
+        // SAFETY: `buf` is a valid writable buffer of the given length.
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                offset as libc::off_t,
+            )
+        };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let errno = last_errno();
+        if errno != libc::EINTR {
+            return Err(errno);
+        }
+    }
+}
+
+pub fn dup(fd: RawFd) -> Result<OwnedFd, Errno> {
+    // SAFETY: plain dup of a descriptor we own; F_DUPFD_CLOEXEC keeps close-on-exec.
+    let new = cvt(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) })?;
+    // SAFETY: a fresh descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+/// A directory stream over a descriptor (`fdopendir`); owns the descriptor it was given.
+pub struct DirStream {
+    dir: *mut libc::DIR,
+}
+
+// SAFETY: the stream is used by one thread at a time (it is moved into the blocking job).
+unsafe impl Send for DirStream {}
+
+impl DirStream {
+    pub fn new(fd: OwnedFd) -> Result<Self, Errno> {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is a directory descriptor; on success the stream owns it.
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            return Err(last_errno());
+        }
+        std::mem::forget(fd); // now owned by `dir`
+        Ok(Self { dir })
+    }
+
+    /// The next entry name (never `.` or `..`), `Ok(None)` at the end.
+    pub fn next_name(&mut self) -> Result<Option<Vec<u8>>, Errno> {
+        loop {
+            // SAFETY: errno is thread-local; readdir distinguishes the end from an error by it.
+            unsafe { *libc::__errno_location() = 0 };
+            // SAFETY: `self.dir` is a live stream.
+            let entry = unsafe { libc::readdir(self.dir) };
+            if entry.is_null() {
+                let errno = last_errno();
+                return if errno == 0 { Ok(None) } else { Err(errno) };
+            }
+            // SAFETY: `d_name` of a returned entry is a NUL-terminated string.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            return Ok(Some(name.to_vec()));
+        }
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        // SAFETY: `self.dir` is a live stream.
+        unsafe { libc::dirfd(self.dir) }
+    }
+}
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: closes the stream and the descriptor it owns, once.
+        unsafe { libc::closedir(self.dir) };
+    }
+}

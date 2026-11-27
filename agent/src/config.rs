@@ -209,7 +209,7 @@ impl AgentConfig {
         Ok(config)
     }
 
-    fn active_config_path() -> PathBuf {
+    pub(crate) fn active_config_path() -> PathBuf {
         active_path_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

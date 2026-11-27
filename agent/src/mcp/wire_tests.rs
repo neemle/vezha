@@ -143,6 +143,7 @@ fn fs_list_response() -> FsListResponse {
             entry("link", FsEntryType::Symlink, 5, 1_700_000_200, 0o777),
         ],
         next_cursor: "link".to_string(),
+        skipped: 0,
     }
 }
 
@@ -152,6 +153,7 @@ fn fs_list_response_denied() -> FsListResponse {
         detail: "outside the configured roots".to_string(),
         entries: Vec::new(),
         next_cursor: String::new(),
+        skipped: 0,
     }
 }
 
@@ -192,6 +194,8 @@ fn fs_read_response() -> FsReadResponse {
         next_offset: 0,
         eof: true,
         sha256: to_hex(&sha2::Sha256::digest(READ_DATA)),
+        mtime_unix: 0,
+        mtime_nsec: 0,
     }
 }
 
