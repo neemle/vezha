@@ -336,8 +336,8 @@ fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
 }
 
 #[tokio::test]
-async fn in_memory_cases_match_their_snapshots() {
-    run_suite(&SUITE, Tier::Memory).await;
+async fn plain_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Plain).await;
 }
 
 #[tokio::test]
@@ -7488,7 +7488,7 @@ async fn sse_historical_stream_of_a_member_who_keeps_access_is_the_whole_history
     // the same history held after three chunks, with ticks and changes behind it
     rewind_the_gate(&gate).await;
     allow_chunks(&gate, 3).await;
-    let generation = built.app.state.business_db.as_ref().unwrap().generation();
+    let generation = built.app.state.business_db.generation();
     let mut stream = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
     let mut got = Vec::new();
     for _ in 0..3 {
@@ -7521,7 +7521,7 @@ async fn sse_historical_stream_of_a_member_who_keeps_access_is_the_whole_history
         );
     }
     assert_eq!(
-        built.app.state.business_db.as_ref().unwrap().generation(),
+        built.app.state.business_db.generation(),
         generation,
         "a long history held on the metrics pool made the ticks replace the business connection"
     );

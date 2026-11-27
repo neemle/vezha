@@ -68,6 +68,9 @@ struct Shared {
     /// blackhole, or by a fake server that never answers. A test reads it to know that a
     /// statement really reached the dead end.
     swallowed: AtomicUsize,
+    /// Chunks a forwarding endpoint relayed (either direction) while it was up: a test reads it to
+    /// know that a statement of its own reached the real server. It only grows.
+    relayed: AtomicUsize,
     /// `true` once `release` was called (`Role::HeldUntilReleased`).
     release: tokio::sync::watch::Sender<bool>,
     /// One entry per accepted connection: its task (aborted by `cut`) and the switch a
@@ -151,6 +154,7 @@ impl FaultyPostgres {
             mode: AtomicU8::new(MODE_UP),
             accepted: AtomicUsize::new(0),
             swallowed: AtomicUsize::new(0),
+            relayed: AtomicUsize::new(0),
             release: tokio::sync::watch::channel(false).0,
             connections: Mutex::new(Vec::new()),
         });
@@ -226,6 +230,13 @@ impl FaultyPostgres {
     /// never answers). A statement that reached the dead end counts at least one.
     pub(crate) fn swallowed(&self) -> usize {
         self.shared.swallowed.load(Ordering::SeqCst)
+    }
+
+    /// Chunks a forwarding endpoint has relayed (to the real server or back) while it was up. A
+    /// statement that was sent and answered counts at least two; a test that needs "the tick has
+    /// begun" watches it grow.
+    pub(crate) fn relayed(&self) -> usize {
+        self.shared.relayed.load(Ordering::SeqCst)
     }
 }
 
@@ -323,6 +334,8 @@ async fn pump(
                     shared.swallowed.fetch_add(1, Ordering::SeqCst);
                 } else if to.write_all(&buf[..n]).await.is_err() {
                     break;
+                } else {
+                    shared.relayed.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }

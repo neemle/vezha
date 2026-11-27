@@ -1470,7 +1470,7 @@
           "400": {"description": "The id in the path is not a UUID (code 0x00FF0006, text \"invalid uuid\")", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "401": {"description": "Missing or invalid bearer token (code 0x00010023 when it is missing). An unauthenticated caller gets this before the body is looked at", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "403": {"description": "The caller is not a platform admin (code 0x00080038, text \"platform admin role is required\")", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "404": {"description": "No such server: code 0x00080005, text \"server not found\" (0x00080006 when the process runs on the in-memory store)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "No such server: code 0x00080005, text \"server not found\"", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "422": {"description": "An authenticated caller sent a body that is not JSON with a boolean `enabled` (for example `{}`): code 0x00FF0013, text \"the request body does not fit the route\"", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }

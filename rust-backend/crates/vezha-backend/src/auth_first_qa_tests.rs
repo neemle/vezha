@@ -86,7 +86,7 @@ fn is_invalid_uuid_refusal(answer: &HttpResponse) -> bool {
 /// plain-text answer (the extractor's), whichever the method.
 #[tokio::test]
 async fn no_method_gets_a_plain_text_refusal_without_a_credential() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut calls = 0usize;
     for template in authenticated_paths() {
         for id in [ID, BAD_ID] {
@@ -128,7 +128,7 @@ async fn no_method_gets_a_plain_text_refusal_without_a_credential() {
 /// encoding, dot segments, a query on the slash): none of them is answered with a field name.
 #[tokio::test]
 async fn odd_paths_leak_nothing_to_an_anonymous_caller() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let paths = [
         "/api/clusters/",
         "//api/clusters",
@@ -371,7 +371,7 @@ fn build(route: &Route, shape: &Shape, token: &str, good: bool) -> TestRequest {
 /// (status and body, to the byte); for a valid one it is the extractor's own text, never a 401.
 #[tokio::test]
 async fn the_layer_reads_the_credential_as_the_handler_does() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("shapes@vezha.test").admin());
     for route in routes() {
         for shape in shapes() {
@@ -409,7 +409,7 @@ async fn the_layer_reads_the_credential_as_the_handler_does() {
 /// the routes that take one (VEZHA-143): the layer ignores it exactly as the handler does.
 #[tokio::test]
 async fn a_token_in_the_query_string_is_no_credential_for_the_layer_either() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("query@vezha.test").admin());
     let s = format!("/api/clusters/{ID}/servers/{ID}");
     for (path, code) in [
@@ -446,7 +446,7 @@ async fn a_token_in_the_query_string_is_no_credential_for_the_layer_either() {
 /// token: the extractor's own text.
 #[tokio::test]
 async fn the_query_refusal_of_the_streaming_routes_is_answered_first_too() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("stream@vezha.test").admin());
     let s = format!("/api/clusters/{ID}/servers/{ID}");
     for (path, code) in [
@@ -502,7 +502,7 @@ async fn the_query_refusal_of_the_streaming_routes_is_answered_first_too() {
 /// chunked: anonymous gets the 401; a valid token keeps the 413 text.
 #[tokio::test]
 async fn an_oversized_body_is_answered_like_any_other_malformed_one() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("big@vezha.test"));
     let big = vec![b'a'; 3 * 1024 * 1024];
     for content_type in [
@@ -573,7 +573,7 @@ async fn an_oversized_body_is_answered_like_any_other_malformed_one() {
 /// request an extractor does not refuse asks once (the handler's), not twice.
 #[tokio::test]
 async fn the_layer_asks_the_identity_provider_once_and_only_for_a_refusal() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let valid = app.stub.mint(&TokenSpec::user("cost@vezha.test"));
     let hits = || app.stub.userinfo_hits();
 
@@ -665,7 +665,7 @@ async fn the_layer_asks_the_identity_provider_once_and_only_for_a_refusal() {
 /// key set that cannot be used (the user is still known) changes nothing for a valid token.
 #[tokio::test]
 async fn an_identity_provider_that_fails_is_answered_as_the_handler_answers_it() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let valid = app.stub.mint(&TokenSpec::user("idp@vezha.test"));
     for status in [500u16, 502, 503] {
         app.stub
@@ -717,7 +717,7 @@ async fn an_identity_provider_that_fails_is_answered_as_the_handler_answers_it()
 /// as an EMPTY body (the read failed, `unwrap_or_default`, and that was put back).
 #[tokio::test]
 async fn a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("long@vezha.test"));
     let long = "x".repeat(2000);
     for path in [
@@ -771,7 +771,7 @@ async fn a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token(
 /// one); an allowed or absent origin leaves the extractor's text.
 #[tokio::test]
 async fn the_origin_of_an_upgrade_is_read_as_the_handler_reads_it() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("origin@vezha.test"));
     let path = format!("/api/clusters/{ID}/servers/{BAD_ID}/terminal");
     for (origins, refused) in [
@@ -818,7 +818,7 @@ async fn the_origin_of_an_upgrade_is_read_as_the_handler_reads_it() {
 /// the route (anonymous) or the extractor's own text (valid token).
 #[tokio::test]
 async fn a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("sameorigin@vezha.test"));
     for (route, code) in [
         ("terminal", "0x000B0001"),
@@ -888,7 +888,6 @@ async fn seeded_app() -> (TestApp, crate::oidc_stub::AuthFixture) {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_blocked_or_deleted_account_keeps_the_text_of_the_extractor() {
     let (app, fx) = seeded_app().await;
-    assert!(app.state.business_db.is_some(), "database-backed mode");
     for (user, code) in [(&fx.blocked, "0x00010017"), (&fx.deleted, "0x00010016")] {
         let token = app.stub.mint(&user.token_spec());
         let post = |body: &str| {

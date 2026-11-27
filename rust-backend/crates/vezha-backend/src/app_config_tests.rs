@@ -680,10 +680,7 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
                 "Redis/NATS must be unset"
             );
             anyhow::ensure!(state.smtp_config.is_none(), "SMTP must be unset");
-            let pool = state
-                .business_db
-                .as_ref()
-                .ok_or_else(|| anyhow!("business DB not attached"))?;
+            let pool = &state.business_db;
             let client = pool.get().await.map_err(|_| anyhow!("pool get failed"))?;
             let row = client
                 .query_one(

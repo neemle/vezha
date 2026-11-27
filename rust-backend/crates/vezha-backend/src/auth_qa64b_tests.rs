@@ -496,7 +496,7 @@ async fn hammer(
 #[tokio::test]
 async fn refresh_cookie_is_counted_twenty_per_window_per_address() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let ip = next_client_ip();
     hammer(
         &app,
@@ -516,7 +516,7 @@ async fn refresh_cookie_is_counted_twenty_per_window_per_address() {
 #[tokio::test]
 async fn logout_is_counted_twenty_per_window_per_address() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let ip = next_client_ip();
     for n in 1..=20 {
         let r = app
@@ -539,7 +539,7 @@ async fn logout_is_counted_twenty_per_window_per_address() {
 #[tokio::test]
 async fn oidc_exchange_is_counted_twenty_per_window_per_address() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let ip = next_client_ip();
     hammer(
         &app,
@@ -557,7 +557,7 @@ async fn oidc_exchange_is_counted_twenty_per_window_per_address() {
 #[tokio::test]
 async fn the_burst_is_per_route_so_logout_does_not_spend_the_refresh_cookie_bucket() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let ip = next_client_ip();
     for _ in 0..20 {
         app.fetch(TestRequest::new("POST", "/api/auth/logout").client_ip(&ip))
@@ -572,7 +572,7 @@ async fn the_burst_is_per_route_so_logout_does_not_spend_the_refresh_cookie_buck
 #[tokio::test]
 async fn refresh_and_register_keep_one_request_per_window() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for (path, body) in [
         ("/api/auth/refresh", r#"{"refreshToken":"x"}"#),
         (
@@ -610,7 +610,7 @@ async fn a_logout_without_any_address_is_counted_in_the_shared_bucket_and_ends_u
     // no header, no peer (a request that did not come over a socket): the route's `unknown` bucket.
     // It is process-global; a parallel test may have used part of the window, so what holds either
     // way: at most twenty are let in, and the refusals are a suffix of the answers.
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut statuses = Vec::new();
     for _ in 0..24 {
         let r = app

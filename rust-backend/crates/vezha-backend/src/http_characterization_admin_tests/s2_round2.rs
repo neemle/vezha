@@ -41,7 +41,7 @@ const POOL_UNAVAILABLE: u64 = 0x0009_0001;
 /// A state of an in-memory app whose business pool is `pool`.
 fn state_with_pool(app: &TestApp, pool: PgPool) -> std::sync::Arc<crate::AppState> {
     let mut state = (*app.state).clone();
-    state.business_db = Some(pool);
+    state.business_db = pool;
     std::sync::Arc::new(state)
 }
 
@@ -66,7 +66,7 @@ async fn a_pool_that_cannot_connect_is_the_pools_503_for_every_lookup_the_run_wr
     fake.cut();
     wait_until_closed(&pool).await;
     assert!(pool.get().await.is_err(), "premise: no connection");
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let state = state_with_pool(&app, pool.clone());
     let id = Uuid::new_v4();
 
@@ -106,7 +106,7 @@ async fn a_statement_that_fails_is_a_fixed_error_and_its_cause_goes_to_the_log_o
             "premise: statements fail"
         );
     }
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let state = state_with_pool(&app, pool.clone());
     let id = Uuid::new_v4();
     let (log, _guard) = capture_warnings();
@@ -219,7 +219,7 @@ async fn a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_a
             "{what}: the request must be parked behind the lock"
         );
         endpoint.cut();
-        wait_until_closed(built.app.state.business_db.as_ref().unwrap()).await;
+        wait_until_closed(&built.app.state.business_db).await;
         drop(held);
         let refused = request.await;
         assert_eq!(
@@ -342,7 +342,7 @@ async fn a_role_change_that_meets_a_dead_database_after_its_sign_in_is_503_and_c
             "{what}: the request must be parked behind the role lock"
         );
         endpoint.cut();
-        wait_until_closed(built.app.state.business_db.as_ref().unwrap()).await;
+        wait_until_closed(&built.app.state.business_db).await;
         drop(held);
         let refused = request.await;
         assert_eq!(

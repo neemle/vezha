@@ -94,7 +94,7 @@ fn runtime_over(app: &TestApp, pool: PgPool) -> Arc<GrpcRuntimeState> {
 #[tokio::test]
 async fn db_answers_the_fixed_text_when_the_pool_cannot_connect() {
     let (_fake, pool) = dead_pool().await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let runtime = runtime_over(&app, pool);
 
     let Err(status) = runtime.db().await else {
@@ -113,7 +113,7 @@ async fn db_answers_the_fixed_text_when_the_pool_cannot_connect() {
 #[tokio::test]
 async fn every_enrollment_method_answers_the_fixed_text_when_the_database_is_down() {
     let (_fake, pool) = dead_pool().await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let enrollment = Enrollment::start_with_pool(&app.state, pool).await;
     let client = enrollment.client().await;
 
@@ -158,9 +158,9 @@ async fn every_enrollment_method_answers_the_fixed_text_when_the_database_is_dow
 #[tokio::test]
 async fn the_agent_handshake_answers_the_fixed_text_when_the_database_is_down() {
     let (_fake, pool) = dead_pool().await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut state = (*app.state).clone();
-    state.business_db = Some(pool);
+    state.business_db = pool;
     let ingress = Ingress::start(&state).await;
 
     let hello = hello_message(default_hello(Uuid::new_v4()));
@@ -178,7 +178,7 @@ async fn the_agent_handshake_answers_the_fixed_text_when_the_database_is_down() 
 async fn the_failure_is_logged_on_the_server() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let (_fake, pool) = dead_pool().await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let runtime = runtime_over(&app, pool);
     let marker = Uuid::new_v4();
 
@@ -336,7 +336,7 @@ async fn a_failing_statement_answers_a_fixed_text_and_logs_the_database_error() 
     );
 
     // and over the real server: the same fixed text
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let enrollment = Enrollment::start_with_pool(&app.state, pool).await;
     let status = enrollment
         .client()
@@ -437,7 +437,7 @@ async fn a_failing_ca_initialisation_answers_a_fixed_text_and_logs_the_error() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha182-ca").await.unwrap();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let runtime = runtime_over(&app, pool);
     let marker = Uuid::new_v4();
 

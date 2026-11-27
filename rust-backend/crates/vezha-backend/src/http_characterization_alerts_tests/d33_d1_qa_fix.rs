@@ -337,7 +337,7 @@ async fn writers_stalled_in_the_nats_announcement_hold_no_pooled_connection() {
     let rule_id = made_rule(&built, RULE_BODY_PLAIN).await;
     let group = made_group(&built).await;
     let (app, server) = app_with_stalled_nats(&built).await;
-    let pool = app.state.business_db.as_ref().expect("a database");
+    let pool = &app.state.business_db;
     let writers = pool.stats().max_size + 3;
 
     let rule_path = format!("{RULES_PATH}/{rule_id}");

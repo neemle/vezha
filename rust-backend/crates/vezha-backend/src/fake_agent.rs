@@ -274,10 +274,7 @@ impl Ingress {
         limits: crate::grpc_modes::IngressLimits,
         trusted_proxy_count: usize,
     ) -> Ingress {
-        let pool = state
-            .business_db
-            .clone()
-            .expect("the ingress server needs the business database");
+        let pool = state.business_db.clone();
         Self::start_on_pool(state, pool, options, limits, trusted_proxy_count).await
     }
 
@@ -301,10 +298,7 @@ impl Ingress {
         options: IngressOptions,
         trusted_proxies: crate::client_ip::TrustedProxies,
     ) -> Ingress {
-        let pool = state
-            .business_db
-            .clone()
-            .expect("the ingress server needs the business database");
+        let pool = state.business_db.clone();
         Self::start_on_pool_trusting(
             state,
             pool,
@@ -414,10 +408,7 @@ pub(crate) struct Enrollment {
 
 impl Enrollment {
     pub(crate) async fn start(state: &AppState) -> Enrollment {
-        let pool = state
-            .business_db
-            .clone()
-            .expect("the enrollment server needs the business database");
+        let pool = state.business_db.clone();
         Self::start_with_pool(state, pool).await
     }
 
@@ -434,10 +425,7 @@ impl Enrollment {
         state: &AppState,
         guard: Arc<crate::grpc_modes::EnrolmentGuard>,
     ) -> Enrollment {
-        let pool = state
-            .business_db
-            .clone()
-            .expect("the enrollment server needs the business database");
+        let pool = state.business_db.clone();
         Self::start_with_pool_and_guard(state, pool, Some(guard)).await
     }
 
@@ -457,10 +445,7 @@ impl Enrollment {
         state: &AppState,
         redis: redis::aio::ConnectionManager,
     ) -> Enrollment {
-        let pool = state
-            .business_db
-            .clone()
-            .expect("the enrollment server needs the business database");
+        let pool = state.business_db.clone();
         Self::start_full(state, pool, None, Some(redis)).await
     }
 

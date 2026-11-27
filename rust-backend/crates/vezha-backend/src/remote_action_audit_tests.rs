@@ -469,7 +469,7 @@ fn the_sweep_finds_a_new_handler_however_it_reaches_the_agent() {
     assert!(sweep_findings(&planted("async fn integrity_watch_list", sender)).is_empty());
     let none = planted(
         "async fn list_servers",
-        "    let _ = state.store.read().await;",
+        "    let _ = state.business_db.get().await;",
     );
     assert!(sweep_findings(&none).is_empty());
 }

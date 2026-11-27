@@ -48,30 +48,47 @@ async fn user_id(app: &TestApp, email: &str) -> Uuid {
 // plain tier
 // ---------------------------------------------------------------------------
 
-/// The Store has no user maps and nothing in `main.rs` writes a user into memory (a source pin:
-/// the structs `User` and its row mapping stay, they are the DTO of the database path).
+/// VEZHA-33 F2 (definition of done): `main.rs` has no `Store`, nothing reads or writes an
+/// in-memory copy of a row, no `_in_memory` / `_mem` twin is left, and the state's business pool is
+/// not optional (a source pin on the code with its comments removed; the structs `User`, `Cluster`
+/// and `Server` stay, they are the DTOs of the database path).
 #[test]
-fn the_store_holds_no_users_and_main_has_no_user_mirror() {
+fn main_has_no_store_no_in_memory_twin_and_a_business_pool_that_is_not_optional() {
     let main = include_str!("main.rs");
-    let store_start = main.find("struct Store {").expect("the Store");
-    let store = &main[store_start..store_start + main[store_start..].find("\n}").unwrap()];
-    for gone in ["users:", "users_by_email:"] {
-        assert!(!store.contains(gone), "the Store has `{gone}` again");
-    }
     let code: String = main
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    // the tests module of main.rs starts at `#[cfg(test)]`; only production code is scanned
-    let production = &code[..code.find("#[cfg(test)]\nmod ").unwrap_or(code.len())];
+    // the inline tests module of main.rs is the LAST `#[cfg(test)] mod tests {` (the declarations of
+    // the test files near the top are `#[cfg(test)] mod name;`, so the first `#[cfg(test)]` is not
+    // its start); only production code is scanned
+    let marker = "\n#[cfg(test)]\nmod tests {";
+    let production = &code[..code.rfind(marker).expect("the tests module of main.rs")];
+    assert!(
+        production.len() > main.len() / 2,
+        "the scan covers the production code, not a prefix of it"
+    );
     for gone in [
-        "store.users",
+        "struct Store",
+        "Store::default",
+        "RwLock<Store>",
+        "store.read()",
+        "store.write()",
+        "state.store",
         "users_by_email",
-        "ensure_oidc_user_in_memory",
-        "in_memory_account_standing",
-        "refresh_store_user",
+        "_in_memory",
+        "_mem(",
+        "_mem_",
+        "ok_in_memory",
+        "in-memory persistence",
         "hydrate_store_from_business_db",
+        "refresh_store_user",
+        "get_caller_cluster_role_mem",
+        "business_db: Option",
+        "business_db.as_ref()",
+        "business_db.is_none()",
+        "business_db.is_some()",
     ] {
         assert!(
             !production.contains(gone),

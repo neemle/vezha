@@ -49,7 +49,7 @@ const ERR_FIRST_LOOKUP_FAILED: &str = "0x00FF0002";
 /// A state of `app` whose business pool is `pool` (everything else shared).
 fn app_with_pool(app: TestApp, pool: PgPool) -> TestApp {
     let mut state = (*app.state).clone();
-    state.business_db = Some(pool);
+    state.business_db = pool;
     let state = Arc::new(state);
     TestApp {
         router: build_router(state.clone(), false),
@@ -131,7 +131,7 @@ async fn a_pool_that_cannot_connect_refuses_the_account() {
         pool.get().await.is_err(),
         "premise: the pool cannot get a client"
     );
-    let app = app_with_pool(TestApp::in_memory().await, pool);
+    let app = app_with_pool(TestApp::unconnected().await, pool);
     let user = Uuid::new_v4();
     let (log, _guard) = capture_warnings();
     let err = reject_if_blocked_or_deleted(&app.state, &user)
@@ -161,7 +161,7 @@ async fn a_failing_query_refuses_the_account() {
             "premise: statements fail"
         );
     }
-    let app = app_with_pool(TestApp::in_memory().await, pool);
+    let app = app_with_pool(TestApp::unconnected().await, pool);
     let user = Uuid::new_v4();
     let (log, _guard) = capture_warnings();
     let err = reject_if_blocked_or_deleted(&app.state, &user)
@@ -234,7 +234,7 @@ fn only_a_503_carries_retry_after() {
 /// one `upgrade_download_base` builds, not a stand-in.
 #[tokio::test]
 async fn a_configuration_503_carries_no_retry_after_and_the_transient_ones_do() {
-    let mut state = (*TestApp::in_memory().await.state).clone();
+    let mut state = (*TestApp::unconnected().await.state).clone();
     state.public_base_url = None;
     state.dev_upgrade_url_from_headers = false;
     let refusal = upgrade_download_base(&state, &HeaderMap::new()).expect_err("no base URL");
@@ -287,53 +287,16 @@ async fn a_configuration_503_carries_no_retry_after_and_the_transient_ones_do() 
 }
 
 // ---------------------------------------------------------------------------
-// plain tier: no business database (VEZHA-33 F1: there is no in-memory user store to answer)
+// plain tier: a pool that cannot connect (VEZHA-33 F2: there is no in-memory store at all)
 // ---------------------------------------------------------------------------
 
-/// Situation (a): no business database. Before F1 the in-memory store answered the standing (and a
-/// user it did not hold got the fixed 503 `0x00010028`); the store is gone, so the lookup is the
-/// pool's 503 `0x00090001` for every user and every rule (nothing leaks: no cause in the body), and
-/// the watchdog's read is the same error, never "no row". Twin of the deleted
-/// `in_memory_standing_comes_from_the_store_and_fails_closed_without_it`, whose decision table
-/// (blocked, deleted, paused, admin; both paused rules) is the database's:
-/// `db_with_a_healthy_database_the_decisions_are_unchanged`, `db_a_missing_row_passes_and_the_seeded_rows_get_their_own_codes`
-/// here and `the_database_standing_follows_the_decision_table_of_the_paused_rule` in the platform-admin suite.
+/// The routes that decide before any user lookup answer as ever over a pool that cannot connect; a
+/// valid token gets the pool's 503 `0x00090001` AFTER the identity provider vouched for it (a
+/// forged token is still the 401 of the provider), and the health probe says `db_unavailable`.
 #[tokio::test]
-async fn without_a_business_database_the_standing_is_the_pools_503() {
-    let app = TestApp::in_memory().await;
-    assert!(app.state.business_db.is_none());
-    let unknown = Uuid::new_v4();
-    for rule in [PausedRule::Allow, PausedRule::Refuse] {
-        let err = read_account_standing(&app.state, &unknown, rule)
-            .await
-            .expect_err("no database, no verdict");
-        assert_eq!(
-            (err.status, err.code),
-            (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001),
-            "{rule:?}"
-        );
-    }
-    for result in [
-        reject_if_blocked_or_deleted(&app.state, &unknown).await,
-        reject_if_blocked_deleted_or_paused(&app.state, &unknown).await,
-    ] {
-        let err = result.expect_err("fails closed");
-        assert_eq!(
-            (err.status, err.code),
-            (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001)
-        );
-    }
-}
-
-/// The routes that decide before any user lookup answer as ever without a business database; a
-/// valid token, which needs the user store, gets the pool's 503 `0x00090001` AFTER the identity
-/// provider vouched for it (a forged token is still the 401 of the provider). Twin of the deleted
-/// `in_memory_mode_authenticates_as_before`, whose authenticated half (the user is provisioned in
-/// memory) is the database one: `auth_f1_tests` (first request provisions, `/api/auth/me`).
-#[tokio::test]
-async fn without_a_business_database_a_token_gets_the_pools_503_and_the_anonymous_routes_answer_as_before()
+async fn over_a_pool_that_cannot_connect_a_token_gets_the_pools_503_and_the_anonymous_routes_answer_as_before()
  {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("memory@vezha.test"));
     for route in [ME_ROUTE, USER_ROUTE, ADMIN_ROUTE] {
         let response = app
@@ -359,7 +322,7 @@ async fn without_a_business_database_a_token_gets_the_pools_503_and_the_anonymou
     let health = app.fetch(TestRequest::new("GET", "/api/health")).await;
     assert_eq!(
         (health.status, health.text().as_str()),
-        (StatusCode::OK, "ok_in_memory")
+        (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable")
     );
     let metrics = app.fetch(TestRequest::new("GET", METRICS_ROUTE)).await;
     assert_eq!(metrics.status, StatusCode::UNAUTHORIZED);
@@ -418,7 +381,7 @@ impl World {
     }
 
     fn pool(&self) -> PgPool {
-        self.app.state.business_db.clone().expect("database-backed")
+        self.app.state.business_db.clone()
     }
 
     async fn get(&self, route: &str, token: &str) -> HttpResponse {

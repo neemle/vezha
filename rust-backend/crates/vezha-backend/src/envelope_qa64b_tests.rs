@@ -343,7 +343,7 @@ async fn as_user(app: &TestApp, request: TestRequest) -> HttpResponse {
 
 #[tokio::test]
 async fn a_valid_caller_gets_the_exact_envelope_of_each_refusal_on_the_real_router() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     // 400: a body that is no JSON
     let r = as_user(
         &app,
@@ -384,7 +384,7 @@ async fn a_valid_caller_gets_the_exact_envelope_of_each_refusal_on_the_real_rout
 
 #[tokio::test]
 async fn the_envelope_is_given_to_query_refusals_too() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let r = app
         .fetch(
@@ -403,7 +403,7 @@ async fn the_envelope_is_given_to_query_refusals_too() {
 /// framework text, and an anonymous caller would be told the 400 / 415 / 422 of the route.
 #[tokio::test]
 async fn an_anonymous_caller_still_gets_the_401_of_the_route_not_the_envelope() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for (label, request) in [
         (
             "400",
@@ -445,7 +445,7 @@ async fn an_anonymous_caller_still_gets_the_401_of_the_route_not_the_envelope() 
 #[tokio::test]
 async fn the_public_routes_answer_the_envelope_too() {
     // login is public: no 401 to give first; its extractor refusal is the envelope
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let r = app
         .fetch(
             TestRequest::new("POST", "/api/auth/login")
@@ -462,7 +462,7 @@ async fn the_public_routes_answer_the_envelope_too() {
 
 #[tokio::test]
 async fn the_marked_uuid_400_of_a_valid_caller_is_not_the_generic_envelope() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let r = as_user(
         &app,
         TestRequest::new(
@@ -480,7 +480,7 @@ async fn the_marked_uuid_400_of_a_valid_caller_is_not_the_generic_envelope() {
 
 #[tokio::test]
 async fn a_head_request_gets_the_envelope_status_and_type_and_no_body() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let r = app
         .fetch(
@@ -494,7 +494,7 @@ async fn a_head_request_gets_the_envelope_status_and_type_and_no_body() {
 
 #[tokio::test]
 async fn a_413_stays_the_frameworks_text() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     // past the default 2 MiB body limit
     let big = "a".repeat(3 * 1024 * 1024);
     let r = as_user(
@@ -533,7 +533,7 @@ fn handshake(path: &str, drop: Option<&str>) -> TestRequest {
 
 #[tokio::test]
 async fn the_upgrade_refusals_on_a_streaming_route_stay_text_for_a_valid_caller() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let path = format!("/api/clusters/{VALID_ID}/servers/{VALID_ID}/terminal");
     // not a handshake at all: 400 with the upgrade extractor's text

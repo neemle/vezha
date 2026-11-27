@@ -30,11 +30,11 @@ fn the_unavailable_code_is_the_documented_one() {
 }
 
 #[tokio::test]
-async fn without_a_business_database_the_gate_answers_the_pools_503_for_every_server() {
+async fn over_a_pool_that_cannot_connect_the_gate_answers_the_pools_503_for_every_server() {
     // VEZHA-33 D2: the in-memory store no longer holds servers, so a gate with no business database
     // has nothing to read the paused flag from: it fails closed with the pool's 503 (the fail-closed
     // rule of VEZHA-146), whatever the server id.
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for server in [Uuid::new_v4(), Uuid::new_v4()] {
         assert_eq!(
             verdict(require_remote_session_allowed(&app.state, server).await),

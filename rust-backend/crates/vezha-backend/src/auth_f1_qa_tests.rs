@@ -72,9 +72,8 @@ async fn status_of(app: &TestApp, route: &str, token: &str) -> (StatusCode, Opti
 /// (Mutant of this QA: putting the "skip the licence check without a database" line back survived
 /// every other test, because the router answers 503 at the first user lookup before the gate.)
 #[tokio::test]
-async fn without_a_business_database_the_licence_gate_and_the_peer_guard_fail_closed() {
-    let app = TestApp::in_memory().await;
-    assert!(app.state.business_db.is_none());
+async fn over_a_pool_that_cannot_connect_the_licence_gate_and_the_peer_guard_fail_closed() {
+    let app = TestApp::unconnected().await;
     let pool_503 =
         |err: &ApiError| (err.status, err.code) == (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001);
 
@@ -779,7 +778,7 @@ async fn db_requests_waiting_for_the_identity_provider_hold_no_pooled_connection
         .expect("semaphore")
         .forget();
 
-    let pool = app.state.business_db.clone().expect("a pool");
+    let pool = app.state.business_db.clone();
     // every connection of the pool can be taken at once while the others wait for the provider
     let held = tokio::time::timeout(StdDuration::from_secs(10), async {
         let mut held = Vec::new();

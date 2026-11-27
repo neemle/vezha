@@ -395,8 +395,8 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "recheck-test").await.unwrap();
     let state = {
-        let mut state = (*TestApp::in_memory().await.state).clone();
-        state.business_db = Some(pool.clone());
+        let mut state = (*TestApp::unconnected().await.state).clone();
+        state.business_db = pool.clone();
         state
     };
     let auth = AuthContext {
@@ -446,8 +446,8 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
 async fn a_tick_that_cannot_read_the_status_keeps_every_kind_of_session() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "recheck-test").await.unwrap();
-    let mut state = (*TestApp::in_memory().await.state).clone();
-    state.business_db = Some(pool);
+    let mut state = (*TestApp::unconnected().await.state).clone();
+    state.business_db = pool;
     let (user, server) = (Uuid::new_v4(), Uuid::new_v4());
     let auth = AuthContext {
         user_id: user,
@@ -638,8 +638,8 @@ async fn db_the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session(
 /// A state whose business pool is connected to `fake`, and a user and server nobody knows.
 async fn state_on(fake: &FaultyPostgres) -> (AppState, Uuid, Uuid) {
     let pool = PgPool::new(fake.url(), "tick-bound-test").await.unwrap();
-    let mut state = (*TestApp::in_memory().await.state).clone();
-    state.business_db = Some(pool);
+    let mut state = (*TestApp::unconnected().await.state).clone();
+    state.business_db = pool;
     (state, Uuid::new_v4(), Uuid::new_v4())
 }
 
@@ -715,7 +715,7 @@ async fn the_tick_bound_is_named_and_a_refused_connection_does_not_wait_for_it()
     );
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let (state, user, server) = state_on(&fake).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     fake.cut();
     wait_until_closed(&pool).await;
     assert!(pool.get().await.is_err(), "premise: the database refuses");
@@ -748,7 +748,7 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
     // stalled: replaced
     let silent = FaultyPostgres::never_answering_a_query().await;
     let (state, user, server) = state_on(&silent).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     let recheck = &rechecks(user, server)[1];
     let first = pool.generation();
     let limit = StdDuration::from_millis(200);
@@ -789,7 +789,7 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
     // answered, with an error: kept
     let failing = FaultyPostgres::answering_every_query_with_an_error().await;
     let (state, user, server) = state_on(&failing).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     let generation = pool.generation();
     for recheck in rechecks(user, server) {
         for _ in 0..2 {
@@ -815,7 +815,7 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
 async fn a_statement_stuck_on_a_stalled_connection_does_not_hold_back_its_replacement() {
     let fake = FaultyPostgres::never_answering_a_query().await;
     let (state, _, _) = state_on(&fake).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     let stuck_on = pool.get().await.unwrap();
     let stuck_generation = pool.generation();
     let stuck = tokio::spawn(async move { stuck_on.query_opt("SELECT 1", &[]).await.map(|_| ()) });
@@ -958,7 +958,7 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
 async fn a_report_about_a_replaced_connection_does_not_condemn_its_replacement() {
     let fake = FaultyPostgres::never_answering_a_query().await;
     let (state, _, _) = state_on(&fake).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     pool.get().await.unwrap();
     let old = pool.generation();
     pool.force_reconnect().await;
@@ -997,7 +997,7 @@ async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone(
     let fake = FaultyPostgres::never_answering_a_query().await;
     let (state, user, server) = state_on(&fake).await;
     let state = Arc::new(state);
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     let first = pool.generation();
     let recheck = rechecks(user, server)[1].clone();
     let tick = tokio::spawn({
@@ -1035,7 +1035,7 @@ async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone(
 async fn callers_that_find_the_connection_lost_share_one_reconnect() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let (state, _, _) = state_on(&fake).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     fake.cut();
     wait_until_closed(&pool).await;
     fake.restore();
@@ -1071,7 +1071,7 @@ async fn callers_that_find_the_connection_lost_share_one_reconnect() {
 async fn a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let (state, _, _) = state_on(&fake).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     let first = pool.get().await.unwrap();
     let first_generation = pool.generation();
     assert!(pool.mark_stalled(first_generation));
@@ -1113,7 +1113,7 @@ async fn a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers() {
 async fn callers_that_wait_for_a_reconnect_that_fails_share_its_failure() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let (state, _, _) = state_on(&fake).await;
-    let pool = state.business_db.clone().unwrap();
+    let pool = state.business_db.clone();
     pool.get().await.unwrap();
     assert!(pool.mark_stalled(pool.generation()));
     fake.refuse_new_connections();
@@ -1154,7 +1154,7 @@ async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warn
     let fake = FaultyPostgres::never_answering_a_query().await;
     let (mut state, _, server) = state_on(&fake).await;
     // a connection of its own per tick (VEZHA-33: exclusive checkout): room for all 24
-    state.business_db = state.business_db.take().map(|pool| pool.with_max_size(24));
+    state.business_db = state.business_db.clone().with_max_size(24);
     let users: Vec<Uuid> = (0..24).map(|_| Uuid::new_v4()).collect();
     let mine = |log: &str| {
         log.lines()
@@ -1208,7 +1208,7 @@ async fn an_answer_just_inside_the_bound_is_not_a_stall_and_none_just_after_it_i
         let fake = FaultyPostgres::answering_after_release().await;
         let (state, user, server) = state_on(&fake).await;
         let state = Arc::new(state);
-        let pool = state.business_db.clone().unwrap();
+        let pool = state.business_db.clone();
         let first = pool.generation();
         let recheck = rechecks(user, server)[1].clone();
         let tick = tokio::spawn({
@@ -1267,7 +1267,6 @@ impl DatabaseWorld {
     async fn new(grants_table: bool) -> DatabaseWorld {
         let (db, client, users, cluster, other_cluster, server) = Self::seed(grants_table).await;
         let app = TestApp::with_database(db).await;
-        assert!(app.state.business_db.is_some());
         DatabaseWorld {
             app,
             client,
@@ -1599,7 +1598,7 @@ async fn outage_then_revocation(kind: Kind) {
 
     // the user is removed from the cluster WHILE the database cannot be reached
     endpoint.cut();
-    wait_until_closed(&app.state.business_db.clone().unwrap()).await;
+    wait_until_closed(&app.state.business_db.clone()).await;
     client
         .batch_execute(&format!(
             "DELETE FROM cluster_members WHERE cluster_id = '{cluster}' AND user_id = '{user}'"
@@ -1769,7 +1768,7 @@ async fn db_unanswered_ticks_end_a_members_session_at_the_limit_an_answer_resets
         .database_through(db, endpoint.url())
         .build()
         .await;
-    let pool = app.state.business_db.clone().unwrap();
+    let pool = app.state.business_db.clone();
     let mut state = (*app.state).clone();
     state.session_unanswered_tick_limit = 3;
     let state = Arc::new(state);
@@ -1911,7 +1910,7 @@ async fn db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_con
         .database_through(db, endpoint.url())
         .build()
         .await;
-    let pool = app.state.business_db.clone().unwrap();
+    let pool = app.state.business_db.clone();
     let recheck = |name: &str, member: bool| {
         let auth = AuthContext {
             user_id: users[name],
@@ -2276,7 +2275,7 @@ async fn db_a_tick_that_cannot_ask_keeps_the_command_lines_and_the_next_one_that
 
     // the Admin is demoted WHILE the database cannot be reached
     endpoint.cut();
-    wait_until_closed(&app.state.business_db.clone().unwrap()).await;
+    wait_until_closed(&app.state.business_db.clone()).await;
     client
         .batch_execute(&format!(
             "UPDATE cluster_members SET role = 'Viewer' WHERE cluster_id = '{cluster}' AND user_id = '{admin}'"

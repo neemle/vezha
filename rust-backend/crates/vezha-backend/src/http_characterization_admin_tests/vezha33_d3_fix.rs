@@ -54,11 +54,10 @@ async fn production_sized_app() -> Built {
         "the production sizes of business-api"
     );
     let mut state = (*built.app.state).clone();
-    state.business_db = Some(
+    state.business_db =
         crate::PgPool::with_config(&business_url, "business", PoolConfig::new(business_size))
             .await
-            .expect("the business pool"),
-    );
+            .expect("the business pool");
     state.metrics_db = Some(
         crate::PgPool::with_config(&metrics_url, "metrics", PoolConfig::new(metrics_size))
             .await
@@ -74,7 +73,7 @@ async fn production_sized_app() -> Built {
 /// places of the metrics pool are held, and the rest of the callers wait for the metrics pool or,
 /// with the old order, for the business pool); the answer of the first poll that sees it.
 async fn wait_until_the_callers_are_parked(built: &Built, callers: usize) {
-    let business = built.app.state.business_db.as_ref().unwrap();
+    let business = &built.app.state.business_db;
     let metrics = built.app.state.metrics_db.as_ref().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -94,7 +93,7 @@ async fn wait_until_the_callers_are_parked(built: &Built, callers: usize) {
 /// 50 ordinary requests that need the business pool only; each is bounded by `ANSWER_BOUND`.
 /// Returns the sorted times of the ones answered and how many were not answered in time.
 async fn ordinary_requests(built: &Built) -> (Vec<Duration>, usize) {
-    let business = built.app.state.business_db.as_ref().unwrap();
+    let business = &built.app.state.business_db;
     let one = |_: usize| async move {
         let at = Instant::now();
         let answered = tokio::time::timeout(ANSWER_BOUND, async {

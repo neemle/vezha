@@ -2,7 +2,7 @@
 //!
 //! `TestApp` was born in `oidc_stub` (VEZHA-43) and lives here now, generalised
 //! for the characterization suites; `oidc_stub` re-exports it, so VEZHA-43's
-//! tests (`TestApp::in_memory()`, `app.request(method, path, token)`,
+//! tests (`TestApp::on_database()`, `app.request(method, path, token)`,
 //! `app.request_with_headers(..)`, `app.state`, `app.db`) are untouched.
 //!
 //! It drives the REAL `build_app_state_from` + `build_router` with
@@ -62,7 +62,9 @@ use crate::oidc_stub::{CLIENT_ID, OidcStub};
 use crate::pg_test_harness::TestDb;
 // The only coupling to `main.rs`: when VEZHA-37 splits it, repoint this one
 // block (the router and state builders and the gRPC hub).
-use crate::{AppConfig, AppState, build_app_state_from, build_router, grpc_modes};
+use crate::{
+    AppConfig, AppState, PgPool, assemble_app_state, build_app_state_from, build_router, grpc_modes,
+};
 
 /// What the router answered: status, ALL headers, raw body bytes.
 #[derive(Debug, Clone)]
@@ -299,8 +301,9 @@ pub(crate) struct TestApp {
     pub(crate) metrics_db: Option<TestDb>,
 }
 
-/// Options for [`TestApp`]; `TestApp::builder().build().await` is the
-/// in-memory default.
+/// Options for [`TestApp`]. A build is over a database (`database`, `database_through`,
+/// `database_url_of`), or over a pool of its own (`business_pool`), or, with neither, over
+/// `PgPool::unconnected()`: there is no in-memory store of any kind (VEZHA-33 F2).
 pub(crate) struct TestAppBuilder {
     db: Option<TestDb>,
     metrics_db: Option<TestDb>,
@@ -312,9 +315,20 @@ pub(crate) struct TestAppBuilder {
     /// (VEZHA-96) The business pool connects here instead of to `db`
     /// (a `db_fault_harness::FaultyPostgres` in front of it).
     business_db_url: Option<String>,
+    /// (VEZHA-33 F2) A business pool the test brings: the state is assembled around it and no
+    /// database is prepared (`assemble_app_state`).
+    business_pool: Option<PgPool>,
 }
 
 impl TestAppBuilder {
+    /// (VEZHA-33 F2) The business pool of the app is `pool`: a fault endpoint's, one that never
+    /// connects (`PgPool::unconnected`), any. The start-up (schema, legacy-user sync) does not
+    /// run: there is no database behind it unless the pool has one, and then the test seeded it.
+    pub(crate) fn business_pool(mut self, pool: PgPool) -> Self {
+        self.business_pool = Some(pool);
+        self
+    }
+
     /// (VEZHA-46) Gives the production configuration reader one more setting
     /// (e.g. `KEYCLOAK_ADMIN_PASSWORD`), as the process environment would.
     pub(crate) fn config_value(mut self, key: &str, value: &str) -> Self {
@@ -402,10 +416,22 @@ impl TestAppBuilder {
         if let Some(dir) = self.agent_binary_dir {
             config.agent_binary_dir = dir;
         }
-        // The production assembly path, same as `run_business_api`.
-        let state = build_app_state_from(config, self.web_root, grpc_modes::AgentHub::new())
-            .await
-            .expect("build the real AppState");
+        // The production assembly path, same as `run_business_api` (a test that brings its own
+        // pool gets the assembly without the database start-up).
+        // With neither a database nor a pool the app is built over `PgPool::unconnected()` (the
+        // tests of what the router decides before its first database access).
+        let business_pool = match (self.business_pool, &config.business_db_url) {
+            (Some(pool), _) => Some(pool),
+            (None, None) => Some(PgPool::unconnected()),
+            (None, Some(_)) => None,
+        };
+        let state = match business_pool {
+            Some(pool) => {
+                assemble_app_state(config, self.web_root, grpc_modes::AgentHub::new(), pool).await
+            }
+            None => build_app_state_from(config, self.web_root, grpc_modes::AgentHub::new()).await,
+        }
+        .expect("build the real AppState");
         let router = build_router(state.clone(), self.expose_swagger);
         TestApp {
             router,
@@ -428,12 +454,22 @@ impl TestApp {
             agent_binary_dir: None,
             config_values: Vec::new(),
             business_db_url: None,
+            business_pool: None,
         }
     }
 
-    /// No business database: users live in the in-memory `Store`.
-    pub(crate) async fn in_memory() -> TestApp {
-        Self::builder().build().await
+    /// The real router and state over `pool` (VEZHA-33 F2): the pool of a test that needs a
+    /// database that fails in a way of its own (`db_fault_harness::FaultyPostgres`), where the app
+    /// is only the rest of the process around it.
+    pub(crate) async fn over_pool(pool: PgPool) -> TestApp {
+        Self::builder().business_pool(pool).build().await
+    }
+
+    /// The real router and state over a pool with no database behind it (`PgPool::unconnected`):
+    /// everything decided before the first database access answers as in production; a request
+    /// that needs the database gets the pool's 503 `0x00090001`. Plain tier (no Postgres).
+    pub(crate) async fn unconnected() -> TestApp {
+        Self::over_pool(PgPool::unconnected()).await
     }
 
     /// Backed by `db` (already seeded by the caller if needed).
@@ -442,7 +478,7 @@ impl TestApp {
     }
 
     /// An app on a fresh database that has the schema and no rows (VEZHA-33 F1): where the tests
-    /// that only need a signed-in user live, now that there is no in-memory user store. The first
+    /// that only need a signed-in user live (there is no in-memory store of any kind). The first
     /// request of a token provisions its user, as in production. Database tier (`#[ignore]`).
     pub(crate) async fn on_database() -> TestApp {
         let db = TestDb::create().await.expect("create the test database");
@@ -576,7 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_returns_status_headers_and_body() {
-        let app = TestApp::in_memory().await;
+        let app = TestApp::unconnected().await;
         let response = app.fetch(TestRequest::new("GET", "/healthz")).await;
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.text(), "ok");

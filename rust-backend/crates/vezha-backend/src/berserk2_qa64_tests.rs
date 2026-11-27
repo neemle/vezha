@@ -476,7 +476,7 @@ fn the_cookie_reader_pins_which_line_wins_and_what_a_pair_is() {
 #[tokio::test]
 async fn the_csrf_guard_pins_duplicate_quoted_and_cased_cookies_and_ignores_origin() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let post = |extra: &[(&str, &str)]| {
         let mut request = TestRequest::new("POST", "/api/clusters").client_ip(&next_client_ip());
         for (name, value) in extra {
@@ -743,7 +743,7 @@ type RejectionKind = (
 #[tokio::test]
 async fn every_rejection_kind_is_the_envelope_for_a_caller_and_the_routes_401_for_nobody() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa64-envelope@vezha.test"));
     let incidents = "/api/clusters/00000000-0000-0000-0000-000000000000/incidents?page=abc";
     let kinds: [RejectionKind; 6] = [
@@ -994,7 +994,7 @@ fn the_client_entry_may_carry_blanks_a_port_or_brackets_and_nothing_else_is_an_a
 #[tokio::test]
 async fn the_path_uuid_and_the_body_limit_are_not_turned_into_the_envelope() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let token = app.stub.mint(&TokenSpec::user("qa64-limits@vezha.test"));
     let path = "/api/clusters/not-a-uuid/servers/not-a-uuid/live-telemetry";
     let anonymous = app
@@ -1055,7 +1055,7 @@ async fn the_path_uuid_and_the_body_limit_are_not_turned_into_the_envelope() {
 #[tokio::test]
 async fn refresh_without_a_usable_token_field_is_a_422_and_hands_out_nothing() {
     assert_clean_environment();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     app.stub
         .set_token_mode(TokenMode::Issue(TokenSpec::verified(
             "qa64-refresh@vezha.test",

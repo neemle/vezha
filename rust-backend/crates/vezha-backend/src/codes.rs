@@ -68,10 +68,9 @@ pub(crate) const ERR_CLUSTER_ACCESS_DENIED: u64 = 0x00020036;
 // 0x0003: servers
 // ---------------------------------------------------------------------------------------------
 
-/// 404: the server (or the server under the path's cluster) does not exist (database store).
+/// 404: the server (or the server under the path's cluster) does not exist. (`0x00030025`, the
+/// same answer from the in-memory store, went with the store, VEZHA-33 F2.)
 pub(crate) const ERR_SERVER_NOT_FOUND: u64 = 0x00030024;
-/// 404: the same answer from the in-memory store.
-pub(crate) const ERR_SERVER_NOT_FOUND_IN_STORE: u64 = 0x00030025;
 /// 500: a membership lookup failed under `LookupFailure::Surface` (VEZHA-125).
 pub(crate) const ERR_MEMBERSHIP_LOOKUP_FAILED: u64 = 0x00030026;
 /// 501: service start / stop / restart is not implemented by the agent (VEZHA-198); answered at
