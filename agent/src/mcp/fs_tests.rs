@@ -3008,6 +3008,9 @@ mod qa_a2 {
                 max_list_entries: 1000,
             };
             for mode in [ResolveMode::Auto, ResolveMode::Walk] {
+                if mode == ResolveMode::Auto && !super::super::sys::openat2_supported() {
+                    continue; // not served on such a kernel (see the no_openat2 tests)
+                }
                 let mut policy = fs::Policy::from_config(&cfg);
                 policy.mode = mode;
                 for leaf in [
@@ -4091,6 +4094,92 @@ mod fix_a2 {
         }
     }
 
+    /// The per-listing judge (what a listing runs for every name) gives the answer of `denied` on the
+    /// whole path, for every table entry as a name, in directories that complete a subtree or a pair.
+    #[test]
+    fn the_listing_judge_agrees_with_the_whole_path_judgement() {
+        let t = &deny::TABLE;
+        let mut names: Vec<String> = [
+            "notes.txt",
+            "readme",
+            "x",
+            "shadow",
+            "ssl",
+            "private",
+            "gcloud",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for subtree in t.subtrees {
+            names.extend(subtree.iter().map(|s| s.to_string()));
+        }
+        for name in t
+            .dir_components
+            .iter()
+            .chain(t.names)
+            .chain(t.component_prefixes)
+        {
+            names.extend([name.to_string(), upper(name), format!("{name}.")]);
+        }
+        for (a, b) in t.pairs {
+            names.extend([a.to_string(), b.to_string()]);
+        }
+        for stem in t.key_prefixes.iter().chain(t.name_prefixes) {
+            names.extend([format!("{stem}x"), format!("{stem}.pub"), stem.to_string()]);
+        }
+        for suffix in t.name_suffixes {
+            names.push(format!("a{suffix}"));
+        }
+        for (p, s) in t.name_globs {
+            names.push(format!("{p}-x{s}"));
+        }
+        let extra = vec![vec![b"srv".to_vec(), b"app".to_vec(), b"vault".to_vec()]];
+        let dirs = [
+            "/",
+            "/etc",
+            "/etc/ssl",
+            "/etc/SSL.",
+            "/home/u",
+            "/home/u/.config",
+            "/home/u/.docker",
+            "/root",
+            "/var/lib",
+            "/var",
+            "/srv/app",
+            "/srv",
+            "/opt/x",
+        ];
+        let mut compared = 0usize;
+        for dir in dirs {
+            let owned: Vec<Vec<u8>> = dir
+                .split('/')
+                .filter(|c| !c.is_empty())
+                .map(|c| c.as_bytes().to_vec())
+                .collect();
+            let parts: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            if deny::denied(&parts, &extra) {
+                continue; // a directory that is denied is never listed
+            }
+            let judge = deny::ChildJudge::new(&parts, &extra);
+            for name in names
+                .iter()
+                .map(|n| n.as_str())
+                .chain(["vault", "VAULT.", "Vault"])
+            {
+                let mut whole = parts.clone();
+                whole.push(name.as_bytes());
+                assert_eq!(
+                    judge.denied(name.as_bytes()),
+                    deny::denied(&whole, &extra),
+                    "{dir} / {name}"
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 500, "{compared} comparisons");
+    }
+
     /// The list the owner approved (QA-F4), spelled out so that the table cannot lose one silently.
     #[test]
     fn the_approved_deny_list_additions_are_all_there() {
@@ -4262,14 +4351,23 @@ mod fix_a2 {
 
     impl Watch {
         fn on(path: &std::path::Path) -> Self {
+            Self::try_on(path).expect("inotify_add_watch")
+        }
+
+        /// `None` when the kernel does not let this process watch the inode (a device node in a
+        /// container without the device in its cgroup): the caller skips.
+        fn try_on(path: &std::path::Path) -> Option<Self> {
             // SAFETY: plain syscalls on a path we own; the descriptor is closed in `drop`.
             unsafe {
                 let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
                 assert!(fd >= 0, "inotify_init1");
                 let c = CString::new(path.as_os_str().as_bytes()).unwrap();
                 let wd = libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_OPEN);
-                assert!(wd >= 0, "inotify_add_watch");
-                Self(fd)
+                if wd < 0 {
+                    libc::close(fd);
+                    return None;
+                }
+                Some(Self(fd))
             }
         }
 
@@ -4356,7 +4454,10 @@ mod fix_a2 {
                 unsafe { libc::mknod(cb.as_ptr(), libc::S_IFBLK | 0o600, libc::makedev(7, 0)) },
                 0
             );
-            let (w1, w2) = (Watch::on(&node), Watch::on(&block));
+            let (Some(w1), Some(w2)) = (Watch::try_on(&node), Watch::try_on(&block)) else {
+                eprintln!("device node test: SKIPPED (this container cannot watch a device node)");
+                return;
+            };
             for name in ["null", "disk"] {
                 let r = s.read(mode, &s.path(name));
                 assert_read_refused(&r, FsErrorCode::NotRegular, "not_regular");

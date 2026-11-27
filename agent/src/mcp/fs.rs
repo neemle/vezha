@@ -187,6 +187,24 @@ impl Pins {
     }
 }
 
+/// The agent always runs `Auto`. The test build keeps the suite meaningful on a kernel without
+/// `openat2` (the QA runs under a seccomp profile that answers `ENOSYS`) by handing the policies built
+/// from a configuration the test-only component walk there; the tests of the unsupported behaviour build
+/// their policy by hand (`strict_policy_for`).
+#[cfg(not(test))]
+fn configured_mode() -> ResolveMode {
+    ResolveMode::Auto
+}
+
+#[cfg(test)]
+fn configured_mode() -> ResolveMode {
+    if sys::openat2_supported() {
+        ResolveMode::Auto
+    } else {
+        ResolveMode::Walk
+    }
+}
+
 /// The pins of the running agent (every [`Policy::from_config`] shares them).
 fn global_pins() -> Arc<Pins> {
     static PINS: OnceLock<Arc<Pins>> = OnceLock::new();
@@ -242,7 +260,7 @@ impl Policy {
             deadline: SOFT_DEADLINE,
             extra_deny,
             protected_files: protected,
-            mode: ResolveMode::Auto,
+            mode: configured_mode(),
             pins: global_pins(),
         }
     }
@@ -872,6 +890,8 @@ fn list_inner(policy: &Policy, env: &dyn Env, req: &FsListRequest) -> Result<FsL
     }
     .max(1) as usize;
     let dir_parts = split(&real);
+    // the directory is not denied (`verify`): what depends on it is worked out once, not per name
+    let judge = deny::ChildJudge::new(&dir_parts, &policy.extra_deny);
 
     let mut dir = sys::DirStream::new(dirfd).map_err(map_errno)?;
     let mut heap: BinaryHeap<Vec<u8>> = BinaryHeap::new();
@@ -890,10 +910,7 @@ fn list_inner(policy: &Policy, env: &dyn Env, req: &FsListRequest) -> Result<FsL
             skipped = skipped.saturating_add(1);
             continue;
         }
-        let mut judged: Vec<&[u8]> = Vec::with_capacity(dir_parts.len() + 1);
-        judged.extend_from_slice(&dir_parts);
-        judged.push(&name);
-        if deny::denied(&judged, &policy.extra_deny) {
+        if judge.denied(&name) {
             skipped = skipped.saturating_add(1);
             continue;
         }

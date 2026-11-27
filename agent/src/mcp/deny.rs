@@ -180,9 +180,71 @@ pub fn denied(components: &[&[u8]], extra_prefixes: &[Vec<Vec<u8>>]) -> bool {
     }
 }
 
+/// The names of ONE directory judged cheaply: `denied(dir + name)` for a directory that is not itself
+/// denied, with everything that depends on the directory worked out once (a listing judges up to a
+/// million names, a page at a time). Built by [`ChildJudge::new`]; the unit test compares it with
+/// [`denied`] on every table entry.
+pub struct ChildJudge {
+    /// Names that complete a denied subtree directly below the directory (`shadow` in `/etc`).
+    completes_subtree: Vec<Vec<u8>>,
+    /// The second name of a denied pair whose first name is the directory's own (`gcloud` in `.config`).
+    completes_pair: Vec<&'static str>,
+}
+
+impl ChildJudge {
+    /// `dir`: the components of the directory (not itself denied).
+    pub fn new(dir: &[&[u8]], extra_prefixes: &[Vec<Vec<u8>>]) -> Self {
+        // the last name of a subtree whose other names are exactly this directory
+        fn below(dir: &[&[u8]], subtree: &[&[u8]]) -> Option<Vec<u8>> {
+            let (last, head) = subtree.split_last()?;
+            let same = head.len() == dir.len()
+                && head
+                    .iter()
+                    .zip(dir)
+                    .all(|(want, have)| trimmed(have).eq_ignore_ascii_case(want));
+            same.then(|| last.to_vec())
+        }
+        let mut completes_subtree = Vec::new();
+        for subtree in TABLE.subtrees {
+            let parts: Vec<&[u8]> = subtree.iter().map(|s| s.as_bytes()).collect();
+            completes_subtree.extend(below(dir, &parts));
+        }
+        for subtree in extra_prefixes {
+            let parts: Vec<&[u8]> = subtree.iter().map(Vec::as_slice).collect();
+            completes_subtree.extend(below(dir, &parts));
+        }
+        let own = dir.last().map(|d| trimmed(d));
+        let completes_pair = TABLE
+            .pairs
+            .iter()
+            .filter(|(first, _)| own.is_some_and(|d| eq(d, first)))
+            .map(|(_, second)| *second)
+            .collect();
+        Self {
+            completes_subtree,
+            completes_pair,
+        }
+    }
+
+    /// `denied(dir + [name])`.
+    pub fn denied(&self, name: &[u8]) -> bool {
+        let t = trimmed(name);
+        self.completes_subtree
+            .iter()
+            .any(|n| t.eq_ignore_ascii_case(n))
+            || TABLE.dir_components.iter().any(|d| eq(t, d))
+            || TABLE.component_prefixes.iter().any(|p| starts(t, p))
+            || self.completes_pair.iter().any(|second| eq(t, second))
+            || name_denied_trimmed(t)
+    }
+}
+
 /// The file NAME alone is on the deny-list (what a hard link or a listing entry can be judged by).
 pub fn name_denied(name: &[u8]) -> bool {
-    let t = trimmed(name);
+    name_denied_trimmed(trimmed(name))
+}
+
+fn name_denied_trimmed(t: &[u8]) -> bool {
     if TABLE.names.iter().any(|n| eq(t, n))
         || TABLE.name_prefixes.iter().any(|p| starts(t, p))
         || TABLE.name_suffixes.iter().any(|s| ends(t, s))
