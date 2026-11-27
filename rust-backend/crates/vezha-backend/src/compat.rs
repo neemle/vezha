@@ -91,3 +91,9 @@ pub(crate) use crate::http::metrics_routes::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::middleware::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::platform_admin_lists::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::platform_admin_ops::*;
