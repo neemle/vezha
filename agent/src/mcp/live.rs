@@ -7,11 +7,14 @@
 //! * the file's `[mcp_fs]` must still be enabled and valid (a missing, unreadable, unparseable file or an
 //!   invalid table is FAIL CLOSED: the feature is off until the file is good again);
 //! * its roots are intersected with the startup roots (a root that widens the startup set is dropped:
-//!   widening, and turning the feature on, need a restart);
+//!   widening, and turning the feature on, need a restart). The intersection is by spelling AND by real
+//!   path: a live root that is a symlink below a startup root, pointing outside it, is dropped (TL
+//!   review F3). The engine checks every root again against the PINS of the startup roots (real path
+//!   and identity), which nothing but a restart of the agent takes again;
 //! * its limits can only be lower.
 //!
 //! The file is looked at on every command (one `stat`) and parsed again only when its modification
-//! time, size or inode changed.
+//! time, size or inode changed. A change of the file pins nothing again.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -84,18 +87,27 @@ fn live_config(path: &Path) -> Option<McpFsConfig> {
                 None
             }
         });
-    // The file changed after it had been read once: a narrowing (or a widening that is ignored) is a
-    // new policy, so the host roots are pinned again at the next request (QA-F1: the pins are taken
-    // when the policy is loaded or narrowed, and compared at every request).
-    #[cfg(target_os = "linux")]
-    if cache.contains_key(path) {
-        super::fs::repin();
-    }
+    // A change of the file does NOT pin anything again (TL review F3): the startup roots were pinned
+    // when the stream started and every request is checked against those pins, by real path.
     cache.insert(path.to_path_buf(), (now, parsed.clone()));
     parsed
 }
 
-/// `startup` narrowed by `live`: pure (the whole rule is here).
+/// A live root `inner` below the startup root `outer` (by spelling) really lies inside it: the real
+/// path of the one is equal to or below the real path of the other, symlinks resolved. A path that
+/// cannot be resolved NOW (it does not exist yet) is accepted by spelling: the engine drops it until it
+/// exists and compares its real path with the PIN of the startup root when it does, so this check is
+/// the first filter, the engine's check (against the pins) the authoritative one.
+fn really_inside(inner: &str, outer: &str) -> bool {
+    match (std::fs::canonicalize(inner), std::fs::canonicalize(outer)) {
+        (Ok(i), Ok(o)) => i.starts_with(o),
+        _ => true,
+    }
+}
+
+/// `startup` narrowed by `live`: the rule (by spelling, then by real path; it reads the file system to
+/// resolve symlinks, and it runs at every use). Narrowing can only narrow: a live root that is a
+/// symlink below a startup root, pointing outside it, is dropped (TL review F3).
 pub fn narrow(startup: &McpFsConfig, live: &McpFsConfig) -> McpFsConfig {
     if !startup.enabled || !live.enabled {
         return McpFsConfig::default();
@@ -104,6 +116,9 @@ pub fn narrow(startup: &McpFsConfig, live: &McpFsConfig) -> McpFsConfig {
     for s in &startup.roots {
         for l in &live.roots {
             let inner = if Path::new(l).starts_with(s) {
+                if !really_inside(l, s) {
+                    continue;
+                }
                 l
             } else if Path::new(s).starts_with(l) {
                 s

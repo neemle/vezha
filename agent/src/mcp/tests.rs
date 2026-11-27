@@ -589,9 +589,11 @@ fn qa_twenty_thousand_hostile_requests_are_always_answered_within_bounds() {
             );
         }
     }
+    // 20 000 requests that now do real file-system work: the bound is a hang detector, not a speed
+    // test (TL review F6: 30 s was exceeded once at a host load of 65)
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(30),
-        "constant-time answers: {:?}",
+        started.elapsed() < std::time::Duration::from_secs(120),
+        "20000 requests must be answered within 120 s, took {:?}",
         started.elapsed()
     );
     println!(

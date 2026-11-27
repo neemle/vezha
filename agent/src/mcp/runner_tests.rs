@@ -1373,6 +1373,108 @@ mod fix_a2 {
         assert!(result.output.is_empty());
     }
 
+    // ── TL review F4 (D5): no /proc, no service ───────────────────────────────────────────────────
+
+    /// Forces "no /proc" on this thread for the length of a test (the thread-local of the system-call
+    /// module: mounting is not possible in the test environment).
+    struct NoProc;
+    impl NoProc {
+        fn on() -> Self {
+            super::super::sys::PROC_OVERRIDE.with(|c| c.set(Some(false)));
+            Self
+        }
+    }
+    impl Drop for NoProc {
+        fn drop(&mut self) {
+            super::super::sys::PROC_OVERRIDE.with(|c| c.set(None));
+        }
+    }
+
+    #[test]
+    fn without_proc_the_capability_is_not_advertised_and_the_probe_says_unsupported() {
+        let sb = Sandbox::new();
+        let cfg = active(&sb);
+        // with /proc: served, advertised
+        assert_eq!(capabilities(&cfg), vec![CAPABILITY_FS_V1.to_string()]);
+        let _no_proc = NoProc::on();
+        assert!(!host_openat2());
+        assert!(capabilities(&cfg).is_empty(), "mcp_fs_v1 without /proc");
+        let probe = decode::<McpProbeResponse>(&done(route(&cfg, &probe_command(), "linux")));
+        assert!(!probe.platform_supported);
+        assert!(probe.capabilities.is_empty());
+        assert_eq!(
+            gate_with(&cfg, "linux", host_openat2()),
+            Gate::UnsupportedPlatform
+        );
+    }
+
+    #[test]
+    fn without_proc_every_file_command_answers_unsupported_platform_with_reason_no_proc() {
+        let sb = Sandbox::new();
+        sb.write("f.txt", b"x");
+        let cfg = active(&sb);
+        let _no_proc = NoProc::on();
+        for (command, kind) in [
+            (read_command("r", &sb.path("f.txt"), &sb.roots()), "read"),
+            (list_command("l", &sb.root_str(), &sb.roots()), "list"),
+            (stat_command("s", &sb.path("f.txt"), &sb.roots()), "stat"),
+        ] {
+            let result = done(route(&cfg, &command, "linux"));
+            assert!(!result.success, "{kind}");
+            assert_eq!(result.error, "mcp_fs_unsupported_platform", "{kind}");
+            let (code, detail) = match kind {
+                "read" => {
+                    let r = decode::<FsReadResponse>(&result);
+                    (r.error, r.detail)
+                }
+                "list" => {
+                    let r = decode::<FsListResponse>(&result);
+                    (r.error, r.detail)
+                }
+                _ => {
+                    let r = decode::<FsStatResponse>(&result);
+                    (r.error, r.detail)
+                }
+            };
+            assert_eq!(code, FsErrorCode::UnsupportedPlatform as i32, "{kind}");
+            assert_eq!(detail, "reason=no_proc", "{kind}");
+        }
+        // the engine itself refuses too (a request that got past the gate, a /proc that went away)
+        let policy = sb.policy(fs::ResolveMode::Auto);
+        let r = read_with(
+            &policy,
+            &fs::SystemEnv,
+            &sb.roots(),
+            &sb.path("f.txt"),
+            0,
+            0,
+            false,
+        );
+        assert_read_refused(&r, FsErrorCode::UnsupportedPlatform, "no_proc");
+    }
+
+    #[test]
+    fn the_start_error_for_a_host_without_proc_is_one_line_naming_proc() {
+        let sb = Sandbox::new();
+        let cfg = active(&sb);
+        let message = startup_error_for(&cfg, "linux", true, false).expect("an error");
+        for needle in ["/proc", "mcp_fs_unsupported_platform", "no_proc"] {
+            assert!(message.contains(needle), "{needle} in {message}");
+        }
+        assert!(!message.contains(&sb.root_str()), "no path in the line");
+        assert_eq!(startup_error_for(&cfg, "linux", true, true), None);
+        assert_eq!(startup_error_for(&cfg, "windows", true, false), None);
+        assert_eq!(
+            startup_error_for(&McpFsConfig::default(), "linux", true, false),
+            None,
+            "a feature that is off has nothing to report"
+        );
+        // without /proc the missing /proc is what is reported, not the kernel
+        assert!(startup_error_for(&cfg, "linux", false, false)
+            .unwrap()
+            .contains("no_proc"));
+    }
+
     #[test]
     fn the_start_error_names_the_kernel_requirement_and_exists_only_where_it_applies() {
         let sb = Sandbox::new();
@@ -1639,26 +1741,50 @@ mod fix_a2 {
         );
     }
 
-    // ── QA-F1: a live narrowing pins the roots again ──────────────────────────────────────────────
+    // ── TL review F3: a live narrowing pins nothing again ─────────────────────────────────────────
 
+    /// The startup roots are pinned when the stream starts and are never pinned again because
+    /// `agent.toml` changed (the QA-fix batch cleared every pin on a change, so a root swapped for a
+    /// symlink before an unrelated edit of the file was blessed). The pin of the startup root outlives a
+    /// narrowing and a restore of the file; the narrowed root is judged against it.
     #[test]
-    fn a_change_of_agent_toml_pins_the_roots_again() {
+    fn a_change_of_agent_toml_does_not_pin_the_startup_roots_again() {
+        let sb = Sandbox::new();
+        sb.write("logs/ok.txt", b"fine");
+        let startup_cfg = active(&sb);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("agent.toml");
-        let boot = startup(&["/srv/a"]);
-        rewrite(&file, &toml_with(true, &["/srv/a"], ""), 1);
-        let first = live::effective_at(&file, &boot);
-        assert_eq!(first, boot);
-        let before = fs::REPINS.load(Ordering::SeqCst);
-        // the unchanged file is looked at again and again: nothing is re-pinned
-        for _ in 0..5 {
-            live::effective_at(&file, &boot);
-        }
-        let unchanged = fs::REPINS.load(Ordering::SeqCst);
-        // a narrowing: pinned again (other tests may re-pin as well: at least once more)
-        rewrite(&file, &toml_with(true, &["/srv/a/logs"], ""), 2);
-        assert_eq!(live::effective_at(&file, &boot).roots, vec!["/srv/a/logs"]);
-        assert!(fs::REPINS.load(Ordering::SeqCst) > unchanged);
-        assert!(unchanged >= before);
+        rewrite(&file, &toml_with(true, &[&sb.root_str()], ""), 1);
+        assert_eq!(live::effective_at(&file, &startup_cfg), startup_cfg);
+        // the stream starts: the startup roots are pinned (a private pin table, not the agent's)
+        let policy = policy_for(&[&sb.root_str()], fs::ResolveMode::Auto);
+        policy.pin_roots();
+        // an operator edit narrows to a sub-directory: the effective roots are the narrower ones
+        let logs = sb.path("logs");
+        rewrite(&file, &toml_with(true, &[&logs], ""), 2);
+        let narrowed = live::effective_at(&file, &startup_cfg);
+        assert_eq!(narrowed.roots, vec![logs.clone()]);
+        // the root is swapped for another directory (a new inode) after the start and BEFORE the edit
+        // of the file is looked at: nothing may bless it
+        std::fs::rename(&sb.root, sb.base.join("root.old")).unwrap();
+        std::fs::create_dir_all(sb.root.join("logs")).unwrap();
+        std::fs::write(sb.root.join("logs/ok.txt"), b"swapped").unwrap();
+        rewrite(&file, &toml_with(true, &[&logs], ""), 3);
+        let narrowed = live::effective_at(&file, &startup_cfg);
+        // the policy of a request after the narrowing: the narrowed roots, the SAME pins
+        let mut narrowed_policy = policy.clone();
+        narrowed_policy.host_roots = narrowed.roots.clone();
+        let r = fs::read(
+            &narrowed_policy,
+            &fs::SystemEnv,
+            &crate::grpc::proto::FsReadRequest {
+                path: format!("{logs}/ok.txt"),
+                roots: vec![logs.clone()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.error, FsErrorCode::Denied as i32, "{}", r.detail);
+        assert_eq!(r.detail, "reason=root_changed");
+        assert!(r.data.is_empty());
     }
 }

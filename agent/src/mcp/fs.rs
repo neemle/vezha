@@ -13,8 +13,10 @@
 //!    nested roots folded;
 //! 4. the path must lie under one effective root and must not match the deny-list (lexical check, so a
 //!    denied name is denied whether or not it exists);
-//! 5. the root is opened (`O_NOFOLLOW`) and compared with its PIN: every host root is pinned (real path,
-//!    device and inode) when the policy is loaded or narrowed, and a root whose identity or real path
+//! 5. the root is opened (`O_NOFOLLOW`) and compared with its PIN: every STARTUP root is pinned when the
+//!    agent's stream starts (real path and identity: device and inode, or the mount id and the real
+//!    path alone on FUSE, NFS, autofs and CIFS, where the numbers are not stable), a narrower live root
+//!    is checked against those pins by real path and never pinned itself, and a root whose identity or real path
 //!    differs now is `root_changed` (a root replaced by a symlink or another directory is never
 //!    followed); then the target is opened relative to it with
 //!    `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`: the kernel refuses an
@@ -34,7 +36,7 @@
 //! Residuals (documented, not detectable here): a HARD LINK inside a root to a file outside it (only the
 //! identity of a few well-known protected files is checked), a key whose header is more than 16 KiB
 //! before the chunk asked for, and a root directory that is recreated or remounted (a new identity: it
-//! is refused as `root_changed` until the agent restarts or `agent.toml` changes, which re-pins).
+//! is refused as `root_changed` until the agent restarts; a change of `agent.toml` does not pin again).
 
 use std::collections::{BinaryHeap, HashMap};
 use std::ffi::CString;
@@ -141,26 +143,86 @@ pub struct Policy {
     pub pins: Arc<Pins>,
 }
 
+/// What identifies a pinned directory besides its real path (TL review F5, owner decision D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// Device and inode: a file system with stable numbers (ext4, xfs, btrfs, tmpfs, overlayfs).
+    DevIno(libc::dev_t, libc::ino_t),
+    /// The mount id (`statx`): a file system whose inode numbers are not stable (FUSE, NFS, autofs,
+    /// CIFS, SMB2), where the kernel tells the mount id.
+    Mount(u64),
+    /// The real path alone: not stable numbers and no mount id.
+    PathOnly,
+}
+
+/// The identity of a directory on a file system of type `f_type`: pure (the statfs magic, the numbers
+/// and the mount id come from the caller, which is what makes the rule testable without such a mount).
+pub fn identity_from(
+    f_type: i64,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+    mnt_id: Option<u64>,
+) -> Identity {
+    if sys::has_stable_inode_numbers(f_type) {
+        Identity::DevIno(dev, ino)
+    } else {
+        mnt_id.map_or(Identity::PathOnly, Identity::Mount)
+    }
+}
+
+/// [`identity_from`] for an open directory.
+fn identity_of(fd: std::os::fd::RawFd) -> Result<Identity, Errno> {
+    let f_type = sys::fs_type(fd)?;
+    let st = sys::fstat(fd)?;
+    let mnt_id = if sys::has_stable_inode_numbers(f_type) {
+        None
+    } else {
+        sys::mount_id(fd)
+    };
+    Ok(identity_from(f_type, st.st_dev, st.st_ino, mnt_id))
+}
+
 /// What a host root was when it was pinned: its real path and the identity of its directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
     canon: Vec<u8>,
-    dev: libc::dev_t,
-    ino: libc::ino_t,
+    id: Identity,
 }
 
-/// The pins of the host roots, keyed by the root as configured. A root is pinned at the first sight
-/// (the agent pins the startup roots when its stream starts) and again after a live narrowing
-/// ([`repin`]); a request compares the root with its pin ([`open_root`]).
+/// The pins of the host roots, keyed by the root as configured. The roots the agent STARTED with are
+/// pinned when its stream starts ([`Policy::pin_roots`]) and are the ceiling every request is checked
+/// against, by real path and identity ([`effective_roots`]): a pin is never forgotten and never taken
+/// again because `agent.toml` changed (TL review F3). A request compares the root with its pin
+/// ([`open_root`]).
 #[derive(Debug, Default)]
 pub struct Pins {
     map: Mutex<HashMap<Vec<u8>, Pin>>,
+    /// The startup roots (keys of `map`), set by [`Policy::pin_roots`]. Empty = a policy that was never
+    /// started (a test, or an agent whose feature is off): its host roots are the ceiling.
+    startup: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Pins {
-    /// Forgets every pin: the next request pins what the roots are NOW.
+    /// Forgets every pin: the next request pins what the roots are NOW. A restart of the agent, for the
+    /// tests (the running agent never does it).
+    #[cfg(test)]
     pub fn clear(&self) {
         self.map.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The startup roots (as joined paths), in the order they were recorded.
+    fn startup_keys(&self) -> Vec<Vec<u8>> {
+        self.startup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn add_startup(&self, key: Vec<u8>) {
+        let mut keys = self.startup.lock().unwrap_or_else(|e| e.into_inner());
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
     }
 
     /// The pin of the host root `host` (components), made now when there is none. `None` when the
@@ -176,11 +238,9 @@ impl Pins {
         if sys::fd_path(fd.as_raw_fd()).ok()? != canon {
             return None;
         }
-        let st = sys::fstat(fd.as_raw_fd()).ok()?;
         let pin = Pin {
             canon,
-            dev: st.st_dev,
-            ino: st.st_ino,
+            id: identity_of(fd.as_raw_fd()).ok()?,
         };
         map.insert(key, pin.clone());
         Some(pin)
@@ -211,23 +271,15 @@ fn global_pins() -> Arc<Pins> {
     PINS.get_or_init(Arc::default).clone()
 }
 
-/// The live configuration changed (a narrowing): the roots are pinned again at the next request.
-pub fn repin() {
-    global_pins().clear();
-    #[cfg(test)]
-    REPINS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// How often [`repin`] ran (tests only).
-#[cfg(test)]
-pub static REPINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 impl Policy {
-    /// Pins every host root now (the agent calls it when its stream starts and the roots are what the
-    /// operator configured; a root pinned later is pinned at its first request).
+    /// Pins every host root now and records them as the STARTUP roots, the ceiling of every request
+    /// (the agent calls it when its stream starts with the roots the operator configured; a startup
+    /// root that was not there yet is pinned at its first request). A change of `agent.toml` never
+    /// pins again (TL review F3): the live file can only narrow, by real path, against these pins.
     pub fn pin_roots(&self) {
         for root in &self.host_roots {
             if let Ok(parts) = parse_path(root) {
+                self.pins.add_startup(join(&parts));
                 let _ = self.pins.get_or_pin(&parts);
             }
         }
@@ -315,6 +367,7 @@ pub mod reason {
     pub const ROOT_CHANGED: &str = "root_changed";
     pub const NO_OPENAT2: &str = "no_openat2";
     pub const SPECIAL_FS: &str = "special_fs";
+    pub const CASE_INSENSITIVE_FS: &str = "case_insensitive_fs";
     pub const NO_PROC: &str = "no_proc";
     pub const SENSITIVE: &str = "sensitive_content";
     pub const HARD_LINK: &str = "hard_link_protected";
@@ -422,6 +475,15 @@ fn effective_roots(policy: &Policy, request_roots: &[String]) -> Result<Vec<Root
             host.push(parsed);
         }
     }
+    // The ceiling the candidates are verified against: the STARTUP roots (pinned when the stream
+    // started, never again: TL review F3), not the narrowed set that a live `agent.toml` made of them.
+    // A policy that was never started (a test) has its host roots as the ceiling.
+    let startup_keys = policy.pins.startup_keys();
+    let ceiling: Vec<Vec<&[u8]>> = if startup_keys.is_empty() {
+        host.clone()
+    } else {
+        startup_keys.iter().map(|k| split(k)).collect()
+    };
     // the intersection: where one lies inside the other, the inner one; else nothing
     let mut candidates: Vec<Vec<&[u8]>> = Vec::new();
     for s in &sent {
@@ -443,12 +505,13 @@ fn effective_roots(policy: &Policy, request_roots: &[String]) -> Result<Vec<Root
         let Some(canon) = canonicalise(&lexical) else {
             continue; // the directory is gone: no access through it
         };
-        // The host roots this one is cut from, each against its PIN (not against what the path is
+        // The startup roots this one is cut from, each against its PIN (not against what the path is
         // now): a root replaced by a symlink to another directory must not become the root (QA-F1).
-        // An inner root reached through a symlink must not leave the host root it was cut from.
+        // An inner root reached through a symlink must not leave the startup root it was cut from: its
+        // REAL path must be equal to or below the pinned real path of one (TL review F3).
         let mut verified: Option<Pin> = None;
         let mut moved: Option<Pin> = None;
-        for h in host.iter().filter(|h| is_prefix(h, &lexical)) {
+        for h in ceiling.iter().filter(|h| is_prefix(h, &lexical)) {
             let Some(pin) = policy.pins.get_or_pin(h) else {
                 continue;
             };
@@ -565,16 +628,17 @@ fn open_root(root: &Root) -> Result<OwnedFd, Fail> {
     }
     // the identity of the host root: this very directory, or (an inner root) the pinned one, opened
     // the same way
-    let (dev, ino, pinned_path) = if root.canon == pin.canon {
-        let st = sys::fstat(fd.as_raw_fd()).map_err(map_errno)?;
-        (st.st_dev, st.st_ino, None)
+    // (the identity is `(device, inode)` where the file system has stable numbers, the mount id or
+    // nothing but the real path elsewhere: TL review F5)
+    let (id, pinned_path) = if root.canon == pin.canon {
+        (identity_of(fd.as_raw_fd()).map_err(map_errno)?, None)
     } else {
         let host = sys::open_abs(&cstring(&pin.canon)?, flags).map_err(|_| root_changed())?;
-        let st = sys::fstat(host.as_raw_fd()).map_err(map_errno)?;
+        let id = identity_of(host.as_raw_fd()).map_err(map_errno)?;
         let at = sys::fd_path(host.as_raw_fd()).map_err(|_| root_changed())?;
-        (st.st_dev, st.st_ino, Some(at))
+        (id, Some(at))
     };
-    if (dev, ino) != (pin.dev, pin.ino) || pinned_path.is_some_and(|at| at != pin.canon) {
+    if id != pin.id || pinned_path.is_some_and(|at| at != pin.canon) {
         return Err(root_changed());
     }
     // and the root is still where it was while the pin was compared (a parent renamed meanwhile)
@@ -584,8 +648,20 @@ fn open_root(root: &Root) -> Result<OwnedFd, Fail> {
     }
 }
 
-/// Without `openat2` nothing is served (QA-F2): the answer of every request, before any file work.
+/// Without `/proc` nothing is served either (TL review F4): every decision after the open reads
+/// `/proc/self/fd/N`. Asked at every request (one `stat`).
+fn require_proc() -> Result<(), Fail> {
+    if sys::proc_available() {
+        Ok(())
+    } else {
+        Err(fail(FsErrorCode::UnsupportedPlatform, reason::NO_PROC))
+    }
+}
+
+/// Without `openat2` (or `/proc`) nothing is served (QA-F2): the answer of every request, before any
+/// file work.
 fn require_openat2(policy: &Policy) -> Result<(), Fail> {
+    require_proc()?;
     let available = match policy.mode {
         ResolveMode::Auto => sys::openat2_supported(),
         #[cfg(test)]
@@ -689,6 +765,10 @@ fn verify(policy: &Policy, fd: &OwnedFd, root: &Root) -> Result<Vec<u8>, Fail> {
     if sys::is_special_fs(f_type) {
         return Err(fail(FsErrorCode::Denied, reason::SPECIAL_FS));
     }
+    // a file system that folds names itself: the lexical deny-list cannot be trusted there
+    if sys::is_case_insensitive_fs(f_type) {
+        return Err(fail(FsErrorCode::Denied, reason::CASE_INSENSITIVE_FS));
+    }
     let real =
         sys::fd_path(fd.as_raw_fd()).map_err(|_| fail(FsErrorCode::IoError, reason::NO_PROC))?;
     if real.ends_with(b" (deleted)") {
@@ -702,6 +782,17 @@ fn verify(policy: &Policy, fd: &OwnedFd, root: &Root) -> Result<Vec<u8>, Fail> {
         return Err(fail(FsErrorCode::Denied, reason::DENY_LIST));
     }
     Ok(real)
+}
+
+/// A directory with the casefold attribute (ext4, f2fs) folds names like a case-insensitive file system
+/// (TL review F2, owner decision D2): refused. `dir` is the directory a name is looked up IN (an open
+/// directory descriptor, not `O_PATH`): the root, the parent of a leaf, or the directory of a listing.
+fn refuse_casefold(dir: &OwnedFd) -> Result<(), Fail> {
+    match sys::is_casefold_dir(dir.as_raw_fd()) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(fail(FsErrorCode::Denied, reason::CASE_INSENSITIVE_FS)),
+        Err(errno) => Err(map_errno(errno)),
+    }
 }
 
 fn check_deadline(policy: &Policy, env: &dyn Env, start: Instant) -> Result<(), Fail> {
@@ -783,6 +874,7 @@ fn stat_inner(policy: &Policy, env: &dyn Env, req: &FsStatRequest) -> Result<FsE
     env.hook(Point::RootOpened);
     if rel.is_empty() {
         verify(policy, &rootfd, root)?;
+        refuse_casefold(&rootfd)?;
         let st = sys::fstat(rootfd.as_raw_fd()).map_err(map_errno)?;
         // the name the sender gave (the last component of the root as requested), not the leaf of its
         // real path (QA-I2: a symlinked root would show the name of its target)
@@ -797,6 +889,7 @@ fn stat_inner(policy: &Policy, env: &dyn Env, req: &FsStatRequest) -> Result<FsE
     let parent = open_below(policy, &rootfd, parent_rel, DIR_FLAGS)?;
     env.hook(Point::AfterOpen);
     let real_parent = verify(policy, &parent, root)?;
+    refuse_casefold(&parent)?;
     let mut judged: Vec<&[u8]> = split(&real_parent);
     judged.push(name);
     if deny::denied(&judged, &policy.extra_deny) {
@@ -880,6 +973,7 @@ fn list_inner(policy: &Policy, env: &dyn Env, req: &FsListRequest) -> Result<FsL
     };
     env.hook(Point::AfterOpen);
     let real = verify(policy, &dirfd, root)?;
+    refuse_casefold(&dirfd)?;
     let st = sys::fstat(dirfd.as_raw_fd()).map_err(map_errno)?;
     if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(fail(FsErrorCode::NotRegular, reason::NOT_A_DIRECTORY));
@@ -1010,6 +1104,9 @@ fn read_inner(policy: &Policy, env: &dyn Env, req: &FsReadRequest) -> Result<FsR
     env.hook(Point::AfterOpen);
     let fd = file.as_raw_fd();
     verify(policy, &file, root)?;
+    // the directory the name was looked up in (a file has no casefold flag of its own)
+    let parent = open_below(policy, &rootfd, &rel[..rel.len() - 1], DIR_FLAGS)?;
+    refuse_casefold(&parent)?;
     if st.st_nlink > 1 && shares_identity_with_protected(policy, &st) {
         return Err(fail(FsErrorCode::Denied, reason::HARD_LINK));
     }

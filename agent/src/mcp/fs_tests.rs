@@ -4244,11 +4244,38 @@ mod fix_a2 {
             "/etc/shadow",
             "/etc/ssh/ssh_host_rsa_key",
             "/proc/1/environ",
+            // TL review F1 (the owner approved the additions, D1)
+            "/var/backups/shadow.bak",
+            "/var/backups/gshadow.bak",
+            "/var/backups/passwd.bak",
+            "/etc/shadow.dpkg-old",
+            "/etc/shadow~",
+            "/etc/security/opasswd",
+            "/etc/mysql/debian.cnf",
+            "/etc/pki/tls/private/server",
+            "/etc/pki/CA/private/ca",
+            "/etc/ipsec.secrets",
+            "/etc/ipsec.d/private/host",
+            "/etc/ldap.secret",
+            "/srv/app/db.secrets",
+            "/etc/docker/key.json",
+            "/etc/rancher/k3s/k3s.yaml",
+            "/etc/containers/auth.json",
+            "/run/secrets/db_password",
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
         ] {
             assert!(denied_path(path), "{path} must be denied");
         }
         // neighbours that stay readable
         for path in [
+            "/etc/security/limits.conf",
+            "/etc/mysql/my.cnf",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/docker/daemon.json",
+            "/etc/containers/policy.json",
+            "/run/lock/x",
+            "/var/backupsx/a",
+            "/srv/app/secret.txt",
             "/etc/kubernetes-notes.txt",
             "/var/lib/docker.txt",
             "/var/lib/clouds/x",
@@ -4561,13 +4588,11 @@ mod tl_a2 {
         }
     }
 
-    /// TL-F1: `live::narrow` intersects LEXICALLY, so a live root that is a symlink below a startup
-    /// root (pointing outside it) is "inside" the startup set; the engine then pins and serves what the
-    /// symlink points to. "Widening is impossible" holds for spelled paths, not for real ones. RED
-    /// today (`--ignored`); the configuration is operator-owned, so the exposure is a misconfiguration
-    /// or a config-management template, not a remote attacker.
+    /// TL review F3 (applied, D3): `live::narrow` used to intersect LEXICALLY, so a live root that is a
+    /// symlink below a startup root (pointing outside it) was "inside" the startup set and the engine
+    /// pinned and served what the symlink points to. The narrowing now compares real paths (and the
+    /// engine checks every root against the pins of the startup roots). RED before the fix.
     #[test]
-    #[ignore = "TL finding F1: the live narrowing is lexical, a symlink below a startup root widens the policy"]
     fn tl_a_live_root_below_a_startup_root_through_a_symlink_does_not_widen_the_policy() {
         let s = Sandbox::new();
         s.symlink("lnk", &s.outside);
@@ -4588,10 +4613,10 @@ mod tl_a2 {
         assert_no_canary_read(&r);
     }
 
-    /// TL-F2: names and subtrees a root agent should not serve and the table does not hold. The
-    /// documented gaps of QA (`.config/gh`, `.s3cfg`, ...) are not repeated here.
+    /// TL review F1 (applied, D1): names and subtrees a root agent should not serve and the table did
+    /// not hold (RED before the patch: 13 of 13 readable). The documented gaps of QA (`.config/gh`,
+    /// `.s3cfg`, ...) are not repeated here.
     #[test]
-    #[ignore = "TL finding F2: deny-list false negatives (owner decision: extend deny::TABLE)"]
     fn tl_deny_list_false_negatives_of_the_review() {
         let gaps: &[&str] = &[
             "/var/backups/shadow.bak",
@@ -4716,18 +4741,26 @@ mod tl_a2 {
         );
         println!("list: error={} detail={}", l.error, l.detail);
         assert_ne!(l.error, 0, "a listing without /proc must fail");
-        // without /proc nothing can be pinned, so every root is dropped: the refusal is `denied`,
-        // `no_roots` (the diagnosis `io_error`, `no_proc` is only reached by a root that was pinned
-        // before /proc went away)
+        // TL review F4 (applied, D5): the diagnosis is the typed one, for all three commands
+        for (error, detail) in [
+            (r.error, &r.detail),
+            (st.error, &st.detail),
+            (l.error, &l.detail),
+        ] {
+            assert_eq!(
+                (error, detail.as_str()),
+                (FsErrorCode::UnsupportedPlatform as i32, "reason=no_proc")
+            );
+        }
+        // and the host says so: no capability, `platform_supported = false`
+        let enabled = McpFsConfig {
+            enabled: true,
+            roots: s.roots(),
+            ..McpFsConfig::default()
+        };
         assert!(
-            [
-                (FsErrorCode::Denied as i32, "reason=no_roots"),
-                (FsErrorCode::IoError as i32, "reason=no_proc")
-            ]
-            .contains(&(r.error, r.detail.as_str())),
-            "{} {}",
-            r.error,
-            r.detail
+            super::super::capabilities(&enabled).is_empty(),
+            "mcp_fs_v1 must not be advertised without /proc"
         );
         println!("TL_CHILD_OK");
     }
@@ -4783,6 +4816,342 @@ mod tl_a2 {
         assert_eq!(r.error, 0, "root_changed after a copy-up: {}", r.detail);
         let st = stat_root(&policy);
         assert_eq!(st.error, 0, "root_changed after a copy-up: {}", st.detail);
+    }
+
+    // ── D2 (F2): case-insensitive file systems are refused ───────────────────────────────────────
+
+    /// Puts the test overrides of the system calls back when the test ends, whatever way it ends.
+    struct Overrides;
+    impl Drop for Overrides {
+        fn drop(&mut self) {
+            use super::super::sys;
+            sys::FS_TYPE_OVERRIDE.with(|c| c.set(None));
+            sys::CASEFOLD_OVERRIDE.with(|c| c.set(None));
+            sys::MNT_ID_OVERRIDE.with(|c| c.set(None));
+            sys::PROC_OVERRIDE.with(|c| c.set(None));
+        }
+    }
+
+    const EXT4: i64 = 0xef53;
+    const XFS: i64 = 0x5846_5342;
+    const BTRFS: i64 = 0x9123_683e;
+    const TMPFS: i64 = 0x0102_1994;
+    const OVERLAY: i64 = 0x794c_7630;
+    const MSDOS: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_bab0;
+    const NTFS_SB: i64 = 0x5346_544e;
+    const NTFS3: i64 = 0x7366_746e;
+    const FUSE: i64 = 0x6573_5546;
+    const NFS: i64 = 0x6969;
+    const AUTOFS: i64 = 0x0187;
+    const CIFS: i64 = 0xff53_4d42;
+    const SMB2: i64 = 0xfe53_4d42;
+
+    #[test]
+    fn tl_the_case_insensitive_magics_are_a_closed_table() {
+        use super::super::sys::is_case_insensitive_fs;
+        for (magic, name) in [
+            (MSDOS, "vfat and msdos"),
+            (EXFAT, "exfat"),
+            (NTFS_SB, "ntfs"),
+            (NTFS3, "ntfs3"),
+        ] {
+            assert!(is_case_insensitive_fs(magic), "{name} must be refused");
+        }
+        // a 32-bit `f_type` that arrives sign-extended is the same magic
+        assert!(is_case_insensitive_fs(i64::from(EXFAT as u32 as i32)));
+        for (magic, name) in [
+            (EXT4, "ext4"),
+            (XFS, "xfs"),
+            (BTRFS, "btrfs"),
+            (TMPFS, "tmpfs"),
+            (OVERLAY, "overlayfs"),
+            (FUSE, "fuse (sshfs, rclone)"),
+            (NFS, "nfs"),
+            (CIFS, "cifs"),
+        ] {
+            assert!(!is_case_insensitive_fs(magic), "{name} is not refused");
+        }
+    }
+
+    #[test]
+    fn tl_the_casefold_flag_is_bit_0x40000000_of_the_flags_word() {
+        use super::super::sys::flags_say_casefold;
+        assert!(flags_say_casefold(0x4000_0000));
+        assert!(flags_say_casefold(0x4000_0010));
+        assert!(!flags_say_casefold(0));
+        assert!(!flags_say_casefold(0x0000_0010)); // FS_IMMUTABLE_FL
+        assert!(!flags_say_casefold(0x8000_0000));
+    }
+
+    #[test]
+    fn tl_an_ordinary_directory_is_not_casefold_and_the_real_ioctl_does_not_fail() {
+        let s = Sandbox::new();
+        let dir = std::fs::File::open(&s.root).unwrap();
+        // Ok(false) or Ok(true) would both be an answer; an ordinary temp directory has no casefold flag,
+        // and a file system without the ioctl answers `false`, never an error
+        use std::os::fd::AsRawFd;
+        assert_eq!(
+            super::super::sys::is_casefold_dir(dir.as_raw_fd()),
+            Ok(false)
+        );
+    }
+
+    fn all_three(s: &Sandbox, policy: &fs::Policy, leaf: &str) -> [(i32, String); 4] {
+        let r = read_with(policy, &SystemEnv, &s.roots(), &s.path(leaf), 0, 0, false);
+        let leaf_stat = fs::stat(
+            policy,
+            &SystemEnv,
+            &FsStatRequest {
+                path: s.path(leaf),
+                roots: s.roots(),
+            },
+        );
+        let root_stat = fs::stat(
+            policy,
+            &SystemEnv,
+            &FsStatRequest {
+                path: s.root_str(),
+                roots: s.roots(),
+            },
+        );
+        let l = fs::list(
+            policy,
+            &SystemEnv,
+            &FsListRequest {
+                path: s.root_str(),
+                cursor: String::new(),
+                limit: 0,
+                roots: s.roots(),
+            },
+        );
+        [
+            (r.error, r.detail),
+            (leaf_stat.error, leaf_stat.detail),
+            (root_stat.error, root_stat.detail),
+            (l.error, l.detail),
+        ]
+    }
+
+    #[test]
+    fn tl_a_file_system_that_folds_case_is_refused_by_read_stat_and_list() {
+        let _reset = Overrides;
+        for magic in [MSDOS, EXFAT, NTFS_SB, NTFS3] {
+            let s = Sandbox::new();
+            s.write("notes.txt", b"hello");
+            let policy = s.policy(ResolveMode::Auto);
+            super::super::sys::FS_TYPE_OVERRIDE.with(|c| c.set(Some(magic)));
+            for (error, detail) in all_three(&s, &policy, "notes.txt") {
+                assert_eq!(
+                    (error, detail.as_str()),
+                    (FsErrorCode::Denied as i32, "reason=case_insensitive_fs"),
+                    "magic {magic:#x}"
+                );
+            }
+            // the same tree on a normal file system is served
+            super::super::sys::FS_TYPE_OVERRIDE.with(|c| c.set(Some(EXT4)));
+            for (error, detail) in all_three(&s, &policy, "notes.txt") {
+                assert_eq!((error, detail.as_str()), (0, ""), "magic {magic:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn tl_a_casefold_directory_is_refused_by_read_stat_and_list() {
+        let _reset = Overrides;
+        let s = Sandbox::new();
+        s.write("notes.txt", b"hello");
+        let policy = s.policy(ResolveMode::Auto);
+        super::super::sys::CASEFOLD_OVERRIDE.with(|c| c.set(Some(true)));
+        for (error, detail) in all_three(&s, &policy, "notes.txt") {
+            assert_eq!(
+                (error, detail.as_str()),
+                (FsErrorCode::Denied as i32, "reason=case_insensitive_fs")
+            );
+        }
+        // a name below a nested directory too (the parent of the leaf is what is asked)
+        s.write("a/b/c.txt", b"x");
+        let r = read_with(
+            &policy,
+            &SystemEnv,
+            &s.roots(),
+            &s.path("a/b/c.txt"),
+            0,
+            0,
+            false,
+        );
+        assert_read_refused(&r, FsErrorCode::Denied, "case_insensitive_fs");
+        super::super::sys::CASEFOLD_OVERRIDE.with(|c| c.set(Some(false)));
+        for (error, detail) in all_three(&s, &policy, "notes.txt") {
+            assert_eq!((error, detail.as_str()), (0, ""));
+        }
+    }
+
+    // ── D4 (F5): the pin of a root on a file system with unstable inode numbers ──────────────────
+
+    #[test]
+    fn tl_the_identity_is_device_and_inode_only_where_the_numbers_are_stable() {
+        use super::super::fs::{identity_from, Identity};
+        for magic in [EXT4, XFS, BTRFS, TMPFS, OVERLAY] {
+            assert_eq!(
+                identity_from(magic, 7, 42, Some(99)),
+                Identity::DevIno(7, 42),
+                "{magic:#x}"
+            );
+            assert_eq!(
+                identity_from(magic, 7, 42, None),
+                Identity::DevIno(7, 42),
+                "{magic:#x}"
+            );
+        }
+        for magic in [FUSE, NFS, AUTOFS, CIFS, SMB2] {
+            assert_eq!(
+                identity_from(magic, 7, 42, Some(99)),
+                Identity::Mount(99),
+                "{magic:#x}: the mount id, never the numbers"
+            );
+            assert_eq!(
+                identity_from(magic, 7, 42, None),
+                Identity::PathOnly,
+                "{magic:#x}: the real path alone"
+            );
+            // a different device or inode is NOT a different root there
+            assert_eq!(
+                identity_from(magic, 8, 43, Some(99)),
+                identity_from(magic, 7, 42, Some(99))
+            );
+        }
+    }
+
+    /// The root directory is replaced by another directory at the same path (a new inode, possibly a new
+    /// device number): on ext4 that is `root_changed`; on FUSE, NFS, autofs and CIFS it is not (the
+    /// numbers there change by themselves), unless the mount id says it is another mount.
+    #[test]
+    fn tl_a_root_on_an_unstable_file_system_survives_a_new_inode_but_not_a_new_mount() {
+        let _reset = Overrides;
+        let replace_root = |s: &Sandbox| {
+            std::fs::rename(&s.root, s.base.join("root.old")).unwrap();
+            std::fs::create_dir(&s.root).unwrap();
+            std::fs::write(s.root.join("f.txt"), b"new").unwrap();
+        };
+        let ask = |s: &Sandbox, policy: &fs::Policy| {
+            read_with(
+                policy,
+                &SystemEnv,
+                &s.roots(),
+                &s.path("f.txt"),
+                0,
+                0,
+                false,
+            )
+        };
+        let mnt = &super::super::sys::MNT_ID_OVERRIDE;
+        // control: a stable file system: a new inode is a changed root
+        {
+            let s = Sandbox::new();
+            s.write("f.txt", b"old");
+            let policy = s.policy(ResolveMode::Auto);
+            super::super::sys::FS_TYPE_OVERRIDE.with(|c| c.set(Some(EXT4)));
+            assert_eq!(text_of(&ask(&s, &policy)), "old");
+            replace_root(&s);
+            assert_read_refused(&ask(&s, &policy), FsErrorCode::Denied, "root_changed");
+        }
+        for magic in [FUSE, NFS, AUTOFS, CIFS, SMB2] {
+            // the same mount id: served
+            let s = Sandbox::new();
+            s.write("f.txt", b"old");
+            let policy = s.policy(ResolveMode::Auto);
+            super::super::sys::FS_TYPE_OVERRIDE.with(|c| c.set(Some(magic)));
+            mnt.with(|c| c.set(Some(Some(11))));
+            assert_eq!(text_of(&ask(&s, &policy)), "old", "{magic:#x}");
+            replace_root(&s);
+            assert_eq!(text_of(&ask(&s, &policy)), "new", "{magic:#x}");
+            // another mount over the same path: refused
+            mnt.with(|c| c.set(Some(Some(12))));
+            assert_read_refused(&ask(&s, &policy), FsErrorCode::Denied, "root_changed");
+            // no mount id from the kernel: the real path alone, served
+            let s = Sandbox::new();
+            s.write("f.txt", b"old");
+            let policy = s.policy(ResolveMode::Auto);
+            mnt.with(|c| c.set(Some(None)));
+            assert_eq!(text_of(&ask(&s, &policy)), "old", "{magic:#x}");
+            replace_root(&s);
+            assert_eq!(text_of(&ask(&s, &policy)), "new", "{magic:#x}");
+            // but a root swapped for a symlink to elsewhere is still refused: the PATH is pinned
+            std::fs::rename(&s.root, s.base.join("root.new")).unwrap();
+            symlink_to(&s.outside, &s.root);
+            let r = ask(&s, &policy);
+            assert_no_canary_read(&r);
+            assert_ne!(r.error, 0);
+        }
+    }
+
+    fn symlink_to(target: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    // ── D3 (F3): the live roots are judged against the pins of the STARTUP roots ─────────────────
+
+    /// The engine side of the fix: whatever the narrowed set says, a root whose real path is outside
+    /// the pinned startup root is dropped. (`narrow` is the first filter; this is the authority.)
+    #[test]
+    fn tl_the_engine_checks_a_narrowed_root_against_the_pinned_startup_root() {
+        let s = Sandbox::new();
+        s.write("inside/f.txt", b"own");
+        s.symlink("lnk", &s.outside);
+        let policy = s.policy(ResolveMode::Auto);
+        policy.pin_roots(); // the startup roots
+        let link = s.path("lnk");
+        let mut narrowed = policy.clone();
+        narrowed.host_roots = vec![link.clone(), s.path("inside")];
+        // the symlink root is dropped, the real inner directory is served
+        let r = read_with(
+            &narrowed,
+            &SystemEnv,
+            std::slice::from_ref(&link),
+            &format!("{link}/canary.txt"),
+            0,
+            0,
+            false,
+        );
+        assert_no_canary_read(&r);
+        assert_read_refused(&r, FsErrorCode::Denied, "no_roots");
+        let inner = s.path("inside");
+        let r = read_with(
+            &narrowed,
+            &SystemEnv,
+            std::slice::from_ref(&inner),
+            &format!("{inner}/f.txt"),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(text_of(&r), "own");
+    }
+
+    #[test]
+    fn tl_narrow_keeps_a_real_inner_root_and_a_symlink_that_stays_inside() {
+        let s = Sandbox::new();
+        s.mkdir("real/sub");
+        s.symlink("alias", s.root.join("real"));
+        let startup = cfg(&[&s.root_str()]);
+        for live_root in [s.path("real"), s.path("real/sub"), s.path("alias")] {
+            let narrowed = live::narrow(&startup, &cfg(&[&live_root]));
+            assert_eq!(narrowed.roots, vec![live_root.clone()], "{live_root}");
+        }
+        // a live root that does not exist yet is kept by spelling (the engine decides when it exists)
+        let missing = s.path("later");
+        assert_eq!(
+            live::narrow(&startup, &cfg(&[&missing])).roots,
+            vec![missing]
+        );
+        // a startup root that is a symlink: a live root below it (by its real path) is inside
+        let alias_startup = cfg(&[&s.path("alias")]);
+        let below = s.path("alias/sub");
+        assert_eq!(
+            live::narrow(&alias_startup, &cfg(&[&below])).roots,
+            vec![below]
+        );
     }
 
     struct Xor(u64);

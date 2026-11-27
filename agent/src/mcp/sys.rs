@@ -160,6 +160,10 @@ pub fn stat_path(path: &CStr) -> Result<libc::stat, Errno> {
 
 /// The file system type (`f_type`) of the descriptor.
 pub fn fs_type(fd: RawFd) -> Result<i64, Errno> {
+    #[cfg(test)]
+    if let Some(forced) = FS_TYPE_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(forced);
+    }
     let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `st` is a valid out-pointer.
     cvt(unsafe { libc::fstatfs(fd, st.as_mut_ptr()) })?;
@@ -194,6 +198,122 @@ pub fn is_special_fs(f_type: i64) -> bool {
         FUSECTL, CONFIGFS, EFIVARFS,
     ]
     .contains(&low)
+}
+
+/// Case-insensitive file systems (TL review F2, owner decision D2): the kernel folds names by itself
+/// there (Unicode folding included), so a name that the deny-list does not match LEXICALLY can still
+/// reach a denied file (`.ſsh`, `id_rſa`), and the "resolved path" second line of defence may show the
+/// spelling of the request. They are refused (`case_insensitive_fs`); such a mount needs its own
+/// explicit decision. `vfat` reports the msdos magic. `ntfs-3g` and `exfat-fuse` run as FUSE and report
+/// the FUSE magic like every other FUSE mount: they cannot be told apart here (owner note in
+/// `TESTING.md`).
+pub fn is_case_insensitive_fs(f_type: i64) -> bool {
+    const MSDOS: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_bab0;
+    const NTFS_SB: i64 = 0x5346_544e;
+    const NTFS3: i64 = 0x7366_746e;
+    let low = f_type & 0xffff_ffff;
+    [MSDOS, EXFAT, NTFS_SB, NTFS3].contains(&low)
+}
+
+/// `FS_CASEFOLD_FL` of `FS_IOC_GETFLAGS`: an ext4 or f2fs directory with the casefold attribute.
+pub const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+
+/// `FS_IOC_GETFLAGS` = `_IOR('f', 1, long)` (the generic ioctl layout of x86, arm and riscv).
+const FS_IOC_GETFLAGS: u64 =
+    (2u64 << 30) | ((std::mem::size_of::<libc::c_long>() as u64) << 16) | (0x66 << 8) | 1;
+
+/// The flags word has the casefold bit (pure).
+pub fn flags_say_casefold(flags: u32) -> bool {
+    flags & FS_CASEFOLD_FL != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the `fstatfs` magic every descriptor of this thread reports (`None`: the real one).
+    pub static FS_TYPE_OVERRIDE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// Tests: the casefold answer for every directory of this thread (`None`: ask the kernel).
+    pub static CASEFOLD_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: the mount id every descriptor of this thread reports (`None`: the real one;
+    /// `Some(None)`: the kernel has no `STATX_MNT_ID`).
+    pub static MNT_ID_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// Tests: whether `/proc` is mounted (`None`: look).
+    pub static PROC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The directory behind `fd` is case-folding (`FS_CASEFOLD_FL`, ext4 and f2fs with the casefold
+/// feature): asked of a directory descriptor that is not `O_PATH`. A kernel or file system that does not
+/// know the ioctl has no casefold directories.
+pub fn is_casefold_dir(fd: RawFd) -> Result<bool, Errno> {
+    #[cfg(test)]
+    if let Some(forced) = CASEFOLD_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(forced);
+    }
+    // the kernel writes an `int`; a `long`-sized buffer keeps the `_IOR` size honest
+    let mut flags = [0u32; 2];
+    // SAFETY: `flags` is a valid writable buffer, at least as large as the ioctl's argument.
+    let ret = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS as _, flags.as_mut_ptr()) };
+    if ret < 0 {
+        return match last_errno() {
+            libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS => Ok(false),
+            errno => Err(errno),
+        };
+    }
+    Ok(flags_say_casefold(flags[0]))
+}
+
+/// File systems whose inode numbers and device numbers are NOT stable over time (TL review F5, owner
+/// decision D4): FUSE without `use_ino` (sshfs, rclone, s3fs), NFS, an autofs mount, CIFS and SMB2/3.
+/// A root there is pinned by its real path (and mount id, where the kernel tells it), not by
+/// `(st_dev, st_ino)`: a re-lookup must not read as "the root changed". overlayfs, ext4, xfs, btrfs,
+/// tmpfs and the rest keep `(device, inode)`.
+pub fn has_stable_inode_numbers(f_type: i64) -> bool {
+    const FUSE: i64 = 0x6573_5546;
+    const NFS: i64 = 0x6969;
+    const AUTOFS: i64 = 0x0187;
+    const CIFS: i64 = 0xff53_4d42;
+    const SMB2: i64 = 0xfe53_4d42;
+    let low = f_type & 0xffff_ffff;
+    ![FUSE, NFS, AUTOFS, CIFS, SMB2].contains(&low)
+}
+
+/// The mount id of the descriptor's mount (`statx` with `STATX_MNT_ID`, Linux >= 5.8); `None` when the
+/// kernel does not report it.
+pub fn mount_id(fd: RawFd) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(forced) = MNT_ID_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    const STATX_MNT_ID: u32 = 0x0000_1000;
+    let mut stx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: valid out-pointer and NUL-terminated empty path; `AT_EMPTY_PATH` asks about `fd` itself.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            STATX_MNT_ID,
+            stx.as_mut_ptr(),
+        )
+    };
+    if ret < 0 {
+        return None;
+    }
+    // SAFETY: statx succeeded and filled it (zeroed before).
+    let stx = unsafe { stx.assume_init() };
+    (stx.stx_mask & STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
+}
+
+/// `/proc` is mounted (TL review F4, owner decision D5): every decision after the open reads
+/// `/proc/self/fd/N`, so without it nothing can be served. Cheap (one `stat`): asked at the start and
+/// for every request.
+pub fn proc_available() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = PROC_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    std::fs::metadata("/proc/self").is_ok()
 }
 
 /// The path the kernel reports for an open descriptor (`/proc/self/fd/N`). `Err` when `/proc` is not

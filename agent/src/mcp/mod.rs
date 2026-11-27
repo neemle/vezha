@@ -72,19 +72,65 @@ pub fn capabilities_with(cfg: &McpFsConfig, os: &str, openat2: bool) -> Vec<Stri
     }
 }
 
-/// This host's kernel can serve the file engine: on Linux `openat2(2)` (Linux >= 5.6) must exist and be
-/// allowed to the agent (an old seccomp profile hides it). Without it the feature is not served (QA-F2:
-/// the component walk cannot see a same-device bind mount). Probed once. The test build does not depend
-/// on the kernel it runs on: the probe has its own tests, and the kernel-less behaviour is exercised
-/// with the explicit `*_with` functions and `fs::ResolveMode::NoOpenat2`.
+/// This host can serve the file engine: on Linux `openat2(2)` (Linux >= 5.6) must exist and be allowed
+/// to the agent (an old seccomp profile hides it) and `/proc` must be mounted (TL review F4: every
+/// decision after the open reads `/proc/self/fd/N`). Without either the feature is not served (QA-F2:
+/// the component walk cannot see a same-device bind mount). `openat2` is probed once, `/proc` at every
+/// call (one `stat`). The test build does not depend on the kernel's `openat2`: the probe has its own
+/// tests, and the kernel-less behaviour is exercised with the explicit `*_with` functions and
+/// `fs::ResolveMode::NoOpenat2`; `/proc` is looked at (and can be forced by a test).
 #[cfg(all(target_os = "linux", not(test)))]
 pub fn host_openat2() -> bool {
+    sys::openat2_supported() && sys::proc_available()
+}
+
+/// [`host_openat2`] in the test build: `/proc` only (the kernel's `openat2` does not matter).
+#[cfg(all(target_os = "linux", test))]
+pub fn host_openat2() -> bool {
+    sys::proc_available()
+}
+
+/// [`host_openat2`] where the kernel does not matter (another operating system).
+#[cfg(not(target_os = "linux"))]
+pub fn host_openat2() -> bool {
+    true
+}
+
+/// Why a Linux host cannot serve the file engine: `no_proc` when `/proc` is not mounted, else
+/// `no_openat2` (the typed `reason=` of the answers).
+#[cfg(target_os = "linux")]
+fn unsupported_reason() -> &'static str {
+    if sys::proc_available() {
+        "no_openat2"
+    } else {
+        "no_proc"
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported_reason() -> &'static str {
+    "no_openat2"
+}
+
+/// `/proc` is mounted (always true where the engine does not exist).
+#[cfg(target_os = "linux")]
+fn host_proc() -> bool {
+    sys::proc_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_proc() -> bool {
+    true
+}
+
+/// `openat2` is usable here (always true where the engine does not exist).
+#[cfg(target_os = "linux")]
+fn host_has_openat2() -> bool {
     sys::openat2_supported()
 }
 
-/// [`host_openat2`] where the kernel does not matter (another operating system, or the test build).
-#[cfg(any(not(target_os = "linux"), test))]
-pub fn host_openat2() -> bool {
+#[cfg(not(target_os = "linux"))]
+fn host_has_openat2() -> bool {
     true
 }
 
@@ -99,8 +145,25 @@ pub fn gate_with(cfg: &McpFsConfig, os: &str, openat2: bool) -> Gate {
 
 /// What an operator must be told at start: the file access is configured, but this kernel cannot serve
 /// it (`None` otherwise). Pure; [`startup_error`] logs it once.
+#[cfg(test)]
 pub fn startup_error_with(cfg: &McpFsConfig, os: &str, openat2: bool) -> Option<String> {
-    (cfg.gate_on(os) == Gate::Active && os == "linux" && !openat2).then(|| {
+    startup_error_for(cfg, os, openat2, true)
+}
+
+/// [`startup_error_with`] for a host with or without `/proc` (TL review F4).
+pub fn startup_error_for(cfg: &McpFsConfig, os: &str, openat2: bool, proc: bool) -> Option<String> {
+    if !(cfg.gate_on(os) == Gate::Active && os == "linux") {
+        return None;
+    }
+    if !proc {
+        return Some(
+            "mcp_fs is enabled but /proc is not mounted (a chroot or a minimal container): every \
+             decision of the file engine reads /proc/self/fd, so the file access is OFF and the \
+             commands answer mcp_fs_unsupported_platform (reason=no_proc)"
+                .to_string(),
+        );
+    }
+    (!openat2).then(|| {
         "mcp_fs is enabled but this kernel does not provide openat2(2) (Linux >= 5.6 is required, or \
          a seccomp profile hides it): the file access is OFF and the commands answer \
          mcp_fs_unsupported_platform (reason=no_openat2)"
@@ -108,11 +171,12 @@ pub fn startup_error_with(cfg: &McpFsConfig, os: &str, openat2: bool) -> Option<
     })
 }
 
-/// The ONE ERROR line of an agent whose kernel cannot serve a configured file access (the agent calls
-/// it when it loads its configuration, which can happen more than once: the line is logged once).
+/// The ONE ERROR line of an agent whose host cannot serve a configured file access (no `openat2`, no
+/// `/proc`; the agent calls it when it loads its configuration, which can happen more than once: the
+/// line is logged once).
 pub fn startup_error(cfg: &McpFsConfig) {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Some(message) = startup_error_with(cfg, config::OS, host_openat2()) {
+    if let Some(message) = startup_error_for(cfg, config::OS, host_has_openat2(), host_proc()) {
         if !LOGGED.swap(true, Ordering::SeqCst) {
             tracing::error!("{message}");
         }
@@ -449,7 +513,7 @@ fn route_with(cfg: &McpFsConfig, cmd: &Command, os: &str, openat2: bool) -> Opti
                 command_id,
                 command_type,
                 code,
-                "no_openat2",
+                unsupported_reason(),
             )));
         }
         Gate::UnsupportedPlatform => {
