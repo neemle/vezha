@@ -58,6 +58,7 @@ mod alert_rule_validation_tests;
 mod alert_window;
 #[cfg(test)]
 mod app_config_tests;
+mod app_state;
 mod audit_command;
 #[cfg(test)]
 mod audit_command_qa_tests;
@@ -111,6 +112,7 @@ mod berserk2_s3_tests;
 mod berserk_s2g2_tests;
 #[cfg(test)]
 mod berserk_s2g2b_tests;
+mod bootstrap;
 mod browser_socket;
 mod ca;
 mod channel_config;
@@ -133,6 +135,7 @@ mod cluster_fixture;
 #[cfg(test)]
 mod cluster_owner_deleted_tests;
 mod codes;
+mod compat;
 #[cfg(test)]
 mod connection_string_tests;
 mod datetime;
@@ -172,6 +175,7 @@ mod grpc_wire_probe_tests;
 mod hello_text;
 #[cfg(test)]
 mod hello_text_tests;
+mod http;
 #[cfg(test)]
 mod http_characterization_admin_tests;
 #[cfg(test)]
@@ -190,6 +194,7 @@ mod ingest_gate;
 mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
+mod integration;
 mod integrity_input;
 #[cfg(test)]
 mod integrity_input_tests;
@@ -212,6 +217,7 @@ mod log_gate;
 mod log_gate_tests;
 #[cfg(test)]
 mod mail_stub;
+mod mcp;
 mod metrics;
 mod metrics_maintenance;
 #[cfg(test)]
@@ -364,6 +370,11 @@ mod ws_origin_tests;
 mod ws_platform_admin_recheck_tests;
 #[cfg(test)]
 mod ws_session_recheck_tests;
+
+// The facades of the modules the main.rs split (VEZHA-37) moves code into: every moved item stays reachable by its
+// old path (tests and the code still here say `use super::*`). Removed by slice F1.
+#[allow(unused_imports)]
+use compat::*;
 
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
