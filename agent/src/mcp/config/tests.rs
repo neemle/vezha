@@ -33,6 +33,40 @@ fn load_text(text: &str) -> Result<AgentConfig, String> {
     AgentConfig::load(path.to_str().unwrap()).map_err(|e| e.to_string())
 }
 
+#[derive(Clone)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `AgentConfig::load` of `text` with the log of the load captured (the log capture pattern of the
+/// other agent tests: a thread-local subscriber, the load is synchronous).
+fn load_logged(text: &str) -> (Result<AgentConfig, String>, String) {
+    let buf = LogBuf(Default::default());
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let loaded = load_text(text);
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (loaded, log)
+}
+
+/// The lines of `log` written at `level` (`ERROR`, `WARN`).
+fn level_lines<'a>(log: &'a str, level: &str) -> Vec<&'a str> {
+    let tag = format!(" {level} ");
+    log.lines().filter(|l| l.contains(&tag)).collect()
+}
+
 /// An absent table, an empty table and `enabled = false` are all "off", and none advertises the
 /// capability. Planted failure: `#[serde(default = "default_true")]` on `enabled`: red.
 #[test]
@@ -196,43 +230,246 @@ fn too_many_roots_are_refused() {
         .is_ok());
 }
 
-/// The run path refuses a bad table at load, before anything starts; a good one loads.
+/// FAIL-SAFE (N5): a bad `[mcp_fs]` never stops the agent. The load succeeds, the feature is OFF,
+/// ONE ERROR names the key (and the index) and never the root, and the rest of the file is read as
+/// before. A good table loads silently. Planted failure: `AgentConfig::load` that returns the
+/// `validate()` error again (the agent would not start): every row below is red.
 #[test]
-fn the_load_refuses_a_bad_table_and_accepts_a_good_one() {
+fn a_bad_table_never_stops_the_agent_the_feature_is_forced_off_with_one_error() {
     let head = "server_id = \"srv-1\"\nendpoint = \"https://e.test\"\n";
-    let bad = load_text(&format!(
-        "{head}[mcp_fs]\nenabled = true\nroots = [\"relative/dir\"]\n"
-    ));
-    let err = bad.expect_err("a relative root must refuse the load");
-    assert!(
-        err.contains("mcp_fs.roots[0]") && err.contains("absolute"),
-        "{err}"
-    );
-    assert!(
-        !err.contains("relative/dir"),
-        "no path in the message: {err}"
-    );
+    let long_root = format!("/{}", "a".repeat(MAX_PATH_BYTES + 1));
+    // (table, the key the ERROR must name, a sentinel that must NOT appear in the log)
+    let long_table = format!("[mcp_fs]\nenabled = true\nroots = [\"{long_root}\"]\n");
+    let cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "[mcp_fs]\nenabled = true\nroots = [\"relative/sentinel-dir\"]\n",
+            "mcp_fs.roots[0]",
+            "sentinel-dir",
+        ),
+        (
+            "[mcp_fs]\nenabled = true\nroots = [\"/srv/sentinel-ok\", \"../sentinel-up\"]\n",
+            "mcp_fs.roots[",
+            "sentinel",
+        ),
+        (
+            "[mcp_fs]\nenabled = true\nroots = [\"/srv/sentinel-dir/\"]\n",
+            "mcp_fs.roots[0]",
+            "sentinel-dir",
+        ),
+        (
+            "[mcp_fs]\nenabled = true\nroots = [\"/\"]\n",
+            "mcp_fs.roots[0]",
+            "\"/\"",
+        ),
+        (long_table.as_str(), "mcp_fs.roots[0]", "aaaaaaaa"),
+        (
+            "[mcp_fs]\nenabled = true\nmax_read_bytes = 0\n",
+            "mcp_fs.max_read_bytes",
+            "!!none!!",
+        ),
+        (
+            "[mcp_fs]\nenabled = true\nmax_list_entries = 1001\n",
+            "mcp_fs.max_list_entries",
+            "!!none!!",
+        ),
+        (
+            "[mcp_fs]\nenabled = \"sentinel-true\"\n",
+            "mcp_fs.enabled",
+            "sentinel-true",
+        ),
+        (
+            "[mcp_fs]\nroots = \"/srv/sentinel-string\"\n",
+            "mcp_fs.roots",
+            "sentinel-string",
+        ),
+        (
+            "[mcp_fs]\nenabled = true\nroots = [1]\n",
+            "mcp_fs.roots",
+            "[1]",
+        ),
+        (
+            "[mcp_fs]\nmax_read_bytes = \"sentinel-1\"\n",
+            "mcp_fs.max_read_bytes",
+            "sentinel-1",
+        ),
+        (
+            "[mcp_fs]\nmax_read_bytes = -1\n",
+            "mcp_fs.max_read_bytes",
+            "= -1",
+        ),
+        (
+            "[mcp_fs]\nmax_list_entries = 4294967296\n",
+            "mcp_fs.max_list_entries",
+            "4294967296",
+        ),
+        (
+            "mcp_fs = \"sentinel-on\"\n",
+            "mcp_fs is not a table",
+            "sentinel-on",
+        ),
+        ("mcp_fs = true\n", "mcp_fs is not a table", "true"),
+    ];
+    for (table, key, sentinel) in cases {
+        let (cfg, log) = load_logged(&format!("{head}{table}"));
+        let cfg = cfg.unwrap_or_else(|e| panic!("{table:?} stopped the agent: {e}"));
+        // forced OFF: nothing of the table survives, every command is "disabled"
+        assert_eq!(cfg.mcp_fs, McpFsConfig::default(), "{table:?}");
+        assert!(!cfg.mcp_fs.is_active(), "{table:?}");
+        assert!(
+            crate::mcp::capabilities(&cfg.mcp_fs).is_empty(),
+            "{table:?}"
+        );
+        // the rest of the file is intact
+        assert_eq!(cfg.server_id, "srv-1");
+        assert_eq!(cfg.endpoint, "https://e.test");
+        // exactly one ERROR, naming the key, no root content
+        assert_eq!(level_lines(&log, "ERROR").len(), 1, "{table:?}: {log}");
+        assert!(log.contains(key), "{table:?}: {log}");
+        assert!(
+            !log.contains(sentinel),
+            "{table:?} leaked its content: {log}"
+        );
+        // and it was never a WARN-only report of an error
+        assert!(log.contains("OFF"), "{table:?}: {log}");
+    }
 
-    let bad_limit = load_text(&format!("{head}[mcp_fs]\nmax_read_bytes = 0\n"));
-    assert!(bad_limit.unwrap_err().contains("max_read_bytes"));
-
-    let good = load_text(&format!(
+    // a good table loads and logs nothing about mcp_fs
+    let (good, log) = load_logged(&format!(
         "{head}[mcp_fs]\nenabled = true\nroots = [{}]\n",
         toml::Value::String(abs("srv/fixture"))
-    ))
-    .expect("a valid table loads");
+    ));
+    let good = good.expect("a valid table loads");
     assert_eq!(good.mcp_fs.roots, vec![abs("srv/fixture")]);
     assert_eq!(good.mcp_fs.is_active(), cfg!(unix));
+    // (on Windows the load says once that the platform offers no file access)
+    assert_eq!(log.contains("mcp_fs"), cfg!(windows), "{log}");
+    assert!(level_lines(&log, "ERROR").is_empty(), "{log}");
 
-    // no table: loads, disabled (the config of every agent in the field)
-    let legacy = load_text(head).expect("a config without the table loads");
-    assert!(!legacy.mcp_fs.is_active());
-    #[cfg(unix)]
-    {
-        let root = load_text(&format!(
-            "{head}[mcp_fs]\nenabled = true\nroots = [\"/\"]\n"
-        ));
-        assert!(root.unwrap_err().contains("filesystem root"));
+    // no table: loads, disabled, silent (the config of every agent in the field)
+    let (legacy, log) = load_logged(head);
+    assert!(!legacy
+        .expect("a config without the table loads")
+        .mcp_fs
+        .is_active());
+    assert!(log.is_empty(), "{log}");
+}
+
+/// `enabled = true` without a root is not an error (a valid file that is simply off) but the
+/// operator is told, once, at WARN. A misspelt key is ignored (the feature stays off, a typo cannot
+/// switch it on) and named once at WARN; a table with a valid root and a stray key keeps its root.
+/// Planted failure: remove the two warnings from `assess_on`: red.
+#[test]
+fn an_enabled_table_without_a_root_and_a_misspelt_key_are_warned_about_once() {
+    let head = "server_id = \"srv-1\"\nendpoint = \"https://e.test\"\n";
+    let (cfg, log) = load_logged(&format!("{head}[mcp_fs]\nenabled = true\n"));
+    let cfg = cfg.unwrap();
+    assert!(cfg.mcp_fs.enabled && !cfg.mcp_fs.is_active());
+    assert_eq!(level_lines(&log, "WARN").len(), 1, "{log}");
+    assert!(level_lines(&log, "ERROR").is_empty(), "{log}");
+    assert!(log.contains("mcp_fs.roots is empty"), "{log}");
+
+    let (cfg, log) = load_logged(&format!("{head}[mcp_fs]\nenabled = true\nroots = []\n"));
+    assert!(!cfg.unwrap().mcp_fs.is_active());
+    assert_eq!(level_lines(&log, "WARN").len(), 1, "{log}");
+
+    // a misspelt key names itself, once; the feature has no root, so it is off and warns about that too
+    let root = toml::Value::String(abs("srv/sentinel-x"));
+    for (body, key) in [
+        (format!("enable = true\nroots = [{root}]\n"), "enable"),
+        (format!("Enabled = true\nroots = [{root}]\n"), "Enabled"),
+        (format!("enabled = true\nroot = [{root}]\n"), "root"),
+        (format!("enabled = true\nRoots = [{root}]\n"), "Roots"),
+    ] {
+        let (cfg, log) = load_logged(&format!("{head}[mcp_fs]\n{body}"));
+        let cfg = cfg.expect("a misspelt key does not stop the agent");
+        assert!(!cfg.mcp_fs.is_active(), "{body:?}");
+        assert!(level_lines(&log, "ERROR").is_empty(), "{body:?}: {log}");
+        assert!(
+            log.contains(&format!("unknown key \"{key}\"")),
+            "{body:?}: {log}"
+        );
+        assert_eq!(
+            log.matches("unknown key").count(),
+            1,
+            "{body:?}: once: {log}"
+        );
+        assert!(!log.contains("sentinel-x"), "{log}");
+    }
+
+    // an unknown key next to a complete valid table: warned, the table applies
+    let (cfg, log) = load_logged(&format!(
+        "{head}[mcp_fs]\nenabled = true\nroots = [{}]\nfuture_key = 7\n",
+        toml::Value::String(abs("srv/fixture"))
+    ));
+    let cfg = cfg.unwrap();
+    assert_eq!(cfg.mcp_fs.roots, vec![abs("srv/fixture")]);
+    assert_eq!(cfg.mcp_fs.is_active(), cfg!(unix));
+    // (plus the one platform warning on Windows)
+    assert_eq!(
+        level_lines(&log, "WARN").len(),
+        1 + usize::from(cfg!(windows)),
+        "{log}"
+    );
+    assert!(log.contains("unknown key \"future_key\""), "{log}");
+    assert!(level_lines(&log, "ERROR").is_empty(), "{log}");
+
+    // a hostile key name is escaped and cut, never raw
+    let (_, log) = load_logged(&format!(
+        "{head}[mcp_fs]\n\"evil\\u001b[31m{}\" = 1\n",
+        "k".repeat(200)
+    ));
+    assert!(!log.contains('\u{1b}'), "{log:?}");
+    assert!(!log.contains(&"k".repeat(41)), "{log}");
+}
+
+/// The Windows branch of the report, from the pure function (the platform is a parameter): an
+/// enabled table with a valid root is KEPT (the commands answer `unsupported_platform`) and warned
+/// about once; a bad one is the same ERROR and the same forced-off default on any platform.
+#[test]
+fn the_windows_report_warns_and_a_bad_table_is_the_same_error_everywhere() {
+    let value: toml::Value = toml::from_str(&format!(
+        "enabled = true\nroots = [{}]\n",
+        toml::Value::String(abs("srv/fixture"))
+    ))
+    .unwrap();
+    let win = assess_on(Some(&value), true);
+    assert!(win.errors.is_empty(), "{win:?}");
+    assert_eq!(win.warnings.len(), 1, "{win:?}");
+    assert!(win.warnings[0].contains("unsupported_platform"), "{win:?}");
+    assert_eq!(win.config.gate_on(true), Gate::UnsupportedPlatform);
+    let other = assess_on(Some(&value), false);
+    assert!(
+        other.errors.is_empty() && other.warnings.is_empty(),
+        "{other:?}"
+    );
+    assert_eq!(other.config.gate_on(false), Gate::Active);
+
+    let bad: toml::Value = toml::from_str("enabled = true\nroots = [\"relative\"]\n").unwrap();
+    for is_windows in [true, false] {
+        let out = assess_on(Some(&bad), is_windows);
+        assert_eq!(out.errors.len(), 1, "{out:?}");
+        assert_eq!(out.config, McpFsConfig::default());
+        assert_eq!(out.config.gate_on(is_windows), Gate::Disabled);
+    }
+    // no table at all
+    let none = assess_on(None, true);
+    assert!(none.errors.is_empty() && none.warnings.is_empty());
+    assert_eq!(none.config, McpFsConfig::default());
+}
+
+/// The other loaders of the file (`load_default`, `load_active`, the redacted one: plain
+/// `toml::from_str`) do not fail on a bad table either: the field falls back to the disabled
+/// default there too, so no code path of the agent can be stopped by this optional feature.
+#[test]
+fn every_other_reader_of_the_file_also_survives_a_bad_table() {
+    for body in [
+        "[mcp_fs]\nmax_read_bytes = \"x\"\n",
+        "[mcp_fs]\nenabled = 1\n",
+        "[mcp_fs]\nroots = \"/srv/x\"\n",
+        "mcp_fs = 3\n",
+    ] {
+        let cfg = parse(body);
+        assert_eq!(cfg.mcp_fs, McpFsConfig::default(), "{body:?}");
     }
 }
 
@@ -301,17 +538,18 @@ fn qa_foreign_and_shell_spellings_of_a_root_are_refused_on_unix() {
     assert!(with_roots(true, vec![over]).validate().is_err());
 }
 
-/// Type errors in the file are refused by the parser, never clamped or coerced: a negative or a
-/// 4 GiB limit, a string for a bool, a string for the list, a table given twice. Limits that parse
-/// but are out of range are refused by the load.
+/// Type errors in the table are never clamped or coerced: a negative or a 4 GiB limit, a string for
+/// a bool, a string for the list. They no longer stop the agent (N5, fail-safe): the load succeeds,
+/// the feature is OFF and one ERROR names the key. Limits that parse but are out of range are the
+/// same. (A table given twice is a syntax error of the whole FILE, not of this table: the file
+/// does not parse at all and nothing can be started from it.)
 #[test]
-fn qa_wrong_types_and_out_of_range_limits_never_reach_a_running_agent() {
+fn qa_wrong_types_and_out_of_range_limits_switch_the_feature_off_and_never_stop_the_agent() {
     let head = "server_id = \"srv-1\"\nendpoint = \"https://e.test\"\n";
     for body in [
         "[mcp_fs]\nmax_read_bytes = -1\n",
         "[mcp_fs]\nmax_read_bytes = 4294967296\n",
         "[mcp_fs]\nmax_read_bytes = 9223372036854775807\n",
-        "[mcp_fs]\nmax_read_bytes = 18446744073709551615\n",
         "[mcp_fs]\nmax_read_bytes = \"1\"\n",
         "[mcp_fs]\nmax_read_bytes = 1.5\n",
         "[mcp_fs]\nmax_list_entries = -1\n",
@@ -321,15 +559,29 @@ fn qa_wrong_types_and_out_of_range_limits_never_reach_a_running_agent() {
         "[mcp_fs]\nroots = \"/srv/x\"\n",
         "[mcp_fs]\nroots = [1]\n",
         "[mcp_fs]\nroots = [[\"/srv/x\"]]\n",
-        "[mcp_fs]\nenabled = true\n[mcp_fs]\nenabled = false\n",
         "mcp_fs = true\n",
         "mcp_fs = \"on\"\n",
     ] {
-        assert!(
-            load_text(&format!("{head}{body}")).is_err(),
-            "{body:?} must not load"
-        );
+        let (loaded, log) = load_logged(&format!("{head}{body}"));
+        let cfg = loaded.unwrap_or_else(|e| panic!("{body:?} stopped the agent: {e}"));
+        assert_eq!(cfg.mcp_fs, McpFsConfig::default(), "{body:?}");
+        assert!(!cfg.mcp_fs.is_active(), "{body:?}");
+        assert_eq!(level_lines(&log, "ERROR").len(), 1, "{body:?}: {log}");
     }
+    assert!(
+        load_text(&format!(
+            "{head}[mcp_fs]\nenabled = true\n[mcp_fs]\nenabled = false\n"
+        ))
+        .is_err(),
+        "a duplicated table is a syntax error of the file"
+    );
+    assert!(
+        load_text(&format!(
+            "{head}[mcp_fs]\nmax_read_bytes = 18446744073709551615\n"
+        ))
+        .is_err(),
+        "an integer beyond i64 is a syntax error of the file"
+    );
     for (body, key) in [
         ("[mcp_fs]\nmax_read_bytes = 0\n", "max_read_bytes"),
         ("[mcp_fs]\nmax_read_bytes = 262145\n", "max_read_bytes"),
@@ -341,22 +593,29 @@ fn qa_wrong_types_and_out_of_range_limits_never_reach_a_running_agent() {
             "max_list_entries",
         ),
     ] {
-        let err = load_text(&format!("{head}{body}")).expect_err(body);
-        assert!(err.contains(key), "{body:?}: {err}");
+        let (loaded, log) = load_logged(&format!("{head}{body}"));
+        let cfg = loaded.unwrap_or_else(|e| panic!("{body:?} stopped the agent: {e}"));
+        assert_eq!(cfg.mcp_fs, McpFsConfig::default(), "{body:?}");
+        assert_eq!(level_lines(&log, "ERROR").len(), 1, "{body:?}: {log}");
+        assert!(log.contains(&format!("mcp_fs.{key}")), "{body:?}: {log}");
     }
-    // the edges load
-    assert!(load_text(&format!(
-        "{head}[mcp_fs]\nmax_read_bytes = 262144\nmax_list_entries = 1000\n"
-    ))
-    .is_ok());
-    assert!(load_text(&format!(
-        "{head}[mcp_fs]\nmax_read_bytes = 1\nmax_list_entries = 1\n"
-    ))
-    .is_ok());
+    // the edges load, with the limits as written and no ERROR
+    for (read, list) in [(262_144, 1000), (1, 1)] {
+        let (loaded, log) = load_logged(&format!(
+            "{head}[mcp_fs]\nmax_read_bytes = {read}\nmax_list_entries = {list}\n"
+        ));
+        let cfg = loaded.expect("the edge loads");
+        assert_eq!(
+            (cfg.mcp_fs.max_read_bytes, cfg.mcp_fs.max_list_entries),
+            (read, list)
+        );
+        assert!(level_lines(&log, "ERROR").is_empty(), "{log}");
+    }
 }
 
 /// Keys are case-sensitive and a misspelt one is ignored: the feature then stays OFF (fail closed),
-/// whatever else the table says (an operator typo cannot switch the feature on).
+/// whatever else the table says (an operator typo cannot switch the feature on). The warning that
+/// names the key is pinned by `an_enabled_table_without_a_root_and_a_misspelt_key_are_warned_about_once`.
 #[cfg(unix)]
 #[test]
 fn qa_a_misspelt_key_leaves_the_feature_off() {

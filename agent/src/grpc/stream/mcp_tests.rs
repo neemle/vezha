@@ -3,11 +3,13 @@
 //! backend would see. A command the agent does not answer makes the backend wait 30 s, so every
 //! command here must produce a result, and quickly.
 
+use super::super::proto::Hello;
 use super::super::proto::{
     agent_to_server, server_to_agent, AgentToServer, Command, CommandResult, CommandType,
     ServerToAgent,
 };
-use super::{serve_messages, StreamSession};
+use super::{build_hello, serve_messages, HelloFacts, StreamSession};
+use crate::config::AgentConfig;
 use crate::mcp::McpFsConfig;
 use crate::metrics::CollectorManager;
 use crate::terminal::TerminalManager;
@@ -136,4 +138,134 @@ async fn an_active_agent_answers_through_the_loop() {
         assert_eq!(result.error, "mcp_fs_not_implemented");
     }
     assert!(results[3].success && results[3].error.is_empty() && !results[3].output.is_empty());
+}
+
+// ── the Hello, built by the real constructor ────────────────────────────────────────────────────
+// `Hello.capabilities` is what the backend reads to decide whether the file commands may be sent
+// (an agent from before 1.1.0 answers nothing to them). The tests build the Hello with
+// `build_hello`, the function `run_stream` sends, from a configuration in each state.
+
+fn hello_for(mcp_fs: McpFsConfig) -> Hello {
+    let mut config = AgentConfig::new_for_join("https://e.test");
+    config.server_id = "srv-hello".to_string();
+    config.mcp_fs = mcp_fs;
+    build_hello(
+        &config,
+        "sess-hello",
+        HelloFacts {
+            agent_public_ip: String::new(),
+            local_ips: vec!["192.0.2.7".to_string()],
+            has_gui: false,
+            identity: ("hmac".to_string(), "nonce".to_string(), 1_800_000_000),
+        },
+    )
+}
+
+fn a_root() -> String {
+    if cfg!(windows) {
+        "C:\\srv\\fixture".to_string()
+    } else {
+        "/srv/fixture".to_string()
+    }
+}
+
+/// An active configuration puts exactly `mcp_fs_v1` in the Hello (on a platform that offers the
+/// files; Windows advertises nothing); every other state sends an empty list, the Hello of an agent
+/// before contract 1.1.0. The rest of the Hello is what the call put in. Planted failure: a Hello
+/// built with `capabilities: Vec::new()` (the wiring dropped) or with the capability always on:
+/// red.
+#[test]
+fn the_hello_advertises_the_capability_only_while_the_feature_is_active() {
+    let active = McpFsConfig {
+        enabled: true,
+        roots: vec![a_root()],
+        ..McpFsConfig::default()
+    };
+    let hello = hello_for(active);
+    if cfg!(unix) {
+        assert_eq!(hello.capabilities, vec!["mcp_fs_v1".to_string()]);
+    } else {
+        assert!(
+            hello.capabilities.is_empty(),
+            "no file access on this platform"
+        );
+    }
+    for (why, state) in [
+        ("default", McpFsConfig::default()),
+        (
+            "enabled=false",
+            McpFsConfig {
+                enabled: false,
+                roots: vec![a_root()],
+                ..McpFsConfig::default()
+            },
+        ),
+        (
+            "enabled, no root",
+            McpFsConfig {
+                enabled: true,
+                ..McpFsConfig::default()
+            },
+        ),
+        (
+            "enabled, bad root",
+            McpFsConfig {
+                enabled: true,
+                roots: vec!["relative".to_string()],
+                ..McpFsConfig::default()
+            },
+        ),
+    ] {
+        assert!(hello_for(state).capabilities.is_empty(), "{why}");
+    }
+    // the other fields come from the call, so the constructor is not a stub
+    assert_eq!(hello.server_id, "srv-hello");
+    assert_eq!(hello.session_id, "sess-hello");
+    assert_eq!(hello.local_ips, vec!["192.0.2.7".to_string()]);
+    assert_eq!(
+        (
+            hello.identity_hmac_hex.as_str(),
+            hello.identity_nonce_hex.as_str()
+        ),
+        ("hmac", "nonce")
+    );
+    assert_eq!(hello.identity_timestamp, 1_800_000_000);
+}
+
+/// The whole path from the file: a table that does not validate is forced off at the load, so the
+/// Hello built from the loaded configuration carries no capability and the agent started.
+#[test]
+fn a_hello_built_from_a_loaded_file_follows_the_fail_safe_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let head = "server_id = \"srv-1\"\nendpoint = \"https://e.test\"\n";
+    for (body, expect_active) in [
+        (
+            format!(
+                "[mcp_fs]\nenabled = true\nroots = [{}]\n",
+                toml::Value::String(a_root())
+            ),
+            cfg!(unix),
+        ),
+        (
+            "[mcp_fs]\nenabled = true\nroots = [\"relative\"]\n".to_string(),
+            false,
+        ),
+        ("[mcp_fs]\nenabled = \"yes\"\n".to_string(), false),
+        (String::new(), false),
+    ] {
+        std::fs::write(&path, format!("{head}{body}")).unwrap();
+        let config = AgentConfig::load(path.to_str().unwrap()).expect("the agent starts");
+        let hello = build_hello(
+            &config,
+            "s",
+            HelloFacts {
+                agent_public_ip: String::new(),
+                local_ips: Vec::new(),
+                has_gui: false,
+                identity: (String::new(), String::new(), 0),
+            },
+        );
+        assert_eq!(!hello.capabilities.is_empty(), expect_active, "{body:?}");
+    }
 }

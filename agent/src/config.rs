@@ -57,8 +57,13 @@ pub struct AgentConfig {
     pub allow_insecure_transport: Option<bool>,
     /// VEZHA-25 wave A: the operator policy of the read-only file access for MCP clients, the
     /// `[mcp_fs]` table. Absent = disabled (default deny); left out of a re-saved file while it is
-    /// the untouched default. Validated by [`AgentConfig::load`] (a bad root refuses to start).
-    #[serde(default, skip_serializing_if = "crate::mcp::McpFsConfig::is_default")]
+    /// the untouched default. FAIL-SAFE: a bad table never stops the agent, the feature is forced
+    /// off and [`AgentConfig::load`] logs why (see `mcp::config`).
+    #[serde(
+        default,
+        deserialize_with = "crate::mcp::config::lenient",
+        skip_serializing_if = "crate::mcp::McpFsConfig::is_default"
+    )]
     pub mcp_fs: crate::mcp::McpFsConfig,
 }
 
@@ -175,10 +180,20 @@ fn is_root() -> bool {
 impl AgentConfig {
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
-        let config = parse_with_placement_check(&content)?;
-        // A bad `[mcp_fs]` (a relative root, `/`, a drive root, a limit out of range) is refused
-        // here, at the run path, with a message that names the key and never a path.
-        config.mcp_fs.validate()?;
+        let mut config = parse_with_placement_check(&content)?;
+        // A bad `[mcp_fs]` (a relative root, `/`, a drive root, a limit out of range, a wrong
+        // type) must not take the host offline: the feature is forced OFF and ONE ERROR per
+        // problem is logged here, at the run path, naming the key and never a path.
+        let table = content.parse::<toml::Table>().unwrap_or_default();
+        let assessment =
+            crate::mcp::config::assess_on(table.get("mcp_fs"), crate::mcp::config::IS_WINDOWS);
+        for error in &assessment.errors {
+            tracing::error!("{error}");
+        }
+        for warning in &assessment.warnings {
+            tracing::warn!("{warning}");
+        }
+        config.mcp_fs = assessment.config;
         Ok(config)
     }
 

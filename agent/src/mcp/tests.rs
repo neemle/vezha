@@ -282,27 +282,89 @@ fn the_error_texts_follow_the_code_names() {
     assert_eq!(error_text(FsErrorCode::Disabled), ERROR_DISABLED);
 }
 
-/// The stream loop wires both hooks (the loop itself needs a server): the Hello carries the
-/// capability list of the configuration and the file commands go to `handle_command`. A tripwire in
-/// the style of the other wiring tests of this crate: it fails if either call is taken out.
+/// The stream wiring is tested by behaviour, not by reading the source: the file commands through
+/// the real message loop (`grpc/stream/mcp_tests.rs`, every command answered) and the `Hello`
+/// built by the real constructor `build_hello` (same file, both states of the configuration).
+///
+/// Windows (architect D4): an ENABLED agent with a valid root answers `mcp_fs_unsupported_platform`
+/// to the three file commands without looking at the request, never advertises the capability, and
+/// its probe says `platform_supported = false`. The platform is a parameter (`*_on(.., is_windows)`),
+/// so this runs on every host. Planted failure: `gate_on` that ignores `is_windows` (an enabled
+/// Windows agent answers a read): red.
 #[test]
-fn the_stream_is_wired_to_the_module() {
-    let stream = include_str!("../grpc/stream.rs");
-    assert!(
-        stream.contains("capabilities: crate::mcp::capabilities(&config.mcp_fs)"),
-        "Hello.capabilities is not filled from the configuration"
-    );
-    assert!(
-        stream.contains("crate::mcp::handle_command(&mcp_fs, &cmd)"),
-        "the file commands are not routed to the mcp module"
-    );
-    for arm in [
-        "CommandType::FsList",
-        "CommandType::FsStat",
-        "CommandType::FsRead",
-        "CommandType::McpProbe",
+fn an_enabled_windows_agent_answers_unsupported_platform() {
+    use crate::grpc::proto::McpProbeResponse;
+    let enabled = cfg(true, vec![abs("srv/fixture")]);
+    assert_eq!(enabled.gate_on(true), Gate::UnsupportedPlatform);
+    for command_type in [
+        CommandType::FsList,
+        CommandType::FsStat,
+        CommandType::FsRead,
     ] {
-        assert!(stream.contains(arm), "{arm} has no arm in the stream loop");
+        // garbage request: nothing may look at it
+        let id = format!("win-{}", command_type as i32);
+        let result = handle_command_on(&enabled, &command(command_type, &id), true).unwrap();
+        assert_eq!(result.command_id, id);
+        assert!(!result.success, "{command_type:?}");
+        assert_eq!(
+            result.error, "mcp_fs_unsupported_platform",
+            "{command_type:?}"
+        );
+        assert!(result.output.is_empty(), "{command_type:?}");
+    }
+    // the probe is answered: success, platform_supported = false, no capability, counts only
+    let probe = handle_command_on(&enabled, &command(CommandType::McpProbe, "p"), true).unwrap();
+    assert!(probe.success && probe.error.is_empty(), "{probe:?}");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&probe.output)
+        .expect("base64");
+    let response = McpProbeResponse::decode(bytes.as_slice()).expect("a McpProbeResponse");
+    assert!(!response.platform_supported);
+    assert!(response.capabilities.is_empty());
+    assert_eq!(response.root_count, 1);
+    assert!(!bytes.windows(7).any(|w| w == b"fixture"));
+    // never advertised on Windows, whatever the table says
+    assert!(capabilities_on(&enabled, true).is_empty());
+    // the same configuration is active elsewhere (the platform is the only difference)
+    assert_eq!(enabled.gate_on(false), Gate::Active);
+    assert_eq!(
+        capabilities_on(&enabled, false),
+        vec!["mcp_fs_v1".to_string()]
+    );
+    // (the probe of an ACTIVE agent looks at its request: none is fine for a probe)
+    let no_request = Command {
+        command_id: "p".to_string(),
+        command_type: CommandType::McpProbe as i32,
+        params: HashMap::new(),
+    };
+    let on_unix = handle_command_on(&enabled, &no_request, false).expect("answered");
+    assert!(on_unix.success, "{on_unix:?}");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&on_unix.output)
+        .expect("base64");
+    assert!(
+        McpProbeResponse::decode(bytes.as_slice())
+            .unwrap()
+            .platform_supported
+    );
+}
+
+/// "Unsupported" is only for an operator who asked for the feature: not enabled, no root or an
+/// invalid root is plain `mcp_fs_disabled` on Windows too, and the default config advertises nothing.
+#[test]
+fn a_windows_agent_that_is_not_enabled_answers_disabled() {
+    for (why, config) in [
+        ("default", McpFsConfig::default()),
+        ("enabled=false", cfg(false, vec![abs("srv/fixture")])),
+        ("no root", cfg(true, Vec::new())),
+        ("bad root", cfg(true, vec!["relative".to_string()])),
+    ] {
+        for command_type in FS_COMMANDS {
+            let result = handle_command_on(&config, &command(command_type, "w"), true).unwrap();
+            assert_eq!(result.error, "mcp_fs_disabled", "{why}: {command_type:?}");
+            assert!(!result.success && result.output.is_empty(), "{why}");
+        }
+        assert!(capabilities_on(&config, true).is_empty(), "{why}");
     }
 }
 

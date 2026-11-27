@@ -315,3 +315,21 @@ fn the_tls_decision_follows_the_scheme_in_any_letter_case() {
         assert!(stream_tls(url, None, None).is_none(), "{url}");
     }
 }
+
+fn creds() -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    Some((b"cert".to_vec(), b"key".to_vec(), b"ca".to_vec()))
+}
+
+/// The channel must get a TLS config exactly when tonic 0.14 needs one for an `https://`
+/// endpoint, whatever happened to the custom CA file (unreadable = `None`). It lives in this
+/// `*_tests.rs` file and not inline in `stream.rs`, so the private address it uses as input is
+/// outside the public-export scan (rule I05 skips test files) and needs no line-bound exception.
+#[test]
+fn stream_tls_decision_matrix() {
+    for custom in [None, Some(b"custom".to_vec())] {
+        assert!(stream_tls("https://vezha.example", creds(), custom.clone()).is_some());
+        assert!(stream_tls("http://10.0.0.1:50051", creds(), custom).is_some());
+    }
+    assert!(stream_tls("https://vezha.example", None, None).is_some());
+    assert!(stream_tls("http://10.0.0.1:50051", None, None).is_none());
+}

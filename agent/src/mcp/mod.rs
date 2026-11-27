@@ -7,7 +7,9 @@
 //! The rule of the whole module: DEFAULT DENY. Every command of the family is answered, never left
 //! silent (a silent agent makes the backend wait its 30 s command budget), and while the feature is
 //! not active (`[mcp_fs] enabled = true` and at least one valid root, see [`config::McpFsConfig`]) the
-//! answer is the stable `mcp_fs_disabled`, whatever the cloud sends.
+//! answer is the stable `mcp_fs_disabled`, whatever the cloud sends. On Windows (wave A offers no file
+//! access there, architect D4) an ENABLED agent answers `mcp_fs_unsupported_platform` to the three file
+//! commands and its probe says `platform_supported = false`; it never advertises the capability.
 
 use base64::Engine as _;
 use prost::Message as _;
@@ -19,7 +21,7 @@ use crate::grpc::proto::{
 
 pub mod config;
 
-pub use config::McpFsConfig;
+pub use config::{Gate, McpFsConfig};
 
 /// The capability the agent puts in `Hello.capabilities` while the file commands answer with content.
 pub const CAPABILITY_FS_V1: &str = "mcp_fs_v1";
@@ -33,7 +35,12 @@ pub const ERROR_NOT_IMPLEMENTED: &str = "mcp_fs_not_implemented";
 /// The capability list of a `Hello`: `["mcp_fs_v1"]` only while the feature is active, else empty
 /// (an agent with no `[mcp_fs]` table sends exactly what a release before contract 1.1.0 sent).
 pub fn capabilities(cfg: &McpFsConfig) -> Vec<String> {
-    if cfg.is_active() {
+    capabilities_on(cfg, config::IS_WINDOWS)
+}
+
+/// [`capabilities`] on a platform that is Windows or not (pure, for the tests of both).
+pub fn capabilities_on(cfg: &McpFsConfig, is_windows: bool) -> Vec<String> {
+    if cfg.gate_on(is_windows) == Gate::Active {
         vec![CAPABILITY_FS_V1.to_string()]
     } else {
         Vec::new()
@@ -59,13 +66,31 @@ pub fn is_mcp_command(command_type: CommandType) -> bool {
 /// The answer to `cmd`, or `None` when it is not one of the four file commands. Pure and
 /// synchronous: the stream loop sends the result. Never inspects `params` while the feature is off.
 pub fn handle_command(cfg: &McpFsConfig, cmd: &Command) -> Option<CommandResult> {
+    handle_command_on(cfg, cmd, config::IS_WINDOWS)
+}
+
+/// [`handle_command`] on a platform that is Windows or not (pure, for the tests of both).
+pub fn handle_command_on(
+    cfg: &McpFsConfig,
+    cmd: &Command,
+    is_windows: bool,
+) -> Option<CommandResult> {
     let command_type = cmd.command_type();
     if !is_mcp_command(command_type) {
         return None;
     }
     let command_id = cmd.command_id.clone();
-    if !cfg.is_active() {
-        return Some(refusal(command_id, ERROR_DISABLED));
+    match cfg.gate_on(is_windows) {
+        Gate::Disabled => return Some(refusal(command_id, ERROR_DISABLED)),
+        // like `Disabled`, `params` is never looked at; the probe tells what this host can do
+        Gate::UnsupportedPlatform if command_type == CommandType::McpProbe => {
+            return Some(probe(cfg, command_id, is_windows));
+        }
+        Gate::UnsupportedPlatform => {
+            let code = FsErrorCode::UnsupportedPlatform;
+            return Some(refusal(command_id, &error_text(code)));
+        }
+        Gate::Active => {}
     }
     // The envelope is checked before anything else: a request that is missing, over the cap or not
     // the message of the command is refused with its own code (slice A2 uses the decoded request).
@@ -73,7 +98,7 @@ pub fn handle_command(cfg: &McpFsConfig, cmd: &Command) -> Option<CommandResult>
         return Some(refusal(command_id, &error_text(code)));
     }
     Some(match command_type {
-        CommandType::McpProbe => probe(cfg, command_id),
+        CommandType::McpProbe => probe(cfg, command_id, is_windows),
         _ => not_implemented(command_id),
     })
 }
@@ -129,14 +154,14 @@ fn not_implemented(command_id: String) -> CommandResult {
 }
 
 /// `MCP_PROBE`: what the host allows. Reports counts and limits only, never a path.
-fn probe(cfg: &McpFsConfig, command_id: String) -> CommandResult {
+fn probe(cfg: &McpFsConfig, command_id: String, is_windows: bool) -> CommandResult {
     let response = McpProbeResponse {
         error: FsErrorCode::Unspecified as i32,
         root_count: u32::try_from(cfg.roots.len()).unwrap_or(u32::MAX),
         max_read_bytes: cfg.max_read_bytes,
         max_list_entries: cfg.max_list_entries,
-        platform_supported: config::platform_supported(),
-        capabilities: capabilities(cfg),
+        platform_supported: config::platform_supported_on(is_windows),
+        capabilities: capabilities_on(cfg, is_windows),
     };
     CommandResult {
         command_id,

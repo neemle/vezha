@@ -179,6 +179,43 @@ fn handle_welcome(
     Ok(())
 }
 
+/// What `run_stream` measures about the host for its `Hello` (everything else is read from the
+/// configuration or the build).
+struct HelloFacts {
+    agent_public_ip: String,
+    local_ips: Vec<String>,
+    has_gui: bool,
+    /// The signature of the Hello: `(hmac_hex, nonce_hex, timestamp)` from `sign_hello_identity`.
+    identity: (String, String, i64),
+}
+
+/// The first message of every stream. One function so that a test can build the real thing from a
+/// configuration and read what the agent advertises.
+fn build_hello(config: &AgentConfig, session_id: &str, facts: HelloFacts) -> Hello {
+    let (identity_hmac_hex, identity_nonce_hex, identity_timestamp) = facts.identity;
+    Hello {
+        server_id: config.server_id.clone(),
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        hostname: hostname::get()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        os: std::env::consts::OS.to_string(),
+        os_version: sysinfo::System::long_os_version().unwrap_or_default(),
+        arch: std::env::consts::ARCH.to_string(),
+        proxy_in_use: config.proxy.enabled,
+        proxy_type: config.proxy.proxy_type.clone(),
+        agent_public_ip: facts.agent_public_ip,
+        local_ips: facts.local_ips,
+        session_id: session_id.to_string(),
+        has_gui: facts.has_gui,
+        identity_hmac_hex,
+        identity_nonce_hex,
+        identity_timestamp,
+        // "mcp_fs_v1" only while the file commands are really active on this host
+        capabilities: crate::mcp::capabilities(&config.mcp_fs),
+    }
+}
+
 /// Upper bound of the process entry limit (`run_stream` applies it to the Welcome, `serve_messages`
 /// to every ConfigUpdate).
 const MAX_PROCESS_ENTRIES: u32 = 2000;
@@ -233,28 +270,18 @@ async fn run_stream(
         &AgentConfig::data_dir(),
     );
 
-    tx.send(AgentToServer {
-        payload: Some(agent_to_server::Payload::Hello(Hello {
-            server_id: config.server_id.clone(),
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            hostname: hostname::get()
-                .map(|h| h.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            os: std::env::consts::OS.to_string(),
-            os_version: sysinfo::System::long_os_version().unwrap_or_default(),
-            arch: std::env::consts::ARCH.to_string(),
-            proxy_in_use: config.proxy.enabled,
-            proxy_type: config.proxy.proxy_type.clone(),
+    let hello = build_hello(
+        config,
+        &session_id,
+        HelloFacts {
             agent_public_ip,
             local_ips,
-            session_id: session_id.clone(),
             has_gui,
-            identity_hmac_hex,
-            identity_nonce_hex,
-            identity_timestamp,
-            // "mcp_fs_v1" only while the file commands are really active on this host
-            capabilities: crate::mcp::capabilities(&config.mcp_fs),
-        })),
+            identity: (identity_hmac_hex, identity_nonce_hex, identity_timestamp),
+        },
+    );
+    tx.send(AgentToServer {
+        payload: Some(agent_to_server::Payload::Hello(hello)),
     })
     .await?;
 
@@ -1172,27 +1199,6 @@ mod hello_signing_tests {
             .map(|_| sign_hello_with_secret(&SECRET, "srv", "sess", 1_800_000_000).1)
             .collect();
         assert_eq!(nonces.len(), 1_000);
-    }
-}
-
-#[cfg(test)]
-mod tls_tests {
-    use super::stream_tls;
-
-    fn creds() -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-        Some((b"cert".to_vec(), b"key".to_vec(), b"ca".to_vec()))
-    }
-
-    /// The channel must get a TLS config exactly when tonic 0.14 needs one for an `https://`
-    /// endpoint, whatever happened to the custom CA file (unreadable = `None`).
-    #[test]
-    fn stream_tls_decision_matrix() {
-        for custom in [None, Some(b"custom".to_vec())] {
-            assert!(stream_tls("https://vezha.example", creds(), custom.clone()).is_some());
-            assert!(stream_tls("http://10.0.0.1:50051", creds(), custom).is_some());
-        }
-        assert!(stream_tls("https://vezha.example", None, None).is_some());
-        assert!(stream_tls("http://10.0.0.1:50051", None, None).is_none());
     }
 }
 

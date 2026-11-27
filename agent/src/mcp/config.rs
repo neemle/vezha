@@ -11,10 +11,18 @@
 //!
 //! Default deny: an absent table, `enabled = false` and an empty `roots` list all mean "off". The
 //! feature is active only when `enabled` is true AND at least one valid root is configured AND the
-//! platform can offer it ([`McpFsConfig::is_active`]). A root that is relative, not normalised,
-//! empty, or a filesystem root (`/`, a drive root) is a configuration error: the agent refuses to
-//! start with it ([`McpFsConfig::validate`], called by `AgentConfig::load`), it is never silently
-//! dropped or widened.
+//! platform can offer it ([`McpFsConfig::gate_on`]). On Windows (not offered in wave A) an enabled
+//! table with a valid root is `UnsupportedPlatform`: the file commands answer
+//! `mcp_fs_unsupported_platform` and the probe says `platform_supported = false`.
+//!
+//! FAIL-SAFE (an optional feature must never take a managed host offline): a bad `[mcp_fs]` (a
+//! relative root, `/`, a drive root, a limit out of range, a value of the wrong type, a table that
+//! is not a table) does NOT stop the agent. [`assess_on`] (called once by `AgentConfig::load`, at
+//! start) forces the feature OFF and reports one ERROR per problem, naming the key and the index
+//! (`mcp_fs.roots[1] ...`), never the path or any root content. `enabled = true` without a root
+//! and a key this agent does not know (a typo such as `root`) are reported as one WARN each; the
+//! unknown key is ignored, the rest of the table applies. A root is never silently dropped or
+//! widened: any error switches the whole feature off.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -64,9 +72,133 @@ impl Default for McpFsConfig {
     }
 }
 
-/// True when this operating system can offer the file commands (Unix only in wave A).
-pub const fn platform_supported() -> bool {
-    cfg!(unix)
+/// This build runs on Windows (a constant of the build; every decision takes it as a parameter so
+/// that the Windows behaviour is testable on any platform).
+pub const IS_WINDOWS: bool = cfg!(windows);
+
+/// True when the operating system can offer the file commands: everything but Windows in wave A
+/// (architect decision D4).
+pub const fn platform_supported_on(is_windows: bool) -> bool {
+    !is_windows
+}
+
+/// What the file commands do on this host (see [`McpFsConfig::gate_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Off: the operator did not enable it or gave no valid root. `mcp_fs_disabled`.
+    Disabled,
+    /// The operator enabled it with a valid root but this operating system cannot offer it
+    /// (Windows in wave A): `mcp_fs_unsupported_platform`, the probe says so.
+    UnsupportedPlatform,
+    /// The file commands answer with content.
+    Active,
+}
+
+/// The keys of the table (for the unknown-key warning).
+const KNOWN_KEYS: [&str; 4] = ["enabled", "roots", "max_read_bytes", "max_list_entries"];
+
+/// The `deserialize_with` of `AgentConfig.mcp_fs`: a value that does not fit the table (a wrong
+/// type, a table that is not one) becomes the DISABLED default instead of an error, so no loader of
+/// the file can fail on this optional feature. [`assess_on`] says why, once, at start.
+pub fn lenient<'de, D>(deserializer: D) -> Result<McpFsConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <toml::Value as Deserialize>::deserialize(deserializer)?;
+    Ok(value.try_into().unwrap_or_default())
+}
+
+/// The outcome of reading `[mcp_fs]`: the configuration to run with and what to tell the operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    /// The configuration to run with: as written when it is valid, the DISABLED default after an
+    /// error.
+    pub config: McpFsConfig,
+    /// Logged at ERROR, once each. Key names and indexes only.
+    pub errors: Vec<String>,
+    /// Logged at WARN, once each.
+    pub warnings: Vec<String>,
+}
+
+/// Reads the `[mcp_fs]` value of the parsed `agent.toml` (`None` = no table) on a platform that is
+/// Windows or not. Never fails; see the module comment for the semantics.
+pub fn assess_on(value: Option<&toml::Value>, is_windows: bool) -> Assessment {
+    let mut out = Assessment {
+        config: McpFsConfig::default(),
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let Some(value) = value else {
+        return out;
+    };
+    let Some(table) = value.as_table() else {
+        out.errors.push(
+            "mcp_fs is not a table ([mcp_fs] with enabled, roots, max_read_bytes, \
+             max_list_entries): the file access is OFF"
+                .to_string(),
+        );
+        return out;
+    };
+    for key in table.keys() {
+        if !KNOWN_KEYS.contains(&key.as_str()) {
+            // the key name only, escaped and cut: it is operator text and ends up in a log
+            let shown: String = key.chars().take(40).collect();
+            out.warnings.push(format!(
+                "mcp_fs has an unknown key {shown:?}, it is ignored (known keys: {})",
+                KNOWN_KEYS.join(", ")
+            ));
+        }
+    }
+    if let Some(v) = table.get("enabled") {
+        wrong_type_if(!v.is_bool(), "enabled", &mut out.errors);
+    }
+    if let Some(v) = table.get("roots") {
+        let strings = v
+            .as_array()
+            .is_some_and(|a| a.iter().all(toml::Value::is_str));
+        wrong_type_if(!strings, "roots", &mut out.errors);
+    }
+    for key in ["max_read_bytes", "max_list_entries"] {
+        if let Some(v) = table.get(key) {
+            let fits = v.clone().try_into::<u32>().is_ok();
+            wrong_type_if(!fits, key, &mut out.errors);
+        }
+    }
+    if !out.errors.is_empty() {
+        return out;
+    }
+    let Ok(config) = value.clone().try_into::<McpFsConfig>() else {
+        out.errors
+            .push("mcp_fs is not valid: the file access is OFF".to_string());
+        return out;
+    };
+    if let Err(why) = config.validate() {
+        out.errors.push(format!("{why}: the file access is OFF"));
+        return out;
+    }
+    if config.enabled && config.roots.is_empty() {
+        out.warnings.push(
+            "mcp_fs.enabled is true but mcp_fs.roots is empty: the file access stays OFF"
+                .to_string(),
+        );
+    }
+    if config.gate_on(is_windows) == Gate::UnsupportedPlatform {
+        out.warnings.push(
+            "mcp_fs is enabled but this platform does not offer file access in this release: \
+             the commands answer mcp_fs_unsupported_platform"
+                .to_string(),
+        );
+    }
+    out.config = config;
+    out
+}
+
+fn wrong_type_if(wrong: bool, key: &str, errors: &mut Vec<String>) {
+    if wrong {
+        errors.push(format!(
+            "mcp_fs.{key} has a value of the wrong type or out of range: the file access is OFF"
+        ));
+    }
 }
 
 impl McpFsConfig {
@@ -101,11 +233,24 @@ impl McpFsConfig {
         Ok(())
     }
 
-    /// The feature answers file commands with content: enabled, at least one root, a valid
-    /// configuration (re-checked here, so a value built in code or changed after the load cannot
-    /// open `/`), and a platform that supports it.
+    /// What the file commands do: enabled with at least one valid root (re-checked here, so a value
+    /// built in code or changed after the load cannot open `/`) is `Active`, or
+    /// `UnsupportedPlatform` where the platform cannot offer it; anything else is `Disabled` (an
+    /// operator who did not switch it on, or gave no usable root, gets the plain "off").
+    pub fn gate_on(&self, is_windows: bool) -> Gate {
+        if !self.enabled || self.roots.is_empty() || self.validate().is_err() {
+            Gate::Disabled
+        } else if !platform_supported_on(is_windows) {
+            Gate::UnsupportedPlatform
+        } else {
+            Gate::Active
+        }
+    }
+
+    /// The file commands answer with content on this build.
+    #[cfg(test)]
     pub fn is_active(&self) -> bool {
-        self.enabled && !self.roots.is_empty() && platform_supported() && self.validate().is_ok()
+        self.gate_on(IS_WINDOWS) == Gate::Active
     }
 }
 
