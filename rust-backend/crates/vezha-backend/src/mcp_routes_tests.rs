@@ -48,6 +48,42 @@ async fn app_with_mcp(on: bool) -> TestApp {
     }
 }
 
+/// Credentials that cannot be a token (absent, not `vzm_`, wrong length, not base64url) are refused
+/// BEFORE any query and count against the global brake like an unknown token does: with a pool that has
+/// no database behind it (plain tier) the first three are `invalid_token`, then the process brakes and
+/// only one lookup a second passes, so a flood of them is `rate_limited`.
+#[tokio::test]
+async fn a_flood_of_malformed_credentials_trips_the_brake_without_touching_the_database() {
+    use crate::mcp::authz::{Denial, FS_READ, authorize_call};
+    let app = TestApp::builder()
+        .business_pool(PgPool::unconnected())
+        .config_value("MCP_ENABLED", "1")
+        .config_value("MCP_INVALID_TOKENS_PER_MIN", "3")
+        .config_value("MCP_BRAKED_LOOKUPS_PER_SEC", "1")
+        .build()
+        .await;
+    let server = uuid::Uuid::from_u128(1);
+    let mut answers = Vec::new();
+    for i in 0..12 {
+        let credential = if i % 2 == 0 { Some("vzm_nope") } else { None };
+        answers.push(
+            authorize_call(&app.state, credential, server, FS_READ, None)
+                .await
+                .unwrap_err(),
+        );
+    }
+    assert!(
+        answers.iter().take(3).all(|a| *a == Denial::InvalidToken),
+        "{answers:?}"
+    );
+    assert!(
+        answers.iter().any(|a| matches!(a, Denial::RateLimited(_))),
+        "the brake never tripped: {answers:?}"
+    );
+    // nothing was asked of the database: the pool has none, a lookup would have been `unavailable`
+    assert!(!answers.contains(&Denial::Unavailable), "{answers:?}");
+}
+
 // ---------------------------------------------------------------------------
 // the inventory
 // ---------------------------------------------------------------------------
