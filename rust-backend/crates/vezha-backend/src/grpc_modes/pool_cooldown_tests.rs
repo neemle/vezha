@@ -163,7 +163,7 @@ async fn five_concurrent_enrollment_calls_against_a_hung_database_fail_within_th
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let enrollment = Enrollment::start_with_pool(&app.state, pool.clone()).await;
     let mut tokens = Vec::new();
     for _ in 0..2 {
@@ -224,7 +224,7 @@ async fn callers_whose_connection_closed_under_them_share_one_hung_reconnect() {
     let clock = ManualClock::new();
     // a connection per caller (VEZHA-33: exclusive checkout): room for the five
     let pool = pool_on(&fake, &clock).await.with_max_size(5);
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_over(&app, pool.clone());
 
     let joins = tokio::spawn(async move {
@@ -277,9 +277,9 @@ async fn the_agent_handshake_fails_within_the_unauthenticated_bound_when_the_dat
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut state = (*app.state).clone();
-    state.business_db = Some(pool.clone());
+    state.business_db = pool.clone();
     let ingress = Ingress::start(&state).await;
     hung(&fake, &pool).await;
     let attempts = fake.accepted();
@@ -321,7 +321,7 @@ async fn an_unauthenticated_caller_does_not_wait_for_the_longer_attempt_of_anoth
             WINDOW,
             clock.as_clock(),
         );
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let runtime = Arc::new(GrpcRuntimeState::new(
         pool.clone(),
         app.state.agent_hub.clone(),
@@ -408,7 +408,7 @@ async fn a_refusing_database_costs_one_attempt_per_window() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_over(&app, pool.clone());
     fake.cut();
     until_closed(&pool).await;
@@ -461,7 +461,7 @@ async fn an_outage_is_one_error_line_per_window_with_the_count_of_those_held_bac
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let runtime = Arc::new(GrpcRuntimeState::new(
         pool.clone(),
         app.state.agent_hub.clone(),
@@ -562,7 +562,7 @@ async fn the_first_call_after_the_window_reconnects_and_later_calls_succeed() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let runtime = Arc::new(GrpcRuntimeState::new(
         pool.clone(),
         app.state.agent_hub.clone(),
@@ -603,7 +603,7 @@ async fn a_healthy_database_is_served_as_before() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let runtime = Arc::new(GrpcRuntimeState::new(
         pool.clone(),
         app.state.agent_hub.clone(),
@@ -1050,7 +1050,7 @@ async fn enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_re
     let fake = FaultyPostgres::never_answering_a_query().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_with_call_bound(&app, pool.clone());
     let token = unissued_bootstrap_token();
     let attempts = fake.accepted();
@@ -1134,7 +1134,7 @@ async fn a_call_out_of_time_condemns_only_the_connection_it_used() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_with_call_bound(&app, pool.clone());
     let generation = pool.generation();
 
@@ -1182,7 +1182,7 @@ async fn a_step_inside_the_call_bound_is_answered_as_before() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let clock = ManualClock::new();
     let pool = pool_on(&fake, &clock).await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_with_call_bound(&app, pool.clone());
     let generation = pool.generation();
     let answer = service

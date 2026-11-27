@@ -328,8 +328,8 @@ fn the_cap_is_exact_on_the_config_built_from_the_address_field() {
 // ---- route probes -----------------------------------------------------------------------------
 
 use super::characterization::{
-    Env, TestDirs, Who, assert_clean_environment, build_memory_app, build_unseeded_database_app,
-    token_spec,
+    Env, TestDirs, Who, assert_clean_environment, build_unconnected_app,
+    build_unseeded_database_app, token_spec,
 };
 use super::http_harness::{HttpResponse, TestRequest, next_client_ip};
 
@@ -384,7 +384,7 @@ async fn a_huge_body_is_refused_by_the_body_limit_and_a_big_one_by_the_cap() {
 #[tokio::test]
 async fn a_mistyped_field_is_a_422_that_never_repeats_a_string_or_a_structure() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     for (raw, secret) in [
         (
             r#"{"type":"Email","email":{"a":"s3cret-token-1"}}"#,

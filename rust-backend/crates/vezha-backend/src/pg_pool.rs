@@ -829,6 +829,78 @@ impl PgPool {
         })
     }
 
+    /// Pre-opens connections until the pool holds `wanted` (at most `max_size`), so that a process
+    /// that has just started meets its first crowd with more than the one connection `with_config`
+    /// opened (VEZHA-33 TL review of F2: a cold pool serves a burst through one single-flight
+    /// connect at a time, and the callers queued for a permit run out of their acquire bound while
+    /// it does). Best effort and never fatal: the start has already proved the database
+    /// reachable, so a connection that cannot be opened ends the warm-up with a warning, and the
+    /// pool goes on with what it has (the first callers open the rest, as before). The whole
+    /// warm-up, not each connect, is bounded by `POSTGRES_CONNECT_TIMEOUT`. A place of the pool
+    /// that a caller holds is never taken: the warm-up only adds connections for the idle list.
+    /// Returns the number of connections the pool holds afterwards.
+    pub(crate) async fn warm(&self, wanted: usize) -> usize {
+        let wanted = wanted.min(self.shared.max_size);
+        let deadline = TokioInstant::now() + POSTGRES_CONNECT_TIMEOUT;
+        while self.open_connections() < wanted {
+            // a place of the pool for the connect, as a caller has: the pool never holds more
+            // connections than it has places
+            let Ok(permit) = self.shared.permits.clone().try_acquire_owned() else {
+                break;
+            };
+            // one connect at a time, like `get_as` (the same single-attempt lock)
+            let Ok(_reconnecting) =
+                tokio::time::timeout_at(deadline, self.health.reconnecting.lock()).await
+            else {
+                break;
+            };
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match connect_postgres_within(&self.conn_str, "warm-up", remaining).await {
+                Ok(client) => {
+                    let mut state = self.shared.lock();
+                    if state.idle.len() + state.checked_out.len() >= self.shared.max_size {
+                        break;
+                    }
+                    state.idle.push(Slot {
+                        id: self.next_id(),
+                        client,
+                        opened_at: Instant::now(),
+                    });
+                }
+                Err(e) => {
+                    warn!(
+                        e = %format_args!("{e:#}"),
+                        open = self.open_connections(),
+                        wanted,
+                        "database pool warm-up stopped: the pool starts with the connections it has"
+                    );
+                    break;
+                }
+            }
+            drop(permit);
+        }
+        self.open_connections()
+    }
+
+    /// TEST-ONLY (VEZHA-33 F2): a pool with no database behind it and never any: it holds no
+    /// connection and its connection string is empty, so every `get()` fails at once, without a
+    /// socket, with the pool's 503 `0x00090001` (what a database that is down answers). It lets a
+    /// test build the real router and state for everything the router decides before its first
+    /// database access (anonymous and invalid-token refusals, the CSRF and rate-limit layers, path
+    /// and body refusals) without a Postgres, and for the state a test needs only as a shell around
+    /// a pool of its own. It is not a store: nothing can be read from it or written to it.
+    #[cfg(test)]
+    pub(crate) fn unconnected() -> Self {
+        Self {
+            conn_str: String::new(),
+            shared: PoolShared::new(&PoolConfig::new(1)),
+            health: PoolHealth::new(),
+        }
+    }
+
     /// TEST-ONLY: the same pool with its own reconnect bound, hold-off window and clock (a test
     /// cannot wait 10 s per attempt, nor wait out the window, and moves the clock by hand).
     #[cfg(test)]
@@ -937,6 +1009,16 @@ impl PgPool {
             new.idle.append(&mut old.idle);
         }
         Self { shared, ..self }
+    }
+
+    /// TEST-ONLY: closes idle connections until at most `keep` are open (the pool of a start before
+    /// its warm-up): the fault-injection tests (VEZHA-214, VEZHA-218) were written for a pool with
+    /// ONE connection, "the old one is condemned, the next tick needs a new connection".
+    #[cfg(test)]
+    pub(crate) fn cool_to(&self, keep: usize) {
+        let mut state = self.shared.lock();
+        let held = state.checked_out.len();
+        state.idle.truncate(keep.saturating_sub(held));
     }
 
     /// TEST-ONLY: the most recently used idle connection, WITHOUT looking at whether it may be used

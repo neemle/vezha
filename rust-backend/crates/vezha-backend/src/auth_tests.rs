@@ -608,7 +608,7 @@ async fn app_non_admin_token_is_forbidden_on_the_admin_route() {
 
 #[tokio::test]
 async fn app_without_a_token_is_unauthorized() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     for route in [ADMIN_ROUTE, USER_ROUTE, "/api/auth/me"] {
         let response = app.request("GET", route, None).await;
         assert_error(&response, StatusCode::UNAUTHORIZED, ERR_MISSING_TOKEN);
@@ -768,7 +768,6 @@ async fn stored_admin_flag(app: &TestApp, id: Uuid) -> bool {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_platform_admin_reaches_the_admin_route() {
     let (app, fx) = seeded_app().await;
-    assert!(app.state.business_db.is_some(), "database-backed mode");
     let token = app.stub.mint(&fx.platform_admin.token_spec().admin());
     let (status, body) = app
         .request("GET", "/api/platform-admin/users", Some(&token))

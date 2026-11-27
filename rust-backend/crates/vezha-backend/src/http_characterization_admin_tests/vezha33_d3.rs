@@ -334,13 +334,7 @@ async fn the_refusals_of_the_licence_writes_leave_no_lock_and_no_open_transactio
     // one for the next request: the pool's newest connection id (`generation`) moves and the
     // number of open connections changes. The requests below run one after the other, so the one
     // connection the first refusal used must serve all the others.
-    let pool = built
-        .app
-        .state
-        .business_db
-        .as_ref()
-        .expect("a business pool")
-        .clone();
+    let pool = built.app.state.business_db.clone();
     let mut pool_after_the_first = None;
     for (method, path, body, code) in refusals {
         let answer = call(&built, Some(Who::Admin), method, &path, body).await;
@@ -566,8 +560,8 @@ fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock()
             "`{name}` reads or writes the store"
         );
         assert!(
-            body.contains("ok_or_else(ApiError::pool_unavailable)"),
-            "`{name}` answers the pool's 503 without a business database"
+            body.contains("business_db") && !body.contains("business_db.as_ref()"),
+            "`{name}` takes the pool of the state (no Option left, VEZHA-33 F2)"
         );
         // the comments say what the old answers were; the code must not answer them again
         let code_only: String = body

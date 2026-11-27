@@ -506,8 +506,8 @@ async fn app_with_pool(db: TestDb, size: usize) -> TestApp {
         .expect("build the real AppState");
     {
         let inner = Arc::get_mut(&mut state).expect("the state is not shared yet");
-        let pool = inner.business_db.take().expect("a pool");
-        inner.business_db = Some(pool.with_max_size(size));
+        let pool = inner.business_db.clone();
+        inner.business_db = pool.with_max_size(size);
     }
     let router = build_router(state.clone(), false);
     TestApp {
@@ -579,7 +579,7 @@ async fn db_a_production_sized_pool_serves_200_requests_while_50_wait_for_the_id
     let db = TestDb::create().await.expect("create the test database");
     let app = Arc::new(app_with_pool(db, 10).await);
     assert_eq!(
-        app.state.business_db.as_ref().unwrap().stats().max_size,
+        app.state.business_db.stats().max_size,
         10,
         "the pool of a business API"
     );
@@ -643,7 +643,7 @@ async fn db_a_production_sized_pool_serves_200_requests_while_50_wait_for_the_id
     );
     assert!(during.errors.is_empty(), "{:?}", during.errors);
     // the pool is entirely free for somebody else too
-    let pool = app.state.business_db.clone().expect("a pool");
+    let pool = app.state.business_db.clone();
     let held = tokio::time::timeout(StdDuration::from_secs(10), async {
         let mut held = Vec::new();
         for _ in 0..10 {

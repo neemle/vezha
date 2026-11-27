@@ -254,7 +254,7 @@ fn every_terminal_audit_site_uses_the_counting_helper() {
 
 fn state_with(pool: PgPool, base: &AppState) -> AppState {
     let mut state = base.clone();
-    state.business_db = Some(pool);
+    state.business_db = pool;
     state
 }
 
@@ -264,7 +264,7 @@ fn state_with(pool: PgPool, base: &AppState) -> AppState {
 /// missing. The body says nothing of the database.
 #[tokio::test]
 async fn a_license_level_that_cannot_be_read_answers_503_not_free() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let server = Uuid::new_v4();
 
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
@@ -374,7 +374,7 @@ async fn a_scrape_that_cannot_read_the_database_serves_the_last_gauges_and_says_
         } else {
             PgPool::new(fake.url(), "metrics-test").await.unwrap()
         };
-        let app = TestApp::in_memory().await;
+        let app = TestApp::unconnected().await;
         let state = state_with(pool, &app.state);
         // the values of an earlier, healthy scrape
         state.metrics.total_servers.set(7);

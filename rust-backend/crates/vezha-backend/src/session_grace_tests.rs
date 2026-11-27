@@ -242,8 +242,8 @@ async fn wait_until_closed(pool: &PgPool) {
 async fn a_cut_database_ends_a_members_session_at_the_limit_and_leaves_the_admins() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "grace-test").await.unwrap();
-    let mut state = (*TestApp::in_memory().await.state).clone();
-    state.business_db = Some(pool.clone());
+    let mut state = (*TestApp::unconnected().await.state).clone();
+    state.business_db = pool.clone();
     state.session_unanswered_tick_limit = 3;
     let state = Arc::new(state);
     let (user, server) = (Uuid::new_v4(), Uuid::new_v4());
@@ -345,8 +345,8 @@ async fn a_cut_database_ends_a_members_session_at_the_limit_and_leaves_the_admin
 async fn a_limit_of_zero_keeps_the_session_for_the_whole_outage() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "grace-test").await.unwrap();
-    let mut state = (*TestApp::in_memory().await.state).clone();
-    state.business_db = Some(pool.clone());
+    let mut state = (*TestApp::unconnected().await.state).clone();
+    state.business_db = pool.clone();
     state.session_unanswered_tick_limit = 0;
     let state = Arc::new(state);
     let user = Uuid::new_v4();

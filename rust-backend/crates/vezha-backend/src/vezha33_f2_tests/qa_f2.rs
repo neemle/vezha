@@ -1,0 +1,713 @@
+//! VEZHA-33 F2 QA (independent): what the slice's own tests did not pin.
+//!
+//! * plain: `PgPool::unconnected()` is test-only and cannot be reached from production code;
+//!   `/api/health` answers 503 when the pool connects but the statement fails (the dev pinned
+//!   only the "no connection" arm); the production `health` function is database-only (pin).
+//! * database: the `cluster_access_grants` arm of the membership and rank gates (the arm that the
+//!   dev's own planted failure did not reach) seen out of band, and the three gate helpers at the
+//!   PRODUCTION pool size (10, 5 s acquire bound) under 2000 gate calls + 200 cluster-scoped
+//!   requests while a request is parked on external I/O (the identity provider). No assertion is
+//!   made on a time; the numbers are printed (`QA_F2_STARVATION`), the assertions are "no error"
+//!   and "nothing held".
+
+use super::{World, caller};
+use crate::db_fault_harness::FaultyPostgres;
+use crate::http_harness::{TestApp, TestRequest, next_client_ip};
+use crate::oidc_stub::*;
+use crate::pg_pool::PoolConfig;
+use crate::*;
+use std::sync::Arc;
+use std::time::Duration as StdDur;
+
+// ---------------------------------------------------------------------------
+// plain tier
+// ---------------------------------------------------------------------------
+
+fn src_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+/// The modules `main.rs` declares as test-only (`#[cfg(test)]` on the line before `mod name;`).
+fn production_modules(main: &str) -> Vec<String> {
+    let lines: Vec<&str> = main.lines().collect();
+    let mut found = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("mod ")
+            .or_else(|| trimmed.strip_prefix("pub(crate) mod "))
+        else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(';') else {
+            continue;
+        };
+        let test_only = n > 0 && lines[n - 1].trim() == "#[cfg(test)]";
+        if !test_only {
+            found.push(name.to_string());
+        }
+    }
+    found
+}
+
+/// `PgPool::unconnected()` is a test double of a database that is down. If it were compiled into
+/// the production binary, or called from a production module, a start without a database could
+/// "succeed" over it. It is `#[cfg(test)]`, and no production module of the crate names it.
+#[test]
+fn qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it() {
+    let pool = std::fs::read_to_string(src_dir().join("pg_pool.rs")).unwrap();
+    let at = pool
+        .find("pub(crate) fn unconnected()")
+        .expect("the test-only constructor");
+    let before: Vec<&str> = pool[..at]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .take(2)
+        .collect();
+    assert!(
+        before.contains(&"#[cfg(test)]"),
+        "`PgPool::unconnected` lost its #[cfg(test)]: {before:?}"
+    );
+    let main = std::fs::read_to_string(src_dir().join("main.rs")).unwrap();
+    let production_main = &main[..main
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("tests module")];
+    for name in ["unconnected", "PgPool::unconnected"] {
+        assert!(
+            !production_main.contains(name),
+            "production code of main.rs names `{name}`"
+        );
+    }
+    // every other production module (top-level file of it; a `#[cfg(test)]` tail is cut off)
+    let mut scanned = 0;
+    for module in production_modules(&main) {
+        let path = src_dir().join(format!("{module}.rs"));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        scanned += 1;
+        let production = text.split("\n#[cfg(test)]").next().unwrap();
+        if module == "pg_pool" {
+            // the one definition, behind the attribute checked above
+            assert_eq!(
+                production.matches("unconnected").count(),
+                0,
+                "pg_pool.rs names `unconnected` outside its #[cfg(test)] part"
+            );
+            continue;
+        }
+        assert!(
+            !production.contains("unconnected()"),
+            "{module}.rs (a production module) calls `unconnected()`"
+        );
+    }
+    assert!(
+        scanned > 20,
+        "the scan covered the production modules: {scanned}"
+    );
+}
+
+/// The `health` handler is the database and nothing else: a connection from the pool, a
+/// `SELECT 1`, 200 `ok` only when both worked, 503 `db_unavailable` otherwise.
+#[test]
+fn qa_the_health_handler_is_database_only() {
+    let main = std::fs::read_to_string(src_dir().join("main.rs")).unwrap();
+    let at = main
+        .find("async fn health(State(state): State<Arc<AppState>>)")
+        .expect("the health handler");
+    let body = &main[at..at + main[at..].find("\n}\n").unwrap()];
+    assert!(body.contains("state.business_db.get().await"), "{body}");
+    assert!(body.contains("SELECT 1"), "{body}");
+    assert_eq!(
+        body.matches("StatusCode::SERVICE_UNAVAILABLE").count(),
+        2,
+        "{body}"
+    );
+    assert_eq!(body.matches("StatusCode::OK").count(), 1, "{body}");
+    assert!(!body.contains("in_memory"), "{body}");
+}
+
+/// The pool connects but the statement fails: the probe is 503 `db_unavailable`, never 200. (The
+/// dev pinned the arm where the pool cannot give a connection; a probe that ignored the result of
+/// `SELECT 1` would still have passed.)
+#[tokio::test]
+async fn qa_health_over_a_pool_whose_statement_fails_is_unavailable() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "qa-health").await.unwrap();
+    {
+        let guard = pool.get().await.unwrap();
+        assert!(guard.query_opt("SELECT 1", &[]).await.is_err(), "premise");
+    }
+    let app = TestApp::over_pool(pool).await;
+    let health = app
+        .fetch(TestRequest::new("GET", "/api/health").client_ip(&next_client_ip()))
+        .await;
+    assert_eq!(
+        (health.status, health.text().as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable")
+    );
+}
+
+/// The deleted `role_gates_follow_the_ladder_without_a_business_database` also pinned that the audit
+/// helper of the integrity / forensic writes "neither panics nor fails" when it cannot write (VEZHA-104
+/// QA: a planted `panic!` there survived the suite). The helper always writes now; over a pool that
+/// cannot connect it must still return, with the write counted as failed and nothing raised.
+#[tokio::test]
+async fn qa_the_audit_helper_of_the_write_routes_neither_panics_nor_fails_over_a_dead_pool() {
+    let app = TestApp::unconnected().await;
+    tokio::time::timeout(
+        StdDur::from_secs(30),
+        audit_server_write(
+            &app.state,
+            &HeaderMap::new(),
+            Uuid::new_v4(),
+            &caller(Uuid::new_v4()),
+            Uuid::new_v4(),
+            "IntegrityWatchCreate",
+            serde_json::json!({ "path": "/srv" }),
+        ),
+    )
+    .await
+    .expect("the helper returns");
+}
+
+// ---------------------------------------------------------------------------
+// database tier
+// ---------------------------------------------------------------------------
+
+/// The `cluster_access_grants` arm (a table of older deployments; no ordinary test database has it)
+/// of the membership gate and of the role rank, changed out of band: a grant added in SQL is an
+/// Owner-equivalent member on the very next call, a grant removed is none, and a database that has
+/// no such table at all answers the membership-only fallback (a member still in, an outsider out).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_qa_the_grants_arm_is_seen_by_the_very_next_gate_call() {
+    let world = World::new().await;
+    let state = world.state();
+    let (cluster, server) = (world.fixture.cluster_id, world.server);
+    let outsider = caller(world.fixture.outsider.id);
+    let viewer = caller(world.fixture.viewer.id);
+    let member = |who: AuthContext| async move {
+        has_cluster_membership_with(state, cluster, &who, LookupFailure::Deny)
+            .await
+            .unwrap()
+    };
+    let rank = |who: AuthContext| async move {
+        server_role_rank_with(state, server, &who, LookupFailure::Deny).await
+    };
+
+    // no grants table: the fallback arm
+    assert!(!member(outsider.clone()).await);
+    assert!(member(viewer.clone()).await);
+    assert_eq!(rank(outsider.clone()).await.unwrap_err().code, 0x00030022);
+
+    // the table appears (a migration ran meanwhile) and holds a grant for the outsider
+    world
+        .run(&format!(
+            "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+             INSERT INTO cluster_access_grants (cluster_id, user_id) VALUES ('{cluster}', '{}')",
+            outsider.user_id
+        ))
+        .await;
+    assert!(member(outsider.clone()).await, "a grant is a membership");
+    assert_eq!(
+        rank(outsider.clone()).await.unwrap(),
+        (cluster, cluster_role_rank("Owner")),
+        "a grant holder ranks as Owner"
+    );
+    // a Viewer member who also holds a grant: the member row wins (Viewer), as before
+    world
+        .run(&format!(
+            "INSERT INTO cluster_access_grants (cluster_id, user_id) VALUES ('{cluster}', '{}')",
+            viewer.user_id
+        ))
+        .await;
+    assert_eq!(
+        rank(viewer.clone()).await.unwrap(),
+        (cluster, cluster_role_rank("Viewer"))
+    );
+    // the grant is withdrawn: refused on the next call
+    world
+        .run(&format!(
+            "DELETE FROM cluster_access_grants WHERE user_id = '{}'",
+            outsider.user_id
+        ))
+        .await;
+    assert!(!member(outsider.clone()).await);
+    assert_eq!(rank(outsider.clone()).await.unwrap_err().code, 0x00030022);
+    // a grant on ANOTHER cluster is no access here
+    let other = Uuid::new_v4();
+    world
+        .run(&format!(
+            "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+             VALUES ('{other}', '{}', 'other', 300); \
+             INSERT INTO cluster_access_grants (cluster_id, user_id) VALUES ('{other}', '{}')",
+            world.fixture.owner.id, outsider.user_id
+        ))
+        .await;
+    assert!(!member(outsider.clone()).await, "a grant is per cluster");
+    // a platform admin ranks as Owner without any row
+    let admin = AuthContext {
+        user_id: world.fixture.platform_admin.id,
+        is_admin: true,
+    };
+    assert_eq!(
+        rank(admin).await.unwrap(),
+        (cluster, cluster_role_rank("Owner"))
+    );
+}
+
+/// The nth percentile of a sorted vector of durations.
+fn pct(sorted: &[StdDur], n: usize) -> StdDur {
+    sorted[((sorted.len() * n) / 100).min(sorted.len() - 1)]
+}
+
+/// The gate helpers at the PRODUCTION pool size: a pool of 10 with the production 5 s acquire
+/// bound, 2000 gate calls and 200 cluster-scoped requests, while one request is parked in a call to
+/// the identity provider (the role change of a platform admin, held at the provider's token call;
+/// it holds no connection). Phase 1 is a realistic crowd (40 in flight): all answered, rightly,
+/// none refused. Phase 2 is the burst (all at once): on a loaded host the queue may outlast the
+/// bound, so refusals are allowed, but only the pool's own 503 or the gate's fail-closed 403, never
+/// a wrong positive or another error; every connection is back at the end and the pool serves
+/// again. No time is asserted; the numbers are printed (`QA_F2_STARVATION`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_qa_gates_at_the_production_pool_size_are_not_starved_by_a_crowd_and_a_parked_call() {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let fixture = AuthFixture::seed(&db).await;
+    let sql = connect_postgres(db.url(), "qa-starve").await.unwrap();
+    let server = Uuid::new_v4();
+    sql.execute(
+        "INSERT INTO servers (id, cluster_id, name) VALUES ($1, $2, 'web-01')",
+        &[&server, &fixture.cluster_id],
+    )
+    .await
+    .unwrap();
+    let pool = PgPool::with_config(db.url(), "business", PoolConfig::new(10))
+        .await
+        .unwrap()
+        .with_acquire_limit(StdDur::from_secs(5));
+    let app = Arc::new(
+        TestApp::builder()
+            .database(db)
+            .business_pool(pool)
+            .config_value("KEYCLOAK_ADMIN_PASSWORD", "placeholder-admin-pw-0123")
+            .build()
+            .await,
+    );
+    assert_eq!(app.state.business_db.stats().max_size, 10);
+    let (cluster, server_id) = (fixture.cluster_id, server);
+    let manager_token = app.stub.mint(&fixture.manager.token_spec());
+    let admin_token = app.stub.mint(&fixture.platform_admin.token_spec().admin());
+    // warm: the first request of each token provisions its user (a one-off cost, not the subject)
+    for token in [&manager_token, &admin_token] {
+        let warm = app
+            .fetch(TestRequest::new("GET", "/api/auth/me").bearer(token))
+            .await;
+        assert_eq!(warm.status, StatusCode::OK, "{}", warm.text());
+    }
+
+    // one request parked on external I/O, deterministically (it has reached the provider)
+    let hold = app.stub.hold_admin_call(AdminHoldPoint::Token);
+    let parked = {
+        let app = app.clone();
+        let target = fixture.outsider.id;
+        let token = admin_token.clone();
+        tokio::spawn(async move {
+            let response = app
+                .fetch(
+                    TestRequest::new("PUT", &format!("/api/platform-admin/users/{target}/role"))
+                        .bearer(&token)
+                        .client_ip(&next_client_ip())
+                        .json_body(r#"{"isPlatformAdmin":true}"#),
+                )
+                .await;
+            (response.status, response.text())
+        })
+    };
+    // wait (bounded, on the condition and not on a sleep of fixed length) until the request has
+    // reached the identity provider; if it ended instead, say how
+    let waited = std::time::Instant::now();
+    while app.stub.admin_calls().is_empty() {
+        if parked.is_finished() {
+            panic!(
+                "the role change ended before reaching the provider: {:?}",
+                parked.await
+            );
+        }
+        assert!(
+            waited.elapsed() < StdDur::from_secs(120),
+            "the role change never reached the provider"
+        );
+        tokio::time::sleep(StdDur::from_millis(25)).await;
+    }
+    hold.reached().await;
+    assert_eq!(
+        app.state.business_db.stats().in_use,
+        0,
+        "the request parked on the identity provider holds no connection"
+    );
+
+    let ids = Ids {
+        cluster,
+        server: server_id,
+        manager: fixture.manager.id,
+        viewer: fixture.viewer.id,
+        owner: fixture.owner.id,
+        outsider: fixture.outsider.id,
+        manager_token: manager_token.clone(),
+    };
+    // phase 1: a realistic crowd (at most 40 calls in flight: four times the pool), 2000 gate calls
+    // and 200 requests, at the production bound: every call is answered, rightly, none refused
+    let steady = run_phase(&app, &ids, Some(40)).await;
+    // phase 2: the burst (2000 + 200 at once, nothing limits the queue) while the call to the
+    // identity provider is still parked: on a loaded host the queue can outlast the 5 s bound, and
+    // then the refusal must be the pool's own (a 503, or the gate's fail-closed 403): never a wrong
+    // positive, never another error
+    let burst = run_phase(&app, &ids, None).await;
+    let after = app.state.business_db.stats();
+    hold.release();
+    let (parked_status, parked_text) = parked.await.unwrap();
+    eprintln!(
+        "QA_F2_STARVATION pool=10 acquire=5s steady[{}] burst[{}] parked_status={parked_status} in_use_after={} open={}",
+        steady.summary(),
+        burst.summary(),
+        after.in_use,
+        app.state.business_db.open_connections(),
+    );
+    assert_eq!(
+        (
+            steady.wrong,
+            steady.refused_503,
+            steady.refused_deny,
+            steady.req_not_ok
+        ),
+        (0, 0, 0, 0),
+        "the steady crowd: {}",
+        steady.summary()
+    );
+    assert_eq!(burst.wrong, 0, "the burst: {}", burst.summary());
+    assert_eq!(
+        burst.req_other,
+        0,
+        "a request failed otherwise than by the pool: {}",
+        burst.summary()
+    );
+    assert_eq!(
+        after.in_use, 0,
+        "every connection was back after the crowd: {after:?}"
+    );
+    assert!(app.state.business_db.open_connections() <= 10);
+    assert_eq!(
+        parked_status,
+        StatusCode::OK,
+        "the parked request completed once released: {parked_text}"
+    );
+    // the pool recovered: one more call is answered at once
+    assert_eq!(
+        lookup_server_cluster(&app.state, server_id, None)
+            .await
+            .unwrap(),
+        cluster
+    );
+}
+
+#[derive(Clone)]
+struct Ids {
+    cluster: Uuid,
+    server: Uuid,
+    manager: Uuid,
+    viewer: Uuid,
+    owner: Uuid,
+    outsider: Uuid,
+    manager_token: String,
+}
+
+#[derive(Default)]
+struct Phase {
+    gate_times: Vec<StdDur>,
+    req_times: Vec<StdDur>,
+    /// a wrong answer or an error that is not the pool's
+    wrong: usize,
+    /// the pool's own refusal (503 `0x00090001`) of a gate call
+    refused_503: usize,
+    /// the gate's fail-closed answer (no access) where a member asked
+    refused_deny: usize,
+    req_not_ok: usize,
+    /// a request that failed with neither the pool's 503 nor the gate's fail-closed 403
+    req_other: usize,
+    wall: StdDur,
+}
+
+impl Phase {
+    fn summary(&self) -> String {
+        let (mut g, mut r) = (self.gate_times.clone(), self.req_times.clone());
+        g.sort();
+        r.sort();
+        format!(
+            "gate p50={:?} p99={:?} max={:?} wrong={} refused_503={} refused_deny={}; req p50={:?} p99={:?} max={:?} not_ok={} other={}; wall={:?}",
+            pct(&g, 50),
+            pct(&g, 99),
+            g.last().unwrap(),
+            self.wrong,
+            self.refused_503,
+            self.refused_deny,
+            pct(&r, 50),
+            pct(&r, 99),
+            r.last().unwrap(),
+            self.req_not_ok,
+            self.req_other,
+            self.wall,
+        )
+    }
+}
+
+/// 2000 gate calls and 200 cluster-scoped requests on the pool of `app`, with at most `cap` of them
+/// in flight (`None`: all at once).
+async fn run_phase(app: &Arc<TestApp>, ids: &Ids, cap: Option<usize>) -> Phase {
+    let started = std::time::Instant::now();
+    let limit = Arc::new(tokio::sync::Semaphore::new(cap.unwrap_or(usize::MAX >> 4)));
+    let mut gate_tasks = Vec::new();
+    for n in 0..2000usize {
+        let (state, ids, limit) = (app.state.clone(), ids.clone(), limit.clone());
+        gate_tasks.push(tokio::spawn(async move {
+            let _slot = limit.acquire().await.unwrap();
+            let t = std::time::Instant::now();
+            let (cluster, server) = (ids.cluster, ids.server);
+            let pool_503 = |e: &ApiError| e.code == 0x0009_0001;
+            let deny_403 = |e: &ApiError| e.code == 0x0003_0022;
+            // (right, refused by the pool, refused by the fail-closed gate)
+            let verdict: (bool, bool, bool) = match n % 5 {
+                0 => match lookup_server_cluster(&state, server, None).await {
+                    Ok(c) => (c == cluster, false, false),
+                    Err(e) => (false, pool_503(&e), false),
+                },
+                1 | 4 => {
+                    let (who, rank) = if n % 5 == 1 {
+                        (ids.manager, cluster_role_rank("Manager"))
+                    } else {
+                        (ids.owner, cluster_role_rank("Owner"))
+                    };
+                    match server_role_rank_with(&state, server, &caller(who), LookupFailure::Deny)
+                        .await
+                    {
+                        Ok((c, r)) => (c == cluster && r == rank, false, false),
+                        Err(e) => (false, pool_503(&e), deny_403(&e)),
+                    }
+                }
+                2 => match has_cluster_membership_with(
+                    &state,
+                    cluster,
+                    &caller(ids.outsider),
+                    LookupFailure::Deny,
+                )
+                .await
+                {
+                    // an outsider is never a member: `true` is the wrong positive
+                    Ok(member) => (!member, false, false),
+                    Err(e) => (false, pool_503(&e), false),
+                },
+                _ => match has_cluster_membership_with(
+                    &state,
+                    cluster,
+                    &caller(ids.viewer),
+                    LookupFailure::Deny,
+                )
+                .await
+                {
+                    Ok(true) => (true, false, false),
+                    // the fail-closed answer of a member whose lookup the pool refused
+                    Ok(false) => (false, false, true),
+                    Err(e) => (false, pool_503(&e), false),
+                },
+            };
+            (verdict, t.elapsed())
+        }));
+    }
+    let mut request_tasks = Vec::new();
+    for n in 0..200usize {
+        let (app, ids, limit) = (app.clone(), ids.clone(), limit.clone());
+        request_tasks.push(tokio::spawn(async move {
+            let _slot = limit.acquire().await.unwrap();
+            let t = std::time::Instant::now();
+            let route = if n % 2 == 0 {
+                format!(
+                    "/api/clusters/{}/servers/{}/services",
+                    ids.cluster, ids.server
+                )
+            } else {
+                format!("/api/clusters/{}/members", ids.cluster)
+            };
+            let response = app
+                .fetch(
+                    TestRequest::new("GET", &route)
+                        .bearer(&ids.manager_token)
+                        .client_ip(&next_client_ip()),
+                )
+                .await;
+            (response.status, response.text(), t.elapsed())
+        }));
+    }
+    let mut phase = Phase::default();
+    for task in gate_tasks {
+        let ((right, pool, deny), took) = task.await.unwrap();
+        phase.gate_times.push(took);
+        match (right, pool, deny) {
+            (true, _, _) => {}
+            (false, true, _) => phase.refused_503 += 1,
+            (false, false, true) => phase.refused_deny += 1,
+            (false, false, false) => phase.wrong += 1,
+        }
+    }
+    for task in request_tasks {
+        let (status, text, took) = task.await.unwrap();
+        phase.req_times.push(took);
+        if status != StatusCode::OK {
+            phase.req_not_ok += 1;
+            if !(text.contains("0x00090001") || text.contains("0x00030022")) {
+                phase.req_other += 1;
+            }
+        }
+    }
+    phase.wall = started.elapsed();
+    phase
+}
+
+/// The membership query itself fails (here: a `cluster_access_grants` that exists without the column
+/// the query reads, an error that is NOT "table does not exist", so the fallback arm is not taken):
+/// under `Deny` nobody is let in (fail closed, members included), under `Surface` the answer is the
+/// 500 `ERR_MEMBERSHIP_LOOKUP_FAILED`. A planted `Err(..) => true` on this arm survived the dev's
+/// tests (QA mutation M9).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_qa_a_failing_membership_query_is_no_access_under_deny_and_a_500_under_surface() {
+    let world = World::new().await;
+    let state = world.state();
+    let cluster = world.fixture.cluster_id;
+    world
+        .run("CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL)")
+        .await;
+    for (who, label) in [
+        (world.fixture.outsider.id, "an outsider"),
+        (world.fixture.viewer.id, "a member"),
+    ] {
+        let denied = has_cluster_membership_with(state, cluster, &caller(who), LookupFailure::Deny)
+            .await
+            .unwrap();
+        assert!(
+            !denied,
+            "{label}: a failing membership query is no access under Deny"
+        );
+        let surfaced =
+            has_cluster_membership_with(state, cluster, &caller(who), LookupFailure::Surface)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            (surfaced.status, surfaced.code),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::ERR_MEMBERSHIP_LOOKUP_FAILED
+            ),
+            "{label}: Surface"
+        );
+    }
+    // the owner never reaches that query: still a member
+    assert!(
+        has_cluster_membership_with(
+            state,
+            cluster,
+            &caller(world.fixture.owner.id),
+            LookupFailure::Deny
+        )
+        .await
+        .unwrap()
+    );
+}
+
+/// A pool of ONE connection: no route of the gate matrix may need a second connection while it
+/// holds the first (a nested `get()` would deadlock a small pool and, in production, a busy one: the
+/// pool answers its 503 `0x00090001` after the acquire bound). The gate helpers are pool-only now,
+/// so every handler that holds a checkout across a gate call would show here as a 503.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_qa_no_gated_route_needs_a_second_connection_while_it_holds_one() {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let fixture = AuthFixture::seed(&db).await;
+    let sql = connect_postgres(db.url(), "qa-nested").await.unwrap();
+    let server = Uuid::new_v4();
+    sql.execute(
+        "INSERT INTO servers (id, cluster_id, name) VALUES ($1, $2, 'web-01')",
+        &[&server, &fixture.cluster_id],
+    )
+    .await
+    .unwrap();
+    let pool = PgPool::with_config(db.url(), "business", PoolConfig::new(1))
+        .await
+        .unwrap()
+        .with_acquire_limit(StdDur::from_millis(1500));
+    let app = TestApp::builder()
+        .database(db)
+        .business_pool(pool)
+        .build()
+        .await;
+    let cluster = fixture.cluster_id;
+    let base = format!("/api/clusters/{cluster}/servers/{server}");
+    let routes: Vec<(&str, String)> = vec![
+        ("GET", "/api/auth/me".to_string()),
+        ("GET", format!("/api/clusters/{cluster}")),
+        ("GET", format!("/api/clusters/{cluster}/members")),
+        ("GET", format!("/api/clusters/{cluster}/my-role")),
+        ("GET", format!("/api/clusters/{cluster}/servers")),
+        ("GET", format!("/api/clusters/{cluster}/stats")),
+        ("GET", format!("/api/clusters/{cluster}/audit")),
+        ("GET", base.clone()),
+        ("GET", format!("{base}/services")),
+        ("GET", format!("{base}/docker/containers")),
+        ("GET", format!("{base}/docker/containers/abc/logs")),
+        ("POST", format!("{base}/docker/containers/abc/exec")),
+        ("POST", format!("{base}/docker/containers/abc/restart")),
+        ("GET", format!("{base}/integrity/watches")),
+        ("GET", format!("{base}/metrics-range")),
+        ("GET", format!("{base}/historical-metrics")),
+        ("PUT", format!("{base}/pause")),
+    ];
+    let mut nested = Vec::new();
+    // (caller, may legitimately be refused with 0x00030022): an outsider is refused with that code
+    // by design; for a member it is the fail-closed answer of the membership gate
+    // (`LookupFailure::Deny`) to a pool that could not give a connection, i.e. the signature of a
+    // nested checkout inside a Deny gate, which `0x00090001` alone does not show (TL finding 4).
+    for (who, refused_by_design) in [
+        (&fixture.owner, false),
+        (&fixture.cluster_admin, false),
+        (&fixture.manager, false),
+        (&fixture.viewer, false),
+        (&fixture.outsider, true),
+    ] {
+        let token = app.stub.mint(&who.token_spec());
+        for (method, route) in &routes {
+            let mut request = TestRequest::new(method, route)
+                .bearer(&token)
+                .client_ip(&next_client_ip());
+            if *method != "GET" {
+                request = request.json_body("{}");
+            }
+            let Ok(response) =
+                tokio::time::timeout(StdDur::from_secs(20), app.fetch(request)).await
+            else {
+                nested.push(format!("{method} {route}: no answer in 20 s"));
+                continue;
+            };
+            let text = response.text();
+            if text.contains("0x00090001") || (!refused_by_design && text.contains("0x00030022")) {
+                nested.push(format!("{method} {route}: {text}"));
+            }
+        }
+    }
+    assert!(
+        nested.is_empty(),
+        "routes that needed a second connection while holding the only one:\n{}",
+        nested.join("\n")
+    );
+}

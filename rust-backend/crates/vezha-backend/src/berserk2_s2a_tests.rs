@@ -14,8 +14,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::characterization::{
     Built, Env, TestDirs, Who, assert_clean_environment, build_database_app,
-    build_database_app_behind_faults, build_memory_app, build_unseeded_database_app, call, scalar,
-    stored_user_emails,
+    build_database_app_behind_faults, build_unconnected_app, build_unseeded_database_app, call,
+    scalar, stored_user_emails,
 };
 use crate::http_characterization_clusters_tests::SUITE;
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
@@ -167,7 +167,7 @@ async fn child_metrics_with_the_static_scrape_token() {
         std::env::var("PROMETHEUS_BEARER_TOKEN").as_deref(),
         Ok(SCRAPE)
     );
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     let app = &built.app;
 
     for method in ["GET", "HEAD"] {
@@ -228,7 +228,7 @@ async fn child_metrics_with_an_empty_static_scrape_token() {
         return;
     }
     assert_eq!(std::env::var("PROMETHEUS_BEARER_TOKEN").as_deref(), Ok(""));
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     for authorization in ["Bearer ", "Bearer x", "Bearer  "] {
         let response = built
             .app
@@ -357,7 +357,7 @@ fn the_internal_path_guard_names_the_four_roots_on_a_segment_boundary() {
 async fn the_spa_fallback_answers_head_like_get_without_a_body() {
     assert_clean_environment();
     let dirs = TestDirs::create();
-    let built = build_memory_app(Env::SpaFiles, &dirs).await;
+    let built = build_unconnected_app(Env::SpaFiles, &dirs).await;
     let app = &built.app;
     let get = app.fetch(TestRequest::new("GET", "/some/page")).await;
     assert_eq!(get.status, StatusCode::OK);
@@ -390,7 +390,7 @@ async fn the_spa_fallback_answers_head_like_get_without_a_body() {
 async fn the_spa_fallback_refuses_every_other_method_with_405_and_allow() {
     assert_clean_environment();
     let dirs = TestDirs::create();
-    let built = build_memory_app(Env::SpaFiles, &dirs).await;
+    let built = build_unconnected_app(Env::SpaFiles, &dirs).await;
     let app = &built.app;
     for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE"] {
         for path in [
@@ -424,7 +424,7 @@ async fn the_spa_fallback_refuses_every_other_method_with_405_and_allow() {
 async fn the_internal_guard_answers_404_for_every_method_under_a_root() {
     assert_clean_environment();
     let dirs = TestDirs::create();
-    let built = build_memory_app(Env::SpaFiles, &dirs).await;
+    let built = build_unconnected_app(Env::SpaFiles, &dirs).await;
     let app = &built.app;
     for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"] {
         for path in [
@@ -450,7 +450,7 @@ async fn the_internal_guard_answers_404_for_every_method_under_a_root() {
 async fn the_spa_serves_the_near_misses_of_the_internal_roots_as_routes() {
     assert_clean_environment();
     let dirs = TestDirs::create();
-    let built = build_memory_app(Env::SpaFiles, &dirs).await;
+    let built = build_unconnected_app(Env::SpaFiles, &dirs).await;
     let app = &built.app;
     for path in [
         "/apiary",
@@ -964,7 +964,7 @@ async fn guard(built: &Built, request: TestRequest) -> Guard {
 #[tokio::test]
 async fn the_csrf_guard_acts_on_the_exact_auth_cookie_only() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     let vehicle = || TestRequest::new("POST", "/api/does-not-exist");
 
     // the guard acts: the exact cookie, alone and among others, in any position
@@ -1014,7 +1014,7 @@ async fn the_csrf_guard_acts_on_the_exact_auth_cookie_only() {
 #[tokio::test]
 async fn the_csrf_guard_wants_both_halves_of_the_synchroniser_equal() {
     assert_clean_environment();
-    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let built = build_unconnected_app(Env::Plain, &TestDirs::create()).await;
     let vehicle = || TestRequest::new("POST", "/api/does-not-exist").cookie("auth_token", "t");
     assert_eq!(guard(&built, vehicle().csrf("c1")).await, Guard::Passed);
     assert_eq!(
@@ -1093,7 +1093,7 @@ async fn the_csrf_guard_wants_both_halves_of_the_synchroniser_equal() {
 async fn the_csrf_guard_covers_api_on_a_segment_boundary() {
     assert_clean_environment();
     let dirs = TestDirs::create();
-    let built = build_memory_app(Env::SpaFiles, &dirs).await;
+    let built = build_unconnected_app(Env::SpaFiles, &dirs).await;
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
         for path in ["/api", "/api/", "/api/x", "/api/x/y", "/api/auth/logins"] {
             assert_eq!(

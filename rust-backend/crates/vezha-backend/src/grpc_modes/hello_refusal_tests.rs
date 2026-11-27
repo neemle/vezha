@@ -28,9 +28,9 @@ use crate::http_harness::TestApp;
 async fn ingress_without_a_database() -> (FaultyPostgres, TestApp, Ingress) {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha176").await.unwrap();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let mut state = (*app.state).clone();
-    state.business_db = Some(pool);
+    state.business_db = pool;
     let ingress = Ingress::start(&state).await;
     (fake, app, ingress)
 }
@@ -202,7 +202,7 @@ async fn the_cause_of_an_undecodable_message_is_logged_without_the_bytes_of_the_
 async fn an_unreadable_enrolment_request_gets_one_fixed_text_and_nothing_of_the_decoder() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha176").await.unwrap();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let enrollment = crate::fake_agent::Enrollment::start_with_pool(&app.state, pool).await;
     let client = enrollment.client().await;
     for path in [

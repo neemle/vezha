@@ -532,20 +532,14 @@ where
 }
 
 /// Reads the settings and starts the worker of business-api (the mode that runs the other
-/// background database worker and has `AUDIT_DB_RETENTION_DAYS` in the stack file). `pool` is
-/// `None` when the process has no business database (the in-memory mode): the worker does not
-/// run and the log says so, once. Logs what it decided, once.
+/// background database worker and has `AUDIT_DB_RETENTION_DAYS` in the stack file). Logs what it
+/// decided, once. (VEZHA-33 F2: a process always has a business database, so there is no
+/// "no pool" answer.)
 pub(crate) fn spawn_from_lookup(
-    pool: Option<PgPool>,
+    pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    match pool {
-        Some(pool) => start(pool, lookup, RunLimits::default(), FIRST_RUN_DELAY),
-        None => {
-            warn!("audit retention is not running: this process has no business database");
-            None
-        }
-    }
+    start(pool, lookup, RunLimits::default(), FIRST_RUN_DELAY)
 }
 
 /// [`spawn_from_lookup`] with the bounds and the first delay as parameters (the tests use short

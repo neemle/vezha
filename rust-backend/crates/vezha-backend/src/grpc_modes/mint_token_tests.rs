@@ -93,7 +93,7 @@ async fn until_closed(pool: &PgPool) {
 #[tokio::test]
 async fn a_mint_on_a_database_that_is_down_answers_the_outage_text_every_time() {
     let (_fake, pool) = dead_pool().await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_over(&app, pool);
     let token = unissued_bootstrap_token();
 
@@ -110,7 +110,7 @@ async fn a_mint_on_a_database_that_is_down_answers_the_outage_text_every_time() 
 async fn a_mint_whose_take_statement_fails_answers_the_fixed_failure_text() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha252").await.unwrap();
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_over(&app, pool);
     let token = unissued_bootstrap_token();
 
@@ -133,7 +133,7 @@ async fn a_mint_whose_take_statement_fails_answers_the_fixed_failure_text() {
 #[tokio::test]
 async fn a_token_that_is_not_of_the_issued_form_is_refused_without_the_database() {
     let (_fake, pool) = dead_pool().await;
-    let app = TestApp::in_memory().await;
+    let app = TestApp::unconnected().await;
     let service = service_over(&app, pool);
 
     for malformed in [
