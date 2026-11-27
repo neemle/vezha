@@ -55,6 +55,42 @@ been updated:
 - The `proto` job of CI compiles every file with `protoc`, and the code owners must approve every change under
   `proto/`.
 
+### Rolling deploys: expand, then contract
+
+A server and the agents it talks to are never updated at the same moment, so for some time every combination of
+an old and a new peer is in use: old agents against a new server and new agents against an old server. A contract
+change is therefore made in steps, each of which is safe on its own:
+
+1. **Expand, in a pull request of its own:** add the new field, message, enum value or RPC. A new field is
+   **optional** (proto3 singular or `optional`, never `required` semantics) and gets a **new field number**: a
+   number that was ever used, also by a field that was removed, is never reused, and a removed field's name and
+   number are `reserved`.
+2. **Server first.** The server release that carries the new contract accepts the new field but must not
+   require it: an agent that does not send it keeps working.
+3. **Agents tolerate unknown fields.** An agent must work against a server one release older, and must ignore
+   fields, enum values and RPCs that it does not know (protobuf skips unknown fields; do not treat an unknown
+   enum value as an error).
+4. **Rely on it later.** The server may depend on the new field only after every agent still in the field sends
+   it; until that is known, never rely on it.
+5. **Contract, much later.** A field is removed only after a compatibility window of **N = 2 published agent
+   releases** after the release that marked it `deprecated`. Removal is a separate pull request that turns the
+   field into `reserved` (never a silent deletion).
+
+### The contract version
+
+`proto/CONTRACT_VERSION` holds one line, `MAJOR.MINOR.PATCH`: the version of the wire contract. It lives inside
+`proto/`, so it is part of the content hash that downstream consumers pin and shows in every proto diff.
+
+- **PATCH**: comments or documentation only, no change to what is on the wire.
+- **MINOR**: additive changes (step 1 above): a new optional field, message, enum value or RPC.
+- **MAJOR**: a breaking change. It is never made in place: it needs a new package (`vezha.v2`) that lives next
+  to `vezha.v1` for the whole compatibility window, and an issue first.
+
+Any pull request that changes a `.proto` file bumps `CONTRACT_VERSION` in the same commit, by the rule above; a
+reviewer rejects a proto change without a bump. The consumers record the version next to the hash they pin
+(`contract_version` in their lock file) and their check fails when the recorded version and
+`proto/CONTRACT_VERSION` disagree, so a version cannot drift from the content it describes.
+
 ## Workflows and the supply chain
 
 Third-party GitHub Actions are pinned by commit SHA with a version comment (`# v4.4.0 (v4), 2026-07-16`);

@@ -3,8 +3,16 @@
 # it in the private repository when the public repository has a reviewed proto change (after the cutover) or to
 # re-pin proto/ while the repository is still a monorepo.
 #
-#   sync.sh PUBLIC_CHECKOUT --expect-commit SHA [--source-repo URL] [--arm] [--root DIR]
-#   sync.sh --relock [--root DIR]
+#   sync.sh PUBLIC_CHECKOUT --expect-commit SHA [--source-repo URL] [--arm] [--require-mode MODE] [--root DIR]
+#   sync.sh --relock [--require-mode monorepo] [--root DIR]
+#
+# --require-mode MODE (monorepo|mirror): the mode the lock must have AFTER this run (mode= is covered by no hash, so
+# nothing may flip it silently). With a public checkout the resulting mode is mirror when --arm is given (the cutover),
+# else the mode of the existing lock; with --relock it is monorepo. A run whose resulting mode differs is refused before
+# anything is touched. Operators of the armed repository pass --require-mode mirror: a hand edit of mode=mirror to
+# mode=monorepo in proto.lock is then refused instead of being kept (or re-pinned by --relock).
+# proto.lock also carries contract_version (the SemVer of the wire contract), copied from proto/CONTRACT_VERSION, which
+# must exist (one line MAJOR.MINOR.PATCH) in the tree that is pinned.
 #
 # PUBLIC_CHECKOUT is a git checkout of the public repository (a path; nothing is fetched, no network is used).
 #   * --expect-commit is MANDATORY: the 40-hex commit the operator has reviewed (the commit a release tag
@@ -27,6 +35,7 @@
 # --root DIR is the private repository root (default: this repository), for the self-test.
 # Exit 0 = done, 1 = refused (nothing changed), 2 = usage error. Needs bash, git, tar, and the tools of hash.sh.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "$0: needs bash >= 4 (it runs check-mirror.sh, which uses associative arrays); this is bash $BASH_VERSION (macOS: brew install bash)" >&2; exit 2; }
 set -euo pipefail
 export LC_ALL=C
 
@@ -37,6 +46,7 @@ expect=""
 repo_arg=""
 arm=0
 relock=0
+require_mode=""
 
 die() { echo "sync: $*" >&2; exit 2; }
 refuse() { echo "sync REFUSED: $*" >&2; exit 1; }
@@ -47,6 +57,7 @@ while [ $# -gt 0 ]; do
     --root) shift; [ $# -gt 0 ] || die "--root needs a directory"; root=$(cd "$1" && pwd) ;;
     --arm) arm=1 ;;
     --relock) relock=1 ;;
+    --require-mode) shift; [ $# -gt 0 ] || die "--require-mode needs monorepo or mirror"; require_mode=$1 ;;
     -h | --help) sed -n '2,/^# Exit 0/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
     -*) die "unknown option: $1" ;;
     *) [ -z "$src" ] || die "one public checkout only"; src=$1 ;;
@@ -54,6 +65,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+case "$require_mode" in "" | monorepo | mirror) ;; *) die "--require-mode must be monorepo or mirror (got '$require_mode')" ;; esac
 lock="$root/proto.lock"
 proto="$root/proto"
 if [ "$relock" = 1 ]; then
@@ -77,24 +89,31 @@ fi
 
 # write_lock OUTFILE MODE REPO COMMIT PROTO_DIR
 write_lock() {
-  local out=$1 mode=$2 repo=$3 commit=$4 dir=$5 list tree
+  local out=$1 mode=$2 repo=$3 commit=$4 dir=$5 list tree cv
+  # the version of the wire contract is the one line of CONTRACT_VERSION, which is itself one of the hashed files
+  { [ -f "$dir/CONTRACT_VERSION" ] && [ ! -L "$dir/CONTRACT_VERSION" ]; } || refuse "$dir/CONTRACT_VERSION is missing: the wire contract has no version (one line MAJOR.MINOR.PATCH); nothing was changed"
+  cv=$(tr -d '\r' <"$dir/CONTRACT_VERSION")
+  [[ "$cv" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || refuse "$dir/CONTRACT_VERSION is not one line MAJOR.MINOR.PATCH (got '$cv'): nothing was changed"
   list=$(bash "$here/hash.sh" --list "$dir")
   tree=$(printf '%s\n' "$list" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -c1-64)
   {
     echo "# proto.lock: the pin of proto/ (VEZHA-59 M4). WRITTEN BY scripts/proto-mirror/sync.sh, NEVER BY HAND."
     echo "# mode=monorepo: proto/ is edited here (the pin is re-made with sync.sh --relock in the same commit)."
     echo "# mode=mirror:   proto/ is a read-only copy of the public repository at public_commit (sync.sh <checkout>)."
+    echo "# contract_version = the content of proto/CONTRACT_VERSION: the SemVer of the wire contract (see CONTRIBUTING.md)."
     echo "# tree_sha256 = sha256 of the sorted 'path<TAB>sha256' list of the file lines below (hash.sh, LF-normalised)."
-    echo "# Checked byte for byte by scripts/proto-mirror/check-mirror.sh."
+    echo "# Checked byte for byte by scripts/proto-mirror/check-mirror.sh (mode= is covered by no hash: the armed job passes --require-mode mirror)."
     echo "mode=$mode"
     echo "source_repo=$repo"
     echo "public_commit=$commit"
+    echo "contract_version=$cv"
     echo "tree_sha256=$tree"
     printf '%s\n' "$list" | while IFS=$'\t' read -r p h; do [ -z "$p" ] || echo "file $p $h"; done
   } >"$out"
 }
 
 if [ "$relock" = 1 ]; then
+  [ -z "$require_mode" ] || [ "$require_mode" = monorepo ] || refuse "--require-mode $require_mode: --relock always writes mode=monorepo, so it is refused (in the armed repository proto/ changes only through sync.sh <public checkout>)"
   [ "$old_mode" = monorepo ] || refuse "proto.lock says mode=mirror: proto/ is a copy of the public repository and changes only through sync.sh <public checkout>"
   [ -d "$proto" ] || refuse "$proto is not a directory"
   { [ ! -e "$lock" ] && [ ! -L "$lock" ]; } || { [ -f "$lock" ] && [ ! -L "$lock" ]; } || refuse "$lock is not a regular file (a directory or a symlink): nothing was changed"
@@ -124,6 +143,7 @@ if [ "$arm" = 1 ]; then
   [ "$repo" != UNSET ] || refuse "--arm needs a source repository (--source-repo URL or one already in the lock)"
   mode=mirror
 fi
+[ -z "$require_mode" ] || [ "$mode" = "$require_mode" ] || refuse "--require-mode $require_mode: this run would leave mode=$mode in proto.lock (the existing lock says mode=$old_mode; --arm sets mirror): mode= is covered by no hash, so a flipped mode is refused, not kept; nothing was changed"
 
 # the destinations must be what the swap expects: proto.lock a regular file (or absent), proto/ a directory (or absent)
 { [ ! -e "$lock" ] && [ ! -L "$lock" ]; } || { [ -f "$lock" ] && [ ! -L "$lock" ]; } || refuse "$lock is not a regular file (a directory or a symlink): nothing was changed"

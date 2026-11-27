@@ -7,6 +7,9 @@
 #   signature_required  yes = the fetch fails unless VEZHA_VERIFY_CMD verifies a signature for every asset;
 #                       no  = sha256 only (for an UNSIGNED release, said on stderr). The safe value is yes: flip it to no
 #                       only for a first, disclosed, unsigned release, in its own visible commit.
+#   unsigned_ack        REQUIRED when signature_required=no, and then it must equal release_tag exactly (for example
+#                       `unsigned_ack=v1.0.0`): the fetch refuses signature_required=no without it (fail closed). It names
+#                       the tag, so it lapses by itself when release_tag moves. Absent while signature_required=yes.
 #   key_id              the id (kid) of the OFFLINE public key whose signature the verifier must find
 #   asset NAME SHA256 SIDECAR   per asset: the file name in the release, the sha256 of the file AS SERVED (after any
 #                       packing), the signature sidecar file name next to it (- = none). Plain file names only.

@@ -26,3 +26,11 @@ scripts/ops/** text eol=lf
 # Wire fixtures of the RDP bridge (VEZHA-26 R1): byte-exact golden files shared with the viewer's tests,
 # so they are LF on every platform (the agent tests also run on windows-latest). The loaders tolerate CRLF anyway.
 agent/tests/fixtures/** text eol=lf
+
+# The wire contract and the lock files that pin it: proto/ is hashed LF-normalised by scripts/proto-mirror/hash.sh and
+# copied byte for byte between repositories, so it is always LF in a working tree too: a checkout with
+# core.autocrlf=true then holds exactly the bytes that the tree hash describes (the hash tolerates CRLF by design;
+# this keeps two byte-different trees from being "the same" pin). The two lock files are parsed by bash.
+proto/** text eol=lf
+/proto.lock text eol=lf
+/client.lock text eol=lf

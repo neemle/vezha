@@ -49,6 +49,8 @@ key_id=$kid
 asset $A1 $s1 $A1.sig
 asset $A2 $s2 $A2.sig
 EOF
+  # signature_required=no is refused without unsigned_ack=<release_tag> (TL-notes batch, F4): the unsigned locks carry it
+  if [ "${2:-yes}" = no ]; then printf 'unsigned_ack=%s\n' "$tag" >>"$1"; fi
 }
 good="$tmp/good.lock"; mklock "$good"
 nosig="$tmp/nosig.lock"; mklock "$nosig" no

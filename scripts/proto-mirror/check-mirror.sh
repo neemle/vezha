@@ -2,11 +2,17 @@
 # Mirror check of the proto tree (VEZHA-59 M4). NOT ARMED: no CI job runs it yet (see "Arming the proto mirror
 # check" in ci/README.md); the private CI would run it on every push, in seconds.
 #
-#   check-mirror.sh [--root DIR] [--lock FILE] [--proto DIR]
+#   check-mirror.sh [--root DIR] [--lock FILE] [--proto DIR] [--require-mode monorepo|mirror]
 #
 # Compares proto/ with proto.lock byte for byte (through hash.sh: LF-normalised, sorted, relative paths):
 #   * proto.lock must exist and be well formed (see its header): the keys mode, source_repo, public_commit,
-#     tree_sha256 once each, `file PATH SHA256` lines, nothing else;
+#     contract_version, tree_sha256 once each, `file PATH SHA256` lines, nothing else;
+#   * contract_version of the lock (the SemVer of the wire contract) must be MAJOR.MINOR.PATCH and must equal the one
+#     line of proto/CONTRACT_VERSION (a hashed, mirrored file): the lock and the file cannot drift apart;
+#   * --require-mode M: the lock must say mode=M, else the check fails. `mode=` is covered by NO hash (the tree hash
+#     covers the file lines only), so after the cutover the job that arms this check passes --require-mode mirror: a
+#     hand edit of mode=mirror to mode=monorepo then turns the job red instead of silently re-opening proto/ to
+#     private edits (and `sync.sh --relock` re-pinning them);
 #   * the lock must agree with itself: tree_sha256 must be the hash of its own file lines (a hand edit of the
 #     hash or of one file line is caught here, before proto/ is even read);
 #   * proto/ must equal the lock: no changed, added or removed file. The report names every such file;
@@ -14,9 +20,11 @@
 #     monorepo (before it) may carry UNSET in both.
 # Exit 0 = proto/ is exactly what proto.lock says, 1 = it is not (or the lock is missing or malformed),
 # 2 = usage error or an unreadable tree (symlink in proto/ ...).
-# Needs bash >= 4 (associative arrays), find, sed, sort, sha256sum or shasum.
+# Needs bash >= 4 (associative arrays; the stock macOS /bin/bash is 3.2: brew install bash), find, sed, sort,
+# sha256sum or shasum.
 # Defaults: --root is the repository root, --lock is <root>/proto.lock, --proto is <root>/proto.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "$0: needs bash >= 4 (associative arrays); this is bash $BASH_VERSION (macOS: brew install bash)" >&2; exit 2; }
 set -euo pipefail
 export LC_ALL=C
 
@@ -24,8 +32,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 lock=""
 proto=""
+require_mode=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --require-mode) shift; [ $# -gt 0 ] || { echo "check-mirror: --require-mode needs monorepo or mirror" >&2; exit 2; }; require_mode=$1 ;;
     --root) shift; [ $# -gt 0 ] || { echo "check-mirror: --root needs a directory" >&2; exit 2; }; root=$1 ;;
     --lock) shift; [ $# -gt 0 ] || { echo "check-mirror: --lock needs a file" >&2; exit 2; }; lock=$1 ;;
     --proto) shift; [ $# -gt 0 ] || { echo "check-mirror: --proto needs a directory" >&2; exit 2; }; proto=$1 ;;
@@ -34,6 +44,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+case "$require_mode" in "" | monorepo | mirror) ;; *) echo "check-mirror: --require-mode must be monorepo or mirror (got '$require_mode')" >&2; exit 2 ;; esac
 [ -n "$lock" ] || lock="$root/proto.lock"
 [ -n "$proto" ] || proto="$root/proto"
 
@@ -49,8 +60,9 @@ finish() { [ "$fail" = 0 ] || exit 1; }
 mode=""
 source_repo=""
 public_commit=""
+contract_version=""
 tree_sha=""
-seen_mode=0; seen_repo=0; seen_commit=0; seen_tree=0
+seen_mode=0; seen_repo=0; seen_commit=0; seen_cv=0; seen_tree=0
 declare -A lockfile=()
 lock_list=""
 n=0
@@ -62,6 +74,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     mode=*) [ "$seen_mode" = 0 ] || bad "proto.lock line $n: mode given twice"; seen_mode=1; mode=${line#mode=} ;;
     source_repo=*) [ "$seen_repo" = 0 ] || bad "proto.lock line $n: source_repo given twice"; seen_repo=1; source_repo=${line#source_repo=} ;;
     public_commit=*) [ "$seen_commit" = 0 ] || bad "proto.lock line $n: public_commit given twice"; seen_commit=1; public_commit=${line#public_commit=} ;;
+    contract_version=*) [ "$seen_cv" = 0 ] || bad "proto.lock line $n: contract_version given twice"; seen_cv=1; contract_version=${line#contract_version=} ;;
     tree_sha256=*) [ "$seen_tree" = 0 ] || bad "proto.lock line $n: tree_sha256 given twice"; seen_tree=1; tree_sha=${line#tree_sha256=} ;;
     'file '*)
       read -r _ p h extra <<<"$line"
@@ -78,6 +91,8 @@ while IFS= read -r line || [ -n "$line" ]; do
 done <"$lock"
 
 case "$mode" in monorepo | mirror) ;; *) bad "proto.lock: mode must be monorepo or mirror (got '${mode:-<missing>}')" ;; esac
+[ -z "$require_mode" ] || [ "$mode" = "$require_mode" ] || bad "proto.lock: mode is '${mode:-<missing>}' but this check requires mode=$require_mode (mode= is covered by no hash: a hand edit of it must not pass)"
+[[ "$contract_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || bad "proto.lock: contract_version is missing or not MAJOR.MINOR.PATCH (got '${contract_version:-<missing>}')"
 [[ "$tree_sha" =~ ^[0-9a-f]{64}$ ]] || bad "proto.lock: tree_sha256 is missing or not 64 lower-case hex digits"
 [[ "$public_commit" == UNSET || "$public_commit" =~ ^[0-9a-f]{40}$ ]] || bad "proto.lock: public_commit must be UNSET or a 40-hex commit id (got '${public_commit:-<missing>}')"
 [[ "$source_repo" == UNSET || "$source_repo" =~ ^https://[A-Za-z0-9._/-]+$ ]] || bad "proto.lock: source_repo must be UNSET or a plain https URL without credentials (got '${source_repo:-<missing>}')"
@@ -117,6 +132,14 @@ done
 for p in $(printf '%s\n' "${!actual[@]}" | sort); do
   [ -n "${lockfile[$p]+x}" ] || bad "added: $p is in proto/ but not in proto.lock"
 done
+# the contract version of the lock is the content of proto/CONTRACT_VERSION (one line MAJOR.MINOR.PATCH). The file is
+# hashed with the rest, so it is already pinned; this ties the number recorded in the lock to it.
+if [ -f "$proto/CONTRACT_VERSION" ] && [ ! -L "$proto/CONTRACT_VERSION" ]; then
+  cv_file=$(tr -d '\r' <"$proto/CONTRACT_VERSION")
+  [ "$cv_file" = "$contract_version" ] || bad "contract_version: proto.lock says '$contract_version', proto/CONTRACT_VERSION says '$(printf '%s' "$cv_file" | head -n 1)' (they must be equal: bump the file in the proto change, then remake proto.lock with sync.sh)"
+else
+  bad "proto/CONTRACT_VERSION is missing (or not a plain file): the wire contract has no version"
+fi
 actual_tree=$(printf '%s\n' "$actual_list" | sha)
 [ "$fail" != 0 ] || [ "$actual_tree" = "$tree_sha" ] || bad "tree hash differs (lock $tree_sha, actual $actual_tree)"
 if [ "$fail" != 0 ]; then

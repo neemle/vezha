@@ -47,12 +47,14 @@ fi
 
 cd "$dir"
 # every entry that is not a plain file or a directory (symlink, fifo, socket, device) is refused
-odd=$(find . -mindepth 1 ! -type f ! -type d -print | head -n 1)
+#   `head -n 1` closes the pipe after the first line: on a tree with thousands of refused entries find then dies of SIGPIPE
+#   and pipefail would make the assignment fail (exit 141, no message): the `|| true` keeps the refusal and its exit 2.
+odd=$(find . -mindepth 1 ! -type f ! -type d -print | head -n 1 || true)
 [ -z "$odd" ] || { echo "hash.sh: not a plain file or directory (symlink or special file): $odd" >&2; exit 2; }
 # a name with a character outside [A-Za-z0-9._-] (a newline or a tab breaks the list, a space or an accent is unusual)
 # is refused BEFORE any listing: the check works on find's own output, not on lines of a list built from it. Only the
 # first line of such a name is shown (a name with a newline spans lines).
-badname=$(find . -mindepth 1 -name '*[!A-Za-z0-9._-]*' -print | head -n 1)
+badname=$(find . -mindepth 1 -name '*[!A-Za-z0-9._-]*' -print | head -n 1 || true)
 [ -z "$badname" ] || { echo "hash.sh: refused name (only A-Z a-z 0-9 . _ - are allowed in a file or directory name; first line of the name shown): $badname" >&2; exit 2; }
 files=$(find . -mindepth 1 -type f -print | sed 's|^\./||' | sort)
 if [ -n "$files" ]; then

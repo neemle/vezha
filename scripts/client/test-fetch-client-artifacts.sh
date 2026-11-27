@@ -71,6 +71,8 @@ key_id=$kid
 asset $A1 $s1 $A1.sig
 asset $A2 $s2 $A2.sig
 EOF
+  # signature_required=no is refused without unsigned_ack=<release_tag> (TL-notes batch, F4): the unsigned locks carry it
+  if [ "${2:-yes}" = no ]; then printf 'unsigned_ack=%s\n' "$tag" >>"$1"; fi
 }
 lk="$tmp/client.lock"
 mklock "$lk"
@@ -277,6 +279,29 @@ fi
 printf '[7] the committed client.lock\n'
 if ! grep -v '^#' "$root/client.lock" | grep -Eq '[0-9a-f]{64}'; then ok "the committed client.lock carries no hash yet (nothing published)"; else bad "the committed client.lock carries a hash"; fi
 if [ "$(grep -c '^asset ' "$root/client.lock")" = 4 ]; then ok "the committed client.lock names the four asset names of the release"; else bad "committed lock asset count"; fi
+
+printf '[8] signature_required=no needs unsigned_ack=<release_tag>; the verifier is told os and arch\n'
+mklock "$tmp/ack.lock" no
+sed '/^unsigned_ack=/d' "$tmp/ack.lock" >"$tmp/ack_missing.lock"
+mkout
+red "signature_required=no without unsigned_ack is refused (the unsigned release must be acknowledged)" "unsigned_ack=$tag" --from "$rel" --out "$o" --lock "$tmp/ack_missing.lock"
+sed "s/^unsigned_ack=.*/unsigned_ack=v9.9.9/" "$tmp/ack.lock" >"$tmp/ack_wrong.lock"
+mkout
+red "an unsigned_ack for another tag is refused (it lapses when release_tag moves)" "unsigned_ack=$tag" --from "$rel" --out "$o" --lock "$tmp/ack_wrong.lock"
+{ cat "$tmp/ack.lock"; echo "unsigned_ack=$tag"; } >"$tmp/ack_twice.lock"
+mkout
+red "unsigned_ack given twice is refused" "unsigned_ack given twice" --from "$rel" --out "$o" --lock "$tmp/ack_twice.lock"
+mkout
+run --from "$rel" --out "$o" --lock "$tmp/ack.lock"
+if [ "$rc" = 0 ] && [ -f "$o/$A1" ]; then ok "signature_required=no with unsigned_ack=<release_tag> passes (sha256 only)"; else bad "acknowledged unsigned release (exit $rc)"; fi
+scope_verifier="$tmp/scope.sh"
+printf '#!/usr/bin/env bash\necho "$VEZHA_VERIFY_ASSET $VEZHA_VERIFY_OS $VEZHA_VERIFY_ARCH" >>"$SCOPE_LOG"\nexit 0\n' >"$scope_verifier"
+chmod +x "$scope_verifier"
+export SCOPE_LOG="$tmp/scope.log"
+: >"$SCOPE_LOG"
+mkout
+VEZHA_VERIFY_OS=evil VEZHA_VERIFY_CMD="$scope_verifier" run --from "$rel" --out "$o" --lock "$lk"
+if [ "$rc" = 0 ] && grep -qx "$A1 linux x86_64" "$SCOPE_LOG" && grep -qx "$A2 windows x86_64" "$SCOPE_LOG"; then ok "the verifier gets VEZHA_VERIFY_OS and VEZHA_VERIFY_ARCH derived from the asset name (the caller's value is not passed)"; else bad "scope variables: $(cat "$SCOPE_LOG")"; fi
 
 printf '\n%d ok, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

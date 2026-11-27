@@ -33,7 +33,12 @@
 #       "$VEZHA_VERIFY_CMD" ARTEFACT SIDECAR
 #   with ARTEFACT and SIDECAR the paths of the private staged copies (already hashed; the script hashes both again after the
 #   verifier returns and FAILS if either changed, was removed or replaced) and these environment variables:
-#       VEZHA_VERIFY_ASSET   the asset name (scope os and arch derive from it)
+#       VEZHA_VERIFY_ASSET   the asset name
+#       VEZHA_VERIFY_OS      the scope os, in the names of Rust's std::env::consts::OS: linux | macos | windows
+#       VEZHA_VERIFY_ARCH    the scope arch, in the names of std::env::consts::ARCH: x86_64 | aarch64
+#                            (both derived by THIS script from the asset name vezha-agent-<os>[-<libc>]-<arch>[.exe],
+#                            set by the script and never taken from the caller's environment; an asset name that
+#                            yields neither is a failure, the verifier is not called with an empty scope)
 #       VEZHA_VERIFY_TAG     the pinned release tag (scope version is the tag without the leading v)
 #       VEZHA_VERIFY_SHA256  the pinned and verified sha256 of the artefact as served (the message of the signature)
 #       VEZHA_VERIFY_KEY_ID  the pinned key id (kid) the signature must carry
@@ -42,8 +47,15 @@
 # When a verifier is configured it is required for every selected asset (a sidecar is then mandatory). Without one
 # and with signature_required=no the script verifies the sha256 only and says so on stderr; the sidecar is not staged.
 #
-# Needs bash >= 4, sha256sum or shasum, cp, mv, mktemp. Self-test: test-fetch-client-artifacts.sh.
+# client.lock: signature_required=no (an UNSIGNED release) additionally needs the line unsigned_ack=<release_tag> with the
+# exact release tag of the same lock; without it, or with another tag, the lock is refused (fail closed). The
+# acknowledgement names the tag, so it lapses by itself when release_tag moves, and it is meant to be added in a commit of
+# its own that a reviewer sees; flipping yes to no in one word no longer lets an unsigned release through.
+#
+# Needs bash >= 4 (associative arrays; the stock macOS /bin/bash is 3.2: brew install bash), sha256sum or shasum, cp,
+# mv, mktemp. Self-test: test-fetch-client-artifacts.sh.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "$0: needs bash >= 4 (associative arrays); this is bash $BASH_VERSION (macOS: brew install bash)" >&2; exit 2; }
 set -euo pipefail
 export LC_ALL=C
 
@@ -81,7 +93,8 @@ tag=""
 source_repo=""
 sigreq=""
 key_id=""
-seen_tag=0; seen_repo=0; seen_sig=0; seen_key=0
+ack=""
+seen_tag=0; seen_repo=0; seen_sig=0; seen_key=0; seen_ack=0
 declare -a names=()
 declare -A pin=()
 declare -A sidecar=()
@@ -96,6 +109,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     source_repo=*) [ "$seen_repo" = 0 ] || fail "client.lock line $n: source_repo given twice"; seen_repo=1; source_repo=${line#source_repo=} ;;
     signature_required=*) [ "$seen_sig" = 0 ] || fail "client.lock line $n: signature_required given twice"; seen_sig=1; sigreq=${line#signature_required=} ;;
     key_id=*) [ "$seen_key" = 0 ] || fail "client.lock line $n: key_id given twice"; seen_key=1; key_id=${line#key_id=} ;;
+    unsigned_ack=*) [ "$seen_ack" = 0 ] || fail "client.lock line $n: unsigned_ack given twice"; seen_ack=1; ack=${line#unsigned_ack=} ;;
     'asset '*)
       read -r _ a h s extra <<<"$line"
       [ -z "${extra:-}" ] && [ -n "${s:-}" ] || fail "client.lock line $n: an asset line is 'asset NAME SHA256 SIDECAR' (SIDECAR may be -)"
@@ -122,6 +136,9 @@ case "$sigreq" in yes | no) ;; *) fail "client.lock: signature_required must be 
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "client.lock: release_tag '$tag' is not vMAJOR.MINOR.PATCH"
 [[ "$source_repo" == UNSET || "$source_repo" =~ ^https://[A-Za-z0-9._/-]+$ ]] || fail "client.lock: source_repo must be UNSET or a plain https URL without credentials"
 [[ "$key_id" == UNSET || "$key_id" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "client.lock: key_id '${key_id:-<missing>}' is malformed"
+if [ "$sigreq" = no ] && [ "$ack" != "$tag" ]; then
+  fail "client.lock: signature_required=no needs unsigned_ack=$tag on its own line (got '${ack:-<missing>}'): the disclosed, unsigned release is acknowledged in a commit of its own, by the exact release tag, so the acknowledgement lapses when release_tag moves"
+fi
 if [ -n "$expect_tag" ] && [ "$expect_tag" != "$tag" ]; then fail "wrong tag: the caller expects $expect_tag, client.lock pins $tag"; fi
 
 # ---- what to fetch -------------------------------------------------------------------------------------------
@@ -213,9 +230,16 @@ for a in "${sel[@]}"; do
     ssum=$(sha "$stage/$s")
     runner=()
     if command -v timeout >/dev/null 2>&1; then runner=(timeout 120); fi
+    # the signed scope is {version, os, arch, sha256}: os and arch are derived HERE from the asset name, in the names
+    # of std::env::consts that the agent's own check uses, so every verifier gets the same scope and none parses names
+    vos=""; varch=""
+    case "$a" in vezha-agent-linux-*) vos=linux ;; vezha-agent-macos-*) vos=macos ;; vezha-agent-windows-*) vos=windows ;; esac
+    case "$a" in *-x86_64 | *-x86_64.exe) varch=x86_64 ;; *-aarch64 | *-aarch64.exe) varch=aarch64 ;; esac
+    { [ -n "$vos" ] && [ -n "$varch" ]; } || fail "cannot derive the os and arch of $a for the verifier (expected vezha-agent-{linux|macos|windows}[-libc]-{x86_64|aarch64}[.exe]): refusing to call the verifier with an empty scope"
     vrc=0
+    VEZHA_VERIFY_OS=$vos VEZHA_VERIFY_ARCH=$varch \
     VEZHA_VERIFY_ASSET=$a VEZHA_VERIFY_TAG=$tag VEZHA_VERIFY_SHA256=${pin[$a]} VEZHA_VERIFY_KEY_ID=$key_id \
-      "${runner[@]}" "$verifier" "$stage/$a" "$stage/$s" >&2 || vrc=$?
+      ${runner[@]+"${runner[@]}"} "$verifier" "$stage/$a" "$stage/$s" >&2 || vrc=$?
     [ "$vrc" = 0 ] || fail "the signature of $a was rejected by the verifier (exit $vrc)"
     # the contract says the verifier must not modify its arguments; a verifier that does is a failure, never a pass:
     # the bytes that land in --out are exactly the bytes that were hashed against the pin
