@@ -29237,6 +29237,77 @@ The restores were followed by green runs of the filters (`cargo test mcp`, `carg
 
 Containers `r8v25a1f-*` removed by name; the cargo target subdirectories `r8v25a1f` and `r8v25a1f-be` of the volume `vezha165-target` cleaned; the scratchpad files `r8v25a1f-*` are listed in the hand-back message by exact path.
 
+### TL-notes batch and integration
+
+Branch `run8-v25a1int`, cut from `run8-v25a1-tl` (tip `f99b9f4c` = dev + QA + QA-fix + TL review), then `git merge --no-ff a26877bb` (main, CI green). The orchestrator approved the TL patches and four extras; everything below was run in `vezha165-live:1` (Rust 1.100.0) from `git archive` streams (no bind mount), `CARGO_HOME=/cargo-home`, targets `/target/r8v25i*`, `PROTOC_INCLUDE` = the vendored protobuf include of the cargo registry. No tracker ticket was created, nothing was pushed, `stack/`, `frontend/` and the `rust-backend/` code outside what A1 already touched are untouched.
+
+**What was applied**
+
+| Item | What | Where |
+|---|---|---|
+| P1 (F1) | `MAX_REQUEST_TEXT` 64 KiB -> 384 KiB (393 216 characters; the largest legal request is 356 616). The TL test `tl_a_request_at_every_cap_of_the_contract_is_not_refused_as_too_large` is un-ignored and now also pins the sizes (267 462 protobuf bytes, 356 616 characters, the cap value, answer `not_implemented` and not `too_large`). New test `the_old_64_kib_cap_is_gone_and_the_new_one_refuses_before_decoding`: 64 KiB + 1 and exactly 384 KiB are looked at (`bad_request`), 384 KiB + 1 and 4 MiB are `too_large` before any decoding. The QA exact-cap test and the fuzz use the constant and follow it (the fuzz now repeats a text 2 to 5 times so that its corpus still reaches `too_large`). | `agent/src/mcp/mod.rs`, `agent/src/mcp/tests.rs` |
+| P2 (F2, F5, F6) | Proto comments and two additive enum values, contract `1.1.0` -> `1.2.0` (the orchestrator's decision: the TL text said "no bump, the 1.1.0 is not published"), `proto.lock` re-pinned in the same commit (`sync.sh --relock`). (a) Reader rules in the comment of `COMMAND_TYPE_FS_LIST`: `CommandResult.success` and `.error` are the AUTHORITY for pass/fail and the code, the body `FsErrorCode` is its typed echo; a reader reads the RAW `error` field, treats an unknown number, a missing or undecodable body, a disagreeing text as FAILURE, an unknown `FsEntryType` as OTHER; strict base64; request text <= 393 216, answer text <= 400 000 characters. (b) `mcp_fs_not_implemented` is DOCUMENTED, not an enum value (the TL text adds none): an A1 stub string with no body that the next slice deletes, no reader may depend on it. (c) `FS_ERROR_CODE_BUSY = 10`, `FS_ERROR_CODE_TIMEOUT = 11` (new numbers only; `error_text` already maps them to `mcp_fs_busy` / `mcp_fs_timeout`, pinned in `the_error_texts_follow_the_code_names`; A2 uses them). (d) `roots` semantics: see the owner note 1 (this is NOT the TL's wording). 39 and 40 stay a comment, no `reserved`, as recommended. | `proto/vezha/v1/agent_control.proto`, `proto/CONTRACT_VERSION`, `proto.lock` |
+| F4 | `platform_supported_on(os)` is true only for `"linux"`. The `is_windows: bool` parameter of `assess_on`, `gate_on`, `capabilities_on`, `handle_command_on` is now `os: &str` (`config::OS` = `std::env::consts::OS`; `IS_WINDOWS` is gone). macOS, the BSDs, Windows, Android, an unknown name and the empty string answer `mcp_fs_unsupported_platform` to the three file commands, the probe says `platform_supported = false`, no capability, one WARN at start. New test `only_linux_offers_file_access_and_every_other_os_is_unsupported` (linux, macos, windows, freebsd, openbsd, netbsd, dragonfly, solaris, android, ios, empty), the old Windows tests now pass `"windows"`/`"linux"`. The tests whose expectation is "the feature is active on this host" were `cfg(unix)` and are now `cfg(target_os = "linux")` (otherwise a macOS developer sees them fail by design). | `agent/src/mcp/config.rs`, `mod.rs`, `agent/src/config.rs`, `agent/src/mcp/tests.rs`, `config/tests.rs`, `agent/src/grpc/stream/mcp_tests.rs` |
+| Flake (the older config test) | Diagnosed and fixed, see below. | `agent/src/integrity/fix23_tests/qa8.rs` |
+| Integration | Merge of main `a26877bb`: ONE conflict, `rust-backend/TESTING.md` (both sides appended at the end; kept both, main's sections first, then the VEZHA-25 ones). `ci/baselines/test-floor.txt` merged cleanly (plain 2265, db 1783 are main's); `agent` set to the measured 598 and the same number in the exported floor `ci/public-export/repo-files/test-floor.txt` (`export-standalone.sh` refuses a drift between the two). fmt-gate and clippy-gate agent baselines: not lower, not refreshed. | `ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt` |
+
+The golden bytes did not move, and this is proven, not assumed: `git diff f99b9f4c HEAD -- agent/tests` lists no file (the `.hex` fixtures are byte-identical) and every golden and `old_*` test of `wire_tests.rs` is green; an added enum value changes no existing encoding.
+
+**The flake: cause and proof.** The test `integrity::fix23_tests::qa8::pinned_defect_the_config_error_log_quotes_the_file` was NOT a log-capture ordering problem (the TL's hypothesis, and the reason the shared installer did not help). `policy::check` logs a configuration error ONCE per distinct text (`policy::LAST_LOGGED`, a process-wide static). The test writes a torn `agent.toml`, installs its thread-local subscriber and calls `check`; if a test that ran before it in the same process left the SAME error text in the slot, nothing is logged, the capture is empty and the assertion `log.contains("fail closed")` fails. The comment of the old line ("re-arm the once-per-text log") was wrong: calling `check` with the torn file does not re-arm, a configuration that LOADS does (`log_config_error_once(None)`). A filtered run (`cargo test config`) selects a different set and order than the whole binary, so the neighbour test with the same text runs first more often there. Fix: before writing the torn file the test writes a good `agent.toml` and calls `check` once (clears the slot), then the torn file, the subscriber, and the `check` that logs. Proof: filtered `config` 25 runs: 0 of 25 failed; whole binary 25 runs: 0 of 25 failed. Causality: planted failure C (the two re-arm lines commented out) fails 11 of 25 filtered runs and 0 of 25 whole runs, which is exactly the TL's measured pattern (5 to 11 of 25 filtered, never whole). The other thread-local capture tests (`enrol.rs`, `enrol/run_tests.rs`, `grpc/client.rs`, `grpc/client/qa23_tests.rs`, `vezha61b_tests.rs`) are untouched: none failed.
+
+**Final numbers** (measured on the merged tree; the container ran the tip, commits `0acc8703` proto, `470e283b` agent, `70f9b961` flake, merge `280dc0be`, then the test fixes, rustfmt and the two floor files)
+
+| Check | Result |
+|---|---|
+| Agent suite `scripts/ci/agent-tests.sh`, 3 whole runs | 598 passed, 0 failed, 0 ignored, in each (595 of the TL tip + the un-ignored TL test + two new tests) |
+| Flake, 25 runs each | filtered `config`: 0 of 25; whole test binary: 0 of 25 |
+| `fmt-gate.sh agent` / `clippy-gate.sh agent` | 1623 in 28 (baseline 1623 in 28) / 26 in 20, no slack (baseline 26 in 20) |
+| `cargo test --locked vnc::rdp::` and `vnc::rdp_host::` (the floor's definition) | 49 + 33 = 82 passed on Linux; `agent-windows-rdp 81` is unchanged (this slice touches nothing under `vnc/`; the Windows job counts its own) |
+| `cargo check -p vezha-backend --locked` | Finished |
+| backend plain tier compiles: `cargo test -p vezha-backend --locked --no-run` | Finished (3 m 52 s) |
+| backend `wire_compat` tests | 11 passed |
+| `check-mirror.sh --require-mode monorepo` | matches (6 files, tree `be31c0d6...a734f`, contract 1.2.0) |
+| mirror suites `test-proto-mirror.sh`, `-qa.sh`, `test-mirror-fetch-tl.sh` | 61 ok / 69 ok / 80 ok |
+| fetch suites `scripts/client/test-fetch-client-artifacts.sh`, `-qa.sh` | 63 ok / 75 ok |
+| `check-ci-guards.sh` | OK |
+| `export-standalone.sh` full | `OK: 202 files; built and tested standalone`: agent-tests 598 (floor 598), fmt-gate and clippy-gate of the export ok (the first attempts failed at the gates: the exported floor file still said 546, then two rustfmt findings in `config.rs` and `mcp/mod.rs`, both fixed in their own commits, the final run is green) |
+| `scan.sh` on the kept export | `PASS (0 FAIL, 363 WARN, 41 excepted, 61 known)` |
+| `gen-scrub-checklist.sh --check` | regenerated LAST, in its own commit (523 entry lines; only line numbers of `config.rs`, `qa8.rs` and `agent_control.proto` moved, no new rule or file) |
+| `expected-files.txt` (golden list of the export) | unchanged: no file was added or removed by this batch |
+
+**Planted failures of my own** (each went red in the container, the real tree restored afterwards and rebuilt)
+
+| # | Plant | Red test |
+|---|---|---|
+| A | `MAX_REQUEST_TEXT` lowered again to 64 KiB | `tl_a_request_at_every_cap_of_the_contract_is_not_refused_as_too_large` FAILED |
+| B | `platform_supported_on` widened to `os != "windows"` (the old rule) | `only_linux_offers_file_access_and_every_other_os_is_unsupported` FAILED |
+| C | the flake fix removed (two lines commented) | `pinned_defect_the_config_error_log_quotes_the_file`: 11 of 25 filtered runs |
+| D | one enum number of `agent_control.proto` edited, no re-pin | `check-mirror.sh`: `changed: vezha/v1/agent_control.proto (lock f40c324f4044, actual 05bcda2de7ce)`, exit 1 |
+| E | `CONTRACT_VERSION` bumped to 1.3.0, no re-pin | `check-mirror.sh`: the file hash and `contract_version: proto.lock says '1.2.0', proto/CONTRACT_VERSION says '1.3.0'` |
+
+**What A2 builds on**
+
+* The envelope: `check_request` decodes a request of up to 384 KiB of text and returns the typed request; A2 uses the decoded request (path, offset, length, `roots`) and replaces `not_implemented` (and deletes `mcp_fs_not_implemented`).
+* The gate takes the OS as a parameter: A2's engine is Linux code behind `Gate::Active`; nothing of A2 needs a `cfg` for the platform decision, only for the system calls.
+* `FsErrorCode::{Busy, Timeout}` and their texts exist: A2 answers them (the concurrency cap and the 20 s deadline of R1), the stream loop of F3 must stay free of file I/O.
+* The reader rules and the roots semantics are in the contract now: the agent side of them is an A2 requirement (below); the backend side is A5 R1 and R7 of the TL review, unchanged.
+* The carried requirement lists R1 to R11 (A2), R1 to R6 (A3), R1 to R7 (A5) of `## VEZHA-25 A1 TL review` stand as written, with these two changes: A2 R6 now reads "EMPTY `roots` in a request is `mcp_fs_denied` for the three file commands (a test per command, the same answer as a path outside the roots and no existence oracle), a non-empty `roots` is intersected with the host roots and an empty intersection is denied"; A5 R7 is stronger: the backend ALWAYS sends the roots it grants for the call (never relies on a default) and never sends a file command when it has none.
+* The log-capture lesson for A2's own R10 test: a capture of a line that is logged once per text must clear that state first (see the flake above), and every capture that needs the global subscriber calls `crate::grpc::renewal::tests::install_global_capture()`.
+
+**Owner notes**
+
+1. DEVIATION FROM THE TL TEXT, by the orchestrator's decision: the TL patch P2 said "`roots` empty = no narrowing (the host roots apply)"; the contract now says "EMPTY `roots` = NO access at all, it never means the host roots", because proto3 cannot tell absent from empty and a sender that forgot the roots must be refused, not given the widest access. The consequence is that the backend must send the granted roots on EVERY file command (the server's configured roots, within the caps of F1); a command with no roots is a refusal. The A1 agent does not read `roots` yet (the engine is A2), so the rule is a contract statement with its tests in A2, not yet enforced code.
+2. Contract `1.2.0` instead of the TL's "no bump": `1.1.0` was never published, so the first published contract with the file commands is `1.2.0`. `CONTRIBUTING` of the contract (public repository) should list 39 and 40 as taken for exec.
+3. F7 (a file name that is not UTF-8) and F8 (a change marker in `FsReadResponse`) were NOT part of the approved batch and are not in the contract: decide them before publication (`uint32 skipped = 5` in `FsListResponse` or `bytes name`; `mtime_unix` / `CHANGED`), each is additive but the reader rules say what an old reader does with them.
+4. F3, F9 and the whole read engine stay with A2; the F4 consequence for operators: an `agent.toml` with `[mcp_fs] enabled = true` on a macOS or BSD host now logs one WARN at start and answers `mcp_fs_unsupported_platform` (it was `Active` and advertised `mcp_fs_v1` before this batch).
+5. On a macOS developer machine the MCP tests that expect an active feature are compiled out (`cfg(target_os = "linux")`), so `agent-tests.sh` there counts fewer tests; the floor is a Linux number, as it always was.
+6. `agent-windows-rdp`: 82 on a Linux run (49 + 33) against the floor of 81; this slice does not touch it and the floor is left as it is.
+7. The Windows job rule holds: no new `std::os::unix`, the items that are used only by Linux tests are under `cfg(target_os = "linux")`; the Windows target could not be compiled in the image (Linux target only), the check is by reading, as in the TL review.
+
+**Leftovers**
+
+Container `r8v25i-a` stopped and removed by name; the cargo targets `/target/r8v25i`, `r8v25i-be` and the export run's directories were `cargo clean`ed (3.6 GiB and 5.8 GiB removed), the empty `/target/r8v25i-ex-tmp` removed with `rmdir`; the kept exports lived in the container (`/keep`, gone with it). Scratchpad files `r8v25i-*` removed by explicit name (the list is in the hand-back message). No worktree, branch or stash other than `run8-v25a1int` was created.
+
 ## VEZHA-25 A1 QA
 
 Independent QA of slice A1 (wire contract 1.1.0 and the agent scaffolding), branch `run8-v25a1-qa` on `run8-v25a1` tip `99c09d12` (main `db739908`). Nothing pushed, no tracker ticket created, no production code changed. Run in `vezha165-live:1` from `git archive` streams (no bind mount of the tree). Tests were added only to `agent/src/mcp/tests.rs` and `agent/src/mcp/config/tests.rs` (no new file: the golden list and the scrub checklist stay as they are).
