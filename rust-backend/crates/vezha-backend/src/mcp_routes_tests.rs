@@ -412,9 +412,21 @@ async fn the_admin_routes_authenticate_first_then_answer_404_when_off_and_are_no
                 "{method} {path}"
             );
             assert_eq!(anonymous.json()["code"], "0x00010023", "{method} {path}");
+            // the two routes that take a body get one that fits (a body that does not is refused by the
+            // request parser, like on every route, before the handler can say 404)
+            let fitting =
+                |request: TestRequest| match (method.as_str(), template.ends_with("/mcp/tokens")) {
+                    ("POST", true) => {
+                        request.json_body(&format!(r#"{{"name":"x","serverIds":["{VALID_ID}"]}}"#))
+                    }
+                    ("PUT", _) => request.json_body(r#"{"mode":"off"}"#),
+                    _ => request,
+                };
             let signed_in = world
                 .app
-                .fetch(TestRequest::new(&method, &path).bearer_fresh(&bearer))
+                .fetch(fitting(
+                    TestRequest::new(&method, &path).bearer_fresh(&bearer),
+                ))
                 .await;
             match status {
                 Some(status) => {
