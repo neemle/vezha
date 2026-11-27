@@ -118,6 +118,10 @@ pub(crate) const ALLOWED_WITHOUT_ROW: &[(&str, &str)] = &[
     ("integrity_diff_status", "read: diff progress"),
     ("integrity_diff_fetch", "read: a chunk of the diff"),
     (
+        "probe_server_mcp",
+        "read (VEZHA-25 A4): the agent's own statement of its MCP limits (counts, never a path), nothing is changed on the host",
+    ),
+    (
         "upgrade_agent",
         "fire-and-forget (202): the route sends with fire_command and does not wait for the \
          agent's CommandResult, so there is no accepted signal at request time; the agent \

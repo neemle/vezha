@@ -1,8 +1,8 @@
 //! MCP access to managed servers (VEZHA-25), wave A: read-only file access. Slice A3 is the BACKEND
 //! FOUNDATION: the tables (`bootstrap/schema.rs`), the token, the per-call authorisation, the audit, the
-//! limits, the bound on `Hello.capabilities`, and the routes as stubs. The administration (A4) and the
-//! protocol with its tools (A5) are separate slices that fill the stubs of `admin` and `endpoint` and
-//! use what is here; the frontend is A6.
+//! limits, the bound on `Hello.capabilities`, and the routes as stubs. Slice A4 filled the stubs of `admin`
+//! (the REST administration: tokens, the per-server mode and roots, the probe); the protocol with its tools
+//! (A5) fills `endpoint` and uses what is here; the frontend is A6.
 //!
 //! The module map (decision Q13: `repo` is the only file with SQL):
 //!
@@ -14,7 +14,8 @@
 //! | `audit` | the metadata-only, fail-closed audit row; the coalescer of denied calls |
 //! | `limits` | the per-token and the global negative limiter |
 //! | `capabilities` | the bound on `Hello.capabilities` (N2) |
-//! | `admin`, `endpoint` | the route stubs of A4 and A5 |
+//! | `admin` | the REST administration (A4): mint, list, revoke, revoke-all, the settings and the probe of a server |
+//! | `endpoint` | `POST /mcp`, the stub of A3 that A5 fills |
 //!
 //! Four layers must all say yes at every call, and each is read live (nothing is cached): the platform
 //! (`MCP_ENABLED`), the server (`server_mcp_settings.mode`), the token (`mcp_token_grants`) and the

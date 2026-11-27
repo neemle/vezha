@@ -221,6 +221,41 @@ pub(crate) const ERR_MCP_AUDIT_UNAVAILABLE: u64 = 0x00100015;
 /// (the protocol).
 pub(crate) const ERR_MCP_NOT_IMPLEMENTED: u64 = 0x00100016;
 
+// The administration routes (VEZHA-25 A4). Three of them are ROLE refusals built through `refuse_role`
+// (and listed in `role_refusal_log_tests::ROLE_SITES`); the rest are answers about the request.
+/// 403 (role): the caller's cluster role is below Admin (an outsider of the cluster too): the list, the
+/// revoke, the settings read, the mode `off` and the probe need Admin or Owner (a platform admin and a
+/// legacy grant holder rank Owner here, decision Q3).
+pub(crate) const ERR_MCP_ADMIN_ROLE_REQUIRED: u64 = 0x00100017;
+/// 403 (role): minting a token, enabling a mode or editing the roots needs an EXPLICIT Admin or Owner
+/// membership of the cluster; a platform admin or a legacy grant holder who is not a member has none
+/// (decision Q3).
+pub(crate) const ERR_MCP_GRANT_NEEDS_MEMBERSHIP: u64 = 0x00100018;
+/// 403 (role): mode `full` needs the EXPLICIT cluster Owner (an Admin may set `read` and `off`).
+pub(crate) const ERR_MCP_FULL_NEEDS_OWNER: u64 = 0x00100019;
+/// 404: no such token in this cluster (a token of another cluster answers the same).
+pub(crate) const ERR_MCP_TOKEN_NOT_FOUND: u64 = 0x0010001A;
+/// 409: the cluster already has 20 active tokens; revoke one first.
+pub(crate) const ERR_MCP_TOKEN_LIMIT: u64 = 0x0010001B;
+/// 400: mode `full` needs the typed name of the server (`confirmServerName`), and it did not match.
+pub(crate) const ERR_MCP_CONFIRMATION_REQUIRED: u64 = 0x0010001C;
+/// 400: the token name is empty, over 64 characters or has a control or invisible character.
+pub(crate) const ERR_MCP_INVALID_NAME: u64 = 0x0010001D;
+/// 400: the lifetime is not a whole number of seconds between 60 and 30 days.
+pub(crate) const ERR_MCP_INVALID_EXPIRY: u64 = 0x0010001E;
+/// 400: a root is not an absolute path (no `..`, no NUL or control character, at most 4096 bytes), or
+/// there are more than 64.
+pub(crate) const ERR_MCP_INVALID_ROOTS: u64 = 0x0010001F;
+/// 400: the mode is not `off`, `read` or `full`.
+pub(crate) const ERR_MCP_INVALID_MODE: u64 = 0x00100020;
+/// 400: the level is not `read` (no other level can be granted in this release).
+pub(crate) const ERR_MCP_INVALID_LEVEL: u64 = 0x00100021;
+/// 400: the list of servers of a grant is empty, too long, repeats or holds a text that is no id.
+pub(crate) const ERR_MCP_INVALID_SERVERS: u64 = 0x00100022;
+/// 400: the time box of mode `full` is not a whole number of minutes from 1 to 480, or it came with a
+/// mode that has none.
+pub(crate) const ERR_MCP_INVALID_FULL_WINDOW: u64 = 0x00100023;
+
 // ---------------------------------------------------------------------------------------------
 // 0x00FF: shared helpers (VEZHA-189)
 // ---------------------------------------------------------------------------------------------

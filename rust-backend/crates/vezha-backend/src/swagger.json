@@ -55,6 +55,24 @@
           "error": {"type": "string"}
         }
       },
+      "McpServerSettings": {
+        "type": "object",
+        "description": "The MCP settings of one server (VEZHA-25 A4).",
+        "properties": {
+          "serverId": {"type": "string", "format": "uuid"},
+          "serverName": {"type": "string"},
+          "mode": {"type": "string", "enum": ["off", "read", "full"]},
+          "effectiveMode": {"type": "string", "enum": ["off", "read", "full"], "description": "What the next call sees: full only while its time box runs, else read."},
+          "fullUntil": {"type": "string", "format": "date-time", "nullable": true},
+          "fullActive": {"type": "boolean"},
+          "roots": {"type": "array", "items": {"type": "string"}, "description": "The cloud roots; the agent intersects them with its host roots. Empty means no file access."},
+          "updatedAt": {"type": "string", "format": "date-time", "nullable": true},
+          "updatedBy": {"type": "string", "format": "uuid", "nullable": true},
+          "agentCapable": {"type": "boolean", "description": "The agent advertised mcp_fs_v1 at its last Hello."},
+          "identityVerified": {"type": "boolean", "description": "The server has an identity secret (a server admitted on its id alone is refused by MCP)."},
+          "platformPaused": {"type": "boolean"}
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "required": ["email", "password"],
@@ -1794,81 +1812,185 @@
     },
     "/api/clusters/{cluster_id}/mcp/tokens": {
       "post": {
-        "summary": "Mint an MCP access token (stub: slice A3; the behaviour is slice A4)",
-        "description": "VEZHA-25. Signed-in users only (the Keycloak session; an MCP token is no credential here). Until slice A4 the route answers 404 with code 0x0010000F while MCP_ENABLED is unset and 501 with code 0x00100016 once it is set. Decision Q3 for A4: only an explicit cluster owner may create a grant.",
+        "summary": "Mint an MCP access token (shown once)",
+        "description": "VEZHA-25 A4. Signed-in users only (the Keycloak session; an MCP token is no credential here: 401). While MCP_ENABLED is unset the route answers 404 with code 0x0010000F after the sign-in. Needs an EXPLICIT Admin or Owner membership of the cluster (clusters.owner_id or a cluster_members row): a platform admin and a legacy grant holder who are not members are refused (decision Q3). The token is returned in this response ONLY (Cache-Control: no-store); the database holds its SHA-256, the list shows its prefix. The lifetime defaults to 7 days (604800 s) and is at most 30 days (2592000 s); a longer one is refused, not shortened. The only level that can be granted is read. A cluster holds at most 20 active tokens (not revoked, not expired). The change and its McpTokenCreate audit row are one transaction: when the row cannot be written nothing is minted (503, code 0x00100015).",
         "tags": ["MCP"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "serverIds"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Trimmed; no control or invisible character. Code 0x0010001D when invalid."},
+            "serverIds": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "format": "uuid"}, "description": "Servers of THIS cluster the token may read; no repeats. Code 0x00100022 when malformed; a server of another cluster or an unknown one is 404 0x00100007 (the same answer)."},
+            "level": {"type": "string", "enum": ["read"], "description": "Optional; read is the only level. Code 0x00100021 for any other value, full included."},
+            "expiresInSeconds": {"type": "integer", "minimum": 60, "maximum": 2592000, "description": "Optional, default 604800. Code 0x0010001E outside 60..2592000."}
+          }
+        }}}},
         "responses": {
-          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "201": {"description": "The token. `token` is shown here and never again.", "content": {"application/json": {"schema": {
+            "type": "object",
+            "required": ["id", "name", "token", "prefix", "level", "serverIds", "expiresAt", "expiresInSeconds"],
+            "properties": {
+              "id": {"type": "string", "format": "uuid"},
+              "name": {"type": "string"},
+              "token": {"type": "string", "description": "vzm_ and 43 characters. Shown once."},
+              "prefix": {"type": "string", "description": "The first 12 characters of the token, as the list shows them."},
+              "level": {"type": "string", "enum": ["read"]},
+              "serverIds": {"type": "array", "items": {"type": "string", "format": "uuid"}},
+              "expiresAt": {"type": "string", "format": "date-time"},
+              "expiresInSeconds": {"type": "integer"}
+            }
+          }}}},
+          "400": {"description": "Code 0x0010001D (name), 0x0010001E (expiresInSeconds), 0x00100021 (level), 0x00100022 (serverIds), 0x00FF0006 (the cluster id is no uuid); a body with an unknown field or a wrong type is refused by the request parser", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"description": "No Keycloak session (an MCP token is no credential here)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Code 0x00100017: below Admin or not a member of the cluster. Code 0x00100018: no EXPLICIT Admin or Owner membership (a platform admin or legacy grant holder who is not a member)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment. Code 0x00100007: a server of the grant is not in this cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "Code 0x0010001B: the cluster already has 20 active tokens", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"description": "Code 0x00100015: the audit row could not be written, so nothing was minted. Code 0x00100014: a token could not be generated. Other 503: see the shared answer", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       },
       "get": {
-        "summary": "List the MCP tokens of a cluster (stub: slice A3; the behaviour is slice A4)",
-        "description": "VEZHA-25. A4 lists the prefix of each token, never the token. Same stub answers as the POST.",
+        "summary": "List the MCP tokens of a cluster (prefix only)",
+        "description": "VEZHA-25 A4. Owner or Admin by the ordinary ladder: a platform admin and a legacy grant holder may list. Never the token and never its hash: the prefix, the name, the level and servers, the expiry, the last use. status is active, expired or revoked.",
         "tags": ["MCP"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}],
         "responses": {
+          "200": {"description": "The tokens, newest first", "content": {"application/json": {"schema": {
+            "type": "object",
+            "required": ["tokens", "activeCount", "limit"],
+            "properties": {
+              "tokens": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                  "id": {"type": "string", "format": "uuid"},
+                  "name": {"type": "string"},
+                  "prefix": {"type": "string"},
+                  "level": {"type": "string", "nullable": true, "enum": ["read", "full"]},
+                  "servers": {"type": "array", "items": {"type": "object", "properties": {"serverId": {"type": "string", "format": "uuid"}, "level": {"type": "string"}}}},
+                  "createdBy": {"type": "string", "format": "uuid"},
+                  "createdAt": {"type": "string", "format": "date-time"},
+                  "expiresAt": {"type": "string", "format": "date-time"},
+                  "lastUsedAt": {"type": "string", "format": "date-time", "nullable": true},
+                  "lastUsedIp": {"type": "string", "nullable": true},
+                  "revokedAt": {"type": "string", "format": "date-time", "nullable": true},
+                  "status": {"type": "string", "enum": ["active", "expired", "revoked"]}
+                }
+              }},
+              "activeCount": {"type": "integer"},
+              "limit": {"type": "integer", "description": "20"}
+            }
+          }}}},
+          "400": {"$ref": "#/components/responses/InvalidPathId"},
+          "401": {"description": "No Keycloak session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Code 0x00100017: below Admin or not a member of the cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       }
     },
     "/api/clusters/{cluster_id}/mcp/tokens/{token_id}": {
       "delete": {
-        "summary": "Revoke one MCP token (stub: slice A3; the behaviour is slice A4)",
-        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "summary": "Revoke one MCP token",
+        "description": "VEZHA-25 A4. Owner or Admin by the ordinary ladder (a platform admin and a legacy grant holder may revoke). The next call of the token is refused (the per-call decision reads the database). A token already revoked answers 204 again and writes no audit row. A token of another cluster answers like an unknown one (404, code 0x0010001A). One McpTokenRevoke audit row in the same transaction; without it nothing is revoked (503, code 0x00100015).",
         "tags": ["MCP"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"name": "token_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
         "responses": {
-          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "204": {"description": "Revoked (or already revoked)"},
+          "400": {"$ref": "#/components/responses/InvalidPathId"},
+          "401": {"description": "No Keycloak session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Code 0x00100017: below Admin or not a member of the cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment. Code 0x0010001A: no such token in this cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"description": "Code 0x00100015: the audit row could not be written, so nothing was revoked. Other 503: see the shared answer", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
     "/api/clusters/{cluster_id}/mcp/revoke-all": {
       "post": {
-        "summary": "Revoke every MCP token of a cluster (stub: slice A3; the behaviour is slice A4)",
-        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "summary": "Revoke every MCP token of a cluster",
+        "description": "VEZHA-25 A4. Owner or Admin by the ordinary ladder. Revokes every token of THIS cluster that is not revoked (an expired one too); no other cluster is touched. One McpRevokeAll audit row (with the count) in the same transaction; without it nothing is revoked (503, code 0x00100015).",
         "tags": ["MCP"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}],
         "responses": {
+          "200": {"description": "How many tokens were revoked", "content": {"application/json": {"schema": {"type": "object", "required": ["revoked"], "properties": {"revoked": {"type": "integer"}}}}}},
+          "400": {"$ref": "#/components/responses/InvalidPathId"},
+          "401": {"description": "No Keycloak session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Code 0x00100017: below Admin or not a member of the cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "503": {"description": "Code 0x00100015: the audit row could not be written, so nothing was revoked. Other 503: see the shared answer", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
     "/api/clusters/{cluster_id}/servers/{server_id}/mcp": {
       "get": {
-        "summary": "Read the MCP settings of a server (stub: slice A3; the behaviour is slice A4)",
-        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "summary": "Read the MCP settings of a server",
+        "description": "VEZHA-25 A4. Owner or Admin by the ordinary ladder. No row of settings means mode off and no roots. effectiveMode is what the next call sees: a full mode whose time box has ended is read. A server of another cluster answers like an unknown one (404, code 0x00100007).",
         "tags": ["MCP"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
-          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "200": {"description": "The settings", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/McpServerSettings"}}}},
+          "400": {"$ref": "#/components/responses/InvalidPathId"},
+          "401": {"description": "No Keycloak session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Code 0x00100017: below Admin or not a member of the cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment. Code 0x00100007: no such server in this cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       },
       "put": {
-        "summary": "Set the MCP mode, time box and roots of a server (stub: slice A3; the behaviour is slice A4)",
-        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "summary": "Set the MCP mode, time box and roots of a server",
+        "description": "VEZHA-25 A4. Mode off (roots untouched): Owner or Admin by the ordinary ladder, so a platform admin and a legacy grant holder may switch MCP off. Mode read, or any edit of the cloud roots: an EXPLICIT Admin or Owner of the cluster (code 0x00100018 otherwise). Mode full: the EXPLICIT cluster Owner only (code 0x00100019 for an Admin), with confirmServerName equal to the server's name (code 0x0010001C), for fullForMinutes minutes (default 60, 1 to 480, code 0x00100023); the time box ends in mode read. The effective roots are always the intersection of these cloud roots with the host's own roots; an empty list means no file access. A change of the roots that widens the access is flagged (widened) in its own McpRootsSet audit row; the mode change writes McpServerModeSet; both rows are in the same transaction as the change.",
         "tags": ["MCP"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {"type": "string", "enum": ["off", "read", "full"], "description": "Code 0x00100020 for another value."},
+            "roots": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 4096}, "description": "Optional: absent leaves the roots as they are. Each root is an absolute path with no .., no NUL, control or invisible character and no backslash; it is normalised (// and /./ collapse, no trailing /, repeats dropped). Code 0x0010001F when invalid."},
+            "fullForMinutes": {"type": "integer", "minimum": 1, "maximum": 480, "description": "Mode full only; default 60. Code 0x00100023 otherwise."},
+            "confirmServerName": {"type": "string", "description": "Mode full only: the name of the server, typed. Code 0x0010001C when missing or different."}
+          }
+        }}}},
         "responses": {
-          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "200": {"description": "The settings after the change", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/McpServerSettings"}}}},
+          "400": {"description": "Code 0x00100020 (mode), 0x0010001F (roots), 0x00100023 (fullForMinutes), 0x0010001C (confirmServerName), 0x00FF0006 (an id is no uuid); a body with an unknown field or a wrong type is refused by the request parser", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"description": "No Keycloak session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Code 0x00100017: below Admin or not a member of the cluster. Code 0x00100018: no EXPLICIT Admin or Owner membership. Code 0x00100019: mode full needs the cluster Owner", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment. Code 0x00100007: no such server in this cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"description": "Code 0x00100015: the audit row could not be written, so nothing was changed. Other 503: see the shared answer", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
     "/api/clusters/{cluster_id}/servers/{server_id}/mcp/probe": {
       "get": {
-        "summary": "Ask the agent of a server what it allows over MCP (stub: slice A3; the behaviour is slice A4)",
-        "description": "VEZHA-25. Same stub answers as the token mint.",
+        "summary": "Ask the agent of a server what it allows over MCP",
+        "description": "VEZHA-25 A4. Owner or Admin by the ordinary ladder. Sends MCP_PROBE to the agent (an agent that did not advertise mcp_fs_v1 is never asked: 409, code 0x00100010) and shows its own statement: counts and limits, never a path. state is ok, disabled (the agent has no root: its host policy is off), unsupported_platform, error (reason is the agent's stable mcp_fs_ word when it sent one) or unreadable. An agent that is not connected or does not answer in 30 s is the 502 or 504 of the agent routes. Nothing is changed on the host, so there is no audit row.",
         "tags": ["MCP"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
-          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "501": {"description": "Code 0x00100016: not implemented yet", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "200": {"description": "What the agent said", "content": {"application/json": {"schema": {
+            "type": "object",
+            "properties": {
+              "serverId": {"type": "string", "format": "uuid"},
+              "reachable": {"type": "boolean"},
+              "state": {"type": "string", "enum": ["ok", "disabled", "unsupported_platform", "error", "unreadable"]},
+              "reason": {"type": "string", "nullable": true},
+              "rootCount": {"type": "integer", "nullable": true},
+              "maxReadBytes": {"type": "integer", "nullable": true},
+              "maxListEntries": {"type": "integer", "nullable": true},
+              "platformSupported": {"type": "boolean", "nullable": true},
+              "capabilities": {"type": "array", "items": {"type": "string"}}
+            }
+          }}}},
+          "400": {"$ref": "#/components/responses/InvalidPathId"},
+          "401": {"description": "No Keycloak session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Code 0x00100017: below Admin or not a member of the cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Code 0x0010000F: MCP is not enabled on this deployment. Code 0x00100007: no such server in this cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "Code 0x00100010: the agent does not advertise mcp_fs_v1 (update the agent)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "The agent is not connected or the way to it broke (the codes of the agent routes)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"},
+          "504": {"description": "The agent did not answer within 30 seconds", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },

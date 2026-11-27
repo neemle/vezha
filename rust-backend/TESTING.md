@@ -30726,3 +30726,7 @@ Containers `r8v25a3-w` (the no-network plain tier, the gates, the formatting), `
 
 Commits on `run8-v25a3` (authored by Pavlo Ratushnyi, no attribution lines): the MCP foundation (code, tests, schema, swagger, snapshots, arch map entries), `baseline:` (arch baseline and the first floors), `tests:` (the malformed-credential flood test and the plain floor 2310), and this section.
 
+
+## VEZHA-25 wave A slice A4
+
+(provisional) Handlers named for the audit sweep: `probe_server_mcp` (a read of the agent's own statement, no audit row).

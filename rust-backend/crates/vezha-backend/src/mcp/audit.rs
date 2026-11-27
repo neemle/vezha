@@ -187,6 +187,56 @@ pub(crate) async fn write(client: &Client, record: &CallRecord<'_>) -> Result<()
     })
 }
 
+/// The actions of the administration (slice A4). All start with `Mcp`, so the retention keeps their rows
+/// 180 days (decision Q8); each is a normal `User` row: the actor is the signed-in person.
+pub(crate) const ACTION_TOKEN_CREATE: &str = "McpTokenCreate";
+pub(crate) const ACTION_TOKEN_REVOKE: &str = "McpTokenRevoke";
+pub(crate) const ACTION_REVOKE_ALL: &str = "McpRevokeAll";
+pub(crate) const ACTION_MODE_SET: &str = "McpServerModeSet";
+pub(crate) const ACTION_ROOTS_SET: &str = "McpRootsSet";
+
+/// What the row of an administrative action records. `metadata` is built by the caller from ids, names
+/// and counts; a token is never in it (the caller has the plain token only to show it once).
+pub(crate) struct AdminRecord<'a> {
+    pub(crate) cluster_id: Uuid,
+    /// The signed-in person (`audit_log.actor_id`).
+    pub(crate) actor: Uuid,
+    pub(crate) action: &'static str,
+    pub(crate) resource_type: &'static str,
+    pub(crate) resource_id: Option<Uuid>,
+    pub(crate) metadata: Value,
+    pub(crate) ip: Option<&'a str>,
+}
+
+/// Writes the row of an administrative action on `db`, which is the transaction the action itself runs
+/// in: the row and the change commit together or not at all. FAIL CLOSED like [`write`]: `Err` when the
+/// insert failed (counted and logged by the pipeline's own gauge, never with the row).
+pub(crate) async fn write_admin(
+    db: &impl tokio_postgres::GenericClient,
+    record: &AdminRecord<'_>,
+) -> Result<(), AuditFailed> {
+    let metadata = record.metadata.to_string();
+    repo::insert_admin_audit_row(
+        db,
+        &repo::AdminAuditRow {
+            cluster_id: record.cluster_id,
+            actor_id: record.actor,
+            action: record.action,
+            resource_type: record.resource_type,
+            resource_id: record.resource_id,
+            metadata_json: &metadata,
+            ip: record.ip,
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| {
+        let cause = crate::error_chain(&err);
+        crate::record_audit_write_failure(record.action, &format!("insert failed: {cause}"));
+        AuditFailed { cause }
+    })
+}
+
 /// Records first, performs second: runs `insert` (the write of the row) and, ONLY when it succeeded,
 /// `perform`. When the insert failed `perform` is not called at all and the failure is returned.
 /// `perform` is a closure so that nothing of the call (not even its future) exists until the row does.

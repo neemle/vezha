@@ -109,6 +109,10 @@ const DECIDERS: &[&str] = &[
     // grant derivation) and both ask the owner's standing through the shared SQL form
     "load_call_facts",
     "is_explicit_owner",
+    // VEZHA-25 A4 (`mcp/repo.rs`): the EXPLICIT role of a user in a cluster (an owner, or his member row), the
+    // question "may he create access" asks; it reads membership by the explicit rule of decision Q3 and asks
+    // the owner's standing through the shared SQL form
+    "explicit_role",
 ];
 const NOT_DECIDERS: &[(&str, &str)] = &[
     (
@@ -422,6 +426,10 @@ const RESOLVER_NAMES: &[&str] = &[
     "verify_server_integrity_admin_access",
     "require_server_cluster_admin_db",
     "cluster_visible_to_members_sql!",
+    // VEZHA-25 A4 (`mcp/admin.rs`): the one gate of the MCP administration, which asks
+    // `get_caller_cluster_role_db`, and its wrapper for the probe (which sends an agent command)
+    "admin_gate",
+    "verify_mcp_admin_access",
 ];
 
 /// Routes that are not about one cluster's data (no cluster id in the path): the prefix, and why
@@ -429,16 +437,8 @@ const RESOLVER_NAMES: &[&str] = &[
 const ROUTES_OUTSIDE_THE_GUARD: &[(&str, &str)] = &[
     ("/healthz", "no cluster"),
     ("/api/health", "no cluster"),
-    // VEZHA-25 A3: the stubs read no cluster data (they sign the caller in and answer 404 or 501); slice A4
-    // replaces them with handlers that reach the resolver, and these three entries go with the stubs
-    (
-        "/api/clusters/{cluster_id}/mcp/",
-        "VEZHA-25 A3 stubs: answer before any cluster data is read; A4's handlers reach the resolver and this entry goes",
-    ),
-    (
-        "/api/clusters/{cluster_id}/servers/{server_id}/mcp",
-        "VEZHA-25 A3 stubs (settings and probe of a server): as above",
-    ),
+    // VEZHA-25 A3 had two entries here for the admin stubs; A4's handlers reach the resolver (`admin_gate`
+    // asks `get_caller_cluster_role_db`), so the routes are guarded like every other cluster route
     (
         "/mcp =>",
         "the MCP protocol endpoint: outside /api, authenticated by its own token (A5); the token's call is decided by mcp::authz, which asks the owner's standing in `load_call_facts`",

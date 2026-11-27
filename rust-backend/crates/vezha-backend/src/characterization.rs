@@ -3544,11 +3544,12 @@ pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
     ("prometheus scrape endpoints", |p| {
         p.starts_with("/api/prometheus/")
     }),
-    // (VEZHA-25 A3) the `/mcp` endpoint and the administration routes of MCP are stubs (404 while MCP is
-    // off, 501 once it is on): their behaviour is slices A4 (admin) and A5 (protocol), which move them into
-    // a suite of their own; `mcp_routes_tests` pins what the stubs answer meanwhile
+    // (VEZHA-25) the administration routes of MCP (A4) have a suite of their own, `mcp_admin_tests` (the
+    // Owner / Admin matrix, the audit, the validation and the tenant isolation need a world of their own,
+    // not the matrix of this runner); the `/mcp` endpoint is still the stub of A3 (404 while MCP is off, 501
+    // once it is on) until A5, and `mcp_routes_tests` pins what it answers meanwhile
     (
-        "MCP routes (VEZHA-25: stubs of A3, behaviour of A4 and A5)",
+        "MCP routes (VEZHA-25: the administration is mcp_admin_tests, the protocol endpoint is the stub of A5)",
         |p| p == "/mcp" || p.ends_with("/mcp") || p.contains("/mcp/"),
     ),
 ];
@@ -3749,7 +3750,7 @@ mod tests {
             deferred,
             vec![
                 "prometheus scrape endpoints",
-                "MCP routes (VEZHA-25: stubs of A3, behaviour of A4 and A5)"
+                "MCP routes (VEZHA-25: the administration is mcp_admin_tests, the protocol endpoint is the stub of A5)"
             ]
         );
         let (_, matches) = DEFERRED_GROUPS[0];
