@@ -1240,6 +1240,13 @@ impl AgentHub {
         new_val
     }
 
+    /// TEST ONLY: how many stop debounces are still pending (a debounce is removed from the map
+    /// AFTER its config push has been sent), so 0 means the hub owes no push to anybody.
+    #[cfg(test)]
+    pub(crate) async fn pending_stop_debounces(&self) -> usize {
+        self.stop_debounce.read().await.len()
+    }
+
     /// Decrement viewer count for a feature. If count reaches 0,
     /// debounce for 5 seconds before sending ConfigUpdate to stop collector.
     pub async fn decrement_viewers(self: &Arc<Self>, server_id: Uuid, feature: &'static str) {
