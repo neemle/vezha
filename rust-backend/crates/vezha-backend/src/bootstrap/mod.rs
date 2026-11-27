@@ -3,4 +3,5 @@ pub(crate) mod business_api;
 pub(crate) mod config;
 pub(crate) mod enrolment_ingress;
 pub(crate) mod modes;
+pub(crate) mod schema;
 pub(crate) mod utility;

@@ -115,3 +115,9 @@ pub(crate) use crate::http::ws_session::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::access::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::bootstrap::schema::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::integration::mail::*;

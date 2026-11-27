@@ -307,3 +307,17 @@ pub(crate) async fn swagger_spec() -> Response {
     );
     response
 }
+
+/// The latest agent version the server is aware of. When an agent's reported
+/// version differs from this, the UI will surface an "upgrade" affordance.
+/// Kept in sync with `agent/Cargo.toml` manually.
+pub(crate) const LATEST_AGENT_VERSION: &str = "0.8.35";
+
+/// Filename list of agent binaries that may exist in the downloads directory.
+/// Used both by the download route and by the startup checksum pre-compute.
+pub(crate) const AGENT_BINARY_FILENAMES: &[&str] = &[
+    "vezha-agent-linux-musl-x86_64",
+    "vezha-agent-macos-x86_64",
+    "vezha-agent-macos-aarch64",
+    "vezha-agent-windows-x86_64.exe",
+];

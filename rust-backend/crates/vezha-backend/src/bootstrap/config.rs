@@ -504,3 +504,364 @@ pub(crate) fn parse_port(value: &str) -> Result<u16> {
         .parse::<u16>()
         .with_context(|| format!("invalid port: {value}"))
 }
+
+/// Explicit OIDC / Keycloak settings. Every field maps 1:1 to one
+/// environment variable (`OIDC_*`, `KEYCLOAK_*`); optional URLs fall back
+/// to the issuer-derived defaults inside `build_oidc_config_from`.
+pub(crate) struct OidcSettings {
+    pub(crate) issuer_url: String,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: Option<String>,
+    pub(crate) scope: String,
+    pub(crate) external_issuer_url: Option<String>,
+    pub(crate) token_url: Option<String>,
+    pub(crate) userinfo_url: Option<String>,
+    pub(crate) jwks_url: Option<String>,
+    pub(crate) service_client_id: Option<String>,
+    pub(crate) service_client_secret: Option<String>,
+    pub(crate) admin_username: String,
+    pub(crate) admin_password: String,
+    /// `OIDC_AUDIENCE` (comma-separated); empty = the audience is not checked.
+    pub(crate) audiences: Vec<String>,
+    /// `OIDC_JWKS_TTL_SECONDS`, clamped to 60..=3600 s; default 300 s.
+    pub(crate) jwks_ttl: StdDuration,
+}
+
+impl OidcSettings {
+    /// Reads the settings through `lookup` (the process environment in
+    /// production, a plain map in tests). The two required-variable checks
+    /// keep their original order and wording.
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        let issuer_url = first_present(lookup, &["OIDC_ISSUER_URL"])
+            .ok_or_else(|| anyhow!("missing OIDC_ISSUER_URL (Keycloak issuer URL)"))?;
+        let client_id = first_present(lookup, &["OIDC_CLIENT_ID"])
+            .ok_or_else(|| anyhow!("missing OIDC_CLIENT_ID"))?;
+        Ok(Self {
+            issuer_url,
+            client_id,
+            client_secret: first_present(lookup, &["OIDC_CLIENT_SECRET"]),
+            scope: first_present(lookup, &["OIDC_SCOPE"])
+                .unwrap_or_else(|| "openid profile email".to_string()),
+            external_issuer_url: first_present(lookup, &["OIDC_EXTERNAL_ISSUER_URL"]),
+            token_url: first_present(lookup, &["OIDC_TOKEN_URL"]),
+            userinfo_url: first_present(lookup, &["OIDC_USERINFO_URL"]),
+            jwks_url: first_present(lookup, &["OIDC_JWKS_URL"]),
+            service_client_id: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_ID"]),
+            service_client_secret: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_SECRET"]),
+            admin_username: first_present(lookup, &["KEYCLOAK_ADMIN"]).unwrap_or_default(),
+            admin_password: first_present(lookup, &["KEYCLOAK_ADMIN_PASSWORD"]).unwrap_or_default(),
+            audiences: audiences_from_setting(first_present(lookup, &["OIDC_AUDIENCE"]).as_deref()),
+            jwks_ttl: jwks_ttl_from_setting(
+                first_present(lookup, &["OIDC_JWKS_TTL_SECONDS"]).as_deref(),
+            ),
+        })
+    }
+}
+
+pub(crate) fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
+    let OidcSettings {
+        issuer_url,
+        client_id,
+        client_secret,
+        scope,
+        external_issuer_url,
+        token_url,
+        userinfo_url,
+        jwks_url,
+        service_client_id,
+        service_client_secret,
+        admin_username,
+        admin_password,
+        audiences,
+        jwks_ttl,
+    } = settings;
+
+    let issuer = issuer_url.trim_end_matches('/');
+    let external_issuer_url = external_issuer_url.unwrap_or_else(|| issuer.to_string());
+    let token_url = token_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
+    let userinfo_url =
+        userinfo_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
+    let jwks_url = jwks_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/certs"));
+    let http_client = HttpClient::builder()
+        .timeout(OIDC_HTTP_TIMEOUT)
+        .build()
+        .context("failed to build OIDC HTTP client")?;
+
+    if service_client_id.is_none() && admin_username.is_empty() {
+        return Err(anyhow!(
+            "missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"
+        ));
+    }
+
+    let (admin_base_url, realm) = parse_keycloak_base_and_realm(issuer);
+
+    // Once per process (this is built once at startup): say that the admin role is verified
+    // without looking at the token's audience until OIDC_AUDIENCE is set (VEZHA-55).
+    if audiences.is_empty() {
+        warn!(
+            "OIDC_AUDIENCE is not set: the admin role is verified (signature, issuer, expiry, \
+             role) but the token's audience (aud/azp) is NOT checked"
+        );
+    }
+
+    Ok(Arc::new(OidcConfig {
+        issuer_url: issuer.to_string(),
+        external_issuer_url,
+        token_url,
+        userinfo_url,
+        jwks_url,
+        jwks_cache: Arc::new(tokio::sync::RwLock::new(JwksCacheInner::empty())),
+        client_id,
+        client_secret,
+        scope,
+        http_client,
+        admin_base_url,
+        admin_username,
+        admin_password,
+        realm,
+        service_client_id,
+        service_client_secret,
+        admin_unverified_warn: Arc::new(LogGate::new()),
+        acceptance_failed_warn: Arc::new(LogGate::new()),
+        audiences,
+        jwks_ttl,
+        jwks_clock: Arc::new(JwksClock::default()),
+    }))
+}
+
+pub(crate) fn env_lookup(key: &str) -> Option<String> {
+    env::var(key).ok()
+}
+
+/// First of `keys` whose value (via `lookup`) is non-blank, trimmed.
+pub(crate) fn first_present(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(value) = lookup(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn first_present_env(keys: &[&str]) -> Option<String> {
+    first_present(&env_lookup, keys)
+}
+
+pub(crate) async fn connect_redis() -> Option<redis::aio::ConnectionManager> {
+    let addr = env::var("REDIS_CONNECTION").ok()?;
+    connect_redis_at(addr).await
+}
+
+pub(crate) async fn connect_redis_at(addr: String) -> Option<redis::aio::ConnectionManager> {
+    let url = if addr.starts_with("redis://") {
+        addr.clone()
+    } else {
+        format!("redis://{addr}")
+    };
+    let client = redis::Client::open(url).ok()?;
+    // `ConnectionManager` (vs `MultiplexedConnection`) auto-reconnects
+    // on TCP / Redis error with internal exponential backoff. Without
+    // this, a single Redis hiccup permanently kills the connection
+    // and silently breaks every telemetry-backed page (live view,
+    // process list, container list, services list) until the binary
+    // is restarted. v1.11.10 redeploy hit this exact gap.
+    //
+    // We also retry the *initial* connect — Redis may be slower to
+    // come up than this binary during a redeploy. After a successful
+    // first connection, the manager handles any subsequent drops
+    // transparently.
+    for backoff_secs in [1_u64, 2, 5, 10] {
+        match redis::aio::ConnectionManager::new(client.clone()).await {
+            Ok(conn) => {
+                info!(%addr, "connected to Redis (auto-reconnecting)");
+                return Some(conn);
+            }
+            Err(e) => {
+                warn!(?e, %addr, backoff_secs, "Redis connect failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            }
+        }
+    }
+    warn!(%addr, "Redis connect exhausted retries; telemetry relay disabled");
+    None
+}
+
+/// The NATS settings of the process environment, and the process-wide message authentication
+/// installed from them (VEZHA-210). Fails (a startup failure) on an unusable value, and when
+/// `NATS_REQUIRE_SIGNED` is on without a key.
+pub(crate) fn load_nats_settings() -> Result<nats_auth::NatsSettings> {
+    let settings = nats_auth::NatsSettings::from_lookup(&env_lookup).map_err(|e| anyhow!(e))?;
+    nats_auth::install(&settings).map_err(|e| anyhow!(e))?;
+    Ok(settings)
+}
+
+/// For the workers that start without a `Result` (they log and do not start on `None`).
+pub(crate) async fn connect_nats() -> Option<async_nats::Client> {
+    let settings = match load_nats_settings() {
+        Ok(settings) => settings,
+        Err(e) => {
+            error!(%e, "NATS configuration is unusable");
+            return None;
+        }
+    };
+    connect_nats_at(&settings).await
+}
+
+/// The pauses between the initial connect attempts of a NATS client.
+pub(crate) const NATS_CONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 10];
+
+/// Logs a failed connect attempt WITHOUT the error value. The error's `Debug` and `Display` carry
+/// a source (an I/O, DNS or TLS error, and the client's parse errors) whose text this code does
+/// not control and which may one day quote the server URL, userinfo included; only the error
+/// KIND (a fixed description) is logged, with the URL stripped of its userinfo (VEZHA-210).
+pub(crate) fn warn_nats_connect_failed(
+    shown: &str,
+    backoff_secs: u64,
+    e: &async_nats::ConnectError,
+) {
+    warn!(error_kind = %e.kind(), url = %shown, backoff_secs, "NATS connect failed; retrying");
+}
+
+pub(crate) async fn connect_nats_at(
+    settings: &nats_auth::NatsSettings,
+) -> Option<async_nats::Client> {
+    connect_nats_with_backoff(settings, &NATS_CONNECT_BACKOFF_SECS).await
+}
+
+pub(crate) async fn connect_nats_with_backoff(
+    settings: &nats_auth::NatsSettings,
+    backoff: &[u64],
+) -> Option<async_nats::Client> {
+    let url = settings.url.clone()?;
+    // the URL may carry credentials: only the stripped form is ever logged (VEZHA-210)
+    let shown = nats_auth::strip_userinfo(&url);
+    let options = match settings.connect_options().await {
+        Ok(options) => options,
+        Err(e) => {
+            error!(%e, url = %shown, "NATS credentials or TLS settings are unusable; command relay disabled");
+            return None;
+        }
+    };
+    // Retry the initial connect a few times — NATS may be slower to
+    // come up than this binary during compose/k8s redeploys, and we
+    // don't want to silently disable command relay for the whole
+    // process lifetime over a transient startup race. async-nats
+    // itself auto-reconnects after a successful initial connect.
+    for &backoff_secs in backoff {
+        match options.clone().connect(url.as_str()).await {
+            Ok(client) => {
+                info!(url = %shown, "connected to NATS (auto-reconnecting)");
+                return Some(client);
+            }
+            Err(e) => {
+                warn_nats_connect_failed(&shown, backoff_secs, &e);
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            }
+        }
+    }
+    warn!(url = %shown, "NATS connect exhausted retries; command relay disabled");
+    None
+}
+
+pub(crate) fn normalize_pg_connection_string(raw: &str) -> Result<String> {
+    if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        return Ok(raw.to_string());
+    }
+
+    let kv = parse_dotnet_connection_string(raw)?;
+    let host = required_connection_value(&kv, "host")?;
+    let port = kv
+        .get("port")
+        .cloned()
+        .unwrap_or_else(|| "5432".to_string());
+    let dbname = kv
+        .get("database")
+        .or_else(|| kv.get("dbname"))
+        .cloned()
+        .ok_or_else(|| anyhow!("missing database in connection string"))?;
+    let user = kv
+        .get("username")
+        .or_else(|| kv.get("user"))
+        .cloned()
+        .ok_or_else(|| anyhow!("missing username in connection string"))?;
+
+    let mut parts = vec![
+        format!("host={}", quote_pg_value(&host)),
+        format!("port={}", quote_pg_value(&port)),
+        format!("dbname={}", quote_pg_value(&dbname)),
+        format!("user={}", quote_pg_value(&user)),
+    ];
+
+    if let Some(password) = kv.get("password") {
+        parts.push(format!("password={}", quote_pg_value(password)));
+    }
+
+    parts.push("sslmode=disable".to_string());
+    Ok(parts.join(" "))
+}
+
+pub(crate) fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+
+    for (index, segment) in raw.split(';').enumerate() {
+        let part = segment.trim();
+        if part.is_empty() {
+            continue;
+        }
+
+        // VEZHA-253: the error names the POSITION of the segment (1-based, counting every
+        // `;`-separated segment, empty ones too) and never any part of the value: a password that
+        // itself contains a `;` splits into a segment that is a password fragment, and this error
+        // reaches the start-up log (`service startup failed`).
+        let (key, value) = part.split_once('=').ok_or_else(|| {
+            anyhow!(
+                "invalid connection string: segment {} has no `key=value` form",
+                index + 1
+            )
+        })?;
+        values.insert(key.trim().to_lowercase(), value.trim().to_string());
+    }
+
+    Ok(values)
+}
+
+pub(crate) fn required_connection_value(
+    map: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<String> {
+    map.get(key)
+        .cloned()
+        .ok_or_else(|| anyhow!("missing {key} in connection string"))
+}
+
+pub(crate) fn quote_pg_value(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("'{escaped}'")
+}
+
+pub(crate) fn load_geoip_reader() -> Option<Arc<maxminddb::Reader<Vec<u8>>>> {
+    let path = env::var("GEOIP_DB_PATH").ok()?;
+    load_geoip_reader_from(path)
+}
+
+pub(crate) fn load_geoip_reader_from(path: String) -> Option<Arc<maxminddb::Reader<Vec<u8>>>> {
+    if path.is_empty() {
+        return None;
+    }
+    match maxminddb::Reader::open_readfile(&path) {
+        Ok(reader) => {
+            info!(path = %path, "loaded GeoIP database");
+            Some(Arc::new(reader))
+        }
+        Err(err) => {
+            warn!(path = %path, error = %err, "failed to load GeoIP database");
+            None
+        }
+    }
+}
