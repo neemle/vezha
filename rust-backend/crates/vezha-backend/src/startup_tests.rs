@@ -576,6 +576,47 @@ async fn the_legacy_sync_remaps_the_colliding_users_with_their_memberships_and_i
     assert_eq!(legacy_state(&world.admin).await, expected_after_the_sync());
 }
 
+/// VEZHA-25 (TL-A3-09): a colliding legacy user who minted an MCP token (`mcp_tokens.created_by` references
+/// `app_users(id)` with no `ON UPDATE CASCADE`) must not block the remap with a foreign-key error: his tokens
+/// (and their grants) go with the old id, another user's token stays.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_legacy_sync_remaps_a_user_who_minted_an_mcp_token() {
+    let world = legacy_world().await;
+    world
+        .admin
+        .batch_execute(&format!(
+            "INSERT INTO mcp_tokens (id, cluster_id, created_by, name, token_prefix, token_hash, expires_at) VALUES \
+               ('{}', '{CLUSTER}', '{ANN_APP}', 'ann', 'vzm_aaaaaaaa', decode('aa', 'hex'), now() + interval '1 day'), \
+               ('{}', '{CLUSTER}', '{OWNER}', 'owner', 'vzm_bbbbbbbb', decode('bb', 'hex'), now() + interval '1 day')",
+            Uuid::from_u128(0x71),
+            Uuid::from_u128(0x72),
+        ))
+        .await
+        .expect("the tokens");
+    let pool = world.pool(2).await;
+    let mut conn = pool.get().await.unwrap();
+    sync_legacy_users(&mut conn, "business", &limits(Duration::from_secs(30)))
+        .await
+        .unwrap_or_else(|e| panic!("a user with an MCP token blocked the remap: {e:#}"));
+    assert_eq!(
+        world
+            .scalar(&format!(
+                "SELECT count(*)::text FROM app_users WHERE id = '{ANN_LEGACY}'"
+            ))
+            .await,
+        "1",
+        "the user was remapped"
+    );
+    assert_eq!(
+        world
+            .scalar("SELECT string_agg(name, ',' ORDER BY name) FROM mcp_tokens")
+            .await,
+        "owner",
+        "the remapped user's token went, the other user's stayed"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_failure_after_the_memberships_were_deleted_leaves_them_where_they_were() {

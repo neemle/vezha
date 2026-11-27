@@ -293,6 +293,14 @@ pub(crate) async fn fetch_oidc_profile(
     oidc: &OidcConfig,
     token: &str,
 ) -> Result<OidcUserInfoResponse, ApiError> {
+    // VEZHA-25 (BA control 5, TL-A3-03): an MCP token (`vzm_...`) is never forwarded to the identity
+    // provider. A client whose base URL points at the REST API instead of `/mcp` would hand a live
+    // token to the userinfo endpoint (and into its logs); it is refused here, locally, with the answer
+    // of a token the provider refused. Every credential of every route (header, cookie, WebSocket) passes
+    // through this one call.
+    if token.starts_with(crate::mcp::token::TOKEN_PREFIX) {
+        return Err(ApiError::unauthorized(0x0001001E, "invalid access token"));
+    }
     let response = oidc
         .http_client
         .get(&oidc.userinfo_url)

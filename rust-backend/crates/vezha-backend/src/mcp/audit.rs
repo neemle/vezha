@@ -231,8 +231,11 @@ pub(crate) async fn write_admin(
     .await
     .map(|_| ())
     .map_err(|err| {
-        let cause = crate::error_chain(&err);
-        crate::record_audit_write_failure(record.action, &format!("insert failed: {cause}"));
+        let cause = crate::http::support::error_chain(&err);
+        crate::http::audit::record_audit_write_failure(
+            record.action,
+            &format!("insert failed: {cause}"),
+        );
         AuditFailed { cause }
     })
 }

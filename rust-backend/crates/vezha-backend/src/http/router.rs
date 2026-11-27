@@ -1,5 +1,9 @@
 // VEZHA-37: build_router (slice H2).
 
+use crate::mcp::admin::{
+    create_mcp_token, get_server_mcp, list_mcp_tokens, probe_server_mcp, put_server_mcp,
+    revoke_all_mcp_tokens, revoke_mcp_token,
+};
 use crate::*;
 
 /// Assembles the business-api router: the route table, the SPA fallback, the

@@ -2131,3 +2131,156 @@ async fn the_probe_asks_a_capable_agent_and_never_an_incapable_one() {
     );
     let _ = path;
 }
+
+// ---------------------------------------------------------------------------
+// the identity provider and the owner's standing
+// ---------------------------------------------------------------------------
+
+/// TL-A3-03 (BA control 5): an MCP token sent to ANY `/api` route is refused locally and never forwarded to
+/// the identity provider's userinfo endpoint (a client whose base URL is wrong would otherwise hand a live
+/// token to Keycloak and its logs). Counted on the stub provider: the header, the cookie and a `vzm_` text of
+/// any shape cost no call; the answer is the one of a token the provider refused; a Keycloak token is
+/// still sent (the control).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_mcp_token_on_the_rest_api_is_refused_locally_and_never_sent_to_the_identity_provider() {
+    let world = World::create().await;
+    let (plain, _) = world.mint(&world.owner, &[world.server]).await;
+    let stub = &world.app.stub;
+    let path = tokens_path(world.cluster);
+    let refused_by_provider = world
+        .app
+        .fetch(TestRequest::new("GET", &path).bearer_fresh("not-a-token-at-all"))
+        .await;
+    expect(&refused_by_provider, 401, None);
+
+    let before = stub.userinfo_hits();
+    let mut answers = Vec::new();
+    for credential in [
+        plain.expose().to_string(),
+        "vzm_".to_string(),
+        "vzm_short".to_string(),
+    ] {
+        let by_header = world
+            .app
+            .fetch(TestRequest::new("GET", &path).bearer_fresh(&credential))
+            .await;
+        let by_cookie = world
+            .app
+            .fetch(
+                TestRequest::new("GET", &path)
+                    .cookie("auth_token", &credential)
+                    .client_ip(&next_client_ip()),
+            )
+            .await;
+        for answer in [by_header, by_cookie] {
+            expect(&answer, 401, None);
+            answers.push(answer);
+        }
+    }
+    // a write route too, with a body that fits (the layer re-checks the credential before an extractor error)
+    let write = world
+        .app
+        .fetch(
+            TestRequest::new("POST", &path)
+                .bearer_fresh(plain.expose())
+                .json_body("{}"),
+        )
+        .await;
+    expect(&write, 401, None);
+    assert_eq!(
+        stub.userinfo_hits(),
+        before,
+        "an MCP token reached the identity provider"
+    );
+    // the answer is the one of a token the provider refused: same status and bytes
+    for answer in &answers {
+        assert_eq!(answer.body, refused_by_provider.body);
+    }
+    assert!(
+        answers.iter().all(|a| !a.text().contains("vzm_")),
+        "the answer echoes the token"
+    );
+    // the control: a Keycloak token IS sent
+    expect(
+        &send(&world, &world.owner, "GET", &path, None).await,
+        200,
+        None,
+    );
+    assert!(
+        stub.userinfo_hits() > before,
+        "the control call never reached the provider"
+    );
+}
+
+/// The owner's standing (VEZHA-81, the owner_gate family): a cluster whose OWNER is deleted is hidden from its
+/// members, so an Admin member is refused everywhere in the administration like an outsider (and can mint
+/// nothing), while a platform admin still sees and switches it off; nothing changes for the refused.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cluster_whose_owner_is_deleted_is_hidden_from_the_administration() {
+    let world = World::create().await;
+    let (_, id) = minted(&mint_via_api(&world, &world.admin, "kept", json!({})).await);
+    world
+        .exec(&format!(
+            "UPDATE app_users SET deleted_at = now() WHERE id = '{}'",
+            world.owner.id
+        ))
+        .await;
+    let path = settings_path(world.cluster, world.server);
+    for (method, route, body) in [
+        ("GET", tokens_path(world.cluster), None),
+        ("DELETE", token_path(world.cluster, id), None),
+        ("POST", revoke_all_path(world.cluster), None),
+        ("GET", path.clone(), None),
+        ("PUT", path.clone(), Some(json!({"mode": "off"}))),
+        ("GET", probe_path(world.cluster, world.server), None),
+    ] {
+        let answer = send(&world, &world.admin, method, &route, body).await;
+        expect(&answer, 403, Some(ROLE_REQUIRED));
+    }
+    expect(
+        &mint_via_api(&world, &world.admin, "no", json!({})).await,
+        403,
+        Some(ROLE_REQUIRED),
+    );
+    assert_eq!(mode_of(&world, world.server).await, "read");
+    assert_eq!(
+        count(
+            &world,
+            "SELECT count(*)::text FROM mcp_tokens WHERE revoked_at IS NULL"
+        )
+        .await,
+        1
+    );
+    // a platform admin still sees the cluster and may switch it off, but mints nothing (no explicit role)
+    expect(
+        &send(
+            &world,
+            &world.platform_admin,
+            "GET",
+            &tokens_path(world.cluster),
+            None,
+        )
+        .await,
+        200,
+        None,
+    );
+    expect(
+        &send(
+            &world,
+            &world.platform_admin,
+            "PUT",
+            &path,
+            Some(json!({"mode": "off"})),
+        )
+        .await,
+        200,
+        None,
+    );
+    expect(
+        &mint_via_api(&world, &world.platform_admin, "no", json!({})).await,
+        403,
+        Some(NEEDS_MEMBERSHIP),
+    );
+}

@@ -42,6 +42,44 @@ fn code_of(result: Result<Uuid, ApiError>) -> Result<Uuid, (StatusCode, u64)> {
     result.map_err(|e| (e.status, e.code))
 }
 
+/// VEZHA-25 A4: the gate of the MCP administration (`mcp::admin::admin_gate`) for the same callers, by
+/// label. Three levels: `Manage` (the ordinary ladder: Owner and Admin, a platform admin and a legacy grant
+/// holder rank Owner), `Grant` (an EXPLICIT Admin or Owner: `clusters.owner_id` or a member row, decision
+/// Q3) and `GrantFull` (the explicit Owner). Refusals: 0x00100017 below Admin or an outsider, 0x00100018
+/// no explicit membership, 0x00100019 an Admin asking for `full`.
+async fn assert_mcp_admin_gate(state: &AppState, cluster: Uuid, case: &Case) {
+    use crate::mcp::admin::{Need, admin_gate};
+    let explicit_owner = ["member Owner", "cluster owner"];
+    let explicit_admin = ["member Admin"];
+    let derived_owner = [
+        "platform admin, not a member",
+        "platform admin who is a Viewer member",
+        "grant holder without a member row",
+    ];
+    let conn = state.business_db.get().await.expect("a connection");
+    for need in [Need::Manage, Need::Grant, Need::GrantFull] {
+        let label = case.label;
+        let ladder = explicit_owner.contains(&label)
+            || explicit_admin.contains(&label)
+            || derived_owner.contains(&label);
+        let want = if !ladder {
+            Err((StatusCode::FORBIDDEN, 0x00100017))
+        } else if need == Need::Manage {
+            Ok(())
+        } else if derived_owner.contains(&label) {
+            Err((StatusCode::FORBIDDEN, 0x00100018))
+        } else if need == Need::GrantFull && explicit_admin.contains(&label) {
+            Err((StatusCode::FORBIDDEN, 0x00100019))
+        } else {
+            Ok(())
+        };
+        let got = admin_gate(&conn, &case.auth, cluster, need)
+            .await
+            .map_err(|e| (e.status, e.code));
+        assert_eq!(got, want, "MCP administration gate {need:?} for {label}");
+    }
+}
+
 async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Case]) {
     let forbidden = |code: u64| Err((StatusCode::FORBIDDEN, code));
     for case in cases {
@@ -131,6 +169,7 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
             "integrity / forensic read gate for {}",
             case.label
         );
+        assert_mcp_admin_gate(state, cluster, case).await;
     }
     // An unknown server is a 404 for everyone, from both gates, before any role is looked at.
     for case in cases {
