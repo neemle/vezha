@@ -225,9 +225,8 @@ pub(crate) async fn write_started(
         },
     )
     .await
-    .map(|id| {
+    .inspect(|_| {
         crate::metrics::mcp_audit_rows_written().inc();
-        id
     })
     .map_err(|err| {
         let cause = crate::error_chain(&err);
