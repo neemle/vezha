@@ -1255,3 +1255,410 @@ mod qa_a2 {
         assert_eq!(plain.encode_to_vec(), old_plain.encode_to_vec());
     }
 }
+
+// ── VEZHA-25 A2 QA-fix batch: the kernel gate, the token first, the log limit, the live re-pin ─────
+
+mod fix_a2 {
+    use super::*;
+    use crate::grpc::proto::FsStatRequest;
+
+    fn stat_command(id: &str, path: &str, roots: &[String]) -> Command {
+        let req = FsStatRequest {
+            path: path.to_string(),
+            roots: roots.to_vec(),
+        };
+        Command {
+            command_id: id.to_string(),
+            command_type: CommandType::FsStat as i32,
+            params: std::collections::HashMap::from([(
+                "req".to_string(),
+                base64::engine::general_purpose::STANDARD.encode(req.encode_to_vec()),
+            )]),
+        }
+    }
+
+    fn probe_command() -> Command {
+        Command {
+            command_id: "probe".to_string(),
+            command_type: CommandType::McpProbe as i32,
+            params: Default::default(),
+        }
+    }
+
+    fn done(routed: Option<Routed>) -> CommandResult {
+        match routed {
+            Some(Routed::Done(result)) => result,
+            Some(Routed::Run(_)) => panic!("the command was meant to be answered at the gate"),
+            None => panic!("not a file command"),
+        }
+    }
+
+    // ── QA-F2: a kernel without openat2 is not served ─────────────────────────────────────────────
+
+    #[test]
+    fn without_openat2_every_file_command_answers_unsupported_platform_with_its_reason() {
+        let sb = Sandbox::new();
+        sb.write("f.txt", b"x");
+        let cfg = active(&sb);
+        for (command, kind) in [
+            (read_command("r", &sb.path("f.txt"), &sb.roots()), "read"),
+            (list_command("l", &sb.root_str(), &sb.roots()), "list"),
+            (stat_command("s", &sb.path("f.txt"), &sb.roots()), "stat"),
+        ] {
+            let result = done(route_with(&cfg, &command, "linux", false));
+            assert!(!result.success, "{kind}");
+            assert_eq!(result.error, "mcp_fs_unsupported_platform", "{kind}");
+            let detail = match kind {
+                "read" => decode::<FsReadResponse>(&result).detail,
+                "list" => decode::<FsListResponse>(&result).detail,
+                _ => decode::<FsStatResponse>(&result).detail,
+            };
+            assert_eq!(detail, "reason=no_openat2", "{kind}");
+            let code = match kind {
+                "read" => decode::<FsReadResponse>(&result).error,
+                "list" => decode::<FsListResponse>(&result).error,
+                _ => decode::<FsStatResponse>(&result).error,
+            };
+            assert_eq!(code, FsErrorCode::UnsupportedPlatform as i32, "{kind}");
+            // and with the kernel's openat2 the same command is not stopped at the gate
+            assert!(
+                matches!(
+                    route_with(&cfg, &command, "linux", true),
+                    Some(Routed::Run(_))
+                ),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_openat2_the_probe_says_unsupported_and_the_capability_is_not_advertised() {
+        let sb = Sandbox::new();
+        let cfg = active(&sb);
+        let without =
+            decode::<McpProbeResponse>(&done(route_with(&cfg, &probe_command(), "linux", false)));
+        assert!(!without.platform_supported);
+        assert!(without.capabilities.is_empty());
+        let with =
+            decode::<McpProbeResponse>(&done(route_with(&cfg, &probe_command(), "linux", true)));
+        assert!(with.platform_supported);
+        assert_eq!(with.capabilities, vec![CAPABILITY_FS_V1.to_string()]);
+        assert_eq!(
+            capabilities_with(&cfg, "linux", false),
+            Vec::<String>::new()
+        );
+        assert_eq!(capabilities_with(&cfg, "linux", true).len(), 1);
+        assert_eq!(gate_with(&cfg, "linux", false), Gate::UnsupportedPlatform);
+        assert_eq!(gate_with(&cfg, "linux", true), Gate::Active);
+        // the kernel does not matter on another operating system or to a feature that is off
+        assert_eq!(gate_with(&cfg, "windows", true), Gate::UnsupportedPlatform);
+        let off = McpFsConfig::default();
+        assert_eq!(gate_with(&off, "linux", false), Gate::Disabled);
+        let result = done(route_with(
+            &off,
+            &read_command("r", "/x", &["/x".to_string()]),
+            "linux",
+            false,
+        ));
+        assert_eq!(result.error, ERROR_DISABLED);
+        assert!(result.output.is_empty());
+        // another operating system keeps its own answer (no typed body, as before)
+        let result = done(route_with(
+            &cfg,
+            &read_command("r", "/x", &["/x".to_string()]),
+            "windows",
+            true,
+        ));
+        assert_eq!(result.error, "mcp_fs_unsupported_platform");
+        assert!(result.output.is_empty());
+    }
+
+    #[test]
+    fn the_start_error_names_the_kernel_requirement_and_exists_only_where_it_applies() {
+        let sb = Sandbox::new();
+        let cfg = active(&sb);
+        let message = startup_error_with(&cfg, "linux", false).expect("an error");
+        for needle in [
+            "openat2",
+            "Linux >= 5.6",
+            "mcp_fs_unsupported_platform",
+            "no_openat2",
+        ] {
+            assert!(message.contains(needle), "{needle} in {message}");
+        }
+        assert!(
+            !message.contains(&sb.root_str()),
+            "no path in the line (the root is operator data)"
+        );
+        assert_eq!(startup_error_with(&cfg, "linux", true), None);
+        assert_eq!(startup_error_with(&cfg, "windows", false), None);
+        assert_eq!(
+            startup_error_with(&McpFsConfig::default(), "linux", false),
+            None,
+            "a feature that is off has nothing to report"
+        );
+    }
+
+    /// The probe of the real kernel: the one the agent acts on. Under a seccomp profile that answers
+    /// `ENOSYS` (the QA recipe) it is false, and then the engine answers `unsupported_platform` for real.
+    #[test]
+    fn the_probe_agrees_with_a_raw_openat2_call_and_the_engine_follows_it() {
+        let dot = c".";
+        // SAFETY: a plain open of `/` and a raw syscall with a valid `open_how` of three u64.
+        let raw = unsafe {
+            let root = libc::open(c"/".as_ptr(), libc::O_PATH | libc::O_DIRECTORY);
+            assert!(root >= 0);
+            let how: [u64; 3] = [(libc::O_PATH | libc::O_DIRECTORY) as u64, 0, 0x08];
+            let ret = libc::syscall(libc::SYS_openat2, root, dot.as_ptr(), how.as_ptr(), 24usize);
+            libc::close(root);
+            if ret >= 0 {
+                libc::close(ret as i32);
+            }
+            ret >= 0
+        };
+        assert_eq!(super::super::sys::openat2_supported(), raw);
+        let sb = Sandbox::new();
+        sb.write("f.txt", b"served");
+        let policy = strict_policy_for(&[&sb.root_str()], fs::ResolveMode::Auto);
+        let r = read_with(
+            &policy,
+            &fs::SystemEnv,
+            &sb.roots(),
+            &sb.path("f.txt"),
+            0,
+            0,
+            false,
+        );
+        if raw {
+            assert_ok(&r);
+        } else {
+            assert_read_refused(&r, FsErrorCode::UnsupportedPlatform, "no_openat2");
+        }
+    }
+
+    #[test]
+    fn a_simulated_kernel_without_openat2_does_no_file_work_at_all() {
+        let sb = Sandbox::new();
+        sb.write("f.txt", b"x");
+        let policy = strict_policy_for(&[&sb.root_str()], fs::ResolveMode::NoOpenat2);
+        let touched = Arc::new(AtomicU64::new(0));
+        let hook = {
+            let touched = touched.clone();
+            Hook(move |_point| {
+                touched.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let r = read_with(&policy, &hook, &sb.roots(), &sb.path("f.txt"), 0, 0, false);
+        assert_read_refused(&r, FsErrorCode::UnsupportedPlatform, "no_openat2");
+        let st = fs::stat(
+            &policy,
+            &hook,
+            &crate::grpc::proto::FsStatRequest {
+                path: sb.path("f.txt"),
+                roots: sb.roots(),
+            },
+        );
+        assert_refused(
+            st.error,
+            &st.detail,
+            FsErrorCode::UnsupportedPlatform,
+            "no_openat2",
+        );
+        let l = fs::list(
+            &policy,
+            &hook,
+            &FsListRequest {
+                path: sb.root_str(),
+                cursor: String::new(),
+                limit: 0,
+                roots: sb.roots(),
+            },
+        );
+        assert_refused(
+            l.error,
+            &l.detail,
+            FsErrorCode::UnsupportedPlatform,
+            "no_openat2",
+        );
+        assert_eq!(
+            touched.load(Ordering::SeqCst),
+            0,
+            "no point of the engine was reached"
+        );
+    }
+
+    // ── QA-L1 / brief (a): the token is the first thing a command pays ────────────────────────────
+
+    fn garbage_read() -> Command {
+        Command {
+            command_id: "garbage".to_string(),
+            command_type: CommandType::FsRead as i32,
+            // not base64: decoding it would answer `bad_request`
+            params: std::collections::HashMap::from([("req".to_string(), "!!!".to_string())]),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_bucket_answers_busy_before_the_request_is_decoded() {
+        let sb = Sandbox::new();
+        let cfg = active(&sb);
+        let runner = Runner::new(limits(4, 2, 0, 0), ManualClock::new());
+        let before = counters().busy;
+        for command in [
+            garbage_read(),
+            read_command("r", &sb.path("f.txt"), &sb.roots()),
+            list_command("l", &sb.root_str(), &sb.roots()),
+        ] {
+            let kind = command.command_type;
+            let result = answer_on(&runner, &cfg, command, "linux", true)
+                .await
+                .expect("an answer");
+            assert_eq!(result.error, "mcp_fs_busy", "type {kind}");
+            let detail = if kind == CommandType::FsList as i32 {
+                decode::<FsListResponse>(&result).detail
+            } else {
+                decode::<FsReadResponse>(&result).detail
+            };
+            assert_eq!(detail, "reason=rate");
+        }
+        assert!(counters().busy >= before + 3, "counted as busy");
+    }
+
+    #[tokio::test]
+    async fn the_token_is_paid_once_and_only_by_a_file_command_of_an_active_agent() {
+        let sb = Sandbox::new();
+        sb.write("f.txt", b"hello");
+        let cfg = active(&sb);
+        let runner = Runner::new(limits(4, 2, 1, 0), ManualClock::new());
+        // the probe and a switched-off agent pay nothing
+        let off = McpFsConfig::default();
+        for _ in 0..5 {
+            let r = answer_on(&runner, &cfg, probe_command(), "linux", true).await;
+            assert!(r.expect("probe").success);
+            let r = answer_on(&runner, &off, garbage_read(), "linux", true).await;
+            assert_eq!(r.expect("answer").error, ERROR_DISABLED);
+            // a kernel without openat2: the gate answers, no token
+            let r = answer_on(&runner, &cfg, garbage_read(), "linux", false).await;
+            assert_eq!(r.expect("answer").error, "mcp_fs_unsupported_platform");
+        }
+        // the one token goes to a command that is bad: it still paid (and is `bad_request`) ...
+        let r = answer_on(&runner, &cfg, garbage_read(), "linux", true).await;
+        assert_eq!(r.expect("answer").error, "mcp_fs_bad_request");
+        // ... so the next one, good or bad, is `busy`
+        let good = read_command("g", &sb.path("f.txt"), &sb.roots());
+        let r = answer_on(&runner, &cfg, good, "linux", true).await;
+        assert_eq!(r.expect("answer").error, "mcp_fs_busy");
+        // and a command that paid is not charged a second time on its way to the engine
+        let runner = Runner::new(limits(4, 2, 1, 0), ManualClock::new());
+        let good = read_command("g", &sb.path("f.txt"), &sb.roots());
+        let r = answer_on(&runner, &cfg, good, "linux", true)
+            .await
+            .expect("answer");
+        assert!(r.success, "{}", r.error);
+    }
+
+    // ── QA-L3: the refusal WARN is limited ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_warn_gate_allows_one_line_per_key_per_window_and_counts_what_it_held_back() {
+        let mut state = WarnState::new();
+        let window = WARN_WINDOW_MS;
+        assert_eq!(window, 60_000, "one per reason per minute");
+        assert_eq!(
+            warn_gate(&mut state, "denied|deny_list", 5, window),
+            Some(0)
+        );
+        for t in 6..1000 {
+            assert_eq!(warn_gate(&mut state, "denied|deny_list", t, window), None);
+        }
+        // another reason has its own window
+        assert_eq!(
+            warn_gate(&mut state, "denied|path_escape", 7, window),
+            Some(0)
+        );
+        assert_eq!(
+            warn_gate(&mut state, "denied|deny_list", 60_004, window),
+            None
+        );
+        // a window later the next line says how many were held back since the last one
+        assert_eq!(
+            warn_gate(&mut state, "denied|deny_list", 60_005, window),
+            Some(994 + 1)
+        );
+        assert_eq!(
+            warn_gate(&mut state, "denied|deny_list", 60_006, window),
+            None
+        );
+        // a window of 0 (the test build's default) never holds a line back
+        assert_eq!(warn_gate(&mut state, "k", 1, 0), Some(0));
+        assert_eq!(warn_gate(&mut state, "k", 1, 0), Some(0));
+        // the table is bounded: a flood of new keys cannot grow it
+        for n in 0..10_000 {
+            let _ = warn_gate(&mut state, &format!("key-{n}"), 1, window);
+        }
+        assert!(state.len() <= 256);
+    }
+
+    #[test]
+    fn a_flood_of_refused_requests_writes_one_warn_per_reason_and_counts_the_rest() {
+        let sb = Sandbox::new();
+        sb.write("ok.txt", b"fine");
+        sb.write(".env", b"X=1");
+        let cfg = active(&sb);
+        let counted = counters().warn_suppressed;
+        TEST_WARN_WINDOW_MS.with(|w| w.set(60_000));
+        let log = captured(|| {
+            for n in 0..200 {
+                let denied = read_command(&format!("d{n}"), &sb.path(".env"), &sb.roots());
+                assert!(!handle_command(&cfg, &denied).unwrap().success);
+            }
+            for n in 0..50 {
+                let missing = read_command(&format!("m{n}"), &sb.path("nope.txt"), &sb.roots());
+                assert!(!handle_command(&cfg, &missing).unwrap().success);
+            }
+            // a request that works is an INFO line and never limited
+            for n in 0..20 {
+                let ok = read_command(&format!("o{n}"), &sb.path("ok.txt"), &sb.roots());
+                assert!(handle_command(&cfg, &ok).unwrap().success);
+            }
+        });
+        TEST_WARN_WINDOW_MS.with(|w| w.set(0));
+        let lines = |needle: &str| {
+            log.lines()
+                .filter(|l| l.contains("mcp_fs request") && l.contains(needle))
+                .count()
+        };
+        assert_eq!(lines("reason=deny_list"), 1, "{log}");
+        assert_eq!(lines("reason=not_found"), 1, "{log}");
+        assert_eq!(lines("outcome=ok"), 20, "{log}");
+        assert!(log.contains("suppressed_since_last=0"), "{log}");
+        assert_eq!(
+            counters().warn_suppressed - counted,
+            199 + 49,
+            "counted, not logged"
+        );
+    }
+
+    // ── QA-F1: a live narrowing pins the roots again ──────────────────────────────────────────────
+
+    #[test]
+    fn a_change_of_agent_toml_pins_the_roots_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agent.toml");
+        let boot = startup(&["/srv/a"]);
+        rewrite(&file, &toml_with(true, &["/srv/a"], ""), 1);
+        let first = live::effective_at(&file, &boot);
+        assert_eq!(first, boot);
+        let before = fs::REPINS.load(Ordering::SeqCst);
+        // the unchanged file is looked at again and again: nothing is re-pinned
+        for _ in 0..5 {
+            live::effective_at(&file, &boot);
+        }
+        let unchanged = fs::REPINS.load(Ordering::SeqCst);
+        // a narrowing: pinned again (other tests may re-pin as well: at least once more)
+        rewrite(&file, &toml_with(true, &["/srv/a/logs"], ""), 2);
+        assert_eq!(live::effective_at(&file, &boot).roots, vec!["/srv/a/logs"]);
+        assert!(fs::REPINS.load(Ordering::SeqCst) > unchanged);
+        assert!(unchanged >= before);
+    }
+}

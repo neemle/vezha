@@ -4,9 +4,10 @@
 //! The central call is `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`:
 //! the KERNEL refuses, atomically while it walks the path, any `..` or absolute symlink that leaves the
 //! directory the walk started from, any `/proc` magic link and any mount point crossing. There is no
-//! window between a check and the open, which is what makes the symlink-swap race harmless. The
-//! fallback for a kernel without `openat2` (before 5.6) walks the components itself with
-//! `O_NOFOLLOW` and so refuses EVERY symlink on the way (stricter, never looser).
+//! window between a check and the open, which is what makes the symlink-swap race harmless. A kernel
+//! without `openat2` (before Linux 5.6, or a seccomp profile that hides it) is NOT served: the
+//! component-by-component walk cannot see a same-device bind mount (QA-F2), so the feature answers
+//! `unsupported_platform` there ([`openat2_supported`]); the walk lives on only for the tests.
 
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -50,7 +51,8 @@ pub fn open_abs(path: &CStr, flags: i32) -> Result<OwnedFd, Errno> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `openat(dirfd, name, flags)`; `O_CLOEXEC` is always added.
+/// `openat(dirfd, name, flags)`; `O_CLOEXEC` is always added. (The component walk: tests only.)
+#[cfg(test)]
 pub fn openat(dirfd: RawFd, name: &CStr, flags: i32) -> Result<OwnedFd, Errno> {
     // SAFETY: valid descriptor and NUL-terminated string for the duration of the call.
     let fd = cvt(unsafe { libc::openat(dirfd, name.as_ptr(), flags | libc::O_CLOEXEC) })?;
@@ -90,6 +92,37 @@ pub fn openat2(dirfd: RawFd, path: &CStr, flags: i32, resolve: u64) -> Result<Ow
         }
     }
     Err(libc::EAGAIN)
+}
+
+/// The kernel has `openat2(2)` and the process may call it: probed ONCE (a seccomp profile of an old
+/// container runtime answers `ENOSYS` or `EPERM`). Without it the file engine is not served at all.
+pub fn openat2_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(root) = open_abs(c"/", libc::O_PATH | libc::O_DIRECTORY) else {
+            return false;
+        };
+        match openat2(
+            root.as_raw_fd(),
+            c".",
+            libc::O_PATH | libc::O_DIRECTORY,
+            RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV,
+        ) {
+            Ok(_) => true,
+            Err(errno) => !matches!(
+                errno,
+                libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EINVAL | libc::EOPNOTSUPP
+            ),
+        }
+    })
+}
+
+/// Opens the object an `O_PATH` descriptor refers to for reading, through `/proc/self/fd/N` (the same
+/// inode, never a path walked again). `O_NONBLOCK` so that nothing waits.
+pub fn reopen_read(fd: RawFd) -> Result<OwnedFd, Errno> {
+    let link = format!("/proc/self/fd/{fd}\0");
+    let link = CStr::from_bytes_with_nul(link.as_bytes()).map_err(|_| libc::EINVAL)?;
+    open_abs(link, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)
 }
 
 pub fn fstat(fd: RawFd) -> Result<libc::stat, Errno> {

@@ -453,6 +453,8 @@ async fn run_stream(
     // Narrowing is live (VEZHA-25 A2, R3): the file commands follow `agent.toml` as it is now, never
     // wider than the configuration this agent started with.
     crate::mcp::live::follow(Some(AgentConfig::active_config_path()));
+    // the host roots are pinned now: a root that is replaced later is refused (VEZHA-25 QA-F1)
+    crate::mcp::pin_startup(&config.mcp_fs);
     serve_messages(
         &mut stream,
         StreamSession {

@@ -13,26 +13,34 @@
 //!    nested roots folded;
 //! 4. the path must lie under one effective root and must not match the deny-list (lexical check, so a
 //!    denied name is denied whether or not it exists);
-//! 5. the root is opened (`O_NOFOLLOW`, its real path checked), then the target is opened relative to it
-//!    with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`: the kernel refuses an
-//!    escape while it walks, there is no gap between check and use;
-//! 6. only then is the OPENED descriptor examined: `fstat` (a regular file, or a directory for a listing;
-//!    FIFOs, devices and sockets are refused, nothing is ever read through them), `fstatfs` (no procfs,
-//!    sysfs, cgroupfs, ...), the real path of the descriptor (`/proc/self/fd/N`) must lie under the
-//!    canonical root, and the deny-list is matched on that RESOLVED path (canonicalise, then match);
+//! 5. the root is opened (`O_NOFOLLOW`) and compared with its PIN: every host root is pinned (real path,
+//!    device and inode) when the policy is loaded or narrowed, and a root whose identity or real path
+//!    differs now is `root_changed` (a root replaced by a symlink or another directory is never
+//!    followed); then the target is opened relative to it with
+//!    `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`: the kernel refuses an
+//!    escape while it walks, there is no gap between check and use. A kernel without `openat2` is not
+//!    served (`unsupported_platform`, `reason=no_openat2`): no fallback in production;
+//! 6. only then is the OPENED descriptor examined: for a read the object is first opened with `O_PATH`
+//!    (nothing runs in a driver), `fstat` (a regular file, or a directory for a listing; FIFOs, devices
+//!    and sockets are refused and never opened for reading), only a regular file is reopened for reading;
+//!    `fstatfs` (no procfs, sysfs, cgroupfs, ...), the real path of the descriptor (`/proc/self/fd/N`)
+//!    must lie under the canonical root, and the deny-list is matched on that RESOLVED path
+//!    (canonicalise, then match);
 //! 7. a read is `pread` of a bounded chunk (never `mmap`, never an allocation by file size), preceded by
-//!    a content sniff (a private key header is refused, binary content is refused unless asked for);
+//!    a content sniff over the chunk AND up to 16 KiB before it (a private key header is refused,
+//!    binary content is refused unless asked for);
 //! 8. every answer carries a stable reason (`detail = "reason=<code>"`), never a path.
 //!
 //! Residuals (documented, not detectable here): a HARD LINK inside a root to a file outside it (only the
-//! identity of a few well-known protected files is checked), and a root whose directory is replaced by
-//! another directory between its canonicalisation and its opening.
+//! identity of a few well-known protected files is checked), a key whose header is more than 16 KiB
+//! before the chunk asked for, and a root directory that is recreated or remounted (a new identity: it
+//! is refused as `root_changed` until the agent restarts or `agent.toml` changes, which re-pins).
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -61,8 +69,9 @@ pub const PAGE_BYTE_BUDGET: usize = 256 * 1024;
 pub const MAX_DIR_SCAN: usize = 1_000_000;
 /// The engine gives up after this long (the runner's hard deadline of 20 s is above it).
 pub const SOFT_DEADLINE: Duration = Duration::from_secs(18);
-/// The bytes before a chunk that are also sniffed, so a header cannot hide on a chunk boundary.
-const SNIFF_OVERLAP: usize = 48;
+/// The bytes before a chunk that are also sniffed (the largest private key is about 3 KiB, a bundle
+/// holds a few): a read at an offset cannot start behind the armor line of a key and get its body.
+pub const SNIFF_BEHIND: usize = 16 * 1024;
 
 /// Named places in a request where a test may act (swap a file for a symlink, grow a file, move the
 /// clock). Production calls them on [`SystemEnv`], which does nothing.
@@ -95,12 +104,16 @@ impl Env for SystemEnv {}
 /// How the path below a root is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveMode {
-    /// `openat2` when the kernel has it, else the component walk.
+    /// `openat2`; a kernel without it is not served (`unsupported_platform`, `reason=no_openat2`): the
+    /// component walk cannot see a same-device bind mount (QA-F2), so there is no fallback.
     Auto,
-    /// The component walk with `O_NOFOLLOW` (every symlink on the way is refused).
-    #[cfg_attr(not(test), allow(dead_code))]
-    // chosen by the tests; production falls back to the walk by itself
+    /// The component walk with `O_NOFOLLOW` (every symlink on the way is refused). Tests only: it
+    /// keeps the engine testable on a kernel without `openat2`.
+    #[cfg(test)]
     Walk,
+    /// A kernel without `openat2`, simulated. Tests only.
+    #[cfg(test)]
+    NoOpenat2,
 }
 
 /// What the engine may do: the host roots and the caps. Built from the configuration for each request
@@ -124,9 +137,84 @@ pub struct Policy {
     /// Files whose identity (device and inode) a hard link must not share.
     pub protected_files: Vec<Vec<u8>>,
     pub mode: ResolveMode,
+    /// The pinned identity of the host roots (shared: a request sees what an earlier one pinned).
+    pub pins: Arc<Pins>,
 }
 
+/// What a host root was when it was pinned: its real path and the identity of its directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    canon: Vec<u8>,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+}
+
+/// The pins of the host roots, keyed by the root as configured. A root is pinned at the first sight
+/// (the agent pins the startup roots when its stream starts) and again after a live narrowing
+/// ([`repin`]); a request compares the root with its pin ([`open_root`]).
+#[derive(Debug, Default)]
+pub struct Pins {
+    map: Mutex<HashMap<Vec<u8>, Pin>>,
+}
+
+impl Pins {
+    /// Forgets every pin: the next request pins what the roots are NOW.
+    pub fn clear(&self) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The pin of the host root `host` (components), made now when there is none. `None` when the
+    /// directory cannot be opened (gone, not a directory): no access through it.
+    fn get_or_pin(&self, host: &[&[u8]]) -> Option<Pin> {
+        let key = join(host);
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pin) = map.get(&key) {
+            return Some(pin.clone());
+        }
+        let canon = canonicalise(host)?;
+        let fd = sys::open_abs(&cstring(&canon).ok()?, DIR_FLAGS | libc::O_NOFOLLOW).ok()?;
+        if sys::fd_path(fd.as_raw_fd()).ok()? != canon {
+            return None;
+        }
+        let st = sys::fstat(fd.as_raw_fd()).ok()?;
+        let pin = Pin {
+            canon,
+            dev: st.st_dev,
+            ino: st.st_ino,
+        };
+        map.insert(key, pin.clone());
+        Some(pin)
+    }
+}
+
+/// The pins of the running agent (every [`Policy::from_config`] shares them).
+fn global_pins() -> Arc<Pins> {
+    static PINS: OnceLock<Arc<Pins>> = OnceLock::new();
+    PINS.get_or_init(Arc::default).clone()
+}
+
+/// The live configuration changed (a narrowing): the roots are pinned again at the next request.
+pub fn repin() {
+    global_pins().clear();
+    #[cfg(test)]
+    REPINS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How often [`repin`] ran (tests only).
+#[cfg(test)]
+pub static REPINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Policy {
+    /// Pins every host root now (the agent calls it when its stream starts and the roots are what the
+    /// operator configured; a root pinned later is pinned at its first request).
+    pub fn pin_roots(&self) {
+        for root in &self.host_roots {
+            if let Ok(parts) = parse_path(root) {
+                let _ = self.pins.get_or_pin(&parts);
+            }
+        }
+    }
+
     /// The policy of a configuration, with the agent's own directories denied and the well-known
     /// secrets protected.
     pub fn from_config(cfg: &McpFsConfig) -> Self {
@@ -155,6 +243,7 @@ impl Policy {
             extra_deny,
             protected_files: protected,
             mode: ResolveMode::Auto,
+            pins: global_pins(),
         }
     }
 }
@@ -206,6 +295,7 @@ pub mod reason {
     pub const ESCAPE: &str = "path_escape";
     pub const SYMLINK: &str = "symlink";
     pub const ROOT_CHANGED: &str = "root_changed";
+    pub const NO_OPENAT2: &str = "no_openat2";
     pub const SPECIAL_FS: &str = "special_fs";
     pub const NO_PROC: &str = "no_proc";
     pub const SENSITIVE: &str = "sensitive_content";
@@ -269,11 +359,15 @@ fn is_prefix(prefix: &[&[u8]], whole: &[&[u8]]) -> bool {
     prefix.len() <= whole.len() && prefix.iter().zip(whole).all(|(a, b)| a == b)
 }
 
-/// One effective root: the path as the sender and the host name it, and its real path now.
+/// One effective root: the path as the sender and the host name it, its real path now, and the pin of
+/// the host root it is cut from.
 #[derive(Debug, Clone)]
 struct Root {
     lexical: Vec<Vec<u8>>,
     canon: Vec<u8>,
+    pin: Option<Pin>,
+    /// The host root is not what it was pinned as: every request under it is `root_changed`.
+    changed: bool,
 }
 
 impl Root {
@@ -331,26 +425,43 @@ fn effective_roots(policy: &Policy, request_roots: &[String]) -> Result<Vec<Root
         let Some(canon) = canonicalise(&lexical) else {
             continue; // the directory is gone: no access through it
         };
+        // The host roots this one is cut from, each against its PIN (not against what the path is
+        // now): a root replaced by a symlink to another directory must not become the root (QA-F1).
+        // An inner root reached through a symlink must not leave the host root it was cut from.
+        let mut verified: Option<Pin> = None;
+        let mut moved: Option<Pin> = None;
+        for h in host.iter().filter(|h| is_prefix(h, &lexical)) {
+            let Some(pin) = policy.pins.get_or_pin(h) else {
+                continue;
+            };
+            if canonicalise(h).as_deref() != Some(pin.canon.as_slice()) {
+                moved = Some(pin);
+            } else if is_prefix(&split(&pin.canon), &split(&canon)) {
+                verified = Some(pin);
+                break;
+            }
+        }
+        if verified.is_none() {
+            if let Some(pin) = moved {
+                // kept, and refused when it is opened, with its own reason
+                roots.push(Root {
+                    lexical: lexical.iter().map(|c| c.to_vec()).collect(),
+                    canon: pin.canon.clone(),
+                    pin: Some(pin),
+                    changed: true,
+                });
+            }
+            continue;
+        }
         let canon_parts = split(&canon);
         if canon_parts.is_empty() || deny::denied(&canon_parts, &policy.extra_deny) {
             continue; // `/`, `/proc`, `/sys`, `/dev`, the agent's own directory, a secret directory
         }
-        // an inner root reached through a symlink must not leave the host root it was cut from
-        let inside_a_host_root = host.iter().any(|h| {
-            if !is_prefix(h, &lexical) {
-                return false;
-            }
-            match canonicalise(h) {
-                Some(hc) => is_prefix(&split(&hc), &canon_parts),
-                None => false,
-            }
-        });
-        if !inside_a_host_root {
-            continue;
-        }
         roots.push(Root {
             lexical: lexical.iter().map(|c| c.to_vec()).collect(),
             canon,
+            pin: verified,
+            changed: false,
         });
     }
     // fold nested roots: a root inside another (lexically and really) adds nothing
@@ -411,36 +522,64 @@ fn map_errno(errno: Errno) -> Fail {
 }
 
 const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOCTTY;
-const FILE_FLAGS: i32 = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY;
 
 fn cstring(bytes: &[u8]) -> Result<CString, Fail> {
     CString::new(bytes).map_err(|_| fail(FsErrorCode::Denied, reason::PATH_INVALID))
 }
 
-/// Opens the real directory of a root and checks it is still what it was canonicalised to.
+fn root_changed() -> Fail {
+    fail(FsErrorCode::Denied, reason::ROOT_CHANGED)
+}
+
+/// Opens the real directory of a root and checks it is still what it was PINNED as (QA-F1): the
+/// directory is opened without following a symlink, its real path is the canonical root, and the
+/// device and inode of the pinned host root are the ones recorded when it was pinned.
 fn open_root(root: &Root) -> Result<OwnedFd, Fail> {
-    let path = cstring(&root.canon)?;
-    let fd = sys::open_abs(&path, DIR_FLAGS | libc::O_NOFOLLOW)
-        .map_err(|_| fail(FsErrorCode::Denied, reason::ROOT_CHANGED))?;
+    let Some(pin) = root.pin.as_ref().filter(|_| !root.changed) else {
+        return Err(root_changed());
+    };
+    let flags = DIR_FLAGS | libc::O_NOFOLLOW;
+    let fd = sys::open_abs(&cstring(&root.canon)?, flags).map_err(|_| root_changed())?;
+    match sys::fd_path(fd.as_raw_fd()) {
+        Ok(real) if real == root.canon => {}
+        Ok(_) => return Err(root_changed()),
+        Err(_) => return Err(fail(FsErrorCode::IoError, reason::NO_PROC)),
+    }
+    // the identity of the host root: this very directory, or (an inner root) the pinned one, opened
+    // the same way
+    let (dev, ino, pinned_path) = if root.canon == pin.canon {
+        let st = sys::fstat(fd.as_raw_fd()).map_err(map_errno)?;
+        (st.st_dev, st.st_ino, None)
+    } else {
+        let host = sys::open_abs(&cstring(&pin.canon)?, flags).map_err(|_| root_changed())?;
+        let st = sys::fstat(host.as_raw_fd()).map_err(map_errno)?;
+        let at = sys::fd_path(host.as_raw_fd()).map_err(|_| root_changed())?;
+        (st.st_dev, st.st_ino, Some(at))
+    };
+    if (dev, ino) != (pin.dev, pin.ino) || pinned_path.is_some_and(|at| at != pin.canon) {
+        return Err(root_changed());
+    }
+    // and the root is still where it was while the pin was compared (a parent renamed meanwhile)
     match sys::fd_path(fd.as_raw_fd()) {
         Ok(real) if real == root.canon => Ok(fd),
-        Ok(_) => Err(fail(FsErrorCode::Denied, reason::ROOT_CHANGED)),
-        Err(_) => Err(fail(FsErrorCode::IoError, reason::NO_PROC)),
+        _ => Err(root_changed()),
     }
 }
 
-fn openat2_available(rootfd: i32) -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let dot = CString::new(".").unwrap_or_default();
-        sys::openat2(
-            rootfd,
-            &dot,
-            DIR_FLAGS,
-            sys::RESOLVE_BENEATH | sys::RESOLVE_NO_MAGICLINKS,
-        )
-        .is_ok()
-    })
+/// Without `openat2` nothing is served (QA-F2): the answer of every request, before any file work.
+fn require_openat2(policy: &Policy) -> Result<(), Fail> {
+    let available = match policy.mode {
+        ResolveMode::Auto => sys::openat2_supported(),
+        #[cfg(test)]
+        ResolveMode::Walk => true,
+        #[cfg(test)]
+        ResolveMode::NoOpenat2 => false,
+    };
+    if available {
+        Ok(())
+    } else {
+        Err(fail(FsErrorCode::UnsupportedPlatform, reason::NO_OPENAT2))
+    }
 }
 
 /// Step 5: `rel` (components, none of them `..`) opened below `rootfd`; never leaves it.
@@ -450,20 +589,51 @@ fn open_below(
     rel: &[&[u8]],
     flags: i32,
 ) -> Result<OwnedFd, Fail> {
+    require_openat2(policy)?;
     if rel.is_empty() {
         return sys::dup(rootfd.as_raw_fd()).map_err(map_errno);
     }
-    let raw = rootfd.as_raw_fd();
-    if policy.mode == ResolveMode::Auto && openat2_available(raw) {
-        let relative = cstring(&join(rel)[1..])?;
-        let resolve = sys::RESOLVE_BENEATH | sys::RESOLVE_NO_MAGICLINKS | sys::RESOLVE_NO_XDEV;
-        return sys::openat2(raw, &relative, flags, resolve).map_err(map_errno);
+    #[cfg(test)]
+    if policy.mode == ResolveMode::Walk {
+        return walk_below(rootfd, rel, flags);
     }
-    walk_below(rootfd, rel, flags)
+    let relative = cstring(&join(rel)[1..])?;
+    let resolve = sys::RESOLVE_BENEATH | sys::RESOLVE_NO_MAGICLINKS | sys::RESOLVE_NO_XDEV;
+    sys::openat2(rootfd.as_raw_fd(), &relative, flags, resolve).map_err(map_errno)
 }
 
-/// The fallback: one `openat` per component with `O_NOFOLLOW`, the device of the root enforced. Every
-/// symlink on the way is refused.
+/// Opens a regular file for reading (QA-L2): the object is first opened with `O_PATH` (which never
+/// calls into a driver: opening a device node or a FIFO can have side effects, and a FIFO would wait),
+/// its type is checked, and only a regular file is opened for reading, through the very descriptor
+/// (`/proc/self/fd/N`: the same inode, no path is walked twice). Returns the readable descriptor and
+/// its `fstat`.
+fn open_regular(
+    policy: &Policy,
+    rootfd: &OwnedFd,
+    rel: &[&[u8]],
+) -> Result<(OwnedFd, libc::stat), Fail> {
+    let probe = open_below(policy, rootfd, rel, libc::O_PATH)?;
+    let st = sys::fstat(probe.as_raw_fd()).map_err(map_errno)?;
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => {}
+        // the component walk does not follow a final symlink (the `openat2` mode never sees one here)
+        libc::S_IFLNK => return Err(fail(FsErrorCode::Denied, reason::SYMLINK)),
+        _ => return Err(fail(FsErrorCode::NotRegular, reason::NOT_REGULAR)),
+    }
+    let file = sys::reopen_read(probe.as_raw_fd()).map_err(map_errno)?;
+    let again = sys::fstat(file.as_raw_fd()).map_err(map_errno)?;
+    if again.st_mode & libc::S_IFMT != libc::S_IFREG
+        || (again.st_dev, again.st_ino) != (st.st_dev, st.st_ino)
+    {
+        return Err(fail(FsErrorCode::NotRegular, reason::NOT_REGULAR));
+    }
+    Ok((file, again))
+}
+
+/// The fallback of the TESTS: one `openat` per component with `O_NOFOLLOW`, the device of the root
+/// enforced. Every symlink on the way is refused. (Not in the agent: it cannot see a same-device bind
+/// mount, so a kernel without `openat2` is not served.)
+#[cfg(test)]
 fn walk_below(rootfd: &OwnedFd, rel: &[&[u8]], flags: i32) -> Result<OwnedFd, Fail> {
     let root_dev = sys::fstat(rootfd.as_raw_fd()).map_err(map_errno)?.st_dev;
     let mut current = sys::dup(rootfd.as_raw_fd()).map_err(map_errno)?;
@@ -587,15 +757,18 @@ pub fn stat(policy: &Policy, env: &dyn Env, req: &FsStatRequest) -> FsStatRespon
 }
 
 fn stat_inner(policy: &Policy, env: &dyn Env, req: &FsStatRequest) -> Result<FsEntry, Fail> {
+    require_openat2(policy)?;
     let start = env.now();
     let prepared = prepare(policy, &req.path, &req.roots)?;
     let (root, rel) = locate(policy, &prepared)?;
     let rootfd = open_root(root)?;
     env.hook(Point::RootOpened);
     if rel.is_empty() {
-        let real = verify(policy, &rootfd, root)?;
+        verify(policy, &rootfd, root)?;
         let st = sys::fstat(rootfd.as_raw_fd()).map_err(map_errno)?;
-        let name = split(&real).last().copied().unwrap_or(b"/");
+        // the name the sender gave (the last component of the root as requested), not the leaf of its
+        // real path (QA-I2: a symlinked root would show the name of its target)
+        let name = root.lexical.last().map_or(&b"/"[..], Vec::as_slice);
         return Ok(entry_of(name, &st));
     }
     let (name, parent_rel) = match rel.split_last() {
@@ -657,6 +830,7 @@ pub fn list(policy: &Policy, env: &dyn Env, req: &FsListRequest) -> FsListRespon
 }
 
 fn list_inner(policy: &Policy, env: &dyn Env, req: &FsListRequest) -> Result<FsListResponse, Fail> {
+    require_openat2(policy)?;
     let start = env.now();
     if req.cursor.len() > MAX_CURSOR {
         return Err(fail(FsErrorCode::TooLarge, reason::CURSOR_INVALID));
@@ -803,6 +977,7 @@ pub fn read(policy: &Policy, env: &dyn Env, req: &FsReadRequest) -> FsReadRespon
 }
 
 fn read_inner(policy: &Policy, env: &dyn Env, req: &FsReadRequest) -> Result<FsReadResponse, Fail> {
+    require_openat2(policy)?;
     let start = env.now();
     let prepared = prepare(policy, &req.path, &req.roots)?;
     let (root, rel) = locate(policy, &prepared)?;
@@ -812,14 +987,11 @@ fn read_inner(policy: &Policy, env: &dyn Env, req: &FsReadRequest) -> Result<FsR
     let rootfd = open_root(root)?;
     env.hook(Point::RootOpened);
     env.hook(Point::BeforeOpen);
-    let file = open_below(policy, &rootfd, &rel, FILE_FLAGS)?;
+    // open first, then fstat: what is examined is what is read; and nothing but a regular file is
+    // ever opened for reading (a FIFO or a device is refused on its `O_PATH` descriptor)
+    let (file, st) = open_regular(policy, &rootfd, &rel)?;
     env.hook(Point::AfterOpen);
     let fd = file.as_raw_fd();
-    // open first, then fstat: what is examined is what is read
-    let st = sys::fstat(fd).map_err(map_errno)?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(fail(FsErrorCode::NotRegular, reason::NOT_REGULAR));
-    }
     verify(policy, &file, root)?;
     if st.st_nlink > 1 && shares_identity_with_protected(policy, &st) {
         return Err(fail(FsErrorCode::Denied, reason::HARD_LINK));
@@ -889,20 +1061,28 @@ fn read_inner(policy: &Policy, env: &dyn Env, req: &FsReadRequest) -> Result<FsR
         }
     }
 
-    // sniff the chunk with a little of what precedes it: a header cannot hide on a chunk boundary
-    if offset > 0 && !data.is_empty() {
-        let back = SNIFF_OVERLAP.min(offset as usize);
-        let mut window = vec![0u8; back + data.len()];
-        let got = sys::pread(fd, &mut window[..back], (offset - back as u64) as i64).unwrap_or(0);
-        if got == back {
-            window[back..].copy_from_slice(&data);
-            if deny::looks_like_private_key(&window) {
-                return Err(fail(FsErrorCode::Denied, reason::SENSITIVE));
+    // Sniff the chunk together with up to 16 KiB of what precedes it (QA-F3): a client that asks for a
+    // chunk that starts inside a key (a cloud-init user-data, a bundle, a backup) must not get the
+    // body behind a header that it skipped. The look-behind is a bounded `pread`, never the file.
+    if !data.is_empty() {
+        let back = SNIFF_BEHIND.min(usize::try_from(offset).unwrap_or(usize::MAX));
+        let mut window = vec![0u8; back];
+        let mut got = 0usize;
+        while got < back {
+            match sys::pread(
+                fd,
+                &mut window[got..],
+                (offset - back as u64 + got as u64) as i64,
+            ) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
             }
         }
-    }
-    if deny::looks_like_private_key(&data) {
-        return Err(fail(FsErrorCode::Denied, reason::SENSITIVE));
+        window.truncate(got);
+        window.extend_from_slice(&data);
+        if deny::looks_like_private_key(&window) {
+            return Err(fail(FsErrorCode::Denied, reason::SENSITIVE));
+        }
     }
     check_deadline(policy, env, start)?;
 

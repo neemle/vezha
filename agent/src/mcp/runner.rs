@@ -149,9 +149,24 @@ impl Runner {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        if !self.take_token() {
+        if !self.admit() {
             return Outcome::Busy(Refused::Rate);
         }
+        self.run_admitted(heavy, job).await
+    }
+
+    /// Takes one token of the bucket: the FIRST thing a command costs, before its request is decoded
+    /// and before any file work. `false` = the bucket is empty (the answer is `busy`, `rate`).
+    pub fn admit(&self) -> bool {
+        self.take_token()
+    }
+
+    /// [`Runner::run`] for a command that already paid its token with [`Runner::admit`].
+    pub async fn run_admitted<T, F>(&self, heavy: bool, job: F) -> Outcome<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
         let Ok(permit) = self.all.clone().try_acquire_owned() else {
             return Outcome::Busy(Refused::Concurrency);
         };

@@ -60,12 +60,77 @@ pub fn capabilities(cfg: &McpFsConfig) -> Vec<String> {
 
 /// [`capabilities`] on the given operating system (pure, for the tests of every platform).
 pub fn capabilities_on(cfg: &McpFsConfig, os: &str) -> Vec<String> {
-    if cfg.gate_on(os) == Gate::Active {
+    capabilities_with(cfg, os, host_openat2())
+}
+
+/// [`capabilities_on`] for a kernel that has `openat2` or has not.
+pub fn capabilities_with(cfg: &McpFsConfig, os: &str, openat2: bool) -> Vec<String> {
+    if gate_with(cfg, os, openat2) == Gate::Active {
         vec![CAPABILITY_FS_V1.to_string()]
     } else {
         Vec::new()
     }
 }
+
+/// This host's kernel can serve the file engine: on Linux `openat2(2)` (Linux >= 5.6) must exist and be
+/// allowed to the agent (an old seccomp profile hides it). Without it the feature is not served (QA-F2:
+/// the component walk cannot see a same-device bind mount). Probed once. The test build does not depend
+/// on the kernel it runs on: the probe has its own tests, and the kernel-less behaviour is exercised
+/// with the explicit `*_with` functions and `fs::ResolveMode::NoOpenat2`.
+#[cfg(all(target_os = "linux", not(test)))]
+pub fn host_openat2() -> bool {
+    sys::openat2_supported()
+}
+
+/// [`host_openat2`] where the kernel does not matter (another operating system, or the test build).
+#[cfg(any(not(target_os = "linux"), test))]
+pub fn host_openat2() -> bool {
+    true
+}
+
+/// The gate of the commands: the configuration's ([`McpFsConfig::gate_on`]), and on Linux also the
+/// kernel's: an enabled agent on a kernel without `openat2` is `UnsupportedPlatform`.
+pub fn gate_with(cfg: &McpFsConfig, os: &str, openat2: bool) -> Gate {
+    match cfg.gate_on(os) {
+        Gate::Active if os == "linux" && !openat2 => Gate::UnsupportedPlatform,
+        gate => gate,
+    }
+}
+
+/// What an operator must be told at start: the file access is configured, but this kernel cannot serve
+/// it (`None` otherwise). Pure; [`startup_error`] logs it once.
+pub fn startup_error_with(cfg: &McpFsConfig, os: &str, openat2: bool) -> Option<String> {
+    (cfg.gate_on(os) == Gate::Active && os == "linux" && !openat2).then(|| {
+        "mcp_fs is enabled but this kernel does not provide openat2(2) (Linux >= 5.6 is required, or \
+         a seccomp profile hides it): the file access is OFF and the commands answer \
+         mcp_fs_unsupported_platform (reason=no_openat2)"
+            .to_string()
+    })
+}
+
+/// The ONE ERROR line of an agent whose kernel cannot serve a configured file access (the agent calls
+/// it when it loads its configuration, which can happen more than once: the line is logged once).
+pub fn startup_error(cfg: &McpFsConfig) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(message) = startup_error_with(cfg, config::OS, host_openat2()) {
+        if !LOGGED.swap(true, Ordering::SeqCst) {
+            tracing::error!("{message}");
+        }
+    }
+}
+
+/// The roots are pinned now (QA-F1): the agent calls it when its stream starts, with the roots it
+/// started with.
+#[cfg(target_os = "linux")]
+pub fn pin_startup(cfg: &McpFsConfig) {
+    if cfg.gate_on(config::OS) == Gate::Active {
+        fs::Policy::from_config(cfg).pin_roots();
+    }
+}
+
+/// Nothing to pin where the engine does not exist.
+#[cfg(not(target_os = "linux"))]
+pub fn pin_startup(_cfg: &McpFsConfig) {}
 
 /// The `CommandResult.error` text of a typed code: `mcp_fs_` plus the lower-case name without the
 /// `FS_ERROR_CODE_` prefix (the table is in `proto/vezha/v1/agent_control.proto`).
@@ -98,6 +163,8 @@ pub struct Counters {
     pub timeouts: AtomicU64,
     pub bytes_read: AtomicU64,
     pub entries_listed: AtomicU64,
+    /// WARN lines not written because the same reason was logged within the last minute.
+    pub warn_suppressed: AtomicU64,
 }
 
 /// A copy of the counters.
@@ -112,6 +179,7 @@ pub struct CounterSnapshot {
     pub timeouts: u64,
     pub bytes_read: u64,
     pub entries_listed: u64,
+    pub warn_suppressed: u64,
 }
 
 static COUNTERS: Counters = Counters {
@@ -124,6 +192,7 @@ static COUNTERS: Counters = Counters {
     timeouts: AtomicU64::new(0),
     bytes_read: AtomicU64::new(0),
     entries_listed: AtomicU64::new(0),
+    warn_suppressed: AtomicU64::new(0),
 };
 
 /// The running totals of this process.
@@ -140,6 +209,7 @@ pub fn counters() -> CounterSnapshot {
         timeouts: get(&c.timeouts),
         bytes_read: get(&c.bytes_read),
         entries_listed: get(&c.entries_listed),
+        warn_suppressed: get(&c.warn_suppressed),
     }
 }
 
@@ -275,41 +345,59 @@ fn answer(command_id: String, code: i32, body: Vec<u8>) -> CommandResult {
 /// The answer of a request that was not run (busy, timeout, internal): the typed body of the
 /// request's kind with its code and reason.
 fn not_run(command_id: String, request: &Request, code: FsErrorCode, why: &str) -> CommandResult {
+    let command_type = match request {
+        Request::List(_) => CommandType::FsList,
+        Request::Stat(_) => CommandType::FsStat,
+        Request::Read(_) => CommandType::FsRead,
+        Request::Probe => CommandType::McpProbe,
+    };
+    not_run_for(command_id, command_type, code, why)
+}
+
+/// [`not_run`] for a command whose request was not (or could not be) decoded: the typed body of the
+/// command's type.
+fn not_run_for(
+    command_id: String,
+    command_type: CommandType,
+    code: FsErrorCode,
+    why: &str,
+) -> CommandResult {
     let detail = format!("reason={why}");
     let error = code as i32;
-    let body = match request {
-        Request::List(_) => FsListResponse {
+    let body = match command_type {
+        CommandType::FsList => FsListResponse {
             error,
             detail,
             ..Default::default()
         }
         .encode_to_vec(),
-        Request::Stat(_) => FsStatResponse {
+        CommandType::FsStat => FsStatResponse {
             error,
             detail,
             entry: None,
         }
         .encode_to_vec(),
-        Request::Read(_) => FsReadResponse {
+        CommandType::FsRead => FsReadResponse {
             error,
             detail,
             ..Default::default()
         }
         .encode_to_vec(),
-        Request::Probe => Vec::new(),
+        _ => Vec::new(),
     };
     answer(command_id, error, body)
 }
 
 /// `MCP_PROBE`: what the host allows. Reports counts and limits only, never a path.
-fn probe(cfg: &McpFsConfig, command_id: String, os: &str) -> CommandResult {
+fn probe(cfg: &McpFsConfig, command_id: String, os: &str, openat2: bool) -> CommandResult {
     let response = McpProbeResponse {
         error: FsErrorCode::Unspecified as i32,
         root_count: u32::try_from(cfg.roots.len()).unwrap_or(u32::MAX),
         max_read_bytes: cfg.max_read_bytes,
         max_list_entries: cfg.max_list_entries,
-        platform_supported: config::platform_supported_on(os),
-        capabilities: capabilities_on(cfg, os),
+        // Linux with `openat2` (>= 5.6): an older kernel is not served (QA-F2)
+        platform_supported: config::platform_supported_on(os) && (os != "linux" || openat2),
+        capabilities: capabilities_with(cfg, os, openat2),
     };
     CommandResult {
         command_id,
@@ -336,17 +424,33 @@ enum Routed {
 }
 
 /// Gate and envelope: everything that is decided without touching the file system.
+#[cfg(test)]
 fn route(cfg: &McpFsConfig, cmd: &Command, os: &str) -> Option<Routed> {
+    route_with(cfg, cmd, os, host_openat2())
+}
+
+/// [`route`] for a kernel that has `openat2` or has not.
+fn route_with(cfg: &McpFsConfig, cmd: &Command, os: &str, openat2: bool) -> Option<Routed> {
     let command_type = cmd.command_type();
     if !is_mcp_command(command_type) {
         return None;
     }
     let command_id = cmd.command_id.clone();
-    match cfg.gate_on(os) {
+    match gate_with(cfg, os, openat2) {
         Gate::Disabled => return Some(Routed::Done(refusal(command_id, ERROR_DISABLED))),
         // like `Disabled`, `params` is never looked at; the probe tells what this host can do
         Gate::UnsupportedPlatform if command_type == CommandType::McpProbe => {
-            return Some(Routed::Done(probe(cfg, command_id, os)));
+            return Some(Routed::Done(probe(cfg, command_id, os, openat2)));
+        }
+        // a Linux kernel without `openat2`: the typed answer carries the reason
+        Gate::UnsupportedPlatform if os == "linux" => {
+            let code = FsErrorCode::UnsupportedPlatform;
+            return Some(Routed::Done(not_run_for(
+                command_id,
+                command_type,
+                code,
+                "no_openat2",
+            )));
         }
         Gate::UnsupportedPlatform => {
             let code = FsErrorCode::UnsupportedPlatform;
@@ -361,7 +465,7 @@ fn route(cfg: &McpFsConfig, cmd: &Command, os: &str) -> Option<Routed> {
         Err(code) => return Some(Routed::Done(refusal(command_id, &error_text(code)))),
     };
     if matches!(request, Request::Probe) {
-        return Some(Routed::Done(probe(cfg, command_id, os)));
+        return Some(Routed::Done(probe(cfg, command_id, os, openat2)));
     }
     Some(Routed::Run(Job {
         command_id,
@@ -444,9 +548,91 @@ impl Job {
         );
         match outcome {
             FsErrorCode::Unspecified => tracing::info!("{line}"),
-            _ => tracing::warn!("{line}"),
+            // a refused request is logged once per reason per minute (QA-L3): the audit rows are the
+            // backend's, the agent log must not be floodable by a client; the rest is counted
+            _ => match warn_permit(&format!("{}|{why}", error_text(outcome)), mono_ms()) {
+                Some(suppressed) => tracing::warn!("{line} suppressed_since_last={suppressed}"),
+                None => {
+                    COUNTERS.warn_suppressed.fetch_add(1, Ordering::Relaxed);
+                }
+            },
         }
     }
+}
+
+/// The length of the window of the WARN rate limit.
+#[cfg(target_os = "linux")]
+#[cfg_attr(test, allow(dead_code))]
+pub const WARN_WINDOW_MS: u64 = 60_000;
+
+/// Milliseconds on a monotonic clock of this process.
+#[cfg(target_os = "linux")]
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `key` -> (the time of its last WARN, how many were held back since).
+#[cfg(target_os = "linux")]
+type WarnState = std::collections::HashMap<String, (u64, u64)>;
+
+/// The rate limit of the refusal WARN: `Some(held back since the last line)` when `key` may be logged at
+/// `now_ms`, `None` when it was logged less than a window ago (the caller counts it). Pure on `state`.
+#[cfg(target_os = "linux")]
+fn warn_gate(state: &mut WarnState, key: &str, now_ms: u64, window_ms: u64) -> Option<u64> {
+    const MAX_KEYS: usize = 256; // the reasons are a fixed set; a bound anyway
+    if state.len() >= MAX_KEYS && !state.contains_key(key) {
+        state.clear();
+    }
+    match state.get_mut(key) {
+        Some((last, held)) if now_ms.saturating_sub(*last) < window_ms => {
+            *held = held.saturating_add(1);
+            None
+        }
+        Some((last, held)) => {
+            *last = now_ms;
+            Some(std::mem::take(held))
+        }
+        None => {
+            state.insert(key.to_string(), (now_ms, 0));
+            Some(0)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn warn_permit(key: &str, now_ms: u64) -> Option<u64> {
+    static STATE: std::sync::Mutex<Option<WarnState>> = std::sync::Mutex::new(None);
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // the test build keeps the state per thread: tests run beside each other
+    #[cfg(test)]
+    let key = format!("{:?}|{key}", std::thread::current().id());
+    #[cfg(test)]
+    let key = key.as_str();
+    warn_gate(
+        guard.get_or_insert_with(WarnState::new),
+        key,
+        now_ms,
+        warn_window_ms(),
+    )
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn warn_window_ms() -> u64 {
+    WARN_WINDOW_MS
+}
+
+// The test build logs every line unless a test turns the limit on for ITS thread: the tests that count
+// log lines run beside it.
+#[cfg(all(target_os = "linux", test))]
+thread_local! {
+    static TEST_WARN_WINDOW_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn warn_window_ms() -> u64 {
+    TEST_WARN_WINDOW_MS.with(std::cell::Cell::get)
 }
 
 /// The answer to `cmd`, or `None` when it is not one of the four file commands. SYNCHRONOUS: runs the
@@ -491,35 +677,90 @@ pub async fn handle_command_async(startup: &McpFsConfig, cmd: Command) -> Option
 
 /// [`handle_command_async`] for a configuration that is already the effective one.
 pub async fn answer_async(cfg: &McpFsConfig, cmd: Command) -> Option<CommandResult> {
-    match route(cfg, &cmd, config::OS)? {
+    answer_on(global_runner(), cfg, cmd, config::OS, host_openat2()).await
+}
+
+/// [`answer_async`] on a given runner, operating system and kernel. The token bucket is the FIRST
+/// thing a file command of an active agent pays: before its request is base64- and protobuf-decoded
+/// (up to 384 KiB of work) and before any file work, so a flood of commands costs one atomic step each
+/// (QA-L1). A command that is answered without file work (the feature is off, the probe) pays nothing.
+pub async fn answer_on(
+    runner: &runner::Runner,
+    cfg: &McpFsConfig,
+    cmd: Command,
+    os: &str,
+    openat2: bool,
+) -> Option<CommandResult> {
+    let command_type = cmd.command_type();
+    if !is_mcp_command(command_type) {
+        return None;
+    }
+    let paying =
+        command_type != CommandType::McpProbe && gate_with(cfg, os, openat2) == Gate::Active;
+    if paying && !runner.admit() {
+        count(FsErrorCode::Busy, 0, 0);
+        return Some(not_run_for(
+            cmd.command_id.clone(),
+            command_type,
+            FsErrorCode::Busy,
+            "rate",
+        ));
+    }
+    match route_with(cfg, &cmd, os, openat2)? {
         Routed::Done(result) => Some(result),
-        Routed::Run(job) => Some(run_job(global_runner(), job).await),
+        Routed::Run(job) => Some(run_job_paid(runner, job, paying).await),
     }
 }
 
 /// Runs a job on `runner` and turns a limit or a deadline into the contract's answer.
+#[cfg(test)]
 pub async fn run_job(runner: &runner::Runner, job: Job) -> CommandResult {
+    run_job_paid(runner, job, false).await
+}
+
+/// [`run_job`]; `paid` = the command already took its token ([`answer_on`]).
+async fn run_job_paid(runner: &runner::Runner, job: Job, paid: bool) -> CommandResult {
     #[cfg(target_os = "linux")]
     {
-        run_job_in(runner, job, std::sync::Arc::new(fs::SystemEnv)).await
+        run_job_with(runner, job, std::sync::Arc::new(fs::SystemEnv), paid).await
     }
     #[cfg(not(target_os = "linux"))]
     {
         let (id, request, heavy) = (job.command_id.clone(), job.request.clone(), job.is_list());
-        let outcome = runner.run(heavy, move || job.run()).await;
+        let work = move || job.run();
+        let outcome = if paid {
+            runner.run_admitted(heavy, work).await
+        } else {
+            runner.run(heavy, work).await
+        };
         outcome_answer(outcome, id, &request)
     }
 }
 
 /// [`run_job`] with the environment of the engine given (the test seam: a hook that blocks).
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub async fn run_job_in(
     runner: &runner::Runner,
     job: Job,
     env: std::sync::Arc<dyn fs::Env + Send>,
 ) -> CommandResult {
+    run_job_with(runner, job, env, false).await
+}
+
+#[cfg(target_os = "linux")]
+async fn run_job_with(
+    runner: &runner::Runner,
+    job: Job,
+    env: std::sync::Arc<dyn fs::Env + Send>,
+    paid: bool,
+) -> CommandResult {
     let (id, request, heavy) = (job.command_id.clone(), job.request.clone(), job.is_list());
-    let outcome = runner.run(heavy, move || job.run(&*env)).await;
+    let work = move || job.run(&*env);
+    let outcome = if paid {
+        runner.run_admitted(heavy, work).await
+    } else {
+        runner.run(heavy, work).await
+    };
     outcome_answer(outcome, id, &request)
 }
 

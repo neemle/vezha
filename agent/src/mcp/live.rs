@@ -84,6 +84,13 @@ fn live_config(path: &Path) -> Option<McpFsConfig> {
                 None
             }
         });
+    // The file changed after it had been read once: a narrowing (or a widening that is ignored) is a
+    // new policy, so the host roots are pinned again at the next request (QA-F1: the pins are taken
+    // when the policy is loaded or narrowed, and compared at every request).
+    #[cfg(target_os = "linux")]
+    if cache.contains_key(path) {
+        super::fs::repin();
+    }
     cache.insert(path.to_path_buf(), (now, parsed.clone()));
     parsed
 }

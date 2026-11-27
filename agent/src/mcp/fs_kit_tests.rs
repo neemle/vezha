@@ -159,8 +159,50 @@ impl Sandbox {
     }
 }
 
+/// The policy of a test. `Auto` is the production mode: on a kernel without `openat2` (the
+/// seccomp-`ENOSYS` runs of QA) it would answer `unsupported_platform` to everything, so the kit hands
+/// the suite the test-only component walk there instead and the tests of the no-`openat2` behaviour
+/// build their policy with [`strict_policy_for`].
 pub fn policy_for(roots: &[&str], mode: ResolveMode) -> Policy {
+    let mode = match mode {
+        ResolveMode::Auto if !super::sys::openat2_supported() => ResolveMode::Walk,
+        other => other,
+    };
+    strict_policy_for(roots, mode)
+}
+
+/// For a test that is about `openat2` itself: on a kernel without it (a seccomp profile of an old
+/// container runtime) the production engine is not served, which this checks (a read, a stat and a
+/// listing answer `unsupported_platform`, `reason=no_openat2`, with the canary untouched), and the
+/// test returns early. `false` on a kernel with `openat2`: the test goes on.
+pub fn without_openat2_the_engine_is_not_served(s: &Sandbox) -> bool {
+    if super::sys::openat2_supported() {
+        return false;
+    }
+    eprintln!("no openat2 in this kernel: the engine answers unsupported_platform (asserted)");
+    let policy = strict_policy_for(&[&s.root_str()], ResolveMode::Auto);
+    let r = read_with(
+        &policy,
+        &SystemEnv,
+        &s.roots(),
+        &s.path("x.txt"),
+        0,
+        0,
+        false,
+    );
+    assert_refused(
+        r.error,
+        &r.detail,
+        FsErrorCode::UnsupportedPlatform,
+        "no_openat2",
+    );
+    true
+}
+
+/// [`policy_for`] with the mode exactly as given.
+pub fn strict_policy_for(roots: &[&str], mode: ResolveMode) -> Policy {
     Policy {
+        pins: Default::default(),
         host_roots: roots.iter().map(|r| r.to_string()).collect(),
         max_read_bytes: 262_144,
         max_list_entries: 1000,
