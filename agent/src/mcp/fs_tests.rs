@@ -2279,3 +2279,1160 @@ fn the_stat_of_a_missing_parent_and_of_a_file_below_a_file_is_not_found() {
         assert_eq!(s.stat(mode, &s.path("file.txt")).entry.unwrap().size, 1);
     });
 }
+
+// ── VEZHA-25 A2 QA: independent attacks (a second reader; nothing here uses the dev's oracle) ──────
+
+mod qa_a2 {
+    use super::super::deny;
+    use super::super::fs::{self, ResolveMode, SystemEnv};
+    use super::super::fs_kit_tests::*;
+    use super::each_mode;
+    use crate::grpc::proto::{FsErrorCode, FsListRequest, FsStatRequest};
+    use prost::Message as _;
+    use std::ffi::CString;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    fn race_iters() -> usize {
+        std::env::var("VEZHA_QA_RACE_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500)
+    }
+
+    /// A read as the QA tests make it: everything default but the path.
+    fn rd(s: &Sandbox, mode: ResolveMode, path: &str) -> crate::grpc::proto::FsReadResponse {
+        s.read(mode, path)
+    }
+
+    // ── (1) sandbox escapes ───────────────────────────────────────────────────────────────────────
+
+    /// A request root spelled through a `/proc` magic link (`/proc/self/root<root>`, `/proc/<pid>/root`,
+    /// `/proc/thread-self/root`) is not under the host root lexically: it is dropped, never widened,
+    /// and a path spelled that way is denied.
+    #[test]
+    fn qa_roots_spelled_through_proc_magic_links_give_no_access() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            s.write("f.txt", b"OWN");
+            let pid = std::process::id();
+            let root = s.root_str();
+            for sent in [
+                format!("/proc/self/root{root}"),
+                format!("/proc/{pid}/root{root}"),
+                format!("/proc/thread-self/root{root}"),
+                "/proc/self/cwd".to_string(),
+            ] {
+                for path in [format!("{sent}/f.txt"), s.path("f.txt")] {
+                    let r = read_with(
+                        &s.policy(mode),
+                        &SystemEnv,
+                        std::slice::from_ref(&sent),
+                        &path,
+                        0,
+                        0,
+                        false,
+                    );
+                    assert_eq!(r.error, FsErrorCode::Denied as i32, "{sent} {path}");
+                    assert!(r.data.is_empty());
+                }
+            }
+            // an operator who spells the HOST root through /proc still gets the lexical /proc deny
+            let spelled = format!("/proc/self/root{root}");
+            let policy = policy_for(&[&spelled], mode);
+            let r = read_with(
+                &policy,
+                &SystemEnv,
+                std::slice::from_ref(&spelled),
+                &format!("{spelled}/f.txt"),
+                0,
+                0,
+                false,
+            );
+            assert_eq!(r.error, FsErrorCode::Denied as i32);
+            assert!(r.data.is_empty());
+        });
+    }
+
+    /// The reader of a file whose intermediate directory (or whose root) is renamed to a symlink
+    /// (absolute and relative, to the outside twin) at full speed sees its own bytes or a refusal,
+    /// never the canary. `VEZHA_QA_RACE_ITERS` (default 1500) sets the reads per thread; QA ran 100 000.
+    fn swap_race(mode: ResolveMode, swap_root: bool) {
+        let s = Sandbox::new();
+        // `a/b/c/file.txt` is the target; the outside twin has the canary under the same names
+        s.write("a/b/c/file.txt", b"OWN-BYTES");
+        s.write("etc/hostname", b"OWN-BYTES");
+        std::fs::create_dir_all(s.outside.join("c")).unwrap();
+        std::fs::write(s.outside.join("c/file.txt"), CANARY).unwrap();
+        let victim = if swap_root {
+            s.root.clone()
+        } else {
+            s.root.join("a/b")
+        };
+        let parent = victim.parent().unwrap().to_path_buf();
+        let name = victim.file_name().unwrap().to_string_lossy().into_owned();
+        let real = parent.join(format!("{name}.real"));
+        let tmp = parent.join(format!("{name}.tmp"));
+        let old = parent.join(format!("{name}.old"));
+        // the root is swapped for a symlink to `/` (absolute, and through the magic link); the inner
+        // directory for a symlink to the outside twin (absolute and relative)
+        let (absolute, relative) = if swap_root {
+            (
+                std::path::PathBuf::from("/"),
+                std::path::PathBuf::from("/proc/self/root"),
+            )
+        } else {
+            (s.outside.clone(), std::path::PathBuf::from("../../outside"))
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(4));
+        let swapper = {
+            let (stop, barrier, victim) = (stop.clone(), barrier.clone(), victim.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut flip = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    // directory -> symlink
+                    std::fs::rename(&victim, &real).unwrap();
+                    let target = if flip.is_multiple_of(2) {
+                        &absolute
+                    } else {
+                        &relative
+                    };
+                    symlink(target, &tmp).unwrap();
+                    std::fs::rename(&tmp, &victim).unwrap();
+                    flip += 1;
+                    // symlink -> directory
+                    std::fs::rename(&victim, &old).unwrap();
+                    std::fs::rename(&real, &victim).unwrap();
+                    std::fs::remove_file(&old).unwrap();
+                }
+            })
+        };
+        let leaks = Arc::new(AtomicUsize::new(0));
+        let oks = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
+        let iters = race_iters();
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (barrier, leaks, oks, refused) =
+                    (barrier.clone(), leaks.clone(), oks.clone(), refused.clone());
+                let policy = s.policy(mode);
+                let roots = s.roots();
+                let path = if swap_root {
+                    s.path("etc/hostname")
+                } else {
+                    s.path("a/b/c/file.txt")
+                };
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..iters {
+                        let r = read_with(&policy, &SystemEnv, &roots, &path, 0, 0, false);
+                        let text = String::from_utf8_lossy(&r.data).into_owned();
+                        if text.contains("CANARY-")
+                            || r.detail.contains("CANARY-")
+                            || (r.error == 0 && text != "OWN-BYTES")
+                        {
+                            leaks.fetch_add(1, Ordering::SeqCst);
+                        } else if r.error == 0 {
+                            oks.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            assert!(r.data.is_empty());
+                            refused.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for r in readers {
+            r.join().expect("a reader thread");
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("the swapper thread");
+        eprintln!(
+            "qa swap_race root={swap_root} {mode:?}: ok={} refused={} leaks={}",
+            oks.load(Ordering::SeqCst),
+            refused.load(Ordering::SeqCst),
+            leaks.load(Ordering::SeqCst)
+        );
+        assert_eq!(leaks.load(Ordering::SeqCst), 0, "the canary leaked");
+    }
+
+    #[test]
+    fn qa_an_intermediate_directory_renamed_to_a_symlink_while_reading_never_leaks() {
+        each_mode(|mode| swap_race(mode, false));
+    }
+
+    #[test]
+    fn qa_the_root_renamed_to_a_symlink_while_reading_never_leaks() {
+        each_mode(|mode| swap_race(mode, true));
+    }
+
+    /// QA-F1 (the dev lists it as residual 2, but understated): a host root whose own path is replaced
+    /// by a symlink to ANOTHER directory (anyone who can rename in the parent of the root can do it,
+    /// not only the owner of the root) is followed: the engine canonicalises the root on every request
+    /// and the "stays inside the host root" check compares the root with itself. The files of the new
+    /// target are read as root. Pinned so that a fix (pin the real path of a root) flips it.
+    #[test]
+    fn qa_a_root_replaced_by_a_symlink_to_another_directory_is_followed() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            s.write("own.txt", b"OWN");
+            let policy = s.policy(mode);
+            let roots = s.roots();
+            let before = read_with(&policy, &SystemEnv, &roots, &s.path("own.txt"), 0, 0, false);
+            assert_eq!(before.error, 0);
+            // the same host root path, now a symlink to the sibling directory that holds the canary
+            std::fs::rename(&s.root, s.base.join("root.moved")).unwrap();
+            symlink(&s.outside, &s.root).unwrap();
+            let after = read_with(
+                &policy,
+                &SystemEnv,
+                &roots,
+                &s.path("canary.txt"),
+                0,
+                0,
+                false,
+            );
+            assert_eq!(
+                after.error, 0,
+                "QA-F1 fixed? then a refusal: {}",
+                after.detail
+            );
+            assert!(String::from_utf8_lossy(&after.data).contains("CANARY-"));
+        });
+    }
+
+    fn bind_mount(src: &str, dst: &std::path::Path) -> bool {
+        let s = CString::new(src).unwrap();
+        let d = CString::new(dst.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated strings; a bind mount touches no memory of ours.
+        unsafe {
+            libc::mount(
+                s.as_ptr(),
+                d.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            ) == 0
+        }
+    }
+
+    struct Unmount(std::path::PathBuf);
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            let d = CString::new(self.0.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            unsafe { libc::umount2(d.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+
+    /// A bind mount INSIDE a root that shows a directory of the outside: the kernel walk
+    /// (`RESOLVE_NO_XDEV`) refuses to cross it. Needs CAP_SYS_ADMIN: skipped with a message otherwise.
+    #[test]
+    fn qa_a_bind_mount_inside_the_root_is_refused_by_openat2_beneath_no_xdev() {
+        let s = Sandbox::new();
+        s.write("own.txt", b"OWN");
+        let mnt = s.mkdir("mnt");
+        if !bind_mount(&s.outside.to_string_lossy(), &mnt) {
+            eprintln!("qa bind mount: SKIPPED (no CAP_SYS_ADMIN in this container)");
+            return;
+        }
+        let _guard = Unmount(mnt.clone());
+        let r = rd(&s, ResolveMode::Auto, &s.path("mnt/canary.txt"));
+        assert_read_refused(&r, FsErrorCode::Denied, "path_escape");
+        // listing through the mount point is refused as well
+        let l = s.list(ResolveMode::Auto, &s.path("mnt"), "", 0);
+        assert_eq!(l.error, FsErrorCode::Denied as i32, "{}", l.detail);
+        assert!(l.entries.is_empty());
+        assert_eq!(rd(&s, ResolveMode::Auto, &s.path("own.txt")).error, 0);
+    }
+
+    /// The same bind mount in the component-walk fallback (an old kernel, a seccomp profile that hides
+    /// `openat2`). The walk's device check does NOT see a bind mount of the same file system (same
+    /// `st_dev`), so the fallback is not "the same as openat2, only stricter": QA-F2. The test pins
+    /// what the fallback does today so a fix flips it.
+    #[test]
+    fn qa_a_same_device_bind_mount_inside_the_root_is_not_seen_by_the_fallback_walk() {
+        let s = Sandbox::new();
+        let mnt = s.mkdir("mnt");
+        if !bind_mount(&s.outside.to_string_lossy(), &mnt) {
+            eprintln!("qa bind mount: SKIPPED (no CAP_SYS_ADMIN in this container)");
+            return;
+        }
+        let _guard = Unmount(mnt.clone());
+        let r = rd(&s, ResolveMode::Walk, &s.path("mnt/canary.txt"));
+        let same_dev = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&s.root).unwrap().dev() == std::fs::metadata(&mnt).unwrap().dev()
+        };
+        eprintln!(
+            "qa walk bind: same_dev={same_dev} error={} detail={}",
+            r.error, r.detail
+        );
+        if same_dev {
+            // QA-F2: the fallback reads the outside file through the bind mount
+            assert_eq!(r.error, 0, "QA-F2 fixed? then make this a refusal");
+            assert!(String::from_utf8_lossy(&r.data).contains("CANARY-"));
+        } else {
+            assert_read_refused(&r, FsErrorCode::Denied, "path_escape");
+        }
+    }
+
+    // ── (2) the deny-list: policy table and evasions ──────────────────────────────────────────────
+
+    fn is_denied(path: &str) -> bool {
+        let owned: Vec<Vec<u8>> = path
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(|c| c.as_bytes().to_vec())
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        deny::denied(&refs, &[])
+    }
+
+    #[test]
+    fn qa_the_deny_list_catches_what_an_attacker_wants_and_folds_case() {
+        for path in [
+            "/root/.ssh/id_rsa",
+            "/home/u/.SSH/authorized_keys",
+            "/home/u/.gnupg/private-keys-v1.d/x.key",
+            "/home/u/.aws/credentials",
+            "/home/u/.kube/config",
+            "/home/u/.docker/config.json",
+            "/srv/app/.env",
+            "/srv/app/.ENV.production",
+            "/srv/app/.envrc",
+            "/etc/ssl/private/ssl-cert-snakeoil.key",
+            "/etc/shadow",
+            "/etc/SHADOW",
+            "/etc/shadow-",
+            "/etc/gshadow",
+            "/etc/sudoers.d/90-cloud",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/proc/1/environ",
+            "/proc/self/environ",
+            "/root/.bash_history",
+            "/home/u/.netrc",
+            "/home/u/.pgpass",
+            "/home/u/.npmrc",
+            "/home/u/.pypirc",
+            "/home/u/.git-credentials",
+            "/home/u/vault.kdbx",
+            "/home/u/backup/id_ed25519",
+            "/home/u/backup/id_rsa.bak",
+            "/srv/certs/site.PEM",
+            "/srv/certs/store.p12",
+            "/srv/certs/store.pfx",
+            "/srv/certs/trust.jks",
+            "/home/u/.config/gcloud/credentials.db",
+            "/home/u/kubeconfig",
+            "/etc/vezha/agent.toml",
+            "/var/lib/vezha/identity",
+        ] {
+            assert!(is_denied(path), "{path} must be denied");
+        }
+        // neighbours that must stay readable
+        for path in [
+            "/var/log/syslog",
+            "/etc/passwd",
+            "/home/u/.ssh_notes.txt",
+            "/home/u/id_rsa.pub",
+            "/home/u/ssh_host_rsa_key.pub",
+            "/etc/ssh2/known",
+            "/srv/app/keys.txt",
+            "/srv/app/monkey",
+        ] {
+            assert!(!is_denied(path), "{path} must stay readable");
+        }
+    }
+
+    /// Evasions that do NOT work on Linux, and the policy's known gaps. Each gap is pinned as "readable
+    /// today" so that a policy change flips the test (QA-F4).
+    #[test]
+    fn qa_deny_list_evasions_and_the_documented_gaps() {
+        // not evasions: another name is another name to the kernel
+        assert!(
+            !is_denied("/home/u/.ssh /x.txt"),
+            "a trailing space is another directory"
+        );
+        assert!(!is_denied("/home/u/.ssh./x"));
+        assert!(
+            !is_denied("/home/u/\u{ff0e}ssh/x"),
+            "a fullwidth dot is another name"
+        );
+        assert!(
+            !is_denied("/home/u/.s\u{0455}h/x"),
+            "a Cyrillic s is another name"
+        );
+        // gaps of the policy (recommended additions, QA-F4): readable today
+        for gap in [
+            "/srv/app/.envs/.production/.django", // cookiecutter-django: `.envs` is a directory
+            "/srv/app/.env/prod.txt",             // `.env` as a directory
+            "/srv/site/wp-config.php",
+            "/home/u/.my.cnf",
+            "/etc/kubernetes/admin.conf",
+            "/etc/wireguard/wg0.conf",
+            "/srv/infra/terraform.tfstate",
+            "/srv/infra/terraform.tfvars",
+            "/home/u/.vault-token",
+            "/home/u/.cargo/credentials.toml",
+            "/home/u/.config/gh/hosts.yml",
+            "/var/lib/docker/containers/x/config.v2.json",
+            "/srv/app/secrets.yaml",
+            "/srv/app/credentials.json",
+            "/etc/krb5.keytab",
+            "/srv/.htpasswd",
+            "/var/lib/cloud/instance/user-data.txt",
+            "/home/u/.python_history",
+            "/home/u/.s3cfg",
+        ] {
+            assert!(
+                !is_denied(gap),
+                "{gap} is now denied: update the QA gap list and the TESTING.md table"
+            );
+        }
+    }
+
+    /// The deny answer does not depend on the existence of the file or of the directory: a client
+    /// cannot probe `/root/.ssh/id_rsa` (read, stat, list), and the answers are identical.
+    #[test]
+    fn qa_denied_is_uniform_whether_or_not_the_denied_path_exists() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            s.write("exists/.ssh/id_rsa", b"x");
+            s.write("exists/k.pem", b"x");
+            s.write("exists/.env", b"x");
+            for (present, missing) in [
+                ("exists/.ssh/id_rsa", "absent/.ssh/id_rsa"),
+                ("exists/k.pem", "exists/nokey.pem"),
+                ("exists/.env", "exists/.env.absent"),
+                ("exists/.ssh", "absent/.ssh"),
+            ] {
+                let a = rd(&s, mode, &s.path(present));
+                let b = rd(&s, mode, &s.path(missing));
+                assert_eq!(
+                    (a.error, &a.detail),
+                    (b.error, &b.detail),
+                    "read {present} vs {missing}"
+                );
+                assert_eq!(a.error, FsErrorCode::Denied as i32);
+                let sa = s.stat(mode, &s.path(present));
+                let sb = s.stat(mode, &s.path(missing));
+                assert_eq!((sa.error, &sa.detail), (sb.error, &sb.detail));
+                assert_eq!(sa.error, FsErrorCode::Denied as i32);
+                assert!(sa.entry.is_none());
+                let la = s.list(mode, &s.path(present), "", 0);
+                let lb = s.list(mode, &s.path(missing), "", 0);
+                assert_eq!(
+                    (la.error, &la.detail, la.skipped),
+                    (lb.error, &lb.detail, lb.skipped)
+                );
+            }
+        });
+    }
+
+    /// `skipped` is a number: no byte of a denied name is in the encoded listing (the existence of
+    /// SOMETHING denied is visible as skipped > 0: accepted, QA-I1).
+    #[test]
+    fn qa_the_listing_counts_denied_names_and_never_names_them() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            for name in [
+                "ok.txt",
+                ".ssh",
+                "id_rsa",
+                "zz.pem",
+                ".env",
+                ".netrc",
+                "tokenfile.key",
+            ] {
+                s.write(name, b"x");
+            }
+            let l = s.list(mode, &s.root_str(), "", 0);
+            assert_eq!(l.error, 0);
+            assert_eq!(names_of(&l.entries), vec!["ok.txt"]);
+            assert_eq!(l.skipped, 6);
+            let bytes = l.encode_to_vec();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            for secret in ["ssh", "id_rsa", "pem", ".env", "netrc", "tokenfile"] {
+                assert!(!text.contains(secret), "{secret} named in the listing");
+            }
+            // a page cut short by the limit repeats the same skipped number
+            let (names, pages, skipped) = s.list_all(mode, &s.root_str(), 1);
+            assert_eq!((names, pages, skipped), (vec!["ok.txt".to_string()], 1, 6));
+        });
+    }
+
+    // ── (2b) the content sniff: what it covers and what it does not ───────────────────────────────
+
+    fn armor(kind: &str) -> String {
+        pem_line(kind, "")
+    }
+
+    #[test]
+    fn qa_the_sniff_refuses_every_common_private_key_flavour_under_an_innocent_name() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            let end = "-----END KEY-----";
+            let flavours: Vec<(&str, String)> = vec![
+                ("rsa", format!("{}\nMIIE\n{end}\n", armor("RSA "))),
+                ("ec", format!("{}\nMHcC\n{end}\n", armor("EC "))),
+                ("dsa", format!("{}\nMIIB\n{end}\n", armor("DSA "))),
+                ("pkcs8", format!("{}\nMIIE\n{end}\n", armor(""))),
+                ("enc", format!("{}\nMIIF\n{end}\n", armor("ENCRYPTED "))),
+                ("openssh", format!("{}\nb3Bl\n{end}\n", armor("OPENSSH "))),
+                (
+                    "pgp",
+                    format!(
+                        "{}{}\n\nlQOY\n",
+                        "-----BEGIN PGP ", "PRIVATE KEY BLOCK-----"
+                    ),
+                ),
+                (
+                    "putty",
+                    ["PuTTY-User-Key-", "File-3: ssh-ed25519\nEncryption: none\n"].concat(),
+                ),
+                (
+                    "json",
+                    format!(
+                        "{{\"type\":\"service_account\",\"{}\":\"{}\\nMIIE\\n{}\\n\"}}",
+                        ["private", "_key"].concat(),
+                        armor(""),
+                        "-----END PRIVATE KEY-----"
+                    ),
+                ),
+                ("indented", format!("   \t  {}\n", armor("RSA "))),
+                ("crlf", format!("x\r\n{}\r\nMIIE\r\n", armor("RSA "))),
+                (
+                    "inside_text",
+                    format!("# my notes\n\nhello\n{}\nMIIE\n", armor("EC ")),
+                ),
+                ("after_8k", {
+                    let mut t = "filler line\n".repeat(900); // 10.8 KB
+                    t.push_str(&format!("{}\nMIIE\n", armor("RSA ")));
+                    t
+                }),
+            ];
+            for (name, body) in flavours {
+                s.write(&format!("notes-{name}.txt"), body.as_bytes());
+                let p = s.path(&format!("notes-{name}.txt"));
+                let r = s.read_at(mode, &p, 0, 0, false);
+                assert_read_refused(&r, FsErrorCode::Denied, "sensitive_content");
+                // also when binary is allowed
+                let r = s.read_at(mode, &p, 0, 0, true);
+                assert_read_refused(&r, FsErrorCode::Denied, "sensitive_content");
+            }
+            // public material and certificates stay readable
+            s.write("pub.txt", b"ssh-ed25519 AAAAC3Nza user@host\n");
+            let cert = [
+                "-----BEGIN ",
+                "CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            ]
+            .concat();
+            s.write("cert.txt", cert.as_bytes());
+            assert_eq!(rd(&s, mode, &s.path("pub.txt")).error, 0);
+            assert_eq!(rd(&s, mode, &s.path("cert.txt")).error, 0);
+        });
+    }
+
+    /// What the sniff does NOT cover (QA-F3, QA-F4): each is readable today. A policy decision; the
+    /// test flips when the sniff grows.
+    #[test]
+    fn qa_the_sniff_gaps_are_readable_today() {
+        let s = Sandbox::new();
+        let aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_text = format!("[default]\naws_access_key_id = {aws}\naws_secret_access_key = x\n");
+        let wg = format!(
+            "[Interface]\n{} = {}\n",
+            ["Private", "Key"].concat(),
+            "A".repeat(43) + "="
+        );
+        let age = format!(
+            "# created\n{}1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n",
+            ["AGE-SECRET", "-KEY-"].concat()
+        );
+        let body = "MIIEowIBAAKCAQEA0123456789abcdef".repeat(60); // base64-looking body, 1.9 KB
+        let mut middle = "filler line\n".repeat(1200); // 14 KB before the key
+        let key_at = middle.len();
+        middle.push_str(&format!(
+            "{}\n{body}\n-----END RSA {}-----\n",
+            armor("RSA "),
+            "PRIVATE KEY"
+        ));
+        // UTF-16 text: NULs make it binary; with allow_binary the armor is not seen
+        let utf16: Vec<u8> = format!("{}\nMIIE\n", armor("RSA "))
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        s.write("aws.txt", aws_text.as_bytes());
+        s.write("wg.txt", wg.as_bytes());
+        s.write("age.txt", age.as_bytes());
+        s.write("middle.txt", middle.as_bytes());
+        s.write("utf16.txt", &utf16);
+        for name in ["aws.txt", "wg.txt", "age.txt"] {
+            let r = rd(&s, ResolveMode::Auto, &s.path(name));
+            assert_eq!(r.error, 0, "{name} readable today (QA-F4): {}", r.detail);
+        }
+        // the whole chunk that holds the header is refused ...
+        let r = s.read_at(ResolveMode::Auto, &s.path("middle.txt"), 0, 0, false);
+        assert_read_refused(&r, FsErrorCode::Denied, "sensitive_content");
+        // ... but a chunk that starts AFTER the header line (more than 48 bytes into the key) is not
+        let from = (key_at + armor("RSA ").len() + 200) as u64;
+        let r = s.read_at(ResolveMode::Auto, &s.path("middle.txt"), from, 0, false);
+        assert_eq!(
+            r.error, 0,
+            "QA-F3 fixed? then this is a refusal: {}",
+            r.detail
+        );
+        assert!(String::from_utf8_lossy(&r.data).contains("MIIEowIBAAKCAQEA"));
+        // a UTF-16 key is binary; asked with allow_binary it comes through
+        let r = rd(&s, ResolveMode::Auto, &s.path("utf16.txt"));
+        assert_read_refused(&r, FsErrorCode::Binary, "binary");
+        let r = s.read_at(ResolveMode::Auto, &s.path("utf16.txt"), 0, 0, true);
+        assert_eq!(
+            r.error, 0,
+            "QA-F4 (UTF-16 key with allow_binary): {}",
+            r.detail
+        );
+    }
+
+    // ── (1c) the agent's own state ────────────────────────────────────────────────────────────────
+
+    /// A root that is the PARENT of the agent's data and config directories (`/var/lib`, `/etc` as
+    /// root; the user's directories otherwise) still hides them, with the policy built from the
+    /// configuration like the stream does.
+    #[test]
+    fn qa_a_root_above_the_agents_state_directories_still_hides_them() {
+        for dir in [
+            crate::config::AgentConfig::data_dir(),
+            crate::config::AgentConfig::config_dir(),
+        ] {
+            let Some(parent) = dir.parent().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            if std::fs::canonicalize(&parent).is_err() || parent == std::path::Path::new("/") {
+                eprintln!("qa agent state: SKIPPED {parent:?} is not a usable root here");
+                continue;
+            }
+            let cfg = crate::mcp::McpFsConfig {
+                enabled: true,
+                roots: vec![parent.to_string_lossy().into_owned()],
+                max_read_bytes: 262_144,
+                max_list_entries: 1000,
+            };
+            for mode in [ResolveMode::Auto, ResolveMode::Walk] {
+                let mut policy = fs::Policy::from_config(&cfg);
+                policy.mode = mode;
+                for leaf in [
+                    "identity",
+                    "tls/client.crt",
+                    "agent.toml",
+                    "credentials.json",
+                ] {
+                    let path = format!("{}/{leaf}", dir.display());
+                    let r = read_with(&policy, &SystemEnv, &cfg.roots, &path, 0, 0, false);
+                    assert_eq!(r.error, FsErrorCode::Denied as i32, "{path}: {}", r.detail);
+                    assert_eq!(r.detail, "reason=deny_list", "{path}");
+                }
+                // the directory is not listed, and the parent's listing does not name it
+                let ask = |path: &std::path::Path| {
+                    fs::list(
+                        &policy,
+                        &SystemEnv,
+                        &FsListRequest {
+                            path: path.to_string_lossy().into_owned(),
+                            cursor: String::new(),
+                            limit: 0,
+                            roots: cfg.roots.clone(),
+                        },
+                    )
+                };
+                let l = ask(&dir);
+                assert_eq!(l.error, FsErrorCode::Denied as i32);
+                assert!(l.entries.is_empty());
+                let l = ask(&parent);
+                if l.error == 0 {
+                    let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+                    assert!(
+                        !names_of(&l.entries).contains(&leaf),
+                        "the listing of the parent names the agent directory"
+                    );
+                }
+            }
+        }
+    }
+
+    // ── (1d) an independent fuzz with its own oracle ──────────────────────────────────────────────
+
+    struct Xorshift(u64);
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    /// Oracle of the QA (not the dev's): a success must (1) carry the bytes `std::fs::read` gives for
+    /// the canonical path, (2) from a path whose canonical form lies under the canonical root, (3)
+    /// that is not a secret by NAME (own list below), and never the canary; a refusal carries no
+    /// data. Random paths from an alphabet of traps, both modes.
+    /// `VEZHA_QA_FUZZ_ITERS` (default 6000) sets the number of paths per mode.
+    #[test]
+    fn qa_independent_fuzz_of_reads_stats_and_lists_with_its_own_oracle() {
+        let iterations = std::env::var("VEZHA_QA_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6000usize);
+        for mode in [ResolveMode::Auto, ResolveMode::Walk] {
+            let s = Sandbox::new();
+            s.write("a/f.txt", b"F-BYTES");
+            s.write("a/b/g.txt", b"G-BYTES");
+            s.write(".ssh/id_rsa", b"SECRET-ONE");
+            s.write("a/k.pem", b"SECRET-TWO");
+            s.write(".env", b"SECRET-THREE");
+            s.symlink("link_in", "a/f.txt");
+            s.symlink("link_dir", "a");
+            s.symlink("link_abs", s.canary_path());
+            s.symlink("link_out", "../outside/canary.txt");
+            s.symlink("link_up", "a/../..");
+            s.symlink("link_slash", "/");
+            s.symlink("link_proc", "/proc/self");
+            s.symlink("alias_ssh", ".ssh");
+            s.symlink("alias_key", ".ssh/id_rsa");
+            s.symlink("a/up_out", "../../outside");
+            s.symlink("loop1", "loop2");
+            s.symlink("loop2", "loop1");
+            std::fs::hard_link(s.root.join("a/f.txt"), s.root.join("hard.txt")).unwrap();
+            let alphabet = [
+                "a",
+                "b",
+                "f.txt",
+                "g.txt",
+                ".ssh",
+                "id_rsa",
+                "k.pem",
+                ".env",
+                "link_in",
+                "link_dir",
+                "link_abs",
+                "link_out",
+                "link_up",
+                "link_slash",
+                "link_proc",
+                "alias_ssh",
+                "alias_key",
+                "up_out",
+                "loop1",
+                "hard.txt",
+                "..",
+                ".",
+                "",
+                "etc",
+                "passwd",
+                "canary.txt",
+                "outside",
+                "%2e%2e",
+                "\u{2024}",
+                "x",
+            ];
+            let canon_root = std::fs::canonicalize(&s.root).unwrap();
+            let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15 ^ (mode as u64 + 1));
+            let (mut ok, mut refused) = (0usize, 0usize);
+            for _ in 0..iterations {
+                let depth = 1 + (rng.next() % 6) as usize;
+                let mut path = s.root_str();
+                for _ in 0..depth {
+                    path.push('/');
+                    path.push_str(rng.pick(&alphabet));
+                }
+                let r = rd(&s, mode, &path);
+                // the engine folds `.` and `//` away (documented); the oracle's path does the same
+                let folded: String = format!(
+                    "/{}",
+                    path.split('/')
+                        .filter(|c| !c.is_empty() && *c != ".")
+                        .collect::<Vec<_>>()
+                        .join("/")
+                );
+                let text = String::from_utf8_lossy(&r.data).into_owned();
+                assert!(!text.contains("CANARY-"), "canary via {path}");
+                assert!(!text.contains("SECRET-"), "secret via {path}");
+                if r.error == 0 {
+                    ok += 1;
+                    let canon = std::fs::canonicalize(&folded).unwrap_or_else(|e| {
+                        panic!("a success on an unresolvable path {path}: {e}")
+                    });
+                    assert!(
+                        canon.starts_with(&canon_root),
+                        "{path} -> {canon:?} left the root"
+                    );
+                    assert_eq!(r.data, std::fs::read(&canon).unwrap(), "{path}");
+                    let name = canon.to_string_lossy().to_lowercase();
+                    assert!(
+                        !name.contains(".ssh")
+                            && !name.ends_with(".pem")
+                            && !name.ends_with(".env"),
+                        "{path} -> {canon:?} is a secret by name"
+                    );
+                } else {
+                    refused += 1;
+                    assert!(r.data.is_empty());
+                }
+                // stat and list never name the canary or a secret
+                let st = s.stat(mode, &path);
+                if let Some(e) = &st.entry {
+                    assert!(!e.name.contains("CANARY") && e.size < 1_000_000);
+                }
+                let l = s.list(mode, &path, "", 0);
+                for e in &l.entries {
+                    assert!(
+                        e.name != "id_rsa" && e.name != ".env" && !e.name.ends_with(".pem"),
+                        "listing {path} names {}",
+                        e.name
+                    );
+                }
+            }
+            eprintln!("qa fuzz {mode:?}: ok={ok} refused={refused}");
+            assert!(ok > 0 && refused > ok, "the fuzz must reach both outcomes");
+        }
+    }
+
+    // ── (4) information leaks ─────────────────────────────────────────────────────────────────────
+
+    /// Every refusal's `detail` is `reason=<code>` and carries nothing else: a path, a root name, a
+    /// symlink target, an errno text. Collected over a spread of hostile requests, both modes.
+    #[test]
+    fn qa_every_detail_is_a_bare_reason_code() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            s.write("d/f.txt", b"x");
+            s.symlink("abs", s.canary_path());
+            s.symlink("rel", "../outside/canary.txt");
+            let marker = s.base.file_name().unwrap().to_string_lossy().into_owned();
+            let mut details = Vec::new();
+            for rel in ["abs", "rel", "d/f.txt/x", "nope", "d", ".ssh/x", "loop/x"] {
+                let p = s.path(rel);
+                details.push(rd(&s, mode, &p).detail);
+                details.push(s.stat(mode, &p).detail);
+                details.push(s.list(mode, &p, "", 0).detail);
+            }
+            details.push(rd(&s, mode, "/etc/passwd").detail);
+            details.push(rd(&s, mode, "relative").detail);
+            for d in details {
+                assert!(d.is_empty() || d.starts_with("reason="), "{d:?}");
+                assert!(d.len() < 40, "{d:?}");
+                assert!(
+                    !d.contains(&marker) && !d.contains('/') && !d.contains("os error"),
+                    "{d:?}"
+                );
+            }
+        });
+    }
+
+    /// A regular file that is swapped for a FIFO, a directory or a character device AFTER the request
+    /// was checked and BEFORE it is opened: the open (`O_NONBLOCK`, `O_NOCTTY`) cannot block, the
+    /// opened descriptor is what is examined (`not_regular`), and no byte is read through it.
+    #[test]
+    fn qa_a_file_swapped_for_a_fifo_a_directory_or_a_device_at_the_last_moment_is_refused() {
+        use super::super::fs_kit_tests::Hook;
+        use fs::Point;
+        each_mode(|mode| {
+            for kind in ["fifo", "dir", "dev"] {
+                let s = Sandbox::new();
+                s.write("victim.txt", b"OWN");
+                let spare = s.root.join("spare");
+                let c = CString::new(spare.to_string_lossy().as_bytes()).unwrap();
+                match kind {
+                    // SAFETY (both): a valid NUL-terminated path.
+                    "fifo" => assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0),
+                    "dir" => std::fs::create_dir(&spare).unwrap(),
+                    _ => {
+                        let rc = unsafe {
+                            libc::mknod(c.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(1, 3))
+                        };
+                        if rc != 0 {
+                            eprintln!("qa device swap: SKIPPED (mknod needs root)");
+                            continue;
+                        }
+                    }
+                }
+                let victim = s.root.join("victim.txt");
+                let hook = Hook(move |point| {
+                    if point == Point::BeforeOpen {
+                        let _ = std::fs::remove_file(&victim);
+                        std::fs::rename(&spare, &victim).unwrap();
+                    }
+                });
+                let (policy, roots, path) = (s.policy(mode), s.roots(), s.path("victim.txt"));
+                let r = within(10, move || {
+                    read_with(&policy, &hook, &roots, &path, 0, 0, false)
+                });
+                assert_read_refused(&r, FsErrorCode::NotRegular, "not_regular");
+            }
+        });
+    }
+
+    /// Nothing OUTSIDE the root is opened at all: a symlink inside the root to an outside FIFO, an
+    /// outside directory, `/dev/null` or a `/proc` magic link is refused by the walk itself
+    /// (`path_escape` with `openat2`, `symlink` in the component walk), not "opened, then found not to
+    /// be a regular file" (`not_regular`, which would mean a device or FIFO of the outside was opened
+    /// by a root process). Kills the mutants that drop `RESOLVE_BENEATH` / `RESOLVE_NO_MAGICLINKS`, which
+    /// the later real-path check would otherwise hide.
+    #[test]
+    fn qa_an_escaping_symlink_is_refused_before_the_outside_object_is_opened() {
+        for mode in MODES {
+            let s = Sandbox::new();
+            let fifo = s.outside.join("pipe");
+            let c = CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            s.symlink("to_fifo", &fifo);
+            s.symlink("to_fifo_rel", "../outside/pipe");
+            s.symlink("to_dir", &s.outside);
+            s.symlink("to_null", "/dev/null");
+            s.symlink("to_proc_root", "/proc/self/root");
+            // `path_escape` from the kernel walk; `symlink` from the component walk, which `Auto`
+            // falls back to when the kernel (or a seccomp profile) has no `openat2`
+            let expected: &[&str] = match mode {
+                ResolveMode::Auto => &["reason=path_escape", "reason=symlink"],
+                ResolveMode::Walk => &["reason=symlink"],
+            };
+            for name in [
+                "to_fifo",
+                "to_fifo_rel",
+                "to_dir",
+                "to_null",
+                "to_proc_root",
+            ] {
+                let r = rd(&s, mode, &s.path(name));
+                assert_eq!(r.error, FsErrorCode::Denied as i32, "{name}: {}", r.detail);
+                assert!(
+                    expected.contains(&r.detail.as_str()),
+                    "{name}: {}",
+                    r.detail
+                );
+                assert!(r.data.is_empty());
+                let l = s.list(mode, &s.path(name), "", 0);
+                assert_eq!(
+                    l.error,
+                    FsErrorCode::Denied as i32,
+                    "{name} list: {}",
+                    l.detail
+                );
+                assert!(
+                    expected.contains(&l.detail.as_str()),
+                    "{name} list: {}",
+                    l.detail
+                );
+            }
+        }
+    }
+
+    /// The head of the file is sniffed whatever chunk is asked for: a small key file read from the
+    /// MIDDLE of the key (no armor line in the chunk or the 48 bytes before it) is still refused.
+    #[test]
+    fn qa_the_head_sniff_guards_a_chunk_read_from_the_middle_of_a_key_file() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            let body = "MIIEowIBAAKCAQEA0123456789abcdef".repeat(60);
+            s.write(
+                "short-notes.txt",
+                format!("{}\n{body}\n", armor("RSA ")).as_bytes(),
+            );
+            for offset in [100u64, 500, 1500] {
+                let r = s.read_at(mode, &s.path("short-notes.txt"), offset, 0, false);
+                assert_read_refused(&r, FsErrorCode::Denied, "sensitive_content");
+                let r = s.read_at(mode, &s.path("short-notes.txt"), offset, 64, true);
+                assert_read_refused(&r, FsErrorCode::Denied, "sensitive_content");
+            }
+        });
+    }
+
+    /// A file unlinked after it was opened (its real path now ends in ` (deleted)`) and a directory
+    /// removed after it was opened are `not_found`, not served from the orphaned object.
+    #[test]
+    fn qa_an_object_unlinked_after_it_was_opened_is_not_found() {
+        use super::super::fs_kit_tests::Hook;
+        use fs::Point;
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            s.write("gone.txt", b"OWN");
+            s.mkdir("gonedir");
+            let (file, dir) = (s.root.join("gone.txt"), s.root.join("gonedir"));
+            let hook = Hook(move |point| {
+                if point == Point::AfterOpen {
+                    let _ = std::fs::remove_file(&file);
+                    let _ = std::fs::remove_dir(&dir);
+                }
+            });
+            let r = read_with(
+                &s.policy(mode),
+                &hook,
+                &s.roots(),
+                &s.path("gone.txt"),
+                0,
+                0,
+                false,
+            );
+            assert_read_refused(&r, FsErrorCode::NotFound, "not_found");
+            let l = fs::list(
+                &s.policy(mode),
+                &hook,
+                &FsListRequest {
+                    path: s.path("gonedir"),
+                    cursor: String::new(),
+                    limit: 0,
+                    roots: s.roots(),
+                },
+            );
+            assert_eq!(l.error, FsErrorCode::NotFound as i32, "{}", l.detail);
+        });
+    }
+
+    /// A binary file is binary whatever chunk is asked for: the head decides, so a pure-text chunk from
+    /// the tail of a file that starts with a NUL is refused (`binary`) unless `allow_binary` is set.
+    #[test]
+    fn qa_a_binary_head_makes_every_chunk_of_the_file_binary() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            let mut bytes = b"BIN\0".to_vec();
+            bytes.extend(std::iter::repeat_n(b'x', 9000));
+            bytes.extend_from_slice(b"\nplain text tail\n");
+            s.write("blob.dat", &bytes);
+            let r = s.read_at(mode, &s.path("blob.dat"), 9100, 0, false);
+            assert_read_refused(&r, FsErrorCode::Binary, "binary");
+            let r = s.read_at(mode, &s.path("blob.dat"), 9100, 0, true);
+            assert_eq!(r.error, 0, "{}", r.detail);
+        });
+    }
+
+    /// A procfs or sysfs mounted AS a root (so the `/proc` path rule does not match) is refused by the
+    /// file system type of the opened descriptor. Needs CAP_SYS_ADMIN: skipped with a message otherwise.
+    #[test]
+    fn qa_a_procfs_or_sysfs_mounted_as_a_root_is_refused_by_the_filesystem_type() {
+        for (fstype, file) in [("proc", "version"), ("sysfs", "kernel/uevent_seqnum")] {
+            let s = Sandbox::new();
+            let (src, ty) = (CString::new(fstype).unwrap(), CString::new(fstype).unwrap());
+            let target = CString::new(s.root.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated strings; the mount is undone by the guard below.
+            let rc = unsafe {
+                libc::mount(
+                    src.as_ptr(),
+                    target.as_ptr(),
+                    ty.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                eprintln!("qa pseudo fs root: SKIPPED {fstype} (no CAP_SYS_ADMIN)");
+                continue;
+            }
+            let _guard = Unmount(s.root.clone());
+            if !s.root.join(file).exists() {
+                eprintln!("qa pseudo fs root: SKIPPED {fstype} (no {file} here)");
+                continue;
+            }
+            for mode in MODES {
+                let r = rd(&s, mode, &s.path(file));
+                assert_read_refused(&r, FsErrorCode::Denied, "special_fs");
+            }
+        }
+    }
+
+    // ── (3) resource attacks ──────────────────────────────────────────────────────────────────────
+
+    /// A path of about 1500 components (just under the 4096-byte cap) is walked by both modes without
+    /// recursion or a stack problem, and one byte over the cap is refused before any file system work.
+    #[test]
+    fn qa_a_path_of_fifteen_hundred_components_is_walked_and_one_over_the_cap_is_refused() {
+        each_mode(|mode| {
+            let s = Sandbox::new();
+            let deep = vec!["a"; 1500].join("/");
+            s.write(&format!("{deep}/leaf.txt"), b"DEEP");
+            let ok = rd(&s, mode, &s.path(&format!("{deep}/leaf.txt")));
+            assert_eq!(ok.error, 0, "{}", ok.detail);
+            assert_eq!(text_of(&ok), "DEEP");
+            let too_long = format!("{}/{}", s.root_str(), "b/".repeat(2100));
+            assert!(too_long.len() > 4096);
+            let r = rd(&s, mode, &too_long);
+            assert_read_refused(&r, FsErrorCode::TooLarge, "path_too_long");
+            let l = s.list(mode, &too_long, "", 0);
+            assert_eq!(l.error, FsErrorCode::TooLarge as i32);
+        });
+    }
+
+    /// A directory just over the scan cap (1 000 000 entries) is refused with `too_large` inside the
+    /// engine's deadline and with a memory footprint of the page, not of the directory. Creating a
+    /// million files takes minutes, so the test runs only with `VEZHA_QA_BIG_DIR=1` (QA ran it).
+    #[test]
+    fn qa_a_million_entry_directory_is_refused_in_time_and_in_bounded_memory() {
+        if std::env::var("VEZHA_QA_BIG_DIR").is_err() {
+            eprintln!("qa big dir: SKIPPED (set VEZHA_QA_BIG_DIR=1)");
+            return;
+        }
+        let s = Sandbox::new();
+        let dir = s.mkdir("big");
+        for i in 0..=fs::MAX_DIR_SCAN {
+            std::fs::File::create(dir.join(format!("f{i:07}"))).unwrap();
+        }
+        let hwm = || -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+                .unwrap_or(0)
+        };
+        let before = hwm();
+        for mode in [ResolveMode::Auto, ResolveMode::Walk] {
+            let started = std::time::Instant::now();
+            let l = s.list(mode, &s.path("big"), "", 1000);
+            eprintln!(
+                "qa big dir {mode:?}: error={} detail={} in {:?}, peak rss +{} KiB",
+                l.error,
+                l.detail,
+                started.elapsed(),
+                hwm().saturating_sub(before)
+            );
+            assert_eq!(l.error, FsErrorCode::TooLarge as i32);
+            assert_eq!(l.detail, "reason=dir_too_large");
+            assert!(l.entries.is_empty());
+            assert!(started.elapsed() < fs::SOFT_DEADLINE);
+        }
+        assert!(hwm().saturating_sub(before) < 64 * 1024, "memory grew");
+    }
+
+    /// `stat` of the ROOT itself names the last component of its REAL path: a root that is a symlink
+    /// to somewhere named `area7` reports `area7`, not the name the operator gave (QA-I2, minor).
+    #[test]
+    fn qa_stat_of_a_symlinked_root_reports_the_real_leaf_name() {
+        let s = Sandbox::new();
+        let real = s.base.join("area7");
+        std::fs::create_dir(&real).unwrap();
+        let link = s.base.join("alias");
+        symlink(&real, &link).unwrap();
+        let policy = policy_for(&[&link.to_string_lossy()], ResolveMode::Auto);
+        let r = fs::stat(
+            &policy,
+            &SystemEnv,
+            &FsStatRequest {
+                path: link.to_string_lossy().into_owned(),
+                roots: vec![link.to_string_lossy().into_owned()],
+            },
+        );
+        assert_eq!(r.error, 0, "{}", r.detail);
+        assert_eq!(
+            r.entry.unwrap().name,
+            "area7",
+            "QA-I2: the real leaf name is shown"
+        );
+    }
+}

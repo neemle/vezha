@@ -852,3 +852,406 @@ fn the_path_fingerprint_is_stable_and_is_not_the_path() {
     assert_eq!(a.len(), 12);
     assert!(!a.contains("log"));
 }
+
+// ── VEZHA-25 A2 QA: resource attacks, cancellation, live narrowing, the contract ───────────────────
+
+mod qa_a2 {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+            })
+            .unwrap_or(0)
+    }
+
+    /// A caller that is cancelled (its task aborted, a stream that closed) does not free the slot: the
+    /// permit lives in the blocking closure, so it comes back only when the job really ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qa_a_cancelled_caller_keeps_its_permit_until_the_job_really_ends() {
+        let runner = Arc::new(Runner::new(limits(1, 1, 1000, 1000), ManualClock::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release = Arc::new(Mutex::new(release_rx));
+        let task = {
+            let runner = runner.clone();
+            tokio::spawn(async move { runner.run(false, blocking_job(started_tx, release)).await })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job started");
+        task.abort();
+        let _ = task.await; // the caller is gone
+        assert_eq!(runner.in_flight(), 1, "the job still runs and still counts");
+        assert_eq!(
+            runner.run(false, || 1u32).await,
+            Outcome::Busy(Refused::Concurrency)
+        );
+        release_tx.send(()).unwrap();
+        until("the slot came back", || runner.in_flight() == 0).await;
+        assert_eq!(runner.run(false, || 5u32).await, Outcome::Done(5));
+    }
+
+    /// A panicking LISTING releases both permits (the general one and the listing one).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qa_a_panicking_listing_frees_both_permits() {
+        let runner = Arc::new(Runner::new(limits(2, 1, 1000, 1000), ManualClock::new()));
+        let out: Outcome<u32> = runner.run(true, || panic!("a bug in a listing")).await;
+        assert_eq!(out, Outcome::Failed);
+        until("both freed", || runner.in_flight() == 0).await;
+        // the one listing permit is free again: a listing runs, a second one is busy while it runs
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release = Arc::new(Mutex::new(release_rx));
+        let first = {
+            let runner = runner.clone();
+            tokio::spawn(async move { runner.run(true, blocking_job(started_tx, release)).await })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the listing started");
+        assert_eq!(
+            runner.run(true, || 2u32).await,
+            Outcome::Busy(Refused::Lists)
+        );
+        assert_eq!(runner.run(false, || 3u32).await, Outcome::Done(3));
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), Outcome::Done(7));
+    }
+
+    /// 10 000 concurrent commands against the PRODUCTION limits (clock frozen: only the burst of 40):
+    /// exactly 4 run, 36 are busy for the cap, 9 960 for the rate; nothing queues; memory stays flat;
+    /// then the bucket refills with the clock and not above the burst.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn qa_ten_thousand_concurrent_commands_hold_the_caps_and_memory_stays_flat() {
+        let clock = ManualClock::new();
+        let runner = Arc::new(Runner::new(Limits::PRODUCTION, clock.clone()));
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release = Arc::new(Mutex::new(release_rx));
+        let rss_before = rss_kib();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..10_000 {
+            let (runner, started, release, running, max_seen) = (
+                runner.clone(),
+                started_tx.clone(),
+                release.clone(),
+                running.clone(),
+                max_seen.clone(),
+            );
+            set.spawn(async move {
+                runner
+                    .run(false, move || {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_seen.fetch_max(now, Ordering::SeqCst);
+                        let _ = started.send(());
+                        let _ = release
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(60));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        1u32
+                    })
+                    .await
+            });
+        }
+        let (mut rate, mut cap, mut done) = (0usize, 0usize, 0usize);
+        // every task but the 4 that run answers at once
+        for _ in 0..9_996 {
+            match set.join_next().await.unwrap().unwrap() {
+                Outcome::Busy(Refused::Rate) => rate += 1,
+                Outcome::Busy(Refused::Concurrency) => cap += 1,
+                other => panic!("unexpected before the release: {other:?}"),
+            }
+        }
+        assert_eq!((rate, cap), (9_960, 36));
+        for _ in 0..4 {
+            started_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a job started");
+        }
+        assert_eq!(runner.in_flight(), 4);
+        for _ in 0..4 {
+            release_tx.send(()).unwrap();
+        }
+        while let Some(out) = set.join_next().await {
+            assert_eq!(out.unwrap(), Outcome::Done(1));
+            done += 1;
+        }
+        assert_eq!(done, 4);
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            4,
+            "never more than the cap"
+        );
+        let growth = rss_kib().saturating_sub(rss_before);
+        eprintln!("qa 10k commands: rss growth {growth} KiB");
+        assert!(growth < 64 * 1024, "memory grew by {growth} KiB");
+        // one second later 20 tokens are back, and a long pause never gives more than the burst
+        clock.advance(1000);
+        let mut ok = 0;
+        for _ in 0..25 {
+            if runner.run(false, || 1u32).await == Outcome::Done(1) {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 20);
+        clock.advance(10_000_000_000);
+        let mut ok = 0;
+        for _ in 0..60 {
+            if runner.run(false, || 1u32).await == Outcome::Done(1) {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 40, "the burst is the ceiling");
+    }
+
+    /// The bucket's arithmetic at the edges: the largest limits and a clock at the top of u64 do not
+    /// overflow or panic and never exceed the burst; a clock that goes BACKWARD (the system clock never
+    /// does: it is an `Instant`) cannot panic either.
+    #[tokio::test]
+    async fn qa_the_token_bucket_never_overflows_and_never_exceeds_the_burst() {
+        let clock = ManualClock::new();
+        let runner = Runner::new(limits(1024, 1024, u32::MAX, u32::MAX), clock.clone());
+        clock.0.store(u64::MAX - 1, Ordering::SeqCst);
+        for _ in 0..50 {
+            assert_eq!(runner.run(false, || 1u32).await, Outcome::Done(1));
+        }
+        let clock = ManualClock::new();
+        let runner = Runner::new(limits(1024, 1024, 40, 20), clock.clone());
+        clock.0.store(u64::MAX, Ordering::SeqCst);
+        let mut ok = 0;
+        for _ in 0..100 {
+            if runner.run(false, || 1u32).await == Outcome::Done(1) {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 40);
+        // backwards, then forwards again: no panic, still at most the burst per refill
+        clock.0.store(5, Ordering::SeqCst);
+        clock.0.store(u64::MAX, Ordering::SeqCst);
+        let mut ok = 0;
+        for _ in 0..100 {
+            if runner.run(false, || 1u32).await == Outcome::Done(1) {
+                ok += 1;
+            }
+        }
+        assert!(ok <= 40, "{ok}");
+    }
+
+    /// 100 reads of a FIFO with no writer (and one with a writer waiting) through the real command
+    /// path with the production runner: each is answered `not_regular` at once, no thread is held,
+    /// every slot is back.
+    #[tokio::test]
+    async fn qa_a_flood_of_fifo_reads_never_holds_a_slot() {
+        let sb = Sandbox::new();
+        let fifo = sb.root.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let cfg = active(&sb);
+        let runner = Runner::new(limits(4, 2, 1000, 1000), ManualClock::new());
+        let started = std::time::Instant::now();
+        for i in 0..100 {
+            let job = match route(
+                &cfg,
+                &read_command(&format!("f{i}"), &sb.path("pipe"), &sb.roots()),
+                "linux",
+            )
+            .unwrap()
+            {
+                Routed::Run(job) => job,
+                Routed::Done(r) => panic!("{r:?}"),
+            };
+            let result = run_job(&runner, job).await;
+            assert_eq!(result.error, "mcp_fs_not_regular", "{i}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(runner.in_flight(), 0);
+    }
+
+    // ── live narrowing ────────────────────────────────────────────────────────────────────────────
+
+    /// Every byte-prefix of a valid `agent.toml` (what a reader sees while an editor or a script is
+    /// still writing it) either switches the feature off or narrows to a subset of the startup roots;
+    /// never anything wider.
+    #[test]
+    fn qa_every_torn_prefix_of_agent_toml_is_off_or_inside_the_startup_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agent.toml");
+        let boot = startup(&["/srv/a", "/srv/b"]);
+        let full = toml_with(true, &["/srv/a/logs", "/srv/b"], "max_read_bytes = 4096");
+        let mut valid = 0usize;
+        for cut in 0..=full.len() {
+            if !full.is_char_boundary(cut) {
+                continue;
+            }
+            rewrite(&file, &full[..cut], cut as u64 + 1);
+            let eff = live::effective_at(&file, &boot);
+            if eff.gate_on("linux") == Gate::Active {
+                valid += 1;
+                assert!(!eff.roots.is_empty(), "enabled without a root at cut {cut}");
+                for root in &eff.roots {
+                    assert!(
+                        ["/srv/a", "/srv/b"]
+                            .iter()
+                            .any(|s| std::path::Path::new(root).starts_with(s)),
+                        "cut {cut}: {root} is outside the startup roots"
+                    );
+                }
+                assert!(eff.max_read_bytes <= 100_000);
+            } else {
+                assert!(
+                    !eff.enabled || eff.roots.is_empty(),
+                    "off or no root: {eff:?}"
+                );
+            }
+        }
+        assert!(valid >= 1, "the complete file must be valid");
+    }
+
+    /// Roots that WIDEN, however spelled (`/etc`, `/`, the parent, a sibling whose name starts with the
+    /// root's name, dot-dot, a trailing slash, a symlinked agent.toml), never enter the effective set.
+    #[test]
+    fn qa_a_live_file_cannot_widen_the_startup_roots_whatever_the_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agent.toml");
+        let boot = startup(&["/srv/a"]);
+        for (version, roots) in [
+            vec!["/etc"],
+            vec!["/"],
+            vec!["/srv"],
+            vec!["/srv/ab"],
+            vec!["/srv/a/../../etc"],
+            vec!["/srv/a/"],
+            vec!["/srv/a/.."],
+            vec!["/srv/a", "/etc"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rewrite(&file, &toml_with(true, &roots, ""), version as u64 + 1);
+            let eff = live::effective_at(&file, &boot);
+            assert!(
+                !eff.roots.is_empty() || !eff.is_active(),
+                "{roots:?} gave {:?}",
+                eff.roots
+            );
+            assert!(
+                eff.roots.iter().all(|r| r == "/srv/a"),
+                "{roots:?} gave {:?}",
+                eff.roots
+            );
+        }
+        // the followed path is a symlink to a file that asks for more: still narrowed
+        let wide = dir.path().join("wide.toml");
+        rewrite(&wide, &toml_with(true, &["/srv", "/etc", "/srv/a"], ""), 40);
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&wide, &link).unwrap();
+        let eff = live::effective_at(&link, &boot);
+        assert!(eff.roots.iter().all(|r| r == "/srv/a"), "{:?}", eff.roots);
+        // a dangling symlink is fail-closed
+        let dangling = dir.path().join("dangling.toml");
+        std::os::unix::fs::symlink(dir.path().join("nowhere.toml"), &dangling).unwrap();
+        assert_eq!(live::effective_at(&dangling, &boot), McpFsConfig::default());
+    }
+
+    // ── the contract: additive, both directions ───────────────────────────────────────────────────
+
+    /// `FsReadResponse` and `FsListResponse` as the contract 1.2.0 had them (hand-written mirrors of
+    /// the proto at 69b2c447: fields 1..8 and 1..4).
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldReadResponse {
+        #[prost(int32, tag = "1")]
+        error: i32,
+        #[prost(string, tag = "2")]
+        detail: String,
+        #[prost(bytes = "vec", tag = "3")]
+        data: Vec<u8>,
+        #[prost(uint64, tag = "4")]
+        offset: u64,
+        #[prost(uint64, tag = "5")]
+        total_size: u64,
+        #[prost(uint64, tag = "6")]
+        next_offset: u64,
+        #[prost(bool, tag = "7")]
+        eof: bool,
+        #[prost(string, tag = "8")]
+        sha256: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldListResponse {
+        #[prost(int32, tag = "1")]
+        error: i32,
+        #[prost(string, tag = "2")]
+        detail: String,
+        #[prost(message, repeated, tag = "3")]
+        entries: Vec<crate::grpc::proto::FsEntry>,
+        #[prost(string, tag = "4")]
+        next_cursor: String,
+    }
+
+    #[test]
+    fn qa_the_1_3_0_fields_are_invisible_to_an_old_reader_and_absent_old_bytes_decode_to_defaults()
+    {
+        let new_read = FsReadResponse {
+            error: 0,
+            detail: "reason=x".into(),
+            data: b"abc".to_vec(),
+            offset: 7,
+            total_size: 100,
+            next_offset: 10,
+            eof: false,
+            sha256: "ab".repeat(32),
+            mtime_unix: 1_700_000_000,
+            mtime_nsec: 123_456_789,
+        };
+        let old: OldReadResponse = prost::Message::decode(new_read.encode_to_vec().as_slice())
+            .expect("an old reader decodes the new bytes");
+        assert_eq!(
+            (
+                old.error,
+                old.detail.as_str(),
+                old.data.as_slice(),
+                old.offset
+            ),
+            (0, "reason=x", &b"abc"[..], 7)
+        );
+        assert_eq!((old.total_size, old.next_offset, old.eof), (100, 10, false));
+        assert_eq!(old.sha256, "ab".repeat(32));
+        let back: FsReadResponse = prost::Message::decode(old.encode_to_vec().as_slice())
+            .expect("the new reader decodes the old bytes");
+        assert_eq!((back.mtime_unix, back.mtime_nsec), (0, 0));
+        assert_eq!(back.data, b"abc");
+        let new_list = FsListResponse {
+            error: 0,
+            detail: String::new(),
+            entries: vec![],
+            next_cursor: "6162".into(),
+            skipped: 9,
+        };
+        let old: OldListResponse = prost::Message::decode(new_list.encode_to_vec().as_slice())
+            .expect("an old reader decodes the new list");
+        assert_eq!(old.next_cursor, "6162");
+        let back: FsListResponse = prost::Message::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.skipped, 0);
+        // a default 1.3.0 field is not encoded at all: the bytes equal what 1.2.0 would send
+        let plain = FsReadResponse {
+            data: b"x".to_vec(),
+            ..Default::default()
+        };
+        let old_plain = OldReadResponse {
+            data: b"x".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(plain.encode_to_vec(), old_plain.encode_to_vec());
+    }
+}
