@@ -8,10 +8,15 @@
 #   bash scripts/ci/export-standalone.sh --update-manifest
 .gitattributes
 .github/CODEOWNERS
+.github/ISSUE_TEMPLATE/bug_report.yml
+.github/ISSUE_TEMPLATE/config.yml
+.github/ISSUE_TEMPLATE/feature_request.yml
+.github/PULL_REQUEST_TEMPLATE.md
 .github/dependabot.yml
 .github/workflows/ci.yml
 .github/workflows/release.yml
 CONTRIBUTING.md
+DCO
 SECURITY.md
 agent/.cargo/config.toml
 agent/Cargo.lock
@@ -151,6 +156,7 @@ ci/public-export/licence-policy.toml
 docker/Dockerfile.agent-linux
 docker/Dockerfile.agent-macos
 docker/Dockerfile.agent-windows
+proto/CONTRACT_VERSION
 proto/vezha/v1/agent_control.proto
 proto/vezha/v1/common.proto
 proto/vezha/v1/enrollment.proto
