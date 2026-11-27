@@ -55,6 +55,11 @@ pub struct AgentConfig {
     /// top level of the file, before the first `[section]` ([`insecure_key_misplaced`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_insecure_transport: Option<bool>,
+    /// VEZHA-25 wave A: the operator policy of the read-only file access for MCP clients, the
+    /// `[mcp_fs]` table. Absent = disabled (default deny); left out of a re-saved file while it is
+    /// the untouched default. Validated by [`AgentConfig::load`] (a bad root refuses to start).
+    #[serde(default, skip_serializing_if = "crate::mcp::McpFsConfig::is_default")]
+    pub mcp_fs: crate::mcp::McpFsConfig,
 }
 
 /// The key of [`AgentConfig::allow_insecure_transport`], for the misplacement check.
@@ -170,7 +175,11 @@ fn is_root() -> bool {
 impl AgentConfig {
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
-        Ok(parse_with_placement_check(&content)?)
+        let config = parse_with_placement_check(&content)?;
+        // A bad `[mcp_fs]` (a relative root, `/`, a drive root, a limit out of range) is refused
+        // here, at the run path, with a message that names the key and never a path.
+        config.mcp_fs.validate()?;
+        Ok(config)
     }
 
     /// Load the configuration file this agent process runs with: the path given to
@@ -235,6 +244,7 @@ impl AgentConfig {
             rdp_auto_enable: default_rdp_auto_enable(),
             // enrolment always writes the key explicitly: only a pre-existing file lacks it
             allow_insecure_transport: Some(false),
+            mcp_fs: crate::mcp::McpFsConfig::default(),
         }
     }
 

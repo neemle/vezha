@@ -3,6 +3,7 @@ mod config;
 mod enrol;
 mod grpc;
 mod integrity;
+mod mcp;
 mod metrics;
 mod events;
 mod process;

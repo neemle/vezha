@@ -252,6 +252,8 @@ async fn run_stream(
             identity_hmac_hex,
             identity_nonce_hex,
             identity_timestamp,
+            // "mcp_fs_v1" only while the file commands are really active on this host
+            capabilities: crate::mcp::capabilities(&config.mcp_fs),
         })),
     })
     .await?;
@@ -436,6 +438,7 @@ async fn run_stream(
             shared_favorites,
             shared_active_features,
             collector_mgr,
+            mcp_fs: config.mcp_fs.clone(),
         },
     )
     .await
@@ -453,6 +456,8 @@ struct StreamSession {
     shared_favorites: Arc<Mutex<Vec<String>>>,
     shared_active_features: Arc<Mutex<Vec<i32>>>,
     collector_mgr: Arc<metrics::CollectorManager>,
+    /// The `[mcp_fs]` policy of this agent (VEZHA-25): the read-only file commands follow it.
+    mcp_fs: crate::mcp::McpFsConfig,
 }
 
 /// Process the server-to-agent messages of one stream until it ends. Generic over the message
@@ -476,6 +481,7 @@ where
         shared_favorites,
         shared_active_features,
         collector_mgr,
+        mcp_fs,
     } = session;
 
     // Process server-to-agent messages
@@ -880,6 +886,17 @@ where
                         let json = crate::integrity::cmd_diff_delete(&report_id);
                         send_cmd_json(&tx, cmd.command_id.clone(), json).await;
                     }
+                    // VEZHA-25 wave A: the read-only file commands. Always answered (a silent agent
+                    // makes the backend wait out its command budget); `mcp_fs_disabled` unless the
+                    // operator enabled the feature in agent.toml.
+                    CommandType::FsList
+                    | CommandType::FsStat
+                    | CommandType::FsRead
+                    | CommandType::McpProbe => {
+                        if let Some(result) = crate::mcp::handle_command(&mcp_fs, &cmd) {
+                            send_command_result(&tx, result).await;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -938,6 +955,15 @@ async fn send_cmd_json(
     let _ = tx.send(AgentToServer {
         payload: Some(agent_to_server::Payload::CommandResult(result)),
     }).await;
+}
+
+/// Sends a ready-made `CommandResult` (the file commands of the `mcp` module build their own).
+async fn send_command_result(tx: &mpsc::Sender<AgentToServer>, result: CommandResult) {
+    let _ = tx
+        .send(AgentToServer {
+            payload: Some(agent_to_server::Payload::CommandResult(result)),
+        })
+        .await;
 }
 
 fn get_local_ips() -> Vec<String> {
@@ -1220,6 +1246,7 @@ mod serve_tests {
             shared_favorites: Arc::new(Mutex::new(Vec::new())),
             shared_active_features: Arc::new(Mutex::new(Vec::new())),
             collector_mgr: Arc::new(CollectorManager::new()),
+            mcp_fs: Default::default(),
         };
         (session, ingest)
     }
@@ -1300,3 +1327,6 @@ mod welcome_tests;
 
 #[cfg(test)]
 mod transport_tests;
+
+#[cfg(test)]
+mod mcp_tests;

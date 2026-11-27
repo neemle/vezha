@@ -89,6 +89,17 @@ message Hello {
   string identity_hmac_hex = 13;
   string identity_nonce_hex = 14;     // 16 random bytes hex-encoded (32 chars)
   int64  identity_timestamp = 15;     // Unix seconds
+
+  // Optional features this agent has ACTIVE right now (VEZHA-25 wave A, contract 1.1.0). Additive: an
+  // old agent never sets it (empty = no optional feature), an old server skips it. A value is advertised
+  // only while the feature really works on this host, so the server may use "capability present" as its
+  // version gate. Known values:
+  //   "mcp_fs_v1"  the read-only file commands COMMAND_TYPE_FS_LIST / FS_STAT / FS_READ / MCP_PROBE are
+  //                answered with content. Present only when the operator enabled them in agent.toml
+  //                ([mcp_fs] enabled = true) AND configured at least one valid root; absent otherwise.
+  // The list is advisory for routing and display: the agent enforces its own configuration on every
+  // command whatever the server believes. Unknown values must be ignored by the reader.
+  repeated string capabilities = 16;
 }
 
 // First message from server — admission result
@@ -260,6 +271,121 @@ enum CommandType {
   // Multi-watch support. Existing watch commands now accept an
   // optional `watchId` param; absent = the first watch.
   COMMAND_TYPE_DIR_WATCH_LIST = 34;
+  // ── MCP read-only file access (VEZHA-25 wave A, contract 1.1.0) ──
+  // Request/response carriage, the same for all four: the request is one of the Fs*/McpProbe request
+  // messages below, protobuf-encoded then standard base64 (with padding) in Command.params["req"]; the
+  // answer is the matching response message, protobuf-encoded then base64, in CommandResult.output.
+  // Success: success=true. A refusal: success=false and CommandResult.error = "mcp_fs_" + the lower-case
+  // FsErrorCode name without its prefix ("mcp_fs_disabled", "mcp_fs_denied", ...); output then holds the
+  // response message with its `error` set, or is empty when the agent refuses before decoding (disabled).
+  // An agent that does not know these values (before contract 1.1.0) answers NOTHING (the server waits for
+  // its command timeout): the server must check Hello.capabilities for "mcp_fs_v1" first.
+  COMMAND_TYPE_FS_LIST = 35;     // params: {req: FsListRequest}  -> FsListResponse
+  COMMAND_TYPE_FS_STAT = 36;     // params: {req: FsStatRequest}  -> FsStatResponse
+  COMMAND_TYPE_FS_READ = 37;     // params: {req: FsReadRequest}  -> FsReadResponse
+  COMMAND_TYPE_MCP_PROBE = 38;   // params: {req: McpProbeRequest} -> McpProbeResponse
+  // 39 and 40 are kept for the later exec wave (EXEC_RUN, EXEC_CANCEL): NOT defined here, do not use them.
+}
+
+// ── MCP read-only file access (VEZHA-25 wave A, contract 1.1.0) ──
+// Paths are absolute, UTF-8, at most 4096 bytes, no NUL byte, no ".." component. The agent resolves and
+// checks every path itself against ITS OWN configured roots; `roots` below can only narrow that set
+// (the effective set is the intersection), never widen it. Nothing here carries a secret: file CONTENT
+// travels only in FsReadResponse.data.
+
+// Error codes of the file messages. UNSPECIFIED (0) = no error.
+enum FsErrorCode {
+  FS_ERROR_CODE_UNSPECIFIED = 0;
+  FS_ERROR_CODE_DISABLED = 1;              // the feature is off or has no root on this host
+  FS_ERROR_CODE_DENIED = 2;                // outside the roots, on the deny list, a bad path, or a symlink out
+  FS_ERROR_CODE_NOT_FOUND = 3;
+  FS_ERROR_CODE_TOO_LARGE = 4;             // a request or an answer over a size cap below
+  FS_ERROR_CODE_NOT_REGULAR = 5;           // FIFO, device, socket, or a directory where a file was asked
+  FS_ERROR_CODE_BINARY = 6;                // binary content and allow_binary was not set
+  FS_ERROR_CODE_IO_ERROR = 7;
+  FS_ERROR_CODE_UNSUPPORTED_PLATFORM = 8;  // this OS cannot offer the feature (Windows in wave A)
+  FS_ERROR_CODE_BAD_REQUEST = 9;           // params["req"] is missing, not base64, not the expected message
+}
+
+enum FsEntryType {
+  FS_ENTRY_TYPE_UNSPECIFIED = 0;
+  FS_ENTRY_TYPE_FILE = 1;
+  FS_ENTRY_TYPE_DIRECTORY = 2;
+  FS_ENTRY_TYPE_SYMLINK = 3;   // never followed; the link target is never reported
+  FS_ENTRY_TYPE_OTHER = 4;     // FIFO, device, socket
+}
+
+// One directory entry or the result of a stat. `name` is the last path component, never a path.
+message FsEntry {
+  string name = 1;
+  FsEntryType type = 2;
+  uint64 size = 3;         // bytes; 0 for a directory
+  int64 mtime_unix = 4;    // seconds since the epoch, 0 when unknown
+  uint32 mode = 5;         // permission bits (0o7777), 0 where the platform has none
+}
+
+// FS_LIST. At most 1000 entries per page (the agent may return fewer; max_list_entries of agent.toml).
+message FsListRequest {
+  string path = 1;                // the directory
+  string cursor = 2;              // "" = first page, else the next_cursor of the previous page (opaque, <= 1024 bytes)
+  uint32 limit = 3;               // 0 = the agent's maximum; a larger value is clamped, not refused
+  repeated string roots = 4;      // narrows the agent's roots; at most 64 entries, each <= 4096 bytes
+}
+
+message FsListResponse {
+  FsErrorCode error = 1;          // UNSPECIFIED = ok
+  string detail = 2;              // short reason, <= 256 bytes, never a path and never file content
+  repeated FsEntry entries = 3;   // sorted by name (bytewise), a stable order across pages
+  string next_cursor = 4;         // "" = the last page
+}
+
+// FS_STAT: never follows a final symlink (reports type SYMLINK).
+message FsStatRequest {
+  string path = 1;
+  repeated string roots = 2;      // as in FsListRequest
+}
+
+message FsStatResponse {
+  FsErrorCode error = 1;
+  string detail = 2;              // as in FsListResponse
+  FsEntry entry = 3;
+}
+
+// FS_READ: one chunk of a regular file. At most 262144 bytes (256 KiB) per call; at most 65536 bytes
+// (64 KiB) when allow_binary is set. A text read never splits a UTF-8 sequence: the agent returns
+// fewer bytes and a next_offset at the boundary.
+message FsReadRequest {
+  string path = 1;
+  uint64 offset = 2;
+  uint32 length = 3;              // 0 = the agent's maximum; a larger value is clamped, not refused
+  bool allow_binary = 4;          // false: a file that looks binary (NUL in the first 8 KiB, or invalid UTF-8) is refused
+  repeated string roots = 5;      // as in FsListRequest
+}
+
+message FsReadResponse {
+  FsErrorCode error = 1;
+  string detail = 2;              // as in FsListResponse
+  bytes data = 3;                 // <= the caps above
+  uint64 offset = 4;              // where data starts
+  uint64 total_size = 5;          // size of the file when read (it can change between chunks)
+  uint64 next_offset = 6;         // where the next chunk starts; meaningful only while eof is false
+  bool eof = 7;                   // data reaches the end of the file
+  string sha256 = 8;              // lower-case hex SHA-256 of `data` (not of the whole file)
+}
+
+// MCP_PROBE: what this host allows, without touching any file. Answered only while the feature is active
+// (otherwise "mcp_fs_disabled", like the other three).
+message McpProbeRequest {
+  uint32 contract_minor = 1;      // the minor of the sender's CONTRACT_VERSION, informational
+}
+
+message McpProbeResponse {
+  FsErrorCode error = 1;
+  uint32 root_count = 2;          // number of host roots (the paths themselves are not reported)
+  uint32 max_read_bytes = 3;      // <= 262144
+  uint32 max_list_entries = 4;    // <= 1000
+  bool platform_supported = 5;
+  repeated string capabilities = 6;  // as Hello.capabilities
 }
 
 // Management command from server to agent
