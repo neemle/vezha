@@ -742,3 +742,29 @@ fn qa_an_unknown_error_code_decodes_as_a_raw_number_and_the_accessor_hides_it() 
     assert_eq!(back.r#type, 9);
     assert!(crate::grpc::proto::FsEntryType::try_from(9).is_err());
 }
+
+/// TL review, finding F1: a request that sits exactly at every cap the proto states (a path of 4096
+/// bytes, a cursor of 1024, 64 roots of 4096 bytes each) is a LEGAL request, but its base64 text is
+/// about 356 000 characters and the agent's text cap (`MAX_REQUEST_TEXT`) is 65 536, so the agent
+/// answers `mcp_fs_too_large`. Run it with `cargo test -- --ignored tl_a_request`: it is red until
+/// the cap is raised (about 384 KiB) or the caps of the proto are lowered; then drop the `ignore`.
+#[cfg(unix)]
+#[test]
+#[ignore = "TL review finding F1: the text cap is below the text of a request within the proto caps"]
+fn tl_a_request_at_every_cap_of_the_contract_is_not_refused_as_too_large() {
+    use crate::grpc::proto::FsListRequest;
+    let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
+    let request = FsListRequest {
+        path: format!("/{}", "a".repeat(4095)),
+        cursor: "c".repeat(1024),
+        limit: 0,
+        roots: (0..64)
+            .map(|i| format!("/{i:02}{}", "r".repeat(4093)))
+            .collect(),
+    };
+    assert!(request.roots.iter().all(|r| r.len() == 4096));
+    let text = base64::engine::general_purpose::STANDARD.encode(request.encode_to_vec());
+    assert!(text.len() > MAX_REQUEST_TEXT, "{} chars", text.len());
+    let answer = handle_command(&active, &with_request(CommandType::FsList, "c", &text)).unwrap();
+    assert_ne!(answer.error, "mcp_fs_too_large", "a legal request refused");
+}
