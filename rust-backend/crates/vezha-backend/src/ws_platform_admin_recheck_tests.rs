@@ -849,13 +849,30 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
             "the tick to reach the black hole",
         )
         .await;
-        advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
-        tokio::time::sleep(StdDuration::from_millis(300)).await;
-        assert_eq!(
-            demoted.is_finished(),
-            n == 3,
-            "tick {n} of 3 unanswered: a demoted admin's stream is an ordinary member's"
+        // A tick that is already out and has not timed out yet cannot have ended the stream: the
+        // ticks BEFORE it (n - 1 of them, answered by silence and processed, the watchdog having
+        // gone on to this one) are what the stream has met, and fewer than three never end it. This
+        // is the deterministic form of "the stream is still open after tick n - 1" (a fixed sleep
+        // after the clock jump was a race: under load the watchdog had not run in 300 ms).
+        assert!(
+            !demoted.is_finished(),
+            "tick {n} is out, {} unanswered before it: a demoted admin's stream is an ordinary member's",
+            n - 1
         );
+        advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+        if n == 3 {
+            // the limit's tick: the stream ends, whenever the watchdog gets to run (bounded wait)
+            for _ in 0..3000 {
+                if demoted.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+            assert!(
+                demoted.is_finished(),
+                "tick 3 of 3 unanswered: a demoted admin's stream is an ordinary member's, it ends"
+            );
+        }
         assert!(
             !control.is_finished(),
             "an administrator nobody demoted is exempt"
