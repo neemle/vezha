@@ -15,3 +15,4 @@ ci/public-export/repo-files/CODEOWNERS       .github/CODEOWNERS
 ci/public-export/repo-files/dependabot.yml   .github/dependabot.yml
 ci/public-export/repo-files/SECURITY.md      SECURITY.md
 ci/public-export/repo-files/CONTRIBUTING.md  CONTRIBUTING.md
+ci/public-export/repo-files/test-floor.txt   ci/baselines/test-floor.txt
