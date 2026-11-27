@@ -103,9 +103,6 @@ RUN apk add --no-cache \
     xorgproto \
     util-macros
 
-# agent/build.rs brings a vendored protoc (a glibc binary, it cannot run on this musl image): use the Alpine one.
-ENV PROTOC=/usr/bin/protoc
-
 # Build libXau as a static library (no Alpine -static package exists)
 RUN cd /tmp && \
     wget -q https://xorg.freedesktop.org/archive/individual/lib/libXau-1.0.11.tar.xz && \

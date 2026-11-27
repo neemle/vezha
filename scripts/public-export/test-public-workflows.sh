@@ -331,7 +331,8 @@ else
       [ -f "$tmp/o1/$d" ] && cmp -s "$r1/$s" "$tmp/o1/$d" || { allok=0; echo "    missing or different: $d"; }
     done <"$r1/ci/public-export/overlay.txt"
     if [ "$allok" = 1 ]; then ok "every overlay destination exists and equals its source"; else bad "overlay destinations"; fi
-    if [ ! -e "$tmp/o1/ci" ]; then ok "the sources are not exported under their own names"; else bad "ci/ leaked into the export"; fi
+    # (ci/ itself may exist: the overlay puts the agent-only floor file at ci/baselines/test-floor.txt)
+    if [ ! -e "$tmp/o1/ci/public-export" ]; then ok "the sources are not exported under their own names"; else bad "ci/public-export leaked into the export"; fi
     if grep -q '^check-workflows: .*0 FAIL' "$tmp/o1.txt"; then ok "the export ran the workflow validator over .github/workflows"; else bad "validator did not run in the export"; fi
     if grep -Eq "^D03 +WARN" "$tmp/o1.txt"; then ok "the scan reports the owner markers (D03, WARN)"; else bad "scan did not report D03"; fi
     rc=0

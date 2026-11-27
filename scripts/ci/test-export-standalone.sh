@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Self-test of the structural checks of export-standalone.sh (VEZHA-59 M3): each PLANTED defect of the allow-list, the
+# overlay or the floor copy makes `export-standalone.sh --check-only` fail naming the reason; the real tree passes.
+# The cargo steps (build + tests of the export) are covered by the job itself and by the planted run recorded in
+# rust-backend/TESTING.md ("VEZHA-59 round 1"): a proto-less export makes the build red.
+#
+#   test-export-standalone.sh
+#
+# Exports the COMMITTED tree of this repository several times (about 30 s each; the scan is part of the export) into
+# temp directories; nothing in the working tree is touched. Needs bash, git, tar, awk, sed, python3.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+script="$root/scripts/ci/export-standalone.sh"
+allow="$root/ci/public-export/allowlist.txt"
+overlay="$root/ci/public-export/overlay.txt"
+floor="$root/ci/baselines/test-floor.txt"
+
+failures=0
+cases=0
+planted=0
+rc=0
+out=""
+
+check() { # check NAME EXPECTED-RC PATTERN
+  local name=$1 want=$2 pattern=${3:-}
+  cases=$((cases + 1))
+  if [ "$rc" -ne "$want" ]; then
+    failures=$((failures + 1))
+    echo "FAIL: $name: exit $rc, expected $want"
+    printf '%s\n' "$out" | tail -15 | sed 's/^/    | /'
+  elif [ -n "$pattern" ] && ! printf '%s\n' "$out" | grep -Eq -- "$pattern"; then
+    failures=$((failures + 1))
+    echo "FAIL: $name: exit $rc as expected, but the output does not match /$pattern/"
+    printf '%s\n' "$out" | tail -15 | sed 's/^/    | /'
+  elif [ "$want" -ne 0 ]; then
+    planted=$((planted + 1))
+    echo "ok (red as planted, exit $rc): $name"
+  else
+    echo "ok (exit 0): $name"
+  fi
+}
+run() { # run ARGS...: export-standalone.sh --check-only ARGS into a fresh directory
+  rc=0
+  out=$(bash "$script" --check-only "$@" 2>&1) || rc=$?
+}
+
+run
+check "PASS the real tree: structure and floors in step" 0 'OK \(--check-only\)'
+
+# the floor leaks: the private file is exported whole again (allow-list line back, overlay line gone)
+{ cat "$allow"; echo 'ci/baselines/test-floor.txt'; } >"$tmp/allow-leak.txt"
+grep -v 'test-floor' "$overlay" >"$tmp/overlay-noflo.txt"
+run --allowlist "$tmp/allow-leak.txt" --overlay "$tmp/overlay-noflo.txt"
+check "PLANTED the whole private test-floor.txt back in the allow-list (backend floors leak)" 1 'lines of other tiers \(.*(plain|db)'
+
+# the floor is missing: neither the allow-list nor the overlay carries it
+run --overlay "$tmp/overlay-noflo.txt"
+check "PLANTED the overlay line of the floor file removed (the exported tree has none)" 1 'the export has no ci/baselines/test-floor.txt'
+
+# the export omits the contracts the build script names
+grep -vE '^proto/\*\*' "$allow" >"$tmp/allow-noproto.txt"
+run --allowlist "$tmp/allow-noproto.txt"
+check "PLANTED the allow-list without proto/** (agent/build.rs names files that are not exported)" 1 'build\.rs names \.\./proto/.*not in the export'
+
+# the export omits the lock file (cargo build --locked would not have it)
+{ cat "$allow"; echo '!agent/Cargo.lock'; } >"$tmp/allow-nolock.txt"
+run --allowlist "$tmp/allow-nolock.txt"
+check "PLANTED agent/Cargo.lock excluded from the export" 1 'the export has no agent/Cargo\.lock'
+
+# the two floor copies drift apart
+sed -E 's/^agent ([0-9]+)$/agent 1\1/' "$floor" >"$tmp/floor-drift.txt"
+run --private-floor "$tmp/floor-drift.txt"
+check "PLANTED a private agent floor that differs from the exported one" 1 "floor drift: 'agent'"
+
+sed -E 's/^agent-windows-rdp ([0-9]+)$/agent-windows-rdp 1\1/' "$floor" >"$tmp/floor-drift2.txt"
+run --private-floor "$tmp/floor-drift2.txt"
+check "PLANTED a private agent-windows-rdp floor that differs from the exported one" 1 "floor drift: 'agent-windows-rdp'"
+
+# the export directory must be outside the repository
+rc=0
+out=$(bash "$script" --check-only --keep "$root/export-standalone-x" 2>&1) || rc=$?
+check "PLANTED --keep inside the repository (the build would see the private tree)" 2 'must be outside the repository'
+
+echo
+echo "test-export-standalone: $cases cases, $planted planted failures went red as expected, $failures unexpected"
+if [ "$failures" -ne 0 ]; then
+  echo "test-export-standalone: FAILED" >&2
+  exit 1
+fi
+echo "test-export-standalone: OK"
