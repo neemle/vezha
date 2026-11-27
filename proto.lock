@@ -1,0 +1,14 @@
+# proto.lock: the pin of proto/ (VEZHA-59 M4). WRITTEN BY scripts/proto-mirror/sync.sh, NEVER BY HAND.
+# mode=monorepo: proto/ is edited here (the pin is re-made with sync.sh --relock in the same commit).
+# mode=mirror:   proto/ is a read-only copy of the public repository at public_commit (sync.sh <checkout>).
+# tree_sha256 = sha256 of the sorted 'path<TAB>sha256' list of the file lines below (hash.sh, LF-normalised).
+# Checked byte for byte by scripts/proto-mirror/check-mirror.sh.
+mode=monorepo
+source_repo=UNSET
+public_commit=UNSET
+tree_sha256=56b102bad62b239dc4ace28db2a010b08bcc9e930d7f53b0b98460c666086cf8
+file vezha/v1/agent_control.proto c06241b8cda7ea63a3e72a33d008d5b83de2597b04444a30fb8a390a84a8c2f4
+file vezha/v1/common.proto e7dba7fca8a4c6b0d10a7d82c761e4058052cf384ca4b9d40d978a9fe35e2a63
+file vezha/v1/enrollment.proto 78753c784b66b78dfe1793b2e54292264327edb44a06f6a9ec2c82c799e39a8e
+file vezha/v1/events.proto 576e374e213b928784a830290577f6dd814bedc6e3477f3febbee5387a5d95e1
+file vezha/v1/live_view.proto cc2e0f77db2bdfd5868dbd757c025189fdb848177754581a40abd4384e7b2930
