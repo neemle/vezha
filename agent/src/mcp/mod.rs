@@ -9,8 +9,8 @@
 //! not active (`[mcp_fs] enabled = true` and at least one valid root, see [`config::McpFsConfig`]) the
 //! answer is the stable `mcp_fs_disabled`, whatever the cloud sends. Wave A is Linux only (architect D4,
 //! TL review F4): on any other OS (Windows, macOS, the BSDs) an ENABLED agent answers
-//! `mcp_fs_unsupported_platform` to the three file
-//! commands and its probe says `platform_supported = false`; it never advertises the capability.
+//! `mcp_fs_unsupported_platform` to the three file commands and its probe says
+//! `platform_supported = false`; it never advertises the capability.
 
 use base64::Engine as _;
 use prost::Message as _;
@@ -71,11 +71,7 @@ pub fn handle_command(cfg: &McpFsConfig, cmd: &Command) -> Option<CommandResult>
 }
 
 /// [`handle_command`] on the given operating system (pure, for the tests of every platform).
-pub fn handle_command_on(
-    cfg: &McpFsConfig,
-    cmd: &Command,
-    os: &str,
-) -> Option<CommandResult> {
+pub fn handle_command_on(cfg: &McpFsConfig, cmd: &Command, os: &str) -> Option<CommandResult> {
     let command_type = cmd.command_type();
     if !is_mcp_command(command_type) {
         return None;
