@@ -19,3 +19,5 @@ pub(crate) mod server_ops;
 pub(crate) mod servers;
 pub(crate) mod telemetry_live;
 pub(crate) mod ws;
+pub(crate) mod ws_session;
+pub(crate) mod ws_terminal;
