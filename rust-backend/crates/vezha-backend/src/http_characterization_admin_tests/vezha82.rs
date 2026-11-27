@@ -1005,7 +1005,7 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
         "the same statement writes the unblock row"
     );
 
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     for (handler, statement) in [
         (
             "async fn set_server_platform_paused(",
@@ -1064,7 +1064,7 @@ fn the_attach_statement_audits_every_caller_not_only_a_platform_admin() {
         sql.contains("$4::uuid, 'LicenseAssign'"),
         "the actor is the bound caller"
     );
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source
         .find("async fn assign_license_to_server(")
         .expect("handler");
@@ -1114,7 +1114,7 @@ fn swagger_documents_the_routed_license_assignments_path_and_its_answers() {
         ["201", "400", "401", "403", "404", "422", "500"],
         "the documented statuses"
     );
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source
         .find("async fn assign_license_to_server(")
         .expect("handler");

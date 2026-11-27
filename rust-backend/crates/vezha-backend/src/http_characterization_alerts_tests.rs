@@ -10947,7 +10947,7 @@ fn the_acknowledge_is_one_statement_and_the_handler_checks_visibility_before_run
         "the event, the audit row and the answer read from the UPDATE"
     );
 
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source.find("async fn acknowledge_incident(").unwrap();
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap()];

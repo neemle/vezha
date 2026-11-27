@@ -724,7 +724,7 @@ fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
 
 #[test]
 fn the_incident_metrics_handler_gives_its_business_connection_back_before_the_metrics_pool() {
-    let source = include_str!("../../main.rs");
+    let source = crate::source_corpus::MAIN;
     let body = function_text(source, "async fn get_incident_metric_snapshots(");
     let dropped = body.find("drop(_pool_guard);").expect("drop");
     let metrics = body.find("met_pool.get()").expect("met_pool.get()");

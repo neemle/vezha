@@ -10,7 +10,7 @@
 //! Like `security_review_qa22_tests` this is a tripwire over the TEXT of `main.rs` (whole-line
 //! comments are dropped, strings are not parsed): it fails loudly when a handler moves.
 
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 /// The top-level `fn name` of `source`, from its `fn` to its closing brace at column 0.
 fn function_text(name: &str) -> String {

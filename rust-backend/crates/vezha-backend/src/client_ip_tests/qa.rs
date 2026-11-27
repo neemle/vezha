@@ -656,7 +656,7 @@ async fn wire_with_no_trusted_hop_the_socket_peer_is_the_throttle_key() {
 /// the router a peer themselves). A source pin, plus the real binary in the real-stack run.
 #[test]
 fn unit_the_real_server_is_served_with_connect_info_and_the_layer_is_outermost() {
-    let main = include_str!("../main.rs");
+    let main = crate::source_corpus::MAIN;
     let start = main
         .find("async fn run_business_api()")
         .expect("run_business_api");

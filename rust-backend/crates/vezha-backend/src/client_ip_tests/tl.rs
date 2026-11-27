@@ -145,7 +145,7 @@ fn unit_production_with_no_trusted_proxy_count_is_advised_at_start_and_nothing_e
         );
     }
     // the real start calls it with the real flag, and the throttle keys through `throttle_key`
-    let main = include_str!("../main.rs");
+    let main = crate::source_corpus::MAIN;
     let start = main
         .find("async fn run_business_api()")
         .expect("run_business_api");

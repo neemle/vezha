@@ -153,7 +153,7 @@ fn is_infrastructure(name: &str) -> bool {
 
 /// The code of `main.rs` without the comments (a comment may name a sender or an action).
 fn code_without_comments() -> String {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs")];

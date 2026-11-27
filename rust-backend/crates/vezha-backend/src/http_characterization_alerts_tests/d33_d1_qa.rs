@@ -958,7 +958,7 @@ fn function_body(source: &str, name: &str) -> String {
 /// a branch) before the evaluator is told, and no announcement before the commit.
 #[test]
 fn qa_the_group_delete_commits_then_gives_the_connection_back_then_announces() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let body = function_body(source, "delete_alert_rule_group");
     let at = |needle: &str| {
         body.find(needle)
@@ -1001,7 +1001,7 @@ fn qa_the_group_delete_commits_then_gives_the_connection_back_then_announces() {
 /// the guarded insert.
 #[test]
 fn qa_the_channel_pairs_run_inside_one_transaction_each() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     for (name, first, second) in [
         (
             "verify_channel_otp",

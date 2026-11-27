@@ -20,7 +20,7 @@ use super::audit_retention::{
 use super::pg_test_harness::TestDb;
 use super::{BUSINESS_SCHEMA_SQL, connect_postgres};
 
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 const GRPC_SOURCE: &str = include_str!("grpc_modes.rs");
 
 // ---------------------------------------------------------------------------

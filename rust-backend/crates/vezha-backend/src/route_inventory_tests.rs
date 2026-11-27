@@ -29,7 +29,7 @@
 //! To accept an intentional change, regenerate the snapshot:
 //!   VEZHA_UPDATE_SNAPSHOT=1 cargo test route_inventory
 
-const SOURCE: &str = include_str!("main.rs");
+const SOURCE: &str = crate::source_corpus::MAIN;
 const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/route_inventory.snap");
 const SNAPSHOT: &str = include_str!("route_inventory.snap");
 

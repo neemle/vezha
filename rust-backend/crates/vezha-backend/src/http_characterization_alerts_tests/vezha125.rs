@@ -46,7 +46,7 @@ fn the_rule_is_creator_admin_owner_and_nothing_else() {
 /// with before are still the ones that are built.
 #[test]
 fn every_update_and_delete_route_decides_through_the_one_helper() {
-    let source = include_str!("../main.rs").replace("\r\n", "\n");
+    let source = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let body_of = |name: &str| {
         let start = source
             .find(&format!("\nasync fn {name}("))

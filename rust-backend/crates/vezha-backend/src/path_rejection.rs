@@ -294,7 +294,7 @@ mod tests {
     /// extracted with `ApiPath`. Source pin of `main.rs`, with a self-test of the scan.
     #[test]
     fn no_handler_takes_a_uuid_from_the_path_with_the_axum_extractor() {
-        let types = axum_path_types(include_str!("main.rs"));
+        let types = axum_path_types(crate::source_corpus::MAIN);
         assert!(
             types.len() > 20,
             "the scan found {} extractors",
@@ -303,7 +303,7 @@ mod tests {
         let offenders: Vec<_> = types.iter().filter(|t| t.contains("Uuid")).collect();
         assert!(offenders.is_empty(), "AxumPath with a Uuid: {offenders:?}");
         // the uuid routes use `ApiPath`: the three streaming routes, at least
-        let source = include_str!("main.rs");
+        let source = crate::source_corpus::MAIN;
         for handler in ["stream_live_telemetry", "list_services", "ws_terminal"] {
             let at = source
                 .find(&format!("async fn {handler}("))

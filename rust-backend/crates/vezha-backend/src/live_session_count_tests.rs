@@ -416,7 +416,7 @@ fn the_kind_of_a_session_is_the_kind_of_its_stop_command() {
 /// field is a constant any more, and both NATS relays record their session.
 #[test]
 fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     assert_eq!(
         main.matches("state.agent_hub.live_session_counts().await")
             .count(),

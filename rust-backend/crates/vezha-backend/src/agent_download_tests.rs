@@ -129,7 +129,7 @@ async fn the_sfx_is_preferred_and_unknown_names_missing_files_and_directories_ar
 /// into either must fail this).
 #[test]
 fn the_download_route_and_the_start_up_checksums_do_not_read_a_whole_file() {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     for (from, to) in [
         (
             "async fn agent_download_response",
@@ -338,7 +338,7 @@ fn the_upgrade_file_name_is_a_fixed_name_whatever_the_agent_reported() {
 /// handler, no literal `/app/downloads`) and its messages carry no Rust debug formatting.
 #[test]
 fn the_upgrade_handler_reads_the_sidecar_asynchronously_from_the_configured_directory() {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source.find("async fn upgrade_agent(").expect("the handler");
     let end = start
         + source[start..]

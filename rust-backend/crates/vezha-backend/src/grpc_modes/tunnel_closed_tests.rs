@@ -476,7 +476,7 @@ fn the_stream_task_publishes_and_both_relay_loops_end_on_the_closed_verdict() {
         grpc.contains("StreamCleanup::new(hub.clone(), nats.clone(), sid, generation, permit)")
     );
     assert!(grpc.contains(".deregister_relaying(self.server_id, self.generation, &self.nats)"));
-    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     assert_eq!(
         main.matches("grpc_modes::TunnelOutVerdict::Closed => {")
             .count(),

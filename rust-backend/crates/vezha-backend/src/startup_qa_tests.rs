@@ -153,7 +153,7 @@ impl Qa {
 /// the previous release.
 #[test]
 fn every_start_up_path_applies_the_business_schema_through_the_locked_start() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     assert_eq!(
         main.matches("apply_migration(&business_conn, BUSINESS_SCHEMA_SQL")
             .count(),

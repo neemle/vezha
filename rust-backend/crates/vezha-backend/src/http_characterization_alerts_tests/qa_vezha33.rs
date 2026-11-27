@@ -48,7 +48,7 @@ fn function_body(source: &str, name: &str) -> String {
 /// (`drop(_pool_guard)` before `announce_rules_changed`): a structural pin, in the order of the text.
 #[test]
 fn qa_the_nats_announcements_come_after_the_connection_is_given_back() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     for name in ["delete_cluster", "create_alert_rule", "delete_alert_rule"] {
         let body = function_body(source, name);
         let announce = body
@@ -78,7 +78,7 @@ fn qa_the_nats_announcements_come_after_the_connection_is_given_back() {
 /// store the code (a pin, in the order of the text; the behaviour is the test above).
 #[test]
 fn qa_send_channel_otp_gives_the_connection_back_before_the_mail() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let body = function_body(source, "send_channel_otp");
     let mail = body
         .find("send_verification_email(")

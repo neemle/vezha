@@ -482,7 +482,7 @@ async fn what_the_publisher_sends_the_consumer_of_that_session_admits_and_no_oth
 /// or a refactor from skipping the gate.)
 #[test]
 fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
-    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let relay = "socket.send(Message::Binary(payload.to_vec().into()))";
     let sites: Vec<usize> = main.match_indices(relay).map(|(at, _)| at).collect();
     assert_eq!(

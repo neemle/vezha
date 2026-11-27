@@ -494,7 +494,7 @@ fn every_handler_of_the_router_is_public_by_name_or_authenticates_the_user() {
     // is. This plain-tier scan covers every route by its handler: it calls a user-auth function
     // (`require_user*`, `require_admin`, directly or through a helper that does), or it is on
     // the list of the public handlers, which stays short and named.
-    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let handlers = inventory_handlers();
     assert!(
         handlers.len() >= 100,
@@ -569,7 +569,7 @@ async fn a_paused_user_is_refused_on_every_authenticated_route_but_the_identity_
         }
         built.app.fetch(request)
     };
-    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let handlers = inventory_handlers();
     let (mut refused, mut identity, mut other) = (0usize, 0usize, 0usize);
     let (mut body_first, mut swept) = (Vec::new(), 0usize);

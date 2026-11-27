@@ -448,7 +448,7 @@ async fn writers_stalled_in_the_nats_announcement_hold_no_pooled_connection() {
 /// announcement (the order of the text; the behaviour is the stalled-NATS test above).
 #[test]
 fn the_rule_update_and_the_group_create_and_update_give_the_connection_back_before_announcing() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     for (name, last_read) in [
         ("update_alert_rule", "load_updated_alert_rule_row("),
         (
@@ -483,7 +483,7 @@ fn the_rule_update_and_the_group_create_and_update_give_the_connection_back_befo
 /// deferred-trigger tests below).
 #[test]
 fn the_rule_update_and_the_group_create_read_their_row_back_before_the_commit() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     for (name, read_back) in [
         ("update_alert_rule", "load_updated_alert_rule_row(&*tx"),
         ("create_alert_rule_group", "failed to load created group"),
@@ -582,7 +582,7 @@ async fn a_group_that_is_gone_at_its_creates_commit_still_answers_the_create() {
 /// inside their transaction before the write (the order of the text; behaviour: the tests above).
 #[test]
 fn the_group_row_is_locked_before_the_detach_and_before_the_rule_write() {
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     let body = function_body(source, "delete_alert_rule_group");
     let lock = body
         .find("FROM alert_rule_groups WHERE id = $1 FOR UPDATE")

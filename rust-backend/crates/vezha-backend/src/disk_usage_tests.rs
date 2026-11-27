@@ -241,7 +241,7 @@ fn the_t31_retention_module_is_not_wired_and_agrees_with_the_storage_health_cons
         RAW_RETENTION_DAYS,
         "keep the two equal until the Timescale code is gone"
     );
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let calls: Vec<&str> = main
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -282,7 +282,7 @@ const ORIGINAL_PER_SERVER_STATEMENT: &str = "\"SELECT server_id, \\
 /// handler must keep the original statement and must not read the aggregate.
 #[test]
 fn the_disk_usage_handler_runs_the_original_statement_and_not_the_aggregate_one() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let handler = function_text(main, "admin_server_disk_usage").expect("the handler");
     assert!(
         handler.contains(ORIGINAL_PER_SERVER_STATEMENT),

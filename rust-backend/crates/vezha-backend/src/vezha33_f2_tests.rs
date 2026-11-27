@@ -92,7 +92,7 @@ async fn health_over_a_pool_that_cannot_connect_is_unavailable_and_never_ok_in_m
         (StatusCode::OK, "ok")
     );
     assert!(
-        !include_str!("main.rs").contains("ok_in_memory"),
+        !crate::source_corpus::MAIN.contains("ok_in_memory"),
         "the old answer is not in main.rs any more"
     );
 }

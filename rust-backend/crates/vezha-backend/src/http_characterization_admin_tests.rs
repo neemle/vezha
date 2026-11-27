@@ -3485,7 +3485,7 @@ async fn blocks_racing_unblocks_leave_the_row_either_blocked_with_a_time_or_clea
 /// the arm of one `match` and still written after the Keycloak calls.
 #[test]
 fn the_block_handler_keeps_an_existing_blocked_at_in_its_one_statement_and_unblock_clears_it() {
-    let main = include_str!("main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let from = main
         .find("async fn customer_action(")
         .expect("customer_action moved or renamed: point this guard at the new place");
@@ -4776,7 +4776,7 @@ async fn deleting_a_customer_refuses_it_on_the_next_request_only_when_keycloak_a
 /// the handler) fails here without a database; the behaviour is the DB tests below.
 #[test]
 fn the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call() {
-    let main = include_str!("main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     // Stage 3 refactor r1 (P1): the three handlers are one-line entries of `customer_action`, so
     // the skeleton is scanned once (it was the body of each handler), and each handler is
     // checked to delegate to it with its own action.
@@ -6896,7 +6896,7 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
     }
     assert!(!sql.to_uppercase().contains("BEGIN"));
 
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source.find("async fn issue_license_to_server(").unwrap();
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
@@ -7957,7 +7957,7 @@ fn the_licence_delete_is_one_statement_that_also_deactivates_the_assignments() {
     assert!(!sql.contains("false") && !sql.contains("1 = 0"), "{sql}");
     assert!(!sql.to_uppercase().contains("BEGIN"));
 
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let start = source.find("async fn delete_license(").unwrap();
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap()];

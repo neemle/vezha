@@ -320,6 +320,8 @@ mod session_idp_age_tests;
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
+#[cfg(test)]
+mod source_corpus;
 mod startup;
 #[cfg(test)]
 mod startup_qa_tests;
@@ -23536,7 +23538,7 @@ mod tests {
 
         let spec = serde_json::from_str::<serde_json::Value>(SWAGGER_SPEC_JSON)
             .expect("swagger spec json should be valid");
-        let source = include_str!("main.rs");
+        let source = crate::source_corpus::MAIN;
         let routes = [
             ("send-otp", "async fn send_channel_otp("),
             ("verify-otp", "async fn verify_channel_otp("),

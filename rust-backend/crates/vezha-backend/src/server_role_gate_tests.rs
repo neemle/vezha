@@ -324,7 +324,7 @@ async fn db_the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_tex
 /// the spec names, and the 403 describes the code of THAT gate (and not the other write gate's).
 #[test]
 fn the_swagger_entries_of_the_nine_integrity_writes_match_the_router_and_the_gates() {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs")];
@@ -760,7 +760,7 @@ async fn role_gates_follow_the_ladder_on_the_database_without_the_grants_table()
 /// to put a command on the wire.
 #[test]
 fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first() {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs (this scan reads main.rs only: when the handlers move to other files, point it at those files)")];
@@ -915,7 +915,7 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
 /// says "changed").
 #[test]
 fn swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_codes() {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let spec: serde_json::Value = serde_json::from_str(SWAGGER_SPEC_JSON).expect("swagger JSON");
     let base = "/api/clusters/{cluster_id}/servers/{server_id}";
     let admin = (
@@ -994,7 +994,7 @@ fn swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_
 /// texts are fixed and name their own feature, over the one code `0x000D0032`.
 #[test]
 fn the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs() {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs")];
@@ -1094,7 +1094,7 @@ fn the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_k
 /// after the licence read, or lets the forensics gate or the shared check read `auth`, fails here.
 #[test]
 fn the_platform_admin_exemption_is_only_the_request_claim_and_only_on_the_integrity_gate() {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs")];

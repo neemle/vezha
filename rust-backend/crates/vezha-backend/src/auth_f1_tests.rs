@@ -54,7 +54,7 @@ async fn user_id(app: &TestApp, email: &str) -> Uuid {
 /// and `Server` stay, they are the DTOs of the database path).
 #[test]
 fn main_has_no_store_no_in_memory_twin_and_a_business_pool_that_is_not_optional() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let code: String = main
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))

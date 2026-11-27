@@ -936,7 +936,7 @@ fn the_eight_write_statements_are_one_statement_with_their_audit_row() {
             assert!(!audit.contains(secret), "{action}: {secret}");
         }
     }
-    let source = include_str!("../main.rs");
+    let source = crate::source_corpus::MAIN;
     for handler in [
         "async fn create_alert_rule(",
         "async fn update_alert_rule(",

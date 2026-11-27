@@ -164,7 +164,7 @@ fn the_ladder_of_the_gate_and_its_three_handlers_are_pinned() {
     assert!(!caller_may_create_cluster_objects(None));
     assert!(!caller_may_create_cluster_objects(Some(u8::MAX)));
 
-    let source = include_str!("../main.rs").replace("\r\n", "\n");
+    let source = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let body_of = |name: &str| {
         let start = source
             .find(&format!("\nasync fn {name}("))

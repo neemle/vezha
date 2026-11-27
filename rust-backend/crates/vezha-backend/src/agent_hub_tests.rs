@@ -3058,7 +3058,7 @@ async fn flag_before_close_body() {
 /// guards of suite 6 do for the tests of other tickets.
 #[test]
 fn the_three_tunnel_kinds_start_their_session_through_fire_command_on_tunnel() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     assert_eq!(
         main.matches("fire_command_on_tunnel(&tunnel_guard").count(),
         3,
@@ -4051,7 +4051,7 @@ async fn breaker_stress_body() {
 /// behavioural test can swap, so the source is pinned.
 #[test]
 fn the_three_tunnel_kinds_register_with_the_stop_command_of_their_session() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     assert_eq!(
         main.matches(".register_tunnel_with_stop(").count(),
         3,

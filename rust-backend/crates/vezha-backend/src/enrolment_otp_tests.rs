@@ -72,7 +72,7 @@ fn the_helper_that_compares_the_codes_is_the_constant_time_one() {
     }
 }
 
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 /// QA (VEZHA-165): the previous test pins that the enrolment path CALLS `constant_time_eq`, but
 /// a helper rewritten with an early exit on the first differing byte answers every case of that

@@ -51,7 +51,7 @@
 use super::oidc_stub::*;
 use super::*;
 
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 /// The six handlers that hold a connection open after the credential was checked (D, E). The bool is
 /// "checks the Origin first": since the VEZHA-22 fix batch (QA-4) it is true for all six, the two SSE

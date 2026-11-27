@@ -702,7 +702,7 @@ async fn a_session_is_not_ended_by_its_tokens_expiry() {
     task.abort();
 
     // and the code says so: the watchdog and its tick read no token, expiry or claim
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     for name in [
         "async fn session_watchdog_within(",
         "async fn ask_the_session_gates(",

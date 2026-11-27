@@ -26,7 +26,7 @@ use crate::http_harness::TestApp;
 use crate::owner_standing::OwnerState;
 use crate::pg_test_harness::TestDb;
 
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 const ROUTE_INVENTORY: &str = include_str!("route_inventory.snap");
 
 // ---------------------------------------------------------------------------

@@ -641,7 +641,7 @@ async fn a_healthy_database_is_served_as_before() {
 /// would reach the database with the long bound).
 #[test]
 fn the_production_bound_is_two_seconds_and_only_the_unauthenticated_entry_points_use_it() {
-    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let pool_source = include_str!("../pg_pool.rs").replace("\r\n", "\n");
     assert_eq!(
         pool_source

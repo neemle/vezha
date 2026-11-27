@@ -177,7 +177,7 @@ fn is_fn_start(line: &str) -> bool {
 fn every_function_of_main_that_writes_rules_groups_or_a_cluster_announces_the_change() {
     // a new writer (VEZHA-121, VEZHA-135 routes, ...) that forgets the hook leaves the evaluator on
     // stale rules for up to the TTL; this names the function
-    let source = include_str!("../../main.rs");
+    let source = crate::source_corpus::MAIN;
     let mut functions: Vec<(&str, String)> = Vec::new();
     for line in source.lines() {
         if is_fn_start(line) {

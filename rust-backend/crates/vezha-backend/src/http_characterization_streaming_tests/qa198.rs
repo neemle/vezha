@@ -206,7 +206,7 @@ fn function<'a>(source: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn the_501_is_one_switch_placed_after_the_gates_and_before_the_agent_call_and_the_audit_write() {
-    let source = include_str!("../main.rs").replace("\r\n", "\n");
+    let source = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let handler = function(&source, "control_service");
     // the order of the calls of the handler: the 501 is the LAST decision before the dormant code
     let marks = [
@@ -305,7 +305,7 @@ impl Needs {
 
 #[test]
 fn each_of_the_16_integrity_and_forensic_handlers_uses_the_gate_of_the_vezha_104_table() {
-    let source = include_str!("../main.rs").replace("\r\n", "\n");
+    let source = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let all_gates = [Needs::ManagerWrite, Needs::ManagerRead, Needs::AdminWrite];
     for (handler, needs) in ROLE_TABLE {
         let body = function(&source, handler);

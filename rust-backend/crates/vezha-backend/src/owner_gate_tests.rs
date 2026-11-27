@@ -1302,7 +1302,7 @@ use crate::datetime;
 use crate::owner_standing::OwnerState;
 
 const GRPC_MODES_SOURCE: &str = include_str!("grpc_modes.rs");
-const MAIN_SOURCE: &str = include_str!("main.rs");
+const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 #[test]
 fn the_classification_is_deleted_then_blocked_then_paused_and_only_active_may_run_agents() {

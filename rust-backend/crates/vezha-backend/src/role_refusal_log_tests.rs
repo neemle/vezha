@@ -1038,7 +1038,7 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
 
 /// The production part of main.rs.
 fn production_source() -> String {
-    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let full = crate::source_corpus::MAIN.replace("\r\n", "\n");
     let end = full.rfind("\n#[cfg(test)]\nmod tests {").expect(
         "the tests module of main.rs (point the scan at the moved handlers if they left main.rs)",
     );

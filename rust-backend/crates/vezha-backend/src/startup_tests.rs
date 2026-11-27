@@ -168,7 +168,7 @@ async fn the_business_api_does_not_start_against_a_database_that_is_not_there() 
 /// itself is the test above).
 #[test]
 fn the_auxiliary_workers_end_the_start_when_their_database_is_gone() {
-    let source = include_str!("main.rs");
+    let source = crate::source_corpus::MAIN;
     let from = source
         .find("async fn spawn_aux_workers")
         .expect("the function");
@@ -206,7 +206,7 @@ fn the_auxiliary_workers_end_the_start_when_their_database_is_gone() {
 /// no function of `main.rs` or `startup.rs` loads rows from a query at start (there is no `Store`).
 #[test]
 fn the_start_up_loads_nothing_into_memory() {
-    let main = include_str!("main.rs");
+    let main = crate::source_corpus::MAIN;
     let startup = include_str!("startup.rs");
     for (file, source) in [("main.rs", main), ("startup.rs", startup)] {
         for gone in ["hydrate_store_from_business_db", "load_mirror"] {
