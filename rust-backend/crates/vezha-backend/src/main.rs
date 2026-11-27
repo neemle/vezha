@@ -3458,10 +3458,16 @@ SELECT set_chunk_time_interval('metric_samples', INTERVAL '6 hours');
 -- the incident detail (server and key equal, recorded_at BETWEEN). It is
 -- NOT the dominant access pattern: every historical chart reads the
 -- metric_samples_1m aggregate, not this table. The per-server Prometheus
--- reads and the DELETE by server use only its server_id prefix (the time
--- is its third column), and the MIN/MAX(recorded_at) probe of the range
--- query cannot use it at all. The default recorded_at index that
--- create_hypertable adds serves the time-only predicates. Compressed
+-- reads can use its server_id prefix, but on PostgreSQL 18 the planner
+-- prefers the time-only index for short windows (a btree skip scan could
+-- also serve them from this index alone); the DELETE by server uses only
+-- the server_id prefix. The MIN/MAX(recorded_at) probe of the range
+-- query is not an end-point probe on this index: for a server with rows
+-- the time-only index is used, for a server without rows the planner may
+-- pick this one, and dropping it is safe only after VEZHA-31 D8(a)
+-- bounds the raw leg (see the TESTING.md section). The default
+-- recorded_at index that create_hypertable adds serves the time-only
+-- predicates. Compressed
 -- chunks are served by compress_segmentby = (server_id, metric_key)
 -- below, so the index costs space only on the uncompressed chunks.
 -- Its size and use have not been measured: see the section
