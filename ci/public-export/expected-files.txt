@@ -162,6 +162,7 @@ scripts/build-agent-windows.sh
 scripts/ci/agent-tests.sh
 scripts/ci/audit-gate.sh
 scripts/ci/baseline.py
+scripts/ci/baseline_guard.py
 scripts/ci/check-toolchain-pin.sh
 scripts/ci/clippy-gate.sh
 scripts/ci/fmt-gate.sh
