@@ -624,3 +624,59 @@ fn qa_the_probe_answer_depends_on_the_number_of_roots_not_on_their_names() {
     );
     assert_ne!(one(&a).output, one(&three).output);
 }
+
+/// Every file command refuses a request that is not ITS message (a field-1 varint where a string is
+/// expected), not only the ones another test happens to pick. Planted failure: the `FsList` decode
+/// replaced by `true` in `check_request`: red.
+#[cfg(unix)]
+#[test]
+fn qa_each_command_refuses_a_request_that_is_not_its_message() {
+    let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
+    // tag 0x0a (field 1, length-delimited) claiming 100 bytes with none behind it
+    let truncated = base64::engine::general_purpose::STANDARD.encode([0x0a, 0x64]);
+    // the field-1 tag with the wrong wire type (varint) for a string field
+    let wrong_wire = base64::engine::general_purpose::STANDARD.encode([0x08, 0x01]);
+    for command_type in FS_COMMANDS {
+        for req in [&truncated, &wrong_wire] {
+            let result = handle_command(&active, &with_request(command_type, "g", req)).unwrap();
+            // FsList/FsStat/FsRead have a string at field 1 (path); McpProbeRequest has a varint
+            // there, so the wrong-wire text is a valid probe request and only the truncated one is not
+            let valid_probe = command_type == CommandType::McpProbe && req == &wrong_wire;
+            if valid_probe {
+                assert!(result.success);
+            } else {
+                assert_eq!(result.error, "mcp_fs_bad_request", "{command_type:?} {req}");
+                assert!(!result.success);
+            }
+        }
+    }
+}
+
+/// The generated code reads an enum field of a response as a raw `i32`: a value from a LATER contract
+/// (an `FsErrorCode` 10, an `FsEntryType` 9) decodes, but the generated accessor then answers the
+/// DEFAULT (`Unspecified` = "no error"). A reader of these responses (the backend, a later slice)
+/// must test the raw field (`error != 0`), never `response.error() == Unspecified`. Pinned here so the
+/// trap is a test, not a discovery.
+#[test]
+fn qa_an_unknown_error_code_decodes_as_a_raw_number_and_the_accessor_hides_it() {
+    use crate::grpc::proto::{FsEntry, FsReadResponse};
+    let future = FsReadResponse {
+        error: 10,
+        ..Default::default()
+    };
+    let decoded = FsReadResponse::decode(future.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.error, 10, "the raw field keeps the unknown code");
+    assert!(FsErrorCode::try_from(10).is_err());
+    assert_eq!(
+        decoded.error(),
+        FsErrorCode::Unspecified,
+        "the accessor reports 'no error' for a code it does not know: read the raw field"
+    );
+    let entry = FsEntry {
+        r#type: 9,
+        ..Default::default()
+    };
+    let back = FsEntry::decode(entry.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(back.r#type, 9);
+    assert!(crate::grpc::proto::FsEntryType::try_from(9).is_err());
+}
