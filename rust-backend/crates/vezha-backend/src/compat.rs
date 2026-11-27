@@ -85,3 +85,6 @@ pub(crate) use crate::http::favorites::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::http::licences::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::metrics_routes::*;
