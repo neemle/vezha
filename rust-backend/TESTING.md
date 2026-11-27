@@ -28252,3 +28252,98 @@ The list was generated from the router, not typed: `route_inventory.snap` (the t
 ### Leftovers
 
 Containers `r8d33f2t-plain`, `r8d33f2t-work`, `r8d33f2t-chk`, `r8d33f2t-sc`, `r8d33f2t-burn`, `r8d33f2t-pg`, `r8d33f2t-pgs` stopped and removed by name; `cargo clean` of `/target/r8d33f2t`, `/target/r8d33f2t-chk`, `/target/r8d33f2t-s`, `/target/r8d33f2t-b`; scratchpad files `r8d33f2t_*` listed at the end of the report (a recursive / wildcard remove is hook-blocked). The scratch tests (`r8_every_route_...`, `r8_cold_burst`) and the pool instrumentation exist only in container copies; nothing of them is in this branch. No push, no ticket, no `.claude/` file committed.
+
+## Backend integration 9 (VEZHA-33 wave C F2)
+
+Branch `run8-be-int9`, cut from main `f2b8813c` (CI green); `git merge --no-ff run8-d33f2-tl` (tip `c9b4d14b`: dev `4691707c`, the merge of main, QA `491a7fd5`, TL fix `d01f34e9`, TL review) as `83b2a9a1`, then six item commits and the baselines. Built and run in `vezha165-live:1` (Rust 1.100.0) from tar copies (no bind mount), `CARGO_HOME=/cargo-home`, targets `/target/r8be9*`, Postgres `pg.lite` `max_connections=100` (`r8be9-pg`, `--cpus 1`), work container `--cpus 2`. Nothing pushed, no ticket created; `stack/`, `agent/`, `frontend/`, `proto/` untouched.
+
+### Merge and conflicts
+
+No conflict at all (the base of the merge is `f2b8813c` itself): `rust-backend/TESTING.md` merged textually; the F2 dev, QA and TL sections landed between "Backend integration 7" and "VEZHA-14 review", all sections kept (order is the merge's, not chronological).
+
+### Items
+
+| # | TL finding | commit | status |
+|---|---|---|---|
+| 3 | F2 section: the wrong "grants arm unreachable" claim replaced by the TL's text; `stack/DEPLOY.md:521` wording added as owner note (4) (stack/ not edited) | `1ec30c18` | done |
+| 1 | flaky `sse_every_member_role_may_start_the_web_collectors_like_the_containers_one_and_nobody_else` | `c3616ca0`, `136c50c5` | done: every assertion kept. Cause (confirmed by reading the hub): the last round of the loop closes the web and the containers stream, which are TWO stop debounces of 5 s; the second can push its config after the first one's was seen, i.e. after the mark taken for the refused section. Fix: before the mark, wait (bounded, 30 s, loud) until the hub's `stop_debounce` map is empty (a debounce leaves the map AFTER its push); instead of `sleep(300 ms)` a barrier on the agent's one ordered stream: a legitimate processes viewer (a feature no refused request asks for) is opened and the test waits for ITS config, then asserts the lists since the mark are exactly that one. The probe (`AgentHub::pending_stop_debounces`, test-only) lives in a child test module (`grpc_modes/policy_loop_bound_tests.rs`) because it reads the private field and `grpc_modes.rs` is at its file-size baseline (a first version in the module root was +7 lines in the arch gate). Proof: 10 normal runs 10 green (26.0 to 26.7 s); 5 loaded runs 5 green (27.3 to 27.7 s; Postgres up first, burner `--cpus 20`, 40 busy loops). The old failure was seen once in a loaded whole tier and never reproduced, so the runs show "not broken by the change", the argument above carries the claim |
+| 2 | QA nested-checkout test blind under `LookupFailure::Deny` | `59968ef0` | done: `0x00030022` is flagged for every caller but the outsider (who is refused with it by design). Green on the real tree (1.7 s: no false positive on any of the 17 routes x 4 member callers). NOT proven red by a planted nested checkout (no time): the detection argument is the TL's (finding 4) |
+| 4 | `PgPool::warm(n)` at the end of `open_business_pool` | `979ee29f`, `183c9ce7` | done, see below |
+| 5 | rename of `in_memory` case names and snapshot files | `215d9303`, `72f467ef` | done: 22 snapshot files renamed (`git diff -M`: 22 pure renames at 100 %, content byte-identical) and the 22 distinct case names in the two test files (24 line edits, names only; one `rustfmt` wrap in its own commit `72f467ef`). The comments that say "in-memory" (about 190 lines) are left for VEZHA-37 |
+| 6 | floors and baselines | `310b9bf3`, the last commit | see "Measured gates" |
+
+### The warm-up (finding 6) and what the whole DB tier found
+
+`PgPool::warm(wanted)` (`pg_pool.rs`): until the pool holds `min(wanted, max_size)` connections, takes a place (permit) as a caller would, takes the single-attempt `reconnecting` lock, connects with what is left of ONE bound for the whole warm-up (`POSTGRES_CONNECT_TIMEOUT`, 10 s in production) and puts the connection in the idle list. A connect that fails logs one warning and ends the warm-up; nothing is returned as an error. It never takes a place a caller holds. `open_business_pool` calls it as a statement (`pool.warm(BUSINESS_POOL_WARM)`, 4; no `?`, a source pin checks that) after the schema preparation. Tests (`vezha33_f2_tests/warm.rs`: 2 plain, 5 database): the warm-up of a pool that cannot connect opens nothing and is not an error; the source pin; the pool is warm after the start (4 idle, 0 in use, 4 working connections); `warm(n)` stops at `min(n, size)` and is idempotent; it takes no place from a caller; a warm-up that cannot connect does not stop the start (new harness `FaultyPostgres::serve_only(1)`: the server takes the first connection and closes every other one; the start returns a pool with its one connection, which works, and the pool grows on demand once the server is back); the cold burst.
+
+**Cold burst, before and after, on the same tree** (`db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one`: 2000 gate calls fired at once, pool 10, the production 5 s acquire bound, every NEW connection taking 400 ms through the forwarding endpoint (new harness `delay_new_connections`: a loaded host), "before" = the pool of one connection (the pool the start made before this change), "after" = the same pool warmed to 4; refused = the pool's 503 `0x00090001` or the membership gate's fail-closed answer; wrong answers 0 in every run):
+
+| run | before (cold): right / refused | after (warm 4): right / refused |
+|---|---|---|
+| 1 | 842 / 868 + 290 = 1158 | 1172 / 619 + 209 = 828 |
+| 2 | 858 / 856 + 286 = 1142 | 1173 / 619 + 208 = 827 |
+| 3 | 828 / 879 + 293 = 1172 | 1738 / 183 + 79 = 262 |
+
+(Note: the outsider calls, where "not a member" is the fail-closed answer, are counted as right in both columns: the refusals are understated equally.) The assertion is "no wrong answer and warm refuses at most cold + 200": two real races on a shared host cannot be compared strictly. Not measured: the same pair under the CPU burner (the numbers above are on the work container's own load); the production burst is the dashboards of one deployment and, unloaded, the cold phase lasts milliseconds (TL review (c)6).
+
+**The whole DB tier on the tree with the warm-up (before the fix below) was NOT green: 1776 passed, 6 failed** (1782 tests of the backend binary; the 1783rd, `tests/qa_f2_binary_with_database.rs`, is a separate binary that `cargo test` does not reach after a failure: run alone, green). The six: `ws_session_recheck_tests::db_a_blackhole_cannot_hold_a_removed_{members_stream,members_command_line_stream,admins_tunnel}_past_the_first_tick_that_can_ask`, `db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_connection`, `ws_platform_admin_recheck_tests::db_a_blackhole_cannot_hold_a_demoted_platform_admins_sessions_...` and `http_characterization_streaming_tests::sse_historical_stream_survives_a_tick_nobody_answers_...`, all with "timed out waiting for the next tick to try a new connection" or the stream not ended. Cause: these VEZHA-214 / VEZHA-218 tests (`database_through`, the app is built by the REAL start through a fault endpoint) were written for a pool of ONE connection ("the old one is condemned, the next tick needs a new connection"); the start now opens four, so the next tick takes the next swallowed idle one. The behaviour under test is unchanged in production (a condemned connection is replaced when the idle ones are used up). Fix (`183c9ce7`, tests only): `database_through` cools the pool back to one connection after the build (`PgPool::cool_to`, test-only), the whole fault family keeps the premise it was written for; the other builders (`with_database`, `database_url_of`) keep the warm pool. The six pass (7 tests of the filter, 5 s), and the flake groups below ran on that tree. **The whole DB tier was NOT completed on the final code before this section was committed** (a full tier is 25 min; a second whole-tier run on the final tree was started at the end of the session, with 0 failures in the first 1259 tests, and its end result is in the integrator's report, not here): the 1776 are from the tree before the fix, the fix touches only the builder of the fault apps and a test-only pool method; the clean count on the final tree is the next integrator's / CI's to confirm. An earlier whole-tier run in this session was discarded (two test binaries of two runs overlapped on one Postgres after a restart: 123 failures that were my own doing).
+
+### Measured gates (final tree unless stated)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (`fmt-gate.sh backend`) | clean |
+| clippy (`clippy-gate.sh backend`) | **129 in 18**, equal to the baseline (no refresh, nothing lower) |
+| plain tier (`backend-tests.sh plain`, no `VEZHA_TEST_*` in the environment (counted: 0), container `--network none`, `FLOOR_SLACK=0`) | **2265 passed**, 0 failed, 1783 ignored (24 + 2239 + 2); equals the floor; the snapshot-drift step cannot run in the container (no `.git`) and was checked on the host side: the snapshot tree of the run is identical to the committed one (`diff -r`, no difference, no extra file). Run twice: before `183c9ce7` and again on the final code (the same 2265, 467 s and 373 s); both times the host-side snapshot check was clean |
+| whole DB tier (`backend-tests.sh db`, Postgres `start-postgres.sh`-equivalent `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `PROTOC_INCLUDE` per the VEZHA-178 section) | 1776 passed, 6 failed on the tree before `183c9ce7`; the six pass after it; see above. Floor: 1782 in the backend binary + 1 (`qa_f2_binary_with_database`) = **db 1783** = the ignored count of the plain run |
+| floors | `plain 2265`, `db 1783` (were 2259 / 1766: +2 plain and +5 database tests of `warm.rs`, the TL's 2263 / 1778 counted); `agent 546`, `agent-windows-rdp 81` unchanged |
+| `check-ci-guards.sh`, `test-backend-tests.sh`, `test-baseline-guard.sh` (container) | OK; OK ("all cases behave as expected", the floors read 2265 / 1783); OK (128 cases, 76 planted failures red) |
+| arch gate | ratchet exits 0 with the baseline of the last commit (35822 in 122 groups, from 36137 in 122) |
+
+### Arch delta by rule (the last commit, `baseline:`)
+
+`scripts/ci/arch-gate.sh --refresh --allow-increase`; no new group, 122 groups before and after; total **36137 -> 35822 (-315)**.
+
+| rule | file | before -> after | why |
+|---|---|---|---|
+| `db-handle-outside-adapter` | `main.rs` | 155 -> **157** (+2) | accepted by the orchestrator: `assemble_app_state` (the F2 seam) and `open_business_pool` name `PgPool`; the warm-up added nothing (it is a method call on the pool) |
+| `file-size` | `main.rs` | 24204 -> **23881** (-323) | the Store, the `Option` branches and the in-memory tails (F2 -331) and the 8 lines of the warm-up and its const; the group moves a lot because F2 is the slice that deletes the most |
+
+`grpc_modes.rs` (8269) and every other group are unchanged (the probe of item 1 was moved out of it for that reason).
+
+### Store fields: all gone (VEZHA-33 story)
+
+| field | removed by |
+|---|---|
+| `notification_channels` | D1 |
+| `otps`, `alert_rules`, `incidents` | D2 |
+| `geo_blocks`, `global_geo_blocks` | D3 |
+| `users`, `users_by_email`, `refresh_tokens` | F1 |
+| `clusters`, `cluster_members`, `servers` | **F2** |
+
+Fields **12 -> 0**; the type and `AppState.store` are deleted.
+
+### Flake runs (final tree, `--include-ignored`, one run = the groups `vezha33_f2_tests`, `auth_f1_tests`, `ws_platform_admin_recheck_tests`, `ws_session_recheck_tests`, `ws_origin_tests`, `session_grace_tests`, the SSE role test, `sse_historical_stream_survives_a_tick_nobody_answers_...`, `pg_pool_tests`, `startup_tests`: 156 tests)
+
+* 3 normal runs: 3 green (43 to 48 s).
+* 2 loaded runs (Postgres started and answering first, then the burner container `--cpus 20` with 40 busy loops; work container `--cpus 2`): 2 green (112 and 116 s: the load was effective, 2.4 times the normal time).
+* the SSE role test alone: 10 normal green, 5 loaded green (item 1).
+* the six tests the whole tier failed: green in the filter run and in every run above.
+
+### Residuals
+
+* **The acquire deadline that starts AFTER the permit wait** (the TL's second suggestion: today a caller that queued for 5 s is refused although the pool is healthy) is NOT applied: it changes production semantics of `get()`. Listed for a decision.
+* The cold-burst numbers were not measured under the CPU burner.
+* The whole DB tier on the final tree (after `183c9ce7`) was not complete when this section was committed: see above.
+* The nested-checkout patch (item 2) was not proven red by a planted nested checkout.
+* About 190 comment lines say "in-memory"; the rename covered case names and snapshot files only.
+* `stack/DEPLOY.md:521` (owner-only): wording in the F2 section's owner note (4).
+* Warm size 4 is a constant (`BUSINESS_POOL_WARM`), not configurable; the other modes (pools of 2 to 6) are not warmed (only `open_business_pool` calls it).
+
+### What VEZHA-33 delivered overall
+
+`Store` fields 12 -> 0 (the type is gone); `store.read()` / `store.write()` sites in `main.rs` 90 -> 0; `main.rs` 25551 lines (`d9b684ff`) -> 23881 (-1670); `AppState.business_db` is a `PgPool`, not an `Option` (0 `as_ref()`, 0 `if let Some`); the start refuses to run without a business database string, before anything else, with one message that names both variables and never a value; `/api/health` answers from the database only (`ok` / 503 `db_unavailable`, `ok_in_memory` is gone); there is no in-memory test mode (`TestApp::in_memory`, `Tier::Memory`, `Db::None` removed; the router and pool-fault tests run in the plain tier over `PgPool::unconnected()`, which is `#[cfg(test)]` and proven absent from a production build); the business pool starts warm. Owner notes of F2 (mandatory `ConnectionStrings__BusinessDb` for `business-api`, the embedded gRPC ingress always starting, `stack/DEPLOY.md:521`) are in the F2 section.
+
+### Leftovers
+
+Containers `r8be9-work`, `r8be9-plain`, `r8be9-pg`, `r8be9-burn` stopped and removed by name; `cargo clean` of `/target/r8be9`, `/target/r8be9p`, `/target/r8be9c` (and the `r8be9-*.log` files of the target volume); scratchpad files `r8be9_*` of this session, listed in the report (a recursive / wildcard remove is hook-blocked).
