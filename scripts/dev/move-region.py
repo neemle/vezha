@@ -252,7 +252,8 @@ def item_key(it, counts):
 def select(items, spec):
     """Resolve a selector to an item index. `kind:name`, `name`, `kind:name#n`."""
     nth = 1
-    if "#" in spec:
+    explicit_nth = "#" in spec
+    if explicit_nth:
         spec, nn = spec.rsplit("#", 1)
         nth = int(nn)
     kind = None
@@ -267,6 +268,10 @@ def select(items, spec):
             return non_impl[0]
     if len(hits) < nth:
         raise SystemExit("move-region: item %r (nth %d) not found" % (spec, nth))
+    if len(hits) > 1 and not explicit_nth:
+        # two items of one name and kind (a `#[cfg(test)]` twin): never pick silently
+        raise SystemExit("move-region: item %r matches %d items (lines %s): say name#n" %
+                         (spec, len(hits), ",".join(str(items[k]["first"]) for k in hits)))
     if kind is None and len(hits) > 1 and nth == 1 and len({items[k]["kind"] for k in hits}) > 1:
         raise SystemExit("move-region: item %r is ambiguous (%s): say kind:name" % (spec, sorted({items[k]["kind"] for k in hits})))
     return hits[nth - 1]
