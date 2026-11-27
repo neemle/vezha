@@ -31,6 +31,8 @@ gap() {
   if [ "$2" = 0 ]; then pass=$((pass + 1)); printf '  ok    %s (gap closed)\n' "$1"
   else gaps=$((gaps + 1)); printf '  GAP   %s\n' "$1"; [ "${QA_STRICT:-0}" != 1 ] || fail=$((fail + 1)); fi
 }
+# fixed DESCRIPTION STATUS: a finding of the QA that the QA-fix batch closed: STATUS 0 holds, anything else is a plain failure (not a gap)
+fixed() { if [ "$2" = 0 ]; then ok "$1"; else bad "$1"; fi; }
 want() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 sha() { sha256sum | cut -c1-64; }
 
@@ -60,7 +62,7 @@ printf '[1] the hash against an independent implementation\n'
 if command -v python3 >/dev/null 2>&1; then
   want "the real proto/ tree hash equals the python recomputation" '[ "$(tree_hash "$root/proto")" = "$(pyhash "$root/proto")" ]'
   want "the committed proto.lock tree_sha256 equals the python recomputation" 'grep -qx "tree_sha256=$(pyhash "$root/proto")" "$root/proto.lock"'
-  mk; for f in Z B a-b a.b a_b A.proto z.proto; do printf 'x%s' "$f" >"$tmp/p/$f"; done; mkdir -p "$tmp/p/a"; printf 'y' >"$tmp/p/a/b"; printf 'h' >"$tmp/p/.hidden"; printf 'bin\0\r\n' >"$tmp/p/bin"; printf 'c\r\nd\r\n' >"$tmp/p/crlf"
+  mk; for f in Z B a-b a.b a_b A.proto z.proto; do printf 'x%s' "$f" >"$tmp/p/$f"; done; mkdir -p "$tmp/p/a"; printf 'y' >"$tmp/p/a/b"; printf 'h' >"$tmp/p/.hidden"; printf 'bin\0\r\n' >"$tmp/p/bin"; printf 'c\r\nd\r\n' >"$tmp/p/crlf"; printf 'foo\r' >"$tmp/p/cr_eof"; printf 'a\r\r\nb\r' >"$tmp/p/crcr_eof"; printf '\r' >"$tmp/p/only_cr"; printf '\r\n' >"$tmp/p/only_crlf"
   want "an awkward name set (case, - . _ and / neighbours, hidden file, binary, CRLF) hashes like the python recomputation" '[ "$(tree_hash "$tmp/p")" = "$(pyhash "$tmp/p")" ]'
 else
   echo "  SKIP  python3 is not available: the second implementation was not run"
@@ -76,7 +78,13 @@ want "CR CR LF differs from CR LF (only ONE CR before an LF is dropped); CR LF e
 mk; printf 'foo\n' >"$tmp/p/f"; x=$(tree_hash "$tmp/p"); printf 'foo' >"$tmp/p/f"; y=$(tree_hash "$tmp/p")
 want "the newline at the end of a file is content" '[ "$x" != "$y" ]'
 mk; printf 'foo\r' >"$tmp/p/f"; x=$(tree_hash "$tmp/p"); printf 'foo' >"$tmp/p/f"; y=$(tree_hash "$tmp/p")
-gap "a CR at the very end of a file (no LF after it) is content (today it is dropped: 'foo<CR>' hashes as 'foo')" "$([ "$x" != "$y" ] && echo 0 || echo 1)"
+fixed "a CR at the very end of a file (no LF after it) is content" "$([ "$x" != "$y" ] && echo 0 || echo 1)"
+mk; printf 'foo\r\r' >"$tmp/p/f"; x=$(tree_hash "$tmp/p"); printf 'foo\r' >"$tmp/p/f"; y=$(tree_hash "$tmp/p"); printf 'foo' >"$tmp/p/f"; z=$(tree_hash "$tmp/p")
+want "N7: CR CR at the end, one CR at the end and none are three different contents" '[ "$x" != "$y" ] && [ "$y" != "$z" ] && [ "$x" != "$z" ]'
+mk; printf 'a\r\nb\r' >"$tmp/p/f"; x=$(tree_hash "$tmp/p"); printf 'a\nb\r' >"$tmp/p/f"; y=$(tree_hash "$tmp/p"); printf 'a\nb' >"$tmp/p/f"; z=$(tree_hash "$tmp/p")
+want "N7: a CRLF line followed by a last line that ends with a lone CR: the CRLF is an LF, the lone CR stays" '[ "$x" = "$y" ] && [ "$y" != "$z" ]'
+mk; printf '\r' >"$tmp/p/f"; x=$(tree_hash "$tmp/p"); : >"$tmp/p/f"; y=$(tree_hash "$tmp/p")
+want "N7: a file that is one CR differs from an empty file" '[ "$x" != "$y" ]'
 mk; printf 'a\r\nb\0\r\n' >"$tmp/p/f"; x=$(tree_hash "$tmp/p"); printf 'a\nb\0\n' >"$tmp/p/f"; y=$(tree_hash "$tmp/p")
 want "a file with a NUL byte is binary: its CRLF is NOT normalised" '[ "$x" != "$y" ]'
 mk; a=$(tree_hash "$tmp/p"); mkdir -p "$tmp/p/empty/deeper"; chmod +x "$tmp/p/vezha/v1/a.proto"; b=$(tree_hash "$tmp/p")
@@ -92,9 +100,13 @@ for nm in 'a b' 'é' $'a\tb'; do
 done
 # a file name with a newline: the name check works on lines, so 'x<LF>y.proto' looks like the two names x and y.proto
 mk; printf 'x' >"$tmp/p/x"; printf 'y' >"$tmp/p/y.proto"; printf 'evil' >"$tmp/p/x"$'\n'"y.proto"; bash "$H" "$tmp/p" >/dev/null 2>&1; rc=$?
-gap "a file name with a newline is refused with exit 2 (today it is split into two lines, x and y.proto are listed twice and its content is never hashed)" "$([ "$rc" = 2 ] && echo 0 || echo 1)"
+fixed "a file name with a newline is refused with exit 2" "$([ "$rc" = 2 ] && echo 0 || echo 1)"
 mk; printf 'evil' >"$tmp/p/a"$'\n'"b"; bash "$H" "$tmp/p" >/dev/null 2>&1; rc=$?
-gap "a lone newline-named file is refused with exit 2 (today: exit $rc from a failed read)" "$([ "$rc" = 2 ] && echo 0 || echo 1)"
+fixed "a lone newline-named file is refused with exit 2" "$([ "$rc" = 2 ] && echo 0 || echo 1)"
+mk; mkdir "$tmp/p/d"$'\n'"e"; printf 'evil' >"$tmp/p/d"$'\n'"e/f.proto"; err=$(bash "$H" "$tmp/p" 2>&1 >/dev/null); rc=$?
+want "N6: a DIRECTORY name with a newline is refused with exit 2 and a clear message" '[ "$rc" = 2 ] && grep -q "refused name" <<<"$err"'
+mk; printf 'evil' >"$tmp/p/a"$'\n'"b"; err=$(bash "$H" --list "$tmp/p" 2>&1 >/dev/null); rc=$?
+want "N6: --list refuses a newline name too and prints no list (exit 2)" '[ "$rc" = 2 ] && [ -z "$(bash "$H" --list "$tmp/p" 2>/dev/null)" ]'
 
 printf '[3] check-mirror: lock handling and modes\n'
 fresh() { rm -rf "$tmp/r"; mkdir -p "$tmp/r"; cp -R "$root/proto" "$tmp/r/proto"; cp "$root/proto.lock" "$tmp/r/proto.lock"; }
@@ -123,7 +135,11 @@ fresh; mkdir "$tmp/r/proto/vezha/v1/emptydir"; cm; want "an added empty director
 red "an unknown option is a usage error (exit 2)" 2 "unknown argument" --bogus
 red "a missing --lock value is a usage error (exit 2)" 2 "--lock needs" --lock
 fresh; sed -i 's/^mode=monorepo/mode=/' "$tmp/r/proto.lock"; echo 'mode=monorepo' >>"$tmp/r/proto.lock"; cm
-gap "a key given twice is red even when the first one is empty ('mode=' then 'mode=monorepo' is accepted today: the duplicate test is 'first value is empty')" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+fixed "N8: a key given twice is red even when the first one is empty" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+for k in source_repo public_commit tree_sha256; do
+  fresh; sed -i "s/^$k=.*/$k=/" "$tmp/r/proto.lock"; grep "^$k=" "$root/proto.lock" >>"$tmp/r/proto.lock"; cm
+  fixed "N8: $k given twice (an empty first value, the real one second) is red, rc $rc" "$([ "$rc" = 1 ] && grep -q "given twice" <<<"$out" && echo 0 || echo 1)"
+done
 fresh; sed -i 's/^file vezha\/v1\/common.proto \(.\)/file vezha\/v1\/common.proto   \1/' "$tmp/r/proto.lock"; cm
 want "extra blanks inside a file line are tolerated (the self-hash is over the parsed list, not the lock bytes)" '[ "$rc" = 0 ]'
 
@@ -134,7 +150,7 @@ if ! command -v git >/dev/null 2>&1; then echo "  SKIP  git is not available"; e
   pub() { rm -rf "$tmp/pub"; mkdir -p "$tmp/pub"; cp -R "$root/proto" "$tmp/pub/proto"; ( cd "$tmp/pub" && git init -q . && git add -A && git commit -q -m c1 && git rev-parse HEAD ); }
   priv() { rm -rf "$tmp/priv"; mkdir -p "$tmp/priv"; cp -R "$root/proto" "$tmp/priv/proto"; cp "$root/proto.lock" "$tmp/priv/proto.lock"; }
   snap() { ( cd "$tmp/priv" && find . -type f | sort | xargs sha256sum | sha256sum | cut -c1-16 ); }
-  pubcommit() { ( cd "$tmp/pub" && git add -A && git commit -q -m "$1" && git rev-parse HEAD ); }
+  pubcommit() { ( cd "$tmp/pub" && git add -A 2>/dev/null &&git commit -q -m "$1" && git rev-parse HEAD ); }
   sy() { rc=0; out=$(bash "$S" "$tmp/pub" --expect-commit "$1" --root "$tmp/priv" "${@:2}" 2>&1) || rc=$?; }
   URL=https://example.invalid/o/r
   c=$(pub); priv; sy "$c" --source-repo "$URL" --arm
@@ -151,14 +167,45 @@ if ! command -v git >/dev/null 2>&1; then echo "  SKIP  git is not available"; e
   priv; sed -i 's/^mode=monorepo/mode=mirror/' "$tmp/priv/proto.lock"; b=$(snap); rc=0; out=$(bash "$S" --relock --root "$tmp/priv" 2>&1) || rc=$?
   want "--relock is refused in mode=mirror and changes nothing" '[ "$rc" = 1 ] && [ "$b" = "$(snap)" ]'
   priv; if ln -s common.proto "$tmp/priv/proto/vezha/v1/l.proto" 2>/dev/null; then b=$(snap); rc=0; out=$(bash "$S" --relock --root "$tmp/priv" 2>&1) || rc=$?; want "--relock with a symlink in proto/ fails (exit 2) and leaves proto.lock alone" '[ "$rc" = 2 ] && [ "$b" = "$(snap)" ]'; else echo "  SKIP  symlinks cannot be created here"; fi
-  # what the sync copies is `git archive`: the attributes of the public repository act on it
+  # the sync reads the committed blobs (git ls-tree + git cat-file), not git archive: the .gitattributes of the public repository
+  # (export-ignore, export-subst, eol) must not act on what is mirrored (finding N1, fixed in the QA-fix batch)
   c=$(pub); printf 'proto/vezha/v1/live_view.proto export-ignore\n' >"$tmp/pub/.gitattributes"; c=$(pubcommit ea); priv; sy "$c"
   committed=$( cd "$tmp/pub" && git ls-tree -r --name-only HEAD proto | wc -l )
-  gap "a sync mirrors every committed file of proto/ (export-ignore in the public .gitattributes drops live_view.proto silently: $(find "$tmp/priv/proto" -type f | wc -l) of $committed files mirrored, sync said ok)" "$([ "$rc" != 0 ] || [ "$(find "$tmp/priv/proto" -type f | wc -l)" = "$committed" ] && echo 0 || echo 1)"
+  fixed "a sync mirrors every committed file of proto/ although the public .gitattributes says export-ignore for one ($(find "$tmp/priv/proto" -type f | wc -l) of $committed files mirrored, rc $rc)" "$([ "$rc" = 0 ] && [ "$(find "$tmp/priv/proto" -type f | wc -l)" = "$committed" ] && [ -f "$tmp/priv/proto/vezha/v1/live_view.proto" ] && bash "$C" --root "$tmp/priv" >/dev/null 2>&1 && echo 0 || echo 1)"
   c=$(pub); printf 'proto/vezha/v1/common.proto export-subst\n' >"$tmp/pub/.gitattributes"; echo '// $Format:%H$' >>"$tmp/pub/proto/vezha/v1/common.proto"; c=$(pubcommit es); priv; sy "$c"
-  gap "the mirrored bytes are the committed bytes (export-subst rewrites a \$Format\$ placeholder in the mirror: the copy is not what was reviewed)" "$([ "$rc" != 0 ] || cmp -s "$tmp/priv/proto/vezha/v1/common.proto" <( cd "$tmp/pub" && git show HEAD:proto/vezha/v1/common.proto ) && echo 0 || echo 1)"
-  c=$(pub); priv; rm "$tmp/priv/proto.lock"; mkdir "$tmp/priv/proto.lock"; ( cd "$tmp/pub" && echo '// c' >>proto/vezha/v1/common.proto ); c=$(pubcommit e); sy "$c"
-  gap "a sync that cannot write proto.lock (it is a directory) fails instead of replacing proto/ and reporting success (rc $rc)" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+  fixed "the mirrored bytes are the committed bytes although the public .gitattributes says export-subst (the \$Format\$ placeholder is not expanded, rc $rc)" "$([ "$rc" = 0 ] && cmp -s "$tmp/priv/proto/vezha/v1/common.proto" <( cd "$tmp/pub" && git show HEAD:proto/vezha/v1/common.proto ) && grep -qF '$Format:%H$' "$tmp/priv/proto/vezha/v1/common.proto" && echo 0 || echo 1)"
+  c=$(pub); printf '*.proto text eol=crlf\n' >"$tmp/pub/.gitattributes"; c=$(pubcommit eol); priv; sy "$c"
+  fixed "the mirrored bytes are the committed bytes although the public .gitattributes says eol=crlf (no CR is written into the mirror, rc $rc)" "$([ "$rc" = 0 ] && [ -z "$(grep -rl "$(printf '\r')" "$tmp/priv/proto" | head -n 1)" ] && cmp -s "$tmp/priv/proto/vezha/v1/common.proto" <( cd "$tmp/pub" && git show HEAD:proto/vezha/v1/common.proto ) && echo 0 || echo 1)"
+  c=$(pub); priv; rm "$tmp/priv/proto.lock"; mkdir "$tmp/priv/proto.lock"; ( cd "$tmp/pub" && echo '// c' >>proto/vezha/v1/common.proto ); c=$(pubcommit e); b=$(snap); sy "$c"
+  fixed "a sync that cannot write proto.lock (it is a directory) is refused (exit 1) and changes nothing: proto/ is not replaced (rc $rc)" "$([ "$rc" = 1 ] && [ "$b" = "$(snap)" ] && [ -d "$tmp/priv/proto.lock" ] && [ -z "$(find "$tmp/priv" -maxdepth 1 -name '.proto-*' | head -n 1)" ] && echo 0 || echo 1)"
+  priv; rm "$tmp/priv/proto.lock"; mkdir "$tmp/priv/proto.lock"; b=$(snap); rc=0; out=$(bash "$S" --relock --root "$tmp/priv" 2>&1) || rc=$?
+  fixed "N9: --relock with a proto.lock that is a directory is refused (exit 1) and changes nothing (rc $rc)" "$([ "$rc" = 1 ] && [ "$b" = "$(snap)" ] && [ -d "$tmp/priv/proto.lock" ] && echo 0 || echo 1)"
+  # N9: the swap checks its result and rolls back. A copy of the scripts whose check-mirror.sh passes the first call (before the
+  # swap) and fails the second (the final check) stands for any failure after the rename.
+  rm -rf "$tmp/stubs"; cp -R "$here" "$tmp/stubs"; mv "$tmp/stubs/check-mirror.sh" "$tmp/stubs/check-mirror.real.sh"
+  cat >"$tmp/stubs/check-mirror.sh" <<'STUB'
+#!/usr/bin/env bash
+d=$(cd "$(dirname "$0")" && pwd)
+n=$(cat "$d/cnt" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$d/cnt"
+if [ "$n" = 1 ]; then exec bash "$d/check-mirror.real.sh" "$@"; fi
+echo "stub check-mirror: the final check fails" >&2
+exit 1
+STUB
+  c=$(pub); ( cd "$tmp/pub" && echo '// d' >>proto/vezha/v1/common.proto ); c=$(pubcommit rb); priv; b=$(snap); rm -f "$tmp/stubs/cnt"
+  rc=0; out=$(bash "$tmp/stubs/sync.sh" "$tmp/pub" --expect-commit "$c" --root "$tmp/priv" 2>&1) || rc=$?
+  fixed "N9: when the final check fails after the swap the old proto/ and proto.lock are put back and no scratch directory is left (rc $rc)" "$([ "$rc" = 1 ] && grep -q "previous state was restored" <<<"$out" && [ "$b" = "$(snap)" ] && [ -z "$(find "$tmp/priv" -maxdepth 1 -name '.proto-*' | head -n 1)" ] && bash "$C" --root "$tmp/priv" >/dev/null 2>&1 && echo 0 || echo 1)"
+  c=$(pub); ( cd "$tmp/pub" && echo '// d' >>proto/vezha/v1/common.proto ); c=$(pubcommit ok2); priv; rm -f "$tmp/stubs/cnt"; sed -i 's/^if \[ "\$n" = 1 \]/if true/' "$tmp/stubs/check-mirror.sh"
+  rc=0; out=$(bash "$tmp/stubs/sync.sh" "$tmp/pub" --expect-commit "$c" --root "$tmp/priv" 2>&1) || rc=$?
+  want "N9: control: the same copy of the scripts with a check that always runs the real one syncs fine" '[ "$rc" = 0 ] && bash "$C" --root "$tmp/priv" >/dev/null 2>&1 && grep -q "^public_commit=$c" "$tmp/priv/proto.lock"'
+  # N1: refusals of the blob reader
+  c=$(pub); ( cd "$tmp/pub" && mkdir -p proto/vezha/v1/sub && git update-index --add --cacheinfo "160000,$c,proto/vezha/v1/sub" && git commit -q -m gitlink && git rev-parse HEAD >"$tmp/gl" ); c=$(cat "$tmp/gl"); priv; b=$(snap); sy "$c"
+  want "N1: a committed gitlink (submodule entry) under proto/ is refused and nothing changes" '[ "$rc" = 1 ] && grep -q "commit $c" <<<"$out" && [ "$b" = "$(snap)" ]'
+  c=$(pub); ( cd "$tmp/pub" && printf 'x' >"proto/vezha/v1/a b.proto" && git add -A && git commit -q -m sp && git rev-parse HEAD >"$tmp/sp" ); c=$(cat "$tmp/sp"); priv; b=$(snap); sy "$c"
+  want "N1: a committed file name with a space is refused and nothing changes" '[ "$rc" = 1 ] && [ "$b" = "$(snap)" ]'
+  c=$(pub); ( cd "$tmp/pub" && chmod +x proto/vezha/v1/common.proto && git update-index --chmod=+x proto/vezha/v1/common.proto && git commit -q -m x && git rev-parse HEAD >"$tmp/x" ); c=$(cat "$tmp/x"); priv; sy "$c"
+  want "N1: a committed 100755 file is copied as a plain file (the mode is not part of the mirror) and the mirror is green" '[ "$rc" = 0 ] && bash "$C" --root "$tmp/priv" >/dev/null 2>&1'
+  c=$(pub); ( cd "$tmp/pub" && git mv proto proto_x 2>/dev/null; git commit -q -m mv; git rev-parse HEAD >"$tmp/mv" ); c=$(cat "$tmp/mv"); priv; b=$(snap); sy "$c"
+  want "N1: a public commit without proto/ is refused and nothing changes" '[ "$rc" = 1 ] && [ "$b" = "$(snap)" ]'
 fi
 
 printf '\n%s ok, %s failed, %s open gaps (QA_STRICT=1 turns gaps into failures)\n' "$pass" "$fail" "$gaps"

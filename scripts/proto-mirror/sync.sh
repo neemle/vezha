@@ -10,9 +10,13 @@
 #   * --expect-commit is MANDATORY: the 40-hex commit the operator has reviewed (the commit a release tag
 #     points to). The checkout's HEAD must be exactly that commit, else the sync fails and changes nothing;
 #   * proto/ of the checkout must be clean (no modified or untracked file below it): what is copied is what is
-#     committed (`git archive HEAD proto`), never the working tree;
+#     committed, never the working tree: the blobs of `git ls-tree -r HEAD proto` are read with `git cat-file blob`
+#     (NOT `git archive`: it obeys the public .gitattributes: export-ignore, export-subst, eol); a symlink, a submodule,
+#     an odd mode or an odd file name is refused; the copy is compared byte for byte with the blobs;
 #   * the copy is verified with hash.sh before anything of the private repository is touched, then proto/ is
-#     replaced as a whole and proto.lock rewritten (public_commit = that commit, tree_sha256, file lines);
+#     replaced as a whole and proto.lock rewritten (public_commit = that commit, tree_sha256, file lines), by a rename
+#     with a rollback: proto.lock must be a regular file, and check-mirror.sh must pass on the result, else the old
+#     proto/ and proto.lock are put back;
 #     any failure before the swap leaves proto/ and proto.lock as they were;
 #   * --source-repo URL names the public repository in the lock (plain https URL without credentials); it
 #     defaults to the value already in the lock;
@@ -67,6 +71,7 @@ if [ -f "$lock" ]; then
   old_mode=$(sed -n 's/^mode=//p' "$lock" | tr -d '\r' | head -n 1)
   old_repo=$(sed -n 's/^source_repo=//p' "$lock" | tr -d '\r' | head -n 1)
   [ -n "$old_repo" ] || old_repo=UNSET
+  [ "$(grep -c '^mode=' "$lock" || true)" = 1 ] || refuse "the existing proto.lock has no mode line or more than one; repair it (git checkout of the committed copy) before syncing"
   case "$old_mode" in monorepo | mirror) ;; *) refuse "the existing proto.lock has no valid mode line; repair it (git checkout of the committed copy) before syncing" ;; esac
 fi
 
@@ -92,6 +97,7 @@ write_lock() {
 if [ "$relock" = 1 ]; then
   [ "$old_mode" = monorepo ] || refuse "proto.lock says mode=mirror: proto/ is a copy of the public repository and changes only through sync.sh <public checkout>"
   [ -d "$proto" ] || refuse "$proto is not a directory"
+  { [ ! -e "$lock" ] && [ ! -L "$lock" ]; } || { [ -f "$lock" ] && [ ! -L "$lock" ]; } || refuse "$lock is not a regular file (a directory or a symlink): nothing was changed"
   tmp_lock=$(mktemp "$root/.proto-lock.XXXXXX")
   trap 'rm -f "$tmp_lock"' EXIT
   write_lock "$tmp_lock" monorepo "$old_repo" UNSET "$proto"
@@ -119,17 +125,80 @@ if [ "$arm" = 1 ]; then
   mode=mirror
 fi
 
-stage=$(mktemp -d "$root/.proto-sync.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
-git -C "$src" archive --format=tar "$head" proto | tar -x -C "$stage"
-[ -d "$stage/proto" ] || refuse "the archive of $head holds no proto/"
-bash "$here/hash.sh" "$stage/proto" >/dev/null || refuse "the committed proto/ of $head cannot be hashed (symlink, special file or unusual file name)"
-write_lock "$stage/proto.lock.new" "$mode" "$repo" "$head" "$stage/proto"
+# the destinations must be what the swap expects: proto.lock a regular file (or absent), proto/ a directory (or absent)
+{ [ ! -e "$lock" ] && [ ! -L "$lock" ]; } || { [ -f "$lock" ] && [ ! -L "$lock" ]; } || refuse "$lock is not a regular file (a directory or a symlink): nothing was changed"
+{ [ ! -e "$proto" ] && [ ! -L "$proto" ]; } || { [ -d "$proto" ] && [ ! -L "$proto" ]; } || refuse "$proto is not a directory (or is a symlink): nothing was changed"
 
-# swap: only now is the private repository touched
-if [ -e "$proto" ]; then mv "$proto" "$stage/proto.old"; fi
-mv "$stage/proto" "$proto"
-mv "$stage/proto.lock.new" "$lock"
+stage=$(mktemp -d "$root/.proto-sync.XXXXXX")
+keep_stage=0
+cleanup() {
+  if [ "$keep_stage" = 1 ]; then
+    echo "sync: the swap could not be rolled back completely: the previous proto/ and proto.lock are kept in $stage/old" >&2
+  else
+    rm -rf "$stage"
+  fi
+}
+trap cleanup EXIT
+
+# COPY THE COMMITTED BLOBS, not `git archive`: git archive obeys the public repository's .gitattributes (export-ignore
+# drops a committed file, export-subst rewrites its bytes, eol/text rewrite line ends), so what it writes is not what was
+# reviewed. `git ls-tree` lists the committed entries and `git cat-file blob` reads each blob as it is stored.
+[ "$(git -C "$src" cat-file -t "$head:proto" 2>/dev/null)" = tree ] || refuse "proto in commit $head is not a directory"
+mkdir "$stage/proto"
+declare -a committed=()
+while IFS= read -r -d '' ent; do
+  meta=${ent%%$'\t'*}
+  path=${ent#*$'\t'}
+  read -r emode etype esha <<<"$meta"
+  [ "$etype" = blob ] || refuse "commit $head: $path is a $etype (a submodule or a nested entry), not a file"
+  case "$emode" in
+    100644 | 100755) ;;
+    120000) refuse "commit $head: $path is a symlink: the mirror holds plain files only" ;;
+    *) refuse "commit $head: $path has the unusual mode $emode: the mirror holds plain files only" ;;
+  esac
+  [[ "$path" == proto/* ]] && [[ "$path" =~ ^[A-Za-z0-9._/-]+$ ]] || refuse "commit $head: the file name '$path' is outside [A-Za-z0-9._/-] or outside proto/"
+  rel=${path#proto/}
+  mkdir -p "$stage/proto/$(dirname "$rel")"
+  git -C "$src" cat-file blob "$esha" >"$stage/proto/$rel" || refuse "cannot read the blob of $path from commit $head"
+  committed+=("$rel")
+done < <(git -C "$src" ls-tree -r -z "$head" -- proto)
+[ "${#committed[@]}" -gt 0 ] || refuse "commit $head holds no file below proto/"
+
+# the copy must BE the committed tree: the same file set, and every file byte for byte the blob (cmp against git's own
+# output, not against a hash of the copy); the tree hash of the copy is then the hash of the committed blobs
+[ "$(find "$stage/proto" -type f | wc -l | tr -d ' ')" = "${#committed[@]}" ] || refuse "the copy of proto/ holds a different number of files than commit $head"
+while IFS= read -r -d '' ent; do
+  meta=${ent%%$'\t'*}; path=${ent#*$'\t'}; read -r _ _ esha <<<"$meta"
+  [ -f "$stage/$path" ] && cmp -s "$stage/$path" <(git -C "$src" cat-file blob "$esha") || refuse "the copy of $path differs from the committed blob: nothing was changed"
+done < <(git -C "$src" ls-tree -r -z "$head" -- proto)
+bash "$here/hash.sh" "$stage/proto" >/dev/null || refuse "the committed proto/ of $head cannot be hashed (unusual file or directory name)"
+write_lock "$stage/proto.lock.new" "$mode" "$repo" "$head" "$stage/proto"
+bash "$here/check-mirror.sh" --lock "$stage/proto.lock.new" --proto "$stage/proto" >/dev/null || refuse "the new proto.lock does not describe the new proto/ (see above): nothing was changed"
+
+# swap: only now is the private repository touched. A rename dance with a rollback: the old proto/ and proto.lock are
+# parked in $stage/old, the new proto/ is renamed into place, then proto.lock; the result is checked with check-mirror
+# and, when anything fails, the old state is put back (the stage, with the old copy, is kept if even that fails).
+mkdir "$stage/old"
+had_proto=0
+had_lock=0
+if [ -e "$proto" ]; then had_proto=1; mv "$proto" "$stage/old/proto" || refuse "cannot move the old proto/ aside: nothing was changed"; fi
+if [ -e "$lock" ]; then had_lock=1; cp -p "$lock" "$stage/old/proto.lock" || { [ "$had_proto" = 0 ] || mv "$stage/old/proto" "$proto"; refuse "cannot back up the old proto.lock: nothing was changed"; }; fi
+keep_stage=1
+rollback() {
+  local ok=1
+  rm -rf "$proto" || ok=0
+  if [ "$had_proto" = 1 ]; then mv "$stage/old/proto" "$proto" || ok=0; fi
+  if [ "$had_lock" = 1 ]; then mv -f "$stage/old/proto.lock" "$lock" || ok=0; else rm -f "$lock" || ok=0; fi
+  [ "$ok" = 1 ] && keep_stage=0
+  return 0
+}
+mv "$stage/proto" "$proto" || { rollback; refuse "cannot move the new proto/ into place: the previous state was restored"; }
+mv -f "$stage/proto.lock.new" "$lock" || { rollback; refuse "cannot write proto.lock: the previous state was restored"; }
+if ! { [ -f "$lock" ] && [ ! -L "$lock" ] && [ -d "$proto" ] && [ ! -L "$proto" ] && bash "$here/check-mirror.sh" --root "$root" >/dev/null; }; then
+  rollback
+  refuse "the final check of the new proto/ and proto.lock failed: the previous state was restored"
+fi
+keep_stage=0
 trap - EXIT
 rm -rf "$stage"
 echo "sync: proto/ replaced from $head, proto.lock rewritten (mode=$mode)"

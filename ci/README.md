@@ -1000,11 +1000,14 @@ signature is required or a verifier is configured, a rejected signature, `signat
 that is not an executable file, and a symlinked `--out` or destination.
 
 **Signature verifier contract** (`VEZHA_VERIFY_CMD`, the signer tool of the signing work plugs in here without changing the
-script): the path of ONE executable file, never run through a shell. For every asset whose sha256 matched it is called as
+script): ONE executable file, never run through a shell: a path, or a bare name that is resolved once through `PATH` to an absolute
+path (a file of the current directory is never run unless `PATH` names it; the resolved path is the one that is tested and run).
+For every asset whose sha256 matched it is called as
 `"$VEZHA_VERIFY_CMD" ARTEFACT SIDECAR` (the private, already hashed copies) with `VEZHA_VERIFY_ASSET`, `VEZHA_VERIFY_TAG`
 (scope version = tag without the `v`), `VEZHA_VERIFY_SHA256` (the pinned hash) and `VEZHA_VERIFY_KEY_ID` (the pinned kid) in the
 environment. Exit 0 = the signature is valid for exactly that scope and not expired; anything else, a start failure or a 120 s
-timeout = rejected. It must not modify its arguments. A configured verifier is mandatory for every asset.
+timeout = rejected. It must not modify its arguments: the script hashes the staged artefact and sidecar again after the
+verifier returns and fails if either changed. A configured verifier is mandatory for every asset.
 
 ## Running the scripts locally
 

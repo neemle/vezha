@@ -29,6 +29,8 @@ gap() {
   if [ "$2" = 0 ]; then pass=$((pass + 1)); printf '  ok    %s (gap closed)\n' "$1"
   else gaps=$((gaps + 1)); printf '  GAP   %s\n' "$1"; [ "${QA_STRICT:-0}" != 1 ] || fail=$((fail + 1)); fi
 }
+# fixed DESCRIPTION STATUS: a finding of the QA that the QA-fix batch closed: STATUS 0 holds, anything else is a plain failure (not a gap)
+fixed() { if [ "$2" = 0 ]; then ok "$1"; else bad "$1"; fi; }
 want() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 tag=v1.2.3; kid=owner-qa
@@ -85,7 +87,7 @@ long=$(printf 'a%.0s' $(seq 1 130)); mkout; sed "s#^asset $A1 #asset $long #" "$
 mkout; sed 's/$/\r/' "$good" >"$tmp/l"; V="$tmp/accept.sh" run --from "$rel" --out "$o" --lock "$tmp/l"; want "a lock with CRLF line ends is read like an LF lock" '[ "$rc" = 0 ]'
 mkout; run --from "$rel" --out "$o"; want "without --lock the committed client.lock is used and it is unarmed (exit 1, nothing staged)" '[ "$rc" = 1 ] && grep -q "not armed" <<<"$out" && empty "$o"'
 mkout; { echo 'release_tag='; cat "$good"; } >"$tmp/l"; V="$tmp/accept.sh" run --from "$rel" --out "$o" --lock "$tmp/l"
-gap "a key given twice is refused even when the first value is empty ('release_tag=' then 'release_tag=v1.2.3' is accepted today)" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+fixed "N8: a key given twice is refused even when the first value is empty" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
 
 printf '[2] the verifier: how it is executed, what it can and cannot do\n'
 mkout; mkdir -p "$tmp/inj"
@@ -108,11 +110,27 @@ mkout; printf '#!/bin/sh\nexit 3\n' >"$tmp/e3.sh"; chmod +x "$tmp/e3.sh"; runv "
 mkout; printf '#!/nonexistent/interp\nexit 0\n' >"$tmp/broken.sh"; chmod +x "$tmp/broken.sh"; runv "$tmp/broken.sh" --from "$rel" --out "$o" --lock "$good"; want "a verifier that cannot start (bad interpreter) is a rejection" '[ "$rc" = 1 ] && empty "$o"'
 mkout; printf '#!/bin/sh\nenv | grep "^VEZHA_VERIFY_" | sort | tr "\\n" " " >&2; echo "ARGS=$#" >&2; exit 0\n' >"$tmp/env.sh"; chmod +x "$tmp/env.sh"; runv "$tmp/env.sh" --from "$rel" --out "$o" --lock "$good" --asset "$A1"
 want "the verifier gets exactly two arguments and the four VEZHA_VERIFY_* variables (plus the command itself)" 'grep -q "ARGS=2" <<<"$out" && grep -q "VEZHA_VERIFY_ASSET=$A1" <<<"$out" && grep -q "VEZHA_VERIFY_KEY_ID=$kid" <<<"$out" && grep -q "VEZHA_VERIFY_SHA256=$s1" <<<"$out" && grep -q "VEZHA_VERIFY_TAG=$tag" <<<"$out"'
-mkout; mkdir -p "$tmp/cwd" "$tmp/pathdir"; printf '#!/bin/sh\nexit 1\n' >"$tmp/cwd/verifier"; printf '#!/bin/sh\nexit 0\n' >"$tmp/pathdir/verifier"; chmod +x "$tmp/cwd/verifier" "$tmp/pathdir/verifier"
+mkout; mkdir -p "$tmp/cwd" "$tmp/pathdir"; rm -f "$tmp/cwd/ran" "$tmp/pathdir/ran"
+printf '#!/bin/sh\ntouch "%s/cwd/ran"\nexit 1\n' "$tmp" >"$tmp/cwd/verifier"; printf '#!/bin/sh\ntouch "%s/pathdir/ran"\nexit 0\n' "$tmp" >"$tmp/pathdir/verifier"; chmod +x "$tmp/cwd/verifier" "$tmp/pathdir/verifier"
 rc=0; out=$(cd "$tmp/cwd" && PATH="$tmp/pathdir:$PATH" VEZHA_VERIFY_CMD=verifier bash "$F" --from "$rel" --out "$o" --lock "$good" 2>&1) || rc=$?
-gap "a bare verifier name is refused or resolved the way it was checked (the file test looked at ./verifier, which rejects, but the shell ran the PATH one, which accepts: rc $rc)" "$([ "$rc" != 0 ] && echo 0 || echo 1)"
+fixed "N3: a bare verifier name is resolved ONCE through PATH and exactly that file is run (the PATH verifier ran and accepted, the one in the current directory never ran, rc $rc)" "$([ "$rc" = 0 ] && [ -f "$tmp/pathdir/ran" ] && [ ! -f "$tmp/cwd/ran" ] && echo 0 || echo 1)"
+mkout; rm -f "$tmp/cwd/ran"
+rc=0; out=$(cd "$tmp/cwd" && VEZHA_VERIFY_CMD=verifier bash "$F" --from "$rel" --out "$o" --lock "$good" 2>&1) || rc=$?
+fixed "N3: a bare verifier name that exists only in the current directory (not on PATH) is refused and never run (rc $rc)" "$([ "$rc" = 1 ] && [ ! -f "$tmp/cwd/ran" ] && empty "$o" && echo 0 || echo 1)"
+mkout; rm -f "$tmp/cwd/ran"
+rc=0; out=$(cd "$tmp/cwd" && PATH=".:$PATH" VEZHA_VERIFY_CMD=verifier bash "$F" --from "$rel" --out "$o" --lock "$good" 2>&1) || rc=$?
+fixed "N3: a bare verifier name found through a '.' entry of PATH (the current directory) is refused and never run (rc $rc)" "$([ "$rc" = 1 ] && [ ! -f "$tmp/cwd/ran" ] && empty "$o" && echo 0 || echo 1)"
+mkout; rm -f "$tmp/cwd/ran"
+rc=0; out=$(cd "$tmp/cwd" && VEZHA_VERIFY_CMD=./verifier bash "$F" --from "$rel" --out "$o" --lock "$good" 2>&1) || rc=$?
+fixed "N3: a relative path with a slash is made absolute and run as written (./verifier of the current directory runs and rejects here, rc $rc)" "$([ "$rc" = 1 ] && [ -f "$tmp/cwd/ran" ] && empty "$o" && echo 0 || echo 1)"
 mkout; V="$tmp/tamper.sh" run --from "$rel" --out "$o" --lock "$good"
-gap "the bytes that land in --out are the bytes that were hashed (a verifier that writes to its argument changes the staged artefact AFTER the sha256 check: out has $(wc -c <"$o/$A1" 2>/dev/null) bytes, source $(wc -c <"$rel/$A1"))" "$([ "$rc" != 0 ] || cmp -s "$o/$A1" "$rel/$A1" && echo 0 || echo 1)"
+fixed "N4: a verifier that writes to its staged artefact is a failure and nothing lands in --out (the sha256 is checked again after it returns, rc $rc)" "$([ "$rc" = 1 ] && grep -q "modified the staged" <<<"$out" && empty "$o" && echo 0 || echo 1)"
+mkv sidetamper.sh 'printf TAMPER >> "$2"; exit 0'
+mkout; V="$tmp/sidetamper.sh" run --from "$rel" --out "$o" --lock "$good"
+fixed "N4: a verifier that writes to the staged SIDECAR is a failure too (rc $rc)" "$([ "$rc" = 1 ] && grep -q "modified the staged" <<<"$out" && empty "$o" && echo 0 || echo 1)"
+mkv deltamper.sh 'rm -f "$1"; exit 0'
+mkout; V="$tmp/deltamper.sh" run --from "$rel" --out "$o" --lock "$good"
+fixed "N4: a verifier that deletes the staged artefact is a failure (rc $rc)" "$([ "$rc" = 1 ] && empty "$o" && echo 0 || echo 1)"
 mkout; if command -v timeout >/dev/null 2>&1; then
   tbin="$tmp/tbin"; mkdir -p "$tbin"
   printf '#!/bin/sh\necho "$1" >"%s/timeout.arg"\nshift\nexec "$@"\n' "$tmp" >"$tbin/timeout"; chmod +x "$tbin/timeout"
@@ -132,11 +150,15 @@ mkout; mkdir -p "$o"; V="$tmp/slow.sh"; ( VEZHA_VERIFY_CMD="$tmp/slow.sh" bash "
 want "SIGTERM during the verifier leaves no staging directory behind and nothing staged" '[ -z "$(find "$o" -mindepth 1 | head -n 1)" ]'
 mkout; run --from "$rel" --out "$o" --lock "$nosig" --asset "$A1" --asset "$A2"; want "two different --asset options stage both" '[ "$rc" = 0 ] && [ -f "$o/$A1" ] && [ -f "$o/$A2" ]'
 mkout; run --from "$rel" --out "$o" --lock "$nosig" --asset "$A1" --asset "$A1"
-gap "the same --asset twice is refused or collapsed, and --out is complete or empty (today: exit $rc from a failed mv after $(find "$o" -type f 2>/dev/null | wc -l) file(s) were already moved in)" "$([ "$rc" = 0 ] || empty "$o" && echo 0 || echo 1)"
+fixed "N5: the same --asset twice is refused (exit 1) before anything is staged, and --out is untouched (exit $rc)" "$([ "$rc" = 1 ] && grep -q "selected twice" <<<"$out" && empty "$o" && echo 0 || echo 1)"
 mkout; sed "s#$A1.sig#$A2#" "$good" >"$tmp/l"; V="$tmp/accept.sh" run --from "$rel" --out "$o" --lock "$tmp/l"
-gap "a lock whose sidecar name is another asset's name is refused up front, and --out is complete or empty (today: exit $rc, $(find "$o" -type f 2>/dev/null | wc -l) file(s) in --out)" "$([ "$rc" != 0 ] && empty "$o" && echo 0 || echo 1)"
+fixed "N5: a lock whose sidecar name is another asset's name is refused up front (exit 1), --out untouched (exit $rc)" "$([ "$rc" = 1 ] && grep -q "already used" <<<"$out" && empty "$o" && echo 0 || echo 1)"
 mkout; sed "s#$A1.sig#$A1#" "$good" >"$tmp/l"; V="$tmp/accept.sh" run --from "$rel" --out "$o" --lock "$tmp/l"
-gap "a lock whose sidecar is the asset itself is refused up front, and --out is complete or empty (today: exit $rc, $(find "$o" -type f 2>/dev/null | wc -l) file(s) in --out)" "$([ "$rc" != 0 ] && empty "$o" && echo 0 || echo 1)"
+fixed "N5: a lock whose sidecar is the asset itself is refused up front (exit 1), --out untouched (exit $rc)" "$([ "$rc" = 1 ] && grep -q "already used" <<<"$out" && empty "$o" && echo 0 || echo 1)"
+mkout; mkdir -p "$o"; echo OLD >"$o/$A1"; mkv linkafter.sh "if [ \"\$VEZHA_VERIFY_ASSET\" = \"$A2\" ]; then ln -s \"$tmp/target\" \"$o/$A2\"; fi; exit 0"; V="$tmp/linkafter.sh" run --from "$rel" --out "$o" --lock "$good"
+if [ -L "$o/$A2" ]; then
+  fixed "N5: a failure DURING the final moves (the destination of the second asset became a symlink while verifying) puts back what was moved: the old first file is restored, no new file or sidecar is left (rc $rc)" "$([ "$rc" = 1 ] && [ "$(cat "$o/$A1")" = OLD ] && [ ! -e "$o/$A1.sig" ] && [ -z "$(find "$o" -name '.fetch.*' | head -n 1)" ] && echo 0 || echo 1)"
+else echo "  SKIP  symlinks cannot be created here (rollback case)"; fi
 mkout; mkdir -p "$tmp/rel2"; cp "$rel/"* "$tmp/rel2/"; rm "$tmp/rel2/$A1"; mkdir "$tmp/rel2/$A1"; V="$tmp/accept.sh" run --from "$tmp/rel2" --out "$o" --lock "$good"; want "an asset that is a directory is 'missing' (exit 1, nothing staged)" '[ "$rc" = 1 ] && empty "$o"'
 mkout; : >"$rel/$A1.sig"; V="$tmp/accept.sh" run --from "$rel" --out "$o" --lock "$good"; rc1=$rc; head -c 65537 /dev/zero >"$rel/$A1.sig"; V="$tmp/accept.sh" run --from "$rel" --out "$o" --lock "$good"; rc2=$rc; head -c 65536 /dev/zero >"$rel/$A1.sig"; mkout; V="$tmp/accept.sh" run --from "$rel" --out "$o" --lock "$good"; rc3=$rc; printf 'sig1' >"$rel/$A1.sig"
 want "a sidecar of 0 bytes and of 65537 bytes is refused, 65536 bytes is the largest accepted" '[ "$rc1" = 1 ] && [ "$rc2" = 1 ] && [ "$rc3" = 0 ]'

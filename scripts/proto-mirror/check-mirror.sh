@@ -50,6 +50,7 @@ mode=""
 source_repo=""
 public_commit=""
 tree_sha=""
+seen_mode=0; seen_repo=0; seen_commit=0; seen_tree=0
 declare -A lockfile=()
 lock_list=""
 n=0
@@ -58,10 +59,10 @@ while IFS= read -r line || [ -n "$line" ]; do
   line=${line%$'\r'}
   case "$line" in
     '' | '#'*) continue ;;
-    mode=*) [ -z "$mode" ] || bad "proto.lock line $n: mode given twice"; mode=${line#mode=} ;;
-    source_repo=*) [ -z "$source_repo" ] || bad "proto.lock line $n: source_repo given twice"; source_repo=${line#source_repo=} ;;
-    public_commit=*) [ -z "$public_commit" ] || bad "proto.lock line $n: public_commit given twice"; public_commit=${line#public_commit=} ;;
-    tree_sha256=*) [ -z "$tree_sha" ] || bad "proto.lock line $n: tree_sha256 given twice"; tree_sha=${line#tree_sha256=} ;;
+    mode=*) [ "$seen_mode" = 0 ] || bad "proto.lock line $n: mode given twice"; seen_mode=1; mode=${line#mode=} ;;
+    source_repo=*) [ "$seen_repo" = 0 ] || bad "proto.lock line $n: source_repo given twice"; seen_repo=1; source_repo=${line#source_repo=} ;;
+    public_commit=*) [ "$seen_commit" = 0 ] || bad "proto.lock line $n: public_commit given twice"; seen_commit=1; public_commit=${line#public_commit=} ;;
+    tree_sha256=*) [ "$seen_tree" = 0 ] || bad "proto.lock line $n: tree_sha256 given twice"; seen_tree=1; tree_sha=${line#tree_sha256=} ;;
     'file '*)
       read -r _ p h extra <<<"$line"
       if [ -n "${extra:-}" ] || ! [[ "${p:-}" =~ ^[A-Za-z0-9._/-]+$ ]] || ! [[ "${h:-}" =~ ^[0-9a-f]{64}$ ]]; then
