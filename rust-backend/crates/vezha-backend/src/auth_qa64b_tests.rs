@@ -690,6 +690,7 @@ async fn refresh_reads_the_snake_case_spelling_and_sends_that_token_to_the_idp()
 /// wins. serde reads the alias as the same field, so the second occurrence is a duplicate field:
 /// 422 (the envelope `0x00FF0013`), and the identity provider is never asked.
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_body_with_both_spellings_is_refused_and_neither_token_is_used() {
     for body in [
         r#"{"refreshToken":"camel-token","refresh_token":"snake-token"}"#,
@@ -709,6 +710,7 @@ async fn a_body_with_both_spellings_is_refused_and_neither_token_is_used() {
 }
 
 #[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn other_spellings_of_the_refresh_token_are_not_read() {
     for body in [
         r#"{"RefreshToken":"x"}"#,
