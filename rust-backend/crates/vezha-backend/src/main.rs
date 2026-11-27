@@ -221,6 +221,8 @@ mod mcp;
 #[cfg(test)]
 mod mcp_authz_tests;
 #[cfg(test)]
+mod mcp_qa_tests;
+#[cfg(test)]
 mod mcp_routes_tests;
 #[cfg(test)]
 mod mcp_store_tests;
