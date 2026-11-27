@@ -395,3 +395,101 @@ pub(crate) struct AuditRow<'a> {
     pub(crate) metadata_json: &'a str,
     pub(crate) ip: Option<&'a str>,
 }
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-25 A5 (the `/mcp` protocol and the read tools): two more statements of the audit row and
+// the list of a token's grants. Additive; nothing above changed.
+// ---------------------------------------------------------------------------------------------
+
+/// [`insert_audit_row`] that gives back the id of the row, for the two-step row of a call that is
+/// performed (written `started` BEFORE the call, finished with its outcome AFTER it: see
+/// `audit::write_started` and `audit::finish`).
+pub(crate) async fn insert_audit_row_returning_id(
+    client: &Client,
+    row: &AuditRow<'_>,
+) -> Result<Uuid, Error> {
+    let found = client
+        .query_one(
+            "INSERT INTO audit_log \
+                 (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata, ip) \
+             VALUES (gen_random_uuid(), $1, 'McpToken', $2, $3, $4, $5, $6::TEXT::JSONB, $7) \
+             RETURNING id",
+            &[
+                &row.cluster_id,
+                &row.actor_id,
+                &row.action,
+                &row.resource_type,
+                &row.resource_id,
+                &row.metadata_json,
+                &row.ip,
+            ],
+        )
+        .await?;
+    Ok(found.get("id"))
+}
+
+/// Replaces the metadata of the MCP call row `id` (only a row of an MCP call can be touched). 0 rows
+/// mean there was no such row, which the caller treats as a failed write.
+pub(crate) async fn update_audit_metadata(
+    client: &Client,
+    id: Uuid,
+    metadata_json: &str,
+) -> Result<u64, Error> {
+    client
+        .execute(
+            "UPDATE audit_log SET metadata = $2::TEXT::JSONB \
+              WHERE id = $1 AND actor_type = 'McpToken' AND action = 'McpCall'",
+            &[&id, &metadata_json],
+        )
+        .await
+}
+
+/// One server a token holds a grant on, with what the listing needs to decide and to show. Only
+/// servers of the TOKEN's cluster are returned (the join compares the clusters).
+#[derive(Debug, Clone)]
+pub(crate) struct GrantRow {
+    pub(crate) server_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) hostname: Option<String>,
+    pub(crate) os: Option<String>,
+    pub(crate) grant_level: String,
+    pub(crate) requires_approval: bool,
+    pub(crate) mode: Option<String>,
+    pub(crate) full_active: bool,
+}
+
+/// The grants of a token on servers of its own cluster, by server name then id, at most `limit`.
+pub(crate) async fn list_grants(
+    client: &Client,
+    token_id: Uuid,
+    limit: i64,
+) -> Result<Vec<GrantRow>, Error> {
+    let rows = client
+        .query(
+            "SELECT s.id AS server_id, s.name AS name, s.hostname AS hostname, s.os AS os, \
+                    g.level AS grant_level, g.requires_approval AS requires_approval, \
+                    ms.mode AS mode, COALESCE(ms.full_until > now(), FALSE) AS full_active \
+               FROM mcp_token_grants g \
+               JOIN mcp_tokens t ON t.id = g.token_id \
+               JOIN servers s ON s.id = g.server_id AND s.cluster_id = t.cluster_id \
+               LEFT JOIN server_mcp_settings ms ON ms.server_id = s.id \
+              WHERE g.token_id = $1 \
+              ORDER BY s.name, s.id \
+              LIMIT $2",
+            &[&token_id, &limit],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| GrantRow {
+            server_id: row.get("server_id"),
+            name: row.get("name"),
+            hostname: row.get("hostname"),
+            os: row.get("os"),
+            grant_level: row.get("grant_level"),
+            requires_approval: row.get("requires_approval"),
+            mode: row.get("mode"),
+            full_active: row.get("full_active"),
+        })
+        .collect())
+}

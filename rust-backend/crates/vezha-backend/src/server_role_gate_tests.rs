@@ -801,6 +801,9 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
         if name.starts_with("execute_agent_command")
             || name == "run_agent_json_command"
             || name == "run_agent_json_command_audited"
+            // VEZHA-25 A5: the sender of the MCP file tools, reached only through `mcp::tools::performed` after
+            // `mcp::authz::authorize` (the token's grant and the minting user's CURRENT role, at every call)
+            || name == "ask_mcp_agent"
         {
             continue; // the senders themselves
         }

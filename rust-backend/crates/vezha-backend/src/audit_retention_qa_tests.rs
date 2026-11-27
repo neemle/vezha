@@ -139,7 +139,10 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
         // 15: the MCP call row of VEZHA-25 A3 (`mcp/repo.rs`, `insert_audit_row`), read for unbounded text:
         // its metadata is built from the typed `mcp::audit::CallRecord`, which has no field for content
         // (the path is bounded to 1024 characters and cleaned, `reason` is a `&'static str`)
-        (15, 3),
+        // 16: the same row written in two steps (VEZHA-25 A5, `mcp/repo.rs`, `insert_audit_row_returning_id`, then
+        // `update_audit_metadata`: the row of a call that is carried out is written `started` BEFORE the call and
+        // finished after it); read for unbounded text: the same typed record, no field for content
+        (16, 3),
         "the set of audit writers changed: read the new one for unbounded text"
     );
 }

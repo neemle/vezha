@@ -1,30 +1,34 @@
-//! `POST /mcp`, the protocol endpoint (VEZHA-25). SLICE A3 registers the route and answers a stub; the
-//! protocol (initialize, ping, tools/list, tools/call), the tools and the use of `authz::authorize_call`
-//! are slice A5, which replaces the body of [`mcp_endpoint`] and touches no other file of the router.
+//! `POST /mcp`, the protocol endpoint (VEZHA-25). Slice A3 registered the route; slice A5 (this body)
+//! serves the protocol (`protocol`: initialize, ping, server/discover, tools/list, tools/call) and its
+//! tools (`tools`). The route line in `build_router` is unchanged: it names [`mcp_endpoint`].
 //!
 //! While `MCP_ENABLED` is unset the route answers a BARE 404, byte for byte the answer of the
 //! fallback for an unknown path under an internal root (`INTERNAL_PATH_ROOTS` holds `/mcp`): nothing
-//! says that the endpoint exists. Enabled, the stub answers 501 until A5. Neither answer is a 200.
+//! says that the endpoint exists, and nothing of the request is looked at, not even its body. The
+//! route is `post` only, so GET, DELETE and the other verbs are answered 405 by the router.
 //!
 //! The route is outside `/api`, so `auth_first` and the BR-026 limits do not apply to it
 //! (`Gate::of("/mcp")` is `None`): the endpoint authenticates itself, with the header-only reader of
 //! `token::bearer_from_headers`, and limits itself with `limits`.
 
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
-use crate::{ApiError, AppState, codes};
+use crate::AppState;
 
-/// The stub of `POST /mcp`: 404 while MCP is off, 501 once it is on.
-pub(crate) async fn mcp_endpoint(State(state): State<Arc<AppState>>) -> Response {
+use super::protocol;
+
+/// `POST /mcp`: 404 while MCP is off, else the protocol.
+pub(crate) async fn mcp_endpoint(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     if !state.mcp.enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    ApiError::not_implemented(
-        codes::ERR_MCP_NOT_IMPLEMENTED,
-        "the MCP protocol endpoint is not implemented yet",
-    )
-    .into_response()
+    protocol::serve(state, headers, body).await
 }

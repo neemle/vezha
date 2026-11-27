@@ -176,7 +176,7 @@ note = "the REST administration of MCP: the stubs of A3, filled by A4"
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/endpoint.rs"
 layer = "backend"
-note = "POST /mcp: the stub of A3, filled by A5"
+note = "POST /mcp: the route handler (the stub of A3, served by protocol.rs since A5)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/authz.rs"
@@ -202,6 +202,21 @@ note = "the vzm_ token: generation, hash, name and lifetime rules, the header-on
 glob = "rust-backend/crates/vezha-backend/src/mcp/capabilities.rs"
 layer = "backend"
 note = "the bound on Hello.capabilities at the admission (N2)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/protocol.rs"
+layer = "backend"
+note = "the MCP protocol of POST /mcp (VEZHA-25 A5): hand-rolled JSON-RPC, dual era (2026-07-28 and the legacy revisions), the credential, no SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/tools/mod.rs"
+layer = "backend"
+note = "the MCP tool registry, the argument rules, the per-server gate and the lifecycle of a performed call (VEZHA-25 A5), no SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/tools/fs.rs"
+layer = "backend"
+note = "the read tools and the reader of the agent's file answers, the untrusted envelope (VEZHA-25 A5), no SQL"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/startup.rs"

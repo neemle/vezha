@@ -181,9 +181,10 @@ async fn with_mcp_off_post_mcp_is_a_bare_404_like_an_unknown_internal_path() {
     }
 }
 
-/// With MCP on the stub answers 501 with its own code, and never 200.
+/// With MCP on (slice A5: the protocol answers; it was a 501 stub in A3) a request with no credential is a
+/// 401 with the platform's envelope and `WWW-Authenticate`, and never a 200.
 #[tokio::test]
-async fn with_mcp_on_post_mcp_is_a_501_stub_until_slice_a5() {
+async fn with_mcp_on_post_mcp_without_a_token_is_401_and_the_other_verbs_are_405() {
     let app = app_with_mcp(true).await;
     assert!(app.state.mcp.enabled());
     let answer = app
@@ -193,13 +194,9 @@ async fn with_mcp_on_post_mcp_is_a_501_stub_until_slice_a5() {
                 .client_ip(&next_client_ip()),
         )
         .await;
-    assert_eq!(
-        answer.status,
-        StatusCode::NOT_IMPLEMENTED,
-        "{}",
-        answer.text()
-    );
-    assert_eq!(answer.json()["code"], "0x00100016");
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.text());
+    assert_eq!(answer.json()["code"], "0x00100001");
+    assert!(answer.header("www-authenticate").is_some());
     // the verbs the protocol does not use are not allowed (the A5 conformance test pins 405 too)
     for method in ["GET", "DELETE", "PUT", "PATCH"] {
         let answer = app

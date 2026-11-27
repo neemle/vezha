@@ -56,7 +56,15 @@ pub(crate) enum AgentScript {
     /// `success` with a log line that carries a secret ([`SECRET_LOG_LINE`]): what a container
     /// log read must never copy into an audit row (VEZHA-217).
     Secret,
+    /// The MCP file commands (35 to 38) answered as `fake_agent_fs` says (VEZHA-25 A5); every other
+    /// command gets the [`AgentScript::Obliging`] answer.
+    Fs(FsScript),
 }
+
+#[path = "fake_agent_fs.rs"]
+pub(crate) mod fs_commands;
+
+pub(crate) use fs_commands::FsScript;
 
 /// The output of [`AgentScript::Secret`]; its canary words must never show up in an audit row.
 pub(crate) const SECRET_LOG_LINE: &str =
@@ -94,6 +102,15 @@ pub(crate) fn answer_for(script: AgentScript, command: &grpc::Command) -> Option
             output: SECRET_LOG_LINE.to_string(),
             error: String::new(),
         }),
+        AgentScript::Fs(fs) => fs_commands::answer(fs, command),
+    }
+}
+
+/// How long the script waits before it answers (the answers are otherwise immediate).
+pub(crate) fn answer_delay(script: AgentScript, command: &grpc::Command) -> Option<Duration> {
+    match script {
+        AgentScript::Fs(fs) => fs_commands::delay(fs, command),
+        _ => None,
     }
 }
 
@@ -1179,6 +1196,9 @@ impl FakeAgent {
                 let received = match payload {
                     grpc::server_to_agent::Payload::Command(c) => {
                         if let Some(answer) = answer_for(script, &c) {
+                            if let Some(delay) = answer_delay(script, &c) {
+                                tokio::time::sleep(delay).await;
+                            }
                             let _ = reply_tx
                                 .send(grpc::AgentToServer {
                                     payload: Some(grpc::agent_to_server::Payload::CommandResult(

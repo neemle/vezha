@@ -14,7 +14,11 @@
 //! | `audit` | the metadata-only, fail-closed audit row; the coalescer of denied calls |
 //! | `limits` | the per-token and the global negative limiter |
 //! | `capabilities` | the bound on `Hello.capabilities` (N2) |
-//! | `admin`, `endpoint` | the route stubs of A4 and A5 |
+//! | `admin` | the REST administration of A4 (stubs in A3) |
+//! | `endpoint` | the handler of `POST /mcp`: the switch, then `protocol` (A5) |
+//! | `protocol` | the MCP protocol: dual-era JSON-RPC (revision 2026-07-28 and the legacy ones), the credential, the answers (A5) |
+//! | `tools` | the tool registry, the argument rules, the per-server gate, the lifecycle of a performed call (A5) |
+//! | `tools/fs` | `list_servers`, `list_directory`, `stat_path`, `read_file`, the reader of the agent's answers, the untrusted envelope (A5) |
 //!
 //! Four layers must all say yes at every call, and each is read live (nothing is cached): the platform
 //! (`MCP_ENABLED`), the server (`server_mcp_settings.mode`), the token (`mcp_token_grants`) and the
@@ -33,10 +37,23 @@ pub(crate) mod authz;
 pub(crate) mod capabilities;
 pub(crate) mod endpoint;
 pub(crate) mod limits;
+pub(crate) mod protocol;
 pub(crate) mod repo;
 pub(crate) mod token;
+pub(crate) mod tools;
 
-use std::time::Instant;
+// The tests of slice A5 live beside the other `mcp_*_tests.rs` files (outside the source corpus); they
+// are declared here, by path, so that `main.rs`, whose module list the other MCP slices also edit, stays
+// untouched.
+#[cfg(test)]
+#[path = "../mcp_protocol_tests.rs"]
+mod protocol_tests;
+#[cfg(test)]
+#[path = "../mcp_tools_tests.rs"]
+mod tools_tests;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The platform switch: `MCP_ENABLED`. Unset, empty, `0`, `false`, `no`, `off` is OFF (the default);
 /// `1`, `true`, `yes`, `on` is ON; anything else is an error that stops the start (a typo must not
@@ -61,13 +78,39 @@ pub(crate) fn enabled_from_value(raw: Option<&str>) -> Result<bool, String> {
 pub(crate) struct McpSettings {
     pub(crate) enabled: bool,
     pub(crate) limits: limits::LimitSettings,
+    /// `MCP_READS_PER_SERVER` (A5): tool calls that may be asking ONE server's agent at the same time;
+    /// the next one is answered `busy` without being sent.
+    pub(crate) reads_per_server: u32,
+    /// `MCP_TOOL_TIMEOUT_SECS` (A5): how long a tool call waits for the agent before it answers
+    /// `timeout`. At most 28: the hub's own wait is 30 s, and the answer should be ours.
+    pub(crate) tool_timeout_secs: u64,
 }
+
+/// The defaults of the two settings of A5.
+pub(crate) const READS_PER_SERVER_DEFAULT: u32 = 4;
+pub(crate) const TOOL_TIMEOUT_SECS_DEFAULT: u64 = 25;
+const TOOL_TIMEOUT_SECS_MAX: u64 = 28;
 
 impl McpSettings {
     pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let reads = limits::read_positive(
+            lookup,
+            "MCP_READS_PER_SERVER",
+            u64::from(READS_PER_SERVER_DEFAULT),
+        )?;
+        let timeout =
+            limits::read_positive(lookup, "MCP_TOOL_TIMEOUT_SECS", TOOL_TIMEOUT_SECS_DEFAULT)?;
+        if timeout > TOOL_TIMEOUT_SECS_MAX {
+            return Err(format!(
+                "MCP_TOOL_TIMEOUT_SECS must be at most {TOOL_TIMEOUT_SECS_MAX} (the agent wait is 30 s)"
+            ));
+        }
         Ok(Self {
             enabled: enabled_from_value(lookup(ENV_MCP_ENABLED).as_deref())?,
             limits: limits::LimitSettings::from_lookup(lookup)?,
+            reads_per_server: u32::try_from(reads)
+                .map_err(|_| "MCP_READS_PER_SERVER is too large".to_string())?,
+            tool_timeout_secs: timeout,
         })
     }
 }
@@ -80,6 +123,10 @@ pub(crate) struct McpRuntime {
     pub(crate) negative: limits::NegativeLimiter,
     pub(crate) tokens: limits::TokenLimiter,
     pub(crate) denials: audit::DenialCoalescer,
+    /// The calls asking one server's agent right now (A5).
+    pub(crate) reads: Arc<tools::ServerGate>,
+    /// How long a tool call waits for the agent (A5).
+    pub(crate) tool_timeout: Duration,
 }
 
 impl McpRuntime {
@@ -89,6 +136,8 @@ impl McpRuntime {
             negative: limits::NegativeLimiter::new(settings.limits, Instant::now()),
             tokens: limits::TokenLimiter::new(settings.limits),
             denials: audit::DenialCoalescer::default(),
+            reads: Arc::new(tools::ServerGate::new(settings.reads_per_server)),
+            tool_timeout: Duration::from_secs(settings.tool_timeout_secs),
         }
     }
 

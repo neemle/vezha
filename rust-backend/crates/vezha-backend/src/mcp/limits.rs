@@ -54,7 +54,7 @@ impl Default for LimitSettings {
     }
 }
 
-fn read_positive(
+pub(super) fn read_positive(
     lookup: &dyn Fn(&str) -> Option<String>,
     name: &str,
     default: u64,
@@ -276,6 +276,15 @@ impl NegativeLimiter {
         Err(Retry {
             after_secs: left.min(5),
         })
+    }
+
+    /// Is the process past its failure budget (braked) right now? A read-only peek, which takes no
+    /// probe: the endpoint asks it to tell a refusal by the brake (no token is known, nothing is
+    /// looked up or audited, the brake must stay cheap) from a refusal by a TOKEN's own limit.
+    pub(crate) fn braked(&self, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::roll(&mut state, now);
+        state.failures >= self.settings.invalid_per_min
     }
 
     /// A credential that is not a token (malformed, or unknown to the database) was presented.

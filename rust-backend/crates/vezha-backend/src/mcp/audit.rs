@@ -47,6 +47,11 @@ pub(crate) enum Outcome {
     Ok,
     Denied,
     Error,
+    /// The row of a call that is PERFORMED, as it is written before the call (A5): the call has
+    /// started and its outcome is not known yet. [`finish`] replaces it with `ok` or `error`; a row
+    /// that stays `started` is a call whose end nobody recorded (the process stopped), which an owner
+    /// reads as "outcome unknown".
+    Started,
 }
 
 impl Outcome {
@@ -55,6 +60,7 @@ impl Outcome {
             Outcome::Ok => "ok",
             Outcome::Denied => "denied",
             Outcome::Error => "error",
+            Outcome::Started => "started",
         }
     }
 }
@@ -185,6 +191,60 @@ pub(crate) async fn write(client: &Client, record: &CallRecord<'_>) -> Result<()
         crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));
         AuditFailed { cause }
     })
+}
+
+/// The first half of the ONE row of a performed call (A5): the row, written with the outcome
+/// [`Outcome::Started`] BEFORE the call, so that a call whose row cannot be written is never sent. The
+/// id comes back for [`finish`], which gives the row its outcome, `bytes` and `sha256` once they are
+/// known. Fail closed like [`write`]: a failed insert is counted and logged and the caller does not
+/// perform the call.
+pub(crate) async fn write_started(
+    client: &Client,
+    record: &CallRecord<'_>,
+) -> Result<Uuid, AuditFailed> {
+    let (resource_type, resource_id) = match record.server_id {
+        Some(server) => ("Server", Some(server)),
+        None => ("Cluster", Some(record.cluster_id)),
+    };
+    let metadata = metadata_json(record);
+    repo::insert_audit_row_returning_id(
+        client,
+        &repo::AuditRow {
+            cluster_id: record.cluster_id,
+            actor_id: record.minting_user,
+            action: ACTION_CALL,
+            resource_type,
+            resource_id,
+            metadata_json: &metadata,
+            ip: record.ip,
+        },
+    )
+    .await
+    .map_err(|err| {
+        let cause = crate::error_chain(&err);
+        crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));
+        AuditFailed { cause }
+    })
+}
+
+/// The second half of the row of a performed call: the final metadata (`ok` or `error`, the reason,
+/// `bytes`, `sha256`, the duration) replaces the `started` one. When it cannot be written the caller
+/// does NOT hand the result to the client (no row, no content); the row stays `started`.
+pub(crate) async fn finish(
+    client: &Client,
+    id: Uuid,
+    record: &CallRecord<'_>,
+) -> Result<(), AuditFailed> {
+    let metadata = metadata_json(record);
+    let failed = |cause: String| {
+        crate::record_audit_write_failure(ACTION_CALL, &format!("finish failed: {cause}"));
+        AuditFailed { cause }
+    };
+    match repo::update_audit_metadata(client, id, &metadata).await {
+        Ok(1) => Ok(()),
+        Ok(_) => Err(failed("the started row was not found".to_string())),
+        Err(err) => Err(failed(crate::error_chain(&err))),
+    }
 }
 
 /// Records first, performs second: runs `insert` (the write of the row) and, ONLY when it succeeded,
