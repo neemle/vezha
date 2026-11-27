@@ -2006,9 +2006,27 @@ fn a_directory_of_a_hundred_thousand_entries_pages_deterministically_under_a_dea
     for i in 0..100_000u32 {
         std::fs::File::create(dir.join(format!("e{i:06}"))).unwrap();
     }
+    // The listing re-scans the directory for every page, so its cost is pages x entries: 100 pages over 100_000 entries
+    // (1e7 entries visited) is 100 times the work of 10 pages over 10_000 entries (1e5). The bound below is the old fixed
+    // 120 s (about 2x what a debug build needs on an idle 4-CPU host) OR five times that proportion of a small listing
+    // measured on this host in this test, whichever is larger: on a host that is slow because other containers
+    // run (the test took 135 to 148 s with 0.3 CPU, and failed 12 of 12 runs there against the fixed bound) the budget
+    // grows with the host, on a fast one it stays 120 s. The small listing is timed before and after the big one, the slower counts.
+    let calibration = s.mkdir("calibration");
+    for i in 0..10_000u32 {
+        std::fs::File::create(calibration.join(format!("e{i:06}"))).unwrap();
+    }
+    let time_small_listing = || {
+        let t = std::time::Instant::now();
+        let (names, pages, _) = s.list_all(ResolveMode::Auto, &s.path("calibration"), 0);
+        assert_eq!((names.len(), pages), (10_000, 10));
+        t.elapsed()
+    };
+    let small_before = time_small_listing();
     let started = std::time::Instant::now();
     let (names, pages, skipped) = s.list_all(ResolveMode::Auto, &s.path("huge"), 0);
     let took = started.elapsed();
+    let small = small_before.max(time_small_listing());
     assert_eq!(names.len(), 100_000);
     assert_eq!(pages, 100);
     assert_eq!(skipped, 0);
@@ -2018,8 +2036,12 @@ fn a_directory_of_a_hundred_thousand_entries_pages_deterministically_under_a_dea
     );
     assert_eq!(names[0], "e000000");
     assert_eq!(names[99_999], "e099999");
-    assert!(took < std::time::Duration::from_secs(120), "{took:?}");
-    eprintln!("100k listing in {pages} pages: {took:?}");
+    let budget = std::time::Duration::from_secs(120).max(small * (100 * 5));
+    assert!(
+        took < budget,
+        "{took:?} (budget {budget:?}; the 10_000-entry listing took {small:?})"
+    );
+    eprintln!("100k listing in {pages} pages: {took:?} (budget {budget:?})");
 }
 
 #[test]
