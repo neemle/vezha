@@ -79,7 +79,7 @@ n=0
 mkout() { n=$((n + 1)); o="$tmp/out$n"; }
 # run ARGS... : the fetch with the good lock unless --lock is given; sets rc and out
 run() { rc=0; out=$(bash "$fetch" "$@" 2>&1) || rc=$?; }
-empty() { [ -z "$(find "$1" -mindepth 1 -print 2>/dev/null | head -n 1)" ]; }
+empty() { [ -z "$(find "$1" -mindepth 1 ! -type l -print 2>/dev/null | head -n 1)" ]; }  # planted symlinks are not staged content
 # red DESCRIPTION PATTERN ARGS... : exit 1, the message names PATTERN, nothing staged in $o (created or not)
 red() {
   local desc=$1 pat=$2
@@ -269,7 +269,7 @@ if ln -s "$rel" "$tmp/linkdir" 2>/dev/null && [ -L "$tmp/linkdir" ]; then
   VEZHA_VERIFY_CMD="$verifier" red "a sidecar that is a symlink in --from is refused" "sidecar $A1.sig is a symlink" --from "$tmp/rel11" --out "$o" --lock "$lk"
 
   mkout
-  red "a --from that is a symlink is refused" "symlink" --from "$tmp/linkdir" --out "$o" --lock "$lk"
+  VEZHA_VERIFY_CMD="$verifier" red "a --from that is a symlink is refused" "symlink" --from "$tmp/linkdir" --out "$o" --lock "$lk"
 else
   printf '  SKIP  symlinks cannot be created here\n'
 fi

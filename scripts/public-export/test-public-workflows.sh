@@ -322,7 +322,7 @@ else
     git -C "$1" config commit.gpgsign false
     cp "$root/ci/public-export/overlay.txt" "$1/ci/public-export/overlay.txt"
     cp "$root/ci/public-export/workflows"/*.yml "$1/ci/public-export/workflows/"
-    cp "$root/ci/public-export/repo-files"/* "$1/ci/public-export/repo-files/"
+    cp -R "$root/ci/public-export/repo-files"/* "$1/ci/public-export/repo-files/"
     printf 'pub fn f() {}\n' >"$1/agent/src/lib.rs"
   }
   commit_all() { git -C "$1" add -A && git -C "$1" commit -q -m fixture; }
