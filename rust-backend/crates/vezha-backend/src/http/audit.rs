@@ -135,3 +135,108 @@ pub(crate) async fn get_audit_by_cluster(
     };
     Ok(Json(response))
 }
+
+pub(crate) async fn write_audit_log(
+    db: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) {
+    let result = exec_audit_insert(
+        db,
+        cluster_id,
+        actor_id,
+        action,
+        resource_type,
+        resource_id,
+        metadata_json,
+        ip,
+    )
+    .await;
+
+    if let Err(e) = result {
+        record_audit_write_failure(action, &format!("insert failed: {e}"));
+    }
+}
+
+/// An audit row that could not be written (VEZHA-214): counted (`metrics::audit_write_failures`,
+/// the running total is in the line) and logged at ERROR, so a gap in the audit trail is
+/// visible to an operator instead of silent. Never fails the request or the session that asked
+/// for the row, and never carries the row's content (the metadata of a terminal row is the
+/// typed command line): only the action, the cause and the count. `cause` must not hold
+/// content either: it is the pool's message or the database's own error text.
+pub(crate) fn record_audit_write_failure(action: &str, cause: &str) {
+    let total = metrics::audit_write_failures().inc() + 1;
+    error!(%action, %cause, failures_total = total, "audit row NOT written");
+}
+
+/// `write_audit_log` on a connection of `pool`: the three terminal rows (open, close, typed
+/// command) used to be written only `if let Ok(db) = pool.get().await`, so a pool that could
+/// not connect dropped them without a trace. Now that failure is recorded like a failed
+/// insert (see [`record_audit_write_failure`]); the session is never failed by either.
+pub(crate) async fn write_audit_log_on_pool(
+    pool: &PgPool,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) {
+    match pool.get().await {
+        Ok(db) => {
+            write_audit_log(
+                &db,
+                cluster_id,
+                actor_id,
+                action,
+                resource_type,
+                resource_id,
+                metadata_json,
+                ip,
+            )
+            .await;
+        }
+        Err(e) => record_audit_write_failure(
+            action,
+            &format!("no database connection (code 0x{:08X})", e.code),
+        ),
+    }
+}
+
+pub(crate) async fn exec_audit_insert(
+    db: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) -> Result<u64, tokio_postgres::Error> {
+    // Convert metadata_json string to Option<String> to avoid JSONB cast issues with NULL &str
+    let metadata_str: Option<String> = metadata_json.map(|s| s.to_string());
+    let ip_str: Option<String> = ip.map(|s| s.to_string());
+    db.execute(
+        "INSERT INTO audit_log \
+             (id, cluster_id, actor_id, action, resource_type, \
+              resource_id, metadata, ip) \
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, \
+                 CASE WHEN $6::TEXT IS NOT NULL THEN $6::TEXT::JSONB ELSE NULL END, $7)",
+        &[
+            &cluster_id,
+            &actor_id,
+            &(action.to_string()),
+            &(resource_type.to_string()),
+            &resource_id,
+            &metadata_str,
+            &ip_str,
+        ],
+    )
+    .await
+}

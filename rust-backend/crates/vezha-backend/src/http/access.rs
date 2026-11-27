@@ -580,3 +580,367 @@ pub(crate) async fn has_cluster_membership_with(
         Err(err) => on_failure.query_failed(&err).map(|()| false),
     }
 }
+
+pub(crate) async fn has_cluster_access_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    owner_id: Uuid,
+    auth: &AuthContext,
+) -> Result<bool, ApiError> {
+    if auth.is_admin {
+        return Ok(true);
+    }
+    // VEZHA-81: a deleted owner's cluster is the non-member answer for everybody but a
+    // platform admin (the one read `get_caller_cluster_role_db` also stands on).
+    if cluster_hidden_from_caller_db(client, cluster_id, auth).await? {
+        return Ok(false);
+    }
+    if owner_id == auth.user_id {
+        return Ok(true);
+    }
+
+    let row = client
+        .query_opt(
+            "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to check cluster access", err))?;
+    if row.is_some() {
+        return Ok(true);
+    }
+
+    match client
+        .query_opt(
+            "SELECT 1 FROM cluster_access_grants WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+    {
+        Ok(grant) => Ok(grant.is_some()),
+        Err(err) if is_undefined_table(&err) => Ok(false),
+        Err(err) => Err(db_error(
+            "failed to check legacy cluster access grants",
+            err,
+        )),
+    }
+}
+
+/// Returns the member role for a user in a cluster.
+/// Owner gets "Admin". Platform admins get "Admin".
+/// Returns None if the user has no access.
+pub(crate) async fn get_member_role_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    owner_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Option<String>, ApiError> {
+    if auth.is_admin {
+        return Ok(Some("Admin".to_string()));
+    }
+    // VEZHA-81: as in `has_cluster_access_db`, a deleted owner's cluster has no role for anybody
+    // but a platform admin.
+    if cluster_hidden_from_caller_db(client, cluster_id, auth).await? {
+        return Ok(None);
+    }
+    if owner_id == auth.user_id {
+        return Ok(Some("Admin".to_string()));
+    }
+    let row = client
+        .query_opt(
+            "SELECT role FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to get member role", err))?;
+    Ok(row.map(|r| r.get::<_, String>("role")))
+}
+
+/// Get the caller's cluster role rank for a server's cluster (DB path).
+/// Loads cluster_id from the server row, then delegates to role check.
+///
+/// `path_cluster` is the `{cluster_id}` of a `/api/clusters/{cluster_id}/servers/{server_id}`
+/// route (`None` on a route that has none): a path that is not the server's own cluster
+/// answers like an unknown server (VEZHA-145), before the caller's role is looked at.
+pub(crate) async fn require_server_cluster_admin_db(
+    client: &tokio_postgres::Client,
+    path_cluster: Option<&str>,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    let row = client
+        .query_opt(
+            "SELECT s.cluster_id, c.owner_id \
+             FROM servers s JOIN clusters c ON c.id = s.cluster_id \
+             WHERE s.id = $1",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load server", e))?
+        .ok_or_else(|| ApiError::not_found(0x00FF0003, "server not found"))?;
+    let cluster_id: Uuid = row.get("cluster_id");
+    if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
+        return Err(ApiError::not_found(0x00FF0003, "server not found"));
+    }
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, auth)
+        .await?
+        .ok_or_else(|| {
+            refuse_role(
+                auth,
+                GateResource::Server(server_id),
+                "Admin",
+                role_label(None),
+                0x00FF0004,
+                "server access denied",
+            )
+        })?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(refuse_role(
+            auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00FF0005,
+            "server access denied",
+        ));
+    }
+    Ok(cluster_id)
+}
+
+/// A licence may only be attached to a server whose cluster is owned by the
+/// licence's customer (`licenses.customer_id == clusters.owner_id`); being a
+/// cluster Admin is not enough (VEZHA-73). The rule fails closed: a licence that
+/// is not provably the owner's is answered with 404 "license not found"
+/// (0x00080039), whether it belongs to someone else or does not exist, so the
+/// denial does not tell the caller which of the two it is, and an unknown id
+/// never reaches the statement that closes the current assignment. Platform
+/// admins are exempt, as before the check existed; their unknown id is stopped by
+/// the one statement of `assign_license_to_server` (`ASSIGN_LICENSE_SQL`: the
+/// insert reads the licence's row, no row means the same 404 0x00080039 with
+/// nothing written, VEZHA-67).
+pub(crate) async fn require_license_of_cluster_owner_db(
+    client: &tokio_postgres::Client,
+    server_id: Uuid,
+    license_id: Uuid,
+    auth: &AuthContext,
+) -> Result<(), ApiError> {
+    if auth.is_admin {
+        return Ok(());
+    }
+    let owned = client
+        .query_opt(
+            "SELECT l.customer_id = c.owner_id AS owned \
+             FROM licenses l \
+             JOIN servers s ON s.id = $2 \
+             JOIN clusters c ON c.id = s.cluster_id \
+             WHERE l.id = $1",
+            &[&license_id, &server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to check license ownership", e))?
+        .map(|row| row.get::<_, bool>("owned"));
+    if owned != Some(true) {
+        // A log line, not an audit_log row (VEZHA-226: a row per refusal would let a
+        // probing user fill the audit table), through the helper of every role refusal. The
+        // license id is a request input, so it is no longer in the line; whether it exists
+        // and is foreign is not logged either (the 404 hides it from the caller on purpose).
+        log_role_refusal(
+            auth,
+            GateResource::Server(server_id),
+            "rule:license_of_cluster_owner",
+            "unknown",
+            0x00080039,
+        );
+        return Err(ApiError::not_found(0x00080039, "license not found"));
+    }
+    Ok(())
+}
+
+/// Returns numeric rank for cluster roles (lower = more privileged).
+/// Owner=1, Admin=2, Manager=3, Viewer=4. Unknown roles return u8::MAX.
+pub(crate) fn cluster_role_rank(role: &str) -> u8 {
+    match role {
+        "Owner" => 1,
+        "Admin" => 2,
+        "Manager" => 3,
+        "Viewer" => 4,
+        _ => u8::MAX,
+    }
+}
+
+/// The lowest cluster role that may mint a server JOIN OTP (`generate_join_otp`) or a
+/// server RECONNECT OTP (`generate_reconnect_otp`) (VEZHA-197). A join OTP lets whoever
+/// holds it enrol a server into the cluster and a reconnect OTP lets an agent take over
+/// a server record and rotate its identity secret, so the read-only Viewer role must not
+/// mint either. ONE constant for both routes and both storage paths: a product decision
+/// to let Managers do it too is a change of this single line (`"Admin"` -> `"Manager"`;
+/// the refusal text follows, and the tests that expect Manager to be refused flip).
+/// Platform admins and cluster owners always pass. A grant holder passes only when no
+/// `cluster_members` row says otherwise: `get_caller_cluster_role_db` ranks a grant holder as
+/// Owner (TASK-039-J) but reads the member row first, so a Viewer who also holds a grant stays
+/// a Viewer here, exactly as on every other role gate (`verify_server_role`, the audit log).
+pub(crate) const OTP_MINT_MIN_ROLE: &str = "Admin";
+
+/// Whether a caller with this cluster rank (`None`: no role found, which counts as the
+/// lowest) may mint a join or reconnect OTP. The one comparison of both routes.
+pub(crate) fn caller_may_mint_otp(caller_rank: Option<u8>) -> bool {
+    caller_rank.unwrap_or(u8::MAX) <= cluster_role_rank(OTP_MINT_MIN_ROLE)
+}
+
+/// The 403 of a caller whose role is below [`OTP_MINT_MIN_ROLE`]. `code` is the route's
+/// own code for its storage path; the text names the role, not anything the caller sent.
+/// The refusal is logged by [`refuse_role`] (VEZHA-226).
+pub(crate) fn otp_role_denied(
+    auth: &AuthContext,
+    resource: GateResource,
+    caller_rank: Option<u8>,
+    code: u64,
+    what: &str,
+) -> ApiError {
+    refuse_role(
+        auth,
+        resource,
+        OTP_MINT_MIN_ROLE,
+        role_label(caller_rank),
+        code,
+        format!("{OTP_MINT_MIN_ROLE} role or higher required to {what}"),
+    )
+}
+
+/// The lowest cluster role that may CREATE an alert rule, an alert rule group or a process
+/// favorite (`create_alert_rule`, `create_alert_rule_group`, `create_process_favorite`;
+/// VEZHA-105). A cluster Viewer is read-only: it reads rules, groups and favorites and creates
+/// none. ORCHESTRATOR DEFAULT pending the owner's veto (TESTING.md, "Viewer is read-only for
+/// alert rules, groups and favorites"): the owner answered "no preference". Reverting it is a
+/// change of this single line (`"Manager"` -> `"Viewer"`, the lowest rank, which every member
+/// passes; the refusal then never fires for a member, and the tests that expect a Viewer to be
+/// refused flip). Platform admins, cluster owners and access-grant holders always pass (their
+/// rank is Owner, as on every other gate). Update and delete are NOT gated here: ownership
+/// decides them (VEZHA-121, VEZHA-125).
+pub(crate) const CLUSTER_OBJECT_CREATE_MIN_ROLE: &str = "Manager";
+
+/// Whether a caller with this cluster rank (`None`: no role found, which counts as the lowest
+/// and is an outsider) may create a rule, a group or a favorite. The one comparison of the
+/// three routes.
+pub(crate) fn caller_may_create_cluster_objects(caller_rank: Option<u8>) -> bool {
+    caller_rank.unwrap_or(u8::MAX) <= cluster_role_rank(CLUSTER_OBJECT_CREATE_MIN_ROLE)
+}
+
+/// The resource a role gate guards (VEZHA-226): the id is the one the gate already holds
+/// (the cluster, or the server of the route), never anything else the request carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateResource {
+    Cluster(Uuid),
+    Server(Uuid),
+}
+
+impl GateResource {
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            GateResource::Cluster(_) => "cluster",
+            GateResource::Server(_) => "server",
+        }
+    }
+
+    pub(crate) fn id(self) -> Uuid {
+        match self {
+            GateResource::Cluster(id) | GateResource::Server(id) => id,
+        }
+    }
+}
+
+/// VEZHA-81, database form of the hidden-owner question for the handlers and helpers that cannot
+/// take the rank of [`get_caller_cluster_role_db`] (they answer a role string, a bool, a 403 of
+/// their own, or admit grant holders differently): is the cluster hidden from the caller because
+/// its owner is deleted? The one place that maps a failed read (500 "failed to check cluster
+/// owner standing"); the rule itself is [`owner_standing::cluster_hidden_from_caller`].
+pub(crate) async fn cluster_hidden_from_caller_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+) -> Result<bool, ApiError> {
+    owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
+        .await
+        .map_err(|e| db_error("failed to check cluster owner standing", e))
+}
+
+/// Returns the caller's cluster role rank via DB lookup.
+/// Owner is derived from `clusters.owner_id`, other roles from `cluster_members`.
+/// Platform admins get Owner-equivalent rank.
+/// Returns `None` if the caller has no access.
+///
+/// VEZHA-81 (an orchestrator default pending the owner's veto, TESTING.md "VEZHA-81"): when the
+/// cluster's OWNER is a deleted customer, everybody but a platform admin has no access (`None`,
+/// the non-member answer of every route; nothing says why), whatever the member, grant or owner
+/// rows say. This is the central place of the rule for the role-based routes; the other
+/// membership helpers ask [`cluster_hidden_from_caller`]
+/// (the guard `cluster_access_is_decided_only_by_the_central_helpers` lists them all).
+pub(crate) async fn get_caller_cluster_role_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Option<u8>, ApiError> {
+    let owner_row = client
+        .query_opt(
+            &format!(
+                "SELECT c.owner_id, {} FROM clusters c \
+                 LEFT JOIN app_users u ON u.id = c.owner_id WHERE c.id = $1",
+                owner_standing::COLUMNS
+            ),
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load cluster for role check", e))?;
+    let (owner_id, owner_hides_cluster) = match owner_row {
+        Some(row) => (
+            row.get::<_, Uuid>("owner_id"),
+            owner_standing::standing_of(&row)
+                .state
+                .hides_cluster_from_members(),
+        ),
+        None => return Ok(None),
+    };
+    if auth.is_admin {
+        return Ok(Some(cluster_role_rank("Owner")));
+    }
+    if owner_hides_cluster {
+        return Ok(None);
+    }
+    if owner_id == auth.user_id {
+        return Ok(Some(cluster_role_rank("Owner")));
+    }
+    let member_row = client
+        .query_opt(
+            "SELECT role FROM cluster_members \
+             WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load member role", e))?;
+    if let Some(row) = member_row {
+        let role: String = row.get("role");
+        return Ok(Some(cluster_role_rank(&role)));
+    }
+    // TASK-039-J — grant-holders "act as owner" per product intent.
+    // Owner-equivalent rank lets them do everything an owner can:
+    // manage members, change cluster config, open terminals, etc.
+    // The one carve-out — "except removing the owner from cluster
+    // users" — is already enforced by the explicit
+    // `if user_id == owner_id` check in `remove_cluster_member`,
+    // which fires before any rank comparison and applies to every
+    // caller including platform admins.
+    let grant_row = client
+        .query_opt(
+            "SELECT 1 FROM cluster_access_grants \
+             WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await;
+    match grant_row {
+        Ok(Some(_)) => Ok(Some(cluster_role_rank("Owner"))),
+        Ok(None) => Ok(None),
+        // Older deployments without the grants table — treat as no access.
+        Err(err) if is_undefined_table(&err) => Ok(None),
+        Err(err) => Err(db_error("failed to load access grant", err)),
+    }
+}

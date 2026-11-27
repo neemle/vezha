@@ -523,3 +523,310 @@ pub(crate) async fn stream_historical_metrics(
     Ok(Sse::new(hold_permit(s.take_until(watchdog), stream_permit))
         .keep_alive(KeepAlive::default()))
 }
+
+/// Query parameters for the Prometheus scrape endpoint.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PrometheusQuery {
+    #[serde(default = "default_prometheus_minutes")]
+    pub(crate) minutes: i64,
+}
+
+pub(crate) fn default_prometheus_minutes() -> i64 {
+    5
+}
+
+/// Is `presented` the configured static scrape token? An empty configured token never matches
+/// (an unset-looking variable must not let an empty bearer in), and the comparison has no early
+/// exit on the first differing byte (`constant_time_eq`, VEZHA-214: it was a plain `==`).
+pub(crate) fn is_static_prometheus_token(configured: &str, presented: &str) -> bool {
+    !configured.is_empty() && constant_time_eq(configured.as_bytes(), presented.as_bytes())
+}
+
+/// Authenticate for Prometheus endpoints.
+/// Supports both OIDC tokens and static Prometheus bearer tokens.
+/// For static tokens, the user_id in the URL path is trusted (the token just proves the
+/// caller is authorised to scrape).
+pub(crate) async fn require_prometheus_auth(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<AuthContext, ApiError> {
+    // Try OIDC first
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError::unauthorized(codes::ERR_PROMETHEUS_MISSING_BEARER, "missing bearer token")
+    })?;
+
+    // Check if this is a static Prometheus token
+    if let Ok(static_token) = std::env::var("PROMETHEUS_BEARER_TOKEN") {
+        if is_static_prometheus_token(&static_token, token) {
+            // Static token matches — return a synthetic admin auth context
+            // The caller is responsible for scoping by user_id / server_id in the URL
+            return Ok(AuthContext {
+                user_id: Uuid::nil(),
+                is_admin: true,
+            });
+        }
+    }
+
+    // Fall back to normal OIDC auth
+    require_user_from_token(state, token).await
+}
+
+pub(crate) async fn get_prometheus_user_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+    Query(params): Query<PrometheusQuery>,
+) -> Result<Response, ApiError> {
+    let auth = require_prometheus_auth(&headers, &state).await?;
+    let target_user_id = parse_uuid(&user_id)?;
+
+    if auth.user_id != target_user_id && !auth.is_admin {
+        return Err(ApiError::forbidden(0x000A0002, "prometheus access denied"));
+    }
+
+    let minutes = params.minutes.clamp(1, 60);
+
+    let body = if let Some(met_pool) = &state.metrics_db {
+        let biz_pool = &state.business_db;
+        let biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*biz_guard;
+        // 1) Collect all server IDs the user can access (business DB)
+        let server_rows = biz_client
+            .query(
+                concat!(
+                    "SELECT DISTINCT s.id, s.name, s.alias, c.name AS cluster_name \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
+                 WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL) AND ",
+                    owner_standing::cluster_visible_to_members_sql!("$2")
+                ),
+                &[&target_user_id, &auth.is_admin],
+            )
+            .await
+            .map_err(|e| db_error("list servers for prometheus", e))?;
+        // VEZHA-33 D3 QA F4: the business connection goes back before the wait for a metrics one.
+        drop(biz_guard);
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
+
+        if server_rows.is_empty() {
+            "# No servers found\n".to_string()
+        } else {
+            // Build a map of server_id -> (display_name, cluster_name)
+            let mut server_map: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::new();
+            let mut server_ids: Vec<String> = Vec::new();
+            for row in &server_rows {
+                let id: Uuid = row.get("id");
+                let name: String = row.get("name");
+                let alias: Option<String> = row.try_get("alias").ok().flatten();
+                let cluster_name: String = row.get("cluster_name");
+                let display = alias.unwrap_or(name);
+                let id_str = id.to_string();
+                server_ids.push(id_str.clone());
+                server_map.insert(id_str, (display, cluster_name));
+            }
+
+            // 2) Query raw metrics from TimescaleDB (no grouping)
+            let cutoff = datetime::minus_minutes(datetime::now(), minutes);
+            let metric_rows = met_client
+                .query(
+                    "SELECT server_id, metric_key, labels_json, \
+                            metric_value, \
+                            EXTRACT(EPOCH FROM recorded_at)::BIGINT * 1000 AS ts_ms \
+                     FROM metric_samples \
+                     WHERE server_id = ANY($1) AND recorded_at >= $2 \
+                     ORDER BY server_id, metric_key, labels_json, recorded_at DESC",
+                    &[&server_ids, &cutoff],
+                )
+                .await
+                .map_err(|e| db_error("query prometheus metrics", e))?;
+
+            // 3) Build Prometheus exposition format with timestamps
+            let mut out = String::new();
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            for row in &metric_rows {
+                let server_id: String = row.get("server_id");
+                let metric_key: String = row.get("metric_key");
+                let labels_json: String = row.get("labels_json");
+                let value: f64 = row.get("metric_value");
+                let ts_ms: i64 = row.get("ts_ms");
+
+                let prom_key = prom_text::exposed_metric_name(&metric_key);
+
+                if !seen_keys.contains(&prom_key) {
+                    out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
+                    seen_keys.insert(prom_key.clone());
+                }
+
+                let (display_name, cluster_name) = server_map
+                    .get(&server_id)
+                    .cloned()
+                    .unwrap_or_else(|| (server_id.clone(), "unknown".to_string()));
+
+                let mut label_parts = vec![
+                    prom_text::label_pair("server_id", &server_id),
+                    prom_text::label_pair("server", &display_name),
+                    prom_text::label_pair("cluster", &cluster_name),
+                ];
+
+                if !labels_json.is_empty() {
+                    if let Ok(labels) = serde_json::from_str::<
+                        std::collections::HashMap<String, String>,
+                    >(&labels_json)
+                    {
+                        let mut sorted: Vec<_> = labels.into_iter().collect();
+                        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                        label_parts.extend(prom_text::agent_label_pairs(
+                            &prom_text::ROUTE_LABELS,
+                            sorted,
+                        ));
+                    }
+                }
+
+                out.push_str(&format!(
+                    "{}{{{}}} {} {}\n",
+                    prom_key,
+                    label_parts.join(","),
+                    value,
+                    ts_ms,
+                ));
+            }
+
+            if out.is_empty() {
+                "# No metrics in the requested time window\n".to_string()
+            } else {
+                out
+            }
+        }
+    } else {
+        "# No database configured\n".to_string()
+    };
+
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+
+    Ok(response)
+}
+
+pub(crate) async fn get_prometheus_server_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Query(params): Query<PrometheusQuery>,
+) -> Result<Response, ApiError> {
+    let auth = require_prometheus_auth(&headers, &state).await?;
+    let server_uuid = parse_uuid(&server_id)?;
+    let minutes = params.minutes.clamp(1, 60);
+
+    let body = if let Some(met_pool) = &state.metrics_db {
+        let biz_pool = &state.business_db;
+        let biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*biz_guard;
+        // Verify user can access this server (skip for static token — already admin)
+        if !auth.is_admin || auth.user_id != Uuid::nil() {
+            require_server_cluster_admin_db(&biz_client, None, server_uuid, &auth).await?;
+        }
+
+        let srow = biz_client
+            .query_one(
+                "SELECT s.name, s.alias, c.name AS cluster_name \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 WHERE s.id = $1",
+                &[&server_uuid],
+            )
+            .await
+            .map_err(|e| db_error("load server info", e))?;
+        // VEZHA-33 D3 QA F4: the business connection goes back before the wait for a metrics one.
+        drop(biz_guard);
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
+
+        let server_name: String = srow.get("name");
+        let alias: Option<String> = srow.try_get("alias").ok().flatten();
+        let cluster_name: String = srow.get("cluster_name");
+        let display = alias.unwrap_or(server_name);
+        let sid = server_uuid.to_string();
+
+        let cutoff = datetime::minus_minutes(datetime::now(), minutes);
+        let metric_rows = met_client
+            .query(
+                "SELECT metric_key, labels_json, \
+                        metric_value, \
+                        EXTRACT(EPOCH FROM recorded_at)::BIGINT * 1000 AS ts_ms \
+                 FROM metric_samples \
+                 WHERE server_id = $1 AND recorded_at >= $2 \
+                 ORDER BY metric_key, labels_json, recorded_at DESC",
+                &[&sid, &cutoff],
+            )
+            .await
+            .map_err(|e| db_error("query server prometheus metrics", e))?;
+
+        let mut out = String::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let server_label = prom_text::label_pair("server", &display);
+        let cluster_label = prom_text::label_pair("cluster", &cluster_name);
+
+        for row in &metric_rows {
+            let metric_key: String = row.get("metric_key");
+            let labels_json: String = row.get("labels_json");
+            let value: f64 = row.get("metric_value");
+            let ts_ms: i64 = row.get("ts_ms");
+
+            let prom_key = prom_text::exposed_metric_name(&metric_key);
+
+            if !seen_keys.contains(&prom_key) {
+                out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
+                seen_keys.insert(prom_key.clone());
+            }
+
+            let mut label_parts = vec![
+                prom_text::label_pair("server_id", &sid),
+                server_label.clone(),
+                cluster_label.clone(),
+            ];
+
+            if !labels_json.is_empty() {
+                if let Ok(labels) =
+                    serde_json::from_str::<std::collections::HashMap<String, String>>(&labels_json)
+                {
+                    let mut sorted: Vec<_> = labels.into_iter().collect();
+                    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                    label_parts.extend(prom_text::agent_label_pairs(
+                        &prom_text::ROUTE_LABELS,
+                        sorted,
+                    ));
+                }
+            }
+
+            out.push_str(&format!(
+                "{}{{{}}} {} {}\n",
+                prom_key,
+                label_parts.join(","),
+                value,
+                ts_ms,
+            ));
+        }
+
+        if out.is_empty() {
+            "# No metrics in the requested time window\n".to_string()
+        } else {
+            out
+        }
+    } else {
+        "# No database configured\n".to_string()
+    };
+
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(response)
+}

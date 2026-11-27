@@ -121,3 +121,12 @@ pub(crate) use crate::bootstrap::schema::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::integration::mail::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::dto::convert::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::support::*;
+
+#[allow(unused_imports)]
+pub(crate) use crate::http::api_error::*;

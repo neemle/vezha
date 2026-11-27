@@ -3,6 +3,7 @@ pub(crate) mod alerts;
 pub(crate) mod audit;
 pub(crate) mod auth;
 pub(crate) mod clusters;
+pub(crate) mod convert;
 pub(crate) mod favorites;
 pub(crate) mod licences;
 pub(crate) mod metrics;

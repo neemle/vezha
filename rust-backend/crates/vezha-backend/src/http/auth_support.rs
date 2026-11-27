@@ -1486,3 +1486,82 @@ pub(crate) fn clear_auth_cookies() -> HeaderMap {
     }
     h
 }
+
+pub(crate) fn decode_legacy_password_hash(
+    value: &str,
+) -> Option<(
+    [u8; LEGACY_PASSWORD_SALT_LEN],
+    [u8; LEGACY_PASSWORD_HASH_LEN],
+)> {
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()?;
+    if decoded.len() != LEGACY_PASSWORD_TOTAL_LEN || decoded[0] != LEGACY_PASSWORD_PREFIX {
+        return None;
+    }
+
+    let mut salt = [0_u8; LEGACY_PASSWORD_SALT_LEN];
+    let mut hash = [0_u8; LEGACY_PASSWORD_HASH_LEN];
+    salt.copy_from_slice(&decoded[1..1 + LEGACY_PASSWORD_SALT_LEN]);
+    hash.copy_from_slice(&decoded[1 + LEGACY_PASSWORD_SALT_LEN..]);
+    Some((salt, hash))
+}
+
+pub(crate) fn ensure_legacy_password_hash(value: &str) -> String {
+    if decode_legacy_password_hash(value).is_some() {
+        return value.to_string();
+    }
+
+    hash_legacy_password(value)
+}
+
+pub(crate) fn hash_legacy_password(password: &str) -> String {
+    let salt: [u8; LEGACY_PASSWORD_SALT_LEN] = rand::random();
+    let mut hash = [0_u8; LEGACY_PASSWORD_HASH_LEN];
+    pbkdf2_hmac::<Sha256>(
+        password.as_bytes(),
+        &salt,
+        LEGACY_PASSWORD_ITERATIONS,
+        &mut hash,
+    );
+
+    let mut combined = [0_u8; LEGACY_PASSWORD_TOTAL_LEN];
+    combined[0] = LEGACY_PASSWORD_PREFIX;
+    combined[1..1 + LEGACY_PASSWORD_SALT_LEN].copy_from_slice(&salt);
+    combined[1 + LEGACY_PASSWORD_SALT_LEN..].copy_from_slice(&hash);
+    base64::engine::general_purpose::STANDARD.encode(combined)
+}
+
+pub(crate) async fn load_user_by_email(
+    client: &tokio_postgres::Client,
+    email: &str,
+) -> Result<Option<User>, ApiError> {
+    let row = client
+        .query_opt(
+            "SELECT id, email, password, name, is_admin, created_at, license_level, \
+             license_expires_at, platform_paused, ip_mismatch_policy, \
+             blocked_at, deleted_at \
+             FROM app_users WHERE email = $1",
+            &[&email],
+        )
+        .await
+        .map_err(|err| db_error("failed to load user by email", err))?;
+    Ok(row.map(|row| user_from_row(&row)))
+}
+
+pub(crate) async fn load_user_by_id(
+    client: &tokio_postgres::Client,
+    user_id: Uuid,
+) -> Result<Option<User>, ApiError> {
+    let row = client
+        .query_opt(
+            "SELECT id, email, password, name, is_admin, created_at, license_level, \
+             license_expires_at, platform_paused, ip_mismatch_policy, \
+             blocked_at, deleted_at \
+             FROM app_users WHERE id = $1",
+            &[&user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load user by id", err))?;
+    Ok(row.map(|row| user_from_row(&row)))
+}
