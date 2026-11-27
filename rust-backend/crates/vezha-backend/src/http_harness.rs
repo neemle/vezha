@@ -318,6 +318,9 @@ pub(crate) struct TestAppBuilder {
     /// (VEZHA-33 F2) A business pool the test brings: the state is assembled around it and no
     /// database is prepared (`assemble_app_state`).
     business_pool: Option<PgPool>,
+    /// (integration 9) The pool the start warmed is cooled back to ONE connection once the app is
+    /// built: the fault-injection tests (`database_through`) were written for a one-connection pool.
+    cold_pool: bool,
 }
 
 impl TestAppBuilder {
@@ -349,6 +352,7 @@ impl TestAppBuilder {
     pub(crate) fn database_through(mut self, db: TestDb, url: &str) -> Self {
         self.db = Some(db);
         self.business_db_url = Some(url.to_string());
+        self.cold_pool = true;
         self
     }
 
@@ -432,6 +436,9 @@ impl TestAppBuilder {
             None => build_app_state_from(config, self.web_root, grpc_modes::AgentHub::new()).await,
         }
         .expect("build the real AppState");
+        if self.cold_pool {
+            state.business_db.cool_to(1);
+        }
         let router = build_router(state.clone(), self.expose_swagger);
         TestApp {
             router,
@@ -455,6 +462,7 @@ impl TestApp {
             config_values: Vec::new(),
             business_db_url: None,
             business_pool: None,
+            cold_pool: false,
         }
     }
 

@@ -1011,6 +1011,16 @@ impl PgPool {
         Self { shared, ..self }
     }
 
+    /// TEST-ONLY: closes idle connections until at most `keep` are open (the pool of a start before
+    /// its warm-up): the fault-injection tests (VEZHA-214, VEZHA-218) were written for a pool with
+    /// ONE connection, "the old one is condemned, the next tick needs a new connection".
+    #[cfg(test)]
+    pub(crate) fn cool_to(&self, keep: usize) {
+        let mut state = self.shared.lock();
+        let held = state.checked_out.len();
+        state.idle.truncate(keep.saturating_sub(held));
+    }
+
     /// TEST-ONLY: the most recently used idle connection, WITHOUT looking at whether it may be used
     /// (a test that needs the driver's own error of a connection the database closed).
     #[cfg(test)]
