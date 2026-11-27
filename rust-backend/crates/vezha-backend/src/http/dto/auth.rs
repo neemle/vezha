@@ -72,6 +72,8 @@ pub(crate) struct OidcUserInfoResponse {
     pub(crate) email_verified: bool,
 }
 
+/// `true` only for the JSON boolean `true` or the string `"true"` (some providers send the
+/// claim as a string); every other value, including a missing or malformed one, is `false`.
 pub(crate) fn deserialize_email_verified<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -84,6 +86,18 @@ where
     })
 }
 
+/// TASK-040-K phase 2 — server-side OIDC code exchange.
+///
+/// The SPA used to talk directly to Keycloak's token endpoint to
+/// exchange the authorization code for tokens, then store the
+/// tokens in localStorage. That's the XSS-to-account-takeover
+/// vector the audit flagged.
+///
+/// In the new flow the SPA POSTs `{code, state, verifier}` here.
+/// The backend does the Keycloak round-trip itself, sets the
+/// access + refresh tokens as HttpOnly + SameSite=Strict cookies,
+/// and returns only minimal user info to the SPA. The browser
+/// holds the secrets; JS never sees them.
 #[derive(serde::Deserialize)]
 pub(crate) struct OidcExchangeRequest {
     pub(crate) code: String,

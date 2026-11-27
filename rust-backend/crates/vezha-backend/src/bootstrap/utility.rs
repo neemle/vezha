@@ -120,6 +120,13 @@ pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) ->
     Ok(())
 }
 
+/// VEZHA-164 (BERSERK fix batch 1): the start-up schema block that builds
+/// `idx_licenses_one_trial_per_customer` downgrades its own failure to a WARNING (it must not
+/// stop a start-up), and a warning raised inside the SQL script is only a database notice nobody
+/// reads. So after the script this checks that the index really exists and, when it does not,
+/// logs an ERROR (never fails the start-up: the join statement's NOT EXISTS still mints at most
+/// one trial per customer; only the backstop against two racing joins is missing). Returns
+/// `true` when the index is absent. A failing check is logged and counts as "not absent".
 pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {
     match client
         .query_one(

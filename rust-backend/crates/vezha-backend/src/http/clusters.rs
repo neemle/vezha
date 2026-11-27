@@ -272,6 +272,12 @@ pub(crate) async fn update_cluster(
     Ok(Json(cluster_to_response(&cluster)))
 }
 
+/// The one statement of `delete_cluster` (VEZHA-68). `otps` is polymorphic (`otp_type`,
+/// `subject_id`: no foreign key can point at two tables), so the cluster's `cluster_join` code
+/// is removed explicitly, in the same statement as the cluster's row: an error in either step
+/// undoes the other. Everything else of the cluster goes by foreign-key cascade, as before. No
+/// `BEGIN`: the pool's one connection is shared by every task (the precedent is
+/// `ISSUE_LICENSE_SQL`).
 pub(crate) const DELETE_CLUSTER_SQL: &str = "WITH dead_otps AS ( \
        DELETE FROM otps WHERE otp_type = 'cluster_join' AND subject_id = $1 RETURNING 1 \
      ) \
@@ -528,6 +534,8 @@ pub(crate) async fn remove_cluster_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ── TASK-028-D: Update member role ──────────────────────────────
+
 pub(crate) async fn update_member_role(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -617,12 +625,23 @@ pub(crate) async fn update_member_role(
     }))
 }
 
+/// The unified `otps` row of a reconnect code (VEZHA-33 D2 QA-fix, finding 3). It is written only
+/// while the server row still exists: `otps` is polymorphic and has no foreign key, so a mint
+/// overtaken by the server delete would leave an orphan row. `FOR KEY SHARE` is the lock a foreign
+/// key takes; `delete_server` locks the server row first (`LOCK_SERVER_ROW_SQL`), so the delete
+/// either finished before this statement (nothing is written) or waits for it and then sweeps the
+/// row it wrote. One statement, so a failure of it (VEZHA-229) is still logged and never fails the
+/// mint.
 pub(crate) const RECONNECT_OTP_UNIFIED_UPSERT_SQL: &str = "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
      SELECT 'server_reconnect', $1::uuid, $2::text, $3::timestamptz \
      WHERE EXISTS (SELECT 1 FROM servers WHERE id = $1::uuid FOR KEY SHARE) \
      ON CONFLICT (otp_type, subject_id) DO UPDATE \
      SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0";
 
+/// The unified `otps` row of a join code, written only while the cluster row exists (finding 3).
+/// No row lock: the cluster delete is one statement without a transaction, and a lock here could
+/// meet it in the opposite order (the delete holds the join row of `otps`, waits for the cluster
+/// row), so this closes the "delete finished first" case only.
 pub(crate) const JOIN_OTP_UNIFIED_UPSERT_SQL: &str = "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
      SELECT 'cluster_join', $1::uuid, $2::text, $3::timestamptz \
      WHERE EXISTS (SELECT 1 FROM clusters WHERE id = $1::uuid) \
@@ -816,6 +835,8 @@ pub(crate) async fn generate_reconnect_otp(
         expires_at: to_rfc3339(expires_at),
     }))
 }
+
+// ── TASK-029-A: Cluster membership parity ────────────────────────
 
 pub(crate) async fn get_cluster_my_role(
     State(state): State<Arc<AppState>>,
@@ -1087,6 +1108,10 @@ pub(crate) async fn cancel_cluster_invitation(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// VEZHA-75: the servers of cluster `$1` that count as online with offline threshold `$2`
+/// (seconds): not platform-paused and seen (`servers.last_seen_at`, written by the agent hello and
+/// by the presence refresh of a live stream, in whichever process holds the stream) within the
+/// threshold.
 pub(crate) const ONLINE_SERVERS_SQL: &str = "SELECT COUNT(*)::BIGINT AS online_servers FROM servers \
      WHERE cluster_id = $1 AND NOT platform_paused \
      AND last_seen_at > NOW() - make_interval(secs => $2)";

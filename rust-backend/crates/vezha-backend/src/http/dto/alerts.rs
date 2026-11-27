@@ -12,6 +12,10 @@ pub(crate) struct CreateAlertRuleGroupRequest {
     pub(crate) channels_json: Option<String>,
 }
 
+/// For a field of an UPDATE body that can be cleared (VEZHA-119): `Option<Option<T>>` with
+/// `#[serde(default, deserialize_with = "present_or_null")]` tells an ABSENT field (`None`: keep
+/// the stored value) from an explicit `null` (`Some(None)`: clear it) and from a value
+/// (`Some(Some(v))`). A plain `Option<T>` reads absent and `null` alike.
 pub(crate) fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -20,6 +24,9 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// What an update does with a `channelsJson` (VEZHA-119): `null` and a blank text (nothing but
+/// whitespace, which the dispatch reads as no selection too) clear it, so the column is NULL;
+/// any other text is stored as sent. `None`: the field was absent, keep the stored value.
 pub(crate) fn channels_json_change(field: Option<Option<String>>) -> Option<Option<String>> {
     field.map(|value| value.filter(|text| !text.trim().is_empty()))
 }

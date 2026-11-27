@@ -2,6 +2,8 @@
 
 use crate::*;
 
+/// The uniform answer when the account status cannot be read: no cause in the
+/// body (the cause goes to the log), the same for every user and every route.
 pub(crate) fn account_status_unavailable() -> ApiError {
     ApiError::service_unavailable(
         ERR_ACCOUNT_STATUS_UNAVAILABLE,
@@ -9,8 +11,13 @@ pub(crate) fn account_status_unavailable() -> ApiError {
     )
 }
 
+/// The fixed text of the refusal (403 `0x00010029`, the next free code of the auth family) a
+/// platform-paused non-admin account gets on every authenticated request but `GET /api/auth/me`
+/// (VEZHA-91): the same for every user and route.
 pub(crate) const ACCOUNT_PAUSED_MESSAGE: &str = "account has been paused";
 
+/// What a platform-paused account (`app_users.platform_paused`) meets in
+/// `read_account_standing` (VEZHA-91).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PausedRule {
     /// Refuse it with 403 `0x00010029`, unless the stored row is a platform admin's
@@ -22,6 +29,29 @@ pub(crate) enum PausedRule {
     Allow,
 }
 
+/// Refuse authentication flows for users whose `app_users` row is marked
+/// blocked or deleted. Called from login, code exchange, refresh and `GET /api/auth/me`
+/// (a platform-paused user passes here on purpose: `PausedRule::Allow`). Every other
+/// authenticated request (`require_user_from_token`) and the WebSocket session watchdog
+/// also refuse a paused non-admin (`reject_if_blocked_deleted_or_paused`, VEZHA-91).
+///
+/// Two situations, told apart on purpose (VEZHA-96; VEZHA-33 F2: a process always has a
+/// business database, so the old "no database" third case is gone):
+///
+/// * the status cannot be read (`pool.get()` fails: the connection is
+///   gone and the reconnect failed; or the query fails): the request is REFUSED
+///   with 503 `0x00010028`, for everybody (a healthy user as well: that account
+///   cannot be told from a blocked one while the database does not answer), and
+///   the cause is logged at warn. It used to pass, so a blocked or deleted user
+///   got through whenever the database broke between the first lookup of the
+///   request (the user row, by e-mail) and this one (the status, by id);
+/// * the lookup succeeds: deleted -> 403 `0x00010016`, blocked -> 403
+///   `0x00010017`, otherwise it passes. A missing row also passes: nothing
+///   marks the account blocked, and `ensure_oidc_user_db` has just created or
+///   loaded the row (first logins are provisioned there, before this check).
+///
+/// No retry: nothing nearby retries a lookup, and the pool already reconnects once
+/// per `get()`. The caller decides what a 503 means for it.
 pub(crate) async fn reject_if_blocked_or_deleted(
     state: &AppState,
     user_id: &Uuid,
@@ -29,6 +59,11 @@ pub(crate) async fn reject_if_blocked_or_deleted(
     reject_by_standing(state, user_id, PausedRule::Allow).await
 }
 
+/// The one standing check of a request (VEZHA-91): the row under `paused`; a row that is not
+/// there passes (nothing marks the account blocked, and `ensure_oidc_user_db` has just created or
+/// loaded it). `reject_if_blocked_or_deleted` is `Allow`, the authenticated request
+/// (`require_user_with`) passes its own rule. (The session watchdog reads `read_account_standing`
+/// itself and treats a missing row as "no platform authority".)
 pub(crate) async fn reject_by_standing(
     state: &AppState,
     user_id: &Uuid,
@@ -38,6 +73,9 @@ pub(crate) async fn reject_by_standing(
     Ok(())
 }
 
+/// `reject_if_blocked_or_deleted` that also refuses a platform-paused non-admin account with
+/// 403 `0x00010029` (VEZHA-91): what every authenticated request but `GET /api/auth/me` asks
+/// (`require_user_with` passes `PausedRule::Refuse`; the tests name this one).
 #[cfg(test)]
 pub(crate) async fn reject_if_blocked_deleted_or_paused(
     state: &AppState,
@@ -46,6 +84,8 @@ pub(crate) async fn reject_if_blocked_deleted_or_paused(
     reject_by_standing(state, user_id, PausedRule::Refuse).await
 }
 
+/// The row `reject_if_blocked_or_deleted` read, as far as the session watchdog needs it
+/// (VEZHA-219): the STORED platform-admin flag, read with the status in the same statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AccountRow {
     /// No `app_users` row for the id.
@@ -54,6 +94,7 @@ pub(crate) enum AccountRow {
     Stored { is_admin: bool },
 }
 
+/// `reject_if_blocked_or_deleted` that also says what it read (see there for the answers).
 pub(crate) async fn read_account_standing(
     state: &AppState,
     user_id: &Uuid,
@@ -89,6 +130,11 @@ pub(crate) async fn read_account_standing(
     account_row_for(standing.state, standing.is_admin, paused)
 }
 
+/// What an account's standing means for a request: the ONE mapping of [`owner_standing::OwnerState`]
+/// to the answer, made of the database row (`read_account_standing`). Deleted -> 403 `0x00010016`,
+/// blocked -> 403 `0x00010017`, platform-paused under `PausedRule::Refuse` and not an admin ->
+/// 403 `0x00010029` (the code is spelled as a literal HERE, once: the role-refusal source scan
+/// classifies by it); `Missing` is `AccountRow::Missing`.
 pub(crate) fn account_row_for(
     state: owner_standing::OwnerState,
     is_admin: bool,
@@ -181,6 +227,8 @@ pub(crate) fn oidc_token_to_auth_response(token_response: OidcTokenResponse) -> 
     }
 }
 
+/// When pending cluster invitations (VEZHA-70) are accepted: at sign-in and at provisioning,
+/// never on every authenticated request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InvitationAcceptance {
     /// The sync of a token exchange (login, code exchange, refresh): a user who already exists
@@ -201,6 +249,8 @@ pub(crate) async fn ensure_oidc_user_for_access_token(
     ensure_oidc_user_for_profile(state, &profile, token, acceptance).await
 }
 
+/// `ensure_oidc_user_for_access_token` for a profile the caller already read (the login reads it
+/// first to compare the identity with the submitted e-mail before anything is stored).
 pub(crate) async fn ensure_oidc_user_for_profile(
     state: &AppState,
     profile: &OidcUserInfoResponse,
@@ -228,6 +278,8 @@ pub(crate) async fn ensure_oidc_user_for_profile(
     Ok(user)
 }
 
+/// The user an OIDC token maps to, as stored, and whether the token's admin role
+/// could be checked for this request (VEZHA-213).
 pub(crate) struct OidcUserSync {
     /// The user as stored: `is_admin` is the stored flag, synced from the token only
     /// when the verdict was a decision (`AdminVerdict::Admin` / `NotAdmin`).
@@ -284,11 +336,15 @@ pub(crate) async fn fetch_oidc_profile(
     Ok(profile)
 }
 
+/// The answer of a write of `ensure_oidc_user_db` whose connection could not be taken again after
+/// the verdict: the 500 of the statement that failed on the old single connection (`db_error`),
+/// not the pool's 503 (the first lookup, before the verdict, keeps the 503).
 pub(crate) fn write_without_connection(message: &str, cause: ApiError) -> ApiError {
     error!(code = cause.code, "{message}: no database connection");
     ApiError::internal(0x00FF0002, message)
 }
 
+/// The provisioning upsert of `ensure_oidc_user_db` (see the retry there).
 pub(crate) const UPSERT_OIDC_USER_SQL: &str = "INSERT INTO app_users \
      (id, email, password, name, is_admin, created_at, license_level, \
       license_expires_at, platform_paused, ip_mismatch_policy) \
@@ -296,6 +352,14 @@ pub(crate) const UPSERT_OIDC_USER_SQL: &str = "INSERT INTO app_users \
      ON CONFLICT (email) DO UPDATE SET \
      name = EXCLUDED.name";
 
+/// The user an OIDC token maps to, stored or provisioned.
+///
+/// VEZHA-33 S1, step (f) of the architecture handoff: `verify_admin_role` may call the identity
+/// provider (JWKS fetch, up to `OIDC_HTTP_TIMEOUT`), and a pooled connection is exclusive, so none
+/// is held across that call. The lookups run on one connection that is given back BEFORE the
+/// verdict is asked for; what the verdict decides (the admin-flag write, the provisioning insert,
+/// the invitations) takes a connection again, as late as possible. The order of the statements and
+/// of the verdict is the one of the single-connection code, and so is every answer.
 pub(crate) async fn ensure_oidc_user_db(
     pool: &PgPool,
     oidc: &OidcConfig,
@@ -416,6 +480,20 @@ pub(crate) async fn ensure_oidc_user_db(
     })
 }
 
+/// VEZHA-70: turns every PENDING invitation addressed to the signed-in user's VERIFIED e-mail
+/// into a cluster membership with the invited role, and consumes the invitation, in ONE
+/// statement (a data-modifying CTE, so all or nothing, and safe against a parallel sign-in:
+/// the `(cluster_id, user_id)` key makes a second accept an update of the same row).
+///
+/// * Only when the identity provider asserted `email_verified = true` for this token (a
+///   missing or false claim does nothing: the invitation stays pending) and the account is
+///   neither blocked nor deleted (checked here and again inside the statement).
+/// * An existing membership of the same cluster keeps the HIGHER role (never downgrades);
+///   an invitation whose role is not a grantable one (`Viewer`, `Manager`, `Admin`) is left
+///   alone, so no invitation can ever make an Owner.
+/// * It never fails the sign-in: any database error is logged at warn with the user id and the
+///   SQLSTATE only (never the e-mail, never the server's message); the invitation stays pending
+///   and the next request tries again.
 pub(crate) async fn accept_pending_invitations(
     pool: &PgPool,
     oidc: &OidcConfig,
@@ -457,6 +535,8 @@ pub(crate) async fn accept_pending_invitations(
     }
 }
 
+/// The acceptance statement (VEZHA-70). `$1` the user id, `$2` the verified, lower-cased
+/// e-mail of the token. Rank: lower is higher (Owner 1, Admin 2, Manager 3, Viewer 4).
 pub(crate) const ACCEPT_PENDING_INVITATIONS_SQL: &str = "\
 WITH me AS ( \
     SELECT id FROM app_users \
@@ -518,6 +598,12 @@ pub(crate) fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
     profile.email.clone()
 }
 
+/// What `verify_admin_role` established about a token's admin claim (VEZHA-213).
+///
+/// Three answers, because "the token says the user is not an admin" and "the token
+/// could not be checked" are different facts and the caller must not treat them alike:
+/// demoting a stored admin because the identity provider's key set was unreachable for
+/// a moment is a false demotion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdminVerdict {
     /// Verified: the signature, issuer and expiry check out and
@@ -560,6 +646,37 @@ impl AdminVerdict {
     }
 }
 
+/// Verify the token's signature against Keycloak's JWKS, then check
+/// for the `platform-admin` role inside `realm_access.roles`.
+/// (TASK-039-H — defence-in-depth.)
+///
+/// Only `AdminVerdict::Admin` elevates. The other two answers both deny
+/// elevation for the request; they differ in what the caller may do with the
+/// STORED flag (VEZHA-213):
+///
+/// `NotAdmin` (a decision; the stored flag follows it):
+///   * Token has no `kid` header, or its header does not parse.
+///   * The JWKS was fetched (or is fresh) and has no key for the token's `kid`.
+///   * Signature verification fails (alg mismatch, tampered token,
+///     wrong key, expired, wrong issuer): a failed authentication.
+///   * `realm_access.roles` is present and doesn't contain `platform-admin`.
+///
+/// `NoClaim` (VEZHA-219; the token is valid and silent: no `realm_access.roles` at all, as
+/// from a client whose scope leaves the realm roles out; not elevated, nothing is written, so
+/// a narrower-scope client of an admin cannot demote them and end their sessions).
+///
+/// `Unknown` (the token was NOT checked; nothing is written):
+///   * The JWKS endpoint could not be fetched (transport error, timeout,
+///     non-2xx) or its body could not be parsed, or it holds no usable RSA key (an
+///     empty key set cannot verify anything). The cache is left as it was.
+///
+/// Note on issuer validation: Keycloak token-bound issuers can be
+/// either the internal or external URL depending on deployment, so
+/// we accept either. `aud`/`azp` are validated ONLY when `OIDC_AUDIENCE` is set
+/// (VEZHA-55; Keycloak's default audience policy doesn't include our backend's
+/// client_id, so an unset variable keeps the old behaviour): a token for none of the
+/// configured audiences is `NoClaim` (not elevated, nothing written). The exp
+/// check is automatic via jsonwebtoken's `validate_exp = true`.
 pub(crate) async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
     let header = match jsonwebtoken::decode_header(token) {
         Ok(h) => h,
@@ -637,6 +754,9 @@ pub(crate) async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVe
     }
 }
 
+/// Whether a token's `aud` (a string or a list of strings) holds one of the configured
+/// audiences, or its `azp` is one of them (VEZHA-55). A missing or malformed claim matches
+/// nothing.
 pub(crate) fn token_audience_matches(
     configured: &[String],
     aud: Option<&serde_json::Value>,
@@ -653,8 +773,13 @@ pub(crate) fn token_audience_matches(
     in_aud || azp.is_some_and(|azp| configured.iter().any(|c| c == azp))
 }
 
+/// Why the JWKS could not be used: the endpoint did not give a key set (VEZHA-213).
+/// Carries the cause for the log only; it never holds a token or a claim.
 pub(crate) struct JwksUnavailable(pub(crate) String);
 
+/// The one warning of an `AdminVerdict::Unknown` (rate limited per config). Names
+/// the consequence for the operator and logs the cause (the JWKS URL and the fetch
+/// or parse error); never the token, never a claim.
 pub(crate) fn warn_admin_unverified(oidc: &OidcConfig, cause: &JwksUnavailable) {
     let Some(held_back) = oidc
         .admin_unverified_warn
@@ -671,10 +796,15 @@ pub(crate) fn warn_admin_unverified(oidc: &OidcConfig, cause: &JwksUnavailable) 
     );
 }
 
+/// Whether a key set fetched at `fetched_at` is still inside the configured lifetime.
 pub(crate) fn jwks_is_fresh(oidc: &OidcConfig, fetched_at: Option<Instant>) -> bool {
     fetched_at.is_some_and(|t| oidc.jwks_clock.now().saturating_duration_since(t) < oidc.jwks_ttl)
 }
 
+/// Look up a JWK by `kid`. On cache miss or stale cache, refetch the
+/// JWKS once and look again. `Ok(None)`: the key set (fresh or just fetched)
+/// publishes no such key. `Err`: the JWKS endpoint could not be fetched or its
+/// body parsed; the cache is left exactly as it was.
 pub(crate) async fn get_jwks_key(
     oidc: &OidcConfig,
     kid: &str,
@@ -726,6 +856,7 @@ pub(crate) async fn get_jwks_key(
     }
 }
 
+/// What `get_jwks_key` does next, decided under the cache's write lock.
 pub(crate) enum JwksStep {
     /// The answer is known without asking the identity provider.
     Done(Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable>),
@@ -771,6 +902,9 @@ pub(crate) fn jwks_plan(oidc: &OidcConfig, cache: &mut JwksCacheInner, kid: &str
     JwksStep::Fetch
 }
 
+/// Fetch and parse Keycloak's JWKS endpoint. Only RSA RS256 keys are
+/// extracted; other types are ignored (Keycloak ships HS, ES, and EdDSA
+/// JWKs in its rotation set, but our token alg pin is RS256).
 pub(crate) async fn refresh_jwks(
     http: &HttpClient,
     url: &str,
@@ -820,8 +954,10 @@ pub(crate) async fn refresh_jwks(
     Ok(out)
 }
 
+/// One "could not verify the admin role" warning per this long (VEZHA-213).
 pub(crate) const ADMIN_UNVERIFIED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
+/// One "accepting pending cluster invitations failed" warning per this long (VEZHA-70 batch 4).
 pub(crate) const ACCEPTANCE_FAILED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 pub(crate) struct JwksCacheInner {
@@ -854,18 +990,30 @@ impl JwksCacheInner {
     }
 }
 
+/// After a FAILED fetch of the key set the identity provider is not asked again for this long
+/// (VEZHA-55 batch 4): while it is slow or down every authenticated request that reaches
+/// `verify_admin_role` would otherwise retry the fetch (10 s each) one after the other.
 pub(crate) const JWKS_FAILURE_BACKOFF: StdDuration = StdDuration::from_secs(10);
 
+/// The DEFAULT lifetime of the cached key set (VEZHA-55: it was 1 h): a key withdrawn at
+/// the identity provider stops verifying admin tokens after this long. `OIDC_JWKS_TTL_SECONDS`
+/// overrides it within `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
 pub(crate) const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(300);
 
+/// Floor and ceiling of `OIDC_JWKS_TTL_SECONDS` (a value outside is clamped).
 pub(crate) const JWKS_TTL_MIN: StdDuration = StdDuration::from_secs(60);
 
 pub(crate) const JWKS_TTL_MAX: StdDuration = StdDuration::from_secs(3600);
 
+/// A kid the fresh cache lacks forces a refetch (a key rotation), but at most this many
+/// times per `JWKS_UNKNOWN_KID_WINDOW` per process; past it the token is "could not verify"
+/// (`AdminVerdict::Unknown`: not elevated, nothing written) without a call to the IdP.
 pub(crate) const JWKS_UNKNOWN_KID_BURST: u32 = 8;
 
 pub(crate) const JWKS_UNKNOWN_KID_WINDOW: StdDuration = StdDuration::from_secs(60);
 
+/// The clock of the JWKS cache: the monotonic clock plus an offset that only a test moves
+/// (`advance`), so a test ages the cache past its lifetime without sleeping.
 #[derive(Default)]
 pub(crate) struct JwksClock {
     pub(crate) offset_millis: std::sync::atomic::AtomicU64,
@@ -886,6 +1034,8 @@ impl JwksClock {
     }
 }
 
+/// `OIDC_JWKS_TTL_SECONDS` as a lifetime: absent or unparsable -> the default (an
+/// unparsable value is logged), anything else clamped to `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
 pub(crate) fn jwks_ttl_from_setting(raw: Option<&str>) -> StdDuration {
     let Some(raw) = raw else {
         return JWKS_CACHE_TTL;
@@ -899,6 +1049,7 @@ pub(crate) fn jwks_ttl_from_setting(raw: Option<&str>) -> StdDuration {
     }
 }
 
+/// `OIDC_AUDIENCE`: comma-separated, blanks dropped.
 pub(crate) fn audiences_from_setting(raw: Option<&str>) -> Vec<String> {
     raw.map(|list| {
         list.split(',')
@@ -910,9 +1061,17 @@ pub(crate) fn audiences_from_setting(raw: Option<&str>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// The bound on one call to the identity provider (userinfo, JWKS, token, admin API).
 #[cfg(not(test))]
 pub(crate) const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
+/// The same bound in a test process, long enough never to fire by itself: the suites run
+/// hundreds of apps and identity-provider stubs on a handful of threads, so under CPU load
+/// (a busy CI runner, a loaded laptop) a loopback round trip to the in-process stub can wait
+/// for the CPU longer than 10 s. The production bound then turned a slow answer into a
+/// transport error, `0x0001001D` instead of the recorded answer (the `/metrics` cases of the
+/// `health_auth` snapshots failed 3 runs of 5 under 48 busy loops; VEZHA-182 TL review).
+/// A real IdP that never answers is not modelled by any test.
 #[cfg(test)]
 pub(crate) const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
@@ -933,6 +1092,8 @@ pub(crate) const LEGACY_PASSWORD_TOTAL_LEN: usize =
 
 pub(crate) const LEGACY_PASSWORD_ITERATIONS: u32 = 100_000;
 
+// ─────────────────────────────────────────────────────────────────
+
 pub(crate) async fn require_user(
     headers: &HeaderMap,
     state: &AppState,
@@ -952,6 +1113,10 @@ pub(crate) async fn require_user_from_token(
         .map(|(auth, _)| auth)
 }
 
+/// The one authenticated-request entry point (VEZHA-91): the user of the access token, then the
+/// standing check under `paused` (`PausedRule::Refuse` for every request, `Allow` for
+/// `GET /api/auth/me` alone). It answers the context AND the row it read (VEZHA-33 F1: `auth_me`
+/// names the identity from it instead of asking a second authority).
 pub(crate) async fn require_user_with(
     state: &AppState,
     token: &str,
@@ -970,6 +1135,9 @@ pub(crate) async fn require_user_with(
     Ok((auth, user))
 }
 
+/// `require_user` for `GET /api/auth/me` alone: a platform-paused user passes (VEZHA-91);
+/// blocked, deleted and a database that cannot answer are refused as in `require_user`. It also
+/// answers the row the authentication read.
 pub(crate) async fn require_user_allowing_paused(
     headers: &HeaderMap,
     state: &AppState,
@@ -995,10 +1163,25 @@ pub(crate) async fn require_admin(
     Ok(auth)
 }
 
+// ─────────────────────────────────────────────────────────────────
+// TASK-039-G — per-IP rate limit on unauthenticated auth endpoints.
+//
+// Pure in-process state; sufficient for a single-replica deployment
+// (Hetzner CX33). Behind a load balancer with multiple replicas this
+// would become per-replica, doubling/quadrupling the effective rate
+// — fine for a 5-second window since attacker request budget stays
+// modest, but worth migrating to Redis if we ever shard.
+// ─────────────────────────────────────────────────────────────────
+
 pub(crate) const AUTH_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(5);
 
+/// Hard cap on tracked (route, client) buckets. Capped to stop a
+/// rotating-IP attacker from bloating memory; oldest entries are
+/// evicted past this point. 10k is well above realistic legitimate
+/// concurrent unique-IP login traffic.
 pub(crate) const AUTH_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
 
+/// The bucket of one `(route, client)`: when its window opened and how many requests it let in.
 pub(crate) type AuthRateBucket = (Instant, u32);
 
 pub(crate) static AUTH_RATE_LIMIT: std::sync::OnceLock<
@@ -1010,14 +1193,21 @@ pub(crate) fn auth_rate_limit_map()
     AUTH_RATE_LIMIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Requests one client may make per [`AUTH_RATE_LIMIT_WINDOW`] on `route`. The password-bearing
+/// routes (`login`, `register`, `refresh`) keep the one request per window. The three cookie-flow
+/// routes added by VEZHA-64 (`refresh-cookie`, `oidc-exchange`, `logout`) take a burst: several
+/// open tabs silently refresh at once and a redirect loop retries within seconds, which a limit
+/// of one per window broke before (the reason they were left out).
 pub(crate) fn auth_rate_limit_allowance(route: &str) -> u32 {
     if is_cookie_flow_route(route) { 20 } else { 1 }
 }
 
+/// The three cookie-flow routes (VEZHA-64): called by every signed-in browser, anonymously.
 pub(crate) fn is_cookie_flow_route(route: &str) -> bool {
     matches!(route, "refresh-cookie" | "oidc-exchange" | "logout")
 }
 
+/// At most one "the cookie routes are not limited" line per this long.
 pub(crate) const AUTH_RATE_INDISTINCT_WARN_INTERVAL: StdDuration = StdDuration::from_secs(600);
 
 pub(crate) static AUTH_RATE_INDISTINCT_GATE: IntervalGate =
@@ -1025,6 +1215,9 @@ pub(crate) static AUTH_RATE_INDISTINCT_GATE: IntervalGate =
 
 pub(crate) static AUTH_RATE_INDISTINCT_LOGGED: AtomicUsize = AtomicUsize::new(0);
 
+/// Says (rate limited by `gate`: one line per interval) that a cookie route was let through
+/// unlimited because its callers cannot be told apart. Returns whether a line was logged. Never
+/// carries anything the caller sent.
 pub(crate) fn note_cookie_route_unlimited(
     gate: &IntervalGate,
     logged: &AtomicUsize,
@@ -1049,6 +1242,19 @@ pub(crate) fn note_cookie_route_unlimited(
     true
 }
 
+/// Enforce 1-request-per-AUTH_RATE_LIMIT_WINDOW per (route, client_ip).
+/// `route` is a static label (`"login"`, `"register"`, `"refresh"`)
+/// for keying the bucket by endpoint so a login retry doesn't lock
+/// out a parallel register attempt from the same IP.
+///
+/// The client is the address `client_ip::stamp_client_ip` resolved: the TCP
+/// peer, or the `TRUSTED_PROXY_COUNT`th entry from the right of
+/// `X-Forwarded-For` (never a value the caller chose; VEZHA-209).
+///
+/// Fails CLOSED if there is no address (VEZHA-64 (5); it failed open): a request with no peer
+/// information (a served connection always has one; only a request that did not come over a
+/// socket, as in the in-process tests, lacks it) is counted in the one shared `unknown` bucket
+/// of its route, so a path that strips the address gets the strictest treatment, not none.
 pub(crate) fn enforce_auth_rate_limit(
     headers: &HeaderMap,
     route: &'static str,
@@ -1083,6 +1289,10 @@ pub(crate) fn enforce_auth_rate_limit(
     auth_rate_limit_check(&mut map, route, client, Instant::now())
 }
 
+/// The counting of [`enforce_auth_rate_limit`] on a map and a clock it is handed (a test seam of
+/// the BERSERK run 2 stage 2: the process-global map and `Instant::now()` made the burst, the
+/// window reset, the sweep and the entry cap untestable; the behaviour is unchanged, the
+/// production caller passes the global map and the real clock).
 pub(crate) fn auth_rate_limit_check(
     map: &mut HashMap<(&'static str, String), AuthRateBucket>,
     route: &'static str,
@@ -1129,15 +1339,34 @@ pub(crate) fn auth_rate_limit_check(
     Ok(())
 }
 
+/// Pull the access token from either the Authorization header (legacy
+/// path, used by API consumers / CLI / curl) or from the
+/// `auth_token` cookie set by `set_auth_cookies` (TASK-040-K). The
+/// header wins when both are present so that an ad-hoc `curl` against
+/// a logged-in session's cookie jar doesn't accidentally pick up a
+/// stale browser session.
+///
+/// Returned as a borrowed `&str` so existing callers don't have to
+/// allocate. We re-borrow the header value's lifetime; the cookie
+/// path borrows from the Cookie header. Either way the caller's
+/// `&HeaderMap` lifetime bounds the result.
 pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     authorization_bearer_token(headers).or_else(|| extract_cookie_token(headers, "auth_token"))
 }
 
+/// The token of an `Authorization: Bearer <token>` header and nothing else: a header of another
+/// scheme (`Basic`, ...) is not taken, and neither is the cookie. This is the ONE place that says
+/// whether authentication takes the Authorization header (the CSRF guard skips its check only
+/// then, F6; `/metrics` reads its credential only from here, F5).
 pub(crate) fn authorization_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     value.strip_prefix("Bearer ")
 }
 
+/// Read a cookie by name from the Cookie header. Cookie syntax is a
+/// `; ` separated list of `name=value` pairs (RFC 6265). We don't
+/// handle quoted-string values because Keycloak's bearer tokens are
+/// base64url-safe — no whitespace, semicolons, or quotes.
 pub(crate) fn extract_cookie_token<'a>(
     headers: &'a HeaderMap,
     cookie_name: &str,
@@ -1160,6 +1389,30 @@ pub(crate) fn extract_cookie_token<'a>(
     None
 }
 
+/// Build the `Set-Cookie` header set attached to login / refresh
+/// responses (TASK-040-K). Returns a HeaderMap rather than a `Cookie`
+/// jar abstraction to avoid pulling in a fresh dep — Set-Cookie
+/// values are simple enough to format inline.
+///
+/// Three cookies:
+///   * `auth_token`     — HttpOnly + SameSite=Strict + Secure;
+///                        short-lived access JWT, scoped to `/`
+///   * `auth_refresh_token` — HttpOnly + SameSite=Strict + Secure;
+///                        long-lived refresh JWT, scoped to
+///                        `/api/auth` so it isn't sent on the bulk
+///                        of API traffic
+///   * `csrf_token`     — *non-*HttpOnly + SameSite=Strict + Secure;
+///                        synchronizer token the SPA reads via JS
+///                        and echoes in the `X-CSRF-Token` header on
+///                        every state-changing request. Defends
+///                        cookie-mode auth against forged-form
+///                        attacks even if a future CSP / SameSite
+///                        regression slips through.
+///
+/// `Secure` matters in production; on localhost dev we still want
+/// the cookies to flow over plain HTTP, so we omit `Secure` when
+/// `INSECURE_DEV_COOKIES=1`. The flag is opt-in so the production
+/// default stays Secure even if someone forgets to set it.
 pub(crate) fn set_auth_cookies(resp: &AuthResponse) -> HeaderMap {
     let mut h = HeaderMap::new();
     let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());
@@ -1202,6 +1455,11 @@ pub(crate) fn set_auth_cookies(resp: &AuthResponse) -> HeaderMap {
     h
 }
 
+/// Random URL-safe-base64-encoded 32-byte token used as the CSRF
+/// synchronizer value. Uniqueness comes from `rand::rng`; we don't
+/// need cryptographic strength — synchroniser tokens just need to
+/// be unguessable by a cross-origin script and stable across a
+/// session.
 pub(crate) fn generate_csrf_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
@@ -1209,6 +1467,8 @@ pub(crate) fn generate_csrf_token() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Build the `Set-Cookie` headers that clear the auth cookies. Used
+/// by logout. Same attributes as `set_auth_cookies` plus `Max-Age=0`.
 pub(crate) fn clear_auth_cookies() -> HeaderMap {
     let mut h = HeaderMap::new();
     let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());

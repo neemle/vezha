@@ -2,18 +2,25 @@
 
 use crate::*;
 
+/// Environment keys for the two database connection strings, in
+/// precedence order. Shared by the `*_connection_string` helpers and by
+/// `AppConfig::from_lookup` so the lists cannot drift apart.
 pub(crate) const BUSINESS_DB_KEYS: &[&str] =
     &["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"];
 
 pub(crate) const METRICS_DB_KEYS: &[&str] =
     &["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"];
 
+/// The message of every refusal to start without a business database string: names both
+/// variables, never a value.
 pub(crate) const MISSING_BUSINESS_DB_MESSAGE: &str = "missing business DB connection string; set ConnectionStrings__BusinessDb or BUSINESS_DB_CONNECTION";
 
 pub(crate) fn required_business_connection_string() -> Result<String> {
     first_present_env(BUSINESS_DB_KEYS).ok_or_else(|| anyhow!(MISSING_BUSINESS_DB_MESSAGE))
 }
 
+/// The business connection string of an [`AppConfig`], or the start-up refusal (VEZHA-33 F2): a
+/// blank value counts as absent, and the error names the variables and prints no value.
 pub(crate) fn require_business_connection(url: Option<String>) -> Result<String> {
     url.map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -32,6 +39,10 @@ pub(crate) fn optional_metrics_connection_string() -> Option<String> {
     first_present_env(METRICS_DB_KEYS)
 }
 
+/// Everything `build_app_state` needs from the outside world, as plain
+/// data. `AppConfig::from_lookup(&env_lookup)` is the production path;
+/// tests build one directly (or from a map) and never touch the process
+/// environment. `None` for an optional service means "not configured".
 pub(crate) struct AppConfig {
     pub(crate) oidc: OidcSettings,
     pub(crate) business_db_url: Option<String>,
@@ -66,6 +77,7 @@ pub(crate) struct AppConfig {
     pub(crate) verification_mail_limits: verification_mail_guard::VerificationMailLimits,
 }
 
+/// What the start-up says about where the agents download their upgrade from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpgradeBaseNotice {
     /// `PUBLIC_BASE_URL` is set (info).
@@ -95,11 +107,18 @@ pub(crate) fn upgrade_base_notice(
     }
 }
 
+/// Directory the agent binaries are served from (fixed in the image).
 pub(crate) const AGENT_BINARY_DIR: &str = "/app/downloads";
 
+/// The keys that mean "this is a production deployment" (the spellings `should_expose_swagger`
+/// reads; the stack sets `PRODUCTION`).
 pub(crate) const PRODUCTION_KEYS: &[&str] =
     &["produnction", "production", "PRODUNCTION", "PRODUCTION"];
 
+/// `PUBLIC_BASE_URL` as the agents will use it: `http(s)://host[:port]`, no user info, no path
+/// (the download route is `/api/downloads/...` at the root of the host), no query, no fragment,
+/// no trailing slash. Anything else is an error that names the rule, so a typo stops the
+/// start-up with a clear line instead of handing every agent a URL that cannot work (VEZHA-225).
 pub(crate) fn parse_public_base_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -224,6 +243,10 @@ pub(crate) async fn build_app_state_from(
     assemble_app_state(config, web_root, agent_hub, business_db).await
 }
 
+/// VEZHA-33 T-START: the pool, then the phases of `startup` (schema, legacy-user sync) in
+/// transactions behind one advisory lock and bounded; a database that is not there ends the start
+/// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
+/// only store, every request that needs a row reads it).
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
     let pool = PgPool::new(connection, "business")
         .await
@@ -245,8 +268,12 @@ pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
     Ok(pool)
 }
 
+/// How many connections the business pool opens at start (at most its size).
 pub(crate) const BUSINESS_POOL_WARM: usize = 4;
 
+/// Everything after the business pool: the state of the process around it. Split out so the
+/// tests can put a pool of their own (a fault endpoint, one that never connects) under the real
+/// state without a database behind it (VEZHA-33 F2).
 pub(crate) async fn assemble_app_state(
     config: AppConfig,
     web_root: PathBuf,
@@ -377,6 +404,9 @@ pub(crate) async fn assemble_app_state(
     }))
 }
 
+/// Compute SHA256 of each agent binary in `/app/downloads/`. Called once at
+/// startup; the result is cached in AppState so the upgrade endpoint can
+/// hand the digest to the agent without re-hashing the file each request.
 pub(crate) fn compute_agent_binary_checksums_in(
     base: &std::path::Path,
 ) -> HashMap<String, (String, u64)> {
@@ -395,6 +425,9 @@ pub(crate) fn compute_agent_binary_checksums_in(
     out
 }
 
+/// SHA-256 (lowercase hex) and size of a file, read a chunk at a time: the binaries are about
+/// 190 MB each and are hashed at every start-up, which must not cost their size in memory
+/// (VEZHA-225 TL review: the whole-file read peaked at the size of the largest binary).
 pub(crate) fn sha256_and_size_of_file(path: &std::path::Path) -> std::io::Result<(String, u64)> {
     use sha2::Digest;
     use std::io::Read;

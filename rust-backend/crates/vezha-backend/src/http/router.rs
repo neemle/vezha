@@ -2,6 +2,14 @@
 
 use crate::*;
 
+/// Assembles the business-api router: the route table, the SPA fallback, the
+/// optional swagger routes, the CSRF guard layer and the application state.
+///
+/// Split out of `run_business_api` so the router can be built without the
+/// startup side effects (embedded gRPC, Keycloak sync, socket bind) - first
+/// in tests (VEZHA-40). The body is the original assembly moved verbatim:
+/// route and layer ORDER is behaviour in axum, and `route_inventory_tests`
+/// guards it.
 pub(crate) fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))

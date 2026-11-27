@@ -2,6 +2,13 @@
 
 use crate::*;
 
+/// The cluster audit log: Owner and Admin only (VEZHA-138). Its rows carry what
+/// the typed-line audit of the terminal recorded, a password typed at a `sudo`
+/// prompt included (the backend cannot tell an unechoed line from a command),
+/// so the read-only roles must not read it. Membership is checked first, so an
+/// outsider keeps the "cluster access denied" 403 of every cluster route; the
+/// role is then checked BEFORE the audit table is touched. Platform admins and
+/// grant holders rank as Owner (`get_caller_cluster_role_db`).
 pub(crate) async fn get_audit_by_cluster(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

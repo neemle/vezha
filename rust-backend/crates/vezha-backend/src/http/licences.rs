@@ -2,6 +2,9 @@
 
 use crate::*;
 
+// ── TASK-029-F: Platform admin license lifecycle ────────────────
+
+/// The 400 of a refused licence duration: a fixed text per cause, never the value (VEZHA-130).
 pub(crate) fn license_duration_error(refusal: license_duration::DurationRefusal) -> ApiError {
     match refusal {
         license_duration::DurationRefusal::MonthsOutOfRange => ApiError::bad_request(
@@ -252,6 +255,15 @@ pub(crate) async fn delete_license(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The one statement of `delete_license` (VEZHA-86). Deleting a licence deactivates its server
+/// assignments exactly as `cancel_license` does (`deactivated_at = CURRENT_DATE` on the ones not
+/// yet deactivated), in the SAME statement: an error in either step undoes the other, so no
+/// licence is deleted with its assignments left active and none is deactivated for a licence
+/// that stayed. Since VEZHA-33 D3 the handler runs it in a transaction under the licence's
+/// advisory lock (`lock_license`; the statement itself is unchanged). The row returned exists if and only if the
+/// licence was deleted now (an unknown or an already deleted one returns nothing and writes
+/// nothing). The licence's `is_active` is left alone, as before; the server's effective level
+/// does not change (the resolver already ignores a deleted licence).
 pub(crate) const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
        UPDATE licenses SET deleted_at = NOW() \
        WHERE id = $1 AND deleted_at IS NULL RETURNING id \
@@ -261,6 +273,39 @@ pub(crate) const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
      ) \
      SELECT id FROM deleted";
 
+/// The statement of `issue_license_to_server`. Parameters: `$1` server, `$2` licence id, `$3`
+/// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
+/// date, `$8` the admin, `$9` assignment id, `$10` the client address of the audit row (or NULL).
+///
+/// ONE statement, so the issue is one atomic unit (it was written without a transaction because the
+/// pool's single connection was shared by every task; since VEZHA-33 S1 the handler runs it inside
+/// a transaction that first takes the server's advisory lock, `lock_server_licenses`, which is what
+/// makes two issues for one server serialise: the statement alone cannot, see the known-gap test):
+///
+/// * `locked` is the activation of ingestion (`ingest_mode = 'Active'`, what the issue always
+///   did) and, being an UPDATE of the server's row, also takes that row's lock and proves the
+///   server still exists: every later step reads FROM it, so a server deleted since the lookup
+///   gets nothing written. It also returns the server's cluster, the scope of the audit row.
+/// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`,
+///   as `assign_license_to_server` does), so the new one is the only active assignment. It does
+///   not see the assignment inserted below: a statement has one snapshot. This release is
+///   UNCONDITIONAL (the VEZHA-85 owner decision, kept by BERSERK fix batch 5): with a start date
+///   in the future (or an already ended licence) every non-deactivated assignment, in force and
+///   pending, is replaced today and the server holds no licence until the new one starts. The
+///   assign route (`ASSIGN_LICENSE_SQL`) differs on purpose (VEZHA-76: it keeps the old
+///   assignment until the new licence is in force).
+/// * `new_license` and `new_assignment` insert the licence and its assignment (activating on the
+///   licence's start date, as before). An error in any step undoes the others: no licence is
+///   left without its assignment and no assignment is deactivated for a licence that was not
+///   issued.
+/// * `audit` (VEZHA-82) is the one `LicenseIssue` row of the issue, written FROM `new_assignment`
+///   and so if and only if the assignment was inserted: under the server's cluster, the admin as
+///   the actor, the server as the target, metadata of the licence's id, its level (one of the
+///   fixed set) and the assignment's id.
+///
+/// The one row returned is the licence as the response shows it (its columns and
+/// `is_active_today`, judged on the database's date); it exists if and only if the assignment
+/// was inserted.
 pub(crate) const ISSUE_LICENSE_SQL: &str = concat!(
     "WITH locked AS ( \
        UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id, cluster_id \
@@ -295,12 +340,24 @@ pub(crate) const ISSUE_LICENSE_SQL: &str = concat!(
     " FROM new_license WHERE EXISTS (SELECT 1 FROM new_assignment)"
 );
 
+/// The advisory lock keys of the licence writes (VEZHA-33 S1, D3): the name of the lock, hashed by
+/// the database to the 64-bit key (`hashtextextended`, the way `alert_eval::lock_cooldown` names its
+/// keys; the prefixes keep the families of keys apart). Transaction-scoped
+/// (`pg_advisory_xact_lock`): released by the commit or the rollback, never by a connection that
+/// goes back to the pool.
 pub(crate) const LICENSE_SERVER_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
      hashtextextended('vezha:license-server:' || $1::uuid::text, 0))";
 
 pub(crate) const LICENSE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
      hashtextextended('vezha:license:' || $1::uuid::text, 0))";
 
+/// Serialises the licence writes of one server: the issue (`ISSUE_LICENSE_SQL`) and the attach
+/// (`ASSIGN_LICENSE_SQL`) are each one statement, but a statement takes its snapshot when it starts
+/// and only then waits for the server's row, so two of them on two connections both leave their new
+/// assignment active. Taken INSIDE the caller's transaction and BEFORE the statement, the second
+/// writer waits here and its statement starts after the first one committed. The licence's lock
+/// (the attach only; always taken after the server's, so there is no cycle) serialises two attaches
+/// of one licence to two servers (the trial rule reads the assignments held elsewhere).
 pub(crate) async fn lock_server_licenses(
     tx: &pg_pool::Tx<'_>,
     server_id: Uuid,
@@ -313,6 +370,12 @@ pub(crate) async fn lock_server_licenses(
     Ok(())
 }
 
+/// The licence's advisory lock alone (VEZHA-33 D3): what the writers of ONE licence's own rows take
+/// (cancel, delete, pause, unpause) so that they serialise with the attach of that licence
+/// (`lock_server_licenses` with a licence) and with each other. Taken INSIDE the caller's
+/// transaction and BEFORE its first statement. LOCK ORDER: these writers take no server lock, so
+/// the order "the server's lock, then the licence's" of the issue and the attach is the only order
+/// there is and no cycle among the advisory locks can form.
 pub(crate) async fn lock_license(
     tx: &pg_pool::Tx<'_>,
     license_id: Uuid,
@@ -408,6 +471,8 @@ pub(crate) async fn issue_license_to_server(
     Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
 }
 
+// ── TASK-029-C: Server license assignments + log ────────────────
+
 pub(crate) async fn list_server_license_assignments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -445,6 +510,48 @@ pub(crate) async fn list_server_license_assignments(
     ))
 }
 
+/// The statement of `assign_license_to_server` (VEZHA-67). Parameters: `$1` server, `$2` licence
+/// id, `$3` the new assignment's id, `$4` the CALLER who attaches (an owner, an Admin of the
+/// cluster or a platform admin: always bound, the actor of the audit row), `$5` the client address
+/// of the audit row (or NULL).
+///
+/// ONE statement, so closing the current assignment and creating the new one are one atomic unit;
+/// since VEZHA-33 S1 the handler runs it inside a transaction that first takes the server's and the
+/// licence's advisory locks (`lock_server_licenses`, as `ISSUE_LICENSE_SQL`'s handler does):
+///
+/// * `new_assignment` inserts the assignment FROM the licence's row, so a licence id that does
+///   not exist inserts nothing (the check of the licence's existence lives in the statement; a
+///   platform admin is not asked whose licence it is). It activates on the DATABASE's today
+///   (`CURRENT_DATE`, the date the licence checks use, VEZHA-180) and not on the day after
+///   (VEZHA-76, an orchestrator default pending the owner's veto, see TESTING.md): the resolver
+///   reads `deactivated_at IS NOT NULL` as "out of force" with no date comparison, so the
+///   previous assignment, closed with `CURRENT_DATE` below, stops licensing the server today
+///   and the new one licenses it from today: exactly one in force, no gap day, no overlap day.
+///   To revert, put `CURRENT_DATE + 1` back here (the old one-day gap returns).
+/// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`)
+///   only when `new_assignment` produced its row AND the new licence is in force today
+///   (`licence_in_force_today!`: not paused, cancelled, deleted or expired, `start_date` reached;
+///   the licence-side conditions of the resolver). A licence that does not license the server
+///   today (the DEFAULT create route starts it TOMORROW) would leave the server with no licence
+///   at all, the original VEZHA-76 bug, so then the previous assignment stays active and the new
+///   one is stored next to it (BERSERK fix batch 1, an orchestrator default pending the owner's
+///   veto: the answer is still 201). Known limit: the previous assignment is not closed when the
+///   new licence later starts (the resolver reads `deactivated_at` as a flag, not a date), so the
+///   two then license the server together and the higher level wins. It does not see the row
+///   inserted above (a statement has one snapshot). An error anywhere, a failing insert included, undoes the
+///   other step: the current assignment stays active.
+/// * `audit` (VEZHA-82, extended by VEZHA-194) is the one `LicenseAssign` row of EVERY successful
+///   attach (owner, cluster Admin and platform admin alike), written FROM `new_assignment` (so
+///   only when the assignment was inserted; a refusal or an unknown licence writes none). Under
+///   the server's cluster (read from the server's row), the caller as the actor, the server as
+///   the target, metadata of the licence's id and the assignment's id. A failing audit insert
+///   fails the whole statement: the attach answers 500 and nothing changed.
+///
+/// The one row returned is the assignment as the response shows it; no row means the licence
+/// does not exist (and nothing was changed), or (VEZHA-164) that it is a customer's free trial
+/// that another server holds right now: a trial is bound to ONE server, so the attach is refused
+/// the way an unknown licence is (nothing was changed). A trial nobody holds (its server was
+/// deleted) can still be attached, to one server at a time.
 pub(crate) const ASSIGN_LICENSE_SQL: &str = concat!(
     "WITH new_assignment AS ( \
        INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \

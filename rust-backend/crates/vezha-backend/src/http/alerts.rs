@@ -2,10 +2,15 @@
 
 use crate::*;
 
+/// Lower bound of an alert rule's `cooldownSeconds` (VEZHA-107). The evaluator raises anything
+/// below 60 s to 60 s when it fires (`fire_incident`), so 1 .. 59 are accepted but behave as 60;
+/// 0 and negative numbers used to be stored and are what this bound refuses.
 pub(crate) const ALERT_COOLDOWN_MIN_SECONDS: i32 = 1;
 
+/// Upper bound of an alert rule's `cooldownSeconds` (VEZHA-107): one day.
 pub(crate) const ALERT_COOLDOWN_MAX_SECONDS: i32 = 86_400;
 
+/// What one alert level (warning or critical) of a create or update request says.
 #[derive(Clone, Copy)]
 pub(crate) struct AlertLevelInput {
     /// The request switches the level on: on create, `enabled` is true; on update, the request
@@ -17,6 +22,9 @@ pub(crate) struct AlertLevelInput {
     pub(crate) threshold_given: bool,
 }
 
+/// The fields of a create or update request that [`validate_alert_rule_input`] looks at; `None`
+/// means "not in the request" (always the case for `comparator` and `cooldown_seconds` on
+/// create, where the cooldown defaults to 300 s).
 pub(crate) struct AlertRuleInput<'a> {
     pub(crate) comparator: Option<&'a str>,
     pub(crate) cooldown_seconds: Option<i32>,
@@ -61,6 +69,21 @@ impl<'a> AlertRuleInput<'a> {
     }
 }
 
+/// Reject an alert rule the evaluator could not run as written (VEZHA-107), for the create and
+/// the update route alike and on both storage paths. Each refusal is a 400 whose text names the
+/// field and never repeats what the caller sent:
+///
+/// * `0x00050020` the comparator is not one the evaluator knows ([`alert_eval::Comparator`]: the
+///   list is the evaluator's own constant, there is no second copy); such a rule never fired,
+///   silently;
+/// * `0x00050021` the cooldown is outside [`ALERT_COOLDOWN_MIN_SECONDS`] ..=
+///   [`ALERT_COOLDOWN_MAX_SECONDS`];
+/// * `0x00050022` a level is enabled without a threshold in the request. A threshold used to
+///   default to 0, so "warning on, no threshold" meant "fire as soon as the average reaches 0".
+///   An explicit 0 is still a threshold.
+///
+/// The order of the thresholds is the next check, [`validate_alert_rule_threshold_order`]
+/// (VEZHA-115). Rules stored before these checks are not re-validated; the evaluator is unchanged.
 pub(crate) fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError> {
     if let Some(comparator) = input.comparator
         && alert_eval::Comparator::parse(comparator).is_none()
@@ -98,6 +121,9 @@ pub(crate) fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<()
     Ok(())
 }
 
+/// The thresholds of a rule as the evaluator reads them (`alert_eval::evaluate_threshold`): the
+/// direction, and the threshold of each level that is switched on (`None`: the level is off, its
+/// stored threshold is not looked at).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlertThresholds {
     /// `None` for a text the evaluator does not know (a rule stored before VEZHA-107: it never
@@ -157,6 +183,15 @@ impl AlertThresholds {
     }
 }
 
+/// `0x00050025` (VEZHA-115): both levels of the rule are on and the warning threshold is not
+/// strictly below the critical one for an `Above` rule (strictly above it for a `Below` rule),
+/// equal values included ([`AlertThresholds::warning_is_unreachable`]). The text is fixed: it
+/// names the fields and repeats nothing the caller sent. A level that is off is not looked at.
+///
+/// `stored` is the rule being updated (`None` on create): a request that leaves the thresholds,
+/// the comparator and the switches as the stored rule has them is not refused, so a rule that
+/// was stored misordered before this check stays editable in its other fields (the edit form
+/// sends every field back, as it does for the group of VEZHA-108), and it is never rewritten.
 pub(crate) fn validate_alert_rule_threshold_order(
     after: AlertThresholds,
     stored: Option<AlertThresholds>,
@@ -171,6 +206,11 @@ pub(crate) fn validate_alert_rule_threshold_order(
     Ok(())
 }
 
+/// Every body check of an alert-rule UPDATE, in one place so the two storage paths can not
+/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107), then
+/// the order of the thresholds of the rule as it will be stored (VEZHA-115).
+/// Called only after the 404 and 403 gates, so a caller who may not touch the rule is never told
+/// what is wrong with the body. `stored` is the rule as it is stored now.
 pub(crate) fn validate_alert_rule_update(
     payload: &UpdateAlertRuleRequest,
     stored: &AlertRule,
@@ -187,16 +227,27 @@ pub(crate) fn validate_alert_rule_update(
     )
 }
 
+/// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
+/// one text for a group that does not exist and for a group of another cluster, so the answer
+/// never tells a caller whether a group id exists in a cluster that is not theirs. The text
+/// does not repeat the id.
 pub(crate) fn alert_rule_group_refusal() -> ApiError {
     ApiError::bad_request(0x00050023, "groupId must be a group of this cluster")
 }
 
+/// The refusal of a `targetUserId` that is not a member of the rule's cluster (VEZHA-108); the
+/// text does not repeat the id.
 pub(crate) fn alert_rule_target_refusal() -> ApiError {
     ApiError::bad_request(0x00050024, "targetUserId must be a member of this cluster")
 }
 
+/// What an alert-rule UPDATE does with a reference (`groupId`, `targetUserId`): the outer `None`
+/// is "not in the request" (keep the stored value), `Some(None)` is an explicit `null` (clear it),
+/// `Some(Some(id))` is a new value (VEZHA-119).
 pub(crate) type ReferenceChange = Option<Option<Uuid>>;
 
+/// The `groupId` and `targetUserId` of an alert-rule UPDATE as uuids; a value that is no uuid
+/// (an empty text included) is the same `invalid uuid` 400 the create route answers.
 pub(crate) fn parse_alert_rule_update_references(
     payload: &UpdateAlertRuleRequest,
 ) -> Result<(ReferenceChange, ReferenceChange), ApiError> {
@@ -209,6 +260,12 @@ pub(crate) fn parse_alert_rule_update_references(
     Ok((parse(&payload.group_id)?, parse(&payload.target_user_id)?))
 }
 
+/// VEZHA-108, database store: a rule of `cluster_id` may only name a group of that cluster
+/// (`0x00050023`, the group first) and a target user who is a member of it (`0x00050024`).
+/// The membership is [`alert_eval::target_may_be_notified`], the very check the dispatch makes
+/// when the rule fires (owner, member, access-grant holder, platform admin), so a target this
+/// accepts is a target the dispatch will notify. Absent references are not looked at. Runs after
+/// the access gates and before anything is written.
 pub(crate) async fn check_alert_rule_references_db(
     client: &tokio_postgres::Client,
     cluster_id: Uuid,
@@ -238,6 +295,12 @@ pub(crate) async fn check_alert_rule_references_db(
     Ok(())
 }
 
+/// VEZHA-33 D1 TL-notes (finding 1): takes a `FOR KEY SHARE` lock on the CLUSTER row, as the first
+/// lock of a rule write that also locks a group (`lock_alert_rule_group`), and answers whether the
+/// cluster is still there. The order is the one of the cascade of a cluster delete: cluster, then its
+/// groups and rules. Group first and cluster last (the rule row's own foreign key) was the opposite
+/// order and ended in a database deadlock against a cluster delete. A cluster delete now waits for
+/// the rule transaction (it needs the row exclusively), and no cycle is left.
 pub(crate) async fn lock_alert_rule_cluster(
     tx: &tokio_postgres::Transaction<'_>,
     cluster_id: Uuid,
@@ -252,6 +315,13 @@ pub(crate) async fn lock_alert_rule_cluster(
     Ok(cluster.is_some())
 }
 
+/// VEZHA-33 D1 QA fix (finding 1): takes a `FOR KEY SHARE` lock on the group row INSIDE the
+/// transaction that writes a rule naming it, and answers whether the group (of this cluster) is
+/// still there. The group delete takes the same row `FOR UPDATE` before it detaches the rules, so
+/// the delete and the rule write are ordered by the row: no rule is ever committed with the id of
+/// a group the delete had already finished with (there is no foreign key on `alert_rules.group_id`).
+/// `KEY SHARE` and not `SHARE`: a rename or a channel edit of the group (`UPDATE` of non-key
+/// columns) does not wait for it.
 pub(crate) async fn lock_alert_rule_group(
     tx: &tokio_postgres::Transaction<'_>,
     group_id: Uuid,
@@ -267,6 +337,11 @@ pub(crate) async fn lock_alert_rule_group(
     Ok(group.is_some())
 }
 
+/// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
+/// update route alike. A filter that does not parse used to be stored and then matched every
+/// label set. The message is a fixed reason and never echoes the filter. On create it runs
+/// before any lookup; on update it runs
+/// after the 404 / 403 gates with the rest of the body checks (VEZHA-107 TL).
 pub(crate) fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiError> {
     match filter.map(alert_eval::validate_dimension_filter) {
         Some(Err(reason)) => Err(ApiError::bad_request(
@@ -277,6 +352,29 @@ pub(crate) fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<
     }
 }
 
+// The audit rows of the writes of alert rules, rule groups and process favourites (VEZHA-106).
+//
+// Every successful write is ONE statement that also writes its audit row, the shape of
+// `ACKNOWLEDGE_INCIDENT_SQL` (VEZHA-124): the write is a data-modifying CTE and the
+// `audit_log` row reads FROM its `RETURNING`, so the row exists if and only if the write
+// changed a row (nothing for a refusal, a 404, a lost race, an `ON CONFLICT DO NOTHING`
+// duplicate). The pool shares one connection and runs no transactions, so a second statement
+// could not give "exactly one row" atomically. Policy on audit failure, as for acknowledge: a
+// failing audit insert fails the statement, so the caller gets the 500 of the write and
+// nothing was written (a retry is safe); it is not counted in `audit_write_failures`.
+//
+// The row carries the cluster STORED on the written row (never the path's), the actor, the
+// target id as `resource_id`, the client address (`extract_client_ip`, as acknowledge) and a
+// fixed detail of at most 64 characters (`left(.., 64)`): the metric key of a rule, the name
+// of a group or the display name of a favourite; never a channel config, a threshold, a
+// filter, a command line pattern or the body. The action is free text in the column (no CHECK,
+// no enum anywhere: the list route returns it verbatim, old rows are untouched), so the
+// values are additive: `CreateAlertRule` (the fixture's), `UpdateAlertRule`,
+// `DeleteAlertRule`, `CreateAlertRuleGroup`, `UpdateAlertRuleGroup`, `DeleteAlertRuleGroup`,
+// `CreateProcessFavorite`, `DeleteProcessFavorite`.
+
+/// `$1`..`$15` as the former INSERT, `$16` the client address (or NULL). Returns the number of
+/// rows written (`1`).
 pub(crate) const CREATE_ALERT_RULE_SQL: &str = "\
 WITH ins AS ( \
   INSERT INTO alert_rules \
@@ -295,6 +393,9 @@ WITH ins AS ( \
 ) \
 SELECT count(*)::bigint AS written FROM audit";
 
+/// The update of a rule: `$1` the rule, the SET list of the route's own parameters, then the
+/// actor (`$actor_param`) and the client address (`$ip_param`). Written once the SET list is
+/// not empty (an empty one writes nothing, so no row).
 pub(crate) fn alert_rule_update_sql(set_clauses: &str, actor_param: u32, ip_param: u32) -> String {
     format!(
         "WITH upd AS ( \
@@ -311,6 +412,7 @@ pub(crate) fn alert_rule_update_sql(set_clauses: &str, actor_param: u32, ip_para
     )
 }
 
+/// `$1` the rule, `$2` the actor, `$3` the client address.
 pub(crate) const DELETE_ALERT_RULE_SQL: &str = "\
 WITH del AS ( \
   DELETE FROM alert_rules WHERE id = $1::uuid \
@@ -324,6 +426,7 @@ WITH del AS ( \
 ) \
 SELECT count(*)::bigint AS written FROM audit";
 
+/// `$1`..`$6` the group (id, user, cluster, name, cooldown, channels), `$7` the client address.
 pub(crate) const CREATE_ALERT_RULE_GROUP_SQL: &str = "\
 WITH ins AS ( \
   INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds, channels_json) \
@@ -338,6 +441,11 @@ WITH ins AS ( \
 ) \
 SELECT count(*)::bigint AS written FROM audit";
 
+/// `$1` the group, `$2` name, `$3` cooldown, `$4` set channels, `$5` channels, `$6` the actor,
+/// `$7` the client address. Returns the updated group row (the audit row is written from it).
+/// A body that changes nothing (no name, no cooldown, no channels key: the UPDATE then only
+/// rewrites the row with its own values) is a no-op and writes no audit row, as an empty update
+/// of a rule writes no statement at all.
 pub(crate) const UPDATE_ALERT_RULE_GROUP_SQL: &str = "\
 WITH upd AS ( \
   UPDATE alert_rule_groups SET \
@@ -356,6 +464,7 @@ WITH upd AS ( \
 ) \
 SELECT id, user_id, cluster_id, name, cooldown_seconds, channels_json, created_at FROM upd";
 
+/// `$1` the group, `$2` the actor, `$3` the client address.
 pub(crate) const DELETE_ALERT_RULE_GROUP_SQL: &str = "\
 WITH del AS ( \
   DELETE FROM alert_rule_groups WHERE id = $1::uuid \
@@ -519,6 +628,8 @@ pub(crate) async fn list_my_alert_rules(
     Ok(Json(rules))
 }
 
+/// The row the answer of `update_alert_rule` is built from: on the transaction of the UPDATE when
+/// the request wrote, on the pool's connection when it did not (one statement either way).
 pub(crate) async fn load_updated_alert_rule_row(
     client: &impl tokio_postgres::GenericClient,
     rule_id: Uuid,
@@ -1198,6 +1309,27 @@ pub(crate) async fn get_incident_metric_snapshots(
     Ok(Json(snapshots))
 }
 
+/// The statement of `acknowledge_incident` (VEZHA-124). Parameters: `$1` incident, `$2` its
+/// cluster, `$3` the acknowledging user, `$4` the trusted client address of the audit row (or
+/// NULL).
+///
+/// ONE statement, so the acknowledgement and what records it are one atomic unit without a
+/// transaction (the pool's single connection is shared by every task, a `BEGIN` on it would
+/// capture their statements; the precedents are `ISSUE_LICENSE_SQL` and `redeem_join_otp_sql`):
+///
+/// * `acked` is the guarded UPDATE: it changes the row only while `acknowledged_at IS NULL`, so
+///   a second acknowledge (sequential, or a parallel session that waited on the row lock and
+///   re-checks the guard after the first commit) changes nothing and the first acknowledger and
+///   time stay.
+/// * `event` (the incident event of the kind `Acknowledged`, the evaluator's naming:
+///   `AlertTriggered`, `GroupAlertTriggered`, `AutoResolved`; the message names the user, as the
+///   incident's own `acknowledgedBy` does) and `audit` (the `AcknowledgeIncident` row the route
+///   always wrote) read FROM `acked`, so they are written if and only if the UPDATE changed a
+///   row: exactly once per incident, whatever the number of calls or sessions.
+///
+/// It returns one row, `changed` (1 for the call that acknowledged, 0 for every other). The
+/// answer of the route is the incident re-read by a following statement (a statement does not
+/// see its own writes, and a call that lost a race must see the winner's).
 pub(crate) const ACKNOWLEDGE_INCIDENT_SQL: &str = "\
 WITH acked AS ( \
   UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $3::uuid \
@@ -1327,6 +1459,19 @@ pub(crate) async fn acknowledge_incident(
     Ok(Json(incident_response_from_row(&updated_row)))
 }
 
+// ── TASK-029-D: Alert rule groups CRUD ──────────────────────────
+
+/// The rules of one group as every answer that carries a group nests them (VEZHA-118): the
+/// list, the single GET, and the POST / PUT write responses all read them here, so they cannot
+/// drift apart. Same DTO as the rule list (`AlertRuleResponse`), oldest rule first, and every
+/// rule of the group: neither GET nor a write filters the nested rules by caller (access to the
+/// cluster, decided before this is called, is the only gate).
+///
+/// A write response reads them with this statement AFTER the write, on the connection the
+/// handler already holds. The pool shares ONE connection and no handler runs a transaction
+/// (another request's statements may interleave on that connection), so one statement cannot
+/// carry both the write and the read as a unit; the write has completed before this statement
+/// is sent on the same connection, so it never sees a state older than the write.
 pub(crate) async fn load_alert_rule_group_rules(
     client: &tokio_postgres::Client,
     group_id: Uuid,

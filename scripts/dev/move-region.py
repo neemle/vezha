@@ -199,7 +199,8 @@ def parse_items(text):
     while pos < n:
         # leading blank space belongs to nobody
         q = pos
-        while q < n and m[q] in " \t\r\n":
+        # (the ORIGINAL text, not the mask: the leading doc comments and comments of an item move with it)
+        while q < n and text[q] in " \t\r\n":
             q += 1
         if q >= n:
             break

@@ -2,6 +2,8 @@
 
 use crate::*;
 
+// ── TASK-036: Metrics date range ────────────────────────────────
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MetricsRangeResponse {
@@ -9,6 +11,14 @@ pub(crate) struct MetricsRangeResponse {
     pub(crate) latest: Option<String>,
 }
 
+/// The span of history one server has, as `(earliest, latest)`: the ONE source of both the
+/// `metrics-range` route (what the range picker offers) and the chunk plan of the historical
+/// stream (what the stream delivers), so the picker can never offer a day the stream does not
+/// carry (VEZHA-20). It is the range of the 1-minute aggregate the historical routes read
+/// (`metric_samples_1m`, kept 90 days), not the 7 days of raw samples; the raw table only adds
+/// the freshest edge the aggregate has not materialised yet. LEAST and GREATEST skip a NULL
+/// side, so a server known to only one table reports that table's span and a server with no
+/// data in either gets two NULLs. Always for ONE server (`server_id = $1` on both tables).
 pub(crate) const METRICS_RANGE_SQL: &str = "SELECT \
          LEAST(agg.earliest, raw.earliest) AS earliest, \
          GREATEST(agg.latest, raw.latest) AS latest \
@@ -61,6 +71,8 @@ pub(crate) async fn get_metrics_range(
         latest: latest.map(to_rfc3339),
     }))
 }
+
+// ── TASK-029-I: Historical metrics ──────────────────────────────
 
 pub(crate) async fn get_historical_metrics(
     State(state): State<Arc<AppState>>,
@@ -175,8 +187,22 @@ pub(crate) async fn get_historical_metrics(
     }))
 }
 
+// ── Historical metrics SSE streaming (Splunk-style chunked) ───────
+
+/// The most hourly chunks one historical stream plans: 100 days. The 1-minute aggregate the chunks
+/// read, and the range is planned from, keeps 90 days (its retention policy in
+/// `METRICS_SCHEMA_SQL`), so in production nothing is cut; the bound stops a database whose
+/// retention was lifted from making one request run for as many hours as the history is old.
 pub(crate) const HISTORY_MAX_CHUNKS: i64 = 24 * 100;
 
+/// The hourly chunks `[start, end)` of the historical stream, oldest first and contiguous (each
+/// one starts where the one before ended); the last one ends at `end`. `start` and `end` are
+/// bucket bounds (see `stream_historical_metrics`); `end <= start` plans nothing.
+///
+/// A range longer than `HISTORY_MAX_CHUNKS` hours is planned from its NEWEST end: whole hours
+/// are skipped at the old end, so the grid stays on a bucket start and the chunks stay
+/// contiguous (VEZHA-154 QA: a history with one sample 400 days back and one now streamed
+/// 9600 chunks, 9599 of them empty, for 20 s on one metrics connection).
 pub(crate) fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Timestamp)> {
     let mut chunks = Vec::new();
     let hours = (datetime::seconds_between(end, start) + 3599) / 3600;
@@ -189,8 +215,12 @@ pub(crate) fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Time
     chunks
 }
 
+/// The 400 of a `from` or `to` of the historical stream that is no instant (VEZHA-20; the next
+/// free code of the 0x000E family after `ERR_HISTORY_STREAM_CHUNK`).
 pub(crate) const ERR_HISTORY_STREAM_BOUND: u64 = 0x000E0006;
 
+/// One optional bound of the historical stream: absent or empty = `None`, RFC 3339 or a UTC time
+/// without an offset (the formats `historical-metrics` reads) = the instant, anything else a 400.
 pub(crate) fn parse_history_bound(value: Option<&str>) -> Result<Option<Timestamp>, ApiError> {
     match value {
         Some(s) if !s.is_empty() => datetime::parse_rfc3339(s)
@@ -201,11 +231,16 @@ pub(crate) fn parse_history_bound(value: Option<&str>) -> Result<Option<Timestam
     }
 }
 
+/// The start of the minute of `t` (UTC).
 pub(crate) fn floor_to_minute(t: Timestamp) -> Timestamp {
     let secs = datetime::unix_secs(t);
     datetime::from_unix(secs - secs.rem_euclid(60), 0).unwrap_or(t)
 }
 
+/// The start of the coarse bucket of `interval` minutes that holds `t`: the hour of `t` plus a
+/// whole number of intervals into it, all in UTC, the expression the chunk query and
+/// `historical-metrics` stamp their buckets with (`date_trunc('hour', bucket, 'UTC') +
+/// (minute / interval) * interval`).
 pub(crate) fn coarse_bucket_start(t: Timestamp, interval: i32) -> Timestamp {
     let secs = datetime::unix_secs(t);
     let into_hour = secs.rem_euclid(3600);
@@ -217,6 +252,24 @@ pub(crate) fn coarse_bucket_start(t: Timestamp, interval: i32) -> Timestamp {
     .unwrap_or(t)
 }
 
+/// The hourly chunks of the historical stream of one server (VEZHA-20): the available range
+/// (`earliest`, `latest` of `load_metrics_range`, the same as `metrics-range`) clamped to the
+/// optional window `from` / `to`, which has the semantics of `historical-metrics`: the buckets
+/// with `from <= bucket <= to`. A bound outside the range is clamped to it; no data, a window
+/// outside the range and `from > to` all plan NOTHING (a stream of the `done` event alone, 0 of
+/// 0, the way `historical-metrics` answers an empty window with an empty list). The scale is the
+/// one of the BUCKETS the chunks read (VEZHA-154): a chunk keeps the buckets
+/// `bucket >= chunk_start AND bucket < chunk_end` and a bucket is stamped with its START, so the
+/// grid starts on the coarse bucket that holds the first instant and ends at the END of the
+/// minute of the last one (a bucket stamped exactly at the newest sample, or the only sample of
+/// a server, is inside the range, not on its open end). Every chunk is a whole number of hours
+/// long, so every later boundary is a coarse bucket start as well: no coarse bucket is split
+/// between two chunks (and sent twice). Hours and minutes are taken in UTC, whatever the time
+/// zone of the database session is: in a zone that changes by 30 minutes inside the range
+/// (Australia/Lord_Howe) the zone's hours drift off the grid of fixed 3600 s chunks, so a coarse
+/// bucket of 45 or 60 minutes was cut between two chunks and sent twice (VEZHA-154 QA). Only the
+/// first chunk's lower bound is then moved up to the window's own `from`, so the first coarse
+/// bucket holds only the minutes at or after it.
 pub(crate) fn plan_history_stream(
     earliest: Option<Timestamp>,
     latest: Option<Timestamp>,
@@ -243,10 +296,19 @@ pub(crate) fn plan_history_stream(
     chunks
 }
 
+/// Code of the error event that ends the historical stream when a chunk cannot be read
+/// (VEZHA-150; the next free code of the 0x000E family after `0x000E0004`).
 pub(crate) const ERR_HISTORY_STREAM_CHUNK: u64 = 0x000E0005;
 
+/// The text of that event: fixed, never the database's own text and never SQL.
 pub(crate) const HISTORY_STREAM_CHUNK_ERROR: &str = "failed to read historical metrics";
 
+/// The event that ends a historical stream whose chunk failed (VEZHA-150): an SSE event NAMED
+/// `error` whose data has the body of an [`ApiError`] (`{"error": text, "code": "0x000E0005"}`).
+/// The name is what the browser's `EventSource` routes to its `onerror` handler (an unnamed
+/// event would reach `onmessage` and be read as a chunk), the handler the history view already
+/// has for a stream that ends without `done`: it keeps the partial chart and says it is not the
+/// whole history, or says the load failed when nothing was drawn.
 pub(crate) fn history_stream_error_event() -> SseEvent {
     let body = serde_json::json!({
         "error": HISTORY_STREAM_CHUNK_ERROR,

@@ -11,6 +11,9 @@ pub(crate) async fn run_enrollment_mode() -> Result<()> {
     grpc_modes::run_enrollment_server(bind_addr, state, shutdown_signal()).await
 }
 
+/// The enrolment lock-out protection (`ENROLMENT_LOCK_COOLDOWN_SECONDS`,
+/// `ENROLMENT_PEER_FAILURE_LIMIT`, `ENROLMENT_PEER_FAILURE_WINDOW_SECONDS`, and the
+/// `TRUSTED_PROXY_COUNT` that decides who a peer is) and what it says about it at start.
 pub(crate) fn enrolment_guard_from_lookup(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Arc<grpc_modes::EnrolmentGuard>, String> {
@@ -47,6 +50,9 @@ pub(crate) async fn run_ingress_mode() -> Result<()> {
     grpc_modes::run_ingress_server(bind_addr, state, shutdown_signal()).await
 }
 
+/// The ingress protection (`INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER`,
+/// `INGRESS_MAX_STREAMS_PER_PEER`, and the `TRUSTED_PROXY_COUNT` that decides who a peer is) and
+/// what it says about it at start.
 pub(crate) fn ingress_guard_from_lookup(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Arc<grpc_modes::IngressGuard>, String> {
@@ -75,6 +81,9 @@ pub(crate) fn ingress_guard_from_lookup(
     )))
 }
 
+/// The reverse proxies whose `X-Forwarded-For` the agent ingress believes when it places a hello
+/// (`TRUSTED_PROXY_CIDRS`, VEZHA-161: unset or blank is loopback + RFC 1918 + the IPv6 unique-local
+/// range, `none` trusts nobody, a malformed value stops the start) and what it says about it.
 pub(crate) fn trusted_proxies_from_lookup(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Arc<client_ip::TrustedProxies>, String> {
@@ -96,6 +105,8 @@ pub(crate) fn trusted_proxies_from_lookup(
     Ok(Arc::new(proxies))
 }
 
+/// [`client_ip::proxy_chain_warning`] for the environment's `TRUSTED_PROXY_COUNT` and
+/// `TRUSTED_PROXY_CIDRS`. A malformed count is reported by the guards that own it: no line here.
 pub(crate) fn proxy_chain_warning_from_lookup(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
@@ -104,6 +115,10 @@ pub(crate) fn proxy_chain_warning_from_lookup(
     client_ip::proxy_chain_warning(count, lookup(client_ip::TRUSTED_PROXY_CIDRS_KEY).as_deref())
 }
 
+/// The runtime of `MODE=enrollment` (`ingress_guard` is `None`) and of `MODE=ingress`. Only the
+/// ingress places a hello, so only the ingress reads `TRUSTED_PROXY_CIDRS` (VEZHA-161 TL review,
+/// F5): the enrolment service does not use it and does not stop on a malformed value. The one
+/// builder both modes go through, so that a test starts it as the process does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grpc_runtime_from_parts(
     pool: PgPool,

@@ -98,6 +98,8 @@ pub(crate) async fn get_server(
     Ok(Json(resp))
 }
 
+// ── TASK-029-B: Server CRUD parity ──────────────────────────────
+
 pub(crate) async fn update_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -231,6 +233,13 @@ pub(crate) async fn pause_server(
     Ok(Json(resp))
 }
 
+/// The one statement of `delete_server` (VEZHA-68), the dependents in the order the handler
+/// always used: the events of the server's incidents, the incidents, the server's
+/// `server_reconnect` code of the unified `otps` table (polymorphic, no foreign key can reach
+/// it), then the server's row. An error in any step undoes the others, so a failure leaves
+/// nothing deleted. No `BEGIN`: the pool's one connection is shared by every task (the
+/// precedent is `ISSUE_LICENSE_SQL`). The rest of the server (its licence assignments, its
+/// per-table reconnect code, the incident snapshots) goes by foreign-key cascade, as before.
 pub(crate) const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
        DELETE FROM incident_events \
        WHERE incident_id IN (SELECT id FROM incidents WHERE server_id = $1) RETURNING 1 \
@@ -241,14 +250,28 @@ pub(crate) const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
      ) \
      DELETE FROM servers WHERE id = $1";
 
+/// The first statement of the server delete's transaction (VEZHA-33 D2 QA-fix): takes the row lock
+/// that a reconnect mint's `FOR KEY SHARE` waits on (see `generate_reconnect_otp`).
 pub(crate) const LOCK_SERVER_ROW_SQL: &str = "SELECT 1 FROM servers WHERE id = $1 FOR UPDATE";
 
+/// Is the legacy `enrollment_otps` table there? Only a database created by the retired .NET
+/// migrations (`InitialCreate`) has it: this repository's schema script never creates it. The
+/// probe keeps the statement below from ever naming a table that is missing (VEZHA-68 TL).
 pub(crate) const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str =
     "SELECT to_regclass('enrollment_otps') IS NOT NULL";
 
+/// `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON DELETE action), so a
+/// leftover row would fail the server's delete: the row goes first, as in the handler before
+/// VEZHA-68. (`server_certificates.server_id` cascades; `enrollment_otps.cluster_id` cascades.)
 pub(crate) const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str =
     "DELETE FROM enrollment_otps WHERE server_id = $1";
 
+/// Best effort and OUTSIDE the one statement of `DELETE_SERVER_SQL` (a missing table cannot be
+/// part of it), but INSIDE the transaction of the server delete (VEZHA-33 D2, handoff item 8): when
+/// the statement that follows fails, the legacy row it removed comes back with the rollback. On a
+/// database without the legacy table nothing runs but the probe; an error of the delete is
+/// logged and ignored (it runs in a savepoint, so it does not end the transaction), like the old
+/// handler's ignored deletes.
 pub(crate) async fn delete_legacy_enrollment_otps(tx: &mut pg_pool::Tx<'_>, server_id: Uuid) {
     let present = match tx.query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[]).await {
         Ok(row) => row.get::<_, bool>(0),

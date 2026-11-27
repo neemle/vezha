@@ -12,6 +12,10 @@ pub(crate) fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {
     }
 }
 
+/// How one exchange with the Keycloak admin API fails: what is logged and what the caller is
+/// told, for the two ways it can go wrong (BERSERK run 1, stage 3, P2: this was written out in
+/// each of the calls below). Every answer is a 500 and the text is public: the log line
+/// names the call, never a body (see [`keycloak_exchange`]).
 pub(crate) struct KeycloakFailure {
     /// Logged when no answer came (connection, timeout).
     pub(crate) transport_log: &'static str,
@@ -22,6 +26,8 @@ pub(crate) struct KeycloakFailure {
     pub(crate) status_text: &'static str,
 }
 
+/// The request of one Keycloak admin API call: `method` on `/admin/realms/{realm}{path}` with
+/// the admin bearer token and, when given, a JSON body.
 pub(crate) fn keycloak_admin_request(
     oidc: &OidcConfig,
     method: reqwest::Method,
@@ -43,6 +49,12 @@ pub(crate) fn keycloak_admin_request(
     }
 }
 
+/// Sends `request` and checks the answer: a transport failure or a status that is neither a
+/// success nor one of `pass` is logged by `failure` and answered with its 500. A status in
+/// `pass` comes back as `Ok` for the caller to read (a 404 that means "already gone", a 409
+/// that means "exists"). The body of a refused answer is read and thrown away: Keycloak can
+/// echo client-secret hints, tokens or the password just sent, and only the status is of use
+/// to an operator; the rest is leak surface.
 pub(crate) async fn keycloak_exchange(
     request: reqwest::RequestBuilder,
     failure: &KeycloakFailure,
@@ -61,6 +73,8 @@ pub(crate) async fn keycloak_exchange(
     Ok(response)
 }
 
+/// The JSON body of an answer that was a success; a body that is not JSON is logged by
+/// `log` and answered with the 500 of `code`.
 pub(crate) async fn keycloak_json(
     response: reqwest::Response,
     log: &'static str,
@@ -78,6 +92,8 @@ pub(crate) async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String
         .map(|(token, _expires_in)| token)
 }
 
+/// The admin token and the `expires_in` (seconds) the identity provider gave it, if it said (the
+/// session watchdog caches the token for part of that time, see `idp_standing`).
 pub(crate) async fn request_keycloak_admin_token(
     oidc: &OidcConfig,
 ) -> Result<(String, Option<u64>), ApiError> {
@@ -140,6 +156,11 @@ pub(crate) async fn request_keycloak_admin_token(
         .ok_or_else(|| ApiError::internal(0x00010004, "identity provider admin token missing"))
 }
 
+/// The Keycloak user representation of a self-serve registration. `emailVerified` is FALSE: the
+/// registrant never proved that the address is theirs (BERSERK run 2 fix batch, F3; it was
+/// `true`), and an invitation sent to that address is accepted only for a token whose
+/// `email_verified` claim is true (VEZHA-70), so a registrant must not be able to claim somebody
+/// else's invitation just by typing their address.
 pub(crate) fn keycloak_registration_payload(
     email: &str,
     first: &str,
@@ -239,6 +260,10 @@ pub(crate) async fn create_keycloak_user(
     Ok(())
 }
 
+/// Set the `enabled` flag on a Keycloak user (block/unblock).
+/// Performs `PUT /admin/realms/{realm}/users/{id}` with `{ "enabled": <bool> }`.
+/// A 404 Not Found from Keycloak is treated as a success for block/unblock
+/// (the Vezha-side state is still authoritative for login rejection).
 pub(crate) async fn keycloak_set_user_enabled(
     oidc: &OidcConfig,
     admin_token: &str,
@@ -268,6 +293,8 @@ pub(crate) async fn keycloak_set_user_enabled(
     Ok(())
 }
 
+/// Delete a user in Keycloak (`DELETE /admin/realms/{realm}/users/{id}`).
+/// A 404 is treated as success (already deleted).
 pub(crate) async fn keycloak_delete_user(
     oidc: &OidcConfig,
     admin_token: &str,
@@ -294,8 +321,21 @@ pub(crate) async fn keycloak_delete_user(
     Ok(())
 }
 
+/// The realm role whose presence in a token's `realm_access.roles` makes a platform admin
+/// (see `verify_admin_role`, which reads the same name).
 pub(crate) const PLATFORM_ADMIN_REALM_ROLE: &str = "platform-admin";
 
+/// Grants (`grant = true`) or removes the realm role [`PLATFORM_ADMIN_REALM_ROLE`] of a
+/// Keycloak user (VEZHA-84): the platform-admin role is owned by the identity provider, the
+/// token claim overwrites the stored flag on the user's next request, so a role change has to
+/// be made THERE to last. Two calls: `GET /admin/realms/{realm}/roles/{role}` for the role's
+/// representation (its id), then `POST` (grant) or `DELETE` (remove)
+/// `/admin/realms/{realm}/users/{id}/role-mappings/realm` with that representation. Both are
+/// idempotent in Keycloak (a role already held / not held answers 204 as well).
+///
+/// Unlike block / unblock / delete, a 404 is NOT a success here: a user Keycloak does not
+/// know cannot hold the role, and the caller stores nothing on an `Err`. Response bodies are
+/// kept out of the logs, as in the calls above.
 pub(crate) async fn keycloak_set_platform_admin_role(
     oidc: &OidcConfig,
     admin_token: &str,
@@ -361,6 +401,10 @@ pub(crate) async fn keycloak_set_platform_admin_role(
     Ok(())
 }
 
+/// Runs every 5 minutes: for each non-deleted `app_users` row, query the
+/// Keycloak admin API and LOG a warning if the user is missing.
+/// Does NOT auto-tombstone — admins must delete users manually via the UI
+/// to prevent accidental mass deletion during Keycloak restarts/outages.
 pub(crate) async fn sync_keycloak_users_loop(state: Arc<AppState>) {
     let interval = StdDuration::from_secs(5 * 60);
     tokio::time::sleep(StdDuration::from_secs(30)).await;
@@ -426,6 +470,10 @@ pub(crate) async fn sync_keycloak_users_once(state: &AppState) -> Result<(), Api
     Ok(())
 }
 
+/// Check if a user still exists in Keycloak.
+/// Returns `Ok(true)` on 2xx, `Ok(false)` on 404, and Err on all other
+/// failures (including transport/5xx), so callers can distinguish a true
+/// "gone" from a transient error.
 pub(crate) async fn keycloak_user_exists(
     oidc: &OidcConfig,
     admin_token: &str,

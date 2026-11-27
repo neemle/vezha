@@ -69,6 +69,10 @@ pub(crate) async fn refresh(
     Ok((set_auth_cookies(&response), Json(response)))
 }
 
+/// TASK-040-K cookie-cutover finale — refresh using only the
+/// refresh cookie, no body. Used by the SPA's silentRefresh after
+/// the v1.11.29 oidc-exchange flow stopped putting tokens in
+/// localStorage. Rotates both cookies, returns minimal user info.
 pub(crate) async fn refresh_cookie(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -98,6 +102,9 @@ pub(crate) async fn refresh_cookie(
     Ok((cookies, Json(OidcExchangeResponse { user: me })))
 }
 
+/// TASK-040-K — clear the httpOnly auth cookies. Must be called
+/// from the SPA before navigating to Keycloak's end-session endpoint
+/// because the SPA can't clear httpOnly cookies itself.
 pub(crate) async fn logout(headers: HeaderMap) -> Result<(HeaderMap, StatusCode), ApiError> {
     // VEZHA-64 (5): counted in the burst bucket of the address like the other cookie routes.
     enforce_auth_rate_limit(&headers, "logout")?;
@@ -125,6 +132,8 @@ pub(crate) async fn auth_me(
     }))
 }
 
+/// Returns the OIDC configuration the frontend needs for Authorization Code + PKCE.
+/// This endpoint is unauthenticated so the login page can call it.
 pub(crate) async fn oidc_config(State(state): State<Arc<AppState>>) -> Json<OidcConfigResponse> {
     Json(OidcConfigResponse {
         issuer_url: state.oidc.external_issuer_url.clone(),
@@ -132,6 +141,9 @@ pub(crate) async fn oidc_config(State(state): State<Arc<AppState>>) -> Json<Oidc
     })
 }
 
+/// VEZHA-64 (3), as a pure function: is the e-mail the identity provider vouches for the one the
+/// caller named? Case-insensitive (ASCII, as the submitted e-mail is lower-cased), the vouched
+/// value trimmed; `submitted` is the caller's already trimmed and lower-cased e-mail.
 pub(crate) fn vouched_email_is_submitted(vouched: &str, submitted: &str) -> bool {
     vouched.trim().eq_ignore_ascii_case(submitted)
 }
@@ -223,6 +235,8 @@ pub(crate) async fn oidc_exchange(
     Ok((cookies, Json(OidcExchangeResponse { user: me })))
 }
 
+/// The refreshed tokens and the user they belong to (synced once, invitations accepted at this
+/// sign-in).
 pub(crate) async fn refresh_oidc(
     state: &AppState,
     payload: &RefreshRequest,

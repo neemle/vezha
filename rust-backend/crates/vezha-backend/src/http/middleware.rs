@@ -2,6 +2,18 @@
 
 use crate::*;
 
+/// CSRF synchronizer enforcement (TASK-040-K cookie-cutover finale).
+///
+/// When the request authenticates via the `auth_token` cookie *and*
+/// uses an unsafe HTTP method (POST/PUT/PATCH/DELETE), require
+/// `X-CSRF-Token` to match the `csrf_token` cookie. Bearer-token
+/// auth requests bypass this — they're API consumers (CLI / curl)
+/// that aren't subject to CSRF.
+///
+/// Routes that are inherently safe (login / oidc-exchange /
+/// refresh-cookie / oidc-config) bypass this check because no
+/// auth_token cookie is in play yet on those calls; the legacy
+/// rate limiter is the only protection there.
 pub(crate) async fn csrf_guard(
     request: axum::extract::Request,
     next: axum::middleware::Next,

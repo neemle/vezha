@@ -2,6 +2,9 @@
 
 use crate::*;
 
+/// `$1`..`$5` the favourite (id, user, cluster, pattern, display name), `$6` the client
+/// address. `ON CONFLICT DO NOTHING` inserts nothing for a duplicate and then writes no audit
+/// row; the number of rows written (`0` or `1`) is the route's "was it inserted".
 pub(crate) const CREATE_PROCESS_FAVORITE_SQL: &str = "\
 WITH ins AS ( \
   INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name) \
@@ -17,6 +20,7 @@ WITH ins AS ( \
 ) \
 SELECT count(*)::bigint AS written FROM ins";
 
+/// `$1` the favourite, `$2` the actor, `$3` the client address.
 pub(crate) const DELETE_PROCESS_FAVORITE_SQL: &str = "\
 WITH del AS ( \
   DELETE FROM process_favorites WHERE id = $1::uuid \
@@ -29,6 +33,8 @@ WITH del AS ( \
   RETURNING id \
 ) \
 SELECT count(*)::bigint AS written FROM audit";
+
+// ── TASK-029-D: Process favorites CRUD ──────────────────────────
 
 pub(crate) async fn list_process_favorites(
     State(state): State<Arc<AppState>>,
@@ -92,6 +98,13 @@ pub(crate) async fn list_process_favorites(
     Ok(Json(favorites))
 }
 
+/// Whether a stored favourite pattern looks like a command line WITH arguments (VEZHA-215)
+/// rather than a name or an executable: an absolute path followed by anything, or a later word
+/// that is an option (`-x`, `--password=...`), an assignment (`KEY=value`), an address
+/// (`user@host`) or a URL. A heuristic by design: a pattern is free text, and a secret passed as
+/// a bare positional argument is not recognised (the reviewed cleanup of TESTING.md is for
+/// those). Titles such as `nginx: master` carry no argument and are left alone: alert rules
+/// are keyed by the pattern.
 pub(crate) fn favorite_pattern_carries_arguments(pattern: &str) -> bool {
     let mut words = pattern.split_whitespace();
     let Some(first) = words.next() else {
@@ -110,6 +123,10 @@ pub(crate) fn favorite_pattern_carries_arguments(pattern: &str) -> bool {
         })
 }
 
+/// The pattern of a favourite as the reader of the list may see it (VEZHA-215): as stored for
+/// Owner, Admin and platform admin (`full`), and for everyone below only its first word (the
+/// executable) when it looks like a command line with arguments. Its id, name, owner and
+/// date stay, so the entry can still be listed and deleted.
 pub(crate) fn favorite_pattern_for_reader(pattern: String, full: bool) -> String {
     if full || !favorite_pattern_carries_arguments(&pattern) {
         return pattern;

@@ -43,14 +43,21 @@ pub(crate) async fn serve_agent_download(
     stream_agent_download(found, Some(permit))
 }
 
+/// The size of one read of an agent binary being served.
 pub(crate) const AGENT_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
+/// A regular file opened for serving, with its size; a missing file, a directory or anything
+/// else that is not a file is `None`.
 pub(crate) async fn open_regular_file(path: &Path) -> Option<(tokio::fs::File, u64)> {
     let file = tokio::fs::File::open(path).await.ok()?;
     let meta = file.metadata().await.ok()?;
     meta.is_file().then_some((file, meta.len()))
 }
 
+/// The files that may answer a download of `filename`, best first, as `(path, name served)`: the
+/// self-extracting `.sfx` (served as `<name>.sh`), then the raw binary. `None` for a name that is
+/// not a known agent binary: the whitelist is the only defence of the path, nothing else the
+/// caller sent reaches it. Pure (BERSERK run 2 stage 3: the path logic out of the IO).
 pub(crate) fn agent_download_candidates(
     base: &Path,
     filename: &str,
@@ -66,6 +73,11 @@ pub(crate) fn agent_download_candidates(
     })
 }
 
+/// The unauthenticated download of an agent binary (VEZHA-225): the file is STREAMED, a chunk
+/// at a time, with its `Content-Length`; it is never read into memory as a whole (the binary is
+/// about 190 MB, and reading it per request let a few parallel requests cost the backend
+/// gigabytes). The route itself (`serve_agent_download`) charges the limits between the two steps
+/// below; this is the whole download without them (the tests of the streaming).
 #[cfg(test)]
 pub(crate) async fn agent_download_response(base: &Path, filename: &str) -> Response {
     match locate_agent_download(base, filename).await {
@@ -74,8 +86,12 @@ pub(crate) async fn agent_download_response(base: &Path, filename: &str) -> Resp
     }
 }
 
+/// An agent binary found for serving: the open file, its size and the name it is served under.
 pub(crate) type FoundDownload = ((tokio::fs::File, u64), String);
 
+/// Looks the name up: only known agent binary names, the .sfx (self-extracting) first if present,
+/// else the raw one. `None` for a name that is not a known binary or has no regular file (a 404
+/// that is not charged to any limit, VEZHA-22 TL notes finding 1).
 pub(crate) async fn locate_agent_download(base: &Path, filename: &str) -> Option<FoundDownload> {
     let candidates = agent_download_candidates(base, filename)?;
     for (path, serve_name) in candidates {
@@ -86,6 +102,9 @@ pub(crate) async fn locate_agent_download(base: &Path, filename: &str) -> Option
     None
 }
 
+/// The response of a found binary. The body owns the `permit` (when the route charged one): it is
+/// released when the last chunk was read, a read failed, the client left (the body is dropped) or
+/// the response was never polled, whichever comes first.
 pub(crate) fn stream_agent_download(
     found: FoundDownload,
     permit: Option<abuse_limits::DownloadPermit>,
@@ -179,6 +198,11 @@ pub(crate) async fn serve_metrics(
     ))
 }
 
+/// Update the DB-derived gauges of `/metrics` from the business database. A scrape that cannot read them (VEZHA-214: the pool has no connection or the
+/// statement fails) keeps serving, as before, the LAST values of the gauges, and now says so:
+/// `vezha_db_up` is 0 while they are stale and 1 when the last scrape could read them. The
+/// existing gauges keep their names and values. The first failure after a good scrape is
+/// logged once at warn, and the recovery at info, not one line per scrape of an outage.
 pub(crate) async fn refresh_db_gauges(state: &AppState) {
     let pool = &state.business_db;
     let read = async {
@@ -223,10 +247,16 @@ pub(crate) fn should_expose_swagger_ui() -> bool {
     swagger_exposed_by(&env_lookup)
 }
 
+/// VEZHA-64 (9): the swagger UI is exposed unless the deployment is production, by the same
+/// definition as `AppConfig` ([`production_by`]). (Stage 2 of run 2 FIXED a divergence: this read
+/// `first_present` over the four spellings, so a blank-looking or false `production=0` listed
+/// before `PRODUCTION=true` shadowed the true one and the UI stayed exposed in production.)
 pub(crate) fn swagger_exposed_by(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     !production_by(lookup)
 }
 
+/// Production if ANY spelling of the flag says so ([`PRODUCTION_KEYS`]: the real key and the
+/// legacy `produnction` typo that `docker-compose.yml` still passes and tests pin).
 pub(crate) fn production_by(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     PRODUCTION_KEYS
         .iter()

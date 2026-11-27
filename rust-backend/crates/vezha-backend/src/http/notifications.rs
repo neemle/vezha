@@ -2,6 +2,7 @@
 
 use crate::*;
 
+/// What `insert_notification_channel` did.
 pub(crate) enum ChannelInsert {
     Created,
     /// The user already has `EMAIL_UNVERIFIED_CHANNELS_PER_USER` unverified Email channels (VEZHA-201);
@@ -9,6 +10,20 @@ pub(crate) enum ChannelInsert {
     CapReached,
 }
 
+/// Stores a new notification channel, unless it is an Email channel and its user already has
+/// `EMAIL_UNVERIFIED_CHANNELS_PER_USER` unverified Email channels (verified channels and other
+/// types are not counted).
+///
+/// The column set follows the table the database really has (a `config_json` or a `config` column,
+/// with or without `created_at`, `verified` and (VEZHA-117) `display_name`), as before VEZHA-201.
+///
+/// Check and insert are ONE statement (`INSERT ... SELECT ... WHERE count < N`) in a transaction
+/// that first takes the user's advisory lock (VEZHA-33 D1; before it, a second statement counted
+/// again after the insert and took the new row back when the count was above N). Two creates for one
+/// user, on any connection of any replica, serialise on the lock, and the second one's statement
+/// starts (and takes its snapshot) after the first one committed: exactly N channels are admitted
+/// however many requests arrive together, no row above N is ever visible, and nobody is turned
+/// away that fits under the cap. Creates for different users do not wait for each other.
 pub(crate) async fn insert_notification_channel(
     conn: &mut pg_pool::PgConn,
     channel: &NotificationChannel,
@@ -100,6 +115,8 @@ pub(crate) async fn insert_notification_channel(
     })
 }
 
+/// The advisory lock (transaction-scoped, released by the commit or the rollback) that serialises
+/// the creation of Email channels of one user (`insert_notification_channel`).
 pub(crate) const CHANNEL_USER_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(\
      hashtextextended('vezha:notification-channels:' || $1::uuid::text, 0))";
 
@@ -175,6 +192,14 @@ pub(crate) async fn list_notification_channels(
     Ok(Json(channels))
 }
 
+/// VEZHA-126: the ONE ownership decision of the four routes that take a channel id (delete,
+/// PUT display-name, send-otp, verify-otp). A channel that exists but belongs to someone else is
+/// answered exactly like an unknown id (same status, code and text: there is no existence oracle),
+/// for every caller that is not its owner. `channel_owner` is `None` for an unknown id.
+/// `platform_admin_may` is the delete route's override, which is pinned and is not given to the
+/// other three (a platform admin mailing a code to, or verifying one for, a user's address is an
+/// owner decision, see TESTING.md). `not_found_code` is the route's own code for "no such channel",
+/// so a route's answer for an unknown id is exactly what it was before.
 pub(crate) fn require_channel_owner(
     channel_owner: Option<Uuid>,
     auth: &AuthContext,
@@ -187,6 +212,8 @@ pub(crate) fn require_channel_owner(
     }
 }
 
+/// `require_channel_owner` for a channel row loaded with its `user_id` column: the row of a
+/// channel the caller may act on.
 pub(crate) fn owned_channel_row(
     row: Option<tokio_postgres::Row>,
     auth: &AuthContext,
@@ -300,8 +327,13 @@ pub(crate) struct VerifyOtpRequest {
     pub(crate) otp: String,
 }
 
+/// How many guesses one emailed verification code allows (VEZHA-102). Once a code has been
+/// compared this many times, every later attempt is refused (429, `0x00060018`) until a new
+/// `send-otp` stores a fresh code (which also resets the count). A product parameter: raising
+/// it makes the 6-digit code easier to walk, lowering it makes a mistyped code costlier.
 pub(crate) const EMAIL_VERIFY_MAX_ATTEMPTS: i32 = 5;
 
+/// What `take_email_verify_attempt` found for a `verify-otp` attempt.
 pub(crate) enum VerifyAttempt {
     /// An attempt was taken: the stored code to compare with the one sent, and how many attempts
     /// this code has taken now (this one included).
@@ -312,6 +344,19 @@ pub(crate) enum VerifyAttempt {
     NoCode,
 }
 
+/// Takes one of the attempts of the channel's stored verification code. Every attempt, right or
+/// wrong, takes one.
+///
+/// ONE statement checks and counts: concurrent attempts serialise on the row and each re-checks
+/// `attempts < N` after the one before it committed, so at most N guesses are ever compared per
+/// code however many arrive at once or through however many connections or replicas (a
+/// read-then-write here would let every parallel guess see the old count). A used-up code stays
+/// stored: the resend guard of `send-otp` reads its expiry from the row (VEZHA-33 D1: there
+/// is no in-memory copy any more), so a lock-out does not let anyone request a new code earlier
+/// than the guard allows.
+///
+/// Whether the code is used up is decided here, before any comparison, so a lock-out is answered
+/// the same way for the right code and for a wrong one.
 pub(crate) async fn take_email_verify_attempt(
     client: &tokio_postgres::Client,
     channel_id: Uuid,
@@ -348,18 +393,44 @@ pub(crate) async fn take_email_verify_attempt(
     })
 }
 
+// ---- VEZHA-201: caps on the abuse of email verification -----------------------------------
+//
+// VEZHA-102 limits the guesses at ONE code. Nothing limited how many codes, channels or
+// addresses one member could use, so the platform could be made to mail a third party's address
+// again and again, and the 6-digit codes could be walked across channels. Three product
+// parameters, one constant each (the numbers are the ticket's own examples); raising one makes
+// the abuse it caps cheaper, lowering one makes a legitimate retry costlier:
+//
+// 1. per DESTINATION ADDRESS, across channels and users: at most this many verification mails
+//    an hour and a day (a sliding window, counted in the database, so every replica agrees).
 pub(crate) const EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR: i64 = 3;
 
 pub(crate) const EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY: i64 = 10;
 
+/// 2. per USER: at most this many unverified Email channels (verified and non-Email channels
+///    are not counted).
 pub(crate) const EMAIL_UNVERIFIED_CHANNELS_PER_USER: i64 = 10;
 
+/// 3. per CHANNEL, over its lifetime and across all of its codes: this many failed verifications,
+///    then its verification is locked for `EMAIL_VERIFY_LOCK_SECONDS`.
 pub(crate) const EMAIL_VERIFY_LIFETIME_FAILURES: i32 = 25;
 
 pub(crate) const EMAIL_VERIFY_LOCK_SECONDS: i64 = 24 * 60 * 60;
 
+/// 4. per USER (TL review): at most this many verification mails a day on its behalf, whatever the
+///    addresses. The per-address cap cannot bound distinct addresses (the QA mailed 1,500 of them
+///    from one account) or spellings of one mailbox that no key can fold; this one does, and with
+///    it the guesses an account can make in a day (30 codes x 5 guesses = 150 of 900,000).
 pub(crate) const EMAIL_VERIFY_SENDS_PER_USER_PER_DAY: i64 = 30;
 
+/// The key of a destination address in `email_verification_sends`: the SHA-256 (hex) of the
+/// MAILBOX the mail goes to, folded by `canonical_mailbox`. `send_email` parses the stored text as a
+/// mailbox with the very parser used here (`lettre::message::Mailbox`), so `Name <a@x.test>` and
+/// `Other <a@x.test>` (the channel route only wants an `@` and a `.`) are mailed at `a@x.test` and
+/// must share its allowance: the key is the address part of what the mail is addressed to (VEZHA-201
+/// QA: keyed on the raw text, every display name was another address and the per-address cap was open
+/// to anyone). Text that does not parse as a mailbox is never mailed; it is keyed as it stands
+/// (trimmed, lower-cased).
 pub(crate) fn email_verify_address_key(address: &str) -> String {
     use sha2::Digest;
     let trimmed = address.trim();
@@ -370,6 +441,18 @@ pub(crate) fn email_verify_address_key(address: &str) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
+/// The mailbox as the per-address cap sees it (the KEY only: the stored address and the mail's
+/// recipient are never changed). Lower case, and the spellings of one mailbox that cost nothing
+/// to write are folded, because each would otherwise be an address of its own with its own
+/// allowance (VEZHA-201 TL review: `victim+1@`, `victim+2@`, ... was 40 mails in 5 s):
+/// the quotes of a quoted local part (`"a"@x.test` is `a@x.test` to every mail server), a `+tag`
+/// (everything from the first `+`, unless the `+` starts the local part), and, for Gmail only,
+/// the dots of the local part and the `googlemail.com` alias. Over-folding is harmless (a
+/// verification mail is delayed, never lost; two real mailboxes `a+x@corp` and `a+y@corp` share an
+/// allowance); under-folding is the hole. What is NOT folded, because its meaning belongs to the
+/// provider: dots elsewhere, `-tag` or sub-domain addressing (Workspace dots, an owner decision,
+/// VEZHA-236); the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those. The
+/// Unicode spelling of a domain IS folded to its punycode spelling (`fold_domain`, VEZHA-236).
 pub(crate) fn canonical_mailbox(local: &str, domain: &str) -> String {
     let mut domain = fold_domain(domain);
     let mut local = local.to_lowercase();
@@ -391,6 +474,20 @@ pub(crate) fn canonical_mailbox(local: &str, domain: &str) -> String {
     format!("{local}@{domain}")
 }
 
+/// The domain of a mailbox as the per-address cap sees it (VEZHA-236): lower case, and a Unicode
+/// domain in its ASCII (punycode) spelling, so `bücher.example` and `xn--bcher-kva.example` are one
+/// domain (lettre validates a domain with IDNA but keeps the text as written, so without this each
+/// spelling of one domain was an address of its own with its own allowance).
+///
+/// An all-ASCII domain is only lower-cased, exactly as before: no stored key of an ASCII address
+/// changes, and an `xn--` label that is not valid punycode stays as it stands (the same key as
+/// today). A trailing dot never gets here: the `Mailbox` parser refuses it, so that text is never
+/// mailed and is keyed as it stands, as before (the key test pins it). Only a
+/// domain with a non-ASCII character goes through IDNA (UTS 46: it folds case, composed and
+/// decomposed forms, full-width characters). The raw text is converted, not the lower-cased one,
+/// because the UTS 46 mapping is the one that knows the final sigma and the like. A domain IDNA
+/// refuses cannot be mailed (lettre refused it too, or `Mailbox` parsing failed and this is never
+/// reached) and keeps the lower-cased text, the key it had before.
 pub(crate) fn fold_domain(domain: &str) -> String {
     let lower = domain.to_lowercase();
     if lower.is_ascii() {
@@ -399,6 +496,7 @@ pub(crate) fn fold_domain(domain: &str) -> String {
     idna::domain_to_ascii(domain).unwrap_or(lower)
 }
 
+/// What `reserve_email_verify_send` decided.
 pub(crate) enum SendReservation {
     /// The send is recorded; it may go ahead.
     Reserved,
@@ -407,6 +505,23 @@ pub(crate) enum SendReservation {
     Refused { retry_after_secs: u64 },
 }
 
+/// Records one verification mail to `address`, unless the address has already had
+/// `EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR` in the last hour or `..._PER_DAY` in the last day.
+///
+/// ONE statement checks and records: the row of the address is locked by the upsert and the
+/// `WHERE` of its `DO UPDATE` is evaluated again on the latest committed version of the row
+/// after a wait, so concurrent sends (from any connection or replica) are admitted one after the
+/// other and exactly as many as the caps allow get through. A count followed by an insert would
+/// let every parallel send see the old count. The same statement drops the send times older than a day
+/// from the row. Rows of addresses idle for a day are then deleted (any send does it; the table
+/// is bounded by the addresses mailed in the last day).
+///
+/// A send counts when it is ATTEMPTED, before the mail is handed to SMTP (and so before the code
+/// is stored, which VEZHA-103 moved to after the mail): the attempt is what costs the platform and
+/// the address owner something, so a failed delivery is not refunded (the code of a refused mail
+/// is no longer stored and does not start the resend guard, but the cap still counts it: a relay
+/// that refuses must not be a free probe). `now` is a parameter so the sliding window can be
+/// tested without waiting.
 pub(crate) async fn reserve_email_verify_send(
     client: &tokio_postgres::Client,
     address: &str,
@@ -424,6 +539,10 @@ pub(crate) async fn reserve_email_verify_send(
     .await
 }
 
+/// Records one verification mail on behalf of `user_id`, unless the user has already had
+/// `EMAIL_VERIFY_SENDS_PER_USER_PER_DAY` in the last day (the same single statement as the
+/// per-address cap; the hourly bound is the daily one, so only the day counts). The cap that bounds
+/// what no address key can: distinct addresses, and spellings of one mailbox that are not folded.
 pub(crate) async fn reserve_user_verify_send(
     client: &tokio_postgres::Client,
     user_id: Uuid,
@@ -440,6 +559,10 @@ pub(crate) async fn reserve_user_verify_send(
     .await
 }
 
+/// Gives back the reservation `reserve_user_verify_send` made at `now`: the user's allowance
+/// counts the mails that were really attempted, not the sends the per-address cap then refused (or
+/// a third party that used up an address would also use up the allowance of the person who keeps
+/// trying to verify it). Best effort: a failure keeps the reservation, which only costs the user.
 pub(crate) async fn refund_user_verify_send(
     client: &tokio_postgres::Client,
     user_id: Uuid,
@@ -462,6 +585,8 @@ pub(crate) async fn refund_user_verify_send(
     }
 }
 
+/// The two send logs: one row per destination address (key: hash of its mailbox) and one per user
+/// (key: the user id). The same shape and the same rules; only the names and the key differ.
 #[derive(Clone, Copy)]
 pub(crate) enum SendLog {
     Address,
@@ -549,10 +674,20 @@ pub(crate) async fn reserve_in_send_log(
     })
 }
 
+/// The window of the hourly and of the daily cap, in seconds.
 pub(crate) const SEND_LOG_HOUR_SECS: i64 = 60 * 60;
 
 pub(crate) const SEND_LOG_DAY_SECS: i64 = 24 * 60 * 60;
 
+/// `Retry-After` of a refused send (VEZHA-234): the seconds until the OLDEST send the window that
+/// tripped counts leaves that window, rounded up, at least 1. `hour_tripped` / `day_tripped` hold
+/// that window's oldest counted send when its cap is reached, else `None`; when both are, the
+/// larger wait wins (a send is admitted only with both windows below their caps). The caps keep a
+/// window at or below its cap, so the oldest send is the one whose leaving frees a place.
+///
+/// Neither tripped (the upsert refused although the snapshot of the same statement counted below
+/// both caps: a concurrent send committed in between): the wait is the shorter of the windows'
+/// oldest sends, so never more than the truth, and 1 s when the log holds nothing older.
 pub(crate) fn send_log_retry_after_secs(
     now: Timestamp,
     hour_tripped: Option<Timestamp>,
@@ -581,6 +716,7 @@ pub(crate) fn send_log_retry_after_secs(
     secs.max(1)
 }
 
+/// What `take_lifetime_verify_attempt` found.
 pub(crate) enum LifetimeAttempt {
     /// An attempt was taken; the channel's failure count now (this attempt included). The
     /// attempt that reaches `EMAIL_VERIFY_LIFETIME_FAILURES` also starts the lock.
@@ -589,6 +725,14 @@ pub(crate) enum LifetimeAttempt {
     Locked,
 }
 
+/// Takes one of the channel's lifetime verification attempts, before the code is compared.
+///
+/// ONE statement decides: it counts the attempt, starts the 24 h lock when the count reaches
+/// `EMAIL_VERIFY_LIFETIME_FAILURES`, and refuses (no row) while a lock is running, so concurrent
+/// attempts serialise on the row and exactly that many are ever compared per lock period, however
+/// they arrive. A lock that has run out starts a new period at 1. The count is zeroed by a
+/// successful verification (`verify_channel_otp`), so what it holds is the number of attempts
+/// since the last success, every one of which failed.
 pub(crate) async fn take_lifetime_verify_attempt(
     client: &tokio_postgres::Client,
     channel_id: Uuid,
@@ -619,6 +763,10 @@ pub(crate) async fn take_lifetime_verify_attempt(
     })
 }
 
+/// The refusal for a channel whose lifetime failures are used up. One answer for the right code
+/// and a wrong one, for `verify-otp` and `send-otp` alike, and it carries no count and no address.
+/// Not `0x00060018`: that answer tells the caller to request a new code, which `send-otp` refuses
+/// while the lock runs.
 pub(crate) fn email_verify_locked_error() -> ApiError {
     ApiError::too_many_requests(
         0x0006001B,
@@ -631,6 +779,9 @@ pub(crate) struct MessageResponse {
     pub(crate) message: String,
 }
 
+/// The right to mail a verification code for one channel (VEZHA-103). Taken before the mail
+/// goes out and given back when the value is dropped, on every path out of `send_channel_otp`,
+/// the dropping of a cancelled request included.
 pub(crate) struct OtpSendSlot {
     pub(crate) in_flight: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     pub(crate) channel_id: Uuid,
@@ -990,6 +1141,8 @@ pub(crate) async fn verify_channel_otp(
         created_at: to_rfc3339(created_at),
     }))
 }
+
+// ── TASK-029-E: Notification channel display-name ───────────────
 
 pub(crate) async fn update_channel_display_name(
     State(state): State<Arc<AppState>>,

@@ -79,6 +79,10 @@ pub(crate) async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
         .with_context(|| format!("auxiliary mode {mode_name} terminated with error"))
 }
 
+/// The router of the six auxiliary modes (VEZHA-64 (10): its own function so that the route
+/// inventory and the characterisation tests can build it without binding a port). It has no
+/// authentication, no CSRF guard and no client-address layer: the aux ports are not published
+/// by the production stack.
 pub(crate) fn build_aux_router(aux_state: Arc<AuxModeState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -89,6 +93,10 @@ pub(crate) fn build_aux_router(aux_state: Arc<AuxModeState>) -> Router {
         .with_state(aux_state)
 }
 
+/// Starts the background workers of a mode. VEZHA-33 T-START: a worker that needs a database the
+/// process cannot reach ENDS THE START with an error (the process exits and its supervisor restarts
+/// it), as the schema step before it does; it used to log the error and leave an auxiliary process
+/// that answered `ready` and did nothing.
 pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
     match mode {
         ServiceMode::AlertEvaluator => {
