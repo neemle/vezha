@@ -108,8 +108,8 @@ D03 scripts/ci/baseline_guard.py:338
 D03 scripts/public-export/licence_report.py:257
 D03 scripts/public-export/xsfx-pack.sh:12
 D03 scripts/public-export/xsfx-pack.sh:33
+H01 agent/src/config.rs:480
 H01 agent/src/config.rs:481
-H01 agent/src/config.rs:482
 H01 agent/src/enrol.rs:587
 H01 agent/src/enrol.rs:588
 H01 agent/src/enrol.rs:589
@@ -136,8 +136,8 @@ H02 agent/src/upgrade.rs:476
 H02 agent/src/upgrade.rs:478
 H02 agent/src/upgrade.rs:510
 H02 agent/src/upgrade.rs:541
+I02 agent/src/config.rs:480
 I02 agent/src/config.rs:481
-I02 agent/src/config.rs:482
 I02 agent/src/enrol.rs:587
 I02 agent/src/enrol.rs:588
 I02 agent/src/enrol.rs:589
@@ -255,12 +255,12 @@ T01 agent/src/config.rs:16
 T01 agent/src/config.rs:26
 T01 agent/src/config.rs:48
 T01 agent/src/config.rs:58
-T01 agent/src/config.rs:203
-T01 agent/src/config.rs:221
-T01 agent/src/config.rs:266
-T01 agent/src/config.rs:283
-T01 agent/src/config.rs:404
-T01 agent/src/config.rs:473
+T01 agent/src/config.rs:202
+T01 agent/src/config.rs:220
+T01 agent/src/config.rs:265
+T01 agent/src/config.rs:282
+T01 agent/src/config.rs:403
+T01 agent/src/config.rs:472
 T01 agent/src/enrol.rs:2
 T01 agent/src/enrol.rs:12
 T01 agent/src/enrol.rs:203
@@ -339,7 +339,8 @@ T01 agent/src/integrity.rs:1526
 T01 agent/src/integrity/fix23_tests.rs:1
 T01 agent/src/integrity/fix23_tests/qa8.rs:1
 T01 agent/src/integrity/fix23_tests/qa8.rs:7
-T01 agent/src/integrity/fix23_tests/qa8.rs:252
+T01 agent/src/integrity/fix23_tests/qa8.rs:172
+T01 agent/src/integrity/fix23_tests/qa8.rs:260
 T01 agent/src/integrity/policy.rs:1
 T01 agent/src/integrity/policy.rs:65
 T01 agent/src/integrity/policy.rs:128
@@ -511,7 +512,7 @@ T01 proto/vezha/v1/agent_control.proto:130
 T01 proto/vezha/v1/agent_control.proto:195
 T01 proto/vezha/v1/agent_control.proto:210
 T01 proto/vezha/v1/agent_control.proto:274
-T01 proto/vezha/v1/agent_control.proto:290
+T01 proto/vezha/v1/agent_control.proto:309
 T01 proto/vezha/v1/enrollment.proto:16
 T01 proto/vezha/v1/enrollment.proto:19
 T01 proto/vezha/v1/enrollment.proto:56
