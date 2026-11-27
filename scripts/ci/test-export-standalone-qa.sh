@@ -148,7 +148,7 @@ grep -v '^agent/Cargo.lock$' "$src/ci/public-export/expected-files.txt" >"$tmp/g
 run --manifest "$tmp/golden-less.txt"; check "Q2: the golden list lacks a published file" 1 'published, not in the golden list: agent/Cargo.lock'
 run --manifest "$tmp/no-such-golden.txt"; check "Q2: no golden list at all" 1 'no golden file list'
 rc=0; out=$(cd "$src" && bash "$S" --update-manifest --manifest "$tmp/golden-regen.txt" 2>&1) || rc=$?
-check "Q2: --update-manifest writes a list" 0 'wrote 172 paths'
+check "Q2: --update-manifest writes a list" 0 'wrote [0-9]+ paths'
 rc=0; cmp -s "$tmp/golden-regen.txt" "$src/ci/public-export/expected-files.txt" || rc=1
 check "Q2: the committed golden list is exactly what --update-manifest writes (no drift, header included)" 0
 # a list written by hand with comments and blank lines in other places is still compared by its paths only
