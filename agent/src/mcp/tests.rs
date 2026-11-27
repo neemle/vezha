@@ -485,7 +485,8 @@ fn qa_text(rng: &mut XorShift, bytes: &[u8]) -> String {
             text.replace_range(i..i + 1, "!");
         }
         3 => text.push_str("\n "),
-        4 => text = format!("{text}{text}"),
+        // the text repeated 2 to 5 times: the larger ones go over the request text cap (384 KiB)
+        4 => text = text.repeat(2 + rng.below(4)),
         _ => text = base64::engine::general_purpose::URL_SAFE.encode(bytes),
     }
     text
@@ -843,7 +844,10 @@ fn only_linux_offers_file_access_and_every_other_os_is_unsupported() {
         let refused = handle_command_on(&off, &command(CommandType::FsRead, "d"), os).unwrap();
         assert_eq!(refused.error, "mcp_fs_disabled", "{os:?}");
         // the probe is answered everywhere and tells the truth
-        let probe = handle_command_on(&enabled, &command(CommandType::McpProbe, "p"), os).unwrap();
+        // (a probe with no request: the envelope of an ACTIVE agent looks at a request that is there)
+        let mut probe_command = command(CommandType::McpProbe, "p");
+        probe_command.params.clear();
+        let probe = handle_command_on(&enabled, &probe_command, os).unwrap();
         assert!(probe.success, "{os:?}: {probe:?}");
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&probe.output)
