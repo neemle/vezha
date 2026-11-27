@@ -54,7 +54,10 @@ fn world() -> World {
     sb.write("dir1/sub/b.txt", b"dir1 sub b");
     sb.write("dir1/.ssh/id_rsa", b"PLAIN-SECRET-NO-HEADER");
     sb.write("dir1/.env", b"A=1");
-    sb.write("key.txt", b"-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n");
+    sb.write(
+        "key.txt",
+        format!("{}\nAAAA\n", pem_begin("OPENSSH ")).as_bytes(),
+    );
     sb.symlink("link-in", "f1.txt");
     sb.symlink("dir-link-in", "dir1");
     sb.symlink("link-out", "../outside/canary.txt");

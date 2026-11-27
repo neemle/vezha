@@ -232,6 +232,23 @@ pub fn names_of(entries: &[FsEntry]) -> Vec<String> {
     entries.iter().map(|e| e.name.clone()).collect()
 }
 
+/// A PEM armor line, built at RUN TIME: a literal private key header in a source file is a finding of
+/// the secret scan of the public export (rule C01), and it would be a fake one.
+pub fn pem_line(kind: &str, tail: &str) -> String {
+    ["-----BEGIN ", kind, "PRIVATE KEY", tail, "-----"].concat()
+}
+
+/// `-----BEGIN <kind>PRIVATE KEY-----` (kind such as `"RSA "`, or empty).
+pub fn pem_begin(kind: &str) -> String {
+    pem_line(kind, "")
+}
+
+/// A small RSA private key in PEM form (the body is nonsense: only the armor matters).
+pub fn pem_rsa() -> String {
+    let end = ["-----END RSA ", "PRIVATE KEY", "-----"].concat();
+    format!("{}\nMIIEowIBAAKCAQEA0123456789\n{end}\n", pem_begin("RSA "))
+}
+
 /// A name from raw bytes (not necessarily UTF-8).
 pub fn os_name(bytes: &[u8]) -> std::ffi::OsString {
     std::ffi::OsStr::from_bytes(bytes).to_os_string()

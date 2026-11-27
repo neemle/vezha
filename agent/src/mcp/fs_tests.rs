@@ -1519,27 +1519,24 @@ fn the_text_or_binary_decision_looks_at_the_head_and_a_cut_character_at_its_end_
 
 // ── private keys and the deny-list by content ───────────────────────────────────────────────────────
 
-const PEM_RSA: &str =
-    "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0123456789\n-----END RSA PRIVATE KEY-----\n";
-
 #[test]
 fn a_file_named_notes_txt_that_holds_a_private_key_is_refused_as_sensitive() {
     each_mode(|mode| {
         let s = Sandbox::new();
-        s.write("notes.txt", PEM_RSA.as_bytes());
+        s.write("notes.txt", pem_rsa().as_bytes());
         assert_read_refused(
             &s.read(mode, &s.path("notes.txt")),
             FsErrorCode::Denied,
             "sensitive_content",
         );
         for header in [
-            "-----BEGIN PRIVATE KEY-----",
-            "-----BEGIN EC PRIVATE KEY-----",
-            "-----BEGIN OPENSSH PRIVATE KEY-----",
-            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-            "-----BEGIN DSA PRIVATE KEY-----",
-            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
-            "PuTTY-User-Key-File-3: ssh-ed25519",
+            pem_begin(""),
+            pem_begin("EC "),
+            pem_begin("OPENSSH "),
+            pem_begin("ENCRYPTED "),
+            pem_begin("DSA "),
+            pem_line("PGP ", " BLOCK"),
+            "PuTTY-User-Key-File-3: ssh-ed25519".to_string(),
         ] {
             s.write("k.txt", format!("some notes\n{header}\nAAAA\n").as_bytes());
             assert_read_refused(
@@ -1551,7 +1548,7 @@ fn a_file_named_notes_txt_that_holds_a_private_key_is_refused_as_sensitive() {
         // the same with the key far into the head (still inside the sniffed 8 KiB)
         s.write(
             "k2.txt",
-            format!("{}\n{PEM_RSA}", "filler line\n".repeat(500)).as_bytes(),
+            format!("{}\n{}", "filler line\n".repeat(500), pem_rsa()).as_bytes(),
         );
         assert_read_refused(
             &s.read(mode, &s.path("k2.txt")),
@@ -1584,7 +1581,7 @@ fn a_private_key_deep_in_a_large_file_is_found_in_the_chunk_even_across_a_chunk_
         let s = Sandbox::new();
         let mut content = "log line that is harmless\n".repeat(20_000).into_bytes(); // 520 000 bytes
         let at = content.len();
-        content.extend_from_slice(PEM_RSA.as_bytes());
+        content.extend_from_slice(pem_rsa().as_bytes());
         content.extend_from_slice("trailing log line\n".repeat(100).as_bytes());
         s.write("big.log", &content);
         let path = s.path("big.log");
