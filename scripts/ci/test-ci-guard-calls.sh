@@ -532,6 +532,30 @@ check "PLANTED PROTOC set to a stub instead of unset" 1 'forbidden line matching
 fresh; edit_xs 's#cargo build --locked\)#cargo build --locked --offline)#'; guards
 check "PLANTED cargo --offline on the build (hides a dependency that needs the network)" 1 'forbidden line matching'
 
+# (TL review of M0-M3, F1) the eleven weakenings that kept every pinned STRING and still switched the check off: each must be red
+fresh; edit_xs 's#^(if ! cmp -s "\$work/files\.expected" "\$work/files\.actual")(; then)$#\1 \&\& false\2#'; guards
+check "PLANTED the golden compare made dead (cmp ... && false)" 1 'dead condition hides a failure'
+fresh; edit_xs 's#^if ! cmp -s ("\$work/files\.expected" "\$work/files\.actual"); then$#if ! { cmp -s \1 || true; }; then#'; guards
+check "PLANTED the golden compare wrapped in { cmp || true; } (the files.expected exemption must not cover it)" 1 'ignores a failure with \|\| true'
+fresh; edit_xs 's#^(target_dir=\$\(mktemp -d\))$#\1\ntarget_dir=/var/tmp/export-standalone-target#'; guards
+check "PLANTED target_dir re-assigned after the mktemp (QA Q1 defence off)" 1 'assigns target_dir more than once'
+fresh; edit_xs 's#^(\[ "\$have" = "\$want" \]) \|\| fail#\1 || : fail#'; guards
+check "PLANTED the toolchain check made a no-op ([ ] || : fail)" 1 'dead condition hides a failure'
+fresh; edit_xs '/^for t in scripts\/ci\/test-verify-action-pins\.sh/,/^done$/d'; guards
+check "PLANTED the whole step 3 self-test loop deleted" 1 'lost required text: fail "\$t failed inside the export"'
+fresh; edit_xs 's#^(args=\(.*--allow-unfilled-denylist)\)$#\1 --no-scan)#'; guards
+check "PLANTED --no-scan on the export.sh arguments (the scan off, the job still green)" 1 'must run its scan and its overlay'
+fresh; edit_xs 's#^(set -euo pipefail)$#\1\ncase "${GITHUB_ACTIONS:-}" in true) exit 0;; esac#'; guards
+check "PLANTED the job skipping itself in CI (case GITHUB_ACTIONS ... exit 0;;)" 1 'must not branch on the CI environment'
+fresh; edit_xs 's#^(set -euo pipefail)$#\1\nset +o errexit#'; guards
+check "PLANTED set +o errexit after set -euo pipefail" 1 'errexit may not be switched off'
+fresh; edit_xs '/^\[ -z "\$leak" \] \|\|/d'; guards
+check "PLANTED the floor-leak check deleted" 1 'lost required text: fail "the exported ci/baselines/test-floor.txt carries lines of other tiers'
+fresh; edit_xs 's#^if ! cmp -s "\$work/files\.expected"#cp "$work/files.actual" "$work/files.expected"\n&#'; guards
+check "PLANTED the golden list overwritten from the export before the compare" 1 'golden list copies must not be overwritten'
+fresh; edit_xs 's#^if \[ "\$check_only" = 1 \]; then$#if [ "$check_only" = 1 ] \|\| :; then#'; guards
+check "PLANTED every run made --check-only (if [ ... ] || :; then)" 1 'dead condition hides a failure'
+
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
 if [ "$failures" -ne 0 ]; then

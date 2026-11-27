@@ -1012,7 +1012,7 @@ else
     report "$exp_script runs a cargo build/test/clippy/check/run without --locked (QA Q3: the exported Cargo.lock must be what is built)"
   fi
   # the two reviewed greps that may end in `|| true`: the proto list and the golden list with no entry
-  if printf '%s\n' "$exp_body" | grep -E '\|\|[[:space:]]*true' | grep -vqE '^protos=|files\.expected'; then
+  if printf '%s\n' "$exp_body" | grep -E '\|\|[[:space:]]*true' | grep -vqE '^protos=\$\(grep |^grep -vE .* "\$manifest" \|'; then
     report "$exp_script ignores a failure with || true (only the proto-list grep and the golden-list grep may; QA Q3)"
   fi
   exp_forbid "set +e switches off the error exit" 'set \+e'
@@ -1020,6 +1020,17 @@ else
   exp_forbid "a PROTOC value set for the build" '(^|[[:space:];])(export[[:space:]]+)?PROTOC='
   exp_forbid "cargo must not be told to skip the lock or the network checks (--offline hides a missing dependency, --frozen is not --locked)" 'cargo[^|;&]*(--frozen|--offline)'
   exp_forbid "a bare true line (a no-op that hides a failure)" '^[[:space:]]*true[[:space:]]*$'
+  # (TL review) the pins above are strings: these forbid the usual ways to keep the text and kill the effect
+  exp_forbid "the export must run its scan and its overlay (a skipped scan or overlay is a green gate that checks nothing)" '(^|[[:space:](])--(no-scan|no-overlay)([[:space:])]|$)'
+  exp_forbid "a no-op fallback or a dead condition hides a failure" '\|\|[[:space:]]*(:|\[ ?1 ?\])([[:space:];)]|$)|&&[[:space:]]*false([[:space:];)]|$)'
+  exp_forbid "an exit 0 that is not a bare line (a skip inside a case or a one-liner)" 'exit 0[[:space:]]*(;|&|\|)'
+  exp_forbid "the script must not branch on the CI environment" 'GITHUB_ACTIONS|\$\{?CI[:}]'
+  exp_forbid "errexit may not be switched off" 'set[[:space:]]+\+o'
+  exp_forbid "the golden list copies must not be overwritten from the export" '(cp|mv|ln|tee)[[:space:]].*files\.(expected|actual)'
+  [ "$(printf '%s\n' "$exp_body" | grep -cE '^[[:space:]]*target_dir=')" -eq 1 ] || report "$exp_script assigns target_dir more than once (QA Q1: the directory must be the fresh one)"
+  exp_pin "step 3: the self-tests of the exported tooling must be fatal" 'fail "$t failed inside the export"'
+  exp_pin "step 3: the toolchain pin check must be fatal" 'fail "check-toolchain-pin.sh failed inside the export"'
+  exp_pin "step 2: a leak of other floor tiers must be fatal" 'fail "the exported ci/baselines/test-floor.txt carries lines of other tiers'
   exit0=$(printf '%s\n' "$exp_body" | grep -cE '^[[:space:]]*exit 0[[:space:]]*$' || true)
   [ "$exit0" -le 2 ] || report "$exp_script has $exit0 bare 'exit 0' lines (the reviewed ones are --check-only and --update-manifest)"
 fi
