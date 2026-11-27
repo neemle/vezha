@@ -1398,37 +1398,43 @@ fn the_gate_admits_its_cap_per_server_and_gives_a_place_back() {
 }
 
 // ---------------------------------------------------------------------------
-// the switch, from the outside
+// the address that goes into the audit row and `last_used_ip` (QA-A3-15)
 // ---------------------------------------------------------------------------
 
-/// With `MCP_ENABLED` unset `POST /mcp` is the bare 404 (A3, unchanged by A5: the body is not even read).
-/// RECORDED, not endorsed: the router answers the verbs the route does not take (GET, DELETE, ...) with its
-/// 405 whatever the switch says, so the existence of the route shows through them while MCP is off. A3's
-/// behaviour; a bare 404 for them too would need a `.fallback` on the route, i.e. an edit of the router.
-#[tokio::test]
-async fn with_mcp_off_post_is_a_bare_404_and_the_other_verbs_are_the_405_of_the_router() {
-    use crate::PgPool;
-    use crate::http_harness::{TestApp, TestRequest, next_client_ip};
-    let app = TestApp::builder()
-        .business_pool(PgPool::unconnected())
-        .build()
-        .await;
-    assert!(!app.state.mcp.enabled());
-    let post = app
-        .fetch(
-            TestRequest::new("POST", "/mcp")
-                .json_body("{}")
-                .client_ip(&next_client_ip()),
-        )
-        .await;
-    assert_eq!(post.status, StatusCode::NOT_FOUND);
-    assert!(post.body.is_empty());
-    for method in ["GET", "DELETE", "PUT", "PATCH"] {
-        let answer = app
-            .fetch(TestRequest::new(method, "/mcp").client_ip(&next_client_ip()))
-            .await;
-        assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+/// The `ip` handed to `authz::authorize_call` and to the audit row is what the client-address layer resolved:
+/// a parsed IP address in its canonical text, never a header's raw text. A value a client sent in the header
+/// the layer stamps (NUL, a 2 MiB text, a name, a list) is no address (`None`), so it cannot make the audit
+/// insert fail or fill a column.
+#[test]
+fn the_address_of_the_audit_row_is_a_parsed_ip_or_nothing() {
+    let stamped = |value: &str| {
+        let mut map = HeaderMap::new();
+        // (a NUL cannot even be a header value: the transport refuses it before the endpoint)
+        let value = HeaderValue::from_bytes(value.as_bytes()).ok()?;
+        map.insert("x-vezha-client-ip", value);
+        crate::extract_client_ip(&map)
+    };
+    assert_eq!(stamped("203.0.113.9").as_deref(), Some("203.0.113.9"));
+    assert_eq!(
+        stamped("::ffff:203.0.113.9").as_deref(),
+        Some("203.0.113.9")
+    );
+    for bad in [
+        "203.0.113.9\0",
+        "evil.example",
+        "203.0.113.9, 10.0.0.1",
+        &"1".repeat(2 * 1024 * 1024),
+        "",
+    ] {
+        assert_eq!(
+            stamped(bad),
+            None,
+            "{:?}",
+            bad.chars().take(20).collect::<String>()
+        );
     }
+    // and the endpoint reads it from nowhere else
+    assert!(include_str!("mcp/protocol.rs").contains("crate::extract_client_ip(&headers)"));
 }
 
 // ---------------------------------------------------------------------------

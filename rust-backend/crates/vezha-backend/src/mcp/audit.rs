@@ -229,7 +229,7 @@ pub(crate) async fn write_started(
 
 /// The second half of the row of a performed call: the final metadata (`ok` or `error`, the reason,
 /// `bytes`, `sha256`, the duration) replaces the `started` one. When it cannot be written the caller
-/// does NOT hand the result to the client (no row, no content); the row stays `started`.
+/// is counted and logged and the row stays `started` (the call stands: see `tools::finish_row`).
 pub(crate) async fn finish(
     client: &Client,
     id: Uuid,

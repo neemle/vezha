@@ -16,9 +16,10 @@
 //!    call is not sent (`audit::write_started`);
 //! 4. the agent is asked, in a task of its own (a client that hangs up does not leave the row open),
 //!    with the tool's deadline (`MCP_TOOL_TIMEOUT_SECS`, default 25 s, under the hub's 30 s);
-//! 5. the row is finished with the outcome, `bytes` and `sha256` of what the client gets, and ONLY when
-//!    that succeeded is the result handed to the client: no row, no content (`audit::finish`). The row
-//!    never holds content: its typed record has no field for it.
+//! 5. the row is finished with the outcome, `bytes` and `sha256` of what the client gets
+//!    (`audit::finish`, best effort by decision QA-A3-14: the call has been carried out, so when this
+//!    write fails the call stands, the failure is counted and logged and the row stays `started`). The
+//!    row never holds content: its typed record has no field for it.
 //!
 //! A call that is refused before it is carried out (denied, invalid arguments, busy, an unknown tool)
 //! performs nothing; its row is written through the denial coalescer (one per token per minute, the
@@ -610,22 +611,7 @@ where
                 coalesced: 0,
             },
         );
-        let guard = state.business_db.get().await.map_err(|err| {
-            tracing::warn!(
-                code = format_args!("0x{:08X}", err.code),
-                "mcp: no database connection to finish the audit row"
-            );
-            crate::record_audit_write_failure(audit::ACTION_CALL, "finish failed: no connection");
-            Failure::Http(
-                audit::AuditFailed {
-                    cause: "no connection".to_string(),
-                }
-                .into_api_error(),
-            )
-        })?;
-        audit::finish(&guard, row_id, &record)
-            .await
-            .map_err(|failed| Failure::Http(failed.into_api_error()))?;
+        finish_row(&state, row_id, &record).await;
         Ok(done.reply)
     });
     match task.await {
@@ -634,6 +620,27 @@ where
             codes::ERR_MCP_UNAVAILABLE,
             "the call ended unexpectedly",
         ))),
+    }
+}
+
+/// The OUTCOME half of the audit of a performed call: the row written `started` before the call gets its
+/// outcome, `bytes` and `sha256`. Best effort BY DECISION (orchestrator, QA-A3-14): the call has been
+/// carried out, so when this write fails the call stands, the failure is counted and logged
+/// (`audit::finish` does both) and the row stays `started` ("outcome unknown"). With `write_started` in
+/// [`performed`] this is the ONLY place where a tool call is audited; adopting the begin/finish API of
+/// the A3 fix batch is a change of these two places.
+async fn finish_row(state: &AppState, row_id: Uuid, record: &CallRecord<'_>) {
+    match state.business_db.get().await {
+        Ok(guard) => {
+            let _ = audit::finish(&guard, row_id, record).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                code = format_args!("0x{:08X}", err.code),
+                "mcp: no database connection to finish the audit row"
+            );
+            crate::record_audit_write_failure(audit::ACTION_CALL, "finish failed: no connection");
+        }
     }
 }
 

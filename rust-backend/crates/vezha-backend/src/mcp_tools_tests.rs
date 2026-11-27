@@ -1987,12 +1987,14 @@ async fn a_server_with_no_roots_is_never_sent_a_file_command() {
     );
 }
 
-/// FAIL CLOSED: when the audit row cannot be written the call is not sent (no command reaches the agent, no
-/// content is returned, the answer is the 503 of the module); and when the row cannot be FINISHED the
-/// result is not handed over, although the call ran (the row stays `started`).
+/// FAIL CLOSED at the START: when the audit row cannot be written the call is not sent (no command reaches the
+/// agent, no content is returned, the answer is the 503 of the module). At the END (decision QA-A3-14 of the
+/// orchestrator): when the outcome cannot be recorded the call stands, its result is returned and the row
+/// stays `started`.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn when_the_audit_row_cannot_be_written_or_finished_the_content_is_not_returned() {
+async fn when_the_start_row_cannot_be_written_the_call_is_not_sent_and_when_the_outcome_cannot_the_call_stands()
+ {
     let rig = Rig::new().await;
     let world = &rig.world;
     world
@@ -2054,17 +2056,10 @@ async fn when_the_audit_row_cannot_be_written_or_finished_the_content_is_not_ret
     world
         .exec("CREATE TRIGGER mcp_refuse_update BEFORE UPDATE ON audit_log FOR EACH ROW WHEN (NEW.actor_type = 'McpToken') EXECUTE FUNCTION mcp_refuse_audit();")
         .await;
-    let answer = rig.read("/var/log/app.log").await;
-    assert_eq!(
-        answer.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        answer.text()
-    );
-    assert_eq!(answer.json()["code"], "0x00100015");
+    let content = structured(&rig.read("/var/log/app.log").await, false);
     assert!(
-        !answer.text().contains(SECRET) && !answer.text().contains("login ok"),
-        "no row, no content"
+        content["content"].as_str().unwrap().contains(SECRET),
+        "the call ran and stands: its result is handed over although its outcome could not be recorded"
     );
     assert_eq!(
         rig.fs_commands().await,
