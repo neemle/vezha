@@ -247,3 +247,134 @@ fn the_default_table_is_not_written_and_a_configured_one_round_trips() {
     let again: AgentConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(again.mcp_fs, cfg.mcp_fs);
 }
+
+// ── QA (run8, VEZHA-25 A1): hostile configuration ───────────────────────────────────────────────
+
+/// Roots a Windows or shell habit produces, on a Unix agent: none is absolute here, none is
+/// accepted, and none activates the feature (a verbatim path, a UNC share, a drive path, `~`, an
+/// environment variable, a URL, a leading blank).
+#[cfg(unix)]
+#[test]
+fn qa_foreign_and_shell_spellings_of_a_root_are_refused_on_unix() {
+    for root in [
+        "C:\\data",
+        "C:/data",
+        "\\\\?\\C:\\data",
+        "\\\\server\\share",
+        "\\\\server\\share\\x",
+        "~",
+        "~/x",
+        "$HOME/x",
+        "${HOME}",
+        " /srv/x",
+        "\t/srv/x",
+        "file:///srv/x",
+        "srv/x",
+        ".",
+        "..",
+    ] {
+        let cfg = with_roots(true, vec![root.to_string()]);
+        let err = cfg.validate().expect_err(root);
+        assert!(
+            err.contains("absolute") || err.contains("empty"),
+            "{root:?}: {err}"
+        );
+        assert!(!cfg.is_active(), "{root:?}");
+    }
+    for (root, class) in [
+        ("/srv/x/.", "not normalised"),
+        ("/srv/x/..", "'..' component"),
+        ("/..", "'..' component"),
+        ("///", "filesystem root"),
+        ("/srv/x\0", "NUL"),
+        ("/\0", "NUL"),
+    ] {
+        let cfg = with_roots(true, vec![root.to_string()]);
+        let err = cfg.validate().expect_err(root);
+        assert!(err.contains(class), "{root:?}: {err}");
+        assert!(!cfg.is_active(), "{root:?}");
+    }
+    // the longest accepted root is exactly MAX_PATH_BYTES
+    let edge = format!("/{}", "a".repeat(MAX_PATH_BYTES - 1));
+    assert!(with_roots(true, vec![edge]).validate().is_ok());
+    let over = format!("/{}", "a".repeat(MAX_PATH_BYTES));
+    assert!(with_roots(true, vec![over]).validate().is_err());
+}
+
+/// Type errors in the file are refused by the parser, never clamped or coerced: a negative or a
+/// 4 GiB limit, a string for a bool, a string for the list, a table given twice. Limits that parse
+/// but are out of range are refused by the load.
+#[test]
+fn qa_wrong_types_and_out_of_range_limits_never_reach_a_running_agent() {
+    let head = "server_id = \"srv-1\"\nendpoint = \"https://e.test\"\n";
+    for body in [
+        "[mcp_fs]\nmax_read_bytes = -1\n",
+        "[mcp_fs]\nmax_read_bytes = 4294967296\n",
+        "[mcp_fs]\nmax_read_bytes = 9223372036854775807\n",
+        "[mcp_fs]\nmax_read_bytes = 18446744073709551615\n",
+        "[mcp_fs]\nmax_read_bytes = \"1\"\n",
+        "[mcp_fs]\nmax_read_bytes = 1.5\n",
+        "[mcp_fs]\nmax_list_entries = -1\n",
+        "[mcp_fs]\nmax_list_entries = 4294967296\n",
+        "[mcp_fs]\nenabled = \"true\"\n",
+        "[mcp_fs]\nenabled = 1\n",
+        "[mcp_fs]\nroots = \"/srv/x\"\n",
+        "[mcp_fs]\nroots = [1]\n",
+        "[mcp_fs]\nroots = [[\"/srv/x\"]]\n",
+        "[mcp_fs]\nenabled = true\n[mcp_fs]\nenabled = false\n",
+        "mcp_fs = true\n",
+        "mcp_fs = \"on\"\n",
+    ] {
+        assert!(
+            load_text(&format!("{head}{body}")).is_err(),
+            "{body:?} must not load"
+        );
+    }
+    for (body, key) in [
+        ("[mcp_fs]\nmax_read_bytes = 0\n", "max_read_bytes"),
+        ("[mcp_fs]\nmax_read_bytes = 262145\n", "max_read_bytes"),
+        ("[mcp_fs]\nmax_read_bytes = 4294967295\n", "max_read_bytes"),
+        ("[mcp_fs]\nmax_list_entries = 0\n", "max_list_entries"),
+        ("[mcp_fs]\nmax_list_entries = 1001\n", "max_list_entries"),
+        (
+            "[mcp_fs]\nmax_list_entries = 4294967295\n",
+            "max_list_entries",
+        ),
+    ] {
+        let err = load_text(&format!("{head}{body}")).expect_err(body);
+        assert!(err.contains(key), "{body:?}: {err}");
+    }
+    // the edges load
+    assert!(load_text(&format!(
+        "{head}[mcp_fs]\nmax_read_bytes = 262144\nmax_list_entries = 1000\n"
+    ))
+    .is_ok());
+    assert!(load_text(&format!(
+        "{head}[mcp_fs]\nmax_read_bytes = 1\nmax_list_entries = 1\n"
+    ))
+    .is_ok());
+}
+
+/// Keys are case-sensitive and a misspelt one is ignored: the feature then stays OFF (fail closed),
+/// whatever else the table says (an operator typo cannot switch the feature on).
+#[cfg(unix)]
+#[test]
+fn qa_a_misspelt_key_leaves_the_feature_off() {
+    for body in [
+        "[mcp_fs]\nenable = true\nroots = [\"/srv/x\"]\n",
+        "[mcp_fs]\nEnabled = true\nroots = [\"/srv/x\"]\n",
+        "[mcp_fs]\nenabled = true\nroot = [\"/srv/x\"]\n",
+        "[mcp_fs]\nenabled = true\nRoots = [\"/srv/x\"]\n",
+        "[MCP_FS]\nenabled = true\nroots = [\"/srv/x\"]\n",
+        "[mcp-fs]\nenabled = true\nroots = [\"/srv/x\"]\n",
+    ] {
+        let cfg = parse(body);
+        assert!(!cfg.mcp_fs.is_active(), "{body:?}");
+        assert!(crate::mcp::capabilities(&cfg.mcp_fs).is_empty(), "{body:?}");
+    }
+    // the same table spelt right is active: the cases above fail for the spelling only
+    let ok = parse("[mcp_fs]\nenabled = true\nroots = [\"/srv/x\"]\n");
+    assert!(ok.mcp_fs.is_active());
+    let inline = parse("mcp_fs = { enabled = true, roots = [\"/srv/x\"] }\n");
+    assert!(inline.mcp_fs.is_active());
+}

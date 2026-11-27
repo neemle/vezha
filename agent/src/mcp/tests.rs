@@ -305,3 +305,322 @@ fn the_stream_is_wired_to_the_module() {
         assert!(stream.contains(arm), "{arm} has no arm in the stream loop");
     }
 }
+
+// ── QA (run8, VEZHA-25 A1): hostile requests against the envelope check ──────────────────────────
+// A deterministic fuzz (no external seed): mutated, truncated, repeated and random requests reach
+// `handle_command` of an active and of a disabled agent. The contract: always answered, the command
+// id echoed, only the known error texts, a bounded answer, no root path in any answer. Planted
+// failure: `.unwrap()` instead of `map_err` after the base64 decode (a panic), a removed
+// `MAX_REQUEST_TEXT` (a 4 MiB text is decoded), a probe that lists the roots: red.
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+const QA_SENTINEL_ROOT: &str = "/srv/qa-sentinel-root";
+
+fn qa_seeds() -> Vec<(CommandType, Vec<u8>)> {
+    use crate::grpc::proto::{FsListRequest, FsReadRequest, FsStatRequest, McpProbeRequest};
+    let roots = vec![QA_SENTINEL_ROOT.to_string(); 64];
+    vec![
+        (
+            CommandType::FsList,
+            FsListRequest {
+                path: format!("{QA_SENTINEL_ROOT}/a"),
+                cursor: "c".repeat(1024),
+                limit: u32::MAX,
+                roots: roots.clone(),
+            }
+            .encode_to_vec(),
+        ),
+        (
+            CommandType::FsStat,
+            FsStatRequest {
+                path: format!("{QA_SENTINEL_ROOT}/a"),
+                roots: roots.clone(),
+            }
+            .encode_to_vec(),
+        ),
+        (
+            CommandType::FsRead,
+            FsReadRequest {
+                path: format!("{QA_SENTINEL_ROOT}/a"),
+                offset: u64::MAX,
+                length: u32::MAX,
+                allow_binary: true,
+                roots,
+            }
+            .encode_to_vec(),
+        ),
+        (
+            CommandType::McpProbe,
+            McpProbeRequest {
+                contract_minor: u32::MAX,
+            }
+            .encode_to_vec(),
+        ),
+    ]
+}
+
+fn qa_mutate(rng: &mut XorShift, seed: &[u8]) -> Vec<u8> {
+    let mut b = seed.to_vec();
+    match rng.below(8) {
+        0 => {
+            for _ in 0..1 + rng.below(8) {
+                let i = rng.below(b.len());
+                b[i] ^= 1 << rng.below(8);
+            }
+        }
+        1 => b.truncate(rng.below(b.len() + 1)),
+        2 => {
+            let at = rng.below(b.len() + 1);
+            let junk: Vec<u8> = (0..1 + rng.below(32)).map(|_| rng.next() as u8).collect();
+            b.splice(at..at, junk);
+        }
+        3 => b.extend((0..rng.below(64)).map(|_| rng.next() as u8)),
+        4 => {
+            // the same message many times (repeated fields grow, a singular one keeps the last)
+            let once = b.clone();
+            for _ in 0..rng.below(40) {
+                b.extend_from_slice(&once);
+            }
+        }
+        5 => b = (0..rng.below(2048)).map(|_| rng.next() as u8).collect(),
+        6 => {
+            let from = rng.below(b.len() + 1);
+            let to = (from + rng.below(16)).min(b.len());
+            b.drain(from..to);
+        }
+        _ => {
+            // a run of length-delimited tags in front: a nesting-looking prefix
+            let mut deep = vec![0x0a; 1 + rng.below(512)];
+            deep.extend_from_slice(&b);
+            b = deep;
+        }
+    }
+    b
+}
+
+fn qa_text(rng: &mut XorShift, bytes: &[u8]) -> String {
+    let mut text = base64::engine::general_purpose::STANDARD.encode(bytes);
+    match rng.below(6) {
+        0 => {}
+        1 => text = text.trim_end_matches('=').to_string(),
+        2 if !text.is_empty() => {
+            let i = rng.below(text.len());
+            text.replace_range(i..i + 1, "!");
+        }
+        3 => text.push_str("\n "),
+        4 => text = format!("{text}{text}"),
+        _ => text = base64::engine::general_purpose::URL_SAFE.encode(bytes),
+    }
+    text
+}
+
+fn qa_check_answer(result: &CommandResult, id: &str, command_type: CommandType, what: &str) {
+    assert_eq!(result.command_id, id, "{what}: the id is echoed");
+    const KNOWN: [&str; 5] = [
+        "",
+        "mcp_fs_disabled",
+        "mcp_fs_bad_request",
+        "mcp_fs_too_large",
+        "mcp_fs_not_implemented",
+    ];
+    assert!(
+        KNOWN.contains(&result.error.as_str()),
+        "{what}: {}",
+        result.error
+    );
+    assert_eq!(
+        result.success,
+        result.error.is_empty(),
+        "{what}: success iff no error"
+    );
+    if result.success {
+        assert_eq!(
+            command_type,
+            CommandType::McpProbe,
+            "{what}: only the probe succeeds"
+        );
+    }
+    assert!(result.output.len() <= 256, "{what}: a bounded answer");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&result.output)
+        .unwrap_or_default();
+    assert!(
+        !decoded.windows(11).any(|w| w == b"qa-sentinel")
+            && !result.error.contains("qa-sentinel")
+            && !result.output.contains("qa-sentinel"),
+        "{what}: a root path in the answer"
+    );
+}
+
+#[test]
+fn qa_twenty_thousand_hostile_requests_are_always_answered_within_bounds() {
+    let mut active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
+    active.max_read_bytes = 4096;
+    let disabled = McpFsConfig::default();
+    let seeds = qa_seeds();
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let started = std::time::Instant::now();
+    let mut kinds = std::collections::BTreeMap::<String, u32>::new();
+    for n in 0..20_000u32 {
+        let (seed_type, seed) = &seeds[rng.below(seeds.len())];
+        // the command type is sometimes not the one the seed was built for
+        let command_type = if rng.below(4) == 0 {
+            FS_COMMANDS[rng.below(4)]
+        } else {
+            *seed_type
+        };
+        let bytes = qa_mutate(&mut rng, seed);
+        let mut params = HashMap::new();
+        match rng.below(10) {
+            0 => {}
+            1 => {
+                params.insert("REQ".to_string(), qa_text(&mut rng, &bytes));
+            }
+            _ => {
+                params.insert("req".to_string(), qa_text(&mut rng, &bytes));
+            }
+        }
+        for _ in 0..rng.below(3) {
+            params.insert(format!("k{}", rng.next()), "v".repeat(rng.below(64)));
+        }
+        let id = format!("fz-{n}");
+        let command = Command {
+            command_id: id.clone(),
+            command_type: command_type as i32,
+            params,
+        };
+        let off = handle_command(&disabled, &command).expect("disabled: answered");
+        assert_eq!(off.error, "mcp_fs_disabled");
+        assert!(off.output.is_empty() && !off.success);
+        qa_check_answer(&off, &id, command_type, "disabled");
+        if cfg!(unix) {
+            let on = handle_command(&active, &command).expect("active: answered");
+            qa_check_answer(&on, &id, command_type, "active");
+            *kinds.entry(on.error.clone()).or_default() += 1;
+        }
+    }
+    // the corpus reaches every refusal class and the success path, or it proves nothing
+    if cfg!(unix) {
+        for class in [
+            "",
+            "mcp_fs_bad_request",
+            "mcp_fs_too_large",
+            "mcp_fs_not_implemented",
+        ] {
+            assert!(
+                kinds.get(class).copied().unwrap_or(0) > 0,
+                "class {class:?} never reached: {kinds:?}"
+            );
+        }
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "constant-time answers: {:?}",
+        started.elapsed()
+    );
+    println!(
+        "qa fuzz: 20000 requests in {:?}, classes {kinds:?}",
+        started.elapsed()
+    );
+}
+
+/// A 4 GiB length, an offset of 2^64-1 and 20000 empty roots in one request: the request is only
+/// decoded, nothing is sized from it, the answer is immediate. The text cap bounds the decode.
+#[cfg(unix)]
+#[test]
+fn qa_a_huge_length_and_many_roots_allocate_nothing_and_answer_at_once() {
+    use crate::grpc::proto::{FsListRequest, FsReadRequest};
+    let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
+    let started = std::time::Instant::now();
+    let read = FsReadRequest {
+        path: "/srv/x".to_string(),
+        offset: u64::MAX,
+        length: u32::MAX,
+        allow_binary: true,
+        roots: Vec::new(),
+    };
+    let list = FsListRequest {
+        path: "/srv/x".to_string(),
+        cursor: String::new(),
+        limit: u32::MAX,
+        roots: vec![String::new(); 20_000],
+    };
+    for (command_type, bytes) in [
+        (CommandType::FsRead, read.encode_to_vec()),
+        (CommandType::FsList, list.encode_to_vec()),
+    ] {
+        let text = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert!(
+            text.len() <= MAX_REQUEST_TEXT,
+            "inside the text cap: {}",
+            text.len()
+        );
+        let result = handle_command(&active, &with_request(command_type, "h", &text)).unwrap();
+        assert_eq!(result.error, "mcp_fs_not_implemented");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+}
+
+/// The text cap is exact: MAX_REQUEST_TEXT bytes of text are looked at (garbage: bad_request),
+/// one more is refused before any decoding; a 4 MiB text (the largest gRPC message tonic accepts by
+/// default) is refused at once, and a disabled agent never looks at it.
+#[cfg(unix)]
+#[test]
+fn qa_the_text_cap_is_exact_and_a_4_mib_text_is_refused_before_decoding() {
+    let active = cfg(true, vec![QA_SENTINEL_ROOT.to_string()]);
+    let at_cap = "A".repeat(MAX_REQUEST_TEXT);
+    let over = "A".repeat(MAX_REQUEST_TEXT + 1);
+    let huge = "A".repeat(4 * 1024 * 1024);
+    let err = |s: &str| {
+        handle_command(&active, &with_request(CommandType::FsRead, "c", s))
+            .unwrap()
+            .error
+    };
+    assert_eq!(err(&at_cap), "mcp_fs_bad_request");
+    assert_eq!(err(&over), "mcp_fs_too_large");
+    let started = std::time::Instant::now();
+    assert_eq!(err(&huge), "mcp_fs_too_large");
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    let off = handle_command(
+        &McpFsConfig::default(),
+        &with_request(CommandType::FsRead, "c", &huge),
+    )
+    .unwrap();
+    assert_eq!(off.error, "mcp_fs_disabled");
+}
+
+/// A probe answer is counts and limits only: the same bytes whatever the roots are called (only
+/// their number changes the answer).
+#[cfg(unix)]
+#[test]
+fn qa_the_probe_answer_depends_on_the_number_of_roots_not_on_their_names() {
+    let a = cfg(
+        true,
+        vec!["/srv/aaaaaaaa".to_string(), "/srv/bbbbbbbb".to_string()],
+    );
+    let b = cfg(
+        true,
+        vec!["/opt/zz".to_string(), "/opt/yy/xx/ww".to_string()],
+    );
+    let one =
+        |c: &McpFsConfig| handle_command(c, &with_request(CommandType::McpProbe, "p", "")).unwrap();
+    assert_eq!(one(&a).output, one(&b).output);
+    let three = cfg(
+        true,
+        vec!["/srv/a".into(), "/srv/b".into(), "/srv/c".into()],
+    );
+    assert_ne!(one(&a).output, one(&three).output);
+}
