@@ -30566,3 +30566,90 @@ P2 (F2, a sketch, needs a Linux with casefold to test): in `sys.rs` `is_special_
 ### Leftovers
 
 Containers `r8v25a2t-a` and `r8v25a2t-sc` stopped and removed by name; cargo target subdirectories `/target/r8v25a2t`, `/target/r8v25a2t-tl` cleaned with `cargo clean` and the staged binary `/target/r8v25a2t-bin` removed by name; scratchpad files `r8v25a2t-*` (listed in the hand-back message).
+
+## VEZHA-59 M5 wire conformance
+
+Developer step M5 of the architect plan (`f199f53e`, section 3 "Contract proof" and section 8) on the orchestrator decision `55effdd1`. Branch `run8-m59m5`, cut from `refactor/backend-hexagonal` at `dbf32f56`. Nothing is pushed, published or armed; no ticket was created. Not touched: `rust-backend/` code and tests (the backend half is LATER, see leftovers), `stack/`, `frontend/`, `.claude/`, the `.proto` files, `CONTRACT_VERSION`, `agent/src`, `agent/Cargo.*`. Built and run in `vezha165-live:1` (Rust 1.100.0), `bash -c`, scripts mounted read-only from the scratchpad, `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), target `/target/r8m5`, the tree streamed with `git ls-files | tar` into `/w` (no bind mount), `--rm` on every container, offline.
+
+### What was done
+
+| Item | Result |
+|---|---|
+| `proto/conformance/` | the 29 frames of `rust-backend/crates/vezha-backend/wire_fixtures` copied byte for byte (`cmp` per file; `<name>.frame.hex`: one line of lower-case hex of the 5-byte gRPC header and the message, one LF) plus `README.md` (the format, the table of which message each frame is, the rules for the content, how the frames are recorded, how to change one). The README has no tracker id and no private path: it says "the server implementation records them" and names `VEZHA_WIRE_FIXTURES_RECORD=1`. |
+| `agent/tests/conformance.rs` (8 tests, own integration binary) | `tonic::include_proto!("vezha.v1")` in the test: the same generated client types the binary uses (same `build.rs`; the agent is a binary crate, an integration test cannot import `crate::grpc::proto`). Per frame: strict file reader (lower-case hex, one line, LF or CRLF), header check (flag 0, big-endian length = rest), decode into the NAMED type (for `AgentToServer` / `ServerToAgent` the named `oneof` variant, not any message), encode again, compare with the recorded message bytes and rebuild the frame with the header. Tests: `conformance_every_frame_decodes_and_encodes_to_the_same_bytes`, `conformance_every_frame_is_the_pinned_frame`, `conformance_the_directory_and_the_list_agree`, `conformance_decoded_values_are_the_recorded_values` (Hello, CommandResult, Welcome, Command, renewal request read field by field, so the decode is not vacuous), `conformance_a_two_entry_map_is_refused`, `conformance_the_old_mcp_fs_messages_are_the_message_bytes_of_these_frames`, and two tests of the helpers (`..._the_reader_refuses_a_damaged_file`, `..._the_directory_check_finds_both_kinds_of_difference`). The path is `CARGO_MANIFEST_DIR/../proto/conformance`, the layout `build.rs` already needs for `../proto`. No `cfg(unix)` item. rustfmt-clean. |
+| the guard for the two copies | `scripts/proto-mirror/check-conformance-copy.sh`: every file of the backend directory is a plain `<name>.frame.hex`, `proto/conformance` holds exactly the same names plus `README.md`, each pair is byte-identical (carriage returns ignored). Run by `check-ci-guards.sh` as new section 9, so by `setup-rust.sh` in every Rust job. It runs when either directory exists (the other self-tests of the guard run it on partial copies that hold neither; the agent test fails by itself when `proto/conformance` is gone). Remove the section and the script together with the backend directory when the backend half lands. `test-ci-guard-calls.sh` +12 cases (10 planted, 2 controls), `fresh()` copies the three new inputs. |
+| mirror pin | `sync.sh --relock --require-mode monorepo`: `tree_sha256` `fd07b7fd...` -> `56173fc3...`, 30 new `file` lines (29 frames + `README.md`); `contract_version=1.3.0`, the five `.proto` files and `CONTRACT_VERSION` unchanged (the diff of `proto/vezha` is empty). Same commit as the files. |
+| floors | `agent 765 -> 773` in BOTH `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt` (8 tests, measured). `agent-windows-rdp 81` untouched. |
+| export | golden list `ci/public-export/expected-files.txt` +31 lines (`agent/tests/conformance.rs` + 30 under `proto/conformance`; written by `export-standalone.sh --update-manifest`, 242 files); `scrub-checklist.txt` regenerated LAST (one line: `D03 CONTRIBUTING.md:117 -> 124`); `scan-exceptions.txt` not touched (no exception line moved). `repo-files/CONTRIBUTING.md` +7 lines ("Conformance fixtures"), `ci/README.md` +1 section. |
+
+### Decisions
+
+**1. The MCP fixtures (`agent/tests/fixtures/mcp_fs`, VEZHA-25 A1) do NOT join the set now.** (a) Format: they are bare protobuf messages without the 5-byte header, one per file, read by `src/mcp/wire_tests.rs` as `*.hex`; the conformance set is frames. (b) They are the A-slices' own recording (`VEZHA_WIRE_FIXTURES_RECORD=1 cargo test mcp::wire_tests`) and the set is still moving (A3 to A5 add fixtures); moving it now would put `wire_tests.rs` and the A-branches in conflict for no gain, and nothing reads them from outside the agent yet. (c) Four of them (`old_agent_hello`, `old_agent_command_result`, `old_server_command`, `old_server_welcome`) are exactly the message bytes of four of the 29 frames: duplicates. Instead of copying more, `conformance_the_old_mcp_fs_messages_are_the_message_bytes_of_these_frames` asserts the four are identical to the payload of `agent_hello`, `agent_command_result`, `server_command`, `server_welcome_admitted`, so the copies cannot drift. When the backend reads the 1.1.0 messages (A5) the MCP files should move to `proto/conformance/mcp_fs/` (a `git mv`, one path constant in `wire_tests.rs`, a header-less variant in this test and the README), and the four `old_*` files can then be dropped.
+
+**2. The mirror hash covers `proto/**` whole, `CONTRACT_VERSION` does not move.** `hash.sh` hashes every file below `proto/`, so the lock is re-pinned (above); `contract_version` is the SemVer of the wire contract, and the rule in `CONTRIBUTING.md` bumps it for a `.proto` change. Conformance data records what the contract already says (all 29 frames are decoded by the unchanged `.proto` files), so adding them is not a contract change. A CHANGE of the bytes of an existing frame is a wire change: that is in the README and in the new CONTRIBUTING paragraph (reviewed like one, said in the PR). A new file name or a README word never needs a bump.
+
+**3. sha256 pins (the one thing the task did not name).** Decode plus encode alone does not see a changed byte inside a string or a number: it decodes to another value and encodes to itself (plant 1 below: green on the round trip). The test therefore pins the sha256 of every frame (`PINS`, 29 entries, computed from the decoded hex so line ends do not matter) and the failing test prints the new value. This is what makes "a one-byte planted change turns it red" true for every byte. Cost: a re-recording moves two things (file and pin) in one commit, on purpose.
+
+**4. How the two copies are kept identical.** The backend still OWNS the recording: `VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_compat -- --include-ignored` (the DB test needs the database) rewrites `rust-backend/crates/vezha-backend/wire_fixtures`; after a re-recording: `cp rust-backend/crates/vezha-backend/wire_fixtures/*.frame.hex proto/conformance/`, move the pins, `sync.sh --relock --require-mode monorepo`, in one commit. `check-conformance-copy.sh` (CI, every Rust job) fails on a byte, a missing file, an extra file, a non-frame file in the backend directory, a removed README, a removed script. The backend's own `every_fixture_file_is_used_by_a_test` still pins its directory to its message list.
+
+### Gate results
+
+| Gate | Result |
+|---|---|
+| `cargo test --locked conformance` (agent) | 8 passed (cold build of the test binary 2 m 23 s) |
+| `scripts/ci/agent-tests.sh`, 3 consecutive runs | 773 passed, 0 failed, 1 ignored (5 test binaries: 758 unit, 0 canary, 8 conformance, 6 run-refusal, 1 sigterm), 37 s / 39 s / 40 s; floor 765 before, 773 after, no slack |
+| `fmt-gate.sh agent` | 1623 in 28 groups, baseline 1623 in 28, no slack; `rustfmt --check` of `conformance.rs` alone clean |
+| `clippy-gate.sh agent` | 26 in 20 groups, baseline 26 in 20, no new group, no slack |
+| `check-mirror.sh --require-mode monorepo` | OK (36 files, tree `56173fc3...`) |
+| `check-conformance-copy.sh` | OK, 29 frames identical |
+| `export-standalone.sh` (full, cold, on the committed tree) | OK: 242 files, scan `RESULT: PASS (0 FAIL, 383 WARN, 41 excepted, 61 known)`, workflow validator 0 FAIL, the exported self-tests ok, build ok 68 s, `agent-tests: OK: 773 passed (floor 773)` in the EXPORTED tree (so `../proto/conformance` resolves in the standalone tree: the 8 tests ran there), fmt and clippy gates of the export ok |
+| `check-ci-guards.sh` | OK |
+| `test-ci-guard-calls.sh` | 178 cases, 161 planted failures red, 0 unexpected (166 before, +12) |
+| `test-proto-mirror.sh` | 61 ok, 0 failed |
+| `test-public-export.sh` | 136 passed, 0 failed |
+| `test-toolchain-pin.sh` | all cases as expected |
+| `bash -n` on the three scripts touched | ok |
+
+### Planted failures (every one went RED; the files were restored after each, run 16 of the script is the green control)
+
+Conformance test (8 tests):
+
+| # | Plant | Red |
+|---|---|---|
+| 1 | Hello: one hex digit of the hostname string (`host` -> `hosu`) | the pin test and the old-MCP identity test. The round trip stays GREEN (still decodes, encodes to itself): the reason for decision 3 |
+| 2 | CommandResult: last byte of `exit_code` | round trip ("the agent writes other bytes"), pin, old-MCP identity |
+| 3 | CommandResult: `cmd-1` -> `cmd-2` | decoded-values test, pin, old-MCP identity (round trip green) |
+| 4 | Welcome (full): one digit of the rejection text | round trip (does not decode: not UTF-8), pin, two-entry check |
+| 5 | MintCertResponse: one digit | pin only |
+| 6 | Telemetry: last byte removed | header length check, pin, two-entry check |
+| 7 | CommandResult with an unknown field 99 appended, lengths fixed | round trip (the agent drops the field and writes other bytes), pin, old-MCP identity |
+| 8 | a listed fixture file removed | directory and list ("cases whose fixture file is missing"), pin, round trip, two-entry check |
+| 9 | an unlisted `*.frame.hex` file added | directory and list ("that no case names") |
+| 10 | a `notes.txt` added | directory and list |
+| 11 | `server_command` with a TWO-ENTRY map | the encoding order is random per process: the round trip alone was red in 2 of 6 runs ("recorded ... written" shows the entries swapped); in a whole-file run the pin and the two-entry check are red every time. This is why every recorded map has one entry |
+| 12 / 13 / 14 | upper-case hex / no line end / compression flag 1 | reader, round trip, pin |
+| 15 | `agent_hello` holds a Heartbeat frame | round trip ("the payload is not hello"), decoded values, pin, old-MCP identity |
+
+Guard: a `check-ci-guards.sh` mutant (the call of `check-conformance-copy.sh` can never fail: `|| true` inside the command substitution) makes `test-ci-guard-calls.sh` go red with 9 unexpected cases (152 planted red, 9 unexpected), so the new cases are not vacuous. The 10 planted cases of the guard itself: one byte in the shipped copy (two shapes), a digit in the backend recording, a file missing on either side, an unlisted file, a non-frame file in the backend directory, the README removed, the script removed, `proto/conformance` removed: all red; CRLF on one side stays green (control).
+
+### Windows compile note
+
+The Windows CI job (`test-agent-windows`) runs `cargo test --locked vnc::rdp`, which compiles every test target, `tests/conformance.rs` included, and runs none of its tests (filter). The file has no `cfg(unix)` item and uses `PathBuf`, `env!("CARGO_MANIFEST_DIR")` and `std::fs` only; the generated module is the one `src/grpc/mod.rs` already compiles on Windows; `sha2` and `tonic` are normal dependencies. NOT compiled on Windows here (no Windows toolchain; the Linux build and the exported-tree run are the evidence). The files are LF through `.gitattributes` (`proto/** text eol=lf`), and the reader accepts CRLF anyway. `agent-windows-rdp 81` is unchanged.
+
+### Owner notes
+
+- The scan of the export has 0 FAIL; the new text (README, CONTRIBUTING paragraph, the test) carries no tracker id, host or path (the fixtures hold documentation, private and link-local test addresses in hex, as recorded).
+- No remote CI run was possible, so the Windows and macOS runners were not run.
+- Runs 1 and 2 of the first measurement of the agent suite (another container of mine and the export were running on the shared host at the time) FAILED in the unit-test binary: `757 passed; 1 failed; 1 ignored` (cargo stops at the first failing binary, so the 15 later tests did not run). My script's filter dropped the name of the failed test and I did not reproduce it: the next three runs, with nothing else of mine running, were 773 / 0 failed every time. The unit binary is not touched by this step (the new file is a separate integration binary), so it looks like a load-sensitive test of the base; the name is unknown. Treat 773 as the clean-host measurement.
+
+### Leftovers
+
+- BACKEND HALF (later, as ordered): point `wire_compat_tests.rs`, `wire_compat_edge_tests.rs` and `grpc_ingress_tests.rs` at the mirrored `proto/conformance` (one path function `fixture_path`; `every_fixture_file_is_used_by_a_test` and the recording switch need the README exception), then delete `wire_fixtures/`, section 9 of `check-ci-guards.sh`, `check-conformance-copy.sh` and its 12 cases together.
+- The MCP fixtures (decision 1): move to `proto/conformance/mcp_fs/` when the backend reads the 1.1.0 messages.
+- Frames for the messages of contracts 1.1.0 to 1.3.0 (Hello with `capabilities`, the file commands, the live view) do not exist in the backend recording yet; the set holds the pre-1.1.0 Hello on purpose (the old agent's bytes). New frames are added by the backend recorder first.
+- `CODEOWNERS` already has `/proto/`, which covers `proto/conformance/`; no new line.
+- The unit test that failed twice under load (above) is unidentified.
+
+### Hygiene
+
+Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path; no `.claude/`, no `stack/`, no backend code. Containers `r8m5-1` to `r8m5-13` ran with `--rm` (none left, checked with `docker ps -a`); `cargo clean` of `/target/r8m5` (the export built into its own temporary directory inside its container, gone with it); the scratchpad files `r8m5-*` removed by explicit path; no scratch branch; no hook-blocked leftovers.
