@@ -890,7 +890,9 @@ async fn a_reader_that_blocks_a_detach_only_delays_it_and_the_next_cycle_finishe
     let raw = PartitionSpec::raw();
     let quick = RunLimits {
         max_partitions: 8,
-        statement_timeout: Duration::from_secs(1),
+        // the blocked detach must time out, but the catalog reads and the lock probe before it share
+        // this bound: 1 s was too short on a loaded host (SQLSTATE 57014 on the first call)
+        statement_timeout: Duration::from_secs(5),
     };
     let worker = worker(&db, &quick).await;
     let oldest = parts[0].name.clone();
