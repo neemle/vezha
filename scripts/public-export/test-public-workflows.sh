@@ -82,6 +82,17 @@ if [ "$rc" = 0 ]; then ok "ci.yml and release.yml pass with no FAIL"; else bad "
 if grep -q '^check-workflows: 2 file(s)' <<<"$out"; then ok "both files were read"; else bad "file count is not 2"; fi
 if grep -q '^WARN ' <<<"$out"; then bad "the real workflows have WARN findings"; printf '%s\n' "$out" | grep '^WARN '; else ok "no WARN finding"; fi
 
+# signjob [env] [secret]: a sed script that inserts a signing job `sign` before the `publish` job of release.yml (the real
+# release.yml has none: the signing key stays offline and the owner signs by hand). `env` adds a protected environment,
+# `secret` a secret in the job's env. Used to prove that the validator still refuses every half-built signing job.
+signjob() {
+  printf '%s\n' '/^  # -- Draft release -/i\' '  sign:\' '    name: Planted signing job\' '    needs: [assemble]\' '    runs-on: ubuntu-latest\' '    timeout-minutes: 10\'
+  case " $* " in *" env "*) printf '%s\n' '    environment: release-signing\' ;; esac
+  printf '%s\n' '    steps:\' '      - name: Sign\' '        timeout-minutes: 2\'
+  case " $* " in *" secret "*) printf '%s\n' '        env:\' '          K: ${{ secrets.SOME_SIGNING_KEY }}\' ;; esac
+  printf '%s\n' '        run: echo sign'
+}
+
 printf '[3] planted failures (each must be caught by its rule)\n'
 planted ci.yml W01 "unpinned action (tag instead of SHA)" '0,/actions\/checkout@[0-9a-f]\{40\}/s//actions\/checkout@v4/'
 planted ci.yml W01 "action on a branch ref" '0,/actions\/checkout@[0-9a-f]\{40\}/s//actions\/checkout@main/'
@@ -108,7 +119,7 @@ planted ci.yml W12 "write permission in a pull_request workflow" '0,/^    runs-o
 planted release.yml W12 "release job no longer needs check-tag" '/^  publish:$/,$ s/needs: \[assemble\]/needs: []/'
 planted release.yml W12 "release workflow also on workflow_dispatch" 's/^      - "v\*\.\*\.\*"$/&\n  workflow_dispatch:/'
 planted release.yml W13 "tag guard without the numeric pattern" 's/if ! \[\[ "$GITHUB_REF_NAME" =~ .*\]\]; then/if false; then/'
-planted release.yml W04 "signing secret outside a protected environment" '/^    environment: release-signing$/d'
+planted release.yml W04 "a signing secret in a job without a protected environment" "$(signjob secret)"
 planted release.yml W03 "release workflow with write at the top level" '0,/^  contents: read$/s//  contents: write/'
 
 printf '[3b] QA additions (review): gaps the first 58 cases left open\n'
@@ -166,8 +177,10 @@ planted release.yml W17 "ungated publish: the build jobs no longer need release-
 planted release.yml W17 "gate that does not ask for the CI run" 's#actions/workflows/ci.yml/runs#actions/workflows/other.yml/runs#'
 planted release.yml W17 "gate that does not compare with the default branch" 's#/compare/#/commits/#'
 planted release.yml W17 "gate with write permission" '/^  release-gate:$/,/^      actions: read$/ s/^      contents: read$/      contents: write/'
-# signing (F1): the enabled variant must stay quiet, every half-enabled variant must be caught
-sign_off_if='/^  sign:$/,/^    environment:/{/^    if: ${{ false }}$/d}'
+# signing (F1): the real release.yml has NO signing job (the key stays offline, the owner signs by hand: there is no
+# secret to protect). A signing job that a later edit adds (signjob inserts one) is still held to the rule: the enabled
+# variant must stay quiet, every half-enabled variant must be caught.
+sign_off_if=$(signjob env)
 sign_marker='/^# UNSIGNED-RELEASE:/d'
 sign_needs='/^  publish:$/,/^    runs-on/ s/needs: \[assemble\]/needs: [assemble, sign]/'
 sign_sigs='s/^\(            bundle\/vezha-agent-[^ ]*\)$/\1\n\1.sig/'
@@ -188,11 +201,13 @@ $sign_sigs"
 planted release.yml W18 "signing enabled but the UNSIGNED-RELEASE marker stays" "$sign_off_if
 $sign_needs
 $sign_sigs"
-planted release.yml W18 "signing job outside a protected environment" "$sign_off_if
+planted release.yml W18 "signing job outside a protected environment" "$(signjob)
 $sign_marker
 $sign_needs
-$sign_sigs
-/^    environment: release-signing\$/d"
+$sign_sigs"
+# the project decision on signing: the committed release workflow carries no signing key, no signing secret and no signing job
+if grep -qiE 'UPDATE_SIGNING_KEY|release-signing|^  sign[a-z-]*:' "$wf/release.yml"; then bad "release.yml carries a signing job, a signing secret or the release-signing environment"; else ok "release.yml carries no signing job, no signing secret and no release-signing environment"; fi
+if grep -qE '^# UNSIGNED-RELEASE:' "$wf/release.yml" && grep -q 'MANUAL SIGNING STEP' "$wf/release.yml"; then ok "release.yml says it is unsigned and documents the manual offline signing step"; else bad "release.yml lacks the UNSIGNED-RELEASE marker or the manual signing step"; fi
 planted release.yml W18 "signing off but .sig files listed" "$sign_sigs"
 planted release.yml W18 "unsigned release without the UNSIGNED-RELEASE marker" "$sign_marker"
 # xsfx (F2): no silent unpacked binary

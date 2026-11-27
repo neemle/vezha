@@ -1,0 +1,50 @@
+# Feature request form of the public client repository (placed at .github/ISSUE_TEMPLATE/feature_request.yml by the export).
+name: Feature request
+description: Propose a change or an addition. Open this before you write a larger pull request.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A change to the **wire contract** in `proto/` is a change that every server and every installed agent has to
+        live with. Say so below: the maintainers review those with extra care.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What can you not do today, or what is harder than it should be? Describe the need, not the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What would you change? A sketch of the behaviour is enough.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: contract
+    attributes:
+      label: Does it change the wire contract (`proto/`)?
+      description: "Additive means a new field, message or RPC that old peers ignore; breaking means renumbering, retyping or removing something."
+      options:
+        - "No"
+        - "Yes, additive"
+        - "Yes, breaking"
+        - "Not sure"
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the existing issues and did not find this one.
+          required: true
+        - label: I am willing to discuss the design before any code is written.
+          required: false
