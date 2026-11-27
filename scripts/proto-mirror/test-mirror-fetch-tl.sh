@@ -20,6 +20,8 @@ export LC_ALL=C
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+# the contract version of the real tree: the checks that compare with it follow a bump of proto/CONTRACT_VERSION
+cvnow=$(tr -d '\r\n' <"$root/proto/CONTRACT_VERSION")
 H="$here/hash.sh"
 C="$here/check-mirror.sh"
 S="$here/sync.sh"
@@ -176,7 +178,7 @@ if command -v git >/dev/null 2>&1; then
   rc=0; bash "$S" "$pub" --expect-commit "$c1" --source-repo "$url" --arm --require-mode mirror --root "$arm" >/dev/null 2>&1 || rc=$?
   want "P2: the cutover (sync --arm --require-mode mirror) is accepted and writes mode=mirror" '[ "$rc" = 0 ] && grep -q "^mode=mirror\$" "$arm/proto.lock"'
   want "P2: check-mirror.sh --require-mode mirror is green on the armed lock" 'bash "$C" --root "$arm" --require-mode mirror >/dev/null 2>&1'
-  want "P2: the armed lock records the contract version of the tree" 'grep -q "^contract_version=1.0.0\$" "$arm/proto.lock"'
+  want "P2: the armed lock records the contract version of the tree" 'grep -q "^contract_version=$cvnow\$" "$arm/proto.lock"'
   rc=0; bash "$S" "$pub" --expect-commit "$c1" --require-mode mirror --root "$arm" >/dev/null 2>&1 || rc=$?
   want "P2: a re-sync with --require-mode mirror on the armed lock is accepted" '[ "$rc" = 0 ]'
   flip="$tmp/flip"; mkdir -p "$flip"; cp -R "$arm/proto" "$flip/proto"; sed 's/^mode=mirror/mode=monorepo/' "$arm/proto.lock" >"$flip/proto.lock"
@@ -214,11 +216,11 @@ want "F3: contract_version=1.0 (not MAJOR.MINOR.PATCH) is red" '[ "$rc" = 1 ] &&
 mkcv; cvline=$(grep '^contract_version=' "$tmp/cv/proto.lock"); printf '%s\n' "$cvline" >>"$tmp/cv/proto.lock"
 rc=0; out=$(bash "$C" --root "$tmp/cv" 2>&1) || rc=$?
 want "F3: contract_version given twice is red" '[ "$rc" = 1 ] && grep -q "given twice" <<<"$out"'
-mkcv; printf '1.1.0\n' >"$tmp/cv/proto/CONTRACT_VERSION"
+mkcv; printf '9.9.9\n' >"$tmp/cv/proto/CONTRACT_VERSION"
 rc=0; out=$(bash "$C" --root "$tmp/cv" 2>&1) || rc=$?
 want "F3: bumping proto/CONTRACT_VERSION without re-pinning is red" '[ "$rc" = 1 ] && grep -q "CONTRACT_VERSION" <<<"$out"'
 rc=0; bash "$S" --relock --root "$tmp/cv" >/dev/null 2>&1 || rc=$?
-want "F3: ... and --relock records the new version and the check is green" '[ "$rc" = 0 ] && grep -q "^contract_version=1.1.0\$" "$tmp/cv/proto.lock" && bash "$C" --root "$tmp/cv" >/dev/null 2>&1'
+want "F3: ... and --relock records the new version and the check is green" '[ "$rc" = 0 ] && grep -q "^contract_version=9.9.9\$" "$tmp/cv/proto.lock" && bash "$C" --root "$tmp/cv" >/dev/null 2>&1'
 mkcv; rm "$tmp/cv/proto/CONTRACT_VERSION"; sed -i '/^file CONTRACT_VERSION /d' "$tmp/cv/proto.lock"
 rc=0; out=$(bash "$S" --relock --root "$tmp/cv" 2>&1) || rc=$?
 want "F3: --relock refuses a proto/ without CONTRACT_VERSION (rc 1)" '[ "$rc" = 1 ] && grep -q "CONTRACT_VERSION is missing" <<<"$out"'
@@ -227,9 +229,9 @@ want "F3: check-mirror.sh on a proto/ without CONTRACT_VERSION is red" '[ "$rc" 
 mkcv; printf 'v1.0.0\n' >"$tmp/cv/proto/CONTRACT_VERSION"
 rc=0; out=$(bash "$S" --relock --root "$tmp/cv" 2>&1) || rc=$?
 want "F3: --relock refuses CONTRACT_VERSION=v1.0.0 (rc 1)" '[ "$rc" = 1 ] && grep -q "MAJOR.MINOR.PATCH" <<<"$out"'
-mkcv; printf '1.0.0\r\n' >"$tmp/cv/proto/CONTRACT_VERSION"
+mkcv; printf '%s\r\n' "$cvnow" >"$tmp/cv/proto/CONTRACT_VERSION"
 rc=0; bash "$S" --relock --root "$tmp/cv" >/dev/null 2>&1 || rc=$?
-want "F3: a CRLF CONTRACT_VERSION (Windows checkout) re-pins to the same contract_version=1.0.0 and the lock hash is the LF one" '[ "$rc" = 0 ] && grep -q "^contract_version=1.0.0\$" "$tmp/cv/proto.lock" && [ "$(sed -n "s/^tree_sha256=//p" "$tmp/cv/proto.lock")" = "$(sed -n "s/^tree_sha256=//p" "$root/proto.lock")" ]'
+want "F3: a CRLF CONTRACT_VERSION (Windows checkout) re-pins to the same contract_version ($cvnow) and the lock hash is the LF one" '[ "$rc" = 0 ] && grep -q "^contract_version=$cvnow\$" "$tmp/cv/proto.lock" && [ "$(sed -n "s/^tree_sha256=//p" "$tmp/cv/proto.lock")" = "$(sed -n "s/^tree_sha256=//p" "$root/proto.lock")" ]'
 want "F3: CONTRIBUTING.md (the public repository) states the contract version, the expand/contract rule and the major bump" 'grep -q "CONTRACT_VERSION" "$root/ci/public-export/repo-files/CONTRIBUTING.md" && grep -qi "expand" "$root/ci/public-export/repo-files/CONTRIBUTING.md" && grep -q "vezha.v2" "$root/ci/public-export/repo-files/CONTRIBUTING.md"'
 
 # P3 / F7: the bash guard prints a message and exits 2 (a copy whose threshold is raised stands for bash < 4)
