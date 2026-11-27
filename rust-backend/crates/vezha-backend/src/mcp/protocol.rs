@@ -77,7 +77,6 @@ pub(crate) const PARSE_ERROR: i64 = -32700;
 pub(crate) const INVALID_REQUEST: i64 = -32600;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
-pub(crate) const INTERNAL_ERROR: i64 = -32603;
 /// The headers do not match the body, or a required one is missing (revision 2026-07-28).
 pub(crate) const HEADER_MISMATCH: i64 = -32020;
 /// The requested revision is not served (revision 2026-07-28).

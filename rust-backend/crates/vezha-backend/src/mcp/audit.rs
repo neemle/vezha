@@ -52,6 +52,8 @@ pub(crate) enum Outcome {
     /// that stays `started` is a call whose end nobody recorded (the process stopped), which an owner
     /// reads as "outcome unknown".
     Started,
+    /// Refused by the per-cluster daily ceiling (A5, TL-A3-02): written through the coalescer like a denial.
+    Limited,
 }
 
 impl Outcome {
@@ -61,6 +63,7 @@ impl Outcome {
             Outcome::Denied => "denied",
             Outcome::Error => "error",
             Outcome::Started => "started",
+            Outcome::Limited => "limited",
         }
     }
 }
@@ -185,7 +188,9 @@ pub(crate) async fn write(client: &Client, record: &CallRecord<'_>) -> Result<()
         },
     )
     .await
-    .map(|_| ())
+    .map(|_| {
+        crate::metrics::mcp_audit_rows_written().inc();
+    })
     .map_err(|err| {
         let cause = crate::error_chain(&err);
         crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));
@@ -220,6 +225,10 @@ pub(crate) async fn write_started(
         },
     )
     .await
+    .map(|id| {
+        crate::metrics::mcp_audit_rows_written().inc();
+        id
+    })
     .map_err(|err| {
         let cause = crate::error_chain(&err);
         crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));

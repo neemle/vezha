@@ -2080,6 +2080,164 @@ async fn when_the_start_row_cannot_be_written_the_call_is_not_sent_and_when_the_
     assert_eq!(world.app.state.mcp.reads.in_flight(world.server), 0);
 }
 
+/// TL-A3-02: a cluster has a ceiling of tool calls a day: the next is a 429 with its own code and the time to the
+/// end of the day, one `limited` row a minute, and nothing is sent; requests that are not tool calls (ping,
+/// tools/list) are not counted; a second token of the same cluster shares the ceiling.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cluster_has_a_daily_ceiling_of_tool_calls_that_all_its_tokens_share() {
+    let rig = Rig::configured(&[("MCP_DAILY_CALLS_PER_CLUSTER", "3")]).await;
+    for _ in 0..4 {
+        assert_eq!(rig.rpc("ping", json!({})).await.status, StatusCode::OK);
+        assert_eq!(
+            rig.rpc("tools/list", json!({})).await.status,
+            StatusCode::OK
+        );
+    }
+    for _ in 0..2 {
+        assert!(
+            !rig.read("/var/log/app.log").await.json()["result"]["isError"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+    let (second, _) = rig.world.mint(&rig.world.admin, &[rig.world.server]).await;
+    let as_second = |tool: &str| {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":{}}});
+        TestRequest::new("POST", "/mcp")
+            .bearer(second.expose())
+            .json_body(&body.to_string())
+            .client_ip(&next_client_ip())
+    };
+    assert_eq!(
+        rig.send(as_second("list_servers")).await.status,
+        StatusCode::OK,
+        "the third call of the day"
+    );
+    let limited = rig.send(as_second("list_servers")).await;
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        limited.text()
+    );
+    assert_eq!(limited.json()["code"], "0x00100050");
+    let wait: u64 = limited
+        .header("retry-after")
+        .expect("Retry-After")
+        .parse()
+        .unwrap();
+    assert!((1..=86_400).contains(&wait));
+    let refused = rig.read("/var/log/app.log").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the first token shares the ceiling"
+    );
+    assert_eq!(
+        rig.fs_commands().await,
+        2,
+        "nothing was sent for a call over the ceiling"
+    );
+    let all = rig.rows().await;
+    let limited_rows: Vec<&Row> = all
+        .iter()
+        .filter(|r| r.meta["status"] == "limited")
+        .collect();
+    assert_eq!(
+        limited_rows.len(),
+        2,
+        "one `limited` row a minute per token"
+    );
+    assert!(
+        limited_rows
+            .iter()
+            .all(|r| r.meta["reason"] == "daily_limit")
+    );
+    assert_eq!(
+        all.iter().filter(|r| r.meta["status"] == "ok").count(),
+        3,
+        "three calls were performed"
+    );
+    // pings and listings still work: the ceiling is on tool calls
+    assert_eq!(
+        rig.rpc("tools/list", json!({})).await.status,
+        StatusCode::OK
+    );
+}
+
+/// TL-A3-05, chaos: the token is revoked (and, in a second call, the server switched off) WHILE the agent is
+/// answering. The command was sent (the decision was good when it was), but no bytes are handed over: the
+/// answer is the refusal of the rule, the row says `denied` with its word and carries no hash.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_token_revoked_or_a_server_switched_off_during_the_agent_wait_gets_no_bytes() {
+    let rig = Rig::new().await;
+    let world = &rig.world;
+    // a token of its own for each case (a revoked token stays revoked)
+    let (doomed, doomed_id) = world.mint(&world.admin, &[world.server]).await;
+    let slow_read = |token: &str| {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{
+            "server_id": world.server, "path": "/var/log/app.log#slow900"}}});
+        TestRequest::new("POST", "/mcp")
+            .bearer(token)
+            .json_body(&body.to_string())
+            .client_ip(&next_client_ip())
+    };
+    let revoke_midway = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        repo::revoke_token(&world.client, world.cluster, doomed_id, None, "chaos")
+            .await
+            .unwrap();
+    };
+    let (answer, ()) = tokio::join!(rig.send(slow_read(doomed.expose())), revoke_midway);
+    assert_eq!(
+        rig.fs_commands().await,
+        1,
+        "the command was sent while the token was good"
+    );
+    let body = structured(&answer, true);
+    assert_eq!(body["error"]["code"], "token_revoked");
+    assert!(
+        !answer.text().contains(SECRET) && !answer.text().contains("login ok"),
+        "no bytes"
+    );
+    let row = rig
+        .rows()
+        .await
+        .into_iter()
+        .find(|r| r.meta["tokenId"] == doomed_id.to_string() && r.meta["tool"] == "read_file")
+        .expect("the call has its row");
+    assert_eq!(
+        (row.meta["status"].as_str(), row.meta["reason"].as_str()),
+        (Some("denied"), Some("token_revoked"))
+    );
+    assert!(row.meta.get("sha256").is_none() && row.meta.get("bytes").is_none());
+
+    // the mode switched off during the wait
+    let switch_off = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        world
+            .exec(&format!(
+                "UPDATE server_mcp_settings SET mode = 'off' WHERE server_id = '{}'",
+                world.server
+            ))
+            .await;
+    };
+    let (answer, ()) = tokio::join!(rig.send(slow_read(&rig.token)), switch_off);
+    assert_eq!(error_code(&answer), "mode_off");
+    assert!(!answer.text().contains(SECRET));
+    world
+        .exec(&format!(
+            "UPDATE server_mcp_settings SET mode = 'read' WHERE server_id = '{}'",
+            world.server
+        ))
+        .await;
+    // control: with nothing changing during the wait the same call returns its bytes
+    let served = structured(&rig.send(slow_read(&rig.token)).await, false);
+    assert!(served["content"].as_str().unwrap().contains(SECRET));
+}
+
 /// R6: neither the content of a file, nor its base64, nor the request, nor a token reaches a log line, in the
 /// backend or in the hub, on any of the paths (a read, a refusal, an error of the agent, a timeout).
 #[tokio::test]

@@ -28,7 +28,13 @@
 //! `Authorization` header only (never the cookie), it is outside `/api`, so `auth_first` and the BR-026
 //! abuse limits do not apply and the endpoint carries its own (`limits`).
 
-// The foundation is consumed by A4 and A5; until they land only the tests and the stubs call most of it.
+// TL-A3-13 asked for this allowance to go once the consumers land. A5's consumers have landed and the A5 code
+// itself carries no dead item (measured with the allowance removed: every remaining warning is an item of the
+// ADMINISTRATION, A4, which is written in parallel: token generation and its constants, `NewToken`,
+// `insert_token`, `insert_grant`, `revoke_token`, `revoke_all_tokens`, `list_tokens`, `set_server_mode`,
+// `is_explicit_owner`, `explicit_owner_may_grant`, `Level::as_str`, and the A3 helper `audit::audited`, which
+// the two-step row of A5 replaced). The allowance is removed by the merge that brings A4, when those have
+// their callers; removing it here would add a dozen findings to the clippy baseline that A4 then clears.
 #![allow(dead_code)]
 
 pub(crate) mod admin;
@@ -84,12 +90,16 @@ pub(crate) struct McpSettings {
     /// `MCP_TOOL_TIMEOUT_SECS` (A5): how long a tool call waits for the agent before it answers
     /// `timeout`. At most 28: the hub's own wait is 30 s, and the answer should be ours.
     pub(crate) tool_timeout_secs: u64,
+    /// `MCP_DAILY_CALLS_PER_CLUSTER` (A5, TL-A3-02): tool calls one cluster may make a UTC day; the next is a
+    /// 429 and, with the others held back, one `limited` audit row a minute.
+    pub(crate) daily_calls_per_cluster: u32,
 }
 
 /// The defaults of the two settings of A5.
 pub(crate) const READS_PER_SERVER_DEFAULT: u32 = 4;
 pub(crate) const TOOL_TIMEOUT_SECS_DEFAULT: u64 = 25;
 const TOOL_TIMEOUT_SECS_MAX: u64 = 28;
+pub(crate) const DAILY_CALLS_PER_CLUSTER_DEFAULT: u32 = 20_000;
 
 impl McpSettings {
     pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
@@ -100,6 +110,11 @@ impl McpSettings {
         )?;
         let timeout =
             limits::read_positive(lookup, "MCP_TOOL_TIMEOUT_SECS", TOOL_TIMEOUT_SECS_DEFAULT)?;
+        let daily = limits::read_positive(
+            lookup,
+            "MCP_DAILY_CALLS_PER_CLUSTER",
+            u64::from(DAILY_CALLS_PER_CLUSTER_DEFAULT),
+        )?;
         if timeout > TOOL_TIMEOUT_SECS_MAX {
             return Err(format!(
                 "MCP_TOOL_TIMEOUT_SECS must be at most {TOOL_TIMEOUT_SECS_MAX} (the agent wait is 30 s)"
@@ -111,6 +126,8 @@ impl McpSettings {
             reads_per_server: u32::try_from(reads)
                 .map_err(|_| "MCP_READS_PER_SERVER is too large".to_string())?,
             tool_timeout_secs: timeout,
+            daily_calls_per_cluster: u32::try_from(daily)
+                .map_err(|_| "MCP_DAILY_CALLS_PER_CLUSTER is too large".to_string())?,
         })
     }
 }
@@ -124,9 +141,11 @@ pub(crate) struct McpRuntime {
     pub(crate) tokens: limits::TokenLimiter,
     pub(crate) denials: audit::DenialCoalescer,
     /// The calls asking one server's agent right now (A5).
-    pub(crate) reads: Arc<tools::ServerGate>,
+    pub(crate) reads: Arc<limits::ServerGate>,
     /// How long a tool call waits for the agent (A5).
     pub(crate) tool_timeout: Duration,
+    /// The ceiling of tool calls per cluster per day (A5).
+    pub(crate) daily: limits::DailyLimiter,
 }
 
 impl McpRuntime {
@@ -136,8 +155,9 @@ impl McpRuntime {
             negative: limits::NegativeLimiter::new(settings.limits, Instant::now()),
             tokens: limits::TokenLimiter::new(settings.limits),
             denials: audit::DenialCoalescer::default(),
-            reads: Arc::new(tools::ServerGate::new(settings.reads_per_server)),
+            reads: Arc::new(limits::ServerGate::new(settings.reads_per_server)),
             tool_timeout: Duration::from_secs(settings.tool_timeout_secs),
+            daily: limits::DailyLimiter::new(settings.daily_calls_per_cluster),
         }
     }
 

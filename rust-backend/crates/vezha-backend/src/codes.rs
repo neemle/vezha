@@ -220,6 +220,10 @@ pub(crate) const ERR_MCP_AUDIT_UNAVAILABLE: u64 = 0x00100015;
 /// 501: the route exists as a stub of slice A3; the behaviour is owned by A4 (administration) and A5
 /// (the protocol).
 pub(crate) const ERR_MCP_NOT_IMPLEMENTED: u64 = 0x00100016;
+// A5 takes its codes from 0x00100050 up, so that A4 (which continues at 0x00100017) cannot collide with them.
+/// 429: the cluster made its ceiling of MCP tool calls for the UTC day (`MCP_DAILY_CALLS_PER_CLUSTER`); the
+/// `Retry-After` is the time to the end of the day (VEZHA-25 A5, TL-A3-02).
+pub(crate) const ERR_MCP_DAILY_LIMIT: u64 = 0x00100050;
 
 // ---------------------------------------------------------------------------------------------
 // 0x00FF: shared helpers (VEZHA-189)

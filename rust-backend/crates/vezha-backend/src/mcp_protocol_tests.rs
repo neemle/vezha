@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::mcp::authz::Level;
+use crate::mcp::limits::ServerGate;
 use crate::mcp::protocol::{
     self, Era, HEADER_MISMATCH, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     REVISIONS, UNSUPPORTED_VERSION, parse, resolve_era,
@@ -19,7 +20,7 @@ use crate::mcp::tools::fs::{
     self, AGENT_CODES, Answer, Fail, ReadAsk, code_from_text, decode_body, read_answer, roots_of,
     sanitize, shape_list, shape_read, shape_stat, valid_path,
 };
-use crate::mcp::tools::{Args, Kind, ServerGate, TOOLS, ToolDef, ToolReply, visible};
+use crate::mcp::tools::{Args, Kind, TOOLS, ToolDef, ToolReply, visible};
 use crate::proto::v1 as grpc;
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1395,6 +1396,120 @@ fn the_gate_admits_its_cap_per_server_and_gives_a_place_back() {
         held.is_some() && one.try_acquire(a).is_none(),
         "a cap of 0 is read as 1"
     );
+}
+
+// ---------------------------------------------------------------------------
+// the daily ceiling, the order of a performed call, the gauge (TL-A3-02, TL-A3-05)
+// ---------------------------------------------------------------------------
+
+/// A cluster may make its ceiling of tool calls a UTC day; the next is refused with the time to the end of the
+/// day; another cluster and the next day have their own count; the table of clusters is bounded.
+#[test]
+fn a_cluster_has_a_ceiling_of_calls_per_day() {
+    use crate::mcp::limits::DailyLimiter;
+    let limiter = DailyLimiter::new(3);
+    let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    for _ in 0..3 {
+        assert!(limiter.try_call(a, 100, 5000).is_ok());
+    }
+    let refused = limiter.try_call(a, 100, 5000).unwrap_err();
+    assert_eq!(refused.after_secs, 5000, "the wait is the rest of the day");
+    assert!(limiter.try_call(a, 100, 40).is_err());
+    assert_eq!(limiter.try_call(a, 100, 0).unwrap_err().after_secs, 1);
+    assert!(
+        limiter.try_call(b, 100, 5000).is_ok(),
+        "another cluster has its own count"
+    );
+    assert!(
+        limiter.try_call(a, 101, 86_000).is_ok(),
+        "a new day starts at zero"
+    );
+    assert!(
+        DailyLimiter::new(0).try_call(a, 1, 1).is_ok(),
+        "a ceiling of 0 is read as 1"
+    );
+    // the table is bounded: past 10 000 clusters the entries of earlier days go
+    let many = DailyLimiter::new(1);
+    for i in 0..10_050u128 {
+        let _ = many.try_call(Uuid::from_u128(i + 10), 7, 1);
+    }
+    assert!(many.try_call(Uuid::from_u128(99_999), 8, 1).is_ok());
+}
+
+/// `MCP_DAILY_CALLS_PER_CLUSTER`: 20 000 unset, a whole number of at least 1 otherwise; anything else stops
+/// the start (there is no off switch).
+#[test]
+fn the_daily_ceiling_is_a_setting_with_a_default_and_no_off_switch() {
+    use crate::mcp::McpSettings;
+    let none = |_: &str| None;
+    assert_eq!(
+        McpSettings::from_lookup(&none)
+            .unwrap()
+            .daily_calls_per_cluster,
+        20_000
+    );
+    let set = |value: &'static str| {
+        move |name: &str| (name == "MCP_DAILY_CALLS_PER_CLUSTER").then(|| value.to_string())
+    };
+    assert_eq!(
+        McpSettings::from_lookup(&set("5"))
+            .unwrap()
+            .daily_calls_per_cluster,
+        5
+    );
+    for bad in ["0", "-1", "many", "", "1.5", "99999999999999"] {
+        assert!(McpSettings::from_lookup(&set(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// The order of a performed call is pinned in the source (TL-A3-05): in each tool the authorisation
+/// (`prepare`) comes before `performed`; inside `performed` the intent row comes before the task that asks the
+/// agent, the re-check after the agent and before the outcome, the outcome last.
+#[test]
+fn a_performed_call_runs_in_the_order_authorise_intent_perform_recheck_outcome() {
+    let tools = include_str!("mcp/tools/mod.rs");
+    let body = &tools[tools
+        .find("pub(crate) async fn performed")
+        .expect("performed")..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let at = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("{needle} is not in performed"))
+    };
+    let order = [
+        at("audit::write_started"),
+        at("tokio::spawn"),
+        at("perform().await"),
+        at("recheck("),
+        at("finish_row("),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    let fs = include_str!("mcp/tools/fs.rs");
+    for tool in ["list_directory", "stat_path", "read_file"] {
+        let from = fs.find(&format!("pub(crate) async fn {tool}")).expect(tool);
+        let body = &fs[from..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let prepare = body.find("prepare(").expect("prepare");
+        let performed = body.find("performed(").expect("performed");
+        assert!(
+            prepare < performed,
+            "{tool}: authorise before the intent row"
+        );
+    }
+    let prepare_fn = &fs[fs.find("async fn prepare(").unwrap()..];
+    let prepare_fn = &prepare_fn[..prepare_fn.find("\n}\n").unwrap()];
+    assert!(
+        prepare_fn.find("authz::authorize").unwrap() < prepare_fn.find("try_acquire").unwrap(),
+        "the decision comes before the gate"
+    );
+}
+
+/// The gauge of `McpCall` rows written exists and only grows.
+#[test]
+fn the_gauge_of_mcp_rows_written_only_grows() {
+    let before = crate::metrics::mcp_audit_rows_written().get();
+    crate::metrics::mcp_audit_rows_written().inc();
+    assert!(crate::metrics::mcp_audit_rows_written().get() > before);
 }
 
 // ---------------------------------------------------------------------------

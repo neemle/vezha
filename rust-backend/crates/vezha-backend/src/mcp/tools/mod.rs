@@ -25,9 +25,8 @@
 //! performs nothing; its row is written through the denial coalescer (one per token per minute, the
 //! rest counted in `coalesced`), so a flood cannot fill the table.
 
-use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
@@ -430,68 +429,8 @@ impl Args {
     }
 }
 
-/// How many tool calls may be asking ONE server's agent at the same time. The next one is answered
-/// `busy` and not sent. In process and per replica, like the other limits of the module.
-#[derive(Debug)]
-pub(crate) struct ServerGate {
-    cap: usize,
-    in_flight: Mutex<HashMap<Uuid, usize>>,
-}
-
-/// A place at the gate; it is given back when it is dropped.
-#[derive(Debug)]
-pub(crate) struct Permit {
-    gate: Arc<ServerGate>,
-    server: Uuid,
-}
-
-impl ServerGate {
-    pub(crate) fn new(cap: u32) -> Self {
-        Self {
-            cap: cap.max(1) as usize,
-            in_flight: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub(crate) fn try_acquire(self: &Arc<Self>, server: Uuid) -> Option<Permit> {
-        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        let count = map.entry(server).or_insert(0);
-        if *count >= self.cap {
-            return None;
-        }
-        *count += 1;
-        Some(Permit {
-            gate: Arc::clone(self),
-            server,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self, server: Uuid) -> usize {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&server)
-            .copied()
-            .unwrap_or(0)
-    }
-}
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let mut map = self
-            .gate
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.server) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.server);
-            }
-        }
-    }
-}
+// (the per-server gate, `ServerGate` and its `Permit`, is in `limits.rs` with the other limits)
+pub(crate) use super::limits::Permit;
 
 /// What the audit row of a call says before the call's outcome is known.
 #[derive(Clone, Debug)]
@@ -599,6 +538,7 @@ where
     let caller = caller.clone();
     let task = tokio::spawn(async move {
         let done = perform().await;
+        let done = recheck(&state, &caller, &plan, done).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let record = plan.record(
             &caller,
@@ -620,6 +560,40 @@ where
             codes::ERR_MCP_UNAVAILABLE,
             "the call ended unexpectedly",
         ))),
+    }
+}
+
+/// The order of a performed call is pinned (TL-A3-05): authorize (in the tool, before `performed`) -> the
+/// intent row -> perform -> RE-CHECK -> the outcome. The re-check (optional in the TL's text, done here
+/// because a read can wait 25 s for the agent) asks the SAME decision again before bytes are handed over:
+/// a token revoked, a role removed or a mode switched off DURING the wait gets the refusal and no bytes (the
+/// row says `denied` with the rule's word and carries no hash). Only a call that ends `ok` on a server is
+/// checked; a database that cannot answer fails closed (`unavailable`, retryable).
+async fn recheck(state: &AppState, caller: &Caller, plan: &Plan, done: Done) -> Done {
+    let (Some(server), Outcome::Ok) = (plan.server, done.outcome) else {
+        return done;
+    };
+    let refusal = match state.business_db.get().await {
+        Ok(guard) => {
+            match super::authz::authorize(&guard, &caller.token, server, super::authz::FS_READ)
+                .await
+            {
+                Ok(_) => return done,
+                Err(denial) => (denial.reason(), denial.text(), false),
+            }
+        }
+        Err(_) => ("unavailable", Denial::Unavailable.text(), true),
+    };
+    Done {
+        reply: ToolReply::error(refusal.0, refusal.1, refusal.2),
+        outcome: if refusal.0 == "unavailable" {
+            Outcome::Error
+        } else {
+            Outcome::Denied
+        },
+        reason: Some(refusal.0),
+        bytes: None,
+        sha256: None,
     }
 }
 
@@ -749,6 +723,22 @@ pub(crate) async fn call(
         return Err(Failure::Rpc(Fault::invalid_params("unknown tool")));
     }
     let plan = Plan::bare(def.name);
+    // the ceiling of the cluster per day (TL-A3-02): what bounds the rows its tokens can write
+    let (day, secs_left) = super::limits::utc_day_now();
+    if let Err(retry) = state
+        .mcp
+        .daily
+        .try_call(caller.token.cluster_id, day, secs_left)
+    {
+        audit_refused(state, caller, &plan, Outcome::Limited, "daily_limit").await;
+        return Err(Failure::Http(
+            ApiError::too_many_requests(
+                codes::ERR_MCP_DAILY_LIMIT,
+                "the cluster has made its MCP tool calls for today",
+            )
+            .with_retry_after(retry.after_secs),
+        ));
+    }
     let args = match Args::parse(def.kind, arguments) {
         Ok(args) => args,
         Err(message) => {
