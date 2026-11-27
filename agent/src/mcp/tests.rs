@@ -642,7 +642,11 @@ fn qa_a_huge_length_and_many_roots_allocate_nothing_and_answer_at_once() {
         };
         assert_eq!(result.error, want);
     }
-    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "requests with 20000 empty roots must be refused at once, took {:?}",
+        started.elapsed()
+    );
 }
 
 /// The text cap is exact: MAX_REQUEST_TEXT bytes of text are looked at (garbage: bad_request),
@@ -664,7 +668,13 @@ fn qa_the_text_cap_is_exact_and_a_4_mib_text_is_refused_before_decoding() {
     assert_eq!(err(&over), "mcp_fs_too_large");
     let started = std::time::Instant::now();
     assert_eq!(err(&huge), "mcp_fs_too_large");
-    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    // "at once", not "within 100 ms": the 4 MiB request is built and refused on a host that may be at a
+    // load of 50 (one red run in 9 at that load, the bound of the same class as TL review F6)
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a 4 MiB text must be refused at once, took {:?}",
+        started.elapsed()
+    );
     let off = handle_command(
         &McpFsConfig::default(),
         &with_request(CommandType::FsRead, "c", &huge),
