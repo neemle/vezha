@@ -27940,3 +27940,93 @@ Commit `3938e2be`: author Pavlo Ratushnyi, no attribution lines, 3 files (`main.
 
 Containers `r8v14r-work` and `r8v14r-pg` stopped and removed by name; `cargo clean` of `/target/r8v14r`; the scratchpad files `r8v14r_*` removed by explicit name.
 
+## VEZHA-59 round 1 (M4, M6, M7)
+
+Branch `run8-m59b` on main `f2b8813c`. Nothing is published, nothing is armed: no push, no repository created, no CI job added, no ticket created, no tracker status moved. M0 to M3 (standalone export proof, `agent/build.rs`, the `export-standalone` job, the overlay test floor) are another developer's. Not touched: `agent/build.rs`, `agent/Cargo.*`, `.github/workflows/ci.yml`, `ci/baselines`, `rust-backend/` code, `stack/`, `frontend/`.
+
+### What was done
+
+**M4, proto mirror tooling (`scripts/proto-mirror/`, `proto.lock`).**
+- `hash.sh [--list] [DIR]`: tree hash = sha256 of the sorted `path<TAB>sha256` list of every file below `proto/` (relative paths, `LC_ALL=C` order, a text file read with CRLF as LF, a file with a NUL byte hashed raw, a symlink or special file or a path outside `[A-Za-z0-9._/-]` refused with exit 2).
+- `proto.lock` (repository root, plain `key=value` plus `file PATH SHA256` lines, no YAML parser needed): `mode=monorepo`, `source_repo=UNSET`, `public_commit=UNSET`, `tree_sha256=56b102bad62b239dc4ace28db2a010b08bcc9e930d7f53b0b98460c666086cf8`, five file lines.
+- `check-mirror.sh [--root --lock --proto]`: exit 0 when `proto/` is exactly what the lock pins; exit 1 with one line per changed, added or removed file, when the lock is missing, malformed, or disagrees with itself (the tree hash must be the hash of its own file lines: a hand edit of either is caught before `proto/` is read); `mode=mirror` additionally needs a 40-hex `public_commit` and a `source_repo`; exit 2 for a tree it cannot hash.
+- `sync.sh PUBLIC_CHECKOUT --expect-commit SHA [--source-repo URL] [--arm]` and `sync.sh --relock`: the checkout must be a git checkout at exactly the expected commit with a clean `proto/`; what is copied is `git archive HEAD proto` (the committed tree), verified with `hash.sh` in a scratch directory before the private `proto/` and `proto.lock` are swapped; any refusal changes nothing. `--arm` sets `mode=mirror`. `--relock` (mode=monorepo only) re-pins the lock to the current `proto/`: used for the pin in this very change.
+- Self-test `test-proto-mirror.sh`: 61 cases in the container (58 where symlinks cannot be created): known-answer hash, order and mtime independence, bytewise sort, CRLF = LF, lone CR and binary kept, edit / rename / added empty file, refused trees; the check against the real tree and its planted failures (edited byte, appended newline, added, removed, renamed file; lock hash edited by hand, lock file line edited by hand, missing lock, empty lock, key twice, unknown line, bad mode, bad commit, URL with credentials, mirror mode with an `UNSET` commit, missing `proto/`, symlink); CRLF everywhere stays green; sync happy path, `--arm`, wrong commit, no `--expect-commit`, short commit, credential URL, non-git source, dirty and untracked public `proto/`, a public commit without `proto/`, a committed symlink: each refused sync leaves `proto/` and `proto.lock` byte-identical and no scratch directory behind.
+
+**M6, content wave.**
+- `option csharp_namespace` removed from the five protos (the option and its blank line). Nothing reads it: a grep for `csharp` and `Vezha.Proto` finds only the scrub tooling. `proto.lock` re-pinned in the same commit.
+- **Wire neutrality proof** (descriptor sets, not a rust test): `git archive HEAD proto` (old) and the working tree (new) compiled with `protoc --include_imports --descriptor_set_out` by two compilers, the image's libprotoc 3.21.12 and the vendored protoc 36.2 of `protoc-bin-vendored-3.3.0` that the backend's `build.rs` uses, both with the well-known types from the vendored `include/`. Decoded with `protoc --decode=google.protobuf.FileDescriptorSet`: the raw text diff is exactly five hunks, each the file-level `options { csharp_namespace: "Vezha.Proto.V1" }`; with the file-level `options` blocks cut out of both, the texts are byte-identical (`cmp`), for both compilers. Serialised size 16743 -> 16648 bytes (5 x 19). Compile proof in the gate table.
+- `ci/public-export/workflows/release.yml`: the `sign` job, the `release-signing` environment and the key secret are gone (a grep for the secret name in `ci/public-export` is empty). The `# UNSIGNED-RELEASE:` marker stays (validator rule W18 requires it while no signing job exists). The header now describes the real v2 scheme (a signed bundle per binary as sidecar `<binary>.sig`, specified in `agent/src/upgrade/signing.rs`), no longer the v1 `.sig` text, and carries a `MANUAL SIGNING STEP`: the owner downloads the draft binaries to an offline machine, checks them against `SHA256SUMS`, makes the sidecars with the offline key and the signer tool, uploads them to the draft by hand and publishes. `publish` lists no `.sig`. Everything else is unchanged.
+- `scripts/public-export/test-public-workflows.sh`: the W04 and W18 signing cases used to switch the draft's `sign` job on; they now insert their own planted signing job (`signjob`), so the validator is still proven to refuse every half-built signing job. Two new cases pin the decision (no signing job, secret or environment in `release.yml`; the marker and the manual step are present). 207 -> 209 cases, 0 failed. The overlay copy of the self-test (`cp`) became `cp -R` (it met the new `ISSUE_TEMPLATE` directory).
+- New overlay files (`overlay.txt` +5 lines, nothing else of the shared allow-list or overlay touched): `DCO` (Developer Certificate of Origin 1.1, verbatim), `.github/PULL_REQUEST_TEMPLATE.md` (DCO sign-off, the local gates, no secrets, wire-contract consumer impact NONE / ADDITIVE / BREAKING, security-relevant areas), `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml` (blank issues off, no security reports); `CONTRIBUTING.md` gains "Changing the wire contract (`proto/`)" (additive in place only, breaking = new package version beside the old, consumers pin by content hash, code owners approve) and "Issues and pull requests", and points to the `DCO` file. `CODEOWNERS` already has `/proto/`.
+- `known-findings.txt`: `D03 .github/workflows/release.yml` 12 -> 8 (scan.sh said the ratchet can be lowered after the sign job went).
+
+**M7, client fetch (`scripts/client/`, `client.lock`).**
+- `client.lock` (root): `release_tag=UNSET`, `source_repo=UNSET`, `signature_required=yes`, `key_id=UNSET`, four `asset NAME UNSET NAME.sig` lines (the four release asset names). Not armed: the script refuses it.
+- `fetch-client-artifacts.sh --from DIR --out DIR [--lock] [--expect-tag] [--asset NAME]...`: no network (the download is a visible separate step, `gh release download`); copies each asset to a private staging directory inside `--out`, hashes the COPY, compares with the pinned sha256, runs the verifier on the staged copies, and moves everything into `--out` only after every selected asset passed. Fails closed (exit 1, nothing staged in `--out`) on: missing, malformed or unarmed lock, wrong `--expect-tag`, unknown `--asset`, asset missing or a symlink or sha256 mismatch, a non-plain name in the lock (`/`, `..`, leading dot or dash), a sidecar missing / a symlink / empty / over 64 KiB when a signature is needed, a verifier that rejects, `signature_required=yes` without a verifier, a verifier that is not an executable file, an UNSET `key_id` when a signature is needed, a symlinked `--out` or destination, `--from` = `--out`.
+- Self-test `test-fetch-client-artifacts.sh` (a throwaway directory is the release, a generated lock the pin, a small script the verifier): 58 cases in the container (50 where symlinks cannot be created): good paths, lock cases, name and unknown-asset cases (7 traversal names), file cases, signature cases, symlink cases (the link targets stay untouched), and 2 on the committed `client.lock`.
+
+### Signature verifier contract (for the signer tool, VEZHA-61 slice E)
+
+`VEZHA_VERIFY_CMD` = the path of ONE executable file, never run through a shell. Called per asset, after its sha256 matched, as `VEZHA_VERIFY_CMD ARTEFACT SIDECAR` (the private staged copies) with the environment `VEZHA_VERIFY_ASSET` (os and arch derive from it), `VEZHA_VERIFY_TAG` (scope version = tag without `v`), `VEZHA_VERIFY_SHA256` (the pinned hash of the file as served), `VEZHA_VERIFY_KEY_ID` (the pinned kid). Exit 0 = valid for exactly that scope and not expired (the verifier decides expiry); any other status, failing to start, or 120 s (`timeout`, when present) = rejected. It must not modify its arguments. A configured verifier is mandatory for every selected asset. `signature_required=yes` in the lock makes it mandatory even when the variable is unset (fail closed); `no` with no verifier = sha256 only, said on stderr, sidecar not staged. The sidecar name per asset is a column of the lock (`<asset>.sig` today); slice E can change it there.
+
+### Gate results (container `vezha165-live:1`, `bash -c`, tree streamed through stdin)
+
+| Gate | Result |
+|---|---|
+| `test-proto-mirror.sh`, 3 consecutive runs | 61 ok, 0 failed (x3) |
+| `test-fetch-client-artifacts.sh`, 3 consecutive runs | 58 ok, 0 failed (x3) |
+| `bash -n` on every `*.sh` of `scripts`, `ci`, `docker`, `tools` | 67 scripts (the 6 new ones included), 0 failed |
+| `scripts/ci/check-ci-guards.sh` | OK (3 guard steps, 90 `uses:` pinned) |
+| `scripts/ci/test-ci-guard-calls.sh` | 99 cases, 88 planted failures red, 0 unexpected |
+| `scripts/ci/test-ci-paths.sh` | 56 cases, 17 planted failures red, 0 unexpected |
+| `scripts/ci/test-baseline-guard.sh` | 128 cases, 76 planted failures red, 0 unexpected |
+| `scripts/public-export/test-public-workflows.sh` | 209 passed, 0 failed |
+| `scripts/public-export/test-public-export.sh` | 133 passed, 0 failed |
+| `scripts/public-export/scan.sh --selftest` | 151 passed, 0 failed |
+| `check-workflows.sh` on the drafts | 2 files, 0 FAIL, 0 WARN, 13 owner-TODO markers |
+| `cargo check -p vezha-backend --locked` (rust-backend, target `r8m59b`) | Finished, 1 m 23 s |
+| `cargo build --locked` in `agent/` | Finished (2 pre-existing warnings), 29 s |
+| `scripts/ci/agent-tests.sh` | 546 passed (floor 546), unchanged |
+| YAML of the new `.yml` files | PyYAML is not in the image: the two workflows are read by the repository's own reader (`check-workflows.sh`, 0 FAIL); the three issue-form files were NOT machine-parsed, only read |
+| `actionlint` / `shellcheck` | not in the image, not run |
+
+Environment note: the image has `protoc` but not the well-known-type `.proto` files (no `libprotobuf-dev`), so `agent/build.rs` (system protoc) fails with "google/protobuf/timestamp.proto: File not found" until `PROTOC_INCLUDE` points at the vendored crate's `include/` (`/cargo-home/registry/src/index.crates.io-*/protoc-bin-vendored-linux-x86_64-3.3.0/include`); that is what the agent build and the 546 run used. M1 (`protoc-bin-vendored` in `agent/build.rs`) removes the need.
+
+### Scan of the export (`export.sh --no-scan --no-identities` of the branch HEAD, then `scan.sh --allow-unfilled-denylist -v`)
+
+165 files + 11 overlay files (was 6). The overlay files (`.github/workflows`, `.github/{CODEOWNERS,dependabot.yml,PULL_REQUEST_TEMPLATE.md,ISSUE_TEMPLATE/*}`, `SECURITY.md`, `CONTRIBUTING.md`, `DCO`) and the five protos: **0 FAIL**. WARNs on them: `proto/vezha/v1/agent_control.proto` T01 x4 (lines 68, 119, 184, 199) and `enrollment.proto` T01 x5 (16, 19, 56, 78, 88), tracker tags in comments (F-13 of the audit, unchanged by this round); `release.yml` D03 (TODO(owner)) 8 under the lowered ratchet; the new templates and `DCO`: none.
+
+**The whole tree does NOT pass: 32 FAIL, all in `agent/` and not caused by this round** (reproduced on the host and in the container): I05 (private IP outside tests) x7 in `agent/src/enrol.rs` (593, 610, 697), `agent/src/grpc/client.rs` (683, 684), `agent/src/grpc/stream.rs` (1166, 1169); I06 (e-mail address) x25 in `agent/src/enrol.rs`, `agent/src/enrol/run_tests.rs`, `agent/src/upgrade/tests/qa61.rs`, `agent/src/vezha61bq_tests.rs`, `agent/tests/vezha61bq_run_refusal.rs`. They come from the VEZHA-61 slice A and B code and tests merged after the last scan; they need an exception entry or a rewrite before any publication (and for M0's `export.sh` run).
+
+**`ci/public-export/scrub-checklist.txt` was already stale at the base** (a fresh `gen-scrub-checklist.sh --tree <export>` differs in 401 lines, nearly all agent line numbers; `P02` 5 entries would become `P02 0` and the `M01` line numbers of `test-public-workflows.sh` and the `K01` lines of `release.yml` moved with this round). Not regenerated here: it would bury this change under another round's drift and collide with the M0 to M3 work on the same export; regenerate in one commit after those land.
+
+### Planted failures of my own (container; every one went RED, the real tree is green again afterwards)
+
+1. `check-mirror.sh` no longer compares the bytes of a listed file: 2 cases red (edited byte, appended newline).
+2. `hash.sh` without the CRLF normalisation: red (CRLF equivalence cases).
+3. `sync.sh` ignores `--expect-commit`: red (a wrong commit syncs, `proto/` changed).
+4. `check-mirror.sh` without the lock self-consistency test: red (hand-edited lock hash and file line accepted).
+5. `fetch-client-artifacts.sh` skips the sha256 comparison: red (flipped byte, appended byte).
+6. `fetch-client-artifacts.sh` accepts any name: red (the traversal names).
+7. `fetch-client-artifacts.sh` ignores the verifier's exit status: red (bad signature, other key id).
+8. `fetch-client-artifacts.sh` follows a symlinked asset: red.
+9. `release.yml` regains a key-secret mention: `test-public-workflows.sh` red.
+10. `release.yml` loses the manual signing step text: red.
+
+### How to arm at the cutover (full steps in `ci/README.md`, "Public client repository: the proto mirror and the client fetch")
+
+1. Mirror: clone the public repository, check out the reviewed commit, run `sync.sh <checkout> --expect-commit <sha> --source-repo https://github.com/<org>/<repo> --arm`, add the `proto-mirror` job (self-test and `check-mirror.sh`, text in the README) to `ci.yml` and bind its steps in `check-ci-guards.sh` in the same pull request, add it to the aggregator's `needs`.
+2. Fetch: the owner pins `release_tag`, `source_repo`, the sha256 of each asset as served, `key_id` and `signature_required` in `client.lock` in a reviewed commit; the release step downloads with `gh release download` and runs `fetch-client-artifacts.sh --from ... --out .docker-assembly/downloads --expect-tag` with `VEZHA_VERIFY_CMD` set; `LATEST_AGENT_VERSION` must come from the pinned release (not done here).
+
+### Owner items
+
+- Key ceremony and the signer / verifier tool (`VEZHA_VERIFY_CMD` contract above, slice E); until then a release is unsigned and `client.lock` must say `signature_required=no` for it, in its own commit.
+- The manual signing step of `release.yml` (offline machine, upload of the `.sig` sidecars to the draft).
+- `scan.sh` I05 / I06 FAILs in `agent/` (above) and a decision on the stale `scrub-checklist.txt`.
+- Proto comments still carry tracker tags (T01, 9 lines): reword before publication; any such change re-pins `proto.lock` with `sync.sh --relock` in the same commit.
+- Issue-form and template texts, `DCO` and `CONTRIBUTING.md` wording (licence, holder, code of conduct stay owner items).
+
+### Leftovers
+
+Test containers were run with `--rm` (none left); `cargo clean` of `/target/r8m59b` done; scratchpad files `r8m59b-*` removed by explicit path.
