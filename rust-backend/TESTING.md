@@ -27603,6 +27603,22 @@ F1 itself needs no change before merge.
 Containers `r8d33f1t-work`, `r8d33f1t-pg`, `r8d33f1t-pg2`, `r8d33f1t-pgf1..3`, `r8d33f1t-pgm1..3`, `r8d33f1t-burn` stopped and removed by name; `cargo clean` of `/target/r8d33f1t`, `/target/r8d33f1t2`, `/target/r8d33f1t-clippy`;
 the log files `/target/r8d33f1t-*` and the scratchpad files `r8d33f1t_*` removed by explicit name.
 
+### Integrator note: owner decisions left open by this review (nothing is implemented for them)
+
+Recorded by the integrator of `## Backend integration 7`, at the orchestrator's instruction. Neither item is patched in the merged tree; both are OWNER DECISIONS and the orchestrator records them as
+owner / security residuals.
+
+* **OWNER DECISION 1 (the QA's finding 1, the TL's (c) F1): a person whose e-mail changes at the identity provider gets a permanent `500 0x00FF0002`.** Old behaviour, not caused by F1. The TL's validated
+  patch (three `main.rs` hunks: `load_user_of_sub` after the e-mail lookup finds nothing, the in-place e-mail move guarded by `email_verified` and `blocked_at` / `deleted_at IS NULL`, and the helper
+  `load_user_of_sub`) is the diff block under "**F1 (an e-mail changed at the identity provider is a permanent 500 ...)**" of the TL section above, with its three tests
+  (`db_a_person_whose_email_changed_at_the_idp_keeps_the_account` and the two named after it) and the required rewrite of the QA test
+  `db_a_token_with_the_sub_of_another_account_does_not_touch_that_account`. That text is the one to apply if the owner decides yes; it was not applied and not re-run here.
+* **OWNER DECISION 2 (the TL's NF1, pinned by `db_residual_an_email_reassigned_to_a_new_sub_signs_in_as_the_old_account`): an e-mail reassigned to another identity-provider account signs in as the old
+  holder** (the identity is the e-mail, not the `sub`). The TL's text ("refuse (or log) when a row provisioned for another `sub` (`password = 'oidc:<sub>'`) is found by e-mail for a different `sub`,
+  with a migration path for legacy rows", and that the patch of decision 1 deliberately keeps the e-mail lookup first) is the whole proposal; a security residual of the identity model, mitigated
+  only by the identity provider's unique verified e-mail per realm. The pinned test flips on purpose when this is decided.
+* The TL's L2 (a token the identity provider vouches for but local verification rejects demotes a stored admin) stays as it is: VEZHA-213 by design. The TL's L1 is the one item fixed here (below).
+
 ## VEZHA-14 index decision and measurement recipe
 
 Branch `run8-v14`, cut from `refactor/backend-hexagonal` 4ee7e7f3. Round 1 of VEZHA-14 (reconsider or narrow the composite index
@@ -27773,3 +27789,98 @@ Q7, Q8 and Q9 and the index bytes per partition (the D9 gate is 2 s for Q2). A p
 
 **Owner actions:** R0 to R4 on production (read-only); the quiet window and the approval of any DDL; a volume copy or the R2 shape for R5 to
 R7; optionally the `pg_stat_statements` preload (VEZHA-2 S5); the raw retention number (VEZHA-31 S0).
+
+## Backend integration 7 (VEZHA-33 wave C F1, VEZHA-14 round 1)
+
+Branch `run8-be-int7`, cut from main `25615e23` (agent integration 6). Merge order, each `git merge --no-ff`: (1) `run8-d33f1-tl` (tip `ef549bcb`: F1 dev `d48bdf1e`, QA `1c8e8542`, TL review), (2) `run8-v14`
+(tip `3938e2be`). No tracker ticket was created. `stack/`, `agent/`, `frontend/` and `proto/` are untouched. Built and run in `vezha165-live:1` (Rust 1.100.0) from a container-local copy (`git archive HEAD`
+piped into `tar -x`: bind mounts threw "Cannot allocate memory"), `CARGO_HOME=/cargo-home` (the shared cargo volume), `CARGO_NET_OFFLINE=true`, targets `/target/r8be7` (tiers, flake runs) and
+`/target/r8be7-clippy` (clippy, arch), Postgres `pg.lite` (`scripts/ci/start-postgres.sh -c max_connections=100`, network `vezha165-net`, container `r8be7-pg`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`,
+`FLOOR_SLACK=0`, `PROTOC_INCLUDE` = the vendored protobuf include of the registry.
+
+### Conflicts and their resolution
+
+* `run8-d33f1-tl`: one conflict, `rust-backend/TESTING.md` (main appended `## VEZHA-61 slice A` .. `## Agent integration 6`, F1 appended its three sections at the same place). Resolved by keeping ALL
+  sections of both sides, main's first, then `## VEZHA-33 wave C F1`, `## VEZHA-33 F1 QA`, `## VEZHA-33 F1 TL review`. Nothing else conflicted (main changed `agent/`, `ci/`, proto comments and TESTING.md only).
+* `run8-v14`: one conflict, `rust-backend/TESTING.md` (the same append point): kept both, the F1 sections, then `## VEZHA-14 index decision and measurement recipe`. `main.rs` merged WITHOUT a conflict (the
+  VEZHA-14 comment hunk above the `metric_samples` composite index and the F1 deletions are far apart). No SQL changed: `disk_usage_tests::the_comment_fix_changed_no_sql_of_the_metrics_schema` is green.
+
+### Items
+
+| # | item | status |
+|---|---|---|
+| 1a | F1 TL L1 (the admin-flag sync rewrote the flag of a deleted row while the request was refused) | **done** (`0a5249fc`): `UPDATE app_users SET is_admin = $2 WHERE id = $1 AND deleted_at IS NULL` in `ensure_oidc_user_db`. The TL's text asks for `deleted_at IS NULL` only (its words: "A `AND deleted_at IS NULL` on that UPDATE would close it"), so a **blocked** row is deliberately NOT guarded: its flag still follows the verified verdict (the demotion of a blocked admin is recorded; nothing is exposed, the request is 403 `0x00010017` either way). Pinned by the new `auth_f1_tl_tests::db_a_token_never_rewrites_the_admin_flag_of_a_deleted_row_and_the_request_is_still_refused` (deleted plain + admin token, deleted admin + plain token, deleted and blocked, blocked admin demoted, blocked plain promoted; 403 on `/api/auth/me` and on an admin route each time; a live row as the control), and by the TL decision table's model, changed in one line (`db_the_decision_table_...`: a deleted row keeps its flag; 560 of 560 cells still agree) |
+| 1b | F1 TL L2 (a vouched-for token that fails local verification demotes a stored admin) | unchanged: VEZHA-213 by design |
+| 1c | NF1 (an e-mail reassigned to another identity-provider account signs in as the old holder) and QA F1 (an e-mail change at the identity provider is a permanent 500 `0x00FF0002`) | **not patched, OWNER DECISIONS** (recorded as such in `## VEZHA-33 F1 TL review`, "Integrator note"; the TL's exact patch text is the diff block of its (c) F1; the pinned residual test `db_residual_an_email_reassigned_to_a_new_sub_signs_in_as_the_old_account` stays). The orchestrator records both as owner / security residuals |
+| 2 | floors and baselines from measurement | done (below): `ci/baselines/test-floor.txt` plain 2336 -> **2260**, db 1683 -> **1764** (`agent 546` and `agent-windows-rdp 81` exactly as on main); clippy backend 130 -> **129** in 18; arch baseline in its own last commit |
+| 3 | the Store after F1, what F2 inherits | below |
+
+### The Store after F1
+
+`struct Store` in `main.rs` holds **3 fields** (it held 5 on `25615e23`: `users` and `users_by_email` are gone):
+
+| field | type | used by |
+|---|---|---|
+| `clusters` | `HashMap<Uuid, Cluster>` | the no-database tails of the cluster gates, `get_caller_cluster_role_mem` / `has_cluster_membership_with` |
+| `cluster_members` | `HashMap<Uuid, HashMap<Uuid, String>>` | the same |
+| `servers` | `HashMap<Uuid, Server>` | `server_role_rank_with`, `lookup_server_cluster` |
+
+`store.read()` / `store.write()` sites in `main.rs`: **3 reads, 0 writes** (13 on `25615e23`: 7 reads, 6 writes): `server_role_rank_with`, `lookup_server_cluster`, `has_cluster_membership_with`, each the
+tail that runs when `business_db` is `None`. Nothing is written to the `Store` any more, so the three tails can only ever see empty maps.
+
+**What F2 inherits** (and what its definition of done must include, the TL's words in section (c) F3 of `## VEZHA-33 F1 TL review`): the three no-database gate tails above; the three map fields and the
+`Store` itself; `AppState.business_db: Option<PgPool>` (121 lines of `main.rs` name `business_db`); `TestApp::in_memory()` (103 call sites in 29 files) with `build_memory_app` and `Tier::Memory`; and the
+`/api/health` answer `ok_in_memory`. **F2's definition of done must make the start-up fail fast without a business database string** (`MODE=business-api` started without `ConnectionStrings__BusinessDb` /
+`BUSINESS_DB_CONNECTION`, a blank value counting as absent, must exit with one clear message instead of starting; `stack/stack.yml` sets the string for the three services that need it, so production is not
+affected), **and `/api/health` must never answer `ok_in_memory`** (today such a start answers 200 `ok_in_memory` and a 503 `0x00090001` to every authenticated request: a probe that says "ok" while nothing
+works; the plain test `auth_db_outage_tests::without_a_business_database_a_token_gets_the_pools_503_and_the_anonymous_routes_answer_as_before` pins the string today and flips with F2). The one-line interim, if F2 slips past the next release, is the TL's:
+`None => (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable")` in `health` plus its snapshot case. Not done here (it is F2's work and the TL recommended against a half step).
+
+### Measured on the merged tree (`FLOOR_SLACK=0`)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (`fmt-gate.sh backend`) | clean at the first run, no rustfmt change needed |
+| `clippy-gate.sh backend` | **129 in 18** (lint, file) groups against the baseline 130 in 18; only change `clippy::collapsible_if` `main.rs` 17 -> 16; nothing new, never higher; refreshed with `--refresh backend` (commit `a54b8652`), the check then passes with no slack |
+| plain tier (`cargo test --workspace --locked`) | **2260 passed** (24 + 2236, plus the empty doc-test binary), 0 failed, 1764 ignored; the F1 TL's 2259 + the VEZHA-14 source pin |
+| DB tier (`backend-tests.sh db`: `cargo test -p vezha-backend --locked -- --ignored --test-threads 8`, the WHOLE tier) | **1764 passed**, 0 failed, 0 ignored; 662.7 s of tests, 817 s with the build; the floor line passes at exactly 1764 (the TL's 1763 + `db_a_token_never_rewrites_...`) |
+| floors written | `plain 2260`, `db 1764` in `ci/baselines/test-floor.txt`; `scripts/ci/test-backend-tests.sh` reads both back and "behaves as expected" |
+| snapshot drift | none: the container's `snapshots/` directory was copied back and the host `git status` shows no changed or untracked `.snap` (the script's own drift step cannot run in the container: no `.git`) |
+| `check-ci-guards.sh` | OK |
+| `test-baseline-guard.sh` (container, with the refreshed floors, clippy and arch baselines in place) | 128 cases, 76 planted failures red as expected, 0 unexpected, OK |
+| `arch-gate.sh` ratchet | exit 0 with the refreshed baseline (before it: exit 1 "5 groups are better than the baseline", lowered only); nothing new |
+
+**Arch delta by rule** (from the baseline of `4ee7e7f3`, 36371 in 122 groups, to the merged tree: **36137 in 122 groups, -234; no raise, no new group, `--allow-increase` NOT needed**). The VEZHA-14 +18
+lines in `main.rs` (a comment) and the L1 comment are more than paid by F1's deletions inside the same `file-size` group, so no group rose:
+
+| rule | file | before -> after | delta |
+|---|---|---|---|
+| `db-handle-outside-adapter` | `main.rs` | 156 -> 155 | -1 |
+| `db-handle-outside-adapter` | `startup.rs` | 5 -> 4 | -1 |
+| `file-size` | `main.rs` | 24428 -> 24198 | -230 (F1 -251 as merged: 24428 -> 24177, VEZHA-14 comment +18, L1 comment +3) |
+| `raw-sql-call` | `main.rs` | 227 -> 226 | -1 |
+| `raw-sql-literal` | `main.rs` | 229 -> 228 | -1 |
+
+(The orchestrator expected a possible increase of `file-size` `main.rs` from the VEZHA-14 comment: it did not happen, the group is 230 lines BELOW the baseline.) The baseline is its own last commit, `baseline:`.
+
+### Flake runs
+
+Groups run (a filter list, `cargo test -p vezha-backend --locked -- --include-ignored --test-threads 8 auth_ users session_ ws_session_recheck ws_platform_admin_recheck startup storage_health
+disk_usage abuse_limits berserk2 s2_vezha8 vezha33_d3 vezha70 qa_first_sign_in_race`): **633 tests** (plain and database; they include the auth and users groups, the F1 QA and TL files, the start-up
+groups, the storage-health and disk-usage tests and the new L1 test). A FRESH Postgres container for each run. Loaded = a CPU-burner container (`--cpus 20`, 40 busy loops), the work container `--cpus 2`,
+Postgres `--cpus 1`.
+
+| run | result | wall clock |
+|---|---|---|
+| normal 1, 2, 3 | **633 passed, 0 failed** each | 85 s, 85 s, 84 s |
+| loaded, first attempt, 1 and 2 | **INVALID, a defect of the harness and not of a test**: 58 and 14 failures, every one `create the test database: failed to connect to test-admin database` / `Connection refused (os error 111)` (a few `db error`) in the FIRST seconds of the run: the fresh Postgres was started with the burner already running and had not opened its port yet (my script slept a fixed 5 s). Every test that started after the port opened passed (575 and 619 passed) | 242 s, 299 s |
+| loaded, second attempt, 1 and 2 (Postgres started and awaited until it answered BEFORE the load, then limited) | **633 passed, 0 failed** each | 300 s, 292 s |
+
+No test failed in any valid run (3 of 3 normal, 2 of 2 loaded), so no wall-clock or fixed-sleep test had to be made deterministic. The `plain` run of `backend-tests.sh plain` repeated at the end: 2260 passed
+(floor 2260), 49 s. The new L1 test has no sleep and no timing assumption (SQL seeds, one request per case).
+
+### Leftovers
+
+Containers `r8be7-work`, `r8be7-pg` and `r8be7-burn` stopped and removed by name; `cargo clean` of `/target/r8be7` (9.6 GiB) and `/target/r8be7-clippy` (1.5 GiB, the arch tool's build too); the logs
+`/target/r8be7-*` and the scratchpad files `r8be7_*` removed by explicit name. No push, no ticket.
+
