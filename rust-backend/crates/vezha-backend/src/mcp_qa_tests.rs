@@ -1953,6 +1953,76 @@ async fn qa_a_rehomed_server_keeps_the_old_owners_mode_and_roots_today() {
     );
 }
 
+/// QA-A3-04 (LOW, the dev's residual 2 measured). One anonymous sender of five well-formed unknown tokens
+/// (the budget is set to 5 here; 60 by default) brakes the whole process: the next calls of a VALID token
+/// are limited to the braked rate (1 a second here; 10 by default) for the rest of the minute, and the
+/// valid token is told `rate_limited` although it did nothing wrong. A flood can slow `/mcp`, never open it;
+/// the cost is availability for every tenant, per replica, from one unauthenticated client. A per-address
+/// limit needs a trustworthy address (`TRUSTED_PROXY_COUNT`). Pins today's behaviour.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_five_unknown_tokens_throttle_every_valid_token_for_the_rest_of_the_minute_today() {
+    let world = World::create_with(&[
+        ("MCP_ENABLED", "1"),
+        ("MCP_INVALID_TOKENS_PER_MIN", "5"),
+        ("MCP_BRAKED_LOOKUPS_PER_SEC", "1"),
+    ])
+    .await;
+    let (live, _) = world.mint(&world.owner, &[world.server]).await;
+    assert!(read_call(&world, live.expose()).await.is_ok(), "control");
+    for _ in 0..5 {
+        let stranger = token::generate().unwrap();
+        assert_eq!(
+            read_call(&world, stranger.expose()).await,
+            Err(Denial::InvalidToken)
+        );
+    }
+    let mut ok = 0;
+    let mut limited = 0;
+    for _ in 0..10 {
+        match read_call(&world, live.expose()).await {
+            Ok(_) => ok += 1,
+            Err(Denial::RateLimited(retry)) => {
+                limited += 1;
+                assert!(retry.after_secs >= 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        limited >= 5 && ok <= 5,
+        "the valid token is throttled by strangers: {ok} served, {limited} limited"
+    );
+}
+
+/// QA-A3-03 (INFO). The rows of the MCP audit have the lifetime of the cluster, not 180 days: `audit_log`
+/// is `ON DELETE CASCADE` from `clusters`, so the evidence of what an AI client read on a customer's host
+/// is deleted with the cluster (a cluster Owner can delete it, or the owner's account). The retention
+/// decision Q8 covers the time-based deletion only. Pins today's behaviour.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_mcp_audit_rows_die_with_their_cluster_today() {
+    let world = World::create().await;
+    let (_, id) = world.mint(&world.owner, &[world.server]).await;
+    audit::write(&world.client, &record(&world, id, "ci bot"))
+        .await
+        .unwrap();
+    assert_eq!(
+        world.scalar("SELECT count(*)::text FROM audit_log").await,
+        "1"
+    );
+    world
+        .exec(&format!(
+            "DELETE FROM clusters WHERE id = '{}'",
+            world.cluster
+        ))
+        .await;
+    assert_eq!(
+        world.scalar("SELECT count(*)::text FROM audit_log").await,
+        "0"
+    );
+}
+
 /// Timing, informational: the three refusals of a token that is not live (unknown, revoked, expired) each
 /// cost one lookup; their medians over 150 calls are within a small factor of each other, so the answer's
 /// TIME tells no more than its code does (the code differs by design, and only a holder of the token can
