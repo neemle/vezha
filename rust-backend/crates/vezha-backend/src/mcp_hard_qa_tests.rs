@@ -528,7 +528,7 @@ fn qa_the_agent_version_agrees_in_cargo_toml_the_lock_and_the_advertised_constan
 struct Rig {
     world: World,
     _ingress: Ingress,
-    _agent: FakeAgent,
+    agent: FakeAgent,
     token: String,
     token_id: Uuid,
 }
@@ -550,7 +550,7 @@ impl Rig {
             token: generated.expose().to_string(),
             world,
             _ingress: ingress,
-            _agent: agent,
+            agent,
             token_id,
         }
     }
@@ -578,6 +578,18 @@ impl Rig {
             .mcp
             .tokens
             .read_bytes_left(self.token_id, Instant::now())
+    }
+
+    /// Waits until a call has its `started` row (it passed the decision, reserved its bytes and is on the
+    /// way to the agent). The 60 s bound matters only when no call ever starts (a failure).
+    async fn wait_for_started_row(&self) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !self.statuses().await.iter().any(|s| s == "started") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no call ever got its `started` row");
     }
 
     async fn statuses(&self) -> Vec<String> {
@@ -612,11 +624,17 @@ async fn qa_a_client_that_hangs_up_after_asking_still_has_its_read_settled_by_th
     let rig = Rig::configured(&[("MCP_READ_BYTES_PER_HOUR", "1000000")]).await;
     assert_eq!(rig.bytes_left(), CAP);
     let rig = Arc::new(rig);
+    // The agent is parked (it does not read its stream) while the client asks and hangs up, and answers only
+    // when it is let go: "while the agent is still working" is then a state the test holds, and "the call has
+    // reserved its bytes" a state it waits for (the call's `started` row, written after the reservation), not
+    // a fixed `sleep(300 ms)` against an agent that answered after 1.2 s, which a loaded host could lose on
+    // either side.
+    rig.agent.stop_reading();
     let asking = {
         let rig = Arc::clone(&rig);
-        tokio::spawn(async move { rig.read_with("/var/log/app.log#slow1200", 0, 32_768).await })
+        tokio::spawn(async move { rig.read_with("/var/log/app.log", 0, 32_768).await })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.wait_for_started_row().await;
     assert!(
         rig.bytes_left() <= CAP - 32_768 + 1_000,
         "the reservation is held while the agent works: {}",
@@ -624,10 +642,11 @@ async fn qa_a_client_that_hangs_up_after_asking_still_has_its_read_settled_by_th
     );
     asking.abort(); // the client hung up
     let _ = asking.await;
-    // the agent answers 1.2 s after the request; the settle follows
+    // the agent is let go and answers; the settle follows (the 60 s matter only on a failure)
+    rig.agent.start_reading();
     let small = 110u64; // the fixture's file: a hundred-odd bytes
     let mut settled = false;
-    for _ in 0..40 {
+    for _ in 0..240 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let left = rig.bytes_left();
         if left > CAP - 2_000 {
@@ -675,7 +694,15 @@ async fn qa_residual_a_hang_up_while_the_daily_refusal_is_written_leaves_the_res
         let rig = Arc::clone(&rig);
         tokio::spawn(async move { rig.read_with("/var/log/app.log", 0, 32_768).await })
     };
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // wait (bounded, 60 s matter only on a failure) for the call to have RESERVED its bytes: a fixed `sleep(700
+    // ms)` lost to a loaded host that was slower than that to get the call as far as the reservation
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while rig.bytes_left() + 32_768 > after_first + 1_000 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the call never reserved its bytes");
     assert!(
         !asking.is_finished(),
         "the refusal's row was written through a locked table"
