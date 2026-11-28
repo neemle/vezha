@@ -42,6 +42,43 @@ fn code_of(result: Result<Uuid, ApiError>) -> Result<Uuid, (StatusCode, u64)> {
     result.map_err(|e| (e.status, e.code))
 }
 
+/// VEZHA-25 A4: the gate of the MCP administration (`mcp::admin::admin_gate`) for the same callers, by
+/// label. Three levels: `Manage` (the ordinary ladder: Owner and Admin, a platform admin and a legacy grant
+/// holder rank Owner), `Grant` (an EXPLICIT Admin or Owner: `clusters.owner_id` or a member row, decision
+/// Q3) and `GrantFull` (the explicit Owner). Refusals: 0x00100017 below Admin or an outsider, 0x00100018
+/// no explicit membership, 0x00100019 an Admin asking for `full`.
+async fn assert_mcp_admin_gate(state: &AppState, cluster: Uuid, case: &Case) {
+    use crate::mcp::admin::{Need, admin_gate};
+    let explicit_owner = ["member Owner", "cluster owner"];
+    let explicit_admin = ["member Admin"];
+    let derived_owner = [
+        "platform admin, not a member",
+        "platform admin who is a Viewer member",
+        "grant holder without a member row",
+    ];
+    for need in [Need::Manage, Need::Grant, Need::GrantFull] {
+        let label = case.label;
+        let ladder = explicit_owner.contains(&label)
+            || explicit_admin.contains(&label)
+            || derived_owner.contains(&label);
+        let want = if !ladder {
+            Err((StatusCode::FORBIDDEN, 0x00100017))
+        } else if need == Need::Manage {
+            Ok(())
+        } else if derived_owner.contains(&label) {
+            Err((StatusCode::FORBIDDEN, 0x00100018))
+        } else if need == Need::GrantFull && explicit_admin.contains(&label) {
+            Err((StatusCode::FORBIDDEN, 0x00100019))
+        } else {
+            Ok(())
+        };
+        let got = admin_gate(state, &case.auth, cluster, need)
+            .await
+            .map_err(|e| (e.status, e.code));
+        assert_eq!(got, want, "MCP administration gate {need:?} for {label}");
+    }
+}
+
 async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Case]) {
     let forbidden = |code: u64| Err((StatusCode::FORBIDDEN, code));
     for case in cases {
@@ -131,6 +168,7 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
             "integrity / forensic read gate for {}",
             case.label
         );
+        assert_mcp_admin_gate(state, cluster, case).await;
     }
     // An unknown server is a 404 for everyone, from both gates, before any role is looked at.
     for case in cases {
@@ -769,7 +807,7 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
     // (VEZHA-141) and the image prune (VEZHA-137). Command 25 is sent by two handlers (create and
     // update) that differ in their gate: it is classified for the create and the update is listed
     // as an override below.
-    let classes: [(&str, &[i32]); 5] = [
+    let classes: [(&str, &[i32]); 6] = [
         (
             "verify_server_forensics_read_access",
             &[21, 22, 24, 28, 30, 31, 34],
@@ -781,6 +819,8 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
         ("verify_server_integrity_admin_access", &[26, 27]),
         ("verify_server_container_logs_access", &[15]),
         ("verify_server_manager_access", &[18]),
+        // VEZHA-25 A4: the probe of the MCP administration (`MCP_PROBE`), after the gate of that administration
+        ("admin_gate", &[38]),
     ];
     let overrides: [(&str, &str); 1] = [(
         "integrity_watch_update",
@@ -874,7 +914,7 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
     assert_eq!(
         seen,
         vec![
-            15, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+            15, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 38
         ],
         "the command numbers the handlers send (a handler that moved out of main.rs or a new command: classify it above and add its gate)"
     );

@@ -849,6 +849,18 @@ pub(crate) async fn remap_app_user_id(
         .await
         .context("failed to clear stale refresh tokens for remapped user")?;
 
+    // VEZHA-25 (TL-A3-09): `mcp_tokens.created_by` references `app_users(id)` without `ON UPDATE CASCADE`,
+    // so a user who ever minted an MCP token would block the id change below with a foreign-key error. A
+    // token acts AS its minting user: after the remap that is another identity, so the tokens of the old
+    // id go (their grants cascade); deleting the memberships next revokes them anyway (the trigger).
+    client
+        .execute(
+            "DELETE FROM mcp_tokens WHERE created_by = $1",
+            &[&app_user_id],
+        )
+        .await
+        .context("failed to clear the MCP tokens of the remapped user")?;
+
     client
         .execute(
             "DELETE FROM cluster_members WHERE user_id = $1",

@@ -27,8 +27,8 @@
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/modes.rs
 8 infra-literal-nats rust-backend/crates/vezha-backend/src/bootstrap/modes.rs
 9 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
-11 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
-13 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
+12 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
+14 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/utility.rs

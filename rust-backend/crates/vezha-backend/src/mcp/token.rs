@@ -13,7 +13,9 @@
 //! The credential of `/mcp` is read from `Authorization: Bearer ...` and from nowhere else
 //! ([`bearer_from_headers`]): not the `auth_token` cookie the browser routes accept, so a page in a
 //! browser can never act with a cookie it did not choose to send, and an MCP token is never mistaken
-//! for a Keycloak token (it has its own prefix and is never sent to the identity provider).
+//! for a Keycloak token (it has its own prefix; `/mcp` never asks the identity provider, and on the REST
+//! API `fetch_oidc_profile`, the one call that reaches the provider, refuses a `vzm_` credential locally,
+//! so a token pointed at the wrong URL is never forwarded; slice A4, tested with the provider's call count).
 
 use axum::http::HeaderMap;
 use base64::Engine as _;

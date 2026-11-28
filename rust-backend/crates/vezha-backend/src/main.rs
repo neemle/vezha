@@ -219,6 +219,8 @@ mod log_gate_tests;
 mod mail_stub;
 mod mcp;
 #[cfg(test)]
+mod mcp_admin_tests;
+#[cfg(test)]
 mod mcp_authz_tests;
 #[cfg(test)]
 mod mcp_qa_tests;

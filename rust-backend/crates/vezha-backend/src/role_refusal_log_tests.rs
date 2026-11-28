@@ -644,7 +644,13 @@ async fn every_cluster_role_gate_logs_its_refusal_without_changing_the_answer() 
 fn the_probes_cover_every_database_reachable_role_code_of_the_inventory() {
     let probed: Vec<u64> = cluster_probes().iter().map(|p| p.code).collect();
     // not reachable over HTTP on the database path, with the reason
-    let unreachable: [(u64, &str); 3] = [
+    let unreachable: [(u64, &str); 6] = [
+        (
+            0x00100017,
+            "MCP administration (VEZHA-25 A4): the characterization fixture runs with MCP off (404 before any gate); the three role codes are probed, with one log line each, by `mcp_admin_tests` with MCP on",
+        ),
+        (0x00100018, "MCP administration: as above"),
+        (0x00100019, "MCP administration: as above"),
         (
             0x00020014,
             "add member: the requested role is validated to Viewer / Manager / Admin, never above an Admin caller",
@@ -909,7 +915,7 @@ fn a_full_limiter_forgets_expired_keys_and_never_drops_a_line_for_lack_of_room()
 /// `(code, the function that holds the refusal, group)` of every role refusal built through the
 /// helper: the inventory of TESTING.md ("Role refusals"). The six server gates and their
 /// outsider branch are one site, `verify_server_role_with` (its codes are the gates' own).
-const ROLE_SITES: [(u64, &str, &str); 24] = [
+const ROLE_SITES: [(u64, &str, &str); 27] = [
     // cluster configuration
     (0x00020008, "update_cluster", "cluster-config"),
     (0x0002000C, "delete_cluster", "cluster-config"),
@@ -951,6 +957,12 @@ const ROLE_SITES: [(u64, &str, &str); 24] = [
         "require_server_cluster_admin_db",
         "server-admin",
     ),
+    // the MCP administration (VEZHA-25 A4): the one gate `admin_gate` of `mcp/admin.rs` (the cluster's
+    // Admin, an explicit Admin or Owner, the explicit Owner); an outsider gets the first code with the
+    // caller role `none`
+    (0x00100017, "admin_gate", "mcp-admin"),
+    (0x00100018, "admin_gate", "mcp-admin"),
+    (0x00100019, "admin_gate", "mcp-admin"),
 ];
 
 /// The codes of the six server gates and of the outsider branch: they pass as `code` through

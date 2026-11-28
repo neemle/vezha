@@ -3,8 +3,8 @@
 //! * the route inventory gained exactly the MCP routes (the snapshot guard says the same; this names them);
 //! * `MCP_ENABLED` unset: `POST /mcp` is a BARE 404 byte for byte like an unknown internal path, and no MCP
 //!   route answers 200 whatever the switch says (plain tier, driven from the inventory);
-//! * the stubs of the admin routes: anonymous 401 like every route under `/api`, then 404 (off) or 501 (on)
-//!   for a signed-in user (database tier);
+//! * the admin routes (handlers since A4, `mcp_admin_tests`): anonymous 401 like every route under `/api`,
+//!   then 404 (off) or no 501 (on) for a signed-in user (database tier);
 //! * the credential of `/mcp` is read from the `Authorization` header only, never the cookie;
 //! * the source of `mcp/`: SQL only in `repo.rs`, no cookie reader, no `ApiError::forbidden` call.
 
@@ -400,14 +400,16 @@ fn a_token_lives_at_most_30_days_and_at_least_a_minute_and_has_a_clean_name() {
 // the stubs (database tier)
 // ---------------------------------------------------------------------------
 
-/// A signed-in user reaches the stub: 404 with its code while MCP is off, 501 once it is on; an
-/// anonymous caller gets the 401 of every route under `/api`; an MCP token is no credential here.
+/// The administration routes authenticate first (VEZHA-25 A4 replaced the stubs of A3 by handlers, whose
+/// behaviour is `mcp_admin_tests`): a signed-in user gets 404 with its code while MCP is off and no 501
+/// ("not implemented") once it is on; an anonymous caller gets the 401 of every route under `/api`; an MCP
+/// token is no credential here.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_admin_stubs_authenticate_first_then_answer_404_when_off_and_501_when_on() {
+async fn the_admin_routes_authenticate_first_then_answer_404_when_off_and_are_no_stub_when_on() {
     for (on, status, code) in [
-        (false, StatusCode::NOT_FOUND, "0x0010000F"),
-        (true, StatusCode::NOT_IMPLEMENTED, "0x00100016"),
+        (false, Some(StatusCode::NOT_FOUND), "0x0010000F"),
+        (true, None, "0x00100016"),
     ] {
         let world = if on {
             World::create().await
@@ -432,17 +434,43 @@ async fn the_admin_stubs_authenticate_first_then_answer_404_when_off_and_501_whe
                 "{method} {path}"
             );
             assert_eq!(anonymous.json()["code"], "0x00010023", "{method} {path}");
+            // the two routes that take a body get one that fits (a body that does not is refused by the
+            // request parser, like on every route, before the handler can say 404)
+            let fitting =
+                |request: TestRequest| match (method.as_str(), template.ends_with("/mcp/tokens")) {
+                    ("POST", true) => {
+                        request.json_body(&format!(r#"{{"name":"x","serverIds":["{VALID_ID}"]}}"#))
+                    }
+                    ("PUT", _) => request.json_body(r#"{"mode":"off"}"#),
+                    _ => request,
+                };
             let signed_in = world
                 .app
-                .fetch(TestRequest::new(&method, &path).bearer_fresh(&bearer))
+                .fetch(fitting(
+                    TestRequest::new(&method, &path).bearer_fresh(&bearer),
+                ))
                 .await;
-            assert_eq!(
-                signed_in.status,
-                status,
-                "{method} {path}: {}",
-                signed_in.text()
-            );
-            assert_eq!(signed_in.json()["code"], code, "{method} {path}");
+            match status {
+                Some(status) => {
+                    assert_eq!(
+                        signed_in.status,
+                        status,
+                        "{method} {path}: {}",
+                        signed_in.text()
+                    );
+                    assert_eq!(signed_in.json()["code"], code, "{method} {path}");
+                }
+                None => {
+                    // the stub's answer is gone (an unknown id or a missing body is the handler's own)
+                    assert_ne!(
+                        signed_in.status,
+                        StatusCode::NOT_IMPLEMENTED,
+                        "{method} {path}: {}",
+                        signed_in.text()
+                    );
+                    assert_ne!(signed_in.json()["code"], code, "{method} {path}");
+                }
+            }
             // an MCP token on an administration route is no credential at all
             let with_mcp_token = world
                 .app

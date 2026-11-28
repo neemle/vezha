@@ -7,7 +7,7 @@
 //! Time is the DATABASE clock everywhere (`now()`), never the application's, so two replicas agree and
 //! a token expires at the same instant for both. Nothing is cached: every call reads the current rows.
 
-use tokio_postgres::{Client, Error};
+use tokio_postgres::{Client, Error, GenericClient};
 use uuid::Uuid;
 
 use crate::datetime::Timestamp;
@@ -25,7 +25,7 @@ pub(crate) struct NewToken<'a> {
 
 /// Inserts a token; returns its expiry (the database's `now()` plus the lifetime).
 pub(crate) async fn insert_token(
-    client: &Client,
+    client: &impl GenericClient,
     token: &NewToken<'_>,
 ) -> Result<Timestamp, Error> {
     let row = client
@@ -51,7 +51,7 @@ pub(crate) async fn insert_token(
 /// cluster and the server's cluster and refuses a server of ANOTHER cluster (0 rows): a token never
 /// holds a grant outside its own cluster, whoever calls. An existing grant is replaced.
 pub(crate) async fn insert_grant(
-    client: &Client,
+    client: &impl GenericClient,
     token_id: Uuid,
     server_id: Uuid,
     level: &str,
@@ -226,7 +226,7 @@ pub(crate) async fn touch_token(
 /// Revokes one token of a cluster (the cluster in the statement: a token id of another cluster
 /// changes nothing). Returns the rows changed (0: unknown, another cluster's, or already revoked).
 pub(crate) async fn revoke_token(
-    client: &Client,
+    client: &impl GenericClient,
     cluster_id: Uuid,
     token_id: Uuid,
     revoked_by: Option<Uuid>,
@@ -243,7 +243,7 @@ pub(crate) async fn revoke_token(
 
 /// Revokes every live token of a cluster; returns how many.
 pub(crate) async fn revoke_all_tokens(
-    client: &Client,
+    client: &impl GenericClient,
     cluster_id: Uuid,
     revoked_by: Option<Uuid>,
     reason: &str,
@@ -424,4 +424,269 @@ pub(crate) struct AuditRow<'a> {
     pub(crate) resource_id: Option<Uuid>,
     pub(crate) metadata_json: &'a str,
     pub(crate) ip: Option<&'a str>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Administration (VEZHA-25 A4). Everything below serves `admin.rs`; the statements above are the
+// foundation (A3) and are used as they are (four of them take a `GenericClient` since A4, so that
+// they run inside the transaction of an administrative action: the audit row and the change commit
+// together or not at all).
+// ---------------------------------------------------------------------------------------------
+
+/// Serialises the administration of the tokens of ONE cluster for the rest of the transaction (mint,
+/// revoke, revoke-all), so that the cap of active tokens cannot be raced past. The lock goes with the
+/// transaction.
+pub(crate) async fn lock_cluster_tokens(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+) -> Result<(), Error> {
+    db.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('mcp_tokens:' || $1::UUID::TEXT, 0))",
+        &[&cluster_id],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The same for the settings of ONE server (the read of the old roots and the write that follows it
+/// must not interleave with another change).
+pub(crate) async fn lock_server_settings(
+    db: &impl GenericClient,
+    server_id: Uuid,
+) -> Result<(), Error> {
+    db.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('mcp_server:' || $1::UUID::TEXT, 0))",
+        &[&server_id],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Tokens of the cluster that can still be used: not revoked and not expired (the database's clock).
+pub(crate) async fn count_active_tokens(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+) -> Result<i64, Error> {
+    let row = db
+        .query_one(
+            "SELECT count(*) AS n FROM mcp_tokens \
+              WHERE cluster_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+            &[&cluster_id],
+        )
+        .await?;
+    Ok(row.get("n"))
+}
+
+/// Of `server_ids`, how many are servers of `cluster_id`. A server of another cluster and an unknown
+/// one are the same here: not counted.
+pub(crate) async fn count_servers_in_cluster(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+    server_ids: &[Uuid],
+) -> Result<i64, Error> {
+    let row = db
+        .query_one(
+            "SELECT count(*) AS n FROM servers WHERE cluster_id = $1 AND id = ANY($2)",
+            &[&cluster_id, &server_ids],
+        )
+        .await?;
+    Ok(row.get("n"))
+}
+
+/// The token a route names, found only inside the cluster of the route: another cluster's token id
+/// and an unknown one are both `None`.
+#[derive(Debug, Clone)]
+pub(crate) struct TokenBrief {
+    pub(crate) name: String,
+    pub(crate) revoked: bool,
+}
+
+pub(crate) async fn token_in_cluster(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+    token_id: Uuid,
+) -> Result<Option<TokenBrief>, Error> {
+    let row = db
+        .query_opt(
+            "SELECT name, revoked_at IS NOT NULL AS revoked FROM mcp_tokens \
+              WHERE id = $1 AND cluster_id = $2",
+            &[&token_id, &cluster_id],
+        )
+        .await?;
+    Ok(row.map(|row| TokenBrief {
+        name: row.get("name"),
+        revoked: row.get("revoked"),
+    }))
+}
+
+/// The ids of the tokens of a cluster that are not revoked (an expired one is among them: it is
+/// revoked too, so it can never be revived by a later change of a row).
+pub(crate) async fn unrevoked_token_ids(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+) -> Result<Vec<Uuid>, Error> {
+    let rows = db
+        .query(
+            "SELECT id FROM mcp_tokens WHERE cluster_id = $1 AND revoked_at IS NULL ORDER BY created_at, id",
+            &[&cluster_id],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get("id")).collect())
+}
+
+/// The grants of every token of a cluster: `(token id, server id, level)`.
+pub(crate) async fn list_grants(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+) -> Result<Vec<(Uuid, Uuid, String)>, Error> {
+    let rows = db
+        .query(
+            "SELECT g.token_id, g.server_id, g.level \
+               FROM mcp_token_grants g JOIN mcp_tokens t ON t.id = g.token_id \
+              WHERE t.cluster_id = $1 ORDER BY g.token_id, g.server_id",
+            &[&cluster_id],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get("token_id"), row.get("server_id"), row.get("level")))
+        .collect())
+}
+
+/// The EXPLICIT role of `user_id` in the cluster: `Owner` when `clusters.owner_id` names him, else
+/// his `cluster_members` row; `None` for everybody else, a platform admin and a legacy grant holder
+/// included (decision Q3), and for everybody when the cluster's owner is deleted (VEZHA-81).
+pub(crate) async fn explicit_role(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<String>, Error> {
+    let row = db
+        .query_opt(
+            concat!(
+                "SELECT CASE WHEN c.owner_id = $2 THEN 'Owner' ELSE m.role END AS role \
+                   FROM clusters c \
+                   LEFT JOIN cluster_members m ON m.cluster_id = c.id AND m.user_id = $2 \
+                  WHERE c.id = $1 AND ",
+                crate::owner_standing::cluster_visible_to_members_sql!("FALSE")
+            ),
+            &[&cluster_id, &user_id],
+        )
+        .await?;
+    Ok(row.and_then(|row| row.get("role")))
+}
+
+/// One server of a cluster with its MCP settings (no row of settings means mode `off`, no roots).
+#[derive(Debug, Clone)]
+pub(crate) struct ServerMcp {
+    pub(crate) server_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) agent_capable: bool,
+    pub(crate) has_identity: bool,
+    pub(crate) platform_paused: bool,
+    pub(crate) mode: String,
+    pub(crate) full_until: Option<Timestamp>,
+    pub(crate) full_active: bool,
+    /// The cloud roots as the JSON text of an array of strings.
+    pub(crate) roots_json: String,
+    pub(crate) updated_at: Option<Timestamp>,
+    pub(crate) updated_by: Option<Uuid>,
+}
+
+/// The server `server_id` of `cluster_id` and its settings; `None` when there is no such server IN
+/// THAT CLUSTER (another cluster's server and an unknown one are the same).
+pub(crate) async fn server_mcp(
+    db: &impl GenericClient,
+    cluster_id: Uuid,
+    server_id: Uuid,
+    capability: &str,
+) -> Result<Option<ServerMcp>, Error> {
+    let row = db
+        .query_opt(
+            "SELECT s.id, s.name, \
+                    COALESCE(s.agent_capabilities, '{}'::TEXT[]) @> ARRAY[$3]::TEXT[] AS agent_capable, \
+                    s.identity_secret IS NOT NULL AS has_identity, \
+                    COALESCE(s.platform_paused, FALSE) AS paused, \
+                    COALESCE(ms.mode, 'off') AS mode, \
+                    ms.full_until AS full_until, \
+                    COALESCE(ms.full_until > now(), FALSE) AS full_active, \
+                    COALESCE(ms.roots, '[]'::JSONB)::TEXT AS roots_json, \
+                    ms.updated_at AS updated_at, ms.updated_by AS updated_by \
+               FROM servers s LEFT JOIN server_mcp_settings ms ON ms.server_id = s.id \
+              WHERE s.id = $2 AND s.cluster_id = $1",
+            &[&cluster_id, &server_id, &capability],
+        )
+        .await?;
+    Ok(row.map(|row| ServerMcp {
+        server_id: row.get("id"),
+        name: row.get("name"),
+        agent_capable: row.get("agent_capable"),
+        has_identity: row.get("has_identity"),
+        platform_paused: row.get("paused"),
+        mode: row.get("mode"),
+        full_until: row.get("full_until"),
+        full_active: row.get("full_active"),
+        roots_json: row.get("roots_json"),
+        updated_at: row.get("updated_at"),
+        updated_by: row.get("updated_by"),
+    }))
+}
+
+/// Writes the settings of a server: the mode, the time box of `full` (`None` clears it; the database's
+/// clock) and, when `roots_json` is given, the cloud roots (`None` leaves them as they are).
+pub(crate) async fn set_server_settings(
+    db: &impl GenericClient,
+    server_id: Uuid,
+    mode: &str,
+    full_for_secs: Option<i64>,
+    roots_json: Option<&str>,
+    updated_by: Uuid,
+) -> Result<u64, Error> {
+    let seconds = full_for_secs.map(|s| s as f64);
+    db.execute(
+        "INSERT INTO server_mcp_settings (server_id, mode, full_until, roots, updated_by, updated_at) \
+         VALUES ($1, $2, \
+                 CASE WHEN $3::DOUBLE PRECISION IS NULL THEN NULL \
+                      ELSE now() + make_interval(secs => $3::DOUBLE PRECISION) END, \
+                 COALESCE($4::TEXT::JSONB, '[]'::JSONB), $5, now()) \
+         ON CONFLICT (server_id) DO UPDATE \
+           SET mode = EXCLUDED.mode, full_until = EXCLUDED.full_until, \
+               roots = CASE WHEN $4::TEXT IS NULL THEN server_mcp_settings.roots ELSE EXCLUDED.roots END, \
+               updated_by = EXCLUDED.updated_by, updated_at = now()",
+        &[&server_id, &mode, &seconds, &roots_json, &updated_by],
+    )
+    .await
+}
+
+/// The row of an ADMINISTRATIVE action: a normal `User` row (the actor is the signed-in person), with an
+/// `Mcp*` action, which the retention keeps 180 days. Never carries a token.
+pub(crate) struct AdminAuditRow<'a> {
+    pub(crate) cluster_id: Uuid,
+    pub(crate) actor_id: Uuid,
+    pub(crate) action: &'a str,
+    pub(crate) resource_type: &'a str,
+    pub(crate) resource_id: Option<Uuid>,
+    pub(crate) metadata_json: &'a str,
+    pub(crate) ip: Option<&'a str>,
+}
+
+pub(crate) async fn insert_admin_audit_row(
+    db: &impl GenericClient,
+    row: &AdminAuditRow<'_>,
+) -> Result<u64, Error> {
+    db.execute(
+        "INSERT INTO audit_log \
+             (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6::TEXT::JSONB, $7)",
+        &[
+            &row.cluster_id,
+            &row.actor_id,
+            &row.action,
+            &row.resource_type,
+            &row.resource_id,
+            &row.metadata_json,
+            &row.ip,
+        ],
+    )
+    .await
 }

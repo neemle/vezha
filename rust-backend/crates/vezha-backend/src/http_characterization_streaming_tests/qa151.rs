@@ -145,7 +145,12 @@ fn command_handlers() -> BTreeSet<String> {
     let others = ALLOWED_WITHOUT_ROW.iter().map(|(handler, _)| *handler);
     audited
         .chain(others)
-        .filter(|handler| *handler != "control_service")
+        // `probe_server_mcp` (VEZHA-25 A4) reaches an agent but is behind the switch of MCP (404 while it
+        // is off, which is how this fixture runs) and behind the capability of the agent (409 for one that
+        // did not advertise `mcp_fs_v1`), so none of the cells below can reach its transport: its offline
+        // answer is the same 502 `0x000D0011` of `execute_agent_command`, pinned for the probe by
+        // `mcp_admin_tests::the_probe_asks_a_capable_agent_and_never_an_incapable_one`
+        .filter(|handler| !matches!(*handler, "control_service" | "probe_server_mcp"))
         .map(str::to_string)
         .collect()
 }
