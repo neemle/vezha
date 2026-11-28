@@ -14,7 +14,6 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::alert_eval::{ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator};
 use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
@@ -22,6 +21,7 @@ use super::{
     ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevelInput, AlertRuleInput,
     validate_alert_rule_input,
 };
+use vezha_domain::alerting::{ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator};
 
 const BAD_COMPARATOR: u64 = 0x0005_0020;
 const BAD_COOLDOWN: u64 = 0x0005_0021;

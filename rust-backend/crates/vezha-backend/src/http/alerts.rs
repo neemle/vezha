@@ -73,7 +73,7 @@ impl<'a> AlertRuleInput<'a> {
 /// the update route alike and on both storage paths. Each refusal is a 400 whose text names the
 /// field and never repeats what the caller sent:
 ///
-/// * `0x00050020` the comparator is not one the evaluator knows ([`alert_eval::Comparator`]: the
+/// * `0x00050020` the comparator is not one the evaluator knows ([`vezha_domain::alerting::Comparator`]: the
 ///   list is the evaluator's own constant, there is no second copy); such a rule never fired,
 ///   silently;
 /// * `0x00050021` the cooldown is outside [`ALERT_COOLDOWN_MIN_SECONDS`] ..=
@@ -86,13 +86,13 @@ impl<'a> AlertRuleInput<'a> {
 /// (VEZHA-115). Rules stored before these checks are not re-validated; the evaluator is unchanged.
 pub(crate) fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError> {
     if let Some(comparator) = input.comparator
-        && alert_eval::Comparator::parse(comparator).is_none()
+        && vezha_domain::alerting::Comparator::parse(comparator).is_none()
     {
         return Err(ApiError::bad_request(
             0x00050020,
             format!(
                 "comparator must be one of: {}",
-                alert_eval::Comparator::spellings()
+                vezha_domain::alerting::Comparator::spellings()
             ),
         ));
     }
@@ -121,14 +121,14 @@ pub(crate) fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<()
     Ok(())
 }
 
-/// The thresholds of a rule as the evaluator reads them (`alert_eval::evaluate_threshold`): the
+/// The thresholds of a rule as the evaluator reads them (`vezha_domain::alerting::evaluate_threshold`): the
 /// direction, and the threshold of each level that is switched on (`None`: the level is off, its
 /// stored threshold is not looked at).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlertThresholds {
     /// `None` for a text the evaluator does not know (a rule stored before VEZHA-107: it never
     /// fires, so there is no order to keep).
-    pub(crate) comparator: Option<alert_eval::Comparator>,
+    pub(crate) comparator: Option<vezha_domain::alerting::Comparator>,
     pub(crate) warn: Option<i32>,
     pub(crate) crit: Option<i32>,
 }
@@ -136,7 +136,7 @@ pub(crate) struct AlertThresholds {
 impl AlertThresholds {
     pub(crate) fn of_create(payload: &CreateAlertRuleRequest) -> Self {
         Self {
-            comparator: alert_eval::Comparator::parse(&payload.comparator),
+            comparator: vezha_domain::alerting::Comparator::parse(&payload.comparator),
             // a level that is on has a threshold here (0x00050022 refused it before otherwise)
             warn: payload
                 .warn_enabled
@@ -149,7 +149,7 @@ impl AlertThresholds {
 
     pub(crate) fn of_rule(rule: &AlertRule) -> Self {
         Self {
-            comparator: alert_eval::Comparator::parse(&rule.comparator),
+            comparator: vezha_domain::alerting::Comparator::parse(&rule.comparator),
             warn: rule.warn_enabled.then_some(rule.warn_threshold),
             crit: rule.crit_enabled.then_some(rule.crit_threshold),
         }
@@ -162,7 +162,7 @@ impl AlertThresholds {
         let warn_enabled = payload.warn_enabled.unwrap_or(stored.warn_enabled);
         let crit_enabled = payload.crit_enabled.unwrap_or(stored.crit_enabled);
         Self {
-            comparator: alert_eval::Comparator::parse(comparator),
+            comparator: vezha_domain::alerting::Comparator::parse(comparator),
             warn: warn_enabled.then(|| payload.warn_threshold.unwrap_or(stored.warn_threshold)),
             crit: crit_enabled.then(|| payload.crit_threshold.unwrap_or(stored.crit_threshold)),
         }
@@ -176,8 +176,12 @@ impl AlertThresholds {
     /// too: the warning level would be unreachable exactly as when it is misordered.
     pub(crate) fn warning_is_unreachable(self) -> bool {
         match (self.comparator, self.warn, self.crit) {
-            (Some(alert_eval::Comparator::Above), Some(warn), Some(crit)) => warn >= crit,
-            (Some(alert_eval::Comparator::Below), Some(warn), Some(crit)) => warn <= crit,
+            (Some(vezha_domain::alerting::Comparator::Above), Some(warn), Some(crit)) => {
+                warn >= crit
+            }
+            (Some(vezha_domain::alerting::Comparator::Below), Some(warn), Some(crit)) => {
+                warn <= crit
+            }
             _ => false,
         }
     }

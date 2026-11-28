@@ -87,7 +87,8 @@ fn valid_traffic_keeps_the_window_it_had_before_this_ticket() {
 fn body_of<'a>(src: &'a str, signature: &str) -> &'a str {
     let start = src.find(signature).unwrap_or_else(|| panic!("{signature}"));
     let rest = &src[start + signature.len()..];
-    let end = ["\nasync fn ", "\nfn ", "\n#[cfg(test)]"]
+    // (`\npub fn `: the window functions moved to the domain crate, where they are public, VEZHA-34 D3a)
+    let end = ["\nasync fn ", "\nfn ", "\npub fn ", "\n#[cfg(test)]"]
         .iter()
         .filter_map(|next| rest.find(next))
         .min()
@@ -100,7 +101,13 @@ fn no_window_is_computed_outside_the_one_function() {
     // Every window of the evaluator comes out of `effective_cooldown_secs` or is the named
     // orphan grace: a raw `.max(60)`, a second `60` or a literal `300` in the code (comments
     // excluded) is a second definition of the cooldown, which is the defect of VEZHA-113.
-    let src = include_str!("../../alert_eval.rs");
+    // the window definitions moved to the domain crate (VEZHA-34 D3a): the scan reads the evaluator AND
+    // the module they went to, or it would go blind exactly where the rule now lives
+    let src = concat!(
+        include_str!("../../alert_eval.rs"),
+        "\n",
+        include_str!("../../../../vezha-domain/src/alerting.rs")
+    );
     let code: Vec<&str> = src
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))

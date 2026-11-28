@@ -256,7 +256,11 @@ fn d3a_the_cooldown_and_resolve_window_tables() {
         (i32::MAX, i32::MAX),
     ];
     for (configured, expected) in effective {
-        assert_eq!(effective_cooldown_secs(configured), expected, "{configured}");
+        assert_eq!(
+            effective_cooldown_secs(configured),
+            expected,
+            "{configured}"
+        );
     }
     // the resolve window: the effective cooldown of the rule, the orphan grace without one
     let window: Vec<(Option<i32>, i32)> = vec![
@@ -329,7 +333,10 @@ fn d3a_the_cooldown_lock_name_text_and_its_separation() {
     );
     // the same key gives the same name; every part of the key and of the place changes it
     let base = cooldown_lock_name(cluster, server, &rule_key("abc123"));
-    assert_eq!(base, cooldown_lock_name(cluster, server, &rule_key("abc123")));
+    assert_eq!(
+        base,
+        cooldown_lock_name(cluster, server, &rule_key("abc123"))
+    );
     let others = [
         cooldown_lock_name(Uuid::from_u128(0xd), server, &rule_key("abc123")),
         cooldown_lock_name(cluster, Uuid::from_u128(0xa6), &rule_key("abc123")),
