@@ -1,6 +1,7 @@
 //! The domain crate of the Vezha backend (VEZHA-34 D1): values and rules that need no I/O, no framework and no
 //! clock of their own. See `Cargo.toml` for the dependency rule and `ci/arch/architecture.toml` for the layer.
 
+pub mod alert_rule;
 pub mod alerting;
 #[cfg(test)]
 mod alerting_d3a2_qa_tests;
