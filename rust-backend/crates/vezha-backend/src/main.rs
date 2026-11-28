@@ -364,6 +364,8 @@ mod wire_compat_edge_tests;
 #[cfg(test)]
 mod wire_compat_tests;
 #[cfg(test)]
+mod wire_conformance_tests;
+#[cfg(test)]
 mod ws_origin_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;

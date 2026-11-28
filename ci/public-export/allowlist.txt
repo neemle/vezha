@@ -35,6 +35,12 @@ scripts/ci/baseline.py
 # check; without it both gates exit 2 in the public tree (found by running clippy-gate.sh in the export, VEZHA-59 QA Q4)
 scripts/ci/baseline_guard.py
 scripts/ci/check-toolchain-pin.sh
+# The base-diff guard of the wire conformance frames (VEZHA-59 M5c, Q5 of the M5b QA) and its self-test: the public
+# README, CHANGES.md and CONTRIBUTING.md of proto/conformance name the script, so the public tree has it. Both need only
+# bash and git (no private path) and run on the public tree's own proto/conformance; the public ci.yml runs the guard in
+# a pull-request job of full history (job `wire-frames`) and the self-test in the `lint` job.
+scripts/ci/check-conformance-changes.sh
+scripts/ci/test-conformance-changes.sh
 scripts/ci/clippy-gate.sh
 scripts/ci/fmt-gate.sh
 scripts/ci/rust-version.sh

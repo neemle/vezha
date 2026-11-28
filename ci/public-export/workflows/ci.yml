@@ -108,6 +108,12 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/public-export/test-public-workflows.sh
 
+      # The guard of the wire conformance frames (job wire-frames below) against throw-away repositories: a changed or
+      # removed frame, a deleted directory, a name git quotes, a shallow clone, no base in CI.
+      - name: Wire frame guard self-test (planted failures)
+        timeout-minutes: 5
+        run: bash scripts/ci/test-conformance-changes.sh
+
       - name: Read the pinned Rust version
         id: rust-version
         shell: bash
@@ -409,6 +415,48 @@ jobs:
           done
           exit "$bad"
 
+  # -- Wire conformance frames: a recorded frame cannot change or disappear in silence ---------------------
+  # proto/conformance/*.frame.hex is the evidence of what an agent in the field sends or accepts (README.md there).
+  # scripts/ci/check-conformance-changes.sh compares it with the BASE commit of the pull request and fails when an
+  # existing frame changed or disappeared (the whole directory included) without a new proto/CONTRACT_VERSION and a
+  # new row in proto/conformance/CHANGES.md. Full history (fetch-depth: 0) because the comparison needs the base; the
+  # base commit is passed explicitly, so the guard never guesses it from a shallow clone. Self-protection: the guard
+  # CODE comes from a second checkout of the BASE commit (path: base) and is run against the pull request's tree, so a
+  # pull request cannot weaken the rule it is judged by (it needs a code owner to change the script, see CODEOWNERS).
+  # Bootstrap: while the base has no guard yet (the pull request that adds it) the pull request's own copy is used and
+  # says so. It runs for every pull request, documentation-only ones included (CHANGES.md is a .md file).
+  wire-frames:
+    name: Wire frames (proto/conformance against the base)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the guard code from the base commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Frames against the base commit (guard code of the base)
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          if [ -f base/scripts/ci/check-conformance-changes.sh ]; then
+            guard=base/scripts/ci/check-conformance-changes.sh
+          else
+            echo "wire-frames: the base commit has no scripts/ci/check-conformance-changes.sh yet (this pull request adds it): using the pull request's own copy"
+            guard=scripts/ci/check-conformance-changes.sh
+          fi
+          bash "$guard" --repo . --base "$BASE_SHA"
+
   # -- The one check to require: every job above passed or was skipped ------------------------------------
   # Required status checks (owner setting) name THIS job only. A job skipped by `changes` counts as passed here;
   # a failed, cancelled or never-started one does not. Requiring the matrix job `platform` directly would leave a
@@ -416,7 +464,7 @@ jobs:
   ci-result:
     name: CI result
     if: ${{ always() }}
-    needs: [changes, lint, test, platform, build-linux, audit, licences, dco, proto]
+    needs: [changes, lint, test, platform, build-linux, audit, licences, dco, wire-frames, proto]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
