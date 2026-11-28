@@ -258,6 +258,7 @@ async fn differential(w: &World) -> usize {
         total > 1_000,
         "the table is too small to mean anything: {total}"
     );
+    eprintln!("retention differential: {total} rows, {} settings", DAYS.len());
     let mut nontrivial = 0;
     for days in DAYS.iter().copied() {
         let oracle = w.oracle_survivors(days).await;
@@ -308,6 +309,7 @@ async fn differential(w: &World) -> usize {
             .unwrap();
         w.generate().await;
     }
+    eprintln!("retention differential: {nontrivial} of {} settings deleted something", DAYS.len());
     nontrivial
 }
 
