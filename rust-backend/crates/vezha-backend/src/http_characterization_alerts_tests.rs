@@ -12329,6 +12329,7 @@ ANALYZE alert_rules;
     .expect("connect the probe");
     let fixture = built.fixture.as_ref().unwrap();
     let (cluster, user) = (fixture.id("cluster_id"), fixture.id("manager_user_id"));
+    use crate::incident_visibility::IncidentVisibilitySql as _;
     let filter = crate::incident_visibility::IncidentVisibility::ManagerScope(user).condition(2);
     // the two statements of the list route, with the route's own condition
     for sql in [

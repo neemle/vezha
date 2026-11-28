@@ -61,6 +61,14 @@ use tracing::warn;
 
 use crate::log_gate::IntervalGate;
 
+// VEZHA-34 D4: the address parser (`parse_address`, with the length cap `MAX_ENTRY_LEN` it applies) moved into the domain
+// crate, beside the IP-stick rules that compare addresses; the tests keep the old path `client_ip::parse_address`.
+use vezha_domain::client_address::MAX_ENTRY_LEN;
+#[cfg(not(test))]
+use vezha_domain::client_address::parse_address;
+#[cfg(test)]
+pub(crate) use vezha_domain::client_address::parse_address;
+
 /// Most proxy hops the setting accepts; also how many entries of `X-Forwarded-For` are ever
 /// looked at (counted from the right).
 pub(crate) const MAX_TRUSTED_PROXY_COUNT: usize = 16;

@@ -1,6 +1,7 @@
 // VEZHA-37: verify_server_access, ownership and role gates (slice H10).
 
 use crate::*;
+use vezha_domain::access::cluster_role_rank;
 
 pub(crate) async fn verify_server_access(
     state: &AppState,

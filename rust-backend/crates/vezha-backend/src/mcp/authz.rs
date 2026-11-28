@@ -41,7 +41,8 @@ use super::capabilities::{self, CAP_MCP_FS_V1};
 use super::limits::Retry;
 use super::repo::{CallFacts, Db, TokenRow};
 use super::token;
-use crate::{ApiError, AppState, cluster_role_rank, error_chain};
+use crate::{ApiError, AppState, error_chain};
+use vezha_domain::access::cluster_role_rank;
 
 /// What a tool does to a host. An enum with an explicit value per level, never a wildcard: a new
 /// tool family needs a new variant and new grants. Ordered: `Read` < `Full`.

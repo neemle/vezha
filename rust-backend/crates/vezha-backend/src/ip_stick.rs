@@ -39,7 +39,35 @@
 
 use std::net::IpAddr;
 
+use vezha_domain::ip_stick as rules;
+
 use crate::proto::v1 as grpc;
+
+// VEZHA-34 D4: the pure rules (`pinned_text`, `is_mismatch`, `PinState`, `mismatch_after_pin`; the address parser they read is
+// `vezha_domain::client_address::parse_address`) moved into `vezha_domain::ip_stick`; the hello, the refresh and the pin step
+// (`grpc_modes`) call them there. This module keeps the statements that write and read the pin and `pin_wanted`, which reads
+// the geo-blocked flag out of the proto ignore reasons (the domain does not know the proto). The tests keep the old paths.
+#[cfg(test)]
+pub(crate) use vezha_domain::ip_stick::{PinState, is_mismatch, mismatch_after_pin, pinned_text};
+
+/// True when the pin step has something to do for a policy that was read with `ip_stick_mode`
+/// and `stored_pin` (the row's pin, `''` for `NULL`) and ignored for `ignore_reasons`: the SQL's
+/// own condition applied to what the policy statement already read (F5), minus the addresses
+/// that must never be pinned (F3: GEO BLOCKED). The rule is `vezha_domain::ip_stick::pin_wanted`; this reads the flag
+/// out of the reasons. The other ignore reasons pin (see the rule's text).
+pub(crate) fn pin_wanted(
+    ip_stick_mode: bool,
+    stored_pin: &str,
+    effective: IpAddr,
+    ignore_reasons: &[i32],
+) -> bool {
+    rules::pin_wanted(
+        ip_stick_mode,
+        stored_pin,
+        effective,
+        ignore_reasons.contains(&(grpc::IgnoreReason::GeoBlocked as i32)),
+    )
+}
 
 /// The pin. `$1` server, `$2` the effective address text. It writes only when the row has to
 /// change (so the 30 s refresh of a steady stream writes nothing), and returns the pin and the

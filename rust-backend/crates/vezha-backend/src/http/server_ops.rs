@@ -1,6 +1,9 @@
 // VEZHA-37: server operations, integrity and upgrades (slice H9).
 
 use crate::*;
+use vezha_domain::integrity_input;
+use vezha_domain::licensing::{LicenceLookup, TotalGateRefusal, decide_total_gate};
+use vezha_domain::validation::{self, MAX_CONTAINER_ID_LEN, MAX_SERVICE_NAME_LEN};
 
 // ───── Docker and service parameters (VEZHA-196) ─────
 //
@@ -21,8 +24,24 @@ pub(crate) const ERR_INVALID_CONTAINER_ID: u64 = 0x00030027;
 /// A service name outside the unit-name charset ([`is_valid_service_name`]).
 pub(crate) const ERR_INVALID_SERVICE_NAME: u64 = 0x00030028;
 
-/// A `tail` that is not a whole number from 0 to [`MAX_LOG_TAIL`].
+/// A `tail` that is not a whole number from 0 to `MAX_LOG_TAIL`.
 pub(crate) const ERR_INVALID_LOG_TAIL: u64 = 0x00030029;
+
+// The rules (`is_valid_container_id`, `is_valid_service_name`, `parse_log_tail` and the limits) moved into
+// `vezha_domain::validation` (VEZHA-34 D4); the three functions below decide with them and answer the 400 the handlers
+// always sent (`ApiError::from(ValidationError)`, `http/api_error.rs`).
+
+pub(crate) fn validate_container_id(id: &str) -> Result<(), ApiError> {
+    validation::validate_container_id(id).map_err(ApiError::from)
+}
+
+pub(crate) fn validate_service_name(name: &str) -> Result<(), ApiError> {
+    validation::validate_service_name(name).map_err(ApiError::from)
+}
+
+pub(crate) fn validate_log_tail(raw: Option<&str>) -> Result<u32, ApiError> {
+    validation::validate_log_tail(raw).map_err(ApiError::from)
+}
 
 // ───── Services REST ─────
 
@@ -812,6 +831,24 @@ pub(crate) fn build_watch_set_params(
     Ok(params)
 }
 
+/// Basic shape check on the watched directory path before we hand it to the agent. The rule is
+/// `vezha_domain::validation::validate_watch_path` (VEZHA-34 D4).
+pub(crate) fn validate_watch_path(path: &str) -> Result<(), ApiError> {
+    validation::validate_watch_path(path).map_err(ApiError::from)
+}
+
+/// Snapshot timestamps are either the literal `"baseline"` or an ISO-8601 basic-UTC stamp; the rule is
+/// `vezha_domain::validation::validate_snapshot_ts` (VEZHA-34 D4).
+pub(crate) fn validate_snapshot_ts(ts: &str) -> Result<(), ApiError> {
+    validation::validate_snapshot_ts(ts).map_err(ApiError::from)
+}
+
+/// Guard against path-ish or otherwise malicious report IDs before we ship them down to the agent; the rule is
+/// `vezha_domain::validation::validate_report_id` (VEZHA-34 D4).
+pub(crate) fn validate_report_id(s: &str) -> Result<(), ApiError> {
+    validation::validate_report_id(s).map_err(ApiError::from)
+}
+
 /// Code of the 400 for a watch path that is the filesystem root (VEZHA-128); the next free code
 /// of the 0x000D family after `ERR_LICENSE_LEVEL_UNAVAILABLE`.
 pub(crate) const ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT: u64 = 0x000D0048;
@@ -872,22 +909,23 @@ pub(crate) async fn require_total_license_or_refuse(
     let pool = &state.business_db;
     let client_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*client_guard;
+    // VEZHA-34 D4: LOAD the facts here, DECIDE in `vezha_domain::licensing::decide_total_gate`.
     // "no active license" is Free; a lookup that FAILED is not (VEZHA-214): it answers the 503 of
     // the outage contract, not a 403 that tells a licensed user the license is missing
-    let level = match try_effective_license_level(client, server_id).await {
-        Ok(level) => level.unwrap_or_else(|| "Free".to_string()),
+    let lookup = match try_effective_license_level(client, server_id).await {
+        Ok(level) => LicenceLookup::Level(level),
         Err(err) => {
             warn!(%server_id, error = %err, "license level lookup failed; answering 503");
-            return Err(ApiError::service_unavailable(
-                ERR_LICENSE_LEVEL_UNAVAILABLE,
-                "license level temporarily unavailable",
-            ));
+            LicenceLookup::Unavailable
         }
     };
-    if level == "Total" {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(0x000D0032, refusal))
+    match decide_total_gate(lookup) {
+        Ok(()) => Ok(()),
+        Err(TotalGateRefusal::LevelUnavailable) => Err(ApiError::service_unavailable(
+            ERR_LICENSE_LEVEL_UNAVAILABLE,
+            "license level temporarily unavailable",
+        )),
+        Err(TotalGateRefusal::TotalRequired) => Err(ApiError::forbidden(0x000D0032, refusal)),
     }
 }
 

@@ -5102,10 +5102,14 @@ fn effective_ip_for_record(hello: &grpc::Hello, client_ip: Option<IpAddr>) -> Op
 /// what STANDS afterwards: the row it wrote, or, when it wrote nothing (another hello got there
 /// first, the mode changed since the policy was read), a fresh read of the row. Best effort: a
 /// failed statement is logged (bounded) and the next hello or refresh tries again (`None`).
-async fn write_pin(db: &Client, server_id: Uuid, ip: IpAddr) -> Option<crate::ip_stick::PinState> {
+async fn write_pin(
+    db: &Client,
+    server_id: Uuid,
+    ip: IpAddr,
+) -> Option<vezha_domain::ip_stick::PinState> {
     #[cfg(test)]
     note_pin_write_tried(server_id);
-    let text = crate::ip_stick::pinned_text(ip);
+    let text = vezha_domain::ip_stick::pinned_text(ip);
     let outcome = async {
         let written = db
             .query_opt(crate::ip_stick::PIN_SQL, &[&server_id, &text])
@@ -5120,7 +5124,7 @@ async fn write_pin(db: &Client, server_id: Uuid, ip: IpAddr) -> Option<crate::ip
     }
     .await;
     match outcome {
-        Ok(row) => row.map(|row| crate::ip_stick::PinState {
+        Ok(row) => row.map(|row| vezha_domain::ip_stick::PinState {
             pinned_ip: row.get("pinned_ip"),
             ip_stick_mode: row.get("ip_stick_mode"),
         }),
@@ -5191,14 +5195,14 @@ pub(crate) async fn settle_hello_pin(
 /// hello that already is a mismatch, or that fits what stands.
 fn redecide_after_pin(
     policy: &mut ServerPolicy,
-    state: &crate::ip_stick::PinState,
+    state: &vezha_domain::ip_stick::PinState,
     client_ip: Option<IpAddr>,
     server_id: Uuid,
 ) {
     let already = policy
         .ignore_reasons
         .contains(&(grpc::IgnoreReason::IpMismatch as i32));
-    if already || !crate::ip_stick::mismatch_after_pin(state, client_ip) {
+    if already || !vezha_domain::ip_stick::mismatch_after_pin(state, client_ip) {
         return;
     }
     policy.ingest_mode = 2;
@@ -6203,7 +6207,7 @@ async fn dispatch_tunnel_command(
         // A missing, non-UTF-8 or invalid id starts nothing.
         let valid = std::str::from_utf8(&payload)
             .ok()
-            .filter(|id| crate::is_valid_container_id(id));
+            .filter(|id| vezha_domain::validation::is_valid_container_id(id));
         let Some(cid) = valid else {
             warn!(
                 %server_id,
@@ -6263,7 +6267,7 @@ pub(crate) struct ServerPolicy {
     /// The standing of the server's owner, read by the same statement (VEZHA-163: the 30 s
     /// refresh of a live stream judges the owner with the row it reads anyway, not with a second
     /// query per stream).
-    owner: crate::owner_standing::OwnerStanding,
+    owner: vezha_domain::access::OwnerStanding,
     /// `Some` when geo rules apply and the check could not be made (VEZHA-161 TL review). The
     /// hello refuses on it (`resolve_hello_policy`); the 30 s refresh of a live stream decides
     /// what to do with it by its cause (`run_policy_loop`), and the rest of the policy above is
@@ -6369,7 +6373,7 @@ async fn resolve_server_policy(
 /// the values that pass through to `ServerPolicy` unjudged.
 struct PolicyRead {
     facts: PolicyFacts,
-    owner: crate::owner_standing::OwnerStanding,
+    owner: vezha_domain::access::OwnerStanding,
     owner_id: Uuid,
     pinned_ip: String,
     ip_stick_mode: bool,
@@ -6436,7 +6440,7 @@ async fn load_policy_facts(
     // VEZHA-1: whether a server that must stick to its address (`ip_stick_mode` off) is now reached
     // from another one (the rule is `ip_stick::is_mismatch`; what it means for the policy is decided
     // by `decide_policy`).
-    let ip_mismatch = crate::ip_stick::is_mismatch(ip_stick_mode, &pinned_ip, client_ip);
+    let ip_mismatch = vezha_domain::ip_stick::is_mismatch(ip_stick_mode, &pinned_ip, client_ip);
 
     let ip_mismatch_policy = load_ip_mismatch_policy(db, owner_id).await;
 
@@ -6911,11 +6915,7 @@ pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
 /// caller is not authenticated as the owner, so the answer must not tell a blocked owner from a
 /// mistyped code), the hello answers `CLUSTER_DISABLED` without the cause. The state goes to the
 /// log only.
-fn owner_gate(
-    standing: Option<crate::owner_standing::OwnerStanding>,
-    what: &str,
-    id: Uuid,
-) -> bool {
+fn owner_gate(standing: Option<vezha_domain::access::OwnerStanding>, what: &str, id: Uuid) -> bool {
     match standing {
         None => true,
         Some(standing) if standing.state.may_run_agents() => true,

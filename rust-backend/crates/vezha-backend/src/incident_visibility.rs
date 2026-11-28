@@ -15,11 +15,24 @@ use uuid::Uuid;
 
 use crate::{ApiError, AuthContext, Incident, db_error, get_member_role_db};
 
-impl IncidentVisibility {
+// VEZHA-34 D4: the view itself (`IncidentVisibility`, `for_role`, `bound_user`: the ladder of who sees which incidents) is
+// `vezha_domain::access::IncidentVisibility`. The SQL condition each view selects by stays here, as a method of this trait
+// (an inherent method cannot be added to a type of another crate); a call is written as it always was,
+// `view.condition(n)`, with the trait in scope. The tests keep the old path `incident_visibility::IncidentVisibility`.
+#[cfg(not(test))]
+use vezha_domain::access::IncidentVisibility;
+#[cfg(test)]
+pub(crate) use vezha_domain::access::IncidentVisibility;
+
+pub(crate) trait IncidentVisibilitySql {
+    fn condition(&self, user_param: usize) -> String;
+}
+
+impl IncidentVisibilitySql for IncidentVisibility {
     /// The SQL condition on `incidents` this view selects by. `user_param` is the 1-based number
-    /// of the placeholder that [`bound_user`](Self::bound_user) is bound to; a view that has no
+    /// of the placeholder that `bound_user` is bound to; a view that has no
     /// bound user does not mention it, so the caller binds the parameter only when there is one.
-    pub(crate) fn condition(&self, user_param: usize) -> String {
+    fn condition(&self, user_param: usize) -> String {
         match self {
             Self::All => "TRUE".to_string(),
             Self::GlobalOnly => "is_global = TRUE".to_string(),

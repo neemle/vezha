@@ -26,7 +26,13 @@
 use tokio_postgres::{Client, Error, Row};
 use uuid::Uuid;
 
-use crate::datetime::Timestamp;
+// VEZHA-34 D4: the classification (`OwnerState`, `OwnerStanding`: the one rule of what makes an account blocked, deleted or
+// paused) moved into the domain crate (`vezha_domain::access`); this module keeps the statements that READ the marks and the
+// SQL form of the cluster-visibility rule. The tests keep the old paths `owner_standing::OwnerState` / `OwnerStanding`.
+#[cfg(not(test))]
+use vezha_domain::access::{OwnerStanding, OwnerState};
+#[cfg(test)]
+pub(crate) use vezha_domain::access::{OwnerStanding, OwnerState};
 
 /// The columns every lookup returns, all prefixed `owner_` so that a caller that joins `app_users`
 /// into a statement of its own (the policy refresh, whose `servers` row has its own

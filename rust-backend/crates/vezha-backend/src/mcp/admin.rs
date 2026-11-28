@@ -52,12 +52,13 @@ use crate::app_state::AppState;
 use crate::client_ip::extract_client_ip;
 use crate::codes;
 use crate::datetime::{self, Timestamp, to_rfc3339};
-use crate::http::access::{GateResource, cluster_role_rank, get_caller_cluster_role_db};
+use crate::http::access::{GateResource, get_caller_cluster_role_db};
 use crate::http::api_error::ApiError;
 use crate::http::auth_support::{AuthContext, require_user};
 use crate::http::middleware::{refuse_role, role_label};
 use crate::http::server_ops::execute_agent_command;
 use crate::http::support::{db_error, parse_uuid};
+use vezha_domain::access::cluster_role_rank;
 
 /// Active tokens a cluster may hold at once (not revoked, not expired).
 pub(crate) const MAX_ACTIVE_TOKENS: i64 = 20;

@@ -1,4 +1,5 @@
 use crate::*;
+use vezha_domain::validation;
 
 /// An error and its causes as one log line, with a database error reduced to what is safe to log.
 /// The `Debug` form of a `tokio_postgres::Error` carries the server's `DETAIL`, `HINT` and `WHERE`,
@@ -157,6 +158,13 @@ pub(crate) fn deserialize_selected_charts(raw_json: Option<&str>) -> Option<Vec<
     }
 
     serde_json::from_str::<Vec<String>>(json).ok()
+}
+
+/// VEZHA-92: the 400 `0x00080094` for a geo code `is_valid_geo_code` refuses; a fixed text
+/// that does not echo the code. The rule is `vezha_domain::validation::validate_geo_code` (VEZHA-34 D4); the
+/// answer is the mapping of `ApiError::from(ValidationError)`.
+pub(crate) fn validate_geo_code(level: &str, code: &str) -> Result<(), ApiError> {
+    validation::validate_geo_code(level, code).map_err(ApiError::from)
 }
 
 pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, ApiError> {
