@@ -283,6 +283,9 @@ struct Seen {
     enum_values: BTreeSet<String>,
     /// `Message.field=value` of every leaf field of every frame, the value rendered by the NAME the .proto gives it
     values: BTreeSet<String>,
+    /// `Message.field=NAME` of every enum leaf in wire order, duplicates kept (the sets above lose the order and the
+    /// count: two values of one enum that swap numbers are invisible there when both appear in the frames)
+    enum_seq: Vec<String>,
 }
 
 fn walk(schema: &Schema, msg: &str, bytes: &[u8], seen: &mut Seen) -> Result<(), String> {
@@ -378,11 +381,16 @@ fn walk(schema: &Schema, msg: &str, bytes: &[u8], seen: &mut Seen) -> Result<(),
                     .map_or_else(|| format!("{v} (not in the enum)"), |(n, _)| n.clone());
                 seen.enum_values.insert(format!("{}.{name}", field.ty));
                 seen.values.insert(format!("{msg}.{}={name}", field.name));
+                seen.enum_seq.push(format!("{msg}.{}={name}", field.name));
             }
         } else {
             let text = match (wire, field.ty.as_str()) {
                 (0, "bool") => (value != 0).to_string(),
                 (0, "int32" | "int64") => (value as i64).to_string(),
+                // zigzag: a field retyped to sint32 / sint64 keeps its Rust type and its varint, but not its value
+                (0, "sint32" | "sint64") => {
+                    ((value >> 1) as i64 ^ -((value & 1) as i64)).to_string()
+                }
                 (0, _) => value.to_string(),
                 (1, "double") => format!(
                     "{:?}",
@@ -1614,4 +1622,418 @@ fn qa_conformance_a_frame_with_an_unknown_field_still_decodes_to_the_same_messag
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4. the ORDER of the enum values of a frame
+//
+// `GOLDEN_VALUES` is a SET of `Message.field=value`: it loses the order and the count. Two values of one enum that swap
+// numbers (`VNC_ACTION_STARTED` <-> `VNC_ACTION_STOPPED`, `FS_ENTRY_TYPE_DIRECTORY` <-> `FS_ENTRY_TYPE_SYMLINK`,
+// `CONTAINER_STATE_PAUSED` <-> `CONTAINER_STATE_RESTARTING`, `TERMINAL_ACTION_STARTED` <-> `EXITED`,
+// `USER_SESSION_EVENT_TYPE_LOGIN_FAILURE` <-> `LOGOUT`) leave the set unchanged when each of the two appears in some frame,
+// and the round trip is symmetric, so every test above stayed green on all of them (only a server implementation that
+// encodes the enum constants sees them). This table is what
+// `protoc --decode` prints for each frame: the enum leaves in wire order, `field=VARIANT`, the carried file message after
+// the envelope. A frame with no enum leaf is absent from the table and must have none.
+
+const ENUM_SEQUENCES: &[(&str, &str)] = &[
+    (
+        "agent_command_result_fs_error_bad_request",
+        "error=FS_ERROR_CODE_BAD_REQUEST",
+    ),
+    (
+        "agent_command_result_fs_error_binary",
+        "error=FS_ERROR_CODE_BINARY",
+    ),
+    (
+        "agent_command_result_fs_error_busy",
+        "error=FS_ERROR_CODE_BUSY",
+    ),
+    (
+        "agent_command_result_fs_error_denied",
+        "error=FS_ERROR_CODE_DENIED",
+    ),
+    (
+        "agent_command_result_fs_error_disabled",
+        "error=FS_ERROR_CODE_DISABLED",
+    ),
+    (
+        "agent_command_result_fs_error_io_error",
+        "error=FS_ERROR_CODE_IO_ERROR",
+    ),
+    (
+        "agent_command_result_fs_error_not_found",
+        "error=FS_ERROR_CODE_NOT_FOUND",
+    ),
+    (
+        "agent_command_result_fs_error_not_regular",
+        "error=FS_ERROR_CODE_NOT_REGULAR",
+    ),
+    (
+        "agent_command_result_fs_error_timeout",
+        "error=FS_ERROR_CODE_TIMEOUT",
+    ),
+    (
+        "agent_command_result_fs_error_too_large",
+        "error=FS_ERROR_CODE_TOO_LARGE",
+    ),
+    (
+        "agent_command_result_fs_error_unsupported_platform",
+        "error=FS_ERROR_CODE_UNSUPPORTED_PLATFORM",
+    ),
+    (
+        "agent_command_result_fs_list",
+        "type=FS_ENTRY_TYPE_FILE type=FS_ENTRY_TYPE_DIRECTORY type=FS_ENTRY_TYPE_SYMLINK type=FS_ENTRY_TYPE_OTHER",
+    ),
+    ("agent_command_result_fs_stat", "type=FS_ENTRY_TYPE_FILE"),
+    (
+        "agent_removable_storage_event",
+        "event_type=REMOVABLE_STORAGE_EVENT_TYPE_MOUNTED",
+    ),
+    (
+        "agent_removable_storage_event_unmounted",
+        "event_type=REMOVABLE_STORAGE_EVENT_TYPE_UNMOUNTED",
+    ),
+    (
+        "agent_telemetry_distinct",
+        "group_kind=PROCESS_GROUP_KIND_HOST group_kind=PROCESS_GROUP_KIND_DOCKER state=CONTAINER_STATE_EXITED state=CONTAINER_STATE_PAUSED state=CONTAINER_STATE_RESTARTING state=CONTAINER_STATE_CREATED state=CONTAINER_STATE_REMOVING state=CONTAINER_STATE_DEAD",
+    ),
+    (
+        "agent_telemetry_full",
+        "group_kind=PROCESS_GROUP_KIND_DOCKER state=CONTAINER_STATE_RUNNING",
+    ),
+    ("agent_terminal_data", "action=TERMINAL_ACTION_DATA"),
+    (
+        "agent_terminal_data_echo",
+        "action=TERMINAL_ACTION_DATA input_mode=TERMINAL_INPUT_MODE_ECHO",
+    ),
+    (
+        "agent_terminal_data_no_echo",
+        "action=TERMINAL_ACTION_DATA input_mode=TERMINAL_INPUT_MODE_NO_ECHO",
+    ),
+    (
+        "agent_terminal_exited",
+        "action=TERMINAL_ACTION_EXITED input_mode=TERMINAL_INPUT_MODE_NO_ECHO",
+    ),
+    (
+        "agent_terminal_started",
+        "action=TERMINAL_ACTION_STARTED input_mode=TERMINAL_INPUT_MODE_ECHO",
+    ),
+    (
+        "agent_user_session_event",
+        "event_type=USER_SESSION_EVENT_TYPE_LOGIN_SUCCESS",
+    ),
+    (
+        "agent_user_session_event_login_failure",
+        "event_type=USER_SESSION_EVENT_TYPE_LOGIN_FAILURE",
+    ),
+    (
+        "agent_user_session_event_logout",
+        "event_type=USER_SESSION_EVENT_TYPE_LOGOUT",
+    ),
+    ("agent_vnc_data", "action=VNC_ACTION_FRAME"),
+    ("agent_vnc_data_error", "action=VNC_ACTION_ERROR"),
+    ("agent_vnc_data_started", "action=VNC_ACTION_STARTED"),
+    ("agent_vnc_data_stopped", "action=VNC_ACTION_STOPPED"),
+    ("server_command", "command_type=COMMAND_TYPE_TERMINAL_STOP"),
+    (
+        "server_command_cert_renew",
+        "command_type=COMMAND_TYPE_CERT_RENEW",
+    ),
+    (
+        "server_command_dir_diff_delete",
+        "command_type=COMMAND_TYPE_DIR_DIFF_DELETE",
+    ),
+    (
+        "server_command_dir_diff_fetch",
+        "command_type=COMMAND_TYPE_DIR_DIFF_FETCH",
+    ),
+    (
+        "server_command_dir_diff_start",
+        "command_type=COMMAND_TYPE_DIR_DIFF_START",
+    ),
+    (
+        "server_command_dir_diff_status",
+        "command_type=COMMAND_TYPE_DIR_DIFF_STATUS",
+    ),
+    (
+        "server_command_dir_snapshot_list",
+        "command_type=COMMAND_TYPE_DIR_SNAPSHOT_LIST",
+    ),
+    (
+        "server_command_dir_snapshot_run_now",
+        "command_type=COMMAND_TYPE_DIR_SNAPSHOT_RUN_NOW",
+    ),
+    (
+        "server_command_dir_watch_delete",
+        "command_type=COMMAND_TYPE_DIR_WATCH_DELETE",
+    ),
+    (
+        "server_command_dir_watch_get",
+        "command_type=COMMAND_TYPE_DIR_WATCH_GET",
+    ),
+    (
+        "server_command_dir_watch_list",
+        "command_type=COMMAND_TYPE_DIR_WATCH_LIST",
+    ),
+    (
+        "server_command_dir_watch_reset_baseline",
+        "command_type=COMMAND_TYPE_DIR_WATCH_RESET_BASELINE",
+    ),
+    (
+        "server_command_dir_watch_set",
+        "command_type=COMMAND_TYPE_DIR_WATCH_SET",
+    ),
+    (
+        "server_command_docker_container_logs",
+        "command_type=COMMAND_TYPE_DOCKER_CONTAINER_LOGS",
+    ),
+    (
+        "server_command_docker_container_restart",
+        "command_type=COMMAND_TYPE_DOCKER_CONTAINER_RESTART",
+    ),
+    (
+        "server_command_docker_container_start",
+        "command_type=COMMAND_TYPE_DOCKER_CONTAINER_START",
+    ),
+    (
+        "server_command_docker_container_stop",
+        "command_type=COMMAND_TYPE_DOCKER_CONTAINER_STOP",
+    ),
+    (
+        "server_command_docker_exec_start",
+        "command_type=COMMAND_TYPE_DOCKER_EXEC_START",
+    ),
+    (
+        "server_command_docker_exec_stop",
+        "command_type=COMMAND_TYPE_DOCKER_EXEC_STOP",
+    ),
+    (
+        "server_command_docker_image_prune",
+        "command_type=COMMAND_TYPE_DOCKER_IMAGE_PRUNE",
+    ),
+    (
+        "server_command_exec_shell",
+        "command_type=COMMAND_TYPE_EXEC_SHELL",
+    ),
+    (
+        "server_command_fs_list",
+        "command_type=COMMAND_TYPE_FS_LIST",
+    ),
+    (
+        "server_command_fs_read",
+        "command_type=COMMAND_TYPE_FS_READ",
+    ),
+    (
+        "server_command_fs_stat",
+        "command_type=COMMAND_TYPE_FS_STAT",
+    ),
+    (
+        "server_command_mcp_probe",
+        "command_type=COMMAND_TYPE_MCP_PROBE",
+    ),
+    (
+        "server_command_restart_service",
+        "command_type=COMMAND_TYPE_RESTART_SERVICE",
+    ),
+    (
+        "server_command_ssh_key_add",
+        "command_type=COMMAND_TYPE_SSH_KEY_ADD",
+    ),
+    (
+        "server_command_ssh_key_remove",
+        "command_type=COMMAND_TYPE_SSH_KEY_REMOVE",
+    ),
+    (
+        "server_command_start_service",
+        "command_type=COMMAND_TYPE_START_SERVICE",
+    ),
+    (
+        "server_command_stop_service",
+        "command_type=COMMAND_TYPE_STOP_SERVICE",
+    ),
+    (
+        "server_command_terminal_start",
+        "command_type=COMMAND_TYPE_TERMINAL_START",
+    ),
+    (
+        "server_command_upgrade_agent",
+        "command_type=COMMAND_TYPE_UPGRADE_AGENT",
+    ),
+    (
+        "server_command_vnc_start",
+        "command_type=COMMAND_TYPE_VNC_START",
+    ),
+    (
+        "server_command_vnc_stop",
+        "command_type=COMMAND_TYPE_VNC_STOP",
+    ),
+    (
+        "server_command_web_forensic_delete",
+        "command_type=COMMAND_TYPE_WEB_FORENSIC_DELETE",
+    ),
+    (
+        "server_command_web_forensic_fetch",
+        "command_type=COMMAND_TYPE_WEB_FORENSIC_FETCH",
+    ),
+    (
+        "server_command_web_forensic_start",
+        "command_type=COMMAND_TYPE_WEB_FORENSIC_START",
+    ),
+    (
+        "server_command_web_forensic_status",
+        "command_type=COMMAND_TYPE_WEB_FORENSIC_STATUS",
+    ),
+    (
+        "server_config_update",
+        "group_kind=PROCESS_GROUP_KIND_DOCKER active_collectors=COLLECTION_FEATURE_PROCESSES active_collectors=COLLECTION_FEATURE_CONTAINERS active_collectors=COLLECTION_FEATURE_SERVICES active_collectors=COLLECTION_FEATURE_CPU active_collectors=COLLECTION_FEATURE_MEMORY active_collectors=COLLECTION_FEATURE_DISK_IO active_collectors=COLLECTION_FEATURE_NETWORK active_collectors=COLLECTION_FEATURE_FILESYSTEM active_collectors=COLLECTION_FEATURE_SSL active_collectors=COLLECTION_FEATURE_WEB_STATS",
+    ),
+    (
+        "server_policy_update",
+        "ingest_mode=INGEST_MODE_ACTIVE ignore_reasons=IGNORE_REASON_LICENSE_EXPIRED ignore_reasons=IGNORE_REASON_PLATFORM_PAUSED effective_license=LICENSE_LEVEL_TOTAL ip_mismatch_policy=IP_MISMATCH_POLICY_IGNORE",
+    ),
+    (
+        "server_policy_update_720_allow",
+        "ingest_mode=INGEST_MODE_ACTIVE effective_license=LICENSE_LEVEL_720 ip_mismatch_policy=IP_MISMATCH_POLICY_ALLOW",
+    ),
+    (
+        "server_policy_update_ignore",
+        "ingest_mode=INGEST_MODE_IGNORE ignore_reasons=IGNORE_REASON_LICENSE_EXPIRED ignore_reasons=IGNORE_REASON_PLATFORM_PAUSED ignore_reasons=IGNORE_REASON_GEO_BLOCKED ignore_reasons=IGNORE_REASON_IP_MISMATCH effective_license=LICENSE_LEVEL_360 ip_mismatch_policy=IP_MISMATCH_POLICY_REJECT",
+    ),
+    ("server_terminal_data", "action=TERMINAL_ACTION_RESIZE"),
+    ("server_vnc_data", "action=VNC_ACTION_INPUT"),
+    (
+        "server_welcome_admitted",
+        "admission=ADMISSION_STATUS_ADMITTED ingest_mode=INGEST_MODE_ACTIVE ignore_reasons=IGNORE_REASON_LICENSE_EXPIRED effective_license=LICENSE_LEVEL_TOTAL ip_mismatch_policy=IP_MISMATCH_POLICY_IGNORE active_collectors=COLLECTION_FEATURE_CPU active_collectors=COLLECTION_FEATURE_MEMORY",
+    ),
+    (
+        "server_welcome_full",
+        "admission=ADMISSION_STATUS_REJECTED rejection_reason=REJECTION_REASON_SERVER_NOT_FOUND ingest_mode=INGEST_MODE_ACTIVE ignore_reasons=IGNORE_REASON_LICENSE_EXPIRED ignore_reasons=IGNORE_REASON_PLATFORM_PAUSED effective_license=LICENSE_LEVEL_TOTAL ip_mismatch_policy=IP_MISMATCH_POLICY_IGNORE group_kind=PROCESS_GROUP_KIND_DOCKER active_collectors=COLLECTION_FEATURE_PROCESSES active_collectors=COLLECTION_FEATURE_CONTAINERS active_collectors=COLLECTION_FEATURE_SERVICES active_collectors=COLLECTION_FEATURE_CPU active_collectors=COLLECTION_FEATURE_MEMORY active_collectors=COLLECTION_FEATURE_DISK_IO active_collectors=COLLECTION_FEATURE_NETWORK active_collectors=COLLECTION_FEATURE_FILESYSTEM active_collectors=COLLECTION_FEATURE_SSL active_collectors=COLLECTION_FEATURE_WEB_STATS",
+    ),
+    (
+        "server_welcome_ignore_geo_360",
+        "admission=ADMISSION_STATUS_ADMITTED ingest_mode=INGEST_MODE_IGNORE ignore_reasons=IGNORE_REASON_LICENSE_EXPIRED ignore_reasons=IGNORE_REASON_PLATFORM_PAUSED ignore_reasons=IGNORE_REASON_GEO_BLOCKED ignore_reasons=IGNORE_REASON_IP_MISMATCH effective_license=LICENSE_LEVEL_360 ip_mismatch_policy=IP_MISMATCH_POLICY_REJECT group_kind=PROCESS_GROUP_KIND_HOST active_collectors=COLLECTION_FEATURE_PROCESSES active_collectors=COLLECTION_FEATURE_CONTAINERS active_collectors=COLLECTION_FEATURE_SERVICES active_collectors=COLLECTION_FEATURE_CPU active_collectors=COLLECTION_FEATURE_MEMORY active_collectors=COLLECTION_FEATURE_DISK_IO active_collectors=COLLECTION_FEATURE_NETWORK active_collectors=COLLECTION_FEATURE_FILESYSTEM active_collectors=COLLECTION_FEATURE_SSL active_collectors=COLLECTION_FEATURE_WEB_STATS",
+    ),
+    (
+        "server_welcome_license_720_allow",
+        "admission=ADMISSION_STATUS_ADMITTED ingest_mode=INGEST_MODE_ACTIVE effective_license=LICENSE_LEVEL_720 ip_mismatch_policy=IP_MISMATCH_POLICY_ALLOW",
+    ),
+    (
+        "server_welcome_rejected",
+        "admission=ADMISSION_STATUS_REJECTED rejection_reason=REJECTION_REASON_SERVER_NOT_FOUND",
+    ),
+    (
+        "server_welcome_rejected_cluster_disabled",
+        "admission=ADMISSION_STATUS_REJECTED rejection_reason=REJECTION_REASON_CLUSTER_DISABLED",
+    ),
+    (
+        "server_welcome_rejected_invalid_cert",
+        "admission=ADMISSION_STATUS_REJECTED rejection_reason=REJECTION_REASON_INVALID_CERT",
+    ),
+    (
+        "server_welcome_rejected_ip_mismatch",
+        "admission=ADMISSION_STATUS_REJECTED rejection_reason=REJECTION_REASON_IP_MISMATCH_REJECTED",
+    ),
+    (
+        "server_welcome_to_unknown_server_wire",
+        "admission=ADMISSION_STATUS_REJECTED rejection_reason=REJECTION_REASON_INVALID_CERT",
+    ),
+];
+
+/// The enum leaves of one frame in wire order as `field=VARIANT` (the message name dropped), the envelope first and the
+/// carried file message (if any) after it.
+fn enum_sequence_of(schema: &Schema, name: &str) -> Vec<String> {
+    let mut frame = Seen::default();
+    walk(schema, root_of(name), &message_of(name), &mut frame)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    if let Some((inner, bytes)) = carried(name) {
+        walk(schema, inner, &bytes, &mut frame)
+            .unwrap_or_else(|e| panic!("{name}: the carried {inner}: {e}"));
+    }
+    frame
+        .enum_seq
+        .iter()
+        .map(|t| {
+            t.rsplit_once('.')
+                .map_or(t.as_str(), |(_, rest)| rest)
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn qa_conformance_every_frame_carries_its_enum_values_in_the_recorded_order() {
+    let schema = parse_schema();
+    let table: BTreeMap<&str, &str> = ENUM_SEQUENCES.iter().copied().collect();
+    assert_eq!(
+        table.len(),
+        ENUM_SEQUENCES.len(),
+        "a frame is listed twice in ENUM_SEQUENCES"
+    );
+    let names = frame_names();
+    let stale: Vec<&&str> = table
+        .keys()
+        .filter(|n| !names.iter().any(|f| f == **n))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "ENUM_SEQUENCES names frames that are not in proto/conformance: {stale:?}"
+    );
+    let mut wrong = Vec::new();
+    for name in &names {
+        let got = enum_sequence_of(&schema, name).join(" ");
+        let want = table.get(name.as_str()).copied().unwrap_or("");
+        if got != want {
+            wrong.push(format!(
+                "  {name}\n    the .proto files read: {got}\n    recorded (protoc):     {want}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "frames whose enum values read differently from what protoc prints for the recorded bytes (an enum value moved or two swapped numbers; a new frame with an enum field needs a row):\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn qa_conformance_the_reader_decodes_sint_fields_as_zigzag() {
+    // a field retyped from int64 to sint64 keeps its Rust type and its varint but reads as another number: the reader
+    // must say so (it printed the raw varint, so the retype was invisible to the golden values)
+    let mut schema = Schema {
+        messages: BTreeMap::new(),
+        enums: BTreeMap::new(),
+        services: BTreeMap::new(),
+    };
+    schema.messages.insert(
+        "M".to_string(),
+        vec![
+            Field {
+                name: "a".into(),
+                ty: "sint64".into(),
+                number: 1,
+            },
+            Field {
+                name: "b".into(),
+                ty: "sint32".into(),
+                number: 2,
+            },
+            Field {
+                name: "c".into(),
+                ty: "int64".into(),
+                number: 3,
+            },
+        ],
+    );
+    let mut seen = Seen::default();
+    // a = 3 -> zigzag -2, b = 4 -> 2, c = 3 -> 3
+    walk(
+        &schema,
+        "M",
+        &[0x08, 0x03, 0x10, 0x04, 0x18, 0x03],
+        &mut seen,
+    )
+    .expect("walk");
+    let values: Vec<&str> = seen.values.iter().map(String::as_str).collect();
+    assert_eq!(values, ["M.a=-2", "M.b=2", "M.c=3"]);
 }
