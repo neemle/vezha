@@ -102,7 +102,7 @@ fn the_route_inventory_gained_exactly_the_mcp_routes() {
             "GET",
             "/api/clusters/{cluster_id}/servers/{server_id}/mcp/probe",
         ),
-        ("POST", "/mcp"),
+        ("ANY", "/mcp"),
     ];
     let mut found = mcp_routes();
     found.sort();
@@ -163,7 +163,8 @@ async fn with_mcp_off_post_mcp_is_a_bare_404_like_an_unknown_internal_path() {
         TestRequest::new("POST", "/mcp"),
         TestRequest::new("POST", "/mcp")
             .json_body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
-        TestRequest::new("POST", "/mcp").bearer("vzm_0123456789012345678901234567890123456789012"),
+        TestRequest::new("POST", "/mcp")
+            .bearer("vzm_01234567890123456789012345678901234567890123456789"),
         TestRequest::new("POST", "/mcp")
             .cookie("auth_token", "x")
             .csrf("y"),
@@ -220,8 +221,10 @@ async fn no_mcp_route_answers_200_whatever_the_switch() {
             for credential in [
                 None,
                 Some("not-a-token"),
-                Some("vzm_0123456789012345678901234567890123456789012"),
+                Some("vzm_01234567890123456789012345678901234567890123456789"),
             ] {
+                // (`/mcp` is registered for any method, QA-A3-01: it is asked with POST here)
+                let method = if method == "ANY" { "POST" } else { method };
                 let mut request = TestRequest::new(method, &concrete(template))
                     .json_body("{}")
                     .client_ip(&next_client_ip());
@@ -282,10 +285,27 @@ fn the_mcp_credential_is_read_from_the_authorization_header_and_nowhere_else() {
     );
     assert_eq!(token::bearer_from_headers(&with_cookie), None);
 
-    // another scheme, a lower-case scheme, no space, an empty value: not a token
+    // QA-A3-02: the scheme is case-insensitive (RFC 7235) and one run of spaces may follow it
+    for value in [
+        format!("Bearer {}", plain.expose()),
+        format!("bearer {}", plain.expose()),
+        format!("BEARER {}", plain.expose()),
+        format!("bEaReR   {}", plain.expose()),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&value).unwrap(),
+        );
+        assert_eq!(
+            token::bearer_from_headers(&headers),
+            Some(plain.expose()),
+            "{value:?}"
+        );
+    }
+    // another scheme, no space, an empty value: not a token
     for value in [
         format!("Basic {}", plain.expose()),
-        format!("bearer {}", plain.expose()),
         format!("Bearer{}", plain.expose()),
         "Bearer".to_string(),
         String::new(),
@@ -315,10 +335,12 @@ fn a_token_has_a_shape_a_garbage_credential_cannot_have() {
     let generated = token::generate().unwrap();
     let plain = generated.expose();
     assert_eq!(plain.len(), token::TOKEN_LEN);
-    assert_eq!(token::TOKEN_LEN, 47);
+    assert_eq!(token::TOKEN_LEN, 53);
     assert!(plain.starts_with("vzm_") && token::looks_like_token(plain));
     assert_eq!(generated.prefix, plain[..token::DISPLAY_PREFIX_LEN]);
-    assert_eq!(generated.prefix.len(), 12);
+    // QA-A3-17: `vzm_` and the 6 character public id; none of the 43 secret characters
+    assert_eq!(generated.prefix.len(), 10);
+    assert_eq!(token::DISPLAY_PREFIX_LEN, 4 + token::PUBLIC_ID_LEN);
     assert_eq!(generated.hash, token::hash(plain));
     assert_ne!(token::hash(plain), token::hash(&format!("{plain}x")));
     assert_ne!(

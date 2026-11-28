@@ -75,13 +75,13 @@ const FULL: Requirement = Requirement {
 #[test]
 fn facts_that_say_yes_everywhere_grant_the_call() {
     let granted = decided(|_| {}).expect("granted");
-    assert_eq!(granted.token_id, token_row().id);
-    assert_eq!(granted.cluster_id, CLUSTER);
-    assert_eq!(granted.minting_user, token_row().created_by);
-    assert_eq!(granted.server_id, SERVER);
-    assert_eq!(granted.grant, Level::Read);
-    assert_eq!(granted.mode, Mode::Read);
-    assert_eq!(granted.roots_json.as_deref(), Some("[\"/var/log\"]"));
+    assert_eq!(granted.token_id(), token_row().id);
+    assert_eq!(granted.cluster_id(), CLUSTER);
+    assert_eq!(granted.minting_user(), token_row().created_by);
+    assert_eq!(granted.server_id(), SERVER);
+    assert_eq!(granted.grant(), Level::Read);
+    assert_eq!(granted.mode(), Mode::Read);
+    assert_eq!(granted.roots_json(), Some("[\"/var/log\"]"));
 }
 
 #[test]
@@ -288,7 +288,9 @@ fn full_needs_an_owner_a_full_grant_a_full_mode_and_a_time_box_that_has_not_ende
     facts.mode = Some("full".to_string());
     facts.full_active = false;
     assert_eq!(
-        decide(&token_row(), SERVER, &facts, FS_READ).unwrap().mode,
+        decide(&token_row(), SERVER, &facts, FS_READ)
+            .unwrap()
+            .mode(),
         Mode::Read
     );
     // a tool with no capability does not ask the agent for one
@@ -519,13 +521,13 @@ async fn a_token_with_every_layer_open_is_granted_and_carries_what_the_endpoint_
     let world = World::create().await;
     let (token, id) = world.mint(&world.owner, &[world.server]).await;
     let granted = call(&world, &token).await.expect("granted");
-    assert_eq!(granted.token_id, id);
-    assert_eq!(granted.token_name, "ci bot");
-    assert_eq!(granted.cluster_id, world.cluster);
-    assert_eq!(granted.minting_user, world.owner.id);
-    assert_eq!(granted.server_id, world.server);
-    assert_eq!((granted.grant, granted.mode), (Level::Read, Mode::Read));
-    assert_eq!(granted.roots_json.as_deref(), Some("[\"/var/log\"]"));
+    assert_eq!(granted.token_id(), id);
+    assert_eq!(granted.token_name(), "ci bot");
+    assert_eq!(granted.cluster_id(), world.cluster);
+    assert_eq!(granted.minting_user(), world.owner.id);
+    assert_eq!(granted.server_id(), world.server);
+    assert_eq!((granted.grant(), granted.mode()), (Level::Read, Mode::Read));
+    assert_eq!(granted.roots_json(), Some("[\"/var/log\"]"));
     // an Admin member's token is granted too; a Viewer's is not (the role of a read call is Admin)
     let (admin_token, _) = world.mint(&world.admin, &[world.server]).await;
     assert!(call(&world, &admin_token).await.is_ok());
@@ -778,7 +780,7 @@ async fn a_demoted_member_loses_the_tokens_he_minted_and_an_unchanged_role_does_
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_server_moved_to_another_cluster_stops_the_token_at_the_next_call() {
     let world = World::create().await;
-    let (token, _) = world.mint(&world.owner, &[world.server]).await;
+    let (token, id) = world.mint(&world.owner, &[world.server]).await;
     flips(
         &world,
         &token,
@@ -787,9 +789,15 @@ async fn a_server_moved_to_another_cluster_stops_the_token_at_the_next_call() {
             world.other_cluster, world.server
         ),
         Denial::ServerNotFound,
+        // moving it back is not enough since QA-A3-16: the move reset the mode and dropped the grants (the
+        // previous owner's choices are inherited by nobody, not even by him), so the owner switches it on
+        // and grants it again
         &format!(
-            "UPDATE servers SET cluster_id = '{}' WHERE id = '{}'",
-            world.cluster, world.server
+            "UPDATE servers SET cluster_id = '{cluster}' WHERE id = '{server}'; \
+             UPDATE server_mcp_settings SET mode = 'read' WHERE server_id = '{server}'; \
+             INSERT INTO mcp_token_grants (token_id, server_id, level) VALUES ('{id}', '{server}', 'read')",
+            cluster = world.cluster,
+            server = world.server,
         ),
     )
     .await;

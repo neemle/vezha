@@ -56,41 +56,67 @@ fn bearer_headers(value: &str) -> HeaderMap {
 /// 405 with an `Allow` header, while the same method on an unknown path under `/mcp` is a bare 404. A
 /// scanner that sends `GET /mcp` learns that an MCP endpoint exists (and which method it takes) on a
 /// deployment that switched it off, which the module comment of `endpoint.rs` says must not happen
-/// ("nothing says that the endpoint exists"). Pins today's answer; flips when the route answers every
-/// method with the fallback's 404 while off.
+/// ("nothing says that the endpoint exists"). FIXED: every method and every path variant under `/mcp`
+/// answers the bare 404 of an unknown path while MCP is off (no 405, no `Allow` header).
 #[tokio::test]
-async fn qa_with_mcp_off_other_methods_on_mcp_still_answer_405_and_name_the_route_today() {
+async fn qa_with_mcp_off_every_method_and_path_variant_on_mcp_answers_like_an_unknown_path() {
     let app = TestApp::builder()
         .business_pool(PgPool::unconnected())
         .build()
         .await;
     assert!(!app.state.mcp.enabled());
     let mut leaking = Vec::new();
-    for method in ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"] {
+    for method in ["GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE", "PATCH"] {
         let unknown = app
             .fetch(TestRequest::new(method, "/mcp/nope").client_ip(&next_client_ip()))
             .await;
-        let real = app
-            .fetch(TestRequest::new(method, "/mcp").client_ip(&next_client_ip()))
-            .await;
         assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{method} control");
-        if real.status != unknown.status || real.headers != unknown.headers {
-            leaking.push((
-                method,
-                real.status,
-                real.header("allow").map(str::to_string),
-            ));
+        for path in ["/mcp", "/mcp/", "/mcp?x=1", "/mcp/x", "/mcp/x/y"] {
+            let real = app
+                .fetch(TestRequest::new(method, path).client_ip(&next_client_ip()))
+                .await;
+            if real.status != unknown.status
+                || real.headers != unknown.headers
+                || real.body != unknown.body
+                || real.header("allow").is_some()
+            {
+                leaking.push((method, path, real.status));
+            }
         }
     }
-    // today: all six methods differ from the unknown path (405 and `allow: POST`)
-    assert_eq!(leaking.len(), 6, "{leaking:?}");
-    assert!(
-        leaking.iter().all(
-            |(_, status, allow)| *status == StatusCode::METHOD_NOT_ALLOWED
-                && allow.as_deref().is_some_and(|a| a.contains("POST"))
-        ),
-        "{leaking:?}"
-    );
+    assert!(leaking.is_empty(), "{leaking:?}");
+    // with a body and a credential too: nothing is read, nothing differs
+    let with_body = app
+        .fetch(
+            TestRequest::new("PUT", "/mcp")
+                .bearer("vzm_x")
+                .json_body("{}")
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(with_body.status, StatusCode::NOT_FOUND);
+    assert!(with_body.header("allow").is_none());
+}
+
+/// The contrast: with MCP ON the verbs the protocol does not use are a 405 that names `POST` (the route is
+/// `post` only), so the silence above is the switch's doing and not the router's.
+#[tokio::test]
+async fn qa_with_mcp_on_other_methods_on_mcp_are_405_with_allow_post() {
+    let app = TestApp::builder()
+        .business_pool(PgPool::unconnected())
+        .config_value("MCP_ENABLED", "1")
+        .build()
+        .await;
+    for method in ["GET", "PUT", "DELETE", "PATCH"] {
+        let answer = app
+            .fetch(TestRequest::new(method, "/mcp").client_ip(&next_client_ip()))
+            .await;
+        assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert!(
+            answer.header("allow").is_some_and(|a| a.contains("POST")),
+            "{method}"
+        );
+    }
 }
 
 /// The paths around `/mcp` that a client can try: `/mcp/` (trailing slash), `/mcp/x`, `/MCP` and a query
@@ -205,24 +231,24 @@ async fn qa_credentials_that_are_not_tokens_are_refused_before_any_query_and_eac
         .await;
     let real_shape = token::generate().unwrap();
     let plain = real_shape.expose().to_string();
-    assert_eq!(plain.len(), 47);
-    let multibyte: String = format!("vzm_{}", "é".repeat(21)) + "a"; // 4 + 42 + 1 = 47 bytes
-    assert_eq!(multibyte.len(), 47);
+    assert_eq!(plain.len(), 53);
+    let multibyte: String = format!("vzm_{}", "é".repeat(24)) + "a"; // 4 + 48 + 1 = 53 bytes
+    assert_eq!(multibyte.len(), 53);
     let cases: Vec<(&str, String)> = vec![
         ("empty", String::new()),
         ("prefix only", "vzm_".to_string()),
-        ("one short", plain[..46].to_string()),
+        ("one short", plain[..52].to_string()),
         ("one long", format!("{plain}a")),
         ("leading space", format!(" {plain}")),
         ("trailing space", format!("{plain} ")),
         ("trailing newline", format!("{plain}\n")),
-        ("trailing NUL", format!("{}\0", &plain[..46])),
-        ("padding", format!("{}=", &plain[..46])),
-        ("standard base64 alphabet", format!("{}+", &plain[..46])),
-        ("slash", format!("{}/", &plain[..46])),
+        ("trailing NUL", format!("{}\0", &plain[..52])),
+        ("padding", format!("{}=", &plain[..52])),
+        ("standard base64 alphabet", format!("{}+", &plain[..52])),
+        ("slash", format!("{}/", &plain[..52])),
         ("upper prefix", plain.replacen("vzm_", "VZM_", 1)),
         ("other prefix", plain.replacen("vzm_", "vzk_", 1)),
-        ("multi-byte at 47 bytes", multibyte),
+        ("multi-byte at 53 bytes", multibyte),
         ("8 KiB", "a".repeat(8 * 1024)),
         ("1 MiB", "vzm_".to_string() + &"A".repeat(1024 * 1024)),
     ];
@@ -260,10 +286,16 @@ fn qa_the_header_reader_takes_exactly_one_bearer_token_and_nothing_else() {
         token::bearer_from_headers(headers).is_some_and(token::looks_like_token)
     };
     assert!(usable(&bearer_headers(&format!("Bearer {plain}"))));
-    for bad in [
+    // QA-A3-02 (fixed): the scheme is case-insensitive and one run of spaces is allowed
+    for good in [
         format!("bearer {plain}"),
         format!("BEARER {plain}"),
         format!("Bearer  {plain}"),
+        format!("bEARer     {plain}"),
+    ] {
+        assert!(usable(&bearer_headers(&good)), "{good:?}");
+    }
+    for bad in [
         format!("Bearer\t{plain}"),
         format!("Bearer {plain} "),
         format!("Bearer {plain}, {plain}"),
@@ -401,11 +433,11 @@ fn qa_no_refusal_text_carries_an_identifier() {
 /// the stated ground that "its buckets would be full again". That is true of the calls bucket (a minute)
 /// and false of the BYTES bucket, whose refill is an hour: a token that spent its whole hourly byte budget
 /// and stayed quiet for eleven minutes while 10 000 other tokens were seen gets a FULL budget back (a
-/// correct bucket would have refilled 11/60 of it). Pins today's behaviour; flips when idle forgetting
-/// keeps a token whose bytes bucket is not full. (Reachable only on a deployment that tracks 10 000
-/// tokens at once; the keys are token ids, never an attacker's choice.)
+/// correct bucket would have refilled 11/60 of it). FIXED: only a token whose two buckets are full again
+/// is forgotten; when none is, the fullest goes (the least that is handed back). (Reachable only on a
+/// deployment that tracks 10 000 tokens at once; the keys are token ids, never an attacker's choice.)
 #[test]
-fn qa_an_idle_token_with_a_spent_byte_budget_gets_it_back_when_the_table_is_full_today() {
+fn qa_an_idle_token_with_a_spent_byte_budget_keeps_it_when_the_table_is_full() {
     let settings = LimitSettings::default();
     let limiter = TokenLimiter::new(settings);
     let t0 = Instant::now();
@@ -424,11 +456,28 @@ fn qa_an_idle_token_with_a_spent_byte_budget_gets_it_back_when_the_table_is_full
     // eleven minutes later one more token arrives: the table is full, the idle ones are forgotten
     let later = t0 + Duration::from_secs(11 * 60);
     limiter.try_call(Uuid::from_u128(999_999), later).unwrap();
-    // a correct limiter would allow about 11/60 of the budget (3.6 MiB) and refuse 15 MiB
+    // a correct limiter allows about 11/60 of the budget (3.6 MiB) and refuses 15 MiB
     let asked = 15 * 1024 * 1024;
     assert!(
-        limiter.try_read_bytes(spender, asked, later).is_ok(),
-        "today: the spent budget came back whole (if this fails the limiter was fixed: flip the test)"
+        limiter.try_read_bytes(spender, asked, later).is_err(),
+        "the spent budget came back whole"
+    );
+    assert!(
+        limiter
+            .try_read_bytes(spender, 3 * 1024 * 1024, later)
+            .is_ok(),
+        "the refill of 11 minutes is credited"
+    );
+    // memory stays bounded all the same: tokens that are full again are forgotten, the table does not grow
+    assert!(limiter.tracked() <= 10_000, "{}", limiter.tracked());
+    // an hour later every bucket is full again: the whole table is forgettable
+    let much_later = t0 + Duration::from_secs(2 * 3600);
+    limiter
+        .try_call(Uuid::from_u128(1_000_000), much_later)
+        .unwrap();
+    assert!(
+        limiter.tracked() <= 10_000 && limiter.try_read_bytes(spender, asked, much_later).is_ok(),
+        "after the full refill the budget is whole again"
     );
 }
 
@@ -447,7 +496,7 @@ fn qa_the_token_table_is_bounded_and_a_hot_token_stays_limited() {
         limiter.try_call(hot, t0).unwrap();
     }
     assert!(limiter.try_call(hot, t0).is_err());
-    for i in 0..30_000u128 {
+    for i in 0..12_000u128 {
         // other tokens come and go, all within a minute; the hot one is touched in between
         let now = t0 + Duration::from_micros(i as u64);
         limiter.try_call(Uuid::from_u128(1_000 + i), now).unwrap();
@@ -468,17 +517,19 @@ fn qa_the_token_table_is_bounded_and_a_hot_token_stays_limited() {
 /// A5 must call `on_denied` only with the id of a token that was FOUND (never with anything a client
 /// chose). Pinned so that a change of the key to a client-chosen value is noticed.
 #[test]
-fn qa_the_denial_coalescer_bound_is_soft_within_one_window_today() {
+fn qa_the_denial_coalescer_bound_is_hard_within_one_window() {
     let coalescer = audit::DenialCoalescer::default();
     let now = Instant::now();
-    for i in 0..25_000u128 {
-        assert_eq!(coalescer.on_denied(Uuid::from_u128(i), now), Some(0));
+    for i in 0..12_000u128 {
+        // (a distinct instant per id, so "the oldest" is well defined)
+        let at = now + Duration::from_micros(i as u64);
+        assert_eq!(coalescer.on_denied(Uuid::from_u128(i), at), Some(0));
     }
     // the Debug form lists every entry: count them
     let entries = format!("{coalescer:?}").matches("Instant").count();
     assert_eq!(
-        entries, 25_000,
-        "today: nothing was evicted (a hard cap would stop at 10 000)"
+        entries, 10_000,
+        "a hard cap: the oldest entry goes when every one is younger than the window"
     );
 }
 
@@ -517,22 +568,37 @@ fn qa_the_negative_limiter_window_is_fixed_so_a_burst_across_the_edge_gets_two_b
 /// reorder or hide text: the bidi overrides (U+202E), the line and paragraph separators (U+2028/2029) and
 /// zero-width characters. A token name or a path with them is stored, and the audit read shows
 /// `MCP token: <name>` with the characters in it, so a name can render as something else (or as a line
-/// break) in a UI that does not strip them. Pins today's behaviour.
+/// break) in a UI that does not strip them. FIXED in the QA-fix batch: the test asserts the fixed behaviour.
 #[test]
-fn qa_names_and_paths_with_bidi_and_separator_characters_are_stored_as_they_are_today() {
+fn qa_names_with_bidi_and_separator_characters_are_refused_and_paths_are_cleaned() {
     for tricky in [
         "\u{202E}cba",
         "a\u{2028}b",
         "a\u{2029}b",
         "a\u{200B}b",
-        "\u{FEFF}x",
+        "a\u{200D}b",
+        "a\u{2060}b",
+        "a\u{061C}b",
+        "a\u{2066}b\u{2069}",
+        "x\u{FEFF}",
     ] {
-        assert_eq!(
-            token::valid_name(tricky).as_deref(),
-            Some(tricky),
-            "{tricky:?}"
+        assert_eq!(token::valid_name(tricky), None, "{tricky:?}");
+        let cleaned = audit::clean_text(tricky, 64);
+        assert_ne!(cleaned, tricky, "{tricky:?}");
+        assert!(
+            !cleaned.chars().any(token::is_unsafe_char),
+            "{tricky:?} -> {cleaned:?}"
         );
-        assert_eq!(audit::clean_text(tricky, 64), tricky, "{tricky:?}");
+    }
+    // ordinary names, accents, emoji and CJK are fine
+    for fine in [
+        "ci bot",
+        "nightly-report_2",
+        "Überwachung",
+        "日本語",
+        "bot 🤖",
+    ] {
+        assert_eq!(token::valid_name(fine).as_deref(), Some(fine), "{fine:?}");
     }
     // the controls are handled
     assert_eq!(audit::clean_text("a\nb\u{0085}c\0d", 64), "a?b?c?d");
@@ -660,10 +726,10 @@ async fn qa_a_planted_grant_on_a_foreign_server_is_refused_like_an_unknown_serve
 /// QA-A3-09 (INFO). Q5 refuses a server whose `identity_secret IS NULL`. A secret of ZERO bytes (`'\x'`) is
 /// not NULL: the gate lets it through, while `verify_hello_identity` would then check a proof made with an
 /// empty key (anyone can compute it). The product never stores an empty secret (a mint writes 32 bytes),
-/// so this is defence in depth: the gate would be `length(identity_secret) > 0`. Pins today's behaviour.
+/// so this is defence in depth: the gate would be `length(identity_secret) > 0`. FIXED in the QA-fix batch.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_an_empty_identity_secret_passes_the_null_gate_today() {
+async fn qa_an_empty_identity_secret_is_read_like_no_secret() {
     let world = World::create().await;
     let (tok, _) = world.mint(&world.owner, &[world.server]).await;
     assert!(read_call(&world, tok.expose()).await.is_ok(), "control");
@@ -682,9 +748,20 @@ async fn qa_an_empty_identity_secret_passes_the_null_gate_today() {
             .await,
         "0"
     );
+    assert_eq!(
+        read_call(&world, tok.expose()).await,
+        Err(Denial::IdentityMissing),
+        "an empty secret is no secret"
+    );
+    world
+        .exec(&format!(
+            "UPDATE servers SET identity_secret = '\\x00'::bytea WHERE id = '{}'",
+            world.server
+        ))
+        .await;
     assert!(
         read_call(&world, tok.expose()).await.is_ok(),
-        "today an empty secret is not 'no secret' (if this fails the gate was fixed: flip the test)"
+        "a one-byte secret is a secret (the gate asks for presence, not for strength)"
     );
     world
         .exec(&format!(
@@ -938,10 +1015,10 @@ async fn qa_calls_racing_a_member_removal_are_never_served_after_it_returned() {
 /// the global brake: the lookup costs one database statement and a pool connection, and neither limiter
 /// sees it. A leaked token that was revoked (the likeliest attacker holding a well-formed token) can
 /// therefore repeat the lookup without limit, while the same token alive is limited at the configured
-/// rate, and the brake that counts unknown tokens counts none of these. Pins today's behaviour.
+/// rate, and the brake that counts unknown tokens counts none of these. FIXED in the QA-fix batch.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_revoked_and_expired_tokens_are_neither_rate_limited_nor_braked_today() {
+async fn qa_revoked_and_expired_tokens_are_counted_by_the_brake_like_unknown_ones() {
     let world = World::create_with(&[
         ("MCP_ENABLED", "1"),
         ("MCP_CALLS_PER_MIN", "5"),
@@ -958,22 +1035,68 @@ async fn qa_revoked_and_expired_tokens_are_neither_rate_limited_nor_braked_today
              UPDATE mcp_tokens SET expires_at = now() - interval '1 minute' WHERE id = '{expired_id}'"
         ))
         .await;
+    let _ = live;
+    let mut answers = Vec::new();
     for _ in 0..60 {
-        assert_eq!(
-            read_call(&world, revoked.expose()).await,
-            Err(Denial::TokenRevoked)
-        );
-        assert_eq!(
-            read_call(&world, expired.expose()).await,
-            Err(Denial::TokenExpired)
-        );
+        answers.push(read_call(&world, revoked.expose()).await);
+        answers.push(read_call(&world, expired.expose()).await);
     }
-    assert_eq!(
-        world.app.state.mcp.negative.failures(),
-        0,
-        "today the brake counts none of the 120 lookups"
+    // the brake counts them like unknown tokens (budget 5 here): it trips, and past it only about one
+    // lookup a second passes, so of 120 refusals most are `rate_limited`, a few are the real answer
+    assert!(
+        world.app.state.mcp.negative.failures() >= 5,
+        "the brake counted {} of the 120 lookups",
+        world.app.state.mcp.negative.failures()
     );
-    // the live token IS limited at 5 calls a minute
+    let limited = answers
+        .iter()
+        .filter(|a| matches!(a, Err(Denial::RateLimited(_))))
+        .count();
+    assert!(limited >= 100, "{limited} of 120 were limited");
+    assert!(
+        answers.iter().all(|a| matches!(
+            a,
+            Err(Denial::TokenRevoked | Denial::TokenExpired | Denial::RateLimited(_))
+        )),
+        "never granted: {answers:?}"
+    );
+}
+
+/// QA-A3-10, the other half: a revoked token is charged to its own bucket like a live one, so it is
+/// limited at the configured rate (5 calls a minute here) even when the brake is far from tripping, and
+/// its bucket is not forgotten (a forgotten bucket would be a full one at every call).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_revoked_token_is_limited_at_the_rate_of_a_live_one() {
+    let world = World::create_with(&[
+        ("MCP_ENABLED", "1"),
+        ("MCP_CALLS_PER_MIN", "5"),
+        ("MCP_INVALID_TOKENS_PER_MIN", "100000"),
+    ])
+    .await;
+    let (revoked, revoked_id) = world.mint(&world.owner, &[world.server]).await;
+    let (live, _) = world.mint(&world.owner, &[world.server]).await;
+    world
+        .exec(&format!(
+            "UPDATE mcp_tokens SET revoked_at = now() WHERE id = '{revoked_id}'"
+        ))
+        .await;
+    let mut revoked_answers = Vec::new();
+    for _ in 0..8 {
+        revoked_answers.push(read_call(&world, revoked.expose()).await);
+    }
+    let refused = revoked_answers
+        .iter()
+        .filter(|a| **a == Err(Denial::TokenRevoked))
+        .count();
+    assert_eq!(refused, 5, "{revoked_answers:?}");
+    assert!(
+        revoked_answers[5..]
+            .iter()
+            .all(|a| matches!(a, Err(Denial::RateLimited(_)))),
+        "{revoked_answers:?}"
+    );
+    // the live token has its own bucket and is limited at the same rate
     let mut answers = Vec::new();
     for _ in 0..8 {
         answers.push(read_call(&world, live.expose()).await);
@@ -1251,13 +1374,23 @@ async fn qa_deleting_a_member_or_a_cluster_with_tokens_runs_through_the_cascade_
 /// `clusters.owner_id`, and a change of it is not a demotion the trigger sees: the old owner's token is
 /// not revoked when ownership moves away, and works again, unrevoked, if ownership comes back. (No
 /// production statement changes `owner_id` today; the rule must be kept when a transfer route is built:
-/// revoke the old owner's tokens in that statement.) Pins today's behaviour.
+/// revoke the old owner's tokens in that statement.) FIXED in the QA-fix batch.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_a_transfer_of_the_cluster_owner_does_not_revoke_the_old_owners_tokens_today() {
+async fn qa_a_transfer_of_the_cluster_owner_revokes_the_tokens_of_both_owners() {
     let world = World::create().await;
     let (tok, id) = world.mint(&world.owner, &[world.server]).await;
+    let (admin_tok, admin_id) = world.mint(&world.admin, &[world.server]).await;
+    let (viewer_tok, viewer_id) = world.mint(&world.viewer, &[world.server]).await;
     assert!(read_call(&world, tok.expose()).await.is_ok());
+    // an update that names the owner but does not change it revokes nothing
+    world
+        .exec(&format!(
+            "UPDATE clusters SET owner_id = owner_id, name = name || '' WHERE id = '{}'",
+            world.cluster
+        ))
+        .await;
+    assert!(!is_revoked(&world, id).await);
     world
         .exec(&format!(
             "UPDATE clusters SET owner_id = '{}' WHERE id = '{}'",
@@ -1266,23 +1399,38 @@ async fn qa_a_transfer_of_the_cluster_owner_does_not_revoke_the_old_owners_token
         .await;
     assert_eq!(
         read_call(&world, tok.expose()).await,
-        Err(Denial::NotAMember),
-        "no longer the owner"
+        Err(Denial::TokenRevoked),
+        "the old owner's token is revoked, not only refused by the live check"
     );
-    assert!(
-        !is_revoked(&world, id).await,
-        "today: refused by the live check only"
+    assert_eq!(
+        revoked_reason(&world, id).await.as_deref(),
+        Some("owner_changed")
     );
+    // the new owner's token minted as an Admin is revoked too: his role changed
+    assert!(is_revoked(&world, admin_id).await);
+    assert_eq!(
+        revoked_reason(&world, admin_id).await.as_deref(),
+        Some("owner_changed")
+    );
+    let _ = admin_tok;
+    // a third member is not touched
+    assert!(!is_revoked(&world, viewer_id).await);
+    let _ = viewer_tok;
+    // and ownership coming back does not revive the old token
     world
         .exec(&format!(
             "UPDATE clusters SET owner_id = '{}' WHERE id = '{}'",
             world.owner.id, world.cluster
         ))
         .await;
-    assert!(
-        read_call(&world, tok.expose()).await.is_ok(),
-        "today the old token is live again (if this fails the transfer revokes: flip the test)"
+    assert_eq!(
+        read_call(&world, tok.expose()).await,
+        Err(Denial::TokenRevoked),
+        "the old token stays revoked"
     );
+    // a token minted after the transfer works
+    let (fresh, _) = world.mint(&world.owner, &[world.server]).await;
+    assert!(read_call(&world, fresh.expose()).await.is_ok());
 }
 
 /// Q3 at the primitive: who may create a grant. The explicit `Owner` row and `clusters.owner_id` may; a
@@ -1292,8 +1440,7 @@ async fn qa_a_transfer_of_the_cluster_owner_does_not_revoke_the_old_owners_token
 /// must call it after `require_user`, which refuses them.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_who_may_grant_is_the_explicit_owner_and_the_primitive_ignores_the_users_standing_today()
-{
+async fn qa_who_may_grant_is_the_explicit_owner_in_good_standing() {
     let world = World::create().await;
     let may = |user: Uuid, cluster: Uuid| {
         let client = &world.client;
@@ -1327,9 +1474,37 @@ async fn qa_who_may_grant_is_the_explicit_owner_and_the_primitive_ignores_the_us
         ))
         .await;
     assert!(
-        may(world.admin.id, world.cluster).await,
-        "today the standing of the user is not asked (A4's require_user is the guard)"
+        !may(world.admin.id, world.cluster).await,
+        "a deleted user is no grantor, whoever asked first (QA-A3-13)"
     );
+    // blocked and platform-paused are refused too, and a restored user is a grantor again
+    world
+        .exec(&format!(
+            "UPDATE app_users SET deleted_at = NULL, blocked_at = now() WHERE id = '{}'",
+            world.admin.id
+        ))
+        .await;
+    assert!(!may(world.admin.id, world.cluster).await, "blocked");
+    world
+        .exec(&format!(
+            "UPDATE app_users SET blocked_at = NULL, platform_paused = TRUE WHERE id = '{}'",
+            world.admin.id
+        ))
+        .await;
+    assert!(!may(world.admin.id, world.cluster).await, "paused");
+    world
+        .exec(&format!(
+            "UPDATE app_users SET platform_paused = FALSE WHERE id = '{}'",
+            world.admin.id
+        ))
+        .await;
+    assert!(may(world.admin.id, world.cluster).await, "in good standing");
+    world
+        .exec(&format!(
+            "UPDATE app_users SET deleted_at = now() WHERE id = '{}'",
+            world.admin.id
+        ))
+        .await;
     // the cluster of a deleted owner is hidden from every explicit owner
     world
         .exec(&format!(
@@ -1462,38 +1637,42 @@ fn record<'a>(world: &World, token_id: Uuid, name: &'a str) -> CallRecord<'a> {
     }
 }
 
-/// QA-A3-14 (MEDIUM, design for A5). `audited(insert, perform)` writes the row BEFORE the call, so the row
-/// cannot say how the call ended: `status`, `bytes` and `sha256` are fixed by the caller before the action
-/// runs. The A5 requirement "pass `sha256` and `bytes` of what was returned" cannot be met by this shape: a
-/// row that says `ok`, 42 bytes and a digest exists although the call then FAILED and returned nothing,
-/// and nothing corrects it (there is no update and no second row). The audit is truthful about intent and
-/// untruthful about outcome. Pins today's behaviour; the fix is two rows (intent before, outcome after,
-/// the outcome best effort) or an update of the first by id, decided with the owner.
+/// QA-A3-14 (MEDIUM), FIXED: the row of a performed call is written BEFORE the call (`started`, no bytes, no
+/// digest) and finished AFTER it with what the call really did. The scenario of the finding: a call whose
+/// caller would have "claimed" 42 bytes and a digest fails and returns nothing; the row says `error`, and
+/// carries neither bytes nor digest. (The full matrix, including a finish that cannot be written, is
+/// `mcp_store_tests::a_performed_call_has_one_row_started_before_and_finished_after`.)
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_the_audit_row_is_written_before_the_call_and_cannot_describe_its_outcome_today() {
+async fn qa_the_audit_row_of_a_failed_call_says_error_and_claims_nothing_the_call_did_not_return() {
     let world = World::create().await;
-    let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    let mut claims_success = record(&world, id, "ci bot");
-    claims_success.sha256 =
-        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let (plain, _) = world.mint(&world.owner, &[world.server]).await;
+    let granted = read_call(&world, plain.expose()).await.expect("granted");
+    let request = audit::CallRequest {
+        tool: "read_file",
+        path: Some("/var/log/app.log"),
+        offset: Some(0),
+        length: Some(100),
+        ip: None,
+    };
     let outcome: Result<Result<u8, &str>, _> =
-        audit::audited(audit::write(&world.client, &claims_success), || async {
-            Err("the agent did not answer")
+        audit::audited(&world.client, &granted, &request, async |_permit| {
+            (
+                Err("the agent did not answer"),
+                audit::CallOutcome::error("mcp_fs_timeout"),
+            )
         })
         .await;
     assert_eq!(outcome, Ok(Err("the agent did not answer")));
     let meta: serde_json::Value =
         serde_json::from_str(&world.scalar("SELECT metadata::text FROM audit_log").await).unwrap();
-    assert_eq!(
-        meta["status"], "ok",
-        "the row says ok for a call that failed"
-    );
-    assert_eq!(meta["bytes"], 42);
+    assert_eq!(meta["status"], "error", "the row tells how the call ended");
+    assert_eq!(meta["reason"], "mcp_fs_timeout");
+    assert!(meta.get("bytes").is_none() && meta.get("sha256").is_none());
     assert_eq!(
         world.scalar("SELECT count(*)::text FROM audit_log").await,
         "1",
-        "and no later row corrects it"
+        "one row per call"
     );
 }
 
@@ -1535,31 +1714,43 @@ async fn qa_hostile_text_in_a_record_is_cleaned_and_bounded_so_the_row_is_writte
 /// text of the address, for instance through a forwarded-for header read without validation, can switch
 /// its own access off, or the access of a shared address), and a megabyte is stored in full in every row.
 /// A3 never validates it: the endpoint must pass an address that `client_ip` produced, which is a parsed
-/// `IpAddr`. Pins today's behaviour of the record.
+/// `IpAddr`. FIXED in the QA-fix batch: the row stores an address only when it parses (canonical form), and
+/// NULL for any other text, so no text can fail the row or fill it.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_the_ip_of_a_record_is_not_bounded_or_cleaned_today() {
+async fn qa_the_ip_of_a_record_is_stored_only_when_it_is_an_address() {
     let world = World::create().await;
     let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    let mut with_nul = record(&world, id, "ci bot");
-    with_nul.ip = Some("203.0.113.9\0");
-    assert!(
-        audit::write(&world.client, &with_nul).await.is_err(),
-        "a NUL in the address fails the row"
-    );
     let big = "9".repeat(2 * 1024 * 1024);
-    let mut huge = record(&world, id, "ci bot");
-    huge.ip = Some(&big);
-    audit::write(&world.client, &huge)
-        .await
-        .expect("accepted as is");
-    assert_eq!(
-        world
-            .scalar("SELECT max(length(ip))::text FROM audit_log")
-            .await,
-        (2 * 1024 * 1024).to_string(),
-        "today a 2 MiB address is stored in the row"
-    );
+    for (given, stored) in [
+        ("203.0.113.9\0", None),
+        ("203.0.113.9", Some("203.0.113.9")),
+        ("2001:0db8:0:0:0:0:0:1", Some("2001:db8::1")),
+        ("10.0.0.1, 10.0.0.2", None),
+        ("'; DROP TABLE audit_log; --", None),
+        (big.as_str(), None),
+    ] {
+        world.exec("DELETE FROM audit_log").await;
+        let mut rec = record(&world, id, "ci bot");
+        rec.ip = Some(given);
+        audit::write(&world.client, &rec).await.unwrap_or_else(|e| {
+            panic!(
+                "the row must be written for {:?}: {e:?}",
+                &given[..given.len().min(30)]
+            )
+        });
+        let row = world
+            .client
+            .query_one("SELECT ip FROM audit_log", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            row.get::<_, Option<String>>(0).as_deref(),
+            stored,
+            "{:?}",
+            &given[..given.len().min(30)]
+        );
+    }
 }
 
 /// The audit read through the REAL route: an `McpToken` row shows the token's name, and neither the human's
@@ -1759,7 +1950,11 @@ async fn qa_the_schema_script_upgrades_a_database_with_data_without_touching_it(
     // the shape of the database before this slice: no A3 object at all
     world
         .exec(
-            "DROP TRIGGER trg_mcp_member_changed ON cluster_members; \
+            "DROP TRIGGER trg_mcp_owner_changed ON clusters; \
+             DROP FUNCTION mcp_revoke_tokens_of_changed_owner(); \
+             DROP TRIGGER trg_mcp_server_rehomed ON servers; \
+             DROP FUNCTION mcp_reset_server_on_rehome(); \
+             DROP TRIGGER trg_mcp_member_changed ON cluster_members; \
              DROP FUNCTION mcp_revoke_tokens_of_changed_member(); \
              DROP TABLE mcp_token_grants; DROP TABLE mcp_tokens; DROP TABLE server_mcp_settings; \
              ALTER TABLE servers DROP COLUMN agent_capabilities;",
@@ -1910,10 +2105,10 @@ async fn qa_the_trigger_function_is_restored_and_a_renamed_trigger_is_harmless()
 /// granted with the OLD owner's mode and roots, though the new owner never switched MCP on for it. The
 /// grants of the old cluster's tokens stay too (dead while the server is away, live again if it comes
 /// back). A move should reset the settings to `off`/empty and drop the grants in the same statement.
-/// Pins today's behaviour.
+/// FIXED in the QA-fix batch.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_a_rehomed_server_keeps_the_old_owners_mode_and_roots_today() {
+async fn qa_a_rehomed_server_starts_again_for_its_new_owner() {
     let world = World::create().await;
     let (old, old_id) = world.mint(&world.owner, &[world.server]).await;
     assert!(read_call(&world, old.expose()).await.is_ok());
@@ -1938,18 +2133,66 @@ async fn qa_a_rehomed_server_keeps_the_old_owners_mode_and_roots_today() {
         FS_READ,
         None,
     )
-    .await
-    .expect("today: granted with the previous owner's settings");
-    assert_eq!(granted.mode, crate::mcp::authz::Mode::Read);
-    assert_eq!(granted.roots_json.as_deref(), Some("[\"/var/log\"]"));
-    // and the old grant is still in the table
+    .await;
+    assert_eq!(
+        granted,
+        Err(Denial::ModeOff),
+        "the new owner never switched MCP on for this server"
+    );
+    // the settings were reset by the move: off, no time box, no roots; the old grant is gone
+    let settings = world
+        .client
+        .query_one(
+            "SELECT mode, full_until IS NULL AS no_box, roots::text AS roots \
+               FROM server_mcp_settings WHERE server_id = $1",
+            &[&world.server],
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings.get::<_, String>("mode"), "off");
+    assert!(settings.get::<_, bool>("no_box"));
+    assert_eq!(settings.get::<_, String>("roots"), "[]");
     assert_eq!(
         world
             .scalar(&format!(
                 "SELECT count(*)::text FROM mcp_token_grants WHERE token_id = '{old_id}'"
             ))
             .await,
-        "1"
+        "0",
+        "the grants of the previous cluster's tokens are dropped"
+    );
+    // the new owner chooses his own: switched on, the call is granted with HIS mode, and no roots
+    world
+        .exec(&format!(
+            "UPDATE server_mcp_settings SET mode = 'read' WHERE server_id = '{}'",
+            world.server
+        ))
+        .await;
+    let granted = authz::authorize_call(
+        &world.app.state,
+        Some(fresh.expose()),
+        world.server,
+        FS_READ,
+        None,
+    )
+    .await
+    .expect("granted once the new owner switched it on");
+    assert_eq!(granted.roots_json(), Some("[]"));
+    // an update that does not move the server resets nothing
+    world
+        .exec(&format!(
+            "UPDATE servers SET cluster_id = cluster_id, name = name || '' WHERE id = '{}'",
+            world.server
+        ))
+        .await;
+    assert_eq!(
+        world
+            .scalar(&format!(
+                "SELECT mode FROM server_mcp_settings WHERE server_id = '{}'",
+                world.server
+            ))
+            .await,
+        "read"
     );
 }
 
@@ -2033,6 +2276,9 @@ async fn qa_unknown_revoked_and_expired_tokens_cost_about_the_same() {
     let world = World::create_with(&[
         ("MCP_ENABLED", "1"),
         ("MCP_INVALID_TOKENS_PER_MIN", "1000000"),
+        // (a revoked token is charged to its own bucket since QA-A3-10: the budget is raised here so that
+        // the timing of 150 refusals is the timing of the refusal, not of the limiter)
+        ("MCP_CALLS_PER_MIN", "1000000"),
     ])
     .await;
     let (revoked, revoked_id) = world.mint(&world.owner, &[world.server]).await;
@@ -2072,9 +2318,10 @@ async fn qa_unknown_revoked_and_expired_tokens_cost_about_the_same() {
 // (2) token generation, plain tier
 // ===========================================================================
 
-/// 2000 generated tokens: each has the documented shape (`vzm_` and 43 base64url characters, no padding),
-/// all are different, the stored prefix is the first 12 characters, the hash is the SHA-256 of the whole
-/// text, and `Debug` never prints the plain token. The lifetime is clamped whatever is asked.
+/// 2000 generated tokens: each has the documented shape (`vzm_`, a 6 character public id and 43
+/// base64url characters, no padding), all are different, the stored prefix is the first 10 characters
+/// (`vzm_` and the public id: none of the secret), the hash is the SHA-256 of the whole text, and `Debug`
+/// never prints the plain token. The lifetime is clamped whatever is asked.
 #[test]
 fn qa_generated_tokens_have_the_documented_shape_are_distinct_and_never_print_themselves() {
     use sha2::{Digest, Sha256};
@@ -2083,9 +2330,11 @@ fn qa_generated_tokens_have_the_documented_shape_are_distinct_and_never_print_th
         let generated = token::generate().unwrap();
         let plain = generated.expose();
         assert!(token::looks_like_token(plain), "{plain}");
-        assert_eq!(plain.len(), 47);
+        assert_eq!(plain.len(), 53);
         assert!(!plain.contains('='));
-        assert_eq!(generated.prefix, plain[..12]);
+        assert_eq!(generated.prefix, plain[..10]);
+        // QA-A3-17: the prefix that the list shows is `vzm_` and the public id, none of the secret
+        assert_eq!(generated.prefix.len(), 10);
         assert_eq!(
             generated.hash.to_vec(),
             Sha256::digest(plain.as_bytes()).to_vec()
@@ -2137,18 +2386,30 @@ async fn qa_a_failed_audit_insert_echoes_neither_the_row_nor_a_token_into_its_er
     missing_cluster.cluster_id = Uuid::new_v4();
     missing_cluster.path = Some("/srv/SECRET-PATH-5531/key");
     missing_cluster.sha256 = Some("5ec2e7d1c0ffee");
-    let mut bad_ip = record(&world, id, "SECRET-NAME-8841");
-    bad_ip.path = Some("/srv/SECRET-PATH-5531/key");
-    bad_ip.ip = Some("203.0.113.9\0");
-    let mut causes = Vec::new();
-    for hostile in [&missing_cluster, &bad_ip] {
-        causes.push(
-            audit::write(&world.client, hostile)
-                .await
-                .unwrap_err()
-                .cause,
-        );
-    }
+    // (a NUL in the address no longer fails a row, QA-A3-15: the second cause is a refusal of the table, a
+    // trigger that raises; the database's error text must not carry the row either)
+    let mut refused = record(&world, id, "SECRET-NAME-8841");
+    refused.path = Some("/srv/SECRET-PATH-5531/key");
+    let mut causes = vec![
+        audit::write(&world.client, &missing_cluster)
+            .await
+            .unwrap_err()
+            .cause,
+    ];
+    world
+        .exec(
+            "CREATE FUNCTION planted_refusal() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'planted refusal'; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER planted_refusal BEFORE INSERT ON audit_log \
+               FOR EACH ROW EXECUTE FUNCTION planted_refusal()",
+        )
+        .await;
+    causes.push(
+        audit::write(&world.client, &refused)
+            .await
+            .unwrap_err()
+            .cause,
+    );
     drop(guard);
     let logged = buffer.text();
     assert!(
@@ -2167,29 +2428,98 @@ async fn qa_a_failed_audit_insert_echoes_neither_the_row_nor_a_token_into_its_er
     }
 }
 
-/// QA-A3-15 (continued). `touch_token` stores the address it is given too: a 2 MiB text goes into
-/// `mcp_tokens.last_used_ip`, once a minute per token (best effort: a NUL only fails the update, which the
-/// caller logs at debug level). The endpoint must pass a parsed address (A5).
+/// QA-A3-15 (continued), FIXED. The address of a token use reaches `mcp_tokens.last_used_ip` through the
+/// entry point only as a parsed address: a NUL, a list, a 2 MiB text are recorded as no address (the call
+/// is served all the same), a real address is stored in its canonical form; and the table refuses a text
+/// over 64 characters whoever writes it (defence in depth).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_the_address_of_a_token_use_is_stored_as_given_today() {
+async fn qa_the_address_of_a_token_use_is_stored_only_when_it_is_an_address() {
     let world = World::create().await;
-    let (_, id) = world.mint(&world.owner, &[world.server]).await;
+    let (plain, id) = world.mint(&world.owner, &[world.server]).await;
     let big = "8".repeat(2 * 1024 * 1024);
-    crate::mcp::repo::touch_token(&world.client, id, Some(&big))
-        .await
-        .unwrap();
+    for (given, stored) in [
+        ("1.2.3.4\0", None),
+        (big.as_str(), None),
+        ("10.0.0.1, 10.0.0.2", None),
+        ("2001:0db8:0:0:0:0:0:1", Some("2001:db8::1")),
+        ("203.0.113.9", Some("203.0.113.9")),
+    ] {
+        // (the use is recorded at most once a minute unless the address changes: reset it each time)
+        world
+            .exec(&format!(
+                "UPDATE mcp_tokens SET last_used_at = NULL, last_used_ip = NULL WHERE id = '{id}'"
+            ))
+            .await;
+        let granted = authz::authorize_call(
+            &world.app.state,
+            Some(plain.expose()),
+            world.server,
+            FS_READ,
+            Some(given),
+        )
+        .await;
+        assert!(
+            granted.is_ok(),
+            "the call is served whatever the address text"
+        );
+        let row = world
+            .client
+            .query_one(
+                "SELECT last_used_ip, last_used_at IS NOT NULL AS used FROM mcp_tokens WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        assert!(row.get::<_, bool>("used"), "the use is recorded");
+        assert_eq!(
+            row.get::<_, Option<String>>("last_used_ip").as_deref(),
+            stored,
+            "{:?}",
+            &given[..given.len().min(30)]
+        );
+    }
+    assert!(
+        crate::mcp::repo::touch_token(&world.client, id, Some(&"8".repeat(65)))
+            .await
+            .is_err(),
+        "the table refuses an address text over 64 characters"
+    );
+}
+
+/// TL-A3-04. An admitted Hello that says what the agent said before writes NO tuple (`xmin` of the server
+/// row is unchanged), and one that changes the set writes one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tl_a_hello_with_unchanged_capabilities_writes_no_row_version() {
+    let world = World::create().await;
+    async fn xmin(world: &World) -> String {
+        let sql = format!(
+            "SELECT xmin::text FROM servers WHERE id = '{}'",
+            world.server
+        );
+        world.scalar(&sql).await
+    }
+    let same = vec!["mcp_fs_v1".to_string()];
+    // the world's server already advertises exactly this set
+    let before = xmin(&world).await;
+    crate::mcp::capabilities::record_hello_capabilities(&world.client, world.server, &same).await;
+    crate::mcp::capabilities::record_hello_capabilities(&world.client, world.server, &same).await;
+    assert_eq!(
+        xmin(&world).await,
+        before,
+        "an unchanged set wrote a new row version"
+    );
+    let none: Vec<String> = Vec::new();
+    crate::mcp::capabilities::record_hello_capabilities(&world.client, world.server, &none).await;
+    assert_ne!(xmin(&world).await, before, "a changed set is written");
     assert_eq!(
         world
             .scalar(&format!(
-                "SELECT length(last_used_ip)::text FROM mcp_tokens WHERE id = '{id}'"
+                "SELECT cardinality(agent_capabilities)::text FROM servers WHERE id = '{}'",
+                world.server
             ))
             .await,
-        (2 * 1024 * 1024).to_string()
-    );
-    assert!(
-        crate::mcp::repo::touch_token(&world.client, id, Some("1.2.3.4\0"))
-            .await
-            .is_err()
+        "0"
     );
 }

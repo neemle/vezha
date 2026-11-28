@@ -7,6 +7,10 @@
 use std::process::{Command, Stdio};
 
 const OLD_SHAPE: &str = "
+DROP TRIGGER IF EXISTS trg_mcp_owner_changed ON clusters;
+DROP FUNCTION IF EXISTS mcp_revoke_tokens_of_changed_owner();
+DROP TRIGGER IF EXISTS trg_mcp_server_rehomed ON servers;
+DROP FUNCTION IF EXISTS mcp_reset_server_on_rehome();
 DROP TRIGGER IF EXISTS trg_mcp_member_changed ON cluster_members;
 DROP FUNCTION IF EXISTS mcp_revoke_tokens_of_changed_member();
 DROP TABLE IF EXISTS mcp_token_grants;
