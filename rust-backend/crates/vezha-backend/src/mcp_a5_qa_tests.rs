@@ -1161,7 +1161,7 @@ async fn qa_a5_a_flood_of_garbage_credentials_does_not_lock_valid_tokens_out() {
     let flooder = next_client_ip();
     let garbage = |i: usize| {
         // alternately malformed and well-formed unknown tokens
-        let credential = if i % 2 == 0 {
+        let credential = if i.is_multiple_of(2) {
             format!("garbage-{i}")
         } else {
             format!("vzm_{:0>49}", format!("x{i}-flood_{i}"))
