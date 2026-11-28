@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vezha-backend", "crates/mock-agent"]
+members = ["crates/vezha-backend", "crates/mock-agent", "crates/vezha-domain"]
 resolver = "2"
 
 [workspace.package]
@@ -52,3 +52,7 @@ rcgen = "0.13"
 # the range chrono had (years -262143..=262142) for licence end dates; the facade enforces chrono's own limits.
 time = { version = "0.3", features = ["large-dates"] }
 bytes = "1"
+# VEZHA-34 D1, exception E1: the trait crate of tokio-postgres (already in the tree at 0.2.14). Optional in vezha-domain, where
+# it only lets `impl ToSql / FromSql for Timestamp / Day` stay beside the two types (orphan rule); `with-time-0_3` is what
+# tokio-postgres already enables.
+postgres-types = { version = "0.2", features = ["with-time-0_3"] }

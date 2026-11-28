@@ -1,0 +1,23 @@
+//! The domain crate of the Vezha backend (VEZHA-34 D1): values and rules that need no I/O, no framework and no
+//! clock of their own. See `Cargo.toml` for the dependency rule and `ci/arch/architecture.toml` for the layer.
+
+pub mod audit_command;
+#[cfg(test)]
+mod audit_command_qa_tests;
+pub mod datetime;
+pub mod hello_text;
+#[cfg(test)]
+mod hello_text_tests;
+pub mod integrity_input;
+#[cfg(test)]
+mod integrity_input_tests;
+pub mod licence_resolver;
+pub mod license_duration;
+#[cfg(test)]
+mod license_duration_tests;
+pub mod log_gate;
+#[cfg(test)]
+mod log_gate_tests;
+pub mod pagination;
+#[cfg(test)]
+mod pagination_tests;

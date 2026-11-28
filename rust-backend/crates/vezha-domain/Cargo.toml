@@ -1,0 +1,28 @@
+[package]
+name = "vezha-domain"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-34 D1: the domain crate of the hexagon (rulebook 201, 201.1; layer `domain` of ci/arch/architecture.toml):
+# values and rules, pure. Allowed dependencies: `time`, `uuid`, `serde` (derive) and nothing else; a driver, an ORM, a
+# web or integration crate, an async runtime or `anyhow` is a finding of the arch gate (`forbidden-crate`). The crate
+# declares only what its modules use today (`time`); `uuid` and `serde` come with the slice that needs them.
+# `cargo tree -p vezha-domain -e normal --prefix none` is pinned by scripts/ci/check-domain-deps.sh.
+
+[features]
+default = []
+# E1 (recorded arch exception; VEZHA-34 handoff bbe7ea3b): `impl ToSql / FromSql for Timestamp / Day` (datetime.rs) must
+# live in the crate that owns the two types (the orphan rule), so the crate has ONE optional edge to the driver's
+# trait crate: `postgres-types` (and `bytes`, whose `BytesMut` those traits name). Only vezha-backend turns it on
+# (later the Postgres adapter). Sunset: when the ORM adapter maps Timestamp <-> time::OffsetDateTime at the row
+# boundary (VEZHA-35 PG2+): then this feature, both optional dependencies and the four impls go.
+postgres = ["dep:postgres-types", "dep:bytes"]
+# The test helpers of `datetime` (`datetime::test_support`: `utc`, `ymd`, `hour_utc`, ...) for the test modules of
+# OTHER crates (vezha-backend turns it on in its dev-dependencies only). The crate's own tests see them without it.
+test-support = []
+
+[dependencies]
+time = { workspace = true }
+bytes = { workspace = true, optional = true }
+postgres-types = { workspace = true, optional = true }
