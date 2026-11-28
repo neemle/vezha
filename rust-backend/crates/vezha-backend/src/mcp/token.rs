@@ -143,23 +143,33 @@ pub(crate) fn clamp_ttl(requested_secs: Option<i64>) -> i64 {
 
 /// Does `text` hold an MCP token, however the reader framed it? True when `vzm_` starts a word (the
 /// start of the text, or after anything that is not a character of a token or a `.`: a blank, a quote,
-/// `=`, `:`, a comma ...) or when it starts a run that has the whole shape of a token (53 characters of
-/// the token alphabet), wherever it sits. The ONE test every call that would hand a credential to the
-/// identity provider makes first (the userinfo call, and every field of a token-endpoint form: the
-/// code, the password and the refresh token), so a token pointed at the wrong URL is never forwarded
-/// (QA-1, QA-2). It is deliberately NOT "contains `vzm_`": a Keycloak JWT is base64url, so `vzm_` turns up
-/// inside about one in 14 000 of them (chance of 4 given characters in 1 200), and that is no token; a
-/// leaked token is always a word of its own or a whole run of 53 characters.
+/// `=`, `:`, a comma ...) or when a whole token is the END of a run of token characters (`vzm_` and 49
+/// more, and then no further token character: glued behind other characters, `junk` and a token). The
+/// ONE test every call that would hand a credential to the identity provider makes first (the userinfo
+/// call, and every field of a token-endpoint form: the code, the password and the refresh token), so a
+/// token pointed at the wrong URL is never forwarded (QA-1, QA-2).
+///
+/// It is deliberately NOT "contains `vzm_`", and the run must END where the token does. A Keycloak JWT is
+/// all base64url, so `vzm_` inside one of its segments is followed by 49 characters of the alphabet
+/// almost always: the first version of this function stopped at "53 characters of the alphabet" and
+/// refused about one JWT in 14 000 (4 given characters in 1 200), and the decision table of
+/// `auth_f1_tl_tests` (560 signed tokens a run) tripped on it in the third database run of the final
+/// tree. With the run ending at the token a JWT is refused only when a segment ENDS in `vzm_` and 49
+/// characters (about 2 in 10 million), and no real token is missed: a client frames a token with a blank,
+/// a quote, a separator or text in front of it, never with text on both sides of it and no separator.
 pub(crate) fn mentions_token(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut from = 0;
     while let Some(found) = text[from..].find(TOKEN_PREFIX) {
         let at = from + found;
         let starts_a_word = at == 0 || !(is_token_byte(bytes[at - 1]) || bytes[at - 1] == b'.');
-        let has_the_shape = bytes
+        let ends_a_run = bytes
             .get(at + TOKEN_PREFIX.len()..at + TOKEN_LEN)
-            .is_some_and(|rest| rest.iter().all(|b| is_token_byte(*b)));
-        if starts_a_word || has_the_shape {
+            .is_some_and(|rest| rest.iter().all(|b| is_token_byte(*b)))
+            && bytes
+                .get(at + TOKEN_LEN)
+                .is_none_or(|next| !is_token_byte(*next));
+        if starts_a_word || ends_a_run {
             return true;
         }
         from = at + 1;
@@ -309,6 +319,36 @@ mod tests {
             "my.password.is.hunter2",
         ] {
             assert!(!mentions_token(other), "{other:?}");
+        }
+        // a JWT that holds the prefix INSIDE a segment, with 49 or more characters of the alphabet after
+        // it (the first version of `mentions_token` refused these: one JWT in 14 000, found by the
+        // decision table of `auth_f1_tl_tests`): not a token, at any place in any segment
+        let (a, b) = ("A".repeat(80), "B".repeat(100));
+        for jwt in [
+            format!("eyJhbGciOiJSUzI1NiJ9.{a}vzm_{b}.{b}"),
+            format!("eyJhbGciOiJSUzI1NiJ9.{a}vzm_{b}"),
+            format!("eyJ{a}vzm_{b}.{b}.{a}"),
+            format!("eyJhbGciOiJSUzI1NiJ9.{a}.{b}vzm_{a}{b}"),
+            format!("eyJhbGciOiJSUzI1NiJ9.{a}vzm_{}-_", "9".repeat(60)),
+        ] {
+            assert!(!mentions_token(&jwt), "{jwt}");
+        }
+        // and a deterministic corpus of JWT-shaped texts of the size Keycloak issues (header, payload and
+        // signature of base64url, 1 100 to 1 500 characters) holds no match
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..3000 {
+            let mut jwt = String::from("eyJhbGciOiJSUzI1NiIsInR5cCI");
+            for part in 0..2 {
+                jwt.push('.');
+                for _ in 0..(if part == 0 { 800 } else { 342 }) {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    jwt.push(char::from(alphabet[(state >> 58) as usize]));
+                }
+            }
+            assert!(!mentions_token(&jwt), "{jwt}");
         }
     }
 
