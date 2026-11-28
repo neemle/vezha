@@ -1,0 +1,74 @@
+.mcp-card {
+  margin-top: 16px;
+}
+
+.mcp-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.mcp-intro,
+.mcp-muted {
+  color: var(--ant-text-color-secondary, rgba(0, 0, 0, 0.55));
+  font-size: 13px;
+}
+
+.mcp-status-tags {
+  margin-bottom: 8px;
+}
+
+.mcp-warn {
+  margin: 8px 0;
+  padding: 6px 10px;
+  border-left: 3px solid #faad14;
+  background: rgba(250, 173, 20, 0.1);
+}
+
+.mcp-error {
+  margin: 8px 0;
+  color: #cf1322;
+}
+
+.mcp-fieldset {
+  margin: 12px 0;
+  padding: 0;
+  border: 0;
+}
+
+.mcp-radio {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 4px 0;
+}
+
+.mcp-roots textarea {
+  font-family: monospace;
+}
+
+.mcp-full-form,
+.mcp-roots {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0;
+}
+
+.mcp-actions {
+  margin: 12px 0;
+}
+
+.mcp-subtitle {
+  margin-top: 16px;
+}
+
+.mcp-probe {
+  margin-top: 8px;
+}
+
+.mcp-probe-wait {
+  margin-left: 8px;
+}

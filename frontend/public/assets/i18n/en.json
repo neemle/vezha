@@ -112,7 +112,8 @@
     "nameCol": "Name",
     "roleCol": "Role",
     "actionsCol": "Actions",
-    "invitePlaceholder": "Email"
+    "invitePlaceholder": "Email",
+    "mcpMemberNote": "MCP access tokens act as the member who created them. When a member is removed or their role changes (demoted or promoted), the tokens they created are revoked."
   },
   "servers": {
     "title": "Servers",
@@ -464,7 +465,33 @@
     "actorId": "User",
     "resource": "Resource",
     "details": "Details",
-    "ip": "IP"
+    "ip": "IP",
+    "mcpTokenActor": "MCP token: {{name}}",
+    "mcpTokenActorUnnamed": "MCP token",
+    "actions": {
+      "McpCall": "MCP call",
+      "McpTokenCreate": "MCP token created",
+      "McpTokenRevoke": "MCP token revoked",
+      "McpRevokeAll": "MCP tokens revoked (all)",
+      "McpServerModeSet": "MCP mode set",
+      "McpRootsSet": "MCP roots set"
+    },
+    "mcp": {
+      "noTool": "(request)",
+      "status": {
+        "started": "started",
+        "ok": "ok",
+        "denied": "denied",
+        "error": "error",
+        "unknown": "outcome unknown"
+      },
+      "bytes": "{{bytes}} bytes",
+      "token": "Token \"{{name}}\"",
+      "revokeAll": "{{count}} token(s) revoked",
+      "modeSet": "{{server}}: {{from}} to {{to}}",
+      "roots": "{{server}}: {{count}} root(s)",
+      "rootsWidened": "{{server}}: {{count}} root(s), access widened"
+    }
   },
   "agent": {
     "title": "Install Vezha Agent",
@@ -730,6 +757,175 @@
     "noData": "No streamed web containers detected",
     "noDataHint": "Run nginx/apache/traefik in a container logging to stdout to populate this view.",
     "noOffenders": "No IPs have crossed the cooldown threshold in the current window."
+  },
+  "mcp": {
+    "common": {
+      "retry": "Retry",
+      "save": "Save",
+      "cancel": "Cancel"
+    },
+    "mode": {
+      "off": "Off",
+      "read": "Read",
+      "full": "Full"
+    },
+    "ttl": {
+      "hour1": "1 hour",
+      "day1": "1 day",
+      "day7": "7 days (default)",
+      "day30": "30 days (maximum)"
+    },
+    "validation": {
+      "nameRequired": "Enter a name.",
+      "nameInvalid": "The name must be 1 to 64 characters, without control or invisible characters.",
+      "rootTooLong": "A root is at most 4096 bytes.",
+      "rootNotAbsolute": "A root must be an absolute path (it starts with /).",
+      "rootBadChar": "A root must not contain control or invisible characters or a backslash.",
+      "rootDotDot": "A root must not contain \"..\".",
+      "tooManyRoots": "At most 64 roots.",
+      "ttlInvalid": "The lifetime must be between 1 minute and 30 days.",
+      "serversRequired": "Select at least one server.",
+      "serversInvalid": "Select at most 100 servers, each once.",
+      "timeBoxInvalid": "The time box must be 1 to 480 minutes."
+    },
+    "error": {
+      "roleBelowAdmin": "Admin or Owner role is required for MCP access.",
+      "notExplicitMember": "You are not a member of this cluster with the Admin or Owner role. Ask an Owner to add you as a member to grant MCP access.",
+      "fullNeedsOwner": "Only the cluster Owner can enable full access.",
+      "mcpOff": "MCP access is not enabled on this deployment.",
+      "noSuchServer": "This server was not found in this cluster.",
+      "noSuchToken": "This token was not found in this cluster.",
+      "tokenCap": "This cluster already has 20 active tokens. Revoke one first.",
+      "agentTooOld": "The agent on this server is too old for MCP. Upgrade the agent.",
+      "typeServerName": "Type the server name to confirm.",
+      "invalidName": "The token name is not valid (1 to 64 characters, no control or invisible characters).",
+      "invalidLifetime": "The lifetime must be between 1 minute and 30 days.",
+      "invalidRoots": "A root is not valid: use absolute paths without \"..\", at most 64 roots of 4096 bytes.",
+      "invalidMode": "The mode must be off, read or full.",
+      "invalidLevel": "Only read access can be granted to a token.",
+      "invalidServers": "Select 1 to 100 servers of this cluster, each once.",
+      "invalidTimeBox": "The time box must be 1 to 480 minutes.",
+      "invalidId": "The identifier in the request is not valid.",
+      "auditNotWritten": "The audit record could not be written, so nothing was changed. Try again.",
+      "tokenNotGenerated": "A token could not be generated. Try again.",
+      "agentOffline": "The agent is not connected.",
+      "agentUnreachable": "The agent did not answer in time.",
+      "rateLimited": "Too many requests. Wait a moment and try again.",
+      "network": "The server could not be reached."
+    },
+    "server": {
+      "title": "MCP access",
+      "intro": "Lets an AI client read files on this server through MCP, inside the folders (roots) you list here and only where the agent's own host policy also allows it. Access is off by default.",
+      "loadFailed": "Could not load the MCP settings.",
+      "saved": "MCP settings saved.",
+      "saveFailed": "Could not save the MCP settings.",
+      "effective": "Effective mode",
+      "updated": "Updated",
+      "warnAgent": "The agent on this server does not support MCP file access. Upgrade the agent.",
+      "warnIdentity": "This server has no identity secret, so MCP refuses it. Re-join the server to fix it.",
+      "warnPaused": "This server is paused by the platform.",
+      "fullExpired": "Full access was set but its time box has ended: the server is back to read.",
+      "fullUntil": "Full access is active until",
+      "modeLabel": "Mode",
+      "modeOffHint": "No MCP access (the kill switch).",
+      "modeReadHint": "List, stat and read files inside the roots.",
+      "fullUnavailable": "Not available in this version",
+      "fullOwnerOnly": "Cluster Owner only",
+      "noGrantRights": "Only an Admin or Owner member of this cluster can enable read access or change the roots. You can switch MCP off.",
+      "fullMinutes": "Time box (minutes)",
+      "confirmName": "Type the server name \"{{name}}\" to confirm",
+      "rootsLabel": "Cloud roots (one absolute path per line)",
+      "rootsPlaceholder": "/var/www\n/opt/app/logs",
+      "rootsHelp": "The effective roots are these intersected with the roots in the agent's own configuration. Absolute paths, no \"..\", at most {{max}} roots.",
+      "rootsEmpty": "No roots: no file access.",
+      "rootsLine": "Line {{line}}:"
+    },
+    "probe": {
+      "title": "Host policy of the agent",
+      "intro": "Asks the agent what its own configuration allows (counts and limits only, never paths). It can take up to 30 seconds.",
+      "run": "Check agent",
+      "waiting": "Waiting for the agent...",
+      "done": "The agent answered.",
+      "timeout": "The agent did not answer in time. Try again.",
+      "failed": "Could not ask the agent.",
+      "state": {
+        "ok": "MCP file access is enabled on the host",
+        "disabled": "Disabled by the host policy",
+        "unsupported_platform": "This platform is not supported",
+        "error": "The agent reported an error",
+        "unreadable": "The agent's answer could not be read"
+      },
+      "rootCount": "Host roots",
+      "maxReadBytes": "Largest read (bytes)",
+      "maxListEntries": "Largest listing (entries)",
+      "disabledHint": "The agent's configuration has no MCP roots. Add them on the host (agent configuration) to allow file access."
+    },
+    "tokens": {
+      "title": "MCP access tokens",
+      "intro": "A token lets an AI client read files on the servers you select through MCP. It acts with your current role and never with more than it was granted.",
+      "memberNote": "A token is revoked when the member who created it is removed or their role changes (demoted or promoted).",
+      "create": "Create token",
+      "revokeAll": "Revoke all",
+      "count": "{{count}} of {{limit}} active tokens",
+      "showInactive": "Show revoked and expired ({{count}})",
+      "noGrantRights": "Only an Admin or Owner member of this cluster can create tokens. You can list and revoke them.",
+      "capReached": "This cluster has {{limit}} active tokens, the maximum. Revoke one to create another.",
+      "empty": "No tokens.",
+      "col": {
+        "prefix": "Prefix",
+        "name": "Name",
+        "level": "Level",
+        "servers": "Servers",
+        "expires": "Expires",
+        "lastUsed": "Last used",
+        "status": "Status",
+        "actions": "Actions"
+      },
+      "neverUsed": "never",
+      "status": {
+        "active": "Active",
+        "expired": "Expired",
+        "revoked": "Revoked"
+      },
+      "revoke": "Revoke",
+      "revokeNamed": "Revoke token {{name}}",
+      "revokeTitle": "Revoke token",
+      "revokeBody": "Revoke the token \"{{name}}\"? Any client using it stops working at its next call.",
+      "revokeAllTitle": "Revoke all tokens",
+      "revokeAllBody": "Revoke all {{count}} token(s) of this cluster? Every client using them stops working at its next call.",
+      "revoked": "Token revoked.",
+      "revokedAll": "{{count}} token(s) revoked.",
+      "revokeFailed": "Could not revoke.",
+      "loadFailed": "Could not load the tokens.",
+      "createFailed": "Could not create the token.",
+      "createdStatus": "Token created. It is shown once."
+    },
+    "create": {
+      "title": "Create MCP access token",
+      "name": "Name",
+      "lifetime": "Lifetime",
+      "scope": "Scope",
+      "scopeRead": "Read: list folders, stat and read files inside the roots set on each server.",
+      "servers": "Servers",
+      "noServers": "This cluster has no servers.",
+      "submit": "Create token"
+    },
+    "secret": {
+      "title": "Your new token",
+      "warning": "Shown once. Anyone who has this token can read the granted files on the selected servers. Copy it now and store it safely: it cannot be shown again.",
+      "for": "Token \"{{name}}\".",
+      "expires": "Expires",
+      "tokenLabel": "Token",
+      "copy": "Copy",
+      "copiedButton": "Copied",
+      "copied": "Token copied to the clipboard.",
+      "copyFailed": "Could not copy. Select the token and copy it by hand.",
+      "configTitle": "Connect a client",
+      "configHelp": "Keep the token in an environment variable (VEZHA_MCP_TOKEN), never in a file you commit. Claude Code:",
+      "copyExample": "Copy command",
+      "exampleCopied": "Command copied (it holds no token).",
+      "done": "I have stored it, close"
+    }
   },
   "common": {
     "loading": "Loading...",

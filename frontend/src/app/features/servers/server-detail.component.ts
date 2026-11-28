@@ -19,6 +19,8 @@ import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Server } from '../../core/models/server.model';
+import { MyRole, isGrantHolderAnswer } from '../../core/utils/server-roles';
+import { McpServerCardComponent } from './mcp-server-card.component';
 import {
   ServerLicenseAssignment,
   DailyLicenseLog,
@@ -42,6 +44,7 @@ import {
     LoadingSpinnerComponent,
     RelativeTimePipe,
     LocalDatetimePipe,
+    McpServerCardComponent,
   ],
   templateUrl: './server-detail.component.html',
   styleUrl: './server-detail.component.scss',
@@ -59,6 +62,10 @@ export class ServerDetailComponent implements OnInit {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly isAdmin = signal(false);
+  /** The caller's `my-role` answer (the MCP card decides what to show from it). */
+  readonly me = signal<MyRole | null>(null);
+  /** `my-role` answered 403 although the server loaded: a legacy access-grant holder. */
+  readonly grantHolder = signal(false);
   readonly assignments = signal<ServerLicenseAssignment[]>([]);
   readonly licenseLog = signal<DailyLicenseLog[]>([]);
   readonly editingAlias = signal(false);
@@ -205,13 +212,21 @@ export class ServerDetailComponent implements OnInit {
         this.clusterService.getMyRole(server.clusterId).subscribe({
           next: (result) => {
             const role = result.role;
+            this.me.set(result);
+            this.grantHolder.set(false);
             this.isAdmin.set(
               result.isPlatformAdmin ||
                 role === 'Owner' ||
                 role === 'Admin',
             );
           },
-          error: () => this.isAdmin.set(false),
+          error: (err: unknown) => {
+            this.isAdmin.set(false);
+            // VEZHA-25 A6: the server loaded, `my-role` says 403: a legacy access-grant holder
+            // (ranked as Owner by the backend), who may use the MCP settings, probe and kill switch.
+            this.me.set(null);
+            this.grantHolder.set(isGrantHolderAnswer(err));
+          },
         });
       },
       error: (err: unknown) => {

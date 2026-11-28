@@ -6,7 +6,7 @@ import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { HttpErrorResponse } from '@angular/common/http';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { PaginatorComponent, PageEvent } from '../../shared/components';
@@ -14,6 +14,20 @@ import { RelativeTimePipe } from '../../shared/pipes';
 import { AuditService } from '../../core/api/audit.service';
 import { AuditLog } from '../../core/models/audit-log.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+
+/**
+ * VEZHA-25: the audit actions of the MCP feature (rust-backend `mcp/audit.rs`): `McpCall` is
+ * written for a call of an MCP token (actorType `McpToken`), the other five by the administration
+ * (actorType `User`: the signed-in person).
+ */
+export const MCP_AUDIT_ACTIONS: readonly string[] = [
+  'McpCall',
+  'McpTokenCreate',
+  'McpTokenRevoke',
+  'McpRevokeAll',
+  'McpServerModeSet',
+  'McpRootsSet',
+];
 
 @Component({
   selector: 'app-audit-list',
@@ -36,6 +50,7 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
 })
 export class AuditListComponent implements OnInit {
   private readonly auditService = inject(AuditService);
+  private readonly translate = inject(TranslateService);
 
   readonly id = input.required<string>();
 
@@ -56,8 +71,91 @@ export class AuditListComponent implements OnInit {
     this.loadAudit();
   }
 
+  /**
+   * VEZHA-25 A6: the text the Actor column shows. A row an MCP token wrote (`actorType` McpToken)
+   * shows `MCP token: <name>` (the token's name is in `metadata.tokenName`) and NEVER the human the
+   * token acts as: its `actorId` is the minting user's id (the backend already sends the label there,
+   * and the UI does not rely on it). Every other row shows its actor as before.
+   */
+  actorLabel(row: AuditLog): string {
+    if (row.actorType === 'McpToken') {
+      const name = this.meta(row, 'tokenName');
+      return name === ''
+        ? this.translate.instant('audit.mcpTokenActorUnnamed')
+        : this.translate.instant('audit.mcpTokenActor', { name });
+    }
+    return row.actorId;
+  }
+
+  /** True for the rows of the MCP feature: the calls of a token and the administration. */
+  isMcpRow(row: AuditLog): boolean {
+    return MCP_AUDIT_ACTIONS.includes(row.action);
+  }
+
+  /** The label of an action: the MCP ones are translated, the others keep their name. */
+  actionLabel(action: string): string {
+    return MCP_AUDIT_ACTIONS.includes(action)
+      ? this.translate.instant(`audit.actions.${action}`)
+      : action;
+  }
+
+  /** The details of an MCP row as plain text (metadata only: never a file's content). */
+  mcpDetail(row: AuditLog): string {
+    const t = (key: string, params?: Record<string, unknown>): string =>
+      this.translate.instant(key, params);
+    switch (row.action) {
+      case 'McpCall': {
+        const parts = [this.meta(row, 'tool') || t('audit.mcp.noTool')];
+        const path = this.meta(row, 'path');
+        if (path !== '') parts.push(path);
+        const status = this.meta(row, 'status');
+        if (status !== '') {
+          const key = `audit.mcp.status.${status}`;
+          const text = t(key);
+          parts.push(`(${text === key ? status : text})`);
+        }
+        const reason = this.meta(row, 'reason');
+        if (reason !== '') parts.push(reason);
+        const bytes = this.meta(row, 'bytes');
+        if (bytes !== '') parts.push(t('audit.mcp.bytes', { bytes }));
+        return parts.join(' ');
+      }
+      case 'McpTokenCreate':
+      case 'McpTokenRevoke':
+        return t('audit.mcp.token', { name: this.meta(row, 'tokenName') });
+      case 'McpRevokeAll':
+        return t('audit.mcp.revokeAll', { count: this.meta(row, 'revoked') || '0' });
+      case 'McpServerModeSet':
+        return t('audit.mcp.modeSet', {
+          server: this.meta(row, 'serverName'),
+          from: this.meta(row, 'from'),
+          to: this.meta(row, 'to'),
+        });
+      case 'McpRootsSet':
+        return t(this.meta(row, 'widened') === 'true' ? 'audit.mcp.rootsWidened' : 'audit.mcp.roots', {
+          server: this.meta(row, 'serverName'),
+          count: this.meta(row, 'count') || '0',
+        });
+      default:
+        return '';
+    }
+  }
+
+  /** A metadata value as text (the backend sends numbers and booleans too), '' when absent. */
+  private meta(row: AuditLog, key: string): string {
+    const value: unknown = row.metadata?.[key];
+    return value === undefined || value === null ? '' : String(value);
+  }
+
   actionColor(action: string): string {
     switch (action) {
+      // VEZHA-25 A6: the MCP calls and the administration of MCP access
+      case 'McpCall': return 'purple';
+      case 'McpTokenCreate': return 'green';
+      case 'McpTokenRevoke':
+      case 'McpRevokeAll': return 'red';
+      case 'McpServerModeSet':
+      case 'McpRootsSet': return 'orange';
       case 'TerminalOpen': return 'blue';
       case 'TerminalClose': return 'default';
       case 'TerminalCommand': return 'green';

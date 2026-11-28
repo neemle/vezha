@@ -1,0 +1,144 @@
+@if (canManage() && !mcpOff()) {
+  <nz-card [nzTitle]="'mcp.server.title' | translate" class="mcp-card" data-testid="mcp-server-card">
+    <p class="mcp-intro">{{ 'mcp.server.intro' | translate }}</p>
+
+    <div class="mcp-live" role="status" aria-live="polite">{{ statusText() }}</div>
+
+    @if (loading()) {
+      <nz-spin nzSimple />
+    } @else if (loadError()) {
+      <div class="mcp-error" role="alert">{{ loadError() }}</div>
+      <button nz-button (click)="load()">{{ 'mcp.common.retry' | translate }}</button>
+    } @else if (settings(); as s) {
+      <div class="mcp-status-tags">
+        <nz-tag [nzColor]="s.effectiveMode === 'off' ? 'default' : 'green'" data-testid="mcp-effective-mode">
+          {{ 'mcp.server.effective' | translate }}: {{ 'mcp.mode.' + s.effectiveMode | translate }}
+        </nz-tag>
+        @if (s.updatedAt) {
+          <span class="mcp-muted">{{ 'mcp.server.updated' | translate }} {{ s.updatedAt | localDatetime }}</span>
+        }
+      </div>
+
+      @if (!s.agentCapable) {
+        <div class="mcp-warn" role="note" data-testid="mcp-warn-agent">{{ 'mcp.server.warnAgent' | translate }}</div>
+      }
+      @if (!s.identityVerified) {
+        <div class="mcp-warn" role="note" data-testid="mcp-warn-identity">{{ 'mcp.server.warnIdentity' | translate }}</div>
+      }
+      @if (s.platformPaused) {
+        <div class="mcp-warn" role="note" data-testid="mcp-warn-paused">{{ 'mcp.server.warnPaused' | translate }}</div>
+      }
+      @if (fullExpired()) {
+        <div class="mcp-warn" role="note" data-testid="mcp-full-expired">{{ 'mcp.server.fullExpired' | translate }}</div>
+      } @else if (s.fullActive && s.fullUntil) {
+        <div class="mcp-warn" role="note" data-testid="mcp-full-until">
+          {{ 'mcp.server.fullUntil' | translate }} {{ s.fullUntil | localDatetime }}
+        </div>
+      }
+
+      <fieldset class="mcp-fieldset">
+        <legend>{{ 'mcp.server.modeLabel' | translate }}</legend>
+        <label class="mcp-radio">
+          <input type="radio" [name]="uid + '-mode'" value="off"
+                 [checked]="modeChoice() === 'off'" [disabled]="!modeEnabled('off')"
+                 (change)="chooseMode('off')" />
+          <span>{{ 'mcp.mode.off' | translate }}</span>
+          <span class="mcp-muted">{{ 'mcp.server.modeOffHint' | translate }}</span>
+        </label>
+        <label class="mcp-radio">
+          <input type="radio" [name]="uid + '-mode'" value="read"
+                 [checked]="modeChoice() === 'read'" [disabled]="!modeEnabled('read')"
+                 (change)="chooseMode('read')" />
+          <span>{{ 'mcp.mode.read' | translate }}</span>
+          <span class="mcp-muted">{{ 'mcp.server.modeReadHint' | translate }}</span>
+        </label>
+        <label class="mcp-radio">
+          <input type="radio" [name]="uid + '-mode'" value="full"
+                 [checked]="modeChoice() === 'full'" [disabled]="!modeEnabled('full')"
+                 (change)="chooseMode('full')" />
+          <span>{{ 'mcp.mode.full' | translate }}</span>
+          @if (!fullOfferedAtAll()) {
+            <nz-tag data-testid="mcp-full-unavailable">{{ 'mcp.server.fullUnavailable' | translate }}</nz-tag>
+          } @else if (!canFull()) {
+            <span class="mcp-muted">{{ 'mcp.server.fullOwnerOnly' | translate }}</span>
+          }
+        </label>
+        @if (!canGrant()) {
+          <p class="mcp-muted" data-testid="mcp-no-grant">{{ 'mcp.server.noGrantRights' | translate }}</p>
+        }
+      </fieldset>
+
+      @if (modeChoice() === 'full' && canFull()) {
+        <div class="mcp-full-form" data-testid="mcp-full-form">
+          <label [for]="uid + '-minutes'">{{ 'mcp.server.fullMinutes' | translate }}</label>
+          <input nz-input type="number" min="1" max="480" [id]="uid + '-minutes'"
+                 [ngModel]="fullMinutes()" (ngModelChange)="fullMinutes.set($event)" />
+          <label [for]="uid + '-confirm'">{{ 'mcp.server.confirmName' | translate: { name: s.serverName } }}</label>
+          <input nz-input type="text" [id]="uid + '-confirm'" autocomplete="off"
+                 [ngModel]="confirmName()" (ngModelChange)="confirmName.set($event)" />
+        </div>
+      }
+
+      <div class="mcp-roots">
+        <label [for]="uid + '-roots'">{{ 'mcp.server.rootsLabel' | translate }}</label>
+        <textarea nz-input rows="4" [id]="uid + '-roots'" spellcheck="false"
+                  [attr.aria-describedby]="uid + '-roots-help'"
+                  [attr.aria-invalid]="rootsError() ? 'true' : null"
+                  [readonly]="!canGrant()"
+                  [ngModel]="rootsText()" (ngModelChange)="onRootsInput($event)"
+                  [placeholder]="'mcp.server.rootsPlaceholder' | translate"></textarea>
+        <div class="mcp-muted" [id]="uid + '-roots-help'">
+          {{ 'mcp.server.rootsHelp' | translate: { max: maxRoots } }}
+          @if (rootsParse().roots.length === 0) {
+            <strong>{{ 'mcp.server.rootsEmpty' | translate }}</strong>
+          }
+        </div>
+        @if (rootsError()) {
+          <div class="mcp-error" role="alert" data-testid="mcp-roots-error">{{ rootsError() }}</div>
+        }
+      </div>
+
+      @if (saveError()) {
+        <div class="mcp-error" role="alert" data-testid="mcp-save-error">{{ saveError() }}</div>
+      }
+      <div class="mcp-actions">
+        <button nz-button nzType="primary" data-testid="mcp-save"
+                [disabled]="!canSave()" [nzLoading]="saving()" (click)="save()">
+          {{ 'mcp.common.save' | translate }}
+        </button>
+      </div>
+
+      <h4 class="mcp-subtitle">{{ 'mcp.probe.title' | translate }}</h4>
+      <p class="mcp-muted">{{ 'mcp.probe.intro' | translate }}</p>
+      <button nz-button data-testid="mcp-probe"
+              [disabled]="probing() || !s.agentCapable" [nzLoading]="probing()" (click)="runProbe()">
+        {{ 'mcp.probe.run' | translate }}
+      </button>
+      @if (probing()) {
+        <span class="mcp-muted mcp-probe-wait" data-testid="mcp-probe-wait">{{ 'mcp.probe.waiting' | translate }}</span>
+      }
+      @if (probeError()) {
+        <div class="mcp-error" role="alert" data-testid="mcp-probe-error">{{ probeError() }}</div>
+      }
+      @if (probe(); as p) {
+        <div class="mcp-probe" data-testid="mcp-probe-result">
+          <div>
+            <nz-tag [nzColor]="p.state === 'ok' ? 'green' : 'orange'">{{ probeStateKey(p.state) | translate }}</nz-tag>
+            @if (probeReasonWord(p); as word) {
+              <code>{{ word }}</code>
+            }
+          </div>
+          @if (probeOk()) {
+            <ul class="mcp-probe-list">
+              <li>{{ 'mcp.probe.rootCount' | translate }}: {{ p.rootCount }}</li>
+              <li>{{ 'mcp.probe.maxReadBytes' | translate }}: {{ p.maxReadBytes }}</li>
+              <li>{{ 'mcp.probe.maxListEntries' | translate }}: {{ p.maxListEntries }}</li>
+            </ul>
+          } @else if (p.state === 'disabled') {
+            <p class="mcp-muted">{{ 'mcp.probe.disabledHint' | translate }}</p>
+          }
+        </div>
+      }
+    }
+  </nz-card>
+}

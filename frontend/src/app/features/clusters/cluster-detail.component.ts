@@ -34,6 +34,7 @@ import {
   roleAllows,
 } from '../../core/utils/server-roles';
 import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
+import { McpTokensCardComponent } from './mcp-tokens-card.component';
 
 @Component({
   selector: 'app-cluster-detail',
@@ -53,6 +54,7 @@ import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
     TranslateModule,
     LoadingSpinnerComponent,
     RelativeTimePipe,
+    McpTokensCardComponent,
   ],
   templateUrl: './cluster-detail.component.html',
   styleUrl: './cluster-detail.component.scss',
@@ -93,6 +95,11 @@ export class ClusterDetailComponent implements OnInit {
       this.myRoleForbidden() && this.cluster() !== null,
     ),
   );
+
+  /** VEZHA-25 A6: what the MCP token card reads to decide what it shows (it asks the backend
+   *  nothing until the role is one the backend answers). */
+  readonly mcpMe = computed(() => this.myRole());
+  readonly mcpGrantHolder = computed(() => this.myRoleForbidden() && this.cluster() !== null);
 
   // Monitored metrics (system collectors). The ids are the names the backend maps to the
   // agent's collection features (`web_stats` is feature 16: the access-log tailer and the

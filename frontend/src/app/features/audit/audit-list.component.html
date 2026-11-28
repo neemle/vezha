@@ -35,11 +35,13 @@
             <tr>
               <td>{{ row.createdAt | relativeTime }}</td>
               <td>
-                <nz-tag [nzColor]="actionColor(row.action)">{{ row.action }}</nz-tag>
+                <nz-tag [nzColor]="actionColor(row.action)">{{ actionLabel(row.action) }}</nz-tag>
               </td>
-              <td>{{ row.actorId }}</td>
+              <td data-testid="audit-actor">{{ actorLabel(row) }}</td>
               <td>
-                @if (row.metadata?.['command']) {
+                @if (isMcpRow(row)) {
+                  <span data-testid="audit-mcp-detail">{{ mcpDetail(row) }}</span>
+                } @else if (row.metadata?.['command']) {
                   <code class="cmd">{{ row.metadata!['command'] }}</code>
                 } @else if (row.metadata?.['user_email']) {
                   {{ row.metadata!['user_email'] }}

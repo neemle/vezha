@@ -1,0 +1,80 @@
+.mcp-tokens-card {
+  margin-top: 16px;
+}
+
+.mcp-muted {
+  color: var(--ant-text-color-secondary, rgba(0, 0, 0, 0.55));
+  font-size: 13px;
+}
+
+.mcp-live,
+.mcp-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.mcp-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 8px 0;
+}
+
+.mcp-check {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.mcp-warn {
+  margin: 8px 0;
+  padding: 6px 10px;
+  border-left: 3px solid #faad14;
+  background: rgba(250, 173, 20, 0.1);
+}
+
+.mcp-error {
+  margin: 8px 0;
+  color: #cf1322;
+}
+
+.mcp-mono {
+  font-family: monospace;
+}
+
+.mcp-form {
+  display: grid;
+  gap: 6px;
+}
+
+.mcp-fieldset {
+  margin: 8px 0;
+  padding: 0;
+  border: 0;
+}
+
+.mcp-server-list {
+  max-height: 200px;
+  overflow: auto;
+}
+
+.mcp-secret-row {
+  display: flex;
+  gap: 8px;
+}
+
+.mcp-subtitle {
+  margin-top: 16px;
+}
+
+.mcp-example {
+  white-space: pre-wrap;
+  word-break: break-all;
+  padding: 8px;
+  background: rgba(127, 127, 127, 0.12);
+}
