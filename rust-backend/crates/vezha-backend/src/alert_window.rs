@@ -202,10 +202,9 @@ pub(crate) struct WindowStats {
 /// level, same target `vezha_backend::alert_window`, same text, the same fields in the same order; the characterization of
 /// `alert_window/tests/d34b.rs` pins them whole). The text and the level are the runner's; which line, when, and the counters
 /// in it are the shard's decision.
-fn log_refusal(line: &RefusalLog) {
+fn log_refusal(cluster_id: Uuid, line: &RefusalLog) {
     match *line {
         RefusalLog::ClusterCap {
-            cluster_id,
             server_id,
             refused_total,
             max_series,
@@ -219,7 +218,6 @@ fn log_refusal(line: &RefusalLog) {
             );
         }
         RefusalLog::ServerQuota {
-            cluster_id,
             server_id,
             refused_total,
             quota_refused_total,
@@ -321,11 +319,12 @@ impl ClusterWindows {
         let pushed = shard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(cluster_id, now, key, sample, window_size);
+            .push(now, key, sample, window_size);
         // the shard decides when a refusal is to be logged (its rate limit is its state) and hands the line back; the line is
-        // logged here, after the lock of the shard is released
+        // logged here, after the lock of the shard is released, with the id of the cluster (the shard is one cluster's windows
+        // and does not carry it: removed from `Shard::push` and `admit` in the commit after the move)
         if let Some(line) = &pushed.log {
-            log_refusal(line);
+            log_refusal(cluster_id, line);
         }
         pushed.average
     }

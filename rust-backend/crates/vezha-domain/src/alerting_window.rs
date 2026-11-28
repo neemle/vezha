@@ -276,7 +276,7 @@ impl Shard {
     /// quota of the server: yes. Otherwise the idle series are reclaimed first (a sweep, at most
     /// once per [`CAP_SWEEP_INTERVAL_MS`]); when that frees no room the series is REFUSED: counted,
     /// and logged at most once a minute per reason. An established series is never evicted.
-    pub fn admit(&mut self, now_ms: i64, cluster_id: Uuid, server_id: Uuid) -> Admit {
+    pub fn admit(&mut self, now_ms: i64, server_id: Uuid) -> Admit {
         let Some(mut refusal) = self.refusal_for(server_id) else {
             return Admit::Admitted;
         };
@@ -299,7 +299,6 @@ impl Shard {
                 if log_due(self.last_cap_log_ms) {
                     self.last_cap_log_ms = Some(now_ms);
                     log = Some(RefusalLog::ClusterCap {
-                        cluster_id,
                         server_id,
                         refused_total: self.refused_total,
                         max_series: self.max_series,
@@ -311,7 +310,6 @@ impl Shard {
                 if log_due(self.last_quota_log_ms) {
                     self.last_quota_log_ms = Some(now_ms);
                     log = Some(RefusalLog::ServerQuota {
-                        cluster_id,
                         server_id,
                         refused_total: self.refused_total,
                         quota_refused_total: self.quota_refused_total,
@@ -327,7 +325,6 @@ impl Shard {
     /// refuses) and, when the refusal is one the runner must log now, the line to log ([`Pushed`]).
     pub fn push(
         &mut self,
-        cluster_id: Uuid,
         now_ms: i64,
         key: &SeriesRef<'_>,
         sample: &Sample<'_>,
@@ -346,7 +343,7 @@ impl Shard {
         if !alive {
             // an expired one is dropped (the Redis key had vanished), a missing one is new
             self.remove(key);
-            if let Admit::Refused { log, .. } = self.admit(now_ms, cluster_id, key.server_id) {
+            if let Admit::Refused { log, .. } = self.admit(now_ms, key.server_id) {
                 return Pushed { average: None, log };
             }
             self.series
@@ -393,12 +390,11 @@ impl Shard {
 
 /// The line the runner must log for a refused series: which of the two, and what the line carries, copied from the shard AT
 /// THE MOMENT the decision was made (the counters of later refusals do not change a decision already returned). The text, the
-/// level and the target of the line belong to the runner (`vezha-backend/src/alert_window.rs`), which logs it.
+/// level and the target of the line belong to the runner (`vezha-backend/src/alert_window.rs`), which logs it; so does the id of the cluster (a shard is the windows of ONE cluster and does not carry its id: the runner knows it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalLog {
     /// The cap of the cluster: `server_id` is the server whose series was refused first in this minute.
     ClusterCap {
-        cluster_id: Uuid,
         server_id: Uuid,
         /// Every refused sample so far, this one included.
         refused_total: u64,
@@ -406,7 +402,6 @@ pub enum RefusalLog {
     },
     /// The quota of one server.
     ServerQuota {
-        cluster_id: Uuid,
         server_id: Uuid,
         /// Every refused sample so far, this one included, whatever the reason.
         refused_total: u64,
