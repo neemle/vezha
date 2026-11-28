@@ -135,6 +135,30 @@ impl Rig {
     fn in_flight(&self) -> usize {
         self.world.app.state.mcp.reads.in_flight(self.world.server)
     }
+
+    /// Waits until a call has its `started` row: it passed the decision and its command is on the way to the
+    /// agent. With the agent parked (`FakeAgent::stop_reading`) that is a state the test can hold for as long
+    /// as it needs, instead of a fixed `sleep` that a loaded host can lose. The 60 s bound matters only when
+    /// no call ever starts (a failure).
+    async fn wait_for_started_row(&self) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !self.rows().await.iter().any(|r| r["status"] == "started") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no call ever got its `started` row");
+    }
+
+    /// Waits (bounded, 60 s, only a failure waits that long) until no row is left `started`.
+    async fn wait_for_no_started_row(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(60), async {
+            while self.rows().await.iter().any(|r| r["status"] == "started") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
 }
 
 type BTreeMapString = std::collections::BTreeMap<String, String>;
@@ -1338,17 +1362,21 @@ async fn qa_a5_the_server_slot_is_released_on_every_exit_path() {
     assert!(!is_tool_error(&rig.read("/var/log/app.log").await));
     // 2. the client hangs up while the agent is working: the slot is held until the agent has answered
     //    (the call still runs in its task), then it is free
-    let hung_up = tokio::time::timeout(
-        Duration::from_millis(250),
-        rig.read("/var/log/app.log#slow1200"),
-    )
-    .await;
-    assert!(hung_up.is_err(), "the client gave up");
+    //    The agent is parked while the client asks and hangs up (on the call's `started` row, when it holds
+    //    its place and is on its way to the agent) and is let go after the `busy` answer: "while the agent is
+    //    working" is a state the test holds, not a `sleep(250 ms)` against an agent that answered after 1.2 s.
+    rig.agent.stop_reading();
+    let hung_up = tokio::select! {
+        answer = rig.read("/var/log/app.log") => Some(answer),
+        () = rig.wait_for_started_row() => None,
+    };
+    assert!(hung_up.is_none(), "the client gave up");
     assert_eq!(rig.in_flight(), 1, "a call in progress holds its place");
     let busy = rig.read("/var/log/app.log").await;
     assert_eq!(tool_error_code(&busy), "busy");
+    rig.agent.start_reading();
     let mut waited = 0;
-    while rig.in_flight() != 0 && waited < 100 {
+    while rig.in_flight() != 0 && waited < 600 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         waited += 1;
     }
@@ -1384,7 +1412,10 @@ async fn qa_a5_the_server_slot_is_released_on_every_exit_path() {
         .exec("DROP TRIGGER qa_refuse_mcp_rows ON audit_log")
         .await;
     // 5. every one of the above left a settled row: nothing stays `started` for good
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // (wait until none is `started` - bounded - instead of a fixed `sleep(500 ms)`: the rows of the hang-ups
+    // are finished by tasks of their own, which a loaded host may run later than that; a row that stays
+    // `started` for the whole bound is the stuck row the assertion below reports)
+    rig.wait_for_no_started_row().await;
     let rows = rig.rows().await;
     assert!(
         rows.iter().all(|r| r["status"] != "started"),
@@ -1519,13 +1550,16 @@ async fn qa_a5_one_row_per_performed_call_in_every_outcome_and_no_content_in_any
     assert_eq!(rows[rows.len() - 1]["tool"], "list_servers");
     assert_eq!(rows[rows.len() - 1]["status"], "ok");
     // the client hangs up in the middle of a call: still exactly one row, finished
-    let _ = tokio::time::timeout(
-        Duration::from_millis(200),
-        rig.read("/var/log/app.log#slow900"),
-    )
-    .await;
+    // (the agent is parked until the client has hung up, and the hang-up is on the call's `started` row, not
+    // after a fixed 200 ms; the row is waited for until it is finished, not for a fixed 1.8 s)
+    rig.agent.stop_reading();
+    tokio::select! {
+        _ = rig.read("/var/log/app.log") => panic!("the parked agent answered"),
+        () = rig.wait_for_started_row() => {}
+    }
+    rig.agent.start_reading();
     expected_rows += 1;
-    tokio::time::sleep(Duration::from_millis(1800)).await;
+    rig.wait_for_no_started_row().await;
     let rows = rig.rows().await;
     assert_eq!(rows.len(), expected_rows, "a hang-up leaves one row");
     assert_eq!(rows.last().unwrap()["status"], "ok", "and it is finished");
@@ -1697,10 +1731,15 @@ async fn qa_a5_every_fact_is_read_again_before_the_bytes_leave() {
     for (label, sql) in variants {
         rig.reset().await;
         let sql = sql.replace("@TOKEN", &rig.token_id.to_string());
-        let call = rig.read("/var/log/app.log#slow1200");
+        // the agent is parked until the change has landed, which it does on the call's `started` row (the
+        // call is on its way to the agent): the change is DURING the wait whatever the load (a fixed
+        // `sleep(400 ms)` against an agent that answered after 1.2 s lost to a loaded host on either side)
+        rig.agent.stop_reading();
+        let call = rig.read("/var/log/app.log");
         let change = async {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            rig.wait_for_started_row().await;
             rig.world.exec(&sql).await;
+            rig.agent.start_reading();
         };
         let (answer, ()) = tokio::join!(call, change);
         let text = answer.text();
@@ -1748,14 +1787,26 @@ async fn qa_a5_the_re_check_fails_closed_when_the_database_cannot_answer() {
         .await;
     let rig = Rig::over(world).await;
     let pool = rig.world.app.state.business_db.clone();
-    let call = rig.read("/var/log/app.log#slow1500");
+    // The agent is parked until the pool is taken: the squeeze starts on the call's `started` row (the call is
+    // on its way to the agent and holds no connection while it waits) and goes on until EVERY place of the
+    // pool is held (its own count, not a `get` that gave up: a fixed `sleep(500 ms)` before it, and a `get`
+    // that took more than 300 ms on a loaded host and ended the squeeze early, left a pool that could still
+    // answer the re-check). Only then does the agent answer, so the re-check meets a pool with no place.
+    rig.agent.stop_reading();
+    let call = rig.read("/var/log/app.log");
     let squeeze = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        rig.wait_for_started_row().await;
         let mut held = Vec::new();
-        while let Ok(Ok(guard)) = tokio::time::timeout(Duration::from_millis(300), pool.get()).await
-        {
-            held.push(guard);
-        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while pool.stats().in_use < pool.stats().max_size {
+                if let Ok(guard) = pool.get().await {
+                    held.push(guard);
+                }
+            }
+        })
+        .await
+        .expect("the pool could not be taken");
+        rig.agent.start_reading();
         held
     };
     let (answer, held) = tokio::join!(call, squeeze);
@@ -1801,10 +1852,11 @@ async fn qa_a5_roots_narrowed_during_the_wait_stop_the_bytes() {
             r#"["/var/log", "/srv"]"#,
             false,
         ),
-        // (the path of the call is `/var/log/app.log#slow1200`: the suffix is the fake agent's directive)
+        // (the path of the call is `/var/log/app.log#park`: the suffix is the fake agent's directive, here one
+        // no script knows, which is answered as a plain file)
         (
             "narrowed to the file itself",
-            r#"["/var/log/app.log#slow1200"]"#,
+            r#"["/var/log/app.log#park"]"#,
             false,
         ),
         ("written again, unchanged", r#"["/var/log"]"#, false),
@@ -1814,10 +1866,13 @@ async fn qa_a5_roots_narrowed_during_the_wait_stop_the_bytes() {
         let sql = format!(
             "UPDATE server_mcp_settings SET roots = '{roots}'::jsonb, updated_at = now() WHERE server_id = '{server}'"
         );
-        let call = rig.read("/var/log/app.log#slow1200");
+        // parked agent, change on the call's `started` row (see the variants test above)
+        rig.agent.stop_reading();
+        let call = rig.read("/var/log/app.log#park");
         let change = async {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            rig.wait_for_started_row().await;
             rig.world.exec(&sql).await;
+            rig.agent.start_reading();
         };
         let (answer, ()) = tokio::join!(call, change);
         let text = answer.text();
