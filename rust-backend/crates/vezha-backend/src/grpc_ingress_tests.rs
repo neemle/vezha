@@ -78,6 +78,7 @@ mod ip_stick_qa_tests;
 mod ip_stick_review_tests;
 mod ip_stick_tests;
 mod message_limits_tests;
+mod policy_characterization_tests;
 mod policy_refresh_tests;
 mod qa_vezha161;
 mod qa_vezha164;

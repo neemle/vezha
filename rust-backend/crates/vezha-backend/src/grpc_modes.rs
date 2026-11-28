@@ -6390,6 +6390,60 @@ async fn resolve_server_policy(
     })
 }
 
+/// TEST ONLY (VEZHA-34 D2, the characterization tests of the policy rules,
+/// `grpc_ingress_tests/policy_characterization_tests.rs`): `ServerPolicy` keeps most of its fields
+/// private, so a sibling test module reads it through ONE line of text.
+#[cfg(test)]
+impl ServerPolicy {
+    pub(crate) fn probe(&self) -> String {
+        format!(
+            "mode={} reasons={:?} licence={} expires={:?} ip_policy={} effective_ip={:?} pinned={:?} stick={} collectors={:?} owner={} geo={}",
+            self.ingest_mode,
+            self.ignore_reasons,
+            self.effective_license,
+            self.license_expires_at.as_ref().map(|t| t.seconds),
+            self.ip_mismatch_policy,
+            self.effective_ip,
+            self.pinned_ip,
+            self.ip_stick_mode,
+            self.enabled_collectors,
+            self.owner.state.label(),
+            self.geo_undecided.map_or("none", GeoUndecided::as_str),
+        )
+    }
+}
+
+/// TEST ONLY: `resolve_server_policy` as one line of text (`ServerPolicy::probe`), or the status.
+#[cfg(test)]
+pub(crate) async fn resolve_server_policy_probe(
+    db: &Client,
+    server_id: Uuid,
+    client_ip: Option<IpAddr>,
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+) -> String {
+    match resolve_server_policy(db, server_id, client_ip, geoip).await {
+        Ok(policy) => policy.probe(),
+        Err(status) => format!("status {:?} {}", status.code(), status.message()),
+    }
+}
+
+/// TEST ONLY: `check_geo_blocks` on a fresh `(mode, reasons)` = `(1, [])`, as one line of text.
+#[cfg(test)]
+pub(crate) async fn check_geo_blocks_probe(
+    db: &Client,
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    client_ip: Option<IpAddr>,
+    owner_id: Uuid,
+) -> String {
+    let mut mode = 1i32;
+    let mut reasons: Vec<i32> = Vec::new();
+    let undecided = check_geo_blocks(db, geoip, client_ip, owner_id, &mut mode, &mut reasons).await;
+    format!(
+        "mode={mode} reasons={reasons:?} undecided={}",
+        undecided.map_or("none", GeoUndecided::as_str)
+    )
+}
+
 /// The owners whose unknown licence level has been warned about (VEZHA-162): the policy is
 /// resolved again every 30 s per server, and one bad row must not fill the log.
 static UNKNOWN_LEVEL_WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<Uuid>>> =
