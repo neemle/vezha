@@ -33520,3 +33520,33 @@ No test of the database tier asserts a value or a delta of a process-global coun
 * Hook-blocked leftovers: none. Three of my Bash lines were refused by the destructive-action guard as "unresolved indirection" or a recursive delete (a perl one-liner with `$` variables, an awk filter, a heredoc that named `rm -rf`); each was redone with a script file written with the editor tool or with the Edit tool, none was worked around. No history rewrite, no `git restore` / `checkout --`, no branch deletion, no stash; nothing pushed; no tracker ticket.
 * Host quirks for the next integrator: `perl` is the only scripting language on the Git Bash of this host (no `python3`, no `node`); a Bash line that names `git` inside a `docker exec` string is refused by the worktree-isolation hook (put it in a job script); `git cat-file -p REV:path > file` works where `git show` redirects do not always.
 * **Branch:** `run8-d34int` only (cut from `refactor/backend-hexagonal` `c4d299b5`). Commits: the merge of `run8-d34d3a2-qa`, the merge of `run8-d34d2-qa`, `baseline:` arch, `baseline:` floors, then this section in four commits.
+
+## VEZHA-34 D3b
+
+Slice D3b of the story VEZHA-34 (architect handoff `bbe7ea3b`: the alert-rule input validators move into `vezha-domain`; the domain returns a plain error enum and the handler maps it to the SAME ApiError code and text; plan and gates G1-G8 / rules M1-M6 of VEZHA-30 `443e43f3`; decisions `2c6301ce`, `8b036787`). Branch `run8-d34d3b`, cut from `refactor/backend-hexagonal` at `f4326ff5` (D1, D3a, D2, D3a2 and the VEZHA-37 split in). Nothing pushed, no ticket created, `stack/` and `.claude/` untouched, commits authored by Pavlo Ratushnyi without attribution lines, staged by explicit path. Built and run in `vezha165-live:1` (Rust 1.100.0) from a copy of the tree (`tar` of the tracked and untracked files, no bind mount of the source), `bash -c`, explicit `PATH`, `CARGO_HOME=/cargo-home`, target `/target/r8d3b`, `--locked`.
+
+**STATUS: first version, written while the work is in progress; the numbers marked TBD are filled by the final commit of this section.**
+
+Commits, in order (characterize, move, adapt; never mixed): `775b1d8f` (1/4) the characterization tests, written and green against the OLD code; `ef9535d1` (2/4) the pure move (**does not build by itself**: the backend still names the items it lost; a `git bisect` that lands on it must skip it, as D1's `21f8a48b`, D3a's `a584d242` and D3a2's `23751c2b`); then (3/4) the adapt commit, the domain tests, and (4/4) the baselines.
+
+### What moved and what was left
+
+| item | old (backend, `http/alerts.rs`) | new (`vezha_domain::alert_rule`) |
+| --- | --- | --- |
+| `ALERT_COOLDOWN_MIN_SECONDS`, `ALERT_COOLDOWN_MAX_SECONDS` | `pub(crate) const` | `pub const` (same values 1 and 86 400) |
+| `AlertLevelInput`, `AlertRuleInput<'a>` | `pub(crate)` structs, `for_create(&CreateAlertRuleRequest)`, `for_update(&UpdateAlertRuleRequest, bool, bool)` | `pub` structs (plain data); `for_create(&AlertRuleCreateFields)`, `for_update(&AlertRuleUpdateFields, bool, bool)` |
+| `validate_alert_rule_input` | `(&AlertRuleInput) -> Result<(), ApiError>` | `(&AlertRuleInput) -> Result<(), AlertRuleError>` |
+| `AlertThresholds` | `pub(crate)` struct, `of_create(&CreateAlertRuleRequest)`, `of_rule(&AlertRule)`, `after_update(&UpdateAlertRuleRequest, &AlertRule)`, `warning_is_unreachable` | `pub` struct, `of_create(&AlertRuleCreateFields)`, `of_rule(&StoredAlertRuleFields)`, `after_update(&AlertRuleUpdateFields, &StoredAlertRuleFields)`, `warning_is_unreachable` |
+| `validate_alert_rule_threshold_order` | `(AlertThresholds, Option<AlertThresholds>) -> Result<(), ApiError>` | `-> Result<(), AlertRuleError>` |
+
+LEFT in the backend (`http/alerts.rs`): the serde DTOs (`CreateAlertRuleRequest`, `UpdateAlertRuleRequest`, in `http/dto/alerts.rs`: UNTOUCHED, so the JSON accept / reject behaviour is the old one by construction; pinned anyway by two backend tests), the mapping `alert_rule_refusal(AlertRuleError) -> ApiError`, the wrappers `validate_alert_rule_input` / `validate_alert_rule_threshold_order` with their old signatures, `validate_alert_rule_create` (new: the three checks the create route ran inline), `validate_alert_rule_update`, the three DTO conversions, `reject_malformed_dimension_filter` (the dimension filter itself is `vezha_domain::alerting_filter::validate_dimension_filter` since D3a2, reused, not duplicated), the group and target refusals `0x00050023` / `0x00050024` (they need the database: the existence of a group or a member), and all SQL.
+
+### The error mapping (one place: `alert_rule_refusal` in `http/alerts.rs`)
+
+| `AlertRuleError` | status | code | text |
+| --- | --- | --- | --- |
+| `UnknownComparator` | 400 | `0x00050020` | `comparator must be one of: Above, above, Below, below` |
+| `CooldownOutOfRange` | 400 | `0x00050021` | `cooldownSeconds must be between 1 and 86400` |
+| `ThresholdRequired(Warning)` | 400 | `0x00050022` | `warnThreshold is required when warnEnabled is true` |
+| `ThresholdRequired(Critical)` | 400 | `0x00050022` | `critThreshold is required when critEnabled is true` |
+| `WarningUnreachable` | 400 | `0x00050025` | `warnThreshold must be below critThreshold for an Above rule and above critThreshold for a Below rule when both levels are enabled` |
