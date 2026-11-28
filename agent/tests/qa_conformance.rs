@@ -560,7 +560,7 @@ fn coverage() -> Coverage {
 
 /// Fields of the wire contract (reachable from the AgentControl and Enrollment rpcs, and the file messages that travel
 /// inside a frame) that NO recorded frame sets: a change to such a field (dropped, renumbered, retyped) is invisible to
-/// `conformance.rs`. EMPTY since the frames of VEZHA-59 M5b set every field; a field joins it only by a decision (a frame
+/// `conformance.rs`. EMPTY since the added frames set every field; a field joins it only by a decision (a frame
 /// is the alternative), and the test below fails when a new field of the contract has no frame.
 const WAIVED_FIELDS: &[&str] = &[];
 
