@@ -128,7 +128,7 @@
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/integration/keycloak.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/integration/keycloak.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/integration/keycloak.rs
-2 layer-edge rust-backend/crates/vezha-backend/src/ip_stick.rs
+1 layer-edge rust-backend/crates/vezha-backend/src/ip_stick.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/ip_stick.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/main.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/mcp/repo.rs
