@@ -380,3 +380,35 @@ fn d3a2_the_hash_the_judge_hands_to_the_window_is_the_stored_one() {
         compute_dim_hash(&labels(&[("a", "1"), ("b", "2")]))
     );
 }
+
+/// VEZHA-34 D5 (the D3a2 QA note Q5): `Verdicts::record` is the one writer, so the maps are private to the crate and the
+/// accessors are what other crates read. A visibility change is invisible to every behaviour test, so the declaration is pinned.
+#[test]
+fn the_verdict_maps_are_private_to_the_crate_and_read_through_accessors() {
+    let text = include_str!("alerting_judge.rs");
+    for pinned in [
+        "    pub(crate) rules: HashMap<Uuid, RuleVerdict>,",
+        "    pub(crate) breaching: HashSet<String>,",
+        "    pub(crate) clear: HashSet<String>,",
+        "    pub fn rules(&self) -> &HashMap<Uuid, RuleVerdict> {",
+        "    pub fn breaching(&self) -> &HashSet<String> {",
+        "    pub fn clear(&self) -> &HashSet<String> {",
+    ] {
+        assert!(text.contains(pinned), "the declaration changed: {pinned}");
+    }
+    for public in ["    pub rules:", "    pub breaching:", "    pub clear:"] {
+        assert!(
+            !text.contains(public),
+            "a verdict map is public again: {public}"
+        );
+    }
+    // and the accessors read what `record` wrote
+    let mut v = Verdicts::default();
+    let id = Uuid::from_u128(7);
+    v.record(id, "a", true);
+    v.record(id, "b", false);
+    let rule = &v.rules()[&id];
+    assert_eq!(rule.breaching().iter().collect::<Vec<_>>(), vec!["a"]);
+    assert_eq!(rule.clear().iter().collect::<Vec<_>>(), vec!["b"]);
+    assert_eq!(v.rules().len(), 1);
+}
