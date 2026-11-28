@@ -21,10 +21,14 @@
 #      the manifest has no `path =` / `build =` key and the crate no build.rs (the scan reads src/ only).
 #   5. the backend's clock facade (src/datetime.rs, mapped to the domain layer) holds only the four clock functions.
 #   6. no crate asks for the feature test-support of vezha-domain outside a [dev-dependencies] table.
+#   7. (D3a QA) `uuid` carries no `features` key in the domain manifest or in the workspace entry of
+#      rust-backend/Cargo.toml: `v4` / `v7` / `rng` bring getrandom (a random source), and Cargo unifies the features of the
+#      workspace, so the entry the domain inherits decides. The crates that mint or serialise ids ask for them themselves.
 #   scripts/ci/test-domain-deps.sh is the self-test (planted violations on a copy; VEZHA-34 D1 QA).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-domain -e normal --prefix none --depth 1 --locked` are the allowed ones, once without and once with
-#   `--features postgres`, and the first run has no `postgres-types` / `bytes` (E1 is off by default).
+#   `--features postgres`, and the first run has no `postgres-types` / `bytes` (E1 is off by default). The whole normal tree
+#   of the first run (not only depth 1) has no `getrandom` / `rand` / `rand_core` / `rand_chacha` (D3a QA).
 # A tree that has no crates/vezha-domain (the partial copies the self-tests of the other guards run on) is skipped.
 # Exit status: 0 ok or skipped, 1 a violation, 2 the script cannot do its job.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
@@ -120,6 +124,25 @@ if [ "$mode" = static ]; then
   fi
   if [ -e "$(dirname "$manifest")/build.rs" ]; then
     violation "the domain crate has a build.rs: it would run code at build time, outside the scan of its source"
+  fi
+  # 2c. (VEZHA-34 D3a QA) the features of `uuid`. The workspace entry has none (the crates that mint or serialise ids ask for
+  #     `v4` / `serde` themselves) and the domain manifest asks for none: `v4` pulls getrandom, a random source the domain
+  #     must not have, and the source scan of 4. only sees a call spelled `new_v4` (a `Uuid::from_u128(rand..)` or a later
+  #     `Builder::from_random_bytes` is not a call it knows). Cargo unifies features across the workspace, so a `v4` added
+  #     anywhere in the workspace entry reaches the domain too. Skipped when the tree has no workspace manifest.
+  uuid_hits=$(awk '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[/ {
+      h = $0; sub(/[[:space:]]#.*$/, "", h); gsub(/[[:space:]"\047]/, "", h)
+      intable = (h ~ /^\[(workspace\.)?dependencies\.uuid\]$/ || h ~ /^\[target\.[^]]*\.dependencies\.uuid\]$/ || h ~ /^\[(build-)?dependencies\.uuid\]$/) ? 1 : 0
+      next
+    }
+    intable && /(^|[^A-Za-z0-9_-])(features)[[:space:]]*=/ { print FILENAME ":" FNR ": " $0 }
+    /^[[:space:]]*["\047]?uuid["\047]?[[:space:]]*(\.[a-z-]+)?[[:space:]]*=/ && /(^|[^A-Za-z0-9_-])(features)[[:space:]]*=/ { print FILENAME ":" FNR ": " $0 }
+  ' "$manifest" $( [ -f "$root/rust-backend/Cargo.toml" ] && echo "$root/rust-backend/Cargo.toml" ) | head -n 5)
+  if [ -n "$uuid_hits" ]; then
+    violation "a \`features\` key on uuid in the domain manifest or the workspace entry (the domain gets no random source: v4 / v7 / rng are for the crates that mint ids): $(printf '%s' "$uuid_hits" | tr '\n' ';')"
   fi
   # 3. the lock: the dependency list of the vezha-domain package
   lockdeps=$(awk '
@@ -220,7 +243,15 @@ for name in $e1; do
     violation "cargo tree: '$name' is a dependency without the feature postgres (E1 must be opt-in)"
   fi
 done
+# (VEZHA-34 D3a QA) the WHOLE normal tree of the crate without features (not only its direct dependencies): no random
+# source. `uuid` with `v4` brings `getrandom` one level down, which the depth-1 list above cannot see.
+alltree=$(cd "$root/rust-backend" && cargo tree -p vezha-domain -e normal --prefix none --locked | awk 'NR > 1 { print $1 }' | sort -u)
+for name in getrandom rand rand_core rand_chacha; do
+  if printf '%s\n' "$alltree" | grep -qx "$name"; then
+    violation "cargo tree: vezha-domain without features pulls '$name' into its tree (a random source: check the features of uuid, check-domain-deps.sh 2c.)"
+  fi
+done
 if [ "$status" -eq 0 ]; then
-  echo "check-domain-deps: OK (cargo tree): without features: $(printf '%s ' $plain); with postgres: $(printf '%s ' $with)"
+  echo "check-domain-deps: OK (cargo tree): without features: $(printf '%s ' $plain); with postgres: $(printf '%s ' $with); whole tree: $(printf '%s ' $alltree)"
 fi
 exit "$status"

@@ -13,8 +13,8 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use super::{BAD_COOLDOWN, MARKER, TokenSpec, World, body, database_world, refusal, send_as};
-use crate::alert_eval::Comparator;
 use crate::{AlertThresholds, validate_alert_rule_threshold_order};
+use vezha_domain::alerting::Comparator;
 
 const ORDER: u64 = 0x0005_0025;
 const ORDER_TEXT: &str = "warnThreshold must be below critThreshold for an Above rule and above \

@@ -7,7 +7,7 @@ license.workspace = true
 # VEZHA-34 D1: the domain crate of the hexagon (rulebook 201, 201.1; layer `domain` of ci/arch/architecture.toml):
 # values and rules, pure. Allowed dependencies: `time`, `uuid`, `serde` (derive) and nothing else; a driver, an ORM, a
 # web or integration crate, an async runtime or `anyhow` is a finding of the arch gate (`forbidden-crate`). The crate
-# declares only what its modules use today (`time`); `uuid` and `serde` come with the slice that needs them.
+# declares only what its modules use today (`time`, `uuid`); `serde` comes with the slice that needs it.
 # `cargo tree -p vezha-domain -e normal --prefix none` is pinned by scripts/ci/check-domain-deps.sh.
 
 [features]
@@ -24,5 +24,8 @@ test-support = []
 
 [dependencies]
 time = { workspace = true }
+# VEZHA-34 D3a: the id type of the alerting rules (`alerting`). The workspace entry carries no features, so no `v4` (a random
+# source): ids come in as arguments, and scripts/ci/check-domain-deps.sh bans `new_v4` in the sources.
+uuid = { workspace = true }
 bytes = { workspace = true, optional = true }
 postgres-types = { workspace = true, optional = true }

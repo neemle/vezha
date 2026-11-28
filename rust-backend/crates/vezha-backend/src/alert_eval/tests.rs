@@ -28,12 +28,17 @@ use crate::datetime::{self, Day};
 use uuid::Uuid;
 
 use super::*;
+// the domain names only the tests of the evaluator use (VEZHA-34 D3a); the children of this module take them with
+// their `use super::*`
 use crate::alert_pipeline::create_metric_tables;
 use crate::characterization::Fixture;
 use crate::cluster_fixture;
 use crate::connect_postgres;
 use crate::nats_stub::{NatsStub, Published};
 use crate::pg_test_harness::TestDb;
+use vezha_domain::alerting::{
+    ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, resolve_window_secs,
+};
 
 // ---------------------------------------------------------------------------
 // Pure logic
@@ -3881,3 +3886,7 @@ mod qa_t_alert;
 
 // VEZHA-33 T-ALERT TL review: the evaluator's transaction against the delete of its cluster
 mod tl_t_alert;
+
+// VEZHA-34 D3a independent QA: the moved alerting rules from the backend side (the breach distance, the lock name text,
+// the golden values of the dimension hash)
+mod qa_d3a;

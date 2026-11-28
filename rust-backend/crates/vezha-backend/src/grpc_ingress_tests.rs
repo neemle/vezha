@@ -13016,6 +13016,11 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
     for (file, source) in [
         ("grpc_modes.rs", include_str!("grpc_modes.rs")),
         ("alert_eval.rs", include_str!("alert_eval.rs")),
+        // the cooldown windows that moved out of alert_eval.rs (VEZHA-34 D3a)
+        (
+            "alerting.rs",
+            include_str!("../../vezha-domain/src/alerting.rs"),
+        ),
         // the pure licence resolver takes its date as an argument (VEZHA-162)
         (
             "licence_resolver.rs",

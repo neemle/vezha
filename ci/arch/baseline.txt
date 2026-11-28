@@ -4,10 +4,9 @@
 1 unmapped-file rust-backend/crates/vezha-backend/src/abuse_limits.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/admin_server_sort.rs
 27 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
-2532 file-size rust-backend/crates/vezha-backend/src/alert_eval.rs
+2313 file-size rust-backend/crates/vezha-backend/src/alert_eval.rs
 18 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
 5 infra-literal-nats rust-backend/crates/vezha-backend/src/alert_eval.rs
-2 infra-literal-redis rust-backend/crates/vezha-backend/src/alert_eval.rs
 6 layer-edge rust-backend/crates/vezha-backend/src/alert_eval.rs
 22 raw-sql-call rust-backend/crates/vezha-backend/src/alert_eval.rs
 22 raw-sql-literal rust-backend/crates/vezha-backend/src/alert_eval.rs
@@ -195,4 +194,5 @@
 3 raw-sql-call rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 3 raw-sql-literal rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 1 forbidden-crate rust-backend/crates/vezha-domain/Cargo.toml
+2 infra-literal-redis rust-backend/crates/vezha-domain/src/alerting.rs
 5 forbidden-crate-use rust-backend/crates/vezha-domain/src/datetime.rs

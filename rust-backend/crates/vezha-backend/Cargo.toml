@@ -35,7 +35,7 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }
 lettre = { workspace = true }
 # VEZHA-236: folds the Unicode spelling of a mail domain to its punycode form in the verification
 # cap key (`canonical_mailbox`). The very crate lettre validates a domain with (lettre does not store

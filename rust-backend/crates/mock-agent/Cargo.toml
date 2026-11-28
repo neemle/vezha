@@ -25,7 +25,7 @@ hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }
 
 [build-dependencies]
 protoc-bin-vendored = "3.1.0"

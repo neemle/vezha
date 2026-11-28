@@ -44,7 +44,9 @@ tonic = { version = "0.14.9", features = ["transport"] }
 tonic-prost = "0.14.9"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
-uuid = { version = "1.18.1", features = ["v4", "serde"] }
+# VEZHA-34 D3a: no features here. The crates that mint or serialise ids ask for `v4` and `serde` themselves, so that
+# vezha-domain, which takes `uuid` from this entry, gets the type and no random source (`Uuid::new_v4` needs `v4`).
+uuid = "1.18.1"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 prometheus-client = "0.23"
 rcgen = "0.13"
