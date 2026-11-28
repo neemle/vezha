@@ -501,10 +501,11 @@ pub(crate) async fn count_unfinished_calls_within(
     limit: std::time::Duration,
 ) -> Result<i64, Error> {
     let tx = client.transaction().await?;
-    tx.batch_execute(&format!(
-        "SET LOCAL statement_timeout = {}",
-        limit.as_millis().max(1)
-    ))
+    // `set_config(.., true)` is `SET LOCAL` with the value as a parameter: nothing is interpolated into the SQL text
+    tx.execute(
+        "SELECT set_config('statement_timeout', $1::TEXT, true)",
+        &[&limit.as_millis().max(1).to_string()],
+    )
     .await?;
     let rows = count_unfinished_calls(&tx, older_than_secs, window_secs).await?;
     tx.commit().await?;
