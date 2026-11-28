@@ -76,7 +76,7 @@ export function attacks(world) {
     const list = await client.tool('list_directory', { server_id: main, path: '/srv/mcp/links/out-dir' });
     assert.equal(list.code, 'mcp_fs_denied');
     const names = (await client.tool('list_directory', { server_id: main, path: '/srv/mcp/links' })).data.entries;
-    assert.deepEqual(names.map((e) => [e.name, e.type]), [['dangling', 'symlink'], ['in-file', 'symlink'], ['out-dir', 'symlink'], ['out-file', 'symlink']], 'listed as symlinks, never followed');
+    assert.deepEqual(names.map((e) => [e.name, e.type]), [['dangling', 'symlink'], ['hard-out.txt', 'file'], ['in-file', 'symlink'], ['out-dir', 'symlink'], ['out-file', 'symlink']], 'listed as symlinks, never followed');
   });
 
   it('a symlink that stays inside the root is an ordinary file for a read', async () => {
