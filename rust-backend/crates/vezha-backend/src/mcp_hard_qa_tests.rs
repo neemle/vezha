@@ -312,6 +312,7 @@ fn qa_the_exposition_with_mcp_off_is_the_exposition_without_the_module() {
     off.mcp.audit_row("started");
     off.mcp.coalesced();
     off.mcp.set_unfinished(9);
+    off.mcp.unfinished_read_failed();
     off.mcp.retention_run(Duration::from_secs(3), 4);
     assert_eq!(off.encode(), also_off.encode());
     assert!(lines_of_the_module(&off.encode()).is_empty());

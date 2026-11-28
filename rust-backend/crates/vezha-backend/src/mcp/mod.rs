@@ -174,6 +174,10 @@ const UNFINISHED_AFTER_SECS: i64 = audit::STARTED_UNKNOWN_AFTER_SECS;
 const UNFINISHED_WINDOW_SECS: i64 = 24 * 3600;
 /// The gauge is read from the database at most this often.
 const UNFINISHED_READ_EVERY: Duration = Duration::from_secs(60);
+/// How long the database may spend on that reading (QA-V25H-01: it ran 997 ms at 4.5 million audit rows on the
+/// one shared business connection, with no limit). Two seconds is twice the worst measurement and still far
+/// below the scrape interval.
+const UNFINISHED_STATEMENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl McpRuntime {
     /// The runtime of `settings` with a metrics handle nobody scrapes; production wraps it with
@@ -223,19 +227,47 @@ impl McpRuntime {
 /// Reads the gauge `vezha_mcp_calls_unfinished` for the scrape (TL-V25-04): the `McpCall` rows still
 /// `started` after 5 minutes, the calls whose outcome was never recorded. Only while MCP is on (with it off
 /// the scrape has no `vezha_mcp_*` series), at most once a minute, one bounded statement on the shared
-/// pool; a failure keeps the last reading and says nothing (the scrape must not depend on it).
+/// pool under a `statement_timeout` of [`UNFINISHED_STATEMENT_TIMEOUT`] (QA-V25H-01); a failure, a timeout
+/// included, keeps the last reading, is counted (`vezha_mcp_unfinished_read_errors_total`) and logged, and the
+/// scrape does not depend on it. The minute is claimed before the read, so a slow database is asked again after
+/// a minute, not at every scrape.
 pub(crate) async fn refresh_unfinished_gauge(state: &crate::AppState) {
     if !state.mcp.enabled() || !state.mcp.unfinished_due(Instant::now()) {
         return;
     }
-    let Ok(guard) = state.business_db.get().await else {
-        return;
+    read_unfinished_gauge(state, UNFINISHED_STATEMENT_TIMEOUT).await;
+}
+
+/// One reading of the gauge, whatever the clock says (the part of [`refresh_unfinished_gauge`] after the
+/// once-a-minute claim), with `limit` as the ceiling of the statement. The ceiling is an argument so that a
+/// test can plant a statement that cannot finish (a lock held on the table) and wait milliseconds, not seconds.
+pub(crate) async fn read_unfinished_gauge(state: &crate::AppState, limit: Duration) {
+    let mut guard = match state.business_db.get().await {
+        Ok(guard) => guard,
+        Err(err) => {
+            state.mcp.metrics.unfinished_read_failed();
+            tracing::debug!(error = %crate::error_chain(&err), "mcp: no connection to count the unfinished calls");
+            return;
+        }
     };
-    match repo::count_unfinished_calls(&guard, UNFINISHED_AFTER_SECS, UNFINISHED_WINDOW_SECS).await
+    match repo::count_unfinished_calls_within(
+        &mut guard,
+        UNFINISHED_AFTER_SECS,
+        UNFINISHED_WINDOW_SECS,
+        limit,
+    )
+    .await
     {
         Ok(rows) => state.mcp.metrics.set_unfinished(rows),
         Err(err) => {
-            tracing::debug!(error = %crate::error_chain(&err), "mcp: the unfinished calls could not be counted")
+            state.mcp.metrics.unfinished_read_failed();
+            let timed_out = err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
+            tracing::warn!(
+                timed_out,
+                limit_ms = limit.as_millis() as u64,
+                error = %crate::error_chain(&err),
+                "mcp: the unfinished calls could not be counted; the gauge keeps its last reading"
+            );
         }
     }
 }

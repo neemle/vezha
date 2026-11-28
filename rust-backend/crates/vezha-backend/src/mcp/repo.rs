@@ -470,7 +470,7 @@ pub(crate) async fn finish_audit_row(
 /// retained history; a call whose outcome was lost more than a day ago is not counted (the owner's SQL in
 /// TESTING.md reads them all).
 pub(crate) async fn count_unfinished_calls(
-    client: &Client,
+    client: &impl GenericClient,
     older_than_secs: i64,
     window_secs: i64,
 ) -> Result<i64, Error> {
@@ -485,6 +485,30 @@ pub(crate) async fn count_unfinished_calls(
         )
         .await?;
     Ok(row.get(0))
+}
+
+/// [`count_unfinished_calls`] with a ceiling on the time the DATABASE may spend on it (QA-V25H-01): the statement runs
+/// on the one shared business connection, so a slow reading (a day of audit rows is read and filtered after the heap
+/// fetch: 997 ms at 4.5 million rows) must not hold every other request that waits for that connection. The ceiling
+/// is `SET LOCAL statement_timeout` inside a transaction of its own: it ends with the transaction (commit or
+/// rollback), so it never reaches the next user of the connection, as a session `SET` would. A statement that
+/// runs out of time is cancelled by the server (`query_canceled`, 57014) and the transaction is rolled back when it is
+/// dropped; the caller sees an `Err`. A `limit` below a millisecond is one millisecond (0 would switch the timeout off).
+pub(crate) async fn count_unfinished_calls_within(
+    client: &mut Client,
+    older_than_secs: i64,
+    window_secs: i64,
+    limit: std::time::Duration,
+) -> Result<i64, Error> {
+    let tx = client.transaction().await?;
+    tx.batch_execute(&format!(
+        "SET LOCAL statement_timeout = {}",
+        limit.as_millis().max(1)
+    ))
+    .await?;
+    let rows = count_unfinished_calls(&tx, older_than_secs, window_secs).await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 /// The columns of an MCP audit row (see [`insert_audit_row`]).

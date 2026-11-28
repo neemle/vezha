@@ -89,6 +89,8 @@ type LabelSet = Vec<(&'static str, &'static str)>;
 ///   one in the last minute (the count still goes on the next row);
 /// * `vezha_mcp_calls_unfinished`: rows of calls still `started` after 5 minutes (outcome unknown), read at
 ///   the scrape; set only while MCP is on;
+/// * `vezha_mcp_unfinished_read_errors_total`: readings of that gauge that failed (the statement ran out of its
+///   2 second `statement_timeout`, the database refused, no connection); the gauge keeps its last value;
 /// * `vezha_mcp_retention_run_seconds` and `vezha_mcp_retention_deleted_total`: the last run of the
 ///   audit retention on the `Mcp` rows (its duration, and the rows it removed, summed), set by the worker of
 ///   the process that runs it.
@@ -100,6 +102,7 @@ pub struct McpMetrics {
     // (not families: they have no label; they are registered only while MCP is on, see `new_with_mcp`)
     coalesced: Counter<u64, AtomicU64>,
     unfinished: Gauge<i64, AtomicI64>,
+    unfinished_read_errors: Counter<u64, AtomicU64>,
     retention_seconds: Gauge<f64, AtomicU64>,
     retention_deleted: Counter<u64, AtomicU64>,
 }
@@ -133,6 +136,11 @@ impl McpMetrics {
     /// The number of `started` rows older than the display bound, as the scrape read it.
     pub fn set_unfinished(&self, rows: i64) {
         self.unfinished.set(rows);
+    }
+
+    /// A reading of the unfinished-calls gauge that failed (a timeout included): the gauge keeps its last value.
+    pub fn unfinished_read_failed(&self) {
+        self.unfinished_read_errors.inc();
     }
 
     /// One run of the retention on the `Mcp` rows: how long it took and how many rows it removed.
@@ -179,6 +187,12 @@ impl McpMetrics {
         self.unfinished.get()
     }
 
+    /// The failed readings of the unfinished-calls gauge so far.
+    #[cfg(test)]
+    pub fn unfinished_read_errors(&self) -> u64 {
+        self.unfinished_read_errors.get()
+    }
+
     /// The seconds of the last retention run on the `Mcp` rows (0 before the first).
     #[cfg(test)]
     pub fn retention_seconds_of_last_run(&self) -> f64 {
@@ -216,6 +230,11 @@ impl McpMetrics {
             "vezha_mcp_calls_unfinished",
             "McpCall audit rows still started after 5 minutes: calls whose outcome was never recorded (read at the scrape, MCP on)",
             self.unfinished.clone(),
+        );
+        registry.register(
+            "vezha_mcp_unfinished_read_errors",
+            "Readings of the unfinished-calls gauge that failed (a statement_timeout of 2 seconds included); the gauge keeps its last value",
+            self.unfinished_read_errors.clone(),
         );
         registry.register(
             "vezha_mcp_retention_run_seconds",
@@ -497,6 +516,7 @@ mod mcp_metrics_tests {
         for zero in [
             "vezha_mcp_denials_coalesced_total 0",
             "vezha_mcp_calls_unfinished 0",
+            "vezha_mcp_unfinished_read_errors_total 0",
             "vezha_mcp_retention_run_seconds 0.0",
             "vezha_mcp_retention_deleted_total 0",
         ] {
@@ -523,6 +543,8 @@ mod mcp_metrics_tests {
         mcp.audit_row("ok");
         mcp.coalesced();
         mcp.set_unfinished(3);
+        mcp.unfinished_read_failed();
+        mcp.unfinished_read_failed();
         mcp.retention_run(Duration::from_millis(2500), 7);
         mcp.retention_run(Duration::from_millis(500), 0);
         let text = scrape(&metrics);
@@ -539,6 +561,7 @@ mod mcp_metrics_tests {
             "vezha_mcp_audit_rows_total{status=\"ok\"} 1",
             "vezha_mcp_denials_coalesced_total 1",
             "vezha_mcp_calls_unfinished 3",
+            "vezha_mcp_unfinished_read_errors_total 2",
             "vezha_mcp_retention_run_seconds 0.5",
             "vezha_mcp_retention_deleted_total 7",
         ] {
@@ -558,6 +581,7 @@ mod mcp_metrics_tests {
             "vezha_mcp_audit_rows",
             "vezha_mcp_denials_coalesced",
             "vezha_mcp_calls_unfinished",
+            "vezha_mcp_unfinished_read_errors",
             "vezha_mcp_retention_run_seconds",
             "vezha_mcp_retention_deleted",
         ] {
