@@ -135,6 +135,8 @@ mod codes;
 mod compat;
 #[cfg(test)]
 mod connection_string_tests;
+#[cfg(test)]
+mod d4_characterization_tests;
 mod datetime;
 #[cfg(test)]
 mod datetime_oracle_tests;
