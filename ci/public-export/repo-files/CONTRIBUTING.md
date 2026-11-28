@@ -94,9 +94,11 @@ reviewer rejects a proto change without a bump. The consumers record the version
 ### Conformance fixtures
 
 `proto/conformance/` holds recorded gRPC frames that every implementation of the contract must decode and encode again
-to the same bytes (format and rules: `proto/conformance/README.md`; the agent's test is `agent/tests/conformance.rs`).
-They are test data, so adding a frame does not bump `CONTRACT_VERSION`. Changing the bytes of an existing frame is a
-wire change: it is reviewed like one, and the test pins the sha256 of every frame so that no edit passes unnoticed.
+to the same bytes (format and rules: `proto/conformance/README.md`; the agent's tests are `agent/tests/conformance.rs`
+and `agent/tests/qa_conformance.rs`). They are test data, so adding a frame does not bump `CONTRACT_VERSION`. Changing or
+removing an existing frame is a wire change: it is reviewed like one, `pins.txt` holds the sha256 of every frame so that no
+edit passes unnoticed, and the change must also move `proto/CONTRACT_VERSION` and add a row for the frame to
+`proto/conformance/CHANGES.md` (`scripts/ci/check-conformance-changes.sh` checks it against the base of the change).
 
 ## Workflows and the supply chain
 

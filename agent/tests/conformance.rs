@@ -24,8 +24,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -225,8 +225,9 @@ fn result_case(
                 Some(ty) => {
                     let raw = carried_roundtrip(ty, &r.output)?;
                     if let Some(code) = &code {
-                        let want = proto::FsErrorCode::from_str_name(&format!("FS_ERROR_CODE_{code}"))
-                            .ok_or("an error code the contract does not have")?;
+                        let want =
+                            proto::FsErrorCode::from_str_name(&format!("FS_ERROR_CODE_{code}"))
+                                .ok_or("an error code the contract does not have")?;
                         let got = carried_error(ty, &raw)?;
                         if got != want as i32 {
                             return Err(format!(
@@ -727,11 +728,7 @@ fn parse_pins(text: &str) -> Result<Vec<(String, String)>, String> {
         let (hash, file) = line
             .split_once("  ")
             .ok_or_else(|| format!("not `<sha256>  <file>`: {line:?}"))?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(format!("not a lower-case sha256: {hash:?}"));
         }
         if !file.ends_with(SUFFIX) || file.contains('/') || file.contains(' ') {
@@ -1022,7 +1019,10 @@ fn conformance_the_pin_reader_refuses_a_damaged_file() {
     let hash = "ab".repeat(32);
     let good = format!("{hash}  a.frame.hex\n{hash}  b.frame.hex\n");
     assert_eq!(parse_pins(&good).expect("good").len(), 2);
-    assert!(parse_pins(&good.replace('\n', "\r\n")).is_ok(), "CRLF checkout");
+    assert!(
+        parse_pins(&good.replace('\n', "\r\n")).is_ok(),
+        "CRLF checkout"
+    );
     for (text, why) in [
         (good.trim_end().to_string(), "no line end"),
         (format!("{hash} a.frame.hex\n"), "one space"),

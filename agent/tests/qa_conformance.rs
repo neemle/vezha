@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use prost::Message;
 
 #[allow(dead_code)]
@@ -537,7 +537,8 @@ fn coverage() -> Coverage {
         if let Some((inner, bytes)) = carried(&name) {
             // the base64 text is the same information as the walk of the body below: keep it out of the golden list
             frame.values.retain(|v| {
-                !v.starts_with("Command.params[\"req\"]=") && !v.starts_with("CommandResult.output=")
+                !v.starts_with("Command.params[\"req\"]=")
+                    && !v.starts_with("CommandResult.output=")
             });
             walk(&schema, inner, &bytes, &mut frame)
                 .unwrap_or_else(|e| panic!("{name}: the carried {inner}: {e}"));

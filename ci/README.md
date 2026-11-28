@@ -962,18 +962,21 @@ bash scripts/proto-mirror/test-proto-mirror.sh          # hash.sh, check-mirror.
 bash scripts/client/test-fetch-client-artifacts.sh      # fetch-client-artifacts.sh: 63 cases (55 where symlinks cannot be made)
 ```
 
-### Wire conformance fixtures (VEZHA-59 M5)
+### Wire conformance fixtures (VEZHA-59 M5, M5b)
 
-`proto/conformance/` holds the 29 recorded gRPC frames (format and rules in its `README.md`); the agent test
-`agent/tests/conformance.rs` decodes each with the agent's client types and encodes it again to the same bytes (it also
-pins the sha256 of every frame and fails on a fixture file that no case names or a case without its file). The files
-are part of `proto/`, so `proto.lock` pins them: after any change here run `bash scripts/proto-mirror/sync.sh
---relock --require-mode monorepo` (the `.proto` files and `CONTRACT_VERSION` do not change: test data is not contract).
-The RECORDING stays with the backend (`rust-backend/crates/vezha-backend/wire_fixtures`, rewritten by
-`VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_compat -- --include-ignored`); the two directories are kept identical by
-`scripts/proto-mirror/check-conformance-copy.sh`, which `check-ci-guards.sh` (section 9) runs in every Rust job, so a
-re-recording has to be copied (`cp .../wire_fixtures/*.frame.hex proto/conformance/`, then the agent pin and `--relock`).
-When the backend tests read the mirrored copy, delete the backend directory and that guard section together.
+`proto/conformance/` is the ONE copy of the recorded gRPC frames (format and rules in its `README.md`): the agent tests
+`agent/tests/conformance.rs` and `qa_conformance.rs` and the backend tests (`wire_compat_tests.rs`,
+`wire_conformance_tests.rs`, which read `../../../proto/conformance` from the crate directory, the layout the backend's
+`build.rs` already needs for the `.proto` files) read the same files. The agent decodes each frame with its client types and
+encodes it again to the same bytes, reads the field names of the `.proto` files against a golden list of values and fails
+on a field or enum value that no frame carries; `pins.txt` holds the sha256 of every frame and is written by the recorder.
+The files are part of `proto/`, so `proto.lock` pins them: after any change here run `bash scripts/proto-mirror/sync.sh
+--relock --require-mode monorepo` (the `.proto` files and `CONTRACT_VERSION` do not change for a new frame: test data is not
+contract). RECORDING: `VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_ -- --include-ignored` in `rust-backend/` rewrites the
+frames and `pins.txt` in `proto/conformance` (the database test needs the database). A changed or removed EXISTING frame is a
+wire change: `scripts/ci/check-conformance-changes.sh` (self-test `test-conformance-changes.sh`; run by `check-ci-guards.sh`,
+section 9, where there is a base to compare with, and by `baseline-guard.sh` in the pull-request job, which has the history)
+fails unless `proto/CONTRACT_VERSION` moved and `proto/conformance/CHANGES.md` has a new row for the frame.
 
 ### Arming the proto mirror check
 

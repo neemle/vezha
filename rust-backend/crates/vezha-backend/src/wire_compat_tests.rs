@@ -704,7 +704,11 @@ fn the_encoded_frames_are_the_recorded_bytes() {
         } else {
             Ok(message.clone())
         };
-        assert_eq!(again.expect("the recorded frame decodes"), message, "{name}");
+        assert_eq!(
+            again.expect("the recorded frame decodes"),
+            message,
+            "{name}"
+        );
     }
     if recording() {
         // the pins of every frame of the directory, the one the real server wrote included

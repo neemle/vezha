@@ -616,7 +616,12 @@ pub(crate) fn frames() -> Vec<(String, Vec<u8>)> {
     // the agent refuses before it decodes anything: `error` only, no body
     add(
         "agent_command_result_fs_refused_before_decoding",
-        command_result(q.s("command_id"), false, String::new(), "mcp_fs_disabled".to_string()),
+        command_result(
+            q.s("command_id"),
+            false,
+            String::new(),
+            "mcp_fs_disabled".to_string(),
+        ),
     );
 
     // -- server to agent: one Command per CommandType (the TERMINAL_STOP one is `server_command`)
