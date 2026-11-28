@@ -167,11 +167,18 @@
 //!    SERVER's clock at millisecond resolution, the memory window by the evaluator's; they agree
 //!    to within the latency of the three Redis commands (not measured).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{error, warn};
 use uuid::Uuid;
+// the pure part of the window (the constants, the ring of a series, the refusal reasons, the presence tracker) lives in
+// the domain crate (VEZHA-34 D3a2, step A); the shard, the cluster map, the clock, the sweeper and the NATS watch stay here
+use vezha_domain::alerting_window::{
+    CAP_SWEEP_INTERVAL_MS, MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, PresenceTracker,
+    REFUSAL_LOG_INTERVAL_MS, Refusal, SWEEP_INTERVAL_MS, Sample, Series, SeriesRef, idle_sweep_due,
+    is_expired, parse_presence_beat, presence_beat, release, server_quota,
+};
 
 /// `server_id -> metric_key -> labels_hash -> series`: three levels so that a lookup by
 /// `&str` allocates nothing.
@@ -597,9 +604,10 @@ impl IdleSweeper {
         }
     }
 
-    /// Whether a sweep is due `now_ms`, the last one having run at `last_ms`.
+    /// Whether a sweep is due `now_ms`, the last one having run at `last_ms` (the rule is the domain's,
+    /// `vezha_domain::alerting_window::idle_sweep_due`).
     pub(crate) fn due(last_ms: i64, now_ms: i64) -> bool {
-        now_ms.saturating_sub(last_ms) >= RUN_SWEEP_INTERVAL_MS
+        idle_sweep_due(last_ms, now_ms)
     }
 
     /// Sweeps `windows` when [`Self::due`] at `now_ms`; returns how many series went.

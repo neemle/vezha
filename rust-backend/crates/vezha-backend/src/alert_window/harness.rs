@@ -2,13 +2,14 @@
 //! Redis stub) and the in-memory one fed the SAME samples at the SAME instants, and a seeded
 //! generator of sample streams.
 
+use super::ClusterWindows;
 use super::legacy::update_window_and_get_avg;
-use super::{ClusterWindows, RETENTION_MS, RETENTION_SECS, Sample, SeriesRef};
 use crate::redis_stub::RedisStub;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use uuid::Uuid;
+use vezha_domain::alerting_window::{RETENTION_MS, RETENTION_SECS, Sample, SeriesRef};
 
 /// A small deterministic generator (xorshift64*), so a failing seed is reproducible.
 pub(crate) struct Rng(pub(crate) u64);

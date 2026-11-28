@@ -4,47 +4,57 @@
 //! series keys, and the presence tracker of the "one evaluator only" watch. Moved out of
 //! `vezha-backend/src/alert_window.rs`; the shard with its cap and quota decision (it logs and reads the monotonic clock),
 //! the cluster map, the clock, the idle sweeper and the NATS watch stayed there (step B).
+use std::collections::{HashMap, VecDeque};
+use uuid::Uuid;
+
 /// The number of samples the evaluator averages (its `default_window`).
-pub(crate) const DEFAULT_WINDOW_SAMPLES: usize = 10;
+pub const DEFAULT_WINDOW_SAMPLES: usize = 10;
 
 /// How long an idle series is kept: the `EXPIRE` of the Redis hash it replaces, in seconds.
-pub(crate) const RETENTION_SECS: i64 = 600;
+pub const RETENTION_SECS: i64 = 600;
 
 /// [`RETENTION_SECS`] in milliseconds. A series idle for MORE than this is gone (strict, as in
 /// Redis).
-pub(crate) const RETENTION_MS: i64 = RETENTION_SECS * 1000;
+pub const RETENTION_MS: i64 = RETENTION_SECS * 1000;
 
 /// The hard memory cap of one cluster shard: the most series it holds.
-pub(crate) const MAX_SERIES_PER_CLUSTER: usize = 20_000;
+pub const MAX_SERIES_PER_CLUSTER: usize = 20_000;
 
 /// The share of the cluster cap ONE server may hold: `max_series / SERVER_QUOTA_DIVISOR`. A flood
 /// from one agent (it can invent label sets of a referenced metric) fills its own quota and no
 /// more, so it cannot take the whole cap and starve the new series of the other servers.
-pub(crate) const SERVER_QUOTA_DIVISOR: usize = 4;
+pub const SERVER_QUOTA_DIVISOR: usize = 4;
 
 /// The most series one server may hold in a shard whose cap is `max_series` (at least one).
-pub(crate) fn server_quota(max_series: usize) -> usize {
+pub fn server_quota(max_series: usize) -> usize {
     (max_series / SERVER_QUOTA_DIVISOR).max(1)
 }
 
 /// The most samples one series may be asked to hold (a bound on a caller's `window_size`).
-pub(crate) const MAX_WINDOW_SAMPLES: usize = 1024;
+pub const MAX_WINDOW_SAMPLES: usize = 1024;
 
 /// How often a push may sweep the idle series of its shard, in milliseconds.
-pub(crate) const SWEEP_INTERVAL_MS: i64 = 30_000;
+pub const SWEEP_INTERVAL_MS: i64 = 30_000;
 
 /// How often a push at the memory cap may sweep the idle series to make room, in milliseconds.
-pub(crate) const CAP_SWEEP_INTERVAL_MS: i64 = 1_000;
+pub const CAP_SWEEP_INTERVAL_MS: i64 = 1_000;
 
 /// How often the evaluator loop sweeps the idle series of every shard, in milliseconds.
-pub(crate) const RUN_SWEEP_INTERVAL_MS: i64 = 60_000;
+pub const RUN_SWEEP_INTERVAL_MS: i64 = 60_000;
+
+/// Whether a sweep of the evaluator loop is due `now_ms`, the last one having run at `last_ms`. The ONE signature edit of
+/// this slice (VEZHA-34 D3a2): the body of `IdleSweeper::due`, a method of the backend's runner type (which owns an
+/// `Instant` and the cluster map and so stays there), as a free function; `IdleSweeper::due` now calls it.
+pub fn idle_sweep_due(last_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(last_ms) >= RUN_SWEEP_INTERVAL_MS
+}
 
 /// How often a shard may log that the memory cap refused series, in milliseconds.
-const REFUSAL_LOG_INTERVAL_MS: i64 = 60_000;
+pub const REFUSAL_LOG_INTERVAL_MS: i64 = 60_000;
 
 /// Whether a series last written at `last_ms` is gone at `now_ms` (a clock that went backwards
 /// never expires anything). Strict: idle exactly [`RETENTION_MS`] is still alive.
-pub(crate) fn is_expired(last_ms: i64, now_ms: i64) -> bool {
+pub fn is_expired(last_ms: i64, now_ms: i64) -> bool {
     now_ms.saturating_sub(last_ms) > RETENTION_MS
 }
 
@@ -71,7 +81,7 @@ pub(crate) fn is_expired(last_ms: i64, now_ms: i64) -> bool {
 ///   hundreds of billions of years at one sample a second), so there is no successor and the
 ///   window restarts. This is also what keeps the comparison from overflowing (`stored_seq + 1`
 ///   panicked in a debug build and wrapped to 0 in a release one).
-pub(crate) fn window_continues(
+pub fn window_continues(
     stored_session: &str,
     stored_seq: Option<u64>,
     session_id: &str,
@@ -84,23 +94,23 @@ pub(crate) fn window_continues(
 
 /// The ring of one series: the last values, their running sum and the sample that was stored
 /// last (`session`, `seq`).
-struct Series {
+pub struct Series {
     /// The size the ring was built for; a different `window_size` starts the window over (as a
     /// stored Redis ring of another size was discarded).
-    window_size: usize,
+    pub window_size: usize,
     /// The values, oldest first, at most `window_size`.
-    ring: VecDeque<f64>,
-    sum: f64,
-    last_session: String,
-    last_seq: u64,
+    pub ring: VecDeque<f64>,
+    pub sum: f64,
+    pub last_session: String,
+    pub last_seq: u64,
     /// Whether the newest value is a finite number (see "Known differences", 2).
-    last_was_finite: bool,
+    pub last_was_finite: bool,
     /// When the series was last written, in ms on the window clock (the idle clock).
-    last_ms: i64,
+    pub last_ms: i64,
 }
 
 impl Series {
-    fn fresh(window_size: usize) -> Self {
+    pub fn fresh(window_size: usize) -> Self {
         Series {
             window_size,
             ring: VecDeque::with_capacity(window_size),
@@ -114,7 +124,7 @@ impl Series {
 
     /// Stores a sample and answers the windowed average, or `None` while the window is warming
     /// up. `self` is a series that is alive (an expired one is replaced by a fresh one first).
-    fn push(&mut self, now_ms: i64, value: f64, session_id: &str, seq: u64) -> Option<f64> {
+    pub fn push(&mut self, now_ms: i64, value: f64, session_id: &str, seq: u64) -> Option<f64> {
         let continues = !self.ring.is_empty()
             && self.last_was_finite
             && window_continues(&self.last_session, Some(self.last_seq), session_id, seq);
@@ -149,7 +159,7 @@ impl Series {
 
 /// Why a new series was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
+pub enum Refusal {
     /// The shard holds `max_series` series.
     ClusterCap,
     /// The server holds its quota of series ([`server_quota`]).
@@ -157,7 +167,7 @@ enum Refusal {
 }
 
 /// Gives back `n` series of `server` to its quota.
-fn release(per_server: &mut HashMap<Uuid, usize>, server: Uuid, n: usize) {
+pub fn release(per_server: &mut HashMap<Uuid, usize>, server: Uuid, n: usize) {
     if let Some(held) = per_server.get_mut(&server) {
         *held = held.saturating_sub(n);
         if *held == 0 {
@@ -167,34 +177,34 @@ fn release(per_server: &mut HashMap<Uuid, usize>, server: Uuid, n: usize) {
 }
 
 /// One sample of a series: the value and the `(session, seq)` it carries.
-pub(crate) struct Sample<'a> {
-    pub(crate) value: f64,
-    pub(crate) session_id: &'a str,
-    pub(crate) seq: u64,
+pub struct Sample<'a> {
+    pub value: f64,
+    pub session_id: &'a str,
+    pub seq: u64,
 }
 
 /// Which series a sample belongs to.
-pub(crate) struct SeriesRef<'a> {
-    pub(crate) server_id: Uuid,
-    pub(crate) metric_key: &'a str,
-    pub(crate) dim_hash: &'a str,
+pub struct SeriesRef<'a> {
+    pub server_id: Uuid,
+    pub metric_key: &'a str,
+    pub dim_hash: &'a str,
 }
 
 /// How long a peer counts as alive after its last beat, in milliseconds (three beats).
-const PEER_ALIVE_MS: i64 = 30_000;
+pub const PEER_ALIVE_MS: i64 = 30_000;
 
 /// How often the "another evaluator" error is repeated while the peer keeps beating, in ms.
-const PEER_LOG_INTERVAL_MS: i64 = 60_000;
+pub const PEER_LOG_INTERVAL_MS: i64 = 60_000;
 
 /// Tracks the beats of other evaluators (pure: the caller supplies the time).
-pub(crate) struct PresenceTracker {
+pub struct PresenceTracker {
     own: Uuid,
-    peers: HashMap<Uuid, i64>,
+    pub peers: HashMap<Uuid, i64>,
     last_logged_ms: Option<i64>,
 }
 
 impl PresenceTracker {
-    pub(crate) fn new(own: Uuid) -> Self {
+    pub fn new(own: Uuid) -> Self {
         PresenceTracker {
             own,
             peers: HashMap::new(),
@@ -205,7 +215,7 @@ impl PresenceTracker {
     /// A beat of `instance` was heard at `now_ms`. Returns the number of OTHER live evaluators
     /// when the caller should log the error now (the first sighting, then once a minute),
     /// otherwise `None`. A beat of our own id (the subject echoes it back) counts for nothing.
-    pub(crate) fn heard(&mut self, instance: Uuid, now_ms: i64) -> Option<usize> {
+    pub fn heard(&mut self, instance: Uuid, now_ms: i64) -> Option<usize> {
         if instance == self.own {
             return None;
         }
@@ -235,12 +245,12 @@ impl PresenceTracker {
 }
 
 /// The text of the beat of `instance`.
-pub(crate) fn presence_beat(instance: Uuid) -> Vec<u8> {
+pub fn presence_beat(instance: Uuid) -> Vec<u8> {
     format!("{{\"instance\":\"{instance}\"}}").into_bytes()
 }
 
 /// The instance id inside a beat, if the payload is one.
-pub(crate) fn parse_presence_beat(payload: &[u8]) -> Option<Uuid> {
+pub fn parse_presence_beat(payload: &[u8]) -> Option<Uuid> {
     let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
     value.get("instance")?.as_str()?.parse().ok()
 }

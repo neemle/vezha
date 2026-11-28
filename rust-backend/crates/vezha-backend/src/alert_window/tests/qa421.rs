@@ -9,6 +9,7 @@ use crate::alert_window::harness::Both;
 use crate::alert_window::*;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
+use vezha_domain::alerting_window::DEFAULT_WINDOW_SAMPLES;
 
 /// splitmix64: a generator that shares nothing with the dev's xorshift.
 struct Mix(u64);

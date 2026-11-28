@@ -47,7 +47,7 @@
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tokio_postgres::Client as PgClient;
 use tokio_postgres::GenericClient;
 use tracing::{error, info, warn};
@@ -55,17 +55,18 @@ use uuid::Uuid;
 // the pure alerting rules live in the domain crate (VEZHA-34 D3a); named here directly, not through `compat`
 use vezha_domain::alerting::{
     AlertRule, CooldownKey, ORPHAN_GRACE_SECS, RuleTrigger, Severity, cooldown_lock_name,
-    effective_cooldown_secs, evaluate_threshold, is_past_resolve_window, is_worse_breach,
-    keep_worst_breach,
+    effective_cooldown_secs, is_past_resolve_window, is_worse_breach,
+};
+// the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
+use vezha_domain::alerting_judge::{
+    GroupIncidentRef, MetricPoint, Verdicts, incident_holds_cooldown, judge_message,
 };
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
 
-use crate::alert_window::{
-    AbortOnDrop, ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef,
-    spawn_presence_watch,
-};
+use crate::alert_window::{AbortOnDrop, ClusterWindows, IdleSweeper, spawn_presence_watch};
 use crate::{PgConn, PgPool};
+use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, Sample, SeriesRef};
 
 /// Telemetry payload published by Ingress after accepting agent data.
 #[derive(Deserialize, Clone)]
@@ -638,22 +639,29 @@ async fn evaluate(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cluster_id = telemetry.cluster_id.unwrap_or_default();
     // only the metrics that a rule of the cluster names get a window (see `judge_message`)
-    let (triggers, verdicts) = judge_message(rules, telemetry, |metric, dim_hash| {
-        windows.push(
-            cluster_id,
-            &SeriesRef {
-                server_id: telemetry.server_id,
-                metric_key: &metric.metric_key,
-                dim_hash,
-            },
-            &Sample {
-                value: metric.value,
-                session_id: &telemetry.session_id,
-                seq: telemetry.seq,
-            },
-            DEFAULT_WINDOW_SAMPLES,
-        )
-    });
+    // (the rule is the domain's, `vezha_domain::alerting_judge`; the evaluator passes it the window and the logger of a
+    // filter that does not parse, `note_malformed_filter`: once per rule id per process, as before the move)
+    let (triggers, verdicts) = judge_message(
+        rules,
+        &telemetry.metrics,
+        |metric, dim_hash| {
+            windows.push(
+                cluster_id,
+                &SeriesRef {
+                    server_id: telemetry.server_id,
+                    metric_key: &metric.metric_key,
+                    dim_hash,
+                },
+                &Sample {
+                    value: metric.value,
+                    session_id: &telemetry.session_id,
+                    seq: telemetry.seq,
+                },
+                DEFAULT_WINDOW_SAMPLES,
+            )
+        },
+        note_malformed_filter,
+    );
 
     // Fire standalone rule incidents
     for trigger in triggers.values() {

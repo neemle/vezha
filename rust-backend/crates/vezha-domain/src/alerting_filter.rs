@@ -2,7 +2,15 @@
 //! persisted dimension of an incident), the rule that selects a label set (`matches_dimension_filter`) and the check
 //! the routes make before a filter is stored (`validate_dimension_filter`). Moved out of `vezha-backend/src/alert_eval.rs`
 //! with the one edit the logging needs; see `rust-backend/TESTING.md`, `## VEZHA-34 D3a2`.
-fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
+use serde::Deserialize;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+/// The dimension of a label set: `default` for none, else the first 8 bytes of the SHA-256 of the `key=value` pairs sorted
+/// by key and joined by `,`, as 16 lower-case hex digits. PERSISTED (`incidents.metadata_json`, `dim_hash`) and compared
+/// across replicas: the algorithm, the field order, the separator and the encoding are a data migration, never a refactor
+/// (`alerting_tests`-style golden values: `qa_d3a_the_dimension_hash_golden_values`).
+pub fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
     if labels.is_empty() {
         return "default".to_string();
     }
@@ -25,11 +33,17 @@ fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
 /// so a rule meant for one mount or interface alerted on all of them). The create and
 /// update routes reject such a filter ([`validate_dimension_filter`]); one that was stored
 /// before that stays in the table, and its rule goes quiet with a single log line per rule
-/// id per process ([`note_malformed_filter`]).
-fn matches_dimension_filter(
+/// id per process (`note_malformed_filter` in the evaluator).
+///
+/// The logging seam (VEZHA-34 D3a2, the ONE edit of the move): the domain does not log, so the call
+/// the evaluator made at this point, `note_malformed_filter(rule_id)`, is `on_malformed_filter(rule_id)`
+/// here, called at the same point, once per evaluation of a filter that does not parse, with the id of the
+/// rule; the once-per-rule-id memory and the `warn!` stay in the evaluator, whose function is passed in.
+pub fn matches_dimension_filter(
     rule_id: Uuid,
     filter_json: Option<&str>,
     labels: &HashMap<String, String>,
+    on_malformed_filter: impl FnOnce(Uuid),
 ) -> bool {
     let Some(json) = filter_json else {
         return true;
@@ -37,7 +51,7 @@ fn matches_dimension_filter(
     let filter: HashMap<String, String> = match serde_json::from_str(json) {
         Ok(f) => f,
         Err(_) => {
-            note_malformed_filter(rule_id);
+            on_malformed_filter(rule_id);
             return false;
         }
     };
@@ -48,14 +62,14 @@ fn matches_dimension_filter(
 
 /// The largest filter text, key and value (bytes) and the most keys the routes accept. The
 /// evaluator itself accepts any size; these bound what a client can store.
-const MAX_FILTER_JSON_BYTES: usize = 4096;
-const MAX_FILTER_KEYS: usize = 16;
-const MAX_FILTER_KEY_BYTES: usize = 128;
-const MAX_FILTER_VALUE_BYTES: usize = 1024;
+pub const MAX_FILTER_JSON_BYTES: usize = 4096;
+pub const MAX_FILTER_KEYS: usize = 16;
+pub const MAX_FILTER_KEY_BYTES: usize = 128;
+pub const MAX_FILTER_VALUE_BYTES: usize = 1024;
 
 /// The key/value pairs of a filter in document order, so that a repeated key is visible (a
 /// `HashMap` keeps the last one silently).
-struct FilterPairs(Vec<(String, String)>);
+pub struct FilterPairs(pub Vec<(String, String)>);
 
 impl<'de> Deserialize<'de> for FilterPairs {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -89,7 +103,7 @@ impl<'de> Deserialize<'de> for FilterPairs {
 /// value, trailing text, blank text); a repeated key; an empty or whitespace-padded key; an
 /// empty or whitespace-only value; a control character (NUL among them) in a key or value;
 /// and a filter over the size limits.
-pub(crate) fn validate_dimension_filter(filter_json: &str) -> Result<(), &'static str> {
+pub fn validate_dimension_filter(filter_json: &str) -> Result<(), &'static str> {
     if filter_json.len() > MAX_FILTER_JSON_BYTES {
         return Err("is too long");
     }

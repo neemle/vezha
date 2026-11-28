@@ -3,6 +3,14 @@
 //! `metadata_json` an incident was stored with (`incident_holds_cooldown`, `GroupIncidentRef`). Moved out of
 //! `vezha-backend/src/alert_eval.rs` with the one edit the logging needs; see `rust-backend/TESTING.md`,
 //! `## VEZHA-34 D3a2`.
+use crate::alerting::{AlertRule, CooldownKey, RuleTrigger, evaluate_threshold, keep_worst_breach};
+use crate::alerting_filter::{compute_dim_hash, matches_dimension_filter};
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+/// One metric of the telemetry payload (the NATS `vezha.telemetry.accepted` message). Moved with `judge_message`, the only
+/// rule that reads it; `Deserialize` is the payload's own derive, it is not an API type.
 #[derive(Deserialize, Clone)]
 pub struct MetricPoint {
     pub metric_key: String,
@@ -24,21 +32,21 @@ pub struct MetricPoint {
 /// * breaching: evaluated and at or past a threshold;
 /// * indeterminate: everything else; it has no entry at all.
 #[derive(Default)]
-struct Verdicts {
-    rules: HashMap<Uuid, RuleVerdict>,
+pub struct Verdicts {
+    pub rules: HashMap<Uuid, RuleVerdict>,
 }
 
 #[derive(Default)]
-struct RuleVerdict {
+pub struct RuleVerdict {
     /// Dimension hashes evaluated and breaching.
-    breaching: HashSet<String>,
+    pub breaching: HashSet<String>,
     /// Dimension hashes evaluated and not breaching.
-    clear: HashSet<String>,
+    pub clear: HashSet<String>,
 }
 
 impl Verdicts {
     /// The rule's condition was evaluated for this dimension on this message.
-    fn record(&mut self, rule_id: Uuid, dim_hash: &str, breached: bool) {
+    pub fn record(&mut self, rule_id: Uuid, dim_hash: &str, breached: bool) {
         let verdict = self.rules.entry(rule_id).or_default();
         let side = if breached {
             &mut verdict.breaching
@@ -49,14 +57,14 @@ impl Verdicts {
     }
 
     /// This dimension of the rule was evaluated and does not breach.
-    fn dimension_is_clear(&self, rule_id: Uuid, dim_hash: &str) -> bool {
+    pub fn dimension_is_clear(&self, rule_id: Uuid, dim_hash: &str) -> bool {
         self.rules
             .get(&rule_id)
             .is_some_and(|v| v.clear.contains(dim_hash) && !v.breaching.contains(dim_hash))
     }
 
     /// The rule was evaluated on at least one dimension and none of them breaches.
-    fn rule_is_clear(&self, rule_id: Uuid) -> bool {
+    pub fn rule_is_clear(&self, rule_id: Uuid) -> bool {
         self.rules
             .get(&rule_id)
             .is_some_and(|v| v.breaching.is_empty() && !v.clear.is_empty())
@@ -67,7 +75,7 @@ impl Verdicts {
     /// all breach is still triggering; one with a rule this message could not evaluate and no
     /// rule found clear is indeterminate: either way it stays open (VEZHA-111, as VEZHA-133 for a
     /// rule). An empty `rules` is decided by the caller (`group_condition_is_clear`).
-    fn group_is_clear(&self, rules: &[Uuid]) -> bool {
+    pub fn group_is_clear(&self, rules: &[Uuid]) -> bool {
         rules.iter().any(|rule_id| self.rule_is_clear(*rule_id))
     }
 
@@ -81,7 +89,7 @@ impl Verdicts {
     ///   condition to be indeterminate about, so it is resolved once it is past
     ///   `ORPHAN_GRACE_SECS`. (A group incident of VEZHA-111 or later is decided by
     ///   `group_is_clear` instead, in `resolve_stale_incidents`.)
-    fn may_resolve(&self, rule_id: Option<Uuid>, metadata_json: Option<&str>) -> bool {
+    pub fn may_resolve(&self, rule_id: Option<Uuid>, metadata_json: Option<&str>) -> bool {
         let Some(rule_id) = rule_id else {
             return true;
         };
@@ -101,10 +109,10 @@ impl Verdicts {
 
 /// What auto-resolve reads of the metadata of a group incident written by VEZHA-111 or later.
 #[derive(Debug, PartialEq)]
-struct GroupIncidentRef {
-    group_id: Uuid,
-    rule_ids: Vec<Uuid>,
-    metric_keys: Vec<String>,
+pub struct GroupIncidentRef {
+    pub group_id: Uuid,
+    pub rule_ids: Vec<Uuid>,
+    pub metric_keys: Vec<String>,
 }
 
 impl GroupIncidentRef {
@@ -112,7 +120,7 @@ impl GroupIncidentRef {
     /// not JSON, a rule incident (it has a `rule_id`; whatever else it carries), an incident that
     /// stores the group id alone (stored before VEZHA-111: no backfill, it keeps the orphan
     /// grace), or a group id or rule id that is not a UUID.
-    fn parse(metadata_json: Option<&str>) -> Option<Self> {
+    pub fn parse(metadata_json: Option<&str>) -> Option<Self> {
         let meta = serde_json::from_str::<serde_json::Value>(metadata_json?).ok()?;
         if meta.get("rule_id").is_some() {
             return None;
@@ -152,7 +160,7 @@ impl GroupIncidentRef {
 /// * a group incident holds it for its group only;
 /// * an incident with no metadata, or metadata that is not JSON, of another rule or another
 ///   group, holds nothing.
-fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -> bool {
+pub fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -> bool {
     let Some(meta) = metadata_json.and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
     else {
         return false;
@@ -178,10 +186,18 @@ fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -
 /// no rule names is never judged, so its window would be computed and thrown away, and an agent
 /// that sends thousands of such metrics or label sets must not be able to fill the memory cap of
 /// the cluster (VEZHA-21 review, `alert_window`: "Which series get a window").
-fn judge_message(
+///
+/// The two edits of the move (VEZHA-34 D3a2), both at the signature: `metrics` is `telemetry.metrics` (the payload
+/// struct `TelemetryAccepted`, with its ids and session, stays in the evaluator; only `.metrics` was ever read), and
+/// `on_malformed_filter` is the logging seam of `matches_dimension_filter`: it is called with the id of a rule whose
+/// dimension filter does not parse, once per (metric, rule) evaluation that reaches the filter, exactly where the
+/// evaluator used to call `note_malformed_filter`; it is not called for a metric no rule names, for a metric `average`
+/// answers `None` for, for a rule of another metric, or for a filter that parses.
+pub fn judge_message(
     rules: &[AlertRule],
-    telemetry: &TelemetryAccepted,
+    metrics: &[MetricPoint],
     mut average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
+    mut on_malformed_filter: impl FnMut(Uuid),
 ) -> (HashMap<Uuid, RuleTrigger>, Verdicts) {
     let mut triggers: HashMap<Uuid, RuleTrigger> = HashMap::new();
     let mut verdicts = Verdicts::default();
@@ -189,7 +205,7 @@ fn judge_message(
     // and a cluster tens of rules, so asking `rules.iter().any(..)` per metric is a scan each
     let referenced: HashSet<&str> = rules.iter().map(|r| r.metric_key.as_str()).collect();
 
-    for metric in &telemetry.metrics {
+    for metric in metrics {
         if !referenced.contains(metric.metric_key.as_str()) {
             continue;
         }
@@ -206,6 +222,7 @@ fn judge_message(
                 rule.id,
                 rule.dimension_filter_json.as_deref(),
                 &metric.labels,
+                &mut on_malformed_filter,
             ) {
                 continue;
             }
