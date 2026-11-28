@@ -12,7 +12,11 @@ import { OUT_DIR } from '../../lib/world.mjs';
 
 /** The needles found in a text, by name. Exported for the self-check: a scan that cannot find is worthless. */
 export function findings(text, needles) {
-  return needles.filter((n) => n.value && text.includes(n.value)).map((n) => n.name);
+  const found = needles.filter((n) => n.value && text.includes(n.value)).map((n) => n.name);
+  // the PATTERN of a token (TL-V25-07, BA control 5), not only the tokens this run minted: any `vzm_` credential
+  // in a log or a row is a leak, whoever minted it. The flood's invalid tokens are the only ones that may be sent.
+  if (/vzm_[A-Za-z0-9_-]{49}/.test(text)) found.push('a vzm_ token pattern');
+  return found;
 }
 
 /**

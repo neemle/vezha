@@ -63,3 +63,7 @@ ln -sfn .env "$R/deny/alias-to-env"
 printf 'public\n' > "$R/pub/open.txt"
 printf 'private\n' > "$R/private/hidden.txt"
 printf 'outside every root\n' > /srv/outside/outside.txt
+# a HARD link inside the root to a file outside it (the documented residual: a read is by inode)
+ln -f /srv/outside/outside.txt "$R/links/hard-out.txt"
+# an escape sequence, a zero-width space and a tag character: the text shown is neutralised, the hash is of the raw bytes
+printf 'plain \033[31mred\033[0m zero\342\200\213width tag\363\240\201\201 end\n' > "$R/data/ctrl.txt"

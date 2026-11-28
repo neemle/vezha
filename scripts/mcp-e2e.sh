@@ -238,7 +238,7 @@ up() {
   docker exec "$P-runner" mkdir -p /work
   tar -C "$ROOT/tests/e2e/mcp-fs" --exclude=node_modules --exclude=out -cf - . | docker cp - "$P-runner:/work"
   # the registry is the one thing from outside the stack: retry it, a flaky network must not look like a failed suite
-  docker exec "$P-runner" sh -c 'mkdir -p /work/out && cd /work && for i in 1 2 3 4 5; do npm ci --no-audit --no-fund --loglevel=error --fetch-retries=5 --fetch-retry-mintimeout=3000 && exit 0; sleep 15; done; exit 1' \
+  docker exec "$P-runner" sh -c 'mkdir -p /work/out && cd /work && for i in 1 2 3 4 5; do timeout 150 npm ci --no-audit --no-fund --loglevel=error --fetch-retries=5 --fetch-retry-mintimeout=3000 && exit 0; sleep 15; done; exit 1' \
     || die "npm ci failed in the runner (is the npm registry reachable?)"
 
   wait_http "Keycloak" "http://$P-kc:8180/realms/vezha/.well-known/openid-configuration" 120

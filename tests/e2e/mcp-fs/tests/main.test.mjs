@@ -13,6 +13,7 @@ import { lifecycle } from './groups/lifecycle.mjs';
 import { relay } from './groups/relay.mjs';
 import { rateLimits, hangup } from './groups/limits.mjs';
 import { sdk } from './groups/sdk.mjs';
+import { extras } from './groups/extras.mjs';
 import { plant, scan } from './groups/scan.mjs';
 
 const only = process.env.E2E_ONLY ? new RegExp(process.env.E2E_ONLY, 'i') : null;
@@ -43,6 +44,7 @@ group('5 token lifecycle, kill switch, demotion and expiry', () => lifecycle(wor
 group('6 an agent on another node (NATS relay)', () => relay(world));
 group('7 a client that hangs up', () => hangup(world));
 group('8 a real MCP client (the official SDK)', () => sdk(world));
+group('8b hostile content, hard links, transport edges', () => extras(world));
 group('9 the planted reads', () => plant(world));
 group('10 limits: 429 and the flood of invalid tokens', () => rateLimits(world));
 group('11 planted-secret scan of every log, NATS and the database', () => scan(world));

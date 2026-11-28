@@ -165,6 +165,11 @@ export function lifecycle(world, expiring) {
     await world.rest.ok(world.owner, 'DELETE', `/api/clusters/${world.cluster}/members/${world.adminC.id}`, undefined, [200, 204]);
     const res = await readHello(client);
     assert.equal(res.status, 401, res.text.slice(0, 300));
+    // removed and added again: the old token is NOT revived
+    await world.rest.ok(world.owner, 'POST', `/api/clusters/${world.cluster}/members`, { email: world.adminC.email, role: 'Admin' });
+    assert.equal((await readHello(client)).status, 401, 'a re-added member does not get the old token back');
+    const rows = (await world.audit()).filter((r) => r.actorType === 'McpToken' && r.metadata?.tokenName === 'by-admin-c');
+    console.log(`    removal: the refused call is on record as ${JSON.stringify(rows.map((r) => [r.metadata.tool, r.metadata.status, r.metadata.reason]))}`);
   });
 
   it('a token cannot be minted by someone below Admin, nor for a server of another cluster', async () => {

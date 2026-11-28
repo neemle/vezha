@@ -49,6 +49,28 @@ export function rateLimits(world) {
     // the REST API of a signed-in user is not touched by the brake of /mcp
     assert.equal((await world.rest.as(world.owner, 'GET', '/api/auth/me')).status, 200);
   });
+
+  it('PINNED (TL-V25-02): the first use of a token minted while a flood from the same source is on is braked, and heals by itself', async () => {
+    const attacker = new McpHttp({ token: 'x', era: 'modern', seen: [] });
+    for (let i = 0; i < 80; i++) {
+      attacker.token = `vzm_${String(1000 + i)}${'D'.repeat(39)}`;
+      await attacker.rpc('tools/list');
+    }
+    const fresh = world.client(await world.mint({ name: 'fresh-under-flood' }), 'modern');
+    const t0 = Date.now();
+    const statuses = [];
+    let ok = false;
+    while (Date.now() - t0 < 90_000 && !ok) {
+      attacker.token = `vzm_${String(2000 + statuses.length)}${'E'.repeat(39)}`;
+      await attacker.rpc('tools/list'); // the flood goes on
+      const res = await fresh.rpc('tools/list');
+      statuses.push(res.status);
+      ok = res.status === 200;
+      if (!ok) await sleep(500);
+    }
+    console.log(`    first use of a new token under a flood from its own source (TRUSTED_PROXY_COUNT unset): statuses ${statuses.join(',')} after ${Date.now() - t0} ms`);
+    assert.ok(ok, 'the token is served once it has been found in the database');
+  });
 }
 
 export function hangup(world) {
