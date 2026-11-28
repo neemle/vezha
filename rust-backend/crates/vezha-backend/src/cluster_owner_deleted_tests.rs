@@ -104,6 +104,11 @@ const DECIDERS: &[&str] = &[
     "update_cluster",
     "get_cluster_my_role",
     "get_prometheus_user_metrics",
+    // VEZHA-25 A3 (`mcp/repo.rs`): the facts of an MCP call and the "may create a grant" question. Both
+    // read membership on purpose by the EXPLICIT rule of decision Q3 (no platform-admin and no legacy
+    // grant derivation) and both ask the owner's standing through the shared SQL form
+    "load_call_facts",
+    "is_explicit_owner",
 ];
 const NOT_DECIDERS: &[(&str, &str)] = &[
     (
@@ -424,6 +429,20 @@ const RESOLVER_NAMES: &[&str] = &[
 const ROUTES_OUTSIDE_THE_GUARD: &[(&str, &str)] = &[
     ("/healthz", "no cluster"),
     ("/api/health", "no cluster"),
+    // VEZHA-25 A3: the stubs read no cluster data (they sign the caller in and answer 404 or 501); slice A4
+    // replaces them with handlers that reach the resolver, and these three entries go with the stubs
+    (
+        "/api/clusters/{cluster_id}/mcp/",
+        "VEZHA-25 A3 stubs: answer before any cluster data is read; A4's handlers reach the resolver and this entry goes",
+    ),
+    (
+        "/api/clusters/{cluster_id}/servers/{server_id}/mcp",
+        "VEZHA-25 A3 stubs (settings and probe of a server): as above",
+    ),
+    (
+        "/mcp =>",
+        "the MCP protocol endpoint: outside /api, authenticated by its own token (A5); the token's call is decided by mcp::authz, which asks the owner's standing in `load_call_facts`",
+    ),
     ("/api/downloads/", "agent binaries"),
     ("/metrics", "the backend's own metrics"),
     ("/api/auth/", "sign-in"),

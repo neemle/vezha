@@ -155,10 +155,53 @@ glob = "rust-backend/crates/vezha-backend/src/integration/**"
 layer = "adapters"
 note = "interim home of the Keycloak client until VEZHA-36 O3"
 
+# mcp/ (VEZHA-25 A3, decision Q13): the SQL of the module lives in repo.rs only, mapped to the adapters layer; every other
+# file is the backend layer and holds no statement (mcp_routes_tests::only_repo_rs_holds_sql). One entry per file on
+# purpose: a file a later slice adds (A4 and A5: protocol.rs, tools/...) is `unmapped-file` until it is decided here.
 [[module]]
-glob = "rust-backend/crates/vezha-backend/src/mcp/**"
+glob = "rust-backend/crates/vezha-backend/src/mcp/repo.rs"
+layer = "adapters"
+note = "the MCP tables, the MCP audit insert and the agent capabilities store (VEZHA-25 A3, Q13): the module's only SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/mod.rs"
 layer = "backend"
-note = "the MCP endpoint (VEZHA-25 A3): the module and its mod line are reserved by VEZHA-37 H0"
+note = "the MCP module root: the switch, the runtime state, the module map (VEZHA-25 A3; reserved by VEZHA-37 H0)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/admin.rs"
+layer = "backend"
+note = "the REST administration of MCP: the stubs of A3, filled by A4"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/endpoint.rs"
+layer = "backend"
+note = "POST /mcp: the stub of A3, filled by A5"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/authz.rs"
+layer = "backend"
+note = "the per-call authorisation of an MCP call (decide, authorize, authorize_call)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/audit.rs"
+layer = "backend"
+note = "the metadata-only, fail-closed audit row of an MCP call"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/limits.rs"
+layer = "backend"
+note = "the per-token and the global negative limiters of /mcp"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/token.rs"
+layer = "backend"
+note = "the vzm_ token: generation, hash, name and lifetime rules, the header-only reader"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/mcp/capabilities.rs"
+layer = "backend"
+note = "the bound on Hello.capabilities at the admission (N2)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/startup.rs"

@@ -5344,6 +5344,9 @@ async fn resolve_admission(
             &[&agent_ver, &arch, &record_ip, &has_gui, &server_id],
         )
         .await;
+    // VEZHA-25 A3 (N2): the capabilities, BOUNDED (at most 32 entries of at most 64 bytes), in a
+    // statement of their own so that a database without the column loses nothing above
+    crate::mcp::capabilities::record_hello_capabilities(db, server_id, &hello.capabilities).await;
     // VEZHA-1: the hello is admitted (any refusal returned above): its address is pinned when
     // that can change anything (F5) and the policy did not ignore it for a geo block (F3), and the
     // mode is decided again against the pin that STANDS afterwards, so that of two hellos racing
@@ -8267,3 +8270,6 @@ mod stream_cleanup_order_tests;
 
 #[cfg(test)]
 mod client_cert_tests;
+
+#[cfg(test)]
+mod mcp_capabilities_tests;

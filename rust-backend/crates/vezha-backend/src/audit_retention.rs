@@ -64,6 +64,14 @@ pub(crate) const ENV_DRY_RUN: &str = "AUDIT_DB_RETENTION_DRY_RUN";
 pub(crate) const DEFAULT_RETENTION_DAYS: u32 = 30;
 /// 100 years: the largest value the setting takes (a bound for the interval arithmetic).
 pub(crate) const MAX_RETENTION_DAYS: u32 = 36_500;
+/// The retention of the rows whose action starts with `Mcp` (VEZHA-25 A3, decision Q8): 180 days, apart
+/// from the global setting. The evidence of what an AI client read or did on a customer's host must
+/// outlive the 30 days of the other rows. A global setting LONGER than this keeps them as long as
+/// everything else (a row is deleted only when it is older than BOTH cutoffs); `AUDIT_DB_RETENTION_DAYS=0`
+/// (retention off) keeps everything. The number is also written in the two statements below (a constant
+/// cannot be spliced into a `const &str`); `the_mcp_retention_in_the_statements_is_the_constant` pins them
+/// together.
+pub(crate) const MCP_RETENTION_DAYS: u32 = 180;
 
 /// `days` as the statements take it: at most `MAX_RETENTION_DAYS`. `None` for 0: `retention_from_
 /// value` never yields 0 days (0 is OFF), and `run_once` / `count_due` refuse it themselves, send
@@ -201,11 +209,13 @@ pub(crate) fn wait_after(outcome: &RunOutcome) -> Duration {
 }
 
 /// One batch: the oldest due rows, taken `FOR UPDATE SKIP LOCKED`, deleted by id. `$1` the
-/// retention in days, `$2` the batch size.
+/// retention in days, `$2` the batch size. A row whose action starts with `Mcp` is due only when it
+/// is also older than [`MCP_RETENTION_DAYS`] (decision Q8).
 pub(crate) const DELETE_BATCH_SQL: &str = "\
 WITH doomed AS ( \
   SELECT id FROM audit_log \
   WHERE created_at < NOW() - make_interval(days => $1::INT) \
+    AND (left(action, 3) <> 'Mcp' OR created_at < NOW() - interval '180 days') \
   ORDER BY created_at \
   LIMIT $2 \
   FOR UPDATE SKIP LOCKED \
@@ -220,6 +230,7 @@ pub(crate) const DUE_SQL: &str = "\
 SELECT count(*)::BIGINT, min(created_at)::TEXT FROM ( \
   SELECT created_at FROM audit_log \
   WHERE created_at < NOW() - make_interval(days => $1::INT) \
+    AND (left(action, 3) <> 'Mcp' OR created_at < NOW() - interval '180 days') \
   ORDER BY created_at \
   LIMIT 1000001 \
 ) due";
@@ -567,7 +578,8 @@ pub(crate) fn start(
             } else {
                 info!(
                     retention_days = days,
-                    "audit retention worker started (rows older than this are deleted)"
+                    mcp_retention_days = MCP_RETENTION_DAYS.max(days),
+                    "audit retention worker started (rows older than this are deleted; `Mcp` rows are kept for the second number)"
                 );
             }
             let settings = Settings { days, dry_run };

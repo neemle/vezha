@@ -3540,10 +3540,18 @@ pub(crate) type PathPredicate = fn(&str) -> bool;
 /// the agent or stream (live telemetry, the historical-metrics stream, services,
 /// docker, terminal, vnc) moved to the streaming suite; what is left is the
 /// prometheus scrape endpoints.
-pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] =
-    &[("prometheus scrape endpoints", |p| {
+pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
+    ("prometheus scrape endpoints", |p| {
         p.starts_with("/api/prometheus/")
-    })];
+    }),
+    // (VEZHA-25 A3) the `/mcp` endpoint and the administration routes of MCP are stubs (404 while MCP is
+    // off, 501 once it is on): their behaviour is slices A4 (admin) and A5 (protocol), which move them into
+    // a suite of their own; `mcp_routes_tests` pins what the stubs answer meanwhile
+    (
+        "MCP routes (VEZHA-25: stubs of A3, behaviour of A4 and A5)",
+        |p| p == "/mcp" || p.ends_with("/mcp") || p.contains("/mcp/"),
+    ),
+];
 
 /// (VEZHA-78 F9) The text between the parenthesis that follows `marker` and its
 /// closing one (nested parentheses, quotes of `DEFAULT ''` and `NOW()` included).
@@ -3735,14 +3743,39 @@ mod tests {
     }
 
     #[test]
-    fn the_only_deferred_group_left_is_prometheus() {
+    fn the_deferred_groups_left_are_prometheus_and_the_mcp_stubs() {
         let deferred: Vec<&str> = DEFERRED_GROUPS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(deferred, vec!["prometheus scrape endpoints"]);
+        assert_eq!(
+            deferred,
+            vec![
+                "prometheus scrape endpoints",
+                "MCP routes (VEZHA-25: stubs of A3, behaviour of A4 and A5)"
+            ]
+        );
         let (_, matches) = DEFERRED_GROUPS[0];
         assert!(matches("/api/prometheus/user/{user_id}"));
         assert!(!matches(
             "/api/clusters/{cluster_id}/servers/{server_id}/terminal"
         ));
+        let (_, mcp) = DEFERRED_GROUPS[1];
+        for path in [
+            "/mcp",
+            "/api/clusters/{cluster_id}/mcp/tokens",
+            "/api/clusters/{cluster_id}/mcp/tokens/{token_id}",
+            "/api/clusters/{cluster_id}/mcp/revoke-all",
+            "/api/clusters/{cluster_id}/servers/{server_id}/mcp",
+            "/api/clusters/{cluster_id}/servers/{server_id}/mcp/probe",
+        ] {
+            assert!(mcp(path), "{path}");
+        }
+        for path in [
+            "/api/clusters/{cluster_id}/members",
+            "/api/clusters/{cluster_id}/servers/{server_id}/terminal",
+            "/api/prometheus/user/{user_id}",
+            "/mcpx",
+        ] {
+            assert!(!mcp(path), "{path}");
+        }
     }
 
     // ---- VEZHA-78 F6: the runner's own logic ------------------------------

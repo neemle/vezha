@@ -462,7 +462,10 @@ const AUTH_HELPERS: [&str; 2] = ["customer_action(", "require_prometheus_auth("]
 
 /// The routes that authenticate no user by design: health, sign-in, the public config, the
 /// agent download, the API description.
-const PUBLIC_HANDLERS: [&str; 12] = [
+const PUBLIC_HANDLERS: [&str; 13] = [
+    // (VEZHA-25 A3) `POST /mcp`, outside /api: it authenticates itself with its own `vzm_` token (the
+    // header only), decided by `mcp::authz`, not with a Keycloak user; slice A5 fills it
+    "mcp_endpoint",
     "health",
     "healthz",
     "login",

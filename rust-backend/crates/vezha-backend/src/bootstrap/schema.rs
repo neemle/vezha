@@ -486,6 +486,159 @@ CREATE TABLE IF NOT EXISTS revoked_agent_certs (
     reason TEXT NOT NULL DEFAULT '',
     revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- VEZHA-25 A3 (MCP access to managed servers, wave A: read-only file access). Every statement is
+-- additive and idempotent, nothing here rewrites or deletes a row.
+--
+-- The capabilities an agent advertised in its last admitted Hello, BOUNDED (at most 32 entries of
+-- at most 64 bytes, see mcp::capabilities): the MCP gate reads `mcp_fs_v1` here. Empty for a server
+-- that has not connected since this column exists, so MCP stays refused until its next Hello.
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS agent_capabilities TEXT[] NOT NULL DEFAULT '{}';
+
+-- The MCP access tokens of a cluster. ONLY the SHA-256 of the token is stored (`token_hash`) with its
+-- first 10 characters (`token_prefix`, `vzm_` and the 6 character PUBLIC id, which is independent of the
+-- secret, for the list); no column holds the token.
+-- `created_by` is the user the token ACTS as: every call re-derives that user's standing and role.
+-- `expires_at` is mandatory. A token dies with its cluster, its minting user and (grants) its servers.
+CREATE TABLE IF NOT EXISTS mcp_tokens (
+    id UUID PRIMARY KEY,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    created_by UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+    token_prefix TEXT NOT NULL,
+    token_hash BYTEA NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ NULL,
+    revoked_by UUID NULL,
+    revoked_reason TEXT NULL,
+    last_used_at TIMESTAMPTZ NULL,
+    last_used_ip TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_tokens_cluster_user ON mcp_tokens (cluster_id, created_by);
+
+-- What a token may reach: one row per (token, server). `level` is an enum with an explicit value
+-- per tool family ('read' now, 'full' reserved for the exec wave), never a wildcard.
+-- `requires_approval` is RESERVED (Q10, wave C): a grant that has it set is refused at every call
+-- until the approval flow exists, so no token has to be migrated when it does.
+CREATE TABLE IF NOT EXISTS mcp_token_grants (
+    token_id UUID NOT NULL REFERENCES mcp_tokens(id) ON DELETE CASCADE,
+    server_id UUID NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    level TEXT NOT NULL CHECK (level IN ('read', 'full')),
+    requires_approval BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (token_id, server_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_token_grants_server ON mcp_token_grants (server_id);
+
+-- The per-server switch (the second of the four layers): no row means 'off'. `roots` are the cloud
+-- roots (the agent intersects them with its own host roots); `full_until` is the time box of 'full'.
+CREATE TABLE IF NOT EXISTS server_mcp_settings (
+    server_id UUID PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL DEFAULT 'off' CHECK (mode IN ('off', 'read', 'full')),
+    full_until TIMESTAMPTZ NULL,
+    roots JSONB NOT NULL DEFAULT '[]'::JSONB,
+    updated_by UUID NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- A member who is removed or whose role changes loses the tokens he minted, in the same statement:
+-- a member removed and added again (or promoted back) must not revive an old token. The rule lives in
+-- the database so that every way of changing a membership (the routes, a script, the legacy sync)
+-- has it. The token is revoked, never deleted: its audit rows keep their token id.
+CREATE OR REPLACE FUNCTION mcp_revoke_tokens_of_changed_member() RETURNS trigger AS $vezha25$
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.role IS NOT DISTINCT FROM OLD.role THEN
+        RETURN NULL;
+    END IF;
+    UPDATE mcp_tokens
+       SET revoked_at = NOW(),
+           revoked_reason = CASE WHEN TG_OP = 'DELETE' THEN 'member_removed' ELSE 'member_role_changed' END
+     WHERE cluster_id = OLD.cluster_id AND created_by = OLD.user_id AND revoked_at IS NULL;
+    RETURN NULL;
+END
+$vezha25$ LANGUAGE plpgsql;
+DO $vezha25t$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'trg_mcp_member_changed' AND tgrelid = 'cluster_members'::regclass
+    ) THEN
+        CREATE TRIGGER trg_mcp_member_changed
+            AFTER DELETE OR UPDATE OF role ON cluster_members
+            FOR EACH ROW EXECUTE FUNCTION mcp_revoke_tokens_of_changed_member();
+    END IF;
+END
+$vezha25t$;
+
+-- VEZHA-25 A3 QA-fix batch. Additive and idempotent like the rest.
+--
+-- QA-A3-15, defence in depth: the address a token was last used from is at most 64 characters (the
+-- application stores only text that parses as an IP address, at most 45).
+DO $vezha25c$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'mcp_tokens_last_used_ip_len' AND conrelid = 'mcp_tokens'::regclass
+    ) THEN
+        ALTER TABLE mcp_tokens ADD CONSTRAINT mcp_tokens_last_used_ip_len
+            CHECK (last_used_ip IS NULL OR char_length(last_used_ip) <= 64);
+    END IF;
+END
+$vezha25c$;
+
+-- QA-A3-11: the Owner's role is `clusters.owner_id`, which the member trigger does not see. When
+-- ownership moves, the tokens of BOTH users (the old owner loses a role, the new one gains one: a role
+-- change either way, as in `cluster_members`) are revoked in the same statement, so ownership coming
+-- back cannot revive a token. The rule lives in the database, so every way of changing the owner has it.
+CREATE OR REPLACE FUNCTION mcp_revoke_tokens_of_changed_owner() RETURNS trigger AS $vezha25o$
+BEGIN
+    UPDATE mcp_tokens
+       SET revoked_at = NOW(), revoked_reason = 'owner_changed'
+     WHERE cluster_id = NEW.id AND created_by IN (OLD.owner_id, NEW.owner_id) AND revoked_at IS NULL;
+    RETURN NULL;
+END
+$vezha25o$ LANGUAGE plpgsql;
+DO $vezha25o2$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'trg_mcp_owner_changed' AND tgrelid = 'clusters'::regclass
+    ) THEN
+        CREATE TRIGGER trg_mcp_owner_changed
+            AFTER UPDATE OF owner_id ON clusters
+            FOR EACH ROW WHEN (OLD.owner_id IS DISTINCT FROM NEW.owner_id)
+            EXECUTE FUNCTION mcp_revoke_tokens_of_changed_owner();
+    END IF;
+END
+$vezha25o2$;
+
+-- QA-A3-16: a server that is re-homed (its `cluster_id` changes) starts again for its new cluster: the
+-- mode goes back to `off`, the time box and the cloud roots are cleared (they were the previous
+-- owner's choices) and the grants of the previous cluster's tokens are dropped. Nothing of the
+-- previous owner's settings can be inherited by the new owner.
+CREATE OR REPLACE FUNCTION mcp_reset_server_on_rehome() RETURNS trigger AS $vezha25s$
+BEGIN
+    DELETE FROM mcp_token_grants WHERE server_id = NEW.id;
+    UPDATE server_mcp_settings
+       SET mode = 'off', full_until = NULL, roots = '[]'::JSONB, updated_by = NULL, updated_at = NOW()
+     WHERE server_id = NEW.id;
+    RETURN NULL;
+END
+$vezha25s$ LANGUAGE plpgsql;
+DO $vezha25s2$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'trg_mcp_server_rehomed' AND tgrelid = 'servers'::regclass
+    ) THEN
+        CREATE TRIGGER trg_mcp_server_rehomed
+            AFTER UPDATE OF cluster_id ON servers
+            FOR EACH ROW WHEN (OLD.cluster_id IS DISTINCT FROM NEW.cluster_id)
+            EXECUTE FUNCTION mcp_reset_server_on_rehome();
+    END IF;
+END
+$vezha25s2$;
 "#;
 
 pub(crate) const METRICS_SCHEMA_SQL: &str = r#"

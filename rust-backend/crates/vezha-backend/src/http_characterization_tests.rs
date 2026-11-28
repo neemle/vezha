@@ -199,6 +199,9 @@ fn group_of(path: &str) -> Option<Group> {
         Some(Group::Deferred("platform admin"))
     } else if path.starts_with("/api/prometheus/") {
         Some(Group::Deferred("prometheus scrape endpoints"))
+    } else if path == "/mcp" {
+        // (VEZHA-25 A3) the stub of the protocol endpoint, outside /api; see `DEFERRED_GROUPS`
+        Some(Group::Deferred("MCP endpoint"))
     } else {
         None
     }
