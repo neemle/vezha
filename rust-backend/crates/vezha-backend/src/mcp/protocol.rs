@@ -499,6 +499,9 @@ async fn authenticate(
         }
     }
     let plain = bearer.ok_or_else(|| Denial::InvalidToken.into_api_error())?;
+    // (`authorize_call` marked the token seen-valid when its lookup found it; it is marked here again at
+    // the second lookup, so that the mark does not depend on which of the two steps found the row)
+    let hash = token::hash(plain);
     let guard = state.business_db.get().await.map_err(|err| {
         tracing::warn!(
             code = format_args!("0x{:08X}", err.code),
@@ -506,7 +509,7 @@ async fn authenticate(
         );
         Denial::Unavailable.into_api_error()
     })?;
-    let row: Option<TokenRow> = repo::find_token_by_hash(&guard, &token::hash(plain))
+    let row: Option<TokenRow> = repo::find_token_by_hash(&guard, &hash)
         .await
         .map_err(|err| {
             tracing::warn!(error = %error_chain(&err), "mcp: the token lookup failed");
@@ -514,6 +517,7 @@ async fn authenticate(
         })?;
     // (gone between the two reads: it is no token any more)
     let row = row.ok_or_else(|| Denial::InvalidToken.into_api_error())?;
+    state.mcp.known.remember(hash, row.id);
     Ok(Caller { token: row, ip })
 }
 

@@ -161,38 +161,121 @@ fn tl_every_client_framing_of_a_real_token_is_caught_and_the_one_residual_is_pin
     }
 }
 
-/// TL-V25-01 (pinned): the two statements of the audit retention carry the `Mcp` exception as an `OR`
-/// inside one `WHERE`, which no partial index `... WHERE left(action, 3) <> 'Mcp'` can serve (measured on
-/// PostgreSQL 18 with 1.5 million retained `Mcp` rows: 4.7 s and 1.5 million heap rows read per batch, with
-/// and without that index; the split statement of TL-A3-02 takes 9 ms with it). FLIP this test when the
-/// retention is split into an ordinary-row statement (`left(action, 3) <> 'Mcp'`) and an `Mcp` one
-/// (`left(action, 3) = 'Mcp' AND created_at < NOW() - interval '180 days'`).
+/// TL-V25-01 (FIXED in the hardening batch; it pinned the `OR` before): the audit retention is TWO statements,
+/// the ordinary rows (`left(action, 3) <> 'Mcp'`, the predicate of the owner's optional partial index, which
+/// implies it) and the `Mcp` rows (`left(action, 3) = 'Mcp'` with `GREATEST(days, 180)`); `DUE_SQL` has the same
+/// two halves. The `OR` of one statement could not be served by any partial index (measured on PostgreSQL 18
+/// with 1.5 million retained `Mcp` rows: 4.7 s and 1.5 million heap rows read per batch, with and without the
+/// index; the split takes milliseconds with it).
 #[test]
-fn tl_pinned_the_retention_statements_hold_the_mcp_exception_as_an_or() {
+fn tl_the_retention_is_two_statements_one_for_the_ordinary_rows_and_one_for_the_mcp_rows() {
+    use crate::audit_retention::{DELETE_BATCH_SQL, DELETE_MCP_BATCH_SQL, DUE_SQL};
     for (name, sql) in [
-        ("DELETE_BATCH_SQL", crate::audit_retention::DELETE_BATCH_SQL),
-        ("DUE_SQL", crate::audit_retention::DUE_SQL),
+        ("DELETE_BATCH_SQL", DELETE_BATCH_SQL),
+        ("DELETE_MCP_BATCH_SQL", DELETE_MCP_BATCH_SQL),
+        ("DUE_SQL", DUE_SQL),
     ] {
+        assert!(!sql.contains(" OR "), "{name} holds an OR again: {sql}");
         assert!(
-            sql.contains("(left(action, 3) <> 'Mcp' OR created_at < NOW() - interval '180 days')"),
-            "{name} was split: flip this test and the owner note about the partial index"
+            !sql.contains("interval '180 days'"),
+            "{name}: the 180 days are `GREATEST`, not a second cutoff: {sql}"
         );
     }
+    // the ordinary statement: the global days and the predicate of the partial index, nothing of the Mcp rule
+    assert!(DELETE_BATCH_SQL.contains("AND left(action, 3) <> 'Mcp'"));
+    assert!(DELETE_BATCH_SQL.contains("make_interval(days => $1::INT)"));
+    assert!(!DELETE_BATCH_SQL.contains("GREATEST"));
+    // the Mcp statement: only Mcp rows, never earlier than 180 days and never earlier than the global setting
+    assert!(DELETE_MCP_BATCH_SQL.contains("AND left(action, 3) = 'Mcp'"));
+    assert!(DELETE_MCP_BATCH_SQL.contains("make_interval(days => GREATEST($1::INT, 180))"));
+    assert!(!DELETE_MCP_BATCH_SQL.contains("<> 'Mcp'"));
+    // the report counts both halves, each with its own predicate
+    assert!(DUE_SQL.contains("UNION ALL"));
+    assert!(DUE_SQL.contains("AND left(action, 3) <> 'Mcp'"));
+    assert!(DUE_SQL.contains("make_interval(days => GREATEST($1::INT, 180))"));
+    assert_eq!(DUE_SQL.matches("LIMIT 1000001").count(), 2, "{DUE_SQL}");
+    assert_eq!(crate::audit_retention::MCP_RETENTION_DAYS, 180);
 }
 
 const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
 
-/// TL-V25-02 (pinned): the brake of QA-3 exempts a token the PROCESS has seen valid, so a token that is
-/// minted after the flood began (every token is new to its process, and to each replica) has its FIRST use
-/// braked like an unknown credential while the flood lasts. Here the caller's own source is braked (five
-/// failures, the budget of the test), the one lookup a second the brake lets through is taken by another
-/// unknown credential, and the first call of a freshly minted token is a 429 with `Retry-After`. It heals
-/// itself (a second later the same token is served, and from then on it is known and never braked). FLIP the
-/// first assertion when a fresh token is admitted whatever the flood does (a bounded lookup that does not
-/// share the brake's probes).
+/// TL-V25-02 (FIXED in the hardening batch): a token that THIS process minted is marked seen-valid in the
+/// in-process set at mint time, so a flood from the caller's own source (the brake has its budget spent, and
+/// every unknown credential is held to one lookup a second) cannot brake its first use: every token minted
+/// through the API while the flood lasts is served at its first call. (It was pinned as a 429 before: every
+/// token is new to the process when it is minted.) The brake is real in the test: an unknown well-formed
+/// credential from the same source is answered 429 in the same loop.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tl_pinned_a_flood_from_the_callers_own_source_brakes_the_first_use_of_a_new_token() {
+async fn tl_a_token_minted_by_this_process_is_not_braked_on_its_first_use_by_a_flood_of_its_own_source()
+ {
+    let world = World::create_with(&[
+        ("MCP_ENABLED", "1"),
+        ("MCP_INVALID_TOKENS_PER_MIN", "5"),
+        ("MCP_BRAKED_LOOKUPS_PER_SEC", "1"),
+    ])
+    .await;
+    let source = next_client_ip();
+    let from = |credential: &str| {
+        TestRequest::new("POST", "/mcp")
+            .bearer(credential)
+            .client_ip(&source)
+            .json_body(PING)
+    };
+    for i in 0..5 {
+        let answer = world.app.fetch(from(&format!("garbage-{i}"))).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    }
+    let owner_bearer = world.app.stub.mint(&world.owner.token_spec());
+    let mut unknown_braked = 0;
+    for attempt in 0..5 {
+        let unknown = world
+            .app
+            .fetch(from(&format!("vzm_{:0>49}", format!("unknown{attempt}"))))
+            .await;
+        if unknown.status == StatusCode::TOO_MANY_REQUESTS {
+            unknown_braked += 1;
+        }
+        let minted = world
+            .app
+            .fetch(
+                TestRequest::new(
+                    "POST",
+                    &format!("/api/clusters/{}/mcp/tokens", world.cluster),
+                )
+                .bearer_fresh(&owner_bearer)
+                .json_body(&format!(
+                    r#"{{"name":"flood {attempt}","serverIds":["{}"]}}"#,
+                    world.server
+                )),
+            )
+            .await;
+        assert_eq!(minted.status, StatusCode::CREATED, "{}", minted.text());
+        let plain = minted.json()["token"].as_str().unwrap().to_string();
+        let answer = world.app.fetch(from(&plain)).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::OK,
+            "the first use of a token minted here was braked by a flood: {}",
+            answer.text()
+        );
+    }
+    assert!(
+        unknown_braked >= 1,
+        "the brake never held an unknown credential: the test did not make a flood"
+    );
+}
+
+/// TL-V25-02, the residual that is documented (the set is in process): a token minted by ANOTHER replica
+/// (here a row inserted straight into the database, which this process never saw) is new to this process, so
+/// its first use is braked like an unknown credential while a flood from its own source lasts. Here the
+/// caller's own source is braked (five failures, the budget of the test), the one lookup a second the brake
+/// lets through is taken by another unknown credential, and the first call of the token is a 429 with
+/// `Retry-After`. It heals itself (a second later the same token is served, and from then on it is known and
+/// never braked).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tl_residual_a_token_minted_by_another_replica_is_braked_on_its_first_use_by_a_flood() {
     let world = World::create_with(&[
         ("MCP_ENABLED", "1"),
         ("MCP_INVALID_TOKENS_PER_MIN", "5"),
