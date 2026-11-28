@@ -10,13 +10,15 @@
 use super::*;
 
 /// `(status, code, message)` of a refusal; `None` for `Ok`.
-fn refusal<T>(result: Result<T, ApiError>) -> Option<(u16, u64, String)> {
+type Refusal = Option<(u16, u64, String)>;
+
+fn refusal<T>(result: Result<T, ApiError>) -> Refusal {
     result
         .err()
         .map(|e| (e.status.as_u16(), e.code, e.message.clone()))
 }
 
-fn bad_request(code: u64, message: &str) -> Option<(u16, u64, String)> {
+fn bad_request(code: u64, message: &str) -> Refusal {
     Some((400, code, message.to_string()))
 }
 
@@ -476,7 +478,7 @@ fn d4_watch_path_table() {
     let illegal = bad_request(0x000D0042, "path contains illegal byte");
     let relative = bad_request(0x000D0043, "path must be absolute");
     let root = bad_request(0x000D0048, "path must not be the filesystem root");
-    let table: Vec<(&str, Option<(u16, u64, String)>)> = vec![
+    let table: Vec<(&str, Refusal)> = vec![
         ("/var/www", None),
         ("/var/www/", None),
         ("/a", None),
@@ -542,7 +544,7 @@ fn d4_watch_path_table() {
 fn d4_snapshot_stamp_table() {
     let wrong_length = bad_request(0x000D0044, "invalid snapshot timestamp");
     let not_canonical = bad_request(0x000D0045, "invalid snapshot timestamp");
-    let table: Vec<(&str, Option<(u16, u64, String)>)> = vec![
+    let table: Vec<(&str, Refusal)> = vec![
         ("baseline", None),
         ("20260422T040000Z", None),
         ("20240229T235959Z", None),
@@ -594,7 +596,7 @@ fn d4_report_id_table() {
     // 33 two-byte characters are 66 bytes: the length is in bytes and wins over the charset
     let wide_over = "\u{e9}".repeat(33);
     let wide_within = "\u{e9}".repeat(32);
-    let table: Vec<(&str, Option<(u16, u64, String)>)> = vec![
+    let table: Vec<(&str, Refusal)> = vec![
         ("0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d", None),
         ("a", None),
         ("-", None),
