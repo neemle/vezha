@@ -7,7 +7,9 @@
 //! items of `alert_eval`, the new ones are public items of the domain crate). No database, no clock, no
 //! randomness: every id is a fixed number.
 
-use super::*;
+use crate::alerting::*;
+use std::collections::HashMap;
+use uuid::Uuid;
 
 /// An evaluator rule with the given comparator and thresholds (`(enabled, threshold)` per level).
 fn rule(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> AlertRule {

@@ -2,6 +2,8 @@
 //! clock of their own. See `Cargo.toml` for the dependency rule and `ci/arch/architecture.toml` for the layer.
 
 pub mod alerting;
+#[cfg(test)]
+mod alerting_tests;
 pub mod audit_command;
 #[cfg(test)]
 mod audit_command_qa_tests;
