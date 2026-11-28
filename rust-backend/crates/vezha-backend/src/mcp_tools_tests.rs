@@ -998,7 +998,15 @@ async fn a_file_is_read_in_chunks_that_add_up_to_the_file_and_a_binary_one_only_
         .await,
         false,
     );
-    assert_eq!(big["bytes"], 262_144);
+    // (a result is at most 512 KiB with the text copy counted, QA-7: a chunk of this text asked at the
+    // cap of the tool is cut a little short, says `capped` and continues at the byte after what it shows)
+    let shown = big["bytes"].as_u64().unwrap();
+    assert!((200 * 1024..=262_144).contains(&shown), "{shown}");
+    if shown < 262_144 {
+        assert_eq!(big["capped"], true);
+        assert_eq!(big["next_offset"], shown);
+        assert_eq!(big["truncated"], true);
+    }
     // an offset past the end is an empty last chunk
     let past = structured(
         &rig.call(
@@ -1675,6 +1683,8 @@ async fn the_limits_answer_429_with_retry_after_for_a_token_and_brake_a_flood_of
     ])
     .await;
     let mut statuses = Vec::new();
+    // (one source: the brake counts the failures per source since QA-3 of the A4/A5 QA)
+    let flooder = next_client_ip();
     for i in 0..30 {
         let credential = if i % 2 == 0 {
             format!("vzm_{}", "A".repeat(43 - (i % 7)))
@@ -1684,7 +1694,7 @@ async fn the_limits_answer_429_with_retry_after_for_a_token_and_brake_a_flood_of
         let request = TestRequest::new("POST", "/mcp")
             .bearer(&credential)
             .json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
-            .client_ip(&next_client_ip());
+            .client_ip(&flooder);
         statuses.push(flood.send(request).await.status);
     }
     assert!(

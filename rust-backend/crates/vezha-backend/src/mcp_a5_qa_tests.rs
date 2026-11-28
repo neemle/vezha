@@ -567,21 +567,29 @@ async fn qa_a5_content_type_accept_and_charset_variants() {
     assert_eq!(refused.json()["error"]["code"], -32600);
 }
 
-/// QA hole (low): `Accept: application/json;Q=0` is a refusal of the type (RFC 9110: parameter names are
-/// case-insensitive), and the endpoint serves it. PINNED: flip to 406 when the `q` test is made
-/// case-insensitive (`protocol::accepts_json`).
+/// QA-10 (fixed): `Accept: application/json;Q=0` is a refusal of the type (RFC 9110: parameter names are
+/// case-insensitive), and `accepts_json` now reads the name of the parameter without regard to case (and
+/// around a blank): each of these spellings is the 406 of `q=0`, and a positive weight in any case is
+/// still served.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_an_upper_case_q_zero_in_accept_is_not_read_as_a_refusal() {
+async fn qa_a5_an_upper_case_q_zero_in_accept_is_read_as_a_refusal() {
     let rig = Rig::new().await;
-    let answer = rig
-        .send(
-            rig.base()
-                .header("accept", "application/json;Q=0")
-                .json_body(PING),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::OK);
+    for (accept, status) in [
+        ("application/json;Q=0", 406),
+        ("application/json; Q=0.0", 406),
+        ("application/json ; q = 0", 406),
+        ("*/*;Q=0.000", 406),
+        ("application/json;Q=0, text/html", 406),
+        ("application/json;Q=0.5", 200),
+        ("application/json;q=1", 200),
+        ("text/html, application/json;Q=0.1", 200),
+    ] {
+        let answer = rig
+            .send(rig.base().header("accept", accept).json_body(PING))
+            .await;
+        assert_eq!(answer.status.as_u16(), status, "{accept}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -672,17 +680,20 @@ async fn qa_a5_the_body_limit_is_exact_for_every_way_a_body_arrives() {
     assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-/// QA hole (low, systemic): nothing times a request BODY out. A holder of a valid token can open a
-/// connection, send the head and one byte, and the endpoint waits for the rest for ever (the handler holds
-/// no database connection while it waits, so the cost is a socket and a task, not a pool slot; the reverse
-/// proxy's timeout is the only bound). Measured on the real socket tier. PINNED: flip when a body read
-/// deadline (for example `tokio::time::timeout` around `to_bytes`, or `TimeoutLayer`) exists.
+/// QA-9 (fixed): nothing used to time a request BODY out. A holder of a valid token could open a
+/// connection, send the head and one byte, and the endpoint waited for the rest for ever (the handler
+/// holds no database connection while it waits, so the cost is a socket and a task, not a pool slot). The
+/// body now has a deadline, `MCP_BODY_TIMEOUT_SECS` (10 by default; 2 here): measured on the real socket
+/// tier, each of twenty stalled bodies is answered 408 (a protocol fault, JSON-RPC `-32600`, with the
+/// connection let go) inside the deadline, a body that arrives in time is served, and the endpoint was
+/// never blocked for the others.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_a_slow_body_is_never_cut_off() {
+async fn qa_a5_a_slow_body_is_cut_off_at_its_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let rig = Rig::new().await;
+    let rig = Rig::with(&[("MCP_BODY_TIMEOUT_SECS", "2")]).await;
     let server = crate::socket_harness::SocketServer::start(rig.world.app.router.clone()).await;
+    let started = std::time::Instant::now();
     let mut stalled = Vec::new();
     for _ in 0..20 {
         let mut stream = tokio::net::TcpStream::connect(server.addr()).await.unwrap();
@@ -694,17 +705,41 @@ async fn qa_hole_a_slow_body_is_never_cut_off() {
         stream.write_all(head.as_bytes()).await.unwrap();
         stalled.push(stream);
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    // every one is still open and unanswered
+    // the endpoint is not blocked for the others while they stall
+    assert_eq!(
+        rig.send(rig.base().json_body(PING)).await.status,
+        StatusCode::OK
+    );
+    // inside the deadline (2 s) they are still waiting; past it each is answered 408
     for stream in &mut stalled {
-        let mut byte = [0u8; 1];
-        let read = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut byte)).await;
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut chunk = [0u8; 512];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        answer.extend_from_slice(&chunk[..n]);
+                        if answer.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(read.is_ok(), "a stalled body was never answered");
+        let head = String::from_utf8_lossy(&answer);
         assert!(
-            read.is_err(),
-            "the endpoint answered or closed a stalled body: {read:?}"
+            head.starts_with("HTTP/1.1 408"),
+            "a stalled body was not answered 408: {head}"
         );
     }
-    // and the endpoint is not blocked for the others
+    assert!(
+        started.elapsed() >= Duration::from_millis(1800),
+        "answered before the deadline: {:?}",
+        started.elapsed()
+    );
     assert_eq!(
         rig.send(rig.base().json_body(PING)).await.status,
         StatusCode::OK
@@ -1100,23 +1135,99 @@ async fn qa_a5_per_token_limit_and_no_state_for_garbage_keys() {
     );
 }
 
-/// QA hole (medium, design): the GLOBAL brake on invalid credentials is shared by every caller. Past its
-/// budget only a few lookups a second get through, VALID tokens included, so an anonymous caller who sends
-/// garbage faster than that locks every tenant out of `/mcp` for as long as the flood lasts. PINNED: a
-/// valid token is refused 429 while the process is braked. Flip (or drop) when the brake is made per
-/// address (once `TRUSTED_PROXY_COUNT` is known) or valid tokens are exempt from it.
+/// QA-3 (fixed): the brake on invalid credentials used to be one GLOBAL bucket every caller shared, checked
+/// before the lookup, so an anonymous caller sending garbage faster than the braked rate locked every
+/// tenant's VALID tokens out of `/mcp` with 429. The brake is now for credentials that FAIL: counted per
+/// source (and for the whole process at ten times the budget), applied only to a credential this process
+/// has not seen valid, while a token that exists is charged to its own bucket and nothing else. Here
+/// (budget 5 a minute, one braked lookup a second) a flood of malformed and well-formed unknown tokens from
+/// ONE address brakes THAT address's garbage (429 with `Retry-After`), and a valid token is served at once:
+/// from the flooding address itself, from another address, and a FRESH token (never seen by the process)
+/// from another address. Garbage from many addresses that stay under their own budget does not brake
+/// anybody either.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_a_flood_of_garbage_credentials_locks_valid_tokens_out() {
+async fn qa_a5_a_flood_of_garbage_credentials_does_not_lock_valid_tokens_out() {
     let rig = Rig::with(&[
         ("MCP_INVALID_TOKENS_PER_MIN", "5"),
         ("MCP_BRAKED_LOOKUPS_PER_SEC", "1"),
     ])
     .await;
+    // the token is seen valid once (from its own address), which is what exempts it from the brake
     assert_eq!(
         rig.send(rig.base().json_body(PING)).await.status,
         StatusCode::OK
     );
+    let flooder = next_client_ip();
+    let garbage = |i: usize| {
+        // alternately malformed and well-formed unknown tokens
+        let credential = if i % 2 == 0 {
+            format!("garbage-{i}")
+        } else {
+            format!("vzm_{:0>49}", format!("x{i}-flood_{i}"))
+        };
+        TestRequest::new("POST", "/mcp")
+            .bearer(&credential)
+            .client_ip(&flooder)
+            .json_body(PING)
+    };
+    // five failures spend the budget of the address (malformed ones count too), then a burst of
+    // well-formed unknown tokens at once: one braked lookup a second passes, the rest are 429
+    for i in (0..10).step_by(2) {
+        assert_eq!(rig.send(garbage(i)).await.status, StatusCode::UNAUTHORIZED);
+    }
+    let burst = futures_util::future::join_all((0..8).map(|n| rig.send(garbage(2 * n + 1)))).await;
+    let braked = burst
+        .iter()
+        .filter(|answer| answer.status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert!(
+        burst.iter().all(|answer| answer.status != StatusCode::OK),
+        "a garbage credential was served"
+    );
+    assert!(braked >= 4, "the flood was not braked ({braked} of 8)");
+    assert!(
+        burst
+            .iter()
+            .filter(|answer| answer.status == StatusCode::TOO_MANY_REQUESTS)
+            .all(|answer| answer.header("retry-after").is_some())
+    );
+    // the valid token: from the flooder's own address, from another one, and a fresh one from another
+    for _ in 0..3 {
+        let from_flooder = rig
+            .send(
+                TestRequest::new("POST", "/mcp")
+                    .bearer(&rig.token)
+                    .client_ip(&flooder)
+                    .json_body(PING),
+            )
+            .await;
+        assert_eq!(
+            from_flooder.status,
+            StatusCode::OK,
+            "a valid token was braked with the flood of its own address: {}",
+            from_flooder.text()
+        );
+        assert_eq!(
+            rig.send(rig.base().json_body(PING)).await.status,
+            StatusCode::OK
+        );
+    }
+    let (fresh, _) = rig.world.mint(&rig.world.admin, &[rig.world.server]).await;
+    let first_use = rig
+        .send(
+            TestRequest::new("POST", "/mcp")
+                .bearer(fresh.expose())
+                .client_ip(&next_client_ip())
+                .json_body(PING),
+        )
+        .await;
+    assert_eq!(
+        first_use.status,
+        StatusCode::OK,
+        "a token the process had not seen was refused for another address's flood"
+    );
+    // and the garbage of many addresses, each under its own budget, brakes nobody
     for i in 0..12 {
         let _ = rig
             .send(
@@ -1127,52 +1238,75 @@ async fn qa_hole_a_flood_of_garbage_credentials_locks_valid_tokens_out() {
             )
             .await;
     }
-    // (one lookup a second may pass: try three times in a burst, at least two are refused)
-    let mut refused = 0;
-    for _ in 0..3 {
-        let answer = rig.send(rig.base().json_body(PING)).await;
-        if answer.status == StatusCode::TOO_MANY_REQUESTS {
-            refused += 1;
-            assert!(answer.header("retry-after").is_some());
-        }
-    }
-    assert!(
-        refused >= 2,
-        "a valid token was served while the process was braked ({refused} refused of 3)"
+    let stranger = rig
+        .send(
+            TestRequest::new("POST", "/mcp")
+                .bearer(&format!("vzm_{:0>49}", "not-a-token"))
+                .client_ip(&next_client_ip())
+                .json_body(PING),
+        )
+        .await;
+    assert_eq!(
+        stranger.status,
+        StatusCode::UNAUTHORIZED,
+        "an address under its own budget was braked"
     );
 }
 
-/// QA hole (low/medium): the per-cluster DAILY ceiling is charged BEFORE the arguments are looked at, so
-/// calls that do nothing (invalid arguments, a server the token has no grant on) spend it. One token with a
-/// read grant can use up the whole ceiling of its cluster in an afternoon, and every other token of the
-/// cluster then gets 429 until midnight UTC. PINNED: the next, valid, call of ANOTHER token is refused.
+/// QA-5 (fixed): the per-cluster DAILY ceiling used to be charged BEFORE the arguments were looked at, so
+/// calls that do nothing (invalid arguments, a server the token has no grant on) spent it: one token with a
+/// read grant could use up the whole ceiling of its cluster in an afternoon, and every other token of the
+/// cluster then got 429 until midnight UTC. It is now charged by the calls that reach the agent (the last
+/// step before the intent row) and by a listing (which writes its own row). With a ceiling of 3: calls
+/// refused for their arguments, for an unknown or foreign server, for an unknown tool or by a limit of the
+/// token spend nothing, ANOTHER token's valid reads are served up to the ceiling and the next is the 429,
+/// and once it is spent an invalid call still gets its own refusal (not a 429).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_calls_that_do_nothing_spend_the_daily_ceiling_of_the_whole_cluster() {
+async fn qa_a5_calls_that_do_nothing_do_not_spend_the_daily_ceiling_of_the_cluster() {
     let rig = Rig::with(&[("MCP_DAILY_CALLS_PER_CLUSTER", "3")]).await;
-    for _ in 0..3 {
+    for _ in 0..4 {
         // missing server_id: invalid arguments, nothing performed
         let answer = rig
             .call("read_file", json!({"path": "/var/log/app.log"}))
             .await;
         assert_eq!(answer.json()["error"]["code"], -32602);
+        // a server of another cluster answers like an unknown one
+        let foreign = rig
+            .call(
+                "read_file",
+                json!({"server_id": rig.world.other_server, "path": "/var/log/app.log"}),
+            )
+            .await;
+        assert!(is_tool_error(&foreign), "{}", foreign.text());
+        // an unknown tool
+        let unknown = rig.call("no_such_tool", json!({})).await;
+        assert_eq!(unknown.json()["error"]["code"], -32602);
     }
     let (other, _) = rig.world.mint(&rig.world.admin, &[rig.world.server]).await;
-    let valid = rig
-        .send(
-            TestRequest::new("POST", "/mcp")
-                .bearer(other.expose())
-                .client_ip(&next_client_ip())
-                .json_body(
-                    &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-                        "name":"read_file",
-                        "arguments":{"server_id": rig.world.server, "path":"/var/log/app.log"}}})
-                    .to_string(),
-                ),
-        )
+    let read_as = |token: &str| {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"read_file",
+            "arguments":{"server_id": rig.world.server, "path":"/var/log/app.log"}}})
+        .to_string();
+        TestRequest::new("POST", "/mcp")
+            .bearer(token)
+            .client_ip(&next_client_ip())
+            .json_body(&body)
+    };
+    for n in 0..3 {
+        let valid = rig.send(read_as(other.expose())).await;
+        assert_eq!(valid.status, StatusCode::OK, "read {n}: {}", valid.text());
+        assert!(!is_tool_error(&valid), "read {n}: {}", valid.text());
+    }
+    let over = rig.send(read_as(other.expose())).await;
+    assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(over.header("retry-after").is_some());
+    // spent: an invalid call still gets its own refusal, and the protocol calls are not charged
+    let invalid = rig
+        .call("read_file", json!({"path": "/var/log/app.log"}))
         .await;
-    assert_eq!(valid.status, StatusCode::TOO_MANY_REQUESTS);
-    // (tools/list and protocol calls are not charged)
+    assert_eq!(invalid.json()["error"]["code"], -32602);
     assert_eq!(
         rig.rpc("tools/list", json!({})).await.status,
         StatusCode::OK
@@ -1640,19 +1774,40 @@ async fn qa_a5_the_re_check_fails_closed_when_the_database_cannot_answer() {
     assert!(rows[0].get("sha256").is_none());
 }
 
-/// QA hole (medium): the re-check asks "is the call still ALLOWED", not "is it still allowed with the
-/// roots that were sent". The cloud roots are read once, before the command is sent. An Admin who narrows
-/// or empties the roots of a server while a read is in flight (to stop a leak he has just seen) still sees
-/// the bytes of the old root delivered to the client, and the row says `ok`. PINNED: the bytes are
-/// delivered. Flip when `recheck` compares the roots (or the settings' `updated_at`) of the snapshot it
-/// authorised with against the current ones.
+/// QA-4 (fixed): the re-check used to ask "is the call still ALLOWED", not "is it still allowed with the
+/// roots that were sent". The cloud roots are read once, before the command is sent, so an Admin who
+/// narrowed or emptied the roots of a server while a read was in flight (to stop a leak he has just seen)
+/// still saw the bytes of the old root delivered, and the row said `ok`. `recheck` now compares the roots
+/// of the snapshot it authorised with against the current ones: when they differ, the bytes leave only if
+/// the path is still inside a root of now. Narrowed to another directory and emptied: NO bytes, the tool
+/// error `roots_changed`, and the row is `denied` with that reason and no digest. Widened, widened with
+/// another directory, and narrowed to the file itself (the path is still inside): served as before, and
+/// so is a change that touches no root at all.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_roots_narrowed_during_the_wait_do_not_stop_the_bytes() {
+async fn qa_a5_roots_narrowed_during_the_wait_stop_the_bytes() {
     let mut rig = Rig::with(&[("MCP_TOOL_TIMEOUT_SECS", "20")]).await;
-    for (label, roots) in [
-        ("narrowed to another directory", r#"["/srv"]"#),
-        ("emptied", "[]"),
+    for (label, roots, withheld) in [
+        ("narrowed to another directory", r#"["/srv"]"#, true),
+        ("emptied", "[]", true),
+        (
+            "narrowed to a sibling file",
+            r#"["/var/log/other.log"]"#,
+            true,
+        ),
+        ("widened", r#"["/var"]"#, false),
+        (
+            "widened with another directory",
+            r#"["/var/log", "/srv"]"#,
+            false,
+        ),
+        // (the path of the call is `/var/log/app.log#slow1200`: the suffix is the fake agent's directive)
+        (
+            "narrowed to the file itself",
+            r#"["/var/log/app.log#slow1200"]"#,
+            false,
+        ),
+        ("written again, unchanged", r#"["/var/log"]"#, false),
     ] {
         rig.reset().await;
         let server = rig.world.server;
@@ -1665,17 +1820,32 @@ async fn qa_hole_roots_narrowed_during_the_wait_do_not_stop_the_bytes() {
             rig.world.exec(&sql).await;
         };
         let (answer, ()) = tokio::join!(call, change);
-        assert!(
-            !is_tool_error(&answer),
-            "{label}: the bytes were withheld (the defect is fixed: flip this test): {}",
-            answer.text()
-        );
-        assert!(
-            structured(&answer)["content"]
-                .as_str()
-                .unwrap()
-                .contains("login ok")
-        );
+        let text = answer.text();
+        if withheld {
+            assert!(
+                is_tool_error(&answer),
+                "{label}: the bytes were not withheld: {text}"
+            );
+            assert_eq!(tool_error_code(&answer), "roots_changed", "{label}");
+            assert!(
+                !text.contains("login ok") && !text.contains(SECRET),
+                "{label}: the bytes left: {text}"
+            );
+            let rows = rig.rows().await;
+            let last = rows.last().expect("a row");
+            assert_eq!(last["status"], "denied", "{label}: {last}");
+            assert_eq!(last["reason"], "roots_changed", "{label}: {last}");
+            assert!(last.get("sha256").is_none(), "{label}: {last}");
+        } else {
+            assert!(!is_tool_error(&answer), "{label}: {text}");
+            assert!(
+                structured(&answer)["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("login ok"),
+                "{label}"
+            );
+        }
     }
 }
 
@@ -1787,14 +1957,17 @@ fn base64_decode(text: &str) -> Vec<u8> {
         .unwrap()
 }
 
-/// An agent that answers an EMPTY successful body to a LISTING is believed: the reader cannot tell an empty
-/// directory (a valid empty message) from an answer that was cut to nothing on the way. QA hole (low/
-/// medium): a truncated answer shows a directory as empty and complete (`count 0`, no `next_cursor`).
-/// PINNED. Flip when the agent's listing always carries a non-empty marker (for example a `complete` field)
-/// and `body_required` is true for a listing.
+/// QA-6, the RESIDUAL that stays: an agent that answers an EMPTY successful body to a LISTING is believed,
+/// because an empty directory is a valid empty message that a body cut to nothing on the way cannot be
+/// told from (`count 0`, no `next_cursor`). Telling them apart needs a marker the AGENT puts in every
+/// listing (a `complete` field of the proto) and `body_required` for a listing: a change of the wire
+/// contract of the agent, outside wave A, recorded as such. What IS fixed is the cut MADE HERE: a page
+/// whose entries the size cap removes is `truncated` with `capped: true`, never an empty directory
+/// (`qa_a5_plain_a_listing_the_size_cap_cut_to_nothing_is_truncated_not_empty`). This test keeps the
+/// residual honest: the reads and stats refuse the same answer, the listing believes it.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_a_listing_cut_to_nothing_is_shown_as_an_empty_directory() {
+async fn qa_a5_a_listing_with_an_empty_body_is_an_empty_directory_the_documented_residual() {
     let rig = Rig::new().await;
     let answer = rig.list("/var/log#truncated").await;
     assert!(!is_tool_error(&answer), "{}", answer.text());
@@ -1928,19 +2101,14 @@ fn qa_a5_plain_the_argument_rules_hold_at_every_bound() {
     assert!(parse_args(Kind::ListServers, json!({"server_id": server})).is_err());
 }
 
-/// QA hole (low): a 256 KiB text chunk of control characters is escaped to `\u{1}` (6 bytes of JSON for
-/// one byte), and the result carries the content TWICE (the structured body and its text copy), so one
-/// call is answered with about 3 MiB for 256 KiB read, with no cap on the answer. The byte budget of the
-/// token counts the 256 KiB. PINNED: the amplification factor.
-#[test]
-fn qa_hole_plain_an_escaped_chunk_answers_many_times_its_size() {
-    let data = vec![0x01u8; 256 * 1024];
+/// One text chunk through `shape_read`, as the agent would answer it.
+fn shaped_read(data: &[u8], result_cap: usize) -> crate::mcp::tools::Done {
     let message = grpc::FsReadResponse {
-        data: data.clone(),
+        data: data.to_vec(),
         offset: 0,
         eof: true,
         total_size: data.len() as u64,
-        sha256: sha(&data),
+        sha256: sha(data),
         next_offset: 0,
         ..Default::default()
     };
@@ -1949,21 +2117,93 @@ fn qa_hole_plain_an_escaped_chunk_answers_many_times_its_size() {
         output: Some(base64_encode(&message.encode_to_vec())),
         error: None,
     };
-    let done = fstools::shape_read(
+    fstools::shape_read_within(
         Uuid::nil(),
         "/x",
         fstools::ReadAsk {
             offset: 0,
-            length: 256 * 1024,
+            length: data.len() as u32,
             base64: false,
         },
         Ok(answer),
-    );
-    let size = done.reply.into_result().to_string().len();
+        result_cap,
+    )
+}
+
+/// QA-7 (fixed): a 256 KiB text chunk of control characters is escaped to `\u{1}` (6 bytes of JSON for one
+/// byte), and the result carries the content TWICE (the structured body and its text copy), so one call
+/// used to be answered with about 3.5 MiB for 256 KiB read, with no cap on the answer. The whole result
+/// is now capped at 512 KiB (`RESULT_MAX_BYTES`), escape expansion and both copies counted: the shown
+/// text is cut at a character, the answer says `truncated` and `capped`, `bytes` and `sha256` are those of
+/// the PREFIX that is shown (so what a client got can still be proved), and `next_offset` continues right
+/// after it. The worst cases for the size (control characters, quotes, backslashes, newlines, multi-byte
+/// characters) all stay under the cap; plain text that fits is not touched.
+#[test]
+fn qa_a5_plain_an_escaped_chunk_is_capped_at_the_size_of_the_result() {
+    let cap = fstools::RESULT_MAX_BYTES;
+    for (label, unit) in [
+        ("control characters", vec![0x01u8]),
+        ("quotes", b"\"".to_vec()),
+        ("backslashes", b"\\".to_vec()),
+        ("newlines", b"\n".to_vec()),
+        ("tabs", b"\t".to_vec()),
+        ("three byte characters", "\u{20ac}".as_bytes().to_vec()),
+        ("four byte characters", "\u{1F600}".as_bytes().to_vec()),
+        ("plain text", b"a".to_vec()),
+    ] {
+        let data: Vec<u8> = unit
+            .iter()
+            .cycle()
+            .take(256 * 1024)
+            .copied()
+            .collect::<Vec<_>>();
+        // (cut the cycle at a character boundary: the units are whole characters)
+        let data = &data[..data.len() - data.len() % unit.len()];
+        let done = shaped_read(data, cap);
+        assert_eq!(done.outcome, crate::mcp::audit::Outcome::Ok, "{label}");
+        let size = done.reply.clone().into_result().to_string().len();
+        assert!(size <= cap, "{label}: the answer is {size} bytes");
+        let body = &done.reply.body;
+        let shown = done.bytes.unwrap() as usize;
+        if shown < data.len() {
+            assert_eq!(body["truncated"], true, "{label}");
+            assert_eq!(body["capped"], true, "{label}");
+            assert_eq!(body["eof"], false, "{label}");
+            assert_eq!(body["next_offset"], shown as u64, "{label}");
+            assert_eq!(
+                done.sha256.as_deref(),
+                Some(sha(&data[..shown]).as_str()),
+                "{label}"
+            );
+            assert_eq!(body["sha256"], sha(&data[..shown]), "{label}");
+            assert!(shown > 0, "{label}");
+        } else {
+            assert!(body.get("capped").is_none(), "{label}");
+        }
+    }
+    // dense control characters are cut well before the end; plain text is cut only by the duplicate (the
+    // text copy counts: a 256 KiB chunk of it is 512 KiB, so the last few KiB go to the next chunk), and a
+    // chunk of 128 KiB or less is whole
+    let control = shaped_read(&vec![0x01u8; 256 * 1024], cap);
+    assert!((control.bytes.unwrap() as usize) < 256 * 1024 / 4);
+    let plain = shaped_read(&vec![b'a'; 256 * 1024], cap);
     assert!(
-        size > 2 * 1024 * 1024,
-        "the answer for 256 KiB of control characters is {size} bytes (the defect is fixed: flip this test)"
+        plain.bytes.unwrap() as usize > 240 * 1024,
+        "{:?}",
+        plain.bytes
     );
+    assert_eq!(plain.reply.body["capped"], true);
+    let half = shaped_read(&vec![b'a'; 128 * 1024], cap);
+    assert_eq!(
+        half.bytes,
+        Some(128 * 1024),
+        "a plain 128 KiB chunk is whole"
+    );
+    assert_eq!(half.reply.body["eof"], true);
+    assert!(half.reply.body.get("capped").is_none());
+    // a cap too small for one character is an error, not an empty answer
+    let none = shaped_read(&[0x01u8; 64], 1_000);
+    assert!(none.reply.is_error, "{:?}", none.reply.body);
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -1971,46 +2211,226 @@ fn base64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// QA hole (low): the text a client is shown is cleaned of the invisible and bidirectional characters the
-/// code knows, but not of every character that is invisible: the invisible math operators (U+2061 to
-/// U+2064), the variation selectors and their supplement (U+FE00..FE0F, U+E0100..E01EF, a way to smuggle
-/// text past a reader) and the Hangul fillers pass, unflagged. `sanitized` says false. PINNED.
+/// QA-8 (fixed): the text a client is shown used to be cleaned of the invisible and bidirectional
+/// characters the code listed, but not of every character that is invisible: the invisible math operators
+/// (U+2061 to U+2064), the variation selectors and their supplement (U+FE00..FE0F, U+E0100..E01EF, a way
+/// to smuggle text past a reader), the Hangul fillers, U+034F and the soft hyphen passed, unflagged. The
+/// predicate is now the class `token::is_unsafe_char` (one for names, roots and shown text): every one of
+/// these is removed and `sanitized` says so; the control characters are still escaped, not removed; and
+/// ordinary text in several scripts, with newlines and tabs, is untouched.
 #[test]
-fn qa_hole_plain_some_invisible_characters_pass_the_sanitiser() {
+fn qa_a5_plain_every_invisible_character_is_neutralised_by_the_sanitiser() {
     for c in [
         '\u{2061}',
         '\u{2062}',
         '\u{2063}',
         '\u{2064}',
+        '\u{2065}',
+        '\u{FE00}',
         '\u{FE0F}',
         '\u{E0100}',
         '\u{E01EF}',
+        '\u{E0001}',
+        '\u{E0041}',
+        '\u{E007F}',
         '\u{3164}',
         '\u{115F}',
+        '\u{1160}',
         '\u{FFA0}',
         '\u{034F}',
         '\u{00AD}',
+        '\u{180B}',
+        '\u{180E}',
+        '\u{17B4}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{FFF9}',
+        '\u{FFF0}',
+        '\u{0600}',
+        '\u{06DD}',
+        '\u{110BD}',
+        '\u{1D173}',
     ] {
         let (shown, changed) = fstools::sanitize(&format!("a{c}b"));
         assert!(
-            shown.contains(c) && !changed,
-            "U+{:04X} is now neutralised (flip this test)",
+            shown == "ab" && changed,
+            "U+{:04X} passed the sanitiser: {shown:?}",
+            c as u32
+        );
+        // and in a NAME (one line)
+        assert_eq!(fstools::sanitize_line(&format!("a{c}b")), "ab");
+    }
+    // the controls are escaped, not removed
+    for c in ['\u{1b}', '\u{0}', '\u{85}', '\r'] {
+        let (shown, changed) = fstools::sanitize(&format!("a{c}b"));
+        assert!(
+            changed && !shown.contains(c) && shown.contains("\\u{"),
+            "U+{:04X}",
             c as u32
         );
     }
-    // what IS neutralised, for the record
-    for c in [
-        '\u{1b}',
-        '\u{0}',
-        '\u{85}',
-        '\u{202e}',
-        '\u{200b}',
-        '\u{e0041}',
-        '\u{feff}',
-    ] {
+    for c in ['\u{202e}', '\u{200b}', '\u{feff}'] {
         let (shown, changed) = fstools::sanitize(&format!("a{c}b"));
-        assert!(changed && !shown.contains(c), "U+{:04X}", c as u32);
+        assert!(changed && shown == "ab", "U+{:04X}", c as u32);
     }
+    // what is NOT touched
+    let text = "plain\tand\nlines, \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{4f60}\u{597d} caf\u{e9} \u{1F600}";
+    assert_eq!(fstools::sanitize(text), (text.to_string(), false));
+}
+
+/// QA-4: the re-check of the roots, as a pure function. The same set of roots (in any order, repeated or
+/// not) lets the bytes out; a different set lets them out only when the path is inside a root of NOW, by
+/// whole components (`/var/log` does not cover `/var/logs`), with `//` and `/./` collapsed and `/` covering
+/// everything; no roots of now, an unknown path and a root list that does not parse stop them.
+#[test]
+fn qa_a5_plain_the_roots_recheck_compares_the_roots_and_the_path() {
+    let roots = |list: &[&str]| Some(json!(list).to_string());
+    let same = |sent: &[&str], now: &[&str], path: &str| {
+        fstools::roots_still_cover(roots(sent).as_deref(), roots(now).as_deref(), Some(path))
+    };
+    let p = "/var/log/app.log";
+    // unchanged: always
+    assert!(same(&["/var/log"], &["/var/log"], p));
+    assert!(same(&["/var/log", "/etc"], &["/etc", "/var/log"], p));
+    assert!(same(&["/var/log"], &["/var/log", "/var/log"], p));
+    assert!(
+        same(&[], &[], p),
+        "no roots then and now: the agent refused it already"
+    );
+    assert!(fstools::roots_still_cover(None, None, None));
+    assert!(fstools::roots_still_cover(
+        Some("[\"/a\"]"),
+        Some("[\"/a\"]"),
+        None
+    ));
+    // changed, and the path is still inside
+    assert!(same(&["/var/log"], &["/var"], p));
+    assert!(same(&["/var/log"], &["/"], p));
+    assert!(same(&["/var/log"], &["/var/log/app.log"], p));
+    assert!(same(&["/var/log"], &["/var/log", "/srv"], p));
+    assert!(same(&["/var/log"], &["/var//log/./"], p));
+    assert!(same(
+        &["/var/log"],
+        &["/srv", "/var/log/"],
+        "/var//log/./app.log"
+    ));
+    // changed, and it is not
+    assert!(!same(&["/var/log"], &["/srv"], p));
+    assert!(!same(&["/var/log"], &[], p));
+    assert!(!same(&["/var/log"], &["/var/logs"], p));
+    assert!(!same(&["/var/log"], &["/var/log/app.log.1"], p));
+    assert!(!same(&["/var/log"], &["/var/log/app"], p));
+    assert!(!same(&["/var/log"], &["/var/log/other.log"], p));
+    // a path that is not known, or a list that does not parse, is no cover
+    assert!(!fstools::roots_still_cover(
+        Some("[\"/a\"]"),
+        Some("[\"/b\"]"),
+        None
+    ));
+    assert!(!fstools::roots_still_cover(
+        Some("[\"/a\"]"),
+        Some("not json"),
+        Some("/a/x")
+    ));
+    assert!(!fstools::roots_still_cover(
+        Some("[\"/a\"]"),
+        None,
+        Some("/a/x")
+    ));
+    // the containment test itself
+    let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(fstools::within_roots(&list(&["/"]), "/anything/at/all"));
+    assert!(fstools::within_roots(&list(&["/a/b"]), "/a/b"));
+    assert!(!fstools::within_roots(&list(&["/a/b"]), "/a"));
+    assert!(!fstools::within_roots(&list(&[]), "/a"));
+}
+
+/// QA-6 (the cut made here): a page of entries that the size cap removes ALL of is shown as `truncated`
+/// with `capped: true` and no `next_cursor` (the cursor of the agent stands for the end of the whole page,
+/// so using it would skip the entries that were cut), never as an empty complete directory; a page that
+/// is cut part way keeps its first entries and says the same; a page that fits is untouched and keeps its
+/// cursor.
+#[test]
+fn qa_a5_plain_a_listing_the_size_cap_cut_to_nothing_is_truncated_not_empty() {
+    let entry = |name: &str| grpc::FsEntry {
+        name: name.to_string(),
+        r#type: 1,
+        size: 1,
+        mtime_unix: 0,
+        mode: 0o644,
+    };
+    let page = grpc::FsListResponse {
+        entries: (0..50)
+            .map(|i| entry(&format!("file-{i:03}-{}", "x".repeat(40))))
+            .collect(),
+        next_cursor: "file-049".to_string(),
+        ..Default::default()
+    };
+    let shape = |cap: usize| {
+        fstools::shape_list_within(
+            Uuid::nil(),
+            "/d",
+            Ok(fstools::Answer {
+                success: true,
+                output: Some(base64_encode(&page.encode_to_vec())),
+                error: None,
+            }),
+            cap,
+        )
+    };
+    // fits: untouched, with its cursor
+    let whole = shape(fstools::RESULT_MAX_BYTES);
+    assert_eq!(whole.reply.body["count"], 50);
+    assert_eq!(whole.reply.body["truncated"], true);
+    assert_eq!(whole.reply.body["next_cursor"], "file-049");
+    assert!(whole.reply.body.get("capped").is_none());
+    // no room for even one entry: nothing is listed and it is NOT an empty directory
+    let none = shape(8_000);
+    assert_eq!(none.outcome, crate::mcp::audit::Outcome::Ok);
+    assert_eq!(none.reply.body["count"], 0);
+    assert_eq!(none.reply.body["truncated"], true);
+    assert_eq!(none.reply.body["capped"], true);
+    assert!(none.reply.body.get("next_cursor").is_none());
+    // room for some: the first entries, in order, and the same flags
+    let some = shape(8_000 + 1_500);
+    let count = some.reply.body["count"].as_u64().unwrap();
+    assert!(count > 0 && count < 50, "{count}");
+    assert_eq!(some.reply.body["capped"], true);
+    assert_eq!(some.reply.body["truncated"], true);
+    assert!(some.reply.body.get("next_cursor").is_none());
+    assert_eq!(some.reply.body["entries"][0]["name"], page.entries[0].name);
+    // a truly empty directory is still an empty complete one
+    let empty = fstools::shape_list_within(
+        Uuid::nil(),
+        "/d",
+        Ok(fstools::Answer {
+            success: true,
+            output: None,
+            error: None,
+        }),
+        fstools::RESULT_MAX_BYTES,
+    );
+    assert_eq!(empty.reply.body["count"], 0);
+    assert_eq!(empty.reply.body["truncated"], false);
+    // and no page, however large its names, is answered over the cap
+    let big = grpc::FsListResponse {
+        entries: (0..60)
+            .map(|i| entry(&format!("{i}{}", "\"".repeat(4000))))
+            .collect(),
+        ..Default::default()
+    };
+    let done = fstools::shape_list_within(
+        Uuid::nil(),
+        "/d",
+        Ok(fstools::Answer {
+            success: true,
+            output: Some(base64_encode(&big.encode_to_vec())),
+            error: None,
+        }),
+        fstools::RESULT_MAX_BYTES,
+    );
+    assert!(done.reply.clone().into_result().to_string().len() <= fstools::RESULT_MAX_BYTES);
+    assert_eq!(done.reply.body["capped"], true);
 }
 
 /// Shaping a listing: a listing cut at an ENTRY boundary (the message of the first two of three entries

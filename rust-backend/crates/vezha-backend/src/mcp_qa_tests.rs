@@ -2215,15 +2215,17 @@ async fn qa_a_rehomed_server_starts_again_for_its_new_owner() {
     );
 }
 
-/// QA-A3-04 (LOW, the dev's residual 2 measured). One anonymous sender of five well-formed unknown tokens
-/// (the budget is set to 5 here; 60 by default) brakes the whole process: the next calls of a VALID token
-/// are limited to the braked rate (1 a second here; 10 by default) for the rest of the minute, and the
-/// valid token is told `rate_limited` although it did nothing wrong. A flood can slow `/mcp`, never open it;
-/// the cost is availability for every tenant, per replica, from one unauthenticated client. A per-address
-/// limit needs a trustworthy address (`TRUSTED_PROXY_COUNT`). Pins today's behaviour.
+/// QA-A3-04 (LOW, the dev's residual 2 measured) and QA-3 of the A4/A5 QA (fixed). One anonymous sender of
+/// five well-formed unknown tokens (the budget is set to 5 here; 60 by default) used to brake the whole
+/// process: the next calls of a VALID token were limited to the braked rate (1 a second here; 10 by
+/// default) for the rest of the minute, and the valid token was told `rate_limited` although it did nothing
+/// wrong. The brake now applies to credentials that FAIL and only to those this process has not seen valid
+/// (`KnownTokens`): the same five strangers (with no known source: the process count, at the plain
+/// budget) brake the NEXT stranger, and the valid token is served every time (ten of ten), while a token
+/// the process never saw is, as a documented residual, asked of the brake.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_five_unknown_tokens_throttle_every_valid_token_for_the_rest_of_the_minute_today() {
+async fn qa_five_unknown_tokens_no_longer_throttle_a_valid_token() {
     let world = World::create_with(&[
         ("MCP_ENABLED", "1"),
         ("MCP_INVALID_TOKENS_PER_MIN", "5"),
@@ -2239,22 +2241,27 @@ async fn qa_five_unknown_tokens_throttle_every_valid_token_for_the_rest_of_the_m
             Err(Denial::InvalidToken)
         );
     }
+    // the brake is on: a sixth stranger, and a burst of them, are refused by it (429), not looked up
+    let mut braked = 0;
+    for _ in 0..6 {
+        let stranger = token::generate().unwrap();
+        if matches!(
+            read_call(&world, stranger.expose()).await,
+            Err(Denial::RateLimited(_))
+        ) {
+            braked += 1;
+        }
+    }
+    assert!(braked >= 4, "the flood was not braked: {braked} of 6");
+    // and the valid token is served every time
     let mut ok = 0;
-    let mut limited = 0;
     for _ in 0..10 {
         match read_call(&world, live.expose()).await {
             Ok(_) => ok += 1,
-            Err(Denial::RateLimited(retry)) => {
-                limited += 1;
-                assert!(retry.after_secs >= 1);
-            }
-            other => panic!("{other:?}"),
+            other => panic!("the valid token was refused while strangers were braked: {other:?}"),
         }
     }
-    assert!(
-        limited >= 5 && ok <= 5,
-        "the valid token is throttled by strangers: {ok} served, {limited} limited"
-    );
+    assert_eq!(ok, 10);
 }
 
 /// QA-A3-03 (INFO). The rows of the MCP audit have the lifetime of the cluster, not 180 days: `audit_log`

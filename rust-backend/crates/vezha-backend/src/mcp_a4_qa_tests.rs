@@ -1150,23 +1150,36 @@ async fn qa_a4_roots_validation_normalisation_and_the_widening_audit() {
     );
 }
 
-/// QA hole (low): the check of invisible characters in a root and a token name does not reach the Unicode
-/// TAG block (U+E0000..E007F), the variation selectors or the Hangul fillers, which render as nothing: a
-/// root such as `/var/log` followed by a tag character looks like `/var/log` in the audit view and in
-/// `list_servers`, and is a different path to the agent. The agent compares bytes, so it is not an access
-/// problem; it is an audit-readability one. PINNED.
+/// QA-11 (fixed): a root and a token name must not hide a character that renders as nothing (the Unicode
+/// TAG block, the variation selectors, the Hangul fillers, U+034F ...): `/var/log` followed by one looked
+/// like `/var/log` in the audit view and in `list_servers` and was a different path to the agent. The ONE
+/// predicate `token::is_unsafe_char` (a class: `Cf` and the default-ignorable code points) is now what
+/// roots and names are checked with; each of these is refused with the roots (or name) code and NOTHING
+/// is stored, and the same text in a TOKEN NAME is refused too.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_a_root_may_hide_a_tag_character() {
+async fn qa_a4_a_root_and_a_name_cannot_hide_an_invisible_character() {
     let world = World::create().await;
     let path = settings_path(world.cluster, world.server);
     for hidden in [
         '\u{e0041}',
+        '\u{e0001}',
+        '\u{e007f}',
         '\u{fe0f}',
+        '\u{fe00}',
         '\u{e0100}',
+        '\u{e01ef}',
         '\u{3164}',
         '\u{115f}',
+        '\u{ffa0}',
         '\u{034f}',
+        '\u{00ad}',
+        '\u{2061}',
+        '\u{2064}',
+        '\u{2065}',
+        '\u{180b}',
+        '\u{17b4}',
+        '\u{fff0}',
     ] {
         let root = format!("/var/log{hidden}");
         let answer = send(
@@ -1179,12 +1192,52 @@ async fn qa_hole_a_root_may_hide_a_tag_character() {
         .await;
         assert_eq!(
             answer.status,
-            StatusCode::OK,
-            "U+{:04X} is now refused (flip this test): {}",
+            StatusCode::BAD_REQUEST,
+            "U+{:04X} in a root: {}",
             hidden as u32,
             answer.text()
         );
+        assert_eq!(
+            answer.json()["code"],
+            format!("0x{:08X}", crate::codes::ERR_MCP_INVALID_ROOTS),
+            "U+{:04X}",
+            hidden as u32
+        );
+        let named = send(
+            &world,
+            &world.owner,
+            "POST",
+            &tokens_path(world.cluster),
+            Some(json!({"name": format!("ci{hidden}bot"), "serverIds": [world.server]})),
+        )
+        .await;
+        assert_eq!(
+            named.status,
+            StatusCode::BAD_REQUEST,
+            "U+{:04X} in a name: {}",
+            hidden as u32,
+            named.text()
+        );
     }
+    // nothing was stored, and an ordinary root still goes in
+    assert_eq!(
+        world
+            .scalar(&format!(
+                "SELECT roots::text FROM server_mcp_settings WHERE server_id = '{}'",
+                world.server
+            ))
+            .await,
+        "[\"/var/log\"]"
+    );
+    let fine = send(
+        &world,
+        &world.admin,
+        "PUT",
+        &path,
+        Some(json!({"mode": "read", "roots": ["/var/log", "/srv/ünïcode"]})),
+    )
+    .await;
+    assert_eq!(fine.status, StatusCode::OK, "{}", fine.text());
 }
 
 /// Another cluster's server and token ids answer exactly like unknown ones: the same status, code, text and
@@ -1594,17 +1647,17 @@ async fn qa_a4_the_secret_is_in_no_log_row_table_or_later_response_at_trace() {
 
 const PING_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
 
-/// QA hole (medium): the guard that keeps an MCP token from the identity provider is `starts_with("vzm_")`
-/// on the token as the credential READERS cut it out, and they cut it out loosely: `Bearer  vzm_...` (two
-/// spaces, a tab) gives ` vzm_...`, and `auth_token= vzm_...` or `auth_token="vzm_..."` in the cookie gives
-/// a value with a leading blank or quote. None starts with `vzm_`, so the token is sent on to the userinfo
-/// endpoint of the identity provider (and into its logs): the very leak the guard (BA control 5, TL-A3-03)
-/// is for. Counted on the stub provider. PINNED: the variants listed here DO reach it. Flip to "no call"
-/// when `fetch_oidc_profile` trims the credential, or refuses any credential that CONTAINS the prefix after
-/// optional blanks and quotes (the fix is one line at the top of `fetch_oidc_profile`).
+/// QA-1 (fixed): the guard that keeps an MCP token from the identity provider used to be
+/// `starts_with("vzm_")` on the token as the credential READERS cut it out, and they cut it out loosely:
+/// `Bearer  vzm_...` (two spaces, a tab) gave ` vzm_...`, and `auth_token= vzm_...` or
+/// `auth_token="vzm_..."` in the cookie a value with a leading blank or quote, so the token was sent on to
+/// the userinfo endpoint of the identity provider (and into its logs). `fetch_oidc_profile` now asks
+/// `token::mentions_token` (a `vzm_` word, or a whole run of 53 token characters, anywhere): not one of
+/// the framings below reaches the provider, counted on the stub provider, and each is the 401 of a token
+/// the provider refused.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_an_mcp_token_with_a_blank_in_front_is_forwarded_to_the_identity_provider() {
+async fn qa_a4_an_mcp_token_is_never_forwarded_to_the_identity_provider_however_it_is_framed() {
     let world = World::create().await;
     let (plain, _) = world.mint(&world.owner, &[world.server]).await;
     let plain = plain.expose().to_string();
@@ -1655,6 +1708,36 @@ async fn qa_hole_an_mcp_token_with_a_blank_in_front_is_forwarded_to_the_identity
                 .cookie("auth_token", &format!("\"{plain}\""))
                 .client_ip(&next_client_ip()),
         ),
+        (
+            "a comma list",
+            TestRequest::new("GET", &path)
+                .header("authorization", &format!("Bearer x,{plain}"))
+                .client_ip(&next_client_ip()),
+        ),
+        (
+            "a word in front",
+            TestRequest::new("GET", &path)
+                .header("authorization", &format!("Bearer please {plain}"))
+                .client_ip(&next_client_ip()),
+        ),
+        (
+            "glued to other characters",
+            TestRequest::new("GET", &path)
+                .cookie("auth_token", &format!("junk{plain}"))
+                .client_ip(&next_client_ip()),
+        ),
+        (
+            "followed by more text",
+            TestRequest::new("GET", &path)
+                .header("authorization", &format!("Bearer {plain}.more"))
+                .client_ip(&next_client_ip()),
+        ),
+        (
+            "an equals sign and a quote",
+            TestRequest::new("GET", &path)
+                .cookie("auth_token", &format!("=\"{plain}"))
+                .client_ip(&next_client_ip()),
+        ),
     ];
     for (label, request) in variants {
         let before = stub.userinfo_hits();
@@ -1664,15 +1747,24 @@ async fn qa_hole_an_mcp_token_with_a_blank_in_front_is_forwarded_to_the_identity
             forwarded.push(label);
         }
     }
+    assert!(
+        forwarded.is_empty(),
+        "these framings of an MCP token reached the identity provider: {forwarded:?}"
+    );
+    // the control the other way: a credential that is NOT a token still goes to the provider as before
+    let before = stub.userinfo_hits();
+    let _ = world
+        .app
+        .fetch(
+            TestRequest::new("GET", &path)
+                .bearer_fresh("eyJhbGciOiJSUzI1NiJ9.e30.not-a-token-vzm_1")
+                .client_ip(&next_client_ip()),
+        )
+        .await;
     assert_eq!(
-        forwarded,
-        [
-            "two spaces",
-            "a tab",
-            "a cookie with a blank",
-            "a cookie in quotes"
-        ],
-        "the set of variants that reach the identity provider changed"
+        stub.userinfo_hits(),
+        before + 1,
+        "an ordinary credential must still be checked with the provider"
     );
 }
 
@@ -2126,37 +2218,78 @@ async fn qa_a4_the_business_schema_runs_twice_over_data_and_changes_nothing() {
     assert!(granted.is_ok(), "{granted:?}");
 }
 
-/// QA hole (low/medium): "every credential of every route passes through `fetch_oidc_profile`" is not so:
-/// the refresh routes send the text they are given as a REFRESH token straight to the identity provider's
-/// token endpoint (`refresh_oidc`: `grant_type=refresh_token`), with no look at it. An MCP token put there (a
-/// client that treats the token as an OAuth credential and tries to refresh it, or a crafted call) reaches
-/// the provider and its logs. PINNED: the form the provider received carries the token. Flip when
-/// `refresh_oidc` (and the `login` password and `oidc-exchange` code fields) refuse a `vzm_` text locally.
+/// QA-2 (fixed): "every credential of every route passes through `fetch_oidc_profile`" was not so: the
+/// refresh routes sent the text they were given as a REFRESH token straight to the identity provider's
+/// token endpoint (`grant_type=refresh_token`) with no look at it, and the login (password) and the code
+/// exchange (code, verifier) did the same with their fields. `exchange_oidc_token` now refuses a form with
+/// an MCP token in ANY field locally, with the answer of a credential the provider refused: not one of the
+/// routes and fields below reaches the token endpoint, counted on the stub provider.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_hole_an_mcp_token_given_as_a_refresh_token_is_forwarded_to_the_identity_provider() {
+async fn qa_a4_an_mcp_token_given_as_a_refresh_token_or_a_code_or_a_password_never_reaches_the_provider()
+ {
     let world = World::create().await;
     let (plain, _) = world.mint(&world.owner, &[world.server]).await;
     let plain = plain.expose().to_string();
     let stub = &world.app.stub;
     let before = stub.token_hits();
-    let answer = world
+    let bodies = [
+        (
+            "/api/auth/refresh",
+            json!({"refreshToken": plain}).to_string(),
+        ),
+        (
+            "/api/auth/refresh",
+            json!({"refreshToken": format!(" \"{plain}\"")}).to_string(),
+        ),
+        (
+            "/api/auth/login",
+            json!({"email": "owner@vezha.test", "password": format!("pw {plain}")}).to_string(),
+        ),
+        (
+            "/api/auth/oidc-exchange",
+            json!({"code": plain, "code_verifier": "verifier-0123456789", "redirect_uri": "http://localhost/cb"})
+                .to_string(),
+        ),
+        (
+            "/api/auth/oidc-exchange",
+            json!({"code": "abc", "code_verifier": format!("v={plain}"), "redirect_uri": "http://localhost/cb"})
+                .to_string(),
+        ),
+    ];
+    for (route, body) in &bodies {
+        let answer = world
+            .app
+            .fetch(
+                TestRequest::new("POST", route)
+                    .client_ip(&next_client_ip())
+                    .json_body(body),
+            )
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNAUTHORIZED,
+            "{route} {}",
+            answer.text()
+        );
+        assert!(
+            !answer.text().contains(&plain),
+            "{route}: the answer echoes the token"
+        );
+    }
+    assert_eq!(
+        stub.token_hits(),
+        before,
+        "an MCP token reached the identity provider's token endpoint"
+    );
+    // the control the other way: an ordinary refresh token still goes to the provider
+    let _ = world
         .app
         .fetch(
             TestRequest::new("POST", "/api/auth/refresh")
                 .client_ip(&next_client_ip())
-                .json_body(&json!({"refreshToken": plain}).to_string()),
+                .json_body(&json!({"refreshToken": "an-ordinary-refresh-token"}).to_string()),
         )
         .await;
-    assert!(answer.status.is_client_error(), "{}", answer.text());
-    assert_eq!(
-        stub.token_hits(),
-        before + 1,
-        "the refresh call did not reach the provider (the defect is fixed: flip this test)"
-    );
-    assert!(
-        stub.last_token_form()
-            .is_some_and(|form| form.contains(&plain)),
-        "the provider did not receive the token text"
-    );
+    assert_eq!(stub.token_hits(), before + 1);
 }
