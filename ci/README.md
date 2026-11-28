@@ -866,7 +866,7 @@ them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). M
   introduces the kind is judged by the old base code, which does not read the file: see the checklist below.
 
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
-on `time`, `uuid` and `serde` and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
+on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
 and `bytes`; nothing else. The `[[forbid]]` list of the arch gate names the crates it knows (`tokio*`, `anyhow`, a driver, an
 ORM, axum, tonic, the integration clients); `scripts/ci/check-domain-deps.sh` is the closed list: it reads the manifest (every
 dependency of a normal or build table is allowed, the two E1 crates are `optional = true`, no `package =` rename, the feature

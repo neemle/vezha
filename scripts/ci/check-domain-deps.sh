@@ -3,7 +3,10 @@
 #
 #   check-domain-deps.sh [--cargo-tree]
 #
-# rust-backend/crates/vezha-domain may depend on `time`, `uuid` and `serde` and, behind the optional feature `postgres`
+# rust-backend/crates/vezha-domain may depend on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two: orchestrator
+# decision of 2026-11-28 on VEZHA-34, slice D3a2: the alerting rules are pure computations over JSON and a hash; no I/O, no
+# async, no random source; `serde_json` with the feature `alloc` only, `sha2` with no feature, both with default-features =
+# false) and, behind the optional feature `postgres`
 # (recorded exception E1: the ToSql / FromSql impls of Timestamp / Day must sit beside the types, orphan rule), on
 # `postgres-types` and `bytes`; on NOTHING else (no tokio*, axum, tonic, tokio_postgres, sea-orm, sqlx, async-nats,
 # redis, reqwest, lettre, anyhow). The arch gate's forbid list names the crates it knows; this is the closed list.
@@ -24,11 +27,18 @@
 #   7. (D3a QA) `uuid` carries no `features` key in the domain manifest or in the workspace entry of
 #      rust-backend/Cargo.toml: `v4` / `v7` / `rng` bring getrandom (a random source), and Cargo unifies the features of the
 #      workspace, so the entry the domain inherits decides. The crates that mint or serialise ids ask for them themselves.
+#   8. (D3a2) `serde_json` and `sha2` are declared with `default-features = false` in the domain manifest; `serde_json` asks
+#      for the feature `alloc` and nothing else (no `std`, `preserve_order`, `float_roundtrip`, `arbitrary_precision`,
+#      `raw_value`, `unbounded_depth`: each changes what the parser does or what the crate pulls), `sha2` for none (no `std`,
+#      `asm`, `force-soft`, `oid`); and neither workspace entry in rust-backend/Cargo.toml carries a `features` key (Cargo
+#      unifies the features of an inherited entry, so the workspace entry would reach the domain).
 #   scripts/ci/test-domain-deps.sh is the self-test (planted violations on a copy; VEZHA-34 D1 QA).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-domain -e normal --prefix none --depth 1 --locked` are the allowed ones, once without and once with
 #   `--features postgres`, and the first run has no `postgres-types` / `bytes` (E1 is off by default). The whole normal tree
-#   of the first run (not only depth 1) has no `getrandom` / `rand` / `rand_core` / `rand_chacha` (D3a QA).
+#   of the first run (not only depth 1) has no `getrandom` / `rand` / `rand_core` / `rand_chacha` (D3a QA) and no `tokio*` /
+#   `mio` / `socket2` (D3a2: with `serde_json` and `sha2` allowed the whole tree is what keeps the runtime out), and the
+#   features cargo resolves for `serde_json` are exactly `alloc` and for `sha2` none (`cargo tree -e features`).
 # A tree that has no crates/vezha-domain (the partial copies the self-tests of the other guards run on) is skipped.
 # Exit status: 0 ok or skipped, 1 a violation, 2 the script cannot do its job.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
@@ -52,7 +62,7 @@ if [ ! -f "$manifest" ]; then
 fi
 [ -f "$lock" ] || { echo "check-domain-deps: $lock is missing" >&2; exit 2; }
 
-allowed="time uuid serde postgres-types bytes"
+allowed="time uuid serde serde_json sha2 postgres-types bytes"
 e1="postgres-types bytes"
 status=0
 violation() {
@@ -144,6 +154,49 @@ if [ "$mode" = static ]; then
   if [ -n "$uuid_hits" ]; then
     violation "a \`features\` key on uuid in the domain manifest or the workspace entry (the domain gets no random source: v4 / v7 / rng are for the crates that mint ids): $(printf '%s' "$uuid_hits" | tr '\n' ';')"
   fi
+  # 2d. (VEZHA-34 D3a2) the features of `serde_json` and `sha2` (see 8. in the header). The text of one dependency is every
+  #     line of its inline entry (continued while a `[` / `{` is open), its dotted keys and its `[dependencies.NAME]` table;
+  #     a table of the workspace manifest (`[workspace.dependencies.NAME]`) counts as well.
+  dep_text() {
+    awk -v c="$2" '
+      { sub(/\r$/, "") }
+      /^[[:space:]]*#/ { next }
+      depth > 0 { print; line = $0; o = gsub(/[\[{]/, "&", line); k = gsub(/[\]}]/, "&", line); depth += o - k; next }
+      /^[[:space:]]*\[/ {
+        h = $0; sub(/[[:space:]]#.*$/, "", h); gsub(/[[:space:]"\047]/, "", h)
+        intable = (h ~ ("^\\[(workspace\\.)?(target\\.[^]]*\\.)?(build-)?dependencies\\." c "\\]$")) ? 1 : 0
+        next
+      }
+      intable { print; line = $0; o = gsub(/[\[{]/, "&", line); k = gsub(/[\]}]/, "&", line); depth += o - k; next }
+      $0 ~ ("^[[:space:]]*[\"\047]?" c "[\"\047]?[[:space:]]*(\\.[A-Za-z_-]+)?[[:space:]]*=") {
+        print; line = $0; o = gsub(/[\[{]/, "&", line); k = gsub(/[\]}]/, "&", line); depth += o - k
+      }
+    ' "$1" | tr '\n' ' '
+  }
+  feature_keys() { printf '%s' "$1" | grep -oE '(^|[^A-Za-z0-9_-])features[[:space:]]*=' | wc -l; }
+  feature_lists() { printf '%s' "$1" | grep -oE '(^|[^A-Za-z0-9_-])features[[:space:]]*=[[:space:]]*\[[^]]*\]'; }
+  for crate in serde_json sha2; do
+    case $crate in serde_json) ok_features="alloc" ;; *) ok_features="" ;; esac
+    spec=$(dep_text "$manifest" "$crate")
+    if [ -n "$spec" ]; then
+      if ! printf '%s' "$spec" | grep -qE 'default[-_]features[[:space:]]*=[[:space:]]*false'; then
+        violation "$crate in the domain manifest must say \`default-features = false\` (the domain takes the minimum feature set: no std, no asm)"
+      fi
+      lists=$(feature_lists "$spec" || true)
+      if [ "$(feature_keys "$spec")" -ne "$(printf '%s' "$lists" | grep -c . || true)" ]; then
+        violation "$crate: a \`features\` key in the domain manifest that this check cannot read (allowed: '${ok_features:-none}')"
+      fi
+      for f in $(printf '%s' "$lists" | grep -oE '"[^"]*"|'"'"'[^'"'"']*'"'" | tr -d "\"'" | sort -u); do
+        [ "$f" = "$ok_features" ] || violation "$crate: the feature '$f' in the domain manifest (allowed: '${ok_features:-none}'; every other feature changes what the crate pulls or does: ask the architect)"
+      done
+    fi
+    if [ -f "$root/rust-backend/Cargo.toml" ]; then
+      wspec=$(dep_text "$root/rust-backend/Cargo.toml" "$crate")
+      if [ -n "$wspec" ] && [ "$(feature_keys "$wspec")" -ne 0 ]; then
+        violation "a \`features\` key on $crate in the workspace entry of rust-backend/Cargo.toml (the domain inherits it: the crates that need a feature ask for it themselves)"
+      fi
+    fi
+  done
   # 3. the lock: the dependency list of the vezha-domain package
   lockdeps=$(awk '
     { sub(/\r$/, "") }
@@ -250,6 +303,19 @@ for name in getrandom rand rand_core rand_chacha; do
   if printf '%s\n' "$alltree" | grep -qx "$name"; then
     violation "cargo tree: vezha-domain without features pulls '$name' into its tree (a random source: check the features of uuid, check-domain-deps.sh 2c.)"
   fi
+done
+# (D3a2) no runtime either: `tokio*`, `mio` and `socket2` in the whole tree would mean an allowed crate grew an async or
+# socket feature
+for name in $(printf '%s\n' "$alltree" | grep -E '^(tokio|mio$|socket2$)' || true); do
+  violation "cargo tree: vezha-domain without features pulls '$name' into its tree (a runtime: the domain is not async)"
+done
+# (D3a2) the features cargo RESOLVES for the two new crates: serde_json `alloc` only, sha2 none
+resolved=$(cd "$root/rust-backend" && cargo tree -p vezha-domain -e features --prefix none --locked | sort -u)
+for f in $(printf '%s\n' "$resolved" | sed -n 's/^serde_json feature "\(.*\)"$/\1/p'); do
+  [ "$f" = alloc ] || violation "cargo tree: serde_json resolves the feature '$f' for vezha-domain (allowed: alloc only)"
+done
+for f in $(printf '%s\n' "$resolved" | sed -n 's/^sha2 feature "\(.*\)"$/\1/p'); do
+  violation "cargo tree: sha2 resolves the feature '$f' for vezha-domain (allowed: none)"
 done
 if [ "$status" -eq 0 ]; then
   echo "check-domain-deps: OK (cargo tree): without features: $(printf '%s ' $plain); with postgres: $(printf '%s ' $with); whole tree: $(printf '%s ' $alltree)"

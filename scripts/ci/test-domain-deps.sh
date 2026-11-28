@@ -113,6 +113,39 @@ reset; rm -f "$ws"; check "uuid: no workspace manifest in the tree (a partial co
 reset; sed -i 's|^uuid = "1.18.1"|# uuid = { features = ["v4"] } is what it used to be\nuuid = "1.18.1"|' "$ws"; check "uuid: a comment that spells features is exempt" green
 reset; sed -i 's|^tokio = {|tokio_other = { version = "1", features = ["x"] }\ntokio = {|' "$ws"; check "uuid: features on another workspace entry are fine" green
 
+# ---- (D3a2) serde_json and sha2: the minimum feature set, in the domain manifest and in the workspace entry they inherit
+sj='^serde_json = { workspace = true, default-features = false, features = \["alloc"\] }'
+sh='^sha2 = { workspace = true, default-features = false }'
+reset; check "serde_json / sha2 as the real manifest declares them (alloc only, default-features = false)" green
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = [\"alloc\", \"std\"] }|" "$d/Cargo.toml"; check "serde_json: std next to alloc" red "the feature 'std'"
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = [\"alloc\", \"preserve_order\"] }|" "$d/Cargo.toml"; check "serde_json: preserve_order (an indexmap, another key order)" red "the feature 'preserve_order'"
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = [\"alloc\", \"float_roundtrip\"] }|" "$d/Cargo.toml"; check "serde_json: float_roundtrip (changes how a number parses)" red "the feature 'float_roundtrip'"
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = [\"alloc\", \"arbitrary_precision\"] }|" "$d/Cargo.toml"; check "serde_json: arbitrary_precision" red "the feature 'arbitrary_precision'"
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = [\"std\"] }|" "$d/Cargo.toml"; check "serde_json: std instead of alloc" red "the feature 'std'"
+reset; sed -i "s|$sj|serde_json = { workspace = true, features = [\"alloc\"] }|" "$d/Cargo.toml"; check "serde_json: default features left on (std)" red "serde_json in the domain manifest must say"
+reset; sed -i "s|$sj|serde_json = { workspace = true }|" "$d/Cargo.toml"; check "serde_json: workspace = true alone (default features, std)" red "serde_json in the domain manifest must say"
+reset; sed -i "s|$sj|serde_json = { workspace = true, default_features = false, features = [\"alloc\"] }|" "$d/Cargo.toml"; check "serde_json: the default_features spelling is read as the same key" green
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = [\"alloc\"] }\nserde_json.features = [\"std\"]|" "$d/Cargo.toml"; check "serde_json: a dotted features key next to the inline one" red "the feature 'std'"
+reset; sed -i "s|$sj|[dependencies.serde_json]\nworkspace = true\ndefault-features = false\nfeatures = [\"alloc\", \"raw_value\"]|" "$d/Cargo.toml"; check "serde_json: [dependencies.serde_json] table with raw_value" red "the feature 'raw_value'"
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = [\n  \"alloc\",\n  \"unbounded_depth\",\n] }|" "$d/Cargo.toml"; check "serde_json: a multi-line features array" red "the feature 'unbounded_depth'"
+reset; sed -i "s|$sj|serde_json = { workspace = true, default-features = false, features = FEATURES }|" "$d/Cargo.toml"; check "serde_json: a features value the check cannot read" red "cannot read"
+reset; sed -i "s|$sj|# serde_json = { features = [\"std\"] } would be refused\nserde_json = { workspace = true, default-features = false, features = [\"alloc\"] }|" "$d/Cargo.toml"; check "serde_json: a comment that spells features is exempt" green
+reset; sed -i "s|$sh|sha2 = { workspace = true }|" "$d/Cargo.toml"; check "sha2: workspace = true alone (default features, std)" red "sha2 in the domain manifest must say"
+reset; sed -i "s|$sh|sha2 = { workspace = true, default-features = false, features = [\"std\"] }|" "$d/Cargo.toml"; check "sha2: std" red "sha2: the feature 'std'"
+reset; sed -i "s|$sh|sha2 = { workspace = true, default-features = false, features = [\"asm\"] }|" "$d/Cargo.toml"; check "sha2: asm (a C or assembly build)" red "sha2: the feature 'asm'"
+reset; sed -i "s|$sh|sha2 = { workspace = true, default-features = false, features = [\"force-soft\", \"oid\"] }|" "$d/Cargo.toml"; check "sha2: force-soft and oid" red "sha2: the feature"
+reset; sed -i "s|$sh|sha2.workspace = true\nsha2.default-features = false\nsha2.features = [\"compress\"]|" "$d/Cargo.toml"; check "sha2: dotted keys with a feature" red "sha2: the feature 'compress'"
+reset; sed -i "s|$sh|sha2.workspace = true|" "$d/Cargo.toml"; check "sha2: dotted workspace key without default-features = false" red "sha2 in the domain manifest must say"
+reset; sed -i "s|$sh|sha2 = { workspace = true, default-features = false, features = [] }|" "$d/Cargo.toml"; check "sha2: an empty features list is the same as none" green
+reset; sed -i 's|^serde_json = "1.0.149"|serde_json = { version = "1.0.149", features = ["preserve_order"] }|' "$ws"; check "serde_json: the workspace entry gets preserve_order (inherited by the domain)" red "workspace entry of rust-backend/Cargo.toml"
+reset; sed -i 's|^serde_json = "1.0.149"|[workspace.dependencies.serde_json]\nversion = "1.0.149"\nfeatures = ["arbitrary_precision"]|' "$ws"; check "serde_json: [workspace.dependencies.serde_json] table with features" red "workspace entry of rust-backend/Cargo.toml"
+reset; sed -i 's|^sha2 = "0.10.9"|sha2 = { version = "0.10.9", features = ["asm"] }|' "$ws"; check "sha2: the workspace entry gets asm" red "features\` key on sha2"
+reset; sed -i 's|^sha2 = "0.10.9"|sha2 = { version = "0.10.9", default-features = false }|' "$ws"; check "sha2: the workspace entry without the default features is fine" green
+reset; sed -i 's|^serde_json = "1.0.149"|serde_json = { version = "1.0.149", default-features = false }|' "$ws"; check "serde_json: the workspace entry without the default features is fine" green
+reset; manifest_before_time 'reqwest = { workspace = true }'; check "the closed list still refuses reqwest next to the two new crates" red "depends on 'reqwest'"
+reset; manifest_before_time 'serde_json_extra = "1"';                  check "a crate whose name starts with serde_json is not serde_json" red "depends on 'serde_json_extra'"
+reset; sed -i '/^name = "vezha-domain"$/,/^\]/ s/^ "time",/ "reqwest",\n "time",/' "$p/rust-backend/Cargo.lock"; check "lock lists reqwest (the backstop next to serde_json and sha2)" red "Cargo.lock: vezha-domain depends on 'reqwest'"
+
 # ---- the source: every line below is one thing the domain must not do
 for case_ in \
   'SystemTime::now|fn zz() { let _ = std::time::SystemTime::now(); }' \
