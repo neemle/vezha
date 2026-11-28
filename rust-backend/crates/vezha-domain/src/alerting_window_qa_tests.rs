@@ -539,7 +539,53 @@ fn state_difference(old: &OldShard, new: &Shard) -> Option<String> {
                     Some(_) => return Some(format!("series {server}/{metric}/{dim} differs")),
                     None => return Some(format!("series {server}/{metric}/{dim} missing")),
                 }
+                // the public observers answer what the old fields held (the values oldest first)
+                let key = SeriesRef {
+                    server_id: *server,
+                    metric_key: metric,
+                    dim_hash: dim,
+                };
+                let held: Vec<f64> = o_series.ring.iter().copied().collect();
+                let seen = new.samples_of(&key);
+                if held.len() != seen.len()
+                    || held
+                        .iter()
+                        .zip(&seen)
+                        .any(|(a, b)| a.to_bits() != b.to_bits())
+                {
+                    return Some(format!(
+                        "samples_of({server}/{metric}/{dim}) {held:?} vs {seen:?}"
+                    ));
+                }
             }
+        }
+    }
+    let held_samples: usize = old
+        .series
+        .values()
+        .flat_map(HashMap::values)
+        .flat_map(HashMap::values)
+        .map(|s| s.ring.len())
+        .sum();
+    let observers = (
+        new.series_count(),
+        new.refused_total(),
+        new.quota_refused_total(),
+        new.sample_count(),
+    );
+    let expected = (
+        old.series_count,
+        old.refused_total,
+        old.quota_refused_total,
+        held_samples,
+    );
+    if observers != expected {
+        return Some(format!("the observers {observers:?} vs {expected:?}"));
+    }
+    for (server, by_metric) in &old.series {
+        let held: usize = by_metric.values().map(HashMap::len).sum();
+        if new.series_of_server(*server) != held {
+            return Some(format!("series_of_server({server})"));
         }
     }
     new.inconsistency()
@@ -937,4 +983,29 @@ fn qa_the_window_sizes_a_caller_may_hand_the_public_shard() {
         "a refused series never builds its ring, whatever the size"
     );
     assert_eq!(shard.inconsistency(), None);
+}
+
+/// `PresenceTracker::peers` is private to the crate now and `peer_count()` is how the backend's tests (and anyone) read it:
+/// it must be the number of peers held, own beats excluded, expired peers forgotten.
+#[test]
+fn qa_peer_count_is_the_number_of_other_live_evaluators_the_tracker_holds() {
+    let mut tracker = PresenceTracker::new(Uuid::from_u128(1));
+    assert_eq!(tracker.peer_count(), 0);
+    for n in 2..=4u128 {
+        tracker.heard(Uuid::from_u128(n), 0);
+        assert_eq!(tracker.peer_count(), tracker.peers.len());
+    }
+    assert_eq!(tracker.peer_count(), 3);
+    tracker.heard(Uuid::from_u128(1), 1);
+    assert_eq!(
+        tracker.peer_count(),
+        3,
+        "a beat of our own id counts for nothing"
+    );
+    tracker.heard(Uuid::from_u128(9), PEER_ALIVE_MS);
+    assert_eq!(
+        tracker.peer_count(),
+        1,
+        "the three of time 0 are exactly PEER_ALIVE_MS old: gone; the new one is alive"
+    );
 }
