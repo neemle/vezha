@@ -179,7 +179,7 @@ fn d3a2_the_running_sum_is_add_the_new_subtract_the_evicted_bit_for_bit() {
             None,
             Some(0.200_000_000_000_000_04),
             Some(0.300_000_000_000_000_04),
-            Some(0.400_000_000_000_000_08),
+            Some(0.400_000_000_000_000_1),
         ]
     );
     assert_eq!(s.sum, 1.200_000_000_000_000_2);

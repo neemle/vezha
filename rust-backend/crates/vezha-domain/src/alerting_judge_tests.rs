@@ -155,11 +155,13 @@ fn d3a2_a_series_the_window_does_not_report_is_indeterminate_and_a_matching_metr
     assert!(!triggers.contains_key(&other_case.id));
     assert!(!verdicts.rule_is_clear(other_case.id));
     // nothing reports: nothing is decided
-    let (triggers, verdicts) = judge_message(&[a.clone()], &metrics, |_, _| None, never);
+    let (triggers, verdicts) =
+        judge_message(std::slice::from_ref(&a), &metrics, |_, _| None, never);
     assert!(triggers.is_empty());
     assert!(!verdicts.rule_is_clear(a.id));
     // an empty message and an empty rule list
-    let (triggers, verdicts) = judge_message(&[a.clone()], &[], |_, _| Some(0.0), never);
+    let (triggers, verdicts) =
+        judge_message(std::slice::from_ref(&a), &[], |_, _| Some(0.0), never);
     assert!(triggers.is_empty() && !verdicts.rule_is_clear(a.id));
     let (triggers, _) = judge_message(
         &[],
