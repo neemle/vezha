@@ -20,6 +20,11 @@
 #   4. the production source (not `*_tests.rs`, no comment line) has no clock read (`now_utc`, `now_local`, `SystemTime`,
 #      `Instant::now`, `UNIX_EPOCH`), no random source (`new_v4`, `rand::`, `getrandom::`), no `async fn` / async block /
 #      `.await`, and names no tokio, anyhow, std::env / fs / net / process / thread (a one-line `std::{..}` group included);
+#      (VEZHA-34 D4, decision of 2026-11-28 on VEZHA-34, comment 8b036787) `core::net` is NOT on that list: its `IpAddr`, `Ipv4Addr`,
+#      `Ipv6Addr` and `SocketAddr` are plain value types (parse, compare, print; the very types `std::net` re-exports) and the
+#      module holds no socket, so the domain may name them as `core::net::..`; `std::net` stays banned by name, because that
+#      module also holds `TcpStream`, `UdpSocket` and `TcpListener`, which a text scan cannot tell from a value type in the
+#      same `use` line. Spelling a value type as `std::net::IpAddr` is therefore refused: write `core::net::IpAddr` (the same type);
 #      every `mod x_tests;` of lib.rs is `#[cfg(test)]` (the `*_tests.rs` exemption is only sound for test-only modules);
 #      the manifest has no `path =` / `build =` key and the crate no build.rs (the scan reads src/ only).
 #   5. the backend's clock facade (src/datetime.rs, mapped to the domain layer) holds only the four clock functions.
