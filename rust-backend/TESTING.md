@@ -34112,3 +34112,9 @@ Guard (sed on a copy, 67-case self-test): the old `ls-tree` without `-z` (4 case
 ### Leftovers
 
 Containers: none left (every run `--rm`; names `r8m5c-*`). Target sub-directories `/target/r8m5c/{be,ag,fin,qab,qah}` `cargo clean`ed (the `/target/r8m5c` directory itself is gone). Throwaway repositories lived inside containers. On the host: the private scratchpad directory `scratchpad/m5c` (helper scripts and logs, deleted by name; the empty-ish `sab-root` directory of an interrupted Windows run holds two script copies and is left as a hook-blocked leftover). `C:` free: 256 GB. Nothing pushed.
+
+## VEZHA-34 D3b QA and TL review
+
+Independent QA and tech-lead review of slice D3b (`## VEZHA-34 D3b` above: the alert-rule input validators move into `vezha_domain::alert_rule`). Branch `run8-d34d3b-qa`, cut from the dev branch `run8-d34d3b` (`707207d6`, itself on main `f4326ff5`), then `refactor/backend-hexagonal` (`9a4604f0`: VEZHA-59 M5b and M5c) merged into it (`0ed650f3`). Nothing is pushed, no ticket was created, `stack/` and `.claude/` are untouched, commits are authored by Pavlo Ratushnyi without attribution lines and staged by explicit path. Production code is untouched (see the findings). Built and run in `vezha165-live:1` (Rust 1.100.0), `bash -c`, script files mounted read-only from a private scratchpad sub-directory, explicit `PATH`, `CARGO_HOME=/cargo-home`, work from `git archive` copies (no bind mount of the repository), one tree per target sub-directory (`/target/r8d3bq` the merged tree, `/target/r8d3bq-old` the old trees, `/target/r8d3bq-mut` the mutation copy), offline, `--locked`; a Postgres from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net` (`r8d3bq-pg`, and `r8d3bq-pgm` for the mutants), started before any compile load.
+
+STATUS: DRAFT, being filled in (measurements pending).
