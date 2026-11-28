@@ -102,7 +102,6 @@ export class McpTokensCardComponent implements OnDestroy {
 
   readonly uid = `mcp-tok-${nextCardId++}`;
   readonly ttlOptions = MCP_TTL_OPTIONS;
-  readonly limitFallback = MCP_MAX_ACTIVE_TOKENS;
 
   readonly canManage = computed(() =>
     roleAllows(this.me(), MCP_MANAGE_ROLES, this.grantHolder()),
@@ -172,7 +171,7 @@ export class McpTokensCardComponent implements OnDestroy {
 
   private readonly createButton = viewChild('createButton', { read: ElementRef });
   private readonly secretInput = viewChild('secretInput', { read: ElementRef });
-  private readonly createTpl =viewChild<TemplateRef<object>>('createTpl');
+  private readonly createTpl = viewChild<TemplateRef<object>>('createTpl');
   private readonly createFooter = viewChild<TemplateRef<object>>('createFooter');
   private readonly secretTpl = viewChild<TemplateRef<object>>('secretTpl');
   private readonly secretFooter = viewChild<TemplateRef<object>>('secretFooter');

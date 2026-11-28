@@ -521,8 +521,12 @@ describe('McpTokensCardComponent (VEZHA-25 A6)', () => {
 
     it('cannot be dismissed by Escape or a click outside: the secret would be lost', async () => {
       const c = await mint();
-      body().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-      q('mcp-secret')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      // ng-zorro reads the legacy keyCode of the key event
+      const escape = () =>
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true });
+      body().dispatchEvent(escape());
+      q('mcp-secret')!.dispatchEvent(escape());
+      document.dispatchEvent(escape());
       const mask = body().querySelector<HTMLElement>('.ant-modal-wrap');
       mask?.click();
       await settle();
