@@ -93,7 +93,8 @@
 //!   quota with invented label sets, and four such servers fill the cluster cap; a legitimate
 //!   server that really has more than a quarter of the cap in referenced series is refused
 //!   beyond that (none of the agent's real metrics comes near: a few hundred at most).
-//! * the refusals are visible in ONE place: `warn` log lines from the shard, each at most once
+//! * the refusals are visible in ONE place: `warn` log lines (the shard, in `vezha_domain::alerting_window`, decides when
+//!   one is due and what it carries; this module logs it, `log_refusal`), each at most once
 //!   per minute per cluster and per reason (the cap of the cluster, the quota of a server), with
 //!   the structured fields `cluster_id`, `server_id` (the server whose series was refused),
 //!   `refused_total` (since the process started) and `max_series`, or `quota_refused_total` and
