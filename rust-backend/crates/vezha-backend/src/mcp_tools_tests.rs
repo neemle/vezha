@@ -1438,10 +1438,15 @@ async fn every_authorisation_fact_is_read_again_at_every_call_and_a_revoked_toke
         rig.read("/var/log/app.log").await.json()["error"]["message"],
         "unknown tool"
     );
+    // (since the A3 QA-fix batch a move RESETS the server for MCP: mode `off`, no roots, and the grants of the
+    // tokens of the cluster it left are deleted (`trg_mcp_server_rehomed`, QA-A3-16); so the way back is the way
+    // an owner takes: the cluster, the mode, the roots and the grant of the token again)
     world
         .exec(&format!(
-            "UPDATE servers SET cluster_id = '{}' WHERE id = '{server}'",
-            world.cluster
+            "UPDATE servers SET cluster_id = '{}' WHERE id = '{server}'; \
+             UPDATE server_mcp_settings SET mode = 'read', roots = '[\"/var/log\"]'::jsonb WHERE server_id = '{server}'; \
+             INSERT INTO mcp_token_grants (token_id, server_id, level) VALUES ('{}', '{server}', 'read')",
+            world.cluster, rig.token_id
         ))
         .await;
     assert_eq!(rig.fs_commands().await, sent);
