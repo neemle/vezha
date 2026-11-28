@@ -3932,3 +3932,7 @@ mod qa_d3a;
 // VEZHA-34 D3a2 characterization (written against the code BEFORE the move): the evaluator of one message through
 // `judge_message` and the log line of a malformed dimension filter, the reasons of `validate_dimension_filter`
 mod d3a2;
+
+// VEZHA-34 D3a2 independent QA: the logger under concurrent calls and the call site of the seam, the exact JSON text of the
+// incident metadata that stayed in the evaluator
+mod qa_d3a2;
