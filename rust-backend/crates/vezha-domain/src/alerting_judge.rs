@@ -33,20 +33,41 @@ pub struct MetricPoint {
 ///   filter matched) and under every enabled threshold;
 /// * breaching: evaluated and at or past a threshold;
 /// * indeterminate: everything else; it has no entry at all.
+///
+/// The maps are private to the crate since VEZHA-34 D5 (the D3a2 QA note Q5): [`Verdicts::record`] is the one writer, so the
+/// two sets of a rule hold only what the judgement of the message recorded; other crates read them through
+/// [`Verdicts::rules`], [`RuleVerdict::breaching`] and [`RuleVerdict::clear`].
 #[derive(Default)]
 pub struct Verdicts {
-    pub rules: HashMap<Uuid, RuleVerdict>,
+    pub(crate) rules: HashMap<Uuid, RuleVerdict>,
 }
 
 #[derive(Default)]
 pub struct RuleVerdict {
     /// Dimension hashes evaluated and breaching.
-    pub breaching: HashSet<String>,
+    pub(crate) breaching: HashSet<String>,
     /// Dimension hashes evaluated and not breaching.
-    pub clear: HashSet<String>,
+    pub(crate) clear: HashSet<String>,
+}
+
+impl RuleVerdict {
+    /// Dimension hashes evaluated and breaching.
+    pub fn breaching(&self) -> &HashSet<String> {
+        &self.breaching
+    }
+
+    /// Dimension hashes evaluated and not breaching.
+    pub fn clear(&self) -> &HashSet<String> {
+        &self.clear
+    }
 }
 
 impl Verdicts {
+    /// What was recorded, by rule id (read-only).
+    pub fn rules(&self) -> &HashMap<Uuid, RuleVerdict> {
+        &self.rules
+    }
+
     /// The rule's condition was evaluated for this dimension on this message.
     pub fn record(&mut self, rule_id: Uuid, dim_hash: &str, breached: bool) {
         let verdict = self.rules.entry(rule_id).or_default();

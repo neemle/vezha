@@ -99,11 +99,11 @@ fn decided(triggers: &HashMap<Uuid, RuleTrigger>, verdicts: &Verdicts) -> Decide
         .collect();
     t.sort();
     let mut v: Vec<_> = verdicts
-        .rules
+        .rules()
         .iter()
         .map(|(id, verdict)| {
-            let mut breaching: Vec<String> = verdict.breaching.iter().cloned().collect();
-            let mut clear: Vec<String> = verdict.clear.iter().cloned().collect();
+            let mut breaching: Vec<String> = verdict.breaching().iter().cloned().collect();
+            let mut clear: Vec<String> = verdict.clear().iter().cloned().collect();
             breaching.sort();
             clear.sort();
             (*id, breaching, clear)
