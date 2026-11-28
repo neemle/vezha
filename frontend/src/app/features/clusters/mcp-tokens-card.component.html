@@ -1,0 +1,199 @@
+@if (canManage() && !mcpOff()) {
+  <nz-card [nzTitle]="'mcp.tokens.title' | translate" class="mcp-tokens-card" data-testid="mcp-tokens-card">
+    <p class="mcp-muted">{{ 'mcp.tokens.intro' | translate }}</p>
+    <p class="mcp-muted" data-testid="mcp-member-note">{{ 'mcp.tokens.memberNote' | translate }}</p>
+
+    <div class="mcp-live" role="status" aria-live="polite">{{ statusText() }}</div>
+
+    <div class="mcp-toolbar">
+      @if (canGrant()) {
+        <button #createButton nz-button nzType="primary" data-testid="mcp-create"
+                [disabled]="atCap()" (click)="openCreate()">
+          <span nz-icon nzType="plus"></span> {{ 'mcp.tokens.create' | translate }}
+        </button>
+      }
+      @if (canRevokeAll()) {
+        <button nz-button nzDanger data-testid="mcp-revoke-all" (click)="confirmRevokeAll()">
+          {{ 'mcp.tokens.revokeAll' | translate }}
+        </button>
+      }
+      <button nz-button nzSize="small" type="button" data-testid="mcp-refresh"
+              [attr.aria-label]="'mcp.tokens.refresh' | translate"
+              [title]="'mcp.tokens.refresh' | translate"
+              (click)="load()">
+        <span nz-icon nzType="reload" [nzSpin]="loading()"></span>
+      </button>
+      <span class="mcp-muted" data-testid="mcp-count">
+        {{ 'mcp.tokens.count' | translate: { count: activeCount(), limit: limit() } }}
+      </span>
+      @if (inactiveCount() > 0) {
+        <label class="mcp-check">
+          <input type="checkbox" data-testid="mcp-show-inactive"
+                 [checked]="showInactive()" (change)="showInactive.set($any($event.target).checked)" />
+          {{ 'mcp.tokens.showInactive' | translate: { count: inactiveCount() } }}
+        </label>
+      }
+    </div>
+    @if (!canGrant()) {
+      <p class="mcp-muted" data-testid="mcp-no-grant">{{ 'mcp.tokens.noGrantRights' | translate }}</p>
+    }
+    @if (atCap() && canGrant()) {
+      <div class="mcp-warn" role="note" data-testid="mcp-cap">{{ 'mcp.tokens.capReached' | translate: { limit: limit() } }}</div>
+    }
+
+    @if (loading() && !list()) {
+      <nz-spin nzSimple />
+    } @else if (loadError()) {
+      <div class="mcp-error" role="alert">{{ loadError() }}</div>
+      <button nz-button (click)="load()">{{ 'mcp.common.retry' | translate }}</button>
+    } @else if (list()) {
+      @if (visibleTokens().length === 0) {
+        <p class="mcp-muted" data-testid="mcp-empty">{{ 'mcp.tokens.empty' | translate }}</p>
+      } @else {
+        <!-- The table needs about 880 px (uk): on a narrower card it scrolls INSIDE this box, so
+             Status and Revoke stay reachable and the page itself never scrolls sideways (QA-A6-F01). -->
+        <div class="mcp-table-scroll" role="region" tabindex="0" data-testid="mcp-table-scroll"
+             [attr.aria-label]="'mcp.tokens.title' | translate">
+        <nz-table #tokenTable class="mcp-table" [nzData]="visibleTokens()" [nzShowPagination]="false" nzSize="small" nzBordered>
+          <thead>
+            <tr>
+              <th>{{ 'mcp.tokens.col.prefix' | translate }}</th>
+              <th>{{ 'mcp.tokens.col.name' | translate }}</th>
+              <th>{{ 'mcp.tokens.col.level' | translate }}</th>
+              <th>{{ 'mcp.tokens.col.servers' | translate }}</th>
+              <th>{{ 'mcp.tokens.col.expires' | translate }}</th>
+              <th>{{ 'mcp.tokens.col.lastUsed' | translate }}</th>
+              <th>{{ 'mcp.tokens.col.status' | translate }}</th>
+              <th><span class="mcp-sr-only">{{ 'mcp.tokens.col.actions' | translate }}</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (t of tokenTable.data; track t.id) {
+              <tr data-testid="mcp-token-row">
+                <td class="mcp-mono" data-testid="mcp-token-prefix">{{ t.prefix }}…</td>
+                <td data-testid="mcp-token-name">{{ t.name }}</td>
+                <td>{{ t.level ? ('mcp.mode.' + t.level | translate) : '—' }}</td>
+                <td>
+                  @for (s of t.servers; track s.serverId; let last = $last) {
+                    <span>{{ serverLabel(s.serverId) }}</span>@if (!last) {, }
+                  }
+                </td>
+                <td>{{ t.expiresAt | localDatetime }}</td>
+                <td>
+                  @if (t.lastUsedAt) {
+                    {{ t.lastUsedAt | relativeTime }}
+                    @if (t.lastUsedIp) {
+                      <span class="mcp-muted">({{ t.lastUsedIp }})</span>
+                    }
+                  } @else {
+                    <span class="mcp-muted">{{ 'mcp.tokens.neverUsed' | translate }}</span>
+                  }
+                </td>
+                <td><nz-tag [nzColor]="statusColor(t.status)">{{ statusKey(t.status) | translate }}</nz-tag></td>
+                <td>
+                  @if (canManage() && t.status !== 'revoked') {
+                    <button nz-button nzSize="small" nzDanger data-testid="mcp-revoke"
+                            [attr.aria-label]="'mcp.tokens.revokeNamed' | translate: { name: t.name }"
+                            (click)="confirmRevoke(t)">
+                      {{ 'mcp.tokens.revoke' | translate }}
+                    </button>
+                  }
+                </td>
+              </tr>
+            }
+          </tbody>
+        </nz-table>
+        </div>
+      }
+    }
+
+  </nz-card>
+}
+
+<!-- Dialogs, opened through NzModalService (the one the rest of the app uses). -->
+<!-- Create dialog: name, servers, lifetime, scope. -->
+<ng-template #createTpl>
+        <form class="mcp-form" (ngSubmit)="submitCreate()" data-testid="mcp-create-form">
+          <label [for]="uid + '-name'">{{ 'mcp.create.name' | translate }}</label>
+          <input nz-input type="text" [id]="uid + '-name'" name="name" autocomplete="off"
+                 [attr.aria-invalid]="nameError() ? 'true' : null"
+                 [ngModel]="newName()" (ngModelChange)="newName.set($event)" />
+          @if (nameError()) {
+            <div class="mcp-error" role="alert" data-testid="mcp-name-error">{{ nameError() }}</div>
+          }
+
+          <label [for]="uid + '-ttl'">{{ 'mcp.create.lifetime' | translate }}</label>
+          <select nz-input [id]="uid + '-ttl'" name="ttl" [ngModel]="newTtl()" (ngModelChange)="newTtl.set(+$event)">
+            @for (o of ttlOptions; track o.seconds) {
+              <option [ngValue]="o.seconds">{{ o.key | translate }}</option>
+            }
+          </select>
+
+          <fieldset class="mcp-fieldset">
+            <legend>{{ 'mcp.create.scope' | translate }}</legend>
+            <p class="mcp-muted">{{ 'mcp.create.scopeRead' | translate }}</p>
+          </fieldset>
+
+          <fieldset class="mcp-fieldset">
+            <legend>{{ 'mcp.create.servers' | translate }}</legend>
+            @if (clusterServers().length === 0) {
+              <p class="mcp-muted">{{ 'mcp.create.noServers' | translate }}</p>
+            }
+            <div class="mcp-server-list">
+              @for (s of clusterServers(); track s.id) {
+                <label class="mcp-check">
+                  <input type="checkbox" [name]="'srv-' + s.id" data-testid="mcp-server-choice"
+                         [checked]="serverChecked(s.id)"
+                         (change)="toggleServer(s.id, $any($event.target).checked)" />
+                  {{ serverLabel(s.id) }}
+                </label>
+              }
+            </div>
+          </fieldset>
+
+          @if (createError()) {
+            <div class="mcp-error" role="alert" data-testid="mcp-create-error">{{ createError() }}</div>
+          }
+        </form>
+</ng-template>
+<ng-template #createFooter>
+      <button nz-button type="button" (click)="cancelCreate()">{{ 'mcp.common.cancel' | translate }}</button>
+      <button nz-button nzType="primary" type="button" data-testid="mcp-create-submit"
+              [disabled]="!canCreate()" [nzLoading]="creating()" (click)="submitCreate()">
+        {{ 'mcp.create.submit' | translate }}
+      </button>
+    </ng-template>
+
+    <!-- The one-time dialog. It cannot be dismissed by a click outside or Escape: the secret would be lost. -->
+<ng-template #secretTpl>
+        <div class="mcp-warn" role="alert" data-testid="mcp-secret-warning">
+          {{ 'mcp.secret.warning' | translate }}
+        </div>
+        <p class="mcp-muted">
+          {{ 'mcp.secret.for' | translate: { name: createdName() } }}
+          {{ 'mcp.secret.expires' | translate }} {{ createdExpiresAt() | localDatetime }}.
+        </p>
+        <label [for]="uid + '-secret'">{{ 'mcp.secret.tokenLabel' | translate }}</label>
+        <div class="mcp-secret-row">
+          <input #secretInput nz-input type="text" readonly [id]="uid + '-secret'" class="mcp-mono"
+                 data-testid="mcp-secret" autocomplete="off" spellcheck="false"
+                 [value]="secret()" (focus)="$any($event.target).select()" />
+          <button nz-button nzType="primary" type="button" data-testid="mcp-copy" (click)="copySecret()">
+            {{ (copied() ? 'mcp.secret.copiedButton' : 'mcp.secret.copy') | translate }}
+          </button>
+        </div>
+        @if (copyFailed()) {
+          <div class="mcp-error" role="alert" data-testid="mcp-copy-failed">{{ 'mcp.secret.copyFailed' | translate }}</div>
+        }
+        <h4 class="mcp-subtitle">{{ 'mcp.secret.configTitle' | translate }}</h4>
+        <p class="mcp-muted">{{ 'mcp.secret.configHelp' | translate }}</p>
+        <pre class="mcp-mono mcp-example" data-testid="mcp-example">{{ clientExample() }}</pre>
+        <button nz-button type="button" data-testid="mcp-copy-example" (click)="copyExample()">
+          {{ 'mcp.secret.copyExample' | translate }}
+        </button>
+</ng-template>
+<ng-template #secretFooter>
+  <button nz-button nzType="primary" type="button" data-testid="mcp-secret-close" (click)="closeSecret()">
+    {{ 'mcp.secret.done' | translate }}
+  </button>
+</ng-template>

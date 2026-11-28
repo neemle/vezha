@@ -1,6 +1,20 @@
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+// A phone-width page: the header buttons wrap, and the member tables scroll inside their card
+// instead of widening the page (a wider page makes the mobile browser's layout viewport wider than
+// the screen, which pushes the centred dialogs half out of view: QA-A6-F01 at 375 px)
+.page-header {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .detail-card,

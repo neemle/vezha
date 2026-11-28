@@ -11,6 +11,7 @@ import { TranslateModule } from '@ngx-translate/core';
 import { ServerDetailComponent } from './server-detail.component';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
+import { McpApiService } from '../../core/api/mcp-api.service';
 import { Server } from '../../core/models/server.model';
 
 describe('ServerDetailComponent', () => {
@@ -21,6 +22,7 @@ describe('ServerDetailComponent', () => {
   let clusterServiceSpy: Record<string, ReturnType<typeof vi.fn>>;
   let messageSpy: Record<string, ReturnType<typeof vi.fn>>;
   let modalSpy: Record<string, ReturnType<typeof vi.fn>>;
+  let mcpSpy: Record<string, ReturnType<typeof vi.fn>>;
   let router: Router;
 
   const mockServer: Server = {
@@ -72,6 +74,15 @@ describe('ServerDetailComponent', () => {
       error: vi.fn(),
     };
     modalSpy = { info: vi.fn() };
+    mcpSpy = {
+      getServerSettings: vi.fn().mockReturnValue(
+        of({
+          serverId: 'server-1', serverName: 'web-01', mode: 'off', effectiveMode: 'off', fullUntil: null,
+          fullActive: false, roots: [], updatedAt: null, updatedBy: null, agentCapable: true,
+          identityVerified: true, platformPaused: false,
+        }),
+      ),
+    };
 
     await TestBed.configureTestingModule({
       imports: [ServerDetailComponent, TranslateModule.forRoot()],
@@ -82,6 +93,7 @@ describe('ServerDetailComponent', () => {
         provideRouter([]),
         { provide: ServerService, useValue: serverServiceSpy },
         { provide: ClusterService, useValue: clusterServiceSpy },
+        { provide: McpApiService, useValue: mcpSpy },
         { provide: NzModalService, useValue: modalSpy },
         { provide: NzMessageService, useValue: messageSpy },
       ],
@@ -256,6 +268,58 @@ describe('ServerDetailComponent', () => {
       );
       component.ngOnInit();
       expect(component.isAdmin()).toBe(false);
+    });
+  });
+
+  // VEZHA-25 A6: the MCP card of the server page shows itself to the roles the backend lets read
+  // the MCP settings (Owner, Admin, platform admin, legacy grant holder) and asks nothing for
+  // anyone else.
+  describe('MCP card (VEZHA-25 A6)', () => {
+    const card = (): HTMLElement | null =>
+      fixture.nativeElement.querySelector('[data-testid="mcp-server-card"]');
+
+    function render(role: { role: string | null; isPlatformAdmin: boolean } | HttpErrorResponse): void {
+      clusterServiceSpy['getMyRole'] = vi.fn().mockReturnValue(
+        role instanceof HttpErrorResponse ? throwError(() => role) : of(role),
+      );
+      component.ngOnInit();
+      fixture.detectChanges();
+    }
+
+    for (const [label, role] of [
+      ['an Owner', { role: 'Owner', isPlatformAdmin: false }],
+      ['an Admin', { role: 'Admin', isPlatformAdmin: false }],
+      ['a platform admin who is not a member', { role: null, isPlatformAdmin: true }],
+    ] as const) {
+      it(`shows the card to ${label}`, () => {
+        render(role);
+        expect(card()).not.toBeNull();
+        expect(mcpSpy['getServerSettings']).toHaveBeenCalledWith('cluster-1', 'server-1');
+      });
+    }
+
+    it('shows the card to a legacy grant holder (my-role 403 after the server loaded)', () => {
+      render(new HttpErrorResponse({ status: 403 }));
+      expect(component.grantHolder()).toBe(true);
+      expect(card()).not.toBeNull();
+    });
+
+    for (const [label, role] of [
+      ['a Manager', { role: 'Manager', isPlatformAdmin: false }],
+      ['a Viewer', { role: 'Viewer', isPlatformAdmin: false }],
+    ] as const) {
+      it(`shows no card to ${label} and asks the backend nothing`, () => {
+        render(role);
+        expect(card()).toBeNull();
+        expect(mcpSpy['getServerSettings']).not.toHaveBeenCalled();
+      });
+    }
+
+    it('shows no card when my-role fails for another reason (fail closed)', () => {
+      render(new HttpErrorResponse({ status: 500 }));
+      expect(component.grantHolder()).toBe(false);
+      expect(card()).toBeNull();
+      expect(mcpSpy['getServerSettings']).not.toHaveBeenCalled();
     });
   });
 });

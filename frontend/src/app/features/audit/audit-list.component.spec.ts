@@ -5,11 +5,13 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { AuditListComponent } from './audit-list.component';
 import { AuditService } from '../../core/api/audit.service';
 import { AuditLogPage } from '../../core/models/audit-log.model';
 import { PageEvent } from '../../shared/components';
+import en from '../../../../public/assets/i18n/en.json';
+import uk from '../../../../public/assets/i18n/uk.json';
 
 // The FIRST render of this page in a worker pays the lazy-load and JIT cost, 3-10x a warm one,
 // and under CPU load (cargo beside containers, load average 20+) the first rendering case
@@ -300,5 +302,153 @@ describe('AuditListComponent', { timeout: CASE_TIMEOUT_MS }, () => {
 
   it('should start with page index 0', () => {
     expect(component.pageIndex()).toBe(0);
+  });
+
+  // VEZHA-25 A6: the MCP rows. A row an MCP token wrote carries the minting HUMAN in `actorId`
+  // (and the backend already swaps in `MCP token: <name>`, which the page must not depend on): the
+  // page shows the token's name, never the human.
+  describe('MCP rows (VEZHA-25 A6)', () => {
+    const HUMAN = 'alice@example.com';
+    const row = (over: Record<string, unknown>) => ({
+      ...mockPage.items[0],
+      actorType: 'User',
+      actorId: HUMAN,
+      ...over,
+    });
+
+    async function render(items: unknown[], lang: 'en' | 'uk' = 'en'): Promise<HTMLElement> {
+      const translate = TestBed.inject(TranslateService);
+      translate.setTranslation('en', en);
+      translate.setTranslation('uk', uk);
+      translate.use(lang);
+      auditServiceSpy.getByCluster.mockReturnValue(of({ ...mockPage, items }));
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      return fixture.nativeElement as HTMLElement;
+    }
+
+    const actors = (el: HTMLElement) =>
+      Array.from(el.querySelectorAll('[data-testid="audit-actor"]')).map((c) => c.textContent?.trim());
+
+    it('labels a McpToken row with the token name, not the human whose id it carries', async () => {
+      const el = await render([
+        row({
+          id: 'm1',
+          actorType: 'McpToken',
+          actorId: HUMAN,
+          action: 'McpCall',
+          metadata: { tokenName: 'ci-bot', tool: 'read_file', path: '/srv/app/a.txt', status: 'ok' },
+        }),
+      ]);
+      expect(actors(el)).toEqual(['MCP token: ci-bot']);
+      expect(el.textContent).not.toContain(HUMAN);
+    });
+
+    it('does not depend on the backend having swapped the actor (a human in actorId is never shown)', async () => {
+      const el = await render([
+        row({ id: 'm1', actorType: 'McpToken', actorId: HUMAN, action: 'McpCall', metadata: { tokenName: 'n1' } }),
+        row({ id: 'm2', actorType: 'McpToken', actorId: 'MCP token: n2', action: 'McpCall', metadata: { tokenName: 'n2' } }),
+      ]);
+      expect(actors(el)).toEqual(['MCP token: n1', 'MCP token: n2']);
+    });
+
+    it('labels a McpToken row without a name as an MCP token (still not the human)', async () => {
+      const el = await render([
+        row({ id: 'm1', actorType: 'McpToken', actorId: HUMAN, action: 'McpCall', metadata: null }),
+        row({ id: 'm2', actorType: 'McpToken', actorId: HUMAN, action: 'McpCall', metadata: { tokenName: '' } }),
+      ]);
+      expect(actors(el)).toEqual(['MCP token', 'MCP token']);
+      expect(el.textContent).not.toContain(HUMAN);
+    });
+
+    it('renders a token name that holds markup as text', async () => {
+      const el = await render([
+        row({ id: 'm1', actorType: 'McpToken', action: 'McpCall', metadata: { tokenName: '<img src=x onerror=alert(1)>' } }),
+      ]);
+      expect(el.querySelector('img')).toBeNull();
+      expect(actors(el)[0]).toContain('<img src=x');
+    });
+
+    it('still shows the person for the administration rows (actorType User), with the token name in the detail', async () => {
+      const el = await render([
+        row({ id: 'a1', action: 'McpTokenCreate', metadata: { tokenName: 'ci-bot', prefix: 'vzm_Ab12Cd' } }),
+        row({ id: 'a2', action: 'McpTokenRevoke', metadata: { tokenName: 'old-bot' } }),
+        row({ id: 'a3', action: 'McpRevokeAll', metadata: { revoked: 3 } }),
+        row({ id: 'a4', action: 'McpServerModeSet', metadata: { serverName: 'web-01', from: 'off', to: 'read' } }),
+        row({ id: 'a5', action: 'McpRootsSet', metadata: { serverName: 'web-01', count: 2, widened: true } }),
+        row({ id: 'a6', action: 'McpRootsSet', metadata: { serverName: 'web-01', count: 1, widened: false } }),
+      ]);
+      expect(actors(el)).toEqual(Array(6).fill(HUMAN));
+      const details = Array.from(el.querySelectorAll('[data-testid="audit-mcp-detail"]')).map((c) => c.textContent?.trim());
+      expect(details).toEqual([
+        'Token "ci-bot"',
+        'Token "old-bot"',
+        '3 tokens revoked',
+        'web-01: off to read',
+        'web-01: 2 roots, access widened',
+        'web-01: 1 root',
+      ]);
+    });
+
+    it('labels the MCP actions in words and keeps other actions as they are', async () => {
+      const el = await render([
+        row({ id: 'a', action: 'McpCall', actorType: 'McpToken', metadata: { tokenName: 't' } }),
+        row({ id: 'b', action: 'McpTokenCreate', metadata: {} }),
+        row({ id: 'c', action: 'TerminalOpen', metadata: null }),
+      ]);
+      const tags = Array.from(el.querySelectorAll('nz-tag')).map((t) => t.textContent?.trim());
+      expect(tags).toEqual(['MCP call', 'MCP token created', 'TerminalOpen']);
+    });
+
+    it('shows a call as tool, path, outcome, reason and size: metadata only', async () => {
+      const el = await render([
+        row({
+          id: 'c1', actorType: 'McpToken', action: 'McpCall',
+          metadata: { tokenName: 't', tool: 'read_file', path: '/srv/a.txt', status: 'ok', bytes: 1200, sha256: 'ab12', durationMs: 7 },
+        }),
+        row({
+          id: 'c2', actorType: 'McpToken', action: 'McpCall',
+          metadata: { tokenName: 't', tool: 'list_directory', path: '/etc', status: 'denied', reason: 'path_denied' },
+        }),
+        row({ id: 'c3', actorType: 'McpToken', action: 'McpCall', metadata: { tokenName: 't', tool: 'stat_path', status: 'started' } }),
+        row({ id: 'c4', actorType: 'McpToken', action: 'McpCall', metadata: { tokenName: 't', tool: 'auth', status: 'unknown' } }),
+      ]);
+      const details = Array.from(el.querySelectorAll('[data-testid="audit-mcp-detail"]')).map((c) => c.textContent?.trim());
+      expect(details[0]).toBe('read_file /srv/a.txt (ok) 1200 bytes');
+      expect(details[1]).toBe('list_directory /etc (denied) path_denied');
+      expect(details[2]).toBe('stat_path (started)');
+      expect(details[3]).toBe('auth (outcome unknown)');
+      expect(el.textContent).not.toContain('ab12'); // the hash is not a column of this page
+    });
+
+    it('colours the MCP actions', () => {
+      expect(component.actionColor('McpCall')).toBe('purple');
+      expect(component.actionColor('McpTokenCreate')).toBe('green');
+      expect(component.actionColor('McpTokenRevoke')).toBe('red');
+      expect(component.actionColor('McpRevokeAll')).toBe('red');
+      expect(component.actionColor('McpServerModeSet')).toBe('orange');
+      expect(component.actionColor('McpRootsSet')).toBe('orange');
+    });
+
+    it('labels in Ukrainian', async () => {
+      const el = await render(
+        [row({ id: 'm1', actorType: 'McpToken', action: 'McpCall', metadata: { tokenName: 'ci-bot', tool: 'read_file', status: 'ok' } })],
+        'uk',
+      );
+      expect(actors(el)).toEqual(['Токен MCP: ci-bot']);
+      expect(el.textContent).toContain('Виклик MCP');
+      expect(el.textContent).toContain('(успішно)');
+    });
+
+    it('leaves the rows of other actions exactly as before (actor id, command, user email, resource)', async () => {
+      const el = await render([
+        row({ id: 'o1', actorType: 'User', actorId: 'bob@example.com', action: 'TerminalCommand', metadata: { command: 'ls -l' } }),
+        row({ id: 'o2', action: 'ServerAdmit', resourceType: 'Server', resourceId: 'abcdef12-0000', metadata: null }),
+      ]);
+      expect(actors(el)).toEqual(['bob@example.com', HUMAN]);
+      expect(el.textContent).toContain('ls -l');
+      expect(el.textContent).toMatch(/Server\s*: abcdef12/);
+    });
   });
 });

@@ -324,5 +324,12 @@
         </button>
       </div>
     </nz-card>
+
+    <!-- VEZHA-25 A6: MCP access. The card shows itself only to the roles the backend passes. -->
+    <app-mcp-server-card
+      [clusterId]="server()!.clusterId"
+      [serverId]="server()!.id"
+      [me]="me()"
+      [grantHolder]="grantHolder()" />
   }
 </div>

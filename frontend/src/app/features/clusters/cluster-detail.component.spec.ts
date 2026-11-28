@@ -10,6 +10,8 @@ import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { ClusterDetailComponent } from './cluster-detail.component';
 import { ClusterService } from '../../core/api/cluster.service';
+import { McpApiService } from '../../core/api/mcp-api.service';
+import { ServerService } from '../../core/api/server.service';
 import { Cluster } from '../../core/models/cluster.model';
 
 // The FIRST render of this page in a worker pays the lazy-load and JIT cost, 3-10x a warm one,
@@ -27,6 +29,8 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
   let clusterServiceSpy: any;
   let messageSpy: any;
   let modalSpy: any;
+  let mcpSpy: any;
+  let serverServiceSpy: any;
   let router: Router;
 
   const mockCluster: Cluster = {
@@ -64,6 +68,8 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
     clusterServiceSpy.getMembers.mockReturnValue(of([]));
     clusterServiceSpy.getInvitations.mockReturnValue(of([]));
     clusterServiceSpy.getMyRole.mockReturnValue(of({ role: 'Owner', isPlatformAdmin: false }));
+    mcpSpy = { listTokens: vi.fn().mockReturnValue(of({ tokens: [], activeCount: 0, limit: 20 })) };
+    serverServiceSpy = { getByCluster: vi.fn().mockReturnValue(of([])) };
 
     await TestBed.configureTestingModule({
       imports: [ClusterDetailComponent, TranslateModule.forRoot()],
@@ -73,6 +79,8 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: ClusterService, useValue: clusterServiceSpy },
+        { provide: McpApiService, useValue: mcpSpy },
+        { provide: ServerService, useValue: serverServiceSpy },
         { provide: NzMessageService, useValue: messageSpy },
         { provide: NzModalService, useValue: modalSpy },
       ],
@@ -316,6 +324,74 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
     it('hides the button while the role is unknown or cannot be read (fail closed)', () => {
       render(new HttpErrorResponse({ status: 500 }));
       expect(auditButton()).toBeNull();
+    });
+  });
+
+  // VEZHA-25 A6: the MCP token card on the cluster page. It shows itself to the roles the backend
+  // lets list tokens (Owner, Admin, platform admin, grant holder) and asks the backend nothing
+  // for anybody else; the member card says a changed role revokes the member's tokens.
+  describe('MCP token card (VEZHA-25 A6)', () => {
+    const card = (): HTMLElement | null =>
+      fixture.nativeElement.querySelector('[data-testid="mcp-tokens-card"]');
+
+    function render(role: { role: string | null; isPlatformAdmin: boolean } | HttpErrorResponse): void {
+      clusterServiceSpy.getMyRole.mockReturnValue(
+        role instanceof HttpErrorResponse ? throwError(() => role) : of(role),
+      );
+      component.ngOnInit();
+      fixture.detectChanges();
+    }
+
+    for (const [label, role] of [
+      ['an Owner', { role: 'Owner', isPlatformAdmin: false }],
+      ['an Admin', { role: 'Admin', isPlatformAdmin: false }],
+      ['a platform admin who is not a member', { role: null, isPlatformAdmin: true }],
+    ] as const) {
+      it(`shows the card to ${label} and lists the tokens of this cluster`, () => {
+        render(role);
+        expect(card()).not.toBeNull();
+        expect(mcpSpy.listTokens).toHaveBeenCalledWith('cluster-1');
+      });
+    }
+
+    it('shows the card to a legacy grant holder (my-role 403 after the cluster loaded)', () => {
+      render(new HttpErrorResponse({ status: 403 }));
+      expect(card()).not.toBeNull();
+      expect(mcpSpy.listTokens).toHaveBeenCalledWith('cluster-1');
+    });
+
+    for (const [label, role] of [
+      ['a Manager', { role: 'Manager', isPlatformAdmin: false }],
+      ['a Viewer', { role: 'Viewer', isPlatformAdmin: false }],
+    ] as const) {
+      it(`shows no card to ${label} and asks the backend nothing`, () => {
+        render(role);
+        expect(card()).toBeNull();
+        expect(mcpSpy.listTokens).not.toHaveBeenCalled();
+      });
+    }
+
+    it('shows no card while the role cannot be read (fail closed)', () => {
+      render(new HttpErrorResponse({ status: 500 }));
+      expect(card()).toBeNull();
+      expect(mcpSpy.listTokens).not.toHaveBeenCalled();
+    });
+
+    it('the member table scrolls inside its own box instead of widening a phone-width page (QA-A6-F01)', () => {
+      clusterServiceSpy.getMembers.mockReturnValue(
+        of([{ userId: 'u1', email: 'owner@example.com', role: 'Owner' }] as never),
+      );
+      render({ role: 'Owner', isPlatformAdmin: false });
+      const box = fixture.nativeElement.querySelector('.table-scroll') as HTMLElement | null;
+      expect(box).not.toBeNull();
+      expect(box!.querySelector('table')).not.toBeNull();
+      expect(box!.textContent).toContain('owner@example.com');
+    });
+
+    it('tells on the member card that a removed, demoted or promoted member loses the tokens he created', () => {
+      render({ role: 'Owner', isPlatformAdmin: false });
+      const note = fixture.nativeElement.querySelector('[data-testid="members-mcp-note"]');
+      expect(note).not.toBeNull();
     });
   });
 });

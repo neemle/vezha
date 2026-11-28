@@ -112,7 +112,10 @@
 
     <!-- Members Section -->
     <nz-card [nzTitle]="'clusters.members' | translate" class="members-card">
+      <!-- VEZHA-25 A6 (TL-A3-10): a changed role is a changed grantor. -->
+      <p class="members-mcp-note" data-testid="members-mcp-note">{{ 'clusters.mcpMemberNote' | translate }}</p>
       @if (members().length > 0) {
+        <div class="table-scroll">
         <nz-table
           #memberTable
           [nzData]="members()"
@@ -145,6 +148,7 @@
             }
           </tbody>
         </nz-table>
+        </div>
       }
 
       <nz-divider />
@@ -171,6 +175,7 @@
     <!-- Pending Invitations -->
     @if (invitations().length > 0) {
       <nz-card [nzTitle]="'clusters.pendingInvitations' | translate" class="invitations-card">
+        <div class="table-scroll">
         <nz-table
           #invitationTable
           [nzData]="invitations()"
@@ -212,8 +217,12 @@
             }
           </tbody>
         </nz-table>
+        </div>
       </nz-card>
     }
+
+    <!-- VEZHA-25 A6: MCP access tokens. The card shows itself only to the roles the backend passes. -->
+    <app-mcp-tokens-card [clusterId]="id()" [me]="mcpMe()" [grantHolder]="mcpGrantHolder()" />
 
     <!-- Danger Zone -->
     <nz-card [nzTitle]="'clusters.dangerZone' | translate" class="danger-card">
