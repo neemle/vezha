@@ -903,3 +903,46 @@ fn qa_d4_the_ip_stick_rules_decide_like_the_old_ones_over_a_grid() {
     }
     assert!(n > 20_000, "grid size {n}");
 }
+
+// ----------------------------------------------------------------------------------------------- the source scans
+
+/// The scans of production code cut a file at its FIRST column-0 `#[cfg(test)]` (`vezha33_f2_tests/qa_f2.rs`, which reads the
+/// top-level file of every production module for the test-only `unconnected()` pool, and others: decision of VEZHA-34 D3a2,
+/// "test modules at the END of each file"). D4 first put `#[cfg(test)] pub(crate) use ..;` (the re-exports that keep the test
+/// paths) at the TOP of four files, which hid the rest of each file from those scans. After the first `#[cfg(test)]` of these
+/// files only test items may follow: a re-export, the tests module.
+#[test]
+fn qa_d4_nothing_but_test_items_follow_the_first_cfg_test_of_the_files_d4_touched() {
+    let files: [(&str, &str); 4] = [
+        ("client_ip.rs", include_str!("client_ip.rs")),
+        ("owner_standing.rs", include_str!("owner_standing.rs")),
+        ("incident_visibility.rs", include_str!("incident_visibility.rs")),
+        ("ip_stick.rs", include_str!("ip_stick.rs")),
+    ];
+    for (name, text) in files {
+        let text = text.replace("\r\n", "\n");
+        let at = text
+            .find("\n#[cfg(test)]\n")
+            .unwrap_or_else(|| panic!("{name} has no #[cfg(test)] item"));
+        let production = &text[..at];
+        // the scan's view must be the whole production file: every item kind is in it
+        for item in ["pub(crate) fn ", "pub(crate) const ", "pub(crate) async fn ", "impl ", "pub(crate) struct ", "pub(crate) trait "] {
+            let whole = text.matches(&format!("\n{item}")).count();
+            let seen = production.matches(&format!("\n{item}")).count();
+            assert_eq!(
+                whole, seen,
+                "{name}: {whole} `{item}` items in the file, the scan that cuts at the first #[cfg(test)] sees {seen}"
+            );
+        }
+        for line in text[at..].lines().skip(1) {
+            let allowed = line.is_empty()
+                || line.starts_with(' ')
+                || line.starts_with("//")
+                || line.starts_with('}')
+                || line.starts_with("#[cfg(test)]")
+                || line.starts_with("pub(crate) use ")
+                || line.starts_with("mod tests {");
+            assert!(allowed, "{name}: production code after the first #[cfg(test)]: {line}");
+        }
+    }
+}
