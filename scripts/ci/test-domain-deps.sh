@@ -11,7 +11,11 @@
 #
 # What the script does NOT see (documented, not asserted here): a multi-line `use std::{\n env,\n fs }`, a randomness or
 # clock source reached through an allowed crate's other entry point, a `[dev-dependencies]` entry by itself (the Cargo.lock
-# entry, which lists dev-dependencies too, is the backstop: case "lock lists tokio"), code outside src/ other than build.rs.
+# entry, which lists dev-dependencies too, is the backstop: case "lock lists tokio"), code outside src/ other than build.rs,
+# (D3a2 QA) an I/O or entropy entry point of an allowed crate (`serde_json::from_reader(std::io::stdin())`, `to_writer`,
+# `RandomState::new`: the standard library's own HashMap reads the OS entropy, so it cannot be banned), a `[patch]` of an allowed
+# crate to a fork in the workspace manifest (the supply-chain gates read sources), and a `features` entry written as a dotted
+# key of the root table (`features.postgres = [..]`).
 # shellcheck disable=SC2016
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -uo pipefail
@@ -145,6 +149,25 @@ reset; sed -i 's|^serde_json = "1.0.149"|serde_json = { version = "1.0.149", def
 reset; manifest_before_time 'reqwest = { workspace = true }'; check "the closed list still refuses reqwest next to the two new crates" red "depends on 'reqwest'"
 reset; manifest_before_time 'serde_json_extra = "1"';                  check "a crate whose name starts with serde_json is not serde_json" red "depends on 'serde_json_extra'"
 reset; sed -i '/^name = "vezha-domain"$/,/^\]/ s/^ "time",/ "reqwest",\n "time",/' "$p/rust-backend/Cargo.lock"; check "lock lists reqwest (the backstop next to serde_json and sha2)" red "Cargo.lock: vezha-domain depends on 'reqwest'"
+
+# ---- (D3a2 QA) the [features] table, a trailing comment that spells default-features, and the dev-dependencies table form
+pg='^postgres = \["dep:postgres-types", "dep:bytes"\]'
+reset; sed -i "s|$pg|postgres = [\"dep:postgres-types\", \"dep:bytes\", \"serde_json/std\"]|" "$d/Cargo.toml"; check "[features]: postgres switches serde_json/std on" red "turns a feature of 'serde_json' on"
+reset; sed -i "s|$pg|postgres = [\"dep:postgres-types\", \"dep:bytes\", \"uuid/v4\"]|" "$d/Cargo.toml"; check "[features]: postgres switches uuid/v4 on (a random source in the production build)" red "turns a feature of 'uuid' on"
+reset; sed -i "s|$pg|postgres = [\"dep:postgres-types\", \"dep:bytes\", \"sha2/asm\"]|" "$d/Cargo.toml"; check "[features]: postgres switches sha2/asm on" red "turns a feature of 'sha2' on"
+reset; sed -i 's|^test-support = \[\]|test-support = ["serde_json?/preserve_order"]|' "$d/Cargo.toml"; check "[features]: test-support with a weak dependency feature (crate?/feature)" red "turns a feature of 'serde_json' on"
+reset; sed -i "s|$pg|postgres = [\n  \"dep:postgres-types\",\n  \"dep:bytes\",\n  \"time/local-offset\",\n]|" "$d/Cargo.toml"; check "[features]: a multi-line list that switches time/local-offset on" red "turns a feature of 'time' on"
+reset; sed -i "s|$pg|postgres = [\"dep:postgres-types\", \"dep:bytes\", \"postgres-types/with-time-0_3\", \"bytes?/std\"]|" "$d/Cargo.toml"; check "[features]: the E1 crates may be configured there" green
+reset; sed -i "s|$pg|postgres = [\"dep:postgres-types\", \"dep:bytes\"] # not serde_json/std|" "$d/Cargo.toml"; check "[features]: a comment that spells crate/feature is exempt" green
+reset; sed -i "s|$sj|serde_json = { workspace = true, features = [\"alloc\"] } # default-features = false|" "$d/Cargo.toml"; check "serde_json: default features ON with a trailing comment that says default-features = false" red "serde_json in the domain manifest must say"
+reset; sed -i "s|$sh|sha2 = { workspace = true } # default-features = false|" "$d/Cargo.toml"; check "sha2: default features ON with a trailing comment that says default-features = false" red "sha2 in the domain manifest must say"
+reset; sed -i "s|$sh|sha2 = { workspace = true, default-features = false } # features = [\"asm\"] would be refused|" "$d/Cargo.toml"; check "sha2: a trailing comment that spells features is exempt" green
+reset; manifest_add '[dev-dependencies.serde_json]
+workspace = true
+features = ["preserve_order"]';                                       check "serde_json: [dev-dependencies.serde_json] table with preserve_order" red "the feature 'preserve_order'"
+reset; manifest_add "[target.'cfg(unix)'.dev-dependencies.sha2]
+workspace = true
+features = [\"asm\"]";                                                check "sha2: [target.*.dev-dependencies.sha2] table with asm" red "the feature 'asm'"
 
 # ---- the source: every line below is one thing the domain must not do
 for case_ in \

@@ -877,7 +877,13 @@ it (item 10) in every Rust job through `setup-rust.sh`; `check-domain-deps.sh --
 `src/datetime.rs` (mapped to the `domain` layer, so the arch gate does not look at the clock it reads) to its four clock
 functions, the feature `test-support` to `[dev-dependencies]`, and `uuid` to NO `features` key (in the domain
 manifest and in the workspace entry it inherits: `v4` brings `getrandom`, and `--cargo-tree` also looks at the whole tree, not only
-depth 1, for `getrandom` / `rand`; VEZHA-34 D3a QA); `scripts/ci/test-domain-deps.sh` is its self-test
+depth 1, for `getrandom` / `rand`; VEZHA-34 D3a QA); the `[features]` table of the domain manifest may configure a feature of the
+two E1 crates only (`crate/feature` and `crate?/feature` entries for `serde_json`, `sha2`, `uuid`, `time` would turn a feature on in
+the production build that no dependency entry shows), a trailing comment is not read as manifest text and a
+`[dev-dependencies.NAME]` table counts like any other (VEZHA-34 D3a2 QA); `--cargo-tree` also asks, with every feature of the crate on
+(inverted `cargo tree -i`), that `serde_json` resolves `alloc` only and `uuid` `default` / `std` only. With the feature `postgres` the
+tree DOES hold `getrandom` / `rand` / `chacha20` (through `postgres-types` -> `postgres-protocol`, exception E1: no domain code calls them,
+and no tokio / mio / socket2 comes with them); that tree is not asserted free of them. `scripts/ci/test-domain-deps.sh` is its self-test
 (planted violations on a copy; run by the baseline-governance step of `ci.yml`). **E1**: `impl ToSql / FromSql for Timestamp /
 Day` has to sit in the crate that owns the two types (orphan rule), so `datetime.rs` carries the `postgres` feature; the
 baseline keeps the one `forbidden-crate` group of `vezha-domain/Cargo.toml` and the `forbidden-crate-use` group of

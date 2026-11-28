@@ -32,6 +32,9 @@
 #      `raw_value`, `unbounded_depth`: each changes what the parser does or what the crate pulls), `sha2` for none (no `std`,
 #      `asm`, `force-soft`, `oid`); and neither workspace entry in rust-backend/Cargo.toml carries a `features` key (Cargo
 #      unifies the features of an inherited entry, so the workspace entry would reach the domain).
+#   9. (D3a2 QA) the `[features]` table of the domain manifest has no `crate/feature` entry for a crate other than the E1
+#      pair (it would switch a feature of serde_json / sha2 / uuid on in the production build, which 7. and 8. do not read);
+#      the feature text of 8. is read without a trailing comment, and a `[dev-dependencies.NAME]` table counts like any other.
 #   scripts/ci/test-domain-deps.sh is the self-test (planted violations on a copy; VEZHA-34 D1 QA).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-domain -e normal --prefix none --depth 1 --locked` are the allowed ones, once without and once with
@@ -159,12 +162,12 @@ if [ "$mode" = static ]; then
   #     a table of the workspace manifest (`[workspace.dependencies.NAME]`) counts as well.
   dep_text() {
     awk -v c="$2" '
-      { sub(/\r$/, "") }
+      { sub(/\r$/, ""); sub(/[[:space:]]+#.*$/, "") }
       /^[[:space:]]*#/ { next }
       depth > 0 { print; line = $0; o = gsub(/[\[{]/, "&", line); k = gsub(/[\]}]/, "&", line); depth += o - k; next }
       /^[[:space:]]*\[/ {
         h = $0; sub(/[[:space:]]#.*$/, "", h); gsub(/[[:space:]"\047]/, "", h)
-        intable = (h ~ ("^\\[(workspace\\.)?(target\\.[^]]*\\.)?(build-)?dependencies\\." c "\\]$")) ? 1 : 0
+        intable = (h ~ ("^\\[(workspace\\.)?(target\\.[^]]*\\.)?((dev|build)[-_])?dependencies\\." c "\\]$")) ? 1 : 0
         next
       }
       intable { print; line = $0; o = gsub(/[\[{]/, "&", line); k = gsub(/[\]}]/, "&", line); depth += o - k; next }
@@ -196,6 +199,30 @@ if [ "$mode" = static ]; then
         violation "a \`features\` key on $crate in the workspace entry of rust-backend/Cargo.toml (the domain inherits it: the crates that need a feature ask for it themselves)"
       fi
     fi
+  done
+  # 2e. (VEZHA-34 D3a2 QA) the `[features]` table of the domain manifest names no feature of another crate: an entry
+  #     `crate/feature` (or `crate?/feature`) switches a feature of an allowed crate on whenever the domain feature is on
+  #     (`postgres = [.., "serde_json/std"]`, `test-support = ["uuid/v4"]`), which no check of 2c / 2d sees (they read the
+  #     dependency entries) and `--cargo-tree` reads for the default feature set only. Only the two E1 crates may be
+  #     configured there (`postgres-types/with-time-0_3` is the shape the exception may need).
+  fentries=$(awk '
+    { sub(/\r$/, ""); sub(/[[:space:]]+#.*$/, "") }
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[/ { h = $0; gsub(/[[:space:]]/, "", h); infeat = (h == "[features]"); next }
+    infeat {
+      s = $0
+      while (match(s, /"[^"]*"|\047[^\047]*\047/)) {
+        item = substr(s, RSTART + 1, RLENGTH - 2); s = substr(s, RSTART + RLENGTH)
+        if (index(item, "/") > 0) print item
+      }
+    }
+  ' "$manifest")
+  for item in $fentries; do
+    fcrate=${item%%/*}; fcrate=${fcrate%\?}
+    case " $e1 " in
+      *" $fcrate "*) ;;
+      *) violation "the [features] table of $manifest turns a feature of '$fcrate' on ('$item'): only the E1 crates ($e1) may be configured there; a feature of serde_json / sha2 / uuid / time changes what the production build pulls or does" ;;
+    esac
   done
   # 3. the lock: the dependency list of the vezha-domain package
   lockdeps=$(awk '
@@ -316,6 +343,19 @@ for f in $(printf '%s\n' "$resolved" | sed -n 's/^serde_json feature "\(.*\)"$/\
 done
 for f in $(printf '%s\n' "$resolved" | sed -n 's/^sha2 feature "\(.*\)"$/\1/p'); do
   violation "cargo tree: sha2 resolves the feature '$f' for vezha-domain (allowed: none)"
+done
+# (D3a2 QA) the same with EVERY feature of the crate on (`postgres`, `test-support`): a `[features]` entry that switches a feature
+# of serde_json or uuid on shows here only. The forward tree of `cargo tree -e features --all-features` does not print those
+# feature nodes, so each crate is asked INVERTED (`-i`). sha2 is not read here: with `postgres` a second sha2, 0.11, comes in
+# through postgres-protocol and the specification `sha2` is ambiguous; the text check 2e covers it.
+for c in serde_json uuid; do
+  all_f=$(cd "$root/rust-backend" && cargo tree -p vezha-domain -e features --prefix none --locked --all-features -i "$c" | sed -n "s/^$c feature \"\(.*\)\"\( (\*)\)\{0,1\}\$/\1/p" | sort -u)
+  for f in $all_f; do
+    case "$c:$f" in
+      serde_json:alloc | uuid:default | uuid:std) ;;
+      *) violation "cargo tree --all-features: $c resolves the feature '$f' for vezha-domain (allowed: $([ "$c" = serde_json ] && echo alloc || echo 'default, std'); a feature of a \`[features]\` entry or another path turned it on)" ;;
+    esac
+  done
 done
 if [ "$status" -eq 0 ]; then
   echo "check-domain-deps: OK (cargo tree): without features: $(printf '%s ' $plain); with postgres: $(printf '%s ' $with); whole tree: $(printf '%s ' $alltree)"
