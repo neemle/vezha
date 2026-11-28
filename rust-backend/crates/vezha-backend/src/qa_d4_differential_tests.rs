@@ -904,6 +904,74 @@ fn qa_d4_the_ip_stick_rules_decide_like_the_old_ones_over_a_grid() {
     assert!(n > 20_000, "grid size {n}");
 }
 
+// ----------------------------------------------------------------------------------------------- the total gate, over the database
+
+/// `require_total_license_or_refuse` end to end (the load half and the mapping of the split): the status, the code AND the text of
+/// every answer, for every licence level a server can have. The existing database tests of the gate compare status and code only
+/// (`auth_db_outage_tests`), so a changed text (the caller's refusal, the 503 text) would pass them.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_qa_d4_the_total_gate_answers_every_level_with_the_old_status_code_and_text() {
+    use super::cluster_fixture;
+    use super::http_harness::TestApp;
+    use super::pg_test_harness::TestDb;
+    let db = TestDb::create().await.expect("create the test database");
+    let fixture = cluster_fixture::seed(&db).await;
+    let url = db.url().to_string();
+    let app = TestApp::builder().database(db).build().await;
+    let state = &app.state;
+    let direct = connect_postgres(&url, "qa-d4-total-gate").await.expect("connect");
+    let (with_total, without) = (fixture.id("server_id"), fixture.id("db_server_id"));
+    let refusal = "QA: the caller's own refusal text";
+    let shape = |e: ApiError| (e.status.as_u16(), e.code, e.message.clone(), e.retry_after_secs());
+
+    // the server of the fixture holds the Total licence: through
+    assert!(require_total_license_or_refuse(state, with_total, refusal).await.is_ok());
+    // a server with no licence is Free: the 403 with the caller's text, no Retry-After
+    let err = require_total_license_or_refuse(state, without, refusal).await.expect_err("Free");
+    assert_eq!(shape(err), (403, 0x000D_0032, refusal.to_string(), None));
+    // every other level of the licence the server holds is below Total: the same 403; the Total licence passes again
+    for (level, passes) in [("Level360", false), ("Level720", false), ("Total", true), ("Level360", false)] {
+        direct
+            .execute("UPDATE licenses SET level = $1 WHERE id = $2", &[&level, &fixture.id("license_id")])
+            .await
+            .expect("change the level");
+        let got = require_total_license_or_refuse(state, with_total, refusal).await;
+        match (passes, got) {
+            (true, Ok(())) => {}
+            (false, Err(e)) => assert_eq!(shape(e), (403, 0x000D_0032, refusal.to_string(), None), "{level}"),
+            (_, other) => panic!("{level}: {:?}", other.map_err(shape)),
+        }
+    }
+    // an ended licence is no licence: Free
+    direct
+        .execute("UPDATE licenses SET level = 'Total', end_date = '2000-01-01' WHERE id = $1", &[&fixture.id("license_id")])
+        .await
+        .expect("end the licence");
+    let err = require_total_license_or_refuse(state, with_total, refusal).await.expect_err("ended");
+    assert_eq!(shape(err).0, 403);
+    // a lookup that FAILS is the 503 of the outage contract with its text and the transient Retry-After
+    direct.batch_execute("UPDATE licenses SET end_date = '2099-12-31' WHERE true").await.expect("restore");
+    app.state
+        .business_db
+        .get()
+        .await
+        .expect("a connection")
+        .batch_execute("SET statement_timeout = '500ms'")
+        .await
+        .expect("set the statement timeout");
+    direct
+        .batch_execute("BEGIN; LOCK TABLE server_license_assignments IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock the assignments");
+    let failed = require_total_license_or_refuse(state, with_total, refusal).await;
+    direct.batch_execute("ROLLBACK").await.expect("release the lock");
+    assert_eq!(
+        shape(failed.expect_err("a failed lookup is not Free")),
+        (503, 0x000D_0047, "license level temporarily unavailable".to_string(), Some(5))
+    );
+}
+
 // ----------------------------------------------------------------------------------------------- the source scans
 
 /// The scans of production code cut a file at its FIRST column-0 `#[cfg(test)]` (`vezha33_f2_tests/qa_f2.rs`, which reads the
