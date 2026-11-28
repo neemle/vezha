@@ -14,6 +14,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+use vezha_domain::licence_resolver::Assignment;
+use vezha_domain::policy::{
+    GeoDecision, GeoLookup, GeoPlace, GeoRule, GeoRuleSet, GeoUndecided, IgnoreReason, IngestMode,
+    IpMismatchPolicy, LicenceFacts, LicenceOfServer, PolicyFacts, decide_licence, decide_policy,
+};
 
 use crate::datetime::{self, Day, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
@@ -25,9 +30,6 @@ use crate::hello_text::{
 use crate::ingest_gate::IngestGate;
 use crate::ingress_guard::StreamPermit;
 pub(crate) use crate::ingress_guard::{IngressGuard, IngressLimits};
-use crate::licence_resolver::{
-    Assignment, EffectiveLicence, nearest_expiry, resolve_effective_licence, unknown_level_count,
-};
 use crate::proto::v1 as grpc;
 #[cfg(test)]
 use crate::telemetry_ingest::TelemetryIngestStats;
@@ -6282,14 +6284,128 @@ pub(crate) async fn resolve_hello_policy(
     Ok(policy)
 }
 
-/// The policy of a server. A geo check that cannot be made does NOT fail this function: it is
-/// reported in `ServerPolicy::geo_undecided` and the rest of the policy is complete.
+/// The policy of a server: LOAD the facts (`load_policy_facts`, SQL and the GeoIP lookup), DECIDE
+/// (`vezha_domain::policy::decide_policy`, pure), then log and map the decision to the wire values
+/// (VEZHA-34 D2). A geo check that cannot be made does NOT fail this function: it is reported in
+/// `ServerPolicy::geo_undecided` and the rest of the policy is complete.
 async fn resolve_server_policy(
     db: &Client,
     server_id: Uuid,
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
 ) -> Result<ServerPolicy, Status> {
+    let read = load_policy_facts(db, server_id, client_ip, geoip).await?;
+    let decision = decide_policy(&read.facts);
+
+    if decision.unknown_licence_levels > 0 && first_unknown_level_warning(read.owner_id) {
+        warn!(
+            %server_id,
+            owner_id = %read.owner_id,
+            unknown = decision.unknown_licence_levels,
+            "licence assignment with a level the platform does not know licenses nothing",
+        );
+    }
+    if decision.geo == GeoDecision::Blocked {
+        info!("geo blocked");
+    }
+    // the hello and the 30 s refresh both come through this function, so they agree (see `ip_stick`)
+    if read.facts.ip_mismatch {
+        note_ip_mismatch(server_id, &read.effective_ip, &read.pinned_ip);
+    }
+
+    let mode = wire_ingest_mode(decision.ingest_mode);
+    let reasons: Vec<i32> = decision
+        .ignore_reasons
+        .iter()
+        .map(|reason| wire_ignore_reason(*reason))
+        .collect();
+    let (eff_license, expires) = match decision.licence {
+        Some(licence) => (
+            licence.level.proto(),
+            Some(to_prost_timestamp(datetime::end_of_day(licence.expires_on))),
+        ),
+        None => (0, None),
+    };
+
+    info!(
+        %server_id,
+        client_ip = %read.effective_ip,
+        %eff_license,
+        platform_paused = %read.facts.platform_paused,
+        db_ingest = %read.facts.stored_ingest_mode,
+        mode,
+        ?reasons,
+        "resolved server policy",
+    );
+
+    Ok(ServerPolicy {
+        ingest_mode: mode,
+        ignore_reasons: reasons,
+        effective_license: eff_license,
+        license_expires_at: expires,
+        ip_mismatch_policy: wire_ip_mismatch_policy(decision.ip_mismatch_policy),
+        effective_ip: read.effective_ip,
+        pinned_ip: read.pinned_ip,
+        ip_stick_mode: read.ip_stick_mode,
+        enabled_collectors: read.enabled_collectors,
+        owner: read.owner,
+        geo_undecided: match decision.geo {
+            GeoDecision::Undecided(cause) => Some(cause),
+            GeoDecision::Allowed | GeoDecision::Blocked => None,
+        },
+    })
+}
+
+/// The wire value of the ingest mode a decision tells (`grpc::IngestMode`).
+fn wire_ingest_mode(mode: IngestMode) -> i32 {
+    match mode {
+        IngestMode::Active => grpc::IngestMode::Active as i32,
+        IngestMode::Ignore => grpc::IngestMode::Ignore as i32,
+    }
+}
+
+/// The wire value of an ignore reason (`grpc::IgnoreReason`).
+fn wire_ignore_reason(reason: IgnoreReason) -> i32 {
+    match reason {
+        IgnoreReason::LicenseExpired => grpc::IgnoreReason::LicenseExpired as i32,
+        IgnoreReason::PlatformPaused => grpc::IgnoreReason::PlatformPaused as i32,
+        IgnoreReason::GeoBlocked => grpc::IgnoreReason::GeoBlocked as i32,
+        IgnoreReason::IpMismatch => grpc::IgnoreReason::IpMismatch as i32,
+    }
+}
+
+/// The wire value of the owner's IP mismatch policy (`grpc::IpMismatchPolicy`).
+fn wire_ip_mismatch_policy(policy: IpMismatchPolicy) -> i32 {
+    match policy {
+        IpMismatchPolicy::Reject => grpc::IpMismatchPolicy::Reject as i32,
+        IpMismatchPolicy::Ignore => grpc::IpMismatchPolicy::Ignore as i32,
+        IpMismatchPolicy::Allow => grpc::IpMismatchPolicy::Allow as i32,
+    }
+}
+
+/// What the statements of `load_policy_facts` read of one server: the facts `decide_policy` judges and
+/// the values that pass through to `ServerPolicy` unjudged.
+struct PolicyRead {
+    facts: PolicyFacts,
+    owner: crate::owner_standing::OwnerStanding,
+    owner_id: Uuid,
+    pinned_ip: String,
+    ip_stick_mode: bool,
+    enabled_collectors: Vec<String>,
+    /// The client address as text (the empty text when none was resolved).
+    effective_ip: String,
+}
+
+/// The loader half of `resolve_server_policy` (VEZHA-34 D2): SQL and the GeoIP lookup, no rule. It
+/// reads in this order, as the function did before the split: the server row with the owner's standing,
+/// the licence (only for an owner who may run agents), the geo rules and, when rules apply, the lookup of
+/// the address, the owner's IP mismatch policy. The only choice it makes is WHAT TO READ.
+async fn load_policy_facts(
+    db: &Client,
+    server_id: Uuid,
+    client_ip: Option<IpAddr>,
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+) -> Result<PolicyRead, Status> {
     let row = db
         .query_opt(
             &format!(
@@ -6321,72 +6437,42 @@ async fn resolve_server_policy(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    let mut mode = 1i32; // Active
-    let mut reasons: Vec<i32> = Vec::new();
-
-    // The licence is resolved only for an owner who may run agents (VEZHA-163 + VEZHA-162): the
+    // The licence is read only for an owner who may run agents (VEZHA-163 + VEZHA-162): the
     // hello has refused an owner who is out before it gets here, and the 30 s refresh ends the
     // stream for one right after this call, sending and caching nothing; so for an owner who is
     // out the licence is not read at all (no query, no unknown-level warning for that owner).
-    let (eff_license, expires) = if owner.state.may_run_agents() {
-        resolve_license(db, server_id, owner_id).await?
+    let licence = if owner.state.may_run_agents() {
+        load_licence_facts(db, server_id).await.map_err(db_status)?
     } else {
-        (0, None)
+        None
     };
-    if eff_license == 0 {
-        mode = 2;
-        reasons.push(1); // LicenseExpired
-    }
-
-    if platform_paused {
-        mode = 2;
-        reasons.push(2); // PlatformPaused
-    }
-
-    if db_ingest == "Ignore" && mode == 1 {
-        mode = 2;
-    }
 
     let effective_ip = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
 
-    let geo_undecided =
-        check_geo_blocks(db, geoip, client_ip, owner_id, &mut mode, &mut reasons).await;
+    let geo = load_geo_facts(db, geoip, client_ip, owner_id).await;
 
-    // VEZHA-1: a server that must stick to its address (`ip_stick_mode` off) and is now reached
-    // from another one is ignored, with the reason the proto has for it. The licence is not read
-    // or changed here: the server keeps it, only its stream is held back. The hello and the 30 s
-    // refresh both come through this function, so they agree (see `ip_stick`).
-    if crate::ip_stick::is_mismatch(ip_stick_mode, &pinned_ip, client_ip) {
-        mode = 2;
-        reasons.push(grpc::IgnoreReason::IpMismatch as i32);
-        note_ip_mismatch(server_id, &effective_ip, &pinned_ip);
-    }
+    // VEZHA-1: whether a server that must stick to its address (`ip_stick_mode` off) is now reached
+    // from another one (the rule is `ip_stick::is_mismatch`; what it means for the policy is decided
+    // by `decide_policy`).
+    let ip_mismatch = crate::ip_stick::is_mismatch(ip_stick_mode, &pinned_ip, client_ip);
 
-    let ip_policy = resolve_ip_policy(db, owner_id).await;
+    let ip_mismatch_policy = load_ip_mismatch_policy(db, owner_id).await;
 
-    info!(
-        %server_id,
-        client_ip = %effective_ip,
-        %eff_license,
-        %platform_paused,
-        db_ingest = %db_ingest,
-        mode,
-        ?reasons,
-        "resolved server policy",
-    );
-
-    Ok(ServerPolicy {
-        ingest_mode: mode,
-        ignore_reasons: reasons,
-        effective_license: eff_license,
-        license_expires_at: expires,
-        ip_mismatch_policy: ip_policy,
-        effective_ip,
+    Ok(PolicyRead {
+        facts: PolicyFacts {
+            platform_paused,
+            stored_ingest_mode: db_ingest,
+            licence,
+            geo,
+            ip_mismatch,
+            ip_mismatch_policy,
+        },
+        owner,
+        owner_id,
         pinned_ip,
         ip_stick_mode,
         enabled_collectors,
-        owner,
-        geo_undecided,
+        effective_ip,
     })
 }
 
@@ -6427,7 +6513,8 @@ pub(crate) async fn resolve_server_policy_probe(
     }
 }
 
-/// TEST ONLY: `check_geo_blocks` on a fresh `(mode, reasons)` = `(1, [])`, as one line of text.
+/// TEST ONLY: the geo check of a hello (the facts of `load_geo_facts` judged by `decide_geo`) as what it does
+/// to a fresh `(mode, reasons)` = `(1, [])`, as one line of text.
 #[cfg(test)]
 pub(crate) async fn check_geo_blocks_probe(
     db: &Client,
@@ -6435,9 +6522,20 @@ pub(crate) async fn check_geo_blocks_probe(
     client_ip: Option<IpAddr>,
     owner_id: Uuid,
 ) -> String {
-    let mut mode = 1i32;
-    let mut reasons: Vec<i32> = Vec::new();
-    let undecided = check_geo_blocks(db, geoip, client_ip, owner_id, &mut mode, &mut reasons).await;
+    let facts = load_geo_facts(db, geoip, client_ip, owner_id).await;
+    let (mode, reasons, undecided) = match vezha_domain::policy::decide_geo(&facts) {
+        GeoDecision::Blocked => (
+            wire_ingest_mode(IngestMode::Ignore),
+            vec![wire_ignore_reason(IgnoreReason::GeoBlocked)],
+            None,
+        ),
+        GeoDecision::Allowed => (wire_ingest_mode(IngestMode::Active), Vec::new(), None),
+        GeoDecision::Undecided(cause) => (
+            wire_ingest_mode(IngestMode::Active),
+            Vec::new(),
+            Some(cause),
+        ),
+    };
     format!(
         "mode={mode} reasons={reasons:?} undecided={}",
         undecided.map_or("none", GeoUndecided::as_str)
@@ -6462,38 +6560,28 @@ fn first_unknown_level_warning(owner_id: Uuid) -> bool {
 }
 
 /// The licence a server holds today, as the ONE loader every licence answer uses (VEZHA-162):
-/// the handshake and the 30 s refresh (`resolve_license`), the licence-days metrics
+/// the handshake and the 30 s refresh (`load_policy_facts`), the licence-days metrics
 /// (`compute_license_days`, the alert evaluator's `license.days_until_expiry`) and the HTTP
 /// side's effective level (`try_effective_license_level`: the displayed level and the Total
-/// gate). All the assignments of the server come in one statement, in a deterministic order,
-/// together with the database's own `CURRENT_DATE` (VEZHA-180).
-pub(crate) struct LicenceOfServer {
-    /// The database's today (the date the licence was judged by); `None` when the server has no
-    /// assignment at all.
-    pub(crate) judged_on: Option<Day>,
-    pub(crate) licence: Option<EffectiveLicence>,
-    /// The nearest last day among the licences that count (see `nearest_expiry`).
-    pub(crate) nearest_end: Option<Day>,
-    /// Assignments that would licence but for a level nobody knows (see `unknown_level_count`).
-    pub(crate) unknown_levels: usize,
-}
-
-impl LicenceOfServer {
-    /// Days to the nearest last day among the licences that count, `-1` when none (the
-    /// licence-days metrics: as before VEZHA-162 the nearest end counts, not the winner's, but
-    /// only licences that licence the server today are counted).
-    pub(crate) fn days_for_metric(&self) -> f64 {
-        match (self.judged_on, self.nearest_end) {
-            (Some(db_date), Some(end)) => datetime::days_between(end, db_date) as f64,
-            _ => -1.0,
-        }
-    }
-}
-
+/// gate). The statement (`load_licence_facts`) and the judgement (`vezha_domain::policy::decide_licence`,
+/// VEZHA-34 D2) are the two halves.
 pub(crate) async fn load_licence_of_server(
     db: &Client,
     server_id: Uuid,
 ) -> Result<LicenceOfServer, tokio_postgres::Error> {
+    Ok(decide_licence(
+        load_licence_facts(db, server_id).await?.as_ref(),
+    ))
+}
+
+/// The loader of the licence of a server: ALL the assignments of the server in one statement, in a
+/// deterministic order, together with the database's own `CURRENT_DATE` (VEZHA-180: the date the
+/// licence is judged by is the database's, so the count cannot disagree with the licence check by a
+/// day when the database's time zone is not UTC); `None` when the server has no assignment at all.
+async fn load_licence_facts(
+    db: &Client,
+    server_id: Uuid,
+) -> Result<Option<LicenceFacts>, tokio_postgres::Error> {
     let rows = db
         .query(
             "SELECT CURRENT_DATE AS db_date, l.level, l.start_date, l.end_date, l.is_active, \
@@ -6507,12 +6595,7 @@ pub(crate) async fn load_licence_of_server(
         )
         .await?;
     let Some(first) = rows.first() else {
-        return Ok(LicenceOfServer {
-            judged_on: None,
-            nearest_end: None,
-            licence: None,
-            unknown_levels: 0,
-        });
+        return Ok(None);
     };
     let db_date: Day = first.get("db_date");
     let assignments: Vec<Assignment> = rows
@@ -6528,42 +6611,10 @@ pub(crate) async fn load_licence_of_server(
             deactivated: r.get("deactivated"),
         })
         .collect();
-    Ok(LicenceOfServer {
-        judged_on: Some(db_date),
-        licence: resolve_effective_licence(&assignments, db_date),
-        nearest_end: nearest_expiry(&assignments, db_date),
-        unknown_levels: unknown_level_count(&assignments, db_date),
-    })
-}
-
-/// The licence the Welcome and the policy refresh tell the agent: `(level, expiry)`, `(0, None)`
-/// when the server holds none. ALL the assignments of the server are loaded in one statement,
-/// together with the database's own `CURRENT_DATE` (VEZHA-180), and judged by
-/// `resolve_effective_licence`: paused, not-yet-active and expired licences do not licence, the
-/// highest level wins, an unknown level licenses nothing (VEZHA-162).
-async fn resolve_license(
-    db: &Client,
-    server_id: Uuid,
-    owner_id: Uuid,
-) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
-    let held = load_licence_of_server(db, server_id)
-        .await
-        .map_err(db_status)?;
-    if held.unknown_levels > 0 && first_unknown_level_warning(owner_id) {
-        warn!(
-            %server_id,
-            %owner_id,
-            unknown = held.unknown_levels,
-            "licence assignment with a level the platform does not know licenses nothing",
-        );
-    }
-    Ok(match held.licence {
-        Some(licence) => (
-            licence.level.proto(),
-            Some(to_prost_timestamp(datetime::end_of_day(licence.expires_on))),
-        ),
-        None => (0, None),
-    })
+    Ok(Some(LicenceFacts {
+        judged_on: db_date,
+        assignments,
+    }))
 }
 
 /// The text of the refusal of a hello whose geo check could not be made (VEZHA-161): blocks are
@@ -6577,48 +6628,15 @@ async fn resolve_license(
 const GEO_UNDECIDED_TEXT: &str =
     "[0x000C0019] the client address could not be verified right now, try again later";
 
-/// Why a geo check could not be made. Server log only (`as_str`); never sent to the caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GeoUndecided {
-    /// A block table could not be read, so it is not known whether any rule applies.
-    RulesUnreadable,
-    /// Rules apply and no GeoIP database is loaded.
-    NoDatabase,
-    /// Rules apply and no client address could be resolved.
-    NoAddress,
-    /// Rules apply and the database has no record for the address.
-    AddressNotFound,
-    /// Rules apply and the address is IPv6 while the database is IPv4-only: it cannot be asked.
-    Ipv6AgainstIpv4Database,
-    /// Rules apply and the lookup itself failed or answered unreadably.
-    LookupFailed,
+/// The refusal of a hello whose geo check could not be made. `GeoUndecided` (why a check could not
+/// be made, server log only: `as_str`; whether a live stream survives it: `is_transient`) is a rule
+/// of the domain crate (`vezha_domain::policy`, VEZHA-34 D2); the status on the wire is the backend's.
+trait GeoUndecidedStatus {
+    /// The refusal: always the same status, whatever the cause.
+    fn status(self) -> Status;
 }
 
-impl GeoUndecided {
-    fn as_str(self) -> &'static str {
-        match self {
-            GeoUndecided::RulesUnreadable => "block-tables-unreadable",
-            GeoUndecided::NoDatabase => "no-geoip-database",
-            GeoUndecided::NoAddress => "no-client-address",
-            GeoUndecided::AddressNotFound => "address-not-found",
-            GeoUndecided::Ipv6AgainstIpv4Database => "ipv6-against-ipv4-database",
-            GeoUndecided::LookupFailed => "lookup-failed",
-        }
-    }
-
-    /// True for a cause that may be gone at the next refresh (the rules could not be read for the
-    /// moment, the lookup failed): a LIVE stream keeps its last geo state for that tick. The other
-    /// causes are the same at every tick (no database, no usable address, an address the database
-    /// does not know, IPv6 against an IPv4 database): a live stream that meets one while rules
-    /// exist ends with the refusal a hello gets (VEZHA-161 TL review).
-    fn is_transient(self) -> bool {
-        matches!(
-            self,
-            GeoUndecided::RulesUnreadable | GeoUndecided::LookupFailed
-        )
-    }
-
-    /// The refusal: always the same status, whatever the cause.
+impl GeoUndecidedStatus for GeoUndecided {
     fn status(self) -> Status {
         fixed(Code::Unavailable, GEO_UNDECIDED_TEXT)
     }
@@ -6659,11 +6677,9 @@ static GEO_REFRESH_UNDECIDED_LOG: crate::log_gate::IntervalGate =
     crate::log_gate::IntervalGate::new(GEO_REFRESH_LOG_INTERVAL);
 
 /// The geo and IP rules that apply to an owner's hello: the owner's own blocks and the global
-/// blocks of the types the ingress enforces (`Ingress`, `Total`), as `(level, code)`.
-async fn load_geo_rules(
-    db: &Client,
-    owner_id: Uuid,
-) -> Result<Vec<(String, String)>, GeoUndecided> {
+/// blocks of the types the ingress enforces (`Ingress`, `Total`); `None` when a block table cannot
+/// be read (`GeoRuleSet::Unreadable`: it is not known whether any rule applies).
+async fn load_geo_rules(db: &Client, owner_id: Uuid) -> Option<Vec<GeoRule>> {
     let owner_rows = db
         .query(
             "SELECT level, code FROM geo_blocks \
@@ -6671,7 +6687,7 @@ async fn load_geo_rules(
             &[&owner_id],
         )
         .await
-        .map_err(|_| GeoUndecided::RulesUnreadable)?;
+        .ok()?;
     let global_rows = db
         .query(
             "SELECT level, code FROM global_geo_blocks \
@@ -6679,91 +6695,92 @@ async fn load_geo_rules(
             &[],
         )
         .await
-        .map_err(|_| GeoUndecided::RulesUnreadable)?;
-    Ok(owner_rows
-        .iter()
-        .chain(global_rows.iter())
-        .map(|row| (row.get("level"), row.get("code")))
-        .collect())
+        .ok()?;
+    Some(
+        owner_rows
+            .iter()
+            .chain(global_rows.iter())
+            .map(|row| GeoRule {
+                level: row.get("level"),
+                code: row.get("code"),
+            })
+            .collect(),
+    )
 }
 
-/// The geo check of a hello (VEZHA-161), FAIL CLOSED.
+/// The loader half of the geo check of a hello (VEZHA-161, FAIL CLOSED; the decision is
+/// `vezha_domain::policy::decide_geo`, VEZHA-34 D2).
 ///
 /// * The rules are read first. With none (no owner block, no global block the ingress enforces)
 ///   nothing is blocked and neither the address nor the GeoIP database is needed: an empty
-///   configuration works with no database at all.
+///   configuration works with no database at all (`GeoRuleSet::NoRules`).
 /// * With rules, the check needs the address (`client_ip`: the TCP peer or, behind a trusted
 ///   proxy, the right-most untrusted `x-forwarded-for` entry; never what the agent says of
-///   itself) and an answer of the GeoIP database for it. Whatever is missing refuses the hello
-///   (`GeoUndecided`): no database, no address, no record for the address, an IPv6 address the
-///   (IPv4-only) database cannot be asked about. An IPv4-mapped IPv6 address is the IPv4 address.
+///   itself) and an answer of the GeoIP database for it (`lookup_geo_place`). Whatever is missing
+///   leaves the check undecided (`GeoUndecided`): no database, no address, no record for the
+///   address, an IPv6 address the (IPv4-only) database cannot be asked about. An IPv4-mapped IPv6
+///   address is the IPv4 address.
 /// * A blocked address is not refused: the server is told to ignore the stream
 ///   (ingest mode 2, reason GeoBlocked).
-async fn check_geo_blocks(
+async fn load_geo_facts(
     db: &Client,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     client_ip: Option<IpAddr>,
     owner_id: Uuid,
-    mode: &mut i32,
-    reasons: &mut Vec<i32>,
-) -> Option<GeoUndecided> {
-    match decide_geo(db, geoip, client_ip, owner_id).await {
-        Ok(true) => {
-            info!("geo blocked");
-            *mode = 2;
-            reasons.push(3); // GeoBlocked
-            None
-        }
-        Ok(false) => None,
-        Err(undecided) => Some(undecided),
+) -> GeoRuleSet {
+    let Some(rules) = load_geo_rules(db, owner_id).await else {
+        return GeoRuleSet::Unreadable;
+    };
+    if rules.is_empty() {
+        return GeoRuleSet::NoRules;
+    }
+    GeoRuleSet::Rules {
+        rules,
+        lookup: lookup_geo_place(geoip, client_ip),
     }
 }
 
-/// `Ok(true)` blocked, `Ok(false)` allowed (also when no rule applies), `Err` cannot decide.
-async fn decide_geo(
-    db: &Client,
+/// The lookup of the client address in the GeoIP database, asked only when rules apply.
+fn lookup_geo_place(
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     client_ip: Option<IpAddr>,
-    owner_id: Uuid,
-) -> Result<bool, GeoUndecided> {
-    let rules = load_geo_rules(db, owner_id).await?;
-    if rules.is_empty() {
-        return Ok(false);
-    }
-    let reader = geoip.ok_or(GeoUndecided::NoDatabase)?;
-    let ip = client_ip.ok_or(GeoUndecided::NoAddress)?.to_canonical();
+) -> GeoLookup {
+    let Some(reader) = geoip else {
+        return GeoLookup::NoDatabase;
+    };
+    let Some(ip) = client_ip.map(|ip| ip.to_canonical()) else {
+        return GeoLookup::NoAddress;
+    };
     if ip.is_ipv6() && reader.metadata.ip_version == 4 {
-        return Err(GeoUndecided::Ipv6AgainstIpv4Database);
+        return GeoLookup::Ipv6AgainstIpv4Database;
     }
-    let city: maxminddb::geoip2::City = reader
-        .lookup(ip)
-        .map_err(|_| GeoUndecided::LookupFailed)?
-        .decode()
-        .map_err(|_| GeoUndecided::LookupFailed)?
-        .ok_or(GeoUndecided::AddressNotFound)?;
+    let Ok(found) = reader.lookup(ip) else {
+        return GeoLookup::LookupFailed;
+    };
+    let Ok(decoded) = found.decode::<maxminddb::geoip2::City>() else {
+        return GeoLookup::LookupFailed;
+    };
+    let Some(city) = decoded else {
+        return GeoLookup::NotFound;
+    };
     let country = city.country.iso_code.unwrap_or("??");
     let continent = city.continent.code.unwrap_or("??");
     info!(%ip, %country, %continent, "geo lookup result");
-    Ok(rules
-        .iter()
-        .any(|(level, code)| matches_geo(level, code, &city)))
-}
-
-fn matches_geo(level: &str, code: &str, city: &maxminddb::geoip2::City<'_>) -> bool {
-    match level {
-        "Continent" => city.continent.code.map_or(false, |c| c == code),
-        "Country" => city.country.iso_code.map_or(false, |c| c == code),
-        "Subdivision" => city
+    GeoLookup::Found(GeoPlace {
+        continent: city.continent.code.map(str::to_owned),
+        country: city.country.iso_code.map(str::to_owned),
+        subdivision: city
             .subdivisions
             .first()
             .and_then(|s| s.iso_code)
-            .map_or(false, |c| c == code),
-        "City" => city.city.names.english.map_or(false, |c| c == code),
-        _ => false,
-    }
+            .map(str::to_owned),
+        city: city.city.names.english.map(str::to_owned),
+    })
 }
 
-async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
+/// The owner's IP mismatch policy as stored (`app_users.ip_mismatch_policy`); `None` when the
+/// statement fails or the owner has no row (`decide_ip_mismatch_policy` reads that as Allow).
+async fn load_ip_mismatch_policy(db: &Client, owner_id: Uuid) -> Option<String> {
     let row = db
         .query_opt(
             "SELECT ip_mismatch_policy FROM app_users \
@@ -6773,14 +6790,7 @@ async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
         .await
         .ok()
         .flatten();
-    let Some(r) = row else { return 3 }; // Allow
-    let policy: String = r.get("ip_mismatch_policy");
-    match policy.as_str() {
-        "Reject" => 1,
-        "Ignore" => 2,
-        "Allow" => 3,
-        _ => 3,
-    }
+    row.map(|r| r.get("ip_mismatch_policy"))
 }
 
 #[allow(clippy::too_many_arguments)]

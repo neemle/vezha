@@ -79,9 +79,12 @@ fn nothing_that_decides_reads_agent_public_ip() {
         "agent_public_ip is read outside `effective_ip_for_record`"
     );
     for decider in [
-        "async fn check_geo_blocks(",
-        "async fn decide_geo(",
+        // VEZHA-34 D2: `check_geo_blocks` and `decide_geo` became the loader (`load_geo_facts`,
+        // `lookup_geo_place`) and the pure decision in the domain crate, which has no claim to read
+        "async fn load_geo_facts(",
+        "fn lookup_geo_place(",
         "async fn load_geo_rules(",
+        "async fn load_policy_facts(",
         "async fn resolve_server_policy(",
         "async fn run_policy_loop(",
     ] {
