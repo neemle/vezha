@@ -15,6 +15,8 @@
 //! maps that to its own answer (an HTTP code, a log line). Texts that reach an operator are the adapter's; texts that
 //! reach a caller are the caller's.
 
+#![forbid(unsafe_code)]
+
 pub mod cache;
 pub mod clock;
 pub mod error;

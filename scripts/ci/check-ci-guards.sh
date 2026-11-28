@@ -1082,6 +1082,21 @@ if [ -f "$domain_manifest" ]; then
   fi
 fi
 
+# 11. (VEZHA-36 O0) the dependency rule of the application crate: rust-backend/crates/vezha-application depends on vezha-domain,
+# async-trait, bytes and uuid, nothing else: no runtime, no driver, no framework, no integration client, no feature that
+# widens that (manifest, [features], the Cargo.lock entry, the inherited workspace entries and the text of the source;
+# scripts/ci/check-application-deps.sh has the rule and the --cargo-tree proof). Static, so it runs in every Rust job through
+# setup-rust.sh; a tree without the crate is skipped by the script itself, the script missing while the crate exists fails.
+application_manifest=rust-backend/crates/vezha-application/Cargo.toml
+application_script=scripts/ci/check-application-deps.sh
+if [ -f "$application_manifest" ]; then
+  if [ ! -f "$application_script" ]; then
+    report "$application_script is missing (the dependency rule of the application crate was not checked)"
+  elif ! application_out=$(bash "$application_script" 2>&1); then
+    report "the application crate breaks its dependency rule: $(printf '%s\n' "$application_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1

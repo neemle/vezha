@@ -867,6 +867,25 @@ them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). M
   for `tomllib`); the same label `baseline-accepted` is the one override (no new escape hatch). A pull request that
   introduces the kind is judged by the old base code, which does not read the file: see the checklist below.
 
+**The application crate has a closed dependency list** (VEZHA-36 O0). `rust-backend/crates/vezha-application` (layer `application`: the
+outbound ports, i.e. the traits `AgentGateway`, `EventBus`, `CacheStore`, `IdentityAdmin` / `TokenVerifier`, `Mailer`, `Clock`, held by
+`AppState::ports`, plus the in-memory doubles and the contract suites behind the feature `test-support`) may depend on `vezha-domain`
+(the one edge: application -> domain), `async-trait`, `bytes` and `uuid`; nothing else, and in particular no async runtime (not even
+`tokio` with `sync`: the doubles run on a hand-written executor, so an adapter brings its own runtime) and no driver, framework or
+integration client. `scripts/ci/check-application-deps.sh` is the closed list: it reads every dependency table of the manifest
+(`dependencies`, `dev-dependencies`, `build-dependencies`, the `target.*` and `[x.NAME]` forms, dotted keys; no `package =` rename,
+no `features` key on a dependency, no `[patch]`), the `[features]` table (exactly `default = []` and `test-support = []`), the
+`vezha-application` entry of `rust-backend/Cargo.lock` (which lists dev-dependencies too), the workspace entries of `async-trait`,
+`bytes` and `uuid` (no `features` key: Cargo unifies an inherited entry) and the text of `src/` (no runtime or client crate name, no
+`std::net` / `fs` / `process` / `env`, a `use std::{ .. }` spread over lines included; no `std::thread` outside the test executor, no
+sleep, no clock read, no random source, no `unsafe`); it also keeps `test-support` out of any normal dependency table of the other
+crates and the domain from depending on the application. It needs no cargo, so `check-ci-guards.sh` runs it (item 11) in every Rust
+job through `setup-rust.sh`; `check-application-deps.sh --cargo-tree` is the same rule against `cargo tree` (direct dependencies, and
+the whole tree free of `tokio*` / `mio` / `socket2` / `getrandom` / `rand*`). `scripts/ci/test-application-deps.sh` is its self-test
+(planted violations on a copy; run by the baseline-governance step of `ci.yml`). The arch gate maps the crate to the layer
+`application` (`ci/arch/architecture.toml`, one `[[crate]]` and one `[[module]]` glob) and holds the closed edge set
+(`application -> domain`).
+
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
 on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
 and `bytes`; nothing else. The `[[forbid]]` list of the arch gate names the crates it knows (`tokio*`, `anyhow`, a driver, an

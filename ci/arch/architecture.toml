@@ -112,6 +112,17 @@ name = "vezha-domain"
 path = "rust-backend/crates/vezha-domain"
 layer = "domain"
 
+# VEZHA-36 O0: the application crate: the outbound ports (traits) and, from the later slices, the use cases. Edges (closed set
+# 201.2): application -> domain only; the adapter crates (O1..O4) and the backend depend on it, it depends on none of them.
+# Its manifest may name `vezha-domain`, `async-trait`, `bytes` and `uuid` (no features), nothing else (no runtime either: the
+# in-memory doubles run on a hand-written executor); scripts/ci/check-application-deps.sh (run by check-ci-guards.sh in every
+# Rust job) pins that against Cargo.lock and the text of the source. The in-memory doubles and the contract suites sit in the
+# same crate behind the feature `test-support` (dev-dependencies only).
+[[crate]]
+name = "vezha-application"
+path = "rust-backend/crates/vezha-application"
+layer = "application"
+
 # ---------------------------------------------------------------------------------------------- forbidden crates
 
 [[forbid]]
@@ -363,6 +374,14 @@ note = "the wire contract of error codes"
 glob = "rust-backend/crates/vezha-domain/src/**"
 layer = "domain"
 note = "the domain crate: values and rules, pure; E1 is the postgres feature of datetime.rs"
+
+# The application crate (VEZHA-36 O0): every production file of vezha-application is the application layer (the ports, the
+# unwired placeholder, the routing policy, and the test-support doubles / contract suites under src/testing/, which a build
+# without the feature does not compile). A new file is covered by the glob; the layer of the CRATE is the Cargo-enforced one.
+[[module]]
+glob = "rust-backend/crates/vezha-application/src/**"
+layer = "application"
+note = "the application crate: ports (traits owned by the application), the unwired placeholder, RoutingGateway; testing/ = doubles + contract suites"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/datetime.rs"
