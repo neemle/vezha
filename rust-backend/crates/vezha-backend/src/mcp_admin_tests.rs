@@ -536,7 +536,10 @@ async fn a_token_is_shown_once_and_the_list_never_shows_it_again() {
     assert!(plain.starts_with("vzm_") && crate::mcp::token::looks_like_token(&plain));
     assert_eq!(response.header("cache-control"), Some("no-store"));
     let created = response.json();
-    assert_eq!(created["prefix"], plain[..crate::mcp::token::DISPLAY_PREFIX_LEN]);
+    assert_eq!(
+        created["prefix"],
+        plain[..crate::mcp::token::DISPLAY_PREFIX_LEN]
+    );
     assert_eq!(created["name"], "claude desktop");
     assert_eq!(created["level"], "read");
     assert_eq!(created["serverIds"], json!([world.server.to_string()]));
@@ -578,7 +581,10 @@ async fn a_token_is_shown_once_and_the_list_never_shows_it_again() {
     let item = &body["tokens"][0];
     assert_eq!(item["id"], id.to_string());
     assert_eq!(item["name"], "claude desktop");
-    assert_eq!(item["prefix"], plain[..crate::mcp::token::DISPLAY_PREFIX_LEN]);
+    assert_eq!(
+        item["prefix"],
+        plain[..crate::mcp::token::DISPLAY_PREFIX_LEN]
+    );
     assert_eq!(item["level"], "read");
     assert_eq!(item["status"], "active");
     assert_eq!(
@@ -998,7 +1004,10 @@ async fn every_administrative_action_leaves_one_row_with_its_actor() {
     let meta: Value = serde_json::from_str(&row.get::<_, String>("metadata")).unwrap();
     assert_eq!(meta["tokenId"], id.to_string());
     assert_eq!(meta["tokenName"], "audited");
-    assert_eq!(meta["prefix"], plain[..crate::mcp::token::DISPLAY_PREFIX_LEN]);
+    assert_eq!(
+        meta["prefix"],
+        plain[..crate::mcp::token::DISPLAY_PREFIX_LEN]
+    );
     assert_eq!(meta["level"], "read");
     assert_eq!(meta["serverIds"], json!([world.server.to_string()]));
     assert_eq!(meta["expiresInSeconds"], 3600);
