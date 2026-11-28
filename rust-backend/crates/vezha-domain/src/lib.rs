@@ -3,12 +3,18 @@
 
 pub mod alerting;
 pub mod alerting_filter;
+#[cfg(test)]
+mod alerting_filter_tests;
 pub mod alerting_judge;
+#[cfg(test)]
+mod alerting_judge_tests;
 #[cfg(test)]
 mod alerting_qa_tests;
 #[cfg(test)]
 mod alerting_tests;
 pub mod alerting_window;
+#[cfg(test)]
+mod alerting_window_tests;
 pub mod audit_command;
 #[cfg(test)]
 mod audit_command_qa_tests;

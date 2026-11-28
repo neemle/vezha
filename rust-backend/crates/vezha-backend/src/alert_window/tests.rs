@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 // the domain names only the tests use (the constants and the continuation rule moved to the domain crate, VEZHA-34 D3a2);
 // the children of this module take them with their `use super::*`
 use vezha_domain::alerting_window::{
-    DEFAULT_WINDOW_SAMPLES, PEER_ALIVE_MS, PEER_LOG_INTERVAL_MS, RETENTION_MS, RETENTION_SECS,
-    RUN_SWEEP_INTERVAL_MS, SERVER_QUOTA_DIVISOR, window_continues,
+    DEFAULT_WINDOW_SAMPLES, RETENTION_MS, RETENTION_SECS, RUN_SWEEP_INTERVAL_MS, window_continues,
 };
 
 const WINDOW: usize = DEFAULT_WINDOW_SAMPLES;
