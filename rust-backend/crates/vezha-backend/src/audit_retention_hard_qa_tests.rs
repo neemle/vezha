@@ -85,6 +85,9 @@ const ACTIONS: &[(&str, bool)] = &[
     ("McpCall", true), // (a duplicate on purpose: two rows of one name)
 ];
 
+/// Seconds on each side of a cutoff: ten minutes (a test that lasts longer than the margin is not a test of the boundary).
+const BOUNDARY: i64 = 600;
+
 const DAYS: &[u32] = &[1, 2, 7, 30, 90, 179, 180, 181, 365, 36_500];
 
 fn limits(batch_rows: i64, max_rows_per_run: i64) -> RunLimits {
@@ -167,21 +170,39 @@ impl World {
     }
 
     /// The generated table of the differential: every action, every age around the two cutoffs of every
-    /// setting (30 seconds on each side: the run is far shorter than that), and the extremes.
+    /// setting (BOUNDARY seconds on each side: ten minutes, more than the whole test lasts even on a loaded
+    /// host; the first version used 30 s and failed under load because the rows are inserted over time and
+    /// grow older while the table is being built), and the extremes. ONE statement, so the table is built
+    /// in a few milliseconds.
     async fn generate(&self) {
         let mut ages: Vec<i64> = vec![0, 60, 3_600, 86_400 / 2];
         for days in DAYS.iter().copied().chain([MCP_RETENTION_DAYS]) {
             let day = i64::from(days) * 86_400;
-            ages.extend([day - 30, day + 30]);
+            ages.extend([day - BOUNDARY, day + BOUNDARY]);
         }
         ages.extend([400 * 86_400, 3_650 * 86_400]);
         ages.sort_unstable();
         ages.dedup();
+        let (mut names, mut rows_ages, mut copies) = (Vec::new(), Vec::new(), Vec::new());
         for (action, _) in ACTIONS {
             for age in &ages {
-                self.insert(action, *age, 2).await;
+                for copy in 1..=2i32 {
+                    names.push((*action).to_string());
+                    rows_ages.push(*age);
+                    copies.push(copy);
+                }
             }
         }
+        self.client
+            .execute(
+                "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type, metadata, created_at) \
+                 SELECT $1, 'User', $2, u.action, 'Server', jsonb_build_object('age', u.age, 'g', u.g), \
+                        NOW() - make_interval(secs => u.age::DOUBLE PRECISION) - make_interval(secs => u.g::DOUBLE PRECISION / 1000.0) \
+                 FROM unnest($3::text[], $4::bigint[], $5::int[]) AS u(action, age, g)",
+                &[&self.cluster, &self.actor, &names, &rows_ages, &copies],
+            )
+            .await
+            .unwrap();
     }
 
     /// Whether the oracle says a row (action, age) is deleted by a retention of `days`.
@@ -394,7 +415,7 @@ async fn qa_the_two_predicates_partition_every_action_name() {
     );
 }
 
-/// The age boundary, row by row: 30 seconds on each side of the cutoff of each class, for the default of 30
+/// The age boundary, row by row: ten minutes on each side of the cutoff of each class, for the default of 30
 /// days and for a global setting above 180.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
@@ -403,11 +424,11 @@ async fn qa_the_age_boundaries_of_both_classes_at_30_and_180_days_and_with_a_lon
     let w = world().await;
     let day = 86_400i64;
     for (action, age) in [
-        ("Ord", 30 * day - 30),      // kept
-        ("Ord", 30 * day + 30),      // gone
-        ("McpCall", 30 * day + 30),  // kept: the class waits for 180
-        ("McpCall", 180 * day - 30), // kept
-        ("McpCall", 180 * day + 30), // gone
+        ("Ord", 30 * day - BOUNDARY),      // kept
+        ("Ord", 30 * day + BOUNDARY),      // gone
+        ("McpCall", 30 * day + BOUNDARY),  // kept: the class waits for 180
+        ("McpCall", 180 * day - BOUNDARY), // kept
+        ("McpCall", 180 * day + BOUNDARY), // gone
     ] {
         w.insert(action, age, 1).await;
     }
