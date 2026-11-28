@@ -106,4 +106,15 @@ fi
 echo "baseline-guard: ci/baselines at HEAD against ${base_ref} (merge base ${base:0:12})"
 rc=0
 python3 -I "$tool" guard ${args[@]+"${args[@]}"} "$work/base" "$work/head" || rc=$?
+
+# The wire conformance frames (VEZHA-59 M5b): a frame of proto/conformance that changed or disappeared since the merge base
+# needs a new proto/CONTRACT_VERSION and a new row in proto/conformance/CHANGES.md. This job has the history the check needs
+# (the Rust jobs are shallow and skip it); the label above does not accept it (CHANGES.md is the record). A base without
+# the script (the change that introduces it) or a tree without the directory has nothing to compare.
+conf_guard="$root/scripts/ci/check-conformance-changes.sh"
+if [ -f "$conf_guard" ] && [ -d "$tree/proto/conformance" ]; then
+  conf_rc=0
+  bash "$conf_guard" --repo "$tree" --base "$base" || conf_rc=$?
+  if [ "$conf_rc" -ne 0 ] && [ "$rc" -eq 0 ]; then rc=$conf_rc; fi
+fi
 exit "$rc"
