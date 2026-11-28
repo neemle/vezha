@@ -133,3 +133,11 @@ pub(crate) use crate::http::api_error::*;
 
 #[allow(unused_imports)]
 pub(crate) use crate::mcp::endpoint::*;
+
+// VEZHA-34 D1 (rule M2): the modules that moved into the domain crate (crates/vezha-domain) keep their old paths.
+// `datetime` is not here: it is a local facade module (datetime.rs) that re-exports the domain's and adds the clock.
+#[allow(unused_imports)]
+pub(crate) use vezha_domain::{
+    audit_command, hello_text, integrity_input, licence_resolver, license_duration, log_gate,
+    pagination,
+};

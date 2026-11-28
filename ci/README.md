@@ -865,6 +865,24 @@ them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). M
   for `tomllib`); the same label `baseline-accepted` is the one override (no new escape hatch). A pull request that
   introduces the kind is judged by the old base code, which does not read the file: see the checklist below.
 
+**The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
+on `time`, `uuid` and `serde` and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
+and `bytes`; nothing else. The `[[forbid]]` list of the arch gate names the crates it knows (`tokio*`, `anyhow`, a driver, an
+ORM, axum, tonic, the integration clients); `scripts/ci/check-domain-deps.sh` is the closed list: it reads the manifest (every
+dependency of a normal or build table is allowed, the two E1 crates are `optional = true`, no `package =` rename, the feature
+`default` is empty), the `vezha-domain` entry of `rust-backend/Cargo.lock` and the text of the production source (no clock read,
+no `async fn` / `.await`, no tokio / anyhow / std::env / fs / net / process / thread). It needs no cargo, so `check-ci-guards.sh` runs
+it (item 10) in every Rust job through `setup-rust.sh`; `check-domain-deps.sh --cargo-tree` is the same rule against
+`cargo tree -p vezha-domain -e normal --prefix none --depth 1` (a local proof). It also pins the backend's clock facade
+`src/datetime.rs` (mapped to the `domain` layer, so the arch gate does not look at the clock it reads) to its four clock
+functions, and the feature `test-support` to `[dev-dependencies]`; `scripts/ci/test-domain-deps.sh` is its self-test
+(planted violations on a copy; run by the baseline-governance step of `ci.yml`). **E1**: `impl ToSql / FromSql for Timestamp /
+Day` has to sit in the crate that owns the two types (orphan rule), so `datetime.rs` carries the `postgres` feature; the
+baseline keeps the one `forbidden-crate` group of `vezha-domain/Cargo.toml` and the `forbidden-crate-use` group of
+`vezha-domain/src/datetime.rs` as its record. Sunset: when the ORM adapter maps `Timestamp` <-> `time::OffsetDateTime` at the
+row boundary (VEZHA-35 PG2+), the feature, the two optional dependencies and both groups go. The domain reads no clock: `now`
+and `unix_now` live in the backend facade `src/datetime.rs`.
+
 **Owner checklist for the architecture gate** (settings and files this repository cannot change by itself):
 
 1. Branch protection (or ruleset) of `main` requires the status checks named exactly `Architecture (dependency direction, no raw

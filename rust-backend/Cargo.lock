@@ -3458,6 +3458,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vezha-domain",
+]
+
+[[package]]
+name = "vezha-domain"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "postgres-types",
+ "time",
 ]
 
 [[package]]

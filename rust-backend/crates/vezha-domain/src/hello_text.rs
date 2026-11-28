@@ -48,14 +48,14 @@
 //! agent signed (`session_id`, the nonce, the timestamp), so nothing is sanitised before it.
 
 /// A hostname: the longest DNS name (RFC 1035).
-pub(crate) const HOSTNAME_MAX_BYTES: usize = 253;
+pub const HOSTNAME_MAX_BYTES: usize = 253;
 /// An agent version: semver plus build metadata is far shorter.
-pub(crate) const AGENT_VERSION_MAX_BYTES: usize = 64;
+pub const AGENT_VERSION_MAX_BYTES: usize = 64;
 /// Any other free-text field that is stored (`os`, `arch`).
-pub(crate) const OTHER_TEXT_MAX_BYTES: usize = 128;
+pub const OTHER_TEXT_MAX_BYTES: usize = 128;
 /// A server name or alias an admin types in (`PUT .../servers/{id}`): the same bound as the
 /// hostname a server is first named after, so a rename cannot be longer than an enrolment.
-pub(crate) const SERVER_LABEL_MAX_BYTES: usize = 253;
+pub const SERVER_LABEL_MAX_BYTES: usize = 253;
 
 /// True for a character `sanitize_hello_text` drops.
 fn is_dropped(c: char) -> bool {
@@ -140,18 +140,18 @@ fn clean(value: &str, max_bytes: usize, keep_emoji_joiner: bool) -> String {
 /// ones around them: a 100 000-byte value costs one pass and one allocation of `max_bytes`.
 /// Every zero width joiner is dropped (the text an agent sends is a DNS name, a version, an OS
 /// and an architecture).
-pub(crate) fn sanitize_hello_text(value: &str, max_bytes: usize) -> String {
+pub fn sanitize_hello_text(value: &str, max_bytes: usize) -> String {
     clean(value, max_bytes, false)
 }
 
 /// [`sanitize_hello_text`] for a name or alias an admin types: the same rule, except that a zero
 /// width joiner between two emoji is kept so that sequence emoji stay whole.
-pub(crate) fn sanitize_label_text(value: &str, max_bytes: usize) -> String {
+pub fn sanitize_label_text(value: &str, max_bytes: usize) -> String {
     clean(value, max_bytes, true)
 }
 
 /// [`sanitize_hello_text`], `None` when nothing is left (the "field not sent" path).
-pub(crate) fn stored_hello_text(value: &str, max_bytes: usize) -> Option<String> {
+pub fn stored_hello_text(value: &str, max_bytes: usize) -> Option<String> {
     let clean = sanitize_hello_text(value, max_bytes);
     if clean.is_empty() { None } else { Some(clean) }
 }

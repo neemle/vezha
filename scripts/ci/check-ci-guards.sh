@@ -1054,6 +1054,21 @@ elif ! conf_out=$(bash "$conf_script" 2>&1); then
   report "the wire fixtures of the backend and proto/conformance differ: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
 fi
 
+# 10. (VEZHA-34 D1) the dependency rule of the domain crate: rust-backend/crates/vezha-domain depends on time, uuid, serde and,
+# behind the optional feature postgres (exception E1), postgres-types and bytes, nothing else (manifest, feature default and
+# the Cargo.lock entry; scripts/ci/check-domain-deps.sh has the rule and the --cargo-tree proof). The check is static, so
+# it runs in every Rust job through setup-rust.sh. A tree without the crate (the partial copies of the other self-tests)
+# is skipped by the script itself; the script missing while the crate exists is a failure.
+domain_manifest=rust-backend/crates/vezha-domain/Cargo.toml
+domain_script=scripts/ci/check-domain-deps.sh
+if [ -f "$domain_manifest" ]; then
+  if [ ! -f "$domain_script" ]; then
+    report "$domain_script is missing (the dependency rule of the domain crate was not checked)"
+  elif ! domain_out=$(bash "$domain_script" 2>&1); then
+    report "the domain crate breaks its dependency rule: $(printf '%s\n' "$domain_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1

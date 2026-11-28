@@ -18,7 +18,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("grpc_modes/agent_frames.rs"),
     ),
     ("fixed_status.rs", include_str!("fixed_status.rs")),
-    ("hello_text.rs", include_str!("hello_text.rs")),
+    (
+        "hello_text.rs",
+        include_str!("../../vezha-domain/src/hello_text.rs"),
+    ),
 ];
 
 /// Identifiers that put the text of another status or error into a new status.

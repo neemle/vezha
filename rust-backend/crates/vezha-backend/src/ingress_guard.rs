@@ -62,7 +62,7 @@ use tracing::warn;
 
 use crate::client_ip::{ClientIpPolicy, IndistinctPeer};
 use crate::fixed_status::fixed;
-use crate::log_gate::IntervalGate;
+use vezha_domain::log_gate::IntervalGate;
 
 /// How long a stream may take to deliver its first message (the `AgentHello`): 10 s. A real agent
 /// sends it as the first frame of the call; 10 s is far above a slow link (the agent's own

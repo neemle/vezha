@@ -27,6 +27,7 @@ directories below. Every moved item is `pub(crate)` and reachable through `crate
 | outbound clients (interim home until VEZHA-36) | `integration/` (`keycloak.rs`, `mail.rs`) |
 | MCP access to managed servers (VEZHA-25 A3 to A5): tokens, per-call authorisation, audit, limits, the REST administration (`mcp/admin.rs`, A4), the `/mcp` protocol and the read tools (A5); SQL only in `mcp/repo.rs`, module map in `mcp/mod.rs` | `mcp/` (its tests are `mcp_*_tests.rs`, outside the corpus) |
 | gRPC ingress, the agent hub, enrolment | `grpc_modes.rs` and `grpc_modes/` (not split yet: VEZHA-37 G1) |
+| pure rules and values: `datetime` (`Timestamp`, `Day`), `hello_text`, `integrity_input`, `licence_resolver`, `license_duration`, `log_gate`, `pagination`, `audit_command` | the crate `crates/vezha-domain` (VEZHA-34 D1; deps: `time`, and behind the feature `postgres` `postgres-types` + `bytes`, exception E1). `compat.rs` re-exports the modules; `datetime.rs` here is the facade that adds the clock (`now`, `unix_now`) the domain does not read |
 | old paths (`crate::name`) | `compat.rs`: `pub(crate) use` facades, to become test-only (VEZHA-37 F1) |
 
 ## Source scans and the corpus

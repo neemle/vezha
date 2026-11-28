@@ -30,7 +30,7 @@
 /// always had (`0x000D0044`) and the second to the one of the character check (`0x000D0045`), so
 /// the answers of the stamps that were already refused did not change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StampRefusal {
+pub enum StampRefusal {
     /// Not `baseline` and not 16 bytes long.
     WrongLength,
     /// 16 bytes, but not `YYYYMMDDTHHMMSSZ` of a date and time that exist.
@@ -39,7 +39,7 @@ pub(crate) enum StampRefusal {
 
 /// Why a pattern was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PatternRefusal {
+pub enum PatternRefusal {
     /// A NUL (kept apart: it has had its own answer since VEZHA-47).
     Nul,
     /// Any other control character, a newline and a carriage return included.
@@ -47,7 +47,7 @@ pub(crate) enum PatternRefusal {
 }
 
 /// Accepts the literal `baseline` and a stamp in the exact shape the agent writes.
-pub(crate) fn snapshot_stamp(ts: &str) -> Result<(), StampRefusal> {
+pub fn snapshot_stamp(ts: &str) -> Result<(), StampRefusal> {
     if ts == "baseline" {
         return Ok(());
     }
@@ -104,7 +104,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 /// segments (the handler accepts the form, `validate_watch_path`). On a Unix-form path (`/...`)
 /// only `/` separates, as on the hosts that use it. A path that is neither (a relative one,
 /// `C:x`, a UNC path) is not a root here; the other checks of the handler decide about it.
-pub(crate) fn is_filesystem_root(path: &str) -> bool {
+pub fn is_filesystem_root(path: &str) -> bool {
     let bytes = path.as_bytes();
     if path.starts_with('/') {
         return leaves_no_directory(path, |c| c == '/');
@@ -132,12 +132,12 @@ fn leaves_no_directory(path: &str, separator: impl Fn(char) -> bool) -> bool {
 
 /// True when `text` holds a control character (NUL, newline, carriage return, tab, DEL, the C1
 /// range): what the path and the display name of a watch are checked for.
-pub(crate) fn has_control_character(text: &str) -> bool {
+pub fn has_control_character(text: &str) -> bool {
     text.chars().any(char::is_control)
 }
 
 /// Accepts a pattern that is one pattern: no control character in it.
-pub(crate) fn pattern(p: &str) -> Result<(), PatternRefusal> {
+pub fn pattern(p: &str) -> Result<(), PatternRefusal> {
     if p.contains('\0') {
         return Err(PatternRefusal::Nul);
     }
