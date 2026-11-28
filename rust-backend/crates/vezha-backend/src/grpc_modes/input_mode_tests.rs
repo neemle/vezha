@@ -648,7 +648,7 @@ async fn the_browser_node_tolerates_duplicates_and_keeps_the_latest_value() {
 #[test]
 fn the_interval_is_five_seconds_and_the_listener_of_an_agent_runs_the_ticker() {
     assert_eq!(INPUT_MODE_REPUBLISH_INTERVAL, StdDuration::from_secs(5));
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let listener = source
         .split("async fn run_nats_command_listener")
         .nth(1)

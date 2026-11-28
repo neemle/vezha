@@ -11,18 +11,20 @@
 
 use crate::grpc_ingress_tests::{identifiers_with_lines, production_code_only};
 
-const SOURCES: &[(&str, &str)] = &[
-    ("grpc_modes.rs", include_str!("grpc_modes.rs")),
-    (
-        "grpc_modes/agent_frames.rs",
-        include_str!("grpc_modes/agent_frames.rs"),
-    ),
-    ("fixed_status.rs", include_str!("fixed_status.rs")),
-    (
-        "hello_text.rs",
-        include_str!("../../vezha-domain/src/hello_text.rs"),
-    ),
-];
+/// The files the guard reads: the gRPC module tree through the source corpus (VEZHA-37 G1a: `grpc_modes.rs` and
+/// every production child module, so the code a cut moves out of the root file is read where it lands), then
+/// the status helper and the shared hello text.
+fn sources() -> Vec<(&'static str, &'static str)> {
+    let mut sources = crate::source_corpus::grpc_modes_production_files();
+    sources.extend([
+        ("fixed_status.rs", include_str!("fixed_status.rs")),
+        (
+            "hello_text.rs",
+            include_str!("../../vezha-domain/src/hello_text.rs"),
+        ),
+    ]);
+    sources
+}
 
 /// Identifiers that put the text of another status or error into a new status.
 const TEXT_FROM_AN_ERROR: &[&str] = &[
@@ -84,7 +86,7 @@ fn violations(sources: &[(&str, &str)]) -> Vec<String> {
 
 #[test]
 fn no_client_visible_grpc_text_is_built_from_an_upstream_error() {
-    assert_eq!(violations(SOURCES), Vec::<String>::new());
+    assert_eq!(violations(&sources()), Vec::<String>::new());
 }
 
 /// The body of `read_first_message`, comments dropped, string contents kept.
@@ -138,7 +140,7 @@ fn first_message_read_is_fixed(source: &str) -> Result<(), String> {
 
 #[test]
 fn the_first_message_read_answers_with_one_fixed_text_and_logs_only_the_code() {
-    assert_eq!(first_message_read_is_fixed(SOURCES[0].1), Ok(()));
+    assert_eq!(first_message_read_is_fixed(crate::source_corpus::GRPC_MODES), Ok(()));
 }
 
 // ---- planted failures: the guard is not vacuous --------------------------------------------
@@ -146,11 +148,11 @@ fn the_first_message_read_answers_with_one_fixed_text_and_logs_only_the_code() {
 #[test]
 fn planted_the_old_debug_text_in_the_first_message_read_is_found() {
     // what the ingress answered before VEZHA-176, and what tonic 0.14 changed the text of
-    let planted = SOURCES[0].1.replace(
+    let planted = crate::source_corpus::GRPC_MODES.replace(
         "fixed(Code::Internal, \"[0x000C0007] failed to read first message\")",
         "Status::internal(format!(\"[0x000C0007] failed to read first message: {cause:?}\"))",
     );
-    assert_ne!(planted, SOURCES[0].1, "the plant did not apply");
+    assert_ne!(planted, crate::source_corpus::GRPC_MODES, "the plant did not apply");
     let result = first_message_read_is_fixed(&planted);
     assert!(result.is_err(), "the old Debug formatting went unnoticed");
 }

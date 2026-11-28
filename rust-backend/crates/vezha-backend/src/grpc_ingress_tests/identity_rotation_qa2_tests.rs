@@ -1078,7 +1078,7 @@ async fn a_hello_signed_with_the_pending_secret_is_single_use_after_it_promoted(
 /// compared is pinned in the source, as `hello_refusal_tests` pins the number of its calls.
 #[test]
 fn the_proof_is_compared_in_one_place_and_in_constant_time() {
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let body = source
         .split("fn identity_compare(")
         .nth(1)

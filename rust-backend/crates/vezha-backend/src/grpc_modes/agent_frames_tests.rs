@@ -151,7 +151,7 @@ async fn every_frame_without_a_consumer_is_counted_once_and_only_in_its_own_coun
 /// `_ => {}` is how heartbeat, user session and removable storage events used to disappear.)
 #[test]
 fn the_payload_match_of_the_stream_handler_has_no_catch_all_arm() {
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let start = source
         .find("async fn handle_agent_message(")
         .expect("the handler");

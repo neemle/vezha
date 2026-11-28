@@ -39,6 +39,39 @@ Many tests assert the SHAPE of production code by reading its text. They read `c
 file in one of those directories is in the corpus without an edit. A NEW production module (a `mod x;` in
 `main.rs`) must be decided in `source_corpus.rs` (`a_new_production_module_is_a_decision_about_the_corpus`).
 
+### The `grpc_modes` corpus (VEZHA-37 G1a)
+
+The scans of the gRPC ingress code read `crate::source_corpus::GRPC_MODES` and its siblings, never an
+`include_str!` of `grpc_modes.rs` (`no_scan_reads_a_file_of_the_grpc_modes_tree_except_through_the_corpus` fails
+on one). `build.rs` (`module_tree_corpus`) finds the files the way the compiler does, from the `mod x;`
+declarations of `grpc_modes.rs` and, recursively, of each child; a `#[cfg(test)]` above a declaration makes the
+file (and everything below it) a TEST file. Nothing is listed by hand and nothing is rewritten: the text is the
+files on disk (LF endings, a final newline), the root first, then the production children sorted by path.
+
+| name | what |
+|---|---|
+| `GRPC_MODES` | the root and every production child, whole files (what an `include_str!("grpc_modes.rs")` gave, plus the children) |
+| `GRPC_MODES_PRODUCTION` | the same files, each cut at ITS OWN first `#[cfg(test)]` module: the production code of the tree |
+| `grpc_modes_files()` | one `CorpusFile { path, kind, text, production }` per file (test files and orphans listed, without text): the file boundaries |
+| `grpc_modes_production_files()`, `grpc_modes_file(path)` | `(path, production)` pairs for a scan that names the file in its message; one file's text, loud when it is not a production file |
+
+A test module must stand at the END of a file: `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code`
+fails when production code follows a `#[cfg(test)] mod` (inline or declared, any visibility) in the root or in a
+production child, because every cut at "the first test module" would hide that code.
+
+To cut a cluster out of `grpc_modes.rs` (rust-backend/TESTING.md, `## VEZHA-37 G1a`, has the scan table):
+
+1. Move the items to `grpc_modes/<name>.rs` and declare `mod <name>;` with the other production modules at the
+   top of `grpc_modes.rs` (above its test modules), the cluster's own tests as `#[cfg(test)] mod <name>_tests;` at
+   the END of the new file or of `grpc_modes.rs`. Nothing to register: the corpus, the scans, the guards and the
+   arch layer map (`grpc_modes/**`, layer `backend`) take the new file up.
+2. A scan finds the moved code by its text. The ones that anchor on `fn name(` follow; the ones that anchor on a
+   visibility or on the start of a line (`pub(crate) async fn compute_license_days(`,
+   `\nasync fn publish_telemetry_to_redis(`) need the anchor adjusted in the same slice (the list is in TESTING.md).
+3. Gates: `grpc_modes.rs` falls in the arch `file-size` baseline and its findings move to the new file's groups
+   (`arch-gate.sh --refresh --allow-increase`, its own `baseline:` commit, per-rule sums equal), the clippy
+   baseline is keyed by file too (`clippy-gate.sh --refresh backend`), the test floors do not move.
+
 ## Rules for a new file
 
 * One domain per file, at most 2000 lines of production code (the size rule of VEZHA-39, ratcheted by

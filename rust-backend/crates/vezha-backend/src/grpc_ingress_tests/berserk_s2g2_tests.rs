@@ -431,7 +431,7 @@ async fn parallel_first_joins_of_one_customer_mint_one_trial_even_without_the_un
 
 #[test]
 fn the_join_statement_runs_in_one_transaction_that_takes_the_owners_trial_lock_first() {
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let redeem = {
         let start = source
             .find("async fn redeem_join_otp(")

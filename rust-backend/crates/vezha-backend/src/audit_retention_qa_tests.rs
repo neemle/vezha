@@ -21,7 +21,7 @@ use super::pg_test_harness::TestDb;
 use super::{BUSINESS_SCHEMA_SQL, connect_postgres};
 
 const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
-const GRPC_SOURCE: &str = include_str!("grpc_modes.rs");
+const GRPC_SOURCE: &str = crate::source_corpus::GRPC_MODES;
 
 // ---------------------------------------------------------------------------
 // plain tier
@@ -143,7 +143,11 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
         // its metadata is built by `mcp/admin.rs` from ids, counts, the token name (validated, at most 64
         // characters), the server name (cleaned, at most 128) and the listed roots (cleaned, at most 16 of
         // at most 1024 characters, validated paths): no field for content and no token
-        (16, 3),
+        // 7 in the gRPC module tree (VEZHA-37 G1a: the corpus holds the child modules too): the 3 of
+        // `grpc_modes.rs` this count was 3 for, and the 4 of `grpc_modes/identity_rotation.rs` (the sweep and the
+        // rotation's audit rows, built from ids and counts) that no scan counted before. A cut moves statements
+        // between the files of the tree and leaves the sum.
+        (16, 7),
         "the set of audit writers changed: read the new one for unbounded text"
     );
 }
