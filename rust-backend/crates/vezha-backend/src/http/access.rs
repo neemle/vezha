@@ -1,6 +1,7 @@
 // VEZHA-37: verify_server_access, ownership and role gates (slice H10).
 
 use crate::*;
+use vezha_domain::access::cluster_role_rank;
 
 pub(crate) async fn verify_server_access(
     state: &AppState,
@@ -754,18 +755,6 @@ pub(crate) async fn require_license_of_cluster_owner_db(
         return Err(ApiError::not_found(0x00080039, "license not found"));
     }
     Ok(())
-}
-
-/// Returns numeric rank for cluster roles (lower = more privileged).
-/// Owner=1, Admin=2, Manager=3, Viewer=4. Unknown roles return u8::MAX.
-pub(crate) fn cluster_role_rank(role: &str) -> u8 {
-    match role {
-        "Owner" => 1,
-        "Admin" => 2,
-        "Manager" => 3,
-        "Viewer" => 4,
-        _ => u8::MAX,
-    }
 }
 
 /// The lowest cluster role that may mint a server JOIN OTP (`generate_join_otp`) or a

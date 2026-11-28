@@ -1,4 +1,5 @@
 use crate::*;
+use vezha_domain::access::cluster_role_rank;
 
 /// TASK-039-E, VEZHA-139 — the periodic re-check of a long-lived session: a WebSocket
 /// (`run_ws_with_session_watchdog`) or the live-telemetry SSE stream (`stream_live_telemetry`).

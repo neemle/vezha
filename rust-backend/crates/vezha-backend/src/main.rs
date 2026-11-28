@@ -137,6 +137,8 @@ mod codes;
 mod compat;
 #[cfg(test)]
 mod connection_string_tests;
+#[cfg(test)]
+mod d4_characterization_tests;
 mod datetime;
 #[cfg(test)]
 mod datetime_oracle_tests;
@@ -293,6 +295,8 @@ mod prom_text;
 #[cfg(test)]
 mod prom_text_tests;
 mod proto;
+#[cfg(test)]
+mod qa_d4_differential_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]

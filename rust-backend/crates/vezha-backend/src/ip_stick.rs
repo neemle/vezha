@@ -39,27 +39,32 @@
 
 use std::net::IpAddr;
 
+use vezha_domain::ip_stick as rules;
+
 use crate::proto::v1 as grpc;
 
-/// The text form of an address as it is pinned and compared: the canonical one (an IPv4-mapped
-/// IPv6 address is the IPv4 address).
-pub(crate) fn pinned_text(ip: IpAddr) -> String {
-    ip.to_canonical().to_string()
-}
+// VEZHA-34 D4: the pure rules (`pinned_text`, `is_mismatch`, `PinState`, `mismatch_after_pin`; the address parser they read is
+// `vezha_domain::client_address::parse_address`) moved into `vezha_domain::ip_stick`; the hello, the refresh and the pin step
+// (`grpc_modes`) call them there. This module keeps the statements that write and read the pin and `pin_wanted`, which reads
+// the geo-blocked flag out of the proto ignore reasons (the domain does not know the proto). The tests keep the old paths.
 
-/// True when `ip_stick_mode` is off, an address is pinned and the effective address is another
-/// one. See the module text for what is NOT a mismatch.
-pub(crate) fn is_mismatch(ip_stick_mode: bool, pinned: &str, effective: Option<IpAddr>) -> bool {
-    if ip_stick_mode {
-        return false;
-    }
-    let Some(effective) = effective else {
-        return false;
-    };
-    let Some(pinned) = crate::client_ip::parse_address(pinned) else {
-        return false;
-    };
-    pinned != effective.to_canonical()
+/// True when the pin step has something to do for a policy that was read with `ip_stick_mode`
+/// and `stored_pin` (the row's pin, `''` for `NULL`) and ignored for `ignore_reasons`: the SQL's
+/// own condition applied to what the policy statement already read (F5), minus the addresses
+/// that must never be pinned (F3: GEO BLOCKED). The rule is `vezha_domain::ip_stick::pin_wanted`; this reads the flag
+/// out of the reasons. The other ignore reasons pin (see the rule's text).
+pub(crate) fn pin_wanted(
+    ip_stick_mode: bool,
+    stored_pin: &str,
+    effective: IpAddr,
+    ignore_reasons: &[i32],
+) -> bool {
+    rules::pin_wanted(
+        ip_stick_mode,
+        stored_pin,
+        effective,
+        ignore_reasons.contains(&(grpc::IgnoreReason::GeoBlocked as i32)),
+    )
 }
 
 /// The pin. `$1` server, `$2` the effective address text. It writes only when the row has to
@@ -77,47 +82,10 @@ pub(crate) const PIN_SQL: &str = "UPDATE servers SET pinned_ip = $2::text \
 pub(crate) const READ_PIN_SQL: &str =
     "SELECT COALESCE(pinned_ip, '') AS pinned_ip, ip_stick_mode FROM servers WHERE id = $1";
 
-/// The pin and the mode of a server row as the pin step saw them (the authority after the write).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PinState {
-    pub(crate) pinned_ip: String,
-    pub(crate) ip_stick_mode: bool,
-}
-
-/// True when the pin step has something to do for a policy that was read with `ip_stick_mode`
-/// and `stored_pin` (the row's pin, `''` for `NULL`) and ignored for `ignore_reasons`: the SQL's
-/// own condition applied to what the policy statement already read (F5), minus the addresses
-/// that must never be pinned (F3: GEO BLOCKED).
-///
-/// The other ignore reasons pin. A paused server or one whose licence ended is admitted and
-/// authenticated like any other (the address is the agent's real one, and the pin records where
-/// the server was first seen, which an admin who later unpauses it relies on); an IP_MISMATCH
-/// stream has the mode FALSE and a pin, so the SQL would not write for it anyway. A geo block is
-/// the one reason that says the ADDRESS is unwelcome: pinning it would let a blocked address
-/// become the one the server is held to (mode FALSE, first address kept) and show up as the
-/// server's address in the admin list.
-pub(crate) fn pin_wanted(
-    ip_stick_mode: bool,
-    stored_pin: &str,
-    effective: IpAddr,
-    ignore_reasons: &[i32],
-) -> bool {
-    if ignore_reasons.contains(&(grpc::IgnoreReason::GeoBlocked as i32)) {
-        return false;
-    }
-    if ip_stick_mode {
-        stored_pin != pinned_text(effective)
-    } else {
-        stored_pin.is_empty()
-    }
-}
-
-/// F7: after the pin step, is the address a mismatch against what STANDS (the pin of the row
-/// and its mode after the write)? A hello that decided Active on the pin it read may have lost
-/// the race for the first pin: this says so, with the same rule as the policy statement.
-pub(crate) fn mismatch_after_pin(state: &PinState, effective: Option<IpAddr>) -> bool {
-    is_mismatch(state.ip_stick_mode, &state.pinned_ip, effective)
-}
+// VEZHA-34 D4 QA: the test-only re-export (the tests keep the old path) sits AFTER the production code: the source scans cut a file at its first
+// `#[cfg(test)]`, and one at the top of the file hides everything below it from them.
+#[cfg(test)]
+pub(crate) use vezha_domain::ip_stick::{PinState, is_mismatch, mismatch_after_pin, pinned_text};
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,7 @@
 // VEZHA-37: live telemetry, services and containers (slice H9).
 
 use crate::*;
+use vezha_domain::access::cluster_role_rank;
 
 // ───── Live telemetry, services, containers, terminal, VNC, docker-exec ─────
 

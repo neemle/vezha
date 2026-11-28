@@ -382,7 +382,8 @@ fn cluster_access_is_decided_only_by_the_central_helpers_in_every_other_module()
 /// cluster owner (`od.deleted_at` is the macro's alias and appears nowhere else).
 #[test]
 fn the_rule_is_defined_once_in_owner_standing() {
-    let standing = include_str!("owner_standing.rs");
+    // VEZHA-34 D4: the Rust form of the rule (`OwnerState`) moved into the domain crate; the SQL macro stayed in owner_standing.rs
+    let standing = include_str!("../../vezha-domain/src/access.rs");
     assert_eq!(
         standing.matches("fn hides_cluster_from_members(").count(),
         1

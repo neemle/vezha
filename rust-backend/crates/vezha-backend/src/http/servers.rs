@@ -1,6 +1,7 @@
 // VEZHA-37: servers, cluster role, pause and delete (slice H8).
 
 use crate::*;
+use vezha_domain::validation::is_valid_ingest_mode;
 
 pub(crate) async fn list_servers_by_cluster(
     State(state): State<Arc<AppState>>,
