@@ -393,6 +393,13 @@ fn every_fixture_file_is_used_by_a_test() {
         .collect();
     files.sort();
     let known = crate::wire_compat_tests::fixture_names();
+    // a frame name is lower-case ASCII without anything git quotes (the base-diff guard compares names verbatim)
+    for n in &known {
+        assert!(
+            crate::wire_compat_tests::frame_name_is_clean(n),
+            "the frame name {n:?} has characters outside [a-z0-9_.-]"
+        );
+    }
     let mut expected: Vec<String> = known.iter().map(|n| format!("{n}.frame.hex")).collect();
     // the two files of the directory that are not frames: the description and the pins the recorder writes
     expected.push("README.md".to_string());

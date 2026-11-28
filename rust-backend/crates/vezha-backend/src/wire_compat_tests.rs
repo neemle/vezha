@@ -20,7 +20,7 @@
 //! fails.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::PgPool;
@@ -620,6 +620,13 @@ pub(crate) fn pin_lines() -> Vec<String> {
         .filter(|n| n.ends_with(".frame.hex"))
         .collect();
     names.sort();
+    for n in &names {
+        let stem = n.strip_suffix(".frame.hex").unwrap_or(n);
+        assert!(
+            frame_name_is_clean(stem),
+            "the frame name {n:?} has characters outside [a-z0-9_.-] (git quotes such a name and the base-diff guard compares names verbatim)"
+        );
+    }
     names
         .iter()
         .map(|n| {
@@ -630,8 +637,119 @@ pub(crate) fn pin_lines() -> Vec<String> {
         .collect()
 }
 
+/// The environment variable that turns the recorder on (exactly `1`).
+const RECORD_VAR: &str = "VEZHA_WIRE_FIXTURES_RECORD";
+/// The second variable that lets the recorder run where `CI` is set (exactly `1`).
+const RECORD_ALLOW_CI_VAR: &str = "VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI";
+/// The third variable that lets the recorder CHANGE frames that already exist (exactly `1`).
+const RECORD_CHANGED_VAR: &str = "VEZHA_WIRE_FIXTURES_RECORD_CHANGED";
+
+/// `CI` counts as set when it is not empty, `0` or `false` (GitHub Actions sets `CI=true`).
+fn ci_is_set(ci: Option<&str>) -> bool {
+    !matches!(ci, None | Some("" | "0" | "false" | "False" | "FALSE"))
+}
+
+/// Whether the recorder is on, from the values of the three variables. Recording in CI is refused with the reason: a
+/// pipeline must compare, never rewrite the evidence it is meant to check (the working tree of a CI job is thrown away, so
+/// a "green" recording there proves nothing and hides a wire change). `Err` is the refusal.
+pub(crate) fn recording_from(
+    record: Option<&str>,
+    ci: Option<&str>,
+    allow_ci: Option<&str>,
+) -> Result<bool, String> {
+    if record != Some("1") {
+        return Ok(false);
+    }
+    if ci_is_set(ci) && allow_ci != Some("1") {
+        return Err(format!(
+            "{RECORD_VAR}=1 is refused because CI is set: a pipeline must compare the wire frames, not rewrite them \
+             (the recording would be thrown away with the job's working tree and a changed frame would pass unseen). \
+             Record on a developer machine; to record here on purpose set {RECORD_ALLOW_CI_VAR}=1 as well."
+        ));
+    }
+    Ok(true)
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 fn recording() -> bool {
-    std::env::var("VEZHA_WIRE_FIXTURES_RECORD").is_ok_and(|v| v == "1")
+    match recording_from(
+        env_value(RECORD_VAR).as_deref(),
+        env_value("CI").as_deref(),
+        env_value(RECORD_ALLOW_CI_VAR).as_deref(),
+    ) {
+        Ok(on) => on,
+        Err(refusal) => panic!("{refusal}"),
+    }
+}
+
+fn changes_acknowledged() -> bool {
+    env_value(RECORD_CHANGED_VAR).as_deref() == Some("1")
+}
+
+/// The only characters of a frame name: the guard `scripts/ci/check-conformance-changes.sh` and the agent's tests read
+/// names verbatim, and git quotes a name with other characters.
+pub(crate) fn frame_name_is_clean(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+/// What recording `frames` over `dir` would CHANGE, as opposed to add: an existing frame whose bytes differ, a pin line
+/// that is not the sha256 of its frame (a hand-edited pin or frame), a pin line of a frame that is gone. The recorder
+/// used to rewrite all of these in silence (a tampered frame or pin was "healed").
+pub(crate) fn recording_would_change(dir: &Path, frames: &[(String, Vec<u8>)]) -> Vec<String> {
+    let mut changes = Vec::new();
+    for (name, bytes) in frames {
+        if let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.frame.hex")))
+            && text.trim() != hex::encode(bytes)
+        {
+            changes.push(format!("frame {name}: its recorded bytes would change"));
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join(PINS_FILE)) {
+        for line in text.lines() {
+            let Some((hash, file)) = line.split_once("  ") else {
+                continue;
+            };
+            match std::fs::read_to_string(dir.join(file)) {
+                Err(_) => changes.push(format!(
+                    "pin {file}: it names a frame that does not exist (the line would be dropped)"
+                )),
+                Ok(frame) => {
+                    let sha = hex::decode(frame.trim())
+                        .map(|b| hex::encode(Sha256::digest(b)))
+                        .unwrap_or_default();
+                    if sha != hash {
+                        changes.push(format!(
+                            "pin {file}: it is not the sha256 of the frame (the line would be rewritten)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// `Err` with the list when the recorder would change something that exists and the change is not acknowledged. A changed
+/// frame is a wire change: it needs a new `proto/CONTRACT_VERSION` and a row in `proto/conformance/CHANGES.md`, which
+/// `scripts/ci/check-conformance-changes.sh` checks on the commit.
+pub(crate) fn changes_verdict(changes: &[String], acknowledged: bool) -> Result<(), String> {
+    if changes.is_empty() || acknowledged {
+        return Ok(());
+    }
+    Err(format!(
+        "the recorder would CHANGE {} existing item(s) of proto/conformance (a changed frame is a wire change, not a \
+         recording):\n  {}\nIf the change is intended: bump proto/CONTRACT_VERSION, add one row per changed frame to \
+         proto/conformance/CHANGES.md, and run again with {RECORD_CHANGED_VAR}=1. If it is not (a frame or a pin edited \
+         by hand), restore the files instead.",
+        changes.len(),
+        changes.join("\n  ")
+    ))
 }
 
 /// The recorded frame of `name`.
@@ -670,6 +788,16 @@ fn record_pin(name: &str, frame: &[u8]) {
 pub(crate) fn same_as_recorded(name: &str, frame: &[u8]) {
     if recording() {
         let path = fixture_path(name);
+        // a frame that exists is not rewritten with other bytes unless the change is acknowledged
+        if let Err(list) = changes_verdict(
+            &recording_would_change(&conformance_dir(), &[(name.to_string(), frame.to_vec())])
+                .into_iter()
+                .filter(|c| c.starts_with("frame "))
+                .collect::<Vec<_>>(),
+            changes_acknowledged(),
+        ) {
+            panic!("{name}: {list}");
+        }
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("a fixture directory");
         std::fs::write(&path, format!("{}\n", hex::encode(frame))).expect("write a fixture");
         record_pin(name, frame);
@@ -716,6 +844,24 @@ fn the_encoded_frames_are_the_recorded_bytes() {
         .map(|(name, bytes)| (name.to_string(), bytes))
         .chain(crate::wire_conformance_tests::frames())
         .collect();
+    if recording() {
+        // before anything is written: what the recording would change (not add) is listed, and stops the run unless it is
+        // acknowledged (Q7 of the M5b QA: the recorder healed a tampered frame or pin in silence)
+        let framed: Vec<(String, Vec<u8>)> = all
+            .iter()
+            .map(|(name, bytes)| (name.clone(), grpc_message(bytes)))
+            .collect();
+        let changes = recording_would_change(&conformance_dir(), &framed);
+        if !changes.is_empty() {
+            eprintln!(
+                "the recorder would change existing files of proto/conformance:\n  {}",
+                changes.join("\n  ")
+            );
+        }
+        if let Err(list) = changes_verdict(&changes, changes_acknowledged()) {
+            panic!("{list}");
+        }
+    }
     for (name, bytes) in &all {
         let frame = grpc_message(bytes);
         same_as_recorded(name, &frame);
@@ -856,6 +1002,153 @@ async fn requests_encoded_by_the_old_build_are_read_by_the_server() {
             "{name}: the request was not read: {} {}",
             status.code() as i32,
             status.message()
+        );
+    }
+}
+
+// ---- the recorder itself (VEZHA-59 M5c, Q7 and Q8 of the M5b QA) ---------------------------------
+
+/// A scratch directory of its own that goes away with the test.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("vezha-m5c-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pin_of(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[test]
+fn the_recorder_refuses_to_run_in_ci_unless_told_twice() {
+    // off: the variable is not exactly 1
+    for record in [None, Some(""), Some("0"), Some("true"), Some("yes")] {
+        assert_eq!(recording_from(record, None, None), Ok(false), "{record:?}");
+        assert_eq!(
+            recording_from(record, Some("true"), None),
+            Ok(false),
+            "{record:?}"
+        );
+    }
+    // on, not in CI
+    for ci in [None, Some(""), Some("0"), Some("false"), Some("FALSE")] {
+        assert_eq!(recording_from(Some("1"), ci, None), Ok(true), "CI={ci:?}");
+    }
+    // on in CI: refused, with the reason and the way out
+    for ci in [Some("true"), Some("1"), Some("yes")] {
+        let refusal = recording_from(Some("1"), ci, None).expect_err("CI is set");
+        assert!(refusal.contains("CI is set"), "{refusal}");
+        assert!(refusal.contains(RECORD_ALLOW_CI_VAR), "{refusal}");
+        // only the value 1 of the second variable overrides
+        for allow in [Some(""), Some("0"), Some("true"), Some("yes")] {
+            assert!(
+                recording_from(Some("1"), ci, allow).is_err(),
+                "CI={ci:?} {allow:?}"
+            );
+        }
+        assert_eq!(recording_from(Some("1"), ci, Some("1")), Ok(true));
+    }
+}
+
+#[test]
+fn the_recorder_lists_what_it_would_change_and_never_what_it_would_add() {
+    let scratch = Scratch::new("changes");
+    let dir = &scratch.0;
+    let (a, b) = (vec![0u8, 0, 0, 0, 1, 0xaa], vec![0u8, 0, 0, 0, 1, 0xbb]);
+    std::fs::write(dir.join("a.frame.hex"), format!("{}\n", hex::encode(&a))).unwrap();
+    std::fs::write(dir.join("b.frame.hex"), format!("{}\n", hex::encode(&b))).unwrap();
+    let pins = |pa: &str, pb: &str| format!("{pa}  a.frame.hex\n{pb}  b.frame.hex\n");
+    std::fs::write(dir.join(PINS_FILE), pins(&pin_of(&a), &pin_of(&b))).unwrap();
+    let frames = |a: &[u8], b: &[u8], c: &[u8]| {
+        vec![
+            ("a".to_string(), a.to_vec()),
+            ("b".to_string(), b.to_vec()),
+            ("c_new".to_string(), c.to_vec()),
+        ]
+    };
+    // the same bytes and a NEW frame: nothing is changed
+    assert_eq!(
+        recording_would_change(dir, &frames(&a, &b, &[9, 9])),
+        Vec::<String>::new()
+    );
+    // a frame whose bytes differ is listed, and only that one
+    let listed = recording_would_change(dir, &frames(&a, &[0, 0, 0, 0, 1, 0xcc], &[9]));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("frame b:"), "{listed:?}");
+    // a hand-edited pin is listed (the recorder used to rewrite it in silence)
+    std::fs::write(dir.join(PINS_FILE), pins(&"0".repeat(64), &pin_of(&b))).unwrap();
+    let listed = recording_would_change(dir, &frames(&a, &b, &[9]));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("pin a.frame.hex:"), "{listed:?}");
+    // a ghost pin line (the frame is gone) is listed
+    std::fs::write(
+        dir.join(PINS_FILE),
+        format!("{}ff  gone.frame.hex\n", pins(&pin_of(&a), &pin_of(&b))),
+    )
+    .unwrap();
+    let listed = recording_would_change(dir, &frames(&a, &b, &[9]));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("pin gone.frame.hex:"), "{listed:?}");
+    // a hand-edited frame (its pin no longer matches) is listed on the pin side as well
+    std::fs::write(dir.join("a.frame.hex"), "00000000010a\n").unwrap();
+    std::fs::write(dir.join(PINS_FILE), pins(&pin_of(&a), &pin_of(&b))).unwrap();
+    let listed = recording_would_change(dir, &frames(&a, &b, &[9]));
+    assert!(
+        listed.iter().any(|l| l.starts_with("frame a:"))
+            && listed.iter().any(|l| l.starts_with("pin a.frame.hex:")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn changes_stop_the_recorder_unless_they_are_acknowledged() {
+    let none: Vec<String> = Vec::new();
+    assert_eq!(changes_verdict(&none, false), Ok(()));
+    let changed = vec!["frame a: its recorded bytes would change".to_string()];
+    let refusal = changes_verdict(&changed, false).expect_err("a changed frame");
+    assert!(refusal.contains("frame a:"), "{refusal}");
+    assert!(refusal.contains("CHANGES.md"), "{refusal}");
+    assert!(refusal.contains("CONTRACT_VERSION"), "{refusal}");
+    assert!(refusal.contains(RECORD_CHANGED_VAR), "{refusal}");
+    assert_eq!(changes_verdict(&changed, true), Ok(()));
+}
+
+#[test]
+fn frame_names_are_lower_case_ascii_without_anything_git_quotes() {
+    for good in ["agent_hello", "enrol_mint_cert_request", "a-b.c_1", "x"] {
+        assert!(frame_name_is_clean(good), "{good}");
+    }
+    for bad in [
+        "",
+        "Agent",
+        "caf\u{e9}",
+        "my frame",
+        "a/b",
+        "a\"b",
+        "a\\b",
+        "tab\t",
+        "line\n",
+        "a+b",
+    ] {
+        assert!(!frame_name_is_clean(bad), "{bad:?}");
+    }
+    // every frame of the directory has such a name (pin_lines asserts it for each file too)
+    for line in pin_lines() {
+        let file = line.split_once("  ").expect("a pin line").1.to_string();
+        assert!(
+            frame_name_is_clean(file.trim_end_matches(".frame.hex")),
+            "{file}"
         );
     }
 }

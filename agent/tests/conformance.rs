@@ -672,6 +672,25 @@ fn files_in_directory() -> BTreeSet<String> {
 fn conformance_the_directory_and_the_list_agree() {
     let listed: BTreeSet<String> = cases().iter().map(|c| c.name.clone()).collect();
     assert_eq!(listed.len(), cases().len(), "a case name is used twice");
+    // a frame name is lower-case ASCII without anything git quotes (scripts/ci/check-conformance-changes.sh compares the
+    // names verbatim; M5b QA Q8); the rule itself is checked on both sides of the line first
+    let clean = |n: &str| {
+        !n.is_empty()
+            && n.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+    };
+    assert!(clean("agent_hello") && clean("a-b.c_1"));
+    assert!(!clean("caf\u{e9}") && !clean("my frame") && !clean("Agent") && !clean(""));
+    let on_disk: Vec<String> = files_in_directory()
+        .iter()
+        .filter_map(|f| f.strip_suffix(SUFFIX).map(str::to_string))
+        .collect();
+    for n in listed.iter().chain(on_disk.iter()) {
+        assert!(
+            clean(n),
+            "the frame name {n:?} has characters outside [a-z0-9_.-]"
+        );
+    }
     let (unlisted, missing) = directory_difference(&listed, &files_in_directory());
     assert!(
         unlisted.is_empty(),
