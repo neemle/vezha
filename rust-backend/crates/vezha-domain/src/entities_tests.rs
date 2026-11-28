@@ -1,7 +1,8 @@
-//! VEZHA-34 D5, commit 1 of 4: the SHAPE of the eight entity structs of `app_state.rs`, pinned before they move into
-//! `vezha_domain::entities` (rule M1 of the VEZHA-30 plan: field names, order, types and visibility identical; no
-//! behaviour change). Written against the OLD definitions and green on them; commit 2 moves the structs and this module's
-//! assertions move with them (`vezha-domain/src/entities_tests.rs`), so the same expectations then hold for the new home.
+//! VEZHA-34 D5: the SHAPE of the eight entity structs, pinned (rule M1 of the VEZHA-30 plan: field names, order, types and
+//! visibility identical to the structs of `vezha-backend/src/app_state.rs` they were moved from; no behaviour change). The
+//! assertions are the ones of `vezha-backend/src/entity_shape_tests.rs` of commit 1, written against the OLD definitions and
+//! green on them; only the imports and the source they read changed (`entities.rs`, the new home, instead of `app_state.rs`),
+//! so the same expectations hold for the move.
 //!
 //! Two kinds of pin:
 //! * a COMPILE-TIME pin: each struct is built with EVERY field written by name (no `..` rest expression, no `Default`), and
@@ -9,7 +10,11 @@
 //! * a SOURCE pin for what a constructor cannot see: the ORDER of the fields and their visibility, compared with the text
 //!   of the declaration (the only derive of every entity is `Clone`).
 
-use super::*;
+use crate::datetime::{self, Timestamp};
+use crate::entities::{
+    AlertRule, Cluster, GeoBlock, GlobalGeoBlock, Incident, NotificationChannel, Server, User,
+};
+use uuid::Uuid;
 
 /// `(struct, [(field, type)])` in declaration order: the expectation both of the old and of the new home.
 const SHAPES: &[(&str, &[(&str, &str)])] = &[
@@ -172,9 +177,9 @@ fn declared_fields(text: &str, name: &str) -> Option<Vec<(String, String, String
     Some(out)
 }
 
-/// The declaration text the shapes are compared with. Commit 2 points this at the new home.
+/// The declaration text the shapes are compared with (in commit 1 it was the backend's `app_state.rs`).
 fn declaration_source() -> &'static str {
-    include_str!("app_state.rs")
+    include_str!("entities.rs")
 }
 
 #[test]
