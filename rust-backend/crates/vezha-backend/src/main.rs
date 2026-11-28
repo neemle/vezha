@@ -149,8 +149,6 @@ mod disk_usage;
 mod disk_usage_tests;
 #[cfg(test)]
 mod docker_input_tests;
-#[cfg(test)]
-mod entity_paths_tests;
 mod enrolment_code;
 #[cfg(test)]
 mod enrolment_code_qa_tests;
@@ -161,6 +159,8 @@ mod enrolment_guard;
 mod enrolment_lockout_tests;
 #[cfg(test)]
 mod enrolment_otp_tests;
+#[cfg(test)]
+mod entity_paths_tests;
 #[cfg(test)]
 mod envelope_qa64b_tests;
 #[cfg(test)]

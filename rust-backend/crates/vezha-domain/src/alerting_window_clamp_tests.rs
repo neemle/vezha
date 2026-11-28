@@ -33,9 +33,18 @@ fn run(window: usize, pushes: u64) -> (Vec<Option<f64>>, Vec<f64>, usize, Option
     for seq in 1..=pushes {
         // a value that is not the same twice, so a different window gives a different average
         let value = (seq * seq % 977) as f64;
-        averages.push(shard.push(seq as i64, &k, &sample(seq, value), window).average);
+        averages.push(
+            shard
+                .push(seq as i64, &k, &sample(seq, value), window)
+                .average,
+        );
     }
-    (averages, shard.samples_of(&k), shard.series_count(), shard.inconsistency())
+    (
+        averages,
+        shard.samples_of(&k),
+        shard.series_count(),
+        shard.inconsistency(),
+    )
 }
 
 #[test]
@@ -43,7 +52,11 @@ fn an_oversize_window_is_the_bound_and_never_an_allocation_of_that_size() {
     // longer than the bound, so that a ring that was NOT bounded would still be growing at the end
     let pushes = MAX_WINDOW_SAMPLES as u64 + 40;
     let at_the_bound = run(MAX_WINDOW_SAMPLES, pushes);
-    assert_eq!(at_the_bound.1.len(), MAX_WINDOW_SAMPLES, "the reference holds exactly the bound");
+    assert_eq!(
+        at_the_bound.1.len(),
+        MAX_WINDOW_SAMPLES,
+        "the reference holds exactly the bound"
+    );
     for window in [
         MAX_WINDOW_SAMPLES + 1,
         MAX_WINDOW_SAMPLES * 2,
@@ -55,7 +68,10 @@ fn an_oversize_window_is_the_bound_and_never_an_allocation_of_that_size() {
     ] {
         // `usize::MAX` aborted the process before the bound existed; the others allocated (and kept) a ring of that size
         let got = run(window, pushes);
-        assert_eq!(got, at_the_bound, "window {window}: not the answer of a shard asked for the bound");
+        assert_eq!(
+            got, at_the_bound,
+            "window {window}: not the answer of a shard asked for the bound"
+        );
     }
 }
 
@@ -77,7 +93,22 @@ fn a_window_size_inside_the_bound_is_passed_through_unchanged() {
     // the shard is a map around `Series`: for every size in `0..=MAX_WINDOW_SAMPLES` its answers are those of a stand-alone
     // series built for exactly that size, which no bound sits in front of
     let pushes = 60u64;
-    for window in [0usize, 1, 2, 3, 4, 5, 10, 11, 59, 60, 61, 100, 1023, MAX_WINDOW_SAMPLES] {
+    for window in [
+        0usize,
+        1,
+        2,
+        3,
+        4,
+        5,
+        10,
+        11,
+        59,
+        60,
+        61,
+        100,
+        1023,
+        MAX_WINDOW_SAMPLES,
+    ] {
         let mut shard = Shard::new(10, 10, 0);
         let mut alone = Series::fresh(window);
         let k = key(1, "a");

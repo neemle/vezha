@@ -673,17 +673,27 @@ fn an_entity_name_is_declared_once_in_the_crate_and_in_entities_rs() {
                 .iter()
                 .filter_map(|p| l.strip_prefix(p))
                 .any(|rest| {
-                    rest.strip_prefix(name)
-                        .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+                    rest.strip_prefix(name).is_some_and(|after| {
+                        !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
                 });
                 if declares {
-                    homes.push(path.file_name().expect("a name").to_string_lossy().into_owned());
+                    homes.push(
+                        path.file_name()
+                            .expect("a name")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                 }
             }
         }
         // the test files hold ORACLES with old names on purpose (`alerting_d3a2_qa_tests.rs` copies old structs); only the
         // production files count
         homes.retain(|f| !f.ends_with("_tests.rs"));
-        assert_eq!(homes, vec!["entities.rs".to_string()], "{name} is declared in {homes:?}");
+        assert_eq!(
+            homes,
+            vec!["entities.rs".to_string()],
+            "{name} is declared in {homes:?}"
+        );
     }
 }

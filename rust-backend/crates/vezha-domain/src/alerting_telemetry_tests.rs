@@ -62,7 +62,13 @@ fn old_read(text: &str) -> Result<Seen, String> {
         t.seq,
         t.metrics
             .iter()
-            .map(|m| (m.metric_key.clone(), labels_of(&m.labels), m.value.to_bits()))
+            .map(|m| {
+                (
+                    m.metric_key.clone(),
+                    labels_of(&m.labels),
+                    m.value.to_bits(),
+                )
+            })
             .collect(),
     ))
 }
@@ -77,7 +83,13 @@ fn new_read(text: &str) -> Result<Seen, String> {
         t.seq,
         metrics
             .iter()
-            .map(|m| (m.metric_key.clone(), labels_of(&m.labels), m.value.to_bits()))
+            .map(|m| {
+                (
+                    m.metric_key.clone(),
+                    labels_of(&m.labels),
+                    m.value.to_bits(),
+                )
+            })
             .collect(),
     ))
 }
@@ -214,13 +226,22 @@ fn metric_text(rng: &mut Lcg, good: bool) -> String {
     // each field is present most of the time; absent is the `missing field` / `default` edge (never in a good payload, except
     // the labels, which have a default)
     if good || rng.next() % 12 != 0 {
-        fields.push(format!("\"metric_key\":{}", pick(rng, KEYS, good, GOOD_KEYS)));
+        fields.push(format!(
+            "\"metric_key\":{}",
+            pick(rng, KEYS, good, GOOD_KEYS)
+        ));
     }
     if rng.next() % 3 != 0 {
-        fields.push(format!("\"labels\":{}", pick(rng, LABELS, good, GOOD_LABELS)));
+        fields.push(format!(
+            "\"labels\":{}",
+            pick(rng, LABELS, good, GOOD_LABELS)
+        ));
     }
     if good || rng.next() % 12 != 0 {
-        fields.push(format!("\"value\":{}", pick(rng, VALUES, good, GOOD_VALUES)));
+        fields.push(format!(
+            "\"value\":{}",
+            pick(rng, VALUES, good, GOOD_VALUES)
+        ));
     }
     if rng.next() % 9 == 0 {
         fields.push("\"unknown\":{\"x\":[1,2,3]}".to_string());
@@ -247,7 +268,10 @@ fn payload_text(rng: &mut Lcg) -> String {
         fields.push(format!("\"cluster_id\":{}", pick(rng, IDS, good, GOOD_IDS)));
     }
     if good || rng.next() % 14 != 0 {
-        fields.push(format!("\"session_id\":{}", pick(rng, SESSIONS, good, GOOD_SESSIONS)));
+        fields.push(format!(
+            "\"session_id\":{}",
+            pick(rng, SESSIONS, good, GOOD_SESSIONS)
+        ));
     }
     if good || rng.next() % 14 != 0 {
         fields.push(format!("\"seq\":{}", pick(rng, SEQS, good, GOOD_SEQS)));
@@ -311,7 +335,10 @@ fn the_moved_payload_reads_the_wire_like_the_old_one_over_a_generated_corpus() {
     // a corpus that never refuses, or never accepts, or reaches few kinds of refusal proves nothing
     assert!(accepted > 3_000, "accepted {accepted}");
     assert!(refused > 30_000, "refused {refused}");
-    assert!(distinct_errors.len() >= 12, "kinds of refusal reached: {distinct_errors:?}");
+    assert!(
+        distinct_errors.len() >= 12,
+        "kinds of refusal reached: {distinct_errors:?}"
+    );
 }
 
 #[test]
@@ -346,7 +373,10 @@ fn the_moved_payload_reads_the_hand_written_edges_like_the_old_one() {
             accepted += 1;
         }
     }
-    assert!(accepted >= 6, "the edges that must be accepted were {accepted}");
+    assert!(
+        accepted >= 6,
+        "the edges that must be accepted were {accepted}"
+    );
 }
 
 #[test]
