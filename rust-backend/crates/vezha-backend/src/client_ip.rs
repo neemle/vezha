@@ -66,8 +66,6 @@ use crate::log_gate::IntervalGate;
 use vezha_domain::client_address::MAX_ENTRY_LEN;
 #[cfg(not(test))]
 use vezha_domain::client_address::parse_address;
-#[cfg(test)]
-pub(crate) use vezha_domain::client_address::parse_address;
 
 /// Most proxy hops the setting accepts; also how many entries of `X-Forwarded-For` are ever
 /// looked at (counted from the right).
@@ -692,3 +690,8 @@ pub(crate) async fn stamp_client_ip(
     }
     next.run(request).await
 }
+
+// VEZHA-34 D4 QA: the test-only re-export (the tests keep the old path) sits AFTER the production code: the source scans cut a file at its first
+// `#[cfg(test)]`, and one at the top of the file hides everything below it from them.
+#[cfg(test)]
+pub(crate) use vezha_domain::client_address::parse_address;

@@ -31,8 +31,6 @@ use uuid::Uuid;
 // SQL form of the cluster-visibility rule. The tests keep the old paths `owner_standing::OwnerState` / `OwnerStanding`.
 #[cfg(not(test))]
 use vezha_domain::access::{OwnerStanding, OwnerState};
-#[cfg(test)]
-pub(crate) use vezha_domain::access::{OwnerStanding, OwnerState};
 
 /// The columns every lookup returns, all prefixed `owner_` so that a caller that joins `app_users`
 /// into a statement of its own (the policy refresh, whose `servers` row has its own
@@ -144,3 +142,8 @@ pub(crate) async fn read_owner_of_server(
         .await?;
     Ok(row.as_ref().map(standing_of))
 }
+
+// VEZHA-34 D4 QA: the test-only re-export (the tests keep the old path) sits AFTER the production code: the source scans cut a file at its first
+// `#[cfg(test)]`, and one at the top of the file hides everything below it from them.
+#[cfg(test)]
+pub(crate) use vezha_domain::access::{OwnerStanding, OwnerState};

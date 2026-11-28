@@ -21,8 +21,6 @@ use crate::{ApiError, AuthContext, Incident, db_error, get_member_role_db};
 // `view.condition(n)`, with the trait in scope. The tests keep the old path `incident_visibility::IncidentVisibility`.
 #[cfg(not(test))]
 use vezha_domain::access::IncidentVisibility;
-#[cfg(test)]
-pub(crate) use vezha_domain::access::IncidentVisibility;
 
 pub(crate) trait IncidentVisibilitySql {
     fn condition(&self, user_param: usize) -> String;
@@ -116,6 +114,11 @@ pub(crate) async fn ensure_incident_visible(
         Err(incident_not_found(not_found_code))
     }
 }
+
+// VEZHA-34 D4 QA: the test-only re-export (the tests keep the old path) sits AFTER the production code: the source scans cut a file at its first
+// `#[cfg(test)]`, and one at the top of the file hides everything below it from them.
+#[cfg(test)]
+pub(crate) use vezha_domain::access::IncidentVisibility;
 
 #[cfg(test)]
 mod tests {
