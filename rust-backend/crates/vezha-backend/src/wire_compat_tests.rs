@@ -3,8 +3,8 @@
 //! The backend moved from tonic 0.12 / prost 0.13 to tonic 0.14 / prost 0.14; the agent crate
 //! stays on its own tonic. What an agent in the field sees of the backend is bytes: the gRPC
 //! frames (one byte of compression flag, four bytes of big-endian length, the protobuf message)
-//! of the requests it sends and of the responses the backend sends. The fixtures in
-//! `wire_fixtures/` were recorded on the tip BEFORE the bump (tonic 0.12 / prost 0.13) and are
+//! of the requests it sends and of the responses the backend sends. The first 29 frames of `proto/conformance/` (the one
+//! copy of the frames, which the agent reads too) were recorded on the tip BEFORE the bump (tonic 0.12 / prost 0.13) and are
 //! committed; the same tests run unchanged after it, so they pass only if
 //!
 //! * the encoding of every message in both directions is byte for byte what it was
@@ -15,11 +15,13 @@
 //!   frame, `a_recorded_hello_frame_gets_the_recorded_welcome_frame_from_the_real_server` in
 //!   `grpc_ingress_tests.rs`).
 //!
-//! Recording: `VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_compat -- --include-ignored` rewrites
+//! Recording: `VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_ -- --include-ignored` rewrites (the frames and `pins.txt`)
 //! the files (the DB test needs the database). A normal run only compares, and a missing file
 //! fails.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::PgPool;
 use crate::db_fault_harness::FaultyPostgres;
@@ -28,6 +30,7 @@ use crate::http_harness::TestApp;
 use crate::proto::v1 as grpc;
 use crate::raw_h2::grpc_message;
 use prost::Message;
+use sha2::{Digest, Sha256};
 
 pub(crate) const SERVER: &str = "5b0c1a2e-7d3f-4c8a-9e61-0a1b2c3d4e5f";
 
@@ -39,14 +42,14 @@ fn one<V>(key: &str, value: V) -> std::collections::HashMap<String, V> {
     std::collections::HashMap::from([(key.to_string(), value)])
 }
 
-fn from_agent(payload: grpc::agent_to_server::Payload) -> Vec<u8> {
+pub(crate) fn from_agent(payload: grpc::agent_to_server::Payload) -> Vec<u8> {
     grpc::AgentToServer {
         payload: Some(payload),
     }
     .encode_to_vec()
 }
 
-fn to_agent(payload: grpc::server_to_agent::Payload) -> Vec<u8> {
+pub(crate) fn to_agent(payload: grpc::server_to_agent::Payload) -> Vec<u8> {
     grpc::ServerToAgent {
         payload: Some(payload),
     }
@@ -542,22 +545,59 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// The names of all fixtures: the messages of both lists and the frame the real server wrote
-/// (compared in `grpc_ingress_tests.rs`).
+/// The names of all fixtures: the messages of both lists, the frames of `wire_conformance_tests.rs` and the
+/// frame the real server wrote (compared in `grpc_ingress_tests.rs`).
 pub(crate) fn fixture_names() -> Vec<String> {
     let mut names: Vec<String> = requests()
         .into_iter()
         .chain(responses())
         .map(|(name, _)| name.to_string())
+        .chain(
+            crate::wire_conformance_tests::frames()
+                .into_iter()
+                .map(|(name, _)| name),
+        )
         .collect();
     names.push("server_welcome_to_unknown_server_wire".to_string());
     names
 }
 
+/// The one copy of the frames: `proto/conformance` of the repository, which the agent's conformance test reads too.
+/// The backend's own build already needs `../../../proto` from the crate directory for the `.proto` files, in every
+/// layout that builds it (the Docker contexts copy `proto/` next to `rust-backend/`).
+pub(crate) fn conformance_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../proto/conformance")
+}
+
 fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("wire_fixtures")
-        .join(format!("{name}.frame.hex"))
+    conformance_dir().join(format!("{name}.frame.hex"))
+}
+
+/// The file of the sha256 pins, written by the recorder: one line `<sha256 hex>  <name>.frame.hex` per frame, sorted
+/// by name, one line feed after each.
+pub(crate) const PINS_FILE: &str = "pins.txt";
+
+/// The lines of the pin file for every `*.frame.hex` file of the directory.
+pub(crate) fn pin_lines() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(conformance_dir())
+        .expect("the conformance directory")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|n| n.ends_with(".frame.hex"))
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .map(|n| {
+            let text = std::fs::read_to_string(conformance_dir().join(n)).expect("a fixture");
+            let frame = hex::decode(text.trim()).expect("a hex fixture");
+            format!("{}  {n}", hex::encode(Sha256::digest(frame)))
+        })
+        .collect()
 }
 
 fn recording() -> bool {
@@ -572,18 +612,43 @@ pub(crate) fn recorded_frame(name: &str) -> Vec<u8> {
     hex::decode(text.trim()).expect("a hex fixture")
 }
 
-/// Compares `frame` with the recorded one (or records it, with `VEZHA_WIRE_FIXTURES_RECORD=1`).
+static PINS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Recording only: sets the pin line of `name` in the pin file, and drops the lines of frames that no longer exist.
+fn record_pin(name: &str, frame: &[u8]) {
+    let _guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = conformance_dir().join(PINS_FILE);
+    let mut pins: BTreeMap<String, String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once("  "))
+        .map(|(hash, file)| (file.to_string(), hash.to_string()))
+        .collect();
+    pins.insert(
+        format!("{name}.frame.hex"),
+        hex::encode(Sha256::digest(frame)),
+    );
+    pins.retain(|file, _| conformance_dir().join(file).exists());
+    let text: String = pins
+        .iter()
+        .map(|(file, hash)| format!("{hash}  {file}\n"))
+        .collect();
+    std::fs::write(&path, text).expect("write the pin file");
+}
+
+/// Compares `frame` with the recorded one (or records it, with `VEZHA_WIRE_FIXTURES_RECORD=1`: the file and its pin).
 pub(crate) fn same_as_recorded(name: &str, frame: &[u8]) {
     if recording() {
         let path = fixture_path(name);
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("a fixture directory");
         std::fs::write(&path, format!("{}\n", hex::encode(frame))).expect("write a fixture");
+        record_pin(name, frame);
         return;
     }
     assert_eq!(
         hex::encode(frame),
         hex::encode(recorded_frame(name)),
-        "{name}: the bytes on the wire are not the bytes recorded before the tonic/prost bump"
+        "{name}: the bytes on the wire are not the bytes of the recorded frame (proto/conformance)"
     );
 }
 
@@ -595,10 +660,34 @@ pub(crate) fn payload_of(frame: &[u8]) -> &[u8] {
     &frame[5..]
 }
 
+/// The pin file is the recorder's own record of the sha256 of every frame: a frame edited by hand, or removed, or a
+/// pin edited by hand, is red (the recorder writes both in one run).
+#[test]
+fn the_pin_file_is_the_sha256_of_every_frame() {
+    if recording() {
+        return;
+    }
+    let path = conformance_dir().join(PINS_FILE);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the pin file {} cannot be read: {e}", path.display()));
+    let expected: String = pin_lines().iter().map(|l| format!("{l}\n")).collect();
+    assert_eq!(
+        text.replace("\r\n", "\n"),
+        expected,
+        "pins.txt is not the sha256 of the frames (a recorded frame changed: that is a wire change, record it with VEZHA_WIRE_FIXTURES_RECORD=1)"
+    );
+}
+
 #[test]
 fn the_encoded_frames_are_the_recorded_bytes() {
-    for (name, bytes) in requests().into_iter().chain(responses()) {
-        let frame = grpc_message(&bytes);
+    let all: Vec<(String, Vec<u8>)> = requests()
+        .into_iter()
+        .chain(responses())
+        .map(|(name, bytes)| (name.to_string(), bytes))
+        .chain(crate::wire_conformance_tests::frames())
+        .collect();
+    for (name, bytes) in &all {
+        let frame = grpc_message(bytes);
         same_as_recorded(name, &frame);
         // and the recorded message reads back as the message it was made from
         assert_eq!(
@@ -606,6 +695,26 @@ fn the_encoded_frames_are_the_recorded_bytes() {
             bytes.as_slice(),
             "{name}"
         );
+        // and the backend decodes the recorded stream message and writes the same bytes again
+        let message = payload_of(&recorded_frame(name)).to_vec();
+        let again = if name.starts_with("agent_") {
+            grpc::AgentToServer::decode(message.as_slice()).map(|m| m.encode_to_vec())
+        } else if name.starts_with("server_") {
+            grpc::ServerToAgent::decode(message.as_slice()).map(|m| m.encode_to_vec())
+        } else {
+            Ok(message.clone())
+        };
+        assert_eq!(again.expect("the recorded frame decodes"), message, "{name}");
+    }
+    if recording() {
+        // the pins of every frame of the directory, the one the real server wrote included
+        let dir = conformance_dir();
+        for line in pin_lines() {
+            let file = line.split_once("  ").expect("a pin line").1.to_string();
+            let name = file.trim_end_matches(".frame.hex");
+            let text = std::fs::read_to_string(dir.join(&file)).expect("a frame");
+            record_pin(name, &hex::decode(text.trim()).expect("hex"));
+        }
     }
     // a recorded request decodes into the typed message of the new build
     let hello = recorded_frame("agent_hello");

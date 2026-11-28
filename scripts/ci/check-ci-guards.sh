@@ -71,8 +71,8 @@
 # fails closed).
 #
 #   (7 to 9, in the body below: the runner and token of the two export-gating jobs, the pins of
-#   export-standalone.sh, and, VEZHA-59 M5, scripts/proto-mirror/check-conformance-copy.sh: the backend's recorded wire
-#   fixtures and proto/conformance must be byte-identical.)
+#   export-standalone.sh, and, VEZHA-59 M5b, scripts/ci/check-conformance-changes.sh: a frame of proto/conformance that changed or
+#   disappeared needs a new CONTRACT_VERSION and a row in proto/conformance/CHANGES.md; skipped where there is no base.)
 #
 # The self-test (test-toolchain-pin.sh) plants each of these deletions in a copy of the tree.
 # Fails closed: a missing file is an error. Exit 0 and a summary line otherwise. Needs bash, grep,
@@ -1039,19 +1039,24 @@ else
   [ "$exit0" -le 2 ] || report "$exp_script has $exit0 bare 'exit 0' lines (the reviewed ones are --check-only and --update-manifest)"
 fi
 
-# 9. (VEZHA-59 M5) the two copies of the wire conformance fixtures are byte-identical: the backend records them
-# (rust-backend/crates/vezha-backend/wire_fixtures), proto/conformance ships with the contract and is what the agent test
-# (agent/tests/conformance.rs) reads. Until the backend tests read the mirrored copy, this is what keeps them one set.
-# setup-rust.sh runs this script in every Rust job, so the check runs in CI. Remove it together with the backend copy.
-# It runs when either directory exists: the other self-tests of this script run it on a partial copy of the tree that
-# holds neither (nothing to compare there), and the agent test fails on its own when proto/conformance is gone.
-conf_script=scripts/proto-mirror/check-conformance-copy.sh
-if [ ! -d rust-backend/crates/vezha-backend/wire_fixtures ] && [ ! -d proto/conformance ]; then
-  :
-elif [ ! -f "$conf_script" ]; then
-  report "$conf_script is missing (the two copies of the wire fixtures were not compared)"
-elif ! conf_out=$(bash "$conf_script" 2>&1); then
-  report "the wire fixtures of the backend and proto/conformance differ: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
+
+# 9. (VEZHA-59 M5b) a frame of the wire conformance set cannot change in silence: proto/conformance is the one copy of the
+# recorded frames (the backend records them there, the agent and the backend tests read them), so a careless re-recording
+# would move the evidence together with the code it is meant to catch. scripts/ci/check-conformance-changes.sh compares
+# the directory with the base of the change (the merge base with the main branch, else the previous commit) and fails when
+# an existing frame changed or disappeared without a new proto/CONTRACT_VERSION and a new row in
+# proto/conformance/CHANGES.md (a new frame needs neither). It skips where there is no base (a shallow clone, a tree that
+# is not a git work tree: the partial copies the other self-tests run this script on); the pull request job
+# baseline-guard, which has the full history, runs it through baseline-guard.sh. Its own self-test is
+# scripts/ci/test-conformance-changes.sh. A tree without proto/conformance is skipped here (the agent test fails on its
+# own when the directory is gone).
+conf_script=scripts/ci/check-conformance-changes.sh
+if [ -d proto/conformance ]; then
+  if [ ! -f "$conf_script" ]; then
+    report "$conf_script is missing (a changed wire frame would pass unnoticed)"
+  elif ! conf_out=$(bash "$conf_script" 2>&1); then
+    report "a frame of proto/conformance changed without a contract version and a CHANGES.md row: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
+  fi
 fi
 
 # 10. (VEZHA-34 D1) the dependency rule of the domain crate: rust-backend/crates/vezha-domain depends on time, uuid, serde and,

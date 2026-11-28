@@ -54,11 +54,11 @@ fresh() {
   cp "$root/rust-backend/crates/vezha-backend/tests/clippy_threshold_canary.rs" "$tmp/g/rust-backend/crates/vezha-backend/tests/"
   cp "$root/agent/clippy.toml" "$root/agent/Cargo.toml" "$tmp/g/agent/"
   cp "$root/agent/tests/clippy_threshold_canary.rs" "$tmp/g/agent/tests/"
-  # the wire conformance fixtures and the script that compares their two copies (VEZHA-59 M5, section 9 of the guard)
-  mkdir -p "$tmp/g/scripts/proto-mirror" "$tmp/g/proto/conformance" "$tmp/g/rust-backend/crates/vezha-backend/wire_fixtures"
-  cp "$root/scripts/proto-mirror/check-conformance-copy.sh" "$tmp/g/scripts/proto-mirror/"
+  # the wire conformance frames and the version of the contract, which the base-diff guard of section 9 compares
+  # (VEZHA-59 M5b; the copy has no git history, so the guard skips there until a case makes it a repository)
+  mkdir -p "$tmp/g/proto/conformance"
   cp "$root/proto/conformance/"* "$tmp/g/proto/conformance/"
-  cp "$root/rust-backend/crates/vezha-backend/wire_fixtures/"* "$tmp/g/rust-backend/crates/vezha-backend/wire_fixtures/"
+  cp "$root/proto/CONTRACT_VERSION" "$tmp/g/proto/"
 }
 wf() { echo "$tmp/g/.github/workflows/ci.yml"; }
 edit() { # edit SED-EXPRESSION on the copy's ci.yml; fails loudly when nothing changed
@@ -561,34 +561,35 @@ check "PLANTED the golden list overwritten from the export before the compare" 1
 fresh; edit_xs 's#^if \[ "\$check_only" = 1 \]; then$#if [ "$check_only" = 1 ] \|\| :; then#'; guards
 check "PLANTED every run made --check-only (if [ ... ] || :; then)" 1 'dead condition hides a failure'
 
-# ---------------------------------------------------------------- VEZHA-59 M5: the two copies of the wire fixtures are one set
-# (the real pair passes: the first case of this file runs it on the copy made by fresh())
+# ---------------------------------------------------------------- VEZHA-59 M5b: a frame of the wire conformance set cannot change in silence
+# (the guard's own logic is tested by test-conformance-changes.sh; here: it is CALLED, and it can make this script red)
 CF="$tmp/g/proto/conformance"
-BF="$tmp/g/rust-backend/crates/vezha-backend/wire_fixtures"
+grepo() { # the copy becomes a git repository: a base commit on main, then the branch `feature`
+  local gg="git -C $tmp/g -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.autocrlf=false"
+  $gg init -q -b main
+  $gg add -A
+  $gg commit -q -m base
+  $gg checkout -q -b feature
+  printf 'other work\n' >>"$CF/README.md"
+  $gg add -A
+  $gg commit -q -m other
+}
+frame_changed() { printf '%s\n' "$(sed 's/^00000000/00000001/' "$CF/agent_heartbeat.frame.hex")" >"$CF/agent_heartbeat.frame.hex"; }
 fresh; guards
-check "PASS the two copies of the wire fixtures are identical (control)" 0 'OK:'
-fresh; printf 'x\n' >>"$CF/agent_hello.frame.hex"; guards
-check "PLANTED a changed byte (one more line) in the proto/conformance copy" 1 'agent_hello\.frame\.hex differs'
-fresh; printf '%s\n' "$(sed 's/^00000000/00000001/' "$CF/agent_command_result.frame.hex")" >"$CF/agent_command_result.frame.hex"; guards
-check "PLANTED one digit of a CommandResult frame changed in the proto/conformance copy" 1 'agent_command_result\.frame\.hex differs'
-fresh; printf '%s\n' "$(sed 's/^00000000/00000001/' "$BF/server_welcome_full.frame.hex")" >"$BF/server_welcome_full.frame.hex"; guards
-check "PLANTED one digit of a frame changed in the backend recording (a re-recording that was not copied)" 1 'server_welcome_full\.frame\.hex differs'
-fresh; rm "$CF/server_command.frame.hex"; guards
-check "PLANTED a fixture file missing from proto/conformance" 1 'lacks the recorded frame server_command\.frame\.hex'
-fresh; rm "$BF/server_command.frame.hex"; guards
-check "PLANTED a fixture file only in proto/conformance" 1 'does not record: server_command\.frame\.hex'
-fresh; : >"$CF/extra.frame.hex"; guards
-check "PLANTED an unlisted extra file in proto/conformance" 1 'does not record: extra\.frame\.hex'
-fresh; : >"$BF/notes.txt"; guards
-check "PLANTED a file that is not a frame in the backend directory" 1 'not a frame: notes\.txt'
-fresh; rm "$CF/README.md"; guards
-check "PLANTED the README of proto/conformance removed" 1 'README\.md is missing'
-fresh; rm "$tmp/g/scripts/proto-mirror/check-conformance-copy.sh"; guards
-check "PLANTED the comparison script removed while the fixtures exist" 1 'check-conformance-copy\.sh is missing'
-fresh; sed -i 's/\r$//; s/$/\r/' "$CF/agent_hello.frame.hex"; guards
-check "PASS a CRLF checkout of one copy is the same fixture (control)" 0 'OK:'
-fresh; mv "$CF" "$tmp/conformance-gone"; guards
-check "PLANTED proto/conformance removed while the backend copy exists" 1 'not a plain directory'
+check "PASS the frames of proto/conformance with no git history to compare (skipped, control)" 0 'OK:'
+fresh; grepo; guards
+check "PASS a repository whose frames are unchanged since the base (control)" 0 'OK:'
+fresh; grepo; frame_changed; guards
+check "PLANTED a frame of proto/conformance changed with no contract version and no CHANGES.md row" 1 'frames changed but proto/CONTRACT_VERSION is still'
+fresh; grepo; printf '000000000208010a\n' >"$CF/brand_new.frame.hex"; guards
+check "PASS a NEW frame needs neither a version nor a row" 0 'OK:'
+fresh; grepo; frame_changed; printf '9.9.9\n' >"$tmp/g/proto/CONTRACT_VERSION"; printf '| agent_heartbeat | 9.9.9 | the heartbeat moved |\n' >>"$CF/CHANGES.md"; guards
+check "PASS a changed frame with a new contract version and its CHANGES.md row" 0 'OK:'
+fresh; grepo; frame_changed; printf '9.9.9\n' >"$tmp/g/proto/CONTRACT_VERSION"; guards
+check "PLANTED a changed frame with a new contract version but no row" 1 'CHANGES\.md has no NEW row'
+fresh; rm "$tmp/g/scripts/ci/check-conformance-changes.sh"; guards
+check "PLANTED the base-diff script removed while proto/conformance exists" 1 'check-conformance-changes\.sh is missing'
+
 
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
