@@ -4,6 +4,8 @@
 pub mod audit_command;
 #[cfg(test)]
 mod audit_command_qa_tests;
+#[cfg(test)]
+mod audit_command_tests;
 pub mod datetime;
 pub mod hello_text;
 #[cfg(test)]
@@ -12,6 +14,8 @@ pub mod integrity_input;
 #[cfg(test)]
 mod integrity_input_tests;
 pub mod licence_resolver;
+#[cfg(test)]
+mod licence_resolver_tests;
 pub mod license_duration;
 #[cfg(test)]
 mod license_duration_tests;
