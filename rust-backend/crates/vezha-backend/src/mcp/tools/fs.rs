@@ -23,10 +23,16 @@
 //! Everything a client gets from a file tool is data from a host that may hold text written by an
 //! attacker, so it is a typed envelope: `{untrusted: true, kind, server_id, path, ..., bytes, truncated,
 //! sha256}`. File content is only ever a JSON string inside it. Control characters other than newline
-//! and tab, escape sequences, the invisible Unicode tag block, bidirectional controls and zero-width
-//! characters are escaped or removed from the TEXT shown (`sanitized` says so); `bytes` and `sha256`
-//! are those of the raw chunk as the host read it, so an owner can prove what a client received without
-//! the platform keeping it. The same two numbers go in the audit row, and nothing else of the content.
+//! and tab and escape sequences are escaped, and every invisible character (the class
+//! `token::is_unsafe_char`: the Unicode tag block, the variation selectors, bidirectional controls,
+//! zero-width and format characters) is removed from the TEXT shown (`sanitized` says so); `bytes` and
+//! `sha256` are those of the raw chunk as the host read it (of the PREFIX that is shown when the size cap
+//! below cut the text), so an owner can prove what a client received without the platform keeping it.
+//! The same two numbers go in the audit row, and nothing else of the content.
+//!
+//! A result is at most [`RESULT_MAX_BYTES`] (512 KiB) serialised, both copies of the body counted and
+//! every escape: what does not fit is cut at an entry or a character and flagged `truncated` and `capped`
+//! (QA-7, QA-6).
 
 use std::collections::HashMap;
 use std::sync::Arc;

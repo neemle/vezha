@@ -26,7 +26,8 @@
 //! * a PROTOCOL fault (bad JSON, a batch, an unknown method, bad parameters, an unknown tool, a header
 //!   that disagrees with the body, an unsupported version) is a JSON-RPC error object with the HTTP
 //!   status the transport spec names (400, 404 for an unknown method in the modern era, 403 for an
-//!   `Origin`, 413, 415, 406);
+//!   `Origin`, 413, 415, 406, and 408 for a body that does not arrive within `MCP_BODY_TIMEOUT_SECS`:
+//!   the head of a request has no deadline of its own, that is the reverse proxy's);
 //! * a refusal of the CREDENTIAL, a rate limit and an infrastructure failure are the platform envelope
 //!   (`{code, error}`, `authz::Denial::into_api_error`): 401 with `WWW-Authenticate: Bearer`, 429 with
 //!   `Retry-After`, 503;
