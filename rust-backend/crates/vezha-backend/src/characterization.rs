@@ -1491,6 +1491,8 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 AgentScript::Silent => "never answers a command",
                 AgentScript::Secret =>
                     "answers every command with success and a log line that carries a secret",
+                AgentScript::Fs(_) =>
+                    "answers the MCP file commands from an in-memory tree (VEZHA-25 A5)",
             }
         )],
     }

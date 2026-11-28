@@ -17,7 +17,7 @@
 //! so every rule is a plain-tier test.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -54,7 +54,7 @@ impl Default for LimitSettings {
     }
 }
 
-fn read_positive(
+pub(super) fn read_positive(
     lookup: &dyn Fn(&str) -> Option<String>,
     name: &str,
     default: u64,
@@ -305,6 +305,15 @@ impl NegativeLimiter {
         })
     }
 
+    /// Is the process past its failure budget (braked) right now? A read-only peek, which takes no
+    /// probe: the endpoint asks it to tell a refusal by the brake (no token is known, nothing is
+    /// looked up or audited, the brake must stay cheap) from a refusal by a TOKEN's own limit.
+    pub(crate) fn braked(&self, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::roll(&mut state, now);
+        state.failures >= self.settings.invalid_per_min
+    }
+
     /// A credential that is not a token (malformed, or unknown to the database) was presented.
     pub(crate) fn record_failure(&self, now: Instant) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -319,6 +328,126 @@ impl NegativeLimiter {
             .unwrap_or_else(|e| e.into_inner())
             .failures
     }
+}
+
+/// How many tool calls may be asking ONE server's agent at the same time (VEZHA-25 A5, TL-A3-06). The
+/// next one is answered `busy` and is not sent. In process and per replica, like the other limits.
+#[derive(Debug)]
+pub(crate) struct ServerGate {
+    cap: usize,
+    in_flight: Mutex<HashMap<Uuid, usize>>,
+}
+
+/// A place at the gate (a `ReadSlot`; NOT the audit's `Permit`, which is the licence to perform a call); it is
+/// given back when it is dropped.
+#[derive(Debug)]
+pub(crate) struct ReadSlot {
+    gate: Arc<ServerGate>,
+    server: Uuid,
+}
+
+impl ServerGate {
+    pub(crate) fn new(cap: u32) -> Self {
+        Self {
+            cap: cap.max(1) as usize,
+            in_flight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, server: Uuid) -> Option<ReadSlot> {
+        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(server).or_insert(0);
+        if *count >= self.cap {
+            return None;
+        }
+        *count += 1;
+        Some(ReadSlot {
+            gate: Arc::clone(self),
+            server,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self, server: Uuid) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&server)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        let mut map = self
+            .gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.server) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.server);
+            }
+        }
+    }
+}
+
+/// A CEILING on the tool calls of one cluster per UTC day (VEZHA-25 A5, TL-A3-02: the audit volume). A
+/// flood from valid tokens is held by the per-token limit, but many tokens of one cluster could still
+/// write a row per call without end; this bounds what one cluster can write a day. In process and per
+/// replica (the effective ceiling is the setting times the replicas, as for every limit here). The day
+/// is a parameter (`unix_day`), so a test moves it without a clock.
+#[derive(Debug)]
+pub(crate) struct DailyLimiter {
+    ceiling: u64,
+    days: Mutex<HashMap<Uuid, (u64, u64)>>,
+}
+
+/// Most clusters tracked at once; past it the entries of earlier days go.
+const MAX_TRACKED_CLUSTERS: usize = 10_000;
+
+impl DailyLimiter {
+    pub(crate) fn new(ceiling: u32) -> Self {
+        Self {
+            ceiling: u64::from(ceiling.max(1)),
+            days: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Charges one call to `cluster` on the day `unix_day`, or says how long (seconds, `secs_left_today`)
+    /// until the day ends.
+    pub(crate) fn try_call(
+        &self,
+        cluster: Uuid,
+        unix_day: u64,
+        secs_left_today: u64,
+    ) -> Result<(), Retry> {
+        let mut days = self.days.lock().unwrap_or_else(|e| e.into_inner());
+        if days.len() >= MAX_TRACKED_CLUSTERS && !days.contains_key(&cluster) {
+            days.retain(|_, (day, _)| *day == unix_day);
+        }
+        let entry = days.entry(cluster).or_insert((unix_day, 0));
+        if entry.0 != unix_day {
+            *entry = (unix_day, 0);
+        }
+        if entry.1 >= self.ceiling {
+            return Err(Retry {
+                after_secs: secs_left_today.max(1),
+            });
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+}
+
+/// The UTC day number now and the seconds left in it.
+pub(crate) fn utc_day_now() -> (u64, u64) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (secs / 86_400, 86_400 - secs % 86_400)
 }
 
 #[cfg(test)]

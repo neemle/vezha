@@ -73,8 +73,6 @@ pub(crate) const MAX_ROOT_BYTES: usize = 4096;
 pub(crate) const MIN_TTL_SECS: i64 = 60;
 /// How many added roots a row of the audit lists (the count is always there).
 const AUDIT_ROOTS_LISTED: usize = 16;
-/// `COMMAND_TYPE_MCP_PROBE`: the probe's command, as the literal `probe_server_mcp` sends.
-pub(crate) const PROBE_COMMAND: i32 = 38;
 
 // ---------------------------------------------------------------------------------------------
 // the gate
@@ -937,7 +935,7 @@ pub(crate) async fn probe_server_mcp(
             "the agent of this server does not support MCP file access; update the agent",
         ));
     }
-    // 38 is COMMAND_TYPE_MCP_PROBE (`PROBE_COMMAND`, pinned by a test); the number is a literal so that the
+    // 38 is COMMAND_TYPE_MCP_PROBE (pinned by a test of this file); the number is a literal so that the
     // scan of `server_role_gate_tests` can classify the command and find its gate
     let answer = execute_agent_command(&state, server_id, 38, HashMap::new())
         .await?
@@ -1024,6 +1022,10 @@ mod tests {
     fn roots(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
+
+    /// `COMMAND_TYPE_MCP_PROBE`: the probe's command, as the literal `probe_server_mcp` sends (the pin of
+    /// the test below; it is no production name, the handler needs the bare number for the gate's scan).
+    const PROBE_COMMAND: i32 = 38;
 
     #[test]
     fn the_probe_sends_the_probe_command_and_no_other() {

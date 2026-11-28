@@ -454,9 +454,8 @@ fn the_refusals_are_a_stable_table_of_codes_words_and_statuses() {
             matches!(denial, Denial::RateLimited(_)).then_some(7)
         );
     }
-    // the two codes that are not refusals of a call
+    // the code that is not a refusal of a call (0x00100016, the 501 of the retired stub, is not a code any more)
     assert_eq!(codes::ERR_MCP_AUDIT_UNAVAILABLE, 0x00100015);
-    assert_eq!(codes::ERR_MCP_NOT_IMPLEMENTED, 0x00100016);
     // the answers that must not tell a caller more than "no such server"
     assert_eq!(Denial::ServerNotFound.text(), "server not found");
 }

@@ -53,6 +53,7 @@ pub(crate) enum Level {
 }
 
 impl Level {
+    #[cfg_attr(not(test), allow(dead_code))] // the tests pin the spelling; the database stores it through `Level::parse`
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Level::Read => "read",
@@ -291,10 +292,12 @@ impl Granted {
         self.server_id
     }
     /// The level of the token's grant on the server.
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests of the decision
     pub(crate) fn grant(&self) -> Level {
         self.grant
     }
     /// The server's effective mode (`full` already folded back to `read` once its time box ended).
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests of the decision
     pub(crate) fn mode(&self) -> Mode {
         self.mode
     }

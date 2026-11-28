@@ -1834,8 +1834,8 @@
             "properties": {
               "id": {"type": "string", "format": "uuid"},
               "name": {"type": "string"},
-              "token": {"type": "string", "description": "vzm_ and 43 characters. Shown once."},
-              "prefix": {"type": "string", "description": "The first 12 characters of the token, as the list shows them."},
+              "token": {"type": "string", "description": "vzm_, a 6 character public id and a 43 character secret: 53 characters. Shown once."},
+              "prefix": {"type": "string", "description": "The first 10 characters of the token (vzm_ and the public id, no bit of the secret), as the list shows them."},
               "level": {"type": "string", "enum": ["read"]},
               "serverIds": {"type": "array", "items": {"type": "string", "format": "uuid"}},
               "expiresAt": {"type": "string", "format": "date-time"},

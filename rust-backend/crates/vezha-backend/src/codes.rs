@@ -217,9 +217,12 @@ pub(crate) const ERR_MCP_RATE_LIMITED: u64 = 0x00100013;
 pub(crate) const ERR_MCP_UNAVAILABLE: u64 = 0x00100014;
 /// 503: the audit row of a call could not be written, so the call was NOT performed (fail closed).
 pub(crate) const ERR_MCP_AUDIT_UNAVAILABLE: u64 = 0x00100015;
-/// 501: the route exists as a stub of slice A3; the behaviour is owned by A4 (administration) and A5
-/// (the protocol).
-pub(crate) const ERR_MCP_NOT_IMPLEMENTED: u64 = 0x00100016;
+// 0x00100016 was `ERR_MCP_NOT_IMPLEMENTED` (the 501 of the `/mcp` stub of slice A3). The stub is gone since A5; the number
+// is RETIRED and is not given to another meaning.
+// A5 takes its codes from 0x00100050 up, so that A4 (which continues at 0x00100017) cannot collide with them.
+/// 429: the cluster made its ceiling of MCP tool calls for the UTC day (`MCP_DAILY_CALLS_PER_CLUSTER`); the
+/// `Retry-After` is the time to the end of the day (VEZHA-25 A5, TL-A3-02).
+pub(crate) const ERR_MCP_DAILY_LIMIT: u64 = 0x00100050;
 
 // The administration routes (VEZHA-25 A4). Three of them are ROLE refusals built through `refuse_role`
 // (and listed in `role_refusal_log_tests::ROLE_SITES`); the rest are answers about the request.

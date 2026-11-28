@@ -628,10 +628,16 @@ fn no_handler_answers_403_by_a_spelling_the_role_sweep_cannot_see() {
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs");
     let source = &full[..end];
-    let allowed: [(&str, &str); 5] = [
+    let allowed: [(&str, &str); 6] = [
         (
             "status: StatusCode::FORBIDDEN,",
             "the one constructor, ApiError::forbidden",
+        ),
+        (
+            "StatusCode::FORBIDDEN,",
+            "VEZHA-25 A5 `mcp::protocol::serve`: the refusal of a browser `Origin` that is not the application's own \
+             (the DNS-rebinding rule of the MCP transport), before any credential is read; a JSON-RPC error, not a \
+             cluster role refusal of a signed-in caller",
         ),
         (
             "_ => StatusCode::FORBIDDEN,",

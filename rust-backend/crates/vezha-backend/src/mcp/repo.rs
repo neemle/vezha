@@ -299,30 +299,6 @@ pub(crate) async fn list_tokens(
         .collect())
 }
 
-/// Sets the MCP mode of a server (`off`, `read` or `full`; the CHECK of the table refuses another).
-/// `full_for_secs` is the time box of `full` (the database's clock); `None` clears it.
-pub(crate) async fn set_server_mode(
-    client: &Client,
-    server_id: Uuid,
-    mode: &str,
-    full_for_secs: Option<i64>,
-    updated_by: Option<Uuid>,
-) -> Result<u64, Error> {
-    let seconds = full_for_secs.map(|s| s as f64);
-    client
-        .execute(
-            "INSERT INTO server_mcp_settings (server_id, mode, full_until, updated_by, updated_at) \
-             VALUES ($1, $2, CASE WHEN $3::DOUBLE PRECISION IS NULL THEN NULL \
-                                  ELSE now() + make_interval(secs => $3::DOUBLE PRECISION) END, \
-                     $4, now()) \
-             ON CONFLICT (server_id) DO UPDATE \
-               SET mode = EXCLUDED.mode, full_until = EXCLUDED.full_until, \
-                   updated_by = EXCLUDED.updated_by, updated_at = now()",
-            &[&server_id, &mode, &seconds, &updated_by],
-        )
-        .await
-}
-
 /// Is `user_id` an EXPLICIT owner of the cluster: `clusters.owner_id`, or a `cluster_members` row
 /// whose role is `Owner`? The rule behind "who may create a grant" (decision Q3): a platform admin
 /// and a holder of a legacy `cluster_access_grants` row rank as Owner on every other gate and are
@@ -689,4 +665,56 @@ pub(crate) async fn insert_admin_audit_row(
         ],
     )
     .await
+}
+
+// VEZHA-25 A5: the list of the grants of a token (the listing of `/mcp`).
+
+/// One server a token holds a grant on, with what the listing needs to decide and to show. Only
+/// servers of the TOKEN's cluster are returned (the join compares the clusters).
+#[derive(Debug, Clone)]
+pub(crate) struct GrantRow {
+    pub(crate) server_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) hostname: Option<String>,
+    pub(crate) os: Option<String>,
+    pub(crate) grant_level: String,
+    pub(crate) requires_approval: bool,
+    pub(crate) mode: Option<String>,
+    pub(crate) full_active: bool,
+}
+
+/// The grants of a token on servers of its own cluster, by server name then id, at most `limit`.
+pub(crate) async fn list_grant_rows(
+    client: &Client,
+    token_id: Uuid,
+    limit: i64,
+) -> Result<Vec<GrantRow>, Error> {
+    let rows = client
+        .query(
+            "SELECT s.id AS server_id, s.name AS name, s.hostname AS hostname, s.os AS os, \
+                    g.level AS grant_level, g.requires_approval AS requires_approval, \
+                    ms.mode AS mode, COALESCE(ms.full_until > now(), FALSE) AS full_active \
+               FROM mcp_token_grants g \
+               JOIN mcp_tokens t ON t.id = g.token_id \
+               JOIN servers s ON s.id = g.server_id AND s.cluster_id = t.cluster_id \
+               LEFT JOIN server_mcp_settings ms ON ms.server_id = s.id \
+              WHERE g.token_id = $1 \
+              ORDER BY s.name, s.id \
+              LIMIT $2",
+            &[&token_id, &limit],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| GrantRow {
+            server_id: row.get("server_id"),
+            name: row.get("name"),
+            hostname: row.get("hostname"),
+            os: row.get("os"),
+            grant_level: row.get("grant_level"),
+            requires_approval: row.get("requires_approval"),
+            mode: row.get("mode"),
+            full_active: row.get("full_active"),
+        })
+        .collect())
 }

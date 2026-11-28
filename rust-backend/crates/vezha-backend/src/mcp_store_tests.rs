@@ -255,7 +255,7 @@ async fn only_the_hash_of_a_token_is_stored_never_the_token() {
         !stored.contains(&plain[4..]),
         "the secret part of the token is in the database"
     );
-    // what IS stored: the hash (32 bytes) and the 12-character prefix
+    // what IS stored: the hash (32 bytes) and the 10-character prefix (`vzm_` and the public id)
     let row = world
         .client
         .query_one(

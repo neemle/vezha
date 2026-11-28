@@ -103,7 +103,7 @@ pub(crate) fn hash(plain: &str) -> [u8; 32] {
     Sha256::digest(plain.as_bytes()).into()
 }
 
-/// Does `text` have the shape of a token (`vzm_` and 43 base64url characters)? A text that does not
+/// Does `text` have the shape of a token (`vzm_`, the 6 character public id and the 43 character secret, all base64url)? A text that does not
 /// is refused before the database is asked: a flood of garbage costs no query.
 pub(crate) fn looks_like_token(text: &str) -> bool {
     text.len() == TOKEN_LEN
@@ -134,6 +134,7 @@ pub(crate) fn bearer_from_headers(headers: &HeaderMap) -> Option<&str> {
 
 /// The lifetime of a new token: the requested seconds, the default when none, never over 30 days
 /// and never under one minute.
+#[cfg_attr(not(test), allow(dead_code))] // A4 refuses a lifetime over the limit instead of clamping it; the tests pin the clamp
 pub(crate) fn clamp_ttl(requested_secs: Option<i64>) -> i64 {
     requested_secs
         .unwrap_or(TTL_DEFAULT_SECS)

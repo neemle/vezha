@@ -63,6 +63,8 @@ pub(crate) enum Outcome {
     Denied,
     Error,
     Started,
+    /// Refused by the per-cluster daily ceiling (A5, TL-A3-02): written through the coalescer like a denial.
+    Limited,
 }
 
 impl Outcome {
@@ -72,6 +74,7 @@ impl Outcome {
             Outcome::Denied => "denied",
             Outcome::Error => "error",
             Outcome::Started => "started",
+            Outcome::Limited => "limited",
         }
     }
 }
@@ -108,6 +111,7 @@ pub(crate) struct CallOutcome {
 
 impl CallOutcome {
     /// A call that returned `bytes` whose SHA-256 is `sha256`.
+    #[cfg_attr(not(test), allow(dead_code))] // the tests build outcomes with it; the tools build the struct from a `Done`
     pub(crate) fn ok(bytes: u64, sha256: String) -> Self {
         Self {
             status: Settled::Ok,
@@ -119,6 +123,7 @@ impl CallOutcome {
     }
 
     /// A call that failed with the stable reason word `code`.
+    #[cfg_attr(not(test), allow(dead_code))] // as `ok`
     pub(crate) fn error(code: &'static str) -> Self {
         Self {
             status: Settled::Error,
@@ -333,6 +338,9 @@ async fn insert_row(
         },
     )
     .await
+    .inspect(|_| {
+        crate::metrics::mcp_audit_rows_written().inc();
+    })
     .map_err(|err| {
         let cause = crate::error_chain(&err);
         crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));
@@ -380,6 +388,7 @@ impl<'g> Permit<'g> {
     }
 
     /// The row the intent was written to.
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests; `finish_call` takes the id from the permit itself
     pub(crate) fn call_id(&self) -> CallId {
         self.id
     }
@@ -451,6 +460,7 @@ pub(crate) async fn finish_call(
 /// * `begin` succeeds: `perform` runs with the `&Permit` and gives the value and its [`CallOutcome`]; the
 ///   duration is measured here; `finish` records it; whatever `finish` answers the value is returned (a
 ///   failing finish never fails or undoes the call).
+#[cfg_attr(not(test), allow(dead_code))] // the plain-tier tests drive it; the tools run their own steps (task, re-check) between begin and finish
 pub(crate) async fn audited_with<'g, T>(
     begin: impl Future<Output = Result<Permit<'g>, AuditFailed>>,
     perform: impl AsyncFnOnce(&Permit<'g>) -> (T, CallOutcome),
@@ -468,6 +478,7 @@ pub(crate) async fn audited_with<'g, T>(
 /// case where one closure does the call (it receives the `&Permit`, the only way to one) and says how it
 /// ended. The row is written before, the call runs only when it was, and its outcome is recorded after
 /// it, best effort.
+#[cfg_attr(not(test), allow(dead_code))] // the database-tier tests of the lifecycle use it; see `audited_with`
 pub(crate) async fn audited<'g, T>(
     client: &Client,
     granted: &'g Granted,

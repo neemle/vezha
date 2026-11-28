@@ -149,6 +149,10 @@ const INFRASTRUCTURE: &[&str] = &[
     "run_docker_exec_local",
     "audit_server_write",
     "remote_session_has_agent",
+    // VEZHA-25 A5: the sender of the MCP file tools. Not a handler: it is reached only through
+    // `mcp::tools::performed`, which writes the ONE `McpCall` row (fail closed) BEFORE it sends and finishes it
+    // after, under `mcp::authz::authorize` (the token's grant, the minting user's role, the mode, the licence)
+    "ask_mcp_agent",
 ];
 
 fn is_infrastructure(name: &str) -> bool {

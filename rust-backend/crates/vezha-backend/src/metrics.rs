@@ -58,6 +58,14 @@ pub fn audit_retention_panics() -> &'static Counter<u64, AtomicU64> {
     PANICS.get_or_init(Counter::default)
 }
 
+/// `McpCall` audit rows written by this process (VEZHA-25 A5, TL-A3-02: the volume of the MCP audit, which
+/// has its own retention of 180 days): one per performed call and one per coalesced refusal. Process-wide and
+/// NOT in the scrape registry, like `audit_write_failures` and for the same reason; the owner reads the table.
+pub fn mcp_audit_rows_written() -> &'static Counter<u64, AtomicU64> {
+    static WRITTEN: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
+    WRITTEN.get_or_init(Counter::default)
+}
+
 /// Why the hub dropped a telemetry sample of a stream whose ingest mode is not Active
 /// (VEZHA-160). The label values are this fixed set, so the series stay bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
