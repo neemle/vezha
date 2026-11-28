@@ -362,10 +362,11 @@ async fn a_run_makes_a_bounded_number_of_statements_and_the_cap_stops_it() {
     assert_eq!(capped.batches, 2);
     assert!(capped.capped && !capped.failed);
     assert_eq!(w.count("TRUE").await, 100);
-    // the next run goes on: 100 left, one full batch, then a short one that ends it, no cap hit
+    // the next run goes on: 100 left, one full batch, then a short one that ends the ordinary rows, and the
+    // statement of the `Mcp` rows (TL-V25-01: a run sends one statement for each class), no cap hit
     let rest = run_once(&w.client, 30, &limits(100, 150)).await;
     assert_eq!(rest.deleted, 100);
-    assert_eq!(rest.batches, 2);
+    assert_eq!(rest.batches, 3);
     assert!(!rest.capped && !rest.failed);
     assert_eq!(w.count("TRUE").await, 0);
 }
@@ -373,13 +374,15 @@ async fn a_run_makes_a_bounded_number_of_statements_and_the_cap_stops_it() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_short_batch_ends_the_run_in_one_statement() {
+    // (TL-V25-01: "one statement" for each of the two classes, the ordinary rows and the `Mcp` rows: a short
+    // batch ends a class, and a run is two statements at the least)
     let w = world().await;
     w.seed(60, 7, "Old").await;
     let outcome = run_once(&w.client, 30, &limits(100, 1_000)).await;
-    assert_eq!((outcome.deleted, outcome.batches), (7, 1));
-    // nothing due: one statement that deletes nothing
+    assert_eq!((outcome.deleted, outcome.batches), (7, 2));
+    // nothing due: one statement for each class that deletes nothing
     let none = run_once(&w.client, 30, &limits(100, 1_000)).await;
-    assert_eq!((none.deleted, none.batches, none.capped), (0, 1, false));
+    assert_eq!((none.deleted, none.batches, none.capped), (0, 2, false));
 }
 
 #[tokio::test]
@@ -521,9 +524,9 @@ async fn a_run_writes_one_log_line() {
         .with_max_level(tracing::Level::INFO)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    // 25 rows in batches of 10: three statements, ONE line
+    // 25 rows in batches of 10: three statements for the ordinary rows and one for the `Mcp` rows, ONE line
     let outcome = run_once(&w.client, 30, &limits(10, 1_000)).await;
-    assert_eq!((outcome.deleted, outcome.batches), (25, 3));
+    assert_eq!((outcome.deleted, outcome.batches), (25, 4));
     let text = buffer.text();
     let lines: Vec<&str> = text
         .lines()

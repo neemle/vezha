@@ -120,7 +120,8 @@ async fn qa_the_pause_is_taken_between_full_batches_and_not_after_the_last() {
     let started = Instant::now();
     let outcome = run_once(&w.client, 30, &limits(1_000, 100_000, 150)).await;
     let took = started.elapsed();
-    assert_eq!((outcome.deleted, outcome.batches), (3_500, 4));
+    // (three full batches, the short one, and the statement of the `Mcp` rows: TL-V25-01)
+    assert_eq!((outcome.deleted, outcome.batches), (3_500, 5));
     assert!(
         took >= Duration::from_millis(3 * 150 - 20),
         "3 pauses of 150 ms were not taken: the run took {took:?}"
@@ -128,7 +129,7 @@ async fn qa_the_pause_is_taken_between_full_batches_and_not_after_the_last() {
     // a run that finds nothing due waits for nothing
     let started = Instant::now();
     let outcome = run_once(&w.client, 30, &limits(1_000, 100_000, 5_000)).await;
-    assert_eq!((outcome.deleted, outcome.batches), (0, 1));
+    assert_eq!((outcome.deleted, outcome.batches), (0, 2));
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "waited after a short batch"

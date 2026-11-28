@@ -22,6 +22,11 @@ pub(crate) async fn run_business_api() -> Result<()> {
     }
     // VEZHA-206: the retention of audit_log rows (AUDIT_DB_RETENTION_DAYS; default 30, 0 = off).
     // Several business-api replicas run it side by side harmlessly (SKIP LOCKED batches).
+    // TL-V25-04: the duration of its run on the `Mcp` rows is exported by `vezha_mcp_retention_run_seconds`,
+    // only while MCP is on (with it off the scrape has no `vezha_mcp_*` line).
+    if state.mcp.enabled() {
+        crate::metrics::install_mcp_retention_sink(state.metrics.mcp.clone());
+    }
     audit_retention::spawn_from_lookup(state.business_db.clone(), &env_lookup);
     let expose_swagger = should_expose_swagger_ui();
     let trusted_proxy_count = state.client_ip.trusted_proxy_count();
