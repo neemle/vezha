@@ -660,6 +660,15 @@ async fn qa_a_client_that_hangs_up_after_asking_still_has_its_read_settled_by_th
         "the reservation of a hung-up call was never settled: {}",
         rig.bytes_left()
     );
+    // The bytes are settled BEFORE the row is finished (`performed` refunds, then writes the outcome): wait
+    // (bounded, 60 s matter only on a failure) until no row is `started` before reading the statuses, or a
+    // slow database reads the row between the two.
+    let _ = tokio::time::timeout(Duration::from_secs(60), async {
+        while rig.statuses().await.iter().any(|s| s == "started") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert_eq!(
         rig.statuses().await,
         vec!["ok".to_string()],
