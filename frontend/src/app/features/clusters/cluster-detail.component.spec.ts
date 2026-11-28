@@ -377,6 +377,17 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
       expect(mcpSpy.listTokens).not.toHaveBeenCalled();
     });
 
+    it('the member table scrolls inside its own box instead of widening a phone-width page (QA-A6-F01)', () => {
+      clusterServiceSpy.getMembers.mockReturnValue(
+        of([{ userId: 'u1', email: 'owner@example.com', role: 'Owner' }] as never),
+      );
+      render({ role: 'Owner', isPlatformAdmin: false });
+      const box = fixture.nativeElement.querySelector('.table-scroll') as HTMLElement | null;
+      expect(box).not.toBeNull();
+      expect(box!.querySelector('table')).not.toBeNull();
+      expect(box!.textContent).toContain('owner@example.com');
+    });
+
     it('tells on the member card that a removed, demoted or promoted member loses the tokens he created', () => {
       render({ role: 'Owner', isPlatformAdmin: false });
       const note = fixture.nativeElement.querySelector('[data-testid="members-mcp-note"]');

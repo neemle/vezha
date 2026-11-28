@@ -387,7 +387,7 @@ describe('McpServerCardComponent (VEZHA-25 A6)', () => {
       expect(el().innerHTML).not.toContain('<img');
     });
 
-    it('an unmapped backend text reaches the toast only escaped', async () => {
+    it('an unmapped backend text reaches neither the toast nor the page: our status-class text does (QA-A6-F05)', async () => {
       api['putServerSettings'].mockReturnValue(
         throwError(
           () => new HttpErrorResponse({ status: 500, error: { error: '<b onmouseover=x>boom</b>' } }),
@@ -396,9 +396,25 @@ describe('McpServerCardComponent (VEZHA-25 A6)', () => {
       await create(ADMIN);
       await pick('read');
       saveButton()!.click();
+      await settle();
       const toast = message.error.mock.calls.at(-1)![0] as string;
-      expect(toast).not.toContain('<b');
-      expect(toast).toContain('&lt;b');
+      expect(toast).toBe(en.mcp.error.serverError);
+      expect(toast).not.toContain('boom');
+      expect(q('mcp-save-error')!.textContent).toContain(en.mcp.error.serverError);
+      expect(el().textContent).not.toContain('boom');
+      expect(el().innerHTML).not.toContain('<b onmouseover');
+    });
+
+    it('the status-class text is Ukrainian in uk (no English sentence of the backend)', async () => {
+      api['putServerSettings'].mockReturnValue(
+        throwError(() => new HttpErrorResponse({ status: 403, error: { error: 'Forbidden by policy X' } })),
+      );
+      await create(ADMIN, { lang: 'uk' });
+      await pick('read');
+      saveButton()!.click();
+      await settle();
+      expect(q('mcp-save-error')!.textContent).toContain(uk.mcp.error.forbidden);
+      expect(el().textContent).not.toContain('policy X');
     });
 
     it('removes itself when the save learns MCP is off on this deployment (404 0x0010000F)', async () => {
@@ -427,7 +443,8 @@ describe('McpServerCardComponent (VEZHA-25 A6)', () => {
         throwError(() => new HttpErrorResponse({ status: 500, error: { error: 'db' } })),
       );
       const c = await create(OWNER);
-      expect(el().textContent).toContain('db');
+      expect(el().textContent).toContain(en.mcp.error.serverError);
+      expect(el().textContent).not.toContain('db');
       api['getServerSettings'].mockReturnValue(of(settings()));
       c.load();
       await settle();

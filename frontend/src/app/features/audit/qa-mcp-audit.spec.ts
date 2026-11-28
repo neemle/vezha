@@ -13,7 +13,8 @@ import uk from '../../../../public/assets/i18n/uk.json';
 /**
  * VEZHA-25 A6 QA: the audit labels against what the backend really writes (`mcp/audit.rs`: the
  * status words are ok, denied, error, started, limited; the metadata holds numbers and booleans).
- * `it.fails` cases PASS while the hole is open and turn RED when it is fixed.
+ * QA-A6-19, 20 and 21 were expected-fail cases while their findings were open; since the QA-fix
+ * batch they are normal cases.
  */
 describe('AuditListComponent MCP labels QA (VEZHA-25 A6)', () => {
   const row = (over: Omit<Partial<AuditLog>, 'metadata'> & { metadata: unknown }): AuditLog =>
@@ -47,7 +48,7 @@ describe('AuditListComponent MCP labels QA (VEZHA-25 A6)', () => {
 
   // QA-A6-19: the backend also writes status `limited` (Outcome::Limited, a rate-limited call); the
   // SPA has no `audit.mcp.status.limited` key, so the row shows the English word whatever the language.
-  it.fails('QA-A6-19: the status "limited" is translated in uk', async () => {
+  it('QA-A6-19: the status "limited" is translated in uk', async () => {
     const c = await component('uk');
     const text = c.mcpDetail(row({ metadata: { tool: 'read_file', path: '/a', status: 'limited' } }));
     expect(text).not.toContain('(limited)');
@@ -55,14 +56,14 @@ describe('AuditListComponent MCP labels QA (VEZHA-25 A6)', () => {
 
   // QA-A6-20: a nested value in a field the label reads renders "[object Object]" (String(value)). The
   // backend writes scalars there today; the SPA type is Record<string, string> and trusts it.
-  it.fails('QA-A6-20: an object or array in a metadata field never renders as [object Object]', async () => {
+  it('QA-A6-20: an object or array in a metadata field never renders as [object Object]', async () => {
     const c = await component();
     const text = c.mcpDetail(row({ metadata: { tool: { a: 1 }, path: ['x'], bytes: { n: 1 } } }));
     expect(text).not.toContain('[object Object]');
   });
 
   // QA-A6-21: the mode change row prints the stored words (`off to read`) raw in every language.
-  it.fails('QA-A6-21: the mode words of a mode-change row are translated in uk', async () => {
+  it('QA-A6-21: the mode words of a mode-change row are translated in uk', async () => {
     const c = await component('uk');
     const text = c.mcpDetail(row({ action: 'McpServerModeSet', actorType: 'User', metadata: { serverName: 'web-01', from: 'off', to: 'read' } }));
     expect(text).not.toMatch(/\boff\b|\bread\b/);

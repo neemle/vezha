@@ -1,6 +1,6 @@
 import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateService } from '@ngx-translate/core';
-import { getApiErrorCode, getApiErrorMessage } from './type-guards';
+import { getApiErrorCode } from './type-guards';
 
 /**
  * VEZHA-25 wave A (A6): the backend error codes of the MCP administration and the i18n key that
@@ -73,6 +73,8 @@ export function mcpErrorKey(err: unknown): string | null {
   if (code !== null && Object.prototype.hasOwnProperty.call(MCP_ERROR_KEYS, code)) {
     return MCP_ERROR_KEYS[code];
   }
+  // No mapped code: the status class says what it can, in OUR words (QA-A6-F05: the backend's own
+  // English sentence is never shown, whatever the status)
   switch (err.status) {
     case 429:
       return 'mcp.error.rateLimited';
@@ -81,14 +83,26 @@ export function mcpErrorKey(err: unknown): string | null {
       return 'mcp.error.agentUnreachable';
     case 0:
       return 'mcp.error.network';
+    case 400:
+      return 'mcp.error.badRequest';
+    case 401:
+      return 'mcp.error.unauthorized';
+    case 403:
+      return 'mcp.error.forbidden';
+    case 404:
+      return 'mcp.error.notFound';
+    case 409:
+      return 'mcp.error.conflict';
     default:
-      return null;
+      return err.status >= 500 ? 'mcp.error.serverError' : 'mcp.error.requestFailed';
   }
 }
 
 /**
- * The PLAIN text of an MCP API error. A mapped error is OUR text (a translated string with no
- * backend value in it); an unmapped one is the backend's own text, then `fallbackKey`'s.
+ * The PLAIN text of an MCP API error: ALWAYS OUR text, a translated string with no backend value
+ * in it. A mapped code or a status class has its own text (see mcpErrorKey above); anything else (an error
+ * that is not an HTTP answer at all) reads `fallbackKey`'s. The backend's own message is never
+ * shown (it is English, unlocalised and may name internals).
  *
  * Plain means NOT escaped: an inline message (`{{ text }}`, which Angular escapes) shows it as it
  * is, and a toast or a dialog (ng-zorro binds a string as HTML) must pass it through `escapeHtml`
@@ -96,10 +110,5 @@ export function mcpErrorKey(err: unknown): string | null {
  * accepts only that shape). Escaping here would show `&lt;` in the inline message.
  */
 export function mcpErrorPlain(err: unknown, translate: TranslateService, fallbackKey: string): string {
-  const key = mcpErrorKey(err);
-  if (key !== null) {
-    return translate.instant(key);
-  }
-  const fallback = translate.instant(fallbackKey);
-  return err instanceof HttpErrorResponse ? getApiErrorMessage(err.error, fallback) : fallback;
+  return translate.instant(mcpErrorKey(err) ?? fallbackKey);
 }

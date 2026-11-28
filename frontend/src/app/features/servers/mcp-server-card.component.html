@@ -72,10 +72,10 @@
         <div class="mcp-full-form" data-testid="mcp-full-form">
           <label [for]="uid + '-minutes'">{{ 'mcp.server.fullMinutes' | translate }}</label>
           <input nz-input type="number" min="1" max="480" [id]="uid + '-minutes'"
-                 [ngModel]="fullMinutes()" (ngModelChange)="fullMinutes.set($event)" />
+                 [ngModel]="fullMinutes()" (ngModelChange)="fullMinutes.set($event); onFullInput()" />
           <label [for]="uid + '-confirm'">{{ 'mcp.server.confirmName' | translate: { name: s.serverName } }}</label>
           <input nz-input type="text" [id]="uid + '-confirm'" autocomplete="off"
-                 [ngModel]="confirmName()" (ngModelChange)="confirmName.set($event)" />
+                 [ngModel]="confirmName()" (ngModelChange)="confirmName.set($event); onFullInput()" />
         </div>
       }
 
@@ -89,12 +89,15 @@
                   [placeholder]="'mcp.server.rootsPlaceholder' | translate"></textarea>
         <div class="mcp-muted" [id]="uid + '-roots-help'">
           {{ 'mcp.server.rootsHelp' | translate: { max: maxRoots } }}
-          @if (rootsParse().roots.length === 0) {
+          @if (rootsBlank()) {
             <strong>{{ 'mcp.server.rootsEmpty' | translate }}</strong>
           }
         </div>
         @if (rootsError()) {
           <div class="mcp-error" role="alert" data-testid="mcp-roots-error">{{ rootsError() }}</div>
+        }
+        @if (rootsHasFsRoot()) {
+          <div class="mcp-warn" role="note" data-testid="mcp-roots-fsroot">{{ 'mcp.server.rootsFsRoot' | translate }}</div>
         }
       </div>
 

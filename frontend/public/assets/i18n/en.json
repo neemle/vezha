@@ -483,14 +483,20 @@
         "ok": "ok",
         "denied": "denied",
         "error": "error",
+        "limited": "rate limited",
         "unknown": "outcome unknown"
+      },
+      "mode": {
+        "off": "off",
+        "read": "read",
+        "full": "full"
       },
       "bytes": "{{bytes}} bytes",
       "token": "Token \"{{name}}\"",
-      "revokeAll": "{{count}} token(s) revoked",
+      "revokeAll": "{{count}} token revoked|{{count}} tokens revoked",
       "modeSet": "{{server}}: {{from}} to {{to}}",
-      "roots": "{{server}}: {{count}} root(s)",
-      "rootsWidened": "{{server}}: {{count}} root(s), access widened"
+      "roots": "{{server}}: {{count}} root|{{server}}: {{count}} roots",
+      "rootsWidened": "{{server}}: {{count}} root, access widened|{{server}}: {{count}} roots, access widened"
     }
   },
   "agent": {
@@ -811,7 +817,14 @@
       "agentOffline": "The agent is not connected.",
       "agentUnreachable": "The agent did not answer in time.",
       "rateLimited": "Too many requests. Wait a moment and try again.",
-      "network": "The server could not be reached."
+      "network": "The server could not be reached.",
+      "badRequest": "The request was refused as not valid.",
+      "unauthorized": "Your session has expired. Sign in again.",
+      "forbidden": "You do not have permission to do this.",
+      "notFound": "The item was not found.",
+      "conflict": "The request conflicts with the current state. Reload and try again.",
+      "serverError": "The server could not complete the request. Try again later.",
+      "requestFailed": "The request could not be completed."
     },
     "server": {
       "title": "MCP access",
@@ -838,6 +851,7 @@
       "rootsPlaceholder": "/var/www\n/opt/app/logs",
       "rootsHelp": "The effective roots are these intersected with the roots in the agent's own configuration. Absolute paths, no \"..\", at most {{max}} roots.",
       "rootsEmpty": "No roots: no file access.",
+      "rootsFsRoot": "A root of / is the whole file system. The agent refuses a file system root in its own configuration: name the folders you mean.",
       "rootsLine": "Line {{line}}:"
     },
     "probe": {
@@ -855,6 +869,7 @@
         "error": "The agent reported an error",
         "unreadable": "The agent's answer could not be read"
       },
+      "stateOther": "The agent reported a state this version does not know",
       "rootCount": "Host roots",
       "maxReadBytes": "Largest read (bytes)",
       "maxListEntries": "Largest listing (entries)",
@@ -892,9 +907,10 @@
       "revokeTitle": "Revoke token",
       "revokeBody": "Revoke the token \"{{name}}\"? Any client using it stops working at its next call.",
       "revokeAllTitle": "Revoke all tokens",
-      "revokeAllBody": "Revoke all {{count}} token(s) of this cluster? Every client using them stops working at its next call.",
+      "revokeAllBody": "Revoke {{count}} token of this cluster? Every client using it stops working at its next call.|Revoke all {{count}} tokens of this cluster? Every client using them stops working at its next call.",
       "revoked": "Token revoked.",
-      "revokedAll": "{{count}} token(s) revoked.",
+      "revokedAll": "{{count}} token revoked.|{{count}} tokens revoked.",
+      "refresh": "Refresh the list",
       "revokeFailed": "Could not revoke.",
       "loadFailed": "Could not load the tokens.",
       "createFailed": "Could not create the token.",

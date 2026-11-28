@@ -42,6 +42,9 @@ import { LocalDatetimePipe } from '../../shared/pipes';
  */
 export const MCP_PROBE_TIMEOUT_MS = 35_000;
 
+/** The probe states the SPA has a text for (the others read `mcp.probe.stateOther`). */
+const KNOWN_PROBE_STATES: readonly string[] = ['ok', 'disabled', 'unsupported_platform', 'error', 'unreadable'];
+
 let nextCardId = 0;
 
 /**
@@ -131,6 +134,10 @@ export class McpServerCardComponent {
       ? text
       : `${this.translate.instant('mcp.server.rootsLine', { line: err.line })} ${text}`;
   });
+  /** The typed roots hold `/`: the whole file system, which the agent refuses in its own config (a hint, not a block). */
+  readonly rootsHasFsRoot = computed(() => this.rootsParse().roots.includes('/'));
+  /** "No roots" is true only of a blank editor: not while a root is being refused (the parse stops there). */
+  readonly rootsBlank = computed(() => this.rootsParse().error === null && this.rootsParse().roots.length === 0);
   readonly rootsDirty = computed(() => {
     const s = this.settings();
     if (!s) return false;
@@ -231,6 +238,13 @@ export class McpServerCardComponent {
 
   onRootsInput(value: string): void {
     this.rootsText.set(value);
+    // the red message of a failed save is about what was typed before: editing retires it
+    this.saveError.set('');
+  }
+
+  /** Time box or confirmation name edited: the message of a failed save is retired too. */
+  onFullInput(): void {
+    this.saveError.set('');
   }
 
   chooseMode(mode: McpMode): void {
@@ -307,8 +321,9 @@ export class McpServerCardComponent {
     return this.probe()?.state === 'ok';
   }
 
+  /** The text key of a probe state; a state this version does not know reads one localized sentence. */
   probeStateKey(state: McpProbeResult['state']): string {
-    return `mcp.probe.state.${state}`;
+    return KNOWN_PROBE_STATES.includes(state) ? `mcp.probe.state.${state}` : 'mcp.probe.stateOther';
   }
 
   /** The `mcp_fs_<word>` the agent sent, when it is one; anything else is never shown. */

@@ -97,13 +97,28 @@ describe('MCP error codes', () => {
     expect(mcpErrorKey(err(0))).toBe('mcp.error.network');
   });
 
-  it('maps nothing it does not know (the caller shows the backend text, escaped)', () => {
-    expect(mcpErrorKey(err(400, '0x00990001'))).toBeNull();
-    expect(mcpErrorKey(err(500))).toBeNull();
+  it('maps an unknown code by its status class (QA-A6-F05: never the backend text), and no non-HTTP error', () => {
+    expect(mcpErrorKey(err(400, '0x00990001'))).toBe('mcp.error.badRequest');
+    expect(mcpErrorKey(err(401))).toBe('mcp.error.unauthorized');
+    expect(mcpErrorKey(err(403))).toBe('mcp.error.forbidden');
+    expect(mcpErrorKey(err(404))).toBe('mcp.error.notFound');
+    expect(mcpErrorKey(err(409))).toBe('mcp.error.conflict');
+    expect(mcpErrorKey(err(500))).toBe('mcp.error.serverError');
+    expect(mcpErrorKey(err(503, '0x00990001'))).toBe('mcp.error.serverError');
+    expect(mcpErrorKey(err(418))).toBe('mcp.error.requestFailed');
     expect(mcpErrorKey(new Error('x'))).toBeNull();
     expect(mcpErrorKey(null)).toBeNull();
     // a prototype member is no code
-    expect(mcpErrorKey(err(400, 'constructor'))).toBeNull();
+    expect(mcpErrorKey(err(400, 'constructor'))).toBe('mcp.error.badRequest');
+  });
+
+  it('every status-class text exists in en AND uk and is not the same sentence as another', () => {
+    const keys = ['badRequest', 'unauthorized', 'forbidden', 'notFound', 'conflict', 'serverError', 'requestFailed'];
+    for (const tree of [en, uk]) {
+      const texts = keys.map((k) => (tree.mcp.error as Record<string, string>)[k]);
+      for (const t of texts) expect(typeof t === 'string' && t.length > 0).toBe(true);
+      expect(new Set(texts).size).toBe(keys.length);
+    }
   });
 
   it('recognises the 404 that says MCP is off, and only that', () => {
@@ -123,15 +138,19 @@ describe('MCP error codes', () => {
       expect(text).toBe('T(mcp.error.tokenCap)');
     });
 
-    it('an unmapped error is the backend text as it is (the caller escapes it for a toast)', () => {
-      const raw = '<img src=x onerror=alert(1)> & "q"';
-      expect(mcpErrorPlain(err(500, undefined, raw), translate, 'fb')).toBe(raw);
-      // ...and what a toast shows after the caller's escapeHtml is inert
-      expect(escapeHtml(mcpErrorPlain(err(500, undefined, raw), translate, 'fb'))).not.toContain('<');
+    it('an unmapped error is OUR status-class text, never the backend text (QA-A6-F05), whatever the status', () => {
+      const raw = '<img src=x onerror=alert(1)> & "q" internal detail';
+      for (const status of [400, 401, 403, 404, 409, 418, 500, 503]) {
+        const text = mcpErrorPlain(err(status, '0x00990001', raw), translate, 'fb');
+        expect(text, String(status)).toMatch(/^T\(mcp\.error\.[a-zA-Z]+\)$/);
+        expect(text, String(status)).not.toContain('internal detail');
+        // a toast's escapeHtml leaves our text as it is
+        expect(escapeHtml(text)).toBe(text);
+      }
     });
 
-    it('an HTTP error without a text shows the fallback', () => {
-      expect(mcpErrorPlain(new HttpErrorResponse({ status: 500 }), translate, 'fb')).toBe('T(fb)');
+    it('an HTTP error without a body shows the status-class text', () => {
+      expect(mcpErrorPlain(new HttpErrorResponse({ status: 500 }), translate, 'fb')).toBe('T(mcp.error.serverError)');
     });
 
     it('an error that is no HTTP error shows the fallback', () => {

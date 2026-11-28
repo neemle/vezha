@@ -16,12 +16,11 @@ import en from '../../../../public/assets/i18n/en.json';
 import uk from '../../../../public/assets/i18n/uk.json';
 
 /**
- * VEZHA-25 A6 QA. Each case below demonstrates ONE hole of the A6 token card found by the QA pass
- * (the finding id is in the name). The cases are `it.fails`: they PASS while the hole is open (the
- * assertion that states the correct behaviour fails, and vitest counts that as a pass) and turn
- * RED the day the hole is fixed, which is the signal to turn `it.fails` into `it`.
+ * VEZHA-25 A6 QA. Each case below pins ONE behaviour of the A6 token card found by the QA pass (the
+ * finding id is in the name). QA-A6-02, 03 and 04 were expected-fail cases while their findings were
+ * open; since the QA-fix batch they are normal cases that assert the fixed behaviour.
  */
-describe('McpTokensCardComponent QA holes (VEZHA-25 A6)', () => {
+describe('McpTokensCardComponent QA specs (VEZHA-25 A6)', () => {
   const OWNER: MyRole = { role: 'Owner', isPlatformAdmin: false };
   const servers = [{ id: 's1', name: 'web-01', alias: null, hostname: 'web-01.example.com' }] as unknown as Server[];
 
@@ -141,7 +140,7 @@ describe('McpTokensCardComponent QA holes (VEZHA-25 A6)', () => {
   // QA-A6-02: `load()` has no switchMap: two overlapping loads (a revoke refreshes the list while an
   // earlier refresh is still in flight) can answer out of order, and the OLDER answer wins: the
   // list shows a token as active that was just revoked (a security-relevant stale view).
-  it.fails('QA-A6-02: an older list answer arriving last does not replace a newer one', async () => {
+  it('QA-A6-02: an older list answer arriving last does not replace a newer one', async () => {
     const card = await create();
     const first = new Subject<McpTokenList>();
     const second = new Subject<McpTokenList>();
@@ -159,7 +158,7 @@ describe('McpTokensCardComponent QA holes (VEZHA-25 A6)', () => {
   // QA-A6-03: MCP switched off (404 0x0010000F) while the create dialog is open: the card removes
   // itself, the dialog stays with its Create button enabled and NO message (nothing happens when the
   // person clicks); the dialog should close or say why.
-  it.fails('QA-A6-03: a 404 0x0010000F answer to the mint closes the create dialog or says why', async () => {
+  it('QA-A6-03: a 404 0x0010000F answer to the mint closes the create dialog or says why', async () => {
     const card = await create();
     card.openCreate();
     await settle();
@@ -171,17 +170,20 @@ describe('McpTokensCardComponent QA holes (VEZHA-25 A6)', () => {
     card.submitCreate();
     await settle();
     expect(card.createOpen() === false || card.createError() !== '').toBe(true);
+    // the fixed behaviour: the dialog says why, in our words, and cannot submit any more
+    expect(card.createError()).toBe(en.mcp.error.mcpOff);
+    expect(card.canCreate()).toBe(false);
   });
 
   // QA-A6-04: the name input carries maxlength="64", which counts UTF-16 units: a name of 64 astral
   // characters (64 code points, valid for the backend and for validateTokenName) cannot be typed or
   // pasted: the browser cuts it at 32, silently.
-  it.fails('QA-A6-04: the name input does not cut a valid 64 code point name', async () => {
+  it('QA-A6-04: the name input does not cut a valid 64 code point name', async () => {
     const card = await create();
     card.openCreate();
     await settle();
     const input = document.body.querySelector<HTMLInputElement>('.ant-modal input[name="name"]')!;
     const attr = input.getAttribute('maxlength');
-    expect(attr === null || Number(attr) >= 128).toBe(true);
+    expect(attr).toBeNull();
   });
 });

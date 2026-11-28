@@ -327,10 +327,6 @@ const RAW_API_ERROR_ALLOW: Record<string, number> = {
   'app/features/containers/container-list.component.ts': 1, // logsContent signal, shown by {{ }}
   'app/features/integrity/integrity.component.ts': 1, // humanError, escaped again at messageError
   'app/features/web-stats/web-stats.component.ts': 1, // hint, escaped by escapeHtml(hint) at the toast
-  // VEZHA-25 A6 (reviewed): `mcpErrorPlain` returns the backend text of an UNMAPPED MCP error for a `{{ }}`
-  // binding; its three callers' toasts pass it through escapeHtml(...) (the only toast shape
-  // xss-sinks-qa.spec.ts accepts for it), and a mapped code never reaches the backend text at all
-  'app/core/utils/mcp-errors.ts': 1,
 };
 
 /**

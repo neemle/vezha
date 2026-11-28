@@ -13,6 +13,7 @@ import { PaginatorComponent, PageEvent } from '../../shared/components';
 import { RelativeTimePipe } from '../../shared/pipes';
 import { AuditService } from '../../core/api/audit.service';
 import { AuditLog } from '../../core/models/audit-log.model';
+import { pluralText } from '../../core/utils/plural-text';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
 
 /**
@@ -109,11 +110,7 @@ export class AuditListComponent implements OnInit {
         const path = this.meta(row, 'path');
         if (path !== '') parts.push(path);
         const status = this.meta(row, 'status');
-        if (status !== '') {
-          const key = `audit.mcp.status.${status}`;
-          const text = t(key);
-          parts.push(`(${text === key ? status : text})`);
-        }
+        if (status !== '') parts.push(`(${this.word('audit.mcp.status.', status)})`);
         const reason = this.meta(row, 'reason');
         if (reason !== '') parts.push(reason);
         const bytes = this.meta(row, 'bytes');
@@ -124,27 +121,49 @@ export class AuditListComponent implements OnInit {
       case 'McpTokenRevoke':
         return t('audit.mcp.token', { name: this.meta(row, 'tokenName') });
       case 'McpRevokeAll':
-        return t('audit.mcp.revokeAll', { count: this.meta(row, 'revoked') || '0' });
+        return pluralText(this.translate, 'audit.mcp.revokeAll', this.count(row, 'revoked'));
       case 'McpServerModeSet':
         return t('audit.mcp.modeSet', {
           server: this.meta(row, 'serverName'),
-          from: this.meta(row, 'from'),
-          to: this.meta(row, 'to'),
+          from: this.word('audit.mcp.mode.', this.meta(row, 'from')),
+          to: this.word('audit.mcp.mode.', this.meta(row, 'to')),
         });
       case 'McpRootsSet':
-        return t(this.meta(row, 'widened') === 'true' ? 'audit.mcp.rootsWidened' : 'audit.mcp.roots', {
-          server: this.meta(row, 'serverName'),
-          count: this.meta(row, 'count') || '0',
-        });
+        return pluralText(
+          this.translate,
+          this.meta(row, 'widened') === 'true' ? 'audit.mcp.rootsWidened' : 'audit.mcp.roots',
+          this.count(row, 'count'),
+          { server: this.meta(row, 'serverName') },
+        );
       default:
         return '';
     }
   }
 
-  /** A metadata value as text (the backend sends numbers and booleans too), '' when absent. */
+  /**
+   * A metadata value as text: a string, a number or a boolean (what the backend writes), '' when
+   * absent. An object or an array is never stringified (it would read `[object Object]`): it is
+   * treated as absent, so the label falls back to its own placeholder.
+   */
   private meta(row: AuditLog, key: string): string {
     const value: unknown = row.metadata?.[key];
-    return value === undefined || value === null ? '' : String(value);
+    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+      ? String(value)
+      : '';
+  }
+
+  /** A count from the metadata as a whole number, 0 when absent or not a number. */
+  private count(row: AuditLog, key: string): number {
+    const n = Number(this.meta(row, key));
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+
+  /** The translated word for a stored value (`prefix` + value), the stored word itself when there is none. */
+  private word(prefix: string, value: string): string {
+    if (value === '') return '';
+    const key = `${prefix}${value}`;
+    const text = this.translate.instant(key);
+    return text === key ? value : text;
   }
 
   actionColor(action: string): string {

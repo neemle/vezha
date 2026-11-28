@@ -11,9 +11,12 @@
   white-space: nowrap;
 }
 
+// Colours come from the app's theme tokens (`--vzh-*`), as in the token card (QA-A6-F02): the muted
+// text is the theme's text colour at 72 %, readable (about 7:1 dark, 6.6:1 light) in both themes.
 .mcp-intro,
 .mcp-muted {
-  color: var(--ant-text-color-secondary, rgba(0, 0, 0, 0.55));
+  color: var(--vzh-text);
+  color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
   font-size: 13px;
 }
 
@@ -26,17 +29,31 @@
   padding: 6px 10px;
   border-left: 3px solid #faad14;
   background: rgba(250, 173, 20, 0.1);
+  color: var(--vzh-text);
 }
 
+// 70 % of the theme's error colour in its text colour: about 6:1 on white, 6.7:1 on the dark card
+// (the bare #ff4d4f is 3.3:1 on white)
 .mcp-error {
   margin: 8px 0;
   color: #cf1322;
+  color: color-mix(in srgb, var(--vzh-error) 70%, var(--vzh-text));
 }
 
 .mcp-fieldset {
   margin: 12px 0;
   padding: 0;
   border: 0;
+  min-width: 0;
+
+  // the browser's default legend is 21 px; the app's label size is 14 px
+  legend {
+    padding: 0;
+    margin-bottom: 4px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--vzh-text);
+  }
 }
 
 .mcp-radio {

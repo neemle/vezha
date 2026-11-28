@@ -384,10 +384,10 @@ describe('AuditListComponent', { timeout: CASE_TIMEOUT_MS }, () => {
       expect(details).toEqual([
         'Token "ci-bot"',
         'Token "old-bot"',
-        '3 token(s) revoked',
+        '3 tokens revoked',
         'web-01: off to read',
-        'web-01: 2 root(s), access widened',
-        'web-01: 1 root(s)',
+        'web-01: 2 roots, access widened',
+        'web-01: 1 root',
       ]);
     });
 

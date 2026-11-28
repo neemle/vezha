@@ -14,7 +14,7 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { take } from 'rxjs';
+import { Subject, catchError, map, of, switchMap, take } from 'rxjs';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzIconModule } from 'ng-zorro-antd/icon';
@@ -29,7 +29,9 @@ import { McpApiService } from '../../core/api/mcp-api.service';
 import { ServerService } from '../../core/api/server.service';
 import { McpTokenList, McpTokenStatus, McpTokenSummary } from '../../core/models/mcp.model';
 import { Server } from '../../core/models/server.model';
+import { labelDialog } from '../../core/utils/dialog-a11y';
 import { escapeHtml } from '../../core/utils/escape-html';
+import { pluralText } from '../../core/utils/plural-text';
 import { isMcpDisabledError, mcpErrorKey, mcpErrorPlain } from '../../core/utils/mcp-errors';
 import {
   MCP_MAX_ACTIVE_TOKENS,
@@ -147,6 +149,7 @@ export class McpTokensCardComponent implements OnDestroy {
   readonly canCreate = computed(
     () =>
       this.canGrant() &&
+      !this.mcpOff() &&
       !this.creating() &&
       !this.atCap() &&
       validateTokenName(this.newName()) === null &&
@@ -179,8 +182,37 @@ export class McpTokensCardComponent implements OnDestroy {
   private secretRef: NzModalRef | null = null;
 
   private loadRequested = false;
+  /**
+   * Every list load goes through this subject and `switchMap`: a newer load CANCELS the one still
+   * in flight, so an older answer arriving last can never replace a newer one (a revoked token
+   * would read as active until the next load: QA-A6-F04).
+   */
+  private readonly loadRequests = new Subject<void>();
 
   constructor() {
+    this.loadRequests
+      .pipe(
+        switchMap(() =>
+          this.mcp.listTokens(this.clusterId()).pipe(
+            map((list) => ({ list, err: null as unknown })),
+            catchError((err: unknown) => of({ list: null, err })),
+          ),
+        ),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe(({ list, err }) => {
+        this.loading.set(false);
+        if (list !== null) {
+          this.list.set(list);
+          return;
+        }
+        if (isMcpDisabledError(err)) {
+          this.mcpOff.set(true);
+          return;
+        }
+        this.loadError.set(mcpErrorPlain(err, this.translate, 'mcp.tokens.loadFailed'));
+      });
+
     // Nothing is asked of the backend until the caller is known to be a role it answers (a Viewer
     // would only get the 403 `0x00100017`): the first time `canManage` turns true, load once.
     effect(() => {
@@ -206,23 +238,7 @@ export class McpTokensCardComponent implements OnDestroy {
   load(): void {
     this.loading.set(true);
     this.loadError.set('');
-    this.mcp
-      .listTokens(this.clusterId())
-      .pipe(takeUntilDestroyed(this.destroyRef))
-      .subscribe({
-        next: (l) => {
-          this.loading.set(false);
-          this.list.set(l);
-        },
-        error: (err: unknown) => {
-          this.loading.set(false);
-          if (isMcpDisabledError(err)) {
-            this.mcpOff.set(true);
-            return;
-          }
-          this.loadError.set(mcpErrorPlain(err, this.translate, 'mcp.tokens.loadFailed'));
-        },
-      });
+    this.loadRequests.next();
   }
 
   private loadServers(): void {
@@ -262,14 +278,16 @@ export class McpTokensCardComponent implements OnDestroy {
     this.newServerIds.set([]);
     this.createError.set('');
     this.createOpen.set(true);
+    const title = this.translate.instant('mcp.create.title');
     this.createRef = this.modal.create({
-      nzTitle: this.translate.instant('mcp.create.title'),
+      nzTitle: title,
       nzContent: this.createTpl(),
       nzFooter: this.createFooter(),
       nzMaskClosable: false,
       // the X and Escape
       nzOnCancel: () => this.cancelCreate(),
     });
+    labelDialog(this.createRef, title);
   }
 
   cancelCreate(): void {
@@ -318,8 +336,9 @@ export class McpTokensCardComponent implements OnDestroy {
           this.copyFailed.set(false);
           // The only place the secret is kept: the one-time dialog reads it, closing clears it.
           this.secret.set(created.token);
+          const secretTitle = this.translate.instant('mcp.secret.title');
           this.secretRef = this.modal.create({
-            nzTitle: this.translate.instant('mcp.secret.title'),
+            nzTitle: secretTitle,
             nzContent: this.secretTpl(),
             nzFooter: this.secretFooter(),
             // a click outside or Escape must not lose a secret that cannot be shown again
@@ -328,13 +347,18 @@ export class McpTokensCardComponent implements OnDestroy {
             // the X
             nzOnCancel: () => this.closeSecret(),
           });
+          labelDialog(this.secretRef, secretTitle);
           this.statusText.set(this.translate.instant('mcp.tokens.createdStatus'));
           this.load();
         },
         error: (err: unknown) => {
           this.creating.set(false);
           if (isMcpDisabledError(err)) {
+            // The card removes itself; the dialog (open in its own overlay) says why and cannot
+            // submit any more (`canCreate` needs `!mcpOff()`): QA-A6-F06
             this.mcpOff.set(true);
+            this.createError.set(this.translate.instant('mcp.error.mcpOff'));
+            this.statusText.set(this.createError());
             return;
           }
           // The cap: refresh the count so the button reflects it.
@@ -409,14 +433,16 @@ export class McpTokensCardComponent implements OnDestroy {
 
   confirmRevoke(token: McpTokenSummary): void {
     if (!this.canManage() || token.status === 'revoked') return;
-    this.modal.confirm({
-      nzTitle: this.translate.instant('mcp.tokens.revokeTitle'),
+    const title = this.translate.instant('mcp.tokens.revokeTitle');
+    const ref = this.modal.confirm({
+      nzTitle: title,
       nzContent: this.translate.instant('mcp.tokens.revokeBody', { name: escapeHtml(token.name) }),
       nzOkText: this.translate.instant('mcp.tokens.revoke'),
       nzOkDanger: true,
       nzCancelText: this.translate.instant('mcp.common.cancel'),
       nzOnOk: () => this.revoke(token),
     });
+    labelDialog(ref, title);
   }
 
   private revoke(token: McpTokenSummary): void {
@@ -440,14 +466,16 @@ export class McpTokensCardComponent implements OnDestroy {
   confirmRevokeAll(): void {
     if (!this.canRevokeAll()) return;
     const count = (this.list()?.tokens ?? []).filter((t) => t.status !== 'revoked').length;
-    this.modal.confirm({
-      nzTitle: this.translate.instant('mcp.tokens.revokeAllTitle'),
-      nzContent: this.translate.instant('mcp.tokens.revokeAllBody', { count }),
+    const title = this.translate.instant('mcp.tokens.revokeAllTitle');
+    const ref = this.modal.confirm({
+      nzTitle: title,
+      nzContent: pluralText(this.translate, 'mcp.tokens.revokeAllBody', count),
       nzOkText: this.translate.instant('mcp.tokens.revokeAll'),
       nzOkDanger: true,
       nzCancelText: this.translate.instant('mcp.common.cancel'),
       nzOnOk: () => this.revokeAll(),
     });
+    labelDialog(ref, title);
   }
 
   private revokeAll(): void {
@@ -456,7 +484,7 @@ export class McpTokensCardComponent implements OnDestroy {
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (r) => {
-          const text = this.translate.instant('mcp.tokens.revokedAll', { count: r.revoked });
+          const text = pluralText(this.translate, 'mcp.tokens.revokedAll', r.revoked);
           this.statusText.set(text);
           this.message.success(escapeHtml(text));
           this.load();

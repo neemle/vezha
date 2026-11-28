@@ -17,6 +17,12 @@
           {{ 'mcp.tokens.revokeAll' | translate }}
         </button>
       }
+      <button nz-button nzSize="small" type="button" data-testid="mcp-refresh"
+              [attr.aria-label]="'mcp.tokens.refresh' | translate"
+              [title]="'mcp.tokens.refresh' | translate"
+              (click)="load()">
+        <span nz-icon nzType="reload" [nzSpin]="loading()"></span>
+      </button>
       <span class="mcp-muted" data-testid="mcp-count">
         {{ 'mcp.tokens.count' | translate: { count: activeCount(), limit: limit() } }}
       </span>
@@ -44,7 +50,11 @@
       @if (visibleTokens().length === 0) {
         <p class="mcp-muted" data-testid="mcp-empty">{{ 'mcp.tokens.empty' | translate }}</p>
       } @else {
-        <nz-table #tokenTable [nzData]="visibleTokens()" [nzShowPagination]="false" nzSize="small" nzBordered>
+        <!-- The table needs about 880 px (uk): on a narrower card it scrolls INSIDE this box, so
+             Status and Revoke stay reachable and the page itself never scrolls sideways (QA-A6-F01). -->
+        <div class="mcp-table-scroll" role="region" tabindex="0" data-testid="mcp-table-scroll"
+             [attr.aria-label]="'mcp.tokens.title' | translate">
+        <nz-table #tokenTable class="mcp-table" [nzData]="visibleTokens()" [nzShowPagination]="false" nzSize="small" nzBordered>
           <thead>
             <tr>
               <th>{{ 'mcp.tokens.col.prefix' | translate }}</th>
@@ -93,6 +103,7 @@
             }
           </tbody>
         </nz-table>
+        </div>
       }
     }
 
@@ -104,7 +115,7 @@
 <ng-template #createTpl>
         <form class="mcp-form" (ngSubmit)="submitCreate()" data-testid="mcp-create-form">
           <label [for]="uid + '-name'">{{ 'mcp.create.name' | translate }}</label>
-          <input nz-input type="text" [id]="uid + '-name'" name="name" autocomplete="off" maxlength="64"
+          <input nz-input type="text" [id]="uid + '-name'" name="name" autocomplete="off"
                  [attr.aria-invalid]="nameError() ? 'true' : null"
                  [ngModel]="newName()" (ngModelChange)="newName.set($event)" />
           @if (nameError()) {

@@ -33,6 +33,26 @@ const UNSAFE_RANGES: readonly (readonly [number, number])[] = [
   [0xfff9, 0xfffb], // interlinear annotation
 ];
 
+/**
+ * A UTF-16 surrogate with no partner (a high one not followed by a low one, or a low one not
+ * preceded by a high one). It is not text: `JSON.stringify` writes it as a `\ud800` escape and the
+ * backend's JSON parser refuses the whole body with a generic 400 (the body reaches the backend as
+ * UTF-8, where a lone surrogate cannot be written). Refused here with the other bad characters.
+ */
+export function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+      else return true;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function hasUnsafeChar(text: string): boolean {
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0;
@@ -49,9 +69,12 @@ export type McpValidation = string | null;
 /** The name of a token: trimmed, 1 to 64 characters, no control or invisible character. */
 export function validateTokenName(raw: string): McpValidation {
   const name = raw.trim();
+  // by code point, as the backend counts (`chars().count()` in `token::valid_name`), never by UTF-16 unit
   const length = Array.from(name).length;
   if (length === 0) return 'mcp.validation.nameRequired';
-  if (length > MCP_NAME_MAX_CHARS || hasUnsafeChar(name)) return 'mcp.validation.nameInvalid';
+  if (length > MCP_NAME_MAX_CHARS || hasUnsafeChar(name) || hasLoneSurrogate(name)) {
+    return 'mcp.validation.nameInvalid';
+  }
   return null;
 }
 
@@ -67,7 +90,7 @@ function utf8Bytes(text: string): number {
 export function validateRoot(root: string): McpValidation {
   if (utf8Bytes(root) > MCP_MAX_ROOT_BYTES) return 'mcp.validation.rootTooLong';
   if (!root.startsWith('/')) return 'mcp.validation.rootNotAbsolute';
-  if (hasUnsafeChar(root) || root.includes('\\')) return 'mcp.validation.rootBadChar';
+  if (hasUnsafeChar(root) || hasLoneSurrogate(root) || root.includes('\\')) return 'mcp.validation.rootBadChar';
   if (root.split('/').includes('..')) return 'mcp.validation.rootDotDot';
   return null;
 }

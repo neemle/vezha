@@ -115,6 +115,7 @@
       <!-- VEZHA-25 A6 (TL-A3-10): a changed role is a changed grantor. -->
       <p class="members-mcp-note" data-testid="members-mcp-note">{{ 'clusters.mcpMemberNote' | translate }}</p>
       @if (members().length > 0) {
+        <div class="table-scroll">
         <nz-table
           #memberTable
           [nzData]="members()"
@@ -147,6 +148,7 @@
             }
           </tbody>
         </nz-table>
+        </div>
       }
 
       <nz-divider />
@@ -173,6 +175,7 @@
     <!-- Pending Invitations -->
     @if (invitations().length > 0) {
       <nz-card [nzTitle]="'clusters.pendingInvitations' | translate" class="invitations-card">
+        <div class="table-scroll">
         <nz-table
           #invitationTable
           [nzData]="invitations()"
@@ -214,6 +217,7 @@
             }
           </tbody>
         </nz-table>
+        </div>
       </nz-card>
     }
 

@@ -12,10 +12,10 @@ import en from '../../../../public/assets/i18n/en.json';
 import uk from '../../../../public/assets/i18n/uk.json';
 
 /**
- * VEZHA-25 A6 QA: holes of the per-server card. `it.fails` cases PASS while the hole is open and
- * turn RED when it is fixed (then turn them into `it`).
+ * VEZHA-25 A6 QA: the per-server card. QA-A6-14, 15 and 16 were expected-fail cases while their
+ * findings were open; since the QA-fix batch they are normal cases.
  */
-describe('McpServerCardComponent QA holes (VEZHA-25 A6)', () => {
+describe('McpServerCardComponent QA specs (VEZHA-25 A6)', () => {
   const OWNER: MyRole = { role: 'Owner', isPlatformAdmin: false };
   const settings: McpServerSettings = {
     serverId: 's1', serverName: 'web-01', mode: 'read', effectiveMode: 'read', fullUntil: null, fullActive: false,
@@ -77,7 +77,7 @@ describe('McpServerCardComponent QA holes (VEZHA-25 A6)', () => {
   });
 
   // QA-A6-14: a probe state the SPA does not know (the backend adds one) renders the raw i18n key.
-  it.fails('QA-A6-14: an unknown probe state does not show a raw i18n key', async () => {
+  it('QA-A6-14: an unknown probe state does not show a raw i18n key', async () => {
     const card = await create();
     api['probe'].mockReturnValue(of(probe({ state: 'martian' as McpProbeResult['state'] })));
     card.runProbe();
@@ -87,7 +87,7 @@ describe('McpServerCardComponent QA holes (VEZHA-25 A6)', () => {
 
   // QA-A6-15: with an invalid root the editor says "No roots: no file access." while the box is full
   // of text (the parse stops at the first refusal, so the list is empty): misleading next to the error.
-  it.fails('QA-A6-15: no "No roots" message is shown while a root is being refused', async () => {
+  it('QA-A6-15: no "No roots" message is shown while a root is being refused', async () => {
     await create();
     const box = el().querySelector<HTMLTextAreaElement>('textarea')!;
     box.value = 'relative/path';
@@ -99,7 +99,7 @@ describe('McpServerCardComponent QA holes (VEZHA-25 A6)', () => {
 
   // QA-A6-16: a failed save leaves its red message on screen while the person keeps editing the
   // roots (or picks another mode): it is cleared only by chooseMode() or a new save.
-  it.fails('QA-A6-16: editing the roots clears the previous save error', async () => {
+  it('QA-A6-16: editing the roots clears the previous save error', async () => {
     const card = await create();
     card.saveError.set('The server could not be reached.');
     const box = el().querySelector<HTMLTextAreaElement>('textarea')!;

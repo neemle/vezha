@@ -685,7 +685,7 @@ describe('McpTokensCardComponent (VEZHA-25 A6)', () => {
       expect(String(opts.nzContent)).toContain('2');
       (opts.nzOnOk as () => void)();
       expect(api['revokeAll']).toHaveBeenCalledWith(CID);
-      expect(message.success).toHaveBeenCalledWith('2 token(s) revoked.');
+      expect(message.success).toHaveBeenCalledWith('2 tokens revoked.');
       expect(api['listTokens']).toHaveBeenCalledTimes(2);
     });
 

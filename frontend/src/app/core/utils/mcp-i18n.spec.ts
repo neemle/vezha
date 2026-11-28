@@ -49,7 +49,8 @@ const DYNAMIC: Record<string, string[]> = {
     'McpServerModeSet',
     'McpRootsSet',
   ],
-  'audit.mcp.status.': ['started', 'ok', 'denied', 'error', 'unknown'],
+  'audit.mcp.status.': ['started', 'ok', 'denied', 'error', 'limited', 'unknown'],
+  'audit.mcp.mode.': ['off', 'read', 'full'],
 };
 
 function lookup(tree: unknown, path: string): unknown {
@@ -71,7 +72,9 @@ function leaves(tree: unknown, prefix: string, out: Map<string, string> = new Ma
 }
 
 function params(text: string): string[] {
-  return [...text.matchAll(/\{\{\s*(\w+)\s*\}\}/g)].map((m) => m[1]).sort();
+  // the NAMES, once each: a plural text repeats a name in every form (`one|other`), and the two
+  // languages hold a different number of forms
+  return [...new Set([...text.matchAll(/\{\{\s*(\w+)\s*\}\}/g)].map((m) => m[1]))].sort();
 }
 
 /** The `mcp.*`, `audit.mcp*` and `clusters.mcp*` keys written out in a source text. */

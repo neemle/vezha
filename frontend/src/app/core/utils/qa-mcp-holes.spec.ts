@@ -4,8 +4,9 @@ import { parseRoots, validateRoot, validateTokenName } from './mcp-validation';
 import en from '../../../../public/assets/i18n/en.json';
 
 /**
- * VEZHA-25 A6 QA: holes in the pure helpers. `it.fails` cases PASS while the hole is open and turn
- * RED when it is fixed (then turn them into `it`). The plain `it` cases pin what is right.
+ * VEZHA-25 A6 QA: the pure helpers. The cases of QA-A6-11 and QA-A6-12 were expected-fail cases while
+ * those findings were open and are normal cases since the QA-fix batch (the lone surrogate is
+ * refused; a status with no mapped code has a text of ours).
  */
 describe('MCP helpers QA (VEZHA-25 A6)', () => {
   const http = (status: number, error: unknown) => new HttpErrorResponse({ status, error });
@@ -39,14 +40,14 @@ describe('MCP helpers QA (VEZHA-25 A6)', () => {
     });
   });
 
-  describe('holes', () => {
+  describe('fixed findings', () => {
     // QA-A6-11: a lone UTF-16 surrogate passes both validators. JSON.stringify writes it as \ud800,
     // which the backend's JSON parser refuses with a generic 400 (no mcp code): the person is told
     // nothing useful, and the UI said the value was fine.
-    it.fails('QA-A6-11: a lone surrogate is refused in a token name', () => {
+    it('QA-A6-11: a lone surrogate is refused in a token name', () => {
       expect(validateTokenName('ab\ud800')).not.toBeNull();
     });
-    it.fails('QA-A6-11b: a lone surrogate is refused in a root', () => {
+    it('QA-A6-11b: a lone surrogate is refused in a root', () => {
       expect(validateRoot('/a\ud800')).not.toBeNull();
     });
 
@@ -54,7 +55,7 @@ describe('MCP helpers QA (VEZHA-25 A6)', () => {
     // (English, unlocalised, possibly internal) text: `mcpErrorKey` is null for 400 / 403 / 404 / 409 /
     // 500 / 503 that carry no mapped code. The brief asks that every refusal path read in OUR text.
     for (const status of [400, 401, 403, 404, 409, 500, 503]) {
-      it.fails(`QA-A6-12: status ${status} with an unmapped code maps to a text of ours`, () => {
+      it(`QA-A6-12: status ${status} with an unmapped code maps to a text of ours`, () => {
         expect(mcpErrorKey(http(status, { code: '0x00999999', error: 'internal detail from the backend' }))).not.toBeNull();
       });
     }

@@ -2,8 +2,13 @@
   margin-top: 16px;
 }
 
+// Colours come from the app's theme tokens (`--vzh-*`, set per theme in styles.scss), never from a
+// fixed value: a fixed black at 55 % was unreadable on the dark page (QA-A6-F02). The muted text is
+// the theme's text colour at 72 %: about 7:1 on the dark card and 6.6:1 on the light one (the
+// theme's own secondary token is 4.8:1 dark but 3.4:1 light, below AA).
 .mcp-muted {
-  color: var(--ant-text-color-secondary, rgba(0, 0, 0, 0.55));
+  color: var(--vzh-text);
+  color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
   font-size: 13px;
 }
 
@@ -36,11 +41,15 @@
   padding: 6px 10px;
   border-left: 3px solid #faad14;
   background: rgba(250, 173, 20, 0.1);
+  color: var(--vzh-text);
 }
 
+// The theme's error colour is #ff4d4f in both themes: 5.1:1 on the dark card but 3.3:1 on white.
+// Mixed 70 % into the theme's text colour it is about 6:1 in light and 6.7:1 in dark.
 .mcp-error {
   margin: 8px 0;
   color: #cf1322;
+  color: color-mix(in srgb, var(--vzh-error) 70%, var(--vzh-text));
 }
 
 .mcp-mono {
@@ -56,6 +65,16 @@
   margin: 8px 0;
   padding: 0;
   border: 0;
+  min-width: 0;
+
+  // the browser's default legend is 21 px, larger than the dialog title (16 px): the app's 14 px
+  legend {
+    padding: 0;
+    margin-bottom: 4px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--vzh-text);
+  }
 }
 
 .mcp-server-list {
@@ -63,18 +82,40 @@
   overflow: auto;
 }
 
+// The token table needs about 880 px; narrower cards scroll it inside this box.
+.mcp-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.mcp-table {
+  display: block;
+  min-width: 900px;
+}
+
+// The secret box takes a row of its own (the Copy button sits under it), so the token has the whole
+// width of the dialog: the 47 to 53 character token is fully visible on a desktop dialog, and on a
+// phone the box scrolls sideways inside itself (it stays one selectable, read-only field).
 .mcp-secret-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+
+  input {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
 }
 
 .mcp-subtitle {
   margin-top: 16px;
 }
 
+// white-space keeps the command's spaces; a line breaks at a space first and inside a word only when
+// nothing else fits (word-break: break-all cut `localhost:430|0/mcp` in the middle)
 .mcp-example {
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   padding: 8px;
   background: rgba(127, 127, 127, 0.12);
 }
