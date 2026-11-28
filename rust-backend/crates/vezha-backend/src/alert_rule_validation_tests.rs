@@ -36,6 +36,11 @@ mod threshold_order;
 // VEZHA-34 D3b: the characterization of the validators that move into vezha_domain::alert_rule
 mod d3b_characterization;
 
+// VEZHA-34 D3b QA: the old validators as an oracle, the differential against them, and the handlers end to end
+mod qa_d3b_differential;
+mod qa_d3b_http;
+mod qa_d3b_oracle;
+
 // ---------------------------------------------------------------------------------------------
 // the validator itself
 // ---------------------------------------------------------------------------------------------

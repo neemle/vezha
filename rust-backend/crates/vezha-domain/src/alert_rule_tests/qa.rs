@@ -58,7 +58,8 @@ fn qa_the_default_threshold_of_a_create_is_dead_behind_the_input_check() {
                                 cooldown,
                             );
                             let accepted =
-                                validate_alert_rule_input(&AlertRuleInput::for_create(&fields)).is_ok();
+                                validate_alert_rule_input(&AlertRuleInput::for_create(&fields))
+                                    .is_ok();
                             let thresholds = AlertThresholds::of_create(&fields);
                             if accepted {
                                 passed += 1;
@@ -87,7 +88,8 @@ fn qa_the_default_threshold_of_a_create_is_dead_behind_the_input_check() {
     }
     assert!(passed > 0 && with_default > 0, "{passed} {with_default}");
     // called alone, the default is 0 (the old behaviour: not a regression, and not reachable through the input check)
-    let alone = AlertThresholds::of_create(&create_fields("Above", (true, None), (true, None), None));
+    let alone =
+        AlertThresholds::of_create(&create_fields("Above", (true, None), (true, None), None));
     assert_eq!((alone.warn, alone.crit), (Some(0), Some(0)));
 }
 
@@ -120,8 +122,24 @@ fn qa_the_input_check_names_the_first_violation_in_the_documented_order() {
 /// The input check never answers `WarningUnreachable`, the order check answers nothing else.
 #[test]
 fn qa_each_check_answers_only_its_own_variants() {
-    let comparators = [None, Some("Above"), Some("above"), Some("Below"), Some("below"), Some("x"), Some("")];
-    let cooldowns = [None, Some(i32::MIN), Some(0), Some(1), Some(86_400), Some(86_401), Some(i32::MAX)];
+    let comparators = [
+        None,
+        Some("Above"),
+        Some("above"),
+        Some("Below"),
+        Some("below"),
+        Some("x"),
+        Some(""),
+    ];
+    let cooldowns = [
+        None,
+        Some(i32::MIN),
+        Some(0),
+        Some(1),
+        Some(86_400),
+        Some(86_401),
+        Some(i32::MAX),
+    ];
     for comparator in comparators {
         for cooldown in cooldowns {
             for bits in 0..16u8 {
@@ -148,10 +166,22 @@ fn qa_each_check_answers_only_its_own_variants() {
             for crit in THRESHOLDS {
                 for stored in [
                     None,
-                    Some(AlertThresholds { comparator, warn, crit }),
-                    Some(AlertThresholds { comparator: None, warn: Some(0), crit: Some(0) }),
+                    Some(AlertThresholds {
+                        comparator,
+                        warn,
+                        crit,
+                    }),
+                    Some(AlertThresholds {
+                        comparator: None,
+                        warn: Some(0),
+                        crit: Some(0),
+                    }),
                 ] {
-                    let after = AlertThresholds { comparator, warn, crit };
+                    let after = AlertThresholds {
+                        comparator,
+                        warn,
+                        crit,
+                    };
                     let result = validate_alert_rule_threshold_order(after, stored);
                     assert!(
                         matches!(result, Ok(()) | Err(AlertRuleError::WarningUnreachable)),
@@ -187,8 +217,16 @@ fn qa_the_order_check_is_a_comparison_of_the_whole_i32_range() {
         }
     };
     let check = |comparator: Option<Comparator>, warn: Option<i32>, crit: Option<i32>| {
-        let after = AlertThresholds { comparator, warn, crit };
-        assert_eq!(after.warning_is_unreachable(), model(comparator, warn, crit), "{after:?}");
+        let after = AlertThresholds {
+            comparator,
+            warn,
+            crit,
+        };
+        assert_eq!(
+            after.warning_is_unreachable(),
+            model(comparator, warn, crit),
+            "{after:?}"
+        );
         let refused = validate_alert_rule_threshold_order(after, None).is_err();
         assert_eq!(refused, model(comparator, warn, crit), "{after:?}");
         // a stored rule that differs in one value: judged like a create
@@ -205,7 +243,10 @@ fn qa_the_order_check_is_a_comparison_of_the_whole_i32_range() {
             );
         }
         // the same rule: never refused
-        assert!(validate_alert_rule_threshold_order(after, Some(after)).is_ok(), "{after:?}");
+        assert!(
+            validate_alert_rule_threshold_order(after, Some(after)).is_ok(),
+            "{after:?}"
+        );
     };
     for comparator in [None, Some(Comparator::Above), Some(Comparator::Below)] {
         for warn in THRESHOLDS {
@@ -263,7 +304,11 @@ fn qa_a_stored_level_that_is_off_is_not_looked_at() {
                 crit_threshold: None,
                 cooldown_seconds: None,
             };
-            assert_eq!(AlertThresholds::after_update(&nothing, &stored), rule, "an empty update leaves the rule as it is");
+            assert_eq!(
+                AlertThresholds::after_update(&nothing, &stored),
+                rule,
+                "an empty update leaves the rule as it is"
+            );
             // and an empty update never counts as enabling anything
             let input = AlertRuleInput::for_update(&nothing, warn_on, crit_on);
             assert_eq!(validate_alert_rule_input(&input), Ok(()));
