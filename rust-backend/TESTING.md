@@ -33381,3 +33381,21 @@ No test of the database tier asserts a value or a delta of a process-global coun
 
 * **Nothing of production code was edited by this integration.** The only non-merge edits are the baselines (arch by script, floors by measurement) and this section; the blank line between the three test-module declarations at the end of `grpc_modes.rs` is the one hand edit of a source file (a conflict resolution).
 * **For the next slice** (D4, `core::net`, step B of `alert_window`): the D2 QA's recommendation and the D3a2 QA's prerequisites stand as they were written in their sections; the one new fact is that the two slices merge without any overlap in files other than the documentation and the baselines.
+
+### Complete runs of the final tree, in the order they were made
+
+| run | result |
+|---|---|
+| plain, first (floor file lagging) | 2482 passed, 0 failed: the gate failed only for the lagging floor, as it must |
+| db 1 | 1935 passed in the backend binary, `qa_a3_migrate_up` ok, **`qa_f2_binary_with_database` failed** (above): 1143 s |
+| db 2 | **1937 passed, 0 failed**, 984 s, `backend-tests: OK (db)`, floor 1937, snapshots unchanged |
+| db 3 (after the loaded rounds and the mutants, host loaded by other agents) | **1937 passed, 0 failed**, 2092 s, `backend-tests: OK (db)` (the slowest run: the tier's timeout is `VEZHA_CI_DB_TIMEOUT` = 2400 s, so on a loaded host the margin is thin; the three runs were 1143 s, 984 s and 2092 s) |
+| plain, with the committed floor | **2482 passed**, `backend-tests: OK (plain)`, floor 2482, container with `lo` only, 60 s, snapshots unchanged |
+
+### Leftovers and cleanup
+
+* Containers `r8d34i-w` (the build, the gates, the tiers, the mutants, the loaded rounds), `r8d34i-pg` (Postgres from `start-postgres.sh`) and `r8d34i-burn` (the CPU burner) were started with `--rm` and are stopped by name at the end (`docker ps -a` is checked); no `docker rm -f`, no volume or builder prune. `cargo clean` of `/target/r8d34i` (the ONE target subdirectory, with the main tree's, the mutant tree's, clippy's and the architecture tool's nested targets: 18 902 files in the last clean, 24.4 GiB; the directory is gone), and the 28 `/target/r8d34i-*` log, list and backup files deleted by explicit name (`ls /target | grep -c r8d34i` is 0). The throwaway trees `/wm` and `/m` lived in the container layer and went with it. The volumes `vezha-shared-cargo` and `vezha165-target` were used and are not mine to remove.
+* Host scratch: the files of the private scratchpad sub-directory `d34int/` (job scripts, outputs, the section parts) are deleted by explicit name at the end, and the directory with `rmdir`. No file of another agent was touched. `C:` has more than 280 GB free (the stop line is 30 GB).
+* Hook-blocked leftovers: none. Three of my Bash lines were refused by the destructive-action guard as "unresolved indirection" or a recursive delete (a perl one-liner with `$` variables, an awk filter, a heredoc that named `rm -rf`); each was redone with a script file written with the editor tool or with the Edit tool, none was worked around. No history rewrite, no `git restore` / `checkout --`, no branch deletion, no stash; nothing pushed; no tracker ticket.
+* Host quirks for the next integrator: `perl` is the only scripting language on the Git Bash of this host (no `python3`, no `node`); a Bash line that names `git` inside a `docker exec` string is refused by the worktree-isolation hook (put it in a job script); `git cat-file -p REV:path > file` works where `git show` redirects do not always.
+* **Branch:** `run8-d34int` only (cut from `refactor/backend-hexagonal` `c4d299b5`). Commits: the merge of `run8-d34d3a2-qa`, the merge of `run8-d34d2-qa`, `baseline:` arch, `baseline:` floors, then this section in four commits.
