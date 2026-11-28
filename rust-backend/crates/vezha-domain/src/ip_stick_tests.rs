@@ -90,8 +90,18 @@ fn the_pinned_text_is_the_canonical_one_and_a_fixed_point() {
 #[test]
 fn the_pin_is_written_only_when_the_row_would_change_and_never_for_a_geo_blocked_address() {
     // mode TRUE: only when the canonical text differs from the stored pin
-    assert!(!pin_wanted(true, "203.0.113.50", addr("203.0.113.50"), false));
-    assert!(pin_wanted(true, "203.0.113.50", addr("198.51.100.9"), false));
+    assert!(!pin_wanted(
+        true,
+        "203.0.113.50",
+        addr("203.0.113.50"),
+        false
+    ));
+    assert!(pin_wanted(
+        true,
+        "203.0.113.50",
+        addr("198.51.100.9"),
+        false
+    ));
     assert!(pin_wanted(true, "", addr("198.51.100.9"), false));
     assert!(!pin_wanted(
         true,
@@ -101,7 +111,12 @@ fn the_pin_is_written_only_when_the_row_would_change_and_never_for_a_geo_blocked
     ));
     // mode FALSE: only while no pin is known, never to replace one (a pin that is no address is still a pin)
     assert!(pin_wanted(false, "", addr("198.51.100.9"), false));
-    assert!(!pin_wanted(false, "203.0.113.50", addr("198.51.100.9"), false));
+    assert!(!pin_wanted(
+        false,
+        "203.0.113.50",
+        addr("198.51.100.9"),
+        false
+    ));
     assert!(!pin_wanted(false, "junk", addr("198.51.100.9"), false));
     // F3: a geo-blocked address is never pinned, whatever the mode and the pin
     for mode in [true, false] {
@@ -161,8 +176,8 @@ fn the_decisions_over_a_grid_follow_the_reference() {
         for pinned in pins {
             for eff in addresses {
                 let effective = addr(eff);
-                let want = !mode
-                    && parse_address(pinned).is_some_and(|p| p != effective.to_canonical());
+                let want =
+                    !mode && parse_address(pinned).is_some_and(|p| p != effective.to_canonical());
                 assert_eq!(
                     is_mismatch(mode, pinned, Some(effective)),
                     want,
