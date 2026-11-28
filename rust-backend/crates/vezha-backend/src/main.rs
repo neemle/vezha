@@ -65,6 +65,8 @@ mod audit_command_tests;
 mod audit_integration_tests;
 mod audit_retention;
 #[cfg(test)]
+mod audit_retention_hard_qa_tests;
+#[cfg(test)]
 mod audit_retention_qa_tests;
 #[cfg(test)]
 mod audit_retention_survivor_tests;
@@ -210,6 +212,8 @@ mod mcp_a5_qa_tests;
 mod mcp_admin_tests;
 #[cfg(test)]
 mod mcp_authz_tests;
+#[cfg(test)]
+mod mcp_hard_qa_tests;
 #[cfg(test)]
 mod mcp_qa_tests;
 #[cfg(test)]
