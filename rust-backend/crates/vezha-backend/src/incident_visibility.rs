@@ -15,36 +15,7 @@ use uuid::Uuid;
 
 use crate::{ApiError, AuthContext, Incident, db_error, get_member_role_db};
 
-/// What a caller may see of the incidents of one cluster.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IncidentVisibility {
-    /// Every incident (Admin, Owner, platform admin, any role the list does not narrow).
-    All,
-    /// Global incidents only (Viewer).
-    GlobalOnly,
-    /// Global incidents and those opened by a rule (or rule group) of the cluster that targets
-    /// the Manager (the user id the condition binds).
-    ManagerScope(Uuid),
-}
-
 impl IncidentVisibility {
-    /// The view of a caller whose member role in the incident's cluster is `role`.
-    pub(crate) fn for_role(role: &str, user_id: Uuid) -> Self {
-        match role {
-            "Viewer" => Self::GlobalOnly,
-            "Manager" => Self::ManagerScope(user_id),
-            _ => Self::All,
-        }
-    }
-
-    /// The value to bind at the placeholder `condition` was given, if it uses one.
-    pub(crate) fn bound_user(&self) -> Option<Uuid> {
-        match self {
-            Self::ManagerScope(user_id) => Some(*user_id),
-            Self::All | Self::GlobalOnly => None,
-        }
-    }
-
     /// The SQL condition on `incidents` this view selects by. `user_param` is the 1-based number
     /// of the placeholder that [`bound_user`](Self::bound_user) is bound to; a view that has no
     /// bound user does not mention it, so the caller binds the parameter only when there is one.

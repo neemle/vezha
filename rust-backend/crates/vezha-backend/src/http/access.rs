@@ -756,18 +756,6 @@ pub(crate) async fn require_license_of_cluster_owner_db(
     Ok(())
 }
 
-/// Returns numeric rank for cluster roles (lower = more privileged).
-/// Owner=1, Admin=2, Manager=3, Viewer=4. Unknown roles return u8::MAX.
-pub(crate) fn cluster_role_rank(role: &str) -> u8 {
-    match role {
-        "Owner" => 1,
-        "Admin" => 2,
-        "Manager" => 3,
-        "Viewer" => 4,
-        _ => u8::MAX,
-    }
-}
-
 /// The lowest cluster role that may mint a server JOIN OTP (`generate_join_otp`) or a
 /// server RECONNECT OTP (`generate_reconnect_otp`) (VEZHA-197). A join OTP lets whoever
 /// holds it enrol a server into the cluster and a reconnect OTP lets an agent take over

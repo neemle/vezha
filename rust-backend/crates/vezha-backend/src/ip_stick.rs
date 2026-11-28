@@ -41,27 +41,6 @@ use std::net::IpAddr;
 
 use crate::proto::v1 as grpc;
 
-/// The text form of an address as it is pinned and compared: the canonical one (an IPv4-mapped
-/// IPv6 address is the IPv4 address).
-pub(crate) fn pinned_text(ip: IpAddr) -> String {
-    ip.to_canonical().to_string()
-}
-
-/// True when `ip_stick_mode` is off, an address is pinned and the effective address is another
-/// one. See the module text for what is NOT a mismatch.
-pub(crate) fn is_mismatch(ip_stick_mode: bool, pinned: &str, effective: Option<IpAddr>) -> bool {
-    if ip_stick_mode {
-        return false;
-    }
-    let Some(effective) = effective else {
-        return false;
-    };
-    let Some(pinned) = crate::client_ip::parse_address(pinned) else {
-        return false;
-    };
-    pinned != effective.to_canonical()
-}
-
 /// The pin. `$1` server, `$2` the effective address text. It writes only when the row has to
 /// change (so the 30 s refresh of a steady stream writes nothing), and returns the pin and the
 /// mode of the row it wrote (no row: nothing was written, [`READ_PIN_SQL`] says what stands).
@@ -76,48 +55,6 @@ pub(crate) const PIN_SQL: &str = "UPDATE servers SET pinned_ip = $2::text \
 /// the winner's commit (the [`PIN_SQL`] that lost waited for it).
 pub(crate) const READ_PIN_SQL: &str =
     "SELECT COALESCE(pinned_ip, '') AS pinned_ip, ip_stick_mode FROM servers WHERE id = $1";
-
-/// The pin and the mode of a server row as the pin step saw them (the authority after the write).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PinState {
-    pub(crate) pinned_ip: String,
-    pub(crate) ip_stick_mode: bool,
-}
-
-/// True when the pin step has something to do for a policy that was read with `ip_stick_mode`
-/// and `stored_pin` (the row's pin, `''` for `NULL`) and ignored for `ignore_reasons`: the SQL's
-/// own condition applied to what the policy statement already read (F5), minus the addresses
-/// that must never be pinned (F3: GEO BLOCKED).
-///
-/// The other ignore reasons pin. A paused server or one whose licence ended is admitted and
-/// authenticated like any other (the address is the agent's real one, and the pin records where
-/// the server was first seen, which an admin who later unpauses it relies on); an IP_MISMATCH
-/// stream has the mode FALSE and a pin, so the SQL would not write for it anyway. A geo block is
-/// the one reason that says the ADDRESS is unwelcome: pinning it would let a blocked address
-/// become the one the server is held to (mode FALSE, first address kept) and show up as the
-/// server's address in the admin list.
-pub(crate) fn pin_wanted(
-    ip_stick_mode: bool,
-    stored_pin: &str,
-    effective: IpAddr,
-    ignore_reasons: &[i32],
-) -> bool {
-    if ignore_reasons.contains(&(grpc::IgnoreReason::GeoBlocked as i32)) {
-        return false;
-    }
-    if ip_stick_mode {
-        stored_pin != pinned_text(effective)
-    } else {
-        stored_pin.is_empty()
-    }
-}
-
-/// F7: after the pin step, is the address a mismatch against what STANDS (the pin of the row
-/// and its mode after the write)? A hello that decided Active on the pin it read may have lost
-/// the race for the first pin: this says so, with the same rule as the policy statement.
-pub(crate) fn mismatch_after_pin(state: &PinState, effective: Option<IpAddr>) -> bool {
-    is_mismatch(state.ip_stick_mode, &state.pinned_ip, effective)
-}
 
 #[cfg(test)]
 mod tests {

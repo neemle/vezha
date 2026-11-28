@@ -24,89 +24,6 @@ pub(crate) const ERR_INVALID_SERVICE_NAME: u64 = 0x00030028;
 /// A `tail` that is not a whole number from 0 to [`MAX_LOG_TAIL`].
 pub(crate) const ERR_INVALID_LOG_TAIL: u64 = 0x00030029;
 
-pub(crate) const MAX_CONTAINER_ID_LEN: usize = 128;
-
-pub(crate) const MAX_SERVICE_NAME_LEN: usize = 256;
-
-/// The most log lines one read may ask for: ten times the default of 1000, and what the UI asks
-/// for is the default. The read comes back as ONE command result (one gRPC message, one JSON
-/// body), so it has to stay bounded; a `u32::MAX` would ask the host for the whole log.
-pub(crate) const MAX_LOG_TAIL: u32 = 10_000;
-
-pub(crate) const DEFAULT_LOG_TAIL: u32 = 1000;
-
-/// `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`, byte by byte (no `$` that also matches before a
-/// trailing newline, no Unicode classes). A 64-hex container id and a name both pass.
-pub(crate) fn is_valid_container_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_CONTAINER_ID_LEN
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
-/// `^[A-Za-z0-9_][A-Za-z0-9:_.@\\-]{0,255}$`: the characters of a systemd unit name
-/// (`systemd.unit(5)`: ASCII letters, digits, `:`, `-`, `_`, `.`, `\` and `@` for an instance;
-/// `getty@tty1.service`, `systemd-fsck@dev-disk-by\x2duuid-1234.service`) and of a launchd label
-/// (`com.apple.metadata.mds`), without `/`, whitespace, `;`, `?`, `%`, `$`, quotes or control
-/// characters, and not starting with `-` (an option of the tool that would be handed the name).
-pub(crate) fn is_valid_service_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_SERVICE_NAME_LEN
-        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
-        && bytes.iter().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'@' | b'\\' | b'-')
-        })
-}
-
-/// `tail` as the agent will be told it: a whole number written with ASCII digits only (no sign,
-/// no space, no fraction, no exponent) from 0 to [`MAX_LOG_TAIL`]. `None` is a missing parameter
-/// and means [`DEFAULT_LOG_TAIL`]; leading zeros are accepted and dropped.
-pub(crate) fn parse_log_tail(raw: Option<&str>) -> Option<u32> {
-    let Some(raw) = raw else {
-        return Some(DEFAULT_LOG_TAIL);
-    };
-    if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u32>().ok().filter(|n| *n <= MAX_LOG_TAIL)
-}
-
-pub(crate) fn validate_container_id(id: &str) -> Result<(), ApiError> {
-    if is_valid_container_id(id) {
-        Ok(())
-    } else {
-        // The text names nothing the caller sent.
-        Err(ApiError::bad_request(
-            ERR_INVALID_CONTAINER_ID,
-            "Invalid container id; use 1 to 128 letters, digits, '_', '.' or '-', starting with a letter or digit",
-        ))
-    }
-}
-
-pub(crate) fn validate_service_name(name: &str) -> Result<(), ApiError> {
-    if is_valid_service_name(name) {
-        Ok(())
-    } else {
-        Err(ApiError::bad_request(
-            ERR_INVALID_SERVICE_NAME,
-            "Invalid service name; use 1 to 256 letters, digits, ':', '_', '.', '@', '\\' or '-', starting with a letter, digit or '_'",
-        ))
-    }
-}
-
-pub(crate) fn validate_log_tail(raw: Option<&str>) -> Result<u32, ApiError> {
-    parse_log_tail(raw).ok_or_else(|| {
-        ApiError::bad_request(
-            ERR_INVALID_LOG_TAIL,
-            "Invalid tail; use a whole number from 0 to 10000",
-        )
-    })
-}
-
 // ───── Services REST ─────
 
 pub(crate) async fn get_telemetry_sample(
@@ -895,37 +812,6 @@ pub(crate) fn build_watch_set_params(
     Ok(params)
 }
 
-/// Basic shape check on the watched directory path before we hand it to
-/// the agent. Deeper validation (exists, readable, not root, ...) lives
-/// in the agent — it's the only side that can actually see the FS.
-pub(crate) fn validate_watch_path(path: &str) -> Result<(), ApiError> {
-    if path.is_empty() {
-        return Err(ApiError::bad_request(0x000D0040, "path must not be empty"));
-    }
-    if path.len() > 4096 {
-        return Err(ApiError::bad_request(0x000D0041, "path too long"));
-    }
-    // NUL and newline always were refused; every other control character is too (VEZHA-128 QA):
-    // the agent writes the path to its log lines and its store
-    if integrity_input::has_control_character(path) {
-        return Err(ApiError::bad_request(
-            0x000D0042,
-            "path contains illegal byte",
-        ));
-    }
-    if !(path.starts_with('/') || (path.len() >= 3 && path.as_bytes()[1] == b':')) {
-        return Err(ApiError::bad_request(0x000D0043, "path must be absolute"));
-    }
-    // the whole filesystem is no watch root, however it is spelled (VEZHA-128)
-    if integrity_input::is_filesystem_root(path) {
-        return Err(ApiError::bad_request(
-            ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT,
-            "path must not be the filesystem root",
-        ));
-    }
-    Ok(())
-}
-
 /// Code of the 400 for a watch path that is the filesystem root (VEZHA-128); the next free code
 /// of the 0x000D family after `ERR_LICENSE_LEVEL_UNAVAILABLE`.
 pub(crate) const ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT: u64 = 0x000D0048;
@@ -935,36 +821,6 @@ pub(crate) const ERR_PATTERN_CONTROL_CHARACTER: u64 = 0x000D0049;
 
 /// Code of the 400 for a watch display name holding a control character (VEZHA-128 QA).
 pub(crate) const ERR_WATCH_NAME_CONTROL_CHARACTER: u64 = 0x000D004A;
-
-/// Snapshot timestamps are either the literal `"baseline"` or an ISO-8601
-/// basic-UTC stamp like `20260422T040000Z`, exactly as the agent writes it
-/// (`integrity_input::snapshot_stamp`, VEZHA-128). Reject anything else before
-/// forwarding to the agent.
-pub(crate) fn validate_snapshot_ts(ts: &str) -> Result<(), ApiError> {
-    match integrity_input::snapshot_stamp(ts) {
-        Ok(()) => Ok(()),
-        Err(integrity_input::StampRefusal::WrongLength) => Err(ApiError::bad_request(
-            0x000D0044,
-            "invalid snapshot timestamp",
-        )),
-        Err(integrity_input::StampRefusal::NotCanonical) => Err(ApiError::bad_request(
-            0x000D0045,
-            "invalid snapshot timestamp",
-        )),
-    }
-}
-
-/// Guard against path-ish or otherwise malicious report IDs before we ship
-/// them down to the agent. Real IDs come from `Uuid::new_v4().to_string()`.
-pub(crate) fn validate_report_id(s: &str) -> Result<(), ApiError> {
-    if s.is_empty() || s.len() > 64 {
-        return Err(ApiError::bad_request(0x000D0035, "invalid report_id"));
-    }
-    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err(ApiError::bad_request(0x000D0036, "invalid report_id"));
-    }
-    Ok(())
-}
 
 /// Code of the 503 `require_total_license` answers when it cannot read the license level
 /// (VEZHA-214); the next free code of the 0x000D family.
