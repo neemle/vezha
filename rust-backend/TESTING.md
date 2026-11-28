@@ -35201,3 +35201,36 @@ Reported when production code follows a first test module (as it must): nested b
 ### The simulated next cut (`cut.sh`, in a container copy, never committed)
 
 Moved from the root into a new `grpc_modes/identity_proof.rs` (`use super::*;`, `pub(super)` on the two functions, `mod identity_proof;` next to the other production modules, `use identity_proof::{identity_compare, identity_mac};` and `#[cfg(test)] pub(crate) use identity_proof::proof_work;` in the root): `identity_mac`, `identity_compare` and the `#[cfg(test)] pub(crate) mod proof_work` seam, 55 lines (a cluster the dev did not use: the proof code that `the_identity_check_spends_the_same_work_on_every_branch`, `the_proof_is_compared_in_one_place_and_in_constant_time` and the `proof_work` tests read). **It compiled at the first attempt; the whole backend plain tier ran: 2323 passed, 1 failed.** The corpus listed `identity_proof.rs` as a production child with no edit, and every converted scan followed the moved code without an edit (class A, as the README says; the two scans that read `identity_compare` and `identity_mac` by `fn` name are among them). The one red test is QA6: the position guard's pinned exception. The arch gate on that tree: `file-size grpc_modes.rs 8272 -> 8221` is "better than the baseline" and fails the ratchet until `arch-gate.sh --refresh` (as README step 3 says); the new file opened no new group (no SQL, no handle, no NATS or Redis literal). **The instructions for the next cutter are right except for the missing sentence about `proof_work` (QA6)**, and they do not say how the root reaches the moved items (`use child::{..}` and, for a test seam such as `proof_work` that other tests name as `crate::grpc_modes::proof_work`, a `#[cfg(test)] pub(crate) use`): the dev's simulated cut did not need either.
+
+### Tests added and the names
+
+8 plain tests in `src/source_corpus/grpc_modes_tests/qa.rs` (declared `#[cfg(test)] mod qa;` at the end of `grpc_modes_tests.rs`): `qa_the_cut_of_every_file_is_a_real_test_module`, `qa_the_cut_check_sees_a_cut_inside_a_literal_or_a_comment`, `qa_the_position_guard_survives_nested_braces_literals_and_attributes`, `qa_every_declaration_of_the_tree_is_one_the_builder_follows`, `qa_the_declaration_reader_sees_what_the_builder_does_not_follow`, `qa_no_read_of_a_file_of_the_tree_by_a_path_that_resolves_into_it`, `qa_the_path_reader_resolves_relative_split_and_other_reading_calls`, `qa_no_production_file_of_the_grpc_tree_reads_the_retention_variable`. Each real-tree test is green on the tree and was proved red by a plant: the pre-fix `guard_qa_tests` (ban), a raw string with the `#[cfg(test)]` + `mod` pair at the end of `agent_frames.rs` (cut), a `#[cfg(all(test, ..))] mod` and a `#[path = ".."] mod` (declarations; for the `#[path]` plant the 12 dev guards stayed green). No production code was changed; the only non-test-infrastructure edit is the test-only conversion of QA1.
+
+Test names: `cargo test -- --list` was not run on main (9a4604f0) and tip (it would need a second full build); the same fact is proved on the diff, which is complete for this question because a test is a `#[test]` / `#[tokio::test]` attribute above a `fn`: between `9a4604f0` and `run8-g1a`, and between main `f6f4d1d1` and this branch, no line carrying `#[test]`, `#[tokio::test]`, `#[ignore]` or `#[should_panic]` and no line declaring a `fn` was removed or changed (0 and 0); the added `#[test]` are 12 (the dev's guards) and 19 against `f6f4d1d1` (12 + the 7 first QA tests; the 8th was added after). The plain run lists 2585 passed + 1965 ignored and the db run 1965: the ignored count of the plain tier equals the db floor, no test went missing between the tiers.
+
+### Floors measured on the merged tree (the run, not a sum)
+
+| tier | command | result | floor before -> after |
+|---|---|---|---|
+| plain | `backend-tests.sh plain` (`cargo test --workspace --locked`), the container with `/sys/class/net` = `lo` only, 0 `VEZHA_TEST_*` variables (counted by the script's preamble), `FLOOR_SLACK=0` | **2585 passed**, 0 failed, 1965 ignored, 111 s | 2577 (provisional merge value; main `f6f4d1d1`: 2565) -> **2585** (2565 + the 12 guards of G1a + the 8 QA tests) |
+| db | `backend-tests.sh db` (`cargo test -p vezha-backend --locked -- --ignored --test-threads 8`), Postgres `r8g1aq-pg` (`max_connections=100`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` | **1965 passed**, 0 failed, 0 ignored, 1438 s | 1965 -> 1965 (no ignored test was added) |
+| agent | not run: no agent file differs from main | 786 | unchanged |
+
+Both scripts end with the snapshot-drift step, which needs a `.git` and the work copy has none (as in the earlier sections): replaced by a SHA-256 over `snapshots/` (rust-backend) and `proto/conformance/` of the copy AFTER each tier against the pristine archive: identical both times (`83821fa4c2e9a999`, `f26cb6a3bff5c082`). The floor line is `plain 2585` in `ci/baselines/test-floor.txt`.
+
+### Gates (on the final tree, `/work` copy)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` (`fmt-gate.sh backend`) | OK |
+| `clippy-gate.sh backend` | 125 in 37 (lint, file) groups, baseline 125 in 37, nothing new (`build.rs` and the new test files add no warning) |
+| `arch-gate.sh` | **9466 in 192**, baseline 9466 in 192: no delta (`build.rs` is not counted by the size rule, `source_corpus*` are test files) |
+| `check-ci-guards.sh`, `check-domain-deps.sh` | OK, OK (the conformance-changes guard is SKIPPED: no git base in the copy, as in the earlier sections) |
+| `cargo check --workspace --all-targets --locked` | OK, no warning |
+| `export-standalone.sh --check-only` (in a throwaway git repository made from the copy: the host has no python 3) | OK: scan PASS (0 FAIL, 390 WARN, 41 excepted, 61 known), workflows PASS, 321 files, "structure and floors in step" |
+| `gen-scrub-checklist.sh --check` (host, on the committed HEAD) | the committed `scrub-checklist.txt` is reproduced exactly (615 entry lines): the new files add no T01 entry |
+| simulated cut: `arch-gate.sh` | FAIL for the expected reason: `file-size grpc_modes.rs 8272 -> 8221` is better than the baseline (README step 3) |
+
+### Leftovers
+
+Containers `r8g1aq-w` (build, tiers, plants, gates, cut) and `r8g1aq-pg` (Postgres, `start-postgres.sh`, `--rm`) were stopped by name (no `docker rm -f`); `docker ps -a` lists none of mine. `cargo clean` of the three target sub-directories `/target/r8g1aq` (8 608 files, 11.7 GiB), `/target/r8g1aq-mut` (4 988 files, 6.1 GiB) and `/target/r8g1aq-gates` (3 506 files, 1.6 GiB): none is left; the volumes `vezha165-target` and `vezha-shared-cargo` are not mine to remove. The 35 log, marker and backup files I made in `/target` were deleted by exact name. HOOK-BLOCKED LEFTOVER: `/target/r8g1aq-bt` (4.2 MB, 116 small files: the hand-made trees and outputs of the builder experiments; its 60 MB test file, its three big outputs and the compiled driver were deleted by name; a recursive delete is blocked by the hook). The working copies inside the container (`/work`, `/work2`, `/expsrc`, `/pristine`) went with the `--rm` container. On the host: the private scratchpad sub-directory `g1aq` (scripts, specs and the source tar) and the temp file `g1a_scan.diff` were deleted by name. Nothing is pushed. `C:` free: 232 GB (the stop line is 30 GB).
