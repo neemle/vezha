@@ -34793,3 +34793,67 @@ Integration of two reviewed branches on `run8-int2`, cut from the local branch `
 | `proto.lock`, the proto mirror | none, the hardening did not touch proto | unchanged |
 | `scripts/ci/check-ci-guards.sh` | none | passes (below) |
 | `rust-backend/crates/vezha-backend/src/README.md` | merged without conflict (step B edited the alerting rows); the hardening added no row | one row extended: `grpc_modes/command_waiter_guard.rs` (the hardening's new file) in the gRPC row |
+
+### Fold-ins from the reviews (own commits, after the merges, with tests)
+
+**(a) QA-V25H-01: the gauge `vezha_mcp_calls_unfinished` gets a `statement_timeout`.** Its statement (`mcp::repo::count_unfinished_calls`) reads the last 24 hours of audit rows on the ONE shared business connection, filtering after the heap fetch (997 ms at 4.5 million rows, QA measurement), with no limit.
+* `mcp::repo::count_unfinished_calls_within(client, older, window, limit)` runs the unchanged statement inside a transaction of its own after `SELECT set_config('statement_timeout', $1::TEXT, true)` (= `SET LOCAL`, the value as a PARAMETER: the first version interpolated it with `format!` and the arch gate counted a new `sql-interpolated` finding, so it was changed rather than baselined). The setting ends with the transaction, commit or rollback, so it never reaches the next user of the shared connection (a session `SET` would; `grpc_modes.rs` documents why that is avoided on this connection). `count_unfinished_calls` now takes `&impl GenericClient` so that it runs on the transaction.
+* `mcp::read_unfinished_gauge(state, limit)` is the reading (the part after the once-a-minute claim); `refresh_unfinished_gauge` (the scrape path) claims the minute, then reads with `UNFINISHED_STATEMENT_TIMEOUT` = 2 s (twice the worst measurement, far below the scrape interval). The limit is an argument only so that a test can use milliseconds.
+* A reading that fails (statement timeout, any database error, no connection) leaves the gauge at its last value, bumps the new counter `vezha_mcp_unfinished_read_errors_total` (registered only while MCP is on, like the rest of `vezha_mcp_*`; the exposition with MCP off is unchanged byte for byte: `qa_the_exposition_with_mcp_off_is_the_exposition_without_the_module` stays green) and logs a `warn!` (`timed_out`, `limit_ms`, the error chain; a missing connection is a `debug!` with the pool code, as in `authz.rs`). The minute is claimed BEFORE the read, so a database that is too slow is asked again after a minute, not at every scrape.
+* Tests (db tier, `mcp_unfinished_gauge_tests.rs`, 2 tests, new): the planted slow statement is a lock: another connection holds `ACCESS EXCLUSIVE` on `audit_log`, so the gauge's `SELECT` waits for as long as the lock is held, like a statement that cannot finish, whatever the machine's speed (`pg_sleep` could not be injected into the real statement and a row count that is slow enough would depend on the host). (1) `a_reading_that_runs_out_of_time_keeps_the_last_value_and_is_counted`: with a 300 ms ceiling and the lock held the reading comes back (a 10 s outer bound turns "no timeout" into a failure, not a hang), after at least 250 ms, the gauge keeps 3 (a finished reading would say 5), the counter is 1 (and in the exposition), the pooled connection's `statement_timeout` equals a plain connection's afterwards (the `SET LOCAL` did not leak), and after `ROLLBACK` the next reading on the same connection says 5. (2) `the_scrape_path_gives_up_after_two_seconds_and_does_not_ask_again_within_the_minute`: through `refresh_unfinished_gauge`, about 2 s (at least 1.8 s), counter 1, gauge unchanged, and an immediate second scrape does not ask again (under 500 ms, counter still 1). Plain tier: the existing metrics tests carry the new series (zero before the first failure, `2` after two, help and type lines; the closed label vocabulary is untouched: the series has no label).
+* The process-global counters rule holds: the counter is per `VezhaMetrics` (per state), every assertion reads the state of its own test.
+
+**(b) Step-B QA F4: `#[must_use]` on `Admit`, `Pushed` and `RefusalLog`** (`vezha-domain/src/alerting_window.rs`), each with a reason string. The compiler found 34 call sites in the shard's own tests that dropped a `Pushed` (the helper `push(..)` of `alerting_window_shard_tests.rs` called for its effect: filling a shard); they now say `let _ = push(..)`, which is the intent of those lines (production call sites in the backend, `alert_window.rs`, already read every answer: no warning there). Test: `the_answers_of_the_shard_are_must_use` reads the source and requires a `#[must_use` attribute directly above each of the three items (a compile-fail test is not available in the crate); it is killed by removing the attribute (mutant B4 below).
+
+F2 and F3 of the step-B QA were NOT done (design notes for later slices, as ordered).
+
+### Floors: before and after (MEASURED, never summed)
+
+| tier | main `9a4604f0` | step B alone (`1274a49e`, base `f4326ff5` = 2482 / 1937 / 779) | hardening alone (`7189289e`) | integrated tip, MEASURED |
+|---|---|---|---|---|
+| plain (`cargo test --workspace`, container off every network, 0 `VEZHA_TEST_*`) | 2490 | 2527 (+45) | 2511 (+29) | **2565** (the sum of the deltas, 2490 + 45 + 29, is 2564; the missing one is the `#[must_use]` source test of this integration: 2565) |
+| db (`cargo test -p vezha-backend -- --ignored`, 8 threads) | 1937 | 1937 | 1963 (+26) | **1965** (1937 + 26 + the two gauge tests of this integration) |
+| agent (`scripts/ci/agent-tests.sh`, three runs) | 785 | 779 | 780 | **786** (785 + the hardening's one agent test; 786, 786, 786), in `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt` alike |
+| agent-windows-rdp | 81 | | | 81 (unchanged, not run here: it needs the Windows job) |
+
+The two floor files are changed in ONE `baseline:` commit, from the counts the gates printed ("plain: 2565 passed ... 1965 ignored", "db: 1965 passed", "agent-tests: 786 passed"); the plain tier and the agent tier then ran again at `FLOOR_SLACK=0` and said "OK (floor 2565)" and "OK (floor 786)"; the db tier at the final floor is the third run in "Flakes". A floor below the measurement and a floor above it both fail at slack 0, so each number is exact.
+
+### Arch gate (`ci/arch/baseline.txt`, regenerated by `scripts/ci/arch-gate.sh --refresh --allow-increase`, own `baseline:` commit)
+
+Main: 9453 in 194 groups. Integrated tip: **9466 in 192**. The per-group difference against main (`git diff 9a4604f0 -- ci/arch/baseline.txt`) is exactly the expected one and nothing else:
+
+| group | main | tip | owner |
+|---|---|---|---|
+| `forbidden-crate-use` `alert_window.rs` | 5 | gone | step B (the file moves from layer `domain` to `application`, so the `async-nats` and other adapter uses stop being forbidden) |
+| `infra-literal-nats` `alert_window.rs` | 1 | gone | step B (the NATS watch is now `alert_window/presence_watch.rs`, layer `adapters`) |
+| `raw-sql-literal` `audit_retention.rs` | 3 | 4 | hardening (the retention is two statements: the ordinary rows and the `Mcp` rows) |
+| `file-size` `grpc_modes.rs` | 8258 | 8272 | hardening (+14 lines; the waiter guard itself went to its own file `grpc_modes/command_waiter_guard.rs` for that reason) |
+| `raw-sql-call` / `raw-sql-literal` `mcp/repo.rs` | 24 / 24 | 26 / 26 | hardening +1 / +1 (the gauge's statement `count_unfinished_calls`: one call and one literal) and THIS integration +1 / +1 (the bounded reading `count_unfinished_calls_within`: the `set_config` statement; its first form added a third group, `sql-interpolated` 3 -> 4, and was rewritten with a parameter instead of being baselined) |
+
+Totals: -6 (step B) +17 (hardening: 1 + 14 + 2) +2 (fold-in) = 9466. The step B QA's finding F1 stands as recorded there and is NOT "fixed": the real `baseline-guard` refuses the layer change `alert_window.rs` domain -> application, which is expected for a direct push to main (the guard runs on pull requests only); the guard was not run on this branch (it needs the PR base), the arch gate itself passes at no slack. `architecture.toml` needed no merge (only step B edits it).
+
+### Clippy and the rest of the static gates (final tree, in the container)
+
+* `scripts/ci/clippy-gate.sh backend`: 125 in 37 groups, baseline 125 in 37, no slack, no new group. `clippy-gate.sh agent`: 26 in 20, baseline 26 in 20.
+* `cargo fmt --all --check` (backend workspace): clean; `scripts/ci/fmt-gate.sh backend`: OK; `fmt-gate.sh agent`: 1623 in 28, baseline 1623 in 28.
+* `cargo check --workspace --all-targets --locked`: built (`cargo test --workspace --no-run`) with NO warning on the final tree; the only warnings seen during the work were the 34 `unused_must_use` of the shard tests (fixed, above).
+* `scripts/ci/check-domain-deps.sh` OK (the closed list: `bytes postgres-types serde serde_json sha2 time uuid`); `scripts/ci/test-domain-deps.sh`: 119 cases as expected; `scripts/ci/check-ci-guards.sh`: OK (its `check-conformance-changes` step reports SKIPPED in a work copy without a base branch, as expected there).
+* Standalone export, FULL (`scripts/ci/export-standalone.sh`): 321 files, the golden list `expected-files.txt` unchanged by `--update-manifest`; the agent (0.8.36) built and its 786 tests passed in the exported tree, `fmt-gate` and `clippy-gate` of the export OK (4 min 17 s with the shared cargo registry). The golden list and `LATEST_AGENT_VERSION` hold no version string, as predicted. The scrub checklist DID move: one new `T01` entry (`agent/src/mcp/wire_tests.rs:535`, the hardening's version test names `VEZHA-25` in a doc comment), regenerated by `gen-scrub-checklist.sh` in its own commit (owner: reword the comment before publication; it is a WARN-level scrub finding, not a block).
+* `proto.lock` and the mirror: untouched (neither branch touched proto).
+
+### Test lists (`cargo test --workspace -- --list`, plain and `--ignored`, sorted, main `9a4604f0` against the tip)
+
+Main 4427 lines (2490 plain + 1937 ignored), tip 4530 (2565 + 1965). Only in the tip: 104 names; only in main: ONE, the rename below. Every other main test is still there under the same name. The `--ignored` list has no removal at all (28 additions: the hardening's DB tests and the two gauge tests).
+
+* `grpc_modes::command_waiter_tests::the_entry_of_a_cancelled_caller_goes_with_its_stream_or_with_its_late_result` is now `..::the_entry_of_a_cancelled_caller_goes_at_once_and_a_late_result_or_the_stream_end_find_nothing`: the hardening's TL-V25-03 (the waiter guard) deliberately reverses what the old test pinned (a cancelled caller left its entry until the stream ended: VEZHA-248); the new test asserts the entry is gone at once, the late result finds nobody and the stream end has nothing to sweep. It is the one place where "only additions" does not hold, and it is a reviewed behaviour change, not a lost test.
+
+### Flakes (database tier at 8 threads, every one with its isolation result)
+
+The db tier was run to completion three times on the final code (run 1 with the container alone on its CPUs; runs 2 and 3 while the host was busy: run 2 overlapped the cold build of main `9a4604f0` for the test lists, run 3 ran at a host load of 12 to 16 from other agents' containers, 1 597 s against 1 056 s for run 1). **Run 1: 1965 passed, 0 failed.** Runs 2 and 3: 1962 passed plus ONE failure each, a different test each time, both timing races, neither reproduced alone:
+
+| run | test | failure | isolation on the tip (alone, 8 threads) | isolation on main `9a4604f0` (alone) |
+|---|---|---|---|---|
+| 2 | `vezha33_f2_tests::warm::db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one` (known timing flake) | the warm burst refused more requests (503 762) than the cold one (505): a comparison of two timed bursts | 4 of 4 passed (13 to 18 s) | 4 of 4 passed |
+| 3 | `mcp::tools_tests::a_token_revoked_or_a_server_switched_off_during_the_agent_wait_gets_no_bytes` (NOT on the known list) | the call that should be cut by the revocation midway returned its bytes: the test revokes after a `sleep(300 ms)` while the fake agent answers after 900 ms, so a loaded host that delays the revoking connection by more than 600 ms makes the agent win | 4 of 4 passed (3.5 s) | 3 of 4 passed and **1 of 4 FAILED on main itself** (the same test, the same assertion): a pre-existing wall-clock race of the A5/A3 tests, not a product of this merge (the file `mcp_tools_tests.rs` was only extended by the hardening, this test is untouched) |
+
+The other two known flakes (`n_way_joins_with_one_code_make_one_server_over_one_pool_and_over_several`, `qa_f2_binary_with_database`) did not fail in any run; `qa_f2_binary_with_database` and the other three integration binaries (`qa_a3_migrate_up`, `start_without_database`, `clippy_threshold_canary`) were also run alone, green. Owner note: the new unlisted race should join the known list, and a more robust form of it would revoke on a signal from the fake agent ("the command arrived") instead of a fixed 300 ms.
