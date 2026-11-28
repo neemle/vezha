@@ -3890,3 +3890,7 @@ mod tl_t_alert;
 // VEZHA-34 D3a independent QA: the moved alerting rules from the backend side (the breach distance, the lock name text,
 // the golden values of the dimension hash)
 mod qa_d3a;
+
+// VEZHA-34 D3a2 characterization (written against the code BEFORE the move): the evaluator of one message through
+// `judge_message` and the log line of a malformed dimension filter, the reasons of `validate_dimension_filter`
+mod d3a2;

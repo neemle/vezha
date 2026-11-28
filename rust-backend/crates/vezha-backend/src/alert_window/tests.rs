@@ -1363,3 +1363,6 @@ fn a_same_session_successor_is_the_only_continuation() {
 }
 
 mod qa421;
+
+// VEZHA-34 D3a2 characterization of the part that moves to the domain crate (written against the code before the move)
+mod d3a2;
