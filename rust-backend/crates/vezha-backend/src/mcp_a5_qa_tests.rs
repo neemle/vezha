@@ -2158,7 +2158,7 @@ fn qa_a5_plain_an_escaped_chunk_is_capped_at_the_size_of_the_result() {
             .copied()
             .collect::<Vec<_>>();
         // (cut the cycle at a character boundary: the units are whole characters)
-        let data = &data[..data.len() - data.len() % unit.len()];
+        let data = &data[..data.len() / unit.len() * unit.len()];
         let done = shaped_read(data, cap);
         assert_eq!(done.outcome, crate::mcp::audit::Outcome::Ok, "{label}");
         let size = done.reply.clone().into_result().to_string().len();
