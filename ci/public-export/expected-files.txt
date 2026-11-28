@@ -310,10 +310,12 @@ scripts/ci/agent-tests.sh
 scripts/ci/audit-gate.sh
 scripts/ci/baseline.py
 scripts/ci/baseline_guard.py
+scripts/ci/check-conformance-changes.sh
 scripts/ci/check-toolchain-pin.sh
 scripts/ci/clippy-gate.sh
 scripts/ci/fmt-gate.sh
 scripts/ci/rust-version.sh
+scripts/ci/test-conformance-changes.sh
 scripts/ci/test-verify-action-pins.sh
 scripts/ci/verify-action-pins.sh
 scripts/public-export/check-workflows.sh
