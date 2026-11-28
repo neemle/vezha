@@ -1,6 +1,108 @@
 // VEZHA-37: alert rules, groups and incidents (slice H5).
 
 use crate::*;
+use vezha_domain::alert_rule::{
+    ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevel, AlertRuleCreateFields,
+    AlertRuleError, AlertRuleInput, AlertRuleUpdateFields, AlertThresholds, StoredAlertRuleFields,
+};
+
+// VEZHA-34 D3b: the input rules of an alert-rule create and update live in `vezha_domain::alert_rule`; this file keeps
+// the request bodies, the mapping of each refusal to the 400 it always was, and the order of the checks of a route.
+
+/// The one place a refusal of the alert-rule input rules becomes an HTTP answer: the code and the text each
+/// [`AlertRuleError`] had when the validators lived here. Every text names the field and never repeats what the caller
+/// sent (the wire names `warnEnabled` .. are the API's, the domain only knows the level).
+///
+/// | variant | code | text |
+/// | --- | --- | --- |
+/// | `UnknownComparator` | `0x00050020` | `comparator must be one of: Above, above, Below, below` |
+/// | `CooldownOutOfRange` | `0x00050021` | `cooldownSeconds must be between 1 and 86400` |
+/// | `ThresholdRequired(Warning)` | `0x00050022` | `warnThreshold is required when warnEnabled is true` |
+/// | `ThresholdRequired(Critical)` | `0x00050022` | `critThreshold is required when critEnabled is true` |
+/// | `WarningUnreachable` | `0x00050025` | `warnThreshold must be below critThreshold for an Above rule and above critThreshold for a Below rule when both levels are enabled` |
+fn alert_rule_refusal(error: AlertRuleError) -> ApiError {
+    match error {
+        AlertRuleError::UnknownComparator => ApiError::bad_request(
+            0x00050020,
+            format!(
+                "comparator must be one of: {}",
+                vezha_domain::alerting::Comparator::spellings()
+            ),
+        ),
+        AlertRuleError::CooldownOutOfRange => ApiError::bad_request(
+            0x00050021,
+            format!(
+                "cooldownSeconds must be between {ALERT_COOLDOWN_MIN_SECONDS} and \
+                 {ALERT_COOLDOWN_MAX_SECONDS}"
+            ),
+        ),
+        AlertRuleError::ThresholdRequired(level) => {
+            let (enabled_field, threshold_field) = match level {
+                AlertLevel::Warning => ("warnEnabled", "warnThreshold"),
+                AlertLevel::Critical => ("critEnabled", "critThreshold"),
+            };
+            ApiError::bad_request(
+                0x00050022,
+                format!("{threshold_field} is required when {enabled_field} is true"),
+            )
+        }
+        AlertRuleError::WarningUnreachable => ApiError::bad_request(
+            0x00050025,
+            "warnThreshold must be below critThreshold for an Above rule and above critThreshold \
+             for a Below rule when both levels are enabled",
+        ),
+    }
+}
+
+/// [`vezha_domain::alert_rule::validate_alert_rule_input`] (VEZHA-107) with its refusals as the 400 of the routes.
+pub(crate) fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError> {
+    vezha_domain::alert_rule::validate_alert_rule_input(input).map_err(alert_rule_refusal)
+}
+
+/// [`vezha_domain::alert_rule::validate_alert_rule_threshold_order`] (VEZHA-115) with its refusal as the 400 of the
+/// routes. `stored` is the rule being updated (`None` on create).
+pub(crate) fn validate_alert_rule_threshold_order(
+    after: AlertThresholds,
+    stored: Option<AlertThresholds>,
+) -> Result<(), ApiError> {
+    vezha_domain::alert_rule::validate_alert_rule_threshold_order(after, stored)
+        .map_err(alert_rule_refusal)
+}
+
+/// The fields of a create request the domain rules read.
+fn alert_rule_create_fields(payload: &CreateAlertRuleRequest) -> AlertRuleCreateFields<'_> {
+    AlertRuleCreateFields {
+        comparator: payload.comparator.as_str(),
+        warn_enabled: payload.warn_enabled,
+        warn_threshold: payload.warn_threshold,
+        crit_enabled: payload.crit_enabled,
+        crit_threshold: payload.crit_threshold,
+        cooldown_seconds: payload.cooldown_seconds,
+    }
+}
+
+/// The fields of an update request the domain rules read.
+fn alert_rule_update_fields(payload: &UpdateAlertRuleRequest) -> AlertRuleUpdateFields<'_> {
+    AlertRuleUpdateFields {
+        comparator: payload.comparator.as_deref(),
+        warn_enabled: payload.warn_enabled,
+        warn_threshold: payload.warn_threshold,
+        crit_enabled: payload.crit_enabled,
+        crit_threshold: payload.crit_threshold,
+        cooldown_seconds: payload.cooldown_seconds,
+    }
+}
+
+/// The fields of the stored rule an update is merged with.
+fn stored_alert_rule_fields(rule: &AlertRule) -> StoredAlertRuleFields<'_> {
+    StoredAlertRuleFields {
+        comparator: rule.comparator.as_str(),
+        warn_enabled: rule.warn_enabled,
+        warn_threshold: rule.warn_threshold,
+        crit_enabled: rule.crit_enabled,
+        crit_threshold: rule.crit_threshold,
+    }
+}
 
 /// Every body check of an alert-rule UPDATE, in one place so the two storage paths can not
 /// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107), then
@@ -12,14 +114,16 @@ pub(crate) fn validate_alert_rule_update(
     stored: &AlertRule,
 ) -> Result<(), ApiError> {
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
+    let request = alert_rule_update_fields(payload);
+    let stored_fields = stored_alert_rule_fields(stored);
     validate_alert_rule_input(&AlertRuleInput::for_update(
-        payload,
+        &request,
         stored.warn_enabled,
         stored.crit_enabled,
     ))?;
     validate_alert_rule_threshold_order(
-        AlertThresholds::after_update(payload, stored),
-        Some(AlertThresholds::of_rule(stored)),
+        AlertThresholds::after_update(&request, &stored_fields),
+        Some(AlertThresholds::of_rule(&stored_fields)),
     )
 }
 
@@ -29,8 +133,9 @@ pub(crate) fn validate_alert_rule_update(
 /// before any lookup.
 pub(crate) fn validate_alert_rule_create(payload: &CreateAlertRuleRequest) -> Result<(), ApiError> {
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
-    validate_alert_rule_input(&AlertRuleInput::for_create(payload))?;
-    validate_alert_rule_threshold_order(AlertThresholds::of_create(payload), None)
+    let fields = alert_rule_create_fields(payload);
+    validate_alert_rule_input(&AlertRuleInput::for_create(&fields))?;
+    validate_alert_rule_threshold_order(AlertThresholds::of_create(&fields), None)
 }
 
 /// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
