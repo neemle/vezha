@@ -530,3 +530,24 @@ fn the_fixture_directory_holds_exactly_the_known_files() {
     expected.sort();
     assert_eq!(found, expected);
 }
+
+/// TL-V25-06: the agent that carries the read engine (`mcp_fs_v1`) must not report the version of the
+/// release that had none. 0.8.35 was in production before wave A of VEZHA-25; with the same string the
+/// upgrade affordance (BR-025) never offers the engine and the owner cannot tell the two builds apart by
+/// version. The release that ships the engine is 0.8.36, the first above 0.8.35 and the last release that
+/// may still carry the legacy `http://` grace (`enrol::run_tests::the_legacy_http_grace_must_be_removed_...`
+/// fails above it: do NOT raise that constant to make room for a bump, remove the grace in the release
+/// after this one).
+#[test]
+fn the_agent_with_the_read_engine_reports_a_version_above_the_last_release_without_it() {
+    let core: Vec<u64> = env!("CARGO_PKG_VERSION")
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|part| part.parse().expect("a numeric version core"))
+        .collect();
+    assert!(
+        (core[0], core[1], core[2]) > (0, 8, 35),
+        "version {} is the one that was in production before the read engine",
+        env!("CARGO_PKG_VERSION")
+    );
+}

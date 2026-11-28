@@ -312,8 +312,10 @@ pub(crate) async fn swagger_spec() -> Response {
 
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
-/// Kept in sync with `agent/Cargo.toml` manually.
-pub(crate) const LATEST_AGENT_VERSION: &str = "0.8.35";
+/// Kept in sync with `agent/Cargo.toml` manually. 0.8.36 is the release that ships the MCP read engine
+/// (`mcp_fs_v1`) and the plaintext-http grace of VEZHA-61 slice B (TL-V25-06: before it the agent with the
+/// engine reported the same version as the one without).
+pub(crate) const LATEST_AGENT_VERSION: &str = "0.8.36";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
