@@ -1,7 +1,7 @@
 //! The effective licence of a server, decided in one place (VEZHA-162).
 //!
-//! The agent handshake (`grpc_modes::resolve_license`, called for the Welcome and for every
-//! 30 s policy refresh) loads every licence assignment of the server and hands them to
+//! The agent handshake (`grpc_modes::load_policy_facts`, called for the Welcome and for every
+//! 30 s policy refresh; the decision is `policy::decide_policy`) loads every licence assignment of the server and hands them to
 //! [`resolve_effective_licence`], which is PURE: no database, no clock. The caller passes the
 //! date to judge by, and the handshake passes the database's own `CURRENT_DATE`, read in the
 //! same statement as the assignments (VEZHA-180), so a database zone that is not UTC cannot
