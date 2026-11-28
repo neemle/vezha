@@ -3,9 +3,20 @@
 
 pub mod alerting;
 #[cfg(test)]
+mod alerting_d3a2_qa_tests;
+pub mod alerting_filter;
+#[cfg(test)]
+mod alerting_filter_tests;
+pub mod alerting_judge;
+#[cfg(test)]
+mod alerting_judge_tests;
+#[cfg(test)]
 mod alerting_qa_tests;
 #[cfg(test)]
 mod alerting_tests;
+pub mod alerting_window;
+#[cfg(test)]
+mod alerting_window_tests;
 pub mod audit_command;
 #[cfg(test)]
 mod audit_command_qa_tests;
@@ -32,3 +43,8 @@ mod log_gate_tests;
 pub mod pagination;
 #[cfg(test)]
 mod pagination_tests;
+pub mod policy;
+#[cfg(test)]
+mod policy_qa_tests;
+#[cfg(test)]
+mod policy_tests;

@@ -78,7 +78,10 @@ mod ip_stick_qa_tests;
 mod ip_stick_review_tests;
 mod ip_stick_tests;
 mod message_limits_tests;
+mod policy_characterization_tests;
 mod policy_refresh_tests;
+mod qa_d34d2_lookup_tests;
+mod qa_d34d2_trace_tests;
 mod qa_vezha161;
 mod qa_vezha164;
 mod telemetry_ingest_tests;
@@ -12709,7 +12712,7 @@ async fn a_fresh_enrolment_is_active_under_its_trial_in_every_database_time_zone
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_licence_check_and_the_day_count_agree_at_the_day_boundary_in_every_zone() {
-    // VEZHA-180: `resolve_license` (the hello and the 30 s refresh) and `compute_license_days`
+    // VEZHA-180: the policy (`resolve_server_policy`: the hello and the 30 s refresh) and `compute_license_days`
     // (the licence-days metric) must say the same thing about the same row: a licence ending
     // on the database's today is valid with 0 days left, ending yesterday it is over (-1),
     // ending tomorrow it is valid with 1 day left, and one that starts tomorrow does not count
@@ -13021,10 +13024,24 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
             "alerting.rs",
             include_str!("../../vezha-domain/src/alerting.rs"),
         ),
+        // the message judgement and the dimension filter that moved out of alert_eval.rs (VEZHA-34 D3a2)
+        (
+            "alerting_judge.rs",
+            include_str!("../../vezha-domain/src/alerting_judge.rs"),
+        ),
+        (
+            "alerting_filter.rs",
+            include_str!("../../vezha-domain/src/alerting_filter.rs"),
+        ),
         // the pure licence resolver takes its date as an argument (VEZHA-162)
         (
             "licence_resolver.rs",
             include_str!("../../vezha-domain/src/licence_resolver.rs"),
+        ),
+        // the policy decision moved there in VEZHA-34 D2 (it takes the database's date in its facts)
+        (
+            "policy.rs",
+            include_str!("../../vezha-domain/src/policy.rs"),
         ),
     ] {
         for (line, word) in identifiers_with_lines(&production_code_only(source)) {

@@ -348,8 +348,10 @@ fn qa_d3a_nothing_with_a_cfg_test_attribute_sits_above_the_tests_module_of_the_e
     for needle in [
         "async fn fire_incident(",
         "async fn resolve_stale_incidents(",
-        "fn judge_message(",
-        "fn compute_dim_hash(",
+        // (`judge_message` and `compute_dim_hash` were the far-end functions of this list until D3a2 moved them to the domain
+        // crate; `note_malformed_filter` is the function nearest the end of the production part now)
+        "fn note_malformed_filter(",
+        "judge_message(",
     ] {
         assert!(
             before.contains(needle),

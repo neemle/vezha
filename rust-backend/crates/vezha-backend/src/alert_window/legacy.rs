@@ -6,7 +6,7 @@
 //! Redis expired the hash 600 s after its last write (`EXPIRE`); the stub never expires
 //! anything, so the tests that cross the retention move to a fresh key at that point.
 
-use super::window_continues;
+use vezha_domain::alerting_window::window_continues;
 
 pub(crate) async fn update_window_and_get_avg(
     redis: &mut redis::aio::ConnectionManager,

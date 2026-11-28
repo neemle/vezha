@@ -6,6 +6,11 @@
 use super::harness::{Both, Rng, decimal_stream, stream};
 use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
+// the domain names only the tests use (the constants and the continuation rule moved to the domain crate, VEZHA-34 D3a2);
+// the children of this module take them with their `use super::*`
+use vezha_domain::alerting_window::{
+    DEFAULT_WINDOW_SAMPLES, RETENTION_MS, RETENTION_SECS, RUN_SWEEP_INTERVAL_MS, window_continues,
+};
 
 const WINDOW: usize = DEFAULT_WINDOW_SAMPLES;
 
@@ -1363,3 +1368,6 @@ fn a_same_session_successor_is_the_only_continuation() {
 }
 
 mod qa421;
+
+// VEZHA-34 D3a2 characterization of the part that moves to the domain crate (written against the code before the move)
+mod d3a2;
