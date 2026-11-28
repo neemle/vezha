@@ -384,6 +384,7 @@ T01 agent/src/mcp/sys.rs:1
 T01 agent/src/mcp/tests.rs:1
 T01 agent/src/mcp/tests.rs:112
 T01 agent/src/mcp/wire_tests.rs:1
+T01 agent/src/mcp/wire_tests.rs:535
 T01 agent/src/metrics/mod.rs:47
 T01 agent/src/metrics/mod.rs:481
 T01 agent/src/metrics/streamweb.rs:168
