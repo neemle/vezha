@@ -33588,6 +33588,75 @@ LOAD stays in the backend: `try_effective_license_level(client, server_id)` (the
 
 `vezha-domain` now names `core::net::IpAddr`, `Ipv6Addr` and `SocketAddr` (`client_address.rs`, `ip_stick.rs`): the value types of the standard library's `core::net` (the very types `std::net` re-exports), no socket. `scripts/ci/check-domain-deps.sh` bans `std::net` by name and did not mention `core::net`, so the code passed; what D4 changed is that the decision is now written down and pinned: the script's header says `core::net` is allowed and why `std::net` stays banned (that module also holds `TcpStream`, `UdpSocket` and `TcpListener`, which a text scan cannot tell from a value type in the same `use` line), and `scripts/ci/test-domain-deps.sh` has 13 new planted cases (**119 -> 132**): `core::net::IpAddr`, the four-type group, `core::{fmt, net::IpAddr}`, a signature, `SocketAddr` parsing, a `*_tests.rs` module and the clock facade stay green; `std::net::IpAddr`, `std::net::{IpAddr, TcpStream}`, `std::{net::IpAddr}`, `std::net::Ipv4Addr` in a signature and `core::net::IpAddr` next to `std::net::UdpSocket` are refused; a comment that names `std::net` is exempt. The manifest is unchanged (no new dependency), `--cargo-tree` is unchanged (`serde serde_json sha2 time uuid`; with `postgres`: `+ bytes postgres-types`). The arch mapping needed no edit: `rust-backend/crates/vezha-domain/src/**` already maps to the domain layer, so the five new files are domain files, and the three backend files that keep SQL (`owner_standing.rs`, `incident_visibility.rs`, `ip_stick.rs`) stay mapped as they were (their findings are the same SQL findings as before; one layer edge of `ip_stick.rs`, the `crate::client_ip` use, left with the parser).
 
-### Floors, gates, planted failures
+### Floors (measured)
 
-(measured numbers follow in the next commit of this section)
+| tier | main `f4326ff5` | tip | how |
+|---|---|---|---|
+| plain | 2482 | **2523** passed, 0 failed, 1937 ignored | `backend-tests.sh plain` with the container disconnected from every network (`lo` only), 0 `VEZHA_TEST_*` variables; run twice (2523 both; the first run's snapshot check failed only because the work copy had no git repository, the second, with one, said `snapshots unchanged`) |
+| db | 1937 | **1937** passed (1935 in the backend binary + `qa_a3_migrate_up` + `qa_f2_binary_with_database`), 0 failed | `backend-tests.sh db`, `--test-threads 8`, once (1991 s on a host shared with other agents; the tier's timeout is 2400 s), `snapshots unchanged` |
+
+The plain delta is exactly the added tests: **+18** (`d4_characterization_tests`, backend) and **+23** in `vezha-domain` (`access_tests` 5, `validation_tests` 8, `ip_stick_tests` 7, `licensing_tests` 3); D4 adds no database test. `ci/baselines/test-floor.txt`: `plain 2523`, `db 1937` (`baseline:` commit `a37e82f6`). No test of the database tier asserts a value or a delta of a process-global counter and I added none.
+
+**Test names** (sorted `cargo test --workspace -- --list`, main `f4326ff5` from its own `git archive` copy and its own nested target `/target/r8d4/base`, against the tip): all tests 4419 -> 4460, **0 removed or renamed, 41 added**, no duplicate name in either list; `--list --ignored` 1937 -> 1937, **0 removed or renamed, 0 added**.
+
+### Gates on the final tree (container, `--locked`, offline, no slack)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | clean |
+| `clippy-gate.sh backend` | **125 in 37 = main's baseline**, nothing new, no slack. The first run said 128 in 38: three `clippy::type_complexity` in my own characterization file (a table of `(&str, Option<(u16, u64, String)>)`); fixed with a type alias (commit `0c8ff841`), not by raising the baseline |
+| `arch-gate.sh` | OK after the refresh: **9453 in 194 -> 9452 in 194**. The whole delta is one line, `layer-edge ip_stick.rs` 2 -> 1 (`baseline:` commit `a99957e3`, by `--refresh`, nothing raised): the `crate::client_ip` use left with `parse_address`; the remaining edge is `crate::proto`. The five new domain files are covered by the existing glob `vezha-domain/src/**` (layer `domain`) and have no finding; no `forbidden-crate`, `forbidden-crate-use` or new `layer-edge` group appeared. The file-size findings did not move (`grpc_modes.rs` 8258 unchanged; `main.rs` was not touched). The `fn is_valid_*` / `validate_*` / `*_rank` name-pattern findings the brief expected do not exist in this gate's rule set, so none dropped |
+| `check-ci-guards.sh` | OK |
+| `check-domain-deps.sh` and `--cargo-tree` | OK (`vezha-domain` depends on `bytes postgres-types serde serde_json sha2 time uuid`, unchanged) |
+| `test-domain-deps.sh` | **132 cases** (119 + 13 of D4) |
+| `cargo check --workspace --all-targets --locked` | clean (3 m 40 s, no warning) |
+| `export-standalone.sh --check-only` | PASS, 243 files, floors in step |
+| `backend-tests.sh plain` / `db` | OK / OK (floors 2523 / 1937) |
+
+Existing test files edited (a path or an import, nothing else; no test renamed, no snapshot changed): `cluster_owner_deleted_tests.rs` (`the_rule_is_defined_once_in_owner_standing` reads the domain file `access.rs` for the Rust form of the rule), `http_characterization_alerts_tests.rs` (one line, `use crate::incident_visibility::IncidentVisibilitySql as _;`: `condition` is now a trait method). Every other old test, the role-refusal corpus, the snapshot suites and the characterization suites ran unchanged.
+
+### Planted failures (mutants)
+
+Each mutant is ONE exact-text edit of a production file in a throwaway copy of the final tree (`/wm`, its own target `/target/r8d4-mut`; a script outside the repository replaces a text that must be found exactly once, runs the named tests with `--no-fail-fast` and restores the file from a backup, touching it; `cmp` after each run says "restored identical"). Domain mutants: the moved rule's flipped comparison or accept set, run against the domain tests, the characterization file and the OLD tests of the same rule. Mapping mutants (M19 to M21): a wrong code or text in `impl From<ValidationError> for ApiError`, run with `--include-ignored` against Postgres. **21 mutants, 21 killed, 0 build errors.**
+
+| # | mutation | killed by |
+|---|---|---|
+| M1 | `cluster_role_rank`: Admin is 3 | `access_tests::the_rank_ladder..`, `d4_cluster_role_rank_table`, and the OLD `vezha125::the_rule_is_creator_admin_owner_and_nothing_else`, `server_role_gate_tests::the_otp_minimum_role_is_admin..`, `telemetry_redaction_tests::the_full_command_line_level_is_admin_like_the_container_logs` (7 in all) |
+| M2 | `is_valid_cluster_role` accepts `Owner` | `access_tests`, `d4_the_assignable_cluster_roles..` |
+| M3 | ingest mode `Ignore` -> `ignore` | `validation_tests::the_closed_spellings_are_exact`, `d4_ingest_modes..` |
+| M4 | a country code `len() <= 2` | `validation_tests::a_geo_code_must..`, `d4_geo_code_table` |
+| M5 | a city may have a space at either end | the same two |
+| M6 | container id limit `<` instead of `<=` | `validation_tests`, `d4_container_id_boundaries..`, the OLD `docker_input_tests::the_container_id_rule_matches_the_shared_table`, `..the_length_edges..` |
+| M7 | service name accepts `/` | `validation_tests`, `d4_service_name..`, the OLD `docker_input_tests::the_service_name_rule_is_the_unit_name_charset` and two more |
+| M8 | `tail` limit `<` instead of `<=` | `validation_tests`, `d4_log_tail_table`, the OLD `docker_input_tests::tail_is_a_whole_number_from_0_to_10000..` and one more |
+| M9 | watch path limit `>=` 4096 | `validation_tests`, `d4_watch_path_table` |
+| M10 | snapshot stamp: wrong length answered as not canonical (a variant swap in the domain) | `validation_tests`, `d4_snapshot_stamp_table` (the mapping to the HTTP code sees it) |
+| M11 | report id limit 65 | `validation_tests`, `d4_report_id_table` |
+| M12 | Total gate opens for everything but Total (`!=`) | `licensing_tests`, and the OLD database test `auth_db_outage_tests::db_a_license_that_cannot_be_read_is_503_and_no_license_is_still_free` |
+| M13 | a failed lookup is answered as Free (403 instead of 503) | `licensing_tests`, the OLD `fail_silent_tests::a_license_level_that_cannot_be_read_answers_503_not_free` and `auth_db_outage_tests::db_a_license_that_..` |
+| M14 | `may_run_agents` is "not missing" | `access_tests`, `d4_owner_state_classification..`, the OLD `owner_gate_tests::the_classification_is_deleted_then_blocked_then_paused_and_only_active_may_run_agents` |
+| M15 | a Viewer sees everything | `access_tests`, `d4_incident_visibility_ladder..`, the OLD inline `incident_visibility::tests::the_ladder_is_the_lists_own` |
+| M16 | `is_mismatch` compares with `==` | `ip_stick_tests` (4), `d4_ip_stick_decisions_over_a_grid`, and the OLD `ip_stick::tests::*` (3) and `ip_stick_qa_tests::*` (2) (12 in all) |
+| M17 | a geo-blocked address is pinned | `ip_stick_tests` (2), `d4_ip_stick..`, the OLD `ip_stick::tests::a_geo_blocked_address_is_never_pinned..` |
+| M18 | `parse_address` cap `>=` 64 | `ip_stick_tests::an_address_is_read..`, `d4_parse_address_table` (the old `client_ip_tests` did not see an exactly-64-byte token) |
+| M19 | mapping: the code of a wrong-length snapshot stamp is `0x000D0099` | `d4_snapshot_stamp_table` (the 280 other tests of the run passed: no existing HTTP test pins `0x000D0044`; the characterization file is what pins it) |
+| M20 | mapping: a bad container id answers the SERVICE-NAME code | `d4_container_id_boundaries..`, the OLD `docker_input_tests::a_refusal_is_a_400_with_its_own_code..`, and seven OLD database tests of `http_characterization_streaming_tests` (`container_ids_outside_the_docker_charset..`, `container_logs_tail_must_be_a_whole_number..`, `database_cases_match_their_snapshots`, ...) (10 in all) |
+| M21 | mapping: the geo text is `invalid geo code` | `d4_geo_code_table`, the OLD `http_characterization_admin_tests::database_cases_match_their_snapshots` |
+
+### Residuals
+
+* **The role-gate comparators stay in `http/access.rs`**: `caller_may_mint_otp`, `caller_may_create_cluster_objects`, `caller_may_modify_cluster_object` and their `*_MIN_ROLE` constants (and `FULL_COMMAND_LINE_MIN_ROLE` in `http/telemetry_live.rs`). They are pure over a rank, but source scans pin their text (`vezha105.rs` counts the constant, `qa198.rs` matches `cluster_role_rank("..")` calls in the gates); moving them is a slice of its own with the scans.
+* **Validators not on the handoff list, left in place**: the MCP administration's `validate_name`, `validate_ttl`, `validate_level`, `validate_servers`, `validate_mode` (`mcp/admin.rs`, `ApiError`; the VEZHA-25 / VEZHA-59 branches are in flight there), `validate_customer_sort_col` / `validate_sort_dir` (`http/platform_admin_lists.rs`, they return a `&'static str`), `channel_config::validate_new_channel`, and the alert-rule validators (D3b, another developer).
+* `client_ip.rs` keeps `TrustedProxies`, `Cidr` and the `X-Forwarded-For` walk (pure over `std::net::IpAddr`, which is the same type as `core::net::IpAddr`; they would move next, now that the guard allows it), and `grpc_modes::redecide_after_pin` stays (it mutates the proto-bearing `ServerPolicy`; it calls the domain's `mismatch_after_pin`).
+* `owner_standing.rs`, `incident_visibility.rs` and `ip_stick.rs` are still mapped to the `domain` layer in `ci/arch/architecture.toml` although what is left in them is SQL and the proto (their baseline findings are the same as before); the remap belongs to the persistence slices.
+* `compat.rs` keeps the D4 entries until slice F1; `client_ip::parse_address`, `owner_standing::{OwnerState, OwnerStanding}`, `incident_visibility::IncidentVisibility` and `ip_stick::{PinState, is_mismatch, mismatch_after_pin, pinned_text}` are `#[cfg(test)]` re-exports that keep the test paths (the non-test code names the domain directly; the arch checker does not see through them).
+* The db tier ran once on the final tree (1991 s). Nothing D4 touched is on a path the earlier flake of `qa_f2_binary_with_database` used, and it passed in this run.
+* The characterization tests are written for the pure rules and the wire mapping; the Total gate's load half (the pool) is characterized by the existing database tests (`fail_silent_tests`, `auth_db_outage_tests`, run green on main in the integration of D2 and D3a2 and again here after the split).
+
+### Leftovers and cleanup
+
+* Containers `r8d4-w` (build, gates, tiers, lists, mutants) and `r8d4-pg` (Postgres from `start-postgres.sh`) were started with `--rm` and are stopped by name at the end; no `docker rm -f`, no volume or builder prune. `cargo clean` of `/target/r8d4` (with the nested `base`), `/target/r8d4-mut` and `/target/r8d4-dom`, the `/target/r8d4-*` log and list files deleted by explicit name; the throwaway trees `/w`, `/wb`, `/wm` lived in the container layer and went with it.
+* Host scratch: the private scratchpad sub-directory `r8d4/` (job scripts, tars) deleted by explicit name at the end. `C:` has more than 250 GB free (the stop line is 30 GB).
+* Hook-blocked, not worked around: a `for f in ...; do ... $f` loop, a `perl -pi` line with `$&` and heredocs in a Bash line (each redone with the editor tool or a script file); no history rewrite, no `git restore` / `checkout --`, no branch deletion, no stash; nothing pushed; no tracker ticket.
+* Host quirks: no `cargo`, no `python3` on the host (`export-standalone.sh` needs a container with git and python3 and a git repository in the work copy; the snapshot check of `backend-tests.sh` needs one too); `docker exec r8d4-w /job/x.sh` is mangled by Git Bash's path conversion, use `bash -c 'bash /job/x.sh'`.
+* **Branch:** `run8-d34d4` only (cut from `refactor/backend-hexagonal` `f4326ff5`).
