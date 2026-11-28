@@ -30653,3 +30653,128 @@ The Windows CI job (`test-agent-windows`) runs `cargo test --locked vnc::rdp`, w
 ### Hygiene
 
 Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path; no `.claude/`, no `stack/`, no backend code. Containers `r8m5-1` to `r8m5-13` ran with `--rm` (none left, checked with `docker ps -a`); `cargo clean` of `/target/r8m5` (the export built into its own temporary directory inside its container, gone with it); the scratchpad files `r8m5-*` removed by explicit path; no scratch branch; no hook-blocked leftovers.
+
+## VEZHA-59 M5 QA
+
+Independent QA of step M5 (wire conformance fixtures, `## VEZHA-59 M5 wire conformance` above). Branch `run8-m59m5-qa`, cut from the dev branch `run8-m59m5` (`f1529fdb`, itself on main `dbf32f56`). Nothing is pushed, published or armed; no ticket was created. Production code (there is none in M5), `stack/`, `.claude/`, the `.proto` files and `CONTRACT_VERSION` are untouched. The branch adds one test file (`agent/tests/qa_conformance.rs`, 6 tests), one fix of a flaky unit test (`agent/src/mcp/fs_tests.rs`), the floors (both files) and one line of the golden export list.
+
+Run in `vezha165-live:1` (Rust 1.100.0), `bash -c`, scripts copied in with `docker cp` from the scratchpad, `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), ONE target subdirectory `/target/r8m5q`, the tree streamed with `git archive | tar -x` into `/w` (no bind mounts), `--rm` on every container, offline. One interruption: Docker Desktop on the host died in the middle of the loaded rounds (every container gone, the volumes survived; see Leftovers for the host repair). Everything after that was re-run; the rounds that were cut are named as such.
+
+### Verdict: PASS WITH NOTES
+
+The conformance set is a real proof of the BYTES: a changed byte, a renumbered populated field, a retyped field whose wire type or range changes, a changed `oneof` number, a missing or extra file, a changed pin, an unknown field inside a recorded frame all go red (planted, below). It is NOT a proof of the NAMES of the contract: the round trip is symmetric, so an enum that moved and two fields of one type that swapped numbers pass untouched (F1, F2), and 3 fields and 62 enum values are set by no frame (F3). `qa_conformance.rs` closes F1 and F2 for every value the frames carry and ratchets F3; what stays blind is listed. The copy guard and the mirror tooling are sound. The unidentified failing unit test is identified and fixed (F9).
+
+### Findings
+
+| # | Severity | Finding | Evidence | Proposed fix |
+|---|---|---|---|---|
+| F1 | MEDIUM | An ENUM whose number moved is invisible to `conformance.rs`: prost keeps an enum field as `i32`, so `9` decodes to `9` and encodes to `9` whatever the `.proto` calls 9. | Mutations of a copy of `proto/` (table below): `COMMAND_TYPE_TERMINAL_STOP` 9 -> 99 (M01), `INGEST_MODE_ACTIVE` and `_IGNORE` swapped (M03), `LICENSE_LEVEL_TOTAL` removed (M04): the 8 tests of `conformance.rs` stay GREEN. M02 (`ADMISSION_STATUS_ADMITTED` 1 -> 7) is red only because `conformance_decoded_values_are_the_recorded_values` happens to assert that one enum. | DONE as tests: `qa_conformance_enum_fields_carry_the_variant_the_frame_was_recorded_with` (every populated enum field names its variant) and the golden-values test (F2); both red on M01 to M04. |
+| F2 | MEDIUM | Two fields of one type that swap numbers are invisible: `hostname = 4; os = 3;` decode swapped and encode swapped back, the same bytes. Same for a rename of a field and for string <-> bytes. | M05 (`Hello.hostname`/`os`), M06 (`ProcessEntry.pid`/`ppid`): `conformance.rs` 8/8 green. M08 (`string arch` -> `bytes`) green. | DONE as a test: `qa_conformance_the_names_of_the_proto_files_decode_every_frame_to_the_recorded_values` reads the `.proto` files of the checkout, walks the raw bytes of every frame and compares `Message.field=value` (an enum by its variant name, a map as `field[key]=value`) with a committed list of 227 entries. Red on M05, M06, M08 and on a mere rename (M17, deliberate: a rename of a contract field is a contract-visible change that is reviewed). |
+| F3 | MEDIUM | Fields and values that no frame sets: a change to them (drop, renumber, retype) passes. | Fields: `CommandResult.success` (the frame holds `false`, which is not on the wire), `Hello.capabilities` (the recorded Hello is the pre-1.1.0 one), `TerminalData.input_mode`. M10 (drop `input_mode`) is green in `conformance.rs`; M11 (`success` 2 -> 22), M19 (`input_mode` 4 -> 44), M20 (`capabilities` 16 -> 160) are green in BOTH files: nothing can see them. 62 non-zero enum values are in no frame (the list is `WAIVED_ENUM_VALUES`). M07 (`Hello.identity_timestamp` int64 -> int32) is green too: 1700000000 fits. | DONE as a ratchet: `qa_conformance_coverage_*` fail when a field or enum value of the messages reachable from the `AgentControl` and `Enrollment` rpcs is in no frame and not in `WAIVED_FIELDS` / `WAIVED_ENUM_VALUES` (a new field without a fixture is red), and when a waived one gets a frame (stale waiver). The real fix is frames: the backend recorder adds a `command_result` with `success=true`, a Hello with `capabilities` (contract 1.1.0, the MCP A-slices), a `terminal_data` with `input_mode`, one `identity_timestamp` above 2^31, and one `command` per CommandType that the agent acts on. |
+| F4 | LOW | The README (and the dev's section above) say the frames "were recorded BEFORE the server moved to its current tonic and prost versions and are unchanged since". True for 25 of 29. The four `enrol_mint_cert_renewal_*` and `enrol_acknowledge_identity_rotation_*` frames were added by `29bea7b8` (2026-11-24) AFTER the bump `14f78bcb` (2026-11-22): they were recorded on tonic 0.14 / prost 0.14, so they say nothing about a library upgrade. | `git log -- rust-backend/crates/vezha-backend/wire_fixtures`: `783aaf97` and `057999a9` (11-22, "recorded on tonic 0.12 / prost 0.13"), `29bea7b8` (11-24, +4 files). | Reword the README paragraph: 25 frames are pre-bump evidence, 4 are post-bump. Not changed here (it is the dev's text and ships in the public export). |
+| F5 | LOW | Re-recording cannot hide a break by ITSELF: the recorder writes only the backend directory; the copy guard (every Rust CI job), the sha256 pins of `conformance.rs` and the `proto.lock` tree hash each go red until the copy, the pin and the relock are done. But all three can be done by one careless commit, and nothing ties "the bytes of an existing frame changed" to a `CONTRACT_VERSION` bump or to a reviewer: it is review only (`CODEOWNERS` `/proto/` covers `proto/conformance/`). The recorder overwrites silently and the test passes while `VEZHA_WIRE_FIXTURES_RECORD=1`; the variable is set nowhere in CI (grep of `.github`, `scripts`, `ci`). The failing pin test prints only the changed pins, which are pasted by hand. | `rust-backend/crates/vezha-backend/src/wire_compat_tests.rs:564-585`; the `PINS` table in `conformance.rs`. | A base-diff guard in the public repo CI: a PR that changes or removes an existing `*.frame.hex` line must carry a `CONTRACT_VERSION` change or a label. |
+| F6 | LOW | `check-conformance-copy.sh` removes EVERY carriage return before comparing (`tr -d '\r'`), not only the one before a line feed: a CR inside the hex line, or `\n\r` at the end, in one copy passes the guard. | Planted (last two rows of the guard table): rc 0. The agent test's strict reader rejects both on the `proto/conformance` side, so the shipped copy is protected; the backend copy is read by `hex::decode(text.trim())`, which would fail on an interior CR. Harmless in practice. | Remove only a CR that is directly followed by an LF (as `hash.sh` does), e.g. `sed 's/\r$//'`. |
+| F7 | LOW (info) | Two frames are the same bytes: `enrol_mint_cert_request` and `enrol_reconnect_with_otp_response` (`MintCertRequest{bootstrap_token}` and `ReconnectWithOtpResponse{bootstrap_token}` have the same shape; both pinned `3334aa44...`). Decoding either into the other type passes; the type identity of those two frames lives only in the file name and the case. | `PINS`, `proto.lock` (two equal hashes). | None needed; know it. |
+| F8 | INFO | Scope no frame covers: the whole `LiveView` service (backend to UI, not agent wire); the file messages `Fs*`/`McpProbe*` (they ride base64 in `Command.params["req"]` / `CommandResult.output`, covered by `tests/fixtures/mcp_fs`, not by this set); 37 of the 38 `CommandType` values. `qa_conformance_every_service_and_every_frame_root_is_known` fails when a fourth service appears. | coverage table below. | As F3. |
+| F9 | MEDIUM (test infrastructure) | THE FLAKY UNIT TEST (item 5): `mcp::fs_tests::a_directory_of_a_hundred_thousand_entries_pages_deterministically_under_a_deadline` (`agent/src/mcp/fs_tests.rs:2003`), assertion `took < 120 s` (line 2021). The listing re-scans the directory for every page, so 100 pages x 100_000 entries is CPU-bound: 47 to 62 s in a debug build on a 4-CPU container, 135 to 149 s at 0.3 CPU. The dev's `757 passed; 1 failed; 1 ignored` (the unit binary is 758 passed + 1 ignored) twice, with another container and the export building, is this test: no other test of the binary has a wall-clock bound that close to its normal run time. | Reproduced: work container at 0.3 CPU (`docker update --cpus 0.3`), the 20-CPU burner and a disk writer in a second container, the timing-bound unit tests (9 filters) run directly 12 times: this test failed 12 of 12 with `took` 135.3 to 148.9 s; no other test of the group failed. Unloaded it takes 47 to 62 s, half the bound, so a 2x slower host fails it. The whole-suite rounds (below) never failed because at 2 CPUs it stayed under 120 s. | FIXED in `88a6a091` (test code only): the bound is `max(120 s, 5 x 100 x t)` where `t` is the time of a 10_000-entry listing (10 pages x 10_000 entries = 1/100 of the work) measured in the same test before and after the big one (the slower counts). On an idle host it is the old 120 s; every other assertion (100_000 names, 100 pages, skipped 0, strictly increasing, first and last name) is kept. Same recipe after the fix: 0 of 5 runs failed (unloaded 4-CPU run: 46.5 s, budget 284 s). |
+| F10 | INFO | Windows compile: `conformance.rs` and `qa_conformance.rs` use `std`, `prost`, `sha2` (a normal dependency) and `env!("CARGO_MANIFEST_DIR")` only, no `cfg(unix)`; the Windows job (`cargo test --locked vnc::rdp`) compiles them and runs none of their tests (the names do not match the filter). `usize::is_multiple_of` needs Rust 1.90; the pin is 1.100. Not compiled on Windows here (no toolchain). | reading | none |
+| F11 | INFO | Guard portability: `check-conformance-copy.sh` needs `bash sort cmp tr comm mktemp grep sed cat` (all present in `vezha165-live:1`, ubuntu-latest and the `rust:` images); `sh script` exits 2 with a clear message on dash; under `bash --posix` and Git Bash `sh` it runs. NTFS (Git Bash on this host) cannot make symlinks or two names that differ only by case, so those cases were run on Linux. | cases below | none |
+
+### Planted failures of the copy guard (`check-conformance-copy.sh`)
+
+Run on scratch copies of both directories: in Git Bash on the Windows host (control and the cases NTFS allows) and on Linux in the container (all). Exit codes: 0 identical, 1 difference, 2 usage or unreadable directory. Every expectation held, except one of mine: a file name with a newline on BOTH sides is refused by design (rc 1, fail closed).
+
+| Plant | rc |
+|---|---|
+| control | 0 |
+| one extra byte (no newline) / first byte 00 -> 01 in the shipped copy / one hex digit in the backend copy / extra blank line / trailing line feed removed | 1 |
+| CRLF on either copy; double CR on the backend copy | 0 (by design) |
+| extra file in either directory / non-frame file in either directory / README removed / dotfile on one side / directory in either / file missing / empty file | 1 |
+| case-only twin (`AGENT_HELLO.frame.hex`), case-only rename (Linux) | 1 |
+| name with a space on both sides | 0 |
+| name with a space or with a newline on one side | 1 |
+| symlink in either directory, symlink to another frame (Linux) | 1 |
+| both directories without frames (README only) | 0 |
+| backend directory missing | 2 |
+| unknown argument / `--backend` without a value | 2 |
+| relative paths with `../` and a trailing slash | 0 |
+| CR in the middle of the hex line; `\n\r` ending (F6) | 0 |
+
+CRLF checkout (core.autocrlf=true without the `.gitattributes` rule): all of `proto/` converted to CRLF in a copy: `check-mirror.sh --require-mode monorepo` OK and the tree hash unchanged (`56173fc3...`); one digit changed in a CRLF frame: FAIL (changed: conformance/agent_hello.frame.hex); CR CR LF: FAIL. The two conformance test files on a CRLF copy of `proto/conformance`: 8 and 6 passed. `.gitattributes` has `proto/** text eol=lf` (`git check-attr`: `text: set`, `eol: lf` for the frames); `rust-backend/.../wire_fixtures` has no rule (the guard ignores the CR).
+
+### What the frames exercise (all 29 decoded with `protoc --decode`)
+
+Covered: all 8 `AgentToServer` variants, all 7 `ServerToAgent` variants, every field of `Welcome`, `MetricConfig`, `ProcessWatch`, `PolicyUpdate`, `ConfigUpdate`, `TelemetrySample` and each nested message (`ProcessEntry`, `ProcessGroupSample`, `MetricPoint`, `ServiceInfo`, `ContainerInfo`, `ContainerPort`, `WebStatsEntry`, `WebTopUrl`, `StreamWebEntry`, `WebOffenderIp`, `WebServerDiscovery`), `HeartbeatEvent`, `UserSessionEvent`, `RemovableStorageEvent`, `Command`, `SessionEvicted`, `VncData`, all 8 Enrollment messages with every field (`MintCertResponse` 1 to 9 over its two frames), `Hello` fields 1 to 15, all 10 `CollectionFeature` values, extreme integers and doubles.
+
+NOT covered, by message:
+
+| Message | Not covered |
+|---|---|
+| `CommandResult` | `success` (the frame holds false = absent) |
+| `Hello` | `capabilities` (16) |
+| `TerminalData` | `input_mode` (4) and both `TerminalInputMode` values; `TerminalAction` STARTED, EXITED |
+| `VncData` | `VncAction` STARTED, STOPPED, ERROR |
+| `Command` | 37 of 38 `CommandType` values (only TERMINAL_STOP; none of FS_LIST, FS_STAT, FS_READ, MCP_PROBE, UPGRADE_AGENT ...) |
+| `Welcome`, `PolicyUpdate` | `IngestMode` IGNORE; `IgnoreReason` GEO_BLOCKED, IP_MISMATCH; `LicenseLevel` 360, 720; `IpMismatchPolicy` REJECT, ALLOW; `RejectionReason` IP_MISMATCH_REJECTED, CLUSTER_DISABLED |
+| `ProcessWatch`, `ProcessGroupSample` | `ProcessGroupKind` HOST |
+| `ContainerInfo` | `ContainerState` EXITED, PAUSED, RESTARTING, CREATED, REMOVING, DEAD |
+| `UserSessionEvent` | LOGIN_FAILURE, LOGOUT |
+| `RemovableStorageEvent` | UNMOUNTED |
+| `FsEntry`, `FsList*`, `FsStat*`, `FsRead*`, `McpProbe*` | whole messages (base64 inside `Command.params` / `CommandResult.output`, not typed fields of a frame) |
+| `LiveViewRequest`, `LiveViewResponse`, `LiveViewStatus` | whole messages (a service of its own) |
+
+The enums `AlertComparator`, `AlertSeverity`, `IncidentType`, `ClusterRole` are used by no message of the five files.
+
+### Planted mutations of the `.proto` copy
+
+A small crate with the agent's `build.rs` and the two test files over a copy of `proto/` (so a mutation rebuilds in seconds; the generated code is forced to rebuild each time). `C` = `conformance.rs` (8 tests), `Q` = `qa_conformance.rs` (6 tests); G green, R red.
+
+| # | Mutation | C | Q |
+|---|---|---|---|
+| M01 | `COMMAND_TYPE_TERMINAL_STOP` 9 -> 99 | G | R (enum, coverage, golden) |
+| M02 | `ADMISSION_STATUS_ADMITTED` 1 -> 7 | R (decoded values only) | R |
+| M03 | `INGEST_MODE_ACTIVE` / `_IGNORE` swapped | G | R |
+| M04 | `LICENSE_LEVEL_TOTAL` removed | G | R |
+| M05 | `Hello.hostname` 3 <-> `os` 4 | G | R (golden) |
+| M06 | `ProcessEntry.pid` 1 <-> `ppid` 2 | G | R (golden) |
+| M07 | `Hello.identity_timestamp` int64 -> int32 | G | G (the value fits) |
+| M08 | `Hello.arch` string -> bytes | G | R (golden) |
+| M09 | `Hello.capabilities` dropped | R (does not compile: the test reads the field) | R (stale waiver) |
+| M10 | `TerminalData.input_mode` dropped | G | R (coverage) |
+| M11 | `CommandResult.success` 2 -> 22 | G | G (no frame sets it) |
+| M12 | `Hello.hostname` 3 -> 33 | R (round trip) | R |
+| M13 | `AgentToServer.hello` 1 -> 9 | R | R |
+| M14 | `MetricPoint.value` double -> float | R | R |
+| M15 | `CommandResult.exit_code` int32 -> sint32 | R | R |
+| M16 | `seq` uint64 -> uint32 | R | G |
+| M17 | `Hello.hostname` renamed `host_name` (wire-neutral) | G | R (deliberate) |
+| M19 | `TerminalData.input_mode` 4 -> 44 | G | G |
+| M20 | `Hello.capabilities` 16 -> 160 | G | G |
+
+Control (no mutation): 8 and 6 green. A first batch of these ran against STALE generated code (cargo did not rerun the build script on the copied `.proto`); only the second batch, with `touch build.rs` before every build, is reported. Blind to any fixture set that lacks the field or the range: M07, M11, M19, M20.
+
+Forward compatibility: `qa_conformance_a_frame_with_an_unknown_field_still_decodes_to_the_same_message` appends a varint, a string, a fixed64 and a fixed32 unknown field to the top level of every frame and, for the 19 stream frames, inside the payload message; the agent decodes, drops them and keeps the message (the dev's plant 7 proves the other direction: a recorded unknown field turns the round trip red).
+
+Content scan: all 29 frames were decoded and every string read. Only RFC 5737 addresses (`203.0.113.9`, `198.51.100.7`, `198.51.100.9`), `10.0.0.4`, `fe80::1`, made-up ids (`5b0c1a2e-...`, `cmd-1`, `vnc-1`), `wire-fixture-host`, the bytes `cert` / `key` / `chain`, `ab` / `cd` / `ef` repetitions for the HMAC, the nonce and the identity secret, and one generic refusal text with the code `[0x000C0016]`. No real host, secret or path. The README and the two test files carry no tracker id, host or path (grep).
+
+### Floors and gates
+
+| Check | Result |
+|---|---|
+| agent floor 773 on the dev tree (`f1529fdb`), whole suite `cargo test --locked --no-fail-fast` | 17 rounds, every one 773 passed, 0 failed: 4 idle (146 s with the first compile, 84, 87, 103 s), 5 under a 20-CPU burner (174, 164, 168, 145, 163 s; rounds 6 to 12 of that series were lost to the Docker Desktop crash), 8 under the burner AND a cold `export-standalone.sh` in a second container (136, 156, 154, 165, 158, 151, 146, 146 s). 4 seeds of a random test order (`--shuffle-seed`, 24 threads) also all green; the series was stopped there (95 s each) |
+| agent floor 779 on the final tip, `scripts/ci/agent-tests.sh`, 3 consecutive runs | 779 passed, 0 failed, 1 ignored (6 binaries: 758 + 0 + 8 + 6 + 6 + 1), 114 / 89 / 91 s; `agent 779` in BOTH `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt` (+6 = the 6 tests of `qa_conformance.rs`) |
+| `fmt-gate.sh agent` | 1623 in 28 groups, baseline 1623 in 28, no slack |
+| `clippy-gate.sh agent` | 26 in 20 groups, baseline 26 in 20, no slack (the first version of the QA file added `manual_is_multiple_of` and `type_complexity`; both fixed; the file is rustfmt-clean) |
+| `check-ci-guards.sh`, `check-mirror.sh --require-mode monorepo`, `check-conformance-copy.sh` on the final tip | OK; OK (36 files, tree `56173fc3...`, unchanged: `proto/` is not touched); OK (29 frames) |
+| `export-standalone.sh` full on the dev tip `f1529fdb` | OK: 242 files, scan `RESULT: PASS (0 FAIL, 383 WARN, 41 excepted, 61 known)`, workflow validator PASS, build 212 s, `agent-tests: OK: 773 passed (floor 773)` in the exported tree, fmt and clippy gates of the export ok |
+| `export-standalone.sh` full on the QA tip `88a6a091` | OK: 243 files (+1, `agent/tests/qa_conformance.rs`), scan `RESULT: PASS (0 FAIL, 384 WARN, 41 excepted, 61 known)` (the one new WARN is the new test file), build 77 s, `agent-tests: OK: 779 passed (floor 779)` in the EXPORTED tree (so `../proto/conformance` and `../proto/vezha/v1` resolve there: the 14 tests of both conformance files ran in it), fmt and clippy gates of the export ok |
+| `gen-scrub-checklist.sh --check` | red on that tree: 113 differing lines (the lines of `fs_tests.rs` moved by the timing fix) and one new `T01` entry, a tracker id in the header comment of my test file. The id is removed (`ed15d399`), the checklist regenerated LAST (`e4cf23f0`); `--check` reproduces it exactly (607 entry lines). `scan-exceptions.txt` untouched |
+
+### Leftovers
+
+- Commits of the branch (author Pavlo Ratushnyi, no attribution lines, staged by explicit path): `d421bd9a` (QA test file, floors 773 -> 779, golden list +1), `88a6a091` (the flaky-test fix), `ed15d399` (no tracker id in the QA file header), `e4cf23f0` (scrub checklist), plus the commit of this section. Not pushed.
+- HOST REPAIR (needed to finish at all): Docker Desktop did not start after the crash (`starting services: initializing Secrets Engine ... rename engine.sock engine.sock.stale: The file cannot be accessed by the system`; a stale AF_UNIX socket file of 2026-11-24). The file could not be removed (`Remove-Item`, `[System.IO.File]::Delete`: "The file cannot be accessed by the system"; `fsutil reparsepoint delete`: error 1920); a `del /f /q` form was stopped by the CRR-3 hook and was not retried or worked around. I renamed its folder `%LOCALAPPDATA%\docker-secrets-engine` to `docker-secrets-engine.stale-r8m5q` (Docker Desktop then created a fresh one and started). LEFTOVER for the owner: the renamed folder with the unremovable `engine.sock` inside; delete it after a reboot or from an elevated shell. I started Docker Desktop twice from the shell.
+- Hook-blocked and not done: that `del /f /q` only. No history rewrite, no `docker rm -f`, no volume removal, no recursive or wildcard `rm`, no `git restore` / `checkout --`, no branch deletion.
+- Containers `r8m5q-w`, `r8m5q-x`, `r8m5q-m`, `r8m5q-burn` ran with `--rm` and are stopped by name (none left, `docker ps -a` checked); the three containers of the first session were lost to the Docker crash. `cargo clean` of `/target/r8m5q` done (3.3 GB). The throwaway repositories and mini crate lived inside the containers (`/e`, `/e3`, `/m`) and went with them.
+- Scratchpad files `r8m5q-*` (both scratchpad directories of this session, listed in the hand-back message) and `golden.txt`, `waived_enums.txt` deleted by explicit path.
+- Not done: a Windows build of the two test files (no toolchain); the macOS runner; the loaded rounds 6 to 12 of the first series (lost to the crash; 13 loaded rounds of the dev tree were run in all, 5 + 8); 8 of the 12 planned shuffle seeds (4 run, all green).
