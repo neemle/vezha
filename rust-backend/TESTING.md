@@ -31883,3 +31883,132 @@ What the component specs pin (each a named test): **role gating**: Owner, Admin,
 * Scratchpad files `r8v25a6-section.md`, `r8v25a6-mutants.sh`, `r8v25a6-mutants2.sh` deleted by exact name; the copies in the container's `/tmp` and `/work` went with the container (`--rm`). The baseline copy used for the before numbers (`/work/base`) was inside the container too.
 * Free space on `C:` at the end: 284.3 GB (the stop line is 30 GB). The hook also refused a `docker stop` chained with a `docker volume rm` in one command (CRR-3); the stop was re-run alone and the volume left.
 * Commits on `run8-v25a6` (authored by Pavlo Ratushnyi, no attribution lines): the frontend slice with its specs and strings; the Escape-test fix with two small clean-ups; and this section.
+
+## VEZHA-25 wave A A6 QA
+
+Branch `run8-v25a6-qa`, cut from `run8-v25a6` (`2cfb4ac9`; the integrated backend chain `run8-v25int` `361a1da5` is below it; nothing is on main). Independent second reader of slice A6 (the MCP access UI). Nothing pushed, no tracker ticket, `stack/`, `.claude/` and `rust-backend/` code untouched; this section and six `qa-*.spec.ts` files are the whole change. Inputs read first: the A6 and A4 sections of this file (dev claims, contract gaps 1-7, "Requirements carried to A5 and A6"), `mcp/admin.rs` and `mcp/token.rs` (the rules the UI mirrors), the `swagger.json` paths and the frontend diff `361a1da5..2cfb4ac9`. The tracker comments named in the brief could not be opened by their short ids from this session (`comment.read` answered "not found"); the decisions they carry were taken from the A6 section above. The dev's report was not relied on: every line below is something I rendered, measured or ran.
+
+Environment: `node:24` (v24.22.3, the CI version), my own volume `r8v25aq-nm` (`npm ci`) and container `r8v25aq-w` (`--rm`, ports 4300/4301 published), the tree streamed in with `tar` from `git archive` (no bind mount); a second tree `/work2` (the same `node_modules` through a link) for my own spec runs while the mutation run used `/work`. **A browser was available and used**: the built-in browser pane, driven against the PRODUCTION build (`npm run build`, `dist/vezha/browser`) served by a stub of my own (`stub.js` in the scratchpad: static files plus the auth, cluster, servers, my-role and audit endpoints and the 7 MCP routes; personas by cookie; forced errors, delays, hangs and dropped connections per route; fixtures only, the "secret" is the fake string `vzm_QAFAKE0001_...`).
+
+### Verdict: PASS WITH NOTES
+
+The security core is sound in a real browser: the secret is in the DOM only while its dialog is open, and in no storage, URL, history entry, console line, toast, request or later response; Escape and a click on the backdrop do not close the dialog; closing it, its X and a route change clear it; focus returns to the Create button; the role matrix of 8 personas shows exactly what the backend passes; all 13 codes and every listed status map to our text in en and uk; hostile strings render as text everywhere. Nothing found opens access or leaks a secret. Two MEDIUM visual defects should be fixed before this ships to people who use phones, small laptops or the dark theme (QA-A6-F01, F02); one MEDIUM test gap was demonstrated by six surviving mutants (F03, closed by QA specs: all six are killed now); the rest is a tail of LOW items.
+
+### Findings, ranked
+
+| Id | Sev | What | Evidence | Proposed fix |
+|---|---|---|---|---|
+| QA-A6-F01 | MEDIUM | The token table is not in a scroll container: it needs 781 px (en) or 879 px (uk) and its card gives it 602 px at a 1024 px viewport; the Status and Revoke columns hang out of the card and the whole page scrolls sideways (`scrollWidth` 1115 > 1009 in en, 1213 > 1009 in uk; the same page without the card: 1009 = 1009). At 375 px the card content is 228 px wide and the first Revoke button sits at x = 786, off screen. Revoke per token is the only way to revoke one token | Browser, `/clusters/{id}` as Owner, viewports 1024x768 and 375x812, en and uk; measured with `scrollWidth` and `offsetWidth`. At 1440 px it fits (table 1018 = container 1018) | `nzScroll` `{ x: '780px' }` on the `nz-table` (the repo does it once: `admin-servers.component.html`) or an `overflow-x: auto` wrapper |
+| QA-A6-F02 | MEDIUM | Dark theme: `.mcp-muted` is `var(--ant-text-color-secondary, rgba(0,0,0,.55))`; ng-zorro defines no such variable, so it is black at 55 % on the dark `#141414` page (computed colour `rgba(0, 0, 0, 0.55)`, contrast about 1.1:1: the intro, the "3 of 20" counter, the hints and the empty-state text are not readable). `.mcp-error` `#cf1322` on `#141414` is 3.3:1 (AA wants 4.5:1) | Browser, `vezha_theme=dark`, card with a forced 500 (the red "boom" barely readable, the intro text not readable); `getComputedStyle` values | Use the theme's colours (`color: inherit` with `opacity: .65` for muted; a per-theme error colour); same check for the two `.mcp-warn` boxes |
+| QA-A6-F03 | MEDIUM (test gap) | Six mutants SURVIVED the A6 suite: QA3b (`nzMaskClosable: true` on the secret dialog: the A6 test clicks "the first `.ant-modal-wrap` of the body", which is not the secret dialog's wrap), QA9 (no `!creating()` guard: a second `submitCreate()` mints a second token), QA21 (`encodeURIComponent(tokenId)` removed: escaping is proven on one of 7 routes), QA23 (the secret box turned into a `type=password` field), QA6 (destroy does not close the create dialog), QA8 (`canRevokeAll` loses its `canManage`) | `mut.js` run on the final tree; each is killed by a QA spec now (mutant table below) | Done here (QA-A6-05, 07, 23, 24, 25, 26, 27); keep them |
+| QA-A6-F04 | LOW | `load()` has no `switchMap`: two overlapping list loads can answer out of order and the OLDER answer wins, so a revoked token shows as active until the next load; there is no refresh control, so the stale view stays (the cap state too: after another admin revokes, Create stays disabled until the page is reloaded) | `qa-mcp-tokens-card.spec.ts` QA-A6-02 (`it.fails`). Not reproduced end to end: the Docker port proxy of this host answers the requests of one page in order, so a stale answer could not be made to arrive last | Cancel the previous load (`switchMap` on a load subject); a Refresh button |
+| QA-A6-F05 | LOW | A refusal that carries no mapped code (400 / 403 / 404 / 409 / 500 / 503 with another code or none) shows the BACKEND's own English text (inline and in the toast) in every language; the brief asks for our own text on every refusal path. Mapped and checked: the 13 codes, the 7 shared codes, 429, 502 / 504, network failure, the probe timeout; 401 (the interceptor refreshes and retries: the save went through) | Browser: forced 403 / 404 / 409 / 500 without a code showed the raw sentence in toast and inline; `qa-mcp-holes.spec.ts` QA-A6-12 (7 cases, `it.fails`) | A status-only fallback text per class before the backend text; keep the backend text only for an unmapped 400 |
+| QA-A6-F06 | LOW | The deployment turning MCP off while the create dialog is open (404 `0x0010000F` on the mint): the card removes itself, the dialog stays open, says nothing, and its Create button stays enabled | Browser: forced 404 on the mint: card gone, dialog open, no text; QA-A6-03 (`it.fails`) | Close the dialog, or show `mcp.error.mcpOff`, when `mcpOff` is set |
+| QA-A6-F07 | LOW | The name input has `maxlength="64"`, which counts UTF-16 units: 64 emoji (64 code points, valid for the backend and for `validateTokenName`) cannot be typed or pasted; the browser cuts at 32, silently | QA-A6-04 (`it.fails`) | Remove `maxlength` (the validator already says "too long") |
+| QA-A6-F08 | LOW | A lone UTF-16 surrogate passes the name and root validators; `JSON.stringify` writes `\ud800`, which the backend's JSON parser refuses with a generic 400: the person gets a non-MCP error for a value the UI called valid | QA-A6-11, 11b (`it.fails`) | Refuse a value where `isWellFormed()` is false |
+| QA-A6-F09 | LOW | Audit: the backend writes the status `limited` (`Outcome::Limited`); there is no `audit.mcp.status.limited`, so the row shows `(limited)` in English in every language. The mode-change row prints the stored words (`off на read` in uk). `String(value)` of a nested object renders `[object Object]` (the backend writes scalars today). `token(s)` and `root(s)` are not plurals | Browser audit list, en and uk, 19 planted rows; QA-A6-19, 20, 21 (`it.fails`) | Add the key and the three mode words; render only scalars; use the plural form the other screens use |
+| QA-A6-F10 | LOW | Probe: a state the SPA does not know renders the raw key `mcp.probe.state.martian`. Roots editor: "No roots: no file access." is shown under the error of an invalid root (the parse stops at the first refusal, so the list is empty), and a failed save's red message stays on screen while the person edits | Browser; QA-A6-14, 15, 16 (`it.fails`) | Fall back to the state word; show the empty-roots sentence only for a blank text; clear `saveError` on input |
+| QA-A6-F11 | LOW (cosmetic) | The `<legend>`s of the dialogs and of the Mode fieldset are 21 px (browser default), larger than the dialog title (16 px) and the labels (14 px); the secret box shows about 55 characters at 1024 px but only 28 at 375 px (the token is 53; Copy and select-all still work); the client example wraps mid-word (`localhost:430` / `0/mcp`); the native `<select>` and checkboxes sit unstyled next to nz inputs | Screenshots of the create dialog, secret dialog and server card; measured font sizes | `legend { font-size: 14px }`; `overflow-wrap: anywhere` on the example |
+| QA-A6-F12 | LOW (a11y) | The two dialogs are `role="dialog"` with no `aria-labelledby` and no `aria-modal` (ng-zorro default; the whole app has it); the first focus in the secret dialog is the X, not Copy; the relative time ("1 hour ago") is English in uk (the shared pipe). The focus trap itself is correct | Browser DOM; Tab and Shift+Tab cycle inside the dialog (6 stops) | Set the labelling attributes in the template, or accept as app-wide |
+| QA-A6-F13 | INFO | The root `/` (the whole file system) is accepted as one more line with no word of warning; root lines are trimmed (a directory whose name ends in a space cannot be expressed; a root typed with a leading space is sent trimmed where the backend would refuse it as typed); 65 lines with a repeat are refused although 64 would remain after the dedupe | QA-A6-17 (pin), page runs | Product call; a one-line hint for `/` |
+| QA-A6-F14 | INFO | Not exercisable here: the SUCCESS path of the real clipboard (the pane refuses `writeText`); the FAILURE path was seen for real: the red sentence "Could not copy. Select the token and copy it by hand." and the box selected on focus. A copied secret stays in the system clipboard and in clipboard-history tools: inherent | Browser | Say so in the dialog text |
+
+### What was rendered, and what it looked like
+
+Desktop 1440x900, 1024x768 and phone 375x812, en and uk, light and dark, the production build against the stub. A screenshot cannot be attached to this file, so each is described.
+
+* **Cluster page, card "MCP access tokens".** At 1440 px: a card before the danger zone; two muted paragraphs; a toolbar (blue "Create token", red-outlined "Revoke all", "3 of 20 active tokens", "Show revoked and expired (2)"); a table with a monospace prefix, name, level, servers (names from the servers list, the alias `Database 02`, the short id for the unknown one), expiry, last use ("1 hour ago (203.0.113.7)", "never"), a green Active tag and a red Revoke button per row: clean. At 1024 px and 375 px: F01. Hostile fixtures (`<img src=x onerror=...>` as a token name, `<b>evil</b>"name` as a server name) render as literal text in the table, the aria-label, the confirm and the create dialog; `window.__xss` stayed undefined.
+* **Create dialog.** Name, native lifetime select (7 days default), a "Scope: Read" fieldset, server checkboxes, Cancel and a Create button disabled until valid. Name matrix run in the page: empty and blank, 64 vs 65 characters, 64 vs 65 emoji, zero-width, bidi, control, NEL and soft hyphen refuse ("The name must be 1 to 64 characters, without control or invisible characters." and `aria-invalid`); a BOM and NBSP at the ends are trimmed. Three clicks on Create sent exactly one POST. Escape closes it and focus returns to the Create button. A mint refused with 403 (`0x00100017`, `0x00100018`), 400 (`1D`, `1E`, `22`), 429, 500, 503 (`14`, `15`), 404 (`0x00100007`) showed our text inline and no toast. The cap raced by another admin (20 active behind the page's back): the mint's 409 `0x0010001B` text appeared, the count reloaded to "20 of 20", Create went disabled and "This cluster has 20 active tokens, the maximum. Revoke one to create another." appeared.
+* **One-time secret dialog.** An amber warning "Shown once...", `Token "..." Expires ...`, a read-only text box with the token and a blue Copy button, "Connect a client" with `claude mcp add --transport http vezha http://localhost:4300/mcp --header "Authorization: Bearer $VEZHA_MCP_TOKEN"` (the placeholder, not the secret) and "Copy command", then "I have stored it, close". The box: `readonly`, `autocomplete=off`, `spellcheck=false`, `type=text`. Escape (the real key, and a synthetic event with `keyCode: 27` on the focused element, the wrap, the body and the document) and a real click on the backdrop leave it open; Tab order X, box, Copy, Copy command, close, back to X (a real trap). Copy failed in this pane: the red sentence appeared, the live region repeated it, the box was selected on focus. Close: no `QAFAKE` anywhere in `outerHTML`, any input value, `localStorage`, `sessionStorage`, `history.state`, the URL, cookies, the resource-timing entries, IndexedDB (none) or the console; focus on the Create button; the new row shows the prefix only. A route change (a link click) with the dialog open removed the dialog and the secret. The stub's request log: the secret is in the response of the one POST and in no request.
+* **Revoke and revoke all.** A danger confirm per token (`Revoke the token "<img ...>"? Any client using it stops working at its next call.`, the name escaped); Escape (`keyCode` 27) cancelled with no DELETE; the aria-label of each button carries the token name. Two revokes in a row sent two DELETEs and two refreshes.
+* **Server card.** Effective-mode tag, "Updated ...", warnings (agent too old, no identity secret, paused, "full time box ended"), the Mode radios (Off / Read / Full + "Not available in this version"), the roots textarea, Save (disabled until valid and changed), the probe. Roots matrix in the page: relative, `..`, NUL, backslash, tab, bidi refused; 4095 and 4096 ASCII bytes pass, 4097 refused; 2047 two-byte characters pass, 2048 refused (bytes, not UTF-16 units); 1023 emoji pass, 1024 refused; 64 pass, 65 refused; duplicates and `//a//./b/` normalise; NFC and NFD stay distinct. All 19 mapped codes, 429, 502, 504 and a dropped connection ("The server could not be reached.") showed our text inline and in the toast; unmapped statuses showed the backend text as TEXT (F05). Probe: "Waiting for the agent..." with the button disabled; after 35 s "The agent did not answer in time. Try again." (37 s measured from the click); ok / disabled / unsupported platform / error / unreadable render; a hostile reason is not shown (only `mcp_fs_<word>` is); an unknown state F10. A 401 on save was refreshed and retried, and saved.
+* **Audit list.** 19 planted rows: McpCall rows read "MCP call", `MCP token: ci-bot`, `read_file /srv/a.txt (ok) 1200 bytes`, with started and outcome-unknown variants; a row whose `actorId` is the human's uuid still shows `MCP token: ci-bot` and one without a name shows `MCP token`; the five administration rows keep the person and show `Token "ci-bot"`, `3 token(s) revoked`, `web-01: off to read`, `web-01: 2 root(s), access widened`. Hostile names and paths are text. The Ukrainian labels are complete (gaps in F09).
+* **Roles (8 personas, both pages).** Owner and Admin: everything (Admin: Read radio, roots, Create). Platform admin non-member, platform admin who is a Viewer member, legacy grant holder (`my-role` 403): the card, list, Revoke, Revoke all, probe and Off; no Create, the Read radio disabled, roots read-only, and the sentence "Only an Admin or Owner member ... You can switch MCP off." Manager, Viewer and a lower-case `admin`: no card AND zero MCP requests (the stub's log). The member-card note shows for everyone (contract gap 4).
+* **i18n.** Scripted (`i18n_audit.js`): the 145 keys the MCP sources and the audit labels name exist in en AND uk, the `{{params}}` match in both, no empty value, no markup; the only identical value is the path placeholder; no visible hard-coded text in the four templates. Language `de` (one of the 58 without `mcp` keys): the cards render in English, no raw key, no application console line. The console held only the browser's own "Failed to load resource" lines for my forced 4xx / 5xx.
+
+### Gates and numbers
+
+| Gate | Result |
+|---|---|
+| `npm ci` + `npm run test:ci` (the CI `test-frontend` job, exactly) on `2cfb4ac9` | 97 files, **1527 passed, 1 skipped** (the dev's number) |
+| Same, 3 more runs with shuffled order (`--runner-config` with `sequence.shuffle`, seeds 101, 20260, 777) | all 1527 passed, 1 skipped; no flaky spec in 4 runs |
+| With my 6 QA files (a plain run and a shuffled one, seed 4242) | 103 files, **1552 passed, 18 expected-fail (`it.fails`), 1 skipped**: +25 passed and +18 expected-fail over 1527. There is no frontend floor file, so none to update |
+| `npm run build` (what `Dockerfile.services` runs after `npm ci`) | green, 17 warnings (the same CommonJS ones), initial total 824.74 kB raw / 215.54 kB transfer (the budget warns at 1.5 MB), no budget warning. The full Docker image build of the CI `build` job was not run |
+| `npm audit --omit=dev --audit-level=high` (the `audit-node` job) | 0 vulnerabilities |
+| `package.json`, `package-lock.json`, `angular.json` | untouched by A6 (`git diff 361a1da5..2cfb4ac9`); no new dependency; A6 changed only `frontend/` and `rust-backend/TESTING.md` |
+| `xss-sinks.spec.ts`, `xss-sinks-qa.spec.ts` | scan all of `src/`, so they cover the new components; the one reviewed allow-list line (`mcp-errors.ts`) is right: `mcpErrorPlain` feeds `{{ }}` and every toast wraps it in `escapeHtml(...)` (mutant QA27, an unescaped toast, is killed by the guard and the card spec). The browser agrees: `<img onerror>` in a 500 message showed as text in toast and inline |
+
+New QA specs (the `it.fails` ones PASS while the hole is open and go RED when it is fixed, then become `it`; each was also run as plain `it` once to see its own assertion fail: 18 red, each for the stated reason):
+
+| File | Plain tests | `it.fails` (hole) |
+|---|---|---|
+| `features/clusters/qa-mcp-tokens-card.spec.ts` | QA-A6-23 double submit, 26 revoke-all guard, 27 destroy closes the dialog | QA-A6-02 stale list, 03 MCP off mid-dialog, 04 `maxlength` |
+| `features/clusters/qa-mcp-secret.spec.ts` | QA-A6-05 backdrop of the secret's own wrap, 06 Escape on that wrap, 07 the box is read-only text with autocomplete off | none |
+| `features/servers/qa-mcp-server-card.spec.ts` | QA-A6-24 double save, 17 root `/` | QA-A6-14 probe state, 15 "No roots" under an error, 16 stale save error |
+| `features/audit/qa-mcp-audit.spec.ts` | QA-A6-18 statuses in uk, 22 scalars and actor | QA-A6-19 `limited`, 20 `[object Object]`, 21 mode words |
+| `core/utils/qa-mcp-holes.spec.ts` | QA-A6-08, 09, 10 (bytes, 64 / 65, NUL / backslash / `..` / NFC-NFD), 13 mapped statuses | QA-A6-11, 11b lone surrogate, 12 x7 unmapped statuses |
+| `core/api/qa-mcp-api.spec.ts` | QA-A6-25 x11: every id of every route escaped | none |
+
+### Mutants (container copy, the file restored after each; the 12 A6 spec files plus mine run per mutant)
+
+43 valid mutants (41 planned in the first batch: QA3 did not match, QA7, M1b and QA27 did not compile and were redone; QA31 to QA33 were added). **On the A6 suite alone: 36 killed, 6 survived** (QA3b, QA6, QA8, QA9, QA21, QA23) and one (QA31) is killed only by my spec. **With my specs: 43 killed, 0 survived.** Ten of the dev's 25 were re-run (M2, M2b, M2c, M5, M8, M11, M12, M13, M1b, M21): all killed.
+
+| Mutant (production change) | A6 suite | Killed by (QA spec where the A6 suite let it live) |
+|---|---|---|
+| QA1 focus not returned after the secret dialog | killed | |
+| QA2 focus not returned after cancelling create | killed | |
+| QA3b `nzMaskClosable: true` on the secret dialog | **SURVIVED** | `qa-mcp-secret` QA-A6-05 |
+| M13 `nzKeyboard: true` on the secret dialog (dev) | killed | |
+| QA4 closing the secret dialog does not close the modal | killed | |
+| QA5 destroy does not clear the secret | killed | |
+| QA6 destroy does not close the create dialog | **SURVIVED** | QA-A6-27 |
+| QA7 platform admin may create (canGrant by the ordinary ladder) | killed | |
+| QA8 revoke-all offered to a non-manager | **SURVIVED** | QA-A6-26 |
+| M11 revoke sent before the confirm (dev) | killed | |
+| QA9 no `!creating()` guard on the mint | **SURVIVED** | QA-A6-23 |
+| QA10 mint asks for level `full` | killed | |
+| QA11 Read radio for everyone who may manage | killed | |
+| QA12 `off` with roots allowed without a grant right | killed | |
+| QA13 root length in UTF-16 units | killed | |
+| QA14 lifetime minimum 1 s | killed | |
+| QA15 a failed copy is not reported | killed | |
+| QA16 a mapped code shows backend text | killed | |
+| M5 token name unescaped in the confirm (dev) | killed | |
+| M21 audit label from `actorId` (dev) | killed | |
+| QA17 any 404 is the MCP-off answer | killed | |
+| M2c client example carries the secret (dev) | killed | |
+| M2b box not blanked (dev) | killed | |
+| M2 secret signal not cleared (dev) | killed | |
+| QA18 `explicitRoleAllows` lets a platform admin through | killed | |
+| M8 probe without client timeout (dev) | killed | |
+| M1b server card visible to everyone (dev) | killed | |
+| QA19 server card requests without the role gate | killed | |
+| QA20 revoked token still gets a Revoke button | killed | |
+| M12 Copy copies the example (dev) | killed | |
+| QA21 `encodeURIComponent(tokenId)` removed | **SURVIVED** | `qa-mcp-api` QA-A6-25 |
+| QA22 secret box not read-only | killed | |
+| QA23 secret box `type=password` | **SURVIVED** | QA-A6-07 |
+| QA24 secret written to `localStorage` | killed | |
+| QA25 secret logged | killed | |
+| QA26 secret in a toast | killed | |
+| QA27 error toast unescaped | killed | |
+| QA28 name max 65 | killed | |
+| QA29 roots max 65 | killed | |
+| QA30 root cap 4097 bytes | killed | |
+| QA31 no double-save guard on the server card | not in the first batch | `qa-mcp-server-card` QA-A6-24 (only mine) |
+| QA32 probe double-run guard removed | killed | |
+| QA33 list load not gated on role | killed | |
+
+### Owner notes
+
+1. Fix F01 and F02 before this reaches phones, small laptops or the dark theme; both are small CSS or markup changes plus a look at the page.
+2. F05 is a product decision about how much of the backend's own text a person may see; the A6 choice (backend text for an unmapped code) is defensible for a 400, less so for a 5xx.
+3. Mode `full` stays unreachable (the radio is disabled for the Owner too; `MCP_FULL_OFFERED` is false): checked in the page.
+4. `stub.js`, `mut.js` and `i18n_audit.js` are scratch-only; nothing in the repository depends on them.
+
+### Leftovers
+
+* Container `r8v25aq-w` stopped and removed by name. The volume `r8v25aq-nm` (`node_modules`, about 0.5 GB) is left: `docker volume rm` is hook-blocked. The dev's volume `r8v25a6-nm` was not touched. One `rm -rf` of a link inside the container was refused by the hook and was not needed.
+* Browser: viewport reset to desktop and the tab closed; no preview server of mine is left (the stub ran inside the container and went with it).
+* Scratchpad files `stub.js`, `mut.js`, `i18n_audit.js`, `qa-section.md` deleted by exact name.
+* Free space on `C:` at the end: 281.6 GB (the stop line is 30 GB).
