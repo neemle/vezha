@@ -450,8 +450,8 @@ fn run(scenario: &Scenario, runner: &dyn Runner, clock: &Arc<AtomicI64>, delay_m
             });
         }
         let mut seen = 0;
-        for r in 0..scenario.rounds.len() {
-            clock.store(scenario.times[r], Ordering::SeqCst);
+        for &time in &scenario.times {
+            clock.store(time, Ordering::SeqCst);
             start.wait();
             end.wait();
             let all = sink.lines.lock().unwrap();
@@ -657,6 +657,39 @@ fn qa_stepb_the_cap_line_is_one_per_minute_with_the_counters_of_its_decision_und
     });
 }
 
+/// ONE refused series of ONE server hammered by every thread (the same `(server, series)` key 40 times from each of twelve
+/// threads, in each of four rounds): a refused series is never stored, so every push is a refusal and a decision. One line
+/// per minute, with the counter of the first refusal, for the old runner and the new one; the cap alone binds.
+#[test]
+fn qa_stepb_one_refused_key_hammered_by_every_thread_logs_one_line_a_minute() {
+    let mut scenario = flood(8, 8, 1, 8, 4, 40, 2 * MINUTE);
+    for round in scenario.rounds.iter_mut().skip(1) {
+        for pushes in round.iter_mut() {
+            *pushes = vec![(1, "same".to_owned()); 40];
+        }
+    }
+    let per_round = (THREADS * 40) as u64;
+    both(&scenario, 20, 3, |who, out| {
+        assert_eq!(out.after[0], (8, 0, 0), "{who}");
+        for r in 1..=4usize {
+            let before = (r as u64 - 1) * per_round;
+            assert_eq!(
+                out.lines[r].len(),
+                1,
+                "{who}: round {r}: {:?}",
+                out.lines[r]
+            );
+            assert!(
+                out.lines[r][0].ends_with(&format!("refused_total={} max_series=8", before + 1)),
+                "{who}: {}",
+                out.lines[r][0]
+            );
+            assert_eq!(server_of(&out.lines[r][0]), 1, "{who}");
+            assert_eq!(out.after[r], (8, before + per_round, 0), "{who}");
+        }
+    });
+}
+
 /// Both reasons at once, the interleaving deciding which refusal is the first of each reason and which pushes are admitted:
 /// every round starts from an EMPTY shard (the rounds are 700 s apart, the series are gone) and 12 threads push 60 new
 /// series each over servers 1 to 5 (quota 3, cap 14). Per round: at most one line per reason, and one when a refusal of that
@@ -670,7 +703,7 @@ fn qa_stepb_both_reasons_in_one_minute_log_one_line_each_whatever_wins_the_race(
     scenario.rounds[0] = scenario.rounds[1].clone();
     both(&scenario, 15, 3, |who, out| {
         let mut prev = (0usize, 0u64, 0u64);
-        for r in 0..out.lines.len() {
+        for (r, round_lines) in out.lines.iter().enumerate() {
             let (series, refused, quota) = out.after[r];
             let d_refused = refused - prev.1;
             let d_quota = quota - prev.2;
@@ -681,13 +714,13 @@ fn qa_stepb_both_reasons_in_one_minute_log_one_line_each_whatever_wins_the_race(
                 (THREADS * 60) as u64,
                 "{who}: round {r}: every push of a new series is admitted or refused"
             );
-            let caps: Vec<&String> = out.lines[r].iter().filter(|l| is_cap(l)).collect();
-            let quotas: Vec<&String> = out.lines[r].iter().filter(|l| is_quota(l)).collect();
+            let caps: Vec<&String> = round_lines.iter().filter(|l| is_cap(l)).collect();
+            let quotas: Vec<&String> = round_lines.iter().filter(|l| is_quota(l)).collect();
             assert_eq!(
-                out.lines[r].len(),
+                round_lines.len(),
                 caps.len() + quotas.len(),
                 "{who}: {:?}",
-                out.lines[r]
+                round_lines
             );
             assert_eq!(
                 caps.len(),
@@ -733,10 +766,18 @@ fn qa_stepb_both_reasons_in_one_minute_log_one_line_each_whatever_wins_the_race(
 #[test]
 fn qa_stepb_threads_that_disagree_by_less_than_a_minute_never_make_a_second_line() {
     fn skew_less(_: usize, t: usize, base: i64) -> Option<i64> {
-        Some(if t % 2 == 0 { base } else { base + MINUTE - 1 })
+        Some(if t.is_multiple_of(2) {
+            base
+        } else {
+            base + MINUTE - 1
+        })
     }
     fn skew_equal(_: usize, t: usize, base: i64) -> Option<i64> {
-        Some(if t % 2 == 0 { base } else { base + MINUTE })
+        Some(if t.is_multiple_of(2) {
+            base
+        } else {
+            base + MINUTE
+        })
     }
     for (name, skew, most) in [
         (
@@ -750,18 +791,18 @@ fn qa_stepb_threads_that_disagree_by_less_than_a_minute_never_make_a_second_line
         scenario.thread_time = skew;
         let (mut ones, mut twos) = (0, 0);
         both(&scenario, 25, 2, |who, out| {
-            for r in 1..=4usize {
-                let n = out.lines[r].len();
+            for (r, round_lines) in out.lines.iter().enumerate().skip(1) {
+                let n = round_lines.len();
                 assert!(
                     (1..=most).contains(&n),
                     "{who}: skew {name}, round {r}: {n} lines {:?}",
-                    out.lines[r]
+                    round_lines
                 );
                 twos += usize::from(n == 2);
                 ones += usize::from(n == 1);
                 // two lines are a minute apart on the pushing clocks, so their counters differ and the later has more
                 if n == 2 {
-                    let counters: Vec<u64> = out.lines[r]
+                    let counters: Vec<u64> = round_lines
                         .iter()
                         .map(|l| {
                             l.split(' ')
@@ -770,7 +811,7 @@ fn qa_stepb_threads_that_disagree_by_less_than_a_minute_never_make_a_second_line
                                 .unwrap()
                         })
                         .collect();
-                    assert_ne!(counters[0], counters[1], "{who}: {:?}", out.lines[r]);
+                    assert_ne!(counters[0], counters[1], "{who}: {:?}", round_lines);
                 }
             }
         });
