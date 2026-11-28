@@ -873,7 +873,10 @@ dependency of a normal or build table is allowed, the two E1 crates are `optiona
 `default` is empty), the `vezha-domain` entry of `rust-backend/Cargo.lock` and the text of the production source (no clock read,
 no `async fn` / `.await`, no tokio / anyhow / std::env / fs / net / process / thread). It needs no cargo, so `check-ci-guards.sh` runs
 it (item 10) in every Rust job through `setup-rust.sh`; `check-domain-deps.sh --cargo-tree` is the same rule against
-`cargo tree -p vezha-domain -e normal --prefix none --depth 1` (a local proof). **E1**: `impl ToSql / FromSql for Timestamp /
+`cargo tree -p vezha-domain -e normal --prefix none --depth 1` (a local proof). It also pins the backend's clock facade
+`src/datetime.rs` (mapped to the `domain` layer, so the arch gate does not look at the clock it reads) to its four clock
+functions, and the feature `test-support` to `[dev-dependencies]`; `scripts/ci/test-domain-deps.sh` is its self-test
+(planted violations on a copy; run by the baseline-governance step of `ci.yml`). **E1**: `impl ToSql / FromSql for Timestamp /
 Day` has to sit in the crate that owns the two types (orphan rule), so `datetime.rs` carries the `postgres` feature; the
 baseline keeps the one `forbidden-crate` group of `vezha-domain/Cargo.toml` and the `forbidden-crate-use` group of
 `vezha-domain/src/datetime.rs` as its record. Sunset: when the ORM adapter maps `Timestamp` <-> `time::OffsetDateTime` at the

@@ -14,8 +14,14 @@
 #      crates are `optional = true`;
 #   2. the feature `default` does not turn `postgres` (or anything else) on;
 #   3. the entry of vezha-domain in rust-backend/Cargo.lock lists no dependency outside the allowed list;
-#   4. the production source (not `*_tests.rs`, no comment line) has no clock read (`now_utc`, `SystemTime`, `Instant::now`,
-#      `UNIX_EPOCH`), no `async fn` / `.await`, and names no tokio, anyhow, std::env / fs / net / process / thread.
+#   4. the production source (not `*_tests.rs`, no comment line) has no clock read (`now_utc`, `now_local`, `SystemTime`,
+#      `Instant::now`, `UNIX_EPOCH`), no random source (`new_v4`, `rand::`, `getrandom::`), no `async fn` / async block /
+#      `.await`, and names no tokio, anyhow, std::env / fs / net / process / thread (a one-line `std::{..}` group included);
+#      every `mod x_tests;` of lib.rs is `#[cfg(test)]` (the `*_tests.rs` exemption is only sound for test-only modules);
+#      the manifest has no `path =` / `build =` key and the crate no build.rs (the scan reads src/ only).
+#   5. the backend's clock facade (src/datetime.rs, mapped to the domain layer) holds only the four clock functions.
+#   6. no crate asks for the feature test-support of vezha-domain outside a [dev-dependencies] table.
+#   scripts/ci/test-domain-deps.sh is the self-test (planted violations on a copy; VEZHA-34 D1 QA).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-domain -e normal --prefix none --depth 1 --locked` are the allowed ones, once without and once with
 #   `--features postgres`, and the first run has no `postgres-types` / `bytes` (E1 is off by default).
@@ -60,7 +66,7 @@ if [ "$mode" = static ]; then
   deps=$(awk '
     { sub(/\r$/, "") }
     /^[[:space:]]*\[/ {
-      h = $0; gsub(/[[:space:]]/, "", h)
+      h = $0; sub(/[[:space:]]#.*$/, "", h); gsub(/[[:space:]"\047]/, "", h)
       intable = 0; named = ""
       if (h ~ /^\[(target\.[^]]*\.)?(build-)?dependencies\]$/ || h ~ /^\[(target\.[^]]*\.)?(build_)?dependencies\]$/) { intable = 1 }
       else if (match(h, /^\[(target\.[^]]*\.)?(build-)?dependencies\.[A-Za-z0-9_-]+\]$/)) {
@@ -69,8 +75,8 @@ if [ "$mode" = static ]; then
       }
       next
     }
-    intable == 1 && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*(\.[a-z]+)?[[:space:]]*=/ {
-      line = $0; name = line; sub(/^[[:space:]]*/, "", name); sub(/[[:space:]]*(\.[a-z]+)?[[:space:]]*=.*$/, "", name)
+    intable == 1 && /^[[:space:]]*["\047]?[A-Za-z0-9_-]+["\047]?[[:space:]]*(\.[a-z]+)?[[:space:]]*=/ {
+      line = $0; name = line; sub(/^[[:space:]]*/, "", name); sub(/[[:space:]]*(\.[a-z]+)?[[:space:]]*=.*$/, "", name); gsub(/["\047]/, "", name)
       opt = (line ~ /optional[[:space:]]*=[[:space:]]*true/) ? 1 : 0
       ren = (line ~ /package[[:space:]]*=/) ? 1 : 0
       print name, opt, ren
@@ -107,6 +113,14 @@ if [ "$mode" = static ]; then
   ' "$manifest"; then
     violation "the feature 'default' of vezha-domain is not empty: exception E1 (postgres) and test-support are opt-in"
   fi
+  # 2b. (VEZHA-34 D1 QA) the manifest names no source path outside src/ (`[lib] path = ".."`, `[[bin]] path`) and no build
+  #     script: the text scan of 4. reads src/ only, and a build.rs runs code (environment, processes) at build time
+  if grep -qE '^[[:space:]]*(path|build)[[:space:]]*=' "$manifest"; then
+    violation "$manifest has a 'path =' or 'build =' key: the crate has no build script and its only source is src/ (the scan of 4. reads nothing else)"
+  fi
+  if [ -e "$(dirname "$manifest")/build.rs" ]; then
+    violation "the domain crate has a build.rs: it would run code at build time, outside the scan of its source"
+  fi
   # 3. the lock: the dependency list of the vezha-domain package
   lockdeps=$(awk '
     { sub(/\r$/, "") }
@@ -132,13 +146,58 @@ if [ "$mode" = static ]; then
     hits=$(find "$srcdir" -name '*.rs' ! -name '*_tests.rs' -print0 | sort -z | xargs -0 awk '
       { sub(/\r$/, "") }
       /^[[:space:]]*\/\// { next }
-      /now_utc|SystemTime|Instant::now|UNIX_EPOCH|async[[:space:]]+fn|\.await([^A-Za-z0-9_]|$)|tokio|anyhow|std::env|std::fs|std::net|std::process|std::thread/ {
+      /now_utc|now_local|SystemTime|Instant::now|Instant[[:space:]]+as[[:space:]]|UNIX_EPOCH|async[[:space:]]+fn|async[[:space:]]+(move[[:space:]]+)?[{|]|\.await([^A-Za-z0-9_]|$)|tokio|anyhow|std::env|std::fs|std::net|std::process|std::thread|std::[{][^}]*(env|fs|net|process|thread)[^A-Za-z0-9_]|new_v4|new_v7|now_v7|(^|[^A-Za-z0-9_])(rand|getrandom)::/ {
         f = FILENAME; sub(/^.*\/src\//, "src/", f); print f ":" FNR ": " $0
       }' | head -n 5)
     if [ -n "$hits" ]; then
-      violation "the domain source reads a clock, awaits or reaches the environment (the domain is pure; time is an argument): $(printf '%s' "$hits" | tr '\n' ';')"
+      violation "the domain source reads a clock, a random source, awaits or reaches the environment (the domain is pure; time is an argument): $(printf '%s' "$hits" | tr '\n' ';')"
+    fi
+    # the `*_tests.rs` exemption above is only sound for a module that is compiled in test builds only: every `mod x_tests;`
+    # of lib.rs must follow a `#[cfg(test)]` line (a `clock_tests.rs` declared without it would be production code the scan skips)
+    bad_tests=$(awk '
+      { sub(/\r$/, "") }
+      /^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]*_tests[[:space:]]*;/ { if (prev !~ /^[[:space:]]*#\[cfg\(test\)\][[:space:]]*$/) print FNR ": " $0 }
+      /[^[:space:]]/ { prev = $0 }
+    ' "$srcdir/lib.rs" 2>/dev/null || true)
+    if [ -n "$bad_tests" ]; then
+      violation "lib.rs of the domain crate declares a *_tests module without #[cfg(test)] (the source scan exempts *_tests.rs): $(printf '%s' "$bad_tests" | tr '\n' ';')"
     fi
   fi
+  # 5. (VEZHA-34 D1 QA) the clock facade of the backend (src/datetime.rs). It is mapped to the `domain` layer in
+  #    ci/arch/architecture.toml (so that no caller gets a layer edge) and it reads the clock, which no gate of the layer
+  #    sees (the arch gate bans crates, and `time` is allowed). So it is pinned here to what it is: the four clock functions
+  #    (`now`, `unix_now`, test-only `today`, `tomorrow`) and a re-export; no other function, no file / environment /
+  #    network / process / thread / runtime / random access. Skipped when the tree has no such file.
+  facade="$root/rust-backend/crates/vezha-backend/src/datetime.rs"
+  if [ -f "$facade" ]; then
+    fhits=$(awk '
+      { sub(/\r$/, "") }
+      /^[[:space:]]*\/\// { next }
+      /(^|[^A-Za-z0-9_])fn[[:space:]]+[A-Za-z0-9_]+/ {
+        n = $0; sub(/^.*(^|[^A-Za-z0-9_])fn[[:space:]]+/, "", n); sub(/[^A-Za-z0-9_].*$/, "", n)
+        if (n != "now" && n != "unix_now" && n != "today" && n != "tomorrow") print FNR ": fn " n
+      }
+      /SystemTime|Instant::now|UNIX_EPOCH|now_local|async|\.await|tokio|anyhow|std::env|std::fs|std::net|std::process|std::thread|std::[{][^}]*(env|fs|net|process|thread)|new_v4|new_v7|now_v7|(^|[^A-Za-z0-9_])(rand|getrandom)::/ { print FNR ": " $0 }
+    ' "$facade" | head -n 5)
+    if [ -n "$fhits" ]; then
+      violation "the clock facade rust-backend/crates/vezha-backend/src/datetime.rs holds more than the four clock functions or reaches the environment (it is mapped to the domain layer): $(printf '%s' "$fhits" | tr '\n' ';')"
+    fi
+  fi
+  # 6. (VEZHA-34 D1 QA) the feature `test-support` (the test helpers of `datetime`, the test-only accessors of `log_gate`) is
+  #    asked for in a `[dev-dependencies]` table only: a normal dependency that turned it on would compile panicking test
+  #    helpers into the production binary. Line-based, like the manifest reader above.
+  for m in "$root"/rust-backend/crates/*/Cargo.toml; do
+    [ -f "$m" ] || continue
+    ts_hits=$(awk '
+      { sub(/\r$/, "") }
+      /^[[:space:]]*\[/ { h = $0; sub(/[[:space:]]#.*$/, "", h); gsub(/[[:space:]]/, "", h); indev = (h ~ /dev-dependencies/) }
+      /^[[:space:]]*#/ { next }
+      !indev && /vezha-domain/ && /test-support/ { print FNR ": " $0 }
+    ' "$m")
+    if [ -n "$ts_hits" ]; then
+      violation "$m turns the feature test-support of vezha-domain on outside [dev-dependencies]: $(printf '%s' "$ts_hits" | tr '\n' ';')"
+    fi
+  done
   if [ "$status" -eq 0 ]; then
     echo "check-domain-deps: OK: vezha-domain depends on: $(printf '%s ' $lockdeps)(allowed: $allowed); no clock read, async or runtime in its source"
   fi
