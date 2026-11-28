@@ -176,7 +176,7 @@ note = "the REST administration of MCP (VEZHA-25 A4): tokens, the per-server mod
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/endpoint.rs"
 layer = "backend"
-note = "POST /mcp: the route handler (the stub of A3, served by protocol.rs since A5)"
+note = "/mcp (every method): the route handler, the switch and the verb; POST is served by protocol.rs (A5)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/authz.rs"
@@ -211,7 +211,7 @@ note = "the MCP protocol of POST /mcp (VEZHA-25 A5): hand-rolled JSON-RPC, dual 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/tools/mod.rs"
 layer = "backend"
-note = "the MCP tool registry, the argument rules, the per-server gate and the lifecycle of a performed call (VEZHA-25 A5), no SQL"
+note = "the MCP tool registry, the argument rules and the performed call on the audit's Permit (VEZHA-25 A5; the per-server gate is limits.rs), no SQL"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/tools/fs.rs"
