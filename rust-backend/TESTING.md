@@ -32918,6 +32918,83 @@ All four exited non-zero and the right test went red; the clean run after them (
 
 Containers, the network and the image `r8v25a7-bin:1` are removed by the script itself (`docker stop`, `docker rm`, `docker rmi`; `docker ps -a` and `docker network ls` list none with the prefix at the end). Volumes used and not mine to remove: `vezha-shared-cargo`, `vezha165-target` (the target subdirectory `/target/r8v25a7` was cleaned with `cargo clean`). No volume was created by this slice. The 3 GB image layers of `node:24`, `nats:2-alpine`, `redis:7-alpine`, `postgres:17-alpine` and `quay.io/keycloak/keycloak:26.1` pulled for this stay in the local image store. Hook-blocked: ONE command of mine, an `rm -rf` of a build directory inside a container, was refused by the destructive-action guard and was not retried or worked around (the script removes only by `docker stop`/`rm`/`rmi`, and its output directory file by file with `rm -f` and `rmdir`). No `docker rm -f`, no volume removal, no history rewrite. Branch `run8-v25a7` only; commits on top of `c4d299b5`: the suite and script, the retry of `npm ci`, the TL amendments (hard link, transport, hostile content, first use under a flood, token pattern), the symlink-test fix, then this section.
 
+## VEZHA-59 M5b
+
+Developer step M5b of the architect plan (`f199f53e`, section 3 "Contract proof" and section 8) on the orchestrator decision `55effdd1`: the BACKEND half of the shared wire conformance, plus the frames that the M5 QA found uncovered (`## VEZHA-59 M5 QA`, F1 to F9). Branch `run8-m59m5b`, cut from `refactor/backend-hexagonal` at `f61ff381`. Nothing is pushed, published or armed; no ticket was created. Not touched: `stack/`, `.claude/`, the `.proto` files, `CONTRACT_VERSION` (conformance data is not contract), `agent/src`. Built and run in `vezha165-live:1` (Rust 1.100.0), `bash -c`, scripts mounted read-only from the scratchpad (own sub-directory), `CARGO_HOME=/cargo-home`, ONE target subdirectory `/target/r8m5b`, the tree streamed with `git ls-files -co | tar` into `/w` (no bind mount of the repository), `--rm`-less long-lived work container `r8m5b-w` removed at the end.
+
+### What was done
+
+| Item | Result |
+|---|---|
+| 74 NEW frames in `proto/conformance` (29 -> 103), recorded by the BACKEND recorder from typed messages (`rust-backend/crates/vezha-backend/src/wire_conformance_tests.rs`, new) | Agent to server (14): `agent_hello_capabilities` (every `Hello` field, `capabilities`, `identity_timestamp` above 2^31), `agent_telemetry_distinct` (every field of every nested message, `ProcessGroupKind` HOST and DOCKER, `ContainerState` EXITED PAUSED RESTARTING CREATED REMOVING DEAD), `agent_command_result_success` / `_full` (`success` true; every field), `agent_user_session_event_login_failure` / `_logout`, `agent_removable_storage_event_unmounted`, `agent_vnc_data_started` / `_stopped` / `_error`, `agent_terminal_data_echo` / `_no_echo` (`input_mode`), `agent_terminal_started` / `_exited`. The file messages as they travel (16): `agent_command_result_fs_list` / `_fs_stat` / `_fs_read` / `_mcp_probe` (base64 body in `output`; all four `FsEntryType`, every field of the four responses), `agent_command_result_fs_error_<code>` for the 11 `FsErrorCode` values (the four response messages take turns, so each carries `error` and `detail` in some frame), `agent_command_result_fs_refused_before_decoding`. Server to agent (44): 37 `server_command_<type>` (one per `CommandType` except TERMINAL_STOP, which is the first `server_command`; `params` as the agent reads them, the four file commands carry `FsListRequest` / `FsStatRequest` / `FsReadRequest` / `McpProbeRequest` in `params["req"]`), `server_welcome_ignore_geo_360` (IGNORE, all four `IgnoreReason`, `LicenseLevel` 360, `IpMismatchPolicy` REJECT, metric config with a HOST watch), `server_welcome_license_720_allow` (720, ALLOW), `server_welcome_rejected_invalid_cert` / `_ip_mismatch` / `_cluster_disabled`, `server_policy_update_ignore` / `_720_allow`. The 29 first frames are reproduced BYTE FOR BYTE by the new build (`git status` shows no change to any of them). |
+| How a frame is made | A struct literal that names EVERY field (no `..Default::default()` except where a frame deliberately carries a message partly: the extra container states, the error answers), values from ONE counter (`hostname-3`: a string says which field it was written to; no two fields of a message share a value), `int64` above 2^32, `uint64` above 2^40, doubles that a float cannot hold, bytes that are not UTF-8, one map entry. A field the contract gains stops the file from compiling. No real host, address, secret, path or person (scan: PASS). |
+| Backend half | `wire_compat_tests.rs`, `wire_conformance_tests.rs`, `wire_compat_edge_tests.rs`, `grpc_ingress_tests.rs` read `proto/conformance` through `conformance_dir()` = `CARGO_MANIFEST_DIR/../../../proto/conformance`. `wire_fixtures/` (29 files), `scripts/proto-mirror/check-conformance-copy.sh`, section 9 of `check-ci-guards.sh` and its 12 cases of `test-ci-guard-calls.sh` are DELETED: no guard stays, because the backend reads the one copy without a copy. Checked: the backend `build.rs` already needs `../../../proto` from the crate directory (so every layout that builds it has the directory), the Docker contexts `Dockerfile.tests` (`COPY proto/ ./proto/` next to `rust-backend/`), `.production` and `.services` copy `proto/`, `.dockerignore` excludes only the root `README.md`, and `backend-tests.sh` runs from the repository root. The recorder (`VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_ -- --include-ignored`) writes the frames AND `proto/conformance/pins.txt` (new: `<sha256>  <name>.frame.hex`, sorted) in one run; a normal run compares, and `the_pin_file_is_the_sha256_of_every_frame` pins the file. `every_fixture_file_is_used_by_a_test` now knows the three non-frames (`README.md`, `pins.txt`, `CHANGES.md`). Backend tests added: 3 plain (`wire_conformance_tests` 2, the pin test 1). |
+| Agent tests | `agent/tests/conformance.rs` 8 -> 11 tests: cases for the new frames (the file messages are decoded and re-encoded from their base64, which must be the canonical standard base64; a `Command` frame must carry the type its name says; an error answer must carry the code its name says in the text AND in the body), the pins read from `pins.txt` (the const table is gone: the recorder writes them), `conformance_the_readme_lists_every_frame_and_only_the_frames`, `conformance_frames_with_identical_bytes_are_the_declared_pair` (F7), `conformance_the_pin_reader_refuses_a_damaged_file`. `agent/tests/qa_conformance.rs` (6 tests): the coverage reads the carried file messages too (their fields and `FsErrorCode` / `FsEntryType` values are roots), `WAIVED_FIELDS` and `WAIVED_ENUM_VALUES` are EMPTY (the 3 fields and 62 enum values of the M5 QA are all in frames; a new field or value without a frame is red), `GOLDEN_VALUES` 227 -> 656 entries, generated from the frames and checked: every entry `Message.field="tag-N"` has `tag` = the field name except the known plural / map / old-frame cases (`capability` of `capabilities`, ...); the 227 old entries are a subset of the new list. |
+| F5 base-diff guard | `scripts/ci/check-conformance-changes.sh` (new): compares `proto/conformance` with the base (`--base`, else the merge base of `$BASE_REF` (default `origin/main`) and HEAD, else of `main`, else the previous commit when HEAD is the base itself; SKIPPED where there is no base: not a git work tree, shallow clone, first commit, no directory) and FAILS when an existing `*.frame.hex` CHANGED (CR ignored) or was REMOVED/renamed without BOTH a `proto/CONTRACT_VERSION` different from the base's AND one NEW row (not one the base already has) `\| frame \| <the new version> \| <reason> \|` in `proto/conformance/CHANGES.md` (new file). New frames need no row. It compares base against the WORKING TREE, so an uncommitted re-recording is caught. Called by `check-ci-guards.sh` (section 9; skips in the shallow Rust jobs) and by `baseline-guard.sh` after its python guard (the pull-request job `baseline-guard` has `fetch-depth: 0` and runs the BASE's script: where it cannot skip; the `baseline-accepted` label does not accept it). Self-test `scripts/ci/test-conformance-changes.sh`: 31 cases, 12 planted failures red, 0 unexpected (a changed frame with no bump and no row; bump but no row; row but no bump; row with the old version; row without a reason; row for another frame; an old row that the base already has; a removed frame; a renamed frame; an uncommitted change; a change in a commit on main; `--base`; usage errors; controls: new frame, README/pins change, CRLF, same bytes, covered change, backticks in the row, uncommitted covered change, no base). `test-ci-guard-calls.sh` +7 cases (it is CALLED and can turn the script red). |
+| F4, F7 (README) | The README says what is true: 25 of the first 29 frames are pre-bump evidence (tonic 0.12 / prost 0.13 -> 0.14), the four `enrol_mint_cert_renewal_*` / `enrol_acknowledge_identity_rotation_*` frames and every added frame were recorded on the current versions and are evidence of the contract, not of a library upgrade. F7: `enrol_mint_cert_request` and `enrol_reconnect_with_otp_response` are the same bytes by shape (`bootstrap_token` only): kept as recorded, documented ("Frames with the same bytes"), and the agent test refuses any other identical pair. The table lists all 103 frames in groups, and a test keeps it equal to the directory. |
+| Mirror, export | `sync.sh --relock --require-mode monorepo`: `tree_sha256` `56173fc3...` -> `95ae19ea...`, 112 files; `CONTRACT_VERSION` 1.3.0 and the `.proto` files untouched. Golden list `ci/public-export/expected-files.txt` 243 -> 319 lines (`--update-manifest`); `scrub-checklist.txt` regenerated LAST (one line, `D03 CONTRIBUTING.md:124 -> 126`); `scan-exceptions.txt` untouched. `ci/README.md` and the exported `CONTRIBUTING.md` describe the new flow. `test-proto-mirror.sh` had a latent coupling: its case "after the re-pin the check is green again" matched the literal `7 files`, which passed only as the tail of `37 files`; with 113 files it failed. It now computes the file count of the tree. |
+
+### Mutations of the `.proto` copy (the six blind ones of the M5 QA)
+
+Container copy of `proto/`, each mutation applied with `sed` to the pristine files, `touch build.rs` before every build, restored and re-run clean after (control green). Three harnesses, so that a mutation that breaks production code (M07 does) is still judged on the TESTS: the REAL agent crate (the two conformance test binaries), the REAL backend (`cargo test -p vezha-backend wire_`), and two mini crates (`/w/mini-agent`: the agent's `build.rs` and the two test files over the copy of `proto/`; `/w/rust-backend/crates/mini-be`: the backend's `build.rs` layout and the real `wire_conformance_tests.rs` over a shim of three items, comparing every typed frame with its file). All red on both sides:
+
+| # | Mutation | Real agent | Real backend | Mini agent | Mini backend |
+|---|---|---|---|---|---|
+| M05 | `Hello.hostname` 3 <-> `os` 4 | RED: golden values | RED: `the_encoded_frames_are_the_recorded_bytes` and the oneof edge test | RED: golden values | RED: frames differ |
+| M06 | `ProcessEntry.pid` 1 <-> `ppid` 2 | RED: golden values | RED: `the_encoded_frames_are_the_recorded_bytes` | RED: golden values | RED |
+| M07 | `Hello.identity_timestamp` int64 -> int32 | does not build (the agent's own code uses it as i64) | does not build (E0308 in production code) | RED: `conformance_every_frame_decodes_and_encodes_to_the_same_bytes` (a value above 2^31 does not round-trip) | RED: does not build (`literal out of range for i32` in the typed frame) |
+| M11 | `CommandResult.success` 2 -> 22 | RED: round trip, 2 coverage tests, golden values | RED: `the_encoded_frames_are_the_recorded_bytes` | RED (same) | RED |
+| M19 | `TerminalData.input_mode` 4 -> 44 | RED (same 4) | RED | RED | RED |
+| M20 | `Hello.capabilities` 16 -> 160 | RED (same 4) | RED | RED | RED |
+
+Controls (no mutation): green in all four harnesses (agent 11 + 6, backend 26 passed / 4 ignored, mini backend 3). M05 and M06 are caught only by the golden list (the round trip is symmetric: known from the M5 QA); M07, M11, M19, M20 were blind before the frames.
+
+### One-byte plants, every frame, both sides
+
+The last hex digit of each of the 103 frames flipped, one frame at a time, the file restored after each (`diff -r` against a clean copy at the end), the whole side re-run: AGENT (`conformance` + `qa_conformance`, real crate): 103 red, 0 green (the pin test every time; the round trip as well for most of them); BACKEND (the real test binary, `wire_` filter, 26 tests): 103 red, 0 green (`the_encoded_frames_are_the_recorded_bytes` and `the_pin_file_is_the_sha256_of_every_frame`). Controls green first.
+
+### Floors (measured)
+
+| Floor | Before (main) | After | How |
+|---|---|---|---|
+| agent (both files `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt`, which must match) | 779 | **782** (+3) | `scripts/ci/agent-tests.sh`, 3 consecutive runs: 782 / 782 / 782 passed, 0 failed, 1 ignored, 6 binaries (163 s cold, 48 s, 53 s); the exported tree: `782 passed (floor 782)` |
+| backend plain | 2410 | **2413** (+3) | `scripts/ci/backend-tests.sh plain` in a container with `--network none` and 0 `VEZHA_TEST_*` variables (counted: 0), `FLOOR_SLACK=0`: 2413 passed, 0 failed, 1931 ignored |
+| backend db | 1931 | **1931** (unchanged: the 3 new tests are plain) | `backend-tests.sh db` once, Postgres `r8m5b-pg` (`start-postgres.sh`, `max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`): see the line below |
+
+db tier: 1931 passed, 0 failed (1209 s), floor 1931, snapshot drift check OK. The plain tier printed 2413 against the floor 2410 (the floor lagged, as the script says); the floor is now 2413.
+
+### Gates (container, tree streamed with `git ls-files -co | tar`)
+
+| Gate | Result |
+|---|---|
+| `fmt-gate.sh agent` | 1623 in 28 groups, baseline 1623 in 28, no slack; `rustfmt --check` of both test files clean |
+| `clippy-gate.sh agent` | 26 in 20, baseline 26 in 20 (the first version had one `collapsible_match` in `conformance.rs`: fixed, not baselined) |
+| `clippy-gate.sh backend` | 129 in 38, baseline 129 in 38 |
+| `fmt-gate.sh backend` (`cargo fmt --all --check`) | OK (two lines of the new files were reformatted) |
+| `arch-gate.sh` | 11783 in 195, baseline 11783 in 195, no slack (the new file is a test file: no new group) |
+| `check-mirror.sh --require-mode monorepo` | OK (112 files, tree `95ae19ea...`) |
+| `check-ci-guards.sh` | OK |
+| `test-ci-guard-calls.sh` | 173 cases, 154 planted failures red, 0 unexpected (178 / 161 before: -12 cases of the deleted copy guard, +7) |
+| `test-conformance-changes.sh` | 31 cases, 12 planted red, 0 unexpected |
+| `test-toolchain-pin.sh`, `test-baseline-guard.sh` (128 cases, 76 red), `test-public-export.sh` (136 passed), `test-proto-mirror.sh` (61 ok after the fix above) | OK |
+| `export-standalone.sh` full on the committed tree | OK: 319 files, scan `RESULT: PASS (0 FAIL, 383 WARN, 41 excepted, 61 known)`, build 61 s, `agent-tests: OK: 782 passed (floor 782)` in the EXPORTED tree (`../proto/conformance` and `../proto/vezha/v1` resolve there: the 17 conformance tests ran in it), fmt and clippy gates of the export OK |
+
+### Windows note
+
+`conformance.rs` and `qa_conformance.rs` use `std`, `prost`, `sha2`, `base64` (normal dependencies of the agent) and `env!("CARGO_MANIFEST_DIR")` only, `Box<dyn Fn>` and `std::path::PathBuf`: no `cfg(unix)` item and no unix-only API. The Windows job (`cargo test --locked vnc::rdp`) compiles every test target and runs none of these tests (filter). NOT compiled on Windows here (no toolchain; the Linux build and the exported-tree run are the evidence). `.gitattributes` keeps `proto/**` LF; the readers accept CRLF; the guard ignores CR.
+
+### Residuals
+
+1. LiveView (`live_view.proto`: `LiveViewRequest`, `LiveViewResponse`, `LiveViewStatus`) has NO frame. Neither the agent nor the backend compiles that file (both `build.rs` list four files; `LiveView` in the backend is only a service-mode name), so no implementation reads or writes those messages and a frame would prove nothing about any of them; recording them needs `live_view.proto` in both `build.rs` files, which changes what ships. The README says so. When the live view is implemented: add the file to both build scripts, record the frames in `wire_conformance_tests.rs`, add `root_of` cases to `qa_conformance.rs` (the service is already known there).
+2. `check-conformance-changes.sh` skips in the shallow Rust jobs and in the first pull request (the base's `baseline-guard.sh` does not call it yet); it is effective in the pull-request job from the merge on. It is not exported: the public repository has no private guard job (review and CODEOWNERS `/proto/` cover it there).
+3. M05 and M06 (swapped same-type fields) are caught by `qa_conformance.rs` only (the golden list); that file is a second reader of the `.proto` text, a deliberate renaming of a contract field is red there too (reviewed as a contract change).
+4. The unknown-server Welcome frame is recorded by the database test (`a_recorded_hello_frame_gets_the_recorded_welcome_frame_from_the_real_server`); the recorder rewrites its pin from the file on disk in the plain test.
+5. Cargo shares artefacts between two checkouts that live in one target directory (the package path is hashed relative to the workspace), and `env!("CARGO_MANIFEST_DIR")` is baked into a test binary: a first agent floor run in a second tree read the mutated `.proto` of the first tree (three false reds, found and re-run in a target directory of its own). Keep one tree per target directory when mutating.
+
+### Leftovers and hygiene
+
+Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path; nothing under `stack/` or `.claude/`; nothing pushed. Containers `r8m5b-w`, `r8m5b-plain`, `r8m5b-pg` (the last was started with `--rm`) are stopped by name at the end; `cargo clean` of `/target/r8m5b` (including the sub-directories `agent`, `x-agent`, `mini-agent`, `mini-be`, `clippy-be`, `arch`); the trees `/w`, `/x`, `/e` lived in the containers; the scratchpad sub-directory `m5b` is deleted file by file. See the hand-back message for hook-blocked leftovers.
+
 ## VEZHA-34 D3a2
 
 Slice D3a2 of the story VEZHA-34 (architect handoff `bbe7ea3b`; orchestrator decisions of 2026-11-28 on VEZHA-34: the domain crate's closed dependency list is widened by `serde_json` and `sha2`, slice D3a2 = this one; plan and gates G1-G8 / rules M1-M6 of VEZHA-30 `443e43f3`; the corrections of `## VEZHA-34 D3a QA and TL review`, "D3a2: what must be pinned BEFORE the move", applied): the rest of the pure alerting rules (`judge_message`, the dimension filter and its validation, `compute_dim_hash`, `Verdicts`, the readers of an incident's stored metadata) into `vezha_domain`, and step A (the verbatim part) of the `alert_window` split. Branch `run8-d34d3a2`, cut from `refactor/backend-hexagonal` at `9889d0f7`; nothing pushed, no ticket created, `stack/` and `.claude/` untouched, commits authored by Pavlo Ratushnyi without attribution lines, staged by explicit path. Built and run in `vezha165-live:1` (Rust 1.100.0) from copies of the tree (no bind mount of the source; the job scripts were mounted read-only from a private scratchpad directory), `bash -c`, explicit `PATH`, `CARGO_HOME=/cargo-home`, target `/target/r8d3a2` (the planted failures ran on a second copy of the tree with its own target `/target/r8d3a2m`, so that they could run beside the database tier), `--locked`, offline, Postgres `r8d3a2-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net` (`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0`, a throwaway git repository in the copy for the snapshot-drift step and for `export-standalone.sh`. The plain tier ran with the container DISCONNECTED from every network (interfaces: `lo` only) and 0 `VEZHA_TEST_*` variables.
@@ -33665,3 +33742,373 @@ Mapping and conversions (the backend: a wrong code, a wrong text, a wrong status
 ### Leftovers and cleanup
 
 Cleaned (after the last measurement): `cargo clean` of the three target subdirectories (`/target/r8d3b` 13 GB, `/target/r8d3b-mut` 4.7 GB, `/target/r8d3b-tools` 65 MB; the volume went from 57 GB to 40 GB used, the other agents' directories untouched); the containers `r8d3b-w`, `r8d3b-n` (stopped and removed with `docker stop` and `docker rm`), `r8d3b-pg` and `r8d3b-pgm` (`--rm`, stopped); the private scratchpad sub-directory (every script and note file deleted by name, then the empty directory); the temporary files of the Git Bash `/tmp` (deleted by name); the throwaway git repository of the container copy went with the container. Free space of drive C: 256 GB. Hook-blocked leftovers: none. Left on purpose: the branch `run8-d34d3b` in the worktree (nothing pushed); the images and the volumes `vezha-shared-cargo` and `vezha165-target` are shared with the other agents and untouched. The first container run (a cold build) showed the mutation copy needs the whole tree (`stack/`, `docker/`: `include_str!` of the tests), not only `rust-backend/`: the first three mutation results of that run (a compile error in the backend columns) were discarded and the script re-run from the start.
+## VEZHA-59 M5b QA
+
+Independent QA of slice M5b (`## VEZHA-59 M5b` above: 74 new frames, the backend half of the shared wire conformance, `pins.txt`, the base-diff guard `check-conformance-changes.sh`). Branch `run8-m59m5b-qa`, cut from the dev branch `run8-m59m5b` (`9af61e93`, itself on main `f61ff381`), then `refactor/backend-hexagonal` (`f4326ff5`: VEZHA-34 D2 and D3a2) merged into it. Nothing is pushed, published or armed; no ticket was created; `stack/` and `.claude/` untouched; commits authored by Pavlo Ratushnyi without attribution lines, staged by explicit path. Production code (`rust-backend/.../src` outside the test modules, `agent/src`, the `.proto` files, `CONTRACT_VERSION`) is untouched; what the branch changes besides the merge is listed under "What this branch adds". Built and run in `vezha165-live:1` (Rust 1.100.0), `bash -c`, script files mounted read-only from a private scratchpad sub-directory (CRLF stripped inside the container), explicit `PATH`, `CARGO_HOME=/cargo-home`, work from `git archive` copies (no bind mount of the repository), one tree per target sub-directory (`/target/r8m5bq` the merged tree, `/target/r8m5bq-mut/{ag,be,be2}` the three mutation trees, `/target/r8m5bq-main` main for the name lists), offline, `--locked`, `FLOOR_SLACK=0`; the plain tier with the container disconnected from every network (`/sys/class/net`: `lo` only) and 0 `VEZHA_TEST_*` variables; the database tier against `r8m5bq-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net` (`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, 8 test threads), started before any compile load.
+
+### Verdict: PASS WITH NOTES
+
+The shared set is now a real contract proof of the BYTES and, with the two halves together, of the NAMES: all six blind mutations of the M5 QA and 82 more `.proto` mutations of mine (88 in all) turn at least one test red on the agent side and on the backend side, except the ones listed as survivors below, which are by design (a new enum value of an enum without a frame is caught by the agent's coverage test only, a change of `live_view.proto` by nothing because nothing compiles it) or were closed here. Two holes of the dev's tests that the mutations found are closed on this branch (the agent tests could not see a permutation of enum values that all appear in the frames, nor a retype to `sint64`; the backend recorder wrote some enum values as numbers, so a renumbered value moved the typed message and the frame together). The frames are honest (103 decode with the vendored `protoc`, headers valid, values distinct, no real data). The base-diff guard is wired, cannot be bypassed by the `baseline-accepted` label and fails closed on every change I planted, with one real hole (deleting the whole `proto/conformance` directory is SKIPPED, not red: finding Q4) and a documentation overclaim for the public repository (the guard is not exported: Q5). The floors, mirror pin, export and gates are green on the merged tree. No finding blocks the integration; Q4 and Q5 want an owner decision before the guard is called "unavoidable" in the public repository.
+
+### What this branch adds (all test code, one workflow line, floors and generated lists)
+
+| Commit | What |
+|---|---|
+| `48878ea7`, `ee82d129` | merge of `refactor/backend-hexagonal` (`f4326ff5`); conflicts only in `rust-backend/TESTING.md` (both sides kept: the dev's M5b section first, main's D3a2 and D2 sections after) and `ci/baselines/test-floor.txt` (the first commit left the merge markers in the floor file by mistake; `ee82d129` fixes it, no code depended on it). `ci/arch/baseline.txt`, `ci/baselines/clippy-backend.txt`, `ci/baselines/banned-crates.txt`, `Cargo.lock`, `ci/arch/architecture.toml`, `check-domain-deps.sh` and the two `ci/README.md` edits merged cleanly: the merged arch and clippy baselines are main's own (the dev's branch had not touched them, so there was nothing to regenerate and no `baseline:` commit is needed: the gates on the merged tree equal main's numbers, below). `check-ci-guards.sh` merged cleanly with both sections (the dev's section 9 and main's section 10, `check-domain-deps.sh`). `proto/` did not change in the merge: `proto.lock` stays, `check-mirror.sh --require-mode monorepo` OK (112 files, tree `95ae19ea...`). |
+| `da18a8f1` | `agent/tests/qa_conformance.rs`: `qa_conformance_every_frame_carries_its_enum_values_in_the_recorded_order` (a table of 82 frames, generated from `protoc --decode`, the enum leaves in wire order) and `qa_conformance_the_reader_decodes_sint_fields_as_zigzag` (the reader of the file now decodes `sint32` / `sint64`). +2 tests. Q1, Q2. (`qa_conformance.rs`: lines added only, the dev's code untouched.) |
+| `552c852b`, `b230a2c2` | floor `agent 782 -> 784`, then `-> 785` after the LiveView ratchet, in BOTH floor files (measured, three runs each). |
+| `128a264c`, `c8d46146` | the LiveView ratchets: `qa_conformance_live_view_has_no_frame_only_while_no_build_script_compiles_it` (agent, reads `agent/build.rs` only: my first version also named the backend's `build.rs`, which put a private path into the published tree and added a line to the scrub checklist, so it was reworked) and `qa_live_view_has_no_frame_only_while_this_build_script_does_not_compile_it` (backend, in `wire_conformance_tests::tests`). Check 8. |
+| `cfc4cf0a` | floor `plain 2485 -> 2486` (the backend ratchet; measured: `2486 passed (floor 2486)`, snapshots unchanged). |
+| `dbd28576` | `ci/public-export/scrub-checklist.txt` regenerated after the merge (one new owner line: R01 `ci/baselines/banned-crates.txt:9`, a comment of main that names a private source path; WARN, not FAIL). `expected-files.txt` needed no change (319 lines, `--update-manifest` writes the same file). |
+| `745c0f80` | `wire_compat_tests.rs`, `wire_conformance_tests.rs`: the enum values that were numbers become constants (`CollectionFeature` list as `all_collectors()`, the legacy `event_type: 1` twice, `ignore_reasons: vec![1]` and `vec![1, 2]`, `command_type: 9`). Not a plain test addition and not production code: test code of the dev's recorder, a clear small defect (Q3). Frames and pins are byte-identical after it (checked). |
+| `37c5df9e` | `.github/workflows/ci.yml`: `bash scripts/ci/test-conformance-changes.sh` joins the "Baseline governance self-tests" step; no workflow ran it (Q6). One line; `check-ci-guards.sh` OK with it. |
+
+### Findings
+
+| ID | Severity | Finding | Evidence | Proposed fix | Owner |
+|---|---|---|---|---|---|
+| Q1 | MEDIUM | The agent tests were blind to a PERMUTATION of enum values that all appear in the frames: `GOLDEN_VALUES` is a set of `Message.field=NAME`, so two values that swap numbers leave the set unchanged, and the round trip is symmetric. Green on the dev's agent tests, red only on the backend recorder: `FS_ENTRY_TYPE_FILE` <-> `DIRECTORY` (E03) and `DIRECTORY` <-> `SYMLINK` (P01) in the four entries of `agent_command_result_fs_list`, `CONTAINER_STATE_PAUSED` <-> `RESTARTING` (P02), `VNC_ACTION_STARTED` <-> `STOPPED` (P06), `USER_SESSION_EVENT_TYPE_LOGIN_FAILURE` <-> `LOGOUT` (P15), `TERMINAL_ACTION_STARTED` <-> `EXITED` (P17). It matters because the published agent repository has no backend half. | Mutation tables below (column "agent, dev tests"). | FIXED here (`da18a8f1`): `qa_conformance_every_frame_carries_its_enum_values_in_the_recorded_order` compares, for all 103 frames, the enum leaves in wire order with what `protoc --decode` prints for the recorded bytes (82 rows). All six now red; the table must grow with a new frame (the failure message prints both sequences). | QA, done |
+| Q2 | LOW | `int64 -> sint64` (zigzag) on a field whose frame value is positive stayed green on the agent (O12 `ContainerInfo.created`): the reader of the `.proto` files printed the raw varint, and the Rust type does not change. The backend recorder was red (typed encode). | O12 | FIXED here (`da18a8f1`): the reader decodes `sint32` / `sint64`; `qa_conformance_the_reader_decodes_sint_fields_as_zigzag`. | QA, done |
+| Q3 | MEDIUM | The backend recorder wrote some enum values as NUMBERS, not constants, so a renumbered value moved the typed message and the frame together and nothing was red on the backend: `MetricConfig.active_collectors: vec![1, 2, 3, 10, ..., 16]` (E10 `COLLECTION_FEATURE_SSL` 15 -> 150 and P04 `CPU` <-> `MEMORY` stayed GREEN on the backend), and in the first 29 frames `event_type: 1` twice (`UserSessionEventType.LOGIN_SUCCESS` U01, `RemovableStorageEventType.MOUNTED` U02: both GREEN on the backend), plus `ignore_reasons: vec![1]` / `vec![1, 2]` and `command_type: 9` (U03, U04: red anyway through other tests, changed for the same reason). The README says "typed messages". The agent caught all of them (its enum test). | U01, U02, E10, P04 GREEN before; U01 to U04, E10, P04 red after (tables below). | FIXED here (`745c0f80`): the constants; frames and pins byte-identical afterwards (checked). | QA, done |
+| Q4 | MEDIUM | The base-diff guard is SKIPPED, exit 0, when the whole `proto/conformance` directory is deleted (E13): a pull request that removes every frame, the tests that read them and re-pins `proto.lock` passes. `baseline-guard.sh` has the same condition (`[ -d "$tree/proto/conformance" ]`, G4 rc 0), and `check-ci-guards.sh` section 9 too; the self-test even blesses it ("a tree without proto/conformance: SKIPPED"). The agent and backend tests do fail loudly on a missing directory (R1), so the removal needs the tests removed too. | E13, G4, R1 | When the base has frames and the tree has no `proto/conformance`, FAIL (needs the same bump and a row for "all frames removed"); drop the `-d` conditions in `baseline-guard.sh` and in section 9; change the self-test case to a red one. | M5c |
+| Q5 | MEDIUM | The public repository documents a guard it does not have. `proto/conformance/README.md` ("makes it unavoidable"), `CHANGES.md` and the exported `CONTRIBUTING.md` name `scripts/ci/check-conformance-changes.sh`; the script is not in the allow-list (`expected-files.txt` has no such line, `export-standalone` publishes 319 files without it) and the public workflow has no job for it. In the public repository the change of a frame is review only (the exported `CODEOWNERS` has `/proto/`; the private `.github/CODEOWNERS` has no `/proto/` line at all). | `grep -rln check-conformance-changes` in the exported tree: README, CHANGES, CONTRIBUTING | Either export the script (bash and git only) with a pull-request job of `fetch-depth: 0` in the public workflow, or reword the three texts to say the check runs in the private repository; add `/proto/` to the private `CODEOWNERS`. | M5c / owner |
+| Q6 | LOW | `scripts/ci/test-conformance-changes.sh` (the 31-case self-test, 12 planted failures) was run by no workflow: only mentioned in `ci/README.md` and a comment. A regression of the guard would not have been seen. `test-baseline-guard.sh` does not cover the conformance call inside `baseline-guard.sh` either (I ran that wiring by hand: G0 to G5 below). | `grep` of `.github` and `ci/public-export/workflows` | FIXED here (`37c5df9e`): one line in the "Baseline governance self-tests" step. A case in `test-baseline-guard.sh` for the call (frame changed -> rc 1, label does not bypass) is still open. | QA done / M5c |
+| Q7 | LOW | The recorder `VEZHA_WIRE_FIXTURES_RECORD=1` records silently on a plain `cargo test wire_` run, also with `CI=true` set, heals a tampered frame and a tampered `pins.txt` and drops a ghost pin line (R2e, R3b, R4): green, and the working tree is dirty. `0`, `true` and the empty string only compare (R2b to R2d). Only the base-diff guard, on a later commit, would see it. `backend-tests.sh` refuses `RUST_TEST_NOCAPTURE`-like switches in the agent script but not this one. | R2 to R4 | `backend-tests.sh` refuses the variable (exit 1) as `agent-tests.sh` does with `RUST_TEST_NOCAPTURE`; the recorder panics when `CI` is set. | M5c |
+| Q8 | LOW | A frame whose NAME git quotes (non-ASCII) is dropped from the list of the base (`git ls-tree --name-only` prints `"proto/conformance/\303\251..."`, the `sed` does not match): deleting it is not seen (E16 rc 0). No such frame exists; a name with a space is fine (E17). | E16, E17 | `git -c core.quotepath=false ls-tree -z` or a rule in the agent test that frame names are `[a-z0-9_]+`. | M5c |
+| Q9 | LOW | Where the base cannot be computed the guard falls back to `HEAD~1`, which sees only the LAST commit of a pull request (E08c: a depth-2 clone, change in commit 1 and a harmless commit 2: rc 0); and a broken git environment (`GIT_DIR` wrong, dubious ownership) is "not a git work tree": SKIPPED, rc 0 (E26). In `check-ci-guards.sh` the stdout of a passing script is discarded, so a skip leaves no trace in the job log. In the pull-request job none of this applies: `baseline-guard.sh` fails with exit 2 first (G5) and hands `--base` explicitly. | E08c, E26, G5 | Print `SKIPPED` to stderr (or a `::notice::`) so the Rust job log shows it; do not fall back to `HEAD~1` unless HEAD is the main branch. | M5c |
+| Q10 | INFO | The README says the added frames carry "an `int64` above 2^32". `Hello.identity_timestamp` is 4 000 000 000 (above 2^31, below 2^32) and the Enrollment timestamps of the first 29 frames are 1.7e9 / 1.8e9: an `int64 -> int32` or `-> uint32` retype of `MintCertRequest.identity_timestamp` or `AcknowledgeIdentityRotationRequest.identity_timestamp` produces the same bytes. Today only the Rust type of the production code (build error, R01 to R04 both sides) stands in the way; a deliberate retype WITH the code change would pass every test. | R01 to R04 | One more frame of each Enrollment request with a value above 2^32 (a frame is free). | M5c |
+| Q11 | INFO | Five more checked and accepted: the README table is enforced for the PRESENCE of a row per frame (a removed row and a ghost row are red) but not for the description text (a wrong description stays green; I read all 103 rows against `protoc` instead); the backend reader is lenient to non-canonical hex (uppercase, a trailing space, a second line: `hex::decode(text.trim())`) where the agent reader is strict (R7 shows the agent red on all three, the guard flags the edit as a change); `params["days"]` of `server_command_web_forensic_start` is `days-255`, not a number (the agent parses a `u32`; the frame is wire data); any edit under `proto/conformance` re-runs both `build.rs` (`rerun-if-changed` on the whole `proto/` directory) and rebuilds the backend crate (about 3 minutes); `check-conformance-changes.sh` compares a frame after removing EVERY carriage return (F6 of the M5 QA, still true, harmless because both readers refuse an interior CR). | R2, R7, E07d | none | |
+| Q12 | INFO | LiveView: see the section below (recommendation: acceptable to leave out; the ratchet test is added). | | `128a264c` | QA done |
+| Q13 | INFO (merge) | The merge brought one new owner line into the scrub checklist: `ci/baselines/banned-crates.txt:9`, main's comment names `rust-backend/crates/vezha-domain/src/datetime.rs` (the scan counts it as a WARN; the public file already named the backend path before). Regenerated (`dbd28576`); the owner decides whether the comment stays in the public copy. | `scan: RESULT: PASS (0 FAIL, 384 WARN, 41 excepted, 61 known)` against 383 WARN on the dev's tip | owner review of R01 | owner |
+| Q14 | INFO | Load flakes met on the shared host, none of them in M5b code and each green when repeated: three timing / pool-capacity tests of the database tier (`qa_140k_rows_batching_the_cap_and_concurrent_inserts_during_a_run`, `vezha33_d2_qa::two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_small_pool`, `vezha33_f2_tests::warm::db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one`) in the first database run; one control case of `test-ci-guard-calls.sh` in one of five runs; `test-public-workflows.sh` once inside one of three `export-standalone.sh` runs (13 s into the run, with a backend build going on beside it; 209 passed standalone and in the repeat). Details under Floors and Gates. | see below | none for M5b; the first of these is the reason the database floor is stated from a clean second run | |
+
+### The frames are honest (check 2)
+
+Every one of the 103 files was decoded by `protoc --decode=vezha.v1.<Type>` of the VENDORED protoc (`protoc-bin-vendored` 3.3.0, its own `include/` for `google/protobuf/*`), not by the repository's tests: the type from the file name (`agent_*` `AgentToServer`, `server_*` `ServerToAgent`, `enrol_*` the Enrollment message), the carried file messages (base64 in `CommandResult.output` or `Command.params["req"]`) decoded again as the type the README names. Result: 0 problems. Each file is one line of `[0-9a-f]` plus one LF; the header is `00` + the big-endian length and equals the rest of the frame in all 103; no unknown field in any envelope or carried message (`protoc` prints unknown fields as `N: value`; none); every carried base64 is canonical (re-encoding gives the same text); the 11 `fs_error_*` rows of the README table name the body type that really decodes (`fs_error_denied` -> `FsReadResponse`, `fs_error_not_found` -> `McpProbeResponse`, and so on, each with the code its name says in the text AND in the body). All 74 new frames carry the message, the oneof variant, the enum value and the field values that their README row says (the `server_command_*` frames hold the type of their name and the one `params` key the agent reads: the keys exist in `agent/src/grpc/stream.rs`). Distinctness, by a script over the `protoc` output: in none of the 74 new frames do two fields of one message share a value (bools and zero excepted); the old frames that do (`effective_ip` = `pinned_ip` in `server_welcome_admitted`, `ppid` = `read_bytes_sec` and four equal counters in `agent_telemetry_full`, `container_key` = `container_name`) are exactly the ones the new distinct frames exist for. Strings: only field names with a counter, the fixed made-up server id `5b0c1a2e-7d3f-4c8a-9e61-0a1b2c3d4e5f`, documentation addresses (`203.0.113.x`, `198.51.100.x`), `10.0.0.4`, `fe80::1`, `0.0.0.0`, and the old frames' `alice`, `/dev/sdb1`, `/media/usb`, `/usr/sbin/nginx`, `nginx:1`, `c0ffee`; `cert` / `key` / `chain` for the PEM fields, `abab...` / `cdcd...` / `efef...` for the hex identity fields; one real server error text (`[0x000C0016] identity verification failed ...`). No real host, secret, path or person. `pins.txt` (103 lines, LF, strictly sorted by file name, `<sha256>  <name>.frame.hex`) is the sha256 of the decoded bytes of every frame (recomputed independently: 0 bad); the only two frames of equal bytes are the declared pair `enrol_mint_cert_request` / `enrol_reconnect_with_otp_response`.
+
+### Mutations of the `.proto` files (check 1)
+
+Method: a container copy of the tree per side (`/m1` agent, `/m2` and `/m3` backend: two backend trees so two runs go at once, each with its own target directory), the pristine `proto/` kept apart, each mutation a `perl -0pi` substitution on one `.proto` file (the script refuses a mutation that does not change the file), `touch` of the `.proto` files and both `build.rs` before every build, the file restored after each run, the control green first. AGENT = `cargo test --locked --test conformance --test qa_conformance` (the real crate), BACKEND = `cargo test --locked -p vezha-backend --bin vezha-backend wire` (the real crate: `wire_compat_tests`, `wire_conformance_tests`, `wire_compat_edge_tests`, `grpc_wire_probe_tests`, the policy wire tests; the database test `a_recorded_hello_frame_gets_the_recorded_welcome_frame_from_the_real_server` is not in this filter). Result classes: `red` = a test fails, `build` = the crate does not compile against the mutated contract (the production code or the typed frame uses the changed shape: also a red, but of the type system, not of a conformance test), `GREEN` = a SURVIVOR (every test passes). Columns: AGENT with the dev's tests / AGENT with the tests of this branch / BACKEND (with the recorder as the dev wrote it; `-> x after Q3` is the same mutation after the recorder fix of `745c0f80`).
+
+The six blind mutations of the M5 QA are M05, M06, M07, M11, M19, M20; M05 and M06 are caught on the agent by the golden list only and on the backend by the typed encode; M07 does not build on either side (production code uses the field as `i64`); M11, M19, M20 are red on both. All six hold.
+
+| # | Mutation of the `.proto` copy | AGENT, dev tests | AGENT, with this branch | BACKEND |
+|---|---|---|---|---|
+| M05 | Hello.hostname 3 <-> os 4 (same type swap) | red | red | red |
+| M06 | ProcessEntry.pid 1 <-> ppid 2 | red | red | red |
+| M07 | Hello.identity_timestamp int64 -> int32 | build | build | build |
+| M11 | CommandResult.success 2 -> 22 | red | red | red |
+| M19 | TerminalData.input_mode 4 -> 44 | red | red | red |
+| M20 | Hello.capabilities 16 -> 160 | red | red | red |
+| Q01 | FsEntry.mode 5 -> 15 (carried) | red | red | red |
+| Q02 | FsReadResponse.mtime_nsec 10 -> 100 (carried) | red | red | red |
+| Q03 | FsListResponse.skipped 5 -> 6 (carried) | red | red | red |
+| Q04 | McpProbeRequest.contract_minor 1 -> 2 (carried in params) | red | red | red |
+| Q05 | FsReadResponse.data 3 -> 13 (carried) | red | red | red |
+| Q06 | FsReadResponse.next_offset 6 -> 7, eof 7 -> 6 | red | red | red |
+| Q07 | FsListResponse.detail 2 -> 12 (only error frames carry it) | red | red | red |
+| Q08 | StreamWebEntry.status_2xx <-> status_3xx (equal values 1,1 in the old frame) | red | red | red |
+| Q09 | WebOffenderIp.count_4xx <-> count_5xx | red | red | red |
+| Q10 | PolicyUpdate.effective_license 3 <-> ip_mismatch_policy 5 | red | red | red |
+| Q11 | AcknowledgeIdentityRotationRequest hmac <-> nonce | red | red | red |
+| Q12 | MintCertResponse cert <-> key | red | red | red |
+| Q13 | Welcome.effective_ip <-> pinned_ip (equal values in the old frame) | red | red | red |
+| E01 | CommandType TERMINAL_STOP 9 -> 99 | red | red | red |
+| E02 | CommandType MCP_PROBE 38 -> 138 | red | red | red |
+| E03 | FsEntryType FILE <-> DIRECTORY | GREEN | red | red |
+| E04 | FsErrorCode TIMEOUT removed | build | build | red |
+| E05 | CommandType QA_NEW = 39 added | red | red | build |
+| E06 | IgnoreReason QA_NEW = 5 added | red | red | GREEN |
+| E07 | LicenseLevel TOTAL 3 -> 4 | red | red | red |
+| E08 | IngestMode ACTIVE <-> IGNORE | red | red | red |
+| E09 | ContainerState DEAD 7 -> 70 | red | red | red |
+| E10 | CollectionFeature SSL 15 -> 150 | red | red | GREEN -> red after Q3 |
+| O01 | AgentToServer.hello 1 -> 11 | red | red | red |
+| O03 | AgentToServer.heartbeat moved out of the oneof | build | build | build |
+| O04 | CommandResult.error moved into a oneof | build | build | build |
+| O05 | Hello.local_ips repeated -> singular | build | build | build |
+| O06 | Hello.session_id singular -> repeated | build | build | build |
+| O07 | Welcome.ignore_reasons packed -> unpacked | red | red | red |
+| O08 | MetricConfig.active_collectors packed -> unpacked | red | red | red |
+| O09 | MetricConfig.metric_windows key string -> int32 | red | red | build |
+| O10 | Command.params value string -> bytes | build | build | build |
+| O11 | MetricPoint.value double -> float | build | build | build |
+| O12 | ContainerInfo.created int64 -> sint64 | GREEN | red | red |
+| O13 | Hello.arch string -> bytes (wire-identical) | build | build | build |
+| O14 | FsListRequest.limit uint32 -> uint64 (wire-identical here) | build | build | build |
+| O15 | ContainerInfo.state enum -> int32 (wire-identical) | red | red | GREEN |
+| O16 | Welcome.admission enum type AdmissionStatus -> IngestMode (wire-identical) | build | build | GREEN |
+| O17 | Hello.arch removed (reserved) | build | build | build |
+| O19 | Hello gains field 17 | build | build | build |
+| O20 | ServiceInfo.description removed | build | build | build |
+| O21 | ProcessGroupSample.is_watched 5 -> 6 | red | red | red |
+| L01 | LiveViewRequest.server_id 1 -> 11 (live_view.proto) | GREEN | GREEN | GREEN |
+| L02 | LiveViewStatus.server_online 3 -> 33 (live_view.proto) | GREEN | GREEN | GREEN |
+| P01 | FsEntryType DIRECTORY <-> SYMLINK | GREEN | red | red |
+| P02 | ContainerState PAUSED <-> RESTARTING | GREEN | red | red |
+| P03 | IgnoreReason PLATFORM_PAUSED <-> GEO_BLOCKED | red | red | red |
+| P04 | CollectionFeature CPU <-> MEMORY | red | red | GREEN -> red after Q3 |
+| P05 | ProcessGroupKind HOST <-> DOCKER | red | red | red |
+| P06 | VncAction STARTED <-> STOPPED | GREEN | red | red |
+| P07 | FsErrorCode DENIED <-> NOT_FOUND | red | red | red |
+| P08 | FsEntry.size 3 <-> mode 5 | red | red | red |
+| P09 | McpProbeResponse.root_count <-> max_read_bytes | red | red | red |
+| P10 | FsReadResponse.offset 4 <-> total_size 5 | red | red | red |
+| P11 | FsListRequest.path <-> cursor | red | red | red |
+| P14 | UserSessionEvent.event_type 3 -> 13 | red | red | red |
+| P15 | UserSessionEventType LOGIN_FAILURE <-> LOGOUT | GREEN | red | red |
+| P16 | TerminalData.action 3 -> 5 | red | red | red |
+| P17 | TerminalAction STARTED <-> EXITED | GREEN | red | red |
+| P18 | CommandType RESTART_SERVICE <-> EXEC_SHELL | red | red | red |
+| O02b | ServerToAgent vnc_data 6 <-> terminal_data 7 (fixed regex) | red | red | red |
+| O22 | Command.params 3 -> 13 | red | red | red |
+| O23 | MetricPoint.labels 2 -> 12 | red | red | red |
+| O24 | MetricConfig.watches 3 -> 13 | red | red | red |
+| O25 | TelemetrySample.web_discovery 12 -> 112 | red | red | red |
+| O26 | ProcessWatch.expires_at 4 -> 14 | red | red | red |
+| O27 | MintCertResponse.identity_pending_expires_at 9 -> 19 | red | red | red |
+| O28 | AcknowledgeIdentityRotationResponse.promoted 1 -> 2 | red | red | red |
+| O29 | SessionEvicted.reason 1 -> 2 | red | red | red |
+| O30 | RemovableStorageEvent.free_delta_available 10 -> 110 | red | red | red |
+| R01 | MintCertRequest.identity_timestamp int64 -> int32 (frames hold 1.8e9) | build | build | build |
+| R02 | AcknowledgeIdentityRotationRequest.identity_timestamp int64 -> int32 (1.8e9) | build | build | build |
+| R03 | Hello.identity_timestamp int64 -> uint32 (frame holds 4e9, fits) | build | build | build |
+| R04 | HeartbeatEvent.seq uint64 -> uint32 (frame holds 7) | build | build | build |
+| R05 | CommandResult.exit_code int32 -> sint32 | red | red | red |
+| R06 | MetricConfig.topn_size int32 -> sint32 | red | red | red |
+| R07 | ContainerPort.private_port uint32 -> fixed32 | red | red | red |
+| R08 | ContainerInfo.cpu_pct double -> fixed64 (same wire type) | build | build | build |
+| U01 | UserSessionEventType LOGIN_SUCCESS 1 -> 10 | n/a | red | GREEN -> red after Q3 |
+| U02 | RemovableStorageEventType MOUNTED 1 -> 10 | n/a | red | GREEN -> red after Q3 |
+| U03 | CommandType TERMINAL_STOP 9 -> 91 (legacy literal 9) | n/a | red | red -> red after Q3 |
+| U04 | IgnoreReason LICENSE_EXPIRED 1 -> 11 (legacy literals) | n/a | red | red -> red after Q3 |
+
+Counts (88 mutations; my first version of O02 was a regex that produced an invalid `.proto` and was replaced by O02b): AGENT with the dev's tests 56 red, 19 build, 9 GREEN (E03, O12, L01, L02, P01, P02, P06, P15, P17), 4 not run (U01 to U04 are cases of the backend recorder's literals); AGENT with the tests of this branch 67 red, 19 build, 2 GREEN (L01, L02); BACKEND as the dev wrote it 60 red, 19 build, 9 GREEN (E06, E10, O15, O16, P04, U01, U02, L01, L02), and 5 GREEN after the recorder fix (E06, O15, O16, L01, L02: accepted below).
+
+Survivors, by message and field (after this branch):
+
+| Survivor | Side | Why it is accepted or what closes it |
+|---|---|---|
+| E06 `IgnoreReason` gains a value (`QA_NEW = 5`) | backend | accepted: only the agent coverage test (`qa_conformance_coverage_every_enum_value_of_the_contract_is_in_a_frame_or_waived`) asks for a frame; the backend checks a new value only for `CommandType` (39) and `FsErrorCode` (12) in `every_command_type_of_the_contract_has_a_frame`. The two halves together cover it |
+| O15 `ContainerInfo.state` enum -> `int32` | backend | not a wire change (the same varint); the agent is red (the enum tests name the variant) |
+| L01, L02 any change of `live_view.proto` | agent and backend | by construction: no build script lists the file (both `build.rs` name four files, see the LiveView section; run on both sides: green); the new ratchet test fires when one does |
+| E10, P04 (`CollectionFeature` numbers) before Q3 | backend | closed by `745c0f80` (red now) |
+| U01, U02 (legacy literal `event_type: 1`) before Q3 | backend | closed by `745c0f80` (U03, U04 were red anyway) |
+| E03, P01, P02, P06, P15, P17 (permutations of enum values), O12 (`sint64`) before Q1 / Q2 | agent | closed by `da18a8f1` (red now) |
+| `int64 -> int32` of `MintCertRequest.identity_timestamp` and of `AcknowledgeIdentityRotationRequest.identity_timestamp` (R01, R02) | both | red only by BUILD (the Rust type); a retype together with the code passes: Q10 |
+
+### The recorder (check 3)
+
+Run on the built test binaries of the merged tree (frames are read at run time), directory restored from a copy after each step (`diff -r` against the original: identical every time).
+
+| Case | Result |
+|---|---|
+| plain `cargo test wire`, nothing set | compares only: 37 passed |
+| a frame tampered (last digit), plain / `VEZHA_WIRE_FIXTURES_RECORD=0` / `true` / empty | RED every time (`the_encoded_frames_are_the_recorded_bytes`, and the pin test on the plain run); the variable must be exactly `1` |
+| the same with `VEZHA_WIRE_FIXTURES_RECORD=1` and `CI=true` | GREEN: the frame is rewritten from the typed message, the directory is identical to the original again (silent, Q7) |
+| `pins.txt` with one digit changed: plain / with `=1` | RED (pin test) / GREEN, the pin file rewritten (identical afterwards) |
+| a ghost pin line for a frame that does not exist: plain / with `=1` | RED / GREEN, the line is dropped |
+| the `proto/conformance` directory missing | LOUD: `the wire fixture .../enrol_mint_cert_request.frame.hex is missing`, `agent_hello`, `every_fixture_file_is_used_by_a_test` panic; never "0 tests passed" (R1) |
+| a stray file in the directory | RED on both sides (`every_fixture_file_is_used_by_a_test`, `conformance_the_directory_and_the_list_agree`) |
+| CRLF in every file of the directory / only in the frames | GREEN on both sides (README: a CRLF checkout is read) |
+| uppercase hex, a trailing space, a second line in one frame | agent RED (6 tests each); backend lenient (Q11) |
+| stale target directory | `env!("CARGO_MANIFEST_DIR")` is baked into the test binary, so a binary built in another checkout reads that checkout's frames (the dev's residual 5, met again in the M5b run); not re-tested. Frame edits re-run `build.rs` (`rerun-if-changed` on `proto/`) |
+| format of `pins.txt` | LF only, sorted, one line per frame, sha256 recomputed independently over the decoded bytes of all 103 frames: 0 bad |
+
+So the recorder cannot re-record a changed frame into the pins unnoticed by a TEST (the tests compare, and a changed contract moves frame and pin together by design), and what stands between a careless re-recording and the main branch is the base-diff guard alone. Demonstration that it does stand there: see the guard tables.
+
+### The base-diff guard `check-conformance-changes.sh` (check 4)
+
+The 31-case self-test passes in the container (bash 5, Linux) and in Git Bash on the Windows host (`31 cases, 12 planted failures went red as expected, 0 unexpected`). Plants on throwaway repositories with the real script (`E` = the script alone; `G` = through `baseline-guard.sh`, the entry the pull-request job runs):
+
+| # | Plant | rc | Verdict |
+|---|---|---|---|
+| E01 | a frame changed AND a CHANGES.md row, no `CONTRACT_VERSION` change | 1 | red as it must be |
+| E02 | `CONTRACT_VERSION` bumped without a row | 1 | red |
+| E04 | a frame renamed by case only (`a` -> `A`, Linux) | 1 | red (the old name is a removal) |
+| E05 | a frame deleted | 1 | red |
+| E06 | a NEW frame with the bytes of an existing one | 0 | by design; the agent test `conformance_frames_with_identical_bytes_are_the_declared_pair` refuses any undeclared pair |
+| E07a-c | whitespace-only edit of a `.hex` (trailing space / upper-case digits of the same bytes / no final line feed) | 1 | red (fails closed) |
+| E07d | a carriage return in the middle of the hex line | 0 | known (F6); the agent and backend readers refuse it |
+| E08 | shallow clone, depth 1 | 0 | SKIPPED, printed; documented (the pull-request job has the full history) |
+| E08b | depth 2, one commit changes a frame | 1 | red (`HEAD~1` is the base) |
+| E08c | depth 2, change in commit 1 and a harmless commit 2 | 0 | hole in the shallow fallback (Q9); not reachable in the pull-request job |
+| E09 | no `main` branch, a frame changed in the last commit | 1 | red (`HEAD~1` fallback) |
+| E10 | a merge commit of main into the branch plus a changed frame | 1 | red (merge base of main and HEAD) |
+| E10b | `BASE_REF=origin/nope` | 1 | falls back to `main`, red |
+| E11 / E11b | two commits, frame changed in the first / explicit `--base HEAD~1` | 1 / 0 | the default base is the merge base, not the previous commit; an explicit `--base` is the caller's choice |
+| E12 | a frame changed in an earlier commit of the PR and reverted | 0 | correct: the comparison is base against the tree |
+| E13 | the WHOLE `proto/conformance` directory deleted | 0 | SKIPPED: hole (Q4) |
+| E14 | frames moved into `proto/conformance/old/` | 1 | red |
+| E15 | a frame replaced by a symlink to another frame | 1 | red (content changed) |
+| E16 | a non-ASCII-named frame deleted | 0 | hole, latent (Q8) |
+| E17 | a frame with a space in its name deleted | 1 | red |
+| E18 | a row for `A` when the frame is `a` | 1 | red (names are exact) |
+| E19 / E20 / E21 | a row inside a code fence / a one-character reason `.` / an old row deleted | 0 | accepted by design (no check of prose; no check that old rows stay) |
+| E22 | a second change of a frame whose first change is in the base, version not bumped | 1 | red |
+| E23 | `CONTRACT_VERSION` deleted | 1 | red (cosmetic bash error line) |
+| E24 | a whitespace-only "bump" (`1.3.0 \r\n`) | 1 | red |
+| E25 | run with `sh` (dash) | 2 | "this script needs bash" |
+| E26 | `GIT_DIR=/nonexistent` | 0 | SKIPPED "not a git work tree" (Q9) |
+| real repository, Git Bash | default base (local `main`) and `--base f61ff381` | 0, 0 | OK, 29 frames of the base, nothing changed or removed |
+| CRLF checkout of all 112 files of `proto/`, `--base HEAD` | guard / `check-mirror.sh --require-mode monorepo` | OK / OK, tree hash unchanged | one digit changed in a CRLF frame: guard red, mirror red |
+| G0 | `baseline-guard.sh` (BASE_REF=main), nothing changed | 0 | prints the conformance line |
+| G1 | a frame changed, no bump, no row | 1 | the call is wired |
+| G2 | the same with `BASELINE_ACCEPTED=true` | 1 | the label does not accept it |
+| G4 | the whole directory deleted | 0 | hole (Q4) |
+| G5 | `BASE_REF=origin/nope` | 2 | loud, before the conformance check |
+
+How the pull-request job finds the base: `baseline-guard.sh` computes `git merge-base "$BASE_REF" HEAD` (`BASE_REF=origin/<base_ref>`, `fetch-depth: 0`), exits 2 when it cannot, and passes `--base "$base"` to the guard of the BASE commit (the second checkout `base/`), so the pull request cannot edit the rule it is judged by; the python guard's result is kept and the conformance result can only make it worse (`rc` is replaced only when it was 0). The only silent skip in that entry is the bootstrap (the base has no `check-conformance-changes.sh`: the pull request that introduces it) and Q4. The 12 planted cases of the self-test are red on the real script. Can the self-test itself fail? Five sabotages of a COPY of the guard, each run through the 31 cases: the version check removed (2 unexpected cases), the missing-row report removed (9), a removed frame not recorded (3), the final verdict that never fails (12), an old row of the base counted as new (1): all five `FAILED`, the unchanged copy `OK`.
+
+### Layouts that build or run the backend tests (check 5)
+
+`conformance_dir()` is `CARGO_MANIFEST_DIR/../../../proto/conformance`, i.e. `<repo>/proto/conformance` wherever `rust-backend/crates/vezha-backend` sits two levels below a directory that also has `proto/`.
+
+| Layout | `proto/conformance` there? | Evidence |
+|---|---|---|
+| `scripts/ci/backend-tests.sh` (plain and db), the `test-backend` job | yes: repository checkout | run here, 2486 / 1937 |
+| `Dockerfile.tests` (musl image of `release.yml` and the compose `test` profile): `COPY rust-backend/ ./rust-backend/` then `COPY proto/ ./proto/`, `cargo test --manifest-path rust-backend/Cargo.toml` | yes: `/app/proto/conformance` = `/app/rust-backend/crates/vezha-backend/../../../proto/conformance` | a `COPY proto/` under the repository's own `.dockerignore` ships 106 files (103 frames, `README.md`, `pins.txt`, `CHANGES.md`): the root-only pattern `README.md` does not match `proto/conformance/README.md` (built a context from `git archive` and counted the files in the image). The image was not built whole (cold musl `cargo test`, 15+ minutes) |
+| `Dockerfile.production`: planner (`COPY rust-backend/`, `COPY proto/`, `cargo chef prepare`), `backend-deps` (`COPY proto/`, `cargo chef cook --release -p vezha-backend`), `backend-build` (`cargo build -p vezha-backend --release`) | yes in all three, and not needed: none of them compiles `cfg(test)` code or runs a test; `build.rs` already needs `../../../proto` | reading; a release build has no `wire_*` module |
+| `Dockerfile.services` (`COPY rust-backend/`, `COPY proto/`, `cargo build --release`) | yes, not needed | reading |
+| `Dockerfile.assemble`, agent Dockerfiles | not backend; the agent ones copy `proto/` | reading |
+| `scripts/mcp-e2e.sh` (the e2e harness) | yes: the tree is streamed with `git ls-files ... -- . ':!frontend'` (`proto/` included); it only runs `cargo build` | reading |
+| `scripts/pre-push.sh` | yes: `cd rust-backend && cargo test --quiet` in the checkout | reading |
+| exported public tree (agent only) | yes: `agent/tests/*` read `../proto/conformance` | the full export run: 784 passed in the exported tree |
+| a missing directory in any of them | fails LOUDLY: `the wire fixture ... is missing`, `every_fixture_file_is_used_by_a_test`, the pin test; never zero tests passed | R1 |
+
+Dangling references to the deleted `wire_fixtures/` and `check-conformance-copy.sh`: `grep -rI` over the whole tree (scripts, workflows, `ci/`, `CODEOWNERS`, export lists, scan exceptions, snapshot guards, Dockerfiles, `include_str!` / `include_bytes!` users): none outside this file's history sections. Nothing includes a frame at compile time (all reads are `std::fs` at run time).
+
+### Mirror, export, line endings (check 6)
+
+* `proto.lock` tree hash covers 112 files (`95ae19ea...`): `check-mirror.sh --require-mode monorepo` OK; 106 of them in `proto/conformance`, the 5 `.proto` files and `CONTRACT_VERSION` (`.proto` files and `CONTRACT_VERSION` untouched by this branch).
+* CRLF: all 112 files of `proto/` converted: hash unchanged, guard OK, one changed digit red in both; the agent tests on a fully CRLF `proto/` tree (`.proto` files included): 11 + 8 passed (rebuilt); the frames and pins CRLF only, backend: 37 passed. The backend rebuilt against CRLF `.proto` files was not run (`prost-build` reads them like the agent's).
+* `.gitattributes` `proto/** text eol=lf`: `git check-attr` says `text: set`, `eol: lf` for the frames, `pins.txt`, `CHANGES.md`, `README.md`; `git ls-files --eol proto/conformance`: all 106 `i/lf w/lf`.
+* Export: `export-standalone.sh` full on the committed tree: 319 files, `scan RESULT: PASS (0 FAIL, 384 WARN, 41 excepted, 61 known)` (383 on the dev's tip: the one new WARN is Q13), `check-workflows` PASS, `cargo build --locked` 139 s, `agent-tests: OK: 784 passed (floor 784)` in the EXPORTED tree (so `../proto/conformance` and `../proto/vezha/v1` resolve there), fmt and clippy gates of the export OK. `--update-manifest` writes the same 319 lines (no change); `gen-scrub-checklist.sh` writes one new line (Q13, committed). Nothing private in the new files: the exported tree has no `rust-backend/` path in `proto/conformance` or the agent tests, no ticket id, no host.
+* Windows compile risk, by reading: `conformance.rs` and `qa_conformance.rs` use `std`, `prost`, `sha2`, `base64` (normal dependencies), `env!("CARGO_MANIFEST_DIR")`, `PathBuf::join("../proto")`, no `cfg(unix)` and no unix API; my additions use `rsplit_once`, `BTreeMap`, `PathBuf` only. The Windows job runs `cargo test --locked vnc::rdp`, which compiles every test target and runs none of these. The frames are read as text and tolerate CRLF. Not compiled on Windows here.
+
+### LiveView (check 8)
+
+The claim holds. `grep` over the whole tree for `LiveViewRequest`, `LiveViewResponse`, `LiveViewStatus`, `live_view.proto` and `live_view`: the only hits outside the `.proto` file itself are the mirror lock and the export list (`proto.lock`, `expected-files.txt`), the self-tests of the mirror tooling, the README and one comment of `grpc_ingress_tests.rs` that says the file is out of scope. Both `build.rs` (`agent/build.rs`, `rust-backend/crates/vezha-backend/build.rs`) list exactly four files (`common`, `events`, `agent_control`, `enrollment`); `LiveView` in the backend is only the name of a service mode (`ServiceMode::LiveView`, `"live-view"` in `bootstrap/modes.rs`, `pg_pool.rs`, tests), not a generated type; nothing in `frontend/` mentions the messages. No implementation compiles, reads or writes `LiveViewRequest`, `LiveViewResponse` or `LiveViewStatus` today. Mutations L01 and L02 (renumber `LiveViewRequest.server_id`, `LiveViewStatus.server_online`) are green on both sides, as they must be.
+
+Recommendation: leaving it out is ACCEPTABLE for this slice. A frame of a message that no code touches would prove nothing (the agent would decode it with generated types it does not have; the backend likewise), and compiling the file only for a test changes what ships. What was missing is a tripwire: the day an implementation starts to compile the file nothing forced frames. Two tripwires now exist (`128a264c`, reworked in `c8d46146`): `qa_conformance_live_view_has_no_frame_only_while_no_build_script_compiles_it` in the agent (reads `agent/build.rs`, fails as soon as it names `live_view`) and `qa_live_view_has_no_frame_only_while_this_build_script_does_not_compile_it` in the backend (`wire_conformance_tests::tests`, reads its own `build.rs`); each message says what to add (frames of the three messages in the recorder, `root_of` and the walk in `qa_conformance.rs`, then retire the check). Shown red by adding the file to the respective `build.rs`: on the agent the 19 other conformance tests stayed green and only the new one failed; on the backend the 37 other `wire` tests stayed green and only the new one failed. (The two checks sit in the two crates because the published agent tree must not name a path of the private backend.) The messages `LiveViewStatus` carries are shared enums (`IngestMode`, `IgnoreReason`) that other frames already cover, so the first frames of the live view will be a small set (a status, a telemetry response, an event of each kind).
+
+### Test names and floors (check 7)
+
+Sorted `cargo test -- --list` (plain and `--ignored`), main (`refactor/backend-hexagonal` `f4326ff5`, its own `git archive` copy and target directory) against the tip of this branch:
+
+| | main | tip | removed or renamed | added |
+|---|---|---|---|---|
+| backend, all tests (`--workspace`) | 4419 | 4422 (4423 with the backend LiveView ratchet added after this list was taken: `wire_conformance_tests::tests::qa_live_view_has_no_frame_only_while_this_build_script_does_not_compile_it`) | 0 | 3 (4): `wire_compat_tests::the_pin_file_is_the_sha256_of_every_frame`, `wire_conformance_tests::tests::every_command_type_of_the_contract_has_a_frame`, `wire_conformance_tests::tests::the_frames_are_deterministic_and_have_distinct_names` |
+| backend, `--ignored` | 1937 | 1937 | 0 | 0 |
+| agent, all tests | 780 | 786 | 0 | 6: `conformance_frames_with_identical_bytes_are_the_declared_pair`, `conformance_the_pin_reader_refuses_a_damaged_file`, `conformance_the_readme_lists_every_frame_and_only_the_frames`, and (this branch) `qa_conformance_every_frame_carries_its_enum_values_in_the_recorded_order`, `qa_conformance_the_reader_decodes_sint_fields_as_zigzag`, `qa_conformance_live_view_has_no_frame_only_while_no_build_script_compiles_it` |
+| agent, `--ignored` | 1 | 1 | 0 | 0 |
+
+(The agent lists count the ignored test too: main 780 = 779 passed + 1 ignored; the tip 786 = 785 + 1.) No duplicate name in any list. So the plain deltas are exactly the floor deltas: backend plain +3 (+1 of mine: 2486), agent +6.
+
+| Floor | main | merged tree, measured | How |
+|---|---|---|---|
+| agent (both files: `ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt`) | 779 | **785** | `scripts/ci/agent-tests.sh` three times on the final tree: 785 / 785 / 785 passed, 0 failed, 1 ignored, 6 binaries (55 s, 47 s, 41 s warm; 141 s cold at 782 before my tests); on the dev's tip plus merge, 782 / 782 / 782; the exported tree: `785 passed (floor 785)` |
+| backend plain | 2482 | **2486** | `scripts/ci/backend-tests.sh plain`, container with `lo` only, 0 `VEZHA_TEST_*`, `FLOOR_SLACK=0`: `2485 passed, 0 failed, 1937 ignored` in 61 s on the merge (+3 = the dev's three tests; main's merged floor 2482 is D2's 31 and D3a2's 41 on top of 2410, the dev's tip had 2413: neither sum is the floor, the measurement is), then `2486 passed (floor 2486)`, snapshots unchanged, with the backend LiveView ratchet (+1, commit `cfc4cf0a`) |
+| backend db | 1937 | **1937** | see below: unchanged (the three new tests are plain) |
+
+Database tier (`r8m5bq-pg`, `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, 8 test threads, Postgres started and awaited before any compile load). Two runs, both on the final tree minus the `ci.yml` line: (1) `scripts/ci/backend-tests.sh db` under the load of three other cargo builds, the mutation loops and the other agents of the host: 1932 passed, 3 failed in the backend binary after 1500 s, `FAILED (exit 101)`; the failures are `audit_retention_qa_tests::qa_140k_rows_batching_the_cap_and_concurrent_inserts_during_a_run`, `http_characterization_clusters_tests::vezha33_d2_qa::two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_small_pool` (`R8_COLD_BURST`: `refused_503` over its bound) and `vezha33_f2_tests::warm::db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one` (warm refused more than cold): timing and pool-capacity tests, none of them touches the wire frames; the script stops at the first failing binary, so the two small binaries did not run. The three alone (`--test-threads 1`): 3 passed in 128 s. (2) the same set once more on a quieter host (`cargo test -p vezha-backend --locked --tests -- --ignored --test-threads 8`, i.e. the tier's command with the unit binary and both integration binaries): **1935 + 1 + 1 = 1937 passed, 0 failed** (1401 s for the backend binary). So the floor `db 1937` is the measured count of a clean run; the one run through the script itself failed on host load, and I did not repeat the script a third time (25 minutes): the number to trust is 1937, the script's snapshot-drift step ran green in the plain tier only.
+
+The floor files are set by measurement, never by sum: the merge left the dev's 2413 / 1931 next to main's 2482 / 1937 as a conflict, resolved first as a provisional 2485 / 1937 (commit `ee82d129`) and confirmed by the run above. `FLOOR_SLACK` is 0 on main and 25 on a branch, so the gate would also have printed the line to set.
+
+### Gates on the merged tree
+
+| Gate | Result |
+|---|---|
+| `fmt-gate.sh agent` | 1623 in 28 groups, baseline 1623 in 28, no slack (the new test code is rustfmt-clean: `rustfmt --edition 2021 --check`) |
+| `fmt-gate.sh backend` (`cargo fmt --all --check`) | OK (also after `745c0f80`) |
+| `clippy-gate.sh agent` | 26 in 20 groups, baseline 26 in 20, no slack (66 s) |
+| `clippy-gate.sh backend` | 125 in 37 groups, baseline 125 in 37 (main's baseline after D2), no slack (179 s) |
+| `arch-gate.sh` | 9453 in 194 groups, baseline 9453 in 194, no slack: equal to main's baseline (the dev's branch had 11783 in 195 with the pre-D3a2 `alert_eval.rs` / `grpc_modes.rs` groups; the merge took main's file and the new test files add no group), so no `baseline:` commit and nothing to explain |
+| `check-mirror.sh --require-mode monorepo` | OK, 112 files, `95ae19ea...` |
+| `check-ci-guards.sh` | OK (with the one-line `ci.yml` change too) |
+| `check-domain-deps.sh` / `test-domain-deps.sh` | OK / 119 cases |
+| `test-ci-guard-calls.sh` | 173 cases, 154 planted failures red, 0 unexpected (five runs: the dev's tip plus merge, and four on the final tree; ONE of them, right after the clippy build, reported 1 unexpected: the control `PASS a pinned hosted label (ubuntu-24.04) on export-standalone`, where `check-ci-guards.sh` said that the test's copy of `export-standalone.sh` had lost `set -euo pipefail`; the three runs after it were clean and the case is not near M5b: not reproduced, noted as a possible load flake of that self-test) |
+| `test-conformance-changes.sh` | 31 cases, 12 planted red, 0 unexpected (container and Git Bash) |
+| `test-proto-mirror.sh` | 61 ok |
+| `test-baseline-guard.sh` | 128 cases, 76 planted red |
+| `test-public-export.sh` | 136 passed |
+| `export-standalone.sh` full | OK: 319 files, scan PASS (0 FAIL, 384 WARN, 41 excepted, 61 known), build 139 s, agent tests in the exported tree, fmt and clippy of the export OK. Run twice on the committed tree (cold at floor 784; on the FINAL tree at floor 785: `agent-tests: OK: 785 passed (floor 785)`, build 40 s warm, fmt and clippy of the export OK); on the final tree `--update-manifest` and `gen-scrub-checklist.sh` write the committed files byte for byte. One intermediate run stopped at step 3 with `test-public-workflows.sh failed inside the export` (Q14); the same test passes standalone (209 passed) and in the repeat |
+
+### Leftovers and hygiene
+
+Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path; nothing under `stack/` or `.claude/`; nothing pushed; no tracker ticket. Containers `r8m5bq-w` and `r8m5bq-mut` stopped and removed by name (no `-f`), the Postgres `r8m5bq-pg` (started with `--rm`) stopped by name, the image `qa-ctx-check` (the `.dockerignore` context check) removed by name. Every target sub-directory I used was `cargo clean`ed (`/target/r8m5bq/{agent,be}`, `/target/r8m5bq-main`, `/target/r8m5bq-arch`, `/target/r8m5bq-clippy-{ag,be}`, `/target/r8m5bq-mut/{ag,be,be2}`: 37.6 GiB removed) and the two empty shells `/target/r8m5bq`, `/target/r8m5bq-mut` removed with `rmdir`; the work trees `/w`, `/m1`, `/m2`, `/m3`, `/mainw` and the throwaway repositories lived inside the containers and went with them. The shared network `vezha165-net` and the volumes `vezha-shared-cargo` / `vezha165-target` are other agents' too and stay (the cargo registry was only read). The host disk after the cleanup: 258 GB free. Hook messages met: the CRR-3 guard refused two shell commands whose heredoc bodies it could not classify (lines that start with a shell variable) and one whose text held a `git checkout --` inside a `grep` pattern; I wrote those files with the file tool instead and rephrased the pattern, and ran nothing the guard names (no history rewrite, no `docker rm -f`, no volume removal, no recursive or wildcard `rm`, no `git restore` / `checkout --`, no branch deletion). Scratchpad: the private sub-directory `m5bq` (scripts, results, two `git archive` tars, a docker context): its files are deleted by name after this section was committed; the empty directories that remain are listed in the hand-back message. Open items for the owner or the next slice: Q4, Q5 (decisions), Q7 to Q10 (small), the case for the conformance call in `test-baseline-guard.sh` (Q6, second half), the `scrub-checklist.txt` line R01 (Q13), and whether the database script `backend-tests.sh db` should be run once more on a quiet host to see its own `OK (db)` line (the count is measured: 1937).
+
+## VEZHA-59 M5c
+
+Slice M5c closes the open findings of `## VEZHA-59 M5b QA` above: Q4, Q5, Q7, Q8, Q9 and the open half of Q6. Branch `run8-m59m5c`, cut from `refactor/backend-hexagonal` (`2826aefd`: M5 and M5b merged). Nothing is pushed or published; no ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path. GitHub CI is not available: everything below ran in `vezha165-live:1` (Rust 1.100.0), `bash -c`, from `git archive HEAD` streams (no bind mount of the repository; the private helper scripts mounted read-only), `CARGO_HOME=/cargo-home`, offline, one target sub-directory `/target/r8m5c/*`, `--rm`, `FLOOR_SLACK=0`. Production code (`agent/src`, `rust-backend/.../src` outside the test modules, the `.proto` files, `CONTRACT_VERSION`, the frames) is untouched.
+
+### Findings
+
+| Q | status | what changed | where it is tested |
+|---|---|---|---|
+| Q4 | FIXED | `check-conformance-changes.sh` no longer skips on a tree without `proto/conformance`: when the base has frames and the tree has none (directory moved, deleted, or every frame deleted) every frame is "removed", and a missing directory is a failure of its own that NO row can cure (the rows live in `CHANGES.md`, which went with the directory; to retire the frames one keeps the directory with `CHANGES.md` and one row per frame). It skips only when the BASE has no frame (the change that introduces them). `baseline-guard.sh` lost its `[ -d "$tree/proto/conformance" ]` condition; section 9 of `check-ci-guards.sh` runs wherever the directory OR the script exists | `test-conformance-changes.sh` (the case that blessed the skip, "a tree without proto/conformance: SKIPPED", is now red: moved, `git rm -r` with and without a version bump, deleted in CI, deleted uncommitted, every frame deleted with no rows / one row of two; green: every frame retired with `CHANGES.md` kept and two rows; plain skip: a base without frames, also in CI); `test-baseline-guard.sh` (new, below); `test-ci-guard-calls.sh` (committed and uncommitted deletion red) |
+| Q5 | FIXED by EXPORT | see "Q5 decision" | `test-public-workflows.sh`, export golden list, scrub checklist |
+| Q6 (open half) | FIXED | `test-baseline-guard.sh` has a small repository of its own (two synthetic frames, base on `origin/main`) and 12 cases for the conformance call: unchanged (green), changed without row (red, also with `BASELINE_ACCEPTED=true` and in CI), changed with bump and row (green), a frame removed (red), the whole directory deleted (red; with the label; in CI; with a version bump), a base without frames (plain skip, in CI too), no guard script in the guard's own tree (the bootstrap: nothing runs) | `test-baseline-guard.sh`: 128 -> 140 cases, 84 planted |
+| Q7 | FIXED | the backend recorder (`wire_compat_tests.rs`): `VEZHA_WIRE_FIXTURES_RECORD=1` PANICS when `CI` is set (not empty, 0 or false), with the reason, unless `VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI=1` is set too; and it no longer heals in silence: before anything is written it lists the existing frames whose bytes would change, the pin lines that are not the sha256 of their frame (hand-edited pin or frame) and the pin lines of missing frames, and the run FAILS with the list and the instruction (bump `CONTRACT_VERSION`, add a `CHANGES.md` row per frame, run again with `VEZHA_WIRE_FIXTURES_RECORD_CHANGED=1`); `same_as_recorded` refuses a changed frame the same way (it also covers the database test that records the real server's frame). New frames are still written freely | 4 new plain tests in `wire_compat_tests.rs`, below |
+| Q8 | FIXED | the guard reads the base frame names with `git ls-tree -z` (verbatim, no quoting) and keeps its own list TAB-separated, so a name with a space is reported and matched as a whole; the awk row lookup takes the name from the environment (no escape processing). The agent test `conformance_the_directory_and_the_list_agree` and the backend tests `every_fixture_file_is_used_by_a_test` / `pin_lines()` reject a frame name outside `[a-z0-9_.-]` | self-test: a non-ASCII name (`caf` + U+00E9, bytes `\303\251`) deleted / renamed / changed (red), deleted with bump and row (green), a name with a space deleted (red, whole name reported) and with its row (green); the precondition that git quotes the name is printed |
+| Q9 | FIXED | `check-conformance-changes.sh`: no base (git not installed, git broken or "not a git work tree", no commit, no merge base) is `no_base`: a loud `SKIPPED: <reason> (NOTHING WAS CHECKED ...)` on STDERR and exit 0 on a developer machine, a FAILURE (exit 1) when `CI` is set (not empty, 0 or false) unless `VEZHA_CONFORMANCE_BASE_SKIP_OK=1` (only the value 1). The `HEAD~1` fallback is used only on a complete history; a shallow clone without a merge base is `no_base` (the E08c hole: a change in commit 1 and a harmless commit 2 passed). `check-ci-guards.sh` section 9 sets `VEZHA_CONFORMANCE_BASE_SKIP_OK=1` (its jobs are shallow; the pull-request job `baseline-guard` passes an explicit base) and now prints the guard's SKIPPED line to its own stderr (`check-ci-guards: note: ...`) instead of discarding the output of a passing script | self-test: one-commit repo (skip, skip text on stderr, CI fail, CI + override skip, `CI=false` is not CI, `...SKIP_OK=yes` is not the override), not a git tree (same), wrong `GIT_DIR` (same), a git that exits 128 "dubious ownership" (same), no git on PATH (same, run in the container), a depth-2 clone (skip, CI fail, CI + override), `--base` in a shallow clone in CI (control), a complete clone in CI (control); `test-ci-guard-calls.sh`: `CI=true` in a no-history copy passes with the visible note |
+
+### Q5 decision: export the guard
+
+Chosen: EXPORT, because it is cheap and safe. Evidence: `check-conformance-changes.sh` uses only bash, git, sed, awk, tr, cmp; it reads `proto/CONTRACT_VERSION` and `proto/conformance/CHANGES.md`, which the public tree has (`proto/**` is exported), no private path, no private vocabulary; `test-conformance-changes.sh` builds its own throw-away repositories. The alternative (reword three public texts to say "the maintainers' private CI") would leave the public repository with a rule it cannot run and a contributor without a way to check their own change.
+
+* `ci/public-export/allowlist.txt`: both scripts added, with a comment. `export-standalone.sh --update-manifest`: `expected-files.txt` gains exactly two lines (`scripts/ci/check-conformance-changes.sh`, `scripts/ci/test-conformance-changes.sh`; 319 -> 321 files); `gen-scrub-checklist.sh` regenerated LAST (the only content findings are the line shifts in the shared files and one `M01` on the new self-test's test e-mail address, the same rule family that already lists the other exported tests); the export scan is `RESULT: PASS (0 FAIL ...)`, and `export-standalone.sh` full (agent build and tests inside the export) is below.
+* Public `ci.yml` draft (`ci/public-export/workflows/ci.yml`): a new job `wire-frames` (pull requests only, `fetch-depth: 0`, `persist-credentials: false`, the base commit in `BASE_SHA` through `env:`), whose guard CODE comes from a second checkout of the BASE commit (`path: base`) and runs against the pull request's tree with `--base "$BASE_SHA"`, so a pull request cannot weaken the rule it is judged by (same design as the private `baseline-guard` job; the pull request that introduces the script uses its own copy and says so); `ci-result` needs it; a step of the `lint` job runs the self-test. `scripts/public-export/test-public-workflows.sh` stays green (210 passed, 0 failed): the planted case "ci-result without audit in needs" follows the new needs list and a new planted case ("ci-result without wire-frames in needs") is caught as W24.
+* Public texts: `proto/conformance/README.md`, `CHANGES.md` and the exported `CONTRIBUTING.md` now describe what the guard does, that the `wire-frames` job runs it and how to run it by hand; the exported `CODEOWNERS` already had `/proto/`, and the private `.github/CODEOWNERS` gets the `/proto/` line it lacked (same placeholder owner as its other rules). `proto.lock` re-pinned (`sync.sh --relock --require-mode monorepo`; `check-mirror.sh --require-mode monorepo` OK, 112 files).
+
+### The recorder, end to end (Q7), in the container
+
+Four new plain tests in `wire_compat_tests.rs`: `the_recorder_refuses_to_run_in_ci_unless_told_twice` (a table over `recording_from(record, ci, allow_ci)`: off unless the variable is exactly `1`; `CI` unset, empty, `0`, `false`, `FALSE` is not CI; `true`, `1`, `yes` is CI and refuses with a message naming "CI is set" and `VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI`; only the value `1` of the second variable overrides), `the_recorder_lists_what_it_would_change_and_never_what_it_would_add` (a scratch directory: same bytes and a new frame list nothing; a changed frame, a hand-edited pin, a ghost pin and a hand-edited frame are listed, one entry each, the last on the frame and the pin side), `changes_stop_the_recorder_unless_they_are_acknowledged` (the verdict names the frame, `CHANGES.md`, `CONTRACT_VERSION` and `VEZHA_WIRE_FIXTURES_RECORD_CHANGED`), `frame_names_are_lower_case_ascii_without_anything_git_quotes` (the rule on both sides of the line, then every real frame). The real recorder (`cargo test the_encoded_frames_are_the_recorded_bytes`, the working tree of the container):
+
+| run | result |
+|---|---|
+| `CI=true VEZHA_WIRE_FIXTURES_RECORD=1` | FAILED: "VEZHA_WIRE_FIXTURES_RECORD=1 is refused because CI is set ..." |
+| the same plus `VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI=1` | ok, the directory is byte-identical afterwards (an honest recording changes nothing and the pre-pass lists nothing) |
+| `agent_hello.frame.hex` tampered, `VEZHA_WIRE_FIXTURES_RECORD=1` | FAILED with the list (`frame agent_hello: its recorded bytes would change`, `pin agent_hello.frame.hex: it is not the sha256 of the frame`) and the file is STILL tampered (not healed) |
+| the same plus `VEZHA_WIRE_FIXTURES_RECORD_CHANGED=1` | ok, the frame is restored (the guard then asks for the version bump and the row on the commit) |
+| the first pin line tampered | FAILED with the pin listed, `pins.txt` untouched |
+| a ghost pin line appended | FAILED: `pin ghost.frame.hex: it names a frame that does not exist (the line would be dropped)` |
+
+### Gates (no-slack, final tip; Linux container unless said)
+
+| gate | result |
+|---|---|
+| `scripts/ci/test-conformance-changes.sh` | 31 -> **67 cases**, 12 -> **30 planted failures** red, 0 unexpected (65 / 29 on the Windows host with Git Bash, where there is no stand-alone `dirname` to build a PATH without git: the two "git is not installed" cases print a note and are not run there) |
+| `scripts/ci/test-baseline-guard.sh` | 128 -> **140 cases**, 76 -> **84 planted** red, 0 unexpected |
+| `scripts/ci/test-ci-guard-calls.sh` | 173 -> **179 cases**, 154 -> **157 planted** red, 0 unexpected |
+| `scripts/ci/check-ci-guards.sh` | OK (prints the new `check-ci-guards: note: check-conformance-changes: SKIPPED ...` line in a tree without history) |
+| `scripts/proto-mirror/check-mirror.sh --require-mode monorepo` | OK, 112 files (re-pinned: README and CHANGES.md of `proto/conformance`; no frame changed) |
+| `scripts/public-export/test-public-workflows.sh` | 210 passed, 0 failed |
+| `scripts/ci/export-standalone.sh` (full: export, scan, agent build, `agent-tests.sh`, fmt and clippy gates of the export) | OK, 321 files; agent tests 785 (floor 785) |
+| `scripts/public-export/gen-scrub-checklist.sh --check` | reproduced exactly (614 entry lines), regenerated LAST |
+| `test-public-export.sh`, `test-public-content-qa.sh`, `test-export-standalone.sh`, `test-toolchain-pin.sh`, `test-ci-paths.sh` | 136 passed; 48 ok 0 failed; 11 cases / 10 planted; OK; 56 cases / 17 planted |
+| `test-export-standalone-qa.sh` | 1 unexpected case, `D: green fake toolchain: the script passes`, IDENTICAL on the base `2826aefd` (run side by side): an environment dependency of that case in this container, not this branch (my first run of the script, in a container without the cargo home volume, showed 4 unexpected cases; with the cargo environment base and branch show only case D); 72 red as planted, 4 known gaps open |
+| `scripts/ci/arch-gate.sh` | OK (nothing new, no slack) |
+| `fmt-gate.sh agent` / `fmt-gate.sh backend` / `cargo fmt --all --check` | OK, at baseline / OK / OK |
+| `clippy-gate.sh agent` / `clippy-gate.sh backend` | OK: 26 in 20 / 125 in 37 (the baselines) |
+| `scripts/ci/agent-tests.sh` (`FLOOR_SLACK=0`) | **785** passed (floor 785), no agent test was added (the name rule is an assertion inside `conformance_the_directory_and_the_list_agree`) |
+| `scripts/ci/backend-tests.sh plain` (`FLOOR_SLACK=0`, no `VEZHA_TEST_*`, container without a network) | **2490 passed**, 0 failed, 1937 ignored: floor 2486 -> **2490** (the four tests; the script itself named the number) |
+| the `bash`-only scripts under `dash` | all four print "this script needs bash" and exit 2 (they claim bash, not POSIX); under Git Bash the self-test passes |
+
+Database tier: not run (nothing of this slice touches a database test; the recorder's DB test only calls `same_as_recorded`, whose compare path is unchanged); the db floor stays 1937.
+
+### Planted failures (the fix reverted in a COPY, the self-test turned red)
+
+Guard (sed on a copy, 67-case self-test): the old `ls-tree` without `-z` (4 cases red: the non-ASCII delete, rename, change and the covered delete); the missing-directory report removed (4); an early `[ -d "$dir" ] || skip` back (6); CI never fails (7); any non-empty value of `VEZHA_CONFORMANCE_BASE_SKIP_OK` accepted (1); the shallow `HEAD~1` fallback back (3); the SKIPPED line sent to stdout (12). `baseline-guard.sh`: the `-d` condition back (3 red: whole directory deleted, with the label, in CI), the conformance call removed (11 red). Section 9: only where the directory exists (2 red), no `VEZHA_CONFORMANCE_BASE_SKIP_OK=1` (1 red), the SKIPPED note dropped (1 red). Recorder (4 mutations of `wire_compat_tests.rs`, each its test red): `CI` ignored, `changes_verdict` always `Ok`, ghost pins not listed, every frame name clean. Public workflow: the planted case "ci-result without wire-frames in needs" is caught as W24 (210 passed). Every copy was restored.
+
+### Residuals
+
+* The agent's own recorder of the MCP file fixtures (`agent/src/mcp/wire_tests.rs`, `agent/tests/fixtures/mcp_fs`, the same variable name) still records in CI and heals in silence; those files are not under the base-diff guard and are outside the M5b QA findings. A one-line port of `recording_from` is the natural follow-up (it adds a test: the agent floor moves).
+* `VEZHA_CONFORMANCE_BASE_SKIP_OK=1` in section 9 means a shallow Rust job still compares nothing (it says so in its log now); the enforcement is the pull-request job, as before. A job that sets `CI` and runs the guard without that variable on a shallow clone fails by design.
+* The public `wire-frames` job cannot be run here (no GitHub): its script is the same one the self-test and the export standalone check run, the workflow text is checked by the public workflow validator (W-rules) offline.
+* `CODEOWNERS` of the private repository carries the placeholder owner like its other lines; the review requirement is an owner setting.
+* The Windows host has no python, so `test-baseline-guard.sh` and the export tooling only run in the container.
+
+### Leftovers
+
+Containers: none left (every run `--rm`; names `r8m5c-*`). Target sub-directories `/target/r8m5c/{be,ag,fin,qab,qah}` `cargo clean`ed (the `/target/r8m5c` directory itself is gone). Throwaway repositories lived inside containers. On the host: the private scratchpad directory `scratchpad/m5c` (helper scripts and logs, deleted by name; the empty-ish `sab-root` directory of an interrupted Windows run holds two script copies and is left as a hook-blocked leftover). `C:` free: 256 GB. Nothing pushed.

@@ -972,6 +972,98 @@ rc=0
 out=$(cd "$tmp/intro2" && env BASELINE_TREE="$tmp/intro2" bash scripts/ci/baseline-guard.sh 2>&1) || rc=$?
 check "PASS the change that introduces ci/arch/architecture.toml (none on the base) compares with nothing" 0 'arch-config.toml: not on the base branch yet'
 
+# ---------------------------------------------------------------- the wire conformance call (VEZHA-59 M5b, M5c Q4/Q6)
+# baseline-guard.sh also runs scripts/ci/check-conformance-changes.sh against the same merge base: a frame of
+# proto/conformance that changed or went missing needs a contract version and a CHANGES.md row; the label does not accept
+# it. A small repository of its own (two synthetic frames), the base commit on origin/main, the change on a branch.
+rm -rf "$tmp/confbase"
+mkdir -p "$tmp/confbase/scripts/ci" "$tmp/confbase/ci/arch" "$tmp/confbase/proto/conformance"
+cp "$root/scripts/ci/baseline-guard.sh" "$root/scripts/ci/baseline_guard.py" "$root/scripts/ci/check-conformance-changes.sh" "$tmp/confbase/scripts/ci/"
+cp -R "$root/ci/baselines" "$tmp/confbase/ci/baselines"
+cp "$root/ci/arch/baseline.txt" "$root/ci/arch/architecture.toml" "$tmp/confbase/ci/arch/"
+printf '1.3.0\n' >"$tmp/confbase/proto/CONTRACT_VERSION"
+printf '000000000208010a\n' >"$tmp/confbase/proto/conformance/a.frame.hex"
+printf '000000000208020b\n' >"$tmp/confbase/proto/conformance/b.frame.hex"
+printf '# Changed frames\n\n| Frame | Contract version | Reason |\n|---|---|---|\n' >"$tmp/confbase/proto/conformance/CHANGES.md"
+(
+  cd "$tmp/confbase"
+  git init -q -b main
+  git config user.name tester
+  git config user.email tester@example.invalid
+  git config core.autocrlf false
+  git add -A
+  git commit -qm base
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b pr
+)
+fresh_conf() { rm -rf "$tmp/r"; cp -R "$tmp/confbase" "$tmp/r"; }
+cf() { echo "$tmp/r/proto/conformance/$1"; }
+
+fresh_conf
+guard
+check "PASS conformance: the frames unchanged (control)" 0 'check-conformance-changes: OK: no frame'
+
+fresh_conf
+printf '000000000208010b\n' >"$(cf a.frame.hex)"
+commit
+guard
+check "PLANTED conformance: a frame changed without a contract version and a CHANGES.md row" 1 'frame a changed: CHANGES.md has no NEW row'
+guard BASELINE_ACCEPTED=true
+check "PLANTED conformance: the label baseline-accepted does not accept a changed frame" 1 'frame a changed'
+guard CI=true
+check "PLANTED conformance: the same in CI" 1 'frame a changed'
+
+fresh_conf
+printf '000000000208010b\n' >"$(cf a.frame.hex)"
+printf '1.4.0\n' >"$tmp/r/proto/CONTRACT_VERSION"
+printf '| a | 1.4.0 | the heartbeat moved |\n' >>"$(cf CHANGES.md)"
+commit
+guard
+check "PASS conformance: a changed frame with its version bump and its CHANGES.md row" 0 'check-conformance-changes: OK: 1 changed frame'
+
+fresh_conf
+rm "$(cf b.frame.hex)"
+commit
+guard
+check "PLANTED conformance: a frame removed" 1 'frame b removed'
+
+fresh_conf
+git -C "$tmp/r" rm -q -r proto/conformance
+commit
+guard
+check "PLANTED conformance: the WHOLE proto/conformance directory deleted is a failure, not a skip (Q4)" 1 'the whole directory proto/conformance is gone'
+guard BASELINE_ACCEPTED=true
+check "PLANTED conformance: ... and the label does not accept it" 1 'the whole directory proto/conformance is gone'
+guard CI=true
+check "PLANTED conformance: ... in CI too" 1 'the whole directory proto/conformance is gone'
+
+fresh_conf
+git -C "$tmp/r" rm -q -r proto/conformance
+printf '1.4.0\n' >"$tmp/r/proto/CONTRACT_VERSION"
+commit
+guard
+check "PLANTED conformance: the directory deleted together with a contract version bump is still a failure" 1 'the whole directory proto/conformance is gone'
+
+# the base has no frames (the change that introduces them): nothing to compare, and not a failure
+fresh_conf
+git -C "$tmp/r" checkout -q main
+git -C "$tmp/r" rm -q -r proto/conformance
+git -C "$tmp/r" commit -qm "no frames on the base"
+git -C "$tmp/r" update-ref refs/remotes/origin/main HEAD
+git -C "$tmp/r" checkout -q -b intro
+mkdir -p "$tmp/r/proto/conformance"
+printf '000000000208010a\n' >"$(cf a.frame.hex)"
+commit
+guard CI=true
+check "PASS conformance: a base without frames (this change introduces them) is skipped, in CI too" 0 'SKIPPED: the base .* has no frame'
+
+# a base whose checkout has no conformance guard at all (the change that introduces it): the call is skipped
+fresh_conf
+rm "$tmp/r/scripts/ci/check-conformance-changes.sh"
+printf '000000000208010b\n' >"$(cf a.frame.hex)"
+guard
+check "PASS conformance: no check-conformance-changes.sh in the guard's own tree (the bootstrap): nothing is run" 0 'baseline-guard: OK'
+
 echo
 echo "test-baseline-guard: $cases cases, $planted planted failures went red as expected, $failures unexpected"
 if [ "$failures" -ne 0 ]; then

@@ -16065,7 +16065,7 @@ async fn the_metric_counts_only_licences_that_licence_the_server() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_recorded_hello_frame_gets_the_recorded_welcome_frame_from_the_real_server() {
     // VEZHA-192: the bytes of the first message of a deployed agent, recorded before the tonic /
-    // prost bump (`wire_fixtures/agent_hello.frame.hex`), are written to the socket by hand (no
+    // prost bump (`proto/conformance/agent_hello.frame.hex`), are written to the socket by hand (no
     // tonic client in between); the server must answer with exactly the frame recorded from the
     // old build. The server id of the fixture is in no cluster, so the answer is the uniform
     // refusal Welcome (it holds no date and no random value, so its bytes are fixed).

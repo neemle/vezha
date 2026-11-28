@@ -39,7 +39,7 @@ tokio-util = "0.7.15"
 # tonic / prost 0.14 (VEZHA-192; the backend had been held at 0.12 / 0.13 because 0.14 changes the Debug text of
 # `tonic::Status`, which the ingress used to return inside "failed to read first message: ..."; VEZHA-176 made that
 # answer one fixed text first). The agent is on its own tonic 0.14; the wire bytes of both directions are pinned by
-# the fixtures in crates/vezha-backend/wire_fixtures (recorded on 0.12 / 0.13 before this bump).
+# the fixtures in proto/conformance (the first 29 frames recorded on 0.12 / 0.13 before this bump).
 tonic = { version = "0.14.9", features = ["transport"] }
 tonic-prost = "0.14.9"
 tracing = "0.1.41"

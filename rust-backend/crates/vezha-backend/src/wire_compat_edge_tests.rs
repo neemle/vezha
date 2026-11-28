@@ -12,7 +12,6 @@ use crate::fake_agent::{Enrollment, OpenStream};
 use crate::proto::v1 as grpc;
 use crate::wire_compat_tests::{SERVER, ingress_without_a_database};
 use prost::Message;
-use std::path::PathBuf;
 
 // ---- a hand encoder (independent of prost) ------------------------------------------------
 
@@ -382,7 +381,7 @@ async fn enrollment_reads_unknown_fields_and_scrubs_every_kind_of_unreadable_req
 
 #[test]
 fn every_fixture_file_is_used_by_a_test() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("wire_fixtures");
+    let dir = crate::wire_compat_tests::conformance_dir();
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .expect("the fixture directory")
         .map(|e| {
@@ -394,7 +393,19 @@ fn every_fixture_file_is_used_by_a_test() {
         .collect();
     files.sort();
     let known = crate::wire_compat_tests::fixture_names();
+    // a frame name is lower-case ASCII without anything git quotes (the base-diff guard compares names verbatim)
+    for n in &known {
+        assert!(
+            crate::wire_compat_tests::frame_name_is_clean(n),
+            "the frame name {n:?} has characters outside [a-z0-9_.-]"
+        );
+    }
     let mut expected: Vec<String> = known.iter().map(|n| format!("{n}.frame.hex")).collect();
+    // the two files of the directory that are not frames: the description and the pins the recorder writes
+    expected.push("README.md".to_string());
+    expected.push(crate::wire_compat_tests::PINS_FILE.to_string());
+    // the review log of changed frames (see CHANGES.md in that directory), once a frame has changed
+    expected.push("CHANGES.md".to_string());
     expected.sort();
     assert_eq!(
         files, expected,

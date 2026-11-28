@@ -2,15 +2,17 @@
 //! agent's own client types and written back to the same bytes.
 //!
 //! The frames are the shared contract data of the wire (see `proto/conformance/README.md`): the requests an agent sends and
-//! the responses a server sends, recorded by the server implementation before its tonic/prost bump, one `<name>.frame.hex` file per
-//! frame (lower-case hex of the 5-byte gRPC header and the protobuf message). The agent builds the same generated code
-//! as the binary (`tonic::include_proto!`, the build script of this package), so what is proved here is what an agent in
-//! the field does with these bytes:
+//! the responses a server sends, recorded by the server implementation from typed messages (the backend reads the same
+//! directory), one `<name>.frame.hex` file per frame (lower-case hex of the 5-byte gRPC header and the protobuf message).
+//! The agent builds the same generated code as the binary (`tonic::include_proto!`, the build script of this package), so
+//! what is proved here is what an agent in the field does with these bytes:
 //!
 //! * it DECODES the message into the type the list below names (an `AgentToServer` whose payload is the named variant,
 //!   not just any message);
 //! * it ENCODES the decoded value to exactly the recorded bytes, header included. prost drops a field it does not know,
-//!   so a recorded field that the agent's `.proto` lacks (a drifted contract) shows up as a different encoding.
+//!   so a recorded field that the agent's `.proto` lacks (a drifted contract) shows up as a different encoding;
+//! * a message that travels as protobuf then base64 inside a string of a frame (the MCP file messages in
+//!   `Command.params["req"]` and `CommandResult.output`) is decoded and written back the same way.
 //!
 //! The directory and the list must agree both ways: a file that no case names, or a case whose file is missing, fails the
 //! run (`conformance_the_directory_and_the_list_agree`). The path is `../proto/conformance` from this package, the same
@@ -22,6 +24,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -33,19 +37,23 @@ mod proto {
 
 use proto::{agent_to_server, server_to_agent};
 
-/// The name of the one non-fixture file of the directory.
+/// The files of the directory that are not frames: the description, the sha256 pins the recorder writes, and the log of
+/// changed frames.
 const README: &str = "README.md";
+const PINS_FILE: &str = "pins.txt";
+const CHANGES: &str = "CHANGES.md";
+const NOT_FRAMES: [&str; 3] = [README, PINS_FILE, CHANGES];
 /// Every fixture file is `<name>` plus this suffix.
 const SUFFIX: &str = ".frame.hex";
 
 /// Decodes the message bytes as one type, checks the shape the case names, and encodes the value again.
-type Roundtrip = fn(&[u8]) -> Result<Vec<u8>, String>;
+type Roundtrip = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, String>>;
 
 struct Case {
     /// File name without the suffix.
-    name: &'static str,
+    name: String,
     /// The message type of the frame (documented in the README).
-    message: &'static str,
+    message: String,
     roundtrip: Roundtrip,
 }
 
@@ -53,12 +61,12 @@ struct Case {
 macro_rules! plain {
     ($name:literal, $ty:ident) => {
         Case {
-            name: $name,
-            message: stringify!($ty),
-            roundtrip: |bytes| {
+            name: $name.to_string(),
+            message: stringify!($ty).to_string(),
+            roundtrip: Box::new(|bytes| {
                 let message = proto::$ty::decode(bytes).map_err(|e| e.to_string())?;
                 Ok(message.encode_to_vec())
-            },
+            }),
         }
     };
 }
@@ -67,9 +75,9 @@ macro_rules! plain {
 macro_rules! envelope {
     ($name:literal, $ty:ident, $payload:path, $variant:literal) => {
         Case {
-            name: $name,
-            message: concat!(stringify!($ty), ".", $variant),
-            roundtrip: |bytes| {
+            name: $name.to_string(),
+            message: concat!(stringify!($ty), ".", $variant).to_string(),
+            roundtrip: Box::new(|bytes| {
                 let message = proto::$ty::decode(bytes).map_err(|e| e.to_string())?;
                 match &message.payload {
                     Some($payload(_)) => Ok(message.encode_to_vec()),
@@ -79,7 +87,7 @@ macro_rules! envelope {
                         short(&format!("{other:?}"))
                     )),
                 }
-            },
+            }),
         }
     };
 }
@@ -88,8 +96,361 @@ fn short(text: &str) -> String {
     text.chars().take(80).collect()
 }
 
-/// All 29 frames, in the order of the README table.
+// ---- the file messages of the MCP read-only file access: protobuf, then base64, inside a string of a frame --------
+
+/// The carried message of `ty`, decoded and written again.
+fn carried_again(ty: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    macro_rules! one {
+        ($t:ident) => {
+            proto::$t::decode(bytes)
+                .map(|m| m.encode_to_vec())
+                .map_err(|e| e.to_string())
+        };
+    }
+    match ty {
+        "FsListRequest" => one!(FsListRequest),
+        "FsListResponse" => one!(FsListResponse),
+        "FsStatRequest" => one!(FsStatRequest),
+        "FsStatResponse" => one!(FsStatResponse),
+        "FsReadRequest" => one!(FsReadRequest),
+        "FsReadResponse" => one!(FsReadResponse),
+        "McpProbeRequest" => one!(McpProbeRequest),
+        "McpProbeResponse" => one!(McpProbeResponse),
+        other => Err(format!("{other} is not a carried message type")),
+    }
+}
+
+/// The raw `error` field of a carried response (every response of the file messages has one).
+fn carried_error(ty: &str, bytes: &[u8]) -> Result<i32, String> {
+    macro_rules! error_of {
+        ($t:ident) => {
+            proto::$t::decode(bytes)
+                .map(|m| m.error)
+                .map_err(|e| e.to_string())
+        };
+    }
+    match ty {
+        "FsListResponse" => error_of!(FsListResponse),
+        "FsStatResponse" => error_of!(FsStatResponse),
+        "FsReadResponse" => error_of!(FsReadResponse),
+        "McpProbeResponse" => error_of!(McpProbeResponse),
+        other => Err(format!("{other} is not a carried response type")),
+    }
+}
+
+/// `text` is the standard base64 (alphabet and padding as the contract says) of a protobuf message of `ty`, which
+/// the agent reads and writes back to the same bytes. Returns the message bytes.
+fn carried_roundtrip(ty: &str, text: &str) -> Result<Vec<u8>, String> {
+    let raw = STANDARD
+        .decode(text)
+        .map_err(|e| format!("the carried {ty} is not base64: {e}"))?;
+    if STANDARD.encode(&raw) != text {
+        return Err(format!(
+            "the carried {ty} is not the canonical standard base64 (with padding)"
+        ));
+    }
+    let again = carried_again(ty, &raw)?;
+    if again != raw {
+        return Err(format!("the agent writes the carried {ty} as other bytes"));
+    }
+    Ok(raw)
+}
+
+/// A `Command` frame: the type must be the one the file is named after; the file messages carry a request.
+fn command_case(command: proto::CommandType, carried: Option<&'static str>) -> Case {
+    let name = format!(
+        "server_command_{}",
+        command
+            .as_str_name()
+            .trim_start_matches("COMMAND_TYPE_")
+            .to_lowercase()
+    );
+    Case {
+        name,
+        message: match carried {
+            Some(ty) => format!("ServerToAgent.command (params[\"req\"]: {ty})"),
+            None => "ServerToAgent.command".to_string(),
+        },
+        roundtrip: Box::new(move |bytes| {
+            let message = proto::ServerToAgent::decode(bytes).map_err(|e| e.to_string())?;
+            let Some(server_to_agent::Payload::Command(c)) = &message.payload else {
+                return Err("the payload is not command".to_string());
+            };
+            if c.command_type != command as i32 {
+                return Err(format!(
+                    "command_type is {}, the frame is named for {} ({})",
+                    c.command_type,
+                    command.as_str_name(),
+                    command as i32
+                ));
+            }
+            if let Some(ty) = carried {
+                let text = c.params.get("req").ok_or("no params[\"req\"]")?;
+                carried_roundtrip(ty, text)?;
+            }
+            Ok(message.encode_to_vec())
+        }),
+    }
+}
+
+/// A `CommandResult` frame. `success` and `error` are what the frame says (an answer to a file command carries
+/// `mcp_fs_<code>` when it failed); `carried` is the response message in `output` (None: no body), and `code` the
+/// `FsErrorCode` that body must repeat.
+fn result_case(
+    name: &str,
+    success: bool,
+    error: Option<&str>,
+    carried: Option<&'static str>,
+    code: Option<&'static str>,
+) -> Case {
+    let (error, code) = (error.map(str::to_string), code.map(str::to_string));
+    Case {
+        name: name.to_string(),
+        message: match carried {
+            Some(ty) => format!("AgentToServer.command_result (output: {ty})"),
+            None => "AgentToServer.command_result".to_string(),
+        },
+        roundtrip: Box::new(move |bytes| {
+            let message = proto::AgentToServer::decode(bytes).map_err(|e| e.to_string())?;
+            let Some(agent_to_server::Payload::CommandResult(r)) = &message.payload else {
+                return Err("the payload is not command_result".to_string());
+            };
+            if r.success != success || error.as_ref().is_some_and(|e| *e != r.error) {
+                return Err(format!(
+                    "success {} and error {:?} are not the recorded {success} and {error:?}",
+                    r.success, r.error
+                ));
+            }
+            match carried {
+                Some(ty) => {
+                    let raw = carried_roundtrip(ty, &r.output)?;
+                    if let Some(code) = &code {
+                        let want =
+                            proto::FsErrorCode::from_str_name(&format!("FS_ERROR_CODE_{code}"))
+                                .ok_or("an error code the contract does not have")?;
+                        let got = carried_error(ty, &raw)?;
+                        if got != want as i32 {
+                            return Err(format!(
+                                "the body of {ty} holds error {got}, the frame is named for {} ({})",
+                                want.as_str_name(),
+                                want as i32
+                            ));
+                        }
+                    }
+                }
+                None if code.is_some() && !r.output.is_empty() => {
+                    return Err("a refusal before decoding has no body".to_string());
+                }
+                None => {}
+            }
+            Ok(message.encode_to_vec())
+        }),
+    }
+}
+
+/// The frames that the first recording (29 frames, the contract before 1.1.0) did not hold: every field of the
+/// messages, every enum value, one `Command` per `CommandType`, the file messages as they travel.
+fn more_cases() -> Vec<Case> {
+    use agent_to_server::Payload as A;
+    use proto::CommandType as C;
+    use server_to_agent::Payload as S;
+    let mut cases = vec![
+        envelope!("agent_hello_capabilities", AgentToServer, A::Hello, "hello"),
+        envelope!(
+            "agent_telemetry_distinct",
+            AgentToServer,
+            A::Telemetry,
+            "telemetry"
+        ),
+        result_case("agent_command_result_success", true, Some(""), None, None),
+        result_case("agent_command_result_full", true, None, None, None),
+        envelope!(
+            "agent_user_session_event_login_failure",
+            AgentToServer,
+            A::UserSessionEvent,
+            "user_session_event"
+        ),
+        envelope!(
+            "agent_user_session_event_logout",
+            AgentToServer,
+            A::UserSessionEvent,
+            "user_session_event"
+        ),
+        envelope!(
+            "agent_removable_storage_event_unmounted",
+            AgentToServer,
+            A::RemovableStorageEvent,
+            "removable_storage_event"
+        ),
+        envelope!(
+            "agent_vnc_data_started",
+            AgentToServer,
+            A::VncData,
+            "vnc_data"
+        ),
+        envelope!(
+            "agent_vnc_data_stopped",
+            AgentToServer,
+            A::VncData,
+            "vnc_data"
+        ),
+        envelope!(
+            "agent_vnc_data_error",
+            AgentToServer,
+            A::VncData,
+            "vnc_data"
+        ),
+        envelope!(
+            "agent_terminal_data_echo",
+            AgentToServer,
+            A::TerminalData,
+            "terminal_data"
+        ),
+        envelope!(
+            "agent_terminal_data_no_echo",
+            AgentToServer,
+            A::TerminalData,
+            "terminal_data"
+        ),
+        envelope!(
+            "agent_terminal_started",
+            AgentToServer,
+            A::TerminalData,
+            "terminal_data"
+        ),
+        envelope!(
+            "agent_terminal_exited",
+            AgentToServer,
+            A::TerminalData,
+            "terminal_data"
+        ),
+        result_case(
+            "agent_command_result_fs_list",
+            true,
+            Some(""),
+            Some("FsListResponse"),
+            None,
+        ),
+        result_case(
+            "agent_command_result_fs_stat",
+            true,
+            Some(""),
+            Some("FsStatResponse"),
+            None,
+        ),
+        result_case(
+            "agent_command_result_fs_read",
+            true,
+            Some(""),
+            Some("FsReadResponse"),
+            None,
+        ),
+        result_case(
+            "agent_command_result_mcp_probe",
+            true,
+            Some(""),
+            Some("McpProbeResponse"),
+            None,
+        ),
+        result_case(
+            "agent_command_result_fs_refused_before_decoding",
+            false,
+            Some("mcp_fs_disabled"),
+            None,
+            Some("DISABLED"),
+        ),
+        envelope!(
+            "server_welcome_ignore_geo_360",
+            ServerToAgent,
+            S::Welcome,
+            "welcome"
+        ),
+        envelope!(
+            "server_welcome_license_720_allow",
+            ServerToAgent,
+            S::Welcome,
+            "welcome"
+        ),
+        envelope!(
+            "server_welcome_rejected_invalid_cert",
+            ServerToAgent,
+            S::Welcome,
+            "welcome"
+        ),
+        envelope!(
+            "server_welcome_rejected_ip_mismatch",
+            ServerToAgent,
+            S::Welcome,
+            "welcome"
+        ),
+        envelope!(
+            "server_welcome_rejected_cluster_disabled",
+            ServerToAgent,
+            S::Welcome,
+            "welcome"
+        ),
+        envelope!(
+            "server_policy_update_ignore",
+            ServerToAgent,
+            S::PolicyUpdate,
+            "policy_update"
+        ),
+        envelope!(
+            "server_policy_update_720_allow",
+            ServerToAgent,
+            S::PolicyUpdate,
+            "policy_update"
+        ),
+    ];
+    // the answers of an agent that refused a file command: the code the text names, the body that repeats it. The four
+    // response messages take turns, so each carries `error` (and `detail`) in some frame.
+    for (code, body) in [
+        ("DISABLED", "FsStatResponse"),
+        ("DENIED", "FsReadResponse"),
+        ("NOT_FOUND", "McpProbeResponse"),
+        ("TOO_LARGE", "FsListResponse"),
+        ("NOT_REGULAR", "FsStatResponse"),
+        ("BINARY", "FsReadResponse"),
+        ("IO_ERROR", "McpProbeResponse"),
+        ("UNSUPPORTED_PLATFORM", "FsListResponse"),
+        ("BAD_REQUEST", "FsStatResponse"),
+        ("BUSY", "FsReadResponse"),
+        ("TIMEOUT", "McpProbeResponse"),
+    ] {
+        let lower = code.to_lowercase();
+        cases.push(result_case(
+            &format!("agent_command_result_fs_error_{lower}"),
+            false,
+            Some(&format!("mcp_fs_{lower}")),
+            Some(body),
+            Some(code),
+        ));
+    }
+    // one Command per CommandType (TERMINAL_STOP is the frame `server_command` of the first recording)
+    for n in 1..=38 {
+        let command = proto::CommandType::try_from(n).expect("a command type of the contract");
+        let carried = match command {
+            C::TerminalStop => continue,
+            C::FsList => Some("FsListRequest"),
+            C::FsStat => Some("FsStatRequest"),
+            C::FsRead => Some("FsReadRequest"),
+            C::McpProbe => Some("McpProbeRequest"),
+            _ => None,
+        };
+        cases.push(command_case(command, carried));
+    }
+    cases
+}
+
+/// All frames: the first 29 (the order of the README table), then the ones of `more_cases`.
 fn cases() -> Vec<Case> {
+    let mut all = first_cases();
+    all.extend(more_cases());
+    all
+}
+
+/// The first 29 frames.
+fn first_cases() -> Vec<Case> {
     use agent_to_server::Payload as A;
     use server_to_agent::Payload as S;
     vec![
@@ -197,128 +558,6 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-/// The sha256 of the frame bytes (the decoded hex, header included) of every fixture. A changed byte that still decodes
-/// (a letter of a string, a digit of a number) re-encodes to itself, so the round trip alone would not see it: the pin
-/// does. Moving a pin is a decision made in the same commit as the file (the failing test prints the new value).
-const PINS: &[(&str, &str)] = &[
-    (
-        "agent_command_result",
-        "6ee89e79a6119284e0b3a1b6c11ec22df5ea7ea3232419035e85335f4a7460be",
-    ),
-    (
-        "agent_heartbeat",
-        "f4738573e129e84e1d3c6cd2ff62c9c94faf6cd0f445ebeee54be50f9f851450",
-    ),
-    (
-        "agent_hello",
-        "ab202c2a82b74ad29c2e7e75d5a8b8c5f0ae30517d37595c7e19b9109087232c",
-    ),
-    (
-        "agent_removable_storage_event",
-        "6a4759762b84e628923fd2257109615c30b445b3852ae605cc8f49315f758829",
-    ),
-    (
-        "agent_telemetry",
-        "ed4cb455d97cf2868b2b3275072ed4616bb29cb9d7be32218e00fdd8a8f41ebb",
-    ),
-    (
-        "agent_telemetry_full",
-        "d21a89e3d170acd5d9689401be4d8806f8883bff3e67c96da6775a00f9dfb00a",
-    ),
-    (
-        "agent_terminal_data",
-        "42a86130d861d7a9e6eb837bbd6660ecf67467c5b6e5f00b4324ddb2f0a010e3",
-    ),
-    (
-        "agent_user_session_event",
-        "3e21ebb4d846f6e9781a91c7afef9cc23bec8e91c43e799b1532f9a379d05cf3",
-    ),
-    (
-        "agent_vnc_data",
-        "f17e0cd707742d30cbced3683ef4410053ee2403c9571a49b38523b0eee5d17e",
-    ),
-    (
-        "enrol_acknowledge_identity_rotation_request",
-        "42487acd41eee797ddf54116d700abff51df3e02b42a058e6a8596e702ea5c3d",
-    ),
-    (
-        "enrol_acknowledge_identity_rotation_response",
-        "28e42c4efba69ce7a06a22537e52b1068083c1048fe28f06bb549ac4ac3723f1",
-    ),
-    (
-        "enrol_join_with_otp_request",
-        "b0902a9c36a5edde223a436bdc38b50e765bb5dfaeb977f364d1bc2f6076dcb0",
-    ),
-    (
-        "enrol_join_with_otp_response",
-        "267ffde6cc70d4f3fd5e5873c8023bb702f5e3896e1c881061e2de804a3b9a6b",
-    ),
-    (
-        "enrol_mint_cert_renewal_request",
-        "3f3aeff296916c105822050262b878ed91fd84cc8ba07ce1133b9eae9f5f65bf",
-    ),
-    (
-        "enrol_mint_cert_renewal_response",
-        "3a6adb69e36771d5ae746988b65eab52e66f9b13febfa55343f8f8742fde88c0",
-    ),
-    (
-        "enrol_mint_cert_request",
-        "3334aa449d9284790aa77dddb1687e253dff0286803668134726c320d75253cb",
-    ),
-    (
-        "enrol_mint_cert_response",
-        "29e8d30a6f7a72d98d3209c1082b7b8b30e641b818c1c8dff69dabbb6194920f",
-    ),
-    (
-        "enrol_reconnect_with_otp_request",
-        "5c87caeb036149d6f8100a22d13aae84c2a3d9abba04da8fcdd6124b7606c75d",
-    ),
-    (
-        "enrol_reconnect_with_otp_response",
-        "3334aa449d9284790aa77dddb1687e253dff0286803668134726c320d75253cb",
-    ),
-    (
-        "server_command",
-        "b8f2cf213b6eb1836cbcd4230ba996b8e91c18a29930a273b26484a2a1fdaa17",
-    ),
-    (
-        "server_config_update",
-        "81a52eae31c552a37976e37af80a4662131d46d65a2e68a675244f8d73ac27a4",
-    ),
-    (
-        "server_policy_update",
-        "058bf8f39b3c56f8de3a7094f5e57bd1eb9951a0163cf36fa0cc209835ee2b7f",
-    ),
-    (
-        "server_session_evicted",
-        "4f7c118c0265a92202dc546aebb5645e9d88b31eead3c73cd04d68264217b0b3",
-    ),
-    (
-        "server_terminal_data",
-        "3933fccb46737c57d20499413dd0762c93af275ec97f8d1cef66ceec4c812dc1",
-    ),
-    (
-        "server_vnc_data",
-        "b630cf55876334afe5af8da4fc66c996021f59eb91943ea1e5df9fcc720b4ba4",
-    ),
-    (
-        "server_welcome_admitted",
-        "e99a57f1ab87c6b039d0a57a3550af519835ea9466b265fe05b495d5fd05962a",
-    ),
-    (
-        "server_welcome_full",
-        "be4b1b97d6feccc44caa90fe4b16bc121601d2d644a0984854776b7be996fba5",
-    ),
-    (
-        "server_welcome_rejected",
-        "b8aef314715aeb99415f6fc0a37aacb3ec9888084b49cdad1e4fd1994b4dcdba",
-    ),
-    (
-        "server_welcome_to_unknown_server_wire",
-        "3d0c644023c320b1ef8ed4ab8a359c61bd31d56f5e7077635925f4facaa58ecd",
-    ),
-];
-
 fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&Sha256::digest(bytes))
 }
@@ -404,7 +643,7 @@ fn directory_difference(
     found: &BTreeSet<String>,
 ) -> (Vec<String>, Vec<String>) {
     let mut expected: BTreeSet<String> = listed.iter().map(|n| format!("{n}{SUFFIX}")).collect();
-    expected.insert(README.to_string());
+    expected.extend(NOT_FRAMES.iter().map(|n| n.to_string()));
     let unlisted = found.difference(&expected).cloned().collect();
     let missing = expected.difference(found).cloned().collect();
     (unlisted, missing)
@@ -431,8 +670,27 @@ fn files_in_directory() -> BTreeSet<String> {
 
 #[test]
 fn conformance_the_directory_and_the_list_agree() {
-    let listed: BTreeSet<String> = cases().iter().map(|c| c.name.to_string()).collect();
+    let listed: BTreeSet<String> = cases().iter().map(|c| c.name.clone()).collect();
     assert_eq!(listed.len(), cases().len(), "a case name is used twice");
+    // a frame name is lower-case ASCII without anything git quotes (scripts/ci/check-conformance-changes.sh compares the
+    // names verbatim; M5b QA Q8); the rule itself is checked on both sides of the line first
+    let clean = |n: &str| {
+        !n.is_empty()
+            && n.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+    };
+    assert!(clean("agent_hello") && clean("a-b.c_1"));
+    assert!(!clean("caf\u{e9}") && !clean("my frame") && !clean("Agent") && !clean(""));
+    let on_disk: Vec<String> = files_in_directory()
+        .iter()
+        .filter_map(|f| f.strip_suffix(SUFFIX).map(str::to_string))
+        .collect();
+    for n in listed.iter().chain(on_disk.iter()) {
+        assert!(
+            clean(n),
+            "the frame name {n:?} has characters outside [a-z0-9_.-]"
+        );
+    }
     let (unlisted, missing) = directory_difference(&listed, &files_in_directory());
     assert!(
         unlisted.is_empty(),
@@ -448,7 +706,7 @@ fn conformance_the_directory_and_the_list_agree() {
 fn conformance_every_frame_decodes_and_encodes_to_the_same_bytes() {
     let mut failures = Vec::new();
     for case in cases() {
-        let frame = read_frame(case.name);
+        let frame = read_frame(&case.name);
         let message = match payload_of(&frame) {
             Ok(message) => message,
             Err(e) => {
@@ -477,25 +735,59 @@ fn conformance_every_frame_decodes_and_encodes_to_the_same_bytes() {
     );
 }
 
+/// The pin file the recorder writes: one line `<64 lower-case hex digits>` two spaces `<name>.frame.hex`, sorted by name,
+/// a line feed after each, nothing else. Returns (file name, sha256).
+fn parse_pins(text: &str) -> Result<Vec<(String, String)>, String> {
+    let text = text.replace("\r\n", "\n");
+    let body = text.strip_suffix('\n').ok_or("no line end at the end")?;
+    let mut pins: Vec<(String, String)> = Vec::new();
+    for line in body.split('\n') {
+        let (hash, file) = line
+            .split_once("  ")
+            .ok_or_else(|| format!("not `<sha256>  <file>`: {line:?}"))?;
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(format!("not a lower-case sha256: {hash:?}"));
+        }
+        if !file.ends_with(SUFFIX) || file.contains('/') || file.contains(' ') {
+            return Err(format!("not a frame file name: {file:?}"));
+        }
+        pins.push((file.to_string(), hash.to_string()));
+    }
+    if pins.windows(2).any(|w| w[0].0 >= w[1].0) {
+        return Err("not sorted by name, or a frame pinned twice".to_string());
+    }
+    Ok(pins)
+}
+
+/// A changed byte that still decodes (a letter of a string, a digit of a number) re-encodes to itself, so the round trip
+/// alone would not see it: the pins do. They are written by the recorder in the same run as the frames, so a re-recording
+/// moves both; a hand edit of a frame or of a pin is red.
 #[test]
 fn conformance_every_frame_is_the_pinned_frame() {
-    let listed: BTreeSet<&str> = cases().iter().map(|c| c.name).collect();
-    let pinned: BTreeSet<&str> = PINS.iter().map(|(name, _)| *name).collect();
-    assert_eq!(pinned.len(), PINS.len(), "a frame is pinned twice");
+    let path = dir().join(PINS_FILE);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the pin file {} cannot be read: {e}", path.display()));
+    let pins = parse_pins(&text).unwrap_or_else(|e| panic!("{PINS_FILE}: {e}"));
+    let listed: BTreeSet<String> = cases()
+        .iter()
+        .map(|c| format!("{}{SUFFIX}", c.name))
+        .collect();
+    let pinned: BTreeSet<String> = pins.iter().map(|(file, _)| file.clone()).collect();
     assert_eq!(
         listed, pinned,
         "the cases and the pins name different frames"
     );
-    let changed: Vec<String> = PINS
+    let changed: Vec<String> = pins
         .iter()
-        .filter_map(|(name, pin)| {
+        .filter_map(|(file, pin)| {
+            let name = file.trim_end_matches(SUFFIX);
             let now = sha256_hex(&read_frame(name));
             (now != *pin).then(|| format!("{name}: pinned {pin}, the file is {now}"))
         })
         .collect();
     assert!(
         changed.is_empty(),
-        "a recorded frame changed (a wire change: review it, then move the pin in the same commit):\n{}",
+        "a recorded frame changed (a wire change: review it, record it with the server implementation, which writes the pins in the same run):\n{}",
         changed.join("\n")
     );
 }
@@ -638,12 +930,14 @@ fn conformance_the_directory_check_finds_both_kinds_of_difference() {
             .collect::<BTreeSet<String>>()
     };
     let listed = set(&["a", "b"]);
-    let ok = set(&["a.frame.hex", "b.frame.hex", README]);
+    let ok = set(&["a.frame.hex", "b.frame.hex", README, PINS_FILE, CHANGES]);
     assert_eq!(directory_difference(&listed, &ok), (vec![], vec![]));
     let extra = set(&[
         "a.frame.hex",
         "b.frame.hex",
         README,
+        PINS_FILE,
+        CHANGES,
         "c.frame.hex",
         "notes.txt",
     ]);
@@ -654,16 +948,116 @@ fn conformance_the_directory_check_finds_both_kinds_of_difference() {
             vec![]
         )
     );
-    let gone = set(&["a.frame.hex", README]);
+    let gone = set(&["a.frame.hex", README, PINS_FILE, CHANGES]);
     assert_eq!(
         directory_difference(&listed, &gone),
         (vec![], vec!["b.frame.hex".to_string()])
     );
-    let no_readme = set(&["a.frame.hex", "b.frame.hex"]);
+    let no_other_files = set(&["a.frame.hex", "b.frame.hex"]);
     assert_eq!(
-        directory_difference(&listed, &no_readme),
-        (vec![], vec![README.to_string()])
+        directory_difference(&listed, &no_other_files),
+        (
+            vec![],
+            vec![
+                CHANGES.to_string(),
+                README.to_string(),
+                PINS_FILE.to_string()
+            ]
+        )
     );
+}
+
+/// The README table names every frame (with the message it holds) and nothing else: a frame without a row, or a row
+/// without a frame, is red, so the description cannot drift from the directory.
+#[test]
+fn conformance_the_readme_lists_every_frame_and_only_the_frames() {
+    let path = dir().join(README);
+    let readme =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let rows: BTreeSet<String> = readme
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `"))
+        .filter_map(|rest| rest.split_once("` |"))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let listed: BTreeSet<String> = cases().iter().map(|c| c.name.clone()).collect();
+    let unlisted: Vec<_> = listed.difference(&rows).collect();
+    let phantom: Vec<_> = rows.difference(&listed).collect();
+    assert!(
+        unlisted.is_empty(),
+        "frames without a row in the table of proto/conformance/README.md: {unlisted:?}"
+    );
+    assert!(
+        phantom.is_empty(),
+        "rows of the table of proto/conformance/README.md that name no frame: {phantom:?}"
+    );
+}
+
+/// Two frames with the same bytes are a trap (decoding one as the other type passes), so the set may hold them only by
+/// a decision: `MintCertRequest { bootstrap_token }` and `ReconnectWithOtpResponse { bootstrap_token }` have the same
+/// shape, and the two first-recording frames hold the same token. Their type is the file name and the case; the README
+/// says so. Any other pair is red.
+#[test]
+fn conformance_frames_with_identical_bytes_are_the_declared_pair() {
+    let mut by_bytes: std::collections::BTreeMap<Vec<u8>, Vec<String>> = Default::default();
+    for case in cases() {
+        by_bytes
+            .entry(read_frame(&case.name))
+            .or_default()
+            .push(case.name.clone());
+    }
+    let mut twins: Vec<Vec<String>> = by_bytes
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .map(|mut names| {
+            names.sort();
+            names
+        })
+        .collect();
+    twins.sort();
+    assert_eq!(
+        twins,
+        vec![vec![
+            "enrol_mint_cert_request".to_string(),
+            "enrol_reconnect_with_otp_response".to_string()
+        ]],
+        "frames with identical bytes: only the declared pair may share them (README, 'Frames with the same bytes')"
+    );
+    let readme = std::fs::read_to_string(dir().join(README)).expect("the README");
+    assert!(
+        readme.contains("Frames with the same bytes"),
+        "the README must explain the declared pair"
+    );
+}
+
+/// The pin file reader refuses what the recorder never writes.
+#[test]
+fn conformance_the_pin_reader_refuses_a_damaged_file() {
+    let hash = "ab".repeat(32);
+    let good = format!("{hash}  a.frame.hex\n{hash}  b.frame.hex\n");
+    assert_eq!(parse_pins(&good).expect("good").len(), 2);
+    assert!(
+        parse_pins(&good.replace('\n', "\r\n")).is_ok(),
+        "CRLF checkout"
+    );
+    for (text, why) in [
+        (good.trim_end().to_string(), "no line end"),
+        (format!("{hash} a.frame.hex\n"), "one space"),
+        (format!("{}  a.frame.hex\n", "AB".repeat(32)), "upper case"),
+        (format!("{}  a.frame.hex\n", "ab".repeat(31)), "short hash"),
+        (format!("{hash}  a.txt\n"), "not a frame"),
+        (
+            format!("{hash}  b.frame.hex\n{hash}  a.frame.hex\n"),
+            "not sorted",
+        ),
+        (
+            format!("{hash}  a.frame.hex\n{hash}  a.frame.hex\n"),
+            "pinned twice",
+        ),
+        (format!("{hash}  a.frame.hex\n\n"), "an empty line"),
+    ] {
+        assert!(parse_pins(&text).is_err(), "{why}: {text:?}");
+    }
 }
 
 /// A map with two entries has no stable encoding in prost (a `HashMap`): the re-encode of a recorded frame that holds
@@ -671,7 +1065,7 @@ fn conformance_the_directory_check_finds_both_kinds_of_difference() {
 #[test]
 fn conformance_a_two_entry_map_is_refused() {
     for case in cases() {
-        let frame = read_frame(case.name);
+        let frame = read_frame(&case.name);
         let message = payload_of(&frame).expect("a frame");
         let mut counts: Vec<usize> = Vec::new();
         if case.name.starts_with("server_") {
