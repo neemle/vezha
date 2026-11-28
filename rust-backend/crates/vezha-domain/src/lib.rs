@@ -7,6 +7,8 @@ mod audit_command_qa_tests;
 #[cfg(test)]
 mod audit_command_tests;
 pub mod datetime;
+#[cfg(test)]
+mod datetime_tests;
 pub mod hello_text;
 #[cfg(test)]
 mod hello_text_tests;
