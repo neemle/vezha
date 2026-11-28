@@ -116,6 +116,38 @@ describe('MCP card colours on both themes (VEZHA-25 A6, QA-A6-F02)', () => {
     }
   }
 
+  // The layout rules of the same SCSS that no jsdom spec can see (it has no layout): checked in the
+  // source, and in a real browser by the rendering pass of the QA-fix section of TESTING.md.
+  describe('layout rules (QA-A6-F01, F11)', () => {
+    const rule = (css: string, selector: string): string => {
+      const start = css.indexOf(selector);
+      expect(start, `${selector} exists`).toBeGreaterThanOrEqual(0);
+      return css.slice(start, css.indexOf('\n}', start));
+    };
+
+    it('the token table scrolls inside a box (overflow-x: auto, max-width 100 %) and keeps a minimum width', () => {
+      const css = read[CARDS[0]];
+      expect(rule(css, '.mcp-table-scroll')).toMatch(/overflow-x:\s*auto/);
+      expect(rule(css, '.mcp-table-scroll')).toMatch(/max-width:\s*100%/);
+      expect(rule(css, '.mcp-table {')).toMatch(/min-width:\s*\d{3,4}px/);
+    });
+
+    it('the legends of both cards are the 14 px label size, not the browser default 21 px', () => {
+      for (const card of CARDS) {
+        expect(rule(read[card], 'legend {'), card).toMatch(/font-size:\s*14px/);
+      }
+    });
+
+    it('the secret box takes the whole row and may shrink; the example breaks at spaces first', () => {
+      const css = read[CARDS[0]];
+      expect(rule(css, '.mcp-secret-row')).toMatch(/flex-wrap:\s*wrap/);
+      expect(rule(css, 'input {')).toMatch(/flex:\s*1 1 100%/);
+      expect(rule(css, 'input {')).toMatch(/min-width:\s*0/);
+      expect(rule(css, '.mcp-example')).toMatch(/overflow-wrap:\s*anywhere/);
+      expect(rule(css, '.mcp-example')).not.toMatch(/word-break:\s*break-all/);
+    });
+  });
+
   it('the arithmetic itself: black on white is 21:1, white on #141414 is about 18:1, the old muted text on the dark page was about 1.1:1', () => {
     expect(contrast([0, 0, 0, 1], [255, 255, 255, 1])).toBeCloseTo(21, 0);
     expect(contrast([255, 255, 255, 1], parseColor('#141414'))).toBeGreaterThan(17);

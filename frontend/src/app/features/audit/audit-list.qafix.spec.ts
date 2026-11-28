@@ -40,7 +40,7 @@ describe('AuditListComponent MCP details QA-fix batch (VEZHA-25 A6)', () => {
     const meta = { tool: 'read_file', path: '/a', status: 'limited' };
     expect((await component('en')).mcpDetail(row({ metadata: meta }))).toBe('read_file /a (rate limited)');
     TestBed.resetTestingModule();
-    expect((await component('uk')).mcpDetail(row({ metadata: meta }))).toBe(`read_file /a (${uk.audit.mcp.status.limited})`);
+    expect((await component('uk')).mcpDetail(row({ metadata: meta }))).toBe('read_file /a (перевищено ліміт запитів)');
   });
 
   it('a status the SPA does not know shows the stored word', async () => {
