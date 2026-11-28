@@ -45,6 +45,9 @@ idna = "1"
 prometheus-client = { workspace = true }
 rcgen = { workspace = true }
 time = { workspace = true }
+# VEZHA-34 D1: the domain crate (layer `domain`, edge backend -> domain). `postgres` is exception E1: the
+# `ToSql` / `FromSql` impls of `Timestamp` / `Day` that the handlers' queries use.
+vezha-domain = { path = "../vezha-domain", features = ["postgres"] }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
 # rustls-webpki 0.103.17 (as Cargo.lock has it) with its `ring` backend, rustls-pki-types), the same versions and features
@@ -57,6 +60,9 @@ protoc-bin-vendored = "3.1.0"
 tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
+# TEST ONLY (VEZHA-34 D1): `vezha_domain::datetime::test_support` (`utc`, `ymd`, ...) for the test modules that stay here;
+# a feature of the crate this package already depends on, so no package is added and no normal build sees it.
+vezha-domain = { path = "../vezha-domain", features = ["test-support"] }
 # TEST ONLY (VEZHA-192 QA): the raw HTTP/2 client of `grpc_wire_probe_tests` (headers, trailers and
 # bytes chosen by the test). Already in Cargo.lock (hyper depends on it), so only this package's
 # dependency list in Cargo.lock grows.

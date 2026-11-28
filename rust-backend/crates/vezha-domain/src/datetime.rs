@@ -32,13 +32,17 @@
 //!   first instant of the next minute (chrono kept a distinct `:60` value and
 //!   printed it back as `:60`). It is the one known difference.
 
+#[cfg(feature = "postgres")]
 use std::error::Error;
 use std::fmt::Write as _;
 
+#[cfg(feature = "postgres")]
 use bytes::BytesMut;
+#[cfg(feature = "postgres")]
+use postgres_types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
-use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 
+#[cfg(feature = "postgres")]
 type BoxError = Box<dyn Error + Sync + Send>;
 
 /// The first and the last year a value may have (chrono's `NaiveDate` range).
@@ -57,7 +61,7 @@ fn year_in_range(year: i32) -> bool {
 
 /// A UTC instant with nanosecond precision, inside the supported year range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Timestamp(OffsetDateTime);
+pub struct Timestamp(OffsetDateTime);
 
 impl Timestamp {
     /// `None` when the instant is outside the supported range.
@@ -67,6 +71,7 @@ impl Timestamp {
     }
 }
 
+#[cfg(feature = "postgres")]
 impl ToSql for Timestamp {
     fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
         self.0.to_sql(ty, out)
@@ -79,6 +84,7 @@ impl ToSql for Timestamp {
     to_sql_checked!();
 }
 
+#[cfg(feature = "postgres")]
 impl<'a> FromSql<'a> for Timestamp {
     fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Timestamp, BoxError> {
         let t = <OffsetDateTime as FromSql>::from_sql(ty, raw)?;
@@ -92,7 +98,7 @@ impl<'a> FromSql<'a> for Timestamp {
 
 /// A calendar date without a time zone, inside the supported year range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Day(Date);
+pub struct Day(Date);
 
 impl Day {
     /// `None` when the date is outside the supported range.
@@ -101,6 +107,7 @@ impl Day {
     }
 }
 
+#[cfg(feature = "postgres")]
 impl ToSql for Day {
     fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
         self.0.to_sql(ty, out)
@@ -113,6 +120,7 @@ impl ToSql for Day {
     to_sql_checked!();
 }
 
+#[cfg(feature = "postgres")]
 impl<'a> FromSql<'a> for Day {
     fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Day, BoxError> {
         let d = <Date as FromSql>::from_sql(ty, raw)?;
@@ -125,33 +133,9 @@ impl<'a> FromSql<'a> for Day {
 }
 
 // -- clock ------------------------------------------------------------------
-
-/// The current instant.
-pub(crate) fn now() -> Timestamp {
-    Timestamp(OffsetDateTime::now_utc())
-}
-
-/// Seconds since the Unix epoch, now.
-pub(crate) fn unix_now() -> i64 {
-    OffsetDateTime::now_utc().unix_timestamp()
-}
-
-/// The current date in UTC (NOT the database's `CURRENT_DATE`). Test-only since VEZHA-180: no
-/// production code takes a licence date, a day count or a label from the application's date,
-/// because every licence check compares with `CURRENT_DATE`, which follows the database's time
-/// zone, so anything made from this date is off by a day for hours every day when that zone is
-/// not UTC. The database makes those dates in SQL (`CURRENT_DATE`); the tests use this to
-/// know whether a zone shows another day than UTC right now.
-#[cfg(test)]
-pub(crate) fn today() -> Day {
-    Day(OffsetDateTime::now_utc().date())
-}
-
-/// The UTC date one day from now (test-only, see `today`).
-#[cfg(test)]
-pub(crate) fn tomorrow() -> Day {
-    plus_days(today(), 1)
-}
+//
+// The clock is not read here (the domain has none of its own): `now`, `unix_now`, `today` and `tomorrow` live in
+// vezha-backend's `datetime` facade (src/datetime.rs), which re-exports this module and adds them.
 
 // -- instants ---------------------------------------------------------------
 
@@ -182,47 +166,47 @@ fn shifted_back(t: Timestamp, by: Duration) -> Timestamp {
 }
 
 /// `t` plus `seconds` (negative moves back). Panics on overflow.
-pub(crate) fn plus_seconds(t: Timestamp, seconds: i64) -> Timestamp {
+pub fn plus_seconds(t: Timestamp, seconds: i64) -> Timestamp {
     shifted_forward(t, delta(seconds))
 }
 
 /// `t` minus `seconds`. Panics on overflow.
-pub(crate) fn minus_seconds(t: Timestamp, seconds: i64) -> Timestamp {
+pub fn minus_seconds(t: Timestamp, seconds: i64) -> Timestamp {
     shifted_back(t, delta(seconds))
 }
 
 /// `t` plus `minutes`. Panics on overflow.
-pub(crate) fn plus_minutes(t: Timestamp, minutes: i64) -> Timestamp {
+pub fn plus_minutes(t: Timestamp, minutes: i64) -> Timestamp {
     shifted_forward(t, delta_of(minutes, 60))
 }
 
 /// `t` minus `minutes`. Panics on overflow.
-pub(crate) fn minus_minutes(t: Timestamp, minutes: i64) -> Timestamp {
+pub fn minus_minutes(t: Timestamp, minutes: i64) -> Timestamp {
     shifted_back(t, delta_of(minutes, 60))
 }
 
 /// `t` plus `hours`. Panics on overflow.
-pub(crate) fn plus_hours(t: Timestamp, hours: i64) -> Timestamp {
+pub fn plus_hours(t: Timestamp, hours: i64) -> Timestamp {
     shifted_forward(t, delta_of(hours, 3600))
 }
 
 /// Whole seconds from `earlier` to `later`, truncated toward zero.
-pub(crate) fn seconds_between(later: Timestamp, earlier: Timestamp) -> i64 {
+pub fn seconds_between(later: Timestamp, earlier: Timestamp) -> i64 {
     (later.0 - earlier.0).whole_seconds()
 }
 
 /// Whole milliseconds from `earlier` to `later`, truncated toward zero.
-pub(crate) fn millis_between(later: Timestamp, earlier: Timestamp) -> i64 {
+pub fn millis_between(later: Timestamp, earlier: Timestamp) -> i64 {
     i64::try_from((later.0 - earlier.0).whole_milliseconds()).expect("a bounded difference")
 }
 
 /// Seconds since the Unix epoch (floor).
-pub(crate) fn unix_secs(t: Timestamp) -> i64 {
+pub fn unix_secs(t: Timestamp) -> i64 {
     t.0.unix_timestamp()
 }
 
 /// The sub-second part, in nanoseconds.
-pub(crate) fn subsec_nanos(t: Timestamp) -> u32 {
+pub fn subsec_nanos(t: Timestamp) -> u32 {
     t.0.nanosecond()
 }
 
@@ -230,7 +214,7 @@ pub(crate) fn subsec_nanos(t: Timestamp) -> u32 {
 /// when out of range (what a protobuf `Timestamp` is read with). A nanosecond
 /// field of 1e9 or more is a leap second, accepted only in the last second of
 /// a minute and read as the next instant (see the module notes).
-pub(crate) fn from_unix(secs: i64, nanos: u32) -> Option<Timestamp> {
+pub fn from_unix(secs: i64, nanos: u32) -> Option<Timestamp> {
     if nanos >= 2_000_000_000 {
         return None;
     }
@@ -259,7 +243,7 @@ pub(crate) fn from_unix(secs: i64, nanos: u32) -> Option<Timestamp> {
 }
 
 /// 23:59:59 UTC of a date (the instant a licence is reported to end).
-pub(crate) fn end_of_day(day: Day) -> Timestamp {
+pub fn end_of_day(day: Day) -> Timestamp {
     let end = Time::from_hms(23, 59, 59).expect("a valid time of day");
     Timestamp(PrimitiveDateTime::new(day.0, end).assume_utc())
 }
@@ -268,8 +252,8 @@ pub(crate) fn end_of_day(day: Day) -> Timestamp {
 
 /// `day` plus `days` (negative moves back). Panics on overflow. Test-only since VEZHA-180 (its
 /// last production callers made licence dates from the application's clock).
-#[cfg(test)]
-pub(crate) fn plus_days(day: Day, days: i64) -> Day {
+#[cfg(any(test, feature = "test-support"))]
+pub fn plus_days(day: Day, days: i64) -> Day {
     let by = delta_of(days, 86_400);
     day.0
         .checked_add(by)
@@ -280,7 +264,7 @@ pub(crate) fn plus_days(day: Day, days: i64) -> Day {
 /// Whole days from `earlier` to `later`. The licence-days metrics count the days between the
 /// database's `CURRENT_DATE` (read in the statement that loads the assignments, VEZHA-180) and
 /// the winning assignment's end date (VEZHA-162); the tests use it to build their expectations.
-pub(crate) fn days_between(later: Day, earlier: Day) -> i64 {
+pub fn days_between(later: Day, earlier: Day) -> i64 {
     (later.0 - earlier.0).whole_days()
 }
 
@@ -288,7 +272,7 @@ pub(crate) fn days_between(later: Day, earlier: Day) -> i64 {
 /// last day of the target month (31 Jan + 1 month = 28/29 Feb). `None` when the
 /// result leaves the supported range, for any input (it used to panic, VEZHA-79;
 /// the licence route refuses such a duration with a 400 since VEZHA-130).
-pub(crate) fn add_months(day: Day, months: u32) -> Option<Day> {
+pub fn add_months(day: Day, months: u32) -> Option<Day> {
     if months == 0 {
         return Some(day);
     }
@@ -304,7 +288,7 @@ pub(crate) fn add_months(day: Day, months: u32) -> Option<Day> {
 }
 
 /// The year and the month (1..=12) of a date.
-pub(crate) fn year_month(day: Day) -> (i32, u32) {
+pub fn year_month(day: Day) -> (i32, u32) {
     (day.0.year(), day.0.month() as u32)
 }
 
@@ -321,7 +305,7 @@ fn push_year(out: &mut String, year: i32) {
 
 /// A date as `YYYY-MM-DD` (a year outside 0..=9999 gets a sign: `+10353-05-01`,
 /// `-0001-01-01`).
-pub(crate) fn day_to_string(day: Day) -> String {
+pub fn day_to_string(day: Day) -> String {
     let mut out = String::with_capacity(11);
     push_year(&mut out, day.0.year());
     let _ = write!(out, "-{:02}-{:02}", day.0.month() as u8, day.0.day());
@@ -331,7 +315,7 @@ pub(crate) fn day_to_string(day: Day) -> String {
 /// An instant as RFC 3339 in UTC, the format of every date-time field of the
 /// API: `2020-02-29T12:34:56+00:00`, with `.fff`, `.ffffff` or `.fffffffff`
 /// when there is a fraction.
-pub(crate) fn to_rfc3339(t: Timestamp) -> String {
+pub fn to_rfc3339(t: Timestamp) -> String {
     let t = t.0;
     let mut out = String::with_capacity(36);
     push_year(&mut out, t.year());
@@ -507,7 +491,7 @@ fn in_range(value: i64, low: i64, high: i64) -> Option<i64> {
 }
 
 /// Strict RFC 3339 (chrono's `DateTime::parse_from_rfc3339`), converted to UTC.
-pub(crate) fn parse_rfc3339(s: &str) -> Option<Timestamp> {
+pub fn parse_rfc3339(s: &str) -> Option<Timestamp> {
     let bytes = s.as_bytes();
     if bytes.len() < 19 {
         return None;
@@ -563,7 +547,7 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<Timestamp> {
 
 /// `YYYY-MM-DDTHH:MM:SS` without an offset, read as UTC (chrono's
 /// `NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")`).
-pub(crate) fn parse_naive_utc(s: &str) -> Option<Timestamp> {
+pub fn parse_naive_utc(s: &str) -> Option<Timestamp> {
     let (s, year) = year_field(s)?;
     let s = s.strip_prefix('-')?;
     let (s, month) = field(s, 2)?;
@@ -592,7 +576,7 @@ pub(crate) fn parse_naive_utc(s: &str) -> Option<Timestamp> {
 }
 
 /// `YYYY-MM-DD` (chrono's `NaiveDate::parse_from_str(s, "%Y-%m-%d")`).
-pub(crate) fn parse_day(s: &str) -> Option<Day> {
+pub fn parse_day(s: &str) -> Option<Day> {
     let (s, year) = year_field(s)?;
     let s = s.strip_prefix('-')?;
     let (s, month) = field(s, 2)?;
@@ -616,23 +600,23 @@ pub(crate) fn parse_day(s: &str) -> Option<Day> {
     )
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use super::*;
 
     /// The hour (0..=23) of an instant in UTC.
-    pub(crate) fn hour_utc(t: Timestamp) -> u32 {
+    pub fn hour_utc(t: Timestamp) -> u32 {
         u32::from(t.0.hour())
     }
 
     /// The UTC date of an instant.
-    pub(crate) fn day_of(t: Timestamp) -> Day {
+    pub fn day_of(t: Timestamp) -> Day {
         Day(t.0.date())
     }
 
     /// An instant from year, month, day and a time of day read in UTC (a test
     /// fixture helper: panics on a bad literal).
-    pub(crate) fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Timestamp {
+    pub fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Timestamp {
         let date = Date::from_calendar_date(y, Month::try_from(mo as u8).unwrap(), d as u8)
             .expect("a valid test date");
         let time = Time::from_hms(h as u8, mi as u8, s as u8).expect("a valid test time");
@@ -641,38 +625,38 @@ pub(crate) mod test_support {
     }
 
     /// A date from year, month, day (panics on a bad literal).
-    pub(crate) fn ymd(y: i32, m: u32, d: u32) -> Day {
+    pub fn ymd(y: i32, m: u32, d: u32) -> Day {
         let date = Date::from_calendar_date(y, Month::try_from(m as u8).unwrap(), d as u8)
             .expect("a valid test date");
         Day::checked(date).expect("a valid test date")
     }
 
     /// An instant `micros` microseconds after the epoch.
-    pub(crate) fn from_micros(micros: i64) -> Timestamp {
+    pub fn from_micros(micros: i64) -> Timestamp {
         let t = OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1000)
             .expect("a valid test instant");
         Timestamp::checked(t).expect("a valid test instant")
     }
 
     /// `t` minus `millis` milliseconds.
-    pub(crate) fn minus_millis(t: Timestamp, millis: i64) -> Timestamp {
+    pub fn minus_millis(t: Timestamp, millis: i64) -> Timestamp {
         shifted_back(t, Duration::milliseconds(millis))
     }
 
     /// `t` minus a standard-library duration (the bootstrap-token ageing seam).
-    pub(crate) fn minus_duration(t: Timestamp, by: std::time::Duration) -> Timestamp {
+    pub fn minus_duration(t: Timestamp, by: std::time::Duration) -> Timestamp {
         shifted_back(t, Duration::try_from(by).expect("a small duration"))
     }
 
     /// `hh:mm:ss` of an instant in UTC.
-    pub(crate) fn hms(t: Timestamp) -> String {
+    pub fn hms(t: Timestamp) -> String {
         format!("{:02}:{:02}:{:02}", t.0.hour(), t.0.minute(), t.0.second())
     }
 
     /// Seconds since the epoch of a certificate time: `yymmddhhmmssZ` for
     /// UTCTime (two-digit year, 70 and up is 19xx) or `yyyymmddhhmmssZ` for
     /// GeneralizedTime; the formats are told apart by `format`.
-    pub(crate) fn unix_of_utc_digits(text: &str, format: &str) -> Option<i64> {
+    pub fn unix_of_utc_digits(text: &str, format: &str) -> Option<i64> {
         let year_digits = if format.starts_with("%Y") { 4 } else { 2 };
         let digits = text.strip_suffix('Z')?;
         if digits.len() != year_digits + 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {

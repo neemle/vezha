@@ -59,9 +59,6 @@ mod alert_window;
 #[cfg(test)]
 mod app_config_tests;
 mod app_state;
-mod audit_command;
-#[cfg(test)]
-mod audit_command_qa_tests;
 #[cfg(test)]
 mod audit_command_tests;
 #[cfg(test)]
@@ -172,9 +169,6 @@ mod grpc_ingress_tests;
 mod grpc_modes;
 #[cfg(test)]
 mod grpc_wire_probe_tests;
-mod hello_text;
-#[cfg(test)]
-mod hello_text_tests;
 mod http;
 #[cfg(test)]
 mod http_characterization_admin_tests;
@@ -195,26 +189,16 @@ mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
 mod integration;
-mod integrity_input;
-#[cfg(test)]
-mod integrity_input_tests;
 mod ip_stick;
 #[cfg(test)]
 mod ip_stick_qa_tests;
-mod licence_resolver;
 #[cfg(test)]
 mod licence_resolver_tests;
-mod license_duration;
-#[cfg(test)]
-mod license_duration_tests;
 #[cfg(test)]
 mod live_session_count_tests;
 mod log_filter;
 #[cfg(test)]
 mod log_filter_tests;
-mod log_gate;
-#[cfg(test)]
-mod log_gate_tests;
 #[cfg(test)]
 mod mail_stub;
 mod mcp;
@@ -256,9 +240,6 @@ mod oidc_stub;
 #[cfg(test)]
 mod owner_gate_tests;
 mod owner_standing;
-mod pagination;
-#[cfg(test)]
-mod pagination_tests;
 mod path_rejection;
 #[cfg(test)]
 mod path_rejection_qa_tests;

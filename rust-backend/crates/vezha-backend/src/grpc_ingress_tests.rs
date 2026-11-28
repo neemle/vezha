@@ -13017,7 +13017,10 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
         ("grpc_modes.rs", include_str!("grpc_modes.rs")),
         ("alert_eval.rs", include_str!("alert_eval.rs")),
         // the pure licence resolver takes its date as an argument (VEZHA-162)
-        ("licence_resolver.rs", include_str!("licence_resolver.rs")),
+        (
+            "licence_resolver.rs",
+            include_str!("../../vezha-domain/src/licence_resolver.rs"),
+        ),
     ] {
         for (line, word) in identifiers_with_lines(&production_code_only(source)) {
             assert!(

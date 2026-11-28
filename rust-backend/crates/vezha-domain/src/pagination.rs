@@ -16,24 +16,24 @@
 
 /// What a list route needs from `page` / `pageSize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PageWindow {
+pub struct PageWindow {
     /// The page actually served (at least 1); the routes echo it in the response.
-    pub(crate) page: i64,
+    pub page: i64,
     /// The page size actually served, in `1..=max_size`; it is also the SQL `LIMIT`.
-    pub(crate) page_size: i64,
+    pub page_size: i64,
     /// The SQL `OFFSET` (`(page - 1) * page_size`), never negative, saturated at `i64::MAX`.
-    pub(crate) offset: i64,
+    pub offset: i64,
 }
 
 impl PageWindow {
     /// The page for a response whose `page` is a `u32` (audit, customers). Those routes read
     /// the query as `u32`, so this never saturates for what they pass in.
-    pub(crate) fn page_u32(&self) -> u32 {
+    pub fn page_u32(&self) -> u32 {
         u32::try_from(self.page).unwrap_or(u32::MAX)
     }
 
     /// The page size for a response whose `pageSize` is a `u32` (at most the route's maximum).
-    pub(crate) fn page_size_u32(&self) -> u32 {
+    pub fn page_size_u32(&self) -> u32 {
         u32::try_from(self.page_size).unwrap_or(u32::MAX)
     }
 }
@@ -41,7 +41,7 @@ impl PageWindow {
 /// [`page_window`] for the routes whose query reads `page` / `pageSize` as `u32` (audit,
 /// customers): a negative value never gets here (the query extractor refuses it with a 400,
 /// VEZHA-94), and a `u32` page times a page size of at most 200 fits an `i64` anyway.
-pub(crate) fn page_window_u32(
+pub fn page_window_u32(
     page: Option<u32>,
     page_size: Option<u32>,
     default_size: i64,
@@ -60,7 +60,7 @@ pub(crate) fn page_window_u32(
 /// `page`: absent or below 1 is 1. `page_size`: absent is `default_size`; the result is clamped
 /// to `1..=max_size` (a `max_size` below 1 is treated as 1). `default_size` is used as given
 /// (the routes pass one inside the range).
-pub(crate) fn page_window(
+pub fn page_window(
     page: Option<i64>,
     page_size: Option<i64>,
     default_size: i64,
@@ -79,6 +79,6 @@ pub(crate) fn page_window(
 
 /// The largest page size of the audit list and of the platform-admin customer list (the
 /// customer list had this cap already; the audit list had none, VEZHA-130).
-pub(crate) const LIST_MAX_PAGE_SIZE: i64 = 200;
+pub const LIST_MAX_PAGE_SIZE: i64 = 200;
 /// The largest page size of the incident list (unchanged).
-pub(crate) const INCIDENT_MAX_PAGE_SIZE: i64 = 100;
+pub const INCIDENT_MAX_PAGE_SIZE: i64 = 100;

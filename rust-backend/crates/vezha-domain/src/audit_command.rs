@@ -22,7 +22,7 @@
 use std::borrow::Cow;
 
 /// The most characters of a command that a row stores, before the marker.
-pub(crate) const AUDIT_COMMAND_MAX_CHARS: usize = 4096;
+pub const AUDIT_COMMAND_MAX_CHARS: usize = 4096;
 
 /// The marker the terminal parser puts at the end of a row of a LONG line that goes on in the next
 /// row (the VEZHA-156 cut-and-continue; its per-row cap is 4096 since VEZHA-206). A text of at most
@@ -30,13 +30,13 @@ pub(crate) const AUDIT_COMMAND_MAX_CHARS: usize = 4096;
 /// at the end of the row first, so it can be shorter than 4096): it is stored as it is (the
 /// writer's second application of the cap leaves it), like a text of at most 4096 characters
 /// that ends with the truncation marker.
-pub(crate) const CUT_MARKER: &str = " [cut: line over 4096 bytes, continues in the next row]";
+pub const CUT_MARKER: &str = " [cut: line over 4096 bytes, continues in the next row]";
 
 const MARKER_PREFIX: &str = "…[truncated ";
 const MARKER_SUFFIX: &str = " chars]";
 
 /// The marker that ends a capped command; `dropped` is the number of characters not stored.
-pub(crate) fn truncation_marker(dropped: usize) -> String {
+pub fn truncation_marker(dropped: usize) -> String {
     format!("{MARKER_PREFIX}{dropped}{MARKER_SUFFIX}")
 }
 
@@ -74,14 +74,14 @@ fn ends_in_marker_within_cap(text: &str) -> bool {
 /// `command` as the audit row stores it: unchanged when it has at most
 /// [`AUDIT_COMMAND_MAX_CHARS`] characters (or already is a capped text), else its first
 /// [`AUDIT_COMMAND_MAX_CHARS`] characters and the truncation marker.
-pub(crate) fn cap_audit_command(command: &str) -> Cow<'_, str> {
+pub fn cap_audit_command(command: &str) -> Cow<'_, str> {
     cap_audit_command_counted(command, 0)
 }
 
 /// [`cap_audit_command`] for a line whose end was not kept: `kept` is what the caller holds (at
 /// most the cap in practice) and `already_dropped` the characters it counted and discarded
 /// after it; the marker names the sum.
-pub(crate) fn cap_audit_command_counted(kept: &str, already_dropped: usize) -> Cow<'_, str> {
+pub fn cap_audit_command_counted(kept: &str, already_dropped: usize) -> Cow<'_, str> {
     match kept.char_indices().nth(AUDIT_COMMAND_MAX_CHARS) {
         // at most the cap
         None if already_dropped == 0 => Cow::Borrowed(kept),

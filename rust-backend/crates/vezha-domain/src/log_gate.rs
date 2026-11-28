@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 /// The state of one window: when it started, how many lines it let through and how many it
 /// held back.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Window {
+pub struct Window {
     started: Option<Instant>,
     logged: u32,
     held_back: u64,
@@ -31,7 +31,7 @@ impl Window {
     /// `Some(lines held back in the previous window)` when the caller should log now, `None`
     /// when this line is held back. A window lets `burst` lines through, then counts; the next
     /// window (`window` after the start of this one) opens with a line that carries the count.
-    pub(crate) fn admit(&mut self, now: Instant, window: Duration, burst: u32) -> Option<u64> {
+    pub fn admit(&mut self, now: Instant, window: Duration, burst: u32) -> Option<u64> {
         let mut carried = 0;
         match self.started {
             Some(start) if now.saturating_duration_since(start) < window => {}
@@ -54,24 +54,26 @@ impl Window {
     }
 
     /// (lines let through, lines held back) in the current window.
-    #[cfg(test)]
-    pub(crate) fn counts(&self) -> (u32, u64) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn counts(&self) -> (u32, u64) {
         (self.logged, self.held_back)
     }
 
     /// When the current window started (`None` before the first line).
-    pub(crate) fn started(&self) -> Option<Instant> {
+    pub fn started(&self) -> Option<Instant> {
         self.started
     }
 }
 
 /// At most one log line per window, counting what it swallowed.
-pub(crate) struct LogGate {
+pub struct LogGate {
     state: Mutex<Window>,
 }
 
 impl LogGate {
-    pub(crate) const fn new() -> Self {
+    // `pub` since the move into the domain crate (VEZHA-34 D1): clippy asks an exported type for a `Default`; unchanged on purpose
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
         Self {
             state: Mutex::new(Window {
                 started: None,
@@ -83,7 +85,7 @@ impl LogGate {
 
     /// `Some(held_back)` when the caller should log now (`held_back` lines were swallowed since
     /// the previous one), `None` when this one is swallowed.
-    pub(crate) fn admit(&self, now: Instant, window: Duration) -> Option<u64> {
+    pub fn admit(&self, now: Instant, window: Duration) -> Option<u64> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -92,13 +94,13 @@ impl LogGate {
 }
 
 /// A [`LogGate`] with its own window: one gate per kind of line.
-pub(crate) struct IntervalGate {
+pub struct IntervalGate {
     interval: Duration,
     gate: LogGate,
 }
 
 impl IntervalGate {
-    pub(crate) const fn new(interval: Duration) -> Self {
+    pub const fn new(interval: Duration) -> Self {
         Self {
             interval,
             gate: LogGate::new(),
@@ -106,7 +108,7 @@ impl IntervalGate {
     }
 
     /// `Some(lines held back since the last one)` when a line may be written now.
-    pub(crate) fn due(&self, now: Instant) -> Option<u64> {
+    pub fn due(&self, now: Instant) -> Option<u64> {
         self.gate.admit(now, self.interval)
     }
 }
@@ -119,7 +121,7 @@ impl IntervalGate {
 /// still inside its window, a NEW key shares ONE overflow window (one line per interval for all
 /// the keys that did not fit) instead of growing the map. The map is created on first use, so a
 /// gate has a `const` constructor and can be a `static`.
-pub(crate) struct KeyedGate<K> {
+pub struct KeyedGate<K> {
     interval: Duration,
     max_keys: usize,
     state: Mutex<Option<KeyedWindows<K>>>,
@@ -131,7 +133,7 @@ struct KeyedWindows<K> {
 }
 
 impl<K: std::hash::Hash + Eq> KeyedGate<K> {
-    pub(crate) const fn new(interval: Duration, max_keys: usize) -> Self {
+    pub const fn new(interval: Duration, max_keys: usize) -> Self {
         Self {
             interval,
             max_keys,
@@ -141,7 +143,7 @@ impl<K: std::hash::Hash + Eq> KeyedGate<K> {
 
     /// `Some(lines held back for this key since its last line)` when a line for `key` may be
     /// written now, `None` when it is held back.
-    pub(crate) fn due(&self, key: K, now: Instant) -> Option<u64> {
+    pub fn due(&self, key: K, now: Instant) -> Option<u64> {
         let interval = self.interval;
         let mut guard = self
             .state
@@ -171,8 +173,10 @@ impl<K: std::hash::Hash + Eq> KeyedGate<K> {
     }
 
     /// How many keys are remembered.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    // see `LogGate::new`: the lint is about an exported type, `len` is test-only
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -185,13 +189,15 @@ impl<K: std::hash::Hash + Eq> KeyedGate<K> {
 /// chooses, `0` means "no line yet" (a clock that can read 0 adds 1), and the slot of the next
 /// line is CLAIMED with a `compare_exchange`, so of two threads that find the window over only
 /// one logs and the other counts.
-pub(crate) struct AtomicGate {
+pub struct AtomicGate {
     last_ms: AtomicU64,
     held_back: AtomicU64,
 }
 
 impl AtomicGate {
-    pub(crate) const fn new() -> Self {
+    // `pub` since the move into the domain crate (VEZHA-34 D1): clippy asks an exported type for a `Default`; unchanged on purpose
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
         Self {
             last_ms: AtomicU64::new(0),
             held_back: AtomicU64::new(0),
@@ -199,7 +205,7 @@ impl AtomicGate {
     }
 
     /// [`Self::admit_from`] with the time of the last line read now.
-    pub(crate) fn admit(&self, now_ms: u64, window_ms: u64) -> Option<u64> {
+    pub fn admit(&self, now_ms: u64, window_ms: u64) -> Option<u64> {
         self.admit_from(self.last_ms(), now_ms, window_ms)
     }
 
@@ -207,7 +213,7 @@ impl AtomicGate {
     /// whose `last_ms` was replaced by a concurrent line before it could claim the slot loses
     /// the claim and only counts. Split out so a test can hand it the stale value a racing
     /// thread would have held.
-    pub(crate) fn admit_from(&self, last_ms: u64, now_ms: u64, window_ms: u64) -> Option<u64> {
+    pub fn admit_from(&self, last_ms: u64, now_ms: u64, window_ms: u64) -> Option<u64> {
         if last_ms != 0 && now_ms.saturating_sub(last_ms) < window_ms {
             self.held_back.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -224,13 +230,13 @@ impl AtomicGate {
     }
 
     /// Time of the last line let through (0: none yet).
-    pub(crate) fn last_ms(&self) -> u64 {
+    pub fn last_ms(&self) -> u64 {
         self.last_ms.load(Ordering::Relaxed)
     }
 
     /// Lines held back since the last one let through.
-    #[cfg(test)]
-    pub(crate) fn held_back(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn held_back(&self) -> u64 {
         self.held_back.load(Ordering::Relaxed)
     }
 }

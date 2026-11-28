@@ -15,13 +15,13 @@
 use crate::datetime::{self, Day};
 
 /// The shortest licence the route accepts, in months.
-pub(crate) const MIN_DURATION_MONTHS: i32 = 0;
+pub const MIN_DURATION_MONTHS: i32 = 0;
 /// The longest licence the route accepts, in months (100 years).
-pub(crate) const MAX_DURATION_MONTHS: i32 = 1200;
+pub const MAX_DURATION_MONTHS: i32 = 1200;
 
 /// Why a licence duration was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DurationRefusal {
+pub enum DurationRefusal {
     /// `durationMonths` is outside `MIN_DURATION_MONTHS..=MAX_DURATION_MONTHS`.
     MonthsOutOfRange,
     /// The duration is in range, but start date + duration is past the last supported date.
@@ -29,7 +29,7 @@ pub(crate) enum DurationRefusal {
 }
 
 /// `durationMonths` as a month count, or a refusal when it is outside the documented range.
-pub(crate) fn months(duration_months: i32) -> Result<u32, DurationRefusal> {
+pub fn months(duration_months: i32) -> Result<u32, DurationRefusal> {
     if !(MIN_DURATION_MONTHS..=MAX_DURATION_MONTHS).contains(&duration_months) {
         return Err(DurationRefusal::MonthsOutOfRange);
     }
@@ -39,7 +39,7 @@ pub(crate) fn months(duration_months: i32) -> Result<u32, DurationRefusal> {
 /// The last day of a licence that starts on `start` and runs `duration_months` months, or a
 /// refusal when the month count is out of range or the end date is not a supported date. Never
 /// panics.
-pub(crate) fn end_date(start: Day, duration_months: i32) -> Result<Day, DurationRefusal> {
+pub fn end_date(start: Day, duration_months: i32) -> Result<Day, DurationRefusal> {
     let months = months(duration_months)?;
     datetime::add_months(start, months).ok_or(DurationRefusal::EndDateOutOfRange)
 }

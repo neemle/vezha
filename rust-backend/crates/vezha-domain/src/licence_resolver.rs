@@ -36,7 +36,7 @@ use crate::datetime::Day;
 /// A licence level the ingress knows, in the ORDER of the proto's `LicenseLevel`: a higher one
 /// wins. The numbers are the proto's (`LICENSE_LEVEL_360 = 1`, `_720 = 2`, `_TOTAL = 3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Level {
+pub enum Level {
     L360 = 1,
     L720 = 2,
     Total = 3,
@@ -46,18 +46,18 @@ impl Level {
     /// The level a `licenses.level` text names, or `None` for any other text and for `Free`
     /// (which names no entitlement). `Level360` and `Level720` are the same levels as `360` and
     /// `720` (see [`parse_level_text`]).
-    pub(crate) fn parse(text: &str) -> Option<Level> {
+    pub fn parse(text: &str) -> Option<Level> {
         parse_level_text(text).and_then(|t| t.entitlement)
     }
 
     /// The proto's `LicenseLevel` number.
-    pub(crate) fn proto(self) -> i32 {
+    pub fn proto(self) -> i32 {
         self as i32
     }
 
     /// The one spelling the rest of the platform shows and compares (`effectiveLicenseLevel`,
     /// the UI, BUG-002): `360`, `720`, `Total`.
-    pub(crate) fn canonical(self) -> &'static str {
+    pub fn canonical(self) -> &'static str {
         match self {
             Level::L360 => "360",
             Level::L720 => "720",
@@ -68,14 +68,14 @@ impl Level {
 
 /// What a `licenses.level` text means (VEZHA-162).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LevelText {
+pub struct LevelText {
     /// The level it entitles to; `None` for `Free`, which entitles to nothing.
-    pub(crate) entitlement: Option<Level>,
+    pub entitlement: Option<Level>,
     /// Whether the admin API (`POST /api/platform-admin/licenses`, the user licence level)
     /// accepts the text. That route has always taken `Total`, `Level360`, `Level720` and `Free`;
     /// the bare `360` and `720` (what the server-issue route and the UI store, and what the
     /// ingress has always read) are not in its set, and widening it is a contract change.
-    pub(crate) admin_api: bool,
+    pub admin_api: bool,
 }
 
 /// The ONE parser of a licence level text, shared by the HTTP validator
@@ -85,7 +85,7 @@ pub(crate) struct LevelText {
 /// route (which validates nothing) and the UI store `360` / `720`; the platform spec (UC-024,
 /// BUG-002) names the bare form as the resolver's. `None` for any other text, which is exact:
 /// no trimming and no case folding.
-pub(crate) fn parse_level_text(text: &str) -> Option<LevelText> {
+pub fn parse_level_text(text: &str) -> Option<LevelText> {
     let (entitlement, admin_api) = match text {
         "360" => (Some(Level::L360), false),
         "720" => (Some(Level::L720), false),
@@ -103,30 +103,30 @@ pub(crate) fn parse_level_text(text: &str) -> Option<LevelText> {
 
 /// One licence assignment of a server with the facts of its licence, as the database holds them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Assignment {
+pub struct Assignment {
     /// `licenses.level`, unparsed.
-    pub(crate) level: String,
+    pub level: String,
     /// `licenses.start_date` and `licenses.end_date` (the last valid day).
-    pub(crate) start_date: Day,
-    pub(crate) end_date: Day,
+    pub start_date: Day,
+    pub end_date: Day,
     /// `licenses.is_active` (a cancel clears it).
-    pub(crate) is_active: bool,
+    pub is_active: bool,
     /// `licenses.paused_at IS NOT NULL`: an admin paused the licence.
-    pub(crate) paused: bool,
+    pub paused: bool,
     /// `licenses.deleted_at IS NOT NULL`.
-    pub(crate) deleted: bool,
+    pub deleted: bool,
     /// `server_license_assignments.activates_at`.
-    pub(crate) activates_at: Day,
+    pub activates_at: Day,
     /// `server_license_assignments.deactivated_at IS NOT NULL`.
-    pub(crate) deactivated: bool,
+    pub deactivated: bool,
 }
 
 /// What the agent is told it is licensed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EffectiveLicence {
-    pub(crate) level: Level,
+pub struct EffectiveLicence {
+    pub level: Level,
     /// The last valid day of the winning assignment's licence.
-    pub(crate) expires_on: Day,
+    pub expires_on: Day,
 }
 
 /// Whether `a` licenses its server on `now`, apart from the level: every rule above but the last.
@@ -148,15 +148,12 @@ fn in_force(a: &Assignment, now: Day) -> bool {
 /// active. Unlike [`resolve_effective_licence`] it looks at no level (a `Free` licence or a
 /// level text nobody knows that is in force is listed as it always was) and it keeps the
 /// newest-activation order of the list instead of ranking levels.
-pub(crate) fn first_in_force(assignments: &[Assignment], now: Day) -> Option<usize> {
+pub fn first_in_force(assignments: &[Assignment], now: Day) -> Option<usize> {
     assignments.iter().position(|a| in_force(a, now))
 }
 
 /// The licence a server holds on `now`, or `None` when it holds none (see the module rules).
-pub(crate) fn resolve_effective_licence(
-    assignments: &[Assignment],
-    now: Day,
-) -> Option<EffectiveLicence> {
+pub fn resolve_effective_licence(assignments: &[Assignment], now: Day) -> Option<EffectiveLicence> {
     assignments
         .iter()
         .filter(|a| in_force(a, now))
@@ -176,7 +173,7 @@ pub(crate) fn resolve_effective_licence(
 /// ends`, as before this ticket: a lower level that ends sooner than the winner still counts
 /// there); it differs from the winner's expiry that the Welcome tells only when licences of
 /// several levels overlap. Whether the metric should follow the winner is an owner decision.
-pub(crate) fn nearest_expiry(assignments: &[Assignment], now: Day) -> Option<Day> {
+pub fn nearest_expiry(assignments: &[Assignment], now: Day) -> Option<Day> {
     assignments
         .iter()
         .filter(|a| in_force(a, now) && Level::parse(&a.level).is_some())
@@ -187,7 +184,7 @@ pub(crate) fn nearest_expiry(assignments: &[Assignment], now: Day) -> Option<Day
 /// How many assignments would licence the server on `now` but for a level that is not one the
 /// platform knows (`Free` is known: it simply entitles to nothing). The handshake logs it
 /// (never the level text) so that such a row is not silent.
-pub(crate) fn unknown_level_count(assignments: &[Assignment], now: Day) -> usize {
+pub fn unknown_level_count(assignments: &[Assignment], now: Day) -> usize {
     assignments
         .iter()
         .filter(|a| in_force(a, now) && parse_level_text(&a.level).is_none())
