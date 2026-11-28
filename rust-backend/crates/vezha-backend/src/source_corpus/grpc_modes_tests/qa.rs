@@ -504,3 +504,33 @@ fn qa_the_path_reader_resolves_relative_split_and_other_reading_calls() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// a scan that walks `src/` without the corpus
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `disk_usage_tests::no_production_code_reads_the_retention_variable` lists the files DIRECTLY in `src/`
+/// (`read_dir(&src)`, no recursion): code that a cut moves from `grpc_modes.rs` into `grpc_modes/<name>.rs` leaves
+/// its view, as does everything in `bootstrap/`, `http/`, `integration/` and `mcp/` today. It is not an
+/// `include_str!`, so the ban above does not see it. The same rule for the gRPC tree, read through the corpus: no
+/// production file of the tree reads the legacy retention variable (the name is built from two parts, as in that test,
+/// so that this file does not name it).
+#[test]
+fn qa_no_production_file_of_the_grpc_tree_reads_the_retention_variable() {
+    let long = ["VEZHA_TIMESCALE", "RETENTION_DAYS"].join("_");
+    let short = ["TIMESCALE", "RETENTION_DAYS"].join("_");
+    let files = grpc_modes_production_files();
+    assert!(files.len() >= 5, "the check saw {} files", files.len());
+    for (path, production) in files {
+        for (number, line) in production.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            assert!(
+                !line.contains(&long) && !line.contains(&short),
+                "{path}:{}: reads the retention variable: {line}",
+                number + 1
+            );
+        }
+    }
+}
