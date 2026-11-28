@@ -33,6 +33,9 @@ const MARKER: &str = "marker-7f3a<script>";
 // VEZHA-115 (C): the order of the warning and critical thresholds
 mod threshold_order;
 
+// VEZHA-34 D3b: the characterization of the validators that move into vezha_domain::alert_rule
+mod d3b_characterization;
+
 // ---------------------------------------------------------------------------------------------
 // the validator itself
 // ---------------------------------------------------------------------------------------------

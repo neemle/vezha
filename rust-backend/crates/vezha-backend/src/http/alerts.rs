@@ -231,6 +231,16 @@ pub(crate) fn validate_alert_rule_update(
     )
 }
 
+/// Every body check of an alert-rule CREATE, in the order the route ran them inline before VEZHA-34 D3b
+/// (extracted so the checks have one entry point, as the update has): the dimension filter (VEZHA-109),
+/// then [`validate_alert_rule_input`] (VEZHA-107), then the order of the thresholds (VEZHA-115). Runs
+/// before any lookup.
+pub(crate) fn validate_alert_rule_create(payload: &CreateAlertRuleRequest) -> Result<(), ApiError> {
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
+    validate_alert_rule_input(&AlertRuleInput::for_create(payload))?;
+    validate_alert_rule_threshold_order(AlertThresholds::of_create(payload), None)
+}
+
 /// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
 /// one text for a group that does not exist and for a group of another cluster, so the answer
 /// never tells a caller whether a group id exists in a cluster that is not theirs. The text
@@ -491,9 +501,7 @@ pub(crate) async fn create_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
     // Before any lookup (VEZHA-107, VEZHA-109).
-    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
-    validate_alert_rule_input(&AlertRuleInput::for_create(&payload))?;
-    validate_alert_rule_threshold_order(AlertThresholds::of_create(&payload), None)?;
+    validate_alert_rule_create(&payload)?;
 
     let pool = &state.business_db;
     let mut _pool_guard = pool.get().await?;
