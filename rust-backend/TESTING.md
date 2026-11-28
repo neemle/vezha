@@ -33916,3 +33916,55 @@ Chosen: EXPORT, because it is cheap and safe. Evidence: `check-conformance-chang
 * `ci/public-export/allowlist.txt`: both scripts added, with a comment. `export-standalone.sh --update-manifest`: `expected-files.txt` gains exactly two lines (`scripts/ci/check-conformance-changes.sh`, `scripts/ci/test-conformance-changes.sh`; 319 -> 321 files); `gen-scrub-checklist.sh` regenerated LAST (the only content findings are the line shifts in the shared files and one `M01` on the new self-test's test e-mail address, the same rule family that already lists the other exported tests); the export scan is `RESULT: PASS (0 FAIL ...)`, and `export-standalone.sh` full (agent build and tests inside the export) is below.
 * Public `ci.yml` draft (`ci/public-export/workflows/ci.yml`): a new job `wire-frames` (pull requests only, `fetch-depth: 0`, `persist-credentials: false`, the base commit in `BASE_SHA` through `env:`), whose guard CODE comes from a second checkout of the BASE commit (`path: base`) and runs against the pull request's tree with `--base "$BASE_SHA"`, so a pull request cannot weaken the rule it is judged by (same design as the private `baseline-guard` job; the pull request that introduces the script uses its own copy and says so); `ci-result` needs it; a step of the `lint` job runs the self-test. `scripts/public-export/test-public-workflows.sh` stays green (210 passed, 0 failed): the planted case "ci-result without audit in needs" follows the new needs list and a new planted case ("ci-result without wire-frames in needs") is caught as W24.
 * Public texts: `proto/conformance/README.md`, `CHANGES.md` and the exported `CONTRIBUTING.md` now describe what the guard does, that the `wire-frames` job runs it and how to run it by hand; the exported `CODEOWNERS` already had `/proto/`, and the private `.github/CODEOWNERS` gets the `/proto/` line it lacked (same placeholder owner as its other rules). `proto.lock` re-pinned (`sync.sh --relock --require-mode monorepo`; `check-mirror.sh --require-mode monorepo` OK, 112 files).
+
+### The recorder, end to end (Q7), in the container
+
+Four new plain tests in `wire_compat_tests.rs`: `the_recorder_refuses_to_run_in_ci_unless_told_twice` (a table over `recording_from(record, ci, allow_ci)`: off unless the variable is exactly `1`; `CI` unset, empty, `0`, `false`, `FALSE` is not CI; `true`, `1`, `yes` is CI and refuses with a message naming "CI is set" and `VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI`; only the value `1` of the second variable overrides), `the_recorder_lists_what_it_would_change_and_never_what_it_would_add` (a scratch directory: same bytes and a new frame list nothing; a changed frame, a hand-edited pin, a ghost pin and a hand-edited frame are listed, one entry each, the last on the frame and the pin side), `changes_stop_the_recorder_unless_they_are_acknowledged` (the verdict names the frame, `CHANGES.md`, `CONTRACT_VERSION` and `VEZHA_WIRE_FIXTURES_RECORD_CHANGED`), `frame_names_are_lower_case_ascii_without_anything_git_quotes` (the rule on both sides of the line, then every real frame). The real recorder (`cargo test the_encoded_frames_are_the_recorded_bytes`, the working tree of the container):
+
+| run | result |
+|---|---|
+| `CI=true VEZHA_WIRE_FIXTURES_RECORD=1` | FAILED: "VEZHA_WIRE_FIXTURES_RECORD=1 is refused because CI is set ..." |
+| the same plus `VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI=1` | ok, the directory is byte-identical afterwards (an honest recording changes nothing and the pre-pass lists nothing) |
+| `agent_hello.frame.hex` tampered, `VEZHA_WIRE_FIXTURES_RECORD=1` | FAILED with the list (`frame agent_hello: its recorded bytes would change`, `pin agent_hello.frame.hex: it is not the sha256 of the frame`) and the file is STILL tampered (not healed) |
+| the same plus `VEZHA_WIRE_FIXTURES_RECORD_CHANGED=1` | ok, the frame is restored (the guard then asks for the version bump and the row on the commit) |
+| the first pin line tampered | FAILED with the pin listed, `pins.txt` untouched |
+| a ghost pin line appended | FAILED: `pin ghost.frame.hex: it names a frame that does not exist (the line would be dropped)` |
+
+### Gates (no-slack, final tip; Linux container unless said)
+
+| gate | result |
+|---|---|
+| `scripts/ci/test-conformance-changes.sh` | 31 -> **67 cases**, 12 -> **30 planted failures** red, 0 unexpected (65 / 29 on the Windows host with Git Bash, where there is no stand-alone `dirname` to build a PATH without git: the two "git is not installed" cases print a note and are not run there) |
+| `scripts/ci/test-baseline-guard.sh` | 128 -> **140 cases**, 76 -> **84 planted** red, 0 unexpected |
+| `scripts/ci/test-ci-guard-calls.sh` | 173 -> **179 cases**, 154 -> **157 planted** red, 0 unexpected |
+| `scripts/ci/check-ci-guards.sh` | OK (prints the new `check-ci-guards: note: check-conformance-changes: SKIPPED ...` line in a tree without history) |
+| `scripts/proto-mirror/check-mirror.sh --require-mode monorepo` | OK, 112 files (re-pinned: README and CHANGES.md of `proto/conformance`; no frame changed) |
+| `scripts/public-export/test-public-workflows.sh` | 210 passed, 0 failed |
+| `scripts/ci/export-standalone.sh` (full: export, scan, agent build, `agent-tests.sh`, fmt and clippy gates of the export) | OK, 321 files; agent tests 785 (floor 785) |
+| `scripts/public-export/gen-scrub-checklist.sh --check` | reproduced exactly (614 entry lines), regenerated LAST |
+| `test-public-export.sh`, `test-public-content-qa.sh`, `test-export-standalone.sh`, `test-toolchain-pin.sh`, `test-ci-paths.sh` | 136 passed; 48 ok 0 failed; 11 cases / 10 planted; OK; 56 cases / 17 planted |
+| `test-export-standalone-qa.sh` | 1 unexpected case, `D: green fake toolchain: the script passes`, IDENTICAL on the base `2826aefd` (run side by side): an environment dependency of that case in this container, not this branch (my first run of the script, in a container without the cargo home volume, showed 4 unexpected cases; with the cargo environment base and branch show only case D); 72 red as planted, 4 known gaps open |
+| `scripts/ci/arch-gate.sh` | OK (nothing new, no slack) |
+| `fmt-gate.sh agent` / `fmt-gate.sh backend` / `cargo fmt --all --check` | OK, at baseline / OK / OK |
+| `clippy-gate.sh agent` / `clippy-gate.sh backend` | OK: 26 in 20 / 125 in 37 (the baselines) |
+| `scripts/ci/agent-tests.sh` (`FLOOR_SLACK=0`) | **785** passed (floor 785), no agent test was added (the name rule is an assertion inside `conformance_the_directory_and_the_list_agree`) |
+| `scripts/ci/backend-tests.sh plain` (`FLOOR_SLACK=0`, no `VEZHA_TEST_*`, container without a network) | **2490 passed**, 0 failed, 1937 ignored: floor 2486 -> **2490** (the four tests; the script itself named the number) |
+| the `bash`-only scripts under `dash` | all four print "this script needs bash" and exit 2 (they claim bash, not POSIX); under Git Bash the self-test passes |
+
+Database tier: not run (nothing of this slice touches a database test; the recorder's DB test only calls `same_as_recorded`, whose compare path is unchanged); the db floor stays 1937.
+
+### Planted failures (the fix reverted in a COPY, the self-test turned red)
+
+Guard (sed on a copy, 67-case self-test): the old `ls-tree` without `-z` (4 cases red: the non-ASCII delete, rename, change and the covered delete); the missing-directory report removed (4); an early `[ -d "$dir" ] || skip` back (6); CI never fails (7); any non-empty value of `VEZHA_CONFORMANCE_BASE_SKIP_OK` accepted (1); the shallow `HEAD~1` fallback back (3); the SKIPPED line sent to stdout (12). `baseline-guard.sh`: the `-d` condition back (3 red: whole directory deleted, with the label, in CI), the conformance call removed (11 red). Section 9: only where the directory exists (2 red), no `VEZHA_CONFORMANCE_BASE_SKIP_OK=1` (1 red), the SKIPPED note dropped (1 red). Recorder (4 mutations of `wire_compat_tests.rs`, each its test red): `CI` ignored, `changes_verdict` always `Ok`, ghost pins not listed, every frame name clean. Public workflow: the planted case "ci-result without wire-frames in needs" is caught as W24 (210 passed). Every copy was restored.
+
+### Residuals
+
+* The agent's own recorder of the MCP file fixtures (`agent/src/mcp/wire_tests.rs`, `agent/tests/fixtures/mcp_fs`, the same variable name) still records in CI and heals in silence; those files are not under the base-diff guard and are outside the M5b QA findings. A one-line port of `recording_from` is the natural follow-up (it adds a test: the agent floor moves).
+* `VEZHA_CONFORMANCE_BASE_SKIP_OK=1` in section 9 means a shallow Rust job still compares nothing (it says so in its log now); the enforcement is the pull-request job, as before. A job that sets `CI` and runs the guard without that variable on a shallow clone fails by design.
+* The public `wire-frames` job cannot be run here (no GitHub): its script is the same one the self-test and the export standalone check run, the workflow text is checked by the public workflow validator (W-rules) offline.
+* `CODEOWNERS` of the private repository carries the placeholder owner like its other lines; the review requirement is an owner setting.
+* The Windows host has no python, so `test-baseline-guard.sh` and the export tooling only run in the container.
+
+### Leftovers
+
+Containers: none left (every run `--rm`; names `r8m5c-*`). Target sub-directories `/target/r8m5c/{be,ag,fin,qab,qah}` `cargo clean`ed (the `/target/r8m5c` directory itself is gone). Throwaway repositories lived inside containers. On the host: the private scratchpad directory `scratchpad/m5c` (helper scripts and logs, deleted by name; the empty-ish `sab-root` directory of an interrupted Windows run holds two script copies and is left as a hook-blocked leftover). `C:` free: 256 GB. Nothing pushed.
