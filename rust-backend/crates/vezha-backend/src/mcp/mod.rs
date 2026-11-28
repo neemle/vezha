@@ -246,7 +246,10 @@ pub(crate) async fn read_unfinished_gauge(state: &crate::AppState, limit: Durati
         Ok(guard) => guard,
         Err(err) => {
             state.mcp.metrics.unfinished_read_failed();
-            tracing::debug!(error = %crate::error_chain(&err), "mcp: no connection to count the unfinished calls");
+            tracing::debug!(
+                code = format_args!("0x{:08X}", err.code),
+                "mcp: no connection to count the unfinished calls"
+            );
             return;
         }
     };

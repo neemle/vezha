@@ -50,7 +50,10 @@ async fn a_reading_that_runs_out_of_time_keeps_the_last_value_and_is_counted() {
     let world = World::create_with(&[("MCP_ENABLED", "1")]).await;
     let state = Arc::clone(&world.app.state);
     let before = timeouts(&world).await;
-    assert_eq!(before.0, before.1, "the pool and a plain connection start alike");
+    assert_eq!(
+        before.0, before.1,
+        "the pool and a plain connection start alike"
+    );
 
     started_rows(&world, 3).await;
     crate::mcp::read_unfinished_gauge(&state, Duration::from_secs(2)).await;
