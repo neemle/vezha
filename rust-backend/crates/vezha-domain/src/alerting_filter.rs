@@ -9,7 +9,8 @@ use uuid::Uuid;
 /// The dimension of a label set: `default` for none, else the first 8 bytes of the SHA-256 of the `key=value` pairs sorted
 /// by key and joined by `,`, as 16 lower-case hex digits. PERSISTED (`incidents.metadata_json`, `dim_hash`) and compared
 /// across replicas: the algorithm, the field order, the separator and the encoding are a data migration, never a refactor
-/// (`alerting_tests`-style golden values: `qa_d3a_the_dimension_hash_golden_values`).
+/// (the golden values, computed outside the code: `qa_d3a_the_dimension_hash_golden_values` in the backend and
+/// `d3a2_the_stored_dimension_hash_golden_values` in `alerting_filter_tests`).
 pub fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
     if labels.is_empty() {
         return "default".to_string();
