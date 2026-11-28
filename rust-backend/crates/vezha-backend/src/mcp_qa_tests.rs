@@ -994,7 +994,15 @@ async fn qa_calls_racing_a_member_removal_are_never_served_after_it_returned() {
             }
         }));
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // the removal comes once the callers have been SERVED (progress, not a fixed `sleep(300 ms)` that a loaded
+    // host could lose before a single call was through); the 60 s bound matters only on a failure
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while served.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing was served before the removal");
     world
         .exec(&format!(
             "DELETE FROM cluster_members WHERE cluster_id = '{}' AND user_id = '{}'",
