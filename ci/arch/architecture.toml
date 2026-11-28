@@ -10,7 +10,8 @@
 # module does. The edges the checker derives (`use crate::..`, `super::..`, bare module paths in main.rs) are
 # therefore a measure of the work the split has to do, not a verdict on a finished design: the baseline records
 # them and the ratchet keeps them from growing. When the split creates crates (vezha-domain, vezha-application,
-# vezha-adapter-*), add a [[crate]] entry for each and move the [[module]] globs with the files.
+# vezha-adapter-*), add a [[crate]] entry for each and move the [[module]] globs with the files. vezha-domain exists
+# since VEZHA-34 D1 (the crate is the layer: Cargo enforces its edges, the module list below keeps the rest).
 #
 # Test code has no layer: it is exempt from the layer rules and from the size limit. A file is test code only when
 # every way the module tree reaches it goes through a `#[cfg(test)]` declaration (`#[cfg(any(test, ..))]` and
@@ -100,6 +101,17 @@ name = "mock-agent"
 path = "rust-backend/crates/mock-agent"
 layer = "backend"
 
+# VEZHA-34 D1: the first crate of the hexagon. Its dependency rule is stronger than the forbid list below: the
+# manifest may name `time`, `uuid`, `serde` and, behind the `postgres` feature (exception E1), `postgres-types` and
+# `bytes`, nothing else; scripts/ci/check-domain-deps.sh (run by check-ci-guards.sh in every Rust job) pins it
+# against Cargo.lock. E1 is the ONE entry of the baseline that records it (`forbidden-crate` in its Cargo.toml and the
+# `forbidden-crate-use` of `postgres_types` in datetime.rs); both go when the ORM adapter maps the timestamp types
+# at the row boundary (VEZHA-35 PG2+).
+[[crate]]
+name = "vezha-domain"
+path = "rust-backend/crates/vezha-domain"
+layer = "domain"
+
 # ---------------------------------------------------------------------------------------------- forbidden crates
 
 [[forbid]]
@@ -109,8 +121,8 @@ reason = "201.1: the business layers never import a database driver, ORM, web fr
 
 [[forbid]]
 layers = ["domain"]
-crates = ["tokio"]
-reason = "the domain is synchronous and pure; async runtime types belong to the application and above"
+crates = ["tokio", "tokio_util", "tokio_stream", "anyhow"]
+reason = "the domain is synchronous and pure; async runtime types belong to the application and above, and its errors are plain enums (VEZHA-34), never anyhow"
 
 [[forbid]]
 layers = ["adapters"]
@@ -246,10 +258,6 @@ glob = "rust-backend/crates/vezha-backend/src/alert_eval/**"
 layer = "application"
 
 [[module]]
-glob = "rust-backend/crates/vezha-backend/src/audit_command.rs"
-layer = "application"
-
-[[module]]
 glob = "rust-backend/crates/vezha-backend/src/audit_retention.rs"
 layer = "application"
 note = "retention worker (later a MaintenancePort consumer)"
@@ -290,34 +298,18 @@ glob = "rust-backend/crates/vezha-backend/src/codes.rs"
 layer = "domain"
 note = "the wire contract of error codes"
 
+# The domain crate (VEZHA-34 D1): every production file of vezha-domain is the domain layer (datetime with exception
+# E1, hello_text, integrity_input, licence_resolver, license_duration, log_gate, pagination, audit_command). The
+# backend keeps `datetime.rs`, the facade that re-exports the crate's module and adds the clock the domain does not read.
+[[module]]
+glob = "rust-backend/crates/vezha-domain/src/**"
+layer = "domain"
+note = "the domain crate: values and rules, pure; E1 is the postgres feature of datetime.rs"
+
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/datetime.rs"
 layer = "domain"
-note = "Timestamp / Day facade (E1: the postgres feature lives here today)"
-
-[[module]]
-glob = "rust-backend/crates/vezha-backend/src/hello_text.rs"
-layer = "domain"
-
-[[module]]
-glob = "rust-backend/crates/vezha-backend/src/integrity_input.rs"
-layer = "domain"
-
-[[module]]
-glob = "rust-backend/crates/vezha-backend/src/license_duration.rs"
-layer = "domain"
-
-[[module]]
-glob = "rust-backend/crates/vezha-backend/src/licence_resolver.rs"
-layer = "domain"
-
-[[module]]
-glob = "rust-backend/crates/vezha-backend/src/log_gate.rs"
-layer = "domain"
-
-[[module]]
-glob = "rust-backend/crates/vezha-backend/src/pagination.rs"
-layer = "domain"
+note = "facade: re-export of vezha_domain::datetime plus the clock (now, unix_now). It stays mapped to `domain` so that every layer keeps the legal edge `crate::datetime::..` it had (a `backend` mapping makes each application / adapter caller a layer-edge finding); the clock leaves with a Clock port (VEZHA-36), the crate itself reads none"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/prom_text.rs"
