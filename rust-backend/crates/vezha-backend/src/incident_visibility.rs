@@ -13,7 +13,8 @@
 
 use uuid::Uuid;
 
-use crate::{ApiError, AuthContext, Incident, db_error, get_member_role_db};
+use crate::{ApiError, AuthContext, db_error, get_member_role_db};
+use vezha_domain::entities::Incident;
 
 /// What a caller may see of the incidents of one cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

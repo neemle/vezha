@@ -1,6 +1,7 @@
 // VEZHA-37: alert rules, groups and incidents (slice H5).
 
 use crate::*;
+use vezha_domain::entities::AlertRule;
 
 /// Lower bound of an alert rule's `cooldownSeconds` (VEZHA-107). The evaluator raises anything
 /// below 60 s to 60 s when it fires (`fire_incident`), so 1 .. 59 are accepted but behave as 60;

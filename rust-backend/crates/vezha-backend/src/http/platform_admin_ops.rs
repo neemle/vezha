@@ -1,6 +1,7 @@
 // VEZHA-37: the platform-admin operations: geo-blocks, customers, vacuum (slice H7).
 
 use crate::*;
+use vezha_domain::entities::{GeoBlock, GlobalGeoBlock};
 
 // ── Admin Server Actions ─────────────────────────────────
 

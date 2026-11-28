@@ -9,7 +9,8 @@ directories below. Every moved item is `pub(crate)` and reachable through `crate
 | Domain | Where |
 |---|---|
 | start-up, `MODE` dispatch, `AppConfig`, `build_app_state`, aux modes, utility commands | `bootstrap/` (`modes.rs`, `config.rs`, `business_api.rs`, `enrolment_ingress.rs`, `utility.rs`, `schema.rs` = the business schema SQL) |
-| `AppState`, the entities, `OidcConfig` | `app_state.rs` |
+| `AppState`, `OidcConfig` | `app_state.rs` |
+| the entities as plain data: `User`, `Cluster`, `Server`, `AlertRule` (the stored rule, 15 columns), `Incident`, `NotificationChannel`, `GeoBlock`, `GlobalGeoBlock` (D5) | `vezha_domain::entities` (`crates/vezha-domain/src/entities.rs`): fields only, the one derive is `Clone`, no serde, no row mapping. The row mappers (`user_from_row` and its siblings) stay in `http/dto/convert.rs`; the production files import the entities directly, `compat.rs` re-exports them for the test modules only. The evaluator's 14-column slice of a rule is `vezha_domain::alerting::EvaluatorRule` (was `alerting::AlertRule`: one name, one home) |
 | router and the layers (`csrf_guard`, client IP, refusal log) | `http/router.rs`, `http/middleware.rs` |
 | login, OIDC exchange, JWKS, admin role check; cookies, CSRF, auth helpers | `http/auth.rs`, `http/auth_support.rs` |
 | clusters, members, invitations | `http/clusters.rs` |

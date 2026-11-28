@@ -642,3 +642,48 @@ fn the_entities_cross_threads_and_are_cloneable_values() {
     plain_data::<GeoBlock>();
     plain_data::<GlobalGeoBlock>();
 }
+
+/// A name has one home (the decision of D5 about `AlertRule`): no other module of the crate declares a type called like an
+/// entity. The evaluator's slice of the stored rule is `alerting::EvaluatorRule`, not a second `AlertRule`.
+#[test]
+fn an_entity_name_is_declared_once_in_the_crate_and_in_entities_rs() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("the crate's src") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_some_and(|e| e == "rs") {
+            files.push(path);
+        }
+    }
+    assert!(files.len() > 20, "the scan found the sources");
+    for (name, _) in SHAPES {
+        let mut homes = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("readable");
+            for line in text.lines() {
+                let l = line.trim_start();
+                let declares = [
+                    "pub struct ",
+                    "struct ",
+                    "pub enum ",
+                    "enum ",
+                    "pub type ",
+                    "type ",
+                ]
+                .iter()
+                .filter_map(|p| l.strip_prefix(p))
+                .any(|rest| {
+                    rest.strip_prefix(name)
+                        .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+                });
+                if declares {
+                    homes.push(path.file_name().expect("a name").to_string_lossy().into_owned());
+                }
+            }
+        }
+        // the test files hold ORACLES with old names on purpose (`alerting_d3a2_qa_tests.rs` copies old structs); only the
+        // production files count
+        homes.retain(|f| !f.ends_with("_tests.rs"));
+        assert_eq!(homes, vec!["entities.rs".to_string()], "{name} is declared in {homes:?}");
+    }
+}

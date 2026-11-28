@@ -149,6 +149,8 @@ mod disk_usage;
 mod disk_usage_tests;
 #[cfg(test)]
 mod docker_input_tests;
+#[cfg(test)]
+mod entity_paths_tests;
 mod enrolment_code;
 #[cfg(test)]
 mod enrolment_code_qa_tests;

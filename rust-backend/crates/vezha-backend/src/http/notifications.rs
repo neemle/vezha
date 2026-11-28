@@ -1,6 +1,7 @@
 // VEZHA-37: notification channels and OTP (slice H6).
 
 use crate::*;
+use vezha_domain::entities::NotificationChannel;
 
 /// What `insert_notification_channel` did.
 pub(crate) enum ChannelInsert {
