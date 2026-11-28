@@ -1,4 +1,4 @@
-//! Independent QA of the wire conformance set (VEZHA-59 M5). `conformance.rs` proves that the 29 recorded frames decode
+//! Independent QA of the wire conformance set. `conformance.rs` proves that the 29 recorded frames decode
 //! and encode to the same bytes. It cannot see three things, and this file closes them:
 //!
 //! 1. an ENUM whose number moved. prost keeps an enum field as an `i32`, so a frame that holds `9` decodes to `9` and
