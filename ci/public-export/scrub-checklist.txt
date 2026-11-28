@@ -232,6 +232,7 @@ R01 agent/src/vnc/mod.rs:34
 R01 agent/tests/clippy_threshold_canary.rs:2
 R01 ci/baselines/banned-crates.txt:1
 R01 ci/baselines/banned-crates.txt:8
+R01 ci/baselines/banned-crates.txt:9
 R01 scripts/ci/audit-gate.sh:6
 T01 .gitattributes:1
 T01 .gitattributes:5
