@@ -178,7 +178,7 @@ pub(crate) const GEO_CONTINENT_CODES: [&str; 7] = ["AF", "AN", "AS", "EU", "NA",
 pub(crate) const GEO_CITY_MAX_CHARS: usize = 128;
 
 /// Whether `code` can ever match what the ingress reads from the GeoIP database
-/// (`grpc_modes::matches_geo`, an EXACT, case-sensitive string comparison, so a code is refused
+/// (`vezha_domain::policy::matches_geo`, an EXACT, case-sensitive string comparison, so a code is refused
 /// rather than normalised: a lower-case `de` is not stored as `DE` behind the caller's back).
 /// By level: a continent is one of the seven two-letter codes; a country is two upper-case ASCII
 /// letters (ISO 3166-1 alpha-2); a region is the subdivision code of ISO 3166-2, one to three

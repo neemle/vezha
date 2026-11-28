@@ -102,7 +102,7 @@ path = "rust-backend/crates/mock-agent"
 layer = "backend"
 
 # VEZHA-34 D1: the first crate of the hexagon. Its dependency rule is stronger than the forbid list below: the
-# manifest may name `time`, `uuid`, `serde` and, behind the `postgres` feature (exception E1), `postgres-types` and
+# manifest may name `time`, `uuid`, `serde`, `serde_json`, `sha2` (D3a2: minimum features) and, behind the `postgres` feature (exception E1), `postgres-types` and
 # `bytes`, nothing else; scripts/ci/check-domain-deps.sh (run by check-ci-guards.sh in every Rust job) pins it
 # against Cargo.lock. E1 is the ONE entry of the baseline that records it (`forbidden-crate` in its Cargo.toml and the
 # `forbidden-crate-use` of `postgres_types` in datetime.rs); both go when the ORM adapter maps the timestamp types

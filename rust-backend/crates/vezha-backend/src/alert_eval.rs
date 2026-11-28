@@ -47,7 +47,7 @@
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tokio_postgres::Client as PgClient;
 use tokio_postgres::GenericClient;
 use tracing::{error, info, warn};
@@ -55,17 +55,18 @@ use uuid::Uuid;
 // the pure alerting rules live in the domain crate (VEZHA-34 D3a); named here directly, not through `compat`
 use vezha_domain::alerting::{
     AlertRule, CooldownKey, ORPHAN_GRACE_SECS, RuleTrigger, Severity, cooldown_lock_name,
-    effective_cooldown_secs, evaluate_threshold, is_past_resolve_window, is_worse_breach,
-    keep_worst_breach,
+    effective_cooldown_secs, is_past_resolve_window, is_worse_breach,
+};
+// the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
+use vezha_domain::alerting_judge::{
+    GroupIncidentRef, MetricPoint, Verdicts, incident_holds_cooldown, judge_message,
 };
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
 
-use crate::alert_window::{
-    AbortOnDrop, ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef,
-    spawn_presence_watch,
-};
+use crate::alert_window::{AbortOnDrop, ClusterWindows, IdleSweeper, spawn_presence_watch};
 use crate::{PgConn, PgPool};
+use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, Sample, SeriesRef};
 
 /// Telemetry payload published by Ingress after accepting agent data.
 #[derive(Deserialize, Clone)]
@@ -78,14 +79,6 @@ pub struct TelemetryAccepted {
     pub metrics: Vec<MetricPoint>,
 }
 
-#[derive(Deserialize, Clone)]
-pub struct MetricPoint {
-    pub metric_key: String,
-    #[serde(default)]
-    pub labels: HashMap<String, String>,
-    pub value: f64,
-}
-
 #[derive(Clone)]
 struct AlertRuleGroup {
     id: Uuid,
@@ -93,94 +86,6 @@ struct AlertRuleGroup {
     name: String,
     cooldown_seconds: i32,
     channels_json: Option<String>,
-}
-
-/// What one message established about the conditions of the rules (VEZHA-133): the input of
-/// auto-resolve. `triggers` only says which rules breached; a rule that is absent from it may be
-/// clear or may simply not have been evaluated (the window of a new agent session reports no
-/// average for its first two samples, `alert_window::ClusterWindows::push`), and auto-resolve must tell
-/// the two apart.
-///
-/// A series (rule, dimension) is
-///
-/// * clear: evaluated on this message (the average exists and the rule's metric and dimension
-///   filter matched) and under every enabled threshold;
-/// * breaching: evaluated and at or past a threshold;
-/// * indeterminate: everything else; it has no entry at all.
-#[derive(Default)]
-struct Verdicts {
-    rules: HashMap<Uuid, RuleVerdict>,
-}
-
-#[derive(Default)]
-struct RuleVerdict {
-    /// Dimension hashes evaluated and breaching.
-    breaching: HashSet<String>,
-    /// Dimension hashes evaluated and not breaching.
-    clear: HashSet<String>,
-}
-
-impl Verdicts {
-    /// The rule's condition was evaluated for this dimension on this message.
-    fn record(&mut self, rule_id: Uuid, dim_hash: &str, breached: bool) {
-        let verdict = self.rules.entry(rule_id).or_default();
-        let side = if breached {
-            &mut verdict.breaching
-        } else {
-            &mut verdict.clear
-        };
-        side.insert(dim_hash.to_string());
-    }
-
-    /// This dimension of the rule was evaluated and does not breach.
-    fn dimension_is_clear(&self, rule_id: Uuid, dim_hash: &str) -> bool {
-        self.rules
-            .get(&rule_id)
-            .is_some_and(|v| v.clear.contains(dim_hash) && !v.breaching.contains(dim_hash))
-    }
-
-    /// The rule was evaluated on at least one dimension and none of them breaches.
-    fn rule_is_clear(&self, rule_id: Uuid) -> bool {
-        self.rules
-            .get(&rule_id)
-            .is_some_and(|v| v.breaching.is_empty() && !v.clear.is_empty())
-    }
-
-    /// The AND-group condition of a group incident is false on this message: at least one of its
-    /// `rules` (still members of the group) was evaluated and does not breach. A group whose rules
-    /// all breach is still triggering; one with a rule this message could not evaluate and no
-    /// rule found clear is indeterminate: either way it stays open (VEZHA-111, as VEZHA-133 for a
-    /// rule). An empty `rules` is decided by the caller (`group_condition_is_clear`).
-    fn group_is_clear(&self, rules: &[Uuid]) -> bool {
-        rules.iter().any(|rule_id| self.rule_is_clear(*rule_id))
-    }
-
-    /// May the incident described by `metadata_json` (of the rule `rule_id`, when the rule still
-    /// exists) be auto-resolved on this message?
-    ///
-    /// * a rule incident: when its dimension (the `dim_hash` of its metadata) is clear; an
-    ///   incident from before VEZHA-110 has no dimension and needs the whole rule clear;
-    /// * an incident with no rule to evaluate (a deleted rule, VEZHA-113; no readable metadata;
-    ///   a group incident stored before VEZHA-111, which carries no rule id): there is no
-    ///   condition to be indeterminate about, so it is resolved once it is past
-    ///   `ORPHAN_GRACE_SECS`. (A group incident of VEZHA-111 or later is decided by
-    ///   `group_is_clear` instead, in `resolve_stale_incidents`.)
-    fn may_resolve(&self, rule_id: Option<Uuid>, metadata_json: Option<&str>) -> bool {
-        let Some(rule_id) = rule_id else {
-            return true;
-        };
-        let dim_hash = metadata_json
-            .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-            .and_then(|m| {
-                m.get("dim_hash")
-                    .and_then(|d| d.as_str())
-                    .map(str::to_owned)
-            });
-        match dim_hash {
-            Some(dim_hash) => self.dimension_is_clear(rule_id, &dim_hash),
-            None => self.rule_is_clear(rule_id),
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -210,74 +115,6 @@ struct GroupIncidentMetadata {
     group_id: String,
     rule_ids: Vec<String>,
     metric_keys: Vec<String>,
-}
-
-/// What auto-resolve reads of the metadata of a group incident written by VEZHA-111 or later.
-#[derive(Debug, PartialEq)]
-struct GroupIncidentRef {
-    group_id: Uuid,
-    rule_ids: Vec<Uuid>,
-    metric_keys: Vec<String>,
-}
-
-impl GroupIncidentRef {
-    /// `None` for anything that is not a VEZHA-111 group incident: no metadata, metadata that is
-    /// not JSON, a rule incident (it has a `rule_id`; whatever else it carries), an incident that
-    /// stores the group id alone (stored before VEZHA-111: no backfill, it keeps the orphan
-    /// grace), or a group id or rule id that is not a UUID.
-    fn parse(metadata_json: Option<&str>) -> Option<Self> {
-        let meta = serde_json::from_str::<serde_json::Value>(metadata_json?).ok()?;
-        if meta.get("rule_id").is_some() {
-            return None;
-        }
-        let group_id = meta.get("group_id")?.as_str()?.parse().ok()?;
-        let rule_ids = meta
-            .get("rule_ids")?
-            .as_array()?
-            .iter()
-            .map(|v| v.as_str()?.parse().ok())
-            .collect::<Option<Vec<Uuid>>>()?;
-        if rule_ids.is_empty() {
-            return None;
-        }
-        let metric_keys = meta
-            .get("metric_keys")
-            .and_then(|v| v.as_array())
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|k| k.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(Self {
-            group_id,
-            rule_ids,
-            metric_keys,
-        })
-    }
-}
-
-/// Whether an existing incident, by its `metadata_json`, holds the cooldown of `key`.
-///
-/// * a rule incident holds it for the same rule and the same dimension; an incident written
-///   before VEZHA-110 has no `dim_hash` and holds it for every dimension of its rule (it was
-///   per server before, so this never fires more than the old guard did);
-/// * a group incident holds it for its group only;
-/// * an incident with no metadata, or metadata that is not JSON, of another rule or another
-///   group, holds nothing.
-fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -> bool {
-    let Some(meta) = metadata_json.and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-    else {
-        return false;
-    };
-    let text = |field: &str| meta.get(field).and_then(|v| v.as_str());
-    match key {
-        CooldownKey::Rule { rule_id, dim_hash } => {
-            text("rule_id") == Some(rule_id.to_string().as_str())
-                && text("dim_hash").is_none_or(|d| d == *dim_hash)
-        }
-        CooldownKey::Group { group_id } => text("group_id") == Some(group_id.to_string().as_str()),
-    }
 }
 
 /// Is there a MetricAlert incident of this (cluster, server) started inside the last
@@ -802,22 +639,29 @@ async fn evaluate(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cluster_id = telemetry.cluster_id.unwrap_or_default();
     // only the metrics that a rule of the cluster names get a window (see `judge_message`)
-    let (triggers, verdicts) = judge_message(rules, telemetry, |metric, dim_hash| {
-        windows.push(
-            cluster_id,
-            &SeriesRef {
-                server_id: telemetry.server_id,
-                metric_key: &metric.metric_key,
-                dim_hash,
-            },
-            &Sample {
-                value: metric.value,
-                session_id: &telemetry.session_id,
-                seq: telemetry.seq,
-            },
-            DEFAULT_WINDOW_SAMPLES,
-        )
-    });
+    // (the rule is the domain's, `vezha_domain::alerting_judge`; the evaluator passes it the window and the logger of a
+    // filter that does not parse, `note_malformed_filter`: once per rule id per process, as before the move)
+    let (triggers, verdicts) = judge_message(
+        rules,
+        &telemetry.metrics,
+        |metric, dim_hash| {
+            windows.push(
+                cluster_id,
+                &SeriesRef {
+                    server_id: telemetry.server_id,
+                    metric_key: &metric.metric_key,
+                    dim_hash,
+                },
+                &Sample {
+                    value: metric.value,
+                    session_id: &telemetry.session_id,
+                    seq: telemetry.seq,
+                },
+                DEFAULT_WINDOW_SAMPLES,
+            )
+        },
+        note_malformed_filter,
+    );
 
     // Fire standalone rule incidents
     for trigger in triggers.values() {
@@ -847,66 +691,6 @@ async fn evaluate(
     resolve_stale_incidents(db, metrics_db, nats, telemetry, &verdicts).await;
 
     Ok(())
-}
-
-/// What one telemetry message establishes about the rules, given the windowed average of each
-/// of its metrics: the breaches (`triggers`, the worst per rule) and the verdicts (breaching or
-/// clear, for auto-resolve). `average` is the window: it stores the sample of the metric and
-/// answers its average (`None` while warming up). Everything that follows (firing, cooldown, the
-/// groups, auto-resolve) works from these two values only, so two windows that answer alike
-/// decide alike (`alert_window/tests.rs` replays this function over both).
-///
-/// `average` is called ONLY for a metric that some rule of `rules` names (`metric_key`): a metric
-/// no rule names is never judged, so its window would be computed and thrown away, and an agent
-/// that sends thousands of such metrics or label sets must not be able to fill the memory cap of
-/// the cluster (VEZHA-21 review, `alert_window`: "Which series get a window").
-fn judge_message(
-    rules: &[AlertRule],
-    telemetry: &TelemetryAccepted,
-    mut average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
-) -> (HashMap<Uuid, RuleTrigger>, Verdicts) {
-    let mut triggers: HashMap<Uuid, RuleTrigger> = HashMap::new();
-    let mut verdicts = Verdicts::default();
-    // the metric keys some rule names, built once per message: a message carries tens of metrics
-    // and a cluster tens of rules, so asking `rules.iter().any(..)` per metric is a scan each
-    let referenced: HashSet<&str> = rules.iter().map(|r| r.metric_key.as_str()).collect();
-
-    for metric in &telemetry.metrics {
-        if !referenced.contains(metric.metric_key.as_str()) {
-            continue;
-        }
-        let dim_hash = compute_dim_hash(&metric.labels);
-        let Some(avg) = average(metric, &dim_hash) else {
-            continue;
-        };
-
-        for rule in rules {
-            if rule.metric_key != metric.metric_key {
-                continue;
-            }
-            if !matches_dimension_filter(
-                rule.id,
-                rule.dimension_filter_json.as_deref(),
-                &metric.labels,
-            ) {
-                continue;
-            }
-            let breach = evaluate_threshold(rule, avg);
-            verdicts.record(rule.id, &dim_hash, breach.is_some());
-            if let Some(severity) = breach {
-                keep_worst_breach(
-                    &mut triggers,
-                    RuleTrigger {
-                        rule: rule.clone(),
-                        severity,
-                        avg_value: avg,
-                        dim_hash: dim_hash.clone(),
-                    },
-                );
-            }
-        }
-    }
-    (triggers, verdicts)
 }
 
 /// The `vezha.incident.started` event of an incident, rule or group alike (VEZHA-111: one
@@ -2115,50 +1899,6 @@ async fn send_notification_requests(
     }
 }
 
-fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
-    if labels.is_empty() {
-        return "default".to_string();
-    }
-    use sha2::{Digest, Sha256};
-    let mut sorted: Vec<_> = labels.iter().collect();
-    sorted.sort_by_key(|(k, _)| *k);
-    let input: String = sorted
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let hash = Sha256::digest(input.as_bytes());
-    hex::encode(&hash[..8])
-}
-
-/// Whether a metric's label set is selected by a rule's dimension filter.
-///
-/// No filter and `{}` select everything. A filter that does not parse as a JSON object of
-/// string keys to string values selects NOTHING (VEZHA-109: it used to select everything,
-/// so a rule meant for one mount or interface alerted on all of them). The create and
-/// update routes reject such a filter ([`validate_dimension_filter`]); one that was stored
-/// before that stays in the table, and its rule goes quiet with a single log line per rule
-/// id per process ([`note_malformed_filter`]).
-fn matches_dimension_filter(
-    rule_id: Uuid,
-    filter_json: Option<&str>,
-    labels: &HashMap<String, String>,
-) -> bool {
-    let Some(json) = filter_json else {
-        return true;
-    };
-    let filter: HashMap<String, String> = match serde_json::from_str(json) {
-        Ok(f) => f,
-        Err(_) => {
-            note_malformed_filter(rule_id);
-            return false;
-        }
-    };
-    filter
-        .iter()
-        .all(|(k, v)| labels.get(k).map(|lv| lv == v).unwrap_or(false))
-}
-
 /// The most rule ids remembered as already logged. A cap, not a policy: a rule table does not
 /// hold this many rules whose filters are all broken, so reaching it means something else is
 /// wrong, and it keeps the set from growing without bound.
@@ -2220,94 +1960,7 @@ fn note_malformed_filter(rule_id: Uuid) {
     }
 }
 
-/// The largest filter text, key and value (bytes) and the most keys the routes accept. The
-/// evaluator itself accepts any size; these bound what a client can store.
-const MAX_FILTER_JSON_BYTES: usize = 4096;
-const MAX_FILTER_KEYS: usize = 16;
-const MAX_FILTER_KEY_BYTES: usize = 128;
-const MAX_FILTER_VALUE_BYTES: usize = 1024;
-
-/// The key/value pairs of a filter in document order, so that a repeated key is visible (a
-/// `HashMap` keeps the last one silently).
-struct FilterPairs(Vec<(String, String)>);
-
-impl<'de> Deserialize<'de> for FilterPairs {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct PairsVisitor;
-        impl<'de> serde::de::Visitor<'de> for PairsVisitor {
-            type Value = FilterPairs;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON object of string keys to string values")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut pairs = Vec::new();
-                while let Some(pair) = map.next_entry::<String, String>()? {
-                    pairs.push(pair);
-                }
-                Ok(FilterPairs(pairs))
-            }
-        }
-        deserializer.deserialize_map(PairsVisitor)
-    }
-}
-
-/// Check a `dimensionFilterJson` before it is stored (VEZHA-109). `Ok` means the evaluator
-/// will parse it (it is stricter than the evaluator, never looser); `Err` is a fixed reason
-/// that does not echo the input.
-///
-/// Valid: a JSON object of string keys to string values; `{}` (no restriction) is valid.
-/// Rejected: anything the evaluator would not parse (not JSON, not an object, a non-string
-/// value, trailing text, blank text); a repeated key; an empty or whitespace-padded key; an
-/// empty or whitespace-only value; a control character (NUL among them) in a key or value;
-/// and a filter over the size limits.
-pub(crate) fn validate_dimension_filter(filter_json: &str) -> Result<(), &'static str> {
-    if filter_json.len() > MAX_FILTER_JSON_BYTES {
-        return Err("is too long");
-    }
-    // the evaluator's own parse first: whatever it rejects is rejected here
-    if serde_json::from_str::<HashMap<String, String>>(filter_json).is_err() {
-        return Err("must be a JSON object of string keys to string values");
-    }
-    let FilterPairs(pairs) = serde_json::from_str(filter_json)
-        .map_err(|_| "must be a JSON object of string keys to string values")?;
-    if pairs.len() > MAX_FILTER_KEYS {
-        return Err("has too many keys");
-    }
-    let mut seen = std::collections::HashSet::new();
-    for (key, value) in &pairs {
-        if key.trim().is_empty() {
-            return Err("has an empty key");
-        }
-        if key.trim() != key {
-            return Err("has a key with leading or trailing whitespace");
-        }
-        if value.trim().is_empty() {
-            return Err("has an empty value");
-        }
-        if key.chars().chain(value.chars()).any(char::is_control) {
-            return Err("has a control character in a key or value");
-        }
-        if key.len() > MAX_FILTER_KEY_BYTES || value.len() > MAX_FILTER_VALUE_BYTES {
-            return Err("has a key or value that is too long");
-        }
-        if !seen.insert(key.as_str()) {
-            return Err("repeats a key");
-        }
-    }
-    Ok(())
-}
-
 mod rule_cache;
 
 #[cfg(test)]
 mod tests;
-
-// hex encoding helper (avoid adding hex crate dependency)
-mod hex {
-    pub fn encode(data: &[u8]) -> String {
-        data.iter().map(|b| format!("{b:02x}")).collect()
-    }
-}
