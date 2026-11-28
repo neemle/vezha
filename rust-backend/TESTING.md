@@ -34920,4 +34920,69 @@ Each mutation was an exact one-place text replacement in the production file of 
 
 Branch `run8-flakes`, cut from the local branch `refactor/backend-hexagonal` (main `f6f4d1d1`). Nothing pushed, no tracker ticket, `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. TEST CODE ONLY: no production file changed, no assertion removed or weakened (one comparison of the warm-pool test was REPLACED, see test 3). Built and run in `vezha165-live:1` (Rust 1.100.0) from a `git archive` copy (no bind mount of the tree), `bash -c`, scripts mounted read-only from a private scratchpad sub-directory, `CARGO_HOME=/cargo-home`, ONE target subdirectory `/target/r8flk`, `--locked`, offline, Postgres `r8flk-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net` (started and awaited BEFORE the burner), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`.
 
-(STATUS: draft written early; the measured numbers are filled in below as they came.)
+All three tests (and the eight below) are database-tier tests: `#[ignore]`, run with `--include-ignored`. "Loaded" means: the work container at `--cpus 2`, Postgres at `--cpus 1`, a burner (`alpine`, 20 busy loops, `--cpus 20`) started AFTER Postgres answered, other agents' containers on the same 24-core host; the test binary was run directly, `--test-threads 1` per instance, up to 4 instances in parallel against the one Postgres (each test makes its own database).
+
+### The shared race and the shared fix
+
+Five of the tests have the same shape: a client call is made, a `sleep(N ms)` is meant to "let the call get to the agent", and then something is done "during the agent wait" (the token is revoked, the mode switched off, the pool taken, the client hangs up) while a fake-agent directive `#slow<M>` makes the agent answer after M ms. Both sides of the sleep are wrong on a busy host: a call that needs longer than N ms to be authorized (about ten statements of the real Postgres) meets the change BEFORE it starts (it is refused at the door: the command was never sent), and a change slower than M - N ms lands after the answer (the bytes are handed over).
+
+The fix uses a hook the harness already has: `FakeAgent::stop_reading` / `start_reading` (VEZHA-200). The agent is parked before the call; the test waits (poll, 60 s bound that matters only on a failure) for the OBSERVABLE event "the call's `started` row exists" (written by `begin_call` after the decision and the byte reservation, before the command is sent); it does its change; it lets the agent go. The call is then in its agent wait for exactly as long as the test wants, whatever the load, and the answer always comes after the change. The `#slow<M>` directive is not needed any more and is dropped (the tests are faster). No production file changed; the helper `wait_for_started_row` (and `wait_for_no_started_row`) is a few lines in each test module.
+
+### 1. `a_token_revoked_or_a_server_switched_off_during_the_agent_wait_gets_no_bytes` (mcp_tools_tests.rs)
+
+* **Race**: `tokio::join!(call(#slow900), { sleep(300 ms); revoke })`, and the same with the mode switched off. A call slower than 300 ms to be authorized meets the revoked token at the door: `fs_commands()` is 0 instead of 1 ("the command was sent while the token was good", left 0 right 1), the later `token_revoked` is then the door's answer, not the re-check's.
+* **Fix**: park the agent, wait for the `started` row of the token (`wait_for_started_row(token_id)`), revoke / switch off, let the agent go. Every assertion is unchanged.
+* **Failing runs before**: NOT reproduced by CPU load alone: 30 of 30 (loaded), 40 of 40 (8 instances in parallel), 32 of 32 (work container at 0.5 CPU, 8 instances), 2 of 2 whole `mcp` filter rounds. REPRODUCED by slowing the database, which lengthens the authorization and not the sleep: Postgres at `--cpus 0.1`, 4 instances x 3 runs: **10 of 12 failed** (the assertion above). (The integrator's "1 in 4" is that regime: a busy Postgres.)
+* **Failing runs after**: 40 of 40 loaded, 12 of 12 with Postgres at 0.1 CPU, 3 of 3 whole `mcp` filter rounds: **0 failures**.
+* **Planted failure**: `recheck` returns `done` without asking again (a mutation in a copy: `R8MUT=recheck`, an environment switch compiled into the throwaway tree, removed afterwards): red deterministically (3 tests: this one, `qa_a5_roots_narrowed_during_the_wait_stop_the_bytes`, `qa_a5_every_fact_is_read_again_before_the_bytes_leave`); control without the mutation green.
+
+### 2. `qa_a_client_that_hangs_up_after_asking_still_has_its_read_settled_by_the_bytes_returned` (mcp_hard_qa_tests.rs)
+
+* **Race**: `spawn(read #slow1200); sleep(300 ms); assert reservation held; abort`. (a) A call slower than 300 ms to reach its reservation fails the first assertion ("the reservation is held while the agent works: 1000000"); (b) a second race found while proving the fix: the settle (`refund`) happens BEFORE the outcome of the row is written, and the test read the statuses right after it saw the bytes settled, so a slow database showed the row still `started` (found at Postgres 0.1 CPU after the first fix: 4 of 12 runs).
+* **Fix**: park the agent; `wait_for_started_row`; assert the reservation; abort (the hang-up); let the agent go; poll the budget (the loop is 240 x 250 ms = 60 s, was 10 s); wait (bounded) until no row is `started`, then the unchanged `statuses() == ["ok"]` assertion. The `Rig` field `_agent` became `agent`.
+* **Failing runs before**: CPU load alone not run for this test (the integrator saw it once, with a 20-thread burner); with Postgres at 0.1 CPU: **12 of 12 failed** (first assertion).
+* **Failing runs after**: 40 of 40 loaded; 12 of 12 with Postgres at 0.1 CPU (after the fix of (b); the first version of the fix failed 4 of 12 there: that is how (b) was found); 3 of 3 `mcp` rounds: **0 failures**.
+* **Planted failure**: the settle never refunds (`R8MUT=nosettle`): red (the budget stays at `capacity - 32768`, "never settled", after the 60 s bound); control green.
+
+### 3. `vezha33_f2_tests::warm::db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one`
+
+* **Race**: not a sleep: a comparison of two wall-clock measurements. 2000 gate calls over 10 connections with a 5 s acquire bound refuse as many calls as the host cannot serve in 5 s, and the old assertion was `refused(warm) <= refused(cold) + 200`. The connect delay (400 ms) is a twelfth of the bound, so the refusal totals say how fast the host is, not how warm the pool was. Measured on the unchanged test: alone on an idle host cold 1128 / warm 812 refused in one run and cold 595 / warm 42 in the next; loaded (16 runs, 4 in parallel) cold 939..1189 / warm 956..1149, the worst warm - cold difference **+160 against the allowed +200** (the integrator's failure is the tail of that distribution).
+* **Fix** (a REPLACEMENT of the comparison, not a widening: no widening that is safe means anything here, the totals swing by more than the whole difference): the test now asserts, from the pool's own state, what a warm pool actually changes and no load can change: the pool the crowd met holds exactly 1 (cold) / `BUSINESS_POOL_WARM` = 4 (warm) connections (`open_before`), the crowd takes both to the pool's size 10 (`open_after`), and the warm pool had FEWER connections to open (6 against 9). The no-wrong-answer and the "every call is accounted for" assertions are kept as they were; the refusal totals stay in the printed `R8_COLD_BURST` line for a reader, with the new fields. The doc comment says what the test used to assert and why it does not. No process-global counter is asserted.
+* **Failing runs before**: 0 of 36 loaded runs failed (20 + 16); the failure needs the tail of the distribution above. Not reproduced, the argument is the measured margin (160 of 200) and the idle/loaded spread.
+* **Failing runs after**: 40 of 40 loaded (4 in parallel): **0 failures**.
+* **Planted failure**: `warm` reports that it opened the connections and opens none (`R8MUT=nowarm`): red on the new assertion "the pool the crowd met" (left 1, right 4); the OLD test could not see this mutation (a pool that never warms refuses about as many as one that does, inside +200). Control green.
+
+### The other fixed-sleep patterns (scan of the mcp test modules and the hub waiter tests)
+
+`grep -rn "sleep(" ` over `mcp_*_tests.rs`, `mcp/`, `agent_hub_tests.rs` and `grpc_modes/command_waiter_tests*`: 38 sites on the starting tree (43 now: the new bounded polls are sleeps of 5 to 10 ms between two looks at a state, not waits for the other side). Classified by what the sleep is for.
+
+Fixed here (8, the maximum; same fix as above, all under Postgres at 0.1 CPU 6 of the 11 chosen tests failed before and 11 of 11 passed after):
+
+| test | sleep | shape and fix |
+|---|---|---|
+| `mcp_tools_tests::concurrent_reads_per_server_are_capped_and_the_call_over_the_cap_is_busy_and_not_sent` | two joined `slow900` reads | the second could meet a place that was free again; first call parks, second is made on its `started` row, agent let go |
+| `mcp_hard_qa_tests::qa_residual_a_hang_up_while_the_daily_refusal_is_written_leaves_the_reservation_burnt` | `sleep(700)` before a positive reservation assertion | poll (60 s) for the reservation instead |
+| `mcp_a5_qa_tests::qa_a5_every_fact_is_read_again_before_the_bytes_leave` (15 variants) | `sleep(400)` vs `slow1200` | parked agent, change on the `started` row |
+| `mcp_a5_qa_tests::qa_a5_roots_narrowed_during_the_wait_stop_the_bytes` (7 variants) | `sleep(400)` vs `slow1200` | same; the "narrowed to the file itself" root names `#park` (an unknown directive, a plain file) because `#slow1200` is no longer in the path |
+| `mcp_a5_qa_tests::qa_a5_the_re_check_fails_closed_when_the_database_cannot_answer` | `sleep(500)`, then a `get` with a 300 ms timeout that ENDED the squeeze early on a slow connect | squeeze on the `started` row until the pool's own count says every place is held (`in_use == max_size`), then the agent goes |
+| `mcp_a5_qa_tests::qa_a5_the_server_slot_is_released_on_every_exit_path` | `timeout(250 ms)` hang-up vs `slow1200`; `sleep(500)` before the "no stuck row" assertion | hang-up on the `started` row with the agent parked (`select!` of the call and the row), `busy` asserted, agent let go; the 500 ms is a bounded wait for "no row is `started`". Margin: between the hang-up and the let-go the call must stay inside the test's 2 s tool timeout (it was 0.95 s before) |
+| `mcp_a5_qa_tests::qa_a5_one_row_per_performed_call_in_every_outcome_and_no_content_in_any` | `timeout(200 ms)` hang-up, `sleep(1800)` | same: hang-up on the `started` row, then wait until no row is `started` |
+| `mcp_qa_tests::qa_calls_racing_a_member_removal_are_never_served_after_it_returned` | `sleep(300)` before the removal, then `served > 0` | wait until `served > 0` |
+
+Planted failures of these: `recheck` without a re-check kills the variants, the roots and the chaos tests (3 red, see test 1); the re-check that fails OPEN on a database that cannot answer (`R8MUT=failopen`) kills `qa_a5_the_re_check_fails_closed_...`; the per-server cap not enforced (`R8MUT=nocap`) kills `concurrent_reads_...` and `qa_a5_the_server_slot_...`. Not planted (a source change would be needed that a pure mutation cannot express cheaply): the residual pin, the hang-up row test, the racing removal test (each is fixed on its observable event, and their before/after is the 6-of-11 / 11-of-11 above).
+
+Left as they are (listed; none is a "let the other side get there, then assert it did" race):
+
+* `fs_commands()` of `mcp_tools_tests.rs` and `mcp_a5_qa_tests.rs`: `sleep(250 ms)` "for the agent's log to catch up", then a positive count. The agent task pushes to its log right after it has sent the answer, in the same runtime; never seen to fail. A candidate for a wake-up of `FakeAgent` (it has a `watch` channel) if it ever does; that is a change of `fake_agent.rs`, outside this slice.
+* `mcp_tl_tests.rs:313` (`sleep(1200)` for a token bucket to refill: a lower bound, longer is safe), `mcp_tools_tests.rs` brake retry loop (`sleep(600)` between up to 8 attempts) and the 50 ms poll for "agent offline": polls.
+* `mcp_a5_qa_tests.rs`: ten hang-ups in a row (`timeout(60 ms)` + `sleep(400)`: the assertion is only "no slot leaks", true whenever the hang-up lands) and the 100 ms polls for the slot.
+* `mcp_hard_qa_tests.rs`: `sleep(700)` after the COMMIT (an absence: "the reservation was NOT given back": a short sleep can only miss a bug, never fail).
+* `agent_hub_tests.rs` (656, 1330, 2686, 2700, 2702, 2943, 2945, 3652, 3658) and `command_waiter_tests/guard_qa_tests.rs` (292, 326): "let the waiter reach the full channel / the held lock, then assert it has NOT finished": absence checks, they can only under-test. 2487, 4791, guard 299 and 544: polls. 4609, 4651: the `start_paused` clock (deterministic).
+
+### Gates
+
+(measured on the final tree; see the table)
+
+### Leftovers and cleanup
+
+(filled at the end)
