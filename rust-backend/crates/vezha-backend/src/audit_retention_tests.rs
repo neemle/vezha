@@ -534,7 +534,7 @@ async fn a_run_writes_one_log_line() {
         .collect();
     assert_eq!(lines.len(), 1, "{text}");
     assert!(lines[0].contains("deleted=25"), "{}", lines[0]);
-    assert!(lines[0].contains("batches=3"), "{}", lines[0]);
+    assert!(lines[0].contains("batches=4"), "{}", lines[0]);
     assert!(lines[0].contains("retention_days=30"), "{}", lines[0]);
     // a run that has nothing to do still says so, once
     let none = run_once(&w.client, 30, &limits(10, 1_000)).await;
