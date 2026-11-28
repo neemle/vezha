@@ -41,7 +41,6 @@
 2 raw-sql-call rust-backend/crates/vezha-backend/src/client_cert_header.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/client_cert_header.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/client_cert_header.rs
-5 forbidden-crate-use rust-backend/crates/vezha-backend/src/datetime.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/disk_usage.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/enrolment_code.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/enrolment_guard.rs
@@ -191,3 +190,5 @@
 4 layer-edge rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 3 raw-sql-call rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 3 raw-sql-literal rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
+1 forbidden-crate rust-backend/crates/vezha-domain/Cargo.toml
+5 forbidden-crate-use rust-backend/crates/vezha-domain/src/datetime.rs
