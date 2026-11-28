@@ -42,8 +42,6 @@ pub(crate) mod identity_rotation;
 mod policy_wire;
 use policy_wire::{wire_ignore_reason, wire_ingest_mode, wire_ip_mismatch_policy};
 #[cfg(test)]
-mod policy_probes;
-#[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
 #[cfg(test)]
@@ -8251,3 +8249,10 @@ mod client_cert_tests;
 
 #[cfg(test)]
 mod policy_wire_tests;
+
+// The test-only probes of the policy characterization tests. They are declared HERE, with the test modules, and not
+// next to `mod policy_wire;` at the top: the source scans (`grpc_ingress_tests::production_code_only`) cut the file at
+// the first `#[cfg(test)]` line that is followed by a `mod ` line, so a test module above the production code would
+// leave them reading 43 lines of `use` (VEZHA-34 D2 QA, finding Q1).
+#[cfg(test)]
+mod policy_probes;
