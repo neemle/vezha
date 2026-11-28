@@ -2037,3 +2037,28 @@ fn qa_conformance_the_reader_decodes_sint_fields_as_zigzag() {
     let values: Vec<&str> = seen.values.iter().map(String::as_str).collect();
     assert_eq!(values, ["M.a=-2", "M.b=2", "M.c=3"]);
 }
+
+/// `live_view.proto` (the `LiveView` service: a server-streaming `Subscribe` between a server and a browser) has no frame
+/// because no implementation compiles it: a frame would prove nothing about any of its messages. The day a build script
+/// lists it, its messages are on the wire of an implementation and this test turns red until they have frames (and
+/// `root_of` / the walk know them).
+#[test]
+fn qa_conformance_live_view_has_no_frame_only_while_no_build_script_compiles_it() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut scripts = vec![manifest.join("build.rs")];
+    // the server implementation sits beside the agent in the full repository, not in the published one
+    let server = manifest.join("../rust-backend/crates/vezha-backend/build.rs");
+    if server.is_file() {
+        scripts.push(server);
+    }
+    for script in scripts {
+        let text = std::fs::read_to_string(&script)
+            .unwrap_or_else(|e| panic!("{}: {e}", script.display()));
+        assert!(
+            !text.contains("live_view"),
+            "{} compiles live_view.proto: record frames for LiveViewRequest, LiveViewResponse and LiveViewStatus (proto/conformance), \
+             let the walk of this file read them, and retire this check",
+            script.display()
+        );
+    }
+}
