@@ -54,14 +54,14 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 // the pure alerting rules live in the domain crate (VEZHA-34 D3a); named here directly, not through `compat`
 use vezha_domain::alerting::{
-    AlertRule, CooldownKey, RuleTrigger, Severity, cooldown_lock_name, effective_cooldown_secs,
-    evaluate_threshold, is_past_resolve_window, keep_worst_breach,
+    AlertRule, CooldownKey, ORPHAN_GRACE_SECS, RuleTrigger, Severity, cooldown_lock_name,
+    effective_cooldown_secs, evaluate_threshold, is_past_resolve_window, is_worse_breach,
+    keep_worst_breach,
 };
 // only the tests of this module (and of its children, through `use super::*`) name these
 #[cfg(test)]
 use vezha_domain::alerting::{
-    ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, ORPHAN_GRACE_SECS,
-    is_worse_breach, resolve_window_secs,
+    ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, resolve_window_secs,
 };
 
 use crate::alert_window::{

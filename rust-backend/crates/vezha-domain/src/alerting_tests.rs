@@ -37,8 +37,15 @@ const C: Option<Severity> = Some(Severity::Crit);
 #[test]
 fn d3a_the_threshold_decision_table() {
     // (comparator, warn, crit, average, answer)
+    type Row = (
+        &'static str,
+        (bool, i32),
+        (bool, i32),
+        f64,
+        Option<Severity>,
+    );
     #[rustfmt::skip]
-    let table: Vec<(&str, (bool, i32), (bool, i32), f64, Option<Severity>)> = vec![
+    let table: Vec<Row> = vec![
         // Above, 80 / 95, both on: at or above a threshold, the worse level first
         ("Above", (true, 80), (true, 95), 79.999, None),
         ("Above", (true, 80), (true, 95), 80.0, W),
