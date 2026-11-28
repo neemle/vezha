@@ -110,9 +110,14 @@ impl Bucket {
         }
     }
 
-    fn refill(&mut self, capacity: f64, per_sec: f64, now: Instant) {
+    /// The units the bucket would hold at `now`, without changing it.
+    fn level_at(&self, capacity: f64, per_sec: f64, now: Instant) -> f64 {
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * per_sec).min(capacity);
+        (self.tokens + elapsed * per_sec).min(capacity)
+    }
+
+    fn refill(&mut self, capacity: f64, per_sec: f64, now: Instant) {
+        self.tokens = self.level_at(capacity, per_sec, now);
         self.at = now;
     }
 
@@ -137,13 +142,26 @@ impl Bucket {
 struct TokenState {
     calls: Bucket,
     bytes: Bucket,
-    seen: Instant,
 }
 
-/// Most tokens tracked at once. Past it the idle ones go, then the least recently seen.
+impl TokenState {
+    /// How full the emptier of the two buckets would be at `now`, from 0 (spent) to 1 (full again).
+    fn fill_at(&self, settings: &LimitSettings, now: Instant) -> f64 {
+        let calls_cap = f64::from(settings.calls_per_min);
+        let bytes_cap = settings.read_bytes_per_hour as f64;
+        let calls = self.calls.level_at(calls_cap, calls_cap / 60.0, now) / calls_cap;
+        let bytes = self.bytes.level_at(bytes_cap, bytes_cap / 3600.0, now) / bytes_cap;
+        calls.min(bytes)
+    }
+}
+
+/// Most tokens tracked at once. When the table is full a new token makes room, and what goes NEVER
+/// hands a spent budget back (QA-A3-05): first the tokens whose two buckets are full again (an entry
+/// that is full is the same as no entry: forgetting it changes nothing, however long it was idle and
+/// whatever the refill time of the bucket, a minute for calls and an hour for bytes); only when every
+/// tracked token is still short of a full budget, the one that is FULLEST (the nearest to a full budget,
+/// so the least that is handed back; the keys are ids of tokens that exist, never a caller's choice).
 const MAX_TRACKED_TOKENS: usize = 10_000;
-/// A token not seen for this long is forgotten when the table is full (its buckets would be full again).
-const IDLE_FORGET: Duration = Duration::from_secs(10 * 60);
 
 /// The per-token limits (calls per minute, file bytes per hour).
 #[derive(Debug)]
@@ -168,11 +186,22 @@ impl TokenLimiter {
     ) -> T {
         let mut map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(&token) && map.len() >= MAX_TRACKED_TOKENS {
-            map.retain(|_, state| now.saturating_duration_since(state.seen) < IDLE_FORGET);
+            // ONE pass: the entries that are full again go, and the fullest of the others is noted
+            let mut fullest: Option<(Uuid, f64)> = None;
+            map.retain(|id, state| {
+                let fill = state.fill_at(&self.settings, now);
+                if fill >= 1.0 {
+                    return false;
+                }
+                if fullest.is_none_or(|(_, best)| fill > best) {
+                    fullest = Some((*id, fill));
+                }
+                true
+            });
             if map.len() >= MAX_TRACKED_TOKENS
-                && let Some(oldest) = map.iter().min_by_key(|(_, s)| s.seen).map(|(id, _)| *id)
+                && let Some((fullest, _)) = fullest
             {
-                map.remove(&oldest);
+                map.remove(&fullest);
             }
         }
         let calls_cap = f64::from(self.settings.calls_per_min);
@@ -180,9 +209,7 @@ impl TokenLimiter {
         let state = map.entry(token).or_insert_with(|| TokenState {
             calls: Bucket::full(calls_cap, now),
             bytes: Bucket::full(bytes_cap, now),
-            seen: now,
         });
-        state.seen = now;
         f(state, &self.settings)
     }
 

@@ -92,6 +92,7 @@ pub(crate) async fn get_audit_by_cluster(
             "SELECT a.id::TEXT AS id, a.actor_type, a.actor_id::TEXT AS actor_id, \
              a.action, a.resource_type, a.resource_id::TEXT AS resource_id, \
              COALESCE(a.metadata::TEXT, '{}') AS metadata, a.ip, a.created_at, \
+             EXTRACT(EPOCH FROM (now() - a.created_at))::BIGINT AS age_secs, \
              u.email AS actor_email \
              FROM audit_log a \
              LEFT JOIN app_users u ON u.id = a.actor_id \
@@ -109,9 +110,15 @@ pub(crate) async fn get_audit_by_cluster(
         .iter()
         .map(|row| {
             let metadata_raw: String = row.get("metadata");
-            let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+            let mut metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
                 .unwrap_or(serde_json::Value::Null);
             let actor_type = row.get::<_, Option<String>>("actor_type");
+            // VEZHA-25 A3 (QA-A3-14): the intent row of an MCP call is `started` until its outcome is
+            // recorded; one that nobody finished within the bound is shown as `unknown` (the stored row
+            // is not changed)
+            if actor_type.as_deref() == Some("McpToken") {
+                show_unfinished_call_as_unknown(&mut metadata, row.get::<_, i64>("age_secs"));
+            }
             // VEZHA-25 A3 (decision Q8): a row of an MCP token shows the TOKEN's name as its actor, never
             // the e-mail of the human the token acts as (its `actor_id` is that human's id)
             let token_actor = (actor_type.as_deref() == Some("McpToken"))
@@ -139,6 +146,19 @@ pub(crate) async fn get_audit_by_cluster(
         items,
     };
     Ok(Json(response))
+}
+
+/// The status an MCP call row is SHOWN with: `started` while the call may still be running, `unknown`
+/// once the row is older than `mcp::audit::STARTED_UNKNOWN_AFTER_SECS` and still `started` (the end of
+/// the call was never recorded); every other status as stored.
+pub(crate) fn show_unfinished_call_as_unknown(metadata: &mut serde_json::Value, age_secs: i64) {
+    let shown = metadata
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(|stored| crate::mcp::audit::display_status(stored, age_secs).to_string());
+    if let (Some(shown), Some(object)) = (shown, metadata.as_object_mut()) {
+        object.insert("status".to_string(), serde_json::Value::String(shown));
+    }
 }
 
 /// The actor shown for a row of an MCP token: `MCP token: <name>` (the name the minting owner chose,

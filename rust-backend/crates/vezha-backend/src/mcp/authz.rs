@@ -252,18 +252,56 @@ impl Denial {
 }
 
 /// A call that is allowed, with what the endpoint needs to carry it out and to audit it.
+///
+/// TL-A3-01: "authorise before perform" is a property of the TYPES. The fields are PRIVATE to this module
+/// and the only constructor is [`decide`] (the pure function of the rules), so a `Granted` exists only
+/// for a call that the rules allowed; the rest of the crate reads it through the accessors. The next
+/// step, [`super::audit::begin_call`], takes a `&Granted` and mints the `Permit` that the executor of a
+/// tool needs, so the chain `authorize_call` (a `Granted`) -> `begin_call` (a `Permit`, the intent row
+/// written) -> the agent call is the only way to a call, and the compiler enforces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Granted {
-    pub(crate) token_id: Uuid,
-    pub(crate) token_name: String,
-    pub(crate) cluster_id: Uuid,
-    pub(crate) minting_user: Uuid,
-    pub(crate) server_id: Uuid,
+    token_id: Uuid,
+    token_name: String,
+    cluster_id: Uuid,
+    minting_user: Uuid,
+    server_id: Uuid,
     /// The grant's level (at least the tool's) and the server's effective mode.
-    pub(crate) grant: Level,
-    pub(crate) mode: Mode,
+    grant: Level,
+    mode: Mode,
     /// The cloud roots of the server (a JSON text), sent with EVERY file command.
-    pub(crate) roots_json: Option<String>,
+    roots_json: Option<String>,
+}
+
+impl Granted {
+    pub(crate) fn token_id(&self) -> Uuid {
+        self.token_id
+    }
+    pub(crate) fn token_name(&self) -> &str {
+        &self.token_name
+    }
+    pub(crate) fn cluster_id(&self) -> Uuid {
+        self.cluster_id
+    }
+    /// The user the token acts as.
+    pub(crate) fn minting_user(&self) -> Uuid {
+        self.minting_user
+    }
+    pub(crate) fn server_id(&self) -> Uuid {
+        self.server_id
+    }
+    /// The level of the token's grant on the server.
+    pub(crate) fn grant(&self) -> Level {
+        self.grant
+    }
+    /// The server's effective mode (`full` already folded back to `read` once its time box ended).
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
+    /// The cloud roots (a JSON text) to send with EVERY file command.
+    pub(crate) fn roots_json(&self) -> Option<&str> {
+        self.roots_json.as_deref()
+    }
 }
 
 /// The rules 1 to 9 on the facts of one snapshot (see the module comment). Pure.
@@ -393,9 +431,10 @@ pub(crate) async fn explicit_owner_may_grant(
 ///
 /// In order: the platform switch; the global brake on credentials that are not tokens; the shape of the
 /// credential (a text that cannot be a token is refused before any query); the lookup by hash (an
-/// unknown token counts against the brake); the token's own rate limit; [`authorize`]; and, unless the
-/// token itself was refused or the database was not there, the record of the use (`last_used_at` and
-/// `last_used_ip`, best effort).
+/// unknown token, and a revoked or expired one, counts against the brake); the token's own rate limit
+/// (a revoked or expired token is charged to it too); [`authorize`]; and, unless the token itself was
+/// refused or the database was not there, the record of the use (`last_used_at` and `last_used_ip`,
+/// best effort; the address is stored only when it parses, `audit::clean_ip`).
 ///
 /// A connection is held only for the reads of the decision; nothing external is called under it.
 pub(crate) async fn authorize_call(
@@ -434,13 +473,22 @@ pub(crate) async fn authorize_call(
         runtime.negative.record_failure(now);
         return Err(Denial::InvalidToken);
     };
-    if row.revoked {
-        runtime.tokens.forget(row.id);
-        return Err(Denial::TokenRevoked);
-    }
-    if row.expired {
-        runtime.tokens.forget(row.id);
-        return Err(Denial::TokenExpired);
+    // A token that is revoked or expired is a credential that is not live, whoever holds it (the
+    // likeliest holder of a well-formed token that is refused is the one it leaked to): it counts
+    // against the global brake like an unknown token, AND it is charged to its own bucket, so it is
+    // limited at the rate of a live token (QA-A3-10). The bucket is NOT forgotten here: forgetting it
+    // would hand the budget back at every call.
+    if row.revoked || row.expired {
+        runtime.negative.record_failure(now);
+        runtime
+            .tokens
+            .try_call(row.id, now)
+            .map_err(Denial::RateLimited)?;
+        return Err(if row.revoked {
+            Denial::TokenRevoked
+        } else {
+            Denial::TokenExpired
+        });
     }
     runtime
         .tokens
@@ -454,8 +502,30 @@ pub(crate) async fn authorize_call(
             | Denial::InvalidToken
             | Denial::Unavailable)
     );
-    if !token_refused && let Err(err) = repo::touch_token(client, row.id, ip).await {
+    // only an address that parses is stored (QA-A3-15): anything else is recorded as no address
+    let ip = ip.and_then(super::audit::clean_ip);
+    if !token_refused && let Err(err) = repo::touch_token(client, row.id, ip.as_deref()).await {
         tracing::debug!(error = %error_chain(&err), "mcp: last_used could not be recorded");
     }
     outcome
+}
+
+// (this block stays LAST in the file: the source scans of the tests cut the production text at the first
+// `#[cfg(test)]`)
+#[cfg(test)]
+impl Granted {
+    /// A `Granted` for a test of the audit API that needs no database. TEST BUILDS ONLY: no production
+    /// code can name this function (`decide` is the one constructor).
+    pub(crate) fn for_tests(token_id: Uuid, server_id: Uuid) -> Self {
+        Granted {
+            token_id,
+            token_name: "ci bot".to_string(),
+            cluster_id: Uuid::from_u128(1),
+            minting_user: Uuid::from_u128(2),
+            server_id,
+            grant: Level::Read,
+            mode: Mode::Read,
+            roots_json: Some("[\"/var/log\"]".to_string()),
+        }
+    }
 }

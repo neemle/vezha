@@ -382,7 +382,7 @@ pub(crate) fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router
             "/api/clusters/{cluster_id}/servers/{server_id}/mcp/probe",
             get(probe_server_mcp),
         )
-        .route("/mcp", post(mcp_endpoint))
+        .route("/mcp", any(mcp_endpoint))
         .fallback(spa_fallback);
 
     if expose_swagger {

@@ -126,7 +126,8 @@ pub(crate) struct CallFacts {
     /// The server exists, and the cluster it belongs to.
     pub(crate) server_cluster: Option<Uuid>,
     pub(crate) server_paused: bool,
-    /// `servers.identity_secret IS NOT NULL` (decision Q5).
+    /// `servers.identity_secret` is present AND not empty (decision Q5; QA-A3-09: a secret of zero
+    /// bytes is no secret, it is read like NULL).
     pub(crate) server_has_identity: bool,
     pub(crate) server_capabilities: Vec<String>,
     /// The token's grant on the server: its level and the reserved approval flag.
@@ -163,7 +164,7 @@ pub(crate) async fn load_call_facts(
                 " AS cluster_hidden, \
                s.cluster_id AS server_cluster, \
                COALESCE(s.platform_paused, FALSE) AS server_paused, \
-               COALESCE(s.identity_secret IS NOT NULL, FALSE) AS server_has_identity, \
+               COALESCE(length(s.identity_secret) > 0, FALSE) AS server_has_identity, \
                COALESCE(s.agent_capabilities, '{}'::TEXT[]) AS server_capabilities, \
                g.level AS grant_level, \
                COALESCE(g.requires_approval, FALSE) AS grant_requires_approval, \
@@ -325,7 +326,9 @@ pub(crate) async fn set_server_mode(
 /// Is `user_id` an EXPLICIT owner of the cluster: `clusters.owner_id`, or a `cluster_members` row
 /// whose role is `Owner`? The rule behind "who may create a grant" (decision Q3): a platform admin
 /// and a holder of a legacy `cluster_access_grants` row rank as Owner on every other gate and are
-/// deliberately NOT asked here. A cluster whose owner is deleted is hidden from everybody.
+/// deliberately NOT asked here. A cluster whose owner is deleted is hidden from everybody, and the user
+/// himself must be in good standing (present, not deleted, not blocked, not platform-paused: the three
+/// marks of `owner_standing`, QA-A3-13), so the rule does not depend on the caller having asked first.
 pub(crate) async fn is_explicit_owner(
     client: &Client,
     cluster_id: Uuid,
@@ -339,6 +342,9 @@ pub(crate) async fn is_explicit_owner(
                 AND ",
                 crate::owner_standing::cluster_visible_to_members_sql!("FALSE"),
                 " \
+                AND EXISTS (SELECT 1 FROM app_users u WHERE u.id = $2 \
+                              AND u.deleted_at IS NULL AND u.blocked_at IS NULL \
+                              AND NOT COALESCE(u.platform_paused, FALSE)) \
                 AND (c.owner_id = $2 \
                      OR EXISTS (SELECT 1 FROM cluster_members m \
                                  WHERE m.cluster_id = c.id AND m.user_id = $2 AND m.role = 'Owner'))"
@@ -349,7 +355,8 @@ pub(crate) async fn is_explicit_owner(
     Ok(row.is_some())
 }
 
-/// Stores the BOUNDED capability set of an admitted Hello on the server row.
+/// Stores the BOUNDED capability set of an admitted Hello on the server row, only when it CHANGED (TL-A3-04:
+/// a reconnect of an agent that says what it said before writes no tuple; 0 rows then).
 pub(crate) async fn set_agent_capabilities(
     client: &Client,
     server_id: Uuid,
@@ -357,21 +364,24 @@ pub(crate) async fn set_agent_capabilities(
 ) -> Result<u64, Error> {
     client
         .execute(
-            "UPDATE servers SET agent_capabilities = $2 WHERE id = $1",
+            "UPDATE servers SET agent_capabilities = $2 \
+              WHERE id = $1 AND agent_capabilities IS DISTINCT FROM $2",
             &[&server_id, &capabilities],
         )
         .await
 }
 
-/// One audit row of an MCP call: `actor_type` is `McpToken` and `actor_id` the minting user. The
-/// caller decides what a failure means (the MCP audit is FAIL CLOSED, see `audit`); the metadata is a
-/// JSON text built by `audit::metadata_json`, which has no field for content.
-pub(crate) async fn insert_audit_row(client: &Client, row: &AuditRow<'_>) -> Result<u64, Error> {
-    client
-        .execute(
+/// One audit row of an MCP call: `actor_type` is `McpToken` and `actor_id` the minting user; returns the
+/// id of the row (the intent row of a performed call is finished by it). The caller decides what a
+/// failure means (the MCP audit is FAIL CLOSED, see `audit`); the metadata is a JSON text built by
+/// `audit`, which has no field for content.
+pub(crate) async fn insert_audit_row(client: &Client, row: &AuditRow<'_>) -> Result<Uuid, Error> {
+    let found = client
+        .query_one(
             "INSERT INTO audit_log \
                  (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata, ip) \
-             VALUES (gen_random_uuid(), $1, 'McpToken', $2, $3, $4, $5, $6::TEXT::JSONB, $7)",
+             VALUES (gen_random_uuid(), $1, 'McpToken', $2, $3, $4, $5, $6::TEXT::JSONB, $7) \
+             RETURNING id",
             &[
                 &row.cluster_id,
                 &row.actor_id,
@@ -381,6 +391,26 @@ pub(crate) async fn insert_audit_row(client: &Client, row: &AuditRow<'_>) -> Res
                 &row.metadata_json,
                 &row.ip,
             ],
+        )
+        .await?;
+    Ok(found.get("id"))
+}
+
+/// Records the outcome of a performed call on its intent row: merges `patch_json` (the status, the
+/// reason word, the bytes, the digest, the duration) into the metadata, once. Only an MCP call row that
+/// is still `started` changes (a row that was finished, or is not one, is 0 rows), so a second finish
+/// can never rewrite the first and no other row can be reached by an id.
+pub(crate) async fn finish_audit_row(
+    client: &Client,
+    id: Uuid,
+    patch_json: &str,
+) -> Result<u64, Error> {
+    client
+        .execute(
+            "UPDATE audit_log SET metadata = metadata || $2::TEXT::JSONB \
+              WHERE id = $1 AND actor_type = 'McpToken' AND action = 'McpCall' \
+                AND metadata->>'status' = 'started'",
+            &[&id, &patch_json],
         )
         .await
 }

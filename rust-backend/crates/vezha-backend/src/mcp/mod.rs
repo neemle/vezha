@@ -10,11 +10,17 @@
 //! |---|---|
 //! | `repo` | every statement on the MCP tables, the audit insert, the capabilities store |
 //! | `token` | the `vzm_` token: generation, SHA-256, name and lifetime rules, the header-only reader |
-//! | `authz` | the per-call decision (`Denial`, `decide`, `authorize`, `authorize_call`) |
-//! | `audit` | the metadata-only, fail-closed audit row; the coalescer of denied calls |
+//! | `authz` | the per-call decision (`Denial`, `decide`, `authorize`, `authorize_call`); `Granted` is built only by `decide` |
+//! | `audit` | the metadata-only audit: the two-phase row of a performed call (`begin_call` -> `Permit` -> `finish_call`), the final row of a denied one, the coalescer of denied calls |
 //! | `limits` | the per-token and the global negative limiter |
 //! | `capabilities` | the bound on `Hello.capabilities` (N2) |
 //! | `admin`, `endpoint` | the route stubs of A4 and A5 |
+//!
+//! "Authorise before perform" and "audit before perform" are TYPES, not conventions (TL-A3-01): the one
+//! way to a call is `authz::authorize_call` (a `Granted`, private fields, built only by `decide`) ->
+//! `audit::begin_call(&Granted)` (writes the intent row, fail closed, and mints the `Permit`) -> the
+//! executor of the tool, which takes `&Permit` -> `audit::finish_call(Permit, outcome)` (best effort).
+//! Code that has no `Permit` cannot name the executor's argument, so it cannot perform.
 //!
 //! Four layers must all say yes at every call, and each is read live (nothing is cached): the platform
 //! (`MCP_ENABLED`), the server (`server_mcp_settings.mode`), the token (`mcp_token_grants`) and the

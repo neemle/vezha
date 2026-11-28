@@ -107,7 +107,7 @@ route /api/clusters/{cluster_id}/mcp/tokens/{token_id} => delete:revoke_mcp_toke
 route /api/clusters/{cluster_id}/mcp/revoke-all => post:revoke_all_mcp_tokens
 route /api/clusters/{cluster_id}/servers/{server_id}/mcp => get:get_server_mcp,put:put_server_mcp
 route /api/clusters/{cluster_id}/servers/{server_id}/mcp/probe => get:probe_server_mcp
-route /mcp => post:mcp_endpoint
+route /mcp => any:mcp_endpoint
 fallback spa_fallback
 cond expose_swagger
 route /swagger => get:swagger_ui

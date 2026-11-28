@@ -496,7 +496,8 @@ CREATE TABLE IF NOT EXISTS revoked_agent_certs (
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS agent_capabilities TEXT[] NOT NULL DEFAULT '{}';
 
 -- The MCP access tokens of a cluster. ONLY the SHA-256 of the token is stored (`token_hash`) with its
--- first 12 characters (`token_prefix`, `vzm_` and 8 more, for the list); no column holds the token.
+-- first 10 characters (`token_prefix`, `vzm_` and the 6 character PUBLIC id, which is independent of the
+-- secret, for the list); no column holds the token.
 -- `created_by` is the user the token ACTS as: every call re-derives that user's standing and role.
 -- `expires_at` is mandatory. A token dies with its cluster, its minting user and (grants) its servers.
 CREATE TABLE IF NOT EXISTS mcp_tokens (
@@ -569,6 +570,75 @@ BEGIN
     END IF;
 END
 $vezha25t$;
+
+-- VEZHA-25 A3 QA-fix batch. Additive and idempotent like the rest.
+--
+-- QA-A3-15, defence in depth: the address a token was last used from is at most 64 characters (the
+-- application stores only text that parses as an IP address, at most 45).
+DO $vezha25c$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'mcp_tokens_last_used_ip_len' AND conrelid = 'mcp_tokens'::regclass
+    ) THEN
+        ALTER TABLE mcp_tokens ADD CONSTRAINT mcp_tokens_last_used_ip_len
+            CHECK (last_used_ip IS NULL OR char_length(last_used_ip) <= 64);
+    END IF;
+END
+$vezha25c$;
+
+-- QA-A3-11: the Owner's role is `clusters.owner_id`, which the member trigger does not see. When
+-- ownership moves, the tokens of BOTH users (the old owner loses a role, the new one gains one: a role
+-- change either way, as in `cluster_members`) are revoked in the same statement, so ownership coming
+-- back cannot revive a token. The rule lives in the database, so every way of changing the owner has it.
+CREATE OR REPLACE FUNCTION mcp_revoke_tokens_of_changed_owner() RETURNS trigger AS $vezha25o$
+BEGIN
+    UPDATE mcp_tokens
+       SET revoked_at = NOW(), revoked_reason = 'owner_changed'
+     WHERE cluster_id = NEW.id AND created_by IN (OLD.owner_id, NEW.owner_id) AND revoked_at IS NULL;
+    RETURN NULL;
+END
+$vezha25o$ LANGUAGE plpgsql;
+DO $vezha25o2$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'trg_mcp_owner_changed' AND tgrelid = 'clusters'::regclass
+    ) THEN
+        CREATE TRIGGER trg_mcp_owner_changed
+            AFTER UPDATE OF owner_id ON clusters
+            FOR EACH ROW WHEN (OLD.owner_id IS DISTINCT FROM NEW.owner_id)
+            EXECUTE FUNCTION mcp_revoke_tokens_of_changed_owner();
+    END IF;
+END
+$vezha25o2$;
+
+-- QA-A3-16: a server that is re-homed (its `cluster_id` changes) starts again for its new cluster: the
+-- mode goes back to `off`, the time box and the cloud roots are cleared (they were the previous
+-- owner's choices) and the grants of the previous cluster's tokens are dropped. Nothing of the
+-- previous owner's settings can be inherited by the new owner.
+CREATE OR REPLACE FUNCTION mcp_reset_server_on_rehome() RETURNS trigger AS $vezha25s$
+BEGIN
+    DELETE FROM mcp_token_grants WHERE server_id = NEW.id;
+    UPDATE server_mcp_settings
+       SET mode = 'off', full_until = NULL, roots = '[]'::JSONB, updated_by = NULL, updated_at = NOW()
+     WHERE server_id = NEW.id;
+    RETURN NULL;
+END
+$vezha25s$ LANGUAGE plpgsql;
+DO $vezha25s2$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'trg_mcp_server_rehomed' AND tgrelid = 'servers'::regclass
+    ) THEN
+        CREATE TRIGGER trg_mcp_server_rehomed
+            AFTER UPDATE OF cluster_id ON servers
+            FOR EACH ROW WHEN (OLD.cluster_id IS DISTINCT FROM NEW.cluster_id)
+            EXECUTE FUNCTION mcp_reset_server_on_rehome();
+    END IF;
+END
+$vezha25s2$;
 "#;
 
 pub(crate) const METRICS_SCHEMA_SQL: &str = r#"
