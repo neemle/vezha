@@ -238,10 +238,8 @@ fn result_case(
                         }
                     }
                 }
-                None if code.is_some() => {
-                    if !r.output.is_empty() {
-                        return Err("a refusal before decoding has no body".to_string());
-                    }
+                None if code.is_some() && !r.output.is_empty() => {
+                    return Err("a refusal before decoding has no body".to_string());
                 }
                 None => {}
             }

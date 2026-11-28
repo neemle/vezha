@@ -214,7 +214,10 @@ mkroot
 printf 'syntax = "proto3";\n' >"$r/proto/vezha/v1/extra.proto"
 rc=0; bash "$sync_sh" --relock --root "$r" >/dev/null 2>&1 || rc=$?
 if [ "$rc" = 0 ]; then ok "sync.sh --relock after a proto change exits 0"; else bad "relock exit $rc"; fi
-expect_cm 0 "after the re-pin (same commit as the change) the check is green again" "7 files"
+# the report names the number of files: of the whole tree (it grows with every conformance frame; the old literal
+# "7 files" only matched by accident, as the tail of "37 files")
+nfiles=$(find "$r/proto" -type f | wc -l | tr -d ' ')
+expect_cm 0 "after the re-pin (same commit as the change) the check is green again" ", ${nfiles} files,"
 
 printf '[3] sync.sh: relock rules\n'
 mkroot
