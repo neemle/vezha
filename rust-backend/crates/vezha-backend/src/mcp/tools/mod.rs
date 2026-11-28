@@ -44,7 +44,7 @@ use uuid::Uuid;
 use super::audit::{self, CallOutcome, CallRecord, CallRequest, Outcome, Permit, Settled};
 use super::authz::{Denial, Granted, Level, Mode};
 use super::protocol::Fault;
-use super::repo::{self, GrantRow, Store, TokenRow};
+use super::repo::{self, Db, GrantRow, TokenRow};
 use super::token;
 use crate::{ApiError, AppState, codes};
 
@@ -547,7 +547,7 @@ where
                 );
                 unavailable()
             })?;
-            audit::begin_call(Store::new(&guard), &granted, &plan.request(&caller))
+            audit::begin_call(Db::new(&guard), &granted, &plan.request(&caller))
                 .await
                 .map_err(|failed| Failure::Http(failed.into_api_error()))?
         };
@@ -587,7 +587,7 @@ async fn recheck(state: &AppState, caller: &Caller, permit: &Permit<'_>, done: D
     let refusal = match state.business_db.get().await {
         Ok(guard) => {
             match super::authz::authorize(
-                Store::new(&guard),
+                Db::new(&guard),
                 &caller.token,
                 server,
                 super::authz::FS_READ,
@@ -621,7 +621,7 @@ async fn recheck(state: &AppState, caller: &Caller, permit: &Permit<'_>, done: D
 async fn finish_row(state: &AppState, permit: Permit<'_>, outcome: &CallOutcome) {
     match state.business_db.get().await {
         Ok(guard) => {
-            let _ = audit::finish_call(Store::new(&guard), permit, outcome).await;
+            let _ = audit::finish_call(Db::new(&guard), permit, outcome).await;
         }
         Err(err) => {
             tracing::warn!(
@@ -678,7 +678,7 @@ where
             coalesced: 0,
         },
     );
-    audit::write(Store::new(&guard), &record)
+    audit::write(Db::new(&guard), &record)
         .await
         .map_err(|failed| Failure::Http(failed.into_api_error()))?;
     Ok(done.reply)
@@ -711,7 +711,7 @@ pub(crate) async fn audit_refused(
             coalesced: carried,
         },
     );
-    let _ = audit::write(Store::new(&guard), &record).await;
+    let _ = audit::write(Db::new(&guard), &record).await;
 }
 
 /// The row of a REQUEST refused before any tool was named (a revoked or expired token, a limit of the

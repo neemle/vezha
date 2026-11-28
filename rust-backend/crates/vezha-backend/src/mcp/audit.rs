@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::authz::Granted;
-use super::repo::{self, Store};
+use super::repo::{self, Db};
 
 /// The action of an MCP tool call.
 pub(crate) const ACTION_CALL: &str = "McpCall";
@@ -315,7 +315,7 @@ impl AuditFailed {
 /// logged with the action and the cause (`record_audit_write_failure`, the pipeline's own gauge of a
 /// gap), never with the row. The `ip` is cleaned here ([`clean_ip`]), so no caller can store a text.
 async fn insert_row(
-    store: Store<'_>,
+    store: Db<'_>,
     record: &CallRecord<'_>,
     metadata: &str,
 ) -> Result<Uuid, AuditFailed> {
@@ -348,7 +348,7 @@ async fn insert_row(
 /// Writes the FINAL row of `record` in one statement: the row of a call that performed nothing (a denied
 /// or rate-limited one, which is not a safety matter), whose status is already known. `Err` when the
 /// insert failed.
-pub(crate) async fn write(store: Store<'_>, record: &CallRecord<'_>) -> Result<(), AuditFailed> {
+pub(crate) async fn write(store: Db<'_>, record: &CallRecord<'_>) -> Result<(), AuditFailed> {
     let metadata = metadata_json(record);
     insert_row(store, record, &metadata).await.map(|_| ())
 }
@@ -397,7 +397,7 @@ impl<'g> Permit<'g> {
 /// no `Permit`, so no executor can be called. The row is `INSERT ... RETURNING id`; the actor, the token
 /// and the server come from the [`Granted`].
 pub(crate) async fn begin_call<'g>(
-    store: Store<'_>,
+    store: Db<'_>,
     granted: &'g Granted,
     request: &CallRequest<'_>,
 ) -> Result<Permit<'g>, AuditFailed> {
@@ -433,7 +433,7 @@ pub(crate) async fn begin_call<'g>(
 /// is gone, the row was finished already) is counted and logged without content and the row stays
 /// `started` ([`Finished::Unrecorded`]). Consumes the permit.
 pub(crate) async fn finish_call(
-    store: Store<'_>,
+    store: Db<'_>,
     permit: Permit<'_>,
     outcome: &CallOutcome,
 ) -> Finished {
@@ -477,7 +477,7 @@ pub(crate) async fn audited_with<'g, T>(
 /// it, best effort.
 #[cfg_attr(not(test), allow(dead_code))] // the database-tier tests of the lifecycle use it; see `audited_with`
 pub(crate) async fn audited<'g, T>(
-    store: Store<'_>,
+    store: Db<'_>,
     granted: &'g Granted,
     request: &CallRequest<'_>,
     perform: impl AsyncFnOnce(&Permit<'g>) -> (T, CallOutcome),

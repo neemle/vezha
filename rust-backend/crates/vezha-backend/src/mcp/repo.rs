@@ -12,18 +12,26 @@ use uuid::Uuid;
 
 use crate::datetime::Timestamp;
 
-/// The store (TL-A3-07): the connection of one unit of work behind the ONE name the rest of `mcp/` knows
-/// for it. `authz`, `audit` and `capabilities` take a `Store` and name no driver type, so the day the
-/// adapter crate exists (VEZHA-35) `Store` becomes the port and this file moves as it is. A `Store` is a
-/// borrowed handle (`Copy`): it owns nothing and starts no transaction.
+/// The database handle (TL-A3-07; the TL called it `Store`, a name the guard `auth_f1_tests` keeps out of
+/// production code since VEZHA-33 F2 deleted the in-memory `Store`): the connection of one unit of work
+/// behind the ONE name the rest of `mcp/` knows for it. `authz`, `audit` and `capabilities` take a `Db`
+/// and name no driver type, so the day the adapter crate exists (VEZHA-35) `Db` becomes the port and this
+/// file moves as it is. A `Db` is a borrowed handle (`Copy`): it owns nothing and starts no transaction.
 ///
 /// The methods are the statements those three files need; the statements of the administration
 /// (`admin.rs`, which runs them inside a transaction of its own) stay free functions on a
 /// `GenericClient`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Store<'a>(&'a Client);
+pub(crate) struct Db<'a>(&'a Client);
 
-impl<'a> Store<'a> {
+/// A caller that holds a plain connection (the Hello admission of `grpc_modes`) passes it as it is.
+impl<'a> From<&'a Client> for Db<'a> {
+    fn from(client: &'a Client) -> Self {
+        Self(client)
+    }
+}
+
+impl<'a> Db<'a> {
     pub(crate) fn new(client: &'a Client) -> Self {
         Self(client)
     }

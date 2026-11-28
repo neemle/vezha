@@ -16,7 +16,7 @@ use crate::codes;
 use crate::mcp::authz::{
     self, Denial, FS_READ, Granted, Level, Mode, Requirement, decide, licence_gate,
 };
-use crate::mcp::repo::{self, CallFacts, Store, TokenRow};
+use crate::mcp::repo::{self, CallFacts, Db, TokenRow};
 use crate::mcp::token::{self, GeneratedToken};
 use crate::mcp_store_tests::World;
 
@@ -841,7 +841,7 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
             "{who} has no explicit role in the cluster"
         );
         assert!(
-            !authz::explicit_owner_may_grant(Store::new(&world.client), world.cluster, user.id)
+            !authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, user.id)
                 .await
                 .unwrap(),
             "{who} must not create grants"
@@ -859,19 +859,19 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
     );
     // a plain Admin member may not create a grant; the cluster's owner may
     assert!(
-        !authz::explicit_owner_may_grant(Store::new(&world.client), world.cluster, world.admin.id)
+        !authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.admin.id)
             .await
             .unwrap()
     );
     assert!(
-        authz::explicit_owner_may_grant(Store::new(&world.client), world.cluster, world.owner.id)
+        authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.owner.id)
             .await
             .unwrap()
     );
     // the owner of ANOTHER cluster is no owner of this one
     assert!(
         !authz::explicit_owner_may_grant(
-            Store::new(&world.client),
+            Db::new(&world.client),
             world.cluster,
             world.other_owner.id
         )
@@ -886,7 +886,7 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
         ))
         .await;
     assert!(
-        authz::explicit_owner_may_grant(Store::new(&world.client), world.cluster, world.admin.id)
+        authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.admin.id)
             .await
             .unwrap()
     );
@@ -897,7 +897,7 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
         ))
         .await;
     assert!(
-        !authz::explicit_owner_may_grant(Store::new(&world.client), world.cluster, world.admin.id)
+        !authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.admin.id)
             .await
             .unwrap(),
         "the cluster of a deleted owner is hidden from everybody"

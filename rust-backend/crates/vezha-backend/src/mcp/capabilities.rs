@@ -13,7 +13,7 @@
 
 use uuid::Uuid;
 
-use super::repo::Store;
+use super::repo::Db;
 
 /// The capability of an agent that answers the file commands with content (contract 1.1.0).
 pub(crate) const CAP_MCP_FS_V1: &str = "mcp_fs_v1";
@@ -52,9 +52,13 @@ pub(crate) fn has(bounded: &[String], capability: &str) -> bool {
 /// Stores the bounded set of an ADMITTED Hello on the server row. Best effort, in a statement of its
 /// own (a database that does not have the column yet must not take the Hello's other columns with
 /// it): a failure leaves the previous set, which can only make the gate refuse. Never logs an entry.
-pub(crate) async fn record_hello_capabilities(store: Store<'_>, server_id: Uuid, raw: &[String]) {
+pub(crate) async fn record_hello_capabilities<'a>(
+    db: impl Into<Db<'a>>,
+    server_id: Uuid,
+    raw: &[String],
+) {
     let bounded = bound(raw);
-    if let Err(err) = store.set_agent_capabilities(server_id, &bounded).await {
+    if let Err(err) = db.into().set_agent_capabilities(server_id, &bounded).await {
         tracing::warn!(%server_id, error = %crate::error_chain(&err), "could not store the agent capabilities");
     }
 }

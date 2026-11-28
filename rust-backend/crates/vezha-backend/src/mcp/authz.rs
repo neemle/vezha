@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use super::capabilities::{self, CAP_MCP_FS_V1};
 use super::limits::Retry;
-use super::repo::{CallFacts, Store, TokenRow};
+use super::repo::{CallFacts, Db, TokenRow};
 use super::token;
 use crate::{ApiError, AppState, cluster_role_rank, error_chain};
 
@@ -396,7 +396,7 @@ pub(crate) fn licence_gate<E>(level: Result<Option<String>, E>) -> Result<(), De
 /// The rules for one token and one server on the connection `client`: the facts of one snapshot, the
 /// decision, then the licence. A failing read is [`Denial::Unavailable`], never a pass.
 pub(crate) async fn authorize(
-    store: Store<'_>,
+    store: Db<'_>,
     token: &TokenRow,
     server_id: Uuid,
     requirement: Requirement,
@@ -422,7 +422,7 @@ pub(crate) async fn authorize(
 /// Decision Q3: only an EXPLICIT cluster owner. A platform admin and a legacy grant holder are not
 /// (they may list and revoke; that is `admin`'s rule, not this one).
 pub(crate) async fn explicit_owner_may_grant(
-    store: Store<'_>,
+    store: Db<'_>,
     cluster_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, tokio_postgres::Error> {
@@ -463,7 +463,7 @@ pub(crate) async fn authorize_call(
         );
         Denial::Unavailable
     })?;
-    let store = Store::new(&guard);
+    let store = Db::new(&guard);
     let hash = token::hash(plain);
     let found = store.find_token_by_hash(&hash).await.map_err(|err| {
         tracing::warn!(error = %error_chain(&err), "mcp: the token lookup failed");
