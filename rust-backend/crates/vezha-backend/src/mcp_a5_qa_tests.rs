@@ -1670,10 +1670,7 @@ async fn qa_a5_roots_and_paths_sent_to_the_agent_are_bounded() {
     rig.world
         .exec(&format!(
             "UPDATE server_mcp_settings SET roots = '{}'::jsonb WHERE server_id = '{server}'",
-            json!(roots)
-                .to_string()
-                .replace('\'', "''")
-                .replace("\\u0000", "\\u0000")
+            json!(roots).to_string().replace('\'', "''")
         ))
         .await;
     let _ = rig.read("/r1/file").await;
