@@ -281,8 +281,8 @@ fn qa_d3b_the_create_agrees_with_the_old_route_on_a_random_sample() {
             1 => Some(rng.next() as i32),
             _ => *rng.pick(&THRESHOLDS),
         };
-        let warn = (rng.next() % 4 != 0, threshold(&mut rng));
-        let crit = (rng.next() % 4 != 0, threshold(&mut rng));
+        let warn = (!rng.next().is_multiple_of(4), threshold(&mut rng));
+        let crit = (!rng.next().is_multiple_of(4), threshold(&mut rng));
         let cooldown = match rng.next() % 4 {
             0 => Some(rng.next() as i32),
             _ => *rng.pick(&COOLDOWNS),
@@ -383,7 +383,7 @@ fn qa_d3b_the_update_agrees_with_the_old_route_on_a_random_sample() {
     for _ in 0..400_000 {
         let stored_comparator = *rng.pick(&COMPARATORS);
         let level = |rng: &mut Rng| {
-            let flag = rng.next() % 2 == 0;
+            let flag = rng.next().is_multiple_of(2);
             let threshold = match rng.next() % 3 {
                 0 => rng.next() as i32,
                 _ => rng.pick(&THRESHOLDS).unwrap_or(0),
@@ -572,10 +572,16 @@ fn qa_d3b_the_merged_thresholds_are_the_old_ones() {
     let mut rng = Rng(0x1234_5678_9abc_def1);
     for _ in 0..200_000 {
         let stored_comparator = *rng.pick(&COMPARATORS);
-        let stored_warn = (rng.next() % 2 == 0, rng.pick(&THRESHOLDS).unwrap_or(0));
-        let stored_crit = (rng.next() % 2 == 0, rng.pick(&THRESHOLDS).unwrap_or(0));
+        let stored_warn = (
+            rng.next().is_multiple_of(2),
+            rng.pick(&THRESHOLDS).unwrap_or(0),
+        );
+        let stored_crit = (
+            rng.next().is_multiple_of(2),
+            rng.pick(&THRESHOLDS).unwrap_or(0),
+        );
         let rule = stored_rule(stored_comparator, stored_warn, stored_crit);
-        let comparator: Option<&str> = if rng.next() % 2 == 0 {
+        let comparator: Option<&str> = if rng.next().is_multiple_of(2) {
             None
         } else {
             Some(*rng.pick(&COMPARATORS))

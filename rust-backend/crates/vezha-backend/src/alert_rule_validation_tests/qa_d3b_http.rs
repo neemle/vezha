@@ -358,6 +358,7 @@ async fn run_create_corpus(w: &World, transcript: &mut Vec<String>) {
 }
 
 /// The states a stored rule can be in: `(label, comparator, warn (on, threshold), crit (on, threshold), cooldown)`.
+#[allow(clippy::type_complexity)]
 const STORED: [(&str, &str, (bool, i32), (bool, i32), i32); 9] = [
     ("above both on 70/90", "Above", (true, 70), (true, 90), 300),
     ("below both on 30/10", "Below", (true, 30), (true, 10), 300),
