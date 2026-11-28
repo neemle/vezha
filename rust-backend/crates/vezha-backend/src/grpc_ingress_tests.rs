@@ -13021,6 +13021,15 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
             "alerting.rs",
             include_str!("../../vezha-domain/src/alerting.rs"),
         ),
+        // the message judgement and the dimension filter that moved out of alert_eval.rs (VEZHA-34 D3a2)
+        (
+            "alerting_judge.rs",
+            include_str!("../../vezha-domain/src/alerting_judge.rs"),
+        ),
+        (
+            "alerting_filter.rs",
+            include_str!("../../vezha-domain/src/alerting_filter.rs"),
+        ),
         // the pure licence resolver takes its date as an argument (VEZHA-162)
         (
             "licence_resolver.rs",

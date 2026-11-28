@@ -7,7 +7,7 @@ license.workspace = true
 # VEZHA-34 D1: the domain crate of the hexagon (rulebook 201, 201.1; layer `domain` of ci/arch/architecture.toml):
 # values and rules, pure. Allowed dependencies: `time`, `uuid`, `serde` (derive) and nothing else; a driver, an ORM, a
 # web or integration crate, an async runtime or `anyhow` is a finding of the arch gate (`forbidden-crate`). The crate
-# declares only what its modules use today (`time`, `uuid`); `serde` comes with the slice that needs it.
+# declares only what its modules use today (`time`, `uuid`, and since D3a2 `serde`, `serde_json`, `sha2`).
 # `cargo tree -p vezha-domain -e normal --prefix none` is pinned by scripts/ci/check-domain-deps.sh.
 
 [features]
@@ -27,5 +27,14 @@ time = { workspace = true }
 # VEZHA-34 D3a: the id type of the alerting rules (`alerting`). The workspace entry carries no features, so no `v4` (a random
 # source): ids come in as arguments, and scripts/ci/check-domain-deps.sh bans `new_v4` in the sources.
 uuid = { workspace = true }
+# VEZHA-34 D3a2 (orchestrator decision of 2026-11-28): the alerting rules are pure computations over JSON text (the dimension
+# filter, the incident metadata, the telemetry payload) and over a hash (`compute_dim_hash`), so the closed list gains
+# `serde` itself (`FilterPairs` implements `Deserialize` by hand, the telemetry payload derives it), `serde_json` and `sha2`,
+# each with the MINIMUM features: `serde_json` with `alloc` only (no `std`: no I/O; no `preserve_order`,
+# `float_roundtrip`, `arbitrary_precision`: they change what the parser does), `sha2` with none. scripts/ci/check-domain-deps.sh
+# pins this (8.) and the whole tree (no random source, no runtime).
+serde = { workspace = true }
+serde_json = { workspace = true, default-features = false, features = ["alloc"] }
+sha2 = { workspace = true, default-features = false }
 bytes = { workspace = true, optional = true }
 postgres-types = { workspace = true, optional = true }

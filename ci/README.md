@@ -866,7 +866,7 @@ them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). M
   introduces the kind is judged by the old base code, which does not read the file: see the checklist below.
 
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
-on `time`, `uuid` and `serde` and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
+on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
 and `bytes`; nothing else. The `[[forbid]]` list of the arch gate names the crates it knows (`tokio*`, `anyhow`, a driver, an
 ORM, axum, tonic, the integration clients); `scripts/ci/check-domain-deps.sh` is the closed list: it reads the manifest (every
 dependency of a normal or build table is allowed, the two E1 crates are `optional = true`, no `package =` rename, the feature
@@ -877,7 +877,13 @@ it (item 10) in every Rust job through `setup-rust.sh`; `check-domain-deps.sh --
 `src/datetime.rs` (mapped to the `domain` layer, so the arch gate does not look at the clock it reads) to its four clock
 functions, the feature `test-support` to `[dev-dependencies]`, and `uuid` to NO `features` key (in the domain
 manifest and in the workspace entry it inherits: `v4` brings `getrandom`, and `--cargo-tree` also looks at the whole tree, not only
-depth 1, for `getrandom` / `rand`; VEZHA-34 D3a QA); `scripts/ci/test-domain-deps.sh` is its self-test
+depth 1, for `getrandom` / `rand`; VEZHA-34 D3a QA); the `[features]` table of the domain manifest may configure a feature of the
+two E1 crates only (`crate/feature` and `crate?/feature` entries for `serde_json`, `sha2`, `uuid`, `time` would turn a feature on in
+the production build that no dependency entry shows), a trailing comment is not read as manifest text and a
+`[dev-dependencies.NAME]` table counts like any other (VEZHA-34 D3a2 QA); `--cargo-tree` also asks, with every feature of the crate on
+(inverted `cargo tree -i`), that `serde_json` resolves `alloc` only and `uuid` `default` / `std` only. With the feature `postgres` the
+tree DOES hold `getrandom` / `rand` / `chacha20` (through `postgres-types` -> `postgres-protocol`, exception E1: no domain code calls them,
+and no tokio / mio / socket2 comes with them); that tree is not asserted free of them. `scripts/ci/test-domain-deps.sh` is its self-test
 (planted violations on a copy; run by the baseline-governance step of `ci.yml`). **E1**: `impl ToSql / FromSql for Timestamp /
 Day` has to sit in the crate that owns the two types (orphan rule), so `datetime.rs` carries the `postgres` feature; the
 baseline keeps the one `forbidden-crate` group of `vezha-domain/Cargo.toml` and the `forbidden-crate-use` group of

@@ -347,7 +347,7 @@ pub(crate) async fn lock_alert_rule_group(
 /// before any lookup; on update it runs
 /// after the 404 / 403 gates with the rest of the body checks (VEZHA-107 TL).
 pub(crate) fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiError> {
-    match filter.map(alert_eval::validate_dimension_filter) {
+    match filter.map(vezha_domain::alerting_filter::validate_dimension_filter) {
         Some(Err(reason)) => Err(ApiError::bad_request(
             0x0005001F,
             format!("invalid dimensionFilterJson: it {reason}"),

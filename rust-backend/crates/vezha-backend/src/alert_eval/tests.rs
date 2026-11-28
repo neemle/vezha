@@ -36,9 +36,47 @@ use crate::cluster_fixture;
 use crate::connect_postgres;
 use crate::nats_stub::{NatsStub, Published};
 use crate::pg_test_harness::TestDb;
+use std::collections::HashSet;
 use vezha_domain::alerting::{
-    ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, resolve_window_secs,
+    ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, evaluate_threshold,
+    keep_worst_breach, resolve_window_secs,
 };
+// the rules of D3a2 (judgement of a message, hash and filter): the evaluator passes `note_malformed_filter` to them, so
+// the tests keep the old call shapes through the two functions below (the domain's `judge_message` and
+// `matches_dimension_filter` take the logger as a parameter)
+use vezha_domain::alerting_filter::{
+    FilterPairs, MAX_FILTER_JSON_BYTES, MAX_FILTER_KEY_BYTES, MAX_FILTER_KEYS,
+    MAX_FILTER_VALUE_BYTES, compute_dim_hash, validate_dimension_filter,
+};
+
+/// The evaluator's `matches_dimension_filter`: the domain rule with the evaluator's logger of a filter that does not parse.
+fn matches_dimension_filter(
+    rule_id: Uuid,
+    filter_json: Option<&str>,
+    labels: &HashMap<String, String>,
+) -> bool {
+    vezha_domain::alerting_filter::matches_dimension_filter(
+        rule_id,
+        filter_json,
+        labels,
+        note_malformed_filter,
+    )
+}
+
+/// The evaluator's `judge_message` as the tests call it: the domain rule over the payload's metrics, with the evaluator's
+/// logger of a filter that does not parse (`evaluate` passes the same one).
+fn judge_message(
+    rules: &[AlertRule],
+    telemetry: &TelemetryAccepted,
+    average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
+) -> (HashMap<Uuid, RuleTrigger>, Verdicts) {
+    vezha_domain::alerting_judge::judge_message(
+        rules,
+        &telemetry.metrics,
+        average,
+        note_malformed_filter,
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Pure logic
@@ -948,7 +986,7 @@ fn crafted_label_values_can_collide_in_the_dimension_hash() {
 // ---------------------------------------------------------------------------
 
 use crate::alert_window::harness::Both;
-use crate::alert_window::window_continues;
+use vezha_domain::alerting_window::window_continues;
 
 #[tokio::test]
 async fn the_window_needs_three_samples_before_it_reports_an_average() {
@@ -1189,7 +1227,7 @@ async fn the_window_state_is_the_last_samples_of_the_series_and_it_expires_after
         .windows
         .samples_of(
             both.cluster,
-            &crate::alert_window::SeriesRef {
+            &SeriesRef {
                 server_id: Both::server(0),
                 metric_key: &Both::metric(0),
                 dim_hash: &Both::dim(0),
@@ -3890,3 +3928,11 @@ mod tl_t_alert;
 // VEZHA-34 D3a independent QA: the moved alerting rules from the backend side (the breach distance, the lock name text,
 // the golden values of the dimension hash)
 mod qa_d3a;
+
+// VEZHA-34 D3a2 characterization (written against the code BEFORE the move): the evaluator of one message through
+// `judge_message` and the log line of a malformed dimension filter, the reasons of `validate_dimension_filter`
+mod d3a2;
+
+// VEZHA-34 D3a2 independent QA: the logger under concurrent calls and the call site of the seam, the exact JSON text of the
+// incident metadata that stayed in the evaluator
+mod qa_d3a2;
