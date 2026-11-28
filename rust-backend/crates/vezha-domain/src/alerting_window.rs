@@ -101,19 +101,23 @@ pub fn window_continues(
 
 /// The ring of one series: the last values, their running sum and the sample that was stored
 /// last (`session`, `seq`).
+///
+/// The fields are private to the crate (VEZHA-34 D3b-W, the QA note Q5 of D3a2): the ring invariants (`sum` is the sum of
+/// `ring`, `ring.len() <= window_size`, `last_was_finite` is the finiteness of the newest value, `last_ms` is the last write)
+/// hold only because [`Series::push`] is the one writer, and the shard reads the series through [`Shard`]'s observers.
 pub struct Series {
     /// The size the ring was built for; a different `window_size` starts the window over (as a
     /// stored Redis ring of another size was discarded).
-    pub window_size: usize,
+    pub(crate) window_size: usize,
     /// The values, oldest first, at most `window_size`.
-    pub ring: VecDeque<f64>,
-    pub sum: f64,
-    pub last_session: String,
-    pub last_seq: u64,
+    pub(crate) ring: VecDeque<f64>,
+    pub(crate) sum: f64,
+    pub(crate) last_session: String,
+    pub(crate) last_seq: u64,
     /// Whether the newest value is a finite number (see "Known differences", 2).
-    pub last_was_finite: bool,
+    pub(crate) last_was_finite: bool,
     /// When the series was last written, in ms on the window clock (the idle clock).
-    pub last_ms: i64,
+    pub(crate) last_ms: i64,
 }
 
 impl Series {
@@ -516,7 +520,7 @@ pub const PEER_LOG_INTERVAL_MS: i64 = 60_000;
 /// Tracks the beats of other evaluators (pure: the caller supplies the time).
 pub struct PresenceTracker {
     own: Uuid,
-    pub peers: HashMap<Uuid, i64>,
+    pub(crate) peers: HashMap<Uuid, i64>,
     last_logged_ms: Option<i64>,
 }
 
@@ -527,6 +531,11 @@ impl PresenceTracker {
             peers: HashMap::new(),
             last_logged_ms: None,
         }
+    }
+
+    /// How many other evaluators are tracked (the beats of the last [`PEER_ALIVE_MS`], at most 65).
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
     }
 
     /// A beat of `instance` was heard at `now_ms`. Returns the number of OTHER live evaluators

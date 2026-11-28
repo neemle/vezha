@@ -6,10 +6,11 @@
 //! `git show 02254453:.../alert_eval.rs` (identical body, byte for byte).
 
 use crate::alert_window::harness::Both;
+use crate::alert_window::presence_watch::{PRESENCE_INTERVAL, PRESENCE_SUBJECT, spawn_presence_watch};
 use crate::alert_window::*;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
-use vezha_domain::alerting_window::DEFAULT_WINDOW_SAMPLES;
+use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, PresenceTracker};
 
 /// splitmix64: a generator that shares nothing with the dev's xorshift.
 struct Mix(u64);
@@ -772,11 +773,11 @@ fn qa_a_peer_is_alive_for_less_than_three_beats_exactly() {
     let mut t = PresenceTracker::new(me);
     assert_eq!(t.heard(a, 0), Some(1));
     assert_eq!(t.heard(b, 29_999), None);
-    assert_eq!(t.peers.len(), 2, "A is 29 999 ms old: alive");
+    assert_eq!(t.peer_count(), 2, "A is 29 999 ms old: alive");
     let mut t = PresenceTracker::new(me);
     assert_eq!(t.heard(a, 0), Some(1));
     assert_eq!(t.heard(b, 30_000), None);
-    assert_eq!(t.peers.len(), 1, "A is exactly 30 000 ms old: gone");
+    assert_eq!(t.peer_count(), 1, "A is exactly 30 000 ms old: gone");
 }
 
 // ---------------------------------------------------------------------------------------------

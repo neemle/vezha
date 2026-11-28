@@ -169,15 +169,15 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, Instant};
-use tracing::{error, warn};
+use std::time::Instant;
+use tracing::warn;
 use uuid::Uuid;
 // the pure part of the window (the constants, the ring of a series, the shard with its cap, quota and sweeps and the two
 // rate limits of its log lines, the presence tracker) lives in the domain crate (VEZHA-34 D3a2 step A, D3b-W step B); the
 // cluster map with its locks, the clock, the sweeper, the log lines and the NATS watch stay here
 use vezha_domain::alerting_window::{
-    MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, PresenceTracker, RefusalLog, Sample, Shard,
-    SeriesRef, idle_sweep_due, parse_presence_beat, presence_beat, server_quota,
+    MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, RefusalLog, Sample, SeriesRef, Shard,
+    idle_sweep_due, server_quota,
 };
 
 /// The time source of the windows: milliseconds on a monotonic clock. Injected by the tests.
@@ -450,17 +450,13 @@ impl IdleSweeper {
 }
 
 // ---------------------------------------------------------------------------
-// One evaluator only: presence beat
+// One evaluator only: the presence beat is in `presence_watch.rs` (the NATS part, layer `adapters`)
 // ---------------------------------------------------------------------------
 
-/// The NATS subject the evaluators announce themselves on.
-pub(crate) const PRESENCE_SUBJECT: &str = "vezha.alert-evaluator.presence";
-
-/// How often an evaluator announces itself.
-pub(crate) const PRESENCE_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) mod presence_watch;
 
 /// Aborts its task when dropped, so a background task ends with the evaluator (the presence beat
-/// here, the rule-change watcher of `alert_eval`). It lives in this module, which `alert_eval`
+/// of `presence_watch`, the rule-change watcher of `alert_eval`). It lives in this module, which `alert_eval`
 /// imports, so that the dependency between the two goes one way only.
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
@@ -468,46 +464,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-/// Announces this evaluator on NATS and listens for others: logs an error when another one is
-/// alive. Runs until the returned handle is dropped (it aborts the task, as the rule-change
-/// watcher's does: the beat ends with the evaluator). Best effort: a NATS error only skips a beat.
-pub(crate) fn spawn_presence_watch(nats: async_nats::Client) -> AbortOnDrop {
-    use futures_util::StreamExt;
-    let own = Uuid::new_v4();
-    AbortOnDrop(tokio::spawn(async move {
-        let started = Instant::now();
-        let mut tracker = PresenceTracker::new(own);
-        let mut sub = nats.subscribe(PRESENCE_SUBJECT).await.ok();
-        let mut beat = tokio::time::interval(PRESENCE_INTERVAL);
-        loop {
-            tokio::select! {
-                _ = beat.tick() => {
-                    let _ = nats.publish(PRESENCE_SUBJECT, presence_beat(own).into()).await;
-                }
-                msg = async {
-                    match sub.as_mut() {
-                        Some(s) => s.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(msg) = msg else {
-                        sub = None;
-                        continue;
-                    };
-                    let Some(instance) = parse_presence_beat(&msg.payload) else { continue };
-                    let now_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-                    if let Some(others) = tracker.heard(instance, now_ms) {
-                        error!(
-                            others,
-                            "alert_eval: another alert-evaluator is running; the sliding windows are per process, so this is only correct while every evaluator receives every sample (no NATS queue group); with a queue group alerts would silently stop firing. Run ONE alert-evaluator"
-                        );
-                    }
-                }
-            }
-        }
-    }))
 }
 
 #[cfg(test)]

@@ -8,9 +8,12 @@ use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
 // the domain names only the tests use (the constants and the continuation rule moved to the domain crate, VEZHA-34 D3a2);
 // the children of this module take them with their `use super::*`
+use super::presence_watch::{PRESENCE_INTERVAL, PRESENCE_SUBJECT, spawn_presence_watch};
+use std::time::Duration;
 use vezha_domain::alerting_window::{
-    CAP_SWEEP_INTERVAL_MS, DEFAULT_WINDOW_SAMPLES, RETENTION_MS, RETENTION_SECS,
-    RUN_SWEEP_INTERVAL_MS, SWEEP_INTERVAL_MS, is_expired, window_continues,
+    CAP_SWEEP_INTERVAL_MS, DEFAULT_WINDOW_SAMPLES, PresenceTracker, RETENTION_MS, RETENTION_SECS,
+    RUN_SWEEP_INTERVAL_MS, SWEEP_INTERVAL_MS, is_expired, parse_presence_beat, presence_beat,
+    window_continues,
 };
 
 const WINDOW: usize = DEFAULT_WINDOW_SAMPLES;
@@ -1270,7 +1273,7 @@ fn a_peer_that_stopped_beating_is_forgotten_and_forged_ids_are_bounded() {
     for n in 10..1_000u128 {
         t.heard(Uuid::from_u128(n), 80_000 + n as i64);
     }
-    assert!(t.peers.len() <= 65, "{}", t.peers.len());
+    assert!(t.peer_count() <= 65, "{}", t.peer_count());
 }
 
 #[test]
