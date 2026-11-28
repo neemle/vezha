@@ -395,6 +395,7 @@ impl Shard {
 /// The line the runner must log for a refused series: which of the two, and what the line carries, copied from the shard AT
 /// THE MOMENT the decision was made (the counters of later refusals do not change a decision already returned). The text, the
 /// level and the target of the line belong to the runner (`vezha-backend/src/alert_window.rs`), which logs it; so does the id of the cluster (a shard is the windows of ONE cluster and does not carry its id: the runner knows it).
+#[must_use = "a refusal line that is dropped is a refusal nobody logs"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalLog {
     /// The cap of the cluster: `server_id` is the server whose series was refused first in this minute.
@@ -416,6 +417,7 @@ pub enum RefusalLog {
 }
 
 /// The answer of [`Shard::admit`].
+#[must_use = "an admission that is not read is a series added or refused without anyone knowing, and its log line is lost"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admit {
     /// The new series may be added.
@@ -428,6 +430,7 @@ pub enum Admit {
 }
 
 /// The answer of [`Shard::push`].
+#[must_use = "a push whose answer is dropped loses the average and the refusal line"]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pushed {
     /// The windowed average, `None` while warming up and for a refused series.

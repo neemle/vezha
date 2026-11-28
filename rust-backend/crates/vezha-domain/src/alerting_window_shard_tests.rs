@@ -486,3 +486,33 @@ fn the_ends_of_u64_and_of_f64_go_through_the_shard_without_a_panic() {
     );
     assert_eq!(shard.inconsistency(), None);
 }
+
+/// QA F4 of step B: the three answers of the shard carry `#[must_use]`, so a caller that drops one (and with it the line the
+/// runner must log) is a warning, and the workspace builds with warnings denied. The attribute is read from the source: a
+/// compile-fail test is not available here, and the attribute sits on the line(s) right above the item.
+#[test]
+fn the_answers_of_the_shard_are_must_use() {
+    let source = include_str!("alerting_window.rs");
+    let lines: Vec<&str> = source.lines().collect();
+    for item in [
+        "pub enum RefusalLog {",
+        "pub enum Admit {",
+        "pub struct Pushed {",
+    ] {
+        let at = lines
+            .iter()
+            .position(|line| *line == item)
+            .unwrap_or_else(|| panic!("`{item}` is not in alerting_window.rs"));
+        // the attributes of the item: the contiguous `#[...]` lines right above it
+        let mut attributes = Vec::new();
+        let mut above = at;
+        while above > 0 && lines[above - 1].trim_start().starts_with("#[") {
+            above -= 1;
+            attributes.push(lines[above]);
+        }
+        assert!(
+            attributes.iter().any(|a| a.starts_with("#[must_use")),
+            "`{item}` lost its #[must_use]; its attributes: {attributes:?}"
+        );
+    }
+}
