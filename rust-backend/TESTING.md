@@ -34979,10 +34979,28 @@ Left as they are (listed; none is a "let the other side get there, then assert i
 * `mcp_hard_qa_tests.rs`: `sleep(700)` after the COMMIT (an absence: "the reservation was NOT given back": a short sleep can only miss a bug, never fail).
 * `agent_hub_tests.rs` (656, 1330, 2686, 2700, 2702, 2943, 2945, 3652, 3658) and `command_waiter_tests/guard_qa_tests.rs` (292, 326): "let the waiter reach the full channel / the held lock, then assert it has NOT finished": absence checks, they can only under-test. 2487, 4791, guard 299 and 544: polls. 4609, 4651: the `start_paused` clock (deterministic).
 
-### Gates
+### Gates (final tree, `git archive` copy plus the changed files)
 
-(measured on the final tree; see the table)
+| gate | result |
+|---|---|
+| tests listed (`--list --include-ignored`, plain + db) | 4268 on the starting tree and 4268 on the final tree: no test added or removed, so NO floor change (plain 2565, db 1965 stay; the floor files are untouched) |
+| `mcp` filter (301 tests, plain + db, `--include-ignored --test-threads 8`) loaded, 3 rounds | 301 passed, 0 failed in each (96 s, 103 s, 105 s); the starting tree passed 2 of 2 rounds in the same regime (301, 107 s and 110 s): the flakes are in the slow-database regime above, not in this one |
+| `cargo fmt --all --check` (backend) | clean |
+| `cargo check --workspace --all-targets --locked` | clean |
+| clippy backend (`scripts/ci/clippy-gate.sh backend`) | 125 in 37 groups, baseline 125 in 37, no slack |
+| arch gate (`scripts/ci/arch-gate.sh`) | 9466 in 192, baseline 9466 in 192, no slack |
+| `scripts/ci/check-ci-guards.sh` | OK |
+| planted failures | 5 mutations of production code in a throwaway copy (`recheck`, `failopen`, `nosettle`, `nocap`, `nowarm`), each red where named above, control green; the files were put back from the archive (`grep R8MUT` 0) and the tree rebuilt clean |
+
+### Notes
+
+* **Reproducing**: CPU starvation alone (work container 2 CPUs or 0.5 CPU, 20-loop burner, 8 instances) did not make the chaos tests fail in 100+ runs; a slow DATABASE did at once (`docker update --cpus 0.1` on the Postgres container: the authorization of a call takes longer than the sleep). That is the regime to prove a chaos test with; `--cpus 1` for Postgres is not enough.
+* The `Rig` of `mcp_hard_qa_tests.rs` lost its `_` prefix on `agent` (it is used now). No other signature changed.
+* Not done: a wake-up in `FakeAgent` for the 250 ms of `fs_commands()` (it would touch `fake_agent.rs`, shared by many tests, outside this slice).
 
 ### Leftovers and cleanup
 
-(filled at the end)
+* Containers `r8flk-w` (build, tiers, loops, mutants, gates), `r8flk-pg` (Postgres) and `r8flk-burn` (the burner, `--rm`) were stopped by name (`docker stop`, no `-f`); `docker ps -a` lists no `r8flk-*` container.
+* `cargo clean` of `/target/r8flk` (10.1 GiB, 7477 files; the test binaries, the loop logs, the gates and the architecture tool were all inside it): the directory is gone (`ls /target | grep r8flk` is empty). No file of mine was left in the shared volume, so there is nothing hook-blocked to list.
+* The scratchpad sub-directory (two tarballs, the job scripts and the mutation script) was deleted by explicit file names and removed. `C:` has 232 GB free (the bar was 30 GB).
+* Branch `run8-flakes` only, in the harness worktree; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched; the only files changed are `mcp_tools_tests.rs`, `mcp_hard_qa_tests.rs`, `vezha33_f2_tests/warm.rs`, `mcp_a5_qa_tests.rs`, `mcp_qa_tests.rs` and this file.
