@@ -5081,7 +5081,7 @@ async fn read_first_message(
 /// The address stored in `servers.last_ip` (shown to the owner, never used for a decision): the
 /// agent's own report when it is an address, else the address the ingress resolved
 /// (`TrustedProxies::client_address`). VEZHA-161: the geo blocks no longer read the agent's report
-/// at all, see `check_geo_blocks`.
+/// at all, see `load_geo_facts` and `lookup_geo_place`.
 fn effective_ip_for_record(hello: &grpc::Hello, client_ip: Option<IpAddr>) -> Option<String> {
     if !hello.agent_public_ip.is_empty() && hello.agent_public_ip.parse::<IpAddr>().is_ok() {
         return Some(hello.agent_public_ip.clone());
@@ -6971,7 +6971,7 @@ pub(crate) async fn send_policy_update(
 }
 
 /// Days from the database's today to the last day of the licence the server holds (the one the
-/// handshake tells: `resolve_license`), -1 when it holds none (or the query fails). Since
+/// handshake tells: `load_policy_facts` and `decide_policy`), -1 when it holds none (or the query fails). Since
 /// VEZHA-162 the count goes through the same loader and the same resolver as the handshake, so
 /// a paused, not-yet-active, deleted or unknown-level licence is no longer counted, and the
 /// expiry is the winner's, not the nearest of all. The date is the database's `CURRENT_DATE`
@@ -8331,3 +8331,6 @@ mod stream_cleanup_order_tests;
 
 #[cfg(test)]
 mod client_cert_tests;
+
+#[cfg(test)]
+mod policy_wire_tests;

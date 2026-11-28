@@ -776,6 +776,16 @@ async fn check_geo_blocks_is_pinned() {
     );
 }
 
+/// One row of the licence table: the server, the days the metric says, the unknown levels, the nearest end and the
+/// winner (level and last day), the dates as offsets from the database's today.
+struct LicRow(
+    &'static str,
+    &'static str,
+    usize,
+    Option<&'static str>,
+    Option<(&'static str, &'static str)>,
+);
+
 /// `compute_license_days` and the loader under it (`load_licence_of_server`) for every licence shape the
 /// ingress world seeds: the cases of `handshake_licence_matrix` and the licence-days tests.
 #[tokio::test]
@@ -783,28 +793,28 @@ async fn check_geo_blocks_is_pinned() {
 async fn compute_license_days_and_the_licence_loader_are_pinned() {
     let world = World::create().await;
     // (server, days, unknown levels, the nearest end, the winner: level and last day)
-    let table: &[(&str, &str, usize, Option<&str>, Option<(&str, &str)>)] = &[
-        ("s_total", "30", 0, Some("+30d"), Some(("Total", "+30d"))),
-        ("s_360", "30", 0, Some("+30d"), Some(("360", "+30d"))),
-        ("s_720", "30", 0, Some("+30d"), Some(("720", "+30d"))),
-        ("s_bogus", "-1", 1, None, None),
-        ("s_nolic", "-1", 0, None, None),
-        ("s_expired", "-1", 0, None, None),
-        (
+    let table: &[LicRow] = &[
+        LicRow("s_total", "30", 0, Some("+30d"), Some(("Total", "+30d"))),
+        LicRow("s_360", "30", 0, Some("+30d"), Some(("360", "+30d"))),
+        LicRow("s_720", "30", 0, Some("+30d"), Some(("720", "+30d"))),
+        LicRow("s_bogus", "-1", 1, None, None),
+        LicRow("s_nolic", "-1", 0, None, None),
+        LicRow("s_expired", "-1", 0, None, None),
+        LicRow(
             "s_ends_today",
             "0",
             0,
             Some("today"),
             Some(("Total", "today")),
         ),
-        ("s_not_started", "-1", 0, None, None),
-        ("s_inactive", "-1", 0, None, None),
-        ("s_lic_deleted", "-1", 0, None, None),
-        ("s_lic_paused", "-1", 0, None, None),
-        ("s_assign_deactivated", "-1", 0, None, None),
-        ("s_assign_future", "-1", 0, None, None),
-        ("s_two", "30", 0, Some("+30d"), Some(("Total", "+30d"))),
-        (
+        LicRow("s_not_started", "-1", 0, None, None),
+        LicRow("s_inactive", "-1", 0, None, None),
+        LicRow("s_lic_deleted", "-1", 0, None, None),
+        LicRow("s_lic_paused", "-1", 0, None, None),
+        LicRow("s_assign_deactivated", "-1", 0, None, None),
+        LicRow("s_assign_future", "-1", 0, None, None),
+        LicRow("s_two", "30", 0, Some("+30d"), Some(("Total", "+30d"))),
+        LicRow(
             "s_two_expired_newer",
             "30",
             0,
@@ -813,7 +823,7 @@ async fn compute_license_days_and_the_licence_loader_are_pinned() {
         ),
     ];
     let mut differ: Vec<String> = Vec::new();
-    for (server, days, unknown, nearest, winner) in table {
+    for LicRow(server, days, unknown, nearest, winner) in table {
         let id = world.id(server);
         let got_days = crate::grpc_modes::compute_license_days(&world.db, id).await;
         if got_days.to_string() != *days {

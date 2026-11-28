@@ -639,8 +639,10 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   (`read_custom_ca`, `enrollment_tls` and `stream_tls`, covered by unit tests and a channel-level
   regression test in `agent/src/grpc/`).
 - **Dates and instants (VEZHA-52 phase 3: chrono replaced).** chrono (RUSTSEC-2026-0543, unmaintained) is gone from
-  both lockfiles. The backend talks to `time` 0.3 only through `crates/vezha-backend/src/datetime.rs` (`Timestamp`,
-  `Day`, `to_rfc3339`, the parsers, `add_months`, ...): the API output of every date-time field is the text chrono
+  both lockfiles. The backend talks to `time` 0.3 through `crates/vezha-domain/src/datetime.rs` (`Timestamp`,
+  `Day`, `to_rfc3339`, the parsers, `add_months`, ...; VEZHA-34 D1 moved it there, and `crates/vezha-backend/src/datetime.rs` is
+  the facade that re-exports it and adds the clock: `now`, `unix_now`; `ca.rs` is a known exception: it reads
+  `time::OffsetDateTime::now_utc()` directly for certificate dates): the API output of every date-time field is the text chrono
   produced (`+00:00`, never `Z`; a fraction of 0, 3, 6 or 9 digits; a signed year outside 0..=9999) and the snapshots
   could never pin that (the normaliser turns every timestamp into `<ts>` and every date into `<date>`), so
   `datetime_tests.rs` does. Do not call `time` (or any date crate) outside that module. `time` has the `large-dates`

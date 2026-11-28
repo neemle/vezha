@@ -26,8 +26,8 @@ directories below. Every moved item is `pub(crate)` and reachable through `crate
 | error type and helpers shared by the handlers | `http/api_error.rs`, `http/support.rs` |
 | outbound clients (interim home until VEZHA-36) | `integration/` (`keycloak.rs`, `mail.rs`) |
 | MCP endpoint (VEZHA-25) | `mcp/` |
-| gRPC ingress, the agent hub, enrolment | `grpc_modes.rs` and `grpc_modes/` (not split yet: VEZHA-37 G1) |
-| pure rules and values: `datetime` (`Timestamp`, `Day`), `hello_text`, `integrity_input`, `licence_resolver`, `license_duration`, `log_gate`, `pagination`, `audit_command` | the crate `crates/vezha-domain` (VEZHA-34 D1; deps: `time`, and behind the feature `postgres` `postgres-types` + `bytes`, exception E1). `compat.rs` re-exports the modules; `datetime.rs` here is the facade that adds the clock (`now`, `unix_now`) the domain does not read |
+| gRPC ingress, the agent hub, enrolment | `grpc_modes.rs` and `grpc_modes/` (not split yet: VEZHA-37 G1). The policy of a server is split into loaders here (`load_policy_facts`, `load_geo_facts` + `lookup_geo_place`, `load_licence_facts`: the SQL and the GeoIP lookup) and the pure decisions in `vezha_domain::policy` (VEZHA-34 D2); the wire numbers of the decision are mapped in `grpc_modes.rs` (`wire_ingest_mode`, `wire_ignore_reason`, `wire_ip_mismatch_policy`) |
+| pure rules and values: `datetime` (`Timestamp`, `Day`), `hello_text`, `integrity_input`, `licence_resolver`, `license_duration`, `log_gate`, `pagination`, `audit_command`, `policy` (the server policy, the geo check, the licence of a server, the licence-days metric) | the crate `crates/vezha-domain` (VEZHA-34 D1, D2; deps: `time`, and behind the feature `postgres` `postgres-types` + `bytes`, exception E1). `compat.rs` re-exports the modules (`policy` is imported directly as `vezha_domain::policy` by `grpc_modes.rs`); `datetime.rs` here is the facade that adds the clock (`now`, `unix_now`) the domain does not read |
 | old paths (`crate::name`) | `compat.rs`: `pub(crate) use` facades, to become test-only (VEZHA-37 F1) |
 
 ## Source scans and the corpus

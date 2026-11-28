@@ -50,16 +50,33 @@ fn facts_of(assignments: Vec<Assignment>) -> Option<LicenceFacts> {
 fn the_licence_of_every_shape_the_ingress_world_seeds() {
     // (server of the ingress world, its assignments, the winner's level and last day, the nearest end, unknown
     // levels, the metric's days)
-    type Case = (
-        &'static str,
-        Vec<Assignment>,
-        Option<(Level, i64)>,
-        Option<i64>,
-        usize,
-        f64,
-    );
+    struct Case {
+        name: &'static str,
+        assignments: Vec<Assignment>,
+        winner: Option<(Level, i64)>,
+        nearest: Option<i64>,
+        unknown: usize,
+        days: f64,
+    }
+    fn case(
+        name: &'static str,
+        assignments: Vec<Assignment>,
+        winner: Option<(Level, i64)>,
+        nearest: Option<i64>,
+        unknown: usize,
+        days: f64,
+    ) -> Case {
+        Case {
+            name,
+            assignments,
+            winner,
+            nearest,
+            unknown,
+            days,
+        }
+    }
     let cases: Vec<Case> = vec![
-        (
+        case(
             "s_total",
             vec![ok()],
             Some((Level::Total, 30)),
@@ -67,7 +84,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             30.0,
         ),
-        (
+        case(
             "s_360",
             vec![Assignment {
                 level: "360".into(),
@@ -78,7 +95,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             30.0,
         ),
-        (
+        case(
             "s_720",
             vec![Assignment {
                 level: "720".into(),
@@ -89,7 +106,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             30.0,
         ),
-        (
+        case(
             "s_bogus: a level nobody knows licenses nothing and is counted",
             vec![Assignment {
                 level: "Bogus".into(),
@@ -100,8 +117,8 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             1,
             -1.0,
         ),
-        ("s_nolic: no assignment", vec![], None, None, 0, -1.0),
-        (
+        case("s_nolic: no assignment", vec![], None, None, 0, -1.0),
+        case(
             "s_expired",
             vec![Assignment {
                 start_date: d(-60),
@@ -113,7 +130,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             -1.0,
         ),
-        (
+        case(
             "s_ends_today: the last day counts",
             vec![Assignment {
                 end_date: d(0),
@@ -124,7 +141,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             0.0,
         ),
-        (
+        case(
             "s_not_started",
             vec![Assignment {
                 start_date: d(1),
@@ -136,7 +153,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             -1.0,
         ),
-        (
+        case(
             "s_inactive",
             vec![Assignment {
                 is_active: false,
@@ -147,7 +164,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             -1.0,
         ),
-        (
+        case(
             "s_lic_deleted",
             vec![Assignment {
                 deleted: true,
@@ -158,7 +175,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             -1.0,
         ),
-        (
+        case(
             "s_lic_paused",
             vec![Assignment {
                 paused: true,
@@ -169,7 +186,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             -1.0,
         ),
-        (
+        case(
             "s_assign_deactivated",
             vec![Assignment {
                 deactivated: true,
@@ -180,7 +197,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             -1.0,
         ),
-        (
+        case(
             "s_assign_future",
             vec![Assignment {
                 activates_at: d(5),
@@ -191,7 +208,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             -1.0,
         ),
-        (
+        case(
             "s_two: the higher level wins",
             vec![
                 Assignment {
@@ -209,7 +226,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             30.0,
         ),
-        (
+        case(
             "s_two_expired_newer: the expired newer one does not count",
             vec![
                 Assignment {
@@ -229,7 +246,7 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             0,
             30.0,
         ),
-        (
+        case(
             "two licences: the metric counts the NEAREST end, the winner is the higher level",
             vec![
                 Assignment {
@@ -248,7 +265,15 @@ fn the_licence_of_every_shape_the_ingress_world_seeds() {
             10.0,
         ),
     ];
-    for (name, assignments, winner, nearest, unknown, days) in cases {
+    for Case {
+        name,
+        assignments,
+        winner,
+        nearest,
+        unknown,
+        days,
+    } in cases
+    {
         let held = decide_licence(facts_of(assignments).as_ref());
         assert_eq!(
             held.judged_on,
@@ -588,21 +613,37 @@ fn the_policy_of_the_ingress_world_servers() {
         licence: None,
         ..base()
     };
-    let cases: Vec<(
-        &str,
-        PolicyFacts,
-        IngestMode,
-        Vec<IgnoreReason>,
-        Option<Level>,
-    )> = vec![
-        (
+    struct PolicyCase {
+        name: &'static str,
+        facts: PolicyFacts,
+        mode: IngestMode,
+        reasons: Vec<IgnoreReason>,
+        level: Option<Level>,
+    }
+    fn pcase(
+        name: &'static str,
+        facts: PolicyFacts,
+        mode: IngestMode,
+        reasons: Vec<IgnoreReason>,
+        level: Option<Level>,
+    ) -> PolicyCase {
+        PolicyCase {
+            name,
+            facts,
+            mode,
+            reasons,
+            level,
+        }
+    }
+    let cases: Vec<PolicyCase> = vec![
+        pcase(
             "an ordinary server",
             base(),
             IngestMode::Active,
             vec![],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "a level nobody knows",
             PolicyFacts {
                 licence: facts_of(vec![Assignment {
@@ -615,14 +656,14 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![LicenseExpired],
             None,
         ),
-        (
+        pcase(
             "no licence at all",
             no_licence(),
             IngestMode::Ignore,
             vec![LicenseExpired],
             None,
         ),
-        (
+        pcase(
             "an expired licence",
             PolicyFacts {
                 licence: facts_of(vec![Assignment {
@@ -635,7 +676,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![LicenseExpired],
             None,
         ),
-        (
+        pcase(
             "paused by the platform",
             PolicyFacts {
                 platform_paused: true,
@@ -645,7 +686,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![PlatformPaused],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "the server row says Ignore: the mode, no reason",
             PolicyFacts {
                 stored_ingest_mode: "Ignore".into(),
@@ -655,7 +696,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "only the exact text `Ignore` ignores",
             PolicyFacts {
                 stored_ingest_mode: "ignore".into(),
@@ -665,7 +706,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "paused and unlicensed: both reasons, licence first",
             PolicyFacts {
                 platform_paused: true,
@@ -675,14 +716,14 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![LicenseExpired, PlatformPaused],
             None,
         ),
-        (
+        pcase(
             "an owner who may not run agents: the licence is not read",
             no_licence(),
             IngestMode::Ignore,
             vec![LicenseExpired],
             None,
         ),
-        (
+        pcase(
             "a geo block",
             PolicyFacts {
                 geo: blocked_geo(),
@@ -692,7 +733,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![GeoBlocked],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "unlicensed and blocked: licence first",
             PolicyFacts {
                 geo: blocked_geo(),
@@ -702,7 +743,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![LicenseExpired, GeoBlocked],
             None,
         ),
-        (
+        pcase(
             "paused and blocked",
             PolicyFacts {
                 platform_paused: true,
@@ -713,7 +754,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![PlatformPaused, GeoBlocked],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "an address mismatch",
             PolicyFacts {
                 ip_mismatch: true,
@@ -723,7 +764,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![IpMismatch],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "blocked and a mismatch: the block first",
             PolicyFacts {
                 geo: blocked_geo(),
@@ -734,7 +775,7 @@ fn the_policy_of_the_ingress_world_servers() {
             vec![GeoBlocked, IpMismatch],
             Some(Level::Total),
         ),
-        (
+        pcase(
             "every reason, in order",
             PolicyFacts {
                 platform_paused: true,
@@ -747,7 +788,14 @@ fn the_policy_of_the_ingress_world_servers() {
             None,
         ),
     ];
-    for (name, facts, mode, reasons, level) in cases {
+    for PolicyCase {
+        name,
+        facts,
+        mode,
+        reasons,
+        level,
+    } in cases
+    {
         let decision = decide_policy(&facts);
         assert_eq!(decision.ingest_mode, mode, "{name}: mode");
         assert_eq!(decision.ignore_reasons, reasons, "{name}: reasons");
