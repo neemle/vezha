@@ -45,7 +45,7 @@ use uuid::Uuid;
 use super::audit::{self, AdminRecord, AuditFailed};
 use super::authz;
 use super::capabilities::CAP_MCP_FS_V1;
-use super::repo::{self, NewToken, ServerMcp};
+use super::repo::{self, NewToken, ServerMcp, Store};
 use super::token;
 // canonical module paths, not the `compat` facade (it becomes test-only in VEZHA-37 F1)
 use crate::app_state::AppState;
@@ -136,7 +136,7 @@ pub(crate) async fn admin_gate(
         ));
     }
     if need == Need::GrantFull {
-        let owner = authz::explicit_owner_may_grant(&db, cluster_id, auth.user_id)
+        let owner = authz::explicit_owner_may_grant(Store::new(&db), cluster_id, auth.user_id)
             .await
             .map_err(|err| db_error("failed to check the cluster owner for MCP access", err))?;
         if !owner {

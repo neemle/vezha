@@ -12,6 +12,70 @@ use uuid::Uuid;
 
 use crate::datetime::Timestamp;
 
+/// The store (TL-A3-07): the connection of one unit of work behind the ONE name the rest of `mcp/` knows
+/// for it. `authz`, `audit` and `capabilities` take a `Store` and name no driver type, so the day the
+/// adapter crate exists (VEZHA-35) `Store` becomes the port and this file moves as it is. A `Store` is a
+/// borrowed handle (`Copy`): it owns nothing and starts no transaction.
+///
+/// The methods are the statements those three files need; the statements of the administration
+/// (`admin.rs`, which runs them inside a transaction of its own) stay free functions on a
+/// `GenericClient`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Store<'a>(&'a Client);
+
+impl<'a> Store<'a> {
+    pub(crate) fn new(client: &'a Client) -> Self {
+        Self(client)
+    }
+
+    /// The connection itself, for the one lookup that lives outside this module (the effective licence of
+    /// a server, `crate::try_effective_license_level`, which `authz` asks as a rule of its own). Nothing
+    /// else may use it: a statement of `mcp/` is written in this file.
+    pub(crate) fn client(&self) -> &'a Client {
+        self.0
+    }
+
+    pub(crate) async fn find_token_by_hash(self, hash: &[u8]) -> Result<Option<TokenRow>, Error> {
+        find_token_by_hash(self.0, hash).await
+    }
+
+    pub(crate) async fn load_call_facts(
+        self,
+        token_id: Uuid,
+        server_id: Uuid,
+    ) -> Result<Option<CallFacts>, Error> {
+        load_call_facts(self.0, token_id, server_id).await
+    }
+
+    pub(crate) async fn touch_token(self, token_id: Uuid, ip: Option<&str>) -> Result<u64, Error> {
+        touch_token(self.0, token_id, ip).await
+    }
+
+    pub(crate) async fn is_explicit_owner(
+        self,
+        cluster_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<bool, Error> {
+        is_explicit_owner(self.0, cluster_id, user_id).await
+    }
+
+    pub(crate) async fn set_agent_capabilities(
+        self,
+        server_id: Uuid,
+        capabilities: &[String],
+    ) -> Result<u64, Error> {
+        set_agent_capabilities(self.0, server_id, capabilities).await
+    }
+
+    pub(crate) async fn insert_audit_row(self, row: &AuditRow<'_>) -> Result<Uuid, Error> {
+        insert_audit_row(self.0, row).await
+    }
+
+    pub(crate) async fn finish_audit_row(self, id: Uuid, patch_json: &str) -> Result<u64, Error> {
+        finish_audit_row(self.0, id, patch_json).await
+    }
+}
+
 /// The token to insert. `hash` is the SHA-256 of the plain token; the plain token never gets here.
 pub(crate) struct NewToken<'a> {
     pub(crate) id: Uuid,

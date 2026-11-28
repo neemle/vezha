@@ -45,7 +45,7 @@ use super::{
 use crate::AppState;
 use crate::mcp::audit::{Outcome, Permit};
 use crate::mcp::authz::{self, Denial, FS_READ, Granted};
-use crate::mcp::repo::GrantRow;
+use crate::mcp::repo::{GrantRow, Store};
 use crate::proto::v1 as grpc;
 
 /// The longest path (bytes), the cap of the proto.
@@ -648,7 +648,7 @@ async fn prepare(
         );
         Err(Failure::Http(Denial::Unavailable.into_api_error()))
     })?;
-    let decision = authz::authorize(&guard, &caller.token, server, FS_READ).await;
+    let decision = authz::authorize(Store::new(&guard), &caller.token, server, FS_READ).await;
     drop(guard);
     let granted = match decision {
         Ok(granted) => granted,
@@ -886,7 +886,7 @@ pub(crate) async fn list_servers(
         };
         let mut servers = Vec::new();
         for grant in &grants {
-            match authz::authorize(&guard, &who.token, grant.server_id, FS_READ).await {
+            match authz::authorize(Store::new(&guard), &who.token, grant.server_id, FS_READ).await {
                 Ok(granted) => servers.push(server_json(grant, &granted)),
                 Err(Denial::Unavailable | Denial::LicenceUnavailable) => {
                     tracing::warn!("mcp: list_servers could not read the facts of a server");

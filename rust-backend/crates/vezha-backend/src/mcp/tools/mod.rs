@@ -44,7 +44,7 @@ use uuid::Uuid;
 use super::audit::{self, CallOutcome, CallRecord, CallRequest, Outcome, Permit, Settled};
 use super::authz::{Denial, Granted, Level, Mode};
 use super::protocol::Fault;
-use super::repo::{self, GrantRow, TokenRow};
+use super::repo::{self, GrantRow, Store, TokenRow};
 use super::token;
 use crate::{ApiError, AppState, codes};
 
@@ -547,7 +547,7 @@ where
                 );
                 unavailable()
             })?;
-            audit::begin_call(&guard, &granted, &plan.request(&caller))
+            audit::begin_call(Store::new(&guard), &granted, &plan.request(&caller))
                 .await
                 .map_err(|failed| Failure::Http(failed.into_api_error()))?
         };
@@ -586,8 +586,13 @@ async fn recheck(state: &AppState, caller: &Caller, permit: &Permit<'_>, done: D
     let server = permit.granted().server_id();
     let refusal = match state.business_db.get().await {
         Ok(guard) => {
-            match super::authz::authorize(&guard, &caller.token, server, super::authz::FS_READ)
-                .await
+            match super::authz::authorize(
+                Store::new(&guard),
+                &caller.token,
+                server,
+                super::authz::FS_READ,
+            )
+            .await
             {
                 Ok(_) => return done,
                 Err(denial) => (denial.reason(), denial.text(), false),
@@ -616,7 +621,7 @@ async fn recheck(state: &AppState, caller: &Caller, permit: &Permit<'_>, done: D
 async fn finish_row(state: &AppState, permit: Permit<'_>, outcome: &CallOutcome) {
     match state.business_db.get().await {
         Ok(guard) => {
-            let _ = audit::finish_call(&guard, permit, outcome).await;
+            let _ = audit::finish_call(Store::new(&guard), permit, outcome).await;
         }
         Err(err) => {
             tracing::warn!(
@@ -673,7 +678,7 @@ where
             coalesced: 0,
         },
     );
-    audit::write(&guard, &record)
+    audit::write(Store::new(&guard), &record)
         .await
         .map_err(|failed| Failure::Http(failed.into_api_error()))?;
     Ok(done.reply)
@@ -706,7 +711,7 @@ pub(crate) async fn audit_refused(
             coalesced: carried,
         },
     );
-    let _ = audit::write(&guard, &record).await;
+    let _ = audit::write(Store::new(&guard), &record).await;
 }
 
 /// The row of a REQUEST refused before any tool was named (a revoked or expired token, a limit of the

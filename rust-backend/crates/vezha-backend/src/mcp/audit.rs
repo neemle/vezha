@@ -37,11 +37,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio_postgres::Client;
 use uuid::Uuid;
 
 use super::authz::Granted;
-use super::repo;
+use super::repo::{self, Store};
 
 /// The action of an MCP tool call.
 pub(crate) const ACTION_CALL: &str = "McpCall";
@@ -316,7 +315,7 @@ impl AuditFailed {
 /// logged with the action and the cause (`record_audit_write_failure`, the pipeline's own gauge of a
 /// gap), never with the row. The `ip` is cleaned here ([`clean_ip`]), so no caller can store a text.
 async fn insert_row(
-    client: &Client,
+    store: Store<'_>,
     record: &CallRecord<'_>,
     metadata: &str,
 ) -> Result<Uuid, AuditFailed> {
@@ -325,9 +324,8 @@ async fn insert_row(
         None => ("Cluster", Some(record.cluster_id)),
     };
     let ip = record.ip.and_then(clean_ip);
-    repo::insert_audit_row(
-        client,
-        &repo::AuditRow {
+    store
+        .insert_audit_row(&repo::AuditRow {
             cluster_id: record.cluster_id,
             actor_id: record.minting_user,
             action: ACTION_CALL,
@@ -335,25 +333,24 @@ async fn insert_row(
             resource_id,
             metadata_json: metadata,
             ip: ip.as_deref(),
-        },
-    )
-    .await
-    .inspect(|_| {
-        crate::metrics::mcp_audit_rows_written().inc();
-    })
-    .map_err(|err| {
-        let cause = crate::error_chain(&err);
-        crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));
-        AuditFailed { cause }
-    })
+        })
+        .await
+        .inspect(|_| {
+            crate::metrics::mcp_audit_rows_written().inc();
+        })
+        .map_err(|err| {
+            let cause = crate::error_chain(&err);
+            crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));
+            AuditFailed { cause }
+        })
 }
 
 /// Writes the FINAL row of `record` in one statement: the row of a call that performed nothing (a denied
 /// or rate-limited one, which is not a safety matter), whose status is already known. `Err` when the
 /// insert failed.
-pub(crate) async fn write(client: &Client, record: &CallRecord<'_>) -> Result<(), AuditFailed> {
+pub(crate) async fn write(store: Store<'_>, record: &CallRecord<'_>) -> Result<(), AuditFailed> {
     let metadata = metadata_json(record);
-    insert_row(client, record, &metadata).await.map(|_| ())
+    insert_row(store, record, &metadata).await.map(|_| ())
 }
 
 /// What a performed call ASKS for (the part the caller chooses; who is asking comes from the
@@ -400,7 +397,7 @@ impl<'g> Permit<'g> {
 /// no `Permit`, so no executor can be called. The row is `INSERT ... RETURNING id`; the actor, the token
 /// and the server come from the [`Granted`].
 pub(crate) async fn begin_call<'g>(
-    client: &Client,
+    store: Store<'_>,
     granted: &'g Granted,
     request: &CallRequest<'_>,
 ) -> Result<Permit<'g>, AuditFailed> {
@@ -423,7 +420,7 @@ pub(crate) async fn begin_call<'g>(
         ip: request.ip,
     };
     let metadata = intent_metadata_json(&record);
-    let id = insert_row(client, &record, &metadata).await?;
+    let id = insert_row(store, &record, &metadata).await?;
     Ok(Permit {
         granted,
         id: CallId(id),
@@ -436,7 +433,7 @@ pub(crate) async fn begin_call<'g>(
 /// is gone, the row was finished already) is counted and logged without content and the row stays
 /// `started` ([`Finished::Unrecorded`]). Consumes the permit.
 pub(crate) async fn finish_call(
-    client: &Client,
+    store: Store<'_>,
     permit: Permit<'_>,
     outcome: &CallOutcome,
 ) -> Finished {
@@ -445,7 +442,7 @@ pub(crate) async fn finish_call(
         crate::record_audit_write_failure(ACTION_CALL, &format!("finish failed: {cause}"));
         Finished::Unrecorded
     };
-    match repo::finish_audit_row(client, permit.id.row_id(), &patch).await {
+    match store.finish_audit_row(permit.id.row_id(), &patch).await {
         Ok(1) => Finished::Recorded,
         Ok(_) => failed("the started row was not found"),
         Err(err) => failed(&crate::error_chain(&err)),
@@ -480,15 +477,15 @@ pub(crate) async fn audited_with<'g, T>(
 /// it, best effort.
 #[cfg_attr(not(test), allow(dead_code))] // the database-tier tests of the lifecycle use it; see `audited_with`
 pub(crate) async fn audited<'g, T>(
-    client: &Client,
+    store: Store<'_>,
     granted: &'g Granted,
     request: &CallRequest<'_>,
     perform: impl AsyncFnOnce(&Permit<'g>) -> (T, CallOutcome),
 ) -> Result<T, AuditFailed> {
     audited_with(
-        begin_call(client, granted, request),
+        begin_call(store, granted, request),
         perform,
-        async |permit, outcome| finish_call(client, permit, &outcome).await,
+        async |permit, outcome| finish_call(store, permit, &outcome).await,
     )
     .await
 }

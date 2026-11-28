@@ -35,12 +35,11 @@
 use std::time::Instant;
 
 use axum::http::StatusCode;
-use tokio_postgres::Client;
 use uuid::Uuid;
 
 use super::capabilities::{self, CAP_MCP_FS_V1};
 use super::limits::Retry;
-use super::repo::{self, CallFacts, TokenRow};
+use super::repo::{CallFacts, Store, TokenRow};
 use super::token;
 use crate::{ApiError, AppState, cluster_role_rank, error_chain};
 
@@ -397,12 +396,12 @@ pub(crate) fn licence_gate<E>(level: Result<Option<String>, E>) -> Result<(), De
 /// The rules for one token and one server on the connection `client`: the facts of one snapshot, the
 /// decision, then the licence. A failing read is [`Denial::Unavailable`], never a pass.
 pub(crate) async fn authorize(
-    client: &Client,
+    store: Store<'_>,
     token: &TokenRow,
     server_id: Uuid,
     requirement: Requirement,
 ) -> Result<Granted, Denial> {
-    let facts = repo::load_call_facts(client, token.id, server_id)
+    let facts = store.load_call_facts(token.id, server_id)
         .await
         .map_err(|err| {
             tracing::warn!(error = %error_chain(&err), "mcp: the facts of a call could not be read");
@@ -411,7 +410,7 @@ pub(crate) async fn authorize(
         // the token vanished since its lookup: it is no token any more
         .ok_or(Denial::InvalidToken)?;
     let granted = decide(token, server_id, &facts, requirement)?;
-    let licence = crate::try_effective_license_level(client, server_id).await;
+    let licence = crate::try_effective_license_level(store.client(), server_id).await;
     if let Err(err) = &licence {
         tracing::warn!(%server_id, error = %error_chain(err), "mcp: the licence of a server could not be read");
     }
@@ -423,11 +422,11 @@ pub(crate) async fn authorize(
 /// Decision Q3: only an EXPLICIT cluster owner. A platform admin and a legacy grant holder are not
 /// (they may list and revoke; that is `admin`'s rule, not this one).
 pub(crate) async fn explicit_owner_may_grant(
-    client: &Client,
+    store: Store<'_>,
     cluster_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, tokio_postgres::Error> {
-    repo::is_explicit_owner(client, cluster_id, user_id).await
+    store.is_explicit_owner(cluster_id, user_id).await
 }
 
 /// The whole of "may this request run": the entry point of `/mcp` (A5).
@@ -464,14 +463,12 @@ pub(crate) async fn authorize_call(
         );
         Denial::Unavailable
     })?;
-    let client: &Client = &guard;
+    let store = Store::new(&guard);
     let hash = token::hash(plain);
-    let found = repo::find_token_by_hash(client, &hash)
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %error_chain(&err), "mcp: the token lookup failed");
-            Denial::Unavailable
-        })?;
+    let found = store.find_token_by_hash(&hash).await.map_err(|err| {
+        tracing::warn!(error = %error_chain(&err), "mcp: the token lookup failed");
+        Denial::Unavailable
+    })?;
     let Some(row) = found else {
         runtime.negative.record_failure(now);
         return Err(Denial::InvalidToken);
@@ -497,7 +494,7 @@ pub(crate) async fn authorize_call(
         .tokens
         .try_call(row.id, now)
         .map_err(Denial::RateLimited)?;
-    let outcome = authorize(client, &row, server_id, requirement).await;
+    let outcome = authorize(store, &row, server_id, requirement).await;
     let token_refused = matches!(
         outcome,
         Err(Denial::TokenExpired
@@ -507,7 +504,7 @@ pub(crate) async fn authorize_call(
     );
     // only an address that parses is stored (QA-A3-15): anything else is recorded as no address
     let ip = ip.and_then(super::audit::clean_ip);
-    if !token_refused && let Err(err) = repo::touch_token(client, row.id, ip.as_deref()).await {
+    if !token_refused && let Err(err) = store.touch_token(row.id, ip.as_deref()).await {
         tracing::debug!(error = %error_chain(&err), "mcp: last_used could not be recorded");
     }
     outcome

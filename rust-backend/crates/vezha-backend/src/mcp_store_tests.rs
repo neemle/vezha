@@ -12,7 +12,7 @@ use crate::connect_postgres;
 use crate::http_harness::{TestApp, TestRequest};
 use crate::mcp::audit::{self, CallRecord, Outcome};
 use crate::mcp::authz::{self, Denial, FS_READ, Granted};
-use crate::mcp::repo::{self, NewToken};
+use crate::mcp::repo::{self, NewToken, Store};
 use crate::mcp::token::{self, GeneratedToken};
 use crate::oidc_stub::SeedUser;
 use crate::pg_test_harness::TestDb;
@@ -242,9 +242,12 @@ async fn only_the_hash_of_a_token_is_stored_never_the_token() {
     let (generated, id) = world.mint(&world.owner, &[world.server]).await;
     let plain = generated.expose().to_string();
     assert!(plain.starts_with("vzm_") && token::looks_like_token(&plain));
-    audit::write(&world.client, &record(&world, id, world.owner.id))
-        .await
-        .expect("an audit row");
+    audit::write(
+        Store::new(&world.client),
+        &record(&world, id, world.owner.id),
+    )
+    .await
+    .expect("an audit row");
 
     let stored = everything_stored(&world).await;
     assert!(
@@ -531,9 +534,12 @@ async fn a_grant_on_a_server_of_another_cluster_is_refused_at_insert() {
 async fn an_mcp_call_leaves_one_metadata_only_row_acting_as_the_token() {
     let world = World::create().await;
     let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    audit::write(&world.client, &record(&world, id, world.owner.id))
-        .await
-        .expect("the row");
+    audit::write(
+        Store::new(&world.client),
+        &record(&world, id, world.owner.id),
+    )
+    .await
+    .expect("the row");
     let row = world
         .client
         .query_one(
@@ -585,10 +591,15 @@ async fn when_the_audit_row_cannot_be_written_the_call_is_not_performed() {
     world
         .exec("ALTER TABLE audit_log ADD CONSTRAINT planted_refusal CHECK (action <> 'McpCall')")
         .await;
-    let failed = audit::audited(&world.client, &granted, &request, async |_permit| {
-        performed.store(true, std::sync::atomic::Ordering::SeqCst);
-        ((), audit::CallOutcome::ok(0, String::new()))
-    })
+    let failed = audit::audited(
+        Store::new(&world.client),
+        &granted,
+        &request,
+        async |_permit| {
+            performed.store(true, std::sync::atomic::Ordering::SeqCst);
+            ((), audit::CallOutcome::ok(0, String::new()))
+        },
+    )
     .await;
     let failure = failed.expect_err("the insert must fail");
     assert!(!failure.cause.is_empty());
@@ -608,11 +619,16 @@ async fn when_the_audit_row_cannot_be_written_the_call_is_not_performed() {
     world
         .exec("ALTER TABLE audit_log DROP CONSTRAINT planted_refusal")
         .await;
-    let done = audit::audited(&world.client, &granted, &request, async |permit| {
-        performed.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(permit.granted().server_id(), world.server);
-        (7, audit::CallOutcome::ok(42, "0f".repeat(32)))
-    })
+    let done = audit::audited(
+        Store::new(&world.client),
+        &granted,
+        &request,
+        async |permit| {
+            performed.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(permit.granted().server_id(), world.server);
+            (7, audit::CallOutcome::ok(42, "0f".repeat(32)))
+        },
+    )
     .await;
     assert_eq!(done, Ok(7));
     assert!(performed.load(std::sync::atomic::Ordering::SeqCst));
@@ -658,10 +674,15 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
     // 1. a call that returns bytes: `started` while it runs, `ok` with bytes and digest after it
     let digest = "ab".repeat(32);
     let while_running = std::sync::Mutex::new(None);
-    let value = audit::audited(&world.client, &granted, &request, async |_permit| {
-        *while_running.lock().unwrap() = Some(status_of(&world).await);
-        (11u8, audit::CallOutcome::ok(1200, digest.clone()))
-    })
+    let value = audit::audited(
+        Store::new(&world.client),
+        &granted,
+        &request,
+        async |_permit| {
+            *while_running.lock().unwrap() = Some(status_of(&world).await);
+            (11u8, audit::CallOutcome::ok(1200, digest.clone()))
+        },
+    )
     .await;
     assert_eq!(value, Ok(11));
     let (during, rows) = while_running.lock().unwrap().take().unwrap();
@@ -683,14 +704,18 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
     world.exec("DELETE FROM audit_log").await;
 
     // 2. a call that fails: `error` with the reason word, no bytes
-    let value: Result<Result<u8, &str>, _> =
-        audit::audited(&world.client, &granted, &request, async |_permit| {
+    let value: Result<Result<u8, &str>, _> = audit::audited(
+        Store::new(&world.client),
+        &granted,
+        &request,
+        async |_permit| {
             (
                 Err("the agent did not answer"),
                 audit::CallOutcome::error("mcp_fs_io"),
             )
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(value, Ok(Err("the agent did not answer")));
     let (failed, rows) = status_of(&world).await;
     assert_eq!(rows, 1);
@@ -701,10 +726,15 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
 
     // 3. the finish cannot be written (planted: the row is gone when the call ends): the call's result
     //    stands and nothing is recorded (the row, if it were there, would stay `started`)
-    let value = audit::audited(&world.client, &granted, &request, async |_permit| {
-        world.exec("DELETE FROM audit_log").await;
-        (5u8, audit::CallOutcome::ok(1, "00".to_string()))
-    })
+    let value = audit::audited(
+        Store::new(&world.client),
+        &granted,
+        &request,
+        async |_permit| {
+            world.exec("DELETE FROM audit_log").await;
+            (5u8, audit::CallOutcome::ok(1, "00".to_string()))
+        },
+    )
     .await;
     assert_eq!(value, Ok(5), "a failing finish never fails the call");
     assert_eq!(
@@ -719,9 +749,12 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
              CHECK (metadata->>'status' IS DISTINCT FROM 'ok')",
         )
         .await;
-    let value = audit::audited(&world.client, &granted, &request, async |_permit| {
-        (6u8, audit::CallOutcome::ok(1, "00".to_string()))
-    })
+    let value = audit::audited(
+        Store::new(&world.client),
+        &granted,
+        &request,
+        async |_permit| (6u8, audit::CallOutcome::ok(1, "00".to_string())),
+    )
     .await;
     assert_eq!(value, Ok(6), "the result stands");
     let (left, rows) = status_of(&world).await;
@@ -735,12 +768,12 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
         .await;
 
     // 4. a finish is once: the row that is finished is not rewritten by a second one
-    let permit = audit::begin_call(&world.client, &granted, &request)
+    let permit = audit::begin_call(Store::new(&world.client), &granted, &request)
         .await
         .expect("the intent row");
     let row_id = permit.call_id();
     let first = audit::finish_call(
-        &world.client,
+        Store::new(&world.client),
         permit,
         &audit::CallOutcome::ok(3, "aa".to_string()),
     )
@@ -766,7 +799,7 @@ async fn an_unfinished_call_is_shown_as_unknown_once_it_is_old_enough() {
         ..Default::default()
     };
     for _ in 0..3 {
-        audit::begin_call(&world.client, &granted, &request)
+        audit::begin_call(Store::new(&world.client), &granted, &request)
             .await
             .expect("an intent row");
     }
@@ -921,9 +954,12 @@ async fn mcp_audit_rows_are_kept_180_days_and_the_others_30() {
 async fn the_audit_read_names_the_token_not_the_human_for_an_mcp_row() {
     let world = World::create().await;
     let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    audit::write(&world.client, &record(&world, id, world.owner.id))
-        .await
-        .unwrap();
+    audit::write(
+        Store::new(&world.client),
+        &record(&world, id, world.owner.id),
+    )
+    .await
+    .unwrap();
     world
         .exec(&format!(
             "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type) \
