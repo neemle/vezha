@@ -3,7 +3,9 @@
 //! `metadata_json` an incident was stored with (`incident_holds_cooldown`, `GroupIncidentRef`). Moved out of
 //! `vezha-backend/src/alert_eval.rs` with the one edit the logging needs; see `rust-backend/TESTING.md`,
 //! `## VEZHA-34 D3a2`.
-use crate::alerting::{AlertRule, CooldownKey, RuleTrigger, evaluate_threshold, keep_worst_breach};
+use crate::alerting::{
+    CooldownKey, EvaluatorRule, RuleTrigger, evaluate_threshold, keep_worst_breach,
+};
 use crate::alerting_filter::{compute_dim_hash, matches_dimension_filter};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -194,7 +196,7 @@ pub fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_
 /// evaluator used to call `note_malformed_filter`; it is not called for a metric no rule names, for a metric `average`
 /// answers `None` for, for a rule of another metric, or for a filter that parses.
 pub fn judge_message(
-    rules: &[AlertRule],
+    rules: &[EvaluatorRule],
     metrics: &[MetricPoint],
     mut average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
     mut on_malformed_filter: impl FnMut(Uuid),

@@ -21,7 +21,7 @@ use super::*;
 #[test]
 fn qa_d3a2_concurrent_judgements_log_each_malformed_rule_id_exactly_once() {
     let log = capture_warnings();
-    let rules: Vec<AlertRule> = (0..40)
+    let rules: Vec<EvaluatorRule> = (0..40)
         .map(|_| {
             let mut rule = rule_with("Above", Some(80), Some(95));
             rule.id = Uuid::new_v4();

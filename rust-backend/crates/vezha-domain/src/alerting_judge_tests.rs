@@ -5,7 +5,7 @@
 //! legacy shapes of `metadata_json` that OLDER replicas wrote (`qa110`, `tl111`, `qa133` of the backend exercise them against
 //! the database; these run without one).
 
-use crate::alerting::{AlertRule, CooldownKey, Severity};
+use crate::alerting::{CooldownKey, EvaluatorRule, Severity};
 use crate::alerting_filter::compute_dim_hash;
 use crate::alerting_judge::*;
 use std::cell::RefCell;
@@ -22,8 +22,8 @@ fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-fn rule_on(n: u128, metric: &str, filter: Option<&str>) -> AlertRule {
-    AlertRule {
+fn rule_on(n: u128, metric: &str, filter: Option<&str>) -> EvaluatorRule {
+    EvaluatorRule {
         id: Uuid::from_u128(0xD3A2_0000_0000_0000_0000_0000_0000_0000 + n),
         user_id: Uuid::from_u128(1),
         cluster_id: Uuid::from_u128(2),

@@ -8,8 +8,8 @@ use futures_util::FutureExt;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn rule(cluster: Uuid, metric_key: &str) -> AlertRule {
-    AlertRule {
+fn rule(cluster: Uuid, metric_key: &str) -> EvaluatorRule {
+    EvaluatorRule {
         id: Uuid::new_v4(),
         user_id: Uuid::new_v4(),
         cluster_id: cluster,
@@ -33,7 +33,7 @@ struct Probe {
     elapsed_ms: Cell<i64>,
     loads: AtomicUsize,
     /// what the "database" holds, per cluster
-    db: RefCell<HashMap<Uuid, Vec<AlertRule>>>,
+    db: RefCell<HashMap<Uuid, Vec<EvaluatorRule>>>,
 }
 
 impl Probe {
@@ -64,7 +64,7 @@ impl Probe {
     }
 
     /// The rules of `cluster` through `cache`: what `load_rules_cached` does with a counting loader.
-    async fn get(&self, cache: &RuleCache, cluster: Uuid) -> Vec<AlertRule> {
+    async fn get(&self, cache: &RuleCache, cluster: Uuid) -> Vec<EvaluatorRule> {
         rules_through(
             cache,
             cluster,
@@ -79,7 +79,7 @@ impl Probe {
     }
 }
 
-fn keys(rules: &[AlertRule]) -> Vec<&str> {
+fn keys(rules: &[EvaluatorRule]) -> Vec<&str> {
     rules.iter().map(|r| r.metric_key.as_str()).collect()
 }
 
@@ -370,7 +370,13 @@ async fn a_dropped_a_failed_and_a_finished_load_leave_no_ticket_behind() {
     drop(parked);
     assert!(cache.lock().inflight.is_empty());
     // failed
-    let _ = rules_through(&cache, a, || now, || async { Err::<Vec<AlertRule>, _>(()) }).await;
+    let _ = rules_through(
+        &cache,
+        a,
+        || now,
+        || async { Err::<Vec<EvaluatorRule>, _>(()) },
+    )
+    .await;
     assert!(cache.lock().inflight.is_empty());
     // finished
     rules_through(&cache, a, || now, || async { Ok::<_, ()>(Vec::new()) })
@@ -384,7 +390,7 @@ async fn a_failed_load_is_an_error_and_caches_nothing() {
     let cache = RuleCache::new();
     let now = datetime::now();
     let a = Uuid::new_v4();
-    let failed: Result<Vec<AlertRule>, &str> =
+    let failed: Result<Vec<EvaluatorRule>, &str> =
         rules_through(&cache, a, || now, || async { Err("database down") }).await;
     assert_eq!(failed.err(), Some("database down"));
     assert!(cache.clusters().is_empty());

@@ -6,7 +6,9 @@
 //! verdict logic of `judge_message`, the readers of the stored metadata, and the window rules at every edge.
 #![allow(dead_code)]
 
-use crate::alerting::{AlertRule, CooldownKey, RuleTrigger, evaluate_threshold, keep_worst_breach};
+use crate::alerting::{
+    CooldownKey, EvaluatorRule, RuleTrigger, evaluate_threshold, keep_worst_breach,
+};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
@@ -160,7 +162,7 @@ fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -
 
 // ---- ORACLE: alert_eval.rs lines 863-910 (judge_message)
 fn judge_message(
-    rules: &[AlertRule],
+    rules: &[EvaluatorRule],
     telemetry: &TelemetryAccepted,
     mut average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
 ) -> (HashMap<Uuid, RuleTrigger>, Verdicts) {
@@ -1253,13 +1255,13 @@ const RULE_FILTERS: &[Option<&str>] = &[
     Some(""),
 ];
 
-fn gen_rule(rng: &mut Rng, n: usize) -> AlertRule {
+fn gen_rule(rng: &mut Rng, n: usize) -> EvaluatorRule {
     let filter = if rng.chance(5) {
         Some(gen_filter(rng))
     } else {
         rng.pick(RULE_FILTERS).map(str::to_string)
     };
-    AlertRule {
+    EvaluatorRule {
         id: rule_id(n),
         user_id: Uuid::from_u128(1),
         cluster_id: Uuid::from_u128(2),
@@ -1339,7 +1341,7 @@ fn qa_d3a2_judge_message_gives_the_same_triggers_verdicts_window_calls_and_seam_
         (0usize, 0usize, 0usize, 0usize);
     for round in 0..6000 {
         let n_rules = rng.below(6);
-        let rules: Vec<AlertRule> = (0..n_rules).map(|i| gen_rule(&mut rng, i)).collect();
+        let rules: Vec<EvaluatorRule> = (0..n_rules).map(|i| gen_rule(&mut rng, i)).collect();
         let points = gen_points(&mut rng);
         let salt = rng.next();
 

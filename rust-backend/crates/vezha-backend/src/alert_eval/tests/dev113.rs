@@ -29,7 +29,7 @@ async fn age_all(w: &World, secs: i32) {
         .unwrap();
 }
 
-async fn fire_rule(w: &World, rule: &AlertRule) {
+async fn fire_rule(w: &World, rule: &EvaluatorRule) {
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
@@ -45,7 +45,7 @@ async fn fire_rule(w: &World, rule: &AlertRule) {
 }
 
 /// One auto-resolve pass of a message that found `rule` clear on its default dimension.
-async fn resolve_clear(w: &World, rule: &AlertRule) {
+async fn resolve_clear(w: &World, rule: &EvaluatorRule) {
     let mut verdicts = Verdicts::default();
     verdicts.record(rule.id, "default", false);
     let telemetry = w.telemetry("server_id", 1, &[]);

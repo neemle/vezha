@@ -12,8 +12,8 @@ use crate::alerting::*;
 use std::collections::HashMap;
 use uuid::Uuid;
 
-fn rule(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> AlertRule {
-    AlertRule {
+fn rule(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> EvaluatorRule {
+    EvaluatorRule {
         id: Uuid::from_u128(0x51),
         user_id: Uuid::from_u128(0x52),
         cluster_id: Uuid::from_u128(0x53),
@@ -191,7 +191,7 @@ fn qa_the_derive_sets_and_the_display_text_are_the_contract() {
     is_copy_debug_total_eq::<Comparator>();
     is_copy_debug_total_eq::<CooldownKey<'static>>();
     fn is_clone<T: Clone>() {}
-    is_clone::<AlertRule>();
+    is_clone::<EvaluatorRule>();
     // the only text of a severity that leaves the process is its Display (incident rows, event titles, mail subjects)
     assert_eq!(format!("{}", Severity::Warn), "Warning");
     assert_eq!(format!("{}", Severity::Crit), "Critical");
