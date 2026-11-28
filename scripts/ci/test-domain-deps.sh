@@ -32,6 +32,7 @@ reset() {
   rm -rf "$p"
   mkdir -p "$d/src"
   cp "$root/rust-backend/Cargo.lock" "$p/rust-backend/Cargo.lock"
+  cp "$root/rust-backend/Cargo.toml" "$p/rust-backend/Cargo.toml"   # the workspace entry of uuid (D3a QA, check 2c)
   cp "$src_crate/Cargo.toml" "$d/Cargo.toml"
   for f in "$src_crate"/src/*.rs; do cp "$f" "$d/src/"; done
   mkdir -p "$p/rust-backend/crates/vezha-backend/src"
@@ -97,6 +98,20 @@ reset; sed -i 's|^postgres-types = { workspace = true, optional = true }|postgre
 reset; sed -i 's|^bytes = { workspace = true, optional = true }|bytes = { workspace = true }|' "$d/Cargo.toml"; check "bytes not optional" red "must be \`optional = true\`"
 reset; sed -i '/^name = "vezha-domain"$/,/^\]/ s/^ "time",/ "time",\n "tokio",/' "$p/rust-backend/Cargo.lock"; check "lock lists tokio (the backstop for dev-dependencies)" red "Cargo.lock: vezha-domain depends on 'tokio'"
 reset; sed -i '/^name = "vezha-domain"$/,/^$/ s/^name = "vezha-domain"$/name = "vezha-domainx"/' "$p/rust-backend/Cargo.lock"; check "lock without the package" red "no package vezha-domain"
+
+# ---- (D3a QA) the features of uuid: the domain gets no random source (v4 / v7 / rng), through its own entry or the workspace's
+ws="$p/rust-backend/Cargo.toml"
+reset; sed -i 's|^uuid = { workspace = true }|uuid = { workspace = true, features = ["v4"] }|' "$d/Cargo.toml";   check "uuid: features v4 in the domain manifest" red "key on uuid"
+reset; sed -i 's|^uuid = { workspace = true }|uuid = { workspace = true, default-features = false }|' "$d/Cargo.toml"; check "uuid: default-features = false alone in the domain manifest is fine (no random source)" green
+reset; sed -i 's|^uuid = { workspace = true }|uuid.workspace = true\nuuid.features = ["v4"]|' "$d/Cargo.toml"; check "uuid: dotted features key" red "key on uuid"
+reset; sed -i 's|^uuid = { workspace = true }|[dependencies.uuid]\nworkspace = true\nfeatures = ["v4"]|' "$d/Cargo.toml"; check "uuid: [dependencies.uuid] table with features" red "key on uuid"
+reset; sed -i 's|^uuid = "1.18.1"|uuid = { version = "1.18.1", features = ["v4", "serde"] }|' "$ws"; check "uuid: the workspace entry regains v4 / serde" red "key on uuid"
+reset; sed -i 's|^uuid = "1.18.1"|uuid = { version = "1.18.1", features = ["v7"] }|' "$ws";             check "uuid: the workspace entry gets v7" red "key on uuid"
+reset; sed -i 's|^uuid = "1.18.1"|[workspace.dependencies.uuid]\nversion = "1.18.1"\nfeatures = ["rng"]|' "$ws"; check "uuid: [workspace.dependencies.uuid] table with features" red "key on uuid"
+reset; sed -i 's|^uuid = "1.18.1"|uuid = { version = "1.18.1", default-features = false }|' "$ws";       check "uuid: the workspace entry without the default features and no features key is fine" green
+reset; rm -f "$ws"; check "uuid: no workspace manifest in the tree (a partial copy) is skipped" green
+reset; sed -i 's|^uuid = "1.18.1"|# uuid = { features = ["v4"] } is what it used to be\nuuid = "1.18.1"|' "$ws"; check "uuid: a comment that spells features is exempt" green
+reset; sed -i 's|^tokio = {|tokio_other = { version = "1", features = ["x"] }\ntokio = {|' "$ws"; check "uuid: features on another workspace entry are fine" green
 
 # ---- the source: every line below is one thing the domain must not do
 for case_ in \

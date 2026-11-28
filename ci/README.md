@@ -875,7 +875,9 @@ no `async fn` / `.await`, no tokio / anyhow / std::env / fs / net / process / th
 it (item 10) in every Rust job through `setup-rust.sh`; `check-domain-deps.sh --cargo-tree` is the same rule against
 `cargo tree -p vezha-domain -e normal --prefix none --depth 1` (a local proof). It also pins the backend's clock facade
 `src/datetime.rs` (mapped to the `domain` layer, so the arch gate does not look at the clock it reads) to its four clock
-functions, and the feature `test-support` to `[dev-dependencies]`; `scripts/ci/test-domain-deps.sh` is its self-test
+functions, the feature `test-support` to `[dev-dependencies]`, and `uuid` to NO `features` key (in the domain
+manifest and in the workspace entry it inherits: `v4` brings `getrandom`, and `--cargo-tree` also looks at the whole tree, not only
+depth 1, for `getrandom` / `rand`; VEZHA-34 D3a QA); `scripts/ci/test-domain-deps.sh` is its self-test
 (planted violations on a copy; run by the baseline-governance step of `ci.yml`). **E1**: `impl ToSql / FromSql for Timestamp /
 Day` has to sit in the crate that owns the two types (orphan rule), so `datetime.rs` carries the `postgres` feature; the
 baseline keeps the one `forbidden-crate` group of `vezha-domain/Cargo.toml` and the `forbidden-crate-use` group of
