@@ -203,6 +203,10 @@ mod log_filter_tests;
 mod mail_stub;
 mod mcp;
 #[cfg(test)]
+mod mcp_a4_qa_tests;
+#[cfg(test)]
+mod mcp_a5_qa_tests;
+#[cfg(test)]
 mod mcp_admin_tests;
 #[cfg(test)]
 mod mcp_authz_tests;
