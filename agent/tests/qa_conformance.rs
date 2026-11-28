@@ -2044,21 +2044,13 @@ fn qa_conformance_the_reader_decodes_sint_fields_as_zigzag() {
 /// `root_of` / the walk know them).
 #[test]
 fn qa_conformance_live_view_has_no_frame_only_while_no_build_script_compiles_it() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut scripts = vec![manifest.join("build.rs")];
-    // the server implementation sits beside the agent in the full repository, not in the published one
-    let server = manifest.join("../rust-backend/crates/vezha-backend/build.rs");
-    if server.is_file() {
-        scripts.push(server);
-    }
-    for script in scripts {
-        let text = std::fs::read_to_string(&script)
-            .unwrap_or_else(|e| panic!("{}: {e}", script.display()));
-        assert!(
-            !text.contains("live_view"),
-            "{} compiles live_view.proto: record frames for LiveViewRequest, LiveViewResponse and LiveViewStatus (proto/conformance), \
-             let the walk of this file read them, and retire this check",
-            script.display()
-        );
-    }
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+    let text =
+        std::fs::read_to_string(&script).unwrap_or_else(|e| panic!("{}: {e}", script.display()));
+    assert!(
+        !text.contains("live_view"),
+        "{} compiles live_view.proto: record frames for LiveViewRequest, LiveViewResponse and LiveViewStatus (proto/conformance), \
+         let the walk of this file read them, and retire this check",
+        script.display()
+    );
 }

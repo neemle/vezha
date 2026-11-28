@@ -763,6 +763,20 @@ mod tests {
         );
     }
 
+    /// `live_view.proto` has no frame because no implementation compiles it. The day this crate's build script lists it,
+    /// its messages are on the wire of this implementation: record frames of `LiveViewRequest`, `LiveViewResponse` and
+    /// `LiveViewStatus` in `frames()` (and in the agent's `qa_conformance.rs`), then retire this check.
+    #[test]
+    fn qa_live_view_has_no_frame_only_while_this_build_script_does_not_compile_it() {
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let text = std::fs::read_to_string(&script).expect("the build script of this crate");
+        assert!(
+            !text.contains("live_view"),
+            "{} compiles live_view.proto: record the frames of its messages",
+            script.display()
+        );
+    }
+
     #[test]
     fn every_command_type_of_the_contract_has_a_frame() {
         let names: BTreeSet<String> = frames().into_iter().map(|(n, _)| n).collect();
