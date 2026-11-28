@@ -196,7 +196,11 @@ fn d34b_a_cap_refusal_and_a_quota_refusal_in_one_minute_log_both_each_on_its_own
     assert_eq!(w.cluster_stats(c), (5, 3));
     t.store(t0 + 602_500, Ordering::SeqCst);
     put(&w, c, 7, "a", 1);
-    assert_eq!(lines_of(c).len(), 2, "the quota line did not reset the cap clock, nor the other way round");
+    assert_eq!(
+        lines_of(c).len(),
+        2,
+        "the quota line did not reset the cap clock, nor the other way round"
+    );
     // exactly a minute after the cap line (t0 + 590_000): due, with the counters of that moment (refusals so far: 4)
     t.store(t0 + 650_000, Ordering::SeqCst);
     put(&w, c, 7, "a", 2);
@@ -218,7 +222,11 @@ fn d34b_the_log_interval_is_exactly_one_minute_per_reason() {
     t.fetch_add(59_999, Ordering::SeqCst);
     put(&w, c, 1, "a", 2);
     put(&w, c, 2, "a", 2);
-    assert_eq!(lines_of(c).len(), 1, "59_999 ms after the line is inside the minute");
+    assert_eq!(
+        lines_of(c).len(),
+        1,
+        "59_999 ms after the line is inside the minute"
+    );
     // exactly 60_000 ms after the line: logged (the comparison is >=)
     t.fetch_add(1, Ordering::SeqCst);
     put(&w, c, 2, "a", 3);
@@ -266,7 +274,11 @@ fn d34b_the_cap_comes_before_the_quota_when_both_hold() {
     put(&w, c, 1, "a", 1);
     put(&w, c, 1, "b", 1); // server 1 is at its quota AND the cluster is at its cap
     assert_eq!(put(&w, c, 1, "c", 1), None);
-    assert_eq!(w.quota_refused(c), 0, "the cap is the reason: no quota refusal");
+    assert_eq!(
+        w.quota_refused(c),
+        0,
+        "the cap is the reason: no quota refusal"
+    );
     assert_eq!(w.cluster_stats(c), (2, 1));
     assert_eq!(lines_of(c), vec![cap_line(c, 1, 1, 2)]);
 }
@@ -286,7 +298,18 @@ fn d34b_an_established_series_is_never_refused_and_a_refusal_changes_nothing_els
     assert_eq!(put(&w, c, 1, "b", 1), None);
     // the established series go on, their windows untouched
     assert_eq!(put(&w, c, 1, "a", 4), Some(1.0));
-    assert_eq!(w.samples_of(c, &SeriesRef { server_id: Uuid::from_u128(1), metric_key: "m", dim_hash: "a" }).len(), 4);
+    assert_eq!(
+        w.samples_of(
+            c,
+            &SeriesRef {
+                server_id: Uuid::from_u128(1),
+                metric_key: "m",
+                dim_hash: "a"
+            }
+        )
+        .len(),
+        4
+    );
     assert_eq!(w.cluster_stats(c), (2, 2));
     assert_eq!(w.series_of_server(c, Uuid::from_u128(3)), 0);
     w.assert_consistent();
@@ -303,9 +326,17 @@ fn d34b_the_quota_refuses_one_server_and_admits_the_others() {
     }
     assert_eq!(w.series_of_server(c, Uuid::from_u128(1)), 3);
     put(&w, c, 1, "d", 1);
-    assert_eq!(w.series_of_server(c, Uuid::from_u128(1)), 3, "the fourth is refused");
+    assert_eq!(
+        w.series_of_server(c, Uuid::from_u128(1)),
+        3,
+        "the fourth is refused"
+    );
     put(&w, c, 2, "a", 1);
-    assert_eq!(w.series_of_server(c, Uuid::from_u128(2)), 1, "another server is not affected");
+    assert_eq!(
+        w.series_of_server(c, Uuid::from_u128(2)),
+        1,
+        "another server is not affected"
+    );
     assert_eq!(w.quota_refused(c), 1);
     assert_eq!(w.cluster_stats(c), (4, 1));
     w.assert_consistent();
@@ -314,9 +345,7 @@ fn d34b_the_quota_refuses_one_server_and_admits_the_others() {
 /// A shard at its cap with series that went idle: when is the admission's own sweep (`CAP_SWEEP_INTERVAL_MS`) run and what
 /// does it free. The clock model: the shard is born at the first push (its `last_sweep_ms`), `windows.sweep()` is a sweep of
 /// every shard at the clock's now, and a push sweeps by itself only after 30 s.
-fn idle_cap_shard(
-    cap: usize,
-) -> (ClusterWindows, Uuid, Arc<AtomicI64>) {
+fn idle_cap_shard(cap: usize) -> (ClusterWindows, Uuid, Arc<AtomicI64>) {
     capture();
     let (clk, t) = clock_at(0);
     let w = ClusterWindows::with_clock_and_cap(clk, cap);
@@ -339,7 +368,11 @@ fn d34b_the_admission_sweeps_at_most_once_per_second_and_only_what_is_over_the_r
     // 600_001: the series are 600_001 ms idle, expired; the last sweep was 1_000 ms ago: the admission sweeps and admits
     t.store(600_001, Ordering::SeqCst);
     assert!(put(&w, c, 7, "n", 1).is_none(), "a new series warms up");
-    assert_eq!(w.cluster_stats(c), (1, 0), "swept 2 expired series, admitted 1, refused none");
+    assert_eq!(
+        w.cluster_stats(c),
+        (1, 0),
+        "swept 2 expired series, admitted 1, refused none"
+    );
 
     // the same with the last sweep 999 ms ago: no sweep, the series are refused
     let (w, c, t) = idle_cap_shard(2);
@@ -347,7 +380,11 @@ fn d34b_the_admission_sweeps_at_most_once_per_second_and_only_what_is_over_the_r
     assert_eq!(w.sweep(), 0);
     t.store(600_001, Ordering::SeqCst);
     put(&w, c, 7, "n", 1);
-    assert_eq!(w.cluster_stats(c), (2, 1), "999 ms since the last sweep: not due, refused");
+    assert_eq!(
+        w.cluster_stats(c),
+        (2, 1),
+        "999 ms since the last sweep: not due, refused"
+    );
 }
 
 #[test]
@@ -359,12 +396,20 @@ fn d34b_the_retention_edge_is_strict_in_the_admission_sweep() {
     assert_eq!(w.sweep(), 0);
     t.store(600_000, Ordering::SeqCst);
     put(&w, c, 7, "n", 1);
-    assert_eq!(w.cluster_stats(c), (2, 1), "idle exactly the retention is alive");
+    assert_eq!(
+        w.cluster_stats(c),
+        (2, 1),
+        "idle exactly the retention is alive"
+    );
     // that sweep set last_sweep to 600_000: 999 ms later (601_... 600_999) another push does not sweep, although the
     // series are expired by now
     t.store(600_999, Ordering::SeqCst);
     put(&w, c, 7, "n", 2);
-    assert_eq!(w.cluster_stats(c), (2, 2), "the sweep of the previous refusal counts");
+    assert_eq!(
+        w.cluster_stats(c),
+        (2, 2),
+        "the sweep of the previous refusal counts"
+    );
     // and 1_000 ms after it the next one does
     t.store(601_000, Ordering::SeqCst);
     put(&w, c, 7, "n", 3);
@@ -382,14 +427,26 @@ fn d34b_a_push_sweeps_its_shard_only_when_30_seconds_have_passed_since_the_last_
     // at 600_000 a push sweeps (600_000 >= 30_000): server 1's series is idle exactly the retention, so it is alive
     t.store(600_000, Ordering::SeqCst);
     put(&w, c, 2, "a", 2);
-    assert_eq!(w.stats().series, 2, "idle exactly the retention is alive at a sweep");
+    assert_eq!(
+        w.stats().series,
+        2,
+        "idle exactly the retention is alive at a sweep"
+    );
     // from 600_001 it is expired, but no push sweeps before 630_000 (the last sweep was at 600_000)
     t.store(629_999, Ordering::SeqCst);
     put(&w, c, 3, "a", 1);
-    assert_eq!(w.stats().series, 3, "29_999 ms after the last sweep: not due, the expired series is still held");
+    assert_eq!(
+        w.stats().series,
+        3,
+        "29_999 ms after the last sweep: not due, the expired series is still held"
+    );
     t.store(630_000, Ordering::SeqCst);
     put(&w, c, 3, "a", 2);
-    assert_eq!(w.stats().series, 2, "exactly 30_000 ms after the last sweep: due, the expired series is gone");
+    assert_eq!(
+        w.stats().series,
+        2,
+        "exactly 30_000 ms after the last sweep: due, the expired series is gone"
+    );
     w.assert_consistent();
 }
 
@@ -406,7 +463,11 @@ fn d34b_a_clock_that_goes_backwards_never_expires_sweeps_or_logs_again() {
     t.store(10_000_000 - 3_600_000, Ordering::SeqCst);
     assert_eq!(w.sweep(), 0);
     put(&w, c, 2, "a", 2);
-    assert_eq!(lines_of(c).len(), 1, "a negative elapsed time is not a due line");
+    assert_eq!(
+        lines_of(c).len(),
+        1,
+        "a negative elapsed time is not a due line"
+    );
     assert_eq!(w.cluster_stats(c), (1, 2));
     // it comes back: the old line time still stands
     t.store(10_000_000 + 59_999, Ordering::SeqCst);
@@ -492,7 +553,11 @@ fn d34b_a_changed_window_size_restarts_the_series_without_a_new_admission() {
     }
     assert_eq!(w.samples_of(c, &key).len(), 4);
     // the window size changed: the ring starts over (at the cap, an established series is not re-admitted)
-    assert_eq!(w.push(c, &key, &sample(5), 2), None, "a fresh ring of 2 is warming up");
+    assert_eq!(
+        w.push(c, &key, &sample(5), 2),
+        None,
+        "a fresh ring of 2 is warming up"
+    );
     assert_eq!(w.samples_of(c, &key).len(), 1);
     assert_eq!(w.cluster_stats(c), (1, 0));
 }

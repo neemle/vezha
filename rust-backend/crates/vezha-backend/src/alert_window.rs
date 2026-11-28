@@ -316,10 +316,12 @@ impl ClusterWindows {
         let window_size = window_size.clamp(1, MAX_WINDOW_SAMPLES);
         let now = (self.clock)();
         let shard = self.shard(cluster_id);
-        let pushed = shard
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(now, key, sample, window_size);
+        let pushed = shard.lock().unwrap_or_else(PoisonError::into_inner).push(
+            now,
+            key,
+            sample,
+            window_size,
+        );
         // the shard decides when a refusal is to be logged (its rate limit is its state) and hands the line back; the line is
         // logged here, after the lock of the shard is released, with the id of the cluster (the shard is one cluster's windows
         // and does not carry it: removed from `Shard::push` and `admit` in the commit after the move)

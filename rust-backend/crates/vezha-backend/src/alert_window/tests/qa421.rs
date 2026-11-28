@@ -6,7 +6,9 @@
 //! `git show 02254453:.../alert_eval.rs` (identical body, byte for byte).
 
 use crate::alert_window::harness::Both;
-use crate::alert_window::presence_watch::{PRESENCE_INTERVAL, PRESENCE_SUBJECT, spawn_presence_watch};
+use crate::alert_window::presence_watch::{
+    PRESENCE_INTERVAL, PRESENCE_SUBJECT, spawn_presence_watch,
+};
 use crate::alert_window::*;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
