@@ -46,7 +46,7 @@
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 10 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
-8269 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
+8251 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
 8 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes.rs
 1 infra-literal-redis rust-backend/crates/vezha-backend/src/grpc_modes.rs
 20 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes.rs
