@@ -172,12 +172,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{error, warn};
 use uuid::Uuid;
-// the pure part of the window (the constants, the ring of a series, the refusal reasons, the presence tracker) lives in
-// the domain crate (VEZHA-34 D3a2, step A); the shard, the cluster map, the clock, the sweeper and the NATS watch stay here
+// the pure part of the window (the constants, the ring of a series, the shard with its cap, quota and sweeps and the two
+// rate limits of its log lines, the presence tracker) lives in the domain crate (VEZHA-34 D3a2 step A, D3b-W step B); the
+// cluster map with its locks, the clock, the sweeper, the log lines and the NATS watch stay here
 use vezha_domain::alerting_window::{
-    CAP_SWEEP_INTERVAL_MS, MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, PresenceTracker,
-    REFUSAL_LOG_INTERVAL_MS, Refusal, SWEEP_INTERVAL_MS, Sample, Series, SeriesRef, idle_sweep_due,
-    is_expired, parse_presence_beat, presence_beat, release, server_quota,
+    MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, PresenceTracker, RefusalLog, Sample, Shard,
+    SeriesRef, idle_sweep_due, parse_presence_beat, presence_beat, server_quota,
 };
 
 /// The time source of the windows: milliseconds on a monotonic clock. Injected by the tests.
@@ -196,6 +196,45 @@ pub(crate) struct WindowStats {
     pub(crate) series: usize,
     pub(crate) samples: usize,
     pub(crate) refused: u64,
+}
+
+/// Logs a refusal line the shard decided is due: the two `warn!` lines the shard itself logged before VEZHA-34 D3b-W (same
+/// level, same target `vezha_backend::alert_window`, same text, the same fields in the same order; the characterization of
+/// `alert_window/tests/d34b.rs` pins them whole). The text and the level are the runner's; which line, when, and the counters
+/// in it are the shard's decision.
+fn log_refusal(line: &RefusalLog) {
+    match *line {
+        RefusalLog::ClusterCap {
+            cluster_id,
+            server_id,
+            refused_total,
+            max_series,
+        } => {
+            warn!(
+                %cluster_id,
+                %server_id,
+                refused_total,
+                max_series,
+                "alert window: the series cap of the cluster is reached, new series are refused (the established ones are kept; a refused series is not windowed, so the rules on it evaluate nothing until idle series expire; server_id is the server whose series was refused first in this minute)"
+            );
+        }
+        RefusalLog::ServerQuota {
+            cluster_id,
+            server_id,
+            refused_total,
+            quota_refused_total,
+            max_series_per_server,
+        } => {
+            warn!(
+                %cluster_id,
+                %server_id,
+                refused_total,
+                quota_refused_total,
+                max_series_per_server,
+                "alert window: a server holds its series quota, its new series are refused (its established ones are kept, other servers are not affected; one agent is sending more distinct label sets of the metrics some rule names than its quota)"
+            );
+        }
+    }
 }
 
 /// The windows of every cluster: one shard (and one lock) per cluster, so a burst in one cluster
@@ -279,8 +318,16 @@ impl ClusterWindows {
         let window_size = window_size.clamp(1, MAX_WINDOW_SAMPLES);
         let now = (self.clock)();
         let shard = self.shard(cluster_id);
-        let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard.push(cluster_id, now, key, sample, window_size)
+        let pushed = shard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(cluster_id, now, key, sample, window_size);
+        // the shard decides when a refusal is to be logged (its rate limit is its state) and hands the line back; the line is
+        // logged here, after the lock of the shard is released
+        if let Some(line) = &pushed.log {
+            log_refusal(line);
+        }
+        pushed.average
     }
 
     /// Drops the series that are idle for the retention, in every cluster; returns how many.
@@ -310,13 +357,9 @@ impl ClusterWindows {
         };
         for shard in shards.values() {
             let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-            stats.series += shard.series_count;
-            stats.refused += shard.refused_total;
-            for by_metric in shard.series.values() {
-                for by_dim in by_metric.values() {
-                    stats.samples += by_dim.values().map(|s| s.ring.len()).sum::<usize>();
-                }
-            }
+            stats.series += shard.series_count();
+            stats.refused += shard.refused_total();
+            stats.samples += shard.sample_count();
         }
         stats
     }
@@ -326,7 +369,7 @@ impl ClusterWindows {
     pub(crate) fn cluster_stats(&self, cluster_id: Uuid) -> (usize, u64) {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        (shard.series_count, shard.refused_total)
+        (shard.series_count(), shard.refused_total())
     }
 
     /// How many series of one server a cluster holds.
@@ -334,10 +377,7 @@ impl ClusterWindows {
     pub(crate) fn series_of_server(&self, cluster_id: Uuid, server_id: Uuid) -> usize {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard
-            .series
-            .get(&server_id)
-            .map_or(0, |m| m.values().map(HashMap::len).sum())
+        shard.series_of_server(server_id)
     }
 
     /// The refused samples of one cluster whose server was at its quota (a part of `refused`).
@@ -345,7 +385,7 @@ impl ClusterWindows {
     pub(crate) fn quota_refused(&self, cluster_id: Uuid) -> u64 {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard.quota_refused_total
+        shard.quota_refused_total()
     }
 
     /// Checks that every counter of every shard agrees with the maps: the series count, and the
@@ -356,31 +396,9 @@ impl ClusterWindows {
         let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
         for (cluster, shard) in shards.iter() {
             let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut total = 0;
-            for (server, by_metric) in &shard.series {
-                let held: usize = by_metric.values().map(HashMap::len).sum();
-                assert!(
-                    held > 0,
-                    "cluster {cluster}: an empty server entry {server}"
-                );
-                assert_eq!(
-                    shard.per_server.get(server).copied(),
-                    Some(held),
-                    "cluster {cluster}: the quota counter of server {server}"
-                );
-                assert!(
-                    held <= shard.max_per_server,
-                    "cluster {cluster}: server {server} holds {held}, over its quota"
-                );
-                total += held;
+            if let Some(what) = shard.inconsistency() {
+                panic!("cluster {cluster}: {what}");
             }
-            assert_eq!(
-                shard.per_server.len(),
-                shard.series.len(),
-                "cluster {cluster}: a quota counter for a server that holds nothing"
-            );
-            assert_eq!(shard.series_count, total, "cluster {cluster}: series_count");
-            assert!(total <= shard.max_series, "cluster {cluster}: over the cap");
         }
     }
 
@@ -389,13 +407,7 @@ impl ClusterWindows {
     pub(crate) fn samples_of(&self, cluster_id: Uuid, key: &SeriesRef<'_>) -> Vec<f64> {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard
-            .series
-            .get(&key.server_id)
-            .and_then(|m| m.get(key.metric_key))
-            .and_then(|d| d.get(key.dim_hash))
-            .map(|s| s.ring.iter().copied().collect())
-            .unwrap_or_default()
+        shard.samples_of(key)
     }
 }
 
