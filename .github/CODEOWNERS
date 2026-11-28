@@ -24,3 +24,4 @@
 /.github/ @OWNER-PLACEHOLDER
 /ci/arch/ @OWNER-PLACEHOLDER
 /tools/arch-check/ @OWNER-PLACEHOLDER
+/proto/ @OWNER-PLACEHOLDER

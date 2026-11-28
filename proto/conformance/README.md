@@ -242,7 +242,17 @@ What the frames are evidence of:
   `proto/CONTRACT_VERSION` and add one row to `CHANGES.md` (the frame, the new contract version, the reason). The
   pins and the recorder make the change visible; `scripts/ci/check-conformance-changes.sh` makes it unavoidable: it
   compares the directory with the base of the change and fails when an existing frame changed or disappeared without a new
-  version and a new row.
-* REMOVING a frame needs the same: it was evidence of what an agent in the field sends or accepts.
+  version and a new row. The script is part of this repository and runs in the pull-request job `wire-frames` (with the full
+  history, the base commit passed explicitly; the guard code comes from the base commit, so a pull request cannot weaken it).
+  You can run it yourself: `bash scripts/ci/check-conformance-changes.sh` (it compares with `origin/main`, or pass
+  `--base <commit>`). Where it has no base to compare with it says SKIPPED on stderr, and under `CI` it fails instead.
+* REMOVING a frame needs the same: it was evidence of what an agent in the field sends or accepts. Deleting the whole
+  directory (or every frame) is the largest wire change there is and always fails: no `CHANGES.md` is left to carry the rows
+  (to retire the frames keep this directory with `CHANGES.md` and one row per retired frame).
+* The recorder refuses to run where `CI` is set (`VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI=1` overrides on purpose), and it does
+  not rewrite what exists: a frame whose bytes would change, a hand-edited pin or a pin of a missing frame is listed and
+  stops the run until you acknowledge it with `VEZHA_WIRE_FIXTURES_RECORD_CHANGED=1` (after the version bump and the row).
+* A frame name uses only `a-z`, `0-9`, `_`, `.` and `-` (the guard reads names verbatim, and git quotes any other name);
+  the agent's and the server's tests reject others.
 * The mirror pin of the private repository covers this directory (`proto.lock`), so every change here is re-pinned
   there when the mirror is synced.

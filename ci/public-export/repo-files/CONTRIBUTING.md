@@ -98,7 +98,10 @@ to the same bytes (format and rules: `proto/conformance/README.md`; the agent's 
 and `agent/tests/qa_conformance.rs`). They are test data, so adding a frame does not bump `CONTRACT_VERSION`. Changing or
 removing an existing frame is a wire change: it is reviewed like one, `pins.txt` holds the sha256 of every frame so that no
 edit passes unnoticed, and the change must also move `proto/CONTRACT_VERSION` and add a row for the frame to
-`proto/conformance/CHANGES.md` (`scripts/ci/check-conformance-changes.sh` checks it against the base of the change).
+`proto/conformance/CHANGES.md`. `scripts/ci/check-conformance-changes.sh` checks it against the base of the change: the
+pull-request job `wire-frames` runs it, and you can run it yourself before you push
+(`bash scripts/ci/check-conformance-changes.sh --base origin/main`; `scripts/ci/test-conformance-changes.sh` is its
+self-test). Deleting the whole directory always fails.
 
 ## Workflows and the supply chain
 

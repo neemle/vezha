@@ -984,7 +984,15 @@ contract). RECORDING: `VEZHA_WIRE_FIXTURES_RECORD=1 cargo test wire_ -- --includ
 frames and `pins.txt` in `proto/conformance` (the database test needs the database). A changed or removed EXISTING frame is a
 wire change: `scripts/ci/check-conformance-changes.sh` (self-test `test-conformance-changes.sh`; run by `check-ci-guards.sh`,
 section 9, where there is a base to compare with, and by `baseline-guard.sh` in the pull-request job, which has the history)
-fails unless `proto/CONTRACT_VERSION` moved and `proto/conformance/CHANGES.md` has a new row for the frame.
+fails unless `proto/CONTRACT_VERSION` moved and `proto/conformance/CHANGES.md` has a new row for the frame. VEZHA-59 M5c: the
+whole directory deleted (or every frame) always fails, in `check-conformance-changes.sh`, in `baseline-guard.sh` and in section 9
+(the rows live in the directory, so no row can account for it); the names git quotes are compared verbatim (`ls-tree -z`), and
+frame names are `[a-z0-9_.-]` (the agent and backend tests reject others); where there is NO base (not a git tree, git broken, a
+first commit, a shallow clone without a merge base: the previous commit is no base of a pull request) the guard says SKIPPED
+on stderr and fails when `CI` is set unless `VEZHA_CONFORMANCE_BASE_SKIP_OK=1` (section 9 sets it for the shallow Rust jobs,
+whose comparison the pull-request job does with an explicit base). The recorder refuses `CI` (`VEZHA_WIRE_FIXTURES_RECORD_ALLOW_CI=1`
+overrides) and lists, and stops on, existing frames or pins it would change until `VEZHA_WIRE_FIXTURES_RECORD_CHANGED=1`. The
+guard and its self-test are exported (allow-list) and run in the public repository: job `wire-frames` and the `lint` job.
 
 ### Arming the proto mirror check
 

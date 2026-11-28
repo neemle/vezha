@@ -8,9 +8,10 @@ needs three things in one change:
 2. one row in the table below: the frame, the contract version it moved to, and the reason,
 3. the new bytes (re-recorded by the server implementation, which also rewrites `pins.txt`).
 
-`scripts/ci/check-conformance-changes.sh` (run by the repository guards) compares the directory with the base of the
-change (the merge base with the main branch, else the previous commit) and fails when an existing frame changed or
-disappeared without 1 and 2. A frame that was added needs no row.
+`scripts/ci/check-conformance-changes.sh` (run by the pull-request job `wire-frames` and by the repository guards)
+compares the directory with the base of the change (the merge base with the main branch, else, on a complete history, the
+previous commit) and fails when an existing frame changed or disappeared without 1 and 2. A frame that was added needs no
+row. The rows live in this file, so deleting the whole directory cannot be accounted for and always fails.
 
 | Frame (file name without `.frame.hex`) | Contract version | Reason |
 |---|---|---|
