@@ -698,3 +698,65 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
         checks.unwrap();
     });
 }
+
+// ---------------------------------------------------------------------------
+// the outbound ports of the application (VEZHA-36 O0)
+// ---------------------------------------------------------------------------
+
+/// The clock port is the backend's `datetime` facade, nothing else.
+#[test]
+fn the_clock_port_reads_the_backend_clock() {
+    use vezha_application::Clock;
+    let before = crate::datetime::now();
+    let read = crate::app_state::BackendClock.now();
+    let after = crate::datetime::now();
+    assert!(before <= read && read <= after);
+}
+
+/// The placeholder `AppState::ports` carries until the adapter slices (O1..O5) replace it: every call fails with a typed
+/// error that names the port and the operation, none succeeds and none degrades silently.
+#[tokio::test]
+async fn the_unwired_ports_fail_with_the_name_of_the_port() {
+    use vezha_application::{BusError, CacheError, NotWired, Subject};
+    let ports = crate::app_state::unwired_ports();
+    let subject = Subject::new("t.s").unwrap();
+    assert_eq!(
+        ports.bus.publish(&subject, Default::default()).await,
+        Err(BusError::NotWired(NotWired {
+            port: "event_bus",
+            operation: "publish"
+        }))
+    );
+    assert!(matches!(
+        ports.cache.latest_telemetry(uuid::Uuid::nil()).await,
+        Err(CacheError::NotWired(_))
+    ));
+}
+
+/// The real assembly (`build_app_state_from`, the only place an `AppState` is built; the harness goes through it) carries the
+/// ports, so a state without them cannot exist.
+#[tokio::test]
+async fn the_app_state_of_the_test_harness_carries_unwired_ports() {
+    use vezha_application::{Command, GatewayErrorKind, NotWired};
+    let app = crate::http_harness::TestApp::unconnected().await;
+    let err = app
+        .state
+        .ports
+        .agents
+        .send_command(
+            uuid::Uuid::nil(),
+            Command {
+                kind: 1,
+                params: Default::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        GatewayErrorKind::NotWired(NotWired {
+            port: "agent_gateway",
+            operation: "send_command"
+        })
+    );
+}

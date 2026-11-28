@@ -99,65 +99,6 @@ pub(crate) fn unwired_ports() -> Arc<vezha_application::Ports> {
     Arc::new(vezha_application::Ports::unwired(Arc::new(BackendClock)))
 }
 
-#[cfg(test)]
-mod ports_tests {
-    use vezha_application::{BusError, CacheError, Clock, NotWired};
-
-    use super::*;
-
-    #[test]
-    fn the_clock_port_reads_the_backend_clock() {
-        let before = datetime::now();
-        let read = BackendClock.now();
-        let after = datetime::now();
-        assert!(before <= read && read <= after);
-    }
-
-    #[tokio::test]
-    async fn the_unwired_ports_fail_with_the_name_of_the_port() {
-        let ports = unwired_ports();
-        let subject = vezha_application::Subject::new("t.s").unwrap();
-        assert_eq!(
-            ports.bus.publish(&subject, Default::default()).await,
-            Err(BusError::NotWired(NotWired {
-                port: "event_bus",
-                operation: "publish"
-            }))
-        );
-        assert!(matches!(
-            ports.cache.latest_telemetry(Uuid::nil()).await,
-            Err(CacheError::NotWired(_))
-        ));
-    }
-
-    /// The real assembly (`build_app_state_from`) carries the ports: this is the only place a state is built, so a
-    /// state without them cannot exist.
-    #[tokio::test]
-    async fn the_app_state_of_the_test_harness_carries_unwired_ports() {
-        let app = crate::http_harness::TestApp::unconnected().await;
-        let err = app
-            .state
-            .ports
-            .agents
-            .send_command(
-                Uuid::nil(),
-                vezha_application::Command {
-                    kind: 1,
-                    params: Default::default(),
-                },
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.kind,
-            vezha_application::GatewayErrorKind::NotWired(NotWired {
-                port: "agent_gateway",
-                operation: "send_command"
-            })
-        );
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct OidcConfig {
     pub(crate) issuer_url: String,
