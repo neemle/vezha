@@ -34070,7 +34070,7 @@ A script (`mut.py`, outside the repository) plants each violation as compiling c
 | P8 a second `.max_decoding_message_size(AGENT_STREAM_..)` | red | red | `message_limits_tests::the_services_are_built_with_their_limits` |
 | P9 a second reader of `agent_public_ip` | red | red | `ip_resolution_tests::nothing_that_decides_reads_agent_public_ip` |
 
-10 converted tests red for a plant in a child AND for the same plant in the root (12 failed tests in the child build: those 11 plus the two guards below, 10 in the root build). The build with the child plants also put `#[cfg(test)] mod planted_early {}` into `identity_rotation.rs` ABOVE its production code: the position guard and `the_corpus_holds_the_code_the_scans_look_for` went red (3 guard failures in all: the second one for the hidden `pub(super) async fn renew(`) while P1 and P2, planted in OTHER files, were still found: an early test module blinds its own file only. A third build put the same early test module into the ROOT: red were the position guard, `the_production_text_cuts_every_file_at_its_own_first_test_module`, `the_corpus_holds_the_code_the_scans_look_for`, `qa_the_source_scans_read_the_whole_production_code_of_grpc_modes`, and four converted scans that need a function that the cut hid (`agent_send_tests` x3, `db_outage_tests`, `enrolment_retry_tests`, `ip_resolution_tests`); the ABSENCE scans (the licence clock, the upstream text) went vacuously green there, as designed: the position guard is what protects them.
+10 converted tests (P4 and P10 share one, P3 kills two) red for a plant in a child AND for the same plant in the root: the root build failed exactly those 10, the child build those 10 and two guards. The child build also put `#[cfg(test)] mod planted_early {}` into `identity_rotation.rs` ABOVE its production code (after the P3 plant): the position guard and `the_corpus_holds_the_code_the_scans_look_for` (the hidden `pub(super) async fn renew(`) are the two guard failures, while P1 and P2, planted in OTHER files, were still found: an early test module blinds its own file only. A third build put the same early test module into the ROOT: red were the position guard, `the_production_text_cuts_every_file_at_its_own_first_test_module`, `the_corpus_holds_the_code_the_scans_look_for`, `qa_the_source_scans_read_the_whole_production_code_of_grpc_modes`, and four converted scans that need a function that the cut hid (`agent_send_tests` x3, `db_outage_tests`, `enrolment_retry_tests`, `ip_resolution_tests`); the ABSENCE scans (the licence clock, the upstream text) went vacuously green there, as designed: the position guard is what protects them.
 
 ### The simulated cut (what "follows automatically" was measured with)
 
@@ -34078,7 +34078,7 @@ In a throwaway copy (never committed), the owner gate (`owner_gate`, `OWNER_REFU
 
 ### Decisions (for the orchestrator)
 
-1. **Verbatim, not `pub(crate)`-stripped.** The main corpus drops `pub(crate) ` at the start of a line of the moved files, because 26 scan files find a handler by `"\nasync fn name("`. This corpus does not: the root already carries explicit visibilities that tests anchor on (`pub(crate) async fn compute_license_days(`, `pub(crate) const DB_..`), and a transformation that is invisible in the text makes a scan failure harder to read. The price is the class C list above (11 anchors in 8 files), adjusted in the cut slice that moves the item.
+1. **Verbatim, not `pub(crate)`-stripped.** The main corpus drops `pub(crate) ` at the start of a line of the moved files, because 26 scan files find a handler by `"\nasync fn name("`. This corpus does not: the root already carries explicit visibilities that tests anchor on (`pub(crate) async fn compute_license_days(`, `pub(crate) async fn age_bootstrap_tokens`), and a transformation that is invisible in the text makes a scan failure harder to read. The price is the class C list above (11 anchors in 8 files), adjusted in the cut slice that moves the item.
 2. **Whole view for scans that looked at the whole root, production view for the ones that cut.** The text a test sees is what it saw, plus the children; the two tree-wide counts above are the only numbers that changed.
 3. **Test children stay out of the text.** `GRPC_MODES` and `GRPC_MODES_PRODUCTION` never hold a test file, so "the production code does not contain X" cannot be satisfied or broken by a test that quotes X. A scan that WANTS the test files lists `grpc_modes_files()` and reads the disk, as `corpus_guard_tests` does.
 4. **No list to maintain.** A new child is found by its declaration. An undeclared file is an orphan and a test fails; a declaration inside an inline module (an indented `mod x;`) is not followed, and the file shows up as an orphan.
@@ -34094,7 +34094,19 @@ Cut order from the D2 QA: policy cluster (about 710 lines) -> enrolment and iden
 
 ### Gates (no-slack)
 
-TBD-GATES
+All on the committed tree (`60c552ec` and `0b9e8212` are the code; later commits are this file only), in `vezha165-live:1`, offline.
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`, 0 `VEZHA_TEST_*` variables, container without a network) | **2502 passed**, 0 failed, 1937 ignored. Before: floor 2490 (2490 on `9a4604f0`); the script itself refused 2502 against 2490 ("the floor lags"); `ci/baselines/test-floor.txt` `plain 2490 -> 2502` in the commit that adds the 12 tests. A first run before the two count fixes (the audit-writer pair and the client-cert call count, "Exceptions") had 2 failures: 2264 + 2 |
+| `backend-tests.sh db` (`max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, 8 threads, Postgres `r8g1a-pg` from `start-postgres.sh` on `vezha165-net`, awaited before the CPU burner) | **1937 passed**, 0 failed (floor 1937, unchanged: no ignored test was added; the 12 new tests are plain), 1001 s. The script's last step (snapshot drift) needs a `.git` and the work copy has none, as in earlier sections: replaced by a SHA-256 over `snapshots/` (1041 files), `route_inventory.snap`, `swagger.json` and `proto/conformance/` of the copy AFTER the tier against the pristine archive: identical (`8a7911e6...`) |
+| test names (`cargo test --workspace -- --list`, plain and `--ignored`, sorted, `9a4604f0` vs tip) | plain 4427 -> 4439: **12 added, 0 removed**; ignored 1937 -> 1937: 0 added, 0 removed. The 12 are the guards above |
+| `cargo fmt --all --check` / `fmt-gate.sh backend` | OK (the first run found formatting in 4 new or converted files: fixed in `0b9e8212`) |
+| `clippy-gate.sh backend` (`cargo clippy --workspace --all-targets --locked`) | **125 in 37** (lint, file) groups = the committed baseline, no new group, no slack |
+| `scripts/ci/arch-gate.sh` (ratchet, no slack) | OK: **9453 in 194** groups = the baseline, no delta (nothing in production code changed; `build.rs` and `source_corpus*` do not open a finding; no baseline refresh in this slice) |
+| `scripts/ci/check-ci-guards.sh`, `scripts/ci/check-domain-deps.sh` | OK, OK (the conformance guard prints its "no merge base" skip note: the copy has no history) |
+| `cargo check --workspace --all-targets --locked` | OK, no warning |
+| `scripts/ci/export-standalone.sh --check-only` | OK: 321 files, structure and floors in step; `--update-manifest` and `gen-scrub-checklist.sh` change nothing |
 
 ### Residuals
 
@@ -34103,8 +34115,8 @@ TBD-GATES
 * `declared_modules` follows only `mod x;` at the start of a line and `x.rs` / `x/mod.rs` (no `#[path]`, no module inside an inline module): the orphan guard reports such a file instead of the corpus silently missing it.
 * The item scanner of the position guard is a line and depth scanner over blanked text, not a parser: an item whose last line ends in neither `;` nor `}` (a top-level macro call with parentheses and no `;`) would be merged with the next one. It sees the whole tree today; a tricky shape fails the sanity bounds (item count, 20 root test modules) rather than passing silently.
 * Class C anchors are listed, not rewritten (this slice moves nothing); the first cut that moves `compute_license_days`, `age_bootstrap_tokens`, `publish_telemetry_to_redis`, the enrolment end anchors or the rotation's `renew` adjusts them.
-* The DB tier was run once (below); the scans in it (`hello_text_db_tests`, `identity_rotation_qa2_tests`) are plain-text reads that need no database.
+* The DB tier was run once (Gates); the scans in it (`hello_text_db_tests`, `identity_rotation_qa2_tests`) are plain-text reads that need no database.
 
 ### Leftovers
 
-TBD-LEFTOVERS
+Containers `r8g1a-w`, `r8g1a-db` (work containers) and `r8g1a-pg` (Postgres, `--rm`) stopped and removed by name; no container named `r8g1a-*` is left. `cargo clean` of `/target/r8g1a`, `/target/r8g1a-mut`, `/target/r8g1a-tools` and `/target/r8g1a-clippy`; no `r8g1a*` entry is left in the target volume. The work copies (`/work`, `/work-mut`, `/work-base`, `/workfull`) lived in the containers' own file systems. Host temporary files `g1a_*` in the Git Bash `/tmp` deleted by name; the private scratchpad directory `scratchpad/g1a` (helper scripts, deleted by name). `C:` free: 232 GB. Hook-blocked leftovers: none. Nothing pushed.
