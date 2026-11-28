@@ -1,0 +1,16 @@
+{
+  "name": "vezha-mcp-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "VEZHA-25 A7: end-to-end and security regression of MCP read-only file access with a real agent. Run it with scripts/mcp-e2e.sh; it is not part of the app's package or of the Playwright suite next to it.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 tests/main.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}

@@ -228,7 +228,7 @@ async fn the_owner_block_table_unreadable_on_its_own_refuses_even_with_no_global
     }
 }
 
-/// The code of a rule is compared as typed (`de` never matches `DE`): that is how `matches_geo`
+/// The code of a rule is compared as typed (`de` never matches `DE`): that is how `vezha_domain::policy::matches_geo`
 /// always was (VEZHA-161 did not touch it; `git diff` of the commit shows only its context), the
 /// seed carries `de` for owner_geo2 on purpose. A rule that can never match still counts as a rule:
 /// with only such a rule and no database the hello is refused.

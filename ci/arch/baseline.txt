@@ -4,7 +4,6 @@
 1 unmapped-file rust-backend/crates/vezha-backend/src/abuse_limits.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/admin_server_sort.rs
 27 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
-2313 file-size rust-backend/crates/vezha-backend/src/alert_eval.rs
 18 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
 5 infra-literal-nats rust-backend/crates/vezha-backend/src/alert_eval.rs
 6 layer-edge rust-backend/crates/vezha-backend/src/alert_eval.rs
@@ -45,7 +44,7 @@
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 10 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
-8289 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
+8272 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
 8 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes.rs
 1 infra-literal-redis rust-backend/crates/vezha-backend/src/grpc_modes.rs
 20 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes.rs

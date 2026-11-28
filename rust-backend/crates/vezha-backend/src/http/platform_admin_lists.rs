@@ -468,7 +468,7 @@ pub(crate) fn build_admin_server_where<'a>(
 }
 
 // The `is_active` / `is_pending` labels of the licence routes are decided by the DATABASE, from
-// its own `CURRENT_DATE`: the date the ingress's licence checks (`resolve_license`) compare
+// its own `CURRENT_DATE`: the date the ingress's licence checks (`grpc_modes::load_licence_facts`) compare
 // with. Computing them from the application's UTC date (`datetime::today()`) showed a licence
 // the agent is admitted under as inactive or pending, and one that is over as active, for
 // hours every day whenever the database's time zone is not UTC (VEZHA-180). These are macros
