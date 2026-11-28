@@ -1380,3 +1380,6 @@ mod d3a2;
 
 // VEZHA-34 D3b-W (step B): the characterization of the shard and of its two log lines (written against the code before the move)
 mod d34b;
+
+// VEZHA-34 D3b-W QA: the refusal log under concurrency, the new runner against the old one
+mod qa_stepb;
