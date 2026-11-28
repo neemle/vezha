@@ -19,10 +19,8 @@ pub(crate) const FILES: &str = include_str!(concat!(env!("OUT_DIR"), "/source_co
 /// The whole text of the root, then of every production child sorted by path (a file is what is on disk, with LF
 /// line endings and a newline at its end: nothing is added or removed, unlike [`MAIN`], which drops `pub(crate) `).
 /// A scan that looks at a whole file, test items included, reads this.
-pub(crate) const GRPC_MODES: &str = include_str!(concat!(
-    env!("OUT_DIR"),
-    "/source_corpus_grpc_modes.txt"
-));
+pub(crate) const GRPC_MODES: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/source_corpus_grpc_modes.txt"));
 
 /// The same files as [`GRPC_MODES`], each one cut at ITS first `#[cfg(test)]` module (see [`production_end`]): the
 /// production code of the tree. A test module declared early in one file hides the rest of that file only, never

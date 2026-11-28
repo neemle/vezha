@@ -85,7 +85,10 @@ fn the_corpus_lists_every_rs_file_of_the_grpc_modes_tree_and_none_is_an_orphan()
     assert_eq!(files[0].path, "grpc_modes.rs", "the root comes first");
     assert_eq!(files[0].kind, FileKind::Root);
     assert_eq!(
-        files.iter().filter(|file| file.kind == FileKind::Root).count(),
+        files
+            .iter()
+            .filter(|file| file.kind == FileKind::Root)
+            .count(),
         1
     );
     let rest: Vec<&str> = files[1..].iter().map(|file| file.path).collect();
@@ -131,7 +134,12 @@ fn the_kind_of_each_file_is_what_its_declaration_says() {
                     .iter()
                     .any(|vis| *line == format!("{vis}mod {name};"))
             })
-            .unwrap_or_else(|| panic!("{}: `mod {name};` is not declared in {}", file.path, parent.path));
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: `mod {name};` is not declared in {}",
+                    file.path, parent.path
+                )
+            });
         // the attributes and comments directly above the declaration
         let mut cfg_test = false;
         for above in lines[..declaration].iter().rev() {
@@ -176,7 +184,10 @@ fn the_kind_of_each_file_is_what_its_declaration_says() {
         assert_eq!(kind_of(test), FileKind::Test, "{test}");
     }
     // no production child carries a test name (the name proves nothing, but a mismatch is for a human to look at)
-    for file in files.iter().filter(|file| file.kind == FileKind::Production) {
+    for file in files
+        .iter()
+        .filter(|file| file.kind == FileKind::Production)
+    {
         assert!(
             !file.path.contains("_tests") && !file.path.contains("probes"),
             "{} is a production child with the name of a test file: check its declaration",
@@ -464,7 +475,11 @@ fn no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code()
     // the root really has its test modules (the guard is not passing for want of anything to see)
     let root_items = top_level_items(files[0].text);
     assert!(
-        root_items.iter().filter(|item| item.test_only && item.is_module).count() >= 20,
+        root_items
+            .iter()
+            .filter(|item| item.test_only && item.is_module)
+            .count()
+            >= 20,
         "the root file declares its test modules at the end"
     );
 }
@@ -550,7 +565,10 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ("grpc_modes.rs", "async fn validate_enrolment_otp("),
         ("grpc_modes.rs", "pub async fn run_ingress_server<F>("),
         ("grpc_modes.rs", "fn is_undefined_column("),
-        ("grpc_modes/identity_rotation.rs", "pub(super) async fn renew("),
+        (
+            "grpc_modes/identity_rotation.rs",
+            "pub(super) async fn renew(",
+        ),
         ("grpc_modes/policy_wire.rs", "fn wire_ingest_mode("),
         ("grpc_modes/agent_frames.rs", "struct AgentFrameCounters"),
     ] {
@@ -567,15 +585,16 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         );
     }
     // a test-only child is not in the corpus: its text is not what a production scan reads
-    assert!(!GRPC_MODES.contains("fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit"));
+    assert!(
+        !GRPC_MODES.contains(
+            "fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit"
+        )
+    );
     assert_eq!(
         grpc_modes_file("grpc_modes/policy_wire.rs"),
         in_file("grpc_modes/policy_wire.rs").text
     );
-    assert_eq!(
-        grpc_modes_production_files().len(),
-        with_text(&files).len()
-    );
+    assert_eq!(grpc_modes_production_files().len(), with_text(&files).len());
 }
 
 /// A scan that asks for a file that is not a production file of the tree fails loudly.

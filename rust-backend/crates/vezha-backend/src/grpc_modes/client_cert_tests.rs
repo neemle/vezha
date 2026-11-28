@@ -538,8 +538,8 @@ fn the_check_is_wired_after_the_proof_and_before_the_nonce_on_both_paths() {
                 .expect("the replay memory")
     );
     assert!(cert_at < hello.find("server_owner_may_run_agents").unwrap());
-    let rotation =
-        crate::source_corpus::grpc_modes_file("grpc_modes/identity_rotation.rs").replace("\r\n", "\n");
+    let rotation = crate::source_corpus::grpc_modes_file("grpc_modes/identity_rotation.rs")
+        .replace("\r\n", "\n");
     let renew = rotation
         .split("pub(super) async fn renew(")
         .nth(1)

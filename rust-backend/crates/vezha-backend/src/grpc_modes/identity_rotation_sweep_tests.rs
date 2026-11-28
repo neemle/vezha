@@ -99,8 +99,8 @@ async fn a_sweep_tick_on_a_database_that_never_answers_ends_at_the_bound_and_the
 /// and logged with every tick.
 #[test]
 fn the_sweeper_is_bounded_set_based_and_logs_the_counters_in_production_builds() {
-    let src =
-        crate::source_corpus::grpc_modes_file("grpc_modes/identity_rotation.rs").replace("\r\n", "\n");
+    let src = crate::source_corpus::grpc_modes_file("grpc_modes/identity_rotation.rs")
+        .replace("\r\n", "\n");
     let body_of = |signature: &str| -> String {
         let start = src
             .find(signature)

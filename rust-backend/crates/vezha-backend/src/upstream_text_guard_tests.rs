@@ -140,7 +140,10 @@ fn first_message_read_is_fixed(source: &str) -> Result<(), String> {
 
 #[test]
 fn the_first_message_read_answers_with_one_fixed_text_and_logs_only_the_code() {
-    assert_eq!(first_message_read_is_fixed(crate::source_corpus::GRPC_MODES), Ok(()));
+    assert_eq!(
+        first_message_read_is_fixed(crate::source_corpus::GRPC_MODES),
+        Ok(())
+    );
 }
 
 // ---- planted failures: the guard is not vacuous --------------------------------------------
@@ -152,7 +155,11 @@ fn planted_the_old_debug_text_in_the_first_message_read_is_found() {
         "fixed(Code::Internal, \"[0x000C0007] failed to read first message\")",
         "Status::internal(format!(\"[0x000C0007] failed to read first message: {cause:?}\"))",
     );
-    assert_ne!(planted, crate::source_corpus::GRPC_MODES, "the plant did not apply");
+    assert_ne!(
+        planted,
+        crate::source_corpus::GRPC_MODES,
+        "the plant did not apply"
+    );
     let result = first_message_read_is_fixed(&planted);
     assert!(result.is_err(), "the old Debug formatting went unnoticed");
 }
