@@ -3886,3 +3886,7 @@ mod qa_t_alert;
 
 // VEZHA-33 T-ALERT TL review: the evaluator's transaction against the delete of its cluster
 mod tl_t_alert;
+
+// VEZHA-34 D3a independent QA: the moved alerting rules from the backend side (the breach distance, the lock name text,
+// the golden values of the dimension hash)
+mod qa_d3a;

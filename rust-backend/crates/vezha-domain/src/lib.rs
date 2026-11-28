@@ -3,6 +3,8 @@
 
 pub mod alerting;
 #[cfg(test)]
+mod alerting_qa_tests;
+#[cfg(test)]
 mod alerting_tests;
 pub mod audit_command;
 #[cfg(test)]
