@@ -47,7 +47,9 @@ mod policy_probes;
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
 #[cfg(test)]
-pub(crate) use policy_probes::{check_geo_blocks_probe, resolve_server_policy_probe};
+pub(crate) use policy_probes::{
+    check_geo_blocks_probe, lookup_geo_place_probe, resolve_server_policy_probe,
+};
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
 

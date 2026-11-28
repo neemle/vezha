@@ -37,6 +37,15 @@ pub(crate) async fn resolve_server_policy_probe(
     }
 }
 
+/// `lookup_geo_place` (the GeoIP lookup of the client address: no database of rules, no rule) for the QA tests of
+/// the lookup (`grpc_ingress_tests/qa_d34d2_lookup_tests.rs`).
+pub(crate) fn lookup_geo_place_probe(
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    client_ip: Option<IpAddr>,
+) -> GeoLookup {
+    lookup_geo_place(geoip, client_ip)
+}
+
 /// The geo check of a hello (the facts of `load_geo_facts` judged by `decide_geo`) as what it does to a fresh
 /// `(mode, reasons)` = `(1, [])`, as one line of text.
 pub(crate) async fn check_geo_blocks_probe(
