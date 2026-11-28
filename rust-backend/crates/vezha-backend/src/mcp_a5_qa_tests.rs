@@ -49,6 +49,11 @@ impl Rig {
         let mut all = vec![("MCP_ENABLED", "1")];
         all.extend_from_slice(config);
         let world = World::create_with(&all).await;
+        Self::over(world).await
+    }
+
+    /// The rig over a world that is already built (one a test gave its own pool).
+    async fn over(world: World) -> Rig {
         let ingress = Ingress::start(&world.app.state).await;
         let mut hello = default_hello(world.server);
         hello.capabilities = vec!["mcp_fs_v1".to_string()];
@@ -1583,6 +1588,56 @@ async fn qa_a5_every_fact_is_read_again_before_the_bytes_leave() {
             "{label}: a digest in a refused call: {last}"
         );
     }
+}
+
+/// The re-check fails CLOSED when the database cannot answer: every connection of the pool is taken while a
+/// read is in flight, so the re-check cannot read its facts; the bytes are withheld (`unavailable`,
+/// retryable) and the row is not `ok`. (Found by the planted failure N10, which survived the dev suite: no
+/// test made the database unavailable at that step.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a5_the_re_check_fails_closed_when_the_database_cannot_answer() {
+    let mut world =
+        World::create_with(&[("MCP_ENABLED", "1"), ("MCP_TOOL_TIMEOUT_SECS", "20")]).await;
+    // the same database behind an application whose pool gives up after 600 ms (the test process default is 60 s)
+    let db = world.app.db.take().expect("the world holds its database");
+    let own = crate::PgPool::new(db.url(), "qa-short-pool")
+        .await
+        .expect("a pool")
+        .with_acquire_limit(Duration::from_millis(600));
+    world.app = crate::http_harness::TestApp::builder()
+        .database(db)
+        .business_pool(own)
+        .config_value("MCP_ENABLED", "1")
+        .config_value("MCP_TOOL_TIMEOUT_SECS", "20")
+        .build()
+        .await;
+    let rig = Rig::over(world).await;
+    let pool = rig.world.app.state.business_db.clone();
+    let call = rig.read("/var/log/app.log#slow1500");
+    let squeeze = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut held = Vec::new();
+        while let Ok(Ok(guard)) = tokio::time::timeout(Duration::from_millis(300), pool.get()).await
+        {
+            held.push(guard);
+        }
+        held
+    };
+    let (answer, held) = tokio::join!(call, squeeze);
+    assert!(!held.is_empty(), "the pool was not taken");
+    drop(held);
+    let text = answer.text();
+    assert!(
+        !text.contains("login ok") && !text.contains(SECRET),
+        "the bytes left while the database could not answer: {text}"
+    );
+    assert!(is_tool_error(&answer), "{text}");
+    assert_eq!(tool_error_code(&answer), "unavailable");
+    let rows = rig.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0]["status"], "ok", "{}", rows[0]);
+    assert!(rows[0].get("sha256").is_none());
 }
 
 /// QA hole (medium): the re-check asks "is the call still ALLOWED", not "is it still allowed with the
