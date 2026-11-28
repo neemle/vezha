@@ -200,35 +200,16 @@ fn audit_error(failed: AuditFailed) -> ApiError {
 // validation (pure)
 // ---------------------------------------------------------------------------------------------
 
-/// A character that must not be in a name or a path shown to people: a control character, and the
-/// invisible ones that reorder or hide text (zero-width, bidirectional marks and overrides, the byte
-/// order mark, the soft hyphen).
-fn is_unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-        )
-}
-
-/// The name of a token: `token::valid_name` (trimmed, 1 to 64 characters, no control character) and no
-/// invisible character either (the name is shown as the actor of the audit rows of the token).
+/// The name of a token: `token::valid_name` (trimmed, 1 to 64 characters, no control, bidi, separator or
+/// invisible character: the ONE predicate `token::is_unsafe_char`, shared with the roots below and the
+/// text shown to an AI client; the name is shown as the actor of the audit rows of the token).
 pub(crate) fn validate_name(raw: &str) -> Result<String, ApiError> {
-    token::valid_name(raw)
-        .filter(|name| !name.chars().any(is_unsafe_char))
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                codes::ERR_MCP_INVALID_NAME,
-                "the name must be 1 to 64 characters without control or invisible characters",
-            )
-        })
+    token::valid_name(raw).ok_or_else(|| {
+        ApiError::bad_request(
+            codes::ERR_MCP_INVALID_NAME,
+            "the name must be 1 to 64 characters without control or invisible characters",
+        )
+    })
 }
 
 /// The lifetime of a new token in seconds: the default 7 days when none is given; a given one must be
@@ -245,6 +226,12 @@ pub(crate) fn validate_ttl(requested: Option<i64>) -> Result<i64, ApiError> {
 }
 
 /// The level of a grant. Only `read` can be granted in this release.
+///
+/// QA-14 (accepted, no change): the CHECK of `mcp_token_grants.level` allows the reserved level `full`
+/// (the exec wave will grant it) and no trigger refuses it, so a statement the application never runs
+/// (direct SQL, which the project forbids outside migrations) can write one. It reaches nothing in wave
+/// A: every tool needs `read`, `authz::decide` compares levels, and `tools/list` shows only the tools a
+/// level reaches. The API (this function) is the gate, and the schema says what the exec wave will say.
 pub(crate) fn validate_level(requested: Option<&str>) -> Result<(), ApiError> {
     match requested {
         None | Some("read") => Ok(()),
@@ -307,7 +294,7 @@ pub(crate) fn normalise_roots(raw: &[String]) -> Result<Vec<String>, ApiError> {
         if !root.starts_with('/') {
             return Err(invalid("a root must be an absolute path"));
         }
-        if root.chars().any(|c| is_unsafe_char(c) || c == '\\') {
+        if root.chars().any(|c| token::is_unsafe_char(c) || c == '\\') {
             return Err(invalid(
                 "a root must not hold a control or invisible character or a backslash",
             ));
@@ -804,6 +791,11 @@ pub(crate) async fn put_server_mcp(
             ));
         }
     };
+    // QA-13 (accepted, no change): the typed name is trimmed (every Unicode white space) and compared
+    // EXACTLY with the stored one (case, dashes, look-alikes, zero-width and NFC against NFD are all
+    // refused by the test of the QA). The only mismatch the trim causes is a stored name that ENDS in a
+    // blank: the typed text cannot carry it, so `full` can never be confirmed for that server (fail
+    // closed, never a bypass; the owner renames the server).
     let confirm = payload
         .confirm_server_name
         .as_deref()

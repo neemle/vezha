@@ -7,10 +7,17 @@
 //! * [`TokenLimiter`], per TOKEN (decision of the A2 QA, QA-I5: the agent's own bucket is per agent, so
 //!   one hostile token could starve the others; the token is limited before the agent is asked):
 //!   a token bucket of calls per minute and a bucket of file bytes per hour;
-//! * [`NegativeLimiter`], GLOBAL, for credentials that are not tokens: per-address limits are
-//!   unreliable behind an unset `TRUSTED_PROXY_COUNT`, so the failures of the whole process are
-//!   counted. Past the failure budget of a minute only a few lookups per second get through (a
-//!   valid client retries and is served, a flood of garbage costs the database at most that rate).
+//! * [`NegativeLimiter`], for credentials that FAIL (QA-3 of the A4/A5 QA): the failures are counted per
+//!   SOURCE (the resolved client address) when it is known and for the whole process always (a request
+//!   with no known source is held to the process count alone; behind an unset `TRUSTED_PROXY_COUNT` every
+//!   caller shares the proxy's address, so the source count is then the process count). Past the failure
+//!   budget of a minute only a few lookups per second get through for the credentials the brake applies
+//!   to, so a flood of garbage costs the database at most that rate per braked source (and the process
+//!   total, at ten times the budget, stops an attacker who rotates addresses). The brake applies ONLY to
+//!   a credential this process has not seen valid ([`KnownTokens`]): a token that exists is charged to
+//!   its own bucket and nothing else, so a flood of garbage cannot lock the tenants out of `/mcp`.
+//!   Residual: the FIRST use of a token after a restart (or after its entry was evicted) during a flood
+//!   from its own source is braked like any unknown credential, and retries get through at the probe rate.
 //!
 //! Neither is a process-global static: they live in the `AppState` (`McpRuntime`), so a test owns its
 //! own and a counter of one test cannot move the answer of another. The clock is a parameter (`Instant`),
@@ -250,15 +257,37 @@ impl TokenLimiter {
 }
 
 #[derive(Debug)]
-struct NegativeState {
+struct SourceState {
     window_start: Instant,
     failures: u32,
+}
+
+#[derive(Debug)]
+struct NegativeState {
+    window_start: Instant,
+    /// The failures of the whole process in the window, whoever sent them.
+    failures: u32,
     probes: Bucket,
+    /// The failures of each known SOURCE (the resolved client address) in its own window.
+    sources: HashMap<String, SourceState>,
 }
 
 const NEGATIVE_WINDOW: Duration = Duration::from_secs(60);
 
-/// The global brake on credentials that are not tokens (see the module comment).
+/// Most sources tracked at once (the keys are addresses a caller can choose, so the table is bounded):
+/// when it is full the sources whose window has ended go; if none has, a new source is counted in the
+/// process total only.
+const MAX_TRACKED_SOURCES: usize = 4096;
+
+/// How many times its own budget the process-wide failures may reach before the brake applies to
+/// requests of ANY source (the ceiling that bounds an attacker who rotates addresses): a request with no
+/// known source is held to the plain budget, because the process total is then the only count it has.
+const PROCESS_BUDGET_FACTOR: u32 = 10;
+
+/// The brake on credentials that FAIL (see the module comment, QA-3): the failures are counted per SOURCE
+/// when the source is known and in the process total always; a request whose credential is not one this
+/// process has seen valid (`KnownTokens`) is looked up freely while its source (and the process) is within
+/// budget, and past it only a few lookups per second pass. A known token is never asked of this brake.
 #[derive(Debug)]
 pub(crate) struct NegativeLimiter {
     settings: LimitSettings,
@@ -273,6 +302,7 @@ impl NegativeLimiter {
                 window_start: now,
                 failures: 0,
                 probes: Bucket::full(f64::from(settings.braked_lookups_per_sec), now),
+                sources: HashMap::new(),
             }),
         }
     }
@@ -284,12 +314,39 @@ impl NegativeLimiter {
         }
     }
 
-    /// May this request look its credential up? Always, while the process is within its failure budget;
-    /// past it, only the few lookups per second of the braked state.
+    /// Is a request of `source` braked at `now`? The process total past its budget brakes everybody
+    /// (ten times the budget when the source is known), the source past its own budget brakes itself.
+    fn is_braked(&self, state: &mut NegativeState, source: Option<&str>, now: Instant) -> bool {
+        Self::roll(state, now);
+        let process_budget = match source {
+            Some(_) => self
+                .settings
+                .invalid_per_min
+                .saturating_mul(PROCESS_BUDGET_FACTOR),
+            None => self.settings.invalid_per_min,
+        };
+        if state.failures >= process_budget {
+            return true;
+        }
+        source
+            .and_then(|key| state.sources.get(key))
+            .is_some_and(|own| {
+                now.saturating_duration_since(own.window_start) < NEGATIVE_WINDOW
+                    && own.failures >= self.settings.invalid_per_min
+            })
+    }
+
+    /// May this request look its credential up? Always, while it is within its failure budget; past it,
+    /// only the few lookups per second of the braked state.
+    #[cfg(test)]
     pub(crate) fn check(&self, now: Instant) -> Result<(), Retry> {
+        self.check_for(None, now)
+    }
+
+    /// [`Self::check`] for a request of a known `source` (the resolved client address) or of none.
+    pub(crate) fn check_for(&self, source: Option<&str>, now: Instant) -> Result<(), Retry> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::roll(&mut state, now);
-        if state.failures < self.settings.invalid_per_min {
+        if !self.is_braked(&mut state, source, now) {
             return Ok(());
         }
         let cap = f64::from(self.settings.braked_lookups_per_sec);
@@ -305,20 +362,51 @@ impl NegativeLimiter {
         })
     }
 
-    /// Is the process past its failure budget (braked) right now? A read-only peek, which takes no
-    /// probe: the endpoint asks it to tell a refusal by the brake (no token is known, nothing is
-    /// looked up or audited, the brake must stay cheap) from a refusal by a TOKEN's own limit.
+    /// Is the request braked right now? A read-only peek, which takes no probe: the endpoint asks it to
+    /// tell a refusal by the brake (no token is known, nothing is looked up or audited, the brake must
+    /// stay cheap) from a refusal by a TOKEN's own limit.
+    #[cfg(test)]
     pub(crate) fn braked(&self, now: Instant) -> bool {
+        self.braked_for(None, now)
+    }
+
+    /// [`Self::braked`] for a request of a known `source` or of none.
+    pub(crate) fn braked_for(&self, source: Option<&str>, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::roll(&mut state, now);
-        state.failures >= self.settings.invalid_per_min
+        self.is_braked(&mut state, source, now)
     }
 
     /// A credential that is not a token (malformed, or unknown to the database) was presented.
+    #[cfg(test)]
     pub(crate) fn record_failure(&self, now: Instant) {
+        self.record_failure_for(None, now);
+    }
+
+    /// [`Self::record_failure`] for a request of a known `source` or of none.
+    pub(crate) fn record_failure_for(&self, source: Option<&str>, now: Instant) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::roll(&mut state, now);
         state.failures = state.failures.saturating_add(1);
+        let Some(key) = source else {
+            return;
+        };
+        if !state.sources.contains_key(key) && state.sources.len() >= MAX_TRACKED_SOURCES {
+            state
+                .sources
+                .retain(|_, own| now.saturating_duration_since(own.window_start) < NEGATIVE_WINDOW);
+            if state.sources.len() >= MAX_TRACKED_SOURCES {
+                return;
+            }
+        }
+        let own = state.sources.entry(key.to_string()).or_insert(SourceState {
+            window_start: now,
+            failures: 0,
+        });
+        if now.saturating_duration_since(own.window_start) >= NEGATIVE_WINDOW {
+            own.window_start = now;
+            own.failures = 0;
+        }
+        own.failures = own.failures.saturating_add(1);
     }
 
     #[cfg(test)]
@@ -327,6 +415,63 @@ impl NegativeLimiter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .failures
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_sources(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sources
+            .len()
+    }
+}
+
+/// The tokens this process has seen EXIST (the SHA-256 of a token to its id), so that a token that is
+/// valid is never asked of the brake on credentials that fail (QA-3): a flood of garbage cannot lock the
+/// tenants out of `/mcp`. An entry is made only after the database found the token, so no caller can
+/// plant one; what a hash stands for (revoked, expired, the account's standing, the grants) is still
+/// read live at every call, the cache says nothing but "this hash is a token". A token that has gone
+/// from the database is forgotten at its next lookup. Bounded; in process and per replica.
+#[derive(Debug, Default)]
+pub(crate) struct KnownTokens {
+    map: Mutex<HashMap<[u8; 32], Uuid>>,
+}
+
+/// Most hashes remembered at once; when full, one entry makes room (an evicted token is only asked of the
+/// brake again, never refused for it, unless a flood is on at that moment).
+const MAX_KNOWN_TOKENS: usize = 10_000;
+
+impl KnownTokens {
+    pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<Uuid> {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hash)
+            .copied()
+    }
+
+    pub(crate) fn remember(&self, hash: [u8; 32], id: Uuid) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&hash)
+            && map.len() >= MAX_KNOWN_TOKENS
+            && let Some(victim) = map.keys().next().copied()
+        {
+            map.remove(&victim);
+        }
+        map.insert(hash, id);
+    }
+
+    pub(crate) fn forget(&self, hash: &[u8; 32]) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(hash);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -568,6 +713,97 @@ mod tests {
         assert_eq!(limiter.check(later), Ok(()));
         assert_eq!(limiter.check(later), Ok(()));
         assert_eq!(limiter.failures(), 0);
+    }
+
+    /// QA-3: with a known source the failures are counted per source: the flooder is braked, another
+    /// address is not, and a request with no known source is held to the process count alone.
+    #[test]
+    fn a_source_that_floods_is_braked_alone() {
+        let t0 = Instant::now();
+        let limiter = NegativeLimiter::new(small(), t0);
+        let (flooder, other) = (Some("10.0.0.1"), Some("10.0.0.2"));
+        for _ in 0..3 {
+            assert_eq!(limiter.check_for(flooder, t0), Ok(()));
+            limiter.record_failure_for(flooder, t0);
+        }
+        // the flooder is past its budget (3): two braked lookups of burst, then refused
+        assert!(limiter.braked_for(flooder, t0));
+        assert_eq!(limiter.check_for(flooder, t0), Ok(()));
+        assert_eq!(limiter.check_for(flooder, t0), Ok(()));
+        assert!(limiter.check_for(flooder, t0).is_err());
+        // another source, within its own budget, is not braked at all (and takes no probe)
+        assert!(!limiter.braked_for(other, t0));
+        assert_eq!(limiter.check_for(other, t0), Ok(()));
+        assert_eq!(limiter.check_for(other, t0), Ok(()));
+        assert_eq!(limiter.check_for(other, t0), Ok(()));
+        // a request with no known source is held to the process count (3 failures here = its budget)
+        assert!(limiter.braked(t0));
+        // the window is a minute for the source too
+        let later = t0 + Duration::from_secs(61);
+        assert!(!limiter.braked_for(flooder, later));
+        assert_eq!(limiter.check_for(flooder, later), Ok(()));
+        assert_eq!(limiter.failures(), 0);
+    }
+
+    /// An attacker who rotates addresses stays under every source's budget, but the process total stops
+    /// him at ten times the budget (30 here): everybody is then braked, known source or not.
+    #[test]
+    fn rotating_addresses_are_stopped_by_the_process_ceiling() {
+        let t0 = Instant::now();
+        let limiter = NegativeLimiter::new(small(), t0);
+        for i in 0..29 {
+            limiter.record_failure_for(Some(&format!("10.1.{i}.1")), t0);
+        }
+        assert!(!limiter.braked_for(Some("10.9.9.9"), t0));
+        assert_eq!(limiter.tracked_sources(), 29);
+        limiter.record_failure_for(Some("10.1.99.1"), t0);
+        assert!(limiter.braked_for(Some("10.9.9.9"), t0));
+        assert!(limiter.braked_for(None, t0));
+        // and it ends with the window
+        assert!(!limiter.braked_for(Some("10.9.9.9"), t0 + Duration::from_secs(61)));
+    }
+
+    /// The table of sources is bounded: when it is full the sources whose window has ended go, and when
+    /// none has a new source is counted in the process total only.
+    #[test]
+    fn the_table_of_sources_is_bounded() {
+        let settings = LimitSettings {
+            invalid_per_min: 1_000_000,
+            ..small()
+        };
+        let t0 = Instant::now();
+        let limiter = NegativeLimiter::new(settings, t0);
+        for i in 0..(MAX_TRACKED_SOURCES + 100) {
+            limiter.record_failure_for(Some(&format!("src-{i}")), t0);
+        }
+        assert_eq!(limiter.tracked_sources(), MAX_TRACKED_SOURCES);
+        assert_eq!(limiter.failures() as usize, MAX_TRACKED_SOURCES + 100);
+        // a minute later the old ones make room for new ones
+        let later = t0 + Duration::from_secs(61);
+        limiter.record_failure_for(Some("late"), later);
+        assert!(limiter.tracked_sources() < MAX_TRACKED_SOURCES);
+    }
+
+    /// QA-3: the table of known tokens holds hashes the database found, forgets one on request and is
+    /// bounded.
+    #[test]
+    fn the_known_tokens_are_remembered_forgotten_and_bounded() {
+        let known = KnownTokens::default();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(known.get(&a), None);
+        known.remember(a, Uuid::from_u128(1));
+        known.remember(b, Uuid::from_u128(2));
+        assert_eq!(known.get(&a), Some(Uuid::from_u128(1)));
+        known.forget(&a);
+        assert_eq!(known.get(&a), None);
+        assert_eq!(known.get(&b), Some(Uuid::from_u128(2)));
+        for i in 0..(MAX_KNOWN_TOKENS as u64 + 50) {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&i.to_be_bytes());
+            hash[31] = 9;
+            known.remember(hash, Uuid::from_u128(u128::from(i)));
+        }
+        assert_eq!(known.len(), MAX_KNOWN_TOKENS);
     }
 
     #[test]

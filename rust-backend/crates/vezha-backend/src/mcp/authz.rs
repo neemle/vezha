@@ -431,10 +431,12 @@ pub(crate) async fn explicit_owner_may_grant(
 
 /// The whole of "may this request run": the entry point of `/mcp` (A5).
 ///
-/// In order: the platform switch; the global brake on credentials that are not tokens; the shape of the
-/// credential (a text that cannot be a token is refused before any query); the lookup by hash (an
-/// unknown token, and a revoked or expired one, counts against the brake); the token's own rate limit
-/// (a revoked or expired token is charged to it too); [`authorize`]; and, unless the token itself was
+/// In order: the platform switch; the shape of the credential (a text that cannot be a token is refused
+/// before any query and counts against the brake); for a token this process has seen exist, its own rate
+/// limit, charged before any query, and for any other credential the brake on credentials that fail
+/// (per source and per process, QA-3: a known token is never asked of it); the lookup by hash (an unknown
+/// token, and a revoked or expired one, counts against the brake); the token's own rate limit (a revoked
+/// or expired token is charged to it too); [`authorize`]; and, unless the token itself was
 /// refused or the database was not there, the record of the use (`last_used_at` and `last_used_ip`,
 /// best effort; the address is stored only when it parses, `audit::clean_ip`).
 ///
@@ -451,11 +453,32 @@ pub(crate) async fn authorize_call(
         return Err(Denial::Disabled);
     }
     let now = Instant::now();
-    runtime.negative.check(now).map_err(Denial::RateLimited)?;
+    // QA-3: the brake is for credentials that FAIL. A token this process has seen exist is never asked of the
+    // brake: it is charged to its own bucket before any query (so even a token that has since been
+    // revoked costs the database at most its own limit), and only a credential the process has not seen
+    // valid is asked of the per-source and the process brake before the lookup.
     let Some(plain) = bearer.filter(|text| token::looks_like_token(text)) else {
-        runtime.negative.record_failure(now);
+        // (it costs no query, but the flood is still braked: the answer to it is the 429, and no token
+        // is ever malformed, so no valid credential is held up by this)
+        runtime
+            .negative
+            .check_for(ip, now)
+            .map_err(Denial::RateLimited)?;
+        runtime.negative.record_failure_for(ip, now);
         return Err(Denial::InvalidToken);
     };
+    let hash = token::hash(plain);
+    let known = runtime.known.get(&hash);
+    match known {
+        Some(id) => runtime
+            .tokens
+            .try_call(id, now)
+            .map_err(Denial::RateLimited)?,
+        None => runtime
+            .negative
+            .check_for(ip, now)
+            .map_err(Denial::RateLimited)?,
+    }
     let guard = state.business_db.get().await.map_err(|err| {
         tracing::warn!(
             code = format_args!("0x{:08X}", err.code),
@@ -464,36 +487,41 @@ pub(crate) async fn authorize_call(
         Denial::Unavailable
     })?;
     let store = Db::new(&guard);
-    let hash = token::hash(plain);
     let found = store.find_token_by_hash(&hash).await.map_err(|err| {
         tracing::warn!(error = %error_chain(&err), "mcp: the token lookup failed");
         Denial::Unavailable
     })?;
     let Some(row) = found else {
-        runtime.negative.record_failure(now);
+        runtime.known.forget(&hash);
+        runtime.negative.record_failure_for(ip, now);
         return Err(Denial::InvalidToken);
     };
+    runtime.known.remember(hash, row.id);
     // A token that is revoked or expired is a credential that is not live, whoever holds it (the
     // likeliest holder of a well-formed token that is refused is the one it leaked to): it counts
-    // against the global brake like an unknown token, AND it is charged to its own bucket, so it is
+    // against the brake like an unknown token, AND it is charged to its own bucket, so it is
     // limited at the rate of a live token (QA-A3-10). The bucket is NOT forgotten here: forgetting it
-    // would hand the budget back at every call.
+    // would hand the budget back at every call. (A token already known was charged before the lookup.)
     if row.revoked || row.expired {
-        runtime.negative.record_failure(now);
-        runtime
-            .tokens
-            .try_call(row.id, now)
-            .map_err(Denial::RateLimited)?;
+        runtime.negative.record_failure_for(ip, now);
+        if known.is_none() {
+            runtime
+                .tokens
+                .try_call(row.id, now)
+                .map_err(Denial::RateLimited)?;
+        }
         return Err(if row.revoked {
             Denial::TokenRevoked
         } else {
             Denial::TokenExpired
         });
     }
-    runtime
-        .tokens
-        .try_call(row.id, now)
-        .map_err(Denial::RateLimited)?;
+    if known.is_none() {
+        runtime
+            .tokens
+            .try_call(row.id, now)
+            .map_err(Denial::RateLimited)?;
+    }
     let outcome = authorize(store, &row, server_id, requirement).await;
     let token_refused = matches!(
         outcome,

@@ -90,13 +90,19 @@ pub(crate) struct McpSettings {
     /// `MCP_DAILY_CALLS_PER_CLUSTER` (A5, TL-A3-02): tool calls one cluster may make a UTC day; the next is a
     /// 429 and, with the others held back, one `limited` audit row a minute.
     pub(crate) daily_calls_per_cluster: u32,
+    /// `MCP_BODY_TIMEOUT_SECS` (QA-9): how long `/mcp` waits for the BODY of a request once its credential
+    /// has been accepted; past it the answer is 408 and the connection is let go.
+    pub(crate) body_timeout_secs: u64,
 }
 
-/// The defaults of the two settings of A5.
+/// The defaults of the settings of A5.
 pub(crate) const READS_PER_SERVER_DEFAULT: u32 = 4;
 pub(crate) const TOOL_TIMEOUT_SECS_DEFAULT: u64 = 25;
 const TOOL_TIMEOUT_SECS_MAX: u64 = 28;
 pub(crate) const DAILY_CALLS_PER_CLUSTER_DEFAULT: u32 = 20_000;
+pub(crate) const BODY_TIMEOUT_SECS_DEFAULT: u64 = 10;
+/// The longest body wait one can ask for (a tool call is a few hundred bytes: a minute is generous).
+const BODY_TIMEOUT_SECS_MAX: u64 = 60;
 
 impl McpSettings {
     pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
@@ -117,6 +123,13 @@ impl McpSettings {
                 "MCP_TOOL_TIMEOUT_SECS must be at most {TOOL_TIMEOUT_SECS_MAX} (the agent wait is 30 s)"
             ));
         }
+        let body_timeout =
+            limits::read_positive(lookup, "MCP_BODY_TIMEOUT_SECS", BODY_TIMEOUT_SECS_DEFAULT)?;
+        if body_timeout > BODY_TIMEOUT_SECS_MAX {
+            return Err(format!(
+                "MCP_BODY_TIMEOUT_SECS must be at most {BODY_TIMEOUT_SECS_MAX}"
+            ));
+        }
         Ok(Self {
             enabled: enabled_from_value(lookup(ENV_MCP_ENABLED).as_deref())?,
             limits: limits::LimitSettings::from_lookup(lookup)?,
@@ -125,6 +138,7 @@ impl McpSettings {
             tool_timeout_secs: timeout,
             daily_calls_per_cluster: u32::try_from(daily)
                 .map_err(|_| "MCP_DAILY_CALLS_PER_CLUSTER is too large".to_string())?,
+            body_timeout_secs: body_timeout,
         })
     }
 }
@@ -135,6 +149,8 @@ impl McpSettings {
 pub(crate) struct McpRuntime {
     enabled: bool,
     pub(crate) negative: limits::NegativeLimiter,
+    /// The tokens this process has seen exist: they are never asked of `negative` (QA-3).
+    pub(crate) known: limits::KnownTokens,
     pub(crate) tokens: limits::TokenLimiter,
     pub(crate) denials: audit::DenialCoalescer,
     /// The calls asking one server's agent right now (A5).
@@ -143,6 +159,8 @@ pub(crate) struct McpRuntime {
     pub(crate) tool_timeout: Duration,
     /// The ceiling of tool calls per cluster per day (A5).
     pub(crate) daily: limits::DailyLimiter,
+    /// How long the body of a request may take to arrive (QA-9).
+    pub(crate) body_timeout: Duration,
 }
 
 impl McpRuntime {
@@ -150,7 +168,9 @@ impl McpRuntime {
         Self {
             enabled: settings.enabled,
             negative: limits::NegativeLimiter::new(settings.limits, Instant::now()),
+            known: limits::KnownTokens::default(),
             tokens: limits::TokenLimiter::new(settings.limits),
+            body_timeout: Duration::from_secs(settings.body_timeout_secs),
             denials: audit::DenialCoalescer::default(),
             reads: Arc::new(limits::ServerGate::new(settings.reads_per_server)),
             tool_timeout: Duration::from_secs(settings.tool_timeout_secs),
@@ -215,6 +235,36 @@ mod tests {
         assert!(McpSettings::from_lookup(&on).unwrap().enabled);
         let typo = |name: &str| (name == "MCP_ENABLED").then(|| "maybe".to_string());
         assert!(McpSettings::from_lookup(&typo).is_err());
+    }
+
+    /// QA-9: the body deadline is 10 seconds unless `MCP_BODY_TIMEOUT_SECS` says otherwise; a typo, zero
+    /// and a value over a minute stop the start.
+    #[test]
+    fn the_body_deadline_defaults_to_ten_seconds_and_a_typo_stops_the_start() {
+        let none = |_: &str| None;
+        assert_eq!(
+            McpSettings::from_lookup(&none).unwrap().body_timeout_secs,
+            10
+        );
+        let set = |value: &'static str| {
+            move |name: &str| (name == "MCP_BODY_TIMEOUT_SECS").then(|| value.to_string())
+        };
+        assert_eq!(
+            McpSettings::from_lookup(&set("3"))
+                .unwrap()
+                .body_timeout_secs,
+            3
+        );
+        assert_eq!(
+            McpSettings::from_lookup(&set("60"))
+                .unwrap()
+                .body_timeout_secs,
+            60
+        );
+        for bad in ["0", "", "-1", "1.5", "ten", "61"] {
+            let err = McpSettings::from_lookup(&set(bad)).expect_err(bad);
+            assert!(err.contains("MCP_BODY_TIMEOUT_SECS"), "{err}");
+        }
     }
 
     #[test]

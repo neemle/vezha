@@ -165,6 +165,18 @@ pub(crate) async fn exchange_oidc_token(
     form: &mut Vec<(String, String)>,
     invalid_message: &str,
 ) -> Result<OidcTokenResponse, ApiError> {
+    // VEZHA-25 QA-2: an MCP token (`vzm_...`) offered as a refresh token, an authorization code or a
+    // password is never forwarded to the identity provider either: the answer is the one of a credential
+    // the provider refused (`ERR_INVALID_CREDENTIALS`, the caller's own text), and nothing leaves.
+    if form
+        .iter()
+        .any(|(_, value)| crate::mcp::token::mentions_token(value))
+    {
+        return Err(ApiError::unauthorized(
+            codes::ERR_INVALID_CREDENTIALS,
+            invalid_message,
+        ));
+    }
     form.push(("client_id".to_string(), oidc.client_id.clone()));
     if let Some(secret) = &oidc.client_secret {
         form.push(("client_secret".to_string(), secret.clone()));
@@ -297,8 +309,11 @@ pub(crate) async fn fetch_oidc_profile(
     // provider. A client whose base URL points at the REST API instead of `/mcp` would hand a live
     // token to the userinfo endpoint (and into its logs); it is refused here, locally, with the answer
     // of a token the provider refused. Every credential of every route (header, cookie, WebSocket) passes
-    // through this one call.
-    if token.starts_with(crate::mcp::token::TOKEN_PREFIX) {
+    // through this one call, and however the reader framed it (a blank, a quote, `auth_token= vzm_...`:
+    // QA-1, `mentions_token`). The forms the token endpoint takes (the code, the password and the refresh
+    // token of a login, an exchange and a refresh) are refused by `exchange_oidc_token` the same way
+    // (QA-2).
+    if crate::mcp::token::mentions_token(token) {
         return Err(ApiError::unauthorized(0x0001001E, "invalid access token"));
     }
     let response = oidc

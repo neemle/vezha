@@ -141,23 +141,76 @@ pub(crate) fn clamp_ttl(requested_secs: Option<i64>) -> i64 {
         .clamp(60, TTL_MAX_SECS)
 }
 
-/// A character that must never reach a stored name or an audit text: a control character (C0, DEL, C1),
-/// a character that reorders or hides text (the bidi marks and overrides U+061C, U+200E, U+200F,
-/// U+202A to U+202E, U+2066 to U+2069), the line and paragraph separators (U+2028, U+2029) and the
-/// zero-width and invisible ones (U+180E, U+200B to U+200D, U+2060 to U+2064, U+FEFF). QA-A3-08: a name
-/// that carries them can render as something else, or as a line break, in a screen that does not strip
-/// them.
+/// Does `text` hold an MCP token, however the reader framed it? True when `vzm_` starts a word (the
+/// start of the text, or after anything that is not a character of a token or a `.`: a blank, a quote,
+/// `=`, `:`, a comma ...) or when it starts a run that has the whole shape of a token (53 characters of
+/// the token alphabet), wherever it sits. The ONE test every call that would hand a credential to the
+/// identity provider makes first (the userinfo call, and every field of a token-endpoint form: the
+/// code, the password and the refresh token), so a token pointed at the wrong URL is never forwarded
+/// (QA-1, QA-2). It is deliberately NOT "contains `vzm_`": a Keycloak JWT is base64url, so `vzm_` turns up
+/// inside about one in 14 000 of them (chance of 4 given characters in 1 200), and that is no token; a
+/// leaked token is always a word of its own or a whole run of 53 characters.
+pub(crate) fn mentions_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(TOKEN_PREFIX) {
+        let at = from + found;
+        let starts_a_word = at == 0 || !(is_token_byte(bytes[at - 1]) || bytes[at - 1] == b'.');
+        let has_the_shape = bytes
+            .get(at + TOKEN_PREFIX.len()..at + TOKEN_LEN)
+            .is_some_and(|rest| rest.iter().all(|b| is_token_byte(*b)));
+        if starts_a_word || has_the_shape {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// A character that must never reach a stored name, a root, an audit text or the text shown to an AI
+/// client: a control character (C0, DEL, C1), the line and paragraph separators (U+2028, U+2029) and
+/// every character that is invisible or reorders text, as a CLASS and not a list of the ones met so far
+/// (QA-8, QA-11): the Unicode format characters (`Cf`: the soft hyphen, the Arabic marks, the zero-width
+/// characters, the bidi marks and overrides, the invisible operators, the annotation marks), the
+/// default-ignorable code points that are not `Cf` (U+034F, the Hangul fillers, the Mongolian and the
+/// variation selectors U+FE00..FE0F), the whole plane-14 block U+E0000..E0FFF (the tag characters and
+/// the variation selectors supplement, a way to hide text from a reader) and the unassigned code points
+/// inside those blocks. QA-A3-08: a name that carries them can render as something else, or as a line
+/// break, in a screen that does not strip them. The ONE predicate of the names, the roots and the shown
+/// text (`tools::fs::sanitize`).
 pub(crate) fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061C}'
-                | '\u{180E}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
         )
 }
 
@@ -205,5 +258,164 @@ mod tests {
         // two generated tokens share nothing but the `vzm_` (36 random bits of public id each)
         let (x, y) = (generate().unwrap(), generate().unwrap());
         assert_ne!(x.prefix, y.prefix);
+    }
+
+    /// QA-1 and QA-2: a token is recognised however a reader framed it (a blank, a quote, `=`, a comma, a
+    /// `.`, a word in front, glued to other characters, followed by more text), and a text that merely
+    /// holds `vzm_` inside a long base64url run (a JWT) is not.
+    #[test]
+    fn a_token_is_recognised_in_every_framing_and_a_jwt_that_holds_the_prefix_is_not() {
+        let token = generate().unwrap();
+        let plain = token.expose();
+        assert_eq!(plain.len(), TOKEN_LEN);
+        for framed in [
+            plain.to_string(),
+            format!(" {plain}"),
+            format!("  {plain}"),
+            format!("\t{plain}"),
+            format!("\"{plain}\""),
+            format!("'{plain}'"),
+            format!("={plain}"),
+            format!("=\"{plain}"),
+            format!("token: {plain}"),
+            format!("x,{plain}"),
+            format!("a;{plain}"),
+            format!("Bearer {plain}"),
+            format!("{plain}.more"),
+            format!("{plain} trailing"),
+            format!("{plain}\n"),
+            format!("junk{plain}"),
+            format!("a.b.{plain}"),
+            format!("\u{e0041}{plain}"),
+            format!("\u{e9}{plain}"),
+            format!("pw!{plain}!"),
+        ] {
+            assert!(mentions_token(&framed), "{framed:?}");
+        }
+        // a prefix with nothing after it is a word of its own too
+        for bare in ["vzm_", " vzm_x", "\"vzm_short", "a vzm_"] {
+            assert!(mentions_token(bare), "{bare:?}");
+        }
+        // not tokens: the prefix inside a longer run of the alphabet, with no full token after it
+        for other in [
+            "",
+            "eyJhbGciOiJSUzI1NiJ9.e30.not-a-token-vzm_1",
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.AAAAvzm_AAAA",
+            "xvzm_short",
+            "a-vzm_",
+            "VZM_abc",
+            "vzm-abc",
+            "vz m_abc",
+            "my.password.is.hunter2",
+        ] {
+            assert!(!mentions_token(other), "{other:?}");
+        }
+    }
+
+    /// QA-8 and QA-11: the ONE predicate of names, roots and shown text is a class, not a list.
+    #[test]
+    fn the_unsafe_character_predicate_is_one_class() {
+        for c in [
+            '\u{0}',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{85}',
+            '\u{9f}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{600}',
+            '\u{605}',
+            '\u{61c}',
+            '\u{6dd}',
+            '\u{70f}',
+            '\u{890}',
+            '\u{891}',
+            '\u{8e2}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180e}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{2065}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206f}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{110bd}',
+            '\u{110cd}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_unsafe_char(c), "U+{:04X}", c as u32);
+        }
+        for c in [
+            'a',
+            'Z',
+            '0',
+            ' ',
+            '/',
+            '-',
+            '_',
+            '.',
+            '\u{e9}',
+            '\u{43f}',
+            '\u{4f60}',
+            '\u{1f600}',
+            '\u{a0}',
+            '\u{3000}',
+            '\u{200a}',
+            '\u{2010}',
+            '\u{2027}',
+            '\u{202f}',
+            '\u{e1000}',
+            '\u{fffc}',
+            '\u{fffd}',
+            '\u{10ffff}',
+        ] {
+            // (U+00A0 and the other blanks are visible spaces: trimmed or kept, not hidden)
+            assert!(!is_unsafe_char(c), "U+{:04X}", c as u32);
+        }
+        assert_eq!(valid_name("ci bot").as_deref(), Some("ci bot"));
+        for hidden in [
+            "ci\u{e0041}bot",
+            "ci\u{fe0f}bot",
+            "ci\u{ad}bot",
+            "ci\u{3164}bot",
+        ] {
+            assert_eq!(valid_name(hidden), None, "{hidden:?}");
+        }
     }
 }

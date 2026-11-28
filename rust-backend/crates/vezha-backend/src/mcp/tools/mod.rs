@@ -153,7 +153,8 @@ pub(crate) const TOOLS: [ToolDef; 4] = [
         title: "List a directory",
         description: concat!(
             "List the entries of a directory on a managed server, sorted by name, one page at a time ",
-            "(use next_cursor for the next page). Symbolic links are listed, never followed. ",
+            "(use next_cursor for the next page; when capped is true the page was cut at the size cap: ",
+            "ask again with a smaller limit). Symbolic links are listed, never followed. ",
             untrusted!()
         ),
         level: Level::Read,
@@ -176,7 +177,9 @@ pub(crate) const TOOLS: [ToolDef; 4] = [
         description: concat!(
             "Read one chunk of a regular file on a managed server (default 32 KiB, at most 256 KiB; ",
             "use offset and next_offset for the rest). Text only unless encoding is base64 (then at ",
-            "most 64 KiB per chunk). The result carries the bytes and the SHA-256 of the chunk. ",
+            "most 64 KiB per chunk). The result carries the bytes and the SHA-256 of what is shown; a ",
+            "result is at most 512 KiB, so a chunk that does not fit is cut (capped is true) and ",
+            "next_offset continues right after it. ",
             untrusted!()
         ),
         level: Level::Read,
@@ -552,7 +555,7 @@ where
                 .map_err(|failed| Failure::Http(failed.into_api_error()))?
         };
         let done = perform(&permit).await;
-        let done = recheck(&state, &caller, &permit, done).await;
+        let done = recheck(&state, &caller, &permit, plan.path.as_deref(), done).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = CallOutcome {
             status: settled(done.outcome),
@@ -579,7 +582,19 @@ where
 /// a token revoked, a role removed or a mode switched off DURING the wait gets the refusal and no bytes (the
 /// row says `denied` with the rule's word and carries no hash). Only a call that ends `ok` on a server is
 /// checked; a database that cannot answer fails closed (`unavailable`, retryable).
-async fn recheck(state: &AppState, caller: &Caller, permit: &Permit<'_>, done: Done) -> Done {
+///
+/// QA-4: the roots the command was sent with are part of what was allowed. The fresh decision gives the
+/// roots as they are NOW; when they are not the set the `Permit` was made with (an Admin narrowed or
+/// emptied them during the wait, to stop a leak he has just seen), the bytes leave only if `path` is still
+/// inside one of the roots of now. A root that was widened or reordered, and a change that leaves the path
+/// inside, do not stop the call; the same set of roots is the decision the agent already enforced.
+async fn recheck(
+    state: &AppState,
+    caller: &Caller,
+    permit: &Permit<'_>,
+    path: Option<&str>,
+    done: Done,
+) -> Done {
     if done.outcome != Outcome::Ok {
         return done;
     }
@@ -594,7 +609,20 @@ async fn recheck(state: &AppState, caller: &Caller, permit: &Permit<'_>, done: D
             )
             .await
             {
-                Ok(_) => return done,
+                Ok(fresh) => {
+                    if fs::roots_still_cover(
+                        permit.granted().roots_json(),
+                        fresh.roots_json(),
+                        path,
+                    ) {
+                        return done;
+                    }
+                    (
+                        "roots_changed",
+                        "the roots of this server changed while the call was running",
+                        false,
+                    )
+                }
                 Err(denial) => (denial.reason(), denial.text(), false),
             }
         }
@@ -726,7 +754,7 @@ pub(crate) async fn audit_denied_request(
 ) {
     match denial {
         Denial::InvalidToken | Denial::Disabled | Denial::Unavailable => return,
-        Denial::RateLimited(_) if state.mcp.negative.braked(Instant::now()) => return,
+        Denial::RateLimited(_) if state.mcp.negative.braked_for(ip, Instant::now()) => return,
         _ => {}
     }
     let Some(plain) = bearer.filter(|text| token::looks_like_token(text)) else {
@@ -789,22 +817,9 @@ pub(crate) async fn call(
         return Err(Failure::Rpc(Fault::invalid_params("unknown tool")));
     }
     let plan = Plan::bare(def.name);
-    // the ceiling of the cluster per day (TL-A3-02): what bounds the rows its tokens can write
-    let (day, secs_left) = super::limits::utc_day_now();
-    if let Err(retry) = state
-        .mcp
-        .daily
-        .try_call(caller.token.cluster_id, day, secs_left)
-    {
-        audit_refused(state, caller, &plan, Outcome::Limited, "daily_limit").await;
-        return Err(Failure::Http(
-            ApiError::too_many_requests(
-                codes::ERR_MCP_DAILY_LIMIT,
-                "the cluster has made its MCP tool calls for today",
-            )
-            .with_retry_after(retry.after_secs),
-        ));
-    }
+    // (the ceiling of the cluster per day is NOT charged here: a call that does nothing, one refused for
+    // its arguments, its grant or a limit, must not spend it. It is charged by `charge_daily`, by the
+    // calls that reach the agent or write the row of a listing: QA-5)
     let args = match Args::parse(def.kind, arguments) {
         Ok(args) => args,
         Err(message) => {
@@ -817,6 +832,37 @@ pub(crate) async fn call(
         Kind::ListDirectory => fs::list_directory(state, caller, def, args).await,
         Kind::StatPath => fs::stat_path(state, caller, def, args).await,
         Kind::ReadFile => fs::read_file(state, caller, def, args).await,
+    }
+}
+
+/// The ceiling of the cluster per day (TL-A3-02: what bounds the rows its tokens can write), charged by a
+/// call that is about to be CARRIED OUT: one that reaches the agent (the last step of `fs::prepare`, once
+/// every other rule has passed) or writes the final row of a listing. A call that is refused before that
+/// (invalid arguments, denied, limited, busy, an unknown tool) spends nothing: one token with a read
+/// grant cannot use up the ceiling of its cluster with calls that do nothing (QA-5). The refusal of the
+/// ceiling itself is audited (coalesced, one row a minute) and answered 429.
+pub(crate) async fn charge_daily(
+    state: &AppState,
+    caller: &Caller,
+    plan: &Plan,
+) -> Result<(), Failure> {
+    let (day, secs_left) = super::limits::utc_day_now();
+    match state
+        .mcp
+        .daily
+        .try_call(caller.token.cluster_id, day, secs_left)
+    {
+        Ok(()) => Ok(()),
+        Err(retry) => {
+            audit_refused(state, caller, plan, Outcome::Limited, "daily_limit").await;
+            Err(Failure::Http(
+                ApiError::too_many_requests(
+                    codes::ERR_MCP_DAILY_LIMIT,
+                    "the cluster has made its MCP tool calls for today",
+                )
+                .with_retry_after(retry.after_secs),
+            ))
+        }
     }
 }
 

@@ -307,11 +307,13 @@ pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            // (a `q=0` range is a refusal of that range)
+            // (a `q=0` range is a refusal of that range; the parameter name is case-insensitive, RFC
+            // 9110, and so is `Q=0`: QA-10)
             let refused = part.split(';').skip(1).any(|p| {
-                let p = p.trim();
-                p.strip_prefix("q=")
-                    .is_some_and(|q| q.trim().parse::<f64>().is_ok_and(|q| q <= 0.0))
+                p.trim().split_once('=').is_some_and(|(name, q)| {
+                    name.trim().eq_ignore_ascii_case("q")
+                        && q.trim().parse::<f64>().is_ok_and(|q| q <= 0.0)
+                })
             });
             if !refused && matches!(media.as_str(), "application/json" | "application/*" | "*/*") {
                 return true;
@@ -433,8 +435,23 @@ pub(crate) async fn serve(state: Arc<AppState>, headers: HeaderMap, body: Body) 
     if declared.is_some_and(|length| length > MAX_BODY_BYTES) {
         return too_large();
     }
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
-        return too_large();
+    // the body has a deadline (QA-9): a holder of a valid token that sends the head and then nothing
+    // would otherwise keep a socket and a task for ever (the endpoint holds no database connection here)
+    let bytes = match tokio::time::timeout(
+        state.mcp.body_timeout,
+        axum::body::to_bytes(body, MAX_BODY_BYTES),
+    )
+    .await
+    {
+        Err(_) => {
+            return fault_response(&Fault::new(
+                StatusCode::REQUEST_TIMEOUT,
+                INVALID_REQUEST,
+                "the request body did not arrive in time",
+            ));
+        }
+        Ok(Err(_)) => return too_large(),
+        Ok(Ok(bytes)) => bytes,
     };
     let rpc = match parse(&bytes) {
         Ok(rpc) => rpc,

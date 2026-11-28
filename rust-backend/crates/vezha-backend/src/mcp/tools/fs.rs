@@ -39,13 +39,14 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    Args, Caller, Done, Failure, Plan, ReadSlot, ToolDef, ToolReply, audit_refused, listed,
-    performed, refused, too_many,
+    Args, Caller, Done, Failure, Plan, ReadSlot, ToolDef, ToolReply, audit_refused, charge_daily,
+    listed, performed, refused, too_many,
 };
 use crate::AppState;
 use crate::mcp::audit::{Outcome, Permit};
 use crate::mcp::authz::{self, Denial, FS_READ, Granted};
 use crate::mcp::repo::{Db, GrantRow};
+use crate::mcp::token::is_unsafe_char;
 use crate::proto::v1 as grpc;
 
 /// The longest path (bytes), the cap of the proto.
@@ -101,47 +102,127 @@ pub(crate) fn roots_of(json: Option<&str>) -> Vec<String> {
 // the text a client is shown
 // ---------------------------------------------------------------------------------------------
 
-/// Is `c` removed from shown text: the invisible Unicode tag block (a way to hide instructions from a
-/// human), bidirectional controls and zero-width characters?
+/// The most a RESULT of a file tool may be once serialised, the structured body AND the text copy of it
+/// together (QA-7). A chunk of control characters is escaped to 6 bytes each, and the result carries the
+/// body twice, so without a cap 256 KiB read was answered with about 3.5 MiB. The text shown is cut at
+/// what fits, whole characters only, and the answer says so (`truncated`, `capped`).
+pub(crate) const RESULT_MAX_BYTES: usize = 512 * 1024;
+
+/// Is `c` removed from shown text (QA-8)? Every character that is invisible or reorders text, as a class
+/// (`token::is_unsafe_char`: the one predicate of the names, the roots and this text) except the control
+/// characters, which are escaped to a visible form instead.
 fn is_invisible(c: char) -> bool {
-    matches!(c,
-        '\u{E0000}'..='\u{E007F}'
-        | '\u{202A}'..='\u{202E}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{200B}'..='\u{200F}'
-        | '\u{061C}'
-        | '\u{2060}'
-        | '\u{FEFF}')
+    is_unsafe_char(c) && !c.is_control()
 }
 
 /// The text of `raw` as shown to a client, and whether it differs from `raw`: a control character other
 /// than newline and tab (an ANSI escape sequence is made of them) becomes its visible `\u{..}` form, and
-/// an invisible character is removed.
+/// an invisible character is removed. (The reader of a file chunk uses [`sanitize_within`], the same with a
+/// budget; this is the plain form the tests drive.)
+#[cfg(test)]
 pub(crate) fn sanitize(raw: &str) -> (String, bool) {
-    sanitize_with(raw, true)
+    let (text, changed, _) = sanitize_within(raw, true, usize::MAX);
+    (text, changed)
 }
 
 /// [`sanitize`] for a NAME (a path, a file name, a server name): one line, so a newline and a tab are
 /// escaped too.
 pub(crate) fn sanitize_line(raw: &str) -> String {
-    sanitize_with(raw, false).0
+    sanitize_within(raw, false, usize::MAX).0
 }
 
-fn sanitize_with(raw: &str, keep_whitespace: bool) -> (String, bool) {
-    let mut out = String::with_capacity(raw.len());
+/// What one character costs in a serialised RESULT, both copies of it: in the body (a JSON string) and
+/// again in the text copy (the JSON of the body inside a JSON string). A plain character costs its UTF-8
+/// length twice, a quote or a backslash 2 + 4, a newline or a tab 2 + 3. The escape the sanitiser writes
+/// for a control character is made of plain characters (a backslash among them), so it is charged by
+/// the characters it is made of.
+fn rendered_cost(c: char) -> usize {
+    match c {
+        '"' | '\\' => 6,
+        '\n' | '\t' => 5,
+        c if u32::from(c) < 0x20 => 13,
+        c => 2 * c.len_utf8(),
+    }
+}
+
+/// The sanitiser, cut at a budget: the shown text, whether it differs from `raw`, and how many bytes of
+/// `raw` it stands for (`raw.len()` unless the next character would not fit in `budget` rendered bytes).
+fn sanitize_within(raw: &str, keep_whitespace: bool, budget: usize) -> (String, bool, usize) {
+    let mut out = String::with_capacity(raw.len().min(budget));
     let mut changed = false;
-    for c in raw.chars() {
+    let mut spent = 0usize;
+    for (index, c) in raw.char_indices() {
         let whitespace = c == '\n' || c == '\t';
         if is_invisible(c) {
             changed = true;
         } else if c.is_control() && !(whitespace && keep_whitespace) {
+            let escape = format!("\\u{{{:x}}}", u32::from(c));
+            let cost: usize = escape.chars().map(rendered_cost).sum();
+            if spent.saturating_add(cost) > budget {
+                return (out, changed, index);
+            }
+            spent += cost;
             changed = true;
-            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+            out.push_str(&escape);
         } else {
+            let cost = rendered_cost(c);
+            if spent.saturating_add(cost) > budget {
+                return (out, changed, index);
+            }
+            spent += cost;
             out.push(c);
         }
     }
-    (out, changed)
+    (out, changed, raw.len())
+}
+
+/// What a serialised JSON text costs in a result, both copies of it (see [`rendered_cost`]): its length
+/// twice and one more byte for every quote and backslash (escaped again in the text copy).
+fn rendered_len(json: &str) -> usize {
+    2 * json.len() + json.bytes().filter(|b| matches!(b, b'"' | b'\\')).count()
+}
+
+/// The size of a finished reply as it goes out: the whole `result` object of `tools/call`.
+fn result_len(reply: &ToolReply) -> usize {
+    reply.clone().into_result().to_string().len()
+}
+
+/// A reply that is over [`RESULT_MAX_BYTES`] (a bug of the budgets above if it ever happens) is not
+/// sent: the answer is "over a size limit" and the row says so.
+fn within_the_cap(done: Done) -> Done {
+    within_the_cap_of(done, RESULT_MAX_BYTES)
+}
+
+fn within_the_cap_of(done: Done, cap: usize) -> Done {
+    if done.outcome == Outcome::Ok && result_len(&done.reply) > cap {
+        return failed(Fail::Agent(4));
+    }
+    done
+}
+
+/// Is `path` inside one of `roots` (equal, or below one by whole components, `//` and `/./` collapsed;
+/// `/` covers everything)? A lexical check on what the platform sent; the agent decides on the real path.
+pub(crate) fn within_roots(roots: &[String], path: &str) -> bool {
+    fn components(path: &str) -> Vec<&str> {
+        path.split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect()
+    }
+    let wanted = components(path);
+    roots.iter().any(|root| {
+        let root = components(root);
+        root.len() <= wanted.len() && wanted[..root.len()] == root[..]
+    })
+}
+
+/// The re-check of the roots (QA-4): the same SET of roots as the call was sent with is the decision the
+/// agent enforced; a different set lets the bytes out only when `path` is still inside one of the roots
+/// of now (an unknown path, or no roots at all, stops them).
+pub(crate) fn roots_still_cover(sent: Option<&str>, now: Option<&str>, path: Option<&str>) -> bool {
+    let (mut sent, mut now) = (roots_of(sent), roots_of(now));
+    sent.sort();
+    now.sort();
+    sent == now || path.is_some_and(|path| within_roots(&now, path))
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -402,8 +483,26 @@ fn entry_json(entry: &grpc::FsEntry) -> Option<Value> {
 // shaping one answer into the envelope (pure: the plain tier drives every rule)
 // ---------------------------------------------------------------------------------------------
 
+/// The room a result keeps for the fields that change with what is shown (counts, digits of offsets, the
+/// `capped` flag): the budgets below are taken from a skeleton and this much is left over.
+const RESULT_MARGIN: usize = 8 * 1024;
+
 /// The envelope of a `list_directory` answer.
 pub(crate) fn shape_list(server: Uuid, path: &str, answer: Result<Answer, Fail>) -> Done {
+    shape_list_within(server, path, answer, RESULT_MAX_BYTES)
+}
+
+/// [`shape_list`] with the size cap of the whole result as a parameter (a test makes it small). A page
+/// whose entries do not all fit is cut at an entry, shown as `truncated` with `capped: true` and NO
+/// `next_cursor` (the agent's cursor stands for the end of the whole page, so using it would skip the
+/// entries that were cut: ask again with a smaller `limit`); a page cut to nothing is therefore never
+/// shown as an empty directory (QA-6).
+pub(crate) fn shape_list_within(
+    server: Uuid,
+    path: &str,
+    answer: Result<Answer, Fail>,
+    cap: usize,
+) -> Done {
     let answer = match answer {
         Ok(answer) => answer,
         Err(fail) => return failed(fail),
@@ -418,40 +517,65 @@ pub(crate) fn shape_list(server: Uuid, path: &str, answer: Result<Answer, Fail>)
     {
         return failed(Fail::BadResponse);
     }
-    let mut entries = Vec::with_capacity(response.entries.len());
+    let mut all = Vec::with_capacity(response.entries.len());
     for entry in &response.entries {
         match entry_json(entry) {
-            Some(entry) => entries.push(entry),
+            Some(entry) => all.push(entry),
             None => return failed(Fail::BadResponse),
         }
     }
-    let entries = Value::Array(entries);
-    let serialised = entries.to_string();
-    let sha256 = sha256_hex(serialised.as_bytes());
-    let bytes = serialised.len() as u64;
-    let truncated = !response.next_cursor.is_empty();
-    let mut body = json!({
-        "untrusted": true,
-        "kind": "directory",
-        "server_id": server,
-        "path": sanitize_line(path),
-        "entries": entries,
-        "count": response.entries.len(),
-        "skipped": response.skipped,
-        "bytes": bytes,
-        "truncated": truncated,
-        "sha256": sha256,
-    });
-    if truncated {
-        body["next_cursor"] = json!(response.next_cursor);
+    let list_body = |entries: Vec<Value>, capped: bool| {
+        let count = entries.len();
+        let entries = Value::Array(entries);
+        let serialised = entries.to_string();
+        let sha256 = sha256_hex(serialised.as_bytes());
+        let bytes = serialised.len() as u64;
+        let truncated = capped || !response.next_cursor.is_empty();
+        let mut body = json!({
+            "untrusted": true,
+            "kind": "directory",
+            "server_id": server,
+            "path": sanitize_line(path),
+            "entries": entries,
+            "count": count,
+            "skipped": response.skipped,
+            "bytes": bytes,
+            "truncated": truncated,
+            "sha256": sha256,
+        });
+        if capped {
+            body["capped"] = json!(true);
+        } else if truncated {
+            body["next_cursor"] = json!(response.next_cursor);
+        }
+        (body, bytes, sha256)
+    };
+    // what the answer costs with no entry in it, and what is left for the entries
+    let (skeleton, ..) = list_body(Vec::new(), false);
+    let mut room = cap
+        .saturating_sub(result_len(&ToolReply::ok(skeleton)))
+        .saturating_sub(RESULT_MARGIN);
+    let mut kept = Vec::with_capacity(all.len());
+    for entry in &all {
+        let cost = rendered_len(&entry.to_string()) + 2;
+        if cost > room {
+            break;
+        }
+        room -= cost;
+        kept.push(entry.clone());
     }
-    Done {
-        reply: ToolReply::ok(body),
-        outcome: Outcome::Ok,
-        reason: None,
-        bytes: Some(bytes),
-        sha256: Some(sha256),
-    }
+    let capped = kept.len() < all.len();
+    let (body, bytes, sha256) = list_body(kept, capped);
+    within_the_cap_of(
+        Done {
+            reply: ToolReply::ok(body),
+            outcome: Outcome::Ok,
+            reason: None,
+            bytes: Some(bytes),
+            sha256: Some(sha256),
+        },
+        cap,
+    )
 }
 
 /// The envelope of a `stat_path` answer.
@@ -481,13 +605,13 @@ pub(crate) fn shape_stat(server: Uuid, path: &str, answer: Result<Answer, Fail>)
         "truncated": false,
         "sha256": sha256,
     });
-    Done {
+    within_the_cap(Done {
         reply: ToolReply::ok(body),
         outcome: Outcome::Ok,
         reason: None,
         bytes: Some(bytes),
         sha256: Some(sha256),
-    }
+    })
 }
 
 /// What a read asked for, to be compared with what came back.
@@ -504,6 +628,21 @@ pub(crate) fn shape_read(
     path: &str,
     ask: ReadAsk,
     answer: Result<Answer, Fail>,
+) -> Done {
+    shape_read_within(server, path, ask, answer, RESULT_MAX_BYTES)
+}
+
+/// [`shape_read`] with the size cap of the whole result as a parameter (a test makes it small). A text
+/// chunk whose shown form does not fit (the escapes of control characters are longer than the bytes
+/// they stand for) is cut at a character: the answer then stands for the PREFIX of the chunk that is
+/// shown (`bytes` and `sha256` are those of that prefix, so what a client got can still be proved),
+/// `truncated` and `capped` are true and `next_offset` continues right after it.
+pub(crate) fn shape_read_within(
+    server: Uuid,
+    path: &str,
+    ask: ReadAsk,
+    answer: Result<Answer, Fail>,
+    result_cap: usize,
 ) -> Done {
     let answer = match answer {
         Ok(answer) => answer,
@@ -528,46 +667,82 @@ pub(crate) fn shape_read(
     if !(length_ok && hash_ok && offset_ok && next_ok) {
         return failed(Fail::BadResponse);
     }
-    let (content, sanitized, encoding) = if ask.base64 {
+    let file_body = |content: &str, sanitized: bool, encoding: &str, shown: &[u8], capped: bool| {
+        let eof = response.eof && !capped;
+        let digest = if capped {
+            sha256_hex(shown)
+        } else {
+            response.sha256.clone()
+        };
+        let mut body = json!({
+            "untrusted": true,
+            "kind": "file",
+            "server_id": server,
+            "path": sanitize_line(path),
+            "encoding": encoding,
+            "content": content,
+            "sanitized": sanitized,
+            "offset": response.offset,
+            "bytes": shown.len(),
+            "sha256": digest,
+            "truncated": !eof,
+            "eof": eof,
+            "total_size": response.total_size,
+            "modified_unix": response.mtime_unix,
+        });
+        if capped {
+            body["capped"] = json!(true);
+            body["next_offset"] = json!(response.offset.saturating_add(shown.len() as u64));
+        } else if !response.eof {
+            body["next_offset"] = json!(response.next_offset);
+        }
+        body
+    };
+    let (content, sanitized, encoding, shown) = if ask.base64 {
         (
             base64::engine::general_purpose::STANDARD.encode(data),
             false,
             "base64",
+            data,
         )
     } else {
         let Ok(text) = std::str::from_utf8(data) else {
             // the host promised text: bytes that are not are never converted
             return failed(Fail::BadResponse);
         };
-        let (text, changed) = sanitize(text);
-        (text, changed, "utf-8")
+        // what the answer costs with no content, and what is left for the content
+        let room = result_cap
+            .saturating_sub(result_len(&ToolReply::ok(file_body(
+                "",
+                false,
+                "utf-8",
+                &[],
+                false,
+            ))))
+            .saturating_sub(RESULT_MARGIN);
+        let (text, changed, consumed) = sanitize_within(text, true, room);
+        (text, changed, "utf-8", &data[..consumed])
     };
-    let mut body = json!({
-        "untrusted": true,
-        "kind": "file",
-        "server_id": server,
-        "path": sanitize_line(path),
-        "encoding": encoding,
-        "content": content,
-        "sanitized": sanitized,
-        "offset": response.offset,
-        "bytes": data.len(),
-        "sha256": response.sha256,
-        "truncated": !response.eof,
-        "eof": response.eof,
-        "total_size": response.total_size,
-        "modified_unix": response.mtime_unix,
-    });
-    if !response.eof {
-        body["next_offset"] = json!(response.next_offset);
+    let capped = shown.len() < data.len();
+    if capped && shown.is_empty() {
+        // not even one character fits: nothing to show that could be continued from
+        return failed(Fail::Agent(4));
     }
-    Done {
-        reply: ToolReply::ok(body),
-        outcome: Outcome::Ok,
-        reason: None,
-        bytes: Some(data.len() as u64),
-        sha256: Some(response.sha256.clone()),
-    }
+    let body = file_body(&content, sanitized, encoding, shown, capped);
+    within_the_cap_of(
+        Done {
+            reply: ToolReply::ok(body),
+            outcome: Outcome::Ok,
+            reason: None,
+            bytes: Some(shown.len() as u64),
+            sha256: Some(if capped {
+                sha256_hex(shown)
+            } else {
+                response.sha256.clone()
+            }),
+        },
+        result_cap,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -707,6 +882,11 @@ async fn prepare(
         )
         .await;
         return Err(Err(too_many(retry)));
+    }
+    // the ceiling of the cluster per day is charged LAST (QA-5): only a call that has passed every other
+    // rule, and goes on to ask the agent, spends it; the slot is given back when `slot` drops here
+    if let Err(failure) = charge_daily(state, caller, &plan(Some(server))).await {
+        return Err(Err(failure));
     }
     Ok(Prepared { granted, slot })
 }
@@ -877,6 +1057,8 @@ pub(crate) async fn list_servers(
     grants: Vec<GrantRow>,
 ) -> Result<ToolReply, Failure> {
     let plan = Plan::bare("list_servers");
+    // a listing writes a row of its own for every call, so it spends the ceiling of the cluster (QA-5)
+    charge_daily(state, caller, &plan).await?;
     let state_for_task = Arc::clone(state);
     let who = caller.clone();
     listed(state, caller, plan, || async move {
@@ -884,10 +1066,27 @@ pub(crate) async fn list_servers(
             Ok(guard) => guard,
             Err(_) => return failed_unavailable(),
         };
+        // QA-15 (accepted): every grant (at most `GRANTS_CONSIDERED`, 100, with `truncated` when the token
+        // holds that many) goes through the same decision as a call, two statements each on this one
+        // connection: up to 200 sequential statements a call, which the per-token limit (120 calls a
+        // minute) and the 100 cap bound. Reading the facts of all the grants in one statement is a
+        // later optimisation, not a defect. The SIZE of the listing is capped here (QA-7): the servers
+        // that do not fit are not listed and `truncated` says so.
         let mut servers = Vec::new();
+        let mut room = RESULT_MAX_BYTES - RESULT_MARGIN;
+        let mut cut = false;
         for grant in &grants {
             match authz::authorize(Db::new(&guard), &who.token, grant.server_id, FS_READ).await {
-                Ok(granted) => servers.push(server_json(grant, &granted)),
+                Ok(granted) => {
+                    let server = server_json(grant, &granted);
+                    let cost = rendered_len(&server.to_string()) + 2;
+                    if cost > room {
+                        cut = true;
+                        break;
+                    }
+                    room -= cost;
+                    servers.push(server);
+                }
                 Err(Denial::Unavailable | Denial::LicenceUnavailable) => {
                     tracing::warn!("mcp: list_servers could not read the facts of a server");
                     return failed_unavailable();
@@ -907,16 +1106,16 @@ pub(crate) async fn list_servers(
             "count": servers.as_array().map_or(0, Vec::len),
             "servers": servers,
             "bytes": bytes,
-            "truncated": grants.len() as i64 >= super::GRANTS_CONSIDERED,
+            "truncated": cut || grants.len() as i64 >= super::GRANTS_CONSIDERED,
             "sha256": sha256,
         });
-        Done {
+        within_the_cap(Done {
             reply: ToolReply::ok(body),
             outcome: Outcome::Ok,
             reason: None,
             bytes: Some(bytes),
             sha256: Some(sha256),
-        }
+        })
     })
     .await
 }
