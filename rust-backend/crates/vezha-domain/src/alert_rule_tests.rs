@@ -714,3 +714,6 @@ fn the_create_sweep_keeps_every_verdict_of_the_old_validators() {
 
 /// The backend's `CREATE_SWEEP` (the same grid, measured on the old validators).
 const CREATE_SWEEP: (usize, usize, u64) = (2400, 568, 5_087_066_320_622_369_917);
+
+// VEZHA-34 D3b QA (independent review): the tests of `alert_rule_tests/qa.rs`
+mod qa;
