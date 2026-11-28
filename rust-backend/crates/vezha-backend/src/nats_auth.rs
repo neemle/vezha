@@ -92,7 +92,7 @@ use rand::RngCore;
 use sha2::Sha256;
 use tracing::{info, warn};
 
-use crate::log_gate::AtomicGate;
+use vezha_domain::log_gate::AtomicGate;
 
 /// First bytes of every signed message.
 pub(crate) const ENVELOPE_MAGIC: &[u8; 4] = b"VZN1";
