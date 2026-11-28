@@ -38,6 +38,27 @@ fn timestamp(seconds: i64) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds, nanos: 0 }
 }
 
+/// Every `CollectionFeature` the wire carries, by the enum constants (a number written here would not follow a
+/// renumbered value: the frame and the typed message would agree on the wrong number).
+pub(crate) fn all_collectors() -> Vec<i32> {
+    use grpc::CollectionFeature as F;
+    [
+        F::Processes,
+        F::Containers,
+        F::Services,
+        F::Cpu,
+        F::Memory,
+        F::DiskIo,
+        F::Network,
+        F::Filesystem,
+        F::Ssl,
+        F::WebStats,
+    ]
+    .into_iter()
+    .map(|f| f as i32)
+    .collect()
+}
+
 fn one<V>(key: &str, value: V) -> std::collections::HashMap<String, V> {
     std::collections::HashMap::from([(key.to_string(), value)])
 }
@@ -72,7 +93,7 @@ fn full_metric_config() -> grpc::MetricConfig {
         watch_ttl_seconds: 30,
         process_entry_limit: 50,
         favorite_cmdlines: vec!["nginx".to_string(), "postgres: main".to_string()],
-        active_collectors: vec![1, 2, 3, 10, 11, 12, 13, 14, 15, 16],
+        active_collectors: all_collectors(),
     }
 }
 
@@ -275,7 +296,7 @@ fn requests() -> Vec<(&'static str, Vec<u8>)> {
                 grpc::UserSessionEvent {
                     server_id: SERVER.to_string(),
                     session_id: "wire-fixture-session".to_string(),
-                    event_type: 1,
+                    event_type: grpc::UserSessionEventType::LoginSuccess as i32,
                     username: "alice".to_string(),
                     method: "ssh".to_string(),
                     source_ip: "198.51.100.7".to_string(),
@@ -293,7 +314,7 @@ fn requests() -> Vec<(&'static str, Vec<u8>)> {
                 grpc::RemovableStorageEvent {
                     server_id: SERVER.to_string(),
                     session_id: "wire-fixture-session".to_string(),
-                    event_type: 1,
+                    event_type: grpc::RemovableStorageEventType::Mounted as i32,
                     device_id: "/dev/sdb1".to_string(),
                     mountpoint: "/media/usb".to_string(),
                     fs_type: "vfat".to_string(),
@@ -392,7 +413,7 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
                 rejection_reason: 0,
                 rejection_message: String::new(),
                 ingest_mode: grpc::IngestMode::Active as i32,
-                ignore_reasons: vec![1],
+                ignore_reasons: vec![grpc::IgnoreReason::LicenseExpired as i32],
                 effective_license: grpc::LicenseLevel::Total as i32,
                 license_expires_at: Some(timestamp(1_800_000_000)),
                 ip_mismatch_policy: grpc::IpMismatchPolicy::Ignore as i32,
@@ -405,7 +426,10 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
                     watch_ttl_seconds: 30,
                     process_entry_limit: 50,
                     favorite_cmdlines: vec!["nginx".to_string()],
-                    active_collectors: vec![10, 11],
+                    active_collectors: vec![
+                        grpc::CollectionFeature::Cpu as i32,
+                        grpc::CollectionFeature::Memory as i32,
+                    ],
                 }),
             })),
         ),
@@ -422,7 +446,7 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
             "server_command",
             to_agent(grpc::server_to_agent::Payload::Command(grpc::Command {
                 command_id: "cmd-1".to_string(),
-                command_type: 9,
+                command_type: grpc::CommandType::TerminalStop as i32,
                 params: one("session_id", "marker".to_string()),
             })),
         ),
@@ -441,7 +465,10 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
                 rejection_reason: grpc::RejectionReason::ServerNotFound as i32,
                 rejection_message: "fixture refusal text".to_string(),
                 ingest_mode: grpc::IngestMode::Active as i32,
-                ignore_reasons: vec![1, 2],
+                ignore_reasons: vec![
+                    grpc::IgnoreReason::LicenseExpired as i32,
+                    grpc::IgnoreReason::PlatformPaused as i32,
+                ],
                 effective_license: grpc::LicenseLevel::Total as i32,
                 license_expires_at: Some(prost_types::Timestamp {
                     seconds: 1_800_000_000,
@@ -458,7 +485,10 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
             to_agent(grpc::server_to_agent::Payload::PolicyUpdate(
                 grpc::PolicyUpdate {
                     ingest_mode: grpc::IngestMode::Active as i32,
-                    ignore_reasons: vec![1, 2],
+                    ignore_reasons: vec![
+                        grpc::IgnoreReason::LicenseExpired as i32,
+                        grpc::IgnoreReason::PlatformPaused as i32,
+                    ],
                     effective_license: grpc::LicenseLevel::Total as i32,
                     license_expires_at: Some(timestamp(1_800_000_000)),
                     ip_mismatch_policy: grpc::IpMismatchPolicy::Ignore as i32,

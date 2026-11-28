@@ -25,7 +25,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 
 use crate::proto::v1 as grpc;
-use crate::wire_compat_tests::{SERVER, from_agent, to_agent};
+use crate::wire_compat_tests::{SERVER, all_collectors, from_agent, to_agent};
 
 /// The one source of distinct values.
 struct Seq(u32);
@@ -247,7 +247,7 @@ fn metric_config(q: &mut Seq) -> grpc::MetricConfig {
         watch_ttl_seconds: q.i32(),
         process_entry_limit: q.i32(),
         favorite_cmdlines: vec![q.s("favorite_cmdline"), q.s("favorite_cmdline")],
-        active_collectors: vec![1, 2, 3, 10, 11, 12, 13, 14, 15, 16],
+        active_collectors: all_collectors(),
     }
 }
 
