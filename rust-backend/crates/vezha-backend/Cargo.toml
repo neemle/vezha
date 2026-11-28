@@ -48,6 +48,9 @@ time = { workspace = true }
 # VEZHA-34 D1: the domain crate (layer `domain`, edge backend -> domain). `postgres` is exception E1: the
 # `ToSql` / `FromSql` impls of `Timestamp` / `Day` that the handlers' queries use.
 vezha-domain = { path = "../vezha-domain", features = ["postgres"] }
+# VEZHA-36 O0: the application crate (layer `application`, edge backend -> application): the outbound ports, held by
+# `AppState::ports`. No feature: the in-memory doubles (`test-support`) are not part of the production build.
+vezha-application = { path = "../vezha-application" }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
 # rustls-webpki 0.103.17 (as Cargo.lock has it) with its `ring` backend, rustls-pki-types), the same versions and features

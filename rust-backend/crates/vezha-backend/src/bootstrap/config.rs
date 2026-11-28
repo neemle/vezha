@@ -411,6 +411,7 @@ pub(crate) async fn assemble_app_state(
         metrics_vacuum: vacuum_gate::VacuumGate::production(),
         audit_input_policy: terminal_audit_mode::policy_from_lookup(&env_lookup),
         mcp: Arc::new(mcp::McpRuntime::new(mcp).with_metrics(mcp_metrics)),
+        ports: crate::app_state::unwired_ports(),
     }))
 }
 
