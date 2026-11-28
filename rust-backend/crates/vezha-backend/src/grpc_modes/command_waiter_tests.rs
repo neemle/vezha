@@ -367,43 +367,43 @@ async fn callers_racing_registrations_and_stream_ends_are_all_answered_and_leave
     }
 }
 
-/// A caller that is cancelled (its future dropped: an HTTP client that went away) never reaches
-/// the removal in `await_result`: its entry stays registered. That is not new (the base left it
-/// for ever); since VEZHA-248 the end of its stream removes it, and a result that arrives for it
-/// is taken out (the receiver is gone: nothing is delivered, nothing panics, nothing is kept).
+/// A caller that is cancelled (its future dropped: an HTTP client that went away) used to leave its
+/// entry registered (it never reached the removal in `await_result`: the base left it for ever, and
+/// since VEZHA-248 only the end of its stream or a late result took it out). Since TL-V25-03 the
+/// future of `send_command` holds a guard that removes the entry when it is dropped: the entry is gone
+/// at once; a result that arrives for it afterwards finds nobody (nothing is delivered, nothing
+/// panics, nothing is kept) and the end of the stream has nothing left to sweep.
 #[tokio::test(start_paused = true)]
-async fn the_entry_of_a_cancelled_caller_goes_with_its_stream_or_with_its_late_result() {
+async fn the_entry_of_a_cancelled_caller_goes_at_once_and_a_late_result_or_the_stream_end_find_nothing()
+ {
     let hub = Arc::new(AgentHub::new());
     let server = Uuid::new_v4();
     let (registration, mut rx) = open(&hub, server).await;
 
-    // cancelled, then answered by the agent: the result removes the entry
+    // cancelled, then answered by the agent: the entry was gone before the answer, which finds nobody
     let (caller, id) = in_flight(&hub, server, &mut rx).await;
+    assert_eq!(waiters(&hub).await, 1, "premise: the command is waited for");
     caller.abort();
     assert!(caller.await.expect_err("cancelled").is_cancelled());
     assert_eq!(
         waiters(&hub).await,
-        1,
-        "premise: the cancelled caller left its entry"
+        0,
+        "the cancelled caller left its entry behind"
     );
     hub.deliver_command_result(&id, result_of(&id, "nobody listens"), server)
         .await;
     assert_eq!(waiters(&hub).await, 0);
 
-    // cancelled and never answered: the end of the stream removes the entry
+    // cancelled and never answered: gone at once, the end of the stream has nothing to remove
     let (caller, _id) = in_flight(&hub, server, &mut rx).await;
     caller.abort();
     let _ = caller.await;
-    assert_eq!(waiters(&hub).await, 1);
+    assert_eq!(waiters(&hub).await, 0);
     assert!(
         hub.deregister_if_current(server, registration.generation)
             .await
     );
-    assert_eq!(
-        waiters(&hub).await,
-        0,
-        "the entry did not outlive its stream"
-    );
+    assert_eq!(waiters(&hub).await, 0);
 }
 
 /// The lock discipline that makes the generation of a waiter right: `send_command` reads the
