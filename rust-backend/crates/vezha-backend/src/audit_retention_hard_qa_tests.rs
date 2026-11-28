@@ -258,7 +258,10 @@ async fn differential(w: &World) -> usize {
         total > 1_000,
         "the table is too small to mean anything: {total}"
     );
-    eprintln!("retention differential: {total} rows, {} settings", DAYS.len());
+    eprintln!(
+        "retention differential: {total} rows, {} settings",
+        DAYS.len()
+    );
     let mut nontrivial = 0;
     for days in DAYS.iter().copied() {
         let oracle = w.oracle_survivors(days).await;
@@ -309,7 +312,10 @@ async fn differential(w: &World) -> usize {
             .unwrap();
         w.generate().await;
     }
-    eprintln!("retention differential: {nontrivial} of {} settings deleted something", DAYS.len());
+    eprintln!(
+        "retention differential: {nontrivial} of {} settings deleted something",
+        DAYS.len()
+    );
     nontrivial
 }
 
@@ -349,18 +355,18 @@ async fn qa_the_two_predicates_partition_every_action_name() {
         // very old: due under both statements whatever their cutoff
         w.insert(action, 4_000 * 86_400, 1).await;
         let before = w.count("TRUE").await;
-        // the ordinary statement alone
-        let ordinary = w
-            .client
-            .execute(DELETE_BATCH_SQL, &[&30i32, &1000i64])
-            .await
-            .unwrap();
-        // the `Mcp` statement alone
-        let mcp = w
-            .client
-            .execute(DELETE_MCP_BATCH_SQL, &[&30i32, &1000i64])
-            .await
-            .unwrap();
+        // each statement ALONE over the same table (a rolled-back transaction each): the order of a run (the
+        // ordinary class first) must not hide an overlap, a name that BOTH statements would take
+        let mut taken = [0u64; 2];
+        for (slot, sql) in [DELETE_BATCH_SQL, DELETE_MCP_BATCH_SQL]
+            .into_iter()
+            .enumerate()
+        {
+            w.client.batch_execute("BEGIN").await.unwrap();
+            taken[slot] = w.client.execute(sql, &[&30i32, &1000i64]).await.unwrap();
+            w.client.batch_execute("ROLLBACK").await.unwrap();
+        }
+        let [ordinary, mcp] = taken;
         assert_eq!(
             ordinary + mcp,
             1,
@@ -368,6 +374,10 @@ async fn qa_the_two_predicates_partition_every_action_name() {
             ordinary + mcp
         );
         assert_eq!(mcp == 1, *is_mcp, "{action:?}: the class is wrong");
+        assert_eq!(w.count("TRUE").await, before, "the rollback kept the row");
+        // and the real run takes it exactly once
+        let outcome = run_once(&w.client, 30, &limits(10, 100)).await;
+        assert_eq!(outcome.deleted, 1, "{action:?}");
         assert_eq!(w.count("TRUE").await, before - 1);
     }
     // the action column is NOT NULL: there is no row for a NULL to fall between the two predicates

@@ -400,22 +400,22 @@ fn qa_the_series_follow_the_conventions_and_the_values_only_grow() {
                 "{name} is a {kind}: its samples disagree"
             );
         }
-        if !line.starts_with('#') {
-            if let Some((_, labels)) = line.split_once('{') {
-                for pair in labels.split_once('}').unwrap().0.split(',') {
-                    let (key, value) = pair.split_once('=').unwrap();
-                    let value = value.trim_matches('"');
-                    assert!(
-                        match key {
-                            "outcome" => ["ok", "denied", "error", "limited"].contains(&value),
-                            "cause" => ["brake", "token_rate", "byte_budget", "daily_ceiling"]
-                                .contains(&value),
-                            "status" => ["started", "ok", "denied", "error"].contains(&value),
-                            _ => false,
-                        },
-                        "a label outside the closed sets: {line}"
-                    );
-                }
+        if !line.starts_with('#')
+            && let Some((_, labels)) = line.split_once('{')
+        {
+            for pair in labels.split_once('}').unwrap().0.split(',') {
+                let (key, value) = pair.split_once('=').unwrap();
+                let value = value.trim_matches('"');
+                assert!(
+                    match key {
+                        "outcome" => ["ok", "denied", "error", "limited"].contains(&value),
+                        "cause" =>
+                            ["brake", "token_rate", "byte_budget", "daily_ceiling"].contains(&value),
+                        "status" => ["started", "ok", "denied", "error"].contains(&value),
+                        _ => false,
+                    },
+                    "a label outside the closed sets: {line}"
+                );
             }
         }
     }
@@ -437,7 +437,6 @@ fn qa_the_call_sites_of_the_metrics_pass_literals_only() {
         ("mcp/mod.rs", include_str!("mcp/mod.rs")),
     ] {
         let production = production(text);
-        let _ = &production;
         for method in [
             ".refusal(",
             ".call(",
@@ -696,6 +695,52 @@ async fn qa_residual_a_hang_up_while_the_daily_refusal_is_written_leaves_the_res
     );
 }
 
+/// A call whose START row cannot be written is not sent and costs no byte (the reservation goes back on that
+/// early return of `performed`: the mutant that forgets it survived every behavioural test of the batch and was
+/// caught by a source scan only); a call whose OUTCOME cannot be recorded stands, hands its bytes over and is
+/// charged exactly what was handed.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_call_whose_start_row_cannot_be_written_costs_no_bytes_and_one_whose_end_cannot_costs_what_was_handed()
+ {
+    const CAP: u64 = 1_000_000;
+    let rig = Rig::configured(&[("MCP_READ_BYTES_PER_HOUR", "1000000")]).await;
+    rig.world
+        .exec(
+            "CREATE FUNCTION mcp_refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'planted audit failure'; END $$; \
+             CREATE TRIGGER mcp_refuse_insert BEFORE INSERT ON audit_log FOR EACH ROW WHEN (NEW.actor_type = 'McpToken') EXECUTE FUNCTION mcp_refuse_audit();",
+        )
+        .await;
+    for _ in 0..3 {
+        let refused = rig.read_with("/var/log/app.log", 0, 32_768).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            refused.text()
+        );
+        assert!(
+            rig.bytes_left() + 1_000 >= CAP,
+            "a call that was never sent burnt bytes: {} of {CAP}",
+            rig.bytes_left()
+        );
+    }
+    rig.world
+        .exec("DROP TRIGGER mcp_refuse_insert ON audit_log")
+        .await;
+    rig.world
+        .exec("CREATE TRIGGER mcp_refuse_update BEFORE UPDATE ON audit_log FOR EACH ROW WHEN (NEW.actor_type = 'McpToken') EXECUTE FUNCTION mcp_refuse_audit();")
+        .await;
+    let stands = rig.read_with("/var/log/app.log", 0, 32_768).await;
+    assert_eq!(stands.status, StatusCode::OK, "{}", stands.text());
+    let handed = bytes_of(&stands).expect("the bytes of the answer");
+    let left = rig.bytes_left();
+    assert!(
+        left <= CAP - handed + 1_000 && left + 1_000 >= CAP - handed,
+        "a call whose end could not be recorded must cost what it handed over ({handed}): {left} of {CAP} left"
+    );
+}
+
 /// Splitting one file into many small reads, with the budget small: the bytes handed over in total stay within
 /// the budget (plus the refill of the seconds the test lasts), the first refusals are 429 `rate_limited` before the
 /// agent is asked, and every refusal burns nothing (the next read of the right size still passes until the
@@ -866,7 +911,7 @@ fn qa_the_budget_counts_host_bytes_and_the_delivered_text_is_bounded_by_the_resu
     eprintln!(
         "budget amplification: control characters {escaped} delivered for {charged} charged = {ratio:.2}x; base64 1.33x"
     );
-    assert!(ratio >= 1.0 && ratio <= 8.0, "the ratio is {ratio}");
+    assert!((1.0..=8.0).contains(&ratio), "the ratio is {ratio}");
     assert!(escaped <= 512 * 1024, "content over the result cap");
 }
 

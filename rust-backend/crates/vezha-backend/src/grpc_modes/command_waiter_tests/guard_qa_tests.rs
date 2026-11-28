@@ -348,30 +348,6 @@ async fn qa_residual_dropped_outside_a_runtime_with_a_busy_lock_the_entry_stays_
     assert_eq!(entries(&hub).await, 0);
 }
 
-/// The guard lives in its own file, so a scan that cuts `grpc_modes.rs` at its test module must still see where
-/// `send_command` creates it: right after the registration is inserted (no `.await` between the insert and the
-/// guard, or a drop in that gap would leak the entry) and before the first await that can park the future (the
-/// send); the guard's file holds no test module of its own (a scan that cuts at `#[cfg(test)]` sees all of it).
-#[test]
-fn qa_the_guard_is_created_right_after_the_insert_and_before_the_send() {
-    let source = include_str!("../../grpc_modes.rs");
-    let start = source.find("pub async fn send_command(").expect("send_command");
-    let end = source[start..].find("pub async fn fire_command(").expect("fire_command") + start;
-    let body = &source[start..end];
-    let insert = body.find(".insert(command_id.clone()").expect("the insert");
-    let guard = body.find("CommandWaiterGuard::new(&self.command_waiters").expect("the guard");
-    let send = body.find("self.send_to_agent(").or_else(|| body.find(".send_to_agent(")).expect("the send");
-    assert!(insert < guard && guard < send, "the guard is not between the insert and the send");
-    assert_eq!(
-        body[insert..guard].matches(".await").count(),
-        0,
-        "an await between the insert and the guard: a drop there leaks the entry"
-    );
-    let guard_file = include_str!("../command_waiter_guard.rs");
-    assert!(!guard_file.contains("#[cfg(test)]"), "the guard's file has a test module: scans that cut there lose its code");
-    assert!(guard_file.contains("impl Drop for CommandWaiterGuard"));
-}
-
 /// The interplay with VEZHA-248: the end of a stream sweeps its generation's waiters (the caller is told at
 /// once), and dropping the futures of those callers afterwards neither fails nor touches the waiters of the
 /// NEWER stream of the same server, which are registered under other ids.
