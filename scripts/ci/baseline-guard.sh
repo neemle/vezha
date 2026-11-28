@@ -110,9 +110,12 @@ python3 -I "$tool" guard ${args[@]+"${args[@]}"} "$work/base" "$work/head" || rc
 # The wire conformance frames (VEZHA-59 M5b): a frame of proto/conformance that changed or disappeared since the merge base
 # needs a new proto/CONTRACT_VERSION and a new row in proto/conformance/CHANGES.md. This job has the history the check needs
 # (the Rust jobs are shallow and skip it); the label above does not accept it (CHANGES.md is the record). A base without
-# the script (the change that introduces it) or a tree without the directory has nothing to compare.
+# the script (the change that introduces it) has nothing to compare. A tree WITHOUT the directory is compared like any
+# other (VEZHA-59 M5c, Q4): deleting every frame is the largest wire change there is, and the guard fails it when the base
+# has frames (it skips only where the base has none, that is where the change introduces them). The base is passed
+# explicitly, so the guard never falls back to a shallow clone's previous commit here.
 conf_guard="$root/scripts/ci/check-conformance-changes.sh"
-if [ -f "$conf_guard" ] && [ -d "$tree/proto/conformance" ]; then
+if [ -f "$conf_guard" ]; then
   conf_rc=0
   bash "$conf_guard" --repo "$tree" --base "$base" || conf_rc=$?
   if [ "$conf_rc" -ne 0 ] && [ "$rc" -eq 0 ]; then rc=$conf_rc; fi
