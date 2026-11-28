@@ -4,7 +4,7 @@
 # run is above it: raise the floor in the same commit that adds tests, and lower it only in the commit that
 # removes tests on purpose.
 #   agent: `cargo test --locked` in agent/ (default features, Unix-only tests included: run it on Linux or macOS)
-agent 782
+agent 784
 # agent-windows-rdp: the passing vnc::rdp:: and vnc::rdp_host:: tests a Windows run of the agent tests must see.
 # Measured on a Linux run of the same modules; a Windows run that counts differently sets the Windows number.
 agent-windows-rdp 81
