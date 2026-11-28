@@ -457,3 +457,23 @@ fn qa_an_undecodable_record_never_lets_a_rule_set_through() {
     assert_eq!(got, Err(GeoUndecided::LookupFailed));
     assert!(GeoUndecided::LookupFailed.is_transient());
 }
+
+/// The source scans (`production_code_only`: the licence clock scan, the upstream-text guard) cut a file at the first
+/// `#[cfg(test)]` line that is followed by a `mod ` line. A test module declared above the production code of
+/// `grpc_modes.rs` (`mod policy_probes;` was at line 44) leaves them reading its 43 lines of `use`: a clock call or a
+/// status built from an upstream error planted in a loader is then not found (finding Q1 of the QA review).
+#[test]
+fn qa_the_source_scans_read_the_whole_production_code_of_grpc_modes() {
+    let code = super::production_code_only(include_str!("../grpc_modes.rs"));
+    for name in [
+        "fn load_policy_facts(",
+        "fn lookup_geo_place(",
+        "async fn run_policy_loop(",
+        "fn is_undefined_column(",
+    ] {
+        assert!(
+            code.contains(name),
+            "the scans do not see `{name}`: a `#[cfg(test)]` `mod` line stands above the production code of grpc_modes.rs"
+        );
+    }
+}
