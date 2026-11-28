@@ -33296,3 +33296,54 @@ The author's M1 M3 M5 M6 M9 M12 re-run by me against the tip (domain crate: `car
 * The shared scratchpad: my files were in the private sub-directory `r8d2q/` (scripts, logs, the two traces) and `gm.diff` in the root; deleted by explicit name, then `r8d2q/` removed with `rmdir`. Other agents' files there were not touched.
 * Hook-blocked, not worked around: none needed a workaround (two of my own `Bash` calls were refused for a heredoc and for `rm` of one named file; I used the editor tool and `Remove-Item` of the one named file).
 * Not done: the cases listed under "Residuals and not done".
+
+## VEZHA-34 D2 and D3a2 integration
+
+Branch `run8-d34int`, cut from the local branch `refactor/backend-hexagonal` (main `c4d299b5`: VEZHA-34 D1 and D3a with their QA, and the whole of VEZHA-25 wave A). Nothing pushed, no tracker ticket, `stack/` and `.claude/` untouched, commits authored by Pavlo Ratushnyi without attribution lines, files staged by explicit path. Two merges with `git merge --no-ff`, in this order: (1) `run8-d34d3a2-qa` (tip `2488349b`, cut from `448fda6b` = D3a2 on main `9889d0f7`), (2) `run8-d34d2-qa` (tip `1c8e08ff`, cut from `c9075b7c` = D2 on `b5f4347b`). Then two `baseline:` commits (the arch baseline by script, the floors by measurement) and this section. Everything was built and run in `vezha165-live:1` (Rust 1.100.0) from a `git archive` copy of the committed tree (no bind mount of the source; the job scripts were mounted read-only), `CARGO_HOME=/cargo-home`, ONE target subdirectory `/target/r8d34i`, offline, `--locked`, Postgres `r8d34i-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0`.
+
+### Merge order, conflicts and resolutions
+
+| merge | conflicts | what I chose and why |
+|---|---|---|
+| `run8-d34d3a2-qa` | `rust-backend/TESTING.md`, `ci/baselines/test-floor.txt` (merged cleanly, among others: `Cargo.lock`, `ci/arch/architecture.toml`, `ci/arch/baseline.txt`, `check-domain-deps.sh`, `test-domain-deps.sh`, `src/README.md`) | TESTING.md: both sides kept, main's wave A sections first, then the D3a2 sections. Floors: main's 2410 / 1931 kept for the moment (a sum of two sides is not a measurement; the floors were set from the measured counts of the final tree, below). The merge touched the D3a2 guard (119-case self-test) and no D2 file, so there was no choice to make between two guards |
+| `run8-d34d2-qa` | `grpc_modes.rs`, `src/README.md`, `rust-backend/TESTING.md`, `ci/baselines/test-floor.txt`, `ci/arch/baseline.txt` (merged cleanly: `ci/README.md`, `Cargo.toml`, `ci/baselines/clippy-backend.txt`, `ci/baselines/banned-crates.txt`, the domain `lib.rs`, `ci/arch/architecture.toml`) | `grpc_modes.rs`: the end of the file, where both sides appended a test module: all three kept (`mcp_capabilities_tests` of VEZHA-25, `policy_probes` and `policy_wire_tests` of D2), each behind its own `#[cfg(test)]`, at the END of the file (decision of VEZHA-34 comment 8b036787: the source scans cut a file at the first test module). `src/README.md`: the MCP row and the alerting row of main, the gRPC and pure-rules rows of D2 (D2's row "MCP endpoint" was the stale text main had replaced; dropped). TESTING.md: rebuilt from main's file plus the two D2 sections appended after the D3a2 QA section; the diff against main is those added lines and nothing else. Floors and arch baseline: main's lines, then set by measurement / by script (below) |
+
+**The Hello capability code survived the D2 split intact.** The three lines of VEZHA-25 A3 (`crate::mcp::capabilities::record_hello_capabilities(db, server_id, &hello.capabilities).await;` with its two comment lines) are in the same place of the Hello admission, and the diff of `grpc_modes.rs` against main has no line that names `capabilit` or `mcp` except the unchanged `mod mcp_capabilities_tests;` line. `main.rs` has no change against main (D2 and D3a2 add no `mod` line there). The `core::net` question of the D2 QA is NOT taken up in this pass (decision 8b036787: D4).
+
+The merged tree compiled at the first attempt (`cargo test --workspace --no-run --locked`, 3 m 54 s, no warning).
+
+### Floors (measured, never summed)
+
+| tier | main `c4d299b5` | the QA tips alone | **merged tree** |
+|---|---|---|---|
+| plain (`backend-tests.sh plain`, container disconnected from every network (`/sys/class/net`: `lo` only), 0 `VEZHA_TEST_*`) | 2410 | D2 2300 (on `b5f4347b`), D3a2 2334 (on `9889d0f7`) | **2482 passed**, 0 failed, 1937 ignored (the floor file lagged, as it must before the edit: 72 more than main = D2's 31 + D3a2's 41) |
+| db (`backend-tests.sh db`, `--test-threads 8`) | 1931 | D2 1789, D3a2 1784 | **1937 passed**: 1935 in the backend binary + `qa_a3_migrate_up` + `qa_f2_binary_with_database` (D2 adds 6 database tests, D3a2 none); the ignored list has the same 1937 names |
+
+`ci/baselines/test-floor.txt` is `plain 2482`, `db 1937` (commit `ee2d24f6`). Agent floors untouched.
+
+### Test names (sorted `cargo test --workspace -- --list`, main `c4d299b5` against the tip)
+
+Both lists were taken in the container (main from its own `git archive` copy, its own nested target subdirectory). All tests (ignored included): 4341 on main, 4419 on the tip: **0 removed or renamed, 78 added**, no duplicate name in either list. `--list --ignored`: 1931 -> 1937, **0 removed or renamed, 6 added** (the six database tests of D2). So 72 plain + 6 database tests were added, and they are exactly the floor delta.
+
+### Arch gate and clippy: deltas against main `c4d299b5`, explained
+
+* **Arch baseline** (`8a5ca2d5`, `scripts/ci/arch-gate.sh --refresh --allow-increase`; nothing raised, nothing new): **11783 in 195 groups -> 9453 in 194**. The whole delta is two lines: `-2313 file-size alert_eval.rs` (D3a2: the file is under 2000 lines, so the group is gone; this line arrived with the clean merge of D3a2's baseline) and `file-size grpc_modes.rs` 8275 -> 8258 (-17: D2's -18, plus the one blank line I put between the three test-module declarations of the merged list). No MCP group changed, no `layer-edge`, `forbidden-crate` or `forbidden-crate-use` group appeared. Before the refresh the gate said exactly that: one group better than the baseline (no slack, so the refresh belongs to the same change).
+* **Clippy backend**: **125 in 37**, equal to the baseline D2 refreshed (main 129 in 38: `-4 clippy::unnecessary_map_or grpc_modes.rs`, the old `matches_geo` that moved), "nothing new", no slack; no hand edit.
+
+### Gates on the final tree (container, `--locked`, offline, no slack)
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` (`cargo fmt --all --check`) | clean |
+| `check-ci-guards.sh` | OK (3 guard steps, 92 `uses:` pinned, the npm audit gate present) |
+| `check-domain-deps.sh` and `--cargo-tree` | OK: `vezha-domain` depends on `bytes postgres-types serde serde_json sha2 time uuid` |
+| `test-domain-deps.sh` | **119 cases** behave as expected (D3a2's self-test; D2 changed none) |
+| `arch-gate.sh` | OK after the refresh: 9453 in 194 |
+| `clippy-gate.sh backend` | 125 in 37, nothing new, no slack |
+| `export-standalone.sh --check-only` | PASS, 243 files |
+| `backend-tests.sh plain` / `db` | OK / OK (floors 2482 / 1937), see Flakes |
+
+### Flakes
+
+* **db run 1: one failure, `tests/qa_f2_binary_with_database.rs::qa_business_api_with_a_database_comes_up_answers_health_ok_and_listens_on_its_grpc_port`** ("the API answered": no answer of the real binary on its HTTP port for the 90 s of the test; it is the LAST test of the tier and runs after the 1935 tests of the backend binary, which all passed, and `qa_a3_migrate_up`). Isolation: db run 2 of the same tree passed all 1937 (`backend-tests: OK (db)`); the test alone on the tip passed 11 of 11 (about 0.5 s each) and alone on main `c4d299b5` 10 of 10; nothing in D2 or D3a2 is on the start path of the binary (`MODE=business-api` start: schema, HTTP, the embedded gRPC listener; the policy code is reached only by an agent's stream). The Postgres log of the failed window holds only the expected errors of the tests. Cause not established; see the loaded-start check below.
+* db run 2: **1937 passed, 0 failed**, 984 s, `FLOOR_SLACK=0`, snapshots unchanged.
