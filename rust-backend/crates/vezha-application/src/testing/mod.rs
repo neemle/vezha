@@ -1,0 +1,81 @@
+//! In-memory doubles of every port and the contract suites (feature `test-support`; always compiled in this crate's own
+//! tests). Deterministic: no clock read (time comes from [`ManualClock`]), no sleep, no randomness, no socket, no runtime
+//! (see [`exec`]).
+//!
+//! [`Doubles::ports`] builds a [`crate::Ports`] out of them and keeps the concrete handles for the test to drive and inspect.
+
+use std::sync::Arc;
+
+use crate::ports::Ports;
+
+pub mod bus;
+pub mod cache;
+pub mod clock;
+pub mod contract;
+pub mod exec;
+pub mod gateway;
+pub mod identity;
+pub mod mailer;
+pub mod queue;
+
+pub use bus::InMemoryBus;
+pub use cache::InMemoryCache;
+pub use clock::ManualClock;
+pub use contract::{
+    port_contract_agent_gateway, port_contract_cache, port_contract_clock, port_contract_event_bus,
+    port_contract_identity_admin, port_contract_mailer, port_contract_token_verifier,
+};
+pub use exec::{block_on, join2, run_alongside};
+pub use gateway::InMemoryAgents;
+pub use identity::InMemoryIdentity;
+pub use mailer::RecordingMailer;
+
+/// The concrete doubles behind a [`Ports`], for the test to script and inspect.
+pub struct Doubles {
+    /// The clock every double that needs time reads (the cache).
+    pub clock: Arc<ManualClock>,
+    /// The event bus.
+    pub bus: Arc<InMemoryBus>,
+    /// The cache.
+    pub cache: Arc<InMemoryCache>,
+    /// The identity provider (both ports).
+    pub identity: Arc<InMemoryIdentity>,
+    /// The mail relay.
+    pub mailer: Arc<RecordingMailer>,
+    /// The agents.
+    pub agents: Arc<InMemoryAgents>,
+}
+
+impl Doubles {
+    /// Fresh doubles, the clock at 2027-01-01T00:00:00Z.
+    pub fn new() -> Self {
+        let clock = Arc::new(ManualClock::at_unix(1_798_761_600));
+        Doubles {
+            bus: Arc::new(InMemoryBus::new()),
+            cache: Arc::new(InMemoryCache::new(clock.clone())),
+            identity: Arc::new(InMemoryIdentity::new()),
+            mailer: Arc::new(RecordingMailer::new()),
+            agents: Arc::new(InMemoryAgents::new()),
+            clock,
+        }
+    }
+
+    /// A [`Ports`] over these doubles (the doubles stay shared: the returned value and `self` see the same state).
+    pub fn ports(&self) -> Ports {
+        Ports {
+            clock: self.clock.clone(),
+            bus: self.bus.clone(),
+            cache: self.cache.clone(),
+            identity_admin: self.identity.clone(),
+            token_verifier: self.identity.clone(),
+            mailer: self.mailer.clone(),
+            agents: self.agents.clone(),
+        }
+    }
+}
+
+impl Default for Doubles {
+    fn default() -> Self {
+        Self::new()
+    }
+}

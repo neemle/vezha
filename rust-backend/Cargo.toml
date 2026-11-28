@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vezha-backend", "crates/mock-agent", "crates/vezha-domain"]
+members = ["crates/vezha-backend", "crates/mock-agent", "crates/vezha-domain", "crates/vezha-application"]
 resolver = "2"
 
 [workspace.package]
@@ -8,6 +8,9 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0.100"
+# VEZHA-36 O0: the object-safe async traits of the ports (vezha-application). Already in the tree (tonic and async-nats
+# depend on it, 0.1.92 in Cargo.lock): this adds a workspace entry and the edge from vezha-application, no package.
+async-trait = "0.1"
 async-nats = "0.53"
 axum = { version = "0.8.6", features = ["ws"] }
 base64 = "0.22.1"
