@@ -35,6 +35,17 @@
 #   9. (D3a2 QA) the `[features]` table of the domain manifest has no `crate/feature` entry for a crate other than the E1
 #      pair (it would switch a feature of serde_json / sha2 / uuid on in the production build, which 7. and 8. do not read);
 #      the feature text of 8. is read without a trailing comment, and a `[dev-dependencies.NAME]` table counts like any other.
+#  10. (VEZHA-34 D5, QA-D4-02) the source scan of 4. reads each file as ONE text (whole-line `//` comments dropped, the rest joined with
+#      single spaces, the spaces around `::` removed), so a path or a `use` group that rustfmt wrapped over several lines is read like
+#      the one-line form; `std::{ .. }` groups are read item by item with balanced braces (`std::{collections::{HashMap}, net::X}`).
+#      This replaces the "one-line group" wording of 4. Banned in addition: `std::os` and `std::io` (process streams, raw file
+#      descriptors, unix sockets), `extern crate`, `std` aliased (`use std as s`, `use ::std as s`, `std::{self as s}`) or globbed
+#      (`std::*`, `std::{*}`), the print macros and `dbg!`, `.elapsed(` (reads the clock through an `Instant` it was handed), an
+#      alias of `Instant` (`type C = Instant;`, so `C::now()` hides the call), `<Instant>::now`, and block comments (`std::/* */net`).
+#      By design NOT banned: `std::time::Instant` and `Duration` as TYPES (`log_gate` takes an `Instant` as an argument; the rule is
+#      that the domain never asks for the time). Not seen (a text scan): a macro that builds a path (`concat!`), `include!`, a path
+#      through an allowed crate's re-export, a forbidden call through a function pointer received as an argument (which is the point
+#      of the seam), and a string that holds `/*` (red by the block-comment rule: write the literal another way).
 #   scripts/ci/test-domain-deps.sh is the self-test (planted violations on a copy; VEZHA-34 D1 QA).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-domain -e normal --prefix none --depth 1 --locked` are the allowed ones, once without and once with
@@ -246,12 +257,54 @@ if [ "$mode" = static ]; then
   #    lines are exempt: the domain takes time as an argument (`now: Timestamp`), it never asks for it.
   srcdir="$root/rust-backend/crates/vezha-domain/src"
   if [ -d "$srcdir" ]; then
-    hits=$(find "$srcdir" -name '*.rs' ! -name '*_tests.rs' -print0 | sort -z | xargs -0 awk '
-      { sub(/\r$/, "") }
-      /^[[:space:]]*\/\// { next }
-      /now_utc|now_local|SystemTime|Instant::now|Instant[[:space:]]+as[[:space:]]|UNIX_EPOCH|async[[:space:]]+fn|async[[:space:]]+(move[[:space:]]+)?[{|]|\.await([^A-Za-z0-9_]|$)|tokio|anyhow|std::env|std::fs|std::net|std::process|std::thread|std::[{][^}]*(env|fs|net|process|thread)[^A-Za-z0-9_]|new_v4|new_v7|now_v7|(^|[^A-Za-z0-9_])(rand|getrandom)::/ {
-        f = FILENAME; sub(/^.*\/src\//, "src/", f); print f ":" FNR ": " $0
-      }' | head -n 5)
+    # (VEZHA-34 D5, QA-D4-02) the scan reads each file as ONE text, not line by line: the whole-line `//` comments go, the rest is
+    # joined with single spaces and the spaces around `::` are removed, so `use std::{\n    net::TcpStream,\n};`, `std ::net`
+    # and `std::\n    net` read as `std::{ net::TcpStream, };`, `std::net`. The groups `std::{..}` are read item by item with their
+    # braces balanced (`std::{collections::{HashMap}, net::TcpStream}`). The report names the file and the text around the hit
+    # (the joined text has no line numbers).
+    scan_prog=$(cat <<'AWK'
+function ctx(pos,    s) { s = pos - 25; if (s < 1) s = 1; return substr(text, s, 90) }
+function report(label, pos) { printf "%s: %s: ...%s...\n", fname, label, ctx(pos) }
+function check_item(item,    seg) {
+  gsub(/^ +| +$/, "", item)
+  seg = item; sub(/(::| ).*$/, "", seg)
+  if (seg ~ /^(env|fs|net|process|thread|os|io)$/) report("std::{ " seg " .. } (a module the domain may not touch)", gpos)
+  else if (seg == "self" || seg == "*") report("std::{ " seg " .. } (std itself aliased or globbed)", gpos)
+}
+function scan(    rest, i, k, c, depth, item, base) {
+  if (fname == "") return
+  gsub(/[[:space:]]+/, " ", text)
+  gsub(/ ?:: ?/, "::", text)
+  if (match(text, /now_utc|now_local|SystemTime|UNIX_EPOCH|Instant>?::now|Instant as |\.elapsed\(/)) report("a clock read", RSTART)
+  if (match(text, /type [A-Za-z0-9_]+ ?(<[^>]*>)? ?= ?[^;]*Instant/)) report("an alias of Instant (I::now() would read the clock)", RSTART)
+  if (match(text, /async fn|async (move )?[{|]|async unsafe|\.await([^A-Za-z0-9_]|$)/)) report("async", RSTART)
+  if (match(text, /tokio|anyhow/)) report("a runtime or anyhow", RSTART)
+  if (match(text, /std::(env|fs|net|process|thread|os|io)/)) report("a std module the domain may not touch", RSTART)
+  if (match(text, /(^|[^A-Za-z0-9_:])std as |::std as |extern crate |std::\*/)) report("std aliased, globbed or declared with extern crate", RSTART)
+  if (match(text, /new_v4|new_v7|now_v7|(^|[^A-Za-z0-9_])(rand|getrandom)::/)) report("a random source", RSTART)
+  if (match(text, /(^|[^A-Za-z0-9_])(e?print(ln)?|dbg) ?![({[]/)) report("a print macro (writes a process stream)", RSTART)
+  if (match(text, /\/\*/)) report("a block comment (it can hide the separator of a path; write // lines)", RSTART)
+  rest = text; base = 0
+  while ((i = index(rest, "std::{")) > 0) {
+    gpos = base + i; k = i + 5; depth = 0; item = ""
+    for (; k <= length(rest); k++) {
+      c = substr(rest, k, 1)
+      if (c == "{") { depth++; if (depth == 1) continue }
+      else if (c == "}") { depth--; if (depth == 0) { check_item(item); break } }
+      else if (c == "," && depth == 1) { check_item(item); item = ""; continue }
+      item = item c
+    }
+    base += k; rest = substr(rest, k + 1)
+  }
+}
+FNR == 1 { scan(); fname = FILENAME; sub(/^.*\/src\//, "src/", fname); text = "" }
+{ sub(/\r$/, "") }
+/^[[:space:]]*\/\// { next }
+{ text = text " " $0 }
+END { scan() }
+AWK
+)
+    hits=$(find "$srcdir" -name '*.rs' ! -name '*_tests.rs' -print0 | sort -z | xargs -0 awk "$scan_prog" | head -n 5)
     if [ -n "$hits" ]; then
       violation "the domain source reads a clock, a random source, awaits or reaches the environment (the domain is pure; time is an argument): $(printf '%s' "$hits" | tr '\n' ';')"
     fi

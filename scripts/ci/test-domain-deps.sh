@@ -9,7 +9,9 @@
 # DOMAIN_DEPS_ROOT, so the working tree is never touched; no compile, no cargo. Needs bash, awk, find, xargs, sed.
 # Exit 0 when every case behaves as expected.
 #
-# What the script does NOT see (documented, not asserted here): a multi-line `use std::{\n env,\n fs }`, a randomness or
+# (D5, QA-D4-02: a multi-line `use std::{\n env,\n fs }`, `std :: net`, `extern crate`, `use std as s`, `std::os`, `std::io`, a
+# type alias of `Instant` and the others of the "evasion:" block below are SEEN now: the scan reads a file as one joined text.)
+# What the script does NOT see (documented, not asserted here): a randomness or
 # clock source reached through an allowed crate's other entry point, a `[dev-dependencies]` entry by itself (the Cargo.lock
 # entry, which lists dev-dependencies too, is the backstop: case "lock lists tokio"), code outside src/ other than build.rs,
 # (D3a2 QA) an I/O or entropy entry point of an allowed crate (`serde_json::from_reader(std::io::stdin())`, `to_writer`,
@@ -201,6 +203,51 @@ for case_ in \
   name=${case_%%|*}; code=${case_#*|}
   reset; src_add x "$code"; check "source: $name" red "the domain source reads"
 done
+
+# ---- (VEZHA-34 D5, QA-D4-02) the evasions of the old line-by-line scan: each of these was GREEN before the scan read a file as one
+#      joined text; the names are the shapes of the QA's evade.sh. The `$'..\n..'` texts are the shape rustfmt writes.
+for case_ in \
+  $'multi-line use std::{ net::TcpStream }|use std::{\n    net::TcpStream,\n};' \
+  $'multi-line use std::{ env, fs }|use std::{\n    env,\n    fs,\n};' \
+  $'a nested group with net after a closed brace|use std::{collections::{HashMap, HashSet}, net::TcpStream};' \
+  $'a nested multi-line group with net|use std::{\n    collections::{\n        HashMap,\n    },\n    net::{TcpStream, UdpSocket},\n};' \
+  'std :: net (spaces around ::)|fn zz() { let _ = std :: net :: TcpStream::connect("x"); }' \
+  $'std::<newline>net|fn zz() { let _ = std::\n    net::TcpStream::connect("x"); }' \
+  $'std<newline>::net|fn zz() { let _ = std\n    ::net::TcpStream::connect("x"); }' \
+  'extern crate std as s|extern crate std as s; fn zz() { let _ = s::net::TcpStream::connect("x"); }' \
+  'extern crate alloc|extern crate alloc;' \
+  'use std as s|use std as s; fn zz() { let _ = s::net::TcpStream::connect("x"); }' \
+  'use ::std as s|use ::std as s; fn zz() { let _ = s::fs::read("x"); }' \
+  'use std::{self as s}|use std::{self as s}; fn zz() { let _ = s::net::TcpStream::connect("x"); }' \
+  'use std::*|use std::*; fn zz() { let _ = net::TcpStream::connect("x"); }' \
+  'use std::{*}|use std::{*}; fn zz() { let _ = net::TcpStream::connect("x"); }' \
+  'std::os::unix::net::UnixStream|fn zz() { let _ = std::os::unix::net::UnixStream::connect("x"); }' \
+  'std::os::fd|fn zz(fd: std::os::fd::RawFd) -> i32 { fd }' \
+  $'use std::{ os }|use std::{\n    os::fd::RawFd,\n};' \
+  'std::io stdout write|fn zz() { use std::io::Write; let _ = std::io::stdout().write_all(b"x"); }' \
+  $'use std::{ io } multi-line|use std::{\n    fmt,\n    io,\n};' \
+  'println!|fn zz() { println!("x"); }' \
+  'eprintln! split from its bang|fn zz() { eprintln !("x"); }' \
+  'dbg!|fn zz() { let _ = dbg!(1); }' \
+  $'Instant::now split over lines|fn zz() { let _ = std::time::Instant\n    ::now(); }' \
+  'Instant::now through <..>|fn zz() { let _ = <std::time::Instant>::now(); }' \
+  'Instant::elapsed|fn zz(t: std::time::Instant) -> std::time::Duration { t.elapsed() }' \
+  'a type alias of Instant|type Clk = std::time::Instant; fn zz() { let _ = Clk::now(); }' \
+  'an aliased import of Instant, grouped|use std::time::{Duration, Instant as I}; fn zz() { let _ = I::now(); }' \
+  $'SystemTime::now split over lines|fn zz() { let _ = std::time::SystemTime\n    ::now(); }' \
+  'a block comment between the path segments|fn zz() { let _ = std::/* x */net::TcpStream::connect("x"); }'; do
+  name=${case_%%|*}; code=${case_#*|}
+  reset; src_add x "$code"; check "evasion: $name" red "the domain source reads"
+done
+# ... and the shapes that must stay green (what rustfmt writes for the allowed modules, and the declared by-design cases)
+reset; src_add x $'use std::{\n    collections::{HashMap, HashSet},\n    fmt::{self, Write as _},\n    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},\n};'; check "a multi-line std group of allowed modules, nested braces and self" green
+reset; src_add x $'use std::{\n    borrow::Cow,\n    time::Duration,\n};';                              check "a multi-line std group: borrow and time::Duration" green
+reset; src_add x $'pub fn at(now: std::time::Instant,\n    later: std::time::Instant) -> bool { later >= now }'; check "std::time::Instant as a type over two lines (the log gate takes one as an argument: by design)" green
+reset; src_add x $'pub fn s(x: &str) -> String {\n    let mut o = String::new();\n    std::fmt::Write::write_str(&mut o, x).ok();\n    o\n}'; check "std::fmt over lines" green
+reset; src_add x 'pub fn bang(a: u32, b: u32) -> bool { a != b } // not a macro'; check "a comparison next to the word print is no macro (a != b)" green
+reset; src_add x 'pub fn print(a: u32) -> bool { print != a } fn print() {}' ; check "a function named print without a bang" green
+reset; src_add x $'// use std::{\n// net::TcpStream };\n/// std :: net in a doc comment\nfn zz() {}'; check "multi-line comments naming std::net are exempt" green
+reset; src_add x 'use core::{net::IpAddr, fmt::{self, Write as _}};'; check "core group with net and self is allowed" green
 reset; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/sub.rs"; check "source in a new file" red "the domain source reads"
 reset; mkdir -p "$d/src/sub"; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/sub/m.rs"; check "source in a subdirectory" red "the domain source reads"
 reset; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/clock_tests.rs"; printf 'mod clock_tests;\n' >>"$d/src/lib.rs"; check "a *_tests module declared without #[cfg(test)]" red "without #[cfg(test)]"
