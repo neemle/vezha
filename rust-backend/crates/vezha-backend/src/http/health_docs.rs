@@ -237,6 +237,8 @@ pub(crate) async fn refresh_db_gauges(state: &AppState) {
             }
         }
     }
+    // TL-V25-04: the one MCP gauge that is read from the database (no-op while MCP is off)
+    crate::mcp::refresh_unfinished_gauge(state).await;
 }
 
 pub(crate) async fn metrics_empty() -> (StatusCode, &'static str) {

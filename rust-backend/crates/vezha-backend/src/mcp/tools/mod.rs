@@ -528,11 +528,17 @@ pub(crate) type Run<'p> = Pin<Box<dyn Future<Output = Done> + Send + 'p>>;
 /// mints the `Permit`), the executor with the `&Permit`, the re-check, the outcome, and only then the
 /// result. The whole of it runs in a task of its own: a client that hangs up does not leave the row
 /// open.
+///
+/// `reserved_bytes` is the part of the token's hourly byte budget the call RESERVED before it was sent
+/// (`fs::prepare`: the length it asked for; 0 for a tool that reads no file bytes). When the call is over it
+/// is settled by what the client was actually handed (TL-V25-05): the difference goes back to the bucket, all
+/// of it when the call failed, timed out or was refused by the re-check.
 pub(crate) async fn performed<F>(
     state: &Arc<AppState>,
     caller: &Caller,
     granted: Granted,
     plan: Plan,
+    reserved_bytes: u64,
     perform: F,
 ) -> Result<ToolReply, Failure>
 where
@@ -542,20 +548,44 @@ where
     let caller = caller.clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
-        let permit = {
-            let guard = state.business_db.get().await.map_err(|err| {
-                tracing::warn!(
-                    code = format_args!("0x{:08X}", err.code),
-                    "mcp: no database connection"
-                );
-                unavailable()
-            })?;
-            audit::begin_call(Db::new(&guard), &granted, &plan.request(&caller))
-                .await
-                .map_err(|failed| Failure::Http(failed.into_api_error()))?
+        let refund = |kept: u64| {
+            state.mcp.tokens.refund_read_bytes(
+                caller.token.id,
+                reserved_bytes.saturating_sub(kept),
+                Instant::now(),
+            );
         };
+        let permit = {
+            let guard = match state.business_db.get().await {
+                Ok(guard) => guard,
+                Err(err) => {
+                    tracing::warn!(
+                        code = format_args!("0x{:08X}", err.code),
+                        "mcp: no database connection"
+                    );
+                    refund(0);
+                    return Err(unavailable());
+                }
+            };
+            match audit::begin_call(Db::new(&guard), &granted, &plan.request(&caller)).await {
+                Ok(permit) => permit,
+                Err(failed) => {
+                    // a call that was not performed costs no bytes
+                    refund(0);
+                    return Err(Failure::Http(failed.into_api_error()));
+                }
+            }
+        };
+        state.mcp.metrics.audit_row(Outcome::Started.as_str());
         let done = perform(&permit).await;
         let done = recheck(&state, &caller, &permit, plan.path.as_deref(), done).await;
+        state.mcp.metrics.call(done.outcome.as_str());
+        // the bytes are charged by what the client is handed: a refusal of the re-check hands nothing
+        refund(if done.outcome == Outcome::Ok {
+            done.bytes.unwrap_or(0)
+        } else {
+            0
+        });
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = CallOutcome {
             status: settled(done.outcome),
@@ -709,6 +739,8 @@ where
     audit::write(Db::new(&guard), &record)
         .await
         .map_err(|failed| Failure::Http(failed.into_api_error()))?;
+    state.mcp.metrics.audit_row(done.outcome.as_str());
+    state.mcp.metrics.call(done.outcome.as_str());
     Ok(done.reply)
 }
 
@@ -722,7 +754,10 @@ pub(crate) async fn audit_refused(
     outcome: Outcome,
     reason: &'static str,
 ) {
+    // a refused call is counted whether or not its row is written (the coalescer holds rows back, not counts)
+    state.mcp.metrics.call(outcome.as_str());
     let Some(carried) = state.mcp.denials.on_denied(caller.token.id, Instant::now()) else {
+        state.mcp.metrics.coalesced();
         return;
     };
     let Ok(guard) = state.business_db.get().await else {
@@ -739,7 +774,9 @@ pub(crate) async fn audit_refused(
             coalesced: carried,
         },
     );
-    let _ = audit::write(Db::new(&guard), &record).await;
+    if audit::write(Db::new(&guard), &record).await.is_ok() {
+        state.mcp.metrics.audit_row(outcome.as_str());
+    }
 }
 
 /// The row of a REQUEST refused before any tool was named (a revoked or expired token, a limit of the
@@ -854,6 +891,7 @@ pub(crate) async fn charge_daily(
     {
         Ok(()) => Ok(()),
         Err(retry) => {
+            state.mcp.metrics.refusal("daily_ceiling");
             audit_refused(state, caller, plan, Outcome::Limited, "daily_limit").await;
             Err(Failure::Http(
                 ApiError::too_many_requests(

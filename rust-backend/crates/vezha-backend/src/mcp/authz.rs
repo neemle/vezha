@@ -441,6 +441,9 @@ pub(crate) async fn explicit_owner_may_grant(
 /// best effort; the address is stored only when it parses, `audit::clean_ip`).
 ///
 /// A connection is held only for the reads of the decision; nothing external is called under it.
+///
+/// Every 429 of this function is counted by cause on `vezha_mcp_refusals_total` (TL-V25-04): `brake` (the
+/// per-source and process brake on credentials that fail), `token_rate` (the token's own calls a minute).
 pub(crate) async fn authorize_call(
     state: &AppState,
     bearer: Option<&str>,
@@ -463,7 +466,7 @@ pub(crate) async fn authorize_call(
         runtime
             .negative
             .check_for(ip, now)
-            .map_err(Denial::RateLimited)?;
+            .map_err(rate_refused(runtime, "brake"))?;
         runtime.negative.record_failure_for(ip, now);
         return Err(Denial::InvalidToken);
     };
@@ -473,11 +476,11 @@ pub(crate) async fn authorize_call(
         Some(id) => runtime
             .tokens
             .try_call(id, now)
-            .map_err(Denial::RateLimited)?,
+            .map_err(rate_refused(runtime, "token_rate"))?,
         None => runtime
             .negative
             .check_for(ip, now)
-            .map_err(Denial::RateLimited)?,
+            .map_err(rate_refused(runtime, "brake"))?,
     }
     let guard = state.business_db.get().await.map_err(|err| {
         tracing::warn!(
@@ -508,7 +511,7 @@ pub(crate) async fn authorize_call(
             runtime
                 .tokens
                 .try_call(row.id, now)
-                .map_err(Denial::RateLimited)?;
+                .map_err(rate_refused(runtime, "token_rate"))?;
         }
         return Err(if row.revoked {
             Denial::TokenRevoked
@@ -520,7 +523,7 @@ pub(crate) async fn authorize_call(
         runtime
             .tokens
             .try_call(row.id, now)
-            .map_err(Denial::RateLimited)?;
+            .map_err(rate_refused(runtime, "token_rate"))?;
     }
     let outcome = authorize(store, &row, server_id, requirement).await;
     let token_refused = matches!(
@@ -536,6 +539,17 @@ pub(crate) async fn authorize_call(
         tracing::debug!(error = %error_chain(&err), "mcp: last_used could not be recorded");
     }
     outcome
+}
+
+/// The refusal of a limiter as a [`Denial`], counted by `cause` on the state's MCP metrics.
+fn rate_refused<'a>(
+    runtime: &'a super::McpRuntime,
+    cause: &'static str,
+) -> impl FnOnce(Retry) -> Denial + 'a {
+    move |retry| {
+        runtime.metrics.refusal(cause);
+        Denial::RateLimited(retry)
+    }
 }
 
 // (this block stays LAST in the file: the source scans of the tests cut the production text at the first

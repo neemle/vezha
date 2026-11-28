@@ -879,6 +879,7 @@ async fn prepare(
                 .tokens
                 .try_read_bytes(caller.token.id, bytes, std::time::Instant::now())
     {
+        state.mcp.metrics.refusal("byte_budget");
         audit_refused(
             state,
             caller,
@@ -892,6 +893,13 @@ async fn prepare(
     // the ceiling of the cluster per day is charged LAST (QA-5): only a call that has passed every other
     // rule, and goes on to ask the agent, spends it; the slot is given back when `slot` drops here
     if let Err(failure) = charge_daily(state, caller, &plan(Some(server))).await {
+        // TL-V25-05: the bytes reserved above are given back; a refused call burns nothing
+        if let Some(bytes) = read_bytes {
+            state
+                .mcp
+                .tokens
+                .refund_read_bytes(caller.token.id, bytes, std::time::Instant::now());
+        }
         return Err(Err(failure));
     }
     Ok(Prepared { granted, slot })
@@ -926,7 +934,7 @@ pub(crate) async fn list_directory(
     );
     let state_for_task = Arc::clone(state);
     let Prepared { granted, slot } = prepared;
-    performed(state, caller, granted, plan, move |permit| {
+    performed(state, caller, granted, plan, 0, move |permit| {
         Box::pin(async move {
             let _held = slot;
             let answer = ask_mcp_agent(
@@ -975,7 +983,7 @@ pub(crate) async fn stat_path(
     };
     let state_for_task = Arc::clone(state);
     let Prepared { granted, slot } = prepared;
-    performed(state, caller, granted, plan, move |permit| {
+    performed(state, caller, granted, plan, 0, move |permit| {
         Box::pin(async move {
             let _held = slot;
             let answer = ask_mcp_agent(
@@ -1028,28 +1036,35 @@ pub(crate) async fn read_file(
     };
     let state_for_task = Arc::clone(state);
     let Prepared { granted, slot } = prepared;
-    performed(state, caller, granted, plan, move |permit| {
-        Box::pin(async move {
-            let _held = slot;
-            let answer = ask_mcp_agent(
-                &state_for_task,
-                permit,
-                grpc::CommandType::FsRead,
-                |roots| {
-                    grpc::FsReadRequest {
-                        path: path.clone(),
-                        offset: ask.offset,
-                        length,
-                        allow_binary: ask.base64,
-                        roots,
-                    }
-                    .encode_to_vec()
-                },
-            )
-            .await;
-            shape_read(server, &path, ask, answer)
-        })
-    })
+    performed(
+        state,
+        caller,
+        granted,
+        plan,
+        u64::from(length),
+        move |permit| {
+            Box::pin(async move {
+                let _held = slot;
+                let answer = ask_mcp_agent(
+                    &state_for_task,
+                    permit,
+                    grpc::CommandType::FsRead,
+                    |roots| {
+                        grpc::FsReadRequest {
+                            path: path.clone(),
+                            offset: ask.offset,
+                            length,
+                            allow_binary: ask.base64,
+                            roots,
+                        }
+                        .encode_to_vec()
+                    },
+                )
+                .await;
+                shape_read(server, &path, ask, answer)
+            })
+        },
+    )
     .await
 }
 

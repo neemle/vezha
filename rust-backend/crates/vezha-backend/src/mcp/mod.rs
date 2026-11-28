@@ -161,11 +161,27 @@ pub(crate) struct McpRuntime {
     pub(crate) daily: limits::DailyLimiter,
     /// How long the body of a request may take to arrive (QA-9).
     pub(crate) body_timeout: Duration,
+    /// The series of the module (TL-V25-04): the handle of the state's `VezhaMetrics` (see `with_metrics`),
+    /// or one nobody scrapes.
+    pub(crate) metrics: crate::metrics::McpMetrics,
+    /// When the gauge of the unfinished calls was last read (at most once a minute, whatever the scrape rate).
+    unfinished_read_at: std::sync::Mutex<Option<Instant>>,
 }
 
+/// How old a `started` row must be to count as unfinished (the audit read shows it as `unknown` from there).
+const UNFINISHED_AFTER_SECS: i64 = audit::STARTED_UNKNOWN_AFTER_SECS;
+/// How far back the gauge looks (see `repo::count_unfinished_calls`).
+const UNFINISHED_WINDOW_SECS: i64 = 24 * 3600;
+/// The gauge is read from the database at most this often.
+const UNFINISHED_READ_EVERY: Duration = Duration::from_secs(60);
+
 impl McpRuntime {
+    /// The runtime of `settings` with a metrics handle nobody scrapes; production wraps it with
+    /// [`McpRuntime::with_metrics`] so the series reach the scrape registry.
     pub(crate) fn new(settings: McpSettings) -> Self {
         Self {
+            metrics: crate::metrics::McpMetrics::default(),
+            unfinished_read_at: std::sync::Mutex::new(None),
             enabled: settings.enabled,
             negative: limits::NegativeLimiter::new(settings.limits, Instant::now()),
             known: limits::KnownTokens::default(),
@@ -178,9 +194,49 @@ impl McpRuntime {
         }
     }
 
+    /// The same runtime counting on `metrics` (the handle of the state's registry).
+    pub(crate) fn with_metrics(mut self, metrics: crate::metrics::McpMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     /// Is MCP switched on for this deployment? Read at every request.
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Is the gauge of the unfinished calls due for a reading at `now`? Yes once a minute at most; the
+    /// answer claims the minute.
+    fn unfinished_due(&self, now: Instant) -> bool {
+        let mut last = self
+            .unfinished_read_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| now.saturating_duration_since(at) < UNFINISHED_READ_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+/// Reads the gauge `vezha_mcp_calls_unfinished` for the scrape (TL-V25-04): the `McpCall` rows still
+/// `started` after 5 minutes, the calls whose outcome was never recorded. Only while MCP is on (with it off
+/// the scrape has no `vezha_mcp_*` series), at most once a minute, one bounded statement on the shared
+/// pool; a failure keeps the last reading and says nothing (the scrape must not depend on it).
+pub(crate) async fn refresh_unfinished_gauge(state: &crate::AppState) {
+    if !state.mcp.enabled() || !state.mcp.unfinished_due(Instant::now()) {
+        return;
+    }
+    let Ok(guard) = state.business_db.get().await else {
+        return;
+    };
+    match repo::count_unfinished_calls(&guard, UNFINISHED_AFTER_SECS, UNFINISHED_WINDOW_SECS).await
+    {
+        Ok(rows) => state.mcp.metrics.set_unfinished(rows),
+        Err(err) => {
+            tracing::debug!(error = %crate::error_chain(&err), "mcp: the unfinished calls could not be counted")
+        }
     }
 }
 

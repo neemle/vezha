@@ -463,6 +463,30 @@ pub(crate) async fn finish_audit_row(
         .await
 }
 
+/// The calls whose end was never recorded (TL-V25-04): `McpCall` rows still `started` that are older than
+/// `older_than_secs` seconds (the audit read shows them as `unknown` from there) and no older than
+/// `window_secs`. The window keeps the statement cheap on a big table: it is a range of
+/// `idx_audit_log_created_at` (a day of calls at most, 20 000 a cluster by default) and not a scan of the
+/// retained history; a call whose outcome was lost more than a day ago is not counted (the owner's SQL in
+/// TESTING.md reads them all).
+pub(crate) async fn count_unfinished_calls(
+    client: &Client,
+    older_than_secs: i64,
+    window_secs: i64,
+) -> Result<i64, Error> {
+    let row = client
+        .query_one(
+            "SELECT count(*)::BIGINT FROM audit_log \
+              WHERE created_at >= NOW() - make_interval(secs => $2::DOUBLE PRECISION) \
+                AND created_at < NOW() - make_interval(secs => $1::DOUBLE PRECISION) \
+                AND action = 'McpCall' AND actor_type = 'McpToken' \
+                AND metadata->>'status' = 'started'",
+            &[&(older_than_secs as f64), &(window_secs as f64)],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 /// The columns of an MCP audit row (see [`insert_audit_row`]).
 pub(crate) struct AuditRow<'a> {
     pub(crate) cluster_id: Uuid,

@@ -338,7 +338,11 @@ pub(crate) async fn assemble_app_state(
         }
         None => None,
     };
-    let vezha_metrics = metrics::VezhaMetrics::new(agent_hub.ingest_mode_drops());
+    // (the `vezha_mcp_*` families are registered only while MCP is on: with it off the scrape is the one of
+    // before wave A, headers included)
+    let vezha_metrics =
+        metrics::VezhaMetrics::new_with_mcp(agent_hub.ingest_mode_drops(), mcp.enabled);
+    let mcp_metrics = vezha_metrics.mcp.clone();
 
     let smtp_config = match smtp {
         Some(cfg) => {
@@ -406,7 +410,7 @@ pub(crate) async fn assemble_app_state(
         otp_sends_in_flight: Arc::default(),
         metrics_vacuum: vacuum_gate::VacuumGate::production(),
         audit_input_policy: terminal_audit_mode::policy_from_lookup(&env_lookup),
-        mcp: Arc::new(mcp::McpRuntime::new(mcp)),
+        mcp: Arc::new(mcp::McpRuntime::new(mcp).with_metrics(mcp_metrics)),
     }))
 }
 
