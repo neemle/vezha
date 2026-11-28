@@ -761,6 +761,7 @@ fn qa_the_moved_shard_equals_the_old_shard_over_generated_sequences() {
             Err(why) => panic!("seed {seed}: {why}"),
         }
     }
+    eprintln!("{total} sequences: {refusals} refusals decided, {lines} log lines compared");
     // the streams must really reach the refusals and the lines (a generator that never refuses proves nothing)
     assert!(
         refusals > total / 4 && lines > total / 20,
