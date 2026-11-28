@@ -38,6 +38,8 @@ use crate::telemetry_ingest::TelemetryIngestStats;
 use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
 mod agent_frames;
+mod command_waiter_guard;
+use command_waiter_guard::CommandWaiterGuard;
 pub(crate) mod identity_rotation;
 mod policy_wire;
 #[cfg(test)]
@@ -996,7 +998,10 @@ pub struct AgentHub {
     /// `command_waiters`; nothing takes them the other way round), so a registration that
     /// replaces the stream either finds the entry in its sweep, which runs after `connections`
     /// is released, or is seen by the sender as the newer generation.
-    command_waiters: RwLock<HashMap<String, CommandWaiter>>,
+    ///
+    /// An `Arc` so a [`CommandWaiterGuard`] can remove its entry when the future of
+    /// [`AgentHub::send_command`] is dropped (a caller that gave up, a client that hung up).
+    command_waiters: Arc<RwLock<HashMap<String, CommandWaiter>>>,
     /// session_id → [`TunnelEntry`] (the server the session was opened for, the generation
     /// of the stream that owns it, the sender). Same scope-key rationale as
     /// `command_waiters`. Wrapped in `Arc` so a `TunnelGuard` can clear the entry on Drop
@@ -1164,7 +1169,7 @@ impl AgentHub {
             connections: RwLock::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
             latest_telemetry: RwLock::new(HashMap::new()),
-            command_waiters: RwLock::new(HashMap::new()),
+            command_waiters: Arc::new(RwLock::new(HashMap::new())),
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
             nats_sessions: RwLock::new(HashMap::new()),
             remote_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2215,6 +2220,11 @@ impl AgentHub {
                 .insert(command_id.clone(), (server_id, registration.generation, tx));
             (registration.generation, registration.tx.clone())
         };
+        // TL-V25-03: from here on the entry goes with this future, whatever ends it. A caller that
+        // wraps the call in a shorter deadline (the MCP tools wait 25 s for a hub that waits 30 s), a REST
+        // client that hangs up and a handler that is cancelled drop this future at an `await`; without the
+        // guard the entry stayed until the agent answered late or its stream ended.
+        let mut guard = CommandWaiterGuard::new(&self.command_waiters, command_id.clone());
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: command_id.clone(),
             command_type: cmd_type,
@@ -2227,9 +2237,13 @@ impl AgentHub {
             .await
         {
             self.command_waiters.write().await.remove(&command_id);
+            guard.disarm();
             return Err(e);
         }
-        self.await_result(&command_id, rx).await
+        let result = self.await_result(&command_id, rx).await;
+        // (`await_result` removed the entry itself: nothing is left for the guard)
+        guard.disarm();
+        result
     }
 
     pub async fn fire_command(
