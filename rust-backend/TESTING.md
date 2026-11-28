@@ -35079,3 +35079,186 @@ A probe against the disposable Postgres on that patched tree passed (an integrat
 
 * Work container `r8pg0-w` and Postgres `r8pg0-pg` (`--rm`, stopped at the end of the slice); the scratch copy `/work` and the container-layer toolchain additions (musl target, `musl-tools`) go with the container. `/target/r8pg0` and `/target/r8pg0-musl` are `cargo clean`ed; the files `/target/r8pg0-lock-before`, `/target/r8pg0-ws-manifest`, `/target/r8pg0-intake.log` are deleted by explicit name. The shared cargo volume keeps the downloaded sources of the new crates (about 100 MB; other agents reuse the cache).
 * The scratchpad sub-directory `pg0/` holds the throwaway scripts (variant matrix, patch scripts, probe) and is emptied by explicit file names; a hook-blocked recursive delete would leave only the directory itself.
+
+## VEZHA-35 SP (diesel DSL coverage spike)
+
+Slice SP of the story VEZHA-35 (architect handoff `f6492606`; plan and gates of VEZHA-30). Branch `run8-sp`, cut from the local branch `run8-pg0` (`69a69d74` = main `424b3b0f` + the PG0 intake section). Report only: no production code, no workspace change, nothing pushed, no ticket created, `stack/` and `.claude/` untouched. The question: can diesel 2.4.0 + diesel-async 0.10.0 express the backend's real statement shapes (the tie-break the handoff and the owner's decision made conditional on this spike), and what would the fallback (A, vendored sea-orm) have to beat.
+
+Everything ran in the image `vezha165-live:1` (Rust 1.100.0) from a `git archive` copy, `CARGO_HOME=/cargo-home`, target subdirectories `/target/r8sp*`, `-j3` / `-j4`, a `max_connections=100` Postgres `r8sp-pg` (`scripts/ci/start-postgres.sh`, PostgreSQL 18, network `vezha165-net`). The scratch crate (NOT a workspace member, its own empty `[workspace]`) holds 37 tests, all green (`tests/dsl_a..d.rs` 24, `pool.rs` 11, `probe.rs` 2), about 1,260 lines of proof code plus a generated 507-line `schema.rs`; per the brief it is not committed (too big): the excerpts below are the evidence and the recipe re-creates it. Its `Cargo.lock` was seeded from `rust-backend/Cargo.lock`, so every version is the production one. The real DDL was applied verbatim (`BUSINESS_SCHEMA_SQL` and the VEZHA-31 partitioned metrics schema, both extracted from the repository by script); the RAW side of every differential test is the backend's own driver (`tokio-postgres` 0.7, the locked version) running the backend's SQL text copied verbatim.
+
+### Verdict: GO for diesel + diesel-async, with three owner decisions that are not technical
+
+| measure (361 production SQL literals of `tools/arch-check`, 318 distinct) | n | share |
+|---|---|---|
+| DSL, no raw fragment, no declaration | 254 | 70.4% |
+| DSL with a declared SQL function (`define_sql_function!`: typed, bound, no string reaches the store) | 42 | 11.6% |
+| DSL as several statements in ONE transaction (the 25 data-modifying CTE pipelines) | 25 | 6.9% |
+| **expressible in the DSL without any raw fragment** | **321** | **88.9% of all, 94.4% of the 340 runtime queries** |
+| typed raw (`sql_query` with bound parameters, or `sql::<T>`): no DSL form exists | 10 | 2.8% (2.9% of runtime) |
+| `[[allow_sql]]` maintenance (VACUUM, partition DDL / DETACH, identifier-built statements) | 9 | 2.5% (2.6% of runtime) |
+| migration facility (`bootstrap/schema.rs`: the schema string, the idempotent ALTERs, the one-shot legacy import) | 14 | 3.9% |
+| retired with TimescaleDB (VEZHA-31: hypertable, continuous aggregate, `storage_health`) | 7 | 1.9% |
+
+The classification of the bulk is rule-derived (regexes over the full statement text, `classify.py` / `treat.py` of the scratch directory); what the rules assume was PROVED by 30 statement shapes (23 of them differential against the backend's SQL, the rest behavioural) and 11 pool tests (below), at least one per class. Ten statements are typed raw, each for a limit measured below; no class fails outright. The three decisions for the owner: (1) a declared SQL function (`pg_advisory_xact_lock`, `hashtextextended`, `date_trunc`, `left`, `set_config`: 42 statements) is counted here as DSL; if 202.10 is read as "a stored-procedure call / escape hatch is forbidden" they move to typed raw and the raw share becomes 14.4%, still GO; (2) diesel's DDL facility (`diesel_migrations`) is versioned and works under diesel-async, but a migration is a `.sql` FILE, there is no typed DDL builder: whether that is "through the ORM's migration facility" (202.10) is the owner's reading; (3) the 10 typed raw + 9 maintenance statements need a recorded §5.3.3 waiver and `[[allow_sql]]` lines (the checker only reads `.rs`, so migration files do not appear in `raw-sql-*`).
+
+### 1. Inventory (deliverable 1)
+
+Source: `scripts/ci/arch-gate.sh`'s checker run with the 60-character cut of the message lifted (a scratch copy of `tools/arch-check`; no repository file changed), so every literal is read whole. The counts equal `ci/arch/baseline.txt`: `raw-sql-literal` 361 in 40 files, `raw-sql-call` 357 in 37, `sql-interpolated` 49 in 18, `db-handle-outside-adapter` 288 in 43. Test code (informational, not in the baseline): 3,376 SQL literals in 206 files and 1,209 call sites in 156 files. `BUSINESS_SCHEMA_SQL` is ONE literal of 639 lines (32 CREATE TABLE, 14 CREATE [UNIQUE] INDEX, 45 ADD COLUMN, 8 `DO $$` blocks, 3 trigger functions, 2 UPDATE); `METRICS_SCHEMA_SQL` is 12 Timescale statements (retired by VEZHA-31).
+
+| class (first match wins) | literals | distinct | DSL | +fn | tx | typed raw | migr. | maint. | retired |
+|---|---|---|---|---|---|---|---|---|---|
+| simple select | 134 | 99 | 118 | 8 | | | 4 | 1 | 3 |
+| simple update | 34 | 34 | 33 | 1 | | | | | |
+| join (inner / left, custom ON) | 30 | 28 | 26 | 1 | | | 2 | | 1 |
+| data-modifying CTE pipeline (`WITH ins/upd/del .. INSERT audit`) | 28 | 28 | | | 25 | 2 | 1 | | |
+| aggregate (count / sum / min / max / GROUP BY / FILTER) | 24 | 24 | 15 | 2 | | 6 | | | 1 |
+| upsert (`ON CONFLICT` do nothing / do update) | 19 | 19 | 15 | 2 | | | 2 | | |
+| simple insert (VALUES, INSERT .. SELECT, batch) | 16 | 15 | 15 | 1 | | | | | |
+| simple delete | 16 | 15 | 13 | | | | 3 | | |
+| advisory lock (xact try / blocking, session pair) | 11 | 10 | | 11 | | | | | |
+| array op (`= ANY`, `DISTINCT ON`, `unnest`) | 10 | 10 | 7 | 1 | | 1 | | 1 | |
+| session control (`SET LOCAL statement_timeout` ..) | 9 | 7 | | 8 | | | | 1 | |
+| row-lock select (`FOR KEY SHARE`, `FOR UPDATE`) | 6 | 5 | 6 | | | | | | |
+| jsonb op (`->>`, `||`, `@>`, `::jsonb`) | 6 | 6 | 2 | 4 | | | | | |
+| partition management (`PARTITION OF`, `DETACH`) | 5 | 5 | | | | | 1 | 3 | 1 |
+| SKIP LOCKED | 4 | 4 | 1 | 3 | | | | | |
+| DDL | 2 | 2 | | | | | 1 | 1 | |
+| set operation (`UNION ALL`) | 2 | 2 | 1 | | | | | | 1 |
+| scalar probe (`SELECT 1`, `SELECT now()`) | 2 | 2 | 2 | | | | | | |
+| VACUUM | 2 | 2 | | | | | | 2 | |
+| LATERAL | 1 | 1 | | | | 1 | | | |
+| **total** | **361** | **318** | **254** | **42** | **25** | **10** | **14** | **9** | **7** |
+
+Where it sits (literals, from the baseline): `http/alerts.rs` 41, `http/clusters.rs` 36, `mcp/repo.rs` 26, `http/platform_admin_ops.rs` 24, `alert_eval.rs` 22, `http/notifications.rs` 21, `grpc_modes.rs` 20, `http/platform_admin_lists.rs` 19, `http/licences.rs` 17, `metrics_retention.rs` 16, `bootstrap/schema.rs` 14, `http/access.rs` 12, `http/servers.rs` 11, `http/favorites.rs` 8, `http/metrics_routes.rs` 8, then 25 files with 1 to 6. Of the 49 interpolated statements, about 40 splice a CONSTANT (a column list `{COLUMNS}`, a licence column, a table out of two): they become `Selectable` structs or two fixed queries; the real dynamic ones are the admin lists (optional owner / cluster filter, six `ORDER BY` clauses, `ILIKE` search), the alert-rule `SET {set_clauses}`, the incident `{filter}`, and the maintenance identifiers.
+
+The ten typed raw statements (each by a limit in "What the DSL cannot do"): `alert_eval.rs:1296` (LATERAL + jsonb text join), `metrics_routes.rs:131, 152, 430` (GROUP BY an alias of an expression), `metrics_routes.rs:22` and `platform_admin_lists.rs:702` (derived tables in FROM / JOIN), `platform_admin_lists.rs:934` (`GROUP BY COALESCE(..)`), `metrics_rollup.rs:171` (CTE `agg` -> `mean` -> INSERT .. SELECT with `ON CONFLICT .. WHERE tuple IS DISTINCT FROM tuple`), `notifications.rs:574` (`ARRAY(SELECT .. unnest .. WITH ORDINALITY)`), `notifications.rs:625` (`CROSS JOIN LATERAL unnest`). The nine maintenance statements are `metrics_partition.rs` 281 / 463 / 589, `metrics_retention.rs` 604 / 679 / 695 / 709 / 754 and `platform_admin_ops.rs:1114` (VACUUM). Two classes of table the DDL strings do not create but production statements name (see Residuals).
+
+### 2. Proof per class (deliverable 2): differential tests against the backend's verbatim SQL
+
+Each test seeds the real schema through the DSL, runs the backend's raw statement through `tokio-postgres`, runs the DSL, and asserts equal results (or equal table state afterwards). DSL / RAW = characters of the Rust statement against the characters of the SQL string, from the markers in the test files (rustfmt layout differs from the backend's, so lines are not comparable; characters over the 20 DSL-only shapes: 7,995 DSL against 5,716 raw = 1.4x; over all 23 shapes 8,609 against 8,449).
+
+| id | class, backend site | result | DSL / RAW chars | raw fragments |
+|---|---|---|---|---|
+| k01 k02 | simple select, ordered select (`alerts.rs:642, 920`) | same rows; `Selectable` struct | 122/100, 181/177 | 0 |
+| k03 | batch insert (`alert_eval.rs:487`, dynamic multi-row VALUES) | one statement, 30 rows; 40 batches of sizes 1..40 add 0 prepared statements to the connection cache (`pg_prepared_statements` probe); 65535 / 5 = 13,107 rows per statement is the protocol limit | | 0 |
+| k04 k05 | upsert do-nothing + RETURNING (`favorites.rs:8`), do-update (`auth_support.rs:371`) | duplicate swallowed by the unique index, `EXCLUDED` update | 199/274, 622/426 | 0 |
+| k06 k07 | COALESCE / CASE update (`alerts.rs:453`), delete .. RETURNING | `Option` / `Option<Option<_>>` changeset gives the same row; an all-`None` changeset is an ERROR ("no changes"): the adapter must branch | 362/364 | 0 |
+| k08..k10 | inner join with custom ON (`access.rs:673`), left join (`access.rs:886`), EXISTS | same rows | 236/162, 256/162, 168/139 | 0 |
+| k11 | aggregate GROUP BY over the partitioned `metric_samples` (`platform_admin_ops.rs:994`) | same groups | 343/204 | 0 |
+| k12 k13 | interval arithmetic + SQL clock (`alert_eval.rs:930`: `NOW() - make_interval(secs => $3)`), `SELECT 1`, `SELECT now()` | `now - PgInterval` bound; same rows | 430/266 | 0 |
+| k14 | 2-CTE audit pipeline (`alerts.rs:382`) as ONE transaction | same rows in both tables; a failing second statement rolls the first back; `jsonb_build_object('metric', left(.., 64))` becomes a `serde_json` value built in Rust | 1232/1007 | 0 |
+| k15 | conditional pipeline (`alerts.rs:1337`: acked -> event -> audit only when a row was acked) | second acknowledge changes and writes nothing | | 0 |
+| k16 | enrolment claim (`grpc_modes.rs:7294`: DELETE .. RETURNING feeds INSERT servers) under 40 tasks / 20 pooled connections | exactly 1 winner, exactly 1 server: the race the single statement closed stays closed | | 0 |
+| k17 | SKIP LOCKED batch (`audit_retention.rs:230`, `notifications.rs:297`) with 5 of 8 rows held by another open transaction | the batch takes the 3 free rows only; needs `alias!` for the same-table subselect and a macro (a boxed query cannot carry a locking clause) | 515/260 | 0 (1 declared fn `left`) |
+| k18 | advisory locks: xact try (`alert_eval.rs:173`), blocking (`grpc_modes.rs:7387`), session pair (`metrics_rollup.rs:354`) | second holder refused; session lock released on the same connection | | 0 (3 declared fns) |
+| k19 k20 | jsonb `||` and `->>` (`repo.rs:458`), `text[] @>` (`repo.rs:703`), `= ANY` + `DISTINCT ON` (`platform_admin_lists.rs:200`) | same results | 352/234, 142/204, 284/251 | 0 |
+| k21 k22 | `UNION ALL .. LIMIT 1` (`access.rs:555`), `FOR KEY SHARE` / `FOR UPDATE` | same results | 444/246 | 0 |
+| k23 | rollup (`metrics_rollup.rs:171`) | two typed attempts do not compile (limit 1), the CTE-into-INSERT form has no construct (limit 2); verbatim as typed raw: same 1-minute rows incl. the `1e300` branch | 283/1941 | 1 `sql_query` |
+| k24 | coarse buckets (`metrics_routes.rs:131`) | typed raw, same rows | 192/439 | 1 `sql_query` |
+| k25 k26 | dynamic optional filter + six-way `ORDER BY` (`platform_admin_lists.rs:290` + `admin_server_sort.rs`), `ILIKE` search | boxed query = the `format!` SQL for 8 sort / filter combinations | 1213/488, 239/375 | 0 (1 declared fn `coalesce`) |
+| k27 | LATERAL + jsonb join (`alert_eval.rs:1296`) | typed raw, same rows | 139/353 | 1 `sql_query` |
+| k28 | catalog introspection (`to_regclass`, `information_schema.columns`, `pg_indexes`: `schema.rs:799, 1018`, `utility.rs:133`) | DSL over a 3-line hand-written `table!` per catalog table | 542/230 | 0 |
+| k29 | `INSERT .. SELECT vals WHERE .. OR (SELECT count(*) ..) < cap` (`notifications.rs:88`), window function | the DSL accepts `select(..).filter(..).insert_into(..).into_columns(..)` with `single_value()`; `row_number().over().partition_by()` works (the backend uses no window function) | | 0 |
+| k30 | VACUUM, `PARTITION OF`, `DETACH .. CONCURRENTLY`, `DROP`, `SET` | `batch_execute` / `sql_query`: raw by nature | | `[[allow_sql]]` |
+
+#### What the DSL cannot do (measured; each is a compile error or a missing method, not a guess)
+
+1. `GROUP BY <expression>` with the same expression in the select list: `date_bin<..>: IsContainedInGroupBy<recorded_at>` is not satisfied, and a `sql::<T>` fragment does not help (`SqlLiteral: IsContainedInGroupBy<labels_json>`). Columns only. 5 statements (the three coarse-bucket reads, `GROUP BY COALESCE(..)`, the rollup).
+2. No CTE (`WITH`) and no derived table in `FROM` / `JOIN`. Read CTEs become subselects (`eq_any(subselect)`, `single_value()`); data-modifying CTE pipelines become several statements in one transaction (25: k14..k16); a derived-table join (2 statements) is a rewrite to scalar subselects or typed raw.
+3. No `LATERAL`, no `unnest(..)` in `FROM`, no `WITH ORDINALITY`, no `ARRAY(subquery)` (3 statements).
+4. A boxed query cannot carry `FOR UPDATE` / `SKIP LOCKED`; a subselect on the SAME table as the outer statement does not type-check without `alias!`.
+5. `UPDATE .. FROM` has no DSL form in 2.4 (the update target is one table; only the one-shot legacy import uses it); `timestamptz - timestamptz` has no typed operator; named-argument calls (`make_interval(secs => x)`) and the variadic `jsonb_build_object` cannot be declared: the first becomes a bound `PgInterval`, the second a value built in Rust.
+6. An empty `AsChangeset` is an error (the SQL `COALESCE($n, col)` form rewrites the row).
+7. `diesel print-schema` refuses a table without a primary key (`metric_samples`) and skips partitioned tables (`metric_samples_1m`): two hand-written `table!`; it types the NOT NULL array columns `Array<Nullable<..>>` (3 columns: patched to `Array<Text>` / `Array<Timestamptz>`); `servers` has 20 columns, so the `32-column-tables` feature is required.
+
+### 3. Pool (deliverable 3): diesel-async + deadpool 0.13 on the repo's own `FaultyPostgres` (copied verbatim: `tests/common/fault.rs`)
+
+11 tests, all green. The in-tree pool's contract (VEZHA-33 / 214 / 218 / 251) against what the library gives:
+
+| pinned semantics | diesel-async + deadpool | proof |
+|---|---|---|
+| max size, third caller refused after the acquire timeout | yes (`max_size`, `timeouts.wait`) | `max_size_and_acquire_timeout` |
+| lazy growth, sequential caller keeps ONE connection | yes (LIFO reuse; `status().size` 1 then 3) | `lazy_growth_and_reuse` |
+| bounded connect, caller-class bounds | yes, per call: `pool.timeout_get(&Timeouts { wait, create, recycle })` (Unauthenticated 2 s vs authenticated is an argument, not pool state) | `bounded_connect_per_call` (connect delayed 3 s, refused in 300 ms, the same pool then serves the longer bound) |
+| database down and back on the SAME pool | yes (`RecyclingMethod::Verified` replaces a closed connection) | `refused_then_recovered_on_the_same_pool` |
+| stalled connection (blackhole, statement dropped mid-flight by the enclosing bound) is not handed out again (VEZHA-218) | yes with `Verified` + `timeouts.recycle`; with `Fast` it is handed out unless the adapter condemns it: `Object::take(conn)` removes it from the pool (size 0) | `stalled_connection_is_not_reused_verified_recycle`, `stalled_connection_fast_recycle_hands_it_out_unless_condemned` |
+| per-connection `statement_timeout` | yes, no SQL: `?options=-c statement_timeout=250` in the URL (`SHOW` reads `250ms`, a 2 s sleep is cut at 250 ms) | `statement_timeout_per_connection_through_the_url` |
+| per-transaction `SET LOCAL statement_timeout` (TxOptions) | yes: `select(set_config('statement_timeout', '200', true))` as a declared function inside `conn.transaction(async \|tx\| ..)`; the setting is gone after the transaction | `statement_timeout_per_transaction_through_set_config` |
+| maximum lifetime | yes: a `pre_recycle` hook comparing `metrics.age()` | `max_lifetime_through_a_pre_recycle_hook` |
+| **single-flight reconnect with ONE shared failure answer and a hold-off (VEZHA-214 / 251)** | **no**: 20 concurrent callers against a refusing database put 20 connect attempts on the endpoint (`gap_no_single_flight_reconnect`); an adapter-side gate (a mutex plus the last failure and a hold-off instant around `get()`) is about 80 lines | the gap test measures it |
+| the connection that dies with a deadline of an enclosing bound (`TICK_CONNECTION` task-local) | not automatic: a guard around the checkout that `Object::take`s when the bound fired | as above |
+
+The other route works too: `AsyncPgConnection::try_from(tokio_postgres::Client)` wraps the client the in-tree pool already owns (`existing_tokio_postgres_client_can_carry_diesel_async`), so PG0 could move `PgPool` verbatim and hand the DSL a wrapper per checkout (keeps every pinned behaviour untouched; loses diesel-async's per-connection prepared-statement cache across checkouts, one extra round trip per statement). Recommendation: deadpool plus the two small adapter pieces (the gate and the condemn guard) for PG2, the wrapper as the PG1 bridge. Either way VEZHA-218's tests must be re-run on the adapter's pool, as the handoff says.
+
+### 4. Type mapping (deliverable 4)
+
+The schema (35 tables, 247 columns) uses text 81, uuid 63, timestamptz 56, integer 12, boolean 12, double precision 5, bigint 5, date 4, bytea 4, arrays 3 (one `text[]`, two `timestamptz[]`), jsonb 2 (no enum, no inet / cidr, no numeric, no interval, no custom type). With diesel features `time`, `uuid`, `serde_json`: `OffsetDateTime`, `time::Date`, `Uuid`, `serde_json::Value`, `Vec<u8>`, `Vec<String>`, `f64`, `i32`, `i64`, `bool`, `PgInterval` need **no custom `ToSql` / `FromSql`** (`t1_every_column_type_of_the_schema_round_trips`; microsecond precision kept). Custom impls: **0 required**; **2 pairs optional**, the `Timestamp` and `Day` newtypes of `vezha-domain::datetime` that carry tokio-postgres impls today (exception E1): 6 lines each with `#[derive(AsExpression, FromSqlRow)]`, tested; if the adapter keeps `OffsetDateTime` in its row structs and maps to the domain types by `From`, none. `inet` / `cidr` would need the `network-address` feature (not used: `pinned_ip` and `last_ip` are `text`); `numeric` would need `bigdecimal` (the two `::NUMERIC` casts of `alerts.rs:382` go away: the columns are `integer`); `regclass` is only compared with `IS NOT NULL` (declared as `Nullable<Text>`). Error mapping for `RepoError` (`t2`): `DatabaseErrorInformation::sqlstate()` is new in 2.4 (`23505` unique with the constraint name `app_users_email_key`, `23503`, `23502`, `57014` statement timeout as kind `Unknown`, a cut connection as `UnableToSendCommand("connection closed")`), so `issue_license_error`'s constraint classification moves to the adapter unchanged in meaning.
+
+### 5. Dependency and cost (measured)
+
+| item | value |
+|---|---|
+| lock delta (diesel 2.4.0, diesel-async 0.10.0, deadpool 0.13.1, the direct `deadpool` edge) | **+15 packages** over the 376 of the production lock, as PG0 measured; `chrono`, `aws-lc-rs`, `openssl-sys`, `native-tls`, `pq-sys` not in the lock; `cargo audit` (the advisory database of the shared volume, 1,571 advisories loaded) 0 entries; no C dependency |
+| + `diesel_migrations` 2.4.0 with diesel-async `migrations` + `async-connection-wrapper` | +8 more (`migrations_*`, `toml` 1.x, `winnow`, `serde_spanned`, `toml_*`), still no banned crate, still 0 advisories |
+| migration facility | `embed_migrations!` + `AsyncMigrationHarness`: first run applies the baseline (the real 639-line `BUSINESS_SCHEMA_SQL` as `up.sql`), second run applies 0, version table `__diesel_schema_migrations` (`mig` scratch crate, 1 test green) |
+| cold build of the dependency set (empty crate, dev, `-j4`, another build running) | 122 s |
+| cold build of the proof crate only (dev; `schema.rs` of 35 tables + 6 test binaries) | 41 s (lib alone 17 s; release of crate + deps 132 s, rlib 11 MB) |
+| incremental, one test file edited | 2.5 to 3.1 s; one edit of `schema.rs` 5.7 s |
+| `diesel_cli` 2.4.0 (`--features postgres`, `libpq-dev`) | 11 min 31 s cold at `-j2`, 21 MB binary; it links libpq and builds `chrono` inside ITS OWN graph (a tool installed outside the repo: never in a lock). It is only needed for `print-schema` |
+| NOT measured | the binary size delta of `vezha-backend` (no edge exists yet); the compile time of ~340 DSL statements in the real crate; 1000-row latency against tokio-postgres; a musl target check (the diesel graph has no C crate, but `cargo check --target ..musl` was not run) |
+
+### 6. Migration plan skeleton for PG1+ (deliverable 6)
+
+* **First vertical slice: process favorites, as the handoff's PG1** (`http/favorites.rs`: 8 literals, list / create / delete + the audit CTE; DB-only, no in-memory twin, about 30 test files). The spike proved its shapes: upsert do-nothing + RETURNING (k04), delete .. RETURNING, the audit pipeline as one transaction (k14), the `idx` unique-index conflict. It touches no typed-raw statement.
+* **`schema.rs`: generated, patched, drift-tested.** `diesel.toml` with `[print_schema]`, `except_tables` for the two partitioned / key-less tables, a committed `schema.patch` for the array columns, hand-written `schema_manual.rs` for `metric_samples`, `metric_samples_1m` and the catalog tables. Generated from a database that the baseline migration built (never from production). Two drift nets, both proven: (a) CI db tier: `diesel print-schema | diff` against the committed file (a planted `ADD COLUMN` shows as a one-line diff, exit 1; clean tree exit 0); (b) fast tier, no CLI: `t3_schema_rs_matches_the_ddl` compares the column list diesel was told against `information_schema` for all 35 tables. The baseline migration `00000000000001_baseline/up.sql` IS `BUSINESS_SCHEMA_SQL` byte for byte until the constant is retired (PG0's "template DB hash unchanged" assertion keeps holding); later changes are new numbered migrations, which is the versioning 202.10 asks for and the start-up re-apply never had.
+* **Port and transaction shape.** One `#[async_trait]` trait per aggregate held as `Arc<dyn Trait>`, as the handoff says, with USE-CASE-shaped methods. diesel-async's `transaction` takes an `AsyncFnOnce` closure, which is not object-safe, so a generic `UnitOfWork` that lends typed repositories to a closure cannot sit behind a trait object: every atomic multi-statement operation (the 25 CTE pipelines) is a NAMED port method whose transaction script lives in the adapter (`FavoritesRepo::create_with_audit`, `IncidentRepo::acknowledge`, `EnrolmentStore::claim`); `audit_log` is a write-only sink inside the same adapter transaction, never a cross-repository call. `RepoError { NotFound, Conflict(ConflictKind), Unavailable, Timeout, Internal }` is produced in ONE place from `diesel::result::Error` (`UniqueViolation` + constraint name, `sqlstate()` 23505 / 57014 / 40001, `ClosedConnection` / `UnableToSendCommand` and deadpool `PoolError::{Timeout, Backend}` -> `Unavailable`). `CallerClass` is the `Timeouts` value of `timeout_get`.
+* **PG0 changes if diesel is chosen:** the adapter crate takes `diesel`, `diesel-async`, `deadpool`, `diesel_migrations`; the pool is deadpool + the two adapter pieces of section 3 (or the in-tree pool verbatim and the wrapper); no SeaORM-only item (vendoring, `[patch.crates-io]`) remains.
+* **Arch gate ratchet.** `raw-sql-literal` / `raw-sql-call` / `sql-interpolated` (baseline 361 / 357 / 49) fall by the moved file's count in the slice that moves it (the checker counts SQL strings in `.rs`; `diesel::sql_query` and `sql::<T>` carry SQL strings and stay visible to it, which is the point of keeping typed raw few). Per-file units: PG1 `favorites.rs` 8 / 8 / 0; notifications `notifications.rs` 21 / 21 / 3 (+ `notify/retry.rs` 3, `notify.rs` 1; 2 typed raw stay: 574, 625); alerts `alerts.rs` 41 / 44 / 2 and `alert_eval.rs` 22 / 22 / 1 (1 typed raw: 1296); clusters `clusters.rs` 36 / 36 / 4 and `access.rs` 12 / 12 / 1; `licences.rs` 17 / 18 / 6; `mcp/repo.rs` 26 / 26 / 3 (0 typed raw); `platform_admin_lists.rs` 19 / 16 / 5 (2 typed raw: 702, 934); `platform_admin_ops.rs` 24 / 23 / 2 (the VACUUM is maintenance); `http/metrics_routes.rs` 8 / 8 / 1 (4 typed raw) and `metrics_rollup.rs` 6 / 6 / 0 (1); the workers `metrics_partition.rs`, `metrics_retention.rs` (22 literals) move whole to the maintenance file; `bootstrap/schema.rs` (14) becomes the baseline migration. What cannot reach 0 is the 10 typed raw plus the 9 maintenance statements: the 9 go to `vezha-adapter-postgres/src/maintenance.rs` under `[[allow_sql]]` (the glob the architect pre-reserved; approval "Можна заекстендитись від орм і реалізувати" on VEZHA-29, expiry at most 180 days out per entry), the 10 are either rewritten (a SQL VIEW created by a migration would turn the LATERAL join and the derived-table reads into plain DSL selects; Rust-side bucketing is the alternative for the three coarse-bucket reads, at the cost of up to `step` times more rows) or carry a §5.3.3 waiver line each. The gate's end state is "SQL only in the allowlisted files".
+
+### Excerpts of the proof (the only code committed)
+
+The 40-connection claim (k16), the SKIP LOCKED batch with its alias (k17) and the stalled-connection pool test (pool.rs):
+
+```rust
+// k16: DELETE .. RETURNING feeds INSERT servers, one transaction (grpc_modes.rs:7294, the claimed / new_server CTEs)
+let r: Result<Option<Uuid>, Fail> = conn.transaction(async |tx| {
+    let claimed: Option<Uuid> = diesel::delete(cluster_join_otps::table
+        .filter(cluster_join_otps::cluster_id.nullable().eq(clusters::table.filter(clusters::id.eq(c1)).select(clusters::id).for_key_share().single_value()))
+        .filter(cluster_join_otps::otp.eq("123456")).filter(cluster_join_otps::expires_at.gt(t)))
+        .returning(cluster_join_otps::cluster_id).get_result(tx).await.optional()?;
+    let Some(cluster) = claimed else { return Ok(None) };
+    let sid = Uuid::new_v4();
+    diesel::insert_into(servers::table).values((servers::id.eq(sid), servers::cluster_id.eq(cluster), servers::name.eq(format!("agent-{i}")), servers::ingest_mode.eq("Active"))).execute(tx).await?;
+    Ok(Some(sid))
+}).await;
+
+// k17: a subselect on the same table needs alias!; a boxed query cannot carry the lock, so the reusable part is a macro
+diesel::alias!(audit_log as doomed_log: DoomedLog);
+macro_rules! doomed { ($days:expr, $batch:expr) => {
+    doomed_log.select(doomed_log.field(audit_log::id))
+        .filter(doomed_log.field(audit_log::created_at).lt(now.into_sql::<Timestamptz>() - PgInterval::new(0, $days, 0)))
+        .filter(left(doomed_log.field(audit_log::action), 3).ne("Mcp"))
+        .order(doomed_log.field(audit_log::created_at)).limit($batch).for_update().skip_locked()
+}; }
+let n = diesel::delete(audit_log::table.filter(audit_log::id.eq_any(doomed!(180, 100)))).execute(&mut conn).await?; // 3: the 5 held rows are skipped
+
+// pool.rs: the stalled connection (VEZHA-218) on the library pool
+let pool = Pool::builder(AsyncDieselConnectionManager::<Conn>::new_with_config(url, cfg /* RecyclingMethod::Verified */))
+    .max_size(2).runtime(Runtime::Tokio1).timeouts(Timeouts { wait: Some(3 s), create: Some(1 s), recycle: Some(500 ms) }).build()?;
+let mut c = pool.get().await?;  fake.blackhole();
+assert!(tokio::time::timeout(400 ms, pid(&mut c)).await.is_err());   // the statement is dropped mid-flight, c returns to the pool
+fake.restore();  let fresh = pool.get().await?;                       // recycle ping times out, a NEW connection is made
+assert_ne!(stalled_pid, pid(&mut fresh).await);
+```
+
+### Residuals
+
+1. **Classification is rule-based for the bulk.** 361 statements were classified by regexes over the full text; the rules were validated by 30 shapes (at least one per class) and the ten exceptions were read by hand, but the other ~300 were not each written in the DSL. The two derived-table statements and `identity_rotation.rs:617` (`FOR UPDATE OF s SKIP LOCKED` plus a nested `FOR KEY SHARE SKIP LOCKED` scalar subselect) are the least certain; the latter is counted as a pipeline and was not compiled.
+2. **Tables named by production SQL that no DDL string of the repository creates:** `cluster_access_grants` (6 statements), `users` and `customers` (the legacy import, and the runtime read `auth_support.rs:597`), `daily_license_logs` (3), `enrollment_otps` (1). Only test fixtures create them. Before PG1 the LIVE schema must be reflected (`print-schema` against a read-only production connection, per the ground rule to verify against live state) so the baseline migration holds what production actually has; the spike declared `cluster_access_grants` by hand and left the others out.
+3. Test code keeps 3,376 raw literals (202.10 binds tests identically: a decision of the handoff's risk list, unchanged). The diesel CLI needs `libpq-dev` in the CI image (or the `postgres-bundled` feature) and a cache for its 11 minute build.
+4. The owner decisions of the verdict (declared functions, SQL-file migrations, typed-raw waivers).
+5. Fallback (A) was not re-measured; against it diesel saves the vendored crates and the +58 packages (+15 / +23 here), costs the CTE-to-transaction rewrites (25) and the ten typed raw statements, and its migrations are SQL files where sea-orm's are a Rust DSL.
+
+### Leftovers and cleanup
+
+Containers `r8sp-w` and `r8sp-pg` (`--rm`), the scratch copy `/work`, the container-layer additions (`libpq-dev`, `postgresql-client`) go with `r8sp-w`. Targets `/target/r8sp`, `/target/r8sp-spike`, `/target/r8sp-spike-mig`, `/target/r8sp-cli-build` and the installed CLI `/target/r8sp-cli` are removed with `cargo clean` / by explicit name; the downloaded crate sources stay in the shared cargo volume (about 150 MB, reused by other agents). The scratchpad sub-directory `sp/` holds the scripts, the inventory and the spike source; only `spike-final.tar` is kept for the orchestrator, everything else is deleted by explicit name.
