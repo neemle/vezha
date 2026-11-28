@@ -288,6 +288,8 @@ mod prom_text;
 mod prom_text_tests;
 mod proto;
 #[cfg(test)]
+mod qa_d4_differential_tests;
+#[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
 mod raw_h2;
