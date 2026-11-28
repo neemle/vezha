@@ -34,6 +34,8 @@ use crate::telemetry_ingest::TelemetryIngestStats;
 use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
 mod agent_frames;
+mod command_waiter_guard;
+use command_waiter_guard::CommandWaiterGuard;
 pub(crate) mod identity_rotation;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
@@ -235,49 +237,6 @@ impl HubErrorKind {
 /// One in-flight command: the server it was sent to, the generation of the stream it went to
 /// (VEZHA-248) and the sender its result is delivered through.
 type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);
-
-/// Removes the entry of one command from `command_waiters` when it is dropped (TL-V25-03), so the future of
-/// [`AgentHub::send_command`] cleans up after itself on EVERY exit: an answer, the hub's own 30 s, a send
-/// that failed, and the exit the code cannot see, being dropped at an `await` (an outer deadline shorter
-/// than the hub's, a client that hung up). A `Drop` cannot wait for the lock: it takes it with `try_write`
-/// and, when the lock is busy, hands the removal to a task of the runtime (the entry then goes within one
-/// scheduling round, not at the instant of the drop). [`CommandWaiterGuard::disarm`] stands the guard down
-/// when the entry was already removed.
-struct CommandWaiterGuard {
-    waiters: Arc<RwLock<HashMap<String, CommandWaiter>>>,
-    command_id: Option<String>,
-}
-
-impl CommandWaiterGuard {
-    fn new(waiters: &Arc<RwLock<HashMap<String, CommandWaiter>>>, command_id: String) -> Self {
-        Self {
-            waiters: Arc::clone(waiters),
-            command_id: Some(command_id),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.command_id = None;
-    }
-}
-
-impl Drop for CommandWaiterGuard {
-    fn drop(&mut self) {
-        let Some(command_id) = self.command_id.take() else {
-            return;
-        };
-        if let Ok(mut waiters) = self.waiters.try_write() {
-            waiters.remove(&command_id);
-            return;
-        }
-        let waiters = Arc::clone(&self.waiters);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                waiters.write().await.remove(&command_id);
-            });
-        }
-    }
-}
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
