@@ -586,3 +586,8 @@ pub fn parse_presence_beat(payload: &[u8]) -> Option<Uuid> {
 #[cfg(test)]
 #[path = "alerting_window_shard_tests.rs"]
 mod shard_tests;
+
+// the QA differential against the shard of the base commit (VEZHA-34 D3b-W QA): a second child module, same reason
+#[cfg(test)]
+#[path = "alerting_window_qa_tests.rs"]
+mod qa_tests;
