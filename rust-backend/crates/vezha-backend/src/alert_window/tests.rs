@@ -1308,6 +1308,8 @@ async fn two_evaluators_on_one_nats_log_the_error_and_a_lone_one_does_not() {
         log.text().contains("another alert-evaluator is running")
     })
     .await;
+    // (VEZHA-34 D3b-W) the line is pinned whole: level, target, text and the one field
+    d34b::assert_the_second_evaluator_line_is_exactly_this(&log.text());
     drop(alone);
     drop(second);
 }
@@ -1371,3 +1373,6 @@ mod qa421;
 
 // VEZHA-34 D3a2 characterization of the part that moves to the domain crate (written against the code before the move)
 mod d3a2;
+
+// VEZHA-34 D3b-W (step B): the characterization of the shard and of its two log lines (written against the code before the move)
+mod d34b;
