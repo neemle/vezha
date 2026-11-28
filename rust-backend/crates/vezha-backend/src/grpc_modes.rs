@@ -16,9 +16,11 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use vezha_domain::licence_resolver::Assignment;
 use vezha_domain::policy::{
-    GeoDecision, GeoLookup, GeoPlace, GeoRule, GeoRuleSet, GeoUndecided, IgnoreReason, IngestMode,
-    IpMismatchPolicy, LicenceFacts, LicenceOfServer, PolicyFacts, decide_licence, decide_policy,
+    GeoDecision, GeoLookup, GeoPlace, GeoRule, GeoRuleSet, GeoUndecided, LicenceFacts,
+    LicenceOfServer, PolicyFacts, decide_licence, decide_policy,
 };
+#[cfg(test)]
+use vezha_domain::policy::{IgnoreReason, IngestMode, IpMismatchPolicy};
 
 use crate::datetime::{self, Day, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
@@ -37,9 +39,15 @@ use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
 mod agent_frames;
 pub(crate) mod identity_rotation;
+mod policy_wire;
+use policy_wire::{wire_ignore_reason, wire_ingest_mode, wire_ip_mismatch_policy};
+#[cfg(test)]
+mod policy_probes;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
+#[cfg(test)]
+pub(crate) use policy_probes::{check_geo_blocks_probe, resolve_server_policy_probe};
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
 
@@ -6356,33 +6364,6 @@ async fn resolve_server_policy(
     })
 }
 
-/// The wire value of the ingest mode a decision tells (`grpc::IngestMode`).
-fn wire_ingest_mode(mode: IngestMode) -> i32 {
-    match mode {
-        IngestMode::Active => grpc::IngestMode::Active as i32,
-        IngestMode::Ignore => grpc::IngestMode::Ignore as i32,
-    }
-}
-
-/// The wire value of an ignore reason (`grpc::IgnoreReason`).
-fn wire_ignore_reason(reason: IgnoreReason) -> i32 {
-    match reason {
-        IgnoreReason::LicenseExpired => grpc::IgnoreReason::LicenseExpired as i32,
-        IgnoreReason::PlatformPaused => grpc::IgnoreReason::PlatformPaused as i32,
-        IgnoreReason::GeoBlocked => grpc::IgnoreReason::GeoBlocked as i32,
-        IgnoreReason::IpMismatch => grpc::IgnoreReason::IpMismatch as i32,
-    }
-}
-
-/// The wire value of the owner's IP mismatch policy (`grpc::IpMismatchPolicy`).
-fn wire_ip_mismatch_policy(policy: IpMismatchPolicy) -> i32 {
-    match policy {
-        IpMismatchPolicy::Reject => grpc::IpMismatchPolicy::Reject as i32,
-        IpMismatchPolicy::Ignore => grpc::IpMismatchPolicy::Ignore as i32,
-        IpMismatchPolicy::Allow => grpc::IpMismatchPolicy::Allow as i32,
-    }
-}
-
 /// What the statements of `load_policy_facts` read of one server: the facts `decide_policy` judges and
 /// the values that pass through to `ServerPolicy` unjudged.
 struct PolicyRead {
@@ -6474,72 +6455,6 @@ async fn load_policy_facts(
         enabled_collectors,
         effective_ip,
     })
-}
-
-/// TEST ONLY (VEZHA-34 D2, the characterization tests of the policy rules,
-/// `grpc_ingress_tests/policy_characterization_tests.rs`): `ServerPolicy` keeps most of its fields
-/// private, so a sibling test module reads it through ONE line of text.
-#[cfg(test)]
-impl ServerPolicy {
-    pub(crate) fn probe(&self) -> String {
-        format!(
-            "mode={} reasons={:?} licence={} expires={:?} ip_policy={} effective_ip={:?} pinned={:?} stick={} collectors={:?} owner={} geo={}",
-            self.ingest_mode,
-            self.ignore_reasons,
-            self.effective_license,
-            self.license_expires_at.as_ref().map(|t| t.seconds),
-            self.ip_mismatch_policy,
-            self.effective_ip,
-            self.pinned_ip,
-            self.ip_stick_mode,
-            self.enabled_collectors,
-            self.owner.state.label(),
-            self.geo_undecided.map_or("none", GeoUndecided::as_str),
-        )
-    }
-}
-
-/// TEST ONLY: `resolve_server_policy` as one line of text (`ServerPolicy::probe`), or the status.
-#[cfg(test)]
-pub(crate) async fn resolve_server_policy_probe(
-    db: &Client,
-    server_id: Uuid,
-    client_ip: Option<IpAddr>,
-    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
-) -> String {
-    match resolve_server_policy(db, server_id, client_ip, geoip).await {
-        Ok(policy) => policy.probe(),
-        Err(status) => format!("status {:?} {}", status.code(), status.message()),
-    }
-}
-
-/// TEST ONLY: the geo check of a hello (the facts of `load_geo_facts` judged by `decide_geo`) as what it does
-/// to a fresh `(mode, reasons)` = `(1, [])`, as one line of text.
-#[cfg(test)]
-pub(crate) async fn check_geo_blocks_probe(
-    db: &Client,
-    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
-    client_ip: Option<IpAddr>,
-    owner_id: Uuid,
-) -> String {
-    let facts = load_geo_facts(db, geoip, client_ip, owner_id).await;
-    let (mode, reasons, undecided) = match vezha_domain::policy::decide_geo(&facts) {
-        GeoDecision::Blocked => (
-            wire_ingest_mode(IngestMode::Ignore),
-            vec![wire_ignore_reason(IgnoreReason::GeoBlocked)],
-            None,
-        ),
-        GeoDecision::Allowed => (wire_ingest_mode(IngestMode::Active), Vec::new(), None),
-        GeoDecision::Undecided(cause) => (
-            wire_ingest_mode(IngestMode::Active),
-            Vec::new(),
-            Some(cause),
-        ),
-    };
-    format!(
-        "mode={mode} reasons={reasons:?} undecided={}",
-        undecided.map_or("none", GeoUndecided::as_str)
-    )
 }
 
 /// The owners whose unknown licence level has been warned about (VEZHA-162): the policy is
