@@ -463,6 +463,55 @@ pub(crate) async fn finish_audit_row(
         .await
 }
 
+/// The calls whose end was never recorded (TL-V25-04): `McpCall` rows still `started` that are older than
+/// `older_than_secs` seconds (the audit read shows them as `unknown` from there) and no older than
+/// `window_secs`. The window keeps the statement cheap on a big table: it is a range of
+/// `idx_audit_log_created_at` (a day of calls at most, 20 000 a cluster by default) and not a scan of the
+/// retained history; a call whose outcome was lost more than a day ago is not counted (the owner's SQL in
+/// TESTING.md reads them all).
+pub(crate) async fn count_unfinished_calls(
+    client: &impl GenericClient,
+    older_than_secs: i64,
+    window_secs: i64,
+) -> Result<i64, Error> {
+    let row = client
+        .query_one(
+            "SELECT count(*)::BIGINT FROM audit_log \
+              WHERE created_at >= NOW() - make_interval(secs => $2::DOUBLE PRECISION) \
+                AND created_at < NOW() - make_interval(secs => $1::DOUBLE PRECISION) \
+                AND action = 'McpCall' AND actor_type = 'McpToken' \
+                AND metadata->>'status' = 'started'",
+            &[&(older_than_secs as f64), &(window_secs as f64)],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// [`count_unfinished_calls`] with a ceiling on the time the DATABASE may spend on it (QA-V25H-01): the statement runs
+/// on the one shared business connection, so a slow reading (a day of audit rows is read and filtered after the heap
+/// fetch: 997 ms at 4.5 million rows) must not hold every other request that waits for that connection. The ceiling
+/// is `SET LOCAL statement_timeout` inside a transaction of its own: it ends with the transaction (commit or
+/// rollback), so it never reaches the next user of the connection, as a session `SET` would. A statement that
+/// runs out of time is cancelled by the server (`query_canceled`, 57014) and the transaction is rolled back when it is
+/// dropped; the caller sees an `Err`. A `limit` below a millisecond is one millisecond (0 would switch the timeout off).
+pub(crate) async fn count_unfinished_calls_within(
+    client: &mut Client,
+    older_than_secs: i64,
+    window_secs: i64,
+    limit: std::time::Duration,
+) -> Result<i64, Error> {
+    let tx = client.transaction().await?;
+    // `set_config(.., true)` is `SET LOCAL` with the value as a parameter: nothing is interpolated into the SQL text
+    tx.execute(
+        "SELECT set_config('statement_timeout', $1::TEXT, true)",
+        &[&limit.as_millis().max(1).to_string()],
+    )
+    .await?;
+    let rows = count_unfinished_calls(&tx, older_than_secs, window_secs).await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
 /// The columns of an MCP audit row (see [`insert_audit_row`]).
 pub(crate) struct AuditRow<'a> {
     pub(crate) cluster_id: Uuid,

@@ -396,12 +396,13 @@ layer = "domain"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/alert_window.rs"
-layer = "domain"
-note = "in-memory sliding windows of the evaluator"
+layer = "application"
+note = "the runner of the evaluator's in-memory windows: the cluster map and its locks, the monotonic clock, the idle sweeper, the refusal log lines (VEZHA-34 D3b-W: the pure shard is vezha_domain::alerting_window; this file was layer domain before)"
 
 [[module]]
-glob = "rust-backend/crates/vezha-backend/src/alert_window/**"
-layer = "domain"
+glob = "rust-backend/crates/vezha-backend/src/alert_window/presence_watch.rs"
+layer = "adapters"
+note = "the NATS presence beat (a second evaluator is detected on vezha.alert-evaluator.presence); the tracker is pure, in vezha_domain::alerting_window (VEZHA-34 D3b-W)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/admin_server_sort.rs"

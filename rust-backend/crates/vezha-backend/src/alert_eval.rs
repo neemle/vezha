@@ -64,7 +64,8 @@ use vezha_domain::alerting_judge::{
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
 
-use crate::alert_window::{AbortOnDrop, ClusterWindows, IdleSweeper, spawn_presence_watch};
+use crate::alert_window::presence_watch::spawn_presence_watch;
+use crate::alert_window::{AbortOnDrop, ClusterWindows, IdleSweeper};
 use crate::{PgConn, PgPool};
 use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, Sample, SeriesRef};
 

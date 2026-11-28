@@ -8,8 +8,12 @@ use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
 // the domain names only the tests use (the constants and the continuation rule moved to the domain crate, VEZHA-34 D3a2);
 // the children of this module take them with their `use super::*`
+use super::presence_watch::{PRESENCE_INTERVAL, PRESENCE_SUBJECT, spawn_presence_watch};
+use std::time::Duration;
 use vezha_domain::alerting_window::{
-    DEFAULT_WINDOW_SAMPLES, RETENTION_MS, RETENTION_SECS, RUN_SWEEP_INTERVAL_MS, window_continues,
+    CAP_SWEEP_INTERVAL_MS, DEFAULT_WINDOW_SAMPLES, PresenceTracker, RETENTION_MS, RETENTION_SECS,
+    RUN_SWEEP_INTERVAL_MS, SWEEP_INTERVAL_MS, is_expired, parse_presence_beat, presence_beat,
+    window_continues,
 };
 
 const WINDOW: usize = DEFAULT_WINDOW_SAMPLES;
@@ -1269,7 +1273,7 @@ fn a_peer_that_stopped_beating_is_forgotten_and_forged_ids_are_bounded() {
     for n in 10..1_000u128 {
         t.heard(Uuid::from_u128(n), 80_000 + n as i64);
     }
-    assert!(t.peers.len() <= 65, "{}", t.peers.len());
+    assert!(t.peer_count() <= 65, "{}", t.peer_count());
 }
 
 #[test]
@@ -1308,6 +1312,8 @@ async fn two_evaluators_on_one_nats_log_the_error_and_a_lone_one_does_not() {
         log.text().contains("another alert-evaluator is running")
     })
     .await;
+    // (VEZHA-34 D3b-W) the line is pinned whole: level, target, text and the one field
+    d34b::assert_the_second_evaluator_line_is_exactly_this(&log.text());
     drop(alone);
     drop(second);
 }
@@ -1371,3 +1377,9 @@ mod qa421;
 
 // VEZHA-34 D3a2 characterization of the part that moves to the domain crate (written against the code before the move)
 mod d3a2;
+
+// VEZHA-34 D3b-W (step B): the characterization of the shard and of its two log lines (written against the code before the move)
+mod d34b;
+
+// VEZHA-34 D3b-W QA: the refusal log under concurrency, the new runner against the old one
+mod qa_stepb;

@@ -161,11 +161,31 @@ pub(crate) struct McpRuntime {
     pub(crate) daily: limits::DailyLimiter,
     /// How long the body of a request may take to arrive (QA-9).
     pub(crate) body_timeout: Duration,
+    /// The series of the module (TL-V25-04): the handle of the state's `VezhaMetrics` (see `with_metrics`),
+    /// or one nobody scrapes.
+    pub(crate) metrics: crate::metrics::McpMetrics,
+    /// When the gauge of the unfinished calls was last read (at most once a minute, whatever the scrape rate).
+    unfinished_read_at: std::sync::Mutex<Option<Instant>>,
 }
 
+/// How old a `started` row must be to count as unfinished (the audit read shows it as `unknown` from there).
+const UNFINISHED_AFTER_SECS: i64 = audit::STARTED_UNKNOWN_AFTER_SECS;
+/// How far back the gauge looks (see `repo::count_unfinished_calls`).
+const UNFINISHED_WINDOW_SECS: i64 = 24 * 3600;
+/// The gauge is read from the database at most this often.
+const UNFINISHED_READ_EVERY: Duration = Duration::from_secs(60);
+/// How long the database may spend on that reading (QA-V25H-01: it ran 997 ms at 4.5 million audit rows on the
+/// one shared business connection, with no limit). Two seconds is twice the worst measurement and still far
+/// below the scrape interval.
+const UNFINISHED_STATEMENT_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl McpRuntime {
+    /// The runtime of `settings` with a metrics handle nobody scrapes; production wraps it with
+    /// [`McpRuntime::with_metrics`] so the series reach the scrape registry.
     pub(crate) fn new(settings: McpSettings) -> Self {
         Self {
+            metrics: crate::metrics::McpMetrics::default(),
+            unfinished_read_at: std::sync::Mutex::new(None),
             enabled: settings.enabled,
             negative: limits::NegativeLimiter::new(settings.limits, Instant::now()),
             known: limits::KnownTokens::default(),
@@ -178,9 +198,80 @@ impl McpRuntime {
         }
     }
 
+    /// The same runtime counting on `metrics` (the handle of the state's registry).
+    pub(crate) fn with_metrics(mut self, metrics: crate::metrics::McpMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     /// Is MCP switched on for this deployment? Read at every request.
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Is the gauge of the unfinished calls due for a reading at `now`? Yes once a minute at most; the
+    /// answer claims the minute.
+    fn unfinished_due(&self, now: Instant) -> bool {
+        let mut last = self
+            .unfinished_read_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| now.saturating_duration_since(at) < UNFINISHED_READ_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+/// Reads the gauge `vezha_mcp_calls_unfinished` for the scrape (TL-V25-04): the `McpCall` rows still
+/// `started` after 5 minutes, the calls whose outcome was never recorded. Only while MCP is on (with it off
+/// the scrape has no `vezha_mcp_*` series), at most once a minute, one bounded statement on the shared
+/// pool under a `statement_timeout` of [`UNFINISHED_STATEMENT_TIMEOUT`] (QA-V25H-01); a failure, a timeout
+/// included, keeps the last reading, is counted (`vezha_mcp_unfinished_read_errors_total`) and logged, and the
+/// scrape does not depend on it. The minute is claimed before the read, so a slow database is asked again after
+/// a minute, not at every scrape.
+pub(crate) async fn refresh_unfinished_gauge(state: &crate::AppState) {
+    if !state.mcp.enabled() || !state.mcp.unfinished_due(Instant::now()) {
+        return;
+    }
+    read_unfinished_gauge(state, UNFINISHED_STATEMENT_TIMEOUT).await;
+}
+
+/// One reading of the gauge, whatever the clock says (the part of [`refresh_unfinished_gauge`] after the
+/// once-a-minute claim), with `limit` as the ceiling of the statement. The ceiling is an argument so that a
+/// test can plant a statement that cannot finish (a lock held on the table) and wait milliseconds, not seconds.
+pub(crate) async fn read_unfinished_gauge(state: &crate::AppState, limit: Duration) {
+    let mut guard = match state.business_db.get().await {
+        Ok(guard) => guard,
+        Err(err) => {
+            state.mcp.metrics.unfinished_read_failed();
+            tracing::debug!(
+                code = format_args!("0x{:08X}", err.code),
+                "mcp: no connection to count the unfinished calls"
+            );
+            return;
+        }
+    };
+    match repo::count_unfinished_calls_within(
+        &mut guard,
+        UNFINISHED_AFTER_SECS,
+        UNFINISHED_WINDOW_SECS,
+        limit,
+    )
+    .await
+    {
+        Ok(rows) => state.mcp.metrics.set_unfinished(rows),
+        Err(err) => {
+            state.mcp.metrics.unfinished_read_failed();
+            let timed_out = err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
+            tracing::warn!(
+                timed_out,
+                limit_ms = limit.as_millis() as u64,
+                error = %crate::error_chain(&err),
+                "mcp: the unfinished calls could not be counted; the gauge keeps its last reading"
+            );
+        }
     }
 }
 

@@ -242,6 +242,34 @@ impl TokenLimiter {
         })
     }
 
+    /// Gives `bytes` back to the byte bucket of `token` (TL-V25-05): a read RESERVES the length it asked for
+    /// (`try_read_bytes`, so a read the budget cannot cover is refused before it is sent) and settles by the
+    /// bytes the client was actually handed, so a small file costs its size and a call that was refused or
+    /// that failed after the reservation costs nothing. The bucket never holds more than its capacity.
+    /// A token that is no longer tracked has nothing to give back to (its bucket is full again).
+    pub(crate) fn refund_read_bytes(&self, token: Uuid, bytes: u64, now: Instant) {
+        if bytes == 0 {
+            return;
+        }
+        let mut map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = map.get_mut(&token) {
+            let cap = self.settings.read_bytes_per_hour as f64;
+            state.bytes.refill(cap, cap / 3600.0, now);
+            state.bytes.tokens = (state.bytes.tokens + bytes as f64).min(cap);
+        }
+    }
+
+    /// The bytes `token` could still read right now, rounded down (tests).
+    #[cfg(test)]
+    pub(crate) fn read_bytes_left(&self, token: Uuid, now: Instant) -> u64 {
+        let cap = self.settings.read_bytes_per_hour as f64;
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&token)
+            .map_or(cap, |state| state.bytes.level_at(cap, cap / 3600.0, now)) as u64
+    }
+
     /// Forgets a token (it was revoked or expired): its buckets are of no use any more.
     pub(crate) fn forget(&self, token: Uuid) {
         self.tokens
@@ -663,6 +691,35 @@ mod tests {
         assert!(huge.is_err(), "{huge:?}");
         // the calls and the bytes are separate buckets
         assert_eq!(limiter.try_call(token, t0), Ok(()));
+    }
+
+    /// TL-V25-05: a read RESERVES the length it asked for and gives back what the client was not handed.
+    #[test]
+    fn a_refund_gives_back_the_unused_part_of_a_reservation_and_never_more_than_the_capacity() {
+        let t0 = Instant::now();
+        let limiter = TokenLimiter::new(small());
+        let token = Uuid::from_u128(30);
+        let cap = small().read_bytes_per_hour;
+        assert_eq!(limiter.read_bytes_left(token, t0), cap, "untracked: full");
+        assert_eq!(limiter.try_read_bytes(token, 3000, t0), Ok(()));
+        assert_eq!(limiter.read_bytes_left(token, t0), cap - 3000);
+        // 100 bytes were handed over: 2900 go back
+        limiter.refund_read_bytes(token, 2900, t0);
+        assert_eq!(limiter.read_bytes_left(token, t0), cap - 100);
+        // a refund of nothing changes nothing; a refund past the capacity stops at the capacity
+        limiter.refund_read_bytes(token, 0, t0);
+        assert_eq!(limiter.read_bytes_left(token, t0), cap - 100);
+        limiter.refund_read_bytes(token, 1_000_000, t0);
+        assert_eq!(limiter.read_bytes_left(token, t0), cap);
+        // a token nobody tracks has nothing to give back to and gets no entry from the refund
+        let stranger = Uuid::from_u128(31);
+        limiter.refund_read_bytes(stranger, 500, t0);
+        assert_eq!(limiter.tracked(), 1);
+        // the reservation is what a refused-after-reserve call returns in full
+        assert_eq!(limiter.try_read_bytes(token, cap, t0), Ok(()));
+        assert!(limiter.try_read_bytes(token, 1, t0).is_err());
+        limiter.refund_read_bytes(token, cap, t0);
+        assert_eq!(limiter.try_read_bytes(token, cap, t0), Ok(()));
     }
 
     #[test]

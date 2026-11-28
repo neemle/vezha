@@ -1646,11 +1646,13 @@ async fn the_limits_answer_429_with_retry_after_for_a_token_and_brake_a_flood_of
     assert_eq!(limited_rows[0].meta["status"], "denied");
     assert_eq!(rig.fs_commands().await, 0);
 
-    // the byte budget: a new token (the first one is out of calls), 1000 bytes an hour
+    // the byte budget: a new token (the first one is out of calls), 1000 bytes an hour. The reads use a file
+    // that is longer than every length asked, so the bytes handed over are the bytes asked for (TL-V25-05
+    // charges what the client was handed: a small file costs its size).
     let (second, _) = rig.world.mint(&rig.world.admin, &[rig.world.server]).await;
     let read = |length: u32| {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{
-            "server_id": rig.world.server, "path": "/var/log/app.log", "length": length}}});
+            "server_id": rig.world.server, "path": BIG_PATH, "length": length}}});
         TestRequest::new("POST", "/mcp")
             .bearer(second.expose())
             .json_body(&body.to_string())
@@ -2322,4 +2324,264 @@ async fn neither_the_content_of_a_file_nor_a_token_reaches_a_log_line() {
     ] {
         assert!(!logged.contains(needle), "a log line holds `{needle}`");
     }
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-25 hardening batch: TL-V25-05 (the byte budget) and TL-V25-04 (the metrics)
+// ---------------------------------------------------------------------------
+
+/// The bytes the token of `rig` could still read right now.
+fn bytes_left(rig: &Rig) -> u64 {
+    rig.world
+        .app
+        .state
+        .mcp
+        .tokens
+        .read_bytes_left(rig.token_id, std::time::Instant::now())
+}
+
+/// TL-V25-05: the byte budget is charged by the bytes the client was HANDED, not by the length it asked
+/// for. A read reserves the length asked (so one the budget cannot cover is refused before it is sent) and
+/// settles by what came back: a 100-byte file costs 100 bytes, not the 32 KiB default; a call that failed at
+/// the agent and one that was refused by the daily ceiling after the reservation cost nothing. (The bucket
+/// refills a little while the test runs: the tolerance below is far under the 32 768 bytes the old charge
+/// would have left missing.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tl_the_byte_budget_is_charged_by_the_bytes_returned_and_a_refused_or_failed_call_burns_nothing()
+ {
+    const CAP: u64 = 1_000_000;
+    let rig = Rig::configured(&[
+        ("MCP_READ_BYTES_PER_HOUR", "1000000"),
+        ("MCP_DAILY_CALLS_PER_CLUSTER", "3"),
+    ])
+    .await;
+    assert_eq!(bytes_left(&rig), CAP);
+    let small = tree_bytes("/var/log/app.log").len() as u64;
+    assert!(small < 2_000, "the fixture is a small file");
+
+    // a small file asked with the default length (32 KiB): it costs its own size
+    let read = rig.read("/var/log/app.log").await;
+    assert_eq!(structured(&read, false)["bytes"], small);
+    let after_small = bytes_left(&rig);
+    assert!(
+        (CAP - small..=CAP - small + 1_000).contains(&after_small),
+        "a {small}-byte file left {after_small} of {CAP}"
+    );
+
+    // 600 bytes of a long file, asked for exactly: 600
+    let read = rig
+        .call(
+            "read_file",
+            json!({"server_id": rig.world.server, "path": BIG_PATH, "length": 600}),
+        )
+        .await;
+    assert_eq!(structured(&read, false)["bytes"], 600);
+    let after_big = bytes_left(&rig);
+    assert!(
+        (CAP - small - 600..=CAP - small - 600 + 1_000).contains(&after_big),
+        "{after_big}"
+    );
+
+    // a read the agent refuses (no such file) hands nothing over and costs nothing (the third call of the day)
+    let missing = rig.read("/var/log/no-such-file.log").await;
+    assert_eq!(
+        structured(&missing, true)["error"]["code"],
+        "mcp_fs_not_found"
+    );
+    let after_missing = bytes_left(&rig);
+    assert!(
+        after_missing >= after_big && after_missing <= after_big + 1_000,
+        "a failed call burnt bytes: {after_big} -> {after_missing}"
+    );
+
+    // the ceiling of the day is spent: the fourth read is refused AFTER its bytes were reserved, and burns none
+    let refused = rig
+        .call(
+            "read_file",
+            json!({"server_id": rig.world.server, "path": BIG_PATH, "length": 200_000}),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["code"], "0x00100050");
+    let after_refused = bytes_left(&rig);
+    assert!(
+        after_refused >= after_missing && after_refused <= after_missing + 1_000,
+        "a refused call burnt bytes: {after_missing} -> {after_refused}"
+    );
+}
+
+/// TL-V25-04: the series of the module in the scrape of the platform administrator, after real calls. The
+/// numbers are those of THIS state's handle (not a process-global counter); the scrape is checked for the
+/// names, the closed label values and for the absence of anything a series must not hold.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tl_the_module_exports_its_series_and_they_hold_no_secret_path_or_id() {
+    let rig = Rig::configured(&[
+        ("MCP_CALLS_PER_MIN", "12"),
+        ("MCP_DAILY_CALLS_PER_CLUSTER", "3"),
+        ("MCP_READ_BYTES_PER_HOUR", "1000"),
+        ("MCP_INVALID_TOKENS_PER_MIN", "3"),
+        ("MCP_BRAKED_LOOKUPS_PER_SEC", "1"),
+    ])
+    .await;
+    let mcp = &rig.world.app.state.mcp.metrics;
+    let read = |length: u32| {
+        rig.call(
+            "read_file",
+            json!({"server_id": rig.world.server, "path": BIG_PATH, "length": length}),
+        )
+    };
+    // two performed reads: an intent row each, two `ok`
+    assert_eq!(read(100).await.status, StatusCode::OK);
+    assert_eq!(read(100).await.status, StatusCode::OK);
+    assert_eq!(mcp.calls_of("ok"), 2);
+    assert_eq!(mcp.audit_rows_of("started"), 2);
+    // a call over the byte budget: 429, one refusal by `byte_budget`, a `denied` call, and a row
+    let over = read(5_000).await;
+    assert_eq!(
+        over.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        over.text()
+    );
+    assert_eq!(mcp.refusals_of("byte_budget"), 1);
+    assert_eq!(mcp.calls_of("denied"), 1);
+    assert_eq!(mcp.audit_rows_of("denied"), 1);
+    // the same refusal again inside the minute: counted as a call, its row held back by the coalescer
+    let again = read(5_000).await;
+    assert_eq!(again.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(mcp.refusals_of("byte_budget"), 2);
+    assert_eq!(mcp.calls_of("denied"), 2);
+    assert_eq!(
+        mcp.audit_rows_of("denied"),
+        1,
+        "the second row was held back"
+    );
+    assert_eq!(mcp.coalesced_total(), 1);
+    // the third call of the day goes through, the fourth is refused by the ceiling of the cluster
+    assert_eq!(read(100).await.status, StatusCode::OK);
+    let ceiling = read(100).await;
+    assert_eq!(
+        ceiling.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        ceiling.text()
+    );
+    assert_eq!(ceiling.json()["code"], "0x00100050");
+    assert_eq!(mcp.refusals_of("daily_ceiling"), 1);
+    assert_eq!(mcp.calls_of("limited"), 1);
+    // the token's own calls a minute (12, eight are spent): pings until the limit answers
+    let mut limited = false;
+    for _ in 0..8 {
+        if rig.rpc("ping", json!({})).await.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "the per-token limit never answered");
+    assert!(mcp.refusals_of("token_rate") >= 1);
+    // a flood of credentials that are not tokens from one source: the brake answers
+    let flooder = next_client_ip();
+    for i in 0..8 {
+        let request = TestRequest::new("POST", "/mcp")
+            .bearer(&format!("vzm_{:0>49}", format!("flood{i}")))
+            .json_body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .client_ip(&flooder);
+        let _ = rig.send(request).await;
+    }
+    assert!(mcp.refusals_of("brake") >= 1, "the brake never answered");
+
+    // a call whose end was never recorded: a `started` row of ten minutes ago, which the scrape counts
+    rig.world
+        .exec(&format!(
+            "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type, metadata, created_at) \
+             VALUES ('{}', 'McpToken', '{}', 'McpCall', 'Server', '{{\"status\":\"started\",\"tool\":\"read_file\"}}', NOW() - interval '10 minutes')",
+            rig.world.cluster, rig.world.owner.id
+        ))
+        .await;
+    let admin = rig
+        .world
+        .app
+        .stub
+        .mint(&crate::oidc_stub::TokenSpec::user("metrics-admin@vezha.test").admin());
+    let scraped = rig
+        .world
+        .app
+        .fetch(TestRequest::new("GET", "/metrics").bearer(&admin))
+        .await;
+    assert_eq!(scraped.status, StatusCode::OK, "{}", scraped.text());
+    let text = scraped.text();
+    for family in [
+        "vezha_mcp_calls_total{outcome=\"ok\"} 3",
+        "vezha_mcp_audit_rows_total{status=\"started\"} 3",
+        "vezha_mcp_refusals_total{cause=\"daily_ceiling\"} 1",
+        "vezha_mcp_denials_coalesced_total ",
+        "vezha_mcp_calls_unfinished 1",
+    ] {
+        assert!(
+            text.lines().any(|l| l.starts_with(family)),
+            "missing `{family}` in the scrape:\n{text}"
+        );
+    }
+    assert_eq!(mcp.unfinished_rows(), 1);
+    // nothing a series must not hold: not the token, the server, the cluster, a path or an address
+    let mcp_lines: String = text
+        .lines()
+        .filter(|l| l.contains("vezha_mcp_"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for secret in [
+        rig.token.as_str(),
+        &rig.token[4..],
+        &rig.world.server.to_string(),
+        &rig.world.cluster.to_string(),
+        &rig.token_id.to_string(),
+        "/var/log",
+        "127.0.0.1",
+    ] {
+        assert!(
+            !mcp_lines.contains(secret),
+            "a series holds `{secret}`:\n{mcp_lines}"
+        );
+    }
+}
+
+/// TL-V25-04: the retention worker records the duration of its run on the `Mcp` rows and the rows it removed
+/// on the handle it was given (the business API installs the one of its state; a process that did not records
+/// nothing). The sink is process-wide, so only `>=` is asserted: other tests of the process run the retention
+/// too.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tl_the_retention_records_the_run_on_the_mcp_rows_on_the_installed_handle() {
+    use crate::audit_retention::{RunLimits, run_once};
+    let sink = crate::metrics::McpMetrics::default();
+    crate::metrics::install_mcp_retention_sink(sink.clone());
+    let world = World::create().await;
+    world
+        .exec(&format!(
+            "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type, created_at) \
+             SELECT '{}', 'McpToken', '{}', 'McpCall', 'Server', NOW() - interval '200 days' FROM generate_series(1, 12)",
+            world.cluster, world.owner.id
+        ))
+        .await;
+    let outcome = run_once(
+        &world.client,
+        30,
+        &RunLimits {
+            batch_rows: 5,
+            max_rows_per_run: 1_000,
+            pause: Duration::ZERO,
+            statement_timeout: Duration::from_secs(30),
+        },
+    )
+    .await;
+    assert!(outcome.deleted >= 12, "{outcome:?}");
+    assert!(sink.retention_seconds_of_last_run() > 0.0);
+    assert!(sink.retention_deleted_total() >= 12);
 }

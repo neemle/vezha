@@ -93,7 +93,8 @@
 //!   quota with invented label sets, and four such servers fill the cluster cap; a legitimate
 //!   server that really has more than a quarter of the cap in referenced series is refused
 //!   beyond that (none of the agent's real metrics comes near: a few hundred at most).
-//! * the refusals are visible in ONE place: `warn` log lines from the shard, each at most once
+//! * the refusals are visible in ONE place: `warn` log lines (the shard, in `vezha_domain::alerting_window`, decides when
+//!   one is due and what it carries; this module logs it, `log_refusal`), each at most once
 //!   per minute per cluster and per reason (the cap of the cluster, the quota of a server), with
 //!   the structured fields `cluster_id`, `server_id` (the server whose series was refused),
 //!   `refused_total` (since the process started) and `max_series`, or `quota_refused_total` and
@@ -169,204 +170,16 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, Instant};
-use tracing::{error, warn};
+use std::time::Instant;
+use tracing::warn;
 use uuid::Uuid;
-// the pure part of the window (the constants, the ring of a series, the refusal reasons, the presence tracker) lives in
-// the domain crate (VEZHA-34 D3a2, step A); the shard, the cluster map, the clock, the sweeper and the NATS watch stay here
+// the pure part of the window (the constants, the ring of a series, the shard with its cap, quota and sweeps and the two
+// rate limits of its log lines, the presence tracker) lives in the domain crate (VEZHA-34 D3a2 step A, D3b-W step B); the
+// cluster map with its locks, the clock, the sweeper, the log lines and the NATS watch stay here
 use vezha_domain::alerting_window::{
-    CAP_SWEEP_INTERVAL_MS, MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, PresenceTracker,
-    REFUSAL_LOG_INTERVAL_MS, Refusal, SWEEP_INTERVAL_MS, Sample, Series, SeriesRef, idle_sweep_due,
-    is_expired, parse_presence_beat, presence_beat, release, server_quota,
+    MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, RefusalLog, Sample, SeriesRef, Shard,
+    idle_sweep_due, server_quota,
 };
-
-/// `server_id -> metric_key -> labels_hash -> series`: three levels so that a lookup by
-/// `&str` allocates nothing.
-type SeriesMap = HashMap<Uuid, HashMap<String, HashMap<String, Series>>>;
-
-/// The windows of ONE cluster.
-struct Shard {
-    series: SeriesMap,
-    series_count: usize,
-    /// How many series each server holds (the quota counter): raised when a series is added,
-    /// lowered when one is removed or swept; a server that holds none has no entry.
-    per_server: HashMap<Uuid, usize>,
-    max_series: usize,
-    max_per_server: usize,
-    last_sweep_ms: i64,
-    /// Every refused sample, whatever the reason.
-    refused_total: u64,
-    /// The refused samples whose server was at its quota (a part of `refused_total`).
-    quota_refused_total: u64,
-    last_cap_log_ms: Option<i64>,
-    last_quota_log_ms: Option<i64>,
-}
-
-impl Shard {
-    fn new(max_series: usize, max_per_server: usize, now_ms: i64) -> Self {
-        let max_series = max_series.max(1);
-        Shard {
-            series: HashMap::new(),
-            series_count: 0,
-            per_server: HashMap::new(),
-            max_series,
-            max_per_server: max_per_server.max(1),
-            last_sweep_ms: now_ms,
-            refused_total: 0,
-            quota_refused_total: 0,
-            last_cap_log_ms: None,
-            last_quota_log_ms: None,
-        }
-    }
-
-    /// Drops the series idle for the retention; returns how many. The quota counters of the
-    /// servers go down with them.
-    fn sweep(&mut self, now_ms: i64) -> usize {
-        let Shard {
-            series, per_server, ..
-        } = self;
-        let mut dropped = 0;
-        series.retain(|server, by_metric| {
-            let mut gone = 0;
-            by_metric.retain(|_, by_dim| {
-                let before = by_dim.len();
-                by_dim.retain(|_, s| !is_expired(s.last_ms, now_ms));
-                gone += before - by_dim.len();
-                !by_dim.is_empty()
-            });
-            release(per_server, *server, gone);
-            dropped += gone;
-            !by_metric.is_empty()
-        });
-        self.series_count -= dropped;
-        self.last_sweep_ms = now_ms;
-        dropped
-    }
-
-    /// Why a new series of `server_id` cannot be added now, or `None` when it can. The cap of the
-    /// cluster comes first: it is the larger bound and the one that needs the operator.
-    fn refusal_for(&self, server_id: Uuid) -> Option<Refusal> {
-        if self.series_count >= self.max_series {
-            Some(Refusal::ClusterCap)
-        } else if self.per_server.get(&server_id).copied().unwrap_or(0) >= self.max_per_server {
-            Some(Refusal::ServerQuota)
-        } else {
-            None
-        }
-    }
-
-    /// Whether a NEW series of `server_id` may be added now. Below the cap of the cluster and the
-    /// quota of the server: yes. Otherwise the idle series are reclaimed first (a sweep, at most
-    /// once per [`CAP_SWEEP_INTERVAL_MS`]); when that frees no room the series is REFUSED: counted,
-    /// and logged at most once a minute per reason. An established series is never evicted.
-    fn admit(&mut self, now_ms: i64, cluster_id: Uuid, server_id: Uuid) -> bool {
-        let Some(mut refusal) = self.refusal_for(server_id) else {
-            return true;
-        };
-        if now_ms.saturating_sub(self.last_sweep_ms) >= CAP_SWEEP_INTERVAL_MS {
-            self.sweep(now_ms);
-            match self.refusal_for(server_id) {
-                None => return true,
-                Some(still) => refusal = still,
-            }
-        }
-        self.refused_total += 1;
-        let log_due = |last: Option<i64>| {
-            last.is_none_or(|at| now_ms.saturating_sub(at) >= REFUSAL_LOG_INTERVAL_MS)
-        };
-        match refusal {
-            Refusal::ClusterCap => {
-                if log_due(self.last_cap_log_ms) {
-                    self.last_cap_log_ms = Some(now_ms);
-                    warn!(
-                        %cluster_id,
-                        %server_id,
-                        refused_total = self.refused_total,
-                        max_series = self.max_series,
-                        "alert window: the series cap of the cluster is reached, new series are refused (the established ones are kept; a refused series is not windowed, so the rules on it evaluate nothing until idle series expire; server_id is the server whose series was refused first in this minute)"
-                    );
-                }
-            }
-            Refusal::ServerQuota => {
-                self.quota_refused_total += 1;
-                if log_due(self.last_quota_log_ms) {
-                    self.last_quota_log_ms = Some(now_ms);
-                    warn!(
-                        %cluster_id,
-                        %server_id,
-                        refused_total = self.refused_total,
-                        quota_refused_total = self.quota_refused_total,
-                        max_series_per_server = self.max_per_server,
-                        "alert window: a server holds its series quota, its new series are refused (its established ones are kept, other servers are not affected; one agent is sending more distinct label sets of the metrics some rule names than its quota)"
-                    );
-                }
-            }
-        }
-        false
-    }
-
-    fn push(
-        &mut self,
-        cluster_id: Uuid,
-        now_ms: i64,
-        key: &SeriesRef<'_>,
-        sample: &Sample<'_>,
-        window_size: usize,
-    ) -> Option<f64> {
-        if now_ms.saturating_sub(self.last_sweep_ms) >= SWEEP_INTERVAL_MS {
-            self.sweep(now_ms);
-        }
-        // is there a live series?
-        let alive = self
-            .series
-            .get(&key.server_id)
-            .and_then(|m| m.get(key.metric_key))
-            .and_then(|d| d.get(key.dim_hash))
-            .is_some_and(|s| !is_expired(s.last_ms, now_ms));
-        if !alive {
-            // an expired one is dropped (the Redis key had vanished), a missing one is new
-            self.remove(key);
-            if !self.admit(now_ms, cluster_id, key.server_id) {
-                return None;
-            }
-            self.series
-                .entry(key.server_id)
-                .or_default()
-                .entry(key.metric_key.to_owned())
-                .or_default()
-                .insert(key.dim_hash.to_owned(), Series::fresh(window_size));
-            self.series_count += 1;
-            *self.per_server.entry(key.server_id).or_insert(0) += 1;
-        }
-        let series = self
-            .series
-            .get_mut(&key.server_id)
-            .and_then(|m| m.get_mut(key.metric_key))
-            .and_then(|d| d.get_mut(key.dim_hash))
-            .expect("the series was just ensured");
-        if series.window_size != window_size {
-            *series = Series::fresh(window_size);
-        }
-        series.push(now_ms, sample.value, sample.session_id, sample.seq)
-    }
-
-    fn remove(&mut self, key: &SeriesRef<'_>) {
-        if let Some(by_metric) = self.series.get_mut(&key.server_id) {
-            if let Some(by_dim) = by_metric.get_mut(key.metric_key) {
-                if by_dim.remove(key.dim_hash).is_some() {
-                    self.series_count -= 1;
-                    release(&mut self.per_server, key.server_id, 1);
-                }
-                if by_dim.is_empty() {
-                    by_metric.remove(key.metric_key);
-                }
-            }
-            if by_metric.is_empty() {
-                self.series.remove(&key.server_id);
-            }
-        }
-    }
-}
 
 /// The time source of the windows: milliseconds on a monotonic clock. Injected by the tests.
 pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -384,6 +197,43 @@ pub(crate) struct WindowStats {
     pub(crate) series: usize,
     pub(crate) samples: usize,
     pub(crate) refused: u64,
+}
+
+/// Logs a refusal line the shard decided is due: the two `warn!` lines the shard itself logged before VEZHA-34 D3b-W (same
+/// level, same target `vezha_backend::alert_window`, same text, the same fields in the same order; the characterization of
+/// `alert_window/tests/d34b.rs` pins them whole). The text and the level are the runner's; which line, when, and the counters
+/// in it are the shard's decision.
+fn log_refusal(cluster_id: Uuid, line: &RefusalLog) {
+    match *line {
+        RefusalLog::ClusterCap {
+            server_id,
+            refused_total,
+            max_series,
+        } => {
+            warn!(
+                %cluster_id,
+                %server_id,
+                refused_total,
+                max_series,
+                "alert window: the series cap of the cluster is reached, new series are refused (the established ones are kept; a refused series is not windowed, so the rules on it evaluate nothing until idle series expire; server_id is the server whose series was refused first in this minute)"
+            );
+        }
+        RefusalLog::ServerQuota {
+            server_id,
+            refused_total,
+            quota_refused_total,
+            max_series_per_server,
+        } => {
+            warn!(
+                %cluster_id,
+                %server_id,
+                refused_total,
+                quota_refused_total,
+                max_series_per_server,
+                "alert window: a server holds its series quota, its new series are refused (its established ones are kept, other servers are not affected; one agent is sending more distinct label sets of the metrics some rule names than its quota)"
+            );
+        }
+    }
 }
 
 /// The windows of every cluster: one shard (and one lock) per cluster, so a burst in one cluster
@@ -467,8 +317,19 @@ impl ClusterWindows {
         let window_size = window_size.clamp(1, MAX_WINDOW_SAMPLES);
         let now = (self.clock)();
         let shard = self.shard(cluster_id);
-        let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard.push(cluster_id, now, key, sample, window_size)
+        let pushed = shard.lock().unwrap_or_else(PoisonError::into_inner).push(
+            now,
+            key,
+            sample,
+            window_size,
+        );
+        // the shard decides when a refusal is to be logged (its rate limit is its state) and hands the line back; the line is
+        // logged here, after the lock of the shard is released, with the id of the cluster (the shard is one cluster's windows
+        // and does not carry it: removed from `Shard::push` and `admit` in the commit after the move)
+        if let Some(line) = &pushed.log {
+            log_refusal(cluster_id, line);
+        }
+        pushed.average
     }
 
     /// Drops the series that are idle for the retention, in every cluster; returns how many.
@@ -498,13 +359,9 @@ impl ClusterWindows {
         };
         for shard in shards.values() {
             let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-            stats.series += shard.series_count;
-            stats.refused += shard.refused_total;
-            for by_metric in shard.series.values() {
-                for by_dim in by_metric.values() {
-                    stats.samples += by_dim.values().map(|s| s.ring.len()).sum::<usize>();
-                }
-            }
+            stats.series += shard.series_count();
+            stats.refused += shard.refused_total();
+            stats.samples += shard.sample_count();
         }
         stats
     }
@@ -514,7 +371,7 @@ impl ClusterWindows {
     pub(crate) fn cluster_stats(&self, cluster_id: Uuid) -> (usize, u64) {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        (shard.series_count, shard.refused_total)
+        (shard.series_count(), shard.refused_total())
     }
 
     /// How many series of one server a cluster holds.
@@ -522,10 +379,7 @@ impl ClusterWindows {
     pub(crate) fn series_of_server(&self, cluster_id: Uuid, server_id: Uuid) -> usize {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard
-            .series
-            .get(&server_id)
-            .map_or(0, |m| m.values().map(HashMap::len).sum())
+        shard.series_of_server(server_id)
     }
 
     /// The refused samples of one cluster whose server was at its quota (a part of `refused`).
@@ -533,7 +387,7 @@ impl ClusterWindows {
     pub(crate) fn quota_refused(&self, cluster_id: Uuid) -> u64 {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard.quota_refused_total
+        shard.quota_refused_total()
     }
 
     /// Checks that every counter of every shard agrees with the maps: the series count, and the
@@ -544,31 +398,9 @@ impl ClusterWindows {
         let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
         for (cluster, shard) in shards.iter() {
             let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut total = 0;
-            for (server, by_metric) in &shard.series {
-                let held: usize = by_metric.values().map(HashMap::len).sum();
-                assert!(
-                    held > 0,
-                    "cluster {cluster}: an empty server entry {server}"
-                );
-                assert_eq!(
-                    shard.per_server.get(server).copied(),
-                    Some(held),
-                    "cluster {cluster}: the quota counter of server {server}"
-                );
-                assert!(
-                    held <= shard.max_per_server,
-                    "cluster {cluster}: server {server} holds {held}, over its quota"
-                );
-                total += held;
+            if let Some(what) = shard.inconsistency() {
+                panic!("cluster {cluster}: {what}");
             }
-            assert_eq!(
-                shard.per_server.len(),
-                shard.series.len(),
-                "cluster {cluster}: a quota counter for a server that holds nothing"
-            );
-            assert_eq!(shard.series_count, total, "cluster {cluster}: series_count");
-            assert!(total <= shard.max_series, "cluster {cluster}: over the cap");
         }
     }
 
@@ -577,13 +409,7 @@ impl ClusterWindows {
     pub(crate) fn samples_of(&self, cluster_id: Uuid, key: &SeriesRef<'_>) -> Vec<f64> {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard
-            .series
-            .get(&key.server_id)
-            .and_then(|m| m.get(key.metric_key))
-            .and_then(|d| d.get(key.dim_hash))
-            .map(|s| s.ring.iter().copied().collect())
-            .unwrap_or_default()
+        shard.samples_of(key)
     }
 }
 
@@ -627,17 +453,13 @@ impl IdleSweeper {
 }
 
 // ---------------------------------------------------------------------------
-// One evaluator only: presence beat
+// One evaluator only: the presence beat is in `presence_watch.rs` (the NATS part, layer `adapters`)
 // ---------------------------------------------------------------------------
 
-/// The NATS subject the evaluators announce themselves on.
-pub(crate) const PRESENCE_SUBJECT: &str = "vezha.alert-evaluator.presence";
-
-/// How often an evaluator announces itself.
-pub(crate) const PRESENCE_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) mod presence_watch;
 
 /// Aborts its task when dropped, so a background task ends with the evaluator (the presence beat
-/// here, the rule-change watcher of `alert_eval`). It lives in this module, which `alert_eval`
+/// of `presence_watch`, the rule-change watcher of `alert_eval`). It lives in this module, which `alert_eval`
 /// imports, so that the dependency between the two goes one way only.
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
@@ -645,46 +467,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-/// Announces this evaluator on NATS and listens for others: logs an error when another one is
-/// alive. Runs until the returned handle is dropped (it aborts the task, as the rule-change
-/// watcher's does: the beat ends with the evaluator). Best effort: a NATS error only skips a beat.
-pub(crate) fn spawn_presence_watch(nats: async_nats::Client) -> AbortOnDrop {
-    use futures_util::StreamExt;
-    let own = Uuid::new_v4();
-    AbortOnDrop(tokio::spawn(async move {
-        let started = Instant::now();
-        let mut tracker = PresenceTracker::new(own);
-        let mut sub = nats.subscribe(PRESENCE_SUBJECT).await.ok();
-        let mut beat = tokio::time::interval(PRESENCE_INTERVAL);
-        loop {
-            tokio::select! {
-                _ = beat.tick() => {
-                    let _ = nats.publish(PRESENCE_SUBJECT, presence_beat(own).into()).await;
-                }
-                msg = async {
-                    match sub.as_mut() {
-                        Some(s) => s.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(msg) = msg else {
-                        sub = None;
-                        continue;
-                    };
-                    let Some(instance) = parse_presence_beat(&msg.payload) else { continue };
-                    let now_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-                    if let Some(others) = tracker.heard(instance, now_ms) {
-                        error!(
-                            others,
-                            "alert_eval: another alert-evaluator is running; the sliding windows are per process, so this is only correct while every evaluator receives every sample (no NATS queue group); with a queue group alerts would silently stop firing. Run ONE alert-evaluator"
-                        );
-                    }
-                }
-            }
-        }
-    }))
 }
 
 #[cfg(test)]

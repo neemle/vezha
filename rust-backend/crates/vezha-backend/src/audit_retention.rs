@@ -44,6 +44,14 @@
 //! of a row that is already gone changes nothing. A cluster deletion cascades into `audit_log`
 //! by its foreign key and is not touched by the worker; a row the cascade holds is skipped.
 //!
+//! TWO classes of rows, TWO statements (VEZHA-25, TL-V25-01): the ordinary rows (action not starting with
+//! `Mcp`) go after the global days, the `Mcp` rows after the longer of the global days and 180. A run sends
+//! the ordinary statement until a short batch, then the `Mcp` one until a short batch (so a run is two
+//! statements at the least, `RunOutcome::batches` counts both), and the cap of the run is shared. One
+//! statement with the exception as an `OR` cost 2.5 to 3.7 seconds a batch with 1.5 million retained `Mcp`
+//! rows and could not use any partial index; the split can (the owner's optional
+//! `CREATE INDEX CONCURRENTLY ... WHERE left(action, 3) <> 'Mcp'`, TESTING.md) and is no slower without it.
+//!
 //! The rows go by `created_at` and the statement is served by `idx_audit_log_created_at`
 //! (before VEZHA-206 the table had only `(cluster_id, created_at DESC)`, which does not serve a
 //! cutoff over all clusters).
@@ -208,31 +216,63 @@ pub(crate) fn wait_after(outcome: &RunOutcome) -> Duration {
     }
 }
 
-/// One batch: the oldest due rows, taken `FOR UPDATE SKIP LOCKED`, deleted by id. `$1` the
-/// retention in days, `$2` the batch size. A row whose action starts with `Mcp` is due only when it
-/// is also older than [`MCP_RETENTION_DAYS`] (decision Q8).
+/// One batch of ORDINARY rows (every action that does not start with `Mcp`): the oldest due rows, taken
+/// `FOR UPDATE SKIP LOCKED`, deleted by id. `$1` the retention in days, `$2` the batch size.
+///
+/// The `Mcp` rows have their own statement ([`DELETE_MCP_BATCH_SQL`], TL-V25-01): the first version put
+/// the exception into this one `WHERE` as an `OR`, which no partial index can serve (measured with 1.5
+/// million retained `Mcp` rows: 4.7 s and 1.5 million heap rows read per batch, with or without the
+/// partial index). The predicate `left(action, 3) <> 'Mcp'` is the one the owner's OPTIONAL partial index
+/// carries (`CREATE INDEX CONCURRENTLY ... ON audit_log (created_at) WHERE left(action, 3) <> 'Mcp'`,
+/// TESTING.md, "VEZHA-25 wave A hardening batch"): it implies the index predicate, so the planner can use
+/// the index and skip the retained `Mcp` rows altogether. Without the index the statement is the plan of
+/// the old one (an index scan on `idx_audit_log_created_at` with a filter), no worse than before.
 pub(crate) const DELETE_BATCH_SQL: &str = "\
 WITH doomed AS ( \
   SELECT id FROM audit_log \
   WHERE created_at < NOW() - make_interval(days => $1::INT) \
-    AND (left(action, 3) <> 'Mcp' OR created_at < NOW() - interval '180 days') \
+    AND left(action, 3) <> 'Mcp' \
   ORDER BY created_at \
   LIMIT $2 \
   FOR UPDATE SKIP LOCKED \
 ) \
 DELETE FROM audit_log a USING doomed d WHERE a.id = d.id";
 
-/// The rows a cutoff makes due, and the oldest of them. `$1` the retention in days.
-/// The count is BOUNDED: it looks at the oldest `DUE_COUNT_LIMIT + 1` due rows only (an index scan
-/// that stops there, whatever the backlog), so the report of a table that never was pruned is
-/// cheap; `min` of the oldest rows is the oldest row.
+/// One batch of `Mcp` rows (decision Q8): the same shape, the cutoff the LONGER of the global setting and
+/// [`MCP_RETENTION_DAYS`] (`GREATEST`), so a global setting longer than 180 days keeps them as long as
+/// everything else. `$1` the global retention in days (the same parameter as above), `$2` the batch size.
+/// The scan of `idx_audit_log_created_at` stops at the first batch's worth of due rows: nothing older than
+/// 180 days is left in the table except `Mcp` rows that are due now, so no further index is needed.
+pub(crate) const DELETE_MCP_BATCH_SQL: &str = "\
+WITH doomed AS ( \
+  SELECT id FROM audit_log \
+  WHERE created_at < NOW() - make_interval(days => GREATEST($1::INT, 180)) \
+    AND left(action, 3) = 'Mcp' \
+  ORDER BY created_at \
+  LIMIT $2 \
+  FOR UPDATE SKIP LOCKED \
+) \
+DELETE FROM audit_log a USING doomed d WHERE a.id = d.id";
+
+/// The rows a cutoff makes due, and the oldest of them. `$1` the retention in days. Two bounded
+/// halves, the ordinary rows and the `Mcp` rows, each with the predicate of its delete statement.
+/// The count is BOUNDED: each half looks at the oldest `DUE_COUNT_LIMIT + 1` due rows only (an index
+/// scan that stops there, whatever the backlog), so the report of a table that never was pruned is
+/// cheap; `min` of the oldest rows is the oldest row. The sum of the halves can be twice the limit;
+/// anything over the limit is reported as "over".
 pub(crate) const DUE_SQL: &str = "\
 SELECT count(*)::BIGINT, min(created_at)::TEXT FROM ( \
-  SELECT created_at FROM audit_log \
-  WHERE created_at < NOW() - make_interval(days => $1::INT) \
-    AND (left(action, 3) <> 'Mcp' OR created_at < NOW() - interval '180 days') \
-  ORDER BY created_at \
-  LIMIT 1000001 \
+  (SELECT created_at FROM audit_log \
+   WHERE created_at < NOW() - make_interval(days => $1::INT) \
+     AND left(action, 3) <> 'Mcp' \
+   ORDER BY created_at \
+   LIMIT 1000001) \
+  UNION ALL \
+  (SELECT created_at FROM audit_log \
+   WHERE created_at < NOW() - make_interval(days => GREATEST($1::INT, 180)) \
+     AND left(action, 3) = 'Mcp' \
+   ORDER BY created_at \
+   LIMIT 1000001) \
 ) due";
 
 /// How many due rows the report counts exactly; more is reported as "over" this.
@@ -318,44 +358,69 @@ pub(crate) async fn run_once(
         return outcome;
     };
     let mut failure: Option<String> = None;
-    loop {
-        let room = limits
-            .max_rows_per_run
-            .saturating_sub(i64::try_from(outcome.deleted).unwrap_or(i64::MAX));
-        if room <= 0 {
-            // the cap is reached: more rows are due only if the last batch was full, which is
-            // how the loop got here
-            outcome.capped = true;
-            break;
-        }
-        let size = limits.batch_rows.min(room).max(1);
-        let attempt = tokio::time::timeout(
-            limits.statement_timeout.saturating_add(BACKSTOP),
-            client.execute(DELETE_BATCH_SQL, &[&days_param, &size]),
-        )
-        .await;
-        match attempt {
-            Ok(Ok(rows)) => {
-                outcome.batches += 1;
-                outcome.deleted += rows;
-                if i64::try_from(rows).unwrap_or(i64::MAX) < size {
-                    break; // a short batch: nothing (more) is due
+    // two statements in a fixed order, the ordinary rows and then the `Mcp` rows (TL-V25-01), each
+    // until a short batch; the cap and a failure end the whole run
+    'classes: for (index, sql) in [DELETE_BATCH_SQL, DELETE_MCP_BATCH_SQL]
+        .into_iter()
+        .enumerate()
+    {
+        let mcp = index == 1;
+        let class_started = std::time::Instant::now();
+        let deleted_before = outcome.deleted;
+        let mut stop = false;
+        loop {
+            let room = limits
+                .max_rows_per_run
+                .saturating_sub(i64::try_from(outcome.deleted).unwrap_or(i64::MAX));
+            if room <= 0 {
+                // the cap is reached: more rows are due only if the last batch was full, which is
+                // how the loop got here
+                outcome.capped = true;
+                stop = true;
+                break;
+            }
+            let size = limits.batch_rows.min(room).max(1);
+            let attempt = tokio::time::timeout(
+                limits.statement_timeout.saturating_add(BACKSTOP),
+                client.execute(sql, &[&days_param, &size]),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(rows)) => {
+                    outcome.batches += 1;
+                    outcome.deleted += rows;
+                    if i64::try_from(rows).unwrap_or(i64::MAX) < size {
+                        break; // a short batch: nothing (more) of this class is due
+                    }
+                }
+                Ok(Err(err)) => {
+                    outcome.failed = true;
+                    failure = Some(crate::error_chain(&err));
+                    stop = true;
+                    break;
+                }
+                Err(_) => {
+                    outcome.failed = true;
+                    failure = Some("the statement did not finish in time".to_string());
+                    stop = true;
+                    break;
                 }
             }
-            Ok(Err(err)) => {
-                outcome.failed = true;
-                failure = Some(crate::error_chain(&err));
-                break;
-            }
-            Err(_) => {
-                outcome.failed = true;
-                failure = Some("the statement did not finish in time".to_string());
-                break;
+            if !limits.pause.is_zero() {
+                tokio::time::sleep(limits.pause).await;
             }
         }
-        if !limits.pause.is_zero() {
-            tokio::time::sleep(limits.pause).await;
+        if mcp {
+            crate::metrics::record_mcp_retention_run(
+                class_started.elapsed(),
+                outcome.deleted - deleted_before,
+            );
         }
+        if stop {
+            break 'classes;
+        }
+        // (no pause between the classes: the statement that ended the first one was a short batch, the
+        // pause is for the full ones that follow each other)
     }
     if outcome.deleted > 0 {
         crate::metrics::audit_retention_deleted().inc_by(outcome.deleted);

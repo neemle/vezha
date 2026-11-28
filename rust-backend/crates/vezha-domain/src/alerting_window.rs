@@ -2,8 +2,15 @@
 //! `rust-backend/TESTING.md` `## VEZHA-34 D3a`): the constants, the expiry and quota arithmetic, the continuation rule of a
 //! window (`window_continues`), the ring and running sum of one series (`Series`), the refusal reasons, the sample and
 //! series keys, and the presence tracker of the "one evaluator only" watch. Moved out of
-//! `vezha-backend/src/alert_window.rs`; the shard with its cap and quota decision (it logs and reads the monotonic clock),
-//! the cluster map, the clock, the idle sweeper and the NATS watch stayed there (step B).
+//! `vezha-backend/src/alert_window.rs`.
+//!
+//! Step B (VEZHA-34 D3b-W) moved the SHARD here too: the windows of ONE cluster, with the memory cap of the cluster, the quota
+//! of a server, the idle sweeps and the two rate limits of the refusal log lines. It is a pure state machine: every method
+//! takes the time as an argument (`now_ms`, milliseconds on a monotonic clock, a plain integer: the crate never reads a
+//! clock) and nothing logs. What the shard used to log with `warn!` inside [`Shard::admit`] it now RETURNS, as a
+//! [`RefusalLog`] (which line, and the counters as they were at that moment); the runner in the backend
+//! (`vezha-backend/src/alert_window.rs`: the cluster map and its locks, the clock, the idle sweeper) turns it into the same
+//! `warn!` line. The NATS presence watch stays in the backend (`alert_window/presence_watch.rs`: tokio and NATS).
 use std::collections::{HashMap, VecDeque};
 use uuid::Uuid;
 
@@ -94,19 +101,23 @@ pub fn window_continues(
 
 /// The ring of one series: the last values, their running sum and the sample that was stored
 /// last (`session`, `seq`).
+///
+/// The fields are private to the crate (VEZHA-34 D3b-W, the QA note Q5 of D3a2): the ring invariants (`sum` is the sum of
+/// `ring`, `ring.len() <= window_size`, `last_was_finite` is the finiteness of the newest value, `last_ms` is the last write)
+/// hold only because [`Series::push`] is the one writer, and the shard reads the series through [`Shard`]'s observers.
 pub struct Series {
     /// The size the ring was built for; a different `window_size` starts the window over (as a
     /// stored Redis ring of another size was discarded).
-    pub window_size: usize,
+    pub(crate) window_size: usize,
     /// The values, oldest first, at most `window_size`.
-    pub ring: VecDeque<f64>,
-    pub sum: f64,
-    pub last_session: String,
-    pub last_seq: u64,
+    pub(crate) ring: VecDeque<f64>,
+    pub(crate) sum: f64,
+    pub(crate) last_session: String,
+    pub(crate) last_seq: u64,
     /// Whether the newest value is a finite number (see "Known differences", 2).
-    pub last_was_finite: bool,
+    pub(crate) last_was_finite: bool,
     /// When the series was last written, in ms on the window clock (the idle clock).
-    pub last_ms: i64,
+    pub(crate) last_ms: i64,
 }
 
 impl Series {
@@ -190,6 +201,319 @@ pub struct SeriesRef<'a> {
     pub dim_hash: &'a str,
 }
 
+/// `server_id -> metric_key -> labels_hash -> series`: three levels so that a lookup by
+/// `&str` allocates nothing.
+type SeriesMap = HashMap<Uuid, HashMap<String, HashMap<String, Series>>>;
+
+/// The windows of ONE cluster.
+pub struct Shard {
+    series: SeriesMap,
+    series_count: usize,
+    /// How many series each server holds (the quota counter): raised when a series is added,
+    /// lowered when one is removed or swept; a server that holds none has no entry.
+    per_server: HashMap<Uuid, usize>,
+    max_series: usize,
+    max_per_server: usize,
+    last_sweep_ms: i64,
+    /// Every refused sample, whatever the reason.
+    refused_total: u64,
+    /// The refused samples whose server was at its quota (a part of `refused_total`).
+    quota_refused_total: u64,
+    last_cap_log_ms: Option<i64>,
+    last_quota_log_ms: Option<i64>,
+}
+
+impl Shard {
+    pub fn new(max_series: usize, max_per_server: usize, now_ms: i64) -> Self {
+        let max_series = max_series.max(1);
+        Shard {
+            series: HashMap::new(),
+            series_count: 0,
+            per_server: HashMap::new(),
+            max_series,
+            max_per_server: max_per_server.max(1),
+            last_sweep_ms: now_ms,
+            refused_total: 0,
+            quota_refused_total: 0,
+            last_cap_log_ms: None,
+            last_quota_log_ms: None,
+        }
+    }
+
+    /// Drops the series idle for the retention; returns how many. The quota counters of the
+    /// servers go down with them.
+    pub fn sweep(&mut self, now_ms: i64) -> usize {
+        let Shard {
+            series, per_server, ..
+        } = self;
+        let mut dropped = 0;
+        series.retain(|server, by_metric| {
+            let mut gone = 0;
+            by_metric.retain(|_, by_dim| {
+                let before = by_dim.len();
+                by_dim.retain(|_, s| !is_expired(s.last_ms, now_ms));
+                gone += before - by_dim.len();
+                !by_dim.is_empty()
+            });
+            release(per_server, *server, gone);
+            dropped += gone;
+            !by_metric.is_empty()
+        });
+        self.series_count -= dropped;
+        self.last_sweep_ms = now_ms;
+        dropped
+    }
+
+    /// Why a new series of `server_id` cannot be added now, or `None` when it can. The cap of the
+    /// cluster comes first: it is the larger bound and the one that needs the operator.
+    fn refusal_for(&self, server_id: Uuid) -> Option<Refusal> {
+        if self.series_count >= self.max_series {
+            Some(Refusal::ClusterCap)
+        } else if self.per_server.get(&server_id).copied().unwrap_or(0) >= self.max_per_server {
+            Some(Refusal::ServerQuota)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a NEW series of `server_id` may be added now. Below the cap of the cluster and the
+    /// quota of the server: yes. Otherwise the idle series are reclaimed first (a sweep, at most
+    /// once per [`CAP_SWEEP_INTERVAL_MS`]); when that frees no room the series is REFUSED: counted,
+    /// and logged at most once a minute per reason. An established series is never evicted.
+    pub fn admit(&mut self, now_ms: i64, server_id: Uuid) -> Admit {
+        let Some(mut refusal) = self.refusal_for(server_id) else {
+            return Admit::Admitted;
+        };
+        if now_ms.saturating_sub(self.last_sweep_ms) >= CAP_SWEEP_INTERVAL_MS {
+            self.sweep(now_ms);
+            match self.refusal_for(server_id) {
+                None => return Admit::Admitted,
+                Some(still) => refusal = still,
+            }
+        }
+        self.refused_total += 1;
+        let log_due = |last: Option<i64>| {
+            last.is_none_or(|at| now_ms.saturating_sub(at) >= REFUSAL_LOG_INTERVAL_MS)
+        };
+        // the ONE edit of the body (VEZHA-34 D3b-W): where there was a `warn!` there is now the decision to log, with the
+        // counters copied as they are at this moment; the rate limit (`last_*_log_ms`) is still decided and recorded here
+        let mut log = None;
+        match refusal {
+            Refusal::ClusterCap => {
+                if log_due(self.last_cap_log_ms) {
+                    self.last_cap_log_ms = Some(now_ms);
+                    log = Some(RefusalLog::ClusterCap {
+                        server_id,
+                        refused_total: self.refused_total,
+                        max_series: self.max_series,
+                    });
+                }
+            }
+            Refusal::ServerQuota => {
+                self.quota_refused_total += 1;
+                if log_due(self.last_quota_log_ms) {
+                    self.last_quota_log_ms = Some(now_ms);
+                    log = Some(RefusalLog::ServerQuota {
+                        server_id,
+                        refused_total: self.refused_total,
+                        quota_refused_total: self.quota_refused_total,
+                        max_series_per_server: self.max_per_server,
+                    });
+                }
+            }
+        }
+        Admit::Refused { refusal, log }
+    }
+
+    /// Stores one sample of a series: the windowed average (`None` while warming up, and for a NEW series the shard
+    /// refuses) and, when the refusal is one the runner must log now, the line to log ([`Pushed`]).
+    pub fn push(
+        &mut self,
+        now_ms: i64,
+        key: &SeriesRef<'_>,
+        sample: &Sample<'_>,
+        window_size: usize,
+    ) -> Pushed {
+        if now_ms.saturating_sub(self.last_sweep_ms) >= SWEEP_INTERVAL_MS {
+            self.sweep(now_ms);
+        }
+        // is there a live series?
+        let alive = self
+            .series
+            .get(&key.server_id)
+            .and_then(|m| m.get(key.metric_key))
+            .and_then(|d| d.get(key.dim_hash))
+            .is_some_and(|s| !is_expired(s.last_ms, now_ms));
+        if !alive {
+            // an expired one is dropped (the Redis key had vanished), a missing one is new
+            self.remove(key);
+            if let Admit::Refused { log, .. } = self.admit(now_ms, key.server_id) {
+                return Pushed { average: None, log };
+            }
+            self.series
+                .entry(key.server_id)
+                .or_default()
+                .entry(key.metric_key.to_owned())
+                .or_default()
+                .insert(key.dim_hash.to_owned(), Series::fresh(window_size));
+            self.series_count += 1;
+            *self.per_server.entry(key.server_id).or_insert(0) += 1;
+        }
+        let series = self
+            .series
+            .get_mut(&key.server_id)
+            .and_then(|m| m.get_mut(key.metric_key))
+            .and_then(|d| d.get_mut(key.dim_hash))
+            .expect("the series was just ensured");
+        if series.window_size != window_size {
+            *series = Series::fresh(window_size);
+        }
+        Pushed {
+            average: series.push(now_ms, sample.value, sample.session_id, sample.seq),
+            log: None,
+        }
+    }
+
+    fn remove(&mut self, key: &SeriesRef<'_>) {
+        if let Some(by_metric) = self.series.get_mut(&key.server_id) {
+            if let Some(by_dim) = by_metric.get_mut(key.metric_key) {
+                if by_dim.remove(key.dim_hash).is_some() {
+                    self.series_count -= 1;
+                    release(&mut self.per_server, key.server_id, 1);
+                }
+                if by_dim.is_empty() {
+                    by_metric.remove(key.metric_key);
+                }
+            }
+            if by_metric.is_empty() {
+                self.series.remove(&key.server_id);
+            }
+        }
+    }
+}
+
+/// The line the runner must log for a refused series: which of the two, and what the line carries, copied from the shard AT
+/// THE MOMENT the decision was made (the counters of later refusals do not change a decision already returned). The text, the
+/// level and the target of the line belong to the runner (`vezha-backend/src/alert_window.rs`), which logs it; so does the id of the cluster (a shard is the windows of ONE cluster and does not carry its id: the runner knows it).
+#[must_use = "a refusal line that is dropped is a refusal nobody logs"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalLog {
+    /// The cap of the cluster: `server_id` is the server whose series was refused first in this minute.
+    ClusterCap {
+        server_id: Uuid,
+        /// Every refused sample so far, this one included.
+        refused_total: u64,
+        max_series: usize,
+    },
+    /// The quota of one server.
+    ServerQuota {
+        server_id: Uuid,
+        /// Every refused sample so far, this one included, whatever the reason.
+        refused_total: u64,
+        /// The refused samples whose server was at its quota so far, this one included.
+        quota_refused_total: u64,
+        max_series_per_server: usize,
+    },
+}
+
+/// The answer of [`Shard::admit`].
+#[must_use = "an admission that is not read is a series added or refused without anyone knowing, and its log line is lost"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// The new series may be added.
+    Admitted,
+    /// The new series is refused (counted); `log` is the line to log now, if the rate limit of this reason lets one out.
+    Refused {
+        refusal: Refusal,
+        log: Option<RefusalLog>,
+    },
+}
+
+/// The answer of [`Shard::push`].
+#[must_use = "a push whose answer is dropped loses the average and the refusal line"]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pushed {
+    /// The windowed average, `None` while warming up and for a refused series.
+    pub average: Option<f64>,
+    /// The line to log, when a refusal of this push is one the rate limit lets out.
+    pub log: Option<RefusalLog>,
+}
+
+/// What a shard holds, for the runner's diagnostics and tests. Nothing here changes the shard.
+impl Shard {
+    /// How many series the shard holds.
+    pub fn series_count(&self) -> usize {
+        self.series_count
+    }
+
+    /// Every refused sample so far, whatever the reason.
+    pub fn refused_total(&self) -> u64 {
+        self.refused_total
+    }
+
+    /// The refused samples whose server was at its quota (a part of [`Self::refused_total`]).
+    pub fn quota_refused_total(&self) -> u64 {
+        self.quota_refused_total
+    }
+
+    /// How many series one server holds.
+    pub fn series_of_server(&self, server_id: Uuid) -> usize {
+        self.series
+            .get(&server_id)
+            .map_or(0, |m| m.values().map(HashMap::len).sum())
+    }
+
+    /// How many samples all the series hold together.
+    pub fn sample_count(&self) -> usize {
+        self.series
+            .values()
+            .flat_map(HashMap::values)
+            .flat_map(HashMap::values)
+            .map(|s| s.ring.len())
+            .sum()
+    }
+
+    /// The values a series holds, oldest first; empty when it has none.
+    pub fn samples_of(&self, key: &SeriesRef<'_>) -> Vec<f64> {
+        self.series
+            .get(&key.server_id)
+            .and_then(|m| m.get(key.metric_key))
+            .and_then(|d| d.get(key.dim_hash))
+            .map(|s| s.ring.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// What disagrees in the shard, or `None` when it is consistent: the series count, and the quota counter of each server
+    /// against the series it really holds (and no counter of a server that holds none), no server over its quota and no shard
+    /// over its cap. The first disagreement is described.
+    pub fn inconsistency(&self) -> Option<String> {
+        let mut total = 0;
+        for (server, by_metric) in &self.series {
+            let held: usize = by_metric.values().map(HashMap::len).sum();
+            if held == 0 {
+                return Some(format!("an empty server entry {server}"));
+            }
+            if self.per_server.get(server).copied() != Some(held) {
+                return Some(format!("the quota counter of server {server}"));
+            }
+            if held > self.max_per_server {
+                return Some(format!("server {server} holds {held}, over its quota"));
+            }
+            total += held;
+        }
+        if self.per_server.len() != self.series.len() {
+            return Some("a quota counter for a server that holds nothing".to_owned());
+        }
+        if self.series_count != total {
+            return Some("series_count".to_owned());
+        }
+        if total > self.max_series {
+            return Some("over the cap".to_owned());
+        }
+        None
+    }
+}
+
 /// How long a peer counts as alive after its last beat, in milliseconds (three beats).
 pub const PEER_ALIVE_MS: i64 = 30_000;
 
@@ -199,7 +523,7 @@ pub const PEER_LOG_INTERVAL_MS: i64 = 60_000;
 /// Tracks the beats of other evaluators (pure: the caller supplies the time).
 pub struct PresenceTracker {
     own: Uuid,
-    pub peers: HashMap<Uuid, i64>,
+    pub(crate) peers: HashMap<Uuid, i64>,
     last_logged_ms: Option<i64>,
 }
 
@@ -210,6 +534,11 @@ impl PresenceTracker {
             peers: HashMap::new(),
             last_logged_ms: None,
         }
+    }
+
+    /// How many other evaluators are tracked (the beats of the last [`PEER_ALIVE_MS`], at most 65).
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
     }
 
     /// A beat of `instance` was heard at `now_ms`. Returns the number of OTHER live evaluators
@@ -254,3 +583,14 @@ pub fn parse_presence_beat(payload: &[u8]) -> Option<Uuid> {
     let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
     value.get("instance")?.as_str()?.parse().ok()
 }
+
+// the tests of the shard are a child module (they read its private fields to corrupt a shard on purpose); at the END of the
+// file, like every test module (VEZHA-34 comment 8b036787)
+#[cfg(test)]
+#[path = "alerting_window_shard_tests.rs"]
+mod shard_tests;
+
+// the QA differential against the shard of the base commit (VEZHA-34 D3b-W QA): a second child module, same reason
+#[cfg(test)]
+#[path = "alerting_window_qa_tests.rs"]
+mod qa_tests;

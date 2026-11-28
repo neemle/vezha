@@ -338,13 +338,17 @@ async fn qa_140k_rows_batching_the_cap_and_concurrent_inserts_during_a_run() {
     assert_eq!(second.deleted, 20_000);
     assert_eq!(
         second.batches,
-        u32::try_from(20_000 / batch).unwrap() + 1,
-        "40 full batches and the empty one"
+        u32::try_from(20_000 / batch).unwrap() + 2,
+        "40 full batches, the empty one that ends the ordinary rows, and the statement of the Mcp rows (TL-V25-01)"
     );
     assert!(!second.capped && !second.failed);
 
     let third = run_once(&w.client, 30, &lim).await;
-    assert_eq!((third.deleted, third.batches), (0, 1));
+    assert_eq!(
+        (third.deleted, third.batches),
+        (0, 2),
+        "one statement for each class"
+    );
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let (inserted, worst) = writer.await.unwrap();

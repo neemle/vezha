@@ -513,6 +513,11 @@ pub(crate) async fn create_mcp_token(
     }
     .await;
     let expires_at = finish(tx, outcome, "failed to commit the token").await?;
+    // TL-V25-02: a token this process has just created EXISTS, so it is marked seen-valid now and its first
+    // use is never asked of the brake on credentials that fail: a flood from its own source cannot hold up
+    // the first call of a token minted while it lasts. Only THIS replica knows (the set is in process): the
+    // first call of the token on another replica is still braked while a flood is on there.
+    state.mcp.known.remember(generated.hash, token_id);
 
     let body = json!({
         "id": token_id.to_string(),

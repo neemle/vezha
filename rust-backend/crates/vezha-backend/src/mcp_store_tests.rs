@@ -845,16 +845,22 @@ async fn an_unfinished_call_is_shown_as_unknown_once_it_is_old_enough() {
 fn the_mcp_retention_in_the_statements_is_the_constant() {
     let days = crate::audit_retention::MCP_RETENTION_DAYS;
     assert_eq!(days, 180);
+    // TL-V25-01: the Mcp statement and the Mcp half of the report carry the constant (the longer of it and
+    // the global setting); the ordinary statement carries none
+    for sql in [
+        crate::audit_retention::DELETE_MCP_BATCH_SQL,
+        crate::audit_retention::DUE_SQL,
+    ] {
+        assert!(sql.contains(&format!("GREATEST($1::INT, {days})")), "{sql}");
+        assert!(sql.contains("left(action, 3) = 'Mcp'"), "{sql}");
+    }
     for sql in [
         crate::audit_retention::DELETE_BATCH_SQL,
         crate::audit_retention::DUE_SQL,
     ] {
-        assert!(
-            sql.contains(&format!("created_at < NOW() - interval '{days} days'")),
-            "{sql}"
-        );
         assert!(sql.contains("left(action, 3) <> 'Mcp'"), "{sql}");
     }
+    assert!(!crate::audit_retention::DELETE_BATCH_SQL.contains(&days.to_string()));
 }
 
 /// Rows whose action starts with `Mcp` are kept for 180 days while the others go at 30; past 180 they
@@ -934,6 +940,73 @@ async fn mcp_audit_rows_are_kept_180_days_and_the_others_30() {
     seed("TerminalOpen", 100).await;
     let outcome = run_once(&world.client, 365, &limits).await;
     assert_eq!(outcome.deleted, 0, "{outcome:?}");
+}
+
+/// TL-V25-01 (the split): the `Mcp` class follows the LONGER of the global days and 180 (a global setting of
+/// 190 days removes an `Mcp` row of 200 days and keeps one of 185), the ordinary class the global days, and
+/// both classes share the one cap of a run (the ordinary rows first, then the `Mcp` rows in the runs that
+/// follow). `count_due` reports both halves.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tl_the_mcp_class_follows_the_longer_of_the_global_days_and_180_and_the_two_classes_share_the_cap()
+ {
+    use crate::audit_retention::{RunLimits, count_due, run_once};
+    let world = World::create().await;
+    let seed = |action: &'static str, age_days: i32, n: i32| {
+        let sql = format!(
+            "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type, created_at) \
+             SELECT '{}', 'User', '{}', '{action}', 'Server', NOW() - make_interval(days => {age_days}) \
+             FROM generate_series(1, {n})",
+            world.cluster, world.owner.id
+        );
+        let world = &world;
+        async move { world.exec(&sql).await }
+    };
+    let count = |action_like: &'static str| {
+        let sql = format!("SELECT count(*)::text FROM audit_log WHERE action LIKE '{action_like}'");
+        let world = &world;
+        async move { world.scalar(&sql).await }
+    };
+    let limits = |batch_rows: i64, max_rows_per_run: i64| RunLimits {
+        batch_rows,
+        max_rows_per_run,
+        pause: Duration::ZERO,
+        statement_timeout: Duration::from_secs(30),
+    };
+    seed("TerminalOpen", 195, 30).await;
+    seed("McpCall", 185, 30).await;
+    seed("McpCall", 200, 30).await;
+    // the report: 30 ordinary rows are older than 190 days, and one Mcp half of 30 (200 days)
+    let due = count_due(&world.client, 190).await.unwrap();
+    assert_eq!(due.rows, 60, "{due:?}");
+    let outcome = run_once(&world.client, 190, &limits(25, 1_000)).await;
+    assert!(!outcome.failed && !outcome.capped, "{outcome:?}");
+    assert_eq!(outcome.deleted, 60, "{outcome:?}");
+    assert_eq!(count("TerminalOpen").await, "0");
+    assert_eq!(
+        count("McpCall").await,
+        "30",
+        "only the 185-day rows are left"
+    );
+    // a global setting of 30 days leaves the Mcp rows to their own 180: the 185-day rows go now
+    let outcome = run_once(&world.client, 30, &limits(25, 1_000)).await;
+    assert_eq!(outcome.deleted, 30, "{outcome:?}");
+    assert_eq!(count("McpCall").await, "0");
+
+    // one cap for the two classes: 40 ordinary and 40 Mcp rows due, 50 per run
+    seed("TerminalOpen", 100, 40).await;
+    seed("McpCall", 300, 40).await;
+    let first = run_once(&world.client, 30, &limits(10, 50)).await;
+    assert_eq!((first.deleted, first.capped), (50, true), "{first:?}");
+    assert_eq!(
+        count("TerminalOpen").await,
+        "0",
+        "the ordinary rows go first"
+    );
+    assert_eq!(count("McpCall").await, "30");
+    let second = run_once(&world.client, 30, &limits(10, 50)).await;
+    assert_eq!((second.deleted, second.capped), (30, false), "{second:?}");
+    assert_eq!(count("Mcp%").await, "0");
 }
 
 /// The audit read shows the TOKEN's name as the actor of an MCP row, never the e-mail of the human the

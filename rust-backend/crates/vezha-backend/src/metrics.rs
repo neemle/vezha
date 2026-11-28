@@ -21,6 +21,8 @@ pub struct VezhaMetrics {
     pub client_cert: ClientCertOutcomes,
     /// The storage-health gauges of the metrics database and their cache (VEZHA-2 S1).
     pub storage: crate::storage_health::StorageGauges,
+    /// The MCP module's series (VEZHA-25, TL-V25-04): none until MCP counts something.
+    pub mcp: McpMetrics,
 }
 
 /// Audit rows that could NOT be written (VEZHA-214): the pool had no connection or the insert
@@ -60,10 +62,208 @@ pub fn audit_retention_panics() -> &'static Counter<u64, AtomicU64> {
 
 /// `McpCall` audit rows written by this process (VEZHA-25 A5, TL-A3-02: the volume of the MCP audit, which
 /// has its own retention of 180 days): one per performed call and one per coalesced refusal. Process-wide and
-/// NOT in the scrape registry, like `audit_write_failures` and for the same reason; the owner reads the table.
+/// NOT in the scrape registry, like `audit_write_failures` and for the same reason; the same count, by
+/// status, is `vezha_mcp_audit_rows_total` of [`McpMetrics`] (TL-V25-04), which a state owns.
 pub fn mcp_audit_rows_written() -> &'static Counter<u64, AtomicU64> {
     static WRITTEN: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
     WRITTEN.get_or_init(Counter::default)
+}
+
+type LabelSet = Vec<(&'static str, &'static str)>;
+
+/// The metrics of the MCP module (VEZHA-25, TL-V25-04). One handle per [`VezhaMetrics`], shared with its
+/// scrape registry (a clone shares the counts), like [`UnknownModeRows`]: a state counts alone, so the
+/// recorded `/metrics` snapshots do not depend on what another test did, and every series is a family
+/// that has none until something is counted, so a deployment with `MCP_ENABLED` unset exports no
+/// `vezha_mcp_*` line at all. Names and labels are fixed sets (no token, no path, no server, no cluster:
+/// the label values below are the whole vocabulary), so the series stay bounded and hold no secret.
+///
+/// * `vezha_mcp_calls_total{outcome}`: tool calls by how they ended: `ok`, `denied`, `error` (performed or
+///   refused by the rules) and `limited` (refused by the daily ceiling);
+/// * `vezha_mcp_refusals_total{cause}`: requests and calls answered 429, by cause: `brake` (a credential
+///   the process has not seen valid, braked per source or per process), `token_rate` (the token's own
+///   calls a minute), `byte_budget` (its bytes an hour), `daily_ceiling` (its cluster's calls a day);
+/// * `vezha_mcp_audit_rows_total{status}`: `McpCall` rows written, by the status they were written with
+///   (`started` is the intent row of a performed call);
+/// * `vezha_mcp_denials_coalesced_total`: refused calls whose row was NOT written because the token had
+///   one in the last minute (the count still goes on the next row);
+/// * `vezha_mcp_calls_unfinished`: rows of calls still `started` after 5 minutes (outcome unknown), read at
+///   the scrape; set only while MCP is on;
+/// * `vezha_mcp_unfinished_read_errors_total`: readings of that gauge that failed (the statement ran out of its
+///   2 second `statement_timeout`, the database refused, no connection); the gauge keeps its last value;
+/// * `vezha_mcp_retention_run_seconds` and `vezha_mcp_retention_deleted_total`: the last run of the
+///   audit retention on the `Mcp` rows (its duration, and the rows it removed, summed), set by the worker of
+///   the process that runs it.
+#[derive(Clone, Debug, Default)]
+pub struct McpMetrics {
+    calls: Family<LabelSet, Counter<u64, AtomicU64>>,
+    refusals: Family<LabelSet, Counter<u64, AtomicU64>>,
+    audit_rows: Family<LabelSet, Counter<u64, AtomicU64>>,
+    // (not families: they have no label; they are registered only while MCP is on, see `new_with_mcp`)
+    coalesced: Counter<u64, AtomicU64>,
+    unfinished: Gauge<i64, AtomicI64>,
+    unfinished_read_errors: Counter<u64, AtomicU64>,
+    retention_seconds: Gauge<f64, AtomicU64>,
+    retention_deleted: Counter<u64, AtomicU64>,
+}
+
+impl McpMetrics {
+    /// A tool call that ended as `outcome` (`audit::Outcome::as_str`: `ok`, `denied`, `error`, `limited`;
+    /// `started` never ends a call and is not counted).
+    pub fn call(&self, outcome: &'static str) {
+        if matches!(outcome, "ok" | "denied" | "error" | "limited") {
+            self.calls.get_or_create(&vec![("outcome", outcome)]).inc();
+        }
+    }
+
+    /// A 429 of `cause` (`brake`, `token_rate`, `byte_budget`, `daily_ceiling`).
+    pub fn refusal(&self, cause: &'static str) {
+        self.refusals.get_or_create(&vec![("cause", cause)]).inc();
+    }
+
+    /// An audit row written with `status`.
+    pub fn audit_row(&self, status: &'static str) {
+        self.audit_rows
+            .get_or_create(&vec![("status", status)])
+            .inc();
+    }
+
+    /// A refused call whose row was held back by the coalescer.
+    pub fn coalesced(&self) {
+        self.coalesced.inc();
+    }
+
+    /// The number of `started` rows older than the display bound, as the scrape read it.
+    pub fn set_unfinished(&self, rows: i64) {
+        self.unfinished.set(rows);
+    }
+
+    /// A reading of the unfinished-calls gauge that failed (a timeout included): the gauge keeps its last value.
+    pub fn unfinished_read_failed(&self) {
+        self.unfinished_read_errors.inc();
+    }
+
+    /// One run of the retention on the `Mcp` rows: how long it took and how many rows it removed.
+    pub fn retention_run(&self, elapsed: std::time::Duration, deleted: u64) {
+        self.retention_seconds.set(elapsed.as_secs_f64());
+        if deleted > 0 {
+            self.retention_deleted.inc_by(deleted);
+        }
+    }
+
+    /// The calls counted for `outcome` so far.
+    #[cfg(test)]
+    pub fn calls_of(&self, outcome: &'static str) -> u64 {
+        self.calls
+            .get(&vec![("outcome", outcome)])
+            .map_or(0, |counter| counter.get())
+    }
+
+    /// The 429s counted for `cause` so far.
+    #[cfg(test)]
+    pub fn refusals_of(&self, cause: &'static str) -> u64 {
+        self.refusals
+            .get(&vec![("cause", cause)])
+            .map_or(0, |counter| counter.get())
+    }
+
+    /// The rows counted for `status` so far.
+    #[cfg(test)]
+    pub fn audit_rows_of(&self, status: &'static str) -> u64 {
+        self.audit_rows
+            .get(&vec![("status", status)])
+            .map_or(0, |counter| counter.get())
+    }
+
+    /// The held-back refusals counted so far.
+    #[cfg(test)]
+    pub fn coalesced_total(&self) -> u64 {
+        self.coalesced.get()
+    }
+
+    /// The last reading of the unfinished rows (0 before the first).
+    #[cfg(test)]
+    pub fn unfinished_rows(&self) -> i64 {
+        self.unfinished.get()
+    }
+
+    /// The failed readings of the unfinished-calls gauge so far.
+    #[cfg(test)]
+    pub fn unfinished_read_errors(&self) -> u64 {
+        self.unfinished_read_errors.get()
+    }
+
+    /// The seconds of the last retention run on the `Mcp` rows (0 before the first).
+    #[cfg(test)]
+    pub fn retention_seconds_of_last_run(&self) -> f64 {
+        self.retention_seconds.get()
+    }
+
+    /// The `Mcp` rows the retention removed, as counted here.
+    #[cfg(test)]
+    pub fn retention_deleted_total(&self) -> u64 {
+        self.retention_deleted.get()
+    }
+
+    fn register(&self, registry: &mut Registry) {
+        registry.register(
+            "vezha_mcp_calls",
+            "MCP tool calls by how they ended: ok, denied, error, or limited (the daily ceiling of the cluster)",
+            self.calls.clone(),
+        );
+        registry.register(
+            "vezha_mcp_refusals",
+            "MCP requests and calls answered 429, by cause: brake, token_rate, byte_budget, daily_ceiling",
+            self.refusals.clone(),
+        );
+        registry.register(
+            "vezha_mcp_audit_rows",
+            "McpCall audit rows written by this process, by the status they were written with",
+            self.audit_rows.clone(),
+        );
+        registry.register(
+            "vezha_mcp_denials_coalesced",
+            "Refused MCP calls whose audit row was held back because the token already had one in the last minute",
+            self.coalesced.clone(),
+        );
+        registry.register(
+            "vezha_mcp_calls_unfinished",
+            "McpCall audit rows still started after 5 minutes: calls whose outcome was never recorded (read at the scrape, MCP on)",
+            self.unfinished.clone(),
+        );
+        registry.register(
+            "vezha_mcp_unfinished_read_errors",
+            "Readings of the unfinished-calls gauge that failed (a statement_timeout of 2 seconds included); the gauge keeps its last value",
+            self.unfinished_read_errors.clone(),
+        );
+        registry.register(
+            "vezha_mcp_retention_run_seconds",
+            "Seconds the last audit retention run took for the Mcp rows",
+            self.retention_seconds.clone(),
+        );
+        registry.register(
+            "vezha_mcp_retention_deleted",
+            "Mcp audit rows removed by the audit retention of this process",
+            self.retention_deleted.clone(),
+        );
+    }
+}
+
+/// The handle the audit retention worker records on (it has no `AppState`): the business API installs the
+/// one of its state when it starts the worker ([`install_mcp_retention_sink`]); a process that has not (a
+/// test, another mode) records nothing.
+static MCP_RETENTION_SINK: OnceLock<McpMetrics> = OnceLock::new();
+
+/// Installs the handle the worker records on; the first call wins.
+pub fn install_mcp_retention_sink(metrics: McpMetrics) {
+    let _ = MCP_RETENTION_SINK.set(metrics);
+}
+
+/// One run of the retention on the `Mcp` rows: see [`McpMetrics::retention_run`].
+pub fn record_mcp_retention_run(elapsed: std::time::Duration, deleted: u64) {
+    if let Some(sink) = MCP_RETENTION_SINK.get() {
+        sink.retention_run(elapsed, deleted);
+    }
 }
 
 /// Why the hub dropped a telemetry sample of a stream whose ingest mode is not Active
@@ -176,7 +376,19 @@ impl ClientCertOutcomes {
 }
 
 impl VezhaMetrics {
+    /// The metrics of a state with MCP off: no `vezha_mcp_*` family is registered, so the scrape has not
+    /// one line of the module, headers included (the recorded `/metrics` snapshot is the one of before
+    /// wave A). The production state is built by [`VezhaMetrics::new_with_mcp`]; this is the form the tests
+    /// use.
+    #[cfg(test)]
     pub fn new(ingest_mode_drops: IngestModeDrops) -> Arc<Self> {
+        Self::new_with_mcp(ingest_mode_drops, false)
+    }
+
+    /// The metrics of a state; `mcp_enabled` registers the families of [`McpMetrics`] (`MCP_ENABLED`). The
+    /// handle exists either way: a state that counts on it while the families are not registered is
+    /// counting into the void, which is what an MCP that is off does.
+    pub fn new_with_mcp(ingest_mode_drops: IngestModeDrops, mcp_enabled: bool) -> Arc<Self> {
         let mut registry = Registry::default();
 
         let connected_agents = Gauge::<i64, AtomicI64>::default();
@@ -233,6 +445,10 @@ impl VezhaMetrics {
 
         let storage = crate::storage_health::StorageGauges::default();
         storage.register(&mut registry);
+        let mcp = McpMetrics::default();
+        if mcp_enabled {
+            mcp.register(&mut registry);
+        }
 
         Arc::new(Self {
             client_cert,
@@ -244,6 +460,7 @@ impl VezhaMetrics {
             total_users,
             db_up,
             storage,
+            mcp,
         })
     }
 
@@ -251,5 +468,159 @@ impl VezhaMetrics {
         let mut buffer = String::new();
         encode(&mut buffer, &self.registry).unwrap();
         buffer
+    }
+}
+
+#[cfg(test)]
+mod mcp_metrics_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn scrape(metrics: &VezhaMetrics) -> String {
+        metrics.encode()
+    }
+
+    /// TL-V25-04: with MCP off no family is registered, so the scrape has not one `vezha_mcp_` line, headers
+    /// included (the recorded `/metrics` snapshot is the one of before wave A), whatever is counted on the
+    /// handle; with MCP on the families have their headers and no sample until something is counted.
+    #[test]
+    fn a_scrape_with_mcp_off_has_no_mcp_line_and_with_mcp_on_no_sample_before_a_count() {
+        let off = VezhaMetrics::new(IngestModeDrops::default());
+        assert!(!scrape(&off).contains("vezha_mcp_"));
+        off.mcp.call("ok");
+        off.mcp.refusal("brake");
+        off.mcp.set_unfinished(4);
+        assert!(
+            !scrape(&off).contains("vezha_mcp_"),
+            "MCP off: nothing is exported"
+        );
+        // a retention run with no sink installed records nothing anywhere
+        record_mcp_retention_run(Duration::from_secs(1), 5);
+        assert!(!scrape(&off).contains("vezha_mcp_"));
+
+        let on = VezhaMetrics::new_with_mcp(IngestModeDrops::default(), true);
+        let text = scrape(&on);
+        assert!(text.contains("# HELP vezha_mcp_calls "));
+        // the labelled families have no sample until a label value is counted; the four that have no label
+        // read 0
+        for labelled in [
+            "vezha_mcp_calls_total",
+            "vezha_mcp_refusals_total",
+            "vezha_mcp_audit_rows_total",
+        ] {
+            assert!(
+                !text.lines().any(|line| line.starts_with(labelled)),
+                "a sample of {labelled} before anything was counted:\n{text}"
+            );
+        }
+        for zero in [
+            "vezha_mcp_denials_coalesced_total 0",
+            "vezha_mcp_calls_unfinished 0",
+            "vezha_mcp_unfinished_read_errors_total 0",
+            "vezha_mcp_retention_run_seconds 0.0",
+            "vezha_mcp_retention_deleted_total 0",
+        ] {
+            assert!(text.lines().any(|line| line == zero), "{zero}:\n{text}");
+        }
+    }
+
+    /// Every series of the module, its name, unit and help, with the label values of the closed sets.
+    #[test]
+    fn the_series_of_the_module_have_fixed_names_labels_and_help() {
+        let metrics = VezhaMetrics::new_with_mcp(IngestModeDrops::default(), true);
+        let mcp = &metrics.mcp;
+        mcp.call("ok");
+        mcp.call("ok");
+        mcp.call("denied");
+        mcp.call("error");
+        mcp.call("limited");
+        mcp.call("started"); // never ends a call: not a series
+        mcp.call("anything else"); // not in the set: not a series
+        for cause in ["brake", "token_rate", "byte_budget", "daily_ceiling"] {
+            mcp.refusal(cause);
+        }
+        mcp.audit_row("started");
+        mcp.audit_row("ok");
+        mcp.coalesced();
+        mcp.set_unfinished(3);
+        mcp.unfinished_read_failed();
+        mcp.unfinished_read_failed();
+        mcp.retention_run(Duration::from_millis(2500), 7);
+        mcp.retention_run(Duration::from_millis(500), 0);
+        let text = scrape(&metrics);
+        for line in [
+            "vezha_mcp_calls_total{outcome=\"ok\"} 2",
+            "vezha_mcp_calls_total{outcome=\"denied\"} 1",
+            "vezha_mcp_calls_total{outcome=\"error\"} 1",
+            "vezha_mcp_calls_total{outcome=\"limited\"} 1",
+            "vezha_mcp_refusals_total{cause=\"brake\"} 1",
+            "vezha_mcp_refusals_total{cause=\"token_rate\"} 1",
+            "vezha_mcp_refusals_total{cause=\"byte_budget\"} 1",
+            "vezha_mcp_refusals_total{cause=\"daily_ceiling\"} 1",
+            "vezha_mcp_audit_rows_total{status=\"started\"} 1",
+            "vezha_mcp_audit_rows_total{status=\"ok\"} 1",
+            "vezha_mcp_denials_coalesced_total 1",
+            "vezha_mcp_calls_unfinished 3",
+            "vezha_mcp_unfinished_read_errors_total 2",
+            "vezha_mcp_retention_run_seconds 0.5",
+            "vezha_mcp_retention_deleted_total 7",
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing `{line}` in\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("started\"} 2") && !text.contains("anything"),
+            "{text}"
+        );
+        // every series has help text and a type
+        for family in [
+            "vezha_mcp_calls",
+            "vezha_mcp_refusals",
+            "vezha_mcp_audit_rows",
+            "vezha_mcp_denials_coalesced",
+            "vezha_mcp_calls_unfinished",
+            "vezha_mcp_unfinished_read_errors",
+            "vezha_mcp_retention_run_seconds",
+            "vezha_mcp_retention_deleted",
+        ] {
+            assert!(text.contains(&format!("# HELP {family} ")), "{family}");
+            assert!(text.contains(&format!("# TYPE {family} ")), "{family}");
+        }
+        // only closed vocabularies: no label carries anything but these keys
+        for line in text.lines().filter(|l| l.starts_with("vezha_mcp_")) {
+            if let Some(labels) = line.split_once('{').map(|(_, rest)| rest) {
+                let keys: Vec<&str> = labels
+                    .split_once('}')
+                    .unwrap()
+                    .0
+                    .split(',')
+                    .map(|pair| pair.split('=').next().unwrap())
+                    .collect();
+                assert!(
+                    keys.iter()
+                        .all(|k| ["outcome", "cause", "status"].contains(k)),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    /// The handle a state hands the runtime is the one its registry scrapes (a clone shares the counts),
+    /// and two states count alone.
+    #[test]
+    fn a_clone_shares_the_registry_and_two_states_count_alone() {
+        let one = VezhaMetrics::new_with_mcp(IngestModeDrops::default(), true);
+        let two = VezhaMetrics::new_with_mcp(IngestModeDrops::default(), true);
+        one.mcp.clone().call("ok");
+        assert_eq!(one.mcp.calls_of("ok"), 1);
+        assert!(scrape(&one).contains("vezha_mcp_calls_total{outcome=\"ok\"} 1"));
+        assert!(
+            !scrape(&two)
+                .lines()
+                .any(|line| line.starts_with("vezha_mcp_calls_total")),
+            "the second state counted what the first one did"
+        );
     }
 }
