@@ -33628,3 +33628,13 @@ No `VEZHA_TEST_*` variable was set for the plain tier (the preamble of the scrip
 * Hook-blocked and not worked around: one `rm -rf` of a stray target directory (replaced by `cargo clean` with that `CARGO_TARGET_DIR`), a `perl` line with a shell variable as command word, and several Bash lines with a heredoc or more than one `git` in a compound (the worktree-isolation hook: each was redone as separate plain commands, a file written with the editor tool, or the Edit tool). No history rewrite, no `git restore` / `checkout --`, no branch deletion, no stash; nothing pushed; no tracker ticket.
 * Host quirks, for the next dev: `docker exec -d` of a script file written a moment before may not find it (the bind mount lags): start it with `nohup bash /job/x.sh &` inside `docker exec bash -c`; a `cargo test` failure prints `error: test failed`, so a mutant script must look for `could not compile`, not `^error`; `docker cp` of a source file gives it a new modification time, which is what cargo needs.
 * **Branch:** `run8-d34stepb` (cut from `refactor/backend-hexagonal` `f4326ff5`), in the harness worktree `worktree-agent-a3de2a7b9ffc78c45`; no other branch was created.
+
+## VEZHA-34 D3b-W QA and TL review
+
+Independent QA and tech-lead review of slice D3b-W (alert_window step B: the pure shard state machine moves into `vezha-domain`), dev branch `run8-d34stepb` (tip `def21630`, main `f4326ff5` = D1 + D3a + D2 + D3a2; handoff `bbe7ea3b`, decisions `2c6301ce`, `8b036787`, `3915cbf4`; the prerequisites of `## VEZHA-34 D3a2 QA and TL review`, "`alert_window` step B: go / no-go"). Branch `run8-d34stepb-qa`, cut from `def21630`, nothing pushed, no ticket created, `stack/` and `.claude/` untouched, commits authored by Pavlo Ratushnyi without attribution lines, files staged by explicit path. Everything ran in `vezha165-live:1` (Rust 1.100.0) from `git archive` copies (no bind mount of the source), `bash -c`, explicit `PATH`, `CARGO_HOME=/cargo-home`, offline, `--locked`, targets under `/target/r8d34bq*` (the review tree; `-mut` the planted failures; `-base` the main tree), Postgres `r8d34bq-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`).
+
+*(First version, written while the long runs were still going: sections marked PENDING are filled in as they finish.)*
+
+### Findings
+
+PENDING
