@@ -200,3 +200,47 @@ impl IntoResponse for ApiError {
         response
     }
 }
+
+/// VEZHA-34 D4: the ONE mapping from the plain refusal of a simple input rule (`vezha_domain::validation`) to the answer the
+/// handlers always sent: the same status (a 400 for every variant), JSON error code and message text the old
+/// `validate_*` functions built. The table is in `rust-backend/TESTING.md`, "VEZHA-34 D4", and is pinned by
+/// `d4_characterization_tests.rs` (written against the old functions) and the role-refusal and snapshot suites.
+impl From<vezha_domain::validation::ValidationError> for ApiError {
+    fn from(error: vezha_domain::validation::ValidationError) -> Self {
+        use vezha_domain::validation::ValidationError as V;
+        match error {
+            V::GeoCode => ApiError::bad_request(0x00080094, "invalid geo block code"),
+            // The text names nothing the caller sent.
+            V::ContainerId => ApiError::bad_request(
+                ERR_INVALID_CONTAINER_ID,
+                "Invalid container id; use 1 to 128 letters, digits, '_', '.' or '-', starting with a letter or digit",
+            ),
+            V::ServiceName => ApiError::bad_request(
+                ERR_INVALID_SERVICE_NAME,
+                "Invalid service name; use 1 to 256 letters, digits, ':', '_', '.', '@', '\\' or '-', starting with a letter, digit or '_'",
+            ),
+            V::LogTail => ApiError::bad_request(
+                ERR_INVALID_LOG_TAIL,
+                "Invalid tail; use a whole number from 0 to 10000",
+            ),
+            V::WatchPathEmpty => ApiError::bad_request(0x000D0040, "path must not be empty"),
+            V::WatchPathTooLong => ApiError::bad_request(0x000D0041, "path too long"),
+            V::WatchPathIllegalByte => {
+                ApiError::bad_request(0x000D0042, "path contains illegal byte")
+            }
+            V::WatchPathNotAbsolute => ApiError::bad_request(0x000D0043, "path must be absolute"),
+            V::WatchPathIsFilesystemRoot => ApiError::bad_request(
+                ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT,
+                "path must not be the filesystem root",
+            ),
+            V::SnapshotStampWrongLength => {
+                ApiError::bad_request(0x000D0044, "invalid snapshot timestamp")
+            }
+            V::SnapshotStampNotCanonical => {
+                ApiError::bad_request(0x000D0045, "invalid snapshot timestamp")
+            }
+            V::ReportIdLength => ApiError::bad_request(0x000D0035, "invalid report_id"),
+            V::ReportIdCharset => ApiError::bad_request(0x000D0036, "invalid report_id"),
+        }
+    }
+}

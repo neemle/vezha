@@ -1,6 +1,7 @@
 // VEZHA-37: the audit read (slice H6).
 
 use crate::*;
+use vezha_domain::access::cluster_role_rank;
 
 /// The cluster audit log: Owner and Admin only (VEZHA-138). Its rows carry what
 /// the typed-line audit of the terminal recorded, a password typed at a `sudo`

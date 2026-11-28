@@ -1,4 +1,5 @@
 use crate::*;
+use vezha_domain::validation;
 
 /// An error and its causes as one log line, with a database error reduced to what is safe to log.
 /// The `Debug` form of a `tokio_postgres::Error` carries the server's `DETAIL`, `HINT` and `WHERE`,
@@ -142,14 +143,6 @@ pub(crate) fn parse_rfc3339_to_max_age(s: &str) -> Option<i64> {
     if secs <= 0 { None } else { Some(secs) }
 }
 
-pub(crate) fn is_valid_cluster_role(role: &str) -> bool {
-    matches!(role, "Viewer" | "Manager" | "Admin")
-}
-
-pub(crate) fn is_valid_ingest_mode(mode: &str) -> bool {
-    matches!(mode, "Active" | "Ignore")
-}
-
 pub(crate) fn find_invalid_chart_ids(selected_charts: &[String]) -> Vec<String> {
     selected_charts
         .iter()
@@ -167,59 +160,11 @@ pub(crate) fn deserialize_selected_charts(raw_json: Option<&str>) -> Option<Vec<
     serde_json::from_str::<Vec<String>>(json).ok()
 }
 
-pub(crate) fn is_valid_geo_level(level: &str) -> bool {
-    matches!(level, "Continent" | "Country" | "Region" | "City")
-}
-
-/// The seven continent codes of the GeoIP database (`continent.code`) and of the admin UI.
-pub(crate) const GEO_CONTINENT_CODES: [&str; 7] = ["AF", "AN", "AS", "EU", "NA", "OC", "SA"];
-
-/// Longest city name accepted (characters). A city is matched by its exact English name.
-pub(crate) const GEO_CITY_MAX_CHARS: usize = 128;
-
-/// Whether `code` can ever match what the ingress reads from the GeoIP database
-/// (`vezha_domain::policy::matches_geo`, an EXACT, case-sensitive string comparison, so a code is refused
-/// rather than normalised: a lower-case `de` is not stored as `DE` behind the caller's back).
-/// By level: a continent is one of the seven two-letter codes; a country is two upper-case ASCII
-/// letters (ISO 3166-1 alpha-2); a region is the subdivision code of ISO 3166-2, one to three
-/// upper-case ASCII letters or digits; a city is its English name: 1 to
-/// [`GEO_CITY_MAX_CHARS`] characters, no control character, no space at either end. The level is
-/// checked by the caller first.
-pub(crate) fn is_valid_geo_code(level: &str, code: &str) -> bool {
-    let upper_alnum = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
-    match level {
-        "Continent" => GEO_CONTINENT_CODES.contains(&code),
-        "Country" => code.len() == 2 && code.chars().all(|c| c.is_ascii_uppercase()),
-        "Region" => (1..=3).contains(&code.len()) && code.chars().all(upper_alnum),
-        "City" => {
-            !code.is_empty()
-                && code.chars().count() <= GEO_CITY_MAX_CHARS
-                && !code.chars().any(char::is_control)
-                && code.trim() == code
-        }
-        _ => false,
-    }
-}
-
-/// VEZHA-92: the 400 `0x00080094` for a geo code [`is_valid_geo_code`] refuses; a fixed text
-/// that does not echo the code.
+/// VEZHA-92: the 400 `0x00080094` for a geo code `is_valid_geo_code` refuses; a fixed text
+/// that does not echo the code. The rule is `vezha_domain::validation::validate_geo_code` (VEZHA-34 D4); the
+/// answer is the mapping of `ApiError::from(ValidationError)`.
 pub(crate) fn validate_geo_code(level: &str, code: &str) -> Result<(), ApiError> {
-    if is_valid_geo_code(level, code) {
-        return Ok(());
-    }
-    Err(ApiError::bad_request(0x00080094, "invalid geo block code"))
-}
-
-/// The levels the admin API accepts (`create_license`, `update_user_license`): decided by the
-/// ONE level parser the resolver uses (VEZHA-162), so a spelling accepted here is always a
-/// level the ingress and the gates understand. The set is unchanged: `Total`, `Level360`,
-/// `Level720`, `Free`.
-pub(crate) fn is_valid_license_level(level: &str) -> bool {
-    licence_resolver::parse_level_text(level).is_some_and(|t| t.admin_api)
-}
-
-pub(crate) fn is_valid_ip_policy(policy: &str) -> bool {
-    matches!(policy, "Allow" | "Deny")
+    validation::validate_geo_code(level, code).map_err(ApiError::from)
 }
 
 pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, ApiError> {
@@ -259,7 +204,3 @@ pub(crate) const VALID_CHART_IDS: [&str; 14] = [
     "ssl",
     "license",
 ];
-
-pub(crate) fn is_valid_global_block_type(bt: &str) -> bool {
-    matches!(bt, "Ingress" | "Total")
-}

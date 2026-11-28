@@ -971,8 +971,9 @@ pub(crate) async fn list_incidents_by_cluster(
     // Viewer: only global incidents
     // Manager: global + incidents of the rules (or rule groups) that target them (VEZHA-122)
     // Admin/Owner: all
-    let visibility = incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
-    let filter = visibility.condition(2);
+    let visibility =
+        vezha_domain::access::IncidentVisibility::for_role(role.as_str(), auth.user_id);
+    let filter = incident_visibility::IncidentVisibilitySql::condition(&visibility, 2);
     let bound_user = visibility.bound_user();
     let mut filter_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&cluster_id];
     if let Some(ref user_id) = bound_user {
