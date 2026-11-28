@@ -1433,6 +1433,34 @@ async fn qa_a4_cookie_authentication_needs_the_csrf_token_and_a_bearer_does_not(
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a4_the_secret_is_in_no_log_row_table_or_later_response_at_trace() {
+    // The capture needs a process of its own: the other tests of this binary install a WARN level subscriber
+    // (`capture_warnings`) and tracing caches a callsite's interest, so beside them a scoped TRACE subscriber
+    // sees only the warnings (seen at 16 test threads: 405 bytes, three rounds of five). The test re-runs
+    // itself, alone, in a child process of the same binary and judges its exit status.
+    if std::env::var_os("QA_A4_TRACE_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("the test binary");
+        let child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "mcp_a4_qa_tests::qa_a4_the_secret_is_in_no_log_row_table_or_later_response_at_trace",
+                "--include-ignored",
+                "--test-threads",
+                "1",
+                "--nocapture",
+            ])
+            .env("QA_A4_TRACE_CHILD", "1")
+            .output()
+            .expect("run the child");
+        assert!(
+            child.status.success(),
+            "the child run failed:
+{}
+{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
     let buffer = LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buffer.clone())
@@ -1547,7 +1575,7 @@ async fn qa_a4_the_secret_is_in_no_log_row_table_or_later_response_at_trace() {
     let logs = buffer.text();
     assert!(
         logs.len() > 1000,
-        "the capture saw nothing: {} bytes",
+        "the capture saw nothing: {} bytes: {logs}",
         logs.len()
     );
     for (what, planted) in [("token", &plain), ("secret", &secret), ("hash", &hash_hex)] {
