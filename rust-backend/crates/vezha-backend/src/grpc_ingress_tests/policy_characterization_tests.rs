@@ -882,3 +882,63 @@ async fn compute_license_days_and_the_licence_loader_are_pinned() {
         differ.join("\n")
     );
 }
+
+/// Two licences that overlap with DIFFERENT last days: the agent is told the WINNER's level and last day
+/// (`resolve_server_policy`), while the licence-days metric counts to the NEAREST last day among the licences
+/// that count (`compute_license_days`, as before VEZHA-162). The seeded world has no such server (its overlapping
+/// licences end on the same day), so a rule that mixed the two up was not seen by any other test (VEZHA-34 D2: the
+/// planted failure M7 survived every database test until this one).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_metric_counts_to_the_nearest_end_while_the_agent_is_told_the_winners() {
+    let world = World::create().await;
+    let (long, short) = (Uuid::new_v4(), Uuid::new_v4());
+    world
+        .exec(&format!(
+            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, is_active, deleted_at, paused_at)
+               VALUES ('{long}', '{owner}', 'Total', CURRENT_DATE - 30, 1, CURRENT_DATE + 90, '{root}', TRUE, NULL, NULL),
+                      ('{short}', '{owner}', '360', CURRENT_DATE - 30, 1, CURRENT_DATE + 10, '{root}', TRUE, NULL, NULL);
+             INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at)
+               VALUES (gen_random_uuid(), '{server}', '{long}', CURRENT_DATE - 30, NULL),
+                      (gen_random_uuid(), '{server}', '{short}', CURRENT_DATE - 20, NULL);",
+            owner = world.id("owner"),
+            root = world.id("root"),
+            server = world.id("s_nolic"),
+        ))
+        .await;
+    let id = world.id("s_nolic");
+    assert_eq!(
+        crate::grpc_modes::compute_license_days(&world.db, id).await,
+        10.0,
+        "the metric counts to the nearest last day"
+    );
+    let held = crate::grpc_modes::load_licence_of_server(&world.db, id)
+        .await
+        .expect("the loader reads");
+    assert_eq!(
+        held.nearest_end.map(|d| world.day_offset(d)).as_deref(),
+        Some("+10d")
+    );
+    assert_eq!(
+        held.licence
+            .map(|l| (l.level.canonical(), world.day_offset(l.expires_on))),
+        Some(("Total", "+90d".to_string())),
+        "the winner is the higher level with its own last day"
+    );
+    let line = crate::grpc_modes::resolve_server_policy_probe(
+        &world.db,
+        id,
+        Some("198.51.100.7".parse().unwrap()),
+        None,
+    )
+    .await;
+    let want = Want {
+        expires: Some(90),
+        ..WANT
+    }
+    .render(&world, "198.51.100.7");
+    assert_eq!(
+        line, want,
+        "the agent is told the winner's level and last day"
+    );
+}

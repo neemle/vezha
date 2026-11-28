@@ -902,3 +902,34 @@ fn the_policy_carries_the_owners_ip_policy_and_the_unknown_levels_it_found() {
     );
     assert!(decision.licence.is_none());
 }
+
+#[test]
+fn the_agent_is_told_the_winners_last_day_and_the_metric_counts_to_the_nearest() {
+    // Total ends in 90 days, a 360 in 10: the Welcome and the refresh carry the winner (Total, +90 days),
+    // the licence-days metric counts to the nearest last day (10), as before VEZHA-162
+    let facts = PolicyFacts {
+        licence: facts_of(vec![
+            Assignment {
+                end_date: d(90),
+                ..ok()
+            },
+            Assignment {
+                level: "360".into(),
+                end_date: d(10),
+                ..ok()
+            },
+        ]),
+        ..base()
+    };
+    let decision = decide_policy(&facts);
+    let told = decision.licence.expect("a licence is held");
+    assert_eq!(told.level, Level::Total);
+    assert_eq!(told.expires_on, d(90), "the winner's own last day");
+    let held = decide_licence(facts.licence.as_ref());
+    assert_eq!(held.nearest_end, Some(d(10)));
+    assert_eq!(held.days_for_metric(), 10.0);
+    assert_eq!(
+        held.licence, decision.licence,
+        "one judgement for both answers"
+    );
+}
