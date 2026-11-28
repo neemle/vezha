@@ -30778,3 +30778,132 @@ Content scan: all 29 frames were decoded and every string read. Only RFC 5737 ad
 - Containers `r8m5q-w`, `r8m5q-x`, `r8m5q-m`, `r8m5q-burn` ran with `--rm` and are stopped by name (none left, `docker ps -a` checked); the three containers of the first session were lost to the Docker crash. `cargo clean` of `/target/r8m5q` done (3.3 GB). The throwaway repositories and mini crate lived inside the containers (`/e`, `/e3`, `/m`) and went with them.
 - Scratchpad files `r8m5q-*` (both scratchpad directories of this session, listed in the hand-back message) and `golden.txt`, `waived_enums.txt` deleted by explicit path.
 - Not done: a Windows build of the two test files (no toolchain); the macOS runner; the loaded rounds 6 to 12 of the first series (lost to the crash; 13 loaded rounds of the dev tree were run in all, 5 + 8); 8 of the 12 planned shuffle seeds (4 run, all green).
+
+## VEZHA-34 D1
+
+Slice D1 of the story VEZHA-34 (domain crate; architect handoff `bbe7ea3b`, plan and gates G1-G8 / rules M1-M6 of VEZHA-30 `443e43f3`): create the workspace crate `rust-backend/crates/vezha-domain` and move the modules that are already pure. Branch `run8-d34d1`, cut from `refactor/backend-hexagonal` at `f1d54ca6`; nothing pushed, no ticket created, `stack/` and `.claude/` untouched. Commits (author Pavlo Ratushnyi, no attribution lines): `21f8a48b` (1/3) pure move, `4274c4de` (2/3) adapt, `303ba6f9` (3/3) the pure tests of two mixed files, `a7c045ef` two call sites, `0f07f5eb` ci (arch map + closed dependency list), `c61d56da` baseline. Built and run in `vezha165-live:1` (Rust 1.100.0) from `git archive` copies (no bind mount), `CARGO_HOME=/cargo-home`, ONE target subdir `/target/r8d1`, `--locked`, offline, Postgres `r8d1-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0`, `PROTOC_INCLUDE` per `## VEZHA-178 / VEZHA-181 integration`. The plain tier ran with the container DISCONNECTED from every network (the `--network none` condition) and 0 `VEZHA_TEST_*` variables; the container joined `vezha165-net` only for the DB tier.
+
+### What moved and what was left (import scan of the CURRENT tree; the handoff is from `ebfd9738`)
+
+Moved with `git mv` (commit 1 is 100% renames: `git diff -M100%` shows no content change), bodies untouched except where listed under "Adaptation":
+
+| file | tests that moved with it | note |
+|---|---|---|
+| `datetime.rs` (E1) | none (its two test modules need `TestDb` / axum / the characterization harness and stay on the facade) | `Timestamp`, `Day`, the arithmetic and the strict RFC 3339 readers |
+| `hello_text.rs` | `hello_text_tests` (21) | |
+| `integrity_input.rs` | `integrity_input_tests` (17) | |
+| `licence_resolver.rs` | `licence_resolver_tests` (26 of 27; commit 3) | the one that stays compares the parser with `crate::is_valid_license_level` (HTTP validator) |
+| `license_duration.rs` | `license_duration_tests` (7) | |
+| `log_gate.rs` | `log_gate_tests` (9) | |
+| `pagination.rs` | `pagination_tests` (9) | |
+| `audit_command.rs` | `audit_command_qa_tests` (8), `audit_command_tests` (15 of 16; commit 3) | the one that stays is the writer test against a database |
+
+Tests moved: **112** (71 in commit 1, 41 in commit 3); `cargo test -p vezha-domain`: 112 passed, 0 doc-tests. Every test keeps its module name and fn name (`hello_text_tests::...`, `audit_command_tests::...`), so no test path and no snapshot key changed: the sorted list of all test names (`cargo test --workspace -- --list`, plain + ignored, 4052 lines) is IDENTICAL before (`f1d54ca6`) and after (`diff` empty).
+
+LEFT in vezha-backend, with the reason (the handoff list overstated "already isolated and pure"):
+
+| file | why it did not move |
+|---|---|
+| `alert_window.rs` (+ `alert_window/`) | not pure: `tokio::spawn` / `JoinHandle` (`AbortOnDrop`), `async_nats` (the presence heartbeat), `tracing`, `Instant::now()`. Needs a split (state machine vs the NATS pump); candidate for D3a |
+| `nonce_cache.rs` | `tokio::time`, async `admit`, the Redis-backed second level; the arch map already says `adapters` |
+| `log_filter.rs` | `tracing_subscriber::EnvFilter` / `Directive`: not an allowed domain dependency |
+| `admin_server_sort.rs` | typed over `crate::AdminServerRow` and `ApiError` / `codes` (backend types); a D4/D5 candidate once the entities and the validation error enum exist |
+| `datetime_tests.rs`, `datetime_oracle_tests.rs` | database / axum / characterization harness; they reach the module through the facade and the `test-support` feature |
+
+### The crate
+
+`Cargo.toml` of `vezha-domain`: `[dependencies]` `time` (workspace, `large-dates`) and, optional, `bytes` and `postgres-types` (workspace: `0.2`, `with-time-0_3`); features `postgres = ["dep:postgres-types", "dep:bytes"]`, `test-support = []`, `default = []`. `uuid` and `serde` are NOT declared: no moved module uses them (an unused dependency would be a cargo-machete finding); D2/D3a add them with their first user. vezha-backend depends on it with `features = ["postgres"]` and, in `[dev-dependencies]` only, `features = ["test-support"]`. Workspace `Cargo.toml`: member + `postgres-types` in `[workspace.dependencies]`. `Cargo.lock`: ONE new package (`vezha-domain`: `bytes`, `postgres-types`, `time`) and its edge in `vezha-backend`; no other package or version moved (`bytes 1.12.2`, `postgres-types 0.2.14`, `time 0.3.55` were in the lock; no chrono, no aws-lc-rs).
+
+`cargo tree -p vezha-domain -e normal --prefix none --locked` (no features):
+
+```
+vezha-domain v0.1.0
+time v0.3.55
+deranged v0.5.9
+num-conv v0.2.2
+powerfmt v0.2.1
+time-core v0.1.9
+```
+
+`--depth 1`: `time v0.3.55` only. With `--features postgres`, `--depth 1`: `bytes v1.12.2`, `postgres-types v0.2.14`, `time v0.3.55` (the full tree adds postgres-types' own graph: postgres-protocol, fallible-iterator, base64, byteorder, hmac/sha2/md-5/rand 0.10 ...: all already in the lock through tokio-postgres). `cargo tree -p vezha-backend -i vezha-domain --depth 1`: `vezha-domain <- vezha-backend`.
+
+### Adaptation (commit 2, and where it differs from a verbatim move)
+
+* `pub(crate)` -> `pub` in the eight modules (and nothing else in most of them); `licence_resolver.rs` re-wrapped by rustfmt (a `pub` fn signature fits on one line).
+* `datetime.rs`: the four `impl ToSql / FromSql for Timestamp / Day`, their imports (`tokio_postgres::types` -> `postgres_types`, `bytes::BytesMut`, `std::error::Error`) and `type BoxError` are behind `#[cfg(feature = "postgres")]`; the test helpers (`test_support`, `plus_days`) behind `#[cfg(any(test, feature = "test-support"))]` (the backend's test modules use them); `log_gate.rs` the three test-only accessors (`counts`, `len`, `held_back`) the same way.
+* **The clock left the domain** (the handoff: "no clock reads; time enters as `now: Timestamp`"): `now`, `unix_now`, `today`, `tomorrow` (144 call sites) are cut from the domain `datetime.rs` and live in the backend's `src/datetime.rs`, a FACADE module (`pub(crate) use vezha_domain::datetime::*;` plus the four functions; `now()` is `datetime::from_unix(..)` of `OffsetDateTime::now_utc()`, the same instant at nanosecond precision). That is why `datetime` is the one moved module that is NOT in the `compat.rs` block: `main.rs` keeps `mod datetime;` and every `crate::datetime::x` / `use datetime::{Day, Timestamp}` path resolves unchanged.
+* `compat.rs` (M2): `pub(crate) use vezha_domain::{audit_command, hello_text, integrity_input, licence_resolver, license_duration, log_gate, pagination};` (one block). `main.rs`: the `mod` lines of the seven modules and six test modules are gone.
+* Two clippy `allow`s the move needed: a `pub` type attracts `new_without_default` (`LogGate::new`, `AtomicGate::new`) and `len_without_is_empty` (`KeyedGate::len`, test-only); without them the clippy baseline would GROW by three groups in `vezha-domain/src/log_gate.rs` (planted failure 5). Behaviour: none.
+* `ingress_guard.rs` and `nats_auth.rs` (an application and an adapter module) name `vezha_domain::log_gate::..` directly: the arch checker does not see through the `compat.rs` re-export and counted `crate::log_gate` as a layer edge to the backend (+2 `layer-edge` groups); the direct path is the legal edge (application, adapters -> domain). Nothing else was edited.
+* Scan tests (M4): the two `include_str!` tests that read a moved file (`grpc_ingress_tests` -> `licence_resolver.rs`, `upstream_text_guard_tests` -> `hello_text.rs`) read `../../vezha-domain/src/<file>`; `source_corpus.rs` `OUTSIDE_THE_CORPUS` drops the seven names that `main.rs` no longer declares (`datetime` stays). The corpus (`source_corpus::MAIN`) never held these files, so no corpus scan changed.
+
+### E1 record (the one recorded arch exception)
+
+What: the optional feature `postgres` of `vezha-domain` (optional `postgres-types` + `bytes`) so that `impl ToSql / FromSql for Timestamp / Day` can sit beside the two types (orphan rule). Where: `rust-backend/crates/vezha-domain/Cargo.toml`, `src/datetime.rs`; turned on only by vezha-backend (later the Postgres adapter). Gate record: the arch baseline holds `1 forbidden-crate rust-backend/crates/vezha-domain/Cargo.toml` and `5 forbidden-crate-use rust-backend/crates/vezha-domain/src/datetime.rs` (the five uses were `5 forbidden-crate-use .../vezha-backend/src/datetime.rs` before: relocated). Pinned shape: `scripts/ci/check-domain-deps.sh` requires `optional = true` for both crates and an empty `default` feature. Sunset: when the ORM adapter maps `Timestamp` <-> `time::OffsetDateTime` at the row boundary (VEZHA-35 PG2+): the feature, both optional dependencies, both baseline groups and the four impls go. `bytes` is the one addition to the handoff's list (`BytesMut` is in the `ToSql` signature; same crate, same version as postgres-types uses).
+
+### Floors before / after (must be equal)
+
+| tier | floor file | before (`f1d54ca6`, name list) | after |
+|---|---|---|---|
+| plain (`backend-tests.sh plain`, `cargo test --workspace --locked`, no network, 0 `VEZHA_TEST_*`) | 2269 | 2269 tests | **2269 passed**, 0 failed, 1783 ignored, 7 test binaries (6 before + the new `vezha-domain` unit-test binary: 112 of the 2269), `FLOOR_SLACK=0` |
+| db (`backend-tests.sh db`, `cargo test -p vezha-backend -- --ignored --test-threads 8`) | 1783 | 1783 ignored tests | **1783 passed**, 0 failed, 0 ignored, 4 test binaries, 850 s, `FLOOR_SLACK=0`, snapshot-drift step "snapshots unchanged" |
+| agent / agent-windows-rdp | 779 / 81 | untouched | untouched |
+
+`ci/baselines/test-floor.txt` is unchanged. No assertion on a process-global counter was added or edited.
+
+### Gates
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` (`cargo fmt --all --check`) | OK (after rustfmt re-wrapped one `pub fn` of `licence_resolver.rs`) |
+| `clippy-gate.sh backend` | OK: **129 in 38** groups, baseline 129 in 38, no slack; NO file key moved (the moved files have no warnings), so `ci/baselines/clippy-backend.txt` is untouched |
+| `cargo check -p vezha-backend -p mock-agent --locked --tests` | OK; `cargo check -p vezha-domain` with no features, `--features postgres`, `--features test-support`, `--all-features --tests`: OK, no warning |
+| arch gate (`arch-gate.sh`, ratchet, no slack) | OK after `--refresh --allow-increase` (commit `c61d56da`): 11941 in 190 groups -> **11942 in 191**. Delta, every line: `-5 forbidden-crate-use vezha-backend/src/datetime.rs` and `+5 forbidden-crate-use vezha-domain/src/datetime.rs` (the same five Postgres-trait uses, relocated with the file); `+1 forbidden-crate vezha-domain/Cargo.toml` (E1, the only new finding). No `layer-edge` added (see ingress_guard / nats_auth above; the facade stays mapped to `domain`). `test-arch-gate.sh` (the self-test of the checker): OK |
+| `scripts/ci/check-ci-guards.sh` | OK (now with item 10, the domain dependency rule) |
+| `check-domain-deps.sh` and `--cargo-tree` | OK: `vezha-domain depends on: bytes postgres-types time`; cargo tree without features `time`, with `postgres` `bytes postgres-types time` |
+| `export-standalone.sh --check-only` on the tip | OK: 243 files, structure and floors; the export has no backend and nothing under `agent/`, `proto/`, `docker/` or the allow-list changed (the full run builds the agent cold and was not repeated: no input of it changed) |
+| `baseline-guard.sh` (the PR guard, base `f1d54ca6`, tip) | FAILS with exactly two lines, both the arch baseline: `new group forbidden-crate .../vezha-domain/Cargo.toml (1)` and `new group forbidden-crate-use .../vezha-domain/src/datetime.rs (5)` ("a violation moved to another file is a new violation"); `BASELINE_ACCEPTED=true` passes. The config guard (`architecture.toml`) and the floors, clippy, fmt, audit baselines pass. **The PR needs the owner's label `baseline-accepted`** (E1 + the relocation) |
+| unused-deps (cargo-machete) | not run (the tool is not in the image); by reading: every declared dependency of `vezha-domain` appears in its sources (`time`; `bytes`, `postgres_types` behind the feature), and `vezha-backend` uses `vezha_domain` |
+| `audit-gate.sh`, banned crates | OK: banned crates "none of the 1 banned crates is in the lockfile"; `cargo audit`: 0 advisory entries, baseline 0; the `Cargo.lock` diff is the one workspace package |
+| swagger / route inventory | unchanged: `route_inventory.snap`, the 1095 snapshots, `wire_fixtures`: `backend-tests.sh` snapshot-drift step "snapshots unchanged" (plain and db) |
+
+### Dockerfiles and CI
+
+No Dockerfile change: `Dockerfile.production` (planner and build stages), `Dockerfile.services`, `Dockerfile.tests` all `COPY rust-backend/` as a whole, so the new crate is in the context and in the cargo-chef recipe (it derives from the workspace manifests); `docker-compose.yml` and `.dockerignore` list no crate. No image was built here (a musl release build of the backend: not repeated; the crate has no C dependency and adds no package to the lock). `ci.yml` is untouched: `cargo test --workspace`, `clippy --workspace`, `fmt --all` and cargo-machete take the new member by themselves; the DB tier is `-p vezha-backend` and no DB test moved. The one CI addition is item 10 of `check-ci-guards.sh` (`scripts/ci/check-domain-deps.sh`), which every Rust job runs through `setup-rust.sh`; the arch-gate job's bound step list was not touched.
+
+### Planted failures (each shown red, the tree restored by named backups and byte-compared)
+
+| # | gate | plant | result |
+|---|---|---|---|
+| 1 | build | the `pagination` re-export deleted from `compat.rs` (M2) | `cargo check --tests`: `E0433 cannot find module or crate pagination` (x many) |
+| 2 | build (E1 wiring) | the backend without `features = ["postgres"]` | `E0277 Timestamp: ToSql / FromSql is not satisfied` |
+| 3 | build (test-support) | the backend dev-dependency without `test-support` | `E0432 unresolved import crate::datetime::test_support` |
+| 4 | fmt | an unformatted fn in the domain crate | `fmt-gate.sh backend`: FAIL |
+| 5 | clippy | the two `allow`s of `log_gate.rs` removed | `+1 clippy::len_without_is_empty`, `+2 clippy::new_without_default` in `vezha-domain/src/log_gate.rs` (0 -> n), gate FAIL |
+| 6 | plain floor | `mod pagination_tests;` removed from the domain `lib.rs` (9 tests) | `plain tier passed 2260 tests, below the committed floor of 2269` |
+| 7 | arch gate | `anyhow` added to the domain manifest | `+1 forbidden-crate vezha-domain/Cargo.toml (1 -> 2)`, exit 1 |
+| 8 | arch gate | `use axum::...; use tokio::...;` in `pagination.rs` | `+2 forbidden-crate-use vezha-domain/src/pagination.rs (0 -> 2)`, exit 1 |
+| 9 | arch gate | `[[crate]] vezha-domain` removed from the map | `+1 unmapped-crate vezha-domain/Cargo.toml` (fail closed), exit 1 |
+| 10 | arch gate | `vezha-backend` added as a dependency of the domain | `+1 crate-cycle`, `+1 crate-edge`, exit 1 |
+| 11 | domain deps | `tokio` / `anyhow` / `[dependencies.reqwest]` in the manifest | `check-domain-deps FAIL: vezha-domain depends on 'tokio' ...` (3 cases) |
+| 12 | domain deps | `postgres-types` without `optional = true`; `default = ["postgres"]`; a `package = "tokio"` rename | each FAIL |
+| 13 | domain deps | `"tokio"` in the `vezha-domain` entry of a copy of `Cargo.lock` | `Cargo.lock: vezha-domain depends on 'tokio'` |
+| 14 | domain deps (source) | `SystemTime::now()`, `OffsetDateTime::now_utc()`, `async fn` in a domain source | each FAIL with file:line; the same text in a `*_tests.rs` passes (exempt) |
+| 15 | check-ci-guards | `tokio` added to the real domain manifest | `check-ci-guards: the domain crate breaks its dependency rule ...`, FAILED, exit 1 |
+
+(Plants 7-10 ran through `arch-gate.sh` in ratchet mode against the committed baseline; 11-14 are `scripts` cases on throwaway copies of the manifest, the lock and the sources; all restored and re-run green.)
+
+### Residuals
+
+1. **The clock is still read inside the backend `datetime` facade** (144 call sites of `datetime::now()` / `unix_now()`): the domain CRATE reads none (`check-domain-deps.sh` pins it), but the facade is mapped to the `domain` layer in `architecture.toml` so that no application / adapter caller becomes a layer-edge finding; a Clock port (VEZHA-36) removes it.
+2. **Scan tests that walk `src/`** (`app_config_tests`, `disk_usage_tests`, `remote_action_audit_tests`, `cluster_owner_deleted_tests`, `alert_eval` qa110 / qa114, `characterization::source_fn_names`) no longer see the eight moved sources. All of them look for things a crate with only `time` cannot do (header reads, SQL, env variables, the agent hub); the include_str! readers were re-pointed. If the domain grows beyond that, give those walkers the domain directory (or move them to the corpus).
+3. The PR guard needs the `baseline-accepted` label (two new arch groups: E1 and its relocation).
+4. Four modules of the handoff list did not move (table above); `alert_window.rs` needs a state-machine / NATS split first (D3a).
+5. `uuid` / `serde` are not yet dependencies of the crate (no user); the closed list already allows them.
+6. Rollback (G8): `git revert` the six commits of the branch (no schema, no data, no wire change: forward and backward compatible).
+
+### Leftovers and cleanup
+
+* `cargo clean` of `/target/r8d1` (16.5 GiB, 10494 files; the subdir is gone); the work containers `r8d1-w` and the Postgres `r8d1-pg` were `--rm` and stopped (`docker ps -a` shows neither; no `docker rm -f`, no volume or builder prune); the sixteen `/target/r8d1-*.log` files deleted by explicit name; the throwaway repositories (`/work`, `/work2`, `/work3`, `/gw`) lived in the container layer and went with it; the volumes `vezha-shared-cargo` and `vezha165-target` and every other agent's directory and container were left alone. `Get-PSDrive C`: 284 GB free at the end (304 GB at the start; above the 30 GB stop line).
+* Hook-blocked leftover (a recursive delete is refused): the scratchpad directory `plant/` (the throwaway manifest / lock / source copies of the `check-domain-deps.sh` planted cases, a few hundred KB) under the session scratchpad; the explicit files (the two 38 MB tars, the scripts) were deleted by name.
+* No branch other than `run8-d34d1` was created; the worktree branch `worktree-agent-afa4a8414581f242b` is the harness's.
