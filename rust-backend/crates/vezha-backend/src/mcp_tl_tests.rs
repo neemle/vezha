@@ -69,13 +69,13 @@ fn random_text(rng: &mut Lcg) -> String {
     let mut text = String::new();
     for _ in 0..(1 + rng.below(8)) {
         match rng.below(10) {
-            0 | 1 | 2 => {
+            0..=2 => {
                 text.push_str("vzm_");
                 for _ in 0..rng.below(60) {
                     text.push(char::from(TOKEN_ALPHABET[rng.below(64)]));
                 }
             }
-            3 | 4 | 5 => {
+            3..=5 => {
                 for _ in 0..rng.below(60) {
                     text.push(char::from(TOKEN_ALPHABET[rng.below(64)]));
                 }
@@ -97,7 +97,7 @@ fn random_text(rng: &mut Lcg) -> String {
 /// is not vacuous (both answers occur often).
 #[test]
 fn tl_mentions_token_agrees_with_an_independent_reference_over_a_random_corpus() {
-    let mut rng = Lcg(0x5EED_0F_7E57);
+    let mut rng = Lcg(0x005E_ED0F_7E57);
     let (mut yes, mut no) = (0u32, 0u32);
     for _ in 0..80_000 {
         let text = random_text(&mut rng);
@@ -124,7 +124,7 @@ fn tl_mentions_token_agrees_with_an_independent_reference_over_a_random_corpus()
 /// it, flip the last assertion.
 #[test]
 fn tl_every_client_framing_of_a_real_token_is_caught_and_the_one_residual_is_pinned() {
-    let mut rng = Lcg(0xC0FF_EE);
+    let mut rng = Lcg(0x00C0_FFEE);
     for _ in 0..3_000 {
         let (mut public, mut secret) = ([0u8; 6], [0u8; 32]);
         for b in public.iter_mut().chain(secret.iter_mut()) {
@@ -224,7 +224,8 @@ async fn tl_pinned_a_flood_from_the_callers_own_source_brakes_the_first_use_of_a
             break;
         }
     }
-    let (fresh, answer) = braked.expect("the first use of a new token was never braked: flip this test");
+    let (fresh, answer) =
+        braked.expect("the first use of a new token was never braked: flip this test");
     assert!(answer.header("retry-after").is_some(), "{}", answer.text());
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(
