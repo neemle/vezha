@@ -33520,3 +33520,74 @@ No test of the database tier asserts a value or a delta of a process-global coun
 * Hook-blocked leftovers: none. Three of my Bash lines were refused by the destructive-action guard as "unresolved indirection" or a recursive delete (a perl one-liner with `$` variables, an awk filter, a heredoc that named `rm -rf`); each was redone with a script file written with the editor tool or with the Edit tool, none was worked around. No history rewrite, no `git restore` / `checkout --`, no branch deletion, no stash; nothing pushed; no tracker ticket.
 * Host quirks for the next integrator: `perl` is the only scripting language on the Git Bash of this host (no `python3`, no `node`); a Bash line that names `git` inside a `docker exec` string is refused by the worktree-isolation hook (put it in a job script); `git cat-file -p REV:path > file` works where `git show` redirects do not always.
 * **Branch:** `run8-d34int` only (cut from `refactor/backend-hexagonal` `c4d299b5`). Commits: the merge of `run8-d34d3a2-qa`, the merge of `run8-d34d2-qa`, `baseline:` arch, `baseline:` floors, then this section in four commits.
+
+## VEZHA-34 D4
+
+Branch `run8-d34d4`, cut from the local branch `refactor/backend-hexagonal` (`f4326ff5`: VEZHA-34 D1, D3a, D2, D3a2 integrated and the VEZHA-37 split). Nothing pushed, no tracker ticket, `stack/` and `.claude/` untouched, commits authored by Pavlo Ratushnyi without attribution lines, files staged by explicit path. D4 moves the role ranks, the owner standing, the incident-visibility ladder, the licence-level validator, the Total-gate decision, the simple input validators and the pure IP-stick rules into `vezha-domain`. Everything below was built and run in `vezha165-live:1` (Rust 1.100.0) from a `git archive` copy (no bind mount of the source; the job scripts were mounted read-only from a private scratchpad sub-directory), `CARGO_HOME=/cargo-home`, ONE target subdirectory `/target/r8d4` (and `/target/r8d4-mut` for the mutation copy, `/target/r8d4-dom` for the one domain-only run), offline, `--locked`, Postgres `r8d4-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), `FLOOR_SLACK=0`.
+
+### Commits (the order asked for)
+
+| # | commit | what | builds alone |
+|---|---|---|---|
+| 1 | `2c94e1c3` | `d4_characterization_tests.rs` (18 tests, backend, plain tier): tables written against the OLD functions, green on the unmoved tree (18 passed, first run, no expectation corrected) | yes |
+| 2 | `61f853bb` | the pure move: five new domain modules (`access`, `licensing`, `validation`, `ip_stick`, `client_address`) with their tests, `lib.rs`, and the old bodies removed from the backend | **no** (the call sites follow; the domain crate alone builds and passes: 233 tests in `vezha-domain`) |
+| 3 | `06c3e785` | the call sites: one `From<ValidationError> for ApiError`, the `validate_*` wrappers under their old names, `require_total_license_or_refuse` split, direct `vezha_domain::..` imports in the non-test files, the `compat.rs` / cfg(test) re-exports that keep the test paths | yes (no warning); the 18 characterization tests of step 1 pass UNCHANGED through the wrappers |
+| 4 | `3f9349f5`, `a99957e3` | the guard (`core::net` allowed, `std::net` banned: 13 planted cases) and the module map row; `baseline:` arch by script. The floors commit follows the measurement (below) | yes |
+
+### What moved (old -> new; bodies verbatim, only the error type and `pub(crate)` -> `pub` changed)
+
+| rule | old (backend) | new (`vezha_domain::..`) | signature change |
+|---|---|---|---|
+| role rank | `http/access.rs` `cluster_role_rank(&str) -> u8` | `access::cluster_role_rank` | none |
+| role names that can be assigned | `http/support.rs` `is_valid_cluster_role` | `access::is_valid_cluster_role` | none |
+| owner standing (pure part) | `owner_standing.rs` `OwnerState` (`classify`, `label`, `may_run_agents`, `hides_cluster_from_members`), `OwnerStanding` (`exists`, `is_live`) | `access::{OwnerState, OwnerStanding}` | fields `pub(crate)` -> `pub` |
+| incident visibility (pure predicate) | `incident_visibility.rs` `IncidentVisibility`, `for_role`, `bound_user` | `access::IncidentVisibility` | none |
+| licence level the admin API takes | `http/support.rs` `is_valid_license_level` | `licensing::is_valid_license_level` | none |
+| Total gate decision | `http/server_ops.rs` `require_total_license_or_refuse` (async over the pool) | `licensing::decide_total_gate(LicenceLookup) -> Result<(), TotalGateRefusal>` | new, see the split below |
+| ingest mode, geo level, IP policy, global block type | `http/support.rs` `is_valid_ingest_mode`, `is_valid_geo_level`, `is_valid_ip_policy`, `is_valid_global_block_type` | `validation::is_valid_*` | none |
+| geo code | `http/support.rs` `is_valid_geo_code`, `GEO_CONTINENT_CODES`, `GEO_CITY_MAX_CHARS`, `validate_geo_code -> Result<(), ApiError>` | `validation::{is_valid_geo_code, GEO_*, validate_geo_code -> Result<(), ValidationError>}` | error type |
+| container id, service name, `tail` | `http/server_ops.rs` `is_valid_container_id`, `is_valid_service_name`, `parse_log_tail`, `MAX_CONTAINER_ID_LEN`, `MAX_SERVICE_NAME_LEN`, `MAX_LOG_TAIL`, `DEFAULT_LOG_TAIL`, `validate_container_id`, `validate_service_name`, `validate_log_tail` | the same names in `validation`; the three `validate_*` return `ValidationError` | error type |
+| watch path, snapshot stamp, report id | `http/server_ops.rs` `validate_watch_path`, `validate_snapshot_ts`, `validate_report_id` | the same names in `validation` | error type |
+| IP stick | `ip_stick.rs` `pinned_text`, `is_mismatch`, `PinState`, `mismatch_after_pin`, `pin_wanted` | `ip_stick::{pinned_text, is_mismatch, PinState, mismatch_after_pin}`; `pin_wanted(.., geo_blocked: bool)` | `pin_wanted`: `ignore_reasons: &[i32]` -> `geo_blocked: bool` (the proto is not the domain's); the backend keeps `ip_stick::pin_wanted(.., &[i32])` as a 3-line wrapper that reads the flag, so `crate::ip_stick::pin_wanted(` stays at its two call sites (a source scan pins that text) |
+| address parser | `client_ip.rs` `parse_address`, `MAX_ENTRY_LEN` | `client_address::{parse_address, MAX_ENTRY_LEN}` | none (`client_ip.rs` imports it; the QA tests keep `client_ip::parse_address` through a `#[cfg(test)]` re-export) |
+
+The domain's `validate_*` have the same NAMES as the backend wrappers on purpose (the body is the old body): the backend calls them as `validation::validate_x(..)` and `compat.rs` does NOT re-export them (the names would clash with the wrappers).
+
+### Error mapping table (the one place: `impl From<ValidationError> for ApiError`, `http/api_error.rs`; every variant is a 400)
+
+| `ValidationError` | JSON code | message (byte for byte the old text) | produced by |
+|---|---|---|---|
+| `GeoCode` | `0x00080094` | `invalid geo block code` | `validate_geo_code` |
+| `ContainerId` | `0x00030027` (`ERR_INVALID_CONTAINER_ID`) | `Invalid container id; use 1 to 128 letters, digits, '_', '.' or '-', starting with a letter or digit` | `validate_container_id` |
+| `ServiceName` | `0x00030028` (`ERR_INVALID_SERVICE_NAME`) | `Invalid service name; use 1 to 256 letters, digits, ':', '_', '.', '@', '\' or '-', starting with a letter, digit or '_'` | `validate_service_name` |
+| `LogTail` | `0x00030029` (`ERR_INVALID_LOG_TAIL`) | `Invalid tail; use a whole number from 0 to 10000` | `validate_log_tail` |
+| `WatchPathEmpty` | `0x000D0040` | `path must not be empty` | `validate_watch_path` |
+| `WatchPathTooLong` | `0x000D0041` | `path too long` | `validate_watch_path` |
+| `WatchPathIllegalByte` | `0x000D0042` | `path contains illegal byte` | `validate_watch_path` |
+| `WatchPathNotAbsolute` | `0x000D0043` | `path must be absolute` | `validate_watch_path` |
+| `WatchPathIsFilesystemRoot` | `0x000D0048` (`ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT`) | `path must not be the filesystem root` | `validate_watch_path` |
+| `SnapshotStampWrongLength` | `0x000D0044` | `invalid snapshot timestamp` | `validate_snapshot_ts` |
+| `SnapshotStampNotCanonical` | `0x000D0045` | `invalid snapshot timestamp` | `validate_snapshot_ts` |
+| `ReportIdLength` | `0x000D0035` | `invalid report_id` | `validate_report_id` |
+| `ReportIdCharset` | `0x000D0036` | `invalid report_id` | `validate_report_id` |
+
+The Total gate maps the same way, inline in `require_total_license_or_refuse` (the 503 and the 403 are not 400s): `TotalGateRefusal::LevelUnavailable` -> 503 `ERR_LICENSE_LEVEL_UNAVAILABLE` (`0x000D0047`) `license level temporarily unavailable`; `TotalRequired` -> 403 `0x000D0032` with the caller's own refusal text (the forensics text, or `INTEGRITY_LICENSE_REFUSAL`). The mapping is pinned by `d4_characterization_tests.rs` (every refusal as a `(status, code, message)` triple, written before the move), by `docker_input_tests`, by the HTTP tests that assert the codes (`http_characterization_streaming_tests`, `http_characterization_admin_tests`, `platform_admin_error_mapping_tests`), and by the planted mapping edits below. No HTTP snapshot file changed.
+
+### The load / decide split of `require_total_license_or_refuse`
+
+LOAD stays in the backend: `try_effective_license_level(client, server_id)` (the licence loader of the agent handshake, `licence_resolver::resolve_effective_licence` already the pure decision since D1: nothing of the effective-licence resolution was left to move; `try_effective_license_level` is `load` plus a one-line `canonical()`), whose failure is logged as before (`license level lookup failed; answering 503`, same fields). DECIDE is `licensing::decide_total_gate(LicenceLookup::{Level(Option<String>), Unavailable})`: `None` is `Free`, the level must be exactly `Total`, a failed lookup is its own refusal (VEZHA-214: not Free). The body of the backend function still has none of the words the role-gate scan forbids in the forensics gate (`auth`, `is_admin`, `is_platform_admin`, `user_id`).
+
+### SQL-embedded rules left in SQL (not moved, by design)
+
+* `owner_standing.rs`: the statements that read the marks (`COLUMNS`, `standing_of`, `read_user`, `read_owner_of_cluster`, `read_owner_of_server`, `cluster_hidden_from_caller`) and the SQL form of the cluster-visibility rule (`cluster_visible_to_members_sql!`: `od.deleted_at IS NOT NULL`); the Rust form of the rule (`hides_cluster_from_members`) moved, and `cluster_owner_deleted_tests` still pins both to each other (its source scan now reads the domain file for `fn hides_cluster_from_members(` and `self == OwnerState::Deleted`, and still requires `od.deleted_at` to appear in `owner_standing.rs` only).
+* `incident_visibility.rs`: the SQL condition of each view (`IncidentVisibilitySql::condition`, the join on the incident's rule or rule group, `pg_input_is_valid`) and `ensure_incident_visible` (6 lines of SQL). An inherent method cannot be added to a foreign type, so `condition` is the method of a backend trait (`IncidentVisibilitySql`), called as before (`view.condition(n)`); `http/alerts.rs` names it by path.
+* `ip_stick.rs`: `PIN_SQL`, `READ_PIN_SQL` (the pin statements, race-safe authority) and the proto-reading wrapper `pin_wanted`.
+* the Total gate's pool read, the `0x000D0047` / `0x000D0032` answers.
+
+### `core::net` and the guard
+
+`vezha-domain` now names `core::net::IpAddr`, `Ipv6Addr` and `SocketAddr` (`client_address.rs`, `ip_stick.rs`): the value types of the standard library's `core::net` (the very types `std::net` re-exports), no socket. `scripts/ci/check-domain-deps.sh` bans `std::net` by name and did not mention `core::net`, so the code passed; what D4 changed is that the decision is now written down and pinned: the script's header says `core::net` is allowed and why `std::net` stays banned (that module also holds `TcpStream`, `UdpSocket` and `TcpListener`, which a text scan cannot tell from a value type in the same `use` line), and `scripts/ci/test-domain-deps.sh` has 13 new planted cases (**119 -> 132**): `core::net::IpAddr`, the four-type group, `core::{fmt, net::IpAddr}`, a signature, `SocketAddr` parsing, a `*_tests.rs` module and the clock facade stay green; `std::net::IpAddr`, `std::net::{IpAddr, TcpStream}`, `std::{net::IpAddr}`, `std::net::Ipv4Addr` in a signature and `core::net::IpAddr` next to `std::net::UdpSocket` are refused; a comment that names `std::net` is exempt. The manifest is unchanged (no new dependency), `--cargo-tree` is unchanged (`serde serde_json sha2 time uuid`; with `postgres`: `+ bytes postgres-types`). The arch mapping needed no edit: `rust-backend/crates/vezha-domain/src/**` already maps to the domain layer, so the five new files are domain files, and the three backend files that keep SQL (`owner_standing.rs`, `incident_visibility.rs`, `ip_stick.rs`) stay mapped as they were (their findings are the same SQL findings as before; one layer edge of `ip_stick.rs`, the `crate::client_ip` use, left with the parser).
+
+### Floors, gates, planted failures
+
+(measured numbers follow in the next commit of this section)
