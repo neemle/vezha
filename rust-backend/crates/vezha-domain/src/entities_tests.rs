@@ -141,18 +141,17 @@ const SHAPES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-/// The fields of `struct <name> { .. }` in `text`, in order, as `(visibility, field, type)`; `pub(crate)` and `pub` read as
-/// `pub`. Comments, attributes and blank lines inside the braces are skipped. `None`: no such declaration.
+/// The fields of `struct <name> { .. }` in `text`, in order, as `(visibility, field, type)` with the visibility as WRITTEN
+/// (`pub`, `pub(crate)` or empty: in commit 1 the old home was `pub(crate)` throughout and these assertions read it as `pub`;
+/// the move made it `pub` on purpose, and in the new home a `pub(crate)` field is a change this test refuses). Comments,
+/// attributes and blank lines inside the braces are skipped. `None`: no such declaration.
 fn declared_fields(text: &str, name: &str) -> Option<Vec<(String, String, String)>> {
     let head = format!("struct {name} {{");
     let start = text.find(&head)?;
-    // a declaration, not a mention: the text before `struct` on its line is only `pub`, `pub(crate)` or nothing
+    // a declaration, not a mention: the text before `struct` on its line is exactly `pub`
     let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
     let prefix = text[line_start..start].trim();
-    assert!(
-        matches!(prefix, "" | "pub" | "pub(crate)"),
-        "{name}: not a declaration: {prefix:?}"
-    );
+    assert_eq!(prefix, "pub", "{name}: not a `pub struct` declaration");
     let body = &text[start + head.len()..];
     let end = body.find("\n}")?;
     let mut out = Vec::new();
@@ -165,7 +164,7 @@ fn declared_fields(text: &str, name: &str) -> Option<Vec<(String, String, String
             .strip_suffix(',')
             .expect("every field ends with a comma");
         let (vis, rest) = if let Some(r) = line.strip_prefix("pub(crate) ") {
-            ("pub", r)
+            ("pub(crate)", r)
         } else if let Some(r) = line.strip_prefix("pub ") {
             ("pub", r)
         } else {
