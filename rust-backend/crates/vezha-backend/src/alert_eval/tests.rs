@@ -3881,3 +3881,6 @@ mod qa_t_alert;
 
 // VEZHA-33 T-ALERT TL review: the evaluator's transaction against the delete of its cluster
 mod tl_t_alert;
+
+// VEZHA-34 D3a: table-driven characterization of the pure alerting rules (moves to vezha-domain with them)
+mod d3a_characterization;
