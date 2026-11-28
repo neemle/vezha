@@ -159,3 +159,11 @@ pub(crate) use vezha_domain::validation::{
     is_valid_global_block_type, is_valid_ingest_mode, is_valid_ip_policy, is_valid_service_name,
     parse_log_tail,
 };
+
+// VEZHA-34 D3b (rule M2): the alert-rule input types that moved into `vezha_domain::alert_rule` keep their old paths for
+// the test modules (`crate::AlertRuleInput`, `crate::AlertThresholds`, ..). The production code names them directly.
+#[allow(unused_imports)]
+pub(crate) use vezha_domain::alert_rule::{
+    ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevelInput, AlertRuleInput,
+    AlertThresholds,
+};

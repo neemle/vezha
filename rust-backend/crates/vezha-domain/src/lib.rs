@@ -4,6 +4,9 @@
 pub mod access;
 #[cfg(test)]
 mod access_tests;
+pub mod alert_rule;
+#[cfg(test)]
+mod alert_rule_tests;
 pub mod alerting;
 #[cfg(test)]
 mod alerting_d3a2_qa_tests;
