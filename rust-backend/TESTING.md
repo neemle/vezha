@@ -34910,4 +34910,8 @@ Each mutation was an exact one-place text replacement in the production file of 
 
 ### Leftovers and cleanup
 
-Filled in at the end of the run, in the commit that follows this one.
+* Containers: `r8i2-w` (build, tiers, gates, mutants, export, loaded rounds) was stopped and removed by name (no `-f`); `r8i2-pg` (Postgres from `scripts/ci/start-postgres.sh`, `--rm`) was stopped and went with it; the burner `r8i2-burn` (`--rm`) was stopped after the loaded rounds. `docker ps -a` lists no `r8i2-*` container.
+* Target sub-directories `/target/r8int2`, `/target/r8int2-mut`, `/target/r8int2-main`, `/target/r8int2-clippy`, `/target/r8int2-agent`, `/target/r8int2-tools` were emptied with `cargo clean` (11.8 + 11.8 + 9.5 + 2.1 + 3.5 GiB and 67 MiB); the trees `/work`, `/workm`, `/workmain`, `/workexp` lived in the container's own layer and went with it. No volume was created.
+* **Hook-blocked, not worked around (the guard read a `docker exec rm -f` of named files as a wildcard/recursive deletion):** 16 small files remain in the shared volume `vezha165-target` (2.2 MB in all), for the owner to delete: `/target/r8int2-agent.log`, `r8int2-build.log`, `r8int2-clippy.log`, `r8int2-db1.log`, `r8int2-db2.log`, `r8int2-db3.log`, `r8int2-db4.log`, `r8int2-exp.log`, `r8int2-list-main-ignored.txt`, `r8int2-list-main-plain.txt`, `r8int2-list-tip-ignored.txt`, `r8int2-list-tip-plain.txt`, `r8int2-loaded.log`, `r8int2-main-build.log`, `r8int2-mut.log`, `r8int2-mut.out`.
+* My scratchpad sub-directory (the tarballs of the trees and of the deltas, the job scripts, two logs, the drafts of this section) was deleted by explicit file names and the directory removed. `C:` has 232 GB free (the bar was 30 GB).
+* Branch `run8-int2` only (cut from `refactor/backend-hexagonal` `9a4604f0`), in the harness worktree `worktree-agent-a7ff0bc35e0790520`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/` untouched.
