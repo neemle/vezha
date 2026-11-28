@@ -33525,9 +33525,9 @@ No test of the database tier asserts a value or a delta of a process-global coun
 
 Slice D3b of the story VEZHA-34 (architect handoff `bbe7ea3b`: the alert-rule input validators move into `vezha-domain`; the domain returns a plain error enum and the handler maps it to the SAME ApiError code and text; plan and gates G1-G8 / rules M1-M6 of VEZHA-30 `443e43f3`; decisions `2c6301ce`, `8b036787`). Branch `run8-d34d3b`, cut from `refactor/backend-hexagonal` at `f4326ff5` (D1, D3a, D2, D3a2 and the VEZHA-37 split in). Nothing pushed, no ticket created, `stack/` and `.claude/` untouched, commits authored by Pavlo Ratushnyi without attribution lines, staged by explicit path. Built and run in `vezha165-live:1` (Rust 1.100.0) from a copy of the tree (`tar` of the tracked and untracked files, no bind mount of the source), `bash -c`, explicit `PATH`, `CARGO_HOME=/cargo-home`, target `/target/r8d3b`, `--locked`.
 
-**STATUS: first version, written while the work is in progress; the numbers marked TBD are filled by the final commit of this section.**
+**STATUS: complete; every gate below was measured on the tip of the branch (the code is the commits listed; the later commits of this section change this file only).**
 
-Commits, in order (characterize, move, adapt; never mixed): `775b1d8f` (1/4) the characterization tests, written and green against the OLD code; `ef9535d1` (2/4) the pure move (**does not build by itself**: the backend still names the items it lost; a `git bisect` that lands on it must skip it, as D1's `21f8a48b`, D3a's `a584d242` and D3a2's `23751c2b`); then (3/4) the adapt commit, the domain tests, and (4/4) the baselines.
+Commits, in order (characterize, move, adapt; never mixed): `775b1d8f` (1/4) the characterization tests, written and green against the OLD code (15 tests; its message says 12: see residual 4); `ef9535d1` (2/4) the pure move (**does not build by itself**: the backend still names the items it lost; a `git bisect` that lands on it must skip it, as D1's `21f8a48b`, D3a's `a584d242` and D3a2's `23751c2b`); `cc2b8454` the first version of this section; `9d052479` (3/4) adapt; `82c98ac0` the domain tests; `7f1c90a8` baseline (the plain floor, by the measured count) and the `src/README.md` row; and the commits of this section. There is no `baseline:` arch commit (4/4): the arch gate has no delta (see "Gates").
 
 ### What moved and what was left
 
@@ -33550,3 +33550,118 @@ LEFT in the backend (`http/alerts.rs`): the serde DTOs (`CreateAlertRuleRequest`
 | `ThresholdRequired(Warning)` | 400 | `0x00050022` | `warnThreshold is required when warnEnabled is true` |
 | `ThresholdRequired(Critical)` | 400 | `0x00050022` | `critThreshold is required when critEnabled is true` |
 | `WarningUnreachable` | 400 | `0x00050025` | `warnThreshold must be below critThreshold for an Above rule and above critThreshold for a Below rule when both levels are enabled` |
+
+### Decisions (with the reasons)
+
+1. **The serde DTOs stay in the backend; a plain-data mirror and the validators move.** `CreateAlertRuleRequest` / `UpdateAlertRuleRequest` carry `#[derive(Deserialize)]`, `#[serde(rename_all = "camelCase")]` and (the update) `deserialize_with = "present_or_null"` for three of its fields. `serde` is an allowed domain dependency since D3a2, so moving the struct was possible, but the handoff's own rule ("request/response DTOs are not domain") and the wire contract (`channelsJson`, `groupId`, `targetUserId` carry HTTP-only semantics: absent keeps, `null` clears) say otherwise, and the validators read six scalar fields of each body. So the domain owns three small structs of plain data (`AlertRuleCreateFields`, `AlertRuleUpdateFields`, `StoredAlertRuleFields`) and the handler converts (`alert_rule_create_fields`, `alert_rule_update_fields`, `stored_alert_rule_fields`: field-by-field struct literals, so a new domain field is a compile error in the backend). **Consequence: the JSON accept / reject behaviour is unchanged by construction** (`http/dto/alerts.rs` is not in the diff). It is also pinned: `d3b_the_create_body_accepts_and_rejects_what_it_did` and `d3b_the_update_body_accepts_and_rejects_what_it_did` (35 bodies of the create and 16 bodies plus 9 texts of the update: missing fields, nulls, wrong types, extra fields, numbers one over and one under `i32`, `u64::MAX`, `1e308`, `1e999`, `NaN` and `Infinity` as text and as bare tokens, `0x10`, `05`, `+5`, a trailing comma, a duplicated key, an empty text, an array, `null` and a string as the whole body) run on the old and on the new tree. A differential test over a generated JSON corpus would have compared the DTO with itself, so it was not written; what changed, the CONVERSION and the validators behind it, is covered by the four sweeps.
+2. **One error enum for the whole input check, `AlertRuleError`** (`UnknownComparator`, `CooldownOutOfRange`, `ThresholdRequired(AlertLevel)`, `WarningUnreachable`), `Copy`, no payload that repeats what the caller sent. `validate_alert_rule_input` returns the first three, `validate_alert_rule_threshold_order` the last. The wire field names (`warnEnabled`, `warnThreshold` ..) are the API's and stay in the mapping; the domain knows the level (`AlertLevel`). The mapping is an exhaustive `match` (a new variant does not compile until it has a code and a text).
+3. **The order of the checks of a route stays in the backend** (`validate_alert_rule_create`, `validate_alert_rule_update`: dimension filter, input, threshold order). The filter needs `validate_dimension_filter`, which D3a2 already moved (reused, not copied), and its refusal has its own code (`0x0005001F`); a domain-level composite would have needed a third error kind for one call site. The three steps stay visible in one function each, as before.
+4. **`validate_alert_rule_create` is new** in the sense that the create route ran the three checks inline (`create_alert_rule`); the update had `validate_alert_rule_update` since VEZHA-107. The extraction was commit 1 (before any move) so the characterization could name one entry point on the old code; the three lines are the same, in the same order.
+5. **The wrappers `validate_alert_rule_input` and `validate_alert_rule_threshold_order` stay in the backend with their OLD signatures** (`-> Result<(), ApiError>`), over the domain functions: the existing `alert_rule_validation_tests` (plain and database) call them and the struct literals `AlertRuleInput { .. }` / `AlertThresholds { .. }` unchanged, through `compat.rs` (a four-line block of `pub(crate) use` for the test paths; `http/alerts.rs` itself imports the domain items directly, since the arch checker does not see through `compat`). No existing test was edited.
+6. **`Debug`, `PartialEq`, `Eq`, `Clone`, `Copy` on every moved struct** (the old ones had `Clone, Copy` or `Clone, Copy, PartialEq, Eq` or none): additions only, needed by the domain tests.
+
+### What changed between the pure move (`ef9535d1`) and the old text (M1)
+
+The bodies are the old ones except for (the complete list; `git diff 775b1d8f ef9535d1` and `9d052479` show it):
+
+1. `pub(crate)` -> `pub` on the items and fields; `vezha_domain::alerting::Comparator` -> `Comparator` (an import of the sibling module).
+2. **The error type**: `validate_alert_rule_input` returns `AlertRuleError` where it built an `ApiError` (three `return Err(..)`); the format strings and the field-name pairs `("warnEnabled", "warnThreshold")`, `("critEnabled", "critThreshold")` moved to `alert_rule_refusal`; the loop iterates `(level, AlertLevel::Warning | Critical)` instead of `(level, enabled_field, threshold_field)`. `validate_alert_rule_threshold_order` returns `AlertRuleError::WarningUnreachable` (its text moved to the mapping).
+3. **The input of the constructors**: `for_create`, `for_update`, `of_create`, `of_rule`, `after_update` take the plain-data structs instead of `&CreateAlertRuleRequest` / `&UpdateAlertRuleRequest` / `&AlertRule`; the bodies change only where a field was read through a `String`: `payload.comparator.as_str()` -> `payload.comparator`, `payload.comparator.as_deref()` -> `payload.comparator`, `Comparator::parse(&payload.comparator)` -> `Comparator::parse(payload.comparator)`, `payload.comparator.as_deref().unwrap_or(&stored.comparator)` -> `payload.comparator.unwrap_or(stored.comparator)`.
+4. The derives of item 6 above, the doc comments (the codes and the table moved to the mapping, the links name the domain items), the module comment.
+
+The sorted non-blank lines deleted from `http/alerts.rs` by `ef9535d1` minus the lines of `alert_rule.rs` (what the old file had and the new one does not) are exactly the lines of items 1 to 4 (comm of the two sorted line sets: 79 of the 195 non-blank lines the commit deletes are not in the new file, all of those kinds; the new file adds 119 lines the old one did not have: the enum, the three plain structs, the derives, the docs).
+
+### SQL-embedded rules: what stays and why
+
+The validators never read the database; nothing of them is in a SQL text. Rules that live next to them and stay in the backend: the group and target existence refusals `0x00050023` / `0x00050024` (`check_alert_rule_references_db`, `lock_alert_rule_cluster`, `lock_alert_rule_group`: the SQL decides); the storage defaults of a create (`warn_threshold.unwrap_or(0)` and `crit_threshold.unwrap_or(0)` for a level that is off, `cooldown_seconds.unwrap_or(300)`, in `create_alert_rule`; and `cooldown_seconds INTEGER NOT NULL DEFAULT 300` in `bootstrap/schema.rs`); `COALESCE($3, cooldown_seconds)` of the GROUP update. The schema has NO `CHECK` on `alert_rules` (comparator, cooldown, thresholds), so there is no second copy of a bound in SQL; the thresholds and the cooldown are `INTEGER`, which is what `i32` is. **Residual 1:** the alert-rule GROUP create and update (`alert_rule_groups.cooldown_seconds`, `name`) have no validator at all (no cooldown bound, no name length); that is old behaviour and not part of this slice.
+
+### Floors: before and after, measured
+
+| tier | main (`f4326ff5`) floor | measured on the tip | floor now |
+| --- | --- | --- | --- |
+| plain (`cargo test --workspace`, container on `--network none`, 0 `VEZHA_TEST_*` variables, `FLOOR_SLACK=0`) | 2482 | **2512** passed, 0 failed, 1937 ignored, 564 s (domain binary 210 -> 225 tests, backend binary +15, nothing else moved) | 2512 |
+| db (`cargo test -p vezha-backend -- --ignored --test-threads 8`, Postgres `max_connections=100`, `FLOOR_SLACK=0`) | 1937 | **1937** passed, 0 failed, one complete run, 1833 s (under a load average of 25 to 37 from the other agents and the planted failures) | 1937 |
+
+The db tier was run ONCE (time); no flake was seen in it. No test in the db tier is new: the old `alert_rule_validation_tests` database tests (17 with the filter, plus the ones of `threshold_order`) are the HTTP-level proof of every mapping, and every variant has at least one (the planted failures B01 to B08 below turn them red). The plain floor was set from the measured count (`baseline:` commit `7f1c90a8`).
+
+### Test names: main against the tip
+
+`cargo test --workspace -- --list` and `-- --list --ignored` (sorted names, `comm`): the tree of commit 1 (main plus the 15 characterization tests) lists 4434 plain (4419 without `d3b_characterization`, which is main's list) and 1937 ignored; the tip lists 4449 and 1937. **Only additions: 0 names only in the old list, 15 only in the new list (the 15 `alert_rule_tests::` of the domain crate; the 15 `d3b_characterization::` are the additions of commit 1), 0 ignored names changed.** No test was renamed, removed or edited.
+
+### Gates
+
+| gate | main | tip |
+| --- | --- | --- |
+| test floors | plain 2482, db 1937 | plain 2512 (measured), db 1937 (measured) |
+| `cargo fmt --all --check` | clean | clean |
+| clippy backend (`scripts/ci/clippy-gate.sh backend`, `--workspace --all-targets --locked`) | 125 in 37 | 125 in 37, no new group, no slack |
+| arch gate (`scripts/ci/arch-gate.sh`, ratchet, no slack) | 9453 in 194 | **9453 in 194: no delta, nothing to refresh** (the findings of `http/alerts.rs` are SQL ones: `db-handle-outside-adapter` 21, `raw-sql-call` 44, `raw-sql-literal` 41, `sql-interpolated` 2, unchanged; the new domain file has none; the `glob` of the domain layer already covers it, so no `architecture.toml` entry is needed and there is no `baseline:` arch commit) |
+| `scripts/ci/check-domain-deps.sh` | OK | OK (`bytes postgres-types serde serde_json sha2 time uuid`; no clock, async or random source in the new source); `test-domain-deps.sh`: 119 cases as expected |
+| `scripts/ci/check-ci-guards.sh` | OK | OK |
+| `cargo check --workspace --all-targets --locked` | clean | clean, no warning |
+| `export-standalone.sh --check-only` | OK | OK (243 files, structure and floors in step) |
+
+### Planted failures
+
+Each mutation was applied to ONE production file of a second copy of the tree (`/workm`, its own target `/target/r8d3b-mut`, a Postgres of its own `r8d3b-pgm`; a script outside the repository, exact-text replacement, the file restored from the pristine copy and touched afterwards: `tar` keeps old mtimes), then three runs: the domain tests `cargo test -p vezha-domain alert_rule`; the backend plain tests of the filter `alert_rule` (the 28 old `alert_rule_validation_tests` plain tests plus the 15 characterization tests); the backend database tier of `alert_rule_validation_tests` (the HTTP-level tests, `--ignored`, 6 threads). The cell is the number of tests that went RED. **Result: 32 mutations, 32 killed (31 by at least one test of the moved code AND of the old HTTP-level tests; D15 is killed by the domain test only, see below).**
+
+Domain (the moved validators: a comparison, an accept set, a constant or an order flipped in `vezha-domain/src/alert_rule.rs`):
+
+| # | mutation | domain | backend plain | backend db (HTTP) |
+| --- | --- | --- | --- | --- |
+| D01 | the comparator accept set inverted (`is_none` -> `is_some`) | 7 | 9 | 10 |
+| D02 | the cooldown range upper bound exclusive (`..=` -> `..`) | 2 | 6 | 2 |
+| D03 | `ALERT_COOLDOWN_MIN_SECONDS` 1 -> 0 | 7 | 11 | 6 |
+| D04 | `ALERT_COOLDOWN_MAX_SECONDS` 86 400 -> 86 401 | 6 | 10 | 2 |
+| D05 | "enabled without a threshold" inverted | 5 | 10 | 10 |
+| D06 | the critical level checked before the warning | 5 | 8 | 1 |
+| D07 | Above: equal thresholds accepted (`>=` -> `>`) | 5 | 9 | 2 |
+| D08 | Below: equal thresholds accepted (`<=` -> `<`) | 4 | 6 | 2 |
+| D09 | the "left as stored" exemption removed | 3 | 5 | 1 |
+| D10 | an update "enables" a warning that is already on (the stored flag ignored) | 2 | 2 | 3 |
+| D11 | the stored flag of the critical level flipped | 2 | 2 | 4 |
+| D12 | after an update a missing warning threshold becomes 0 instead of the stored one | 2 | 2 | 2 |
+| D13 | `threshold_given` inverted for a create | 2 | 3 | 10 |
+| D14 | after an update the new comparator is ignored | 2 | 2 | 3 |
+| D15 | `of_create`: a level that is on without a threshold counts as 1 instead of 0 | 1 | 0 | 0 |
+| D16 | `of_rule`: the stored flag of the warning ignored | 1 | 1 | 0 |
+| D17 | `for_update` drops the request's comparator | 1 | 3 | 5 |
+| D18 | the cooldown check removed | 5 | 10 | 6 |
+
+Two honest notes. **D15 is not observable through HTTP**: a create with a level on and no threshold is refused by `0x00050022` before the order check ever sees the 0, so the default is dead code on every route; it is pinned only by the domain test `a_create_request_maps_to_the_input_and_the_thresholds`. **D16 survives the database tier of `alert_rule_validation_tests`** (it needs a stored rule with the warning switched off and a request that makes the pair look misordered; the 17 database tests do not build one) and is killed by the update sweep (domain and backend plain). The HTTP-level tests therefore do not pin it; the plain sweep does.
+
+Mapping and conversions (the backend: a wrong code, a wrong text, a wrong status, a field swapped in a DTO conversion in `http/alerts.rs`):
+
+| # | mutation | domain | backend plain | backend db (HTTP) | alerts characterization (snapshots) |
+| --- | --- | --- | --- | --- | --- |
+| B01 | the cooldown refusal gets the code of the comparator one (`0x00050020`) | 0 | 9 | 6 | 1 (`database_cases_match_their_snapshots`) |
+| B02 | the warning's field names replaced by the critical's | 0 | 9 | 2 | 1 |
+| B03 | the order refusal gets code `0x00050024` | 0 | 9 | 4 | 0 |
+| B04 | the order text says "must be above" | 0 | 9 | 2 | 0 |
+| B05 | the comparator text loses "one of:" | 0 | 8 | 0 | 1 |
+| B06 | the cooldown text says "within" | 0 | 7 | 0 | 1 |
+| B07 | the order refusal is a 401 instead of a 400 | 0 | 9 | 4 | 0 |
+| B08 | the required-threshold refusal gets code `0x00050023` | 0 | 9 | 4 | 1 |
+| B09 | the create route's order check is given the same pair as "stored" (never refuses) | 0 | 2 | 2 | not run |
+| B10 | the update's stored exemption dropped (a rule stored misordered becomes uneditable) | 0 | 2 | 1 | not run |
+| B11 | the update conversion drops the request's comparator | 0 | 3 | 8 | not run |
+| B12 | the stored-rule conversion reads the critical threshold from the warning | 0 | 2 | 3 | not run |
+| B13 | the stored warning and critical flags swapped in `for_update` | 0 | 2 | 3 | not run |
+| B14 | the create conversion swaps the two thresholds | 0 | 3 | 10 | not run |
+
+**The mapping is pinned at the HTTP level twice**: the code and the text of each refusal by the database tests of `alert_rule_validation_tests` (`database_create_refuses_each_invalid_class`, `database_update_refuses_each_invalid_class_and_changes_nothing`, the `threshold_order` tests: they compare the code and the text literally, B01 to B04, B07, B08), and the exact JSON body of the comparator, cooldown and required-threshold refusals by the 10 snapshots of the alerts characterization suite (`snapshots/alerts/create_alert_rule_*_is_rejected.snap`, `update_alert_rule_*_is_rejected.snap`), which are the only HTTP-level pin of the two TEXTS B05 and B06 (the database tests of `alert_rule_validation_tests` compare the codes of those two and not their texts). The order refusal has no snapshot; its text is pinned by the `threshold_order` tests and by the plain `ORDER_TEXT` comparisons.
+**Every one of the 32 mutations went red somewhere** (at least one test of the moved code or of the mapping); 30 of them went red in the old HTTP-level tests of the database tier too; D15 and D16 are the two noted above.
+
+### Residuals
+
+1. The alert-rule GROUP create / update has no input validator (see "SQL-embedded rules").
+2. D15 (`of_create`'s default for a level that is on without a threshold) is dead on every route and is pinned only in the domain; D16 is pinned only by the plain / domain sweeps, not by an HTTP-level database test.
+3. The sweeps report a changed fingerprint, not the case that changed (the message names the sweep and the three numbers). A failure is then diagnosed by running the table tests, which name their case, or by printing the verdicts; a helper that prints the first differing line was not written.
+4. The commit message of commit 1 (`775b1d8f`) says "12 plain tests" for the characterization; the module holds **15** tests. History was not rewritten; this section and the floor commit carry the right number.
+5. Two names are shared between the domain crate and the backend's characterization (`..._keeps_every_verdict...`, the table tests): different crates, different paths, no clash; `cargo test -- --list` has no binary prefix, so the name comparison above is by name, not by binary.
+6. `refactor/backend-hexagonal` moved on (`2826aefd` when this section was written; the branch was cut at `f4326ff5` as told): the merge conflicts to expect are in `ci/baselines/test-floor.txt` (plain 2512 here; recompute on the merged tree), `rust-backend/TESTING.md`, `src/README.md` (a new row here, next to the alerting row) and `compat.rs` (a new block after the D1 block).
+7. D4 (another developer) moves other validators to the domain; this slice does not touch roles, licence, geo, IP or container validators.
+
+### Leftovers and cleanup
+
+See the last lines of the section (written after the cleanup).
