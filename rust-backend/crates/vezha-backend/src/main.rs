@@ -216,6 +216,8 @@ mod mcp_qa_tests;
 mod mcp_routes_tests;
 #[cfg(test)]
 mod mcp_store_tests;
+#[cfg(test)]
+mod mcp_tl_tests;
 mod metrics;
 mod metrics_maintenance;
 #[cfg(test)]

@@ -175,3 +175,87 @@ async fn a_refused_hello_stores_no_capabilities() {
     let (admitted, _) = admit(&rig, Uuid::new_v4(), names(&["mcp_fs_v1"])).await;
     assert_eq!(admitted, None);
 }
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-25 TL review of the final tree (TL-V25-03): the waiter of a command that an OUTER deadline cut off
+// ---------------------------------------------------------------------------------------------
+
+use std::sync::Arc;
+use std::time::Duration;
+
+/// What `mcp::tools::fs::ask_mcp_agent` does: it wraps the command in its own deadline
+/// (`MCP_TOOL_TIMEOUT_SECS`, 25 s by default and 28 at most), UNDER the hub's 30 s wait. Dropping the
+/// future of `send_command` at that deadline skips the cleanup that follows the hub's own timer
+/// (`await_result` removes the waiter after the wait), so the entry of the command stays in
+/// `command_waiters` until the agent answers late or its stream ends (VEZHA-248). PINNED: flip the first
+/// assertion when the waiter is released by a guard (or the tool waits for the hub's own answer).
+/// No database, no sockets, the paused clock.
+#[tokio::test(start_paused = true)]
+async fn tl_pinned_a_command_cut_off_by_an_outer_deadline_leaves_its_waiter_behind() {
+    let hub = Arc::new(AgentHub::new());
+    let server = Uuid::new_v4();
+    let (tx, mut rx) = mpsc::channel(16);
+    let registration = hub.register(server, tx).await;
+
+    // the tool's deadline fires first (25 s < 30 s): the call is cut off, the waiter is still there
+    let cut = tokio::time::timeout(
+        Duration::from_secs(25),
+        hub.send_command(server, 37, HashMap::new()),
+    )
+    .await;
+    assert!(cut.is_err(), "the outer deadline did not fire");
+    assert_eq!(
+        hub.command_waiters.read().await.len(),
+        1,
+        "the waiter of a cut-off command stays (pinned defect; flip when it is released)"
+    );
+    let mut id = None;
+    while let Ok(Ok(grpc::ServerToAgent {
+        payload: Some(grpc::server_to_agent::Payload::Command(command)),
+    })) = rx.try_recv()
+    {
+        id = Some(command.command_id);
+    }
+    let id = id.expect("the command reached the agent");
+
+    // a late answer removes it
+    hub.deliver_command_result(
+        &id,
+        grpc::CommandResult {
+            command_id: id.clone(),
+            success: true,
+            ..Default::default()
+        },
+        server,
+    )
+    .await;
+    assert_eq!(hub.command_waiters.read().await.len(), 0);
+
+    // the end of the stream removes the ones nobody answers (VEZHA-248)
+    for _ in 0..3 {
+        let cut = tokio::time::timeout(
+            Duration::from_secs(25),
+            hub.send_command(server, 37, HashMap::new()),
+        )
+        .await;
+        assert!(cut.is_err());
+    }
+    assert_eq!(hub.command_waiters.read().await.len(), 3);
+    assert!(
+        hub.deregister_if_current(server, registration.generation)
+            .await
+    );
+    assert_eq!(hub.command_waiters.read().await.len(), 0);
+
+    // the contrast: a caller that waits the hub's own 30 s leaves nothing behind
+    let (tx, _rx2) = mpsc::channel(16);
+    let _registration = hub.register(server, tx).await;
+    let waited = tokio::time::timeout(
+        Duration::from_secs(31),
+        hub.send_command(server, 37, HashMap::new()),
+    )
+    .await
+    .expect("the hub answers at its own 30 s");
+    assert_eq!(waited.unwrap_err(), HUB_COMMAND_TIMED_OUT);
+    assert_eq!(hub.command_waiters.read().await.len(), 0);
+}
