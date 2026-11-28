@@ -28,12 +28,17 @@ use crate::datetime::{self, Day};
 use uuid::Uuid;
 
 use super::*;
+// the domain names only the tests of the evaluator use (VEZHA-34 D3a); the children of this module take them with
+// their `use super::*`
 use crate::alert_pipeline::create_metric_tables;
 use crate::characterization::Fixture;
 use crate::cluster_fixture;
 use crate::connect_postgres;
 use crate::nats_stub::{NatsStub, Published};
 use crate::pg_test_harness::TestDb;
+use vezha_domain::alerting::{
+    ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, resolve_window_secs,
+};
 
 // ---------------------------------------------------------------------------
 // Pure logic

@@ -58,11 +58,8 @@ use vezha_domain::alerting::{
     effective_cooldown_secs, evaluate_threshold, is_past_resolve_window, is_worse_breach,
     keep_worst_breach,
 };
-// only the tests of this module (and of its children, through `use super::*`) name these
-#[cfg(test)]
-use vezha_domain::alerting::{
-    ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, resolve_window_secs,
-};
+// (no `#[cfg(test)]` import here: the source scans of the tests read this file up to its first `#[cfg(test)]` as "the
+// production part"; the names only the tests use are imported in `alert_eval/tests.rs`)
 
 use crate::alert_window::{
     AbortOnDrop, ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef,
