@@ -117,6 +117,27 @@ impl Rig {
     async fn rows(&self) -> Vec<Row> {
         rows(&self.world).await
     }
+
+    /// Waits until a call of the token `token_id` has its `started` row: it passed the decision and its
+    /// command is on the way to the agent. The 60 s bound matters only when the call never starts (a failure).
+    async fn wait_for_started_row(&self, token_id: Uuid) {
+        let token_id = token_id.to_string();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if self
+                    .rows()
+                    .await
+                    .iter()
+                    .any(|r| r.meta["tokenId"] == token_id && r.meta["status"] == "started")
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the call of the token never got its `started` row");
+    }
 }
 
 struct Row {
@@ -1741,10 +1762,18 @@ fn token_like(i: usize) -> String {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn concurrent_reads_per_server_are_capped_and_the_call_over_the_cap_is_busy_and_not_sent() {
     let rig = Rig::configured(&[("MCP_READS_PER_SERVER", "1")]).await;
-    let (a, b) = tokio::join!(
-        rig.read("/var/log/app.log#slow900"),
-        rig.read("/var/log/app.log#slow900")
-    );
+    // The first call holds the only place while the agent is parked; the second is made on the first's
+    // `started` row (so it meets a held place whatever the load: two `join`ed reads against an agent that
+    // answered after 900 ms could meet a place that was already free again) and the agent is let go after it.
+    rig.agent.stop_reading();
+    let first = rig.read("/var/log/app.log");
+    let second = async {
+        rig.wait_for_started_row(rig.token_id).await;
+        let busy = rig.read("/var/log/app.log").await;
+        rig.agent.start_reading();
+        busy
+    };
+    let (a, b) = tokio::join!(first, second);
     let mut verdicts: Vec<String> = [a, b]
         .iter()
         .map(|answer| {
@@ -2194,19 +2223,27 @@ async fn a_token_revoked_or_a_server_switched_off_during_the_agent_wait_gets_no_
     let world = &rig.world;
     // a token of its own for each case (a revoked token stays revoked)
     let (doomed, doomed_id) = world.mint(&world.admin, &[world.server]).await;
+    // The agent is parked (it does not read its stream) from the moment the call is made until the chaos has
+    // happened: the call waits for the agent for as long as the test wants, and the change lands DURING that
+    // wait on a signal the test can see (the call's `started` row: the decision was good and the command is on
+    // its way), never after a fixed time that a loaded host can lose. (This replaces a `sleep(300 ms)` against
+    // an agent that answered after 900 ms: a call slower than 300 ms to be authorized met a token that was
+    // already revoked, and a revoke slower than the answer met bytes already handed over.)
     let slow_read = |token: &str| {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{
-            "server_id": world.server, "path": "/var/log/app.log#slow900"}}});
+            "server_id": world.server, "path": "/var/log/app.log"}}});
         TestRequest::new("POST", "/mcp")
             .bearer(token)
             .json_body(&body.to_string())
             .client_ip(&next_client_ip())
     };
+    rig.agent.stop_reading();
     let revoke_midway = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.wait_for_started_row(doomed_id).await;
         repo::revoke_token(&world.client, world.cluster, doomed_id, None, "chaos")
             .await
             .unwrap();
+        rig.agent.start_reading();
     };
     let (answer, ()) = tokio::join!(rig.send(slow_read(doomed.expose())), revoke_midway);
     assert_eq!(
@@ -2233,14 +2270,16 @@ async fn a_token_revoked_or_a_server_switched_off_during_the_agent_wait_gets_no_
     assert!(row.meta.get("sha256").is_none() && row.meta.get("bytes").is_none());
 
     // the mode switched off during the wait
+    rig.agent.stop_reading();
     let switch_off = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.wait_for_started_row(rig.token_id).await;
         world
             .exec(&format!(
                 "UPDATE server_mcp_settings SET mode = 'off' WHERE server_id = '{}'",
                 world.server
             ))
             .await;
+        rig.agent.start_reading();
     };
     let (answer, ()) = tokio::join!(rig.send(slow_read(&rig.token)), switch_off);
     assert_eq!(error_code(&answer), "mode_off");
