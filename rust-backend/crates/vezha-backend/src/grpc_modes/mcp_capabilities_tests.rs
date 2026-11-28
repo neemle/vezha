@@ -183,21 +183,35 @@ async fn a_refused_hello_stores_no_capabilities() {
 use std::sync::Arc;
 use std::time::Duration;
 
-/// What `mcp::tools::fs::ask_mcp_agent` does: it wraps the command in its own deadline
-/// (`MCP_TOOL_TIMEOUT_SECS`, 25 s by default and 28 at most), UNDER the hub's 30 s wait. Dropping the
-/// future of `send_command` at that deadline skips the cleanup that follows the hub's own timer
-/// (`await_result` removes the waiter after the wait), so the entry of the command stays in
-/// `command_waiters` until the agent answers late or its stream ends (VEZHA-248). PINNED: flip the first
-/// assertion when the waiter is released by a guard (or the tool waits for the hub's own answer).
-/// No database, no sockets, the paused clock.
+/// Reads the ids of the commands that reached the agent's channel so far.
+fn commands_seen(
+    rx: &mut mpsc::Receiver<Result<grpc::ServerToAgent, tonic::Status>>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    while let Ok(Ok(grpc::ServerToAgent {
+        payload: Some(grpc::server_to_agent::Payload::Command(command)),
+    })) = rx.try_recv()
+    {
+        ids.push(command.command_id);
+    }
+    ids
+}
+
+/// TL-V25-03 (FIXED in the hardening batch; the pin of the TL review showed the entry staying): what
+/// `mcp::tools::fs::ask_mcp_agent` does is wrap the command in its own deadline (`MCP_TOOL_TIMEOUT_SECS`, 25 s
+/// by default and 28 at most), UNDER the hub's 30 s wait. Dropping the future of `send_command` at that
+/// deadline used to skip the cleanup that follows the hub's own timer, so the entry of the command stayed in
+/// `command_waiters` until the agent answered late or its stream ended (VEZHA-248). `send_command` now holds a
+/// guard that removes the entry when the future is dropped, whatever drops it. No database, no sockets, the
+/// paused clock.
 #[tokio::test(start_paused = true)]
-async fn tl_pinned_a_command_cut_off_by_an_outer_deadline_leaves_its_waiter_behind() {
+async fn tl_a_command_cut_off_by_an_outer_deadline_releases_its_waiter_at_once() {
     let hub = Arc::new(AgentHub::new());
     let server = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel(16);
     let registration = hub.register(server, tx).await;
 
-    // the tool's deadline fires first (25 s < 30 s): the call is cut off, the waiter is still there
+    // the tool's deadline fires first (25 s < 30 s): the call is cut off and its waiter is gone at once
     let cut = tokio::time::timeout(
         Duration::from_secs(25),
         hub.send_command(server, 37, HashMap::new()),
@@ -206,23 +220,17 @@ async fn tl_pinned_a_command_cut_off_by_an_outer_deadline_leaves_its_waiter_behi
     assert!(cut.is_err(), "the outer deadline did not fire");
     assert_eq!(
         hub.command_waiters.read().await.len(),
-        1,
-        "the waiter of a cut-off command stays (pinned defect; flip when it is released)"
+        0,
+        "the waiter of a cut-off command was left behind"
     );
-    let mut id = None;
-    while let Ok(Ok(grpc::ServerToAgent {
-        payload: Some(grpc::server_to_agent::Payload::Command(command)),
-    })) = rx.try_recv()
-    {
-        id = Some(command.command_id);
-    }
-    let id = id.expect("the command reached the agent");
+    let ids = commands_seen(&mut rx);
+    assert_eq!(ids.len(), 1, "the command reached the agent");
 
-    // a late answer removes it
+    // a late answer finds nobody (counted as one nobody waits for) and changes nothing
     hub.deliver_command_result(
-        &id,
+        &ids[0],
         grpc::CommandResult {
-            command_id: id.clone(),
+            command_id: ids[0].clone(),
             success: true,
             ..Default::default()
         },
@@ -231,8 +239,8 @@ async fn tl_pinned_a_command_cut_off_by_an_outer_deadline_leaves_its_waiter_behi
     .await;
     assert_eq!(hub.command_waiters.read().await.len(), 0);
 
-    // the end of the stream removes the ones nobody answers (VEZHA-248)
-    for _ in 0..3 {
+    // many cut-off calls leave nothing, and the end of the stream has nothing to sweep
+    for _ in 0..50 {
         let cut = tokio::time::timeout(
             Duration::from_secs(25),
             hub.send_command(server, 37, HashMap::new()),
@@ -240,14 +248,13 @@ async fn tl_pinned_a_command_cut_off_by_an_outer_deadline_leaves_its_waiter_behi
         .await;
         assert!(cut.is_err());
     }
-    assert_eq!(hub.command_waiters.read().await.len(), 3);
+    assert_eq!(hub.command_waiters.read().await.len(), 0);
     assert!(
         hub.deregister_if_current(server, registration.generation)
             .await
     );
-    assert_eq!(hub.command_waiters.read().await.len(), 0);
 
-    // the contrast: a caller that waits the hub's own 30 s leaves nothing behind
+    // the contrast: a caller that waits the hub's own 30 s still gets the hub's answer and leaves nothing
     let (tx, _rx2) = mpsc::channel(16);
     let _registration = hub.register(server, tx).await;
     let waited = tokio::time::timeout(
@@ -257,5 +264,60 @@ async fn tl_pinned_a_command_cut_off_by_an_outer_deadline_leaves_its_waiter_behi
     .await
     .expect("the hub answers at its own 30 s");
     assert_eq!(waited.unwrap_err(), HUB_COMMAND_TIMED_OUT);
+    assert_eq!(hub.command_waiters.read().await.len(), 0);
+}
+
+/// The other exits of a command's future (TL-V25-03): a handler that is CANCELLED (a REST client that hung
+/// up: the task is aborted) releases the waiter too, also when the lock is busy at the moment of the drop
+/// (the removal then goes to a task of the runtime), and the waiters of commands that are still being
+/// waited for are not touched by the cleanup of the others nor by the guard of a command that finished.
+#[tokio::test(start_paused = true)]
+async fn tl_a_cancelled_command_releases_only_its_own_waiter_even_when_the_lock_is_busy() {
+    let hub = Arc::new(AgentHub::new());
+    let server = Uuid::new_v4();
+    let (tx, mut rx) = mpsc::channel(16);
+    let _registration = hub.register(server, tx).await;
+
+    let spawn_command = |hub: &Arc<AgentHub>| {
+        let hub = Arc::clone(hub);
+        tokio::spawn(async move { hub.send_command(server, 37, HashMap::new()).await })
+    };
+    let kept = spawn_command(&hub);
+    let doomed = spawn_command(&hub);
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(hub.command_waiters.read().await.len(), 2);
+    assert_eq!(commands_seen(&mut rx).len(), 2);
+
+    // the handler is cancelled while another task holds the lock of the table: the guard cannot take it
+    // at the drop and hands the removal to the runtime
+    let busy = hub.command_waiters.write().await;
+    doomed.abort();
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        busy.len(),
+        2,
+        "the table is held: nothing could be removed yet"
+    );
+    drop(busy);
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        hub.command_waiters.read().await.len(),
+        1,
+        "the cancelled command's waiter must go, the other one stays"
+    );
+    assert!(!kept.is_finished(), "the other command is still waiting");
+
+    // the one that is still waited for ends the usual way: the hub's own timer, nothing left
+    let answer = tokio::time::timeout(Duration::from_secs(31), kept)
+        .await
+        .expect("the hub answers at its own 30 s")
+        .expect("the task");
+    assert_eq!(answer.unwrap_err(), HUB_COMMAND_TIMED_OUT);
     assert_eq!(hub.command_waiters.read().await.len(), 0);
 }

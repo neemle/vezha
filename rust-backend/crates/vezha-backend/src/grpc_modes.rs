@@ -235,6 +235,49 @@ impl HubErrorKind {
 /// One in-flight command: the server it was sent to, the generation of the stream it went to
 /// (VEZHA-248) and the sender its result is delivered through.
 type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);
+
+/// Removes the entry of one command from `command_waiters` when it is dropped (TL-V25-03), so the future of
+/// [`AgentHub::send_command`] cleans up after itself on EVERY exit: an answer, the hub's own 30 s, a send
+/// that failed, and the exit the code cannot see, being dropped at an `await` (an outer deadline shorter
+/// than the hub's, a client that hung up). A `Drop` cannot wait for the lock: it takes it with `try_write`
+/// and, when the lock is busy, hands the removal to a task of the runtime (the entry then goes within one
+/// scheduling round, not at the instant of the drop). [`CommandWaiterGuard::disarm`] stands the guard down
+/// when the entry was already removed.
+struct CommandWaiterGuard {
+    waiters: Arc<RwLock<HashMap<String, CommandWaiter>>>,
+    command_id: Option<String>,
+}
+
+impl CommandWaiterGuard {
+    fn new(waiters: &Arc<RwLock<HashMap<String, CommandWaiter>>>, command_id: String) -> Self {
+        Self {
+            waiters: Arc::clone(waiters),
+            command_id: Some(command_id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.command_id = None;
+    }
+}
+
+impl Drop for CommandWaiterGuard {
+    fn drop(&mut self) {
+        let Some(command_id) = self.command_id.take() else {
+            return;
+        };
+        if let Ok(mut waiters) = self.waiters.try_write() {
+            waiters.remove(&command_id);
+            return;
+        }
+        let waiters = Arc::clone(&self.waiters);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                waiters.write().await.remove(&command_id);
+            });
+        }
+    }
+}
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
@@ -988,7 +1031,10 @@ pub struct AgentHub {
     /// `command_waiters`; nothing takes them the other way round), so a registration that
     /// replaces the stream either finds the entry in its sweep, which runs after `connections`
     /// is released, or is seen by the sender as the newer generation.
-    command_waiters: RwLock<HashMap<String, CommandWaiter>>,
+    ///
+    /// An `Arc` so a [`CommandWaiterGuard`] can remove its entry when the future of
+    /// [`AgentHub::send_command`] is dropped (a caller that gave up, a client that hung up).
+    command_waiters: Arc<RwLock<HashMap<String, CommandWaiter>>>,
     /// session_id → [`TunnelEntry`] (the server the session was opened for, the generation
     /// of the stream that owns it, the sender). Same scope-key rationale as
     /// `command_waiters`. Wrapped in `Arc` so a `TunnelGuard` can clear the entry on Drop
@@ -1156,7 +1202,7 @@ impl AgentHub {
             connections: RwLock::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
             latest_telemetry: RwLock::new(HashMap::new()),
-            command_waiters: RwLock::new(HashMap::new()),
+            command_waiters: Arc::new(RwLock::new(HashMap::new())),
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
             nats_sessions: RwLock::new(HashMap::new()),
             remote_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2207,6 +2253,11 @@ impl AgentHub {
                 .insert(command_id.clone(), (server_id, registration.generation, tx));
             (registration.generation, registration.tx.clone())
         };
+        // TL-V25-03: from here on the entry goes with this future, whatever ends it. A caller that
+        // wraps the call in a shorter deadline (the MCP tools wait 25 s for a hub that waits 30 s), a REST
+        // client that hangs up and a handler that is cancelled drop this future at an `await`; without the
+        // guard the entry stayed until the agent answered late or its stream ended.
+        let mut guard = CommandWaiterGuard::new(&self.command_waiters, command_id.clone());
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: command_id.clone(),
             command_type: cmd_type,
@@ -2219,9 +2270,13 @@ impl AgentHub {
             .await
         {
             self.command_waiters.write().await.remove(&command_id);
+            guard.disarm();
             return Err(e);
         }
-        self.await_result(&command_id, rx).await
+        let result = self.await_result(&command_id, rx).await;
+        // (`await_result` removed the entry itself: nothing is left for the guard)
+        guard.disarm();
+        result
     }
 
     pub async fn fire_command(
