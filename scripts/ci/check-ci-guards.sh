@@ -1045,17 +1045,25 @@ fi
 # would move the evidence together with the code it is meant to catch. scripts/ci/check-conformance-changes.sh compares
 # the directory with the base of the change (the merge base with the main branch, else the previous commit) and fails when
 # an existing frame changed or disappeared without a new proto/CONTRACT_VERSION and a new row in
-# proto/conformance/CHANGES.md (a new frame needs neither). It skips where there is no base (a shallow clone, a tree that
-# is not a git work tree: the partial copies the other self-tests run this script on); the pull request job
-# baseline-guard, which has the full history, runs it through baseline-guard.sh. Its own self-test is
-# scripts/ci/test-conformance-changes.sh. A tree without proto/conformance is skipped here (the agent test fails on its
-# own when the directory is gone).
+# proto/conformance/CHANGES.md (a new frame needs neither). Where there is no base (a shallow clone, a tree that is not a
+# git work tree: the partial copies the other self-tests run this script on) it would skip, and in CI it would FAIL
+# (VEZHA-59 M5c, Q9); this section sets VEZHA_CONFORMANCE_BASE_SKIP_OK=1 because the pull request job baseline-guard, which
+# has the full history, runs the guard through baseline-guard.sh with an explicit base and is where it cannot skip. A skip
+# is not silent here: the guard's SKIPPED line goes to this job's log. Its own self-test is
+# scripts/ci/test-conformance-changes.sh. A tree WITHOUT proto/conformance is no longer a skip (Q4): the guard runs
+# wherever the directory or the script exists, and fails when the base has frames and the tree has none.
 conf_script=scripts/ci/check-conformance-changes.sh
-if [ -d proto/conformance ]; then
+if [ -d proto/conformance ] || [ -f "$conf_script" ]; then
   if [ ! -f "$conf_script" ]; then
     report "$conf_script is missing (a changed wire frame would pass unnoticed)"
-  elif ! conf_out=$(bash "$conf_script" 2>&1); then
-    report "a frame of proto/conformance changed without a contract version and a CHANGES.md row: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
+  else
+    conf_rc=0
+    conf_out=$(VEZHA_CONFORMANCE_BASE_SKIP_OK=1 bash "$conf_script" 2>&1) || conf_rc=$?
+    if [ "$conf_rc" -ne 0 ]; then
+      report "a frame of proto/conformance changed or went missing without a contract version and a CHANGES.md row: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
+    elif printf '%s\n' "$conf_out" | grep -q 'SKIPPED'; then
+      printf '%s\n' "$conf_out" | grep 'SKIPPED' | while IFS= read -r v; do echo "check-ci-guards: note: $v" >&2; done
+    fi
   fi
 fi
 

@@ -589,6 +589,21 @@ fresh; grepo; frame_changed; printf '9.9.9\n' >"$tmp/g/proto/CONTRACT_VERSION"; 
 check "PLANTED a changed frame with a new contract version but no row" 1 'CHANGES\.md has no NEW row'
 fresh; rm "$tmp/g/scripts/ci/check-conformance-changes.sh"; guards
 check "PLANTED the base-diff script removed while proto/conformance exists" 1 'check-conformance-changes\.sh is missing'
+# VEZHA-59 M5c, Q4: the whole directory deleted (the biggest wire change) is red, not skipped
+fresh; grepo; rm -rf "$CF"; guards
+check "PLANTED the WHOLE proto/conformance directory deleted (uncommitted): red, not skipped (Q4)" 1 'the whole directory proto/conformance is gone'
+fresh; grepo; git -C "$tmp/g" rm -q -r proto/conformance; git -C "$tmp/g" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m delete-all; guards
+check "PLANTED the WHOLE proto/conformance directory deleted (committed): red, not skipped (Q4)" 1 'the whole directory proto/conformance is gone'
+fresh; rm -rf "$CF"; rm "$tmp/g/scripts/ci/check-conformance-changes.sh"; guards
+check "PASS no proto/conformance and no base-diff script in a tree that is no repository (the partial copies of the other self-tests)" 0 'OK:'
+# VEZHA-59 M5c, Q9: where the base cannot be found, CI fails the guard unless the override is set; section 9 sets it (the
+# pull request job baseline-guard enforces the comparison) and says so in the log instead of skipping in silence
+fresh; CI=true guards
+check "PASS CI=true in a copy with no git history: section 9 sets the override, the skip is visible in the log" 0 'check-ci-guards: note: .*SKIPPED: not a git work tree'
+fresh; grepo; CI=true guards
+check "PASS CI=true in a repository whose frames are unchanged (control)" 0 'OK:'
+fresh; grepo; frame_changed; CI=true guards
+check "PLANTED CI=true, a changed frame: still red" 1 'frames changed but proto/CONTRACT_VERSION is still'
 
 
 echo
