@@ -107,10 +107,29 @@ reset; sed -i '/^name = "vezha-domain"$/,/^$/ s/^name = "vezha-domain"$/name = "
 
 # ---- (D3a QA) the features of uuid: the domain gets no random source (v4 / v7 / rng), through its own entry or the workspace's
 ws="$p/rust-backend/Cargo.toml"
-reset; sed -i 's|^uuid = { workspace = true }|uuid = { workspace = true, features = ["v4"] }|' "$d/Cargo.toml";   check "uuid: features v4 in the domain manifest" red "key on uuid"
-reset; sed -i 's|^uuid = { workspace = true }|uuid = { workspace = true, default-features = false }|' "$d/Cargo.toml"; check "uuid: default-features = false alone in the domain manifest is fine (no random source)" green
-reset; sed -i 's|^uuid = { workspace = true }|uuid.workspace = true\nuuid.features = ["v4"]|' "$d/Cargo.toml"; check "uuid: dotted features key" red "key on uuid"
-reset; sed -i 's|^uuid = { workspace = true }|[dependencies.uuid]\nworkspace = true\nfeatures = ["v4"]|' "$d/Cargo.toml"; check "uuid: [dependencies.uuid] table with features" red "key on uuid"
+# (VEZHA-34 D5) the domain manifest asks for the feature `serde` of uuid (the telemetry payload derives Deserialize over Uuid):
+# that, and nothing else, is allowed there; the manifest line the plants below replace is the real one
+uu='^uuid = { workspace = true, features = \["serde"\] }'
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"v4\"] }|" "$d/Cargo.toml";   check "uuid: features v4 in the domain manifest" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"v4\"] }|" "$d/Cargo.toml"; check "uuid: serde and v4 in the domain manifest" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"rng\"] }|" "$d/Cargo.toml"; check "uuid: serde and rng in the domain manifest" red "the feature 'rng'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"v7\"] }|" "$d/Cargo.toml"; check "uuid: serde and v7 in the domain manifest" red "the feature 'v7'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"fast-rng\"] }|" "$d/Cargo.toml"; check "uuid: fast-rng in the domain manifest" red "the feature 'fast-rng'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\"], default-features = false }|" "$d/Cargo.toml"; check "uuid: serde with default-features = false is fine" green
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\n  \"serde\",\n  \"v4\",\n] }|" "$d/Cargo.toml"; check "uuid: a multi-line features array with v4" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true } # features = [\"v4\"] is what the telemetry payload would not need|" "$d/Cargo.toml"; check "uuid: no features at all is fine, a comment that spells them is exempt" green
+reset; sed -i "s|$uu|uuid.workspace = true\nuuid.features = [\"v4\"]|" "$d/Cargo.toml"; check "uuid: dotted features key" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid.workspace = true\nuuid.features = [\"serde\"]|" "$d/Cargo.toml"; check "uuid: dotted features key with serde is fine" green
+reset; sed -i "/$uu/d" "$d/Cargo.toml"; manifest_add '[dependencies.uuid]
+workspace = true
+features = ["v4"]';                                                                      check "uuid: [dependencies.uuid] table with features" red "the feature 'v4'"
+reset; sed -i "/$uu/d" "$d/Cargo.toml"; manifest_add '[dependencies.uuid]
+workspace = true
+features = ["serde"]';                                                                   check "uuid: [dependencies.uuid] table with serde is fine" green
+reset; manifest_add '[dev-dependencies.uuid]
+workspace = true
+features = ["v4"]';                                                                      check "uuid: [dev-dependencies.uuid] table with v4" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = serde_features }|" "$d/Cargo.toml"; check "uuid: a features value this check cannot read" red "cannot read"
 reset; sed -i 's|^uuid = "1.18.1"|uuid = { version = "1.18.1", features = ["v4", "serde"] }|' "$ws"; check "uuid: the workspace entry regains v4 / serde" red "key on uuid"
 reset; sed -i 's|^uuid = "1.18.1"|uuid = { version = "1.18.1", features = ["v7"] }|' "$ws";             check "uuid: the workspace entry gets v7" red "key on uuid"
 reset; sed -i 's|^uuid = "1.18.1"|[workspace.dependencies.uuid]\nversion = "1.18.1"\nfeatures = ["rng"]|' "$ws"; check "uuid: [workspace.dependencies.uuid] table with features" red "key on uuid"

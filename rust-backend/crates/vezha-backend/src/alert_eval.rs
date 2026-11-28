@@ -46,7 +46,7 @@
 
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use tokio_postgres::Client as PgClient;
 use tokio_postgres::GenericClient;
@@ -59,7 +59,8 @@ use vezha_domain::alerting::{
 };
 // the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
 use vezha_domain::alerting_judge::{
-    GroupIncidentRef, MetricPoint, Verdicts, incident_holds_cooldown, judge_message,
+    GroupIncidentRef, MetricPoint, TelemetryAccepted, Verdicts, incident_holds_cooldown,
+    judge_message,
 };
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
@@ -68,17 +69,6 @@ use crate::alert_window::presence_watch::spawn_presence_watch;
 use crate::alert_window::{AbortOnDrop, ClusterWindows, IdleSweeper};
 use crate::{PgConn, PgPool};
 use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, Sample, SeriesRef};
-
-/// Telemetry payload published by Ingress after accepting agent data.
-#[derive(Deserialize, Clone)]
-pub struct TelemetryAccepted {
-    pub server_id: Uuid,
-    #[serde(default)]
-    pub cluster_id: Option<Uuid>,
-    pub session_id: String,
-    pub seq: u64,
-    pub metrics: Vec<MetricPoint>,
-}
 
 #[derive(Clone)]
 struct AlertRuleGroup {

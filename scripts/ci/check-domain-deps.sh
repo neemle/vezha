@@ -24,9 +24,11 @@
 #      the manifest has no `path =` / `build =` key and the crate no build.rs (the scan reads src/ only).
 #   5. the backend's clock facade (src/datetime.rs, mapped to the domain layer) holds only the four clock functions.
 #   6. no crate asks for the feature test-support of vezha-domain outside a [dev-dependencies] table.
-#   7. (D3a QA) `uuid` carries no `features` key in the domain manifest or in the workspace entry of
-#      rust-backend/Cargo.toml: `v4` / `v7` / `rng` bring getrandom (a random source), and Cargo unifies the features of the
-#      workspace, so the entry the domain inherits decides. The crates that mint or serialise ids ask for them themselves.
+#   7. (D3a QA) `uuid` carries no `features` key in the workspace entry of rust-backend/Cargo.toml and, in the domain manifest,
+#      the one feature `serde` (VEZHA-34 D5: the telemetry payload derives `Deserialize` over `Uuid`; `uuid/serde` brings the
+#      serde crates and NO random source: `--cargo-tree` keeps `getrandom` / `rand*` out of the tree on every run): `v4` / `v7` /
+#      `rng` bring getrandom (a random source), and Cargo unifies the features of the workspace, so the entry the domain
+#      inherits decides. The crates that mint ids ask for `v4` themselves.
 #   8. (D3a2) `serde_json` and `sha2` are declared with `default-features = false` in the domain manifest; `serde_json` asks
 #      for the feature `alloc` and nothing else (no `std`, `preserve_order`, `float_roundtrip`, `arbitrary_precision`,
 #      `raw_value`, `unbounded_depth`: each changes what the parser does or what the crate pulls), `sha2` for none (no `std`,
@@ -154,6 +156,11 @@ if [ "$mode" = static ]; then
   #     must not have, and the source scan of 4. only sees a call spelled `new_v4` (a `Uuid::from_u128(rand..)` or a later
   #     `Builder::from_random_bytes` is not a call it knows). Cargo unifies features across the workspace, so a `v4` added
   #     anywhere in the workspace entry reaches the domain too. Skipped when the tree has no workspace manifest.
+  #     (VEZHA-34 D5: the DOMAIN manifest may ask for the feature `serde` and nothing else, read by 2d below with the other two
+  #     crates: the telemetry payload derives `Deserialize` over `Uuid`; `uuid/serde` brings the serde crates and no random source,
+  #     which `--cargo-tree` proves on every run. This check keeps reading the WORKSPACE entry: no `features` key there at all.)
+  uuid_hits=
+  if [ -f "$root/rust-backend/Cargo.toml" ]; then
   uuid_hits=$(awk '
     { sub(/\r$/, "") }
     /^[[:space:]]*#/ { next }
@@ -164,9 +171,10 @@ if [ "$mode" = static ]; then
     }
     intable && /(^|[^A-Za-z0-9_-])(features)[[:space:]]*=/ { print FILENAME ":" FNR ": " $0 }
     /^[[:space:]]*["\047]?uuid["\047]?[[:space:]]*(\.[a-z-]+)?[[:space:]]*=/ && /(^|[^A-Za-z0-9_-])(features)[[:space:]]*=/ { print FILENAME ":" FNR ": " $0 }
-  ' "$manifest" $( [ -f "$root/rust-backend/Cargo.toml" ] && echo "$root/rust-backend/Cargo.toml" ) | head -n 5)
+  ' "$root/rust-backend/Cargo.toml" | head -n 5)
+  fi
   if [ -n "$uuid_hits" ]; then
-    violation "a \`features\` key on uuid in the domain manifest or the workspace entry (the domain gets no random source: v4 / v7 / rng are for the crates that mint ids): $(printf '%s' "$uuid_hits" | tr '\n' ';')"
+    violation "a \`features\` key on uuid in the workspace entry (the domain gets no random source: v4 / v7 / rng are for the crates that mint ids, and the one feature the domain asks for, serde, is in its own manifest): $(printf '%s' "$uuid_hits" | tr '\n' ';')"
   fi
   # 2d. (VEZHA-34 D3a2) the features of `serde_json` and `sha2` (see 8. in the header). The text of one dependency is every
   #     line of its inline entry (continued while a `[` / `{` is open), its dotted keys and its `[dependencies.NAME]` table;
@@ -189,11 +197,11 @@ if [ "$mode" = static ]; then
   }
   feature_keys() { printf '%s' "$1" | grep -oE '(^|[^A-Za-z0-9_-])features[[:space:]]*=' | wc -l; }
   feature_lists() { printf '%s' "$1" | grep -oE '(^|[^A-Za-z0-9_-])features[[:space:]]*=[[:space:]]*\[[^]]*\]'; }
-  for crate in serde_json sha2; do
-    case $crate in serde_json) ok_features="alloc" ;; *) ok_features="" ;; esac
+  for crate in serde_json sha2 uuid; do
+    case $crate in serde_json) ok_features="alloc" ;; uuid) ok_features="serde" ;; *) ok_features="" ;; esac
     spec=$(dep_text "$manifest" "$crate")
     if [ -n "$spec" ]; then
-      if ! printf '%s' "$spec" | grep -qE 'default[-_]features[[:space:]]*=[[:space:]]*false'; then
+      if [ "$crate" != uuid ] && ! printf '%s' "$spec" | grep -qE 'default[-_]features[[:space:]]*=[[:space:]]*false'; then
         violation "$crate in the domain manifest must say \`default-features = false\` (the domain takes the minimum feature set: no std, no asm)"
       fi
       lists=$(feature_lists "$spec" || true)
@@ -405,8 +413,8 @@ for c in serde_json uuid; do
   all_f=$(cd "$root/rust-backend" && cargo tree -p vezha-domain -e features --prefix none --locked --all-features -i "$c" | sed -n "s/^$c feature \"\(.*\)\"\( (\*)\)\{0,1\}\$/\1/p" | sort -u)
   for f in $all_f; do
     case "$c:$f" in
-      serde_json:alloc | uuid:default | uuid:std) ;;
-      *) violation "cargo tree --all-features: $c resolves the feature '$f' for vezha-domain (allowed: $([ "$c" = serde_json ] && echo alloc || echo 'default, std'); a feature of a \`[features]\` entry or another path turned it on)" ;;
+      serde_json:alloc | uuid:default | uuid:std | uuid:serde) ;;
+      *) violation "cargo tree --all-features: $c resolves the feature '$f' for vezha-domain (allowed: $([ "$c" = serde_json ] && echo alloc || echo 'default, std, serde'); a feature of a \`[features]\` entry or another path turned it on)" ;;
     esac
   done
 done

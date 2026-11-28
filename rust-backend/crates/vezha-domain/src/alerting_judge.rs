@@ -1,5 +1,5 @@
 //! What one telemetry message establishes about the rules (VEZHA-34 D3a2): `judge_message` (the breaches and the
-//! verdicts), the `Verdicts` that auto-resolve reads, the metric point of the payload, and the two readers of the
+//! verdicts), the `Verdicts` that auto-resolve reads, the payload with its metric points (`TelemetryAccepted`, D5), and the two readers of the
 //! `metadata_json` an incident was stored with (`incident_holds_cooldown`, `GroupIncidentRef`). Moved out of
 //! `vezha-backend/src/alert_eval.rs` with the one edit the logging needs; see `rust-backend/TESTING.md`,
 //! `## VEZHA-34 D3a2`.
@@ -19,6 +19,21 @@ pub struct MetricPoint {
     #[serde(default)]
     pub labels: HashMap<String, String>,
     pub value: f64,
+}
+
+/// Telemetry payload published by Ingress after accepting agent data (the NATS `vezha.telemetry.accepted` message), with the
+/// [`MetricPoint`]s it carries. Moved here in VEZHA-34 D5 (the D3a2 QA note Q7), next to the point and to `judge_message`, the
+/// rule that reads it; the `Uuid` fields' `Deserialize` is the reason the domain manifest asks for the feature `serde` of
+/// `uuid` (no random source: `scripts/ci/check-domain-deps.sh`). The derive is the wire: the same fields, order and attributes
+/// as before the move (the differential of `alerting_telemetry_tests.rs` reads one corpus through the old definition and this).
+#[derive(Deserialize, Clone)]
+pub struct TelemetryAccepted {
+    pub server_id: Uuid,
+    #[serde(default)]
+    pub cluster_id: Option<Uuid>,
+    pub session_id: String,
+    pub seq: u64,
+    pub metrics: Vec<MetricPoint>,
 }
 
 /// What one message established about the conditions of the rules (VEZHA-133): the input of

@@ -13,6 +13,8 @@ mod alerting_judge_tests;
 #[cfg(test)]
 mod alerting_qa_tests;
 #[cfg(test)]
+mod alerting_telemetry_tests;
+#[cfg(test)]
 mod alerting_tests;
 pub mod alerting_window;
 #[cfg(test)]
