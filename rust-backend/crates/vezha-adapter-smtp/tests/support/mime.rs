@@ -107,12 +107,12 @@ fn qp(text: &str) -> Vec<u8> {
                 i += 3;
                 continue;
             }
-            if let (Some(h), Some(l)) = (bytes.get(i + 1), bytes.get(i + 2)) {
-                if let Ok(v) = u8::from_str_radix(&format!("{}{}", *h as char, *l as char), 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
+            if let (Some(h), Some(l)) = (bytes.get(i + 1), bytes.get(i + 2))
+                && let Ok(v) = u8::from_str_radix(&format!("{}{}", *h as char, *l as char), 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
             }
         }
         out.push(bytes[i]);
