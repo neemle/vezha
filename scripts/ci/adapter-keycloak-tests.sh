@@ -14,6 +14,8 @@
 #
 # The tests create users with unique addresses, a service-account client and (the rotation test) a signing key in the realm `vezha`: never point
 # them at a deployment. VEZHA_TEST_KEYCLOAK_ADMIN_USER / VEZHA_TEST_KEYCLOAK_ADMIN_PASSWORD default to the bootstrap admin of the command above.
+# A server started like the stack (KC_HOSTNAME=https://auth.example.test, KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true, KC_PROXY_HEADERS=xforwarded) puts that host into
+# the `iss` of its tokens: set VEZHA_TEST_EXTERNAL_ISSUER=https://auth.example.test/realms/vezha and both the adapter's and the backend's tests configure it.
 # The runner refuses to run without VEZHA_TEST_KEYCLOAK_URL, runs `cargo test -p vezha-adapter-keycloak --tests --locked -- --ignored` (every test
 # file of the crate: the ignored tests are the ones of real_keycloak.rs), and checks that the number of tests that PASSED is the number the test
 # binaries list (a test that stays ignored or is filtered out cannot pass unseen). KEYCLOAK_TEST_THREADS (default 4) is the test-thread count; the

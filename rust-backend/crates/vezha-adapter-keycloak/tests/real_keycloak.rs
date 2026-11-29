@@ -14,7 +14,10 @@
 //!     -e KC_HOSTNAME_STRICT=false quay.io/keycloak/keycloak:26.1 start-dev --import-realm
 //! ```
 //!
-//! `VEZHA_TEST_KEYCLOAK_ADMIN_USER` / `_PASSWORD` default to the bootstrap admin above. The first test of the process creates the
+//! `VEZHA_TEST_KEYCLOAK_ADMIN_USER` / `_PASSWORD` default to the bootstrap admin above. `VEZHA_TEST_EXTERNAL_ISSUER` (as in the
+//! backend's real tests) names the issuer the tokens carry when the server runs like the stack, behind a `KC_HOSTNAME` (add
+//! `-e KC_HOSTNAME=https://auth.example.test -e KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true -e KC_PROXY_HEADERS=xforwarded` to the recipe
+//! and set the variable to `https://auth.example.test/realms/vezha`): the adapter is then configured with it as its external issuer. The first test of the process creates the
 //! service-account client `vezha-service` and gives it the realm-management roles the backend's service account has (Keycloak 26.1
 //! cannot import a service account at start-up), idempotently. The tests create users with unique addresses and the key-rotation
 //! test adds a signing key to the realm: nothing here may run against a deployment.
@@ -92,10 +95,27 @@ fn realm_issuer() -> String {
     format!("{}/realms/vezha", base())
 }
 
+/// N3 (VEZHA-36 O3b QA): the issuer the tokens of a server started like the stack carry (`KC_HOSTNAME=https://auth.example.test`
+/// puts that host into `iss`, whatever URL the test reached the realm by), as `VEZHA_TEST_EXTERNAL_ISSUER`, the variable the
+/// backend's real tests read. Unset: the server's own URL is the issuer (the fixture-realm shape). It is handed to the adapter as
+/// its `OIDC_EXTERNAL_ISSUER_URL`, exactly as the stack's deployment sets it.
+fn external_issuer() -> Option<String> {
+    std::env::var("VEZHA_TEST_EXTERNAL_ISSUER")
+        .ok()
+        .map(|issuer| issuer.trim().trim_end_matches('/').to_string())
+        .filter(|issuer| !issuer.is_empty())
+}
+
+/// The `iss` a real token carries on this server.
+fn token_issuer() -> String {
+    external_issuer().unwrap_or_else(realm_issuer)
+}
+
 /// Settings for the backend's own client `vezha-api` and the service account.
 fn real_settings() -> KeycloakSettings {
     arm_watchdog();
     let mut s = KeycloakSettings::new(realm_issuer(), PUBLIC_CLIENT);
+    s.external_issuer_url = external_issuer();
     s.service_client_id = Some(SERVICE_CLIENT.to_string());
     s.service_client_secret = Some(SERVICE_SECRET.to_string());
     s.http_timeout = Duration::from_secs(15);
@@ -878,21 +898,22 @@ async fn the_issuer_of_a_real_token_is_checked_against_both_configured_issuers()
     let (id, token, admin) = user_with_token(&idp, "iss", true).await;
     assert_eq!(
         jwt_claims(&token)["iss"],
-        realm_issuer(),
-        "the token carries the URL the client reached the realm by"
+        token_issuer(),
+        "the token carries the URL the client reached the realm by (or the server's configured host)"
     );
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
 
-    // the issuer the adapter expects is another one, the key set is still the real one
+    // the issuer the adapter expects is another one (and no external issuer is configured), the key set is still the real one
     let mut wrong = real_settings();
     wrong.issuer_url = format!("{}/realms/other", base());
+    wrong.external_issuer_url = None;
     wrong.jwks_url = Some(format!("{}/protocol/openid-connect/certs", realm_issuer()));
     assert_eq!(
         identity_with(wrong.clone()).verify_admin_role(&token).await,
         AdminVerdict::NotAdmin
     );
     // either configured issuer will do: the external one is the real one
-    wrong.external_issuer_url = Some(realm_issuer());
+    wrong.external_issuer_url = Some(token_issuer());
     assert_eq!(
         identity_with(wrong).verify_admin_role(&token).await,
         AdminVerdict::Admin
@@ -1083,7 +1104,7 @@ async fn qa_a_real_access_token_has_the_claims_the_hardened_check_needs() {
     let claims = jwt_claims(&token);
     assert_eq!(
         claims["iss"],
-        realm_issuer(),
+        token_issuer(),
         "iss is the issuer of the realm"
     );
     assert!(claims["exp"].is_u64() && claims["iat"].is_u64());
