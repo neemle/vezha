@@ -35914,3 +35914,19 @@ The brief's list is covered: a From-arm mapping code (D4-1, D3b-1), a role rank 
 * Host scratch: the private scratchpad sub-directory (the tarballs of the tip, of main and of the delta, the job scripts, the section drafts) was deleted by explicit file names and the directory removed; two temporary files of the Git Bash `/tmp` (`d4add.txt`, `res.py`) deleted by name. `C:` has 249 GB free (the bar was 30 GB).
 * Hook-blocked leftovers: none.
 * Branch `run8-int3` only (cut from `refactor/backend-hexagonal` `f6f4d1d1`), in the harness worktree `worktree-agent-a02a94768d431f84d`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
+
+## Date-dependent tests fixed
+
+Branch `run8-datefix`, cut from the local branch `refactor/backend-hexagonal` (main `c9f392b5`). Nothing pushed, no tracker ticket, `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. TEST CODE ONLY: no production file changed and no assertion weakened. GitHub CI is unavailable (quota): everything below was built and run in containers of the image `vezha165-live:1` (Rust 1.100.0).
+
+(Written early and completed at the end: the sub-sections below are filled in as the work goes.)
+
+### The bug
+
+The db-tier test `qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines` (VEZHA-34 D2 QA) compares the trace of the policy read with the golden file `grpc_ingress_tests/qa_d34d2_trace_expected.txt`. The golden held an ABSOLUTE unix time, `expires=Some(1798502399)` (14 `answer:` lines), recorded on 2026-11-28: the licence of the test world ends at the database's `CURRENT_DATE + 30` and the policy reports the end of that day (23:59:59 UTC) as a unix time, so the number is the recording day + 30 days. On 2026-11-29 the container's date changed and the test failed (the actual and the expected trace were byte-identical once the 86 400 s were taken out). It failed on EVERY date other than the recording day, i.e. from the next day on, on every host.
+
+### The fix (test code only)
+
+`normalise` of `qa_d34d2_trace_tests.rs` now also turns every `expires=Some(<unix seconds>)` into `expires=Some(end of <offset>)`, the offset counted from the database's own today (`World::today`, the `CURRENT_DATE` the fixture rows were made from, `World::day_offset`): `end of +30d`. The same function is applied to the `answer:` line (which was not normalised before) and to the log lines, so the recording and the comparison cannot differ. An instant that is not 23:59:59 of a day is shown as `today 00:00 + <n>s`, so a change of the time of day (or a unix time that is not a day boundary) still fails. Every statement count, parameter and log line is still compared exactly. The golden file holds `expires=Some(end of +30d)` in the 14 places.
+
+**Re-recording the golden** (only when the trace has to change on purpose): run the db-tier test with `--nocapture` (`cargo test -p vezha-backend --bins -- --ignored --exact grpc_ingress_tests::qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines --nocapture --test-threads 1`); the test prints the (already normalised) trace of the sorted scenarios, a line `=====`, and the ordered scenario; copy that text, without the cargo lines, into `qa_d34d2_trace_expected.txt` (no trailing blank line). The normaliser is part of the test, so the recording carries no date.
