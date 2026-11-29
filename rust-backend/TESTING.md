@@ -36741,7 +36741,69 @@ What must happen before the slice that depends on it: **F1 to F4** are cheap in 
 
 The fixes the QA of slice O0 asked for (`## VEZHA-36 O0 QA and TL review`, findings F1 to F16), on the branch `run8-o0fix`, cut from `run8-o0-qa` (tip `0a109963` = the dev's O0 + the QA's tests, merged with main `c9f392b5`); main has since moved to `2491fec9` (VEZHA-37 G1a: floors plain 2678 / db 1968 / agent 786) and is merged in at the END (STEP LAST below). Nothing is pushed, no tracker ticket, `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. The orchestrator decided each owner question (the brief of this batch); no backend call site reads a port, so only the `vezha-application` crate and the dependency guard change (M1/METHOD: an API change of the crate with no consumer).
 
-**STATUS: IN PROGRESS** (this paragraph is replaced by the measured results before the branch is handed back).
+Built and run in `vezha165-live:1` (Rust 1.100.0), container `r8o0f-w`, Postgres `r8o0f-pg` (`start-postgres.sh -c max_connections=100`, network `vezha165-net`), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory, `CARGO_HOME=/cargo-home`, ONE tree per purpose (`/target/r8o0f`, plants `/target/r8o0f-mut`, release `/target/r8o0f-rel`), from `git archive` copies (no bind mount of the source), `--locked`, offline. **STATUS: DONE and proven on the merged tree** (tip: see the report; the merge of `refactor/backend-hexagonal` `2491fec9` is the last merge, nothing is summed: every number below was measured).
+
+### Verdict of the batch
+
+Every finding the orchestrator assigned to this batch is fixed or recorded with its owner; `F1` (HIGH) is a doc fix (the `sealed` notion is an O1 design item with the exact lists in the module doc); the API of the crate changed in three places (`GatewayErrorKind::NoResponders`, `TunnelRx::recv() -> Result<TunnelFrame, TunnelEnd>`, `RoutingGateway::live_session_counts` = local + relay) and no backend call site exists, so nothing else moved. The QA's tests (`contract_qa.rs`, `qa_mutants_tests.rs`) needed NO change to compile and none was weakened; the dev's tests that pinned the old API were updated (their names are unchanged): `with_no_relay_an_agent_that_is_not_here_is_not_connected` (`no_responders(Unrouted)`), `routing_opens_a_tunnel_through_the_relay_when_the_agent_is_elsewhere` (the relayed session IS counted: this test pinned the WRONG rule `0`), the three `recv` tests (`Ok(frame)` / `Err(reason)`). New tests are additions.
+
+### Commits (author Pavlo Ratushnyi, no attribution lines, staged by path)
+
+`0534117f` F11; `5d54ffa8` F2 / F3 / F4 / F7 (the four are entangled in `gateway.rs`, the doubles and `testing/mod.rs`, so one commit: the series compiles from here); `4e74111f` F1 / F15 (doc); `9f6a532b` F13 (guard and self-test); `365df0d1` this section (draft); the merge `6fb5e9b7`; `540df260` a clippy `err_expect` in the batch's own test; `18e881ce` the plain floor; then this section's final text.
+
+### The tests of the batch (the crate: 95 lib tests, 84 before; plain tier +11 on the merged tree)
+
+* F2: `a_relay_nobody_answers_for_is_no_responders_and_a_remote_hub_that_says_not_connected_is_offline`, `a_relay_never_knows_who_is_online_and_the_routing_gateway_asks_the_local_half`.
+* F3: `routing_adds_the_tunnels_of_both_halves_kind_by_kind_and_counts_none_twice` (+ the corrected `routing_opens_a_tunnel_through_the_relay_when_the_agent_is_elsewhere`).
+* F4: `a_tunnel_ends_for_the_reason_it_ended_and_the_first_reason_wins`, `the_tunnel_contract_runs_on_the_local_double_and_on_the_relay_double` (also through the routing gateway).
+* F7: `the_double_passes_the_token_lifetime_contract_on_its_clock`, `an_access_token_lives_for_its_expires_in_to_the_second_and_a_refresh_gives_a_new_lifetime`, `the_double_passes_the_request_timeout_contract_on_its_clock`, `a_request_times_out_when_the_clock_reaches_its_deadline_and_not_before`, `the_double_passes_the_delivery_contract_and_records_what_it_delivered_once`; the six broken doubles of `qa_fix_mutants_tests.rs` (7 tests): a provider that accepts a token after its expiry, one whose admin verdict outlives it, one with no valid-token case, a bus that times out too late / too early, a mailer that swallows / duplicates / delivers the failed / reorders, a gateway that collapses the end reason / forgets it on the second `recv` / drops the browser frames / loses the first agent frame. Each suite is shown GREEN on the real double first.
+* F11: `a_huge_time_to_live_is_clamped_and_never_panics`, `a_bus_with_no_clock_never_times_a_request_out_by_itself_and_a_huge_timeout_does_not_panic` (it found an overflow in the batch's own bus code: `saturating_add`).
+
+### Guard `check-application-deps.sh` (F13)
+
+The code is now read as the compiler's lexer reads it: comments (line, doc, block, nested) and the CONTENTS of string, raw string and character literals are blanked, lines joined, whitespace around `::` removed. Closed (the QA's 13 evasions and 3 false positives): `std :: net` and a path over two lines (A1), `use std as s` / `std::{self as s}` / `std::time as t` (A2), `include!` / `include_str!` / `include_bytes!` and `#[path]` / `cfg_attr(.., path = ..)` (A3, A4), `std::os`, `std::io::stdin` / `stdout` / `stderr` also in a group (A5, A6), the table form, the dotted form, a multi-line value and a feature of another crate for `test-support`, in the crate manifests AND the workspace root (A7, A8), a string literal that opens `/*` (also a raw string, a `'"'` character, an escaped quote, a lifetime) (A9), `git` / `registry` / `path` sources on an allowed name in the manifest and in the workspace entries (A10), the `tests/`, `benches/`, `examples/` directories (A13); the three false positives (a trailing comment, a string literal, a type named `Instant`: only `time::Instant`, `time::{..Instant..}`, `time::*` and `std::time as` are clock reads now). A11 (`[patch]` in the workspace root) was trivial and is REFUSED now, not a residual (there is none in the root today). A12 (an `optional = true` allowed dependency) stays a listed harmless case. Self-test `test-application-deps.sh`: **139 -> 206 cases**, all behave as expected on mawk 1.3.4 (the container) and the check also runs on gawk 5.4 (the host) on the real tree. The decision on the message paths: `rel` is now relative to the crate (`src/clock.rs has`, `tests/x.rs has`).
+
+### Planted failures (each fix reverted in a COPY, the named tests went red; the file restored)
+
+Crate (`plants.sh`, 11 plants, all killed): F2a `RoutingGateway::unreachable` back to `offline(Unrouted)` -> `a_relay_nobody_answers_for_...`, `with_no_relay_an_agent_that_is_not_here_is_not_connected`; F2b the relay double's absent agent back to `offline` -> `a_relay_nobody_answers_for_...`; F3 `Some(relay) => local.plus(..)` back to `local` only -> `routing_adds_the_tunnels_of_both_halves_...`, `routing_opens_a_tunnel_through_the_relay_...`; F4 the reason always `Closed` -> 5 tests (`a_tunnel_ends_for_the_reason_it_ended_...`, `an_agent_that_goes_away_ends_its_tunnels`, the tunnel contract, the broken-double test, `a_tunnel_carries_frames_both_ways_...`); F4b the first reason no longer wins -> `a_tunnel_ends_for_the_reason_it_ended_and_the_first_reason_wins`; F7a tokens never expire -> 4 tests (`qa_f7_a_provider_that_accepts_a_token_after_its_expiry_...`, the lifetime contract, `an_access_token_lives_for_its_expires_in_...`, `qa_f7_an_admin_verdict_that_survives_...`); F7b requests never due -> the timeout contract, `a_request_times_out_when_the_clock_reaches_its_deadline_...`, `qa_f7_a_bus_that_times_out_too_late_or_too_early_...`; F7c a mail is not recorded -> 5 tests incl. the delivery contract; F7d a frame is not recorded -> the tunnel contract and 2 more; F11a the ttl not clamped -> `a_huge_time_to_live_is_clamped_and_never_panics` (a panic); F11b the timeout not clamped -> the huge-timeout test.
+
+Guard (`guard-plants.sh`, 10 plants, each run through the REAL self-test with `APPLICATION_DEPS_SCRIPT` on a mutated copy; all red): G1 strings not blanked (8 cases), G2 `std::os` dropped from the pattern (1), G3 `Instant` matched by name again (the type-named-`Instant` case), G4 table form not read (6), G5 git / registry source not seen (4), G6 `tests/` `benches/` `examples/` not scanned (4), G7 workspace root not read (2), G8 `include!` not refused (3), G9 `::` spacing not normalised (2), G10 `[patch]` in the root not refused (2).
+
+### Gates on the merged tree (all MEASURED, no slack)
+
+| gate | result |
+|---|---|
+| plain tier (`backend-tests.sh plain`, container off every network: interfaces `lo` only, 0 `VEZHA_TEST_*`, `FLOOR_SLACK=0`) | **2776 passed**, 0 failed, 1968 ignored, 532 s (floor 2678 -> 2776 by hand from the gate's own line; main 2678 + O0 80 + QA 7 + batch 11; no flake this run) |
+| db tier (`backend-tests.sh db`, 8 threads, Postgres `r8o0f-pg`, bound 7200 s) | **1968 passed**, 0 failed, 1821 s, floor 1968 unchanged (the date-dependent trace test passes: main's offset fix is in the tree), snapshots unchanged |
+| agent tier | 786, not run: `agent/` and `proto/` are not touched by this branch (the merge brings none either) |
+| `clippy-gate.sh backend` | **125 in 37**, the baseline, no slack (the first run said 126 in 38: `clippy::err_expect` in the batch's own `qa_fix_mutants_tests.rs`; fixed in `540df260`) |
+| `fmt-gate.sh backend` | OK |
+| `arch-gate.sh` | **9465 in 192**, the baseline, no slack: the new files and the new suites add no finding |
+| `check-ci-guards.sh` | OK (`check-conformance-changes` SKIPPED in the work copy, as on every integration) |
+| `check-domain-deps.sh` + `test-domain-deps.sh` | OK, 132 cases |
+| `check-application-deps.sh` + `--cargo-tree` + `test-application-deps.sh` | OK, OK, **206 cases** |
+| `audit-gate.sh` | backend 0 entries, agent 13 (baseline 13): OK |
+| `cargo check --workspace --all-targets --locked` | finished, 0 warnings (2 m 53 s cold) |
+| `export-standalone.sh --check-only` | OK (321 files, the same as main) |
+| release binary | see "Release binary" |
+
+### Release binary
+
+`cargo build --release -p vezha-backend --locked` (3 min 03 s, 31.5 MB): `nm -C` finds **59** symbols of `vezha_application` (the positive control: `Ports`, the `Unwired` impls, `Clock`) and **0** of `InMemoryBus`, `InMemoryCache`, `InMemoryAgents`, `InMemoryIdentity`, `RecordingMailer`, `ManualClock`, `AgentEnd`, `port_contract_*`, `contract_scenarios` or `vezha_application::testing`; `strings -a` finds none of those names either. Unchanged from the QA (59 / 0): the new suites and doubles are behind `test-support` like the rest.
+
+### Merge of `refactor/backend-hexagonal` (`2491fec9`)
+
+Conflicts: `rust-backend/TESTING.md` (both sides kept: main's new sections first, then the O0 sections, this batch last) and `ci/baselines/test-floor.txt` (the plain line: set to main's number for the merge commit, then MEASURED and set to 2776; the db and agent lines are main's). `src/README.md`, `check-ci-guards.sh`, `architecture.toml`, `Cargo.lock`, `main.rs` merged without a textual conflict. The merge was done before the measurements, so every gate above ran on the merged tree.
+
+### Flakes
+
+None seen: the plain tier passed in one run under a host load average of 8-15 (`pg_pool_qa_tests::qa_the_storm_with_condemned_connections...` passed; its isolation run was not needed). The db tier passed all 1968 (the known date-sensitive trace test is green on this tree).
+
+### Leftovers and cleanup
+
+* Containers `r8o0f-w` (stopped and removed with `docker rm`, no `-f`; the work copies `/w2`, `/w3` and the throwaway repository lived in it) and `r8o0f-pg` (`--rm`, stopped). `cargo clean` of `/target/r8o0f` (13.1 GiB, the logs of the run were inside it), `/target/r8o0f-mut` (0.2 GiB) and `/target/r8o0f-rel` (0.8 GiB): none of the other agents' directories was touched. Host scratch: the private scratchpad sub-directory `scratchpad/o0f` (job scripts) and a few small temp files next to it (`o0f-*`), left for the session scratchpad to discard (nothing in the repository). No volume removed, no builder prune, no history rewrite. Hook-blocked leftovers: none (the hook refused a heredoc and a `perl` call as written, both redone with the editor tool; a `git` inside a `docker exec` string was refused once and redone from the host). Free space on `C:` after cleanup 231.9 GB.
+* Host quirks hit: Git Bash rewrites `docker exec` path arguments (`MSYS_NO_PATHCONV=1`), GNU tar there reads `C:`-like names as hosts (`--force-local`), and a container job only advanced while a tool call was running.
+* Branch `run8-o0fix` only; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
 
 ### Per finding
 
