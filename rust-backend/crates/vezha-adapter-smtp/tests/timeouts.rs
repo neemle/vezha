@@ -230,9 +230,14 @@ async fn a_refused_connection_is_a_network_failure_at_once() {
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn a_zero_bound_ends_the_send_at_once_and_a_huge_bound_does_not_panic() {
-    let server = Server::start(Script::open()).await;
-    let m = mailer(plain_settings(&server));
-    let err = m
+    // a relay that never answers: with a zero bound the send ends as TimedOut (against a relay that answers at once, tokio's timer may let a
+    // loopback send finish inside its first millisecond: that race is the timer's, not the adapter's, and is not what is pinned here)
+    let silent = Server::start(Script {
+        greeting: Act::Stall,
+        ..Script::open()
+    })
+    .await;
+    let err = mailer(plain_settings(&silent))
         .send(
             &mail("a@example.test", "s", "b"),
             MailLimits {
@@ -253,6 +258,8 @@ async fn a_zero_bound_ends_the_send_at_once_and_a_huge_bound_does_not_panic() {
         "{err:?}"
     );
     // an unbounded bound is not an error (tokio clamps it) and the send works
+    let server = Server::start(Script::open()).await;
+    let m = mailer(plain_settings(&server));
     m.send(
         &mail("a@example.test", "s", "b"),
         MailLimits {
