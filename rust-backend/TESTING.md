@@ -36553,3 +36553,214 @@ None of the known timing flakes (`a_token_revoked_or_a_server_switched_off_durin
 * Host scratch: the private scratchpad sub-directory (the tarballs of the tip and of main, the job scripts and the section drafts) is deleted by explicit file names at the end. `C:` has 232 GB free (the stop line is 30 GB).
 * Hook-blocked leftovers: none of mine (a `/target/r8g1aq-bt` of the G1a QA, 4 MB, is still there and is not mine).
 * Branch `run8-int4` only (cut from `refactor/backend-hexagonal` `c9f392b5`), in the harness worktree `worktree-agent-afae6a33bebba1eaa`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
+
+## VEZHA-35 PG0b QA and TL review
+
+Independent QA and tech-lead review of slice PG0b (`## VEZHA-35 PG0b` above: the diesel 2.4 + diesel-async 0.10 dependency intake, the `vezha-adapter-postgres` crate with its single-flight pool, error mapping, configuration and guards). Branch `run8-pg0b-qa`, cut from `run8-pg0b` (`2eadcae4`, 12 commits on `c9f392b5`). STEP 0: `refactor/backend-hexagonal` (main `2491fec9`, the G1a corpus integration) was merged into it in its own commit (`34f49db7`): two conflicts, both text-only: `rust-backend/TESTING.md` (both sides kept) and `ci/baselines/test-floor.txt` (the dev's comment line about the adapter kept, the numbers MEASURED below, never summed); `Cargo.lock`, `architecture.toml`, `ci.yml`, `check-ci-guards.sh`, `src/README.md` merged without a conflict (main's G1a does not touch them). Nothing is pushed, no ticket was created, `stack/` and `.claude/` are untouched, commits are by Pavlo Ratushnyi without attribution lines and were staged by explicit path.
+
+Method: everything ran in `vezha165-live:1` (Rust 1.100.0), `bash -c`, scripts copied in from a private scratchpad sub-directory, `CARGO_HOME=/cargo-home` (the shared volume), `--locked`, `FLOOR_SLACK=0`, from `git archive` copies (no bind mount of the repository), ONE target subdirectory per tree: `/target/r8pg0bq` (the merged tip), `/target/r8pg0bq-mut` (mutation copy), `/target/r8pg0bq-arch` (the arch checker), `/target/r8pg0bq-rel-tip` and `-rel-base` (release builds), `/target/r8pg0bq-musl`. Postgres: `r8pg0bq-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`; a second throwaway server `r8pg0bq-pw` (postgres:17-alpine, SCRAM, a password full of special characters) for the connection-string attacks. The network was reachable for `cargo audit` (fresh advisory database) and crates.io metadata; every build ran offline.
+
+**Verdict: @@VERDICT@@.** @@VERDICT_TEXT@@
+
+### 1. Findings
+
+Severity: High = blocks the merge, Medium = fix before the slice that makes it matter, Low = note / next touch, Info = recorded. "Slice" = who should act.
+
+| id | sev | evidence | required action | slice |
+|---|---|---|---|---|
+| F1 | Medium | The supply-chain guard (`check-adapter-postgres-deps.sh`) watches `[patch]`/`[replace]` only for the names on its own lists. A `[patch.crates-io]` of `diesel_derives` (a proc-macro: code that runs at build time), `sqlstate`, `diesel_table_macro_syntax`, `postgres-protocol` or `syn` is GREEN (planted E1, E1b, E1c, E1e, E1f below), and a lock whose `sqlstate` / `diesel_derives` comes from a `git+` source is GREEN too (E2, E2b): no check in the repository (this guard, `audit-gate.sh`, `check-ci-guards.sh`; no `deny.toml`) says that every lock package is from the crates.io registry. `cargo --locked` only proves the lock and the manifests agree | In the guard (or a lock-wide one): fail on ANY `[patch]`/`[replace]` in `rust-backend/Cargo.toml` and on any lock package (workspace members aside) whose `source` is not `registry+https://github.com/rust-lang/crates.io-index`; read `rust-backend/.cargo/config.toml` for `[source]`/`[patch]` keys (the file exists, it sets the musl linker); add the cases to the 81-case self-test | PG0b follow-up (own small commit; or first thing in PG1) |
+| F2 | Medium | `sslmode` is dropped silently in the .NET form: `SSL Mode=Require`, `SslMode`, `Trust Server Certificate`, `Encrypt`, `Options` are ignored and the string becomes `sslmode=disable` (pinned by `qa_config_pinned_defect_dotnet_ssl_mode_require_is_silently_dropped`). It is parity with the in-tree `normalize_pg_connection_string` (and the production stack uses the .NET form), so it is not a regression of this slice; it is the hole the brief asks about. The URL form is right: `sslmode=require`, `verify-ca`, `verify-full` all FAIL the connect (`Unavailable(Connect)`, `qa_config_sslmode_require_fails_loudly_and_prefer_connects_in_clear`); `prefer` (the libpq default) connects in clear, as the backend does today | The normaliser must REFUSE a TLS-asking key it cannot honour (name the key, never the value) while there is no TLS; do it in both normalisers or once, when PG1 wires the composition root; then flip the pinned test | PG1 (wiring), owner decision on TLS |
+| F3 | Medium | `RecyclingMethod::Verified` runs a `SELECT 1` on EVERY checkout of an idle connection, not only after a long idle time: a bare `SELECT 1` costs 363 us, a checkout alone 208 us, checkout + statement 585 us = 1.61x of the bare statement (`qa_measure_the_cost_of_a_checkout`, containers on one host, so the real network costs more per round trip, not less). The dev states the cost as "one `SELECT 1` for a dead idle connection" and "not benchmarked": it is one extra round trip per checkout, for 340 runtime queries most of which are single-statement requests | PG1 design decision: verify only when the connection was idle longer than a threshold (`Metrics::last_used`), or `Fast` plus `condemn` plus `max_lifetime`; keep the stalled-connection test (it is the VEZHA-218 contract) green under whichever rule | PG1 |
+| F4 | Low | Not mapped (they come out `Internal`): 40001 serialization failure, 40P01 deadlock (a retry rule has nothing to classify), 53300 too many connections and 53100/53200 at statement time, 08001 / 08004 / 08007 / 08P01, 25P02. 55P03 maps to `Timeout` although a `NOWAIT` failure is not a timeout. All pinned by `qa_the_sqlstate_table_on_the_wire` (the table in section 5) | A `Retryable` (40001, 40P01) variant before the first transaction with a retry; decide 55P03 per site; add 08001/08004/08007/08P01 to `Closed` or `Connect` | PG1 / PG2 |
+| F5 | Low | `Unavailable(Connect)` carries no cause (refused, wrong password, unknown database, bad configuration: all one value) and the queued callers get `HeldOff`, the leader `Connect`: the old pool gave every caller the same 503. `PgPool::connect` (the start of a process) therefore fails with `database unavailable (Connect)`; the cause is only in the once-per-window log line | `connect()` should return the gate's text for the start failure (it holds no secret: `qa_a_bad_url_never_echoes_its_password` pins 8 malformed URLs); keep the class for the handler | PG1 (wiring) |
+| F6 | Medium (for PG1) | The raw `diesel::result::Error` DOES carry bound values: the 22P02 and 22023 errors of the secret test show `"SECRET-.."` in the raw `Display` (`raw diesel error leaks: true`); only `RepoError` is clean. `PgPool::get_as` returns deadpool's `PoolError` and `PooledConn` derefs to the connection, so every repository sees the raw error first | A rule for the repository slices: convert at the boundary (`RepoError::from`) and never log or `?`-propagate the raw error; make `get_as` private or return `RepoError` only; an arch/clippy check that no `diesel::result::Error` leaves the adapter | PG1 |
+| F7 | Low | Two survivors of the developer's own mutation set (QA mutants X1, X5): (X1) `failures_for(Unauthenticated)` without the class's own failures; the second hold-off look was removed as an "equivalent mutant", which is true only while every failure is counted; (X5) the `remaining.is_zero()` guard: a caller with no time left would make a zero-length "attempt" that times out and arms the hold-off of every class | Closed here: `qa_a_queued_unauthenticated_caller_shares_the_short_bound_failure`, `qa_a_caller_with_no_time_left_makes_no_attempt_and_arms_no_hold_off` (both red on their mutant, green on the tree) | closed |
+| F8 | Low | Guard gaps without a security effect (section 8): the diesel version pin (`=2.4.0` loosened to `2`) and the `vezha-domain` entry's features (`postgres`, the E1 exception) are not checked; `tokio` features are unconstrained; a workspace member OUTSIDE `crates/*` naming diesel passes the manifest rule (the lock rule catches it once the lock records it) | Optional hardening with F1 | PG0b follow-up |
+| F9 | Low | Parity details of the .NET form worth knowing: the password is `trim`med (a password with leading or trailing space connects only as its trimmed form: measured), a `;` in a password cannot be written (the error names the segment position, no value), a libpq key/value string is not accepted. A URL with a raw `#` appends `?options=..` after the fragment: the connect FAILS loudly (database name), it does not silently lose the timeout | Document for the deployment; none needed now | PG1 (wiring) |
+| F10 | Info | New third-party code: 14 crates, 2 proc-macros (`darling_macro`, `diesel_derives`), ONE build script (`diesel_derives/build.rs`, inert: its `main` does nothing unless `cfg(diesel_docsrs)`), no network or env read at build time; the only `unsafe` that is compiled under the adopted features is a `repr(transparent)` cast of `&Type` in diesel-async (sound today); diesel's libpq FFI (468 `unsafe` lines in the crate) is not compiled (no `postgres` feature). The whole diesel family was released on 2026-11-13, 16 days before this review, and five of the 14 crates have one maintainer | None; upgrade policy for the family (read the changelog, re-run the guard and the SQLSTATE table) | PG1+ |
+@@MORE_FINDINGS@@
+
+### 2. Supply chain (the riskiest part of the slice)
+
+**The lock diff** on the merged tree (`git diff 2491fec9 HEAD -- rust-backend/Cargo.lock`): 167 lines inserted, 0 removed, 0 changed; 376 -> 391 packages = the 14 third-party crates below plus the workspace package `vezha-adapter-postgres` (and one added dependency line `vezha-adapter-postgres` in the `vezha-backend` entry). Every new package has `source = "registry+https://github.com/rust-lang/crates.io-index"` and a checksum; NO git or path source; no existing package changed version (`tokio-postgres 0.7.18`, `tokio 1.54.1`, `time 0.3.55`, `uuid 1.29.3` are the ones already locked; `syn 3.0.10` is the one the other proc-macros use). The SP spike's "+15" is the same set (14 + the crate), accounted. All 14 `checksum` values were RECOMPUTED from the `.crate` files of the cargo cache (`sha256sum`) and equal the lock.
+
+| package | version | licence (manifest) | build.rs | proc-macro | `unsafe` in source | notes (maintainer by crates.io owners list; "updated" = crates.io `updated_at`, a proxy for the release date) |
+|---|---|---|---|---|---|---|
+| `diesel` | 2.4.0 | MIT OR Apache-2.0 | no (`build = false`) | no | 468 lines in the crate; those compiled here: none of the FFI (sqlite, mysql, libpq files are behind features that are off); the rest are `unsafe_to_cache_prepared` method names and enum helpers | owners killercup, sgrif, `github:diesel-rs:core`; updated 2026-11-13; 48 M downloads; 98.9 kLOC |
+| `diesel-async` | 0.10.0 | MIT OR Apache-2.0 | no | no | 1 real: `&*(ty as *const Type as *const TyWrapper)` with `#[repr(transparent)] struct TyWrapper(Type)` (sound) | owner weiznich; updated 2026-11-13; pre-1.0 |
+| `diesel_derives` | 2.4.0 | MIT OR Apache-2.0 | YES: `build.rs`, read in full: every function is `#[cfg(diesel_docsrs)]` and `main` is `// just do nothing` otherwise; no env, no network, no file write in the normal build | YES (derive macros) | 3 | owners sgrif, `github:diesel-rs:core`; updated 2026-11-13 |
+| `diesel_attribute_parser` | 0.1.0 | MIT OR Apache-2.0 | no | no | 0 | owner weiznich; updated 2026-11-13; 0.30 M downloads (new crate) |
+| `diesel_table_macro_syntax` | 0.4.0 | MIT OR Apache-2.0 | no | no | 0 | owners weiznich, `github:diesel-rs:core`; updated 2026-11-13 |
+| `dsl_auto_type` | 0.3.0 | MIT OR Apache-2.0 | no | no | 0 | owner weiznich; updated 2026-11-13 |
+| `sqlstate` | 0.2.0 | MIT OR Apache-2.0 | no | no | 0 (a doc comment) | owner weiznich; updated 2026-11-13; 0.31 M downloads (new crate) |
+| `deadpool` | 0.13.1 | MIT OR Apache-2.0 | no | no | 0 (`#![forbid(unsafe_code)]`) | owners Darksonn, bikeshedder, `github:tokio-rs:core`; updated 2026-08-26; 182 M downloads |
+| `deadpool-runtime` | 0.3.1 | MIT OR Apache-2.0 | no | no | 0 | same owners; updated 2026-02-03 |
+| `downcast-rs` | 2.0.2 | MIT OR Apache-2.0 | no | no | 0 (`#![deny(unsafe_code)]`) | owner marcianx; updated 2025-09-01; 225 M downloads |
+| `darling` | 0.24.1 | MIT | no | no | 0 | owner TedDriggs; updated 2026-08-20; 976 M downloads |
+| `darling_core` | 0.24.1 | MIT | no | no | 0 (a match arm name) | owner TedDriggs |
+| `darling_macro` | 0.24.1 | MIT | no | YES | 0 | owner TedDriggs |
+| `ident_case` | 1.0.1 | `MIT/Apache-2.0` (the legacy slash form of SPDX `OR`; both permissive) | no | no | 0 | owner TedDriggs; updated 2019-03-18 (167 lines, finished) |
+
+Licences (a manual SPDX table; `cargo deny` is not installed in the image): the set is `MIT OR Apache-2.0` (11), `MIT` (3, darling x3) and the legacy `MIT/Apache-2.0` (1): all permissive, none copyleft, none without a licence field; no `LICENSE` exception text was found in the manifests. Build scripts: the only new one is the inert `diesel_derives/build.rs` above. Proc-macros: `darling_macro` and `diesel_derives` (they run arbitrary code in the compiler at build time like every proc-macro in the lock; the F1 guard hole is what would let one of them be swapped for a fork unseen). Not verifiable offline or at all: the commit a crate was published from (no provenance attestation was checked), two-factor state of the owners, and the publish date of each exact version (crates.io gave `updated_at` of the crate, which for the diesel family equals the 2026-11-13 release).
+
+**RUSTSEC**: `cargo audit --file Cargo.lock` with a FRESH database (the network was reachable: "Fetching advisory database", 1,571 advisories loaded, 391 crate dependencies scanned): exit 0, no advisory. `scripts/ci/audit-gate.sh backend`: banned crates OK, `0 advisory entries now; baseline 0`. `diff -rq ci/baselines` against main: ONLY `test-floor.txt` differs; `audit-backend.txt`, `audit-agent.txt`, `banned-crates.txt` (one line: `chrono`) are byte-identical to main.
+
+**Graph checks** (`cargo tree --workspace --target all -e all -i X --locked`): `chrono`, `aws-lc-rs`, `aws-lc-sys`, `openssl`, `openssl-sys`, `native-tls`, `tokio-native-tls`, `postgres-native-tls`, `pq-sys`, `libpq`, `sea-orm`, `sqlx`: every one "did not match any packages". For `vezha-backend` on `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (normal, build, dev): `chrono`, `aws-lc-rs`, `openssl-sys`, `pq-sys`, `native-tls` empty on all three. The adapter's own graph holds no `rustls`, `tokio-rustls`, `tokio-postgres-rustls` and not even `ring` (so there is no TLS and no C build in it). `check-adapter-postgres-deps.sh --cargo-tree`: OK (direct dependencies exactly the allowed ones; resolved features: diesel `32-column-tables`, `i-implement-a-third-party-backend-and-opt-into-breaking-changes`, `postgres_backend`, `serde_json`, `std`, `time`, `uuid`; diesel-async `deadpool`, `pool`, `postgres`, `tokio`, `tokio-postgres`; deadpool `managed`, `rt_tokio_1`). `rustls-native-certs` is in the lock already (reqwest/lettre); it is not new.
+
+### 3. The single-flight pool, read line by line against the in-tree pool (`pg_pool.rs`, VEZHA-214 / 218 / 251)
+
+Read: `gate.rs` (the gate), `pool.rs` (manager, `PgPool`, `PooledConn`), `config.rs`, `error.rs`, `tx.rs` against `PgPool::get_as` / `PoolHealth` of `crates/vezha-backend/src/pg_pool.rs` (lines 396-450, 1183-1300) and the harness of the SP spike. Everything below was then attacked with tests (the QA tests of section 11, run plain, against the fault endpoint and against the real server).
+
+| property | in-tree pool | the adapter | QA verdict |
+|---|---|---|---|
+| one attempt at a time | `tokio::sync::Mutex` `reconnecting` | `ConnectGate.reconnecting` (a tokio mutex, FIFO), inside deadpool's `create` | same. The lock is held across the connect (`await`), which is the point; the connect (`AsyncPgConnection::establish`) never calls back into the pool, so there is no re-entrancy |
+| shared failure for the callers that queued | `failures_for(class) != failures_before` after the lock; every caller gets the same `pool_unavailable()` 503 | the same counter test; a sharing caller gets `GateError::Shared` -> `Unavailable(HeldOff)`, the leader `Unavailable(Connect)` | same behaviour, different CLASS of answer (F5): the old pool gave one value. Both `is_unavailable()`, so a handler mapping `Unavailable` to 503 is unaffected. `failures_before` is read when `create` starts, i.e. AFTER the wait for a deadpool place (the old pool read it before the wait for a place): a failure that happens during that wait is caught by the hold-off check that follows, so with a non-zero window the answer is the same |
+| hold-off after a failure | `Backoff` (3 s since VEZHA-251), checked BEFORE queueing and again after the lock | same `Backoff`, 3 s default, checked before queueing; the second look after the lock is removed (the dev's "equivalent mutant") | equivalent only while every failure is also counted: mutant X1 survived the dev's tests; pinned now by `qa_a_queued_unauthenticated_caller_shares_the_short_bound_failure` |
+| success clears the hold-off | `succeeded()` on both | same | `qa_a_success_of_one_class_clears_the_hold_off_of_the_other` (a standard success must clear the unauthenticated hold-off, the clock not moved), `qa_the_hold_off_window_restarts_at_the_latest_failure` (window counted from the LAST failure) |
+| caller classes: 5 s / 2 s / 10 s | `limit_for`, `UNAUTHENTICATED_CONNECT_TIMEOUT` < connect | `GateLimits::limit_for` = min(class, connect); the deadline is built in `get_as` and travels in a task-local to the gate (deadpool runs `create` inline in the caller's task: verified by the dev's `caller_class_bounds_on_a_slow_connect`) | same. An attempt is bounded by `min(deadline - now, connect)`, so a standard caller's attempt is cut at its own 5 s, as in-tree |
+| the short-bound rule (an unauthenticated attempt that stopped at its short bound holds off ITS class only) | `attempt_failed` | `attempt_failed(class, timed_out)` | same; killed mutants M8, N1, N7 |
+| a caller that cannot get the lock by its deadline | `timeout_at(deadline, lock)` -> 503, no attempt | same -> `WaitedOut` -> `HeldOff` | same |
+| a caller with no time left | `remaining.is_zero()` -> 503 | same check | mutant X5 survived the dev's tests (a zero-length attempt would time out and arm the hold-off for everybody); `qa_a_caller_with_no_time_left_makes_no_attempt_and_arms_no_hold_off` |
+| cancellation | n/a in the old tests | a dropped waiter leaves the queue (the tokio mutex is cancel safe); a dropped LEADER drops its guard, the lock is free, NOTHING is recorded (no failure, no hold-off, `attempts` stays counted) and the next waiter makes its own attempt | `qa_a_cancelled_leader_does_not_wedge_the_gate` (5 waiters behind a hung leader that is aborted: all 5 served, `cooling_down()` false). No poisoning exists (tokio mutex; the std mutexes inside `Backoff` recover with `into_inner`). `qa_cancelled_callers_leak_no_place_of_the_pool`: 30 callers of a pool of 4 on a blackholed endpoint, all aborted: `size` 0, `waiters` 0, the next caller is answered in under 2 s |
+| failure storm / size accounting | permits | a deadpool slot is taken for the whole `create`: a crowd bigger than `max_size` waits for a place, and each caller inside `create` is answered at once (`HeldOff`) and frees it, so the crowd drains | `qa_a_thousand_callers_make_one_attempt_per_hold_off_window`: 1000 callers of a pool of 8 on a refusing endpoint: 1 attempt on the endpoint, 2 `Connect` + 1998 `HeldOff` over two rounds, each round inside the window; after the window the second crowd makes exactly one more attempt (total 2) |
+| a slow-accept / blackholed endpoint | `connect_postgres_within` bound | the gate's bound | `qa_a_blackholed_endpoint_bounds_every_caller`: 25 callers, bound 600 ms: every caller answered inside 2.5 s, ONE attempt reached the endpoint, the next caller is `HeldOff` in under 250 ms |
+| a server that breaks the handshake | an error | an error | `qa_a_reset_or_garbage_in_the_handshake_is_a_failure_not_a_hang`: RST (`SO_LINGER` 0), an HTTP answer to the startup packet, an authentication message cut in half: each is `Unavailable(Connect)` within 2 s, counted once, the next caller is held off, the pool stays at size 0, and the error text holds nothing of the (planted) password |
+| recycle | `is_closed()` at release (free) | `Verified` `SELECT 1` bounded by `recycle_timeout` at every checkout, plus `max_lifetime` | the contract holds: `qa_idle_connections_killed_by_pg_terminate_backend_are_replaced_at_checkout`: 4 idle connections killed, 4 concurrent callers each get a WORKING new backend, `connect_attempts` +4 exactly, size 4; one killed while held: its statement is `Unavailable(Closed)`, and after it is dropped WITHOUT `condemn` the next checkout still works. The price is F3 (one round trip per checkout) |
+| `condemn()` / `set_deadline` | `TICK_CONNECTION` | `Object::take` on drop: the connection leaves the pool (size -1) and its place is free | dev tests plus mutants M7, X2 |
+| timeouts vs `statement_timeout` | n/a | independent: the gate bounds the CONNECT; `statement_timeout` is the server's (the `options` startup parameter, or `set_config(.., true)` per transaction) | no interplay; `qa_config_options_cannot_override_the_statement_timeout` |
+| deadlock | n/a | a task that holds a connection and asks for another while the pool is full waits for a place up to its class limit and gets `Unavailable(Exhausted)`: a bounded failure, not a deadlock | rule for the repositories: never nest checkouts (PG1 rule list) |
+
+Not ported (stated by the dev, confirmed): the session tick's `own_attempt`, `warm`, `usable_connection*`, `force_reconnect_as`. Residual by design: liveness and `max_lifetime` are checked at checkout, not at release.
+
+**Load.** The adapter's plain tests, its ten database pool tests and the QA tests were run @@FLAKE_N@@ times in a row in one container under CPU load (@@FLAKE_LOAD@@): @@FLAKE_RESULT@@
+
+### 4. The error mapping (`error.rs`), on the wire
+
+`qa_the_sqlstate_table_on_the_wire` raises each SQLSTATE from a real server (`DO $$ BEGIN RAISE EXCEPTION .. USING ERRCODE = 'xxxxx' END $$`, so the whole path server -> tokio-postgres -> diesel-async -> `RepoError` is exercised) and prints what `RepoError::from` makes of it:
+
+| SQLSTATE | meaning | `RepoError` | judgement |
+|---|---|---|---|
+| 23505 | unique violation | `UniqueViolation { constraint }` | as claimed; the constraint name round-trips for `plain_key`, `with"quote`, `it's`, `ünï_çødé_ключ_键`, `a b  c` and a 1000-character name; a REAL constraint with a quote, unicode and a name longer than 63 bytes comes back as the server cut it (<= 63 bytes) |
+| 23503 / 23502 | foreign key / not null | `ForeignKeyViolation { constraint }` / `NotNullViolation { column }` | as claimed |
+| 23514, 23P01 | check, exclusion violation | `Internal("sqlstate .. (CheckViolation)")` | fine for now (a repository adds a variant when a handler needs it) |
+| 57014, 55P03 | cancelled (statement_timeout), lock_timeout | `Timeout` | 55P03 is also what `NOWAIT` raises: not a timeout there (F4) |
+| 57P01, 57P02, 57P03 | admin shutdown, crash shutdown, cannot connect now | `Unavailable(Closed)` | right |
+| 08000, 08003, 08006 | connection exception, does not exist, failure | `Unavailable(Closed)` | right |
+| 08001, 08004, 08007, 08P01 | cannot establish, rejected, transaction resolution unknown, protocol violation | `Internal` | hole (F4) |
+| 40001, 40P01 | serialization failure, deadlock detected | `Internal` | hole for the retry rule (F4); pinned |
+| 53300, 53100, 53200 | too many connections, disk full, out of memory | `Internal` at statement time; at CONNECT time 53300 is `Unavailable(Connect)` through the gate (the connect error) | note (F4) |
+| 25P02, 25006 | in failed transaction, read-only transaction | `Internal` | fine |
+| 22P02, 22003, 42P01, 42601, 42501, 28000, 28P01, 3D000, 0A000, XX000, P0001 | data / syntax / privilege / auth / catalog / internal / user-raised | `Internal("sqlstate S (kind)")` | fine; the text holds the SQLSTATE and the diesel kind only |
+
+Closed-connection detection: a backend killed with `pg_terminate_backend` while a caller holds the connection makes the next statement fail with diesel-async's closed-connection error, which maps to `Unavailable(Closed)` (asserted in the idle-kill test); `BrokenTransactionManager` maps to `Closed` too.
+
+**No bound value or secret in any error text.** `qa_no_secret_reaches_an_error_text` runs five failing statements with the secret `SECRET-PW-0123456789` as a BOUND parameter or a stored value (a cast the server rejects and quotes, a unique violation whose DETAIL quotes the key, a not-null violation whose DETAIL quotes the row, a deserialisation mismatch, an invalid `set_config` value): none of the five `RepoError`s (`Display` and `Debug`) contains it. The raw diesel error of two of them DOES (22P02, 22023): that is F6. `qa_a_bad_url_never_echoes_its_password` renders the pool error (`Display`, `Debug`, the `PgConfig` `Debug`, the `RepoError`) for eight malformed URLs that carry the planted password (a bad port, a bad percent escape, an unclosed IPv6 bracket, an unknown `sslmode`, a bad `connect_timeout`, a bad `target_session_attrs`, an unknown key, an `options` holding it): the driver's texts are "invalid connection string" / "error connecting to server": none echoes any part of the string.
+
+### 5. Configuration attacks (`config.rs`)
+
+| attack | result |
+|---|---|
+| password with `@ : / ? # % space ' " \ =` and a non-ASCII letter, against a SCRAM server (`r8pg0bq-pw`) | .NET form: CONNECTS (the value is quoted and escaped into a libpq key/value string); URL with the password percent-encoded: CONNECTS; URL with the RAW special password or a raw `@`: fails (`Unavailable(Connect)`, ambiguous by construction: the string must be encoded) |
+| wrong password | `Unavailable(Connect)`; the text says `password authentication failed for user`, never the password |
+| leading and trailing space in the password | connects with the TRIMMED password (F9) |
+| empty password (`Password=`) against a server that wants SCRAM | fails: the server refuses; no `Password` key at all: fails with `invalid configuration` (no crash, no echo) |
+| IPv6 host (`Host=::1`, `postgres://u@[::1]:5999/db`), unix socket path (`Host=/var/run/postgresql`, `?host=/var/run/..`), unicode user / database / host | all parse and reach the connect stage (the failure is "error connecting to server" for a closed port or absent socket, not a parse error) |
+| `sslmode=require` / `verify-ca` / `verify-full` in a URL | the connect FAILS (`Unavailable(Connect)`): tokio-postgres refuses to continue without a TLS implementation; `disable` and `prefer` connect in clear. Mutant N5 (a silent downgrade of `require` to `disable`) is killed by `qa_config_sslmode_require_fails_loudly_and_prefer_connects_in_clear` |
+| `SSL Mode=Require` (and `SslMode`, `Trust Server Certificate`, `Encrypt`, `Options`) in the .NET form | SILENTLY DROPPED, `sslmode=disable` forced (F2, pinned) |
+| `options` already in the string, with a `statement_timeout` configured | refused for `?options=`, `&options=`, `?OPTIONS=`, `?Options=`; the percent-encoded key `?%6Fptions=-c%20statement_timeout%3D0` is NOT recognised, but the pool appends its own `options` LAST and the server reports `250ms` (measured: the later one wins), so it cannot override the timeout; `?options%00=x` and a `#fragment` fail the connect loudly |
+| `statement_timeout` through the URL, `application_name` in the URL | the timeout is applied (`SHOW statement_timeout` = 250 ms / 321 ms, URL and .NET form); `application_name` passes through untouched |
+| secrets in logs | `PgConfig` `Debug` prints `<redacted>` (mutant N4 killed); `ConfigError` names a key or a segment position, never a value |
+| PgBouncer-style proxies reject the `options` startup parameter | the production stack connects direct (`Host=postgres;Port=5432`, no pooler); a note for a future one |
+
+### 6. The tool and CI plumbing changes
+
+**`tools/arch-check` (12 lines + 2 self-test cases).** Read in full (`main.rs` +12/-2 and `visit.rs` +11/-0). The change adds `CrateInfo::uniform` = the crate's root file and every mapped top-level module are in the crate's own layer; when it holds, the identity used by `same_layer = "deny"` for a module of that crate (source and target) is the crate name alone (`vezha_adapter_postgres::`), otherwise it stays `crate::module`. What it can weaken: nothing outside the `adapters` layer, because `same_layer = "deny"` is set on that layer only (`architecture.toml`, `[[layer]] adapters`); `domain`, `application` and `backend` do not read the identity (the domain crate is `uniform` too, and no rule changes for it). The backend is NOT uniform (its files are mapped to several layers), so its adapter-layer modules (`integration/`, `nats_auth.rs`, `notify/`) still deny each other. What it costs by design: two adapters written inside ONE crate (a future `vezha-adapter-integrations` with `nats/` and `redis/` modules) would count as one module and could import each other: the rule "adapters never depend on adapters" is enforced at CRATE granularity for single-layer crates, so the one-adapter-per-crate naming (`vezha-adapter-<name>`, already the convention in the layer text) is now load-bearing (Info; a sentence in `ci/README.md` would say so).
+
+Planted violations on a copy of the merged tree, each run with the built checker against the committed baseline (ratchet): the untouched tree is green (`OK: nothing new`), and
+
+| plant | result |
+|---|---|
+| P1 a file of the adapter does `use vezha_backend::..` | `+1 layer-edge` (tx.rs), exit 1 |
+| P2 a second adapter crate (`vezha-adapter-nats`) with a Cargo.toml dependency on and a `use` of the postgres adapter | `+1 crate-edge` (its Cargo.toml), `+1 layer-edge`, `+1 db-handle-outside-adapter`, exit 1 |
+| P2b the same with only the `use` | `+1 layer-edge`, `+1 db-handle-outside-adapter`, exit 1 |
+| P2c the postgres adapter `use`s the second adapter | `+1 layer-edge`, exit 1 |
+| P3 a file of `vezha-domain` does `use vezha_adapter_postgres::PgPool` | `+1 layer-edge`, `+1 db-handle-outside-adapter`, exit 1 |
+| P4 control: a file of the adapter uses a sibling module (`crate::config`) | green (the point of the change) |
+| P5 a backend file does `use diesel::..` | `+1 forbidden-crate-use`, exit 1 |
+| P6 `diesel = "2"` in the domain crate's `Cargo.toml` | `+1 forbidden-crate` (1 -> 2), exit 1 |
+| P7 a raw SQL literal in the adapter | `+1 raw-sql-in-adapter`, exit 1 |
+
+Self-tests, on the merged tip (`test-arch-gate.sh` ends `all checks passed`; `-qa` 51 ok, 7 known gaps, 0 failures; `-qa2` 25 ok, 0 failures; `-tl` 12 ok, 0 failures); counts of `ok` lines before (main `2491fec9`) and after: `test-arch-gate.sh` 247 -> 249 (the two new cases, nothing else moved), `-qa` 51 -> 51, `-qa2` 25 -> 25, `-tl` 12 -> 12, every suite exit 0. The arch gate itself: `9465 in 192 (rule, file) groups now; baseline 9465 in 192`, no slack, the baseline file untouched (this is also the number main has).
+
+**Database-tier command (`backend-tests.sh`, its self-test).** The tier is now `cargo test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8`. The floor counter sums every `test result:` line of the whole run (`awk` over the output, the same lines whatever the package), so two packages in one run add up: measured, the db tier printed `@@DBTIER@@`. The parse is robust to the new packages in the one way that matters (a package with zero tests prints `0 passed` and adds nothing); like before, `cargo test` stops at the first FAILED binary, so a failing adapter binary hides the rest of the run behind the missing count (the gate then reds on the floor too). `test-backend-tests.sh` pins the new command (`all cases behave as expected`).
+
+**`[lints.cargo] unused_dependencies = "allow"` (backend manifest) and the cargo-machete `ignored` entry.** The lint table names ONE lint, for the whole package (`vezha-backend`): it silences cargo 1.100's own "unused dependency" warning for EVERY dependency of the backend, not only for the adapter edge, for as long as it stays: scope wider than the reason (the report-only `unused-deps.sh` / cargo-machete still lists them, and the dev removed neither tool). Both go with PG1's first call site (as the manifest comment says); until then it is accepted. The machete report on the merged tip: @@MACHETE@@.
+
+**`ci.yml` and `check-ci-guards.sh`.** One new line in the "Baseline governance self-tests" step (`bash scripts/ci/test-adapter-postgres-deps.sh`) and item 11 of `check-ci-guards.sh` (the guard runs in every Rust job; the script missing while the crate exists is a failure). `check-ci-guards.sh` on the merged tree: OK; `test-adapter-postgres-deps.sh`: `OK (81 cases)`; `test-backend-tests.sh`: all cases behave as expected.
+
+### 7. The guard `check-adapter-postgres-deps.sh`: evasions
+
+Static mode, run on minimal copies of the merged tree (`/tmp/evade`; the manifests and the lock only). "EVADES" = exit 0 although the change is one the rule means to stop; "caught" = exit 1 or 2.
+
+| case | result |
+|---|---|
+| the real tree; harmless `[features]` / `[lints]` additions | green (no false positive); `--cargo-tree`: OK |
+| a NEW crate (zerocopy), `tokio-util` by workspace inheritance, `tokio-postgres` as a direct edge, `chrono` in `[dev-dependencies]` (also as the quoted, capitalised key `"Chrono"`) | caught |
+| a diesel entry under `[target.'cfg(all())'.dependencies]` with `numeric` | caught (feature set differs) |
+| `[features] numeric = ["diesel?/numeric"]` | caught (`/` in a feature item) |
+| a new workspace crate under `crates/*` naming diesel with `numeric` | caught (rule 5) |
+| a workspace member OUTSIDE `crates/*` naming diesel (manifest only) | EVADES the manifest rules; caught once the lock records the member (`Cargo.lock: the workspace package 'extras' depends on 'diesel'`): and a manifest that disagrees with the lock fails every `--locked` build anyway |
+| a diesel entry broken over two lines (TOML 1.1) | exit 2 (the reader refuses, as documented) |
+| `[patch.crates-io]` of `tokio-postgres` (a name on the list) | caught |
+| `[patch.crates-io]` of `diesel_derives` (git), `sqlstate` (path), `diesel_table_macro_syntax` (git), `postgres-protocol` (git), `syn` (git) | **EVADES** (F1) |
+| the lock with `sqlstate` or `diesel_derives` from a `git+` source; `deadpool` with a wrong checksum | **EVADES** (F1; the checksum case is `--locked`'s to catch, the git case is not) |
+| `vezha-domain = { .., features = ["postgres"] }` in the adapter (the E1 exception of the domain crate) | EVADES (F8; the crate is in the tree already) |
+| the diesel version pin `=2.4.0` loosened to `2`; `tokio` with `features = ["full"]` | EVADES (F8; `Cargo.lock` decides the version, and tokio's features are not pinned) |
+| `rust-backend/.cargo/config.toml` (exists: the musl linker) with a `[source]` replacement or `[patch]` | not read by the guard (F1) |
+
+The 81-case self-test passes on the merged tree. The guard is sound for what it says (the feature sets of the three ORM crates, the closed dependency list, no chrono / libpq / TLS connector / second client, no other crate naming the ORM, the lock-wide bans); F1 is the provenance hole under it.
+
+### 8. Binary size, build time, musl
+
+@@SIZE@@
+
+### 9. Gates and floors on the merged tip
+
+@@GATES@@
+
+### 10. Mutants
+
+Mutation by exact-text replacement (asserted to match exactly once) on a copy of the adapter crate (`/work-mut`, its own target directory), the whole adapter test set (`--include-ignored`, the disposable server) per mutant, the file restored and touched after (tar keeps old mtimes). Result: **24 mutants (9 of the developer's 16 re-run, 15 of QA's own): 22 killed by the tests as they came, 2 survivors of the developer's set (X1, X5) closed by QA tests, 0 survivors now.**
+
+| mutant | what | result |
+|---|---|---|
+| M1 | the shared-failure check removed | KILLED (3 gate / pool tests) |
+| M2 | the pre-lock hold-off check removed | KILLED (4) |
+| M3 | a success does not clear the hold-off | KILLED (`the_short_bound_of_an_unauthenticated_caller_holds_off_its_own_class_only`) |
+| M4 | 23505 mapped to another variant | KILLED |
+| M7 | the condemn rule ignored | KILLED (integration test) |
+| M8 | the unauthenticated short-bound failure held against every class | KILLED (2) |
+| M9 | `max_lifetime` ignored | KILLED |
+| M11 | the gate bypassed in `create` | KILLED (4) |
+| M13 | `Fast` instead of `Verified` recycle | KILLED (`stalled_connection_is_not_reused`, `refused_then_recovered..`) |
+| N1 | a success clears the shared hold-off but not the unauthenticated one | KILLED |
+| N2 | the gate lock never released (guard leaked with `ManuallyDrop`) | KILLED (8 tests) |
+| N3 | 57P01 admin shutdown no longer `Closed` | KILLED |
+| N4 | the connection string (password) in `Debug` | KILLED |
+| N5 | `sslmode=require` silently turned into `disable` | KILLED (the QA db test) |
+| N6 | recycle skipped (no liveness check at all) | KILLED |
+| N7 | the unauthenticated class ignores its own hold-off | KILLED |
+| X1 | an unauthenticated caller does not share the unauthenticated short-bound failure | **SURVIVED the developer's set**; KILLED by `qa_a_queued_unauthenticated_caller_shares_the_short_bound_failure` |
+| X2 | the deadline rule of the condemn guard never fires | KILLED |
+| X3 | `&options=` not recognised | KILLED |
+| X4 | backslash not escaped in a .NET value | KILLED |
+| X5 | a caller with no time left still makes an attempt | **SURVIVED**; KILLED by `qa_a_caller_with_no_time_left_makes_no_attempt_and_arms_no_hold_off` |
+| X6 | the unauthenticated limit may exceed the connect bound | KILLED |
+| X7 | 55P03 not a `Timeout` | KILLED |
+| X8 | a closed pool reported as a connect failure | KILLED |
+
+Nine of the developer's sixteen (M1, M2, M3, M4, M7, M8, M9, M11, M13) were re-run, plus 15 of QA's own (N1-N7, X1-X8). `cargo test` stops at the first failing test binary, so the list of failing tests per mutant is the part of the set that ran before it stopped; a kill is a kill.
+
+### 11. QA tests added (`rust-backend/crates/vezha-adapter-postgres/tests/qa_pg0b.rs`, `qa_pg0b_measure.rs`)
+
+19 tests: 12 plain, 7 database tier (`#[ignore]`d, they run in the db tier through the command the dev added). Plain: `qa_a_cancelled_leader_does_not_wedge_the_gate`, `qa_cancelled_callers_leak_no_place_of_the_pool`, `qa_a_success_of_one_class_clears_the_hold_off_of_the_other`, `qa_the_hold_off_window_restarts_at_the_latest_failure`, `qa_a_queued_unauthenticated_caller_shares_the_short_bound_failure`, `qa_a_caller_with_no_time_left_makes_no_attempt_and_arms_no_hold_off`, `qa_a_thousand_callers_make_one_attempt_per_hold_off_window`, `qa_a_blackholed_endpoint_bounds_every_caller`, `qa_a_reset_or_garbage_in_the_handshake_is_a_failure_not_a_hang`, `qa_a_bad_url_never_echoes_its_password`, `qa_config_options_spellings_against_the_refusal`, `qa_config_pinned_defect_dotnet_ssl_mode_require_is_silently_dropped`. Database tier: `qa_idle_connections_killed_by_pg_terminate_backend_are_replaced_at_checkout`, `qa_the_sqlstate_table_on_the_wire`, `qa_no_secret_reaches_an_error_text`, `qa_config_sslmode_require_fails_loudly_and_prefer_connects_in_clear`, `qa_config_options_cannot_override_the_statement_timeout`, `qa_measure_the_cost_of_a_checkout`, `qa_measure_options_and_fragment_variants`. Two of them pin a defect on purpose (`..pinned_defect..` F2; the unmapped SQLSTATEs of F4 in the table test): each says in its text what to change when the finding is fixed. No existing test, snapshot or helper was edited. The ad hoc password test (a SCRAM server and a special-character password, section 5) needs a second server and an environment variable, so it is not committed: `scratchpad/pg0bq/qa_pw_adhoc.rs` was run in the mutation tree.
