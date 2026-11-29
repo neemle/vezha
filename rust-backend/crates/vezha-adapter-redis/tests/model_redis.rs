@@ -1132,7 +1132,7 @@ async fn an_attempt_bound_ends_a_refused_connect_and_the_pauses_are_kept() {
         attempt_timeout: Some(Duration::from_millis(250)),
     };
     let started = Instant::now();
-    let got = RedisCache::connect_with_policy("127.0.0.1:1", &policy).await;
+    let got = within(RedisCache::connect_with_policy("127.0.0.1:1", &policy)).await;
     let took = started.elapsed();
     assert!(got.is_none());
     assert!(
@@ -1160,7 +1160,7 @@ async fn an_attempt_bound_ends_a_server_that_accepts_and_never_answers() {
         attempt_timeout: Some(Duration::from_millis(250)),
     };
     let started = Instant::now();
-    let got = RedisCache::connect_with_policy(&addr, &policy).await;
+    let got = within(RedisCache::connect_with_policy(&addr, &policy)).await;
     assert!(got.is_none());
     assert!(started.elapsed() >= Duration::from_millis(500));
     assert!(started.elapsed() < Duration::from_secs(4));

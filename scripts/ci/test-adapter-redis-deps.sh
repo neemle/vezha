@@ -138,6 +138,15 @@ for crate in hmac sha2 rand hex chrono aws-lc-rs openssl native-tls diesel sqlx 
   check "$crate in [dependencies]" red "'$(printf '%s' "$crate" | tr _ -)'"
 done
 reset
+add_line "$adapter" dependencies 'hmac = "0.12"'
+check "a banned crate is refused WITH its reason (hmac: no MAC code)" red "no MAC code here"
+reset
+add_line "$adapter" dependencies 'async-nats = "0.53"'
+check "a banned crate is refused WITH its reason (another integration client)" red "belongs to its own adapter"
+reset
+add_line "$adapter" dependencies 'vezha-domain = { path = "../vezha-domain" }'
+check "the domain is refused WITH its reason (the adapter uses none of its types)" red "uses none of its types"
+reset
 add_line "$adapter" dependencies 'regex = "1"'
 check "a crate that is on no list (regex)" red "'regex'"
 reset
