@@ -80,6 +80,28 @@ pub async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     .await
 }
 
+/// Polls every future of `futures` together until all are done and returns their outputs in the order given (a runtime-free
+/// `join_all`). The futures of one test that talk to the same server make their statements at the same time.
+pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut futures: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut out: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(move |cx| {
+        for (future, slot) in futures.iter_mut().zip(out.iter_mut()) {
+            poll_once(future.as_mut(), slot, cx);
+        }
+        if out.iter().all(Option::is_some) {
+            Poll::Ready(
+                out.iter_mut()
+                    .map(|slot| slot.take().expect("every future is done"))
+                    .collect(),
+            )
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 /// Polls `main` and `side` together and returns `main`'s output as soon as `main` is done; `side` is dropped then, finished
 /// or not. For a helper that plays the other end of a call (a responder): if the call fails, the helper must not keep the
 /// test waiting for a message that will never come.

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::event_bus::EventBus;
+use crate::favorites::ProcessFavorites;
 use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
@@ -32,6 +33,8 @@ pub struct Ports {
     pub mailer: Arc<dyn Mailer>,
     /// The way to the agents (the hub, the relay).
     pub agents: Arc<dyn AgentGateway>,
+    /// The process favourites (Postgres): the first persistence port (VEZHA-35 PG1).
+    pub favorites: Arc<dyn ProcessFavorites>,
 }
 
 impl Ports {
@@ -49,7 +52,8 @@ impl Ports {
             identity_admin: unwired.clone(),
             token_verifier: unwired.clone(),
             mailer: unwired.clone(),
-            agents: unwired,
+            agents: unwired.clone(),
+            favorites: unwired,
         }
     }
 }
