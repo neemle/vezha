@@ -1,0 +1,408 @@
+//! VEZHA-36 O4 QA: DIFFERENTIAL test of the SMTP adapter against the backend's CURRENT `send_email_classified`, side by side, against an
+//! INDEPENDENT recording relay (the minimal server below: it is NOT `tests/support/server.rs` of the adapter).
+//!
+//! PLANT (not part of the product): this file is compiled into `vezha-backend` as `#[cfg(test)] mod qa_o4_diff_tests;` (in `main.rs`, next to
+//! `mod mail_stub;`) with `vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }` added to the backend's `[dev-dependencies]` (the O4b edge),
+//! because the reference function is `pub(crate)`. The reference is the REAL function (in a test build it speaks plaintext to a loopback host,
+//! see `mail_stub::checked_host`); the adapter runs with `plaintext_loopback_for_tests`. Both get the same inputs; the test compares
+//! (a) the outcome: ok, or (code, class) of the failure, the adapter's stage mapped to the code by the census table of `## VEZHA-36 O4`, and
+//! (b) the whole dialogue the relay saw: the MAIL FROM / RCPT TO lines and the DATA section (the `Date:` value replaced), stuffed, as it came.
+//! Every DATA section is also written to `$QA_O4_OUT/NN-ref.eml` / `NN-adp.eml` (with `NN.in`: the inputs in hex) for an independent parse
+//! by python's `email` package (`qa_o4_parse.py`).
+//!
+//! Run: `QA_O4_OUT=/target/r8o4q-wire cargo test -p vezha-backend --locked qa_o4_diff -- --ignored --nocapture`.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use vezha_adapter_smtp::{SmtpMailer, SmtpSettings};
+use vezha_application::{Mail, MailError, MailLimits, MailStage, Mailer};
+
+#[derive(Default, Clone)]
+struct Rec {
+    connections: usize,
+    commands: Vec<String>,
+    data: Vec<Vec<u8>>,
+}
+
+/// A relay that says yes to everything (and says so in ESMTP), records the dialogue and stops reading a DATA section at the line `.`.
+async fn relay() -> (u16, Arc<Mutex<Rec>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let rec = Arc::new(Mutex::new(Rec::default()));
+    let rec2 = rec.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let rec = rec2.clone();
+            tokio::spawn(async move {
+                let _ = serve(stream, rec).await;
+            });
+        }
+    });
+    (port, rec)
+}
+
+async fn serve(stream: TcpStream, rec: Arc<Mutex<Rec>>) -> std::io::Result<()> {
+    rec.lock().unwrap().connections += 1;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    w.write_all(b"220 qa.test ESMTP\r\n").await?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&line).trim_end().to_string();
+        let upper = text.to_ascii_uppercase();
+        rec.lock().unwrap().commands.push(text.clone());
+        if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+            w.write_all(b"250-qa.test\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250 AUTH PLAIN LOGIN\r\n")
+                .await?;
+        } else if upper.starts_with("AUTH PLAIN") {
+            if upper.trim() == "AUTH PLAIN" {
+                w.write_all(b"334 \r\n").await?;
+                line.clear();
+                r.read_until(b'\n', &mut line).await?;
+            }
+            w.write_all(b"235 ok\r\n").await?;
+        } else if upper.starts_with("AUTH LOGIN") {
+            w.write_all(b"334 VXNlcm5hbWU6\r\n").await?;
+            line.clear();
+            r.read_until(b'\n', &mut line).await?;
+            w.write_all(b"334 UGFzc3dvcmQ6\r\n").await?;
+            line.clear();
+            r.read_until(b'\n', &mut line).await?;
+            w.write_all(b"235 ok\r\n").await?;
+        } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+            w.write_all(b"250 ok\r\n").await?;
+        } else if upper == "DATA" {
+            w.write_all(b"354 go\r\n").await?;
+            let mut data = Vec::new();
+            loop {
+                line.clear();
+                if r.read_until(b'\n', &mut line).await? == 0 {
+                    return Ok(());
+                }
+                if line == b".\r\n" {
+                    break;
+                }
+                data.extend_from_slice(&line);
+            }
+            rec.lock().unwrap().data.push(data);
+            w.write_all(b"250 queued\r\n").await?;
+        } else if upper == "QUIT" {
+            w.write_all(b"221 bye\r\n").await?;
+            return Ok(());
+        } else if upper == "RSET" || upper == "NOOP" {
+            w.write_all(b"250 ok\r\n").await?;
+        } else {
+            w.write_all(b"502 no\r\n").await?;
+        }
+    }
+}
+
+struct Case {
+    label: String,
+    from: String,
+    to: String,
+    subject: String,
+    body: String,
+}
+
+fn case(label: &str, from: &str, to: &str, subject: &str, body: &str) -> Case {
+    Case {
+        label: label.to_string(),
+        from: from.to_string(),
+        to: to.to_string(),
+        subject: subject.to_string(),
+        body: body.to_string(),
+    }
+}
+
+const FROM: &str = "Vezha <noreply@vezha.test>";
+const TO: &str = "a@example.test";
+
+fn cases() -> Vec<Case> {
+    let mut v = vec![];
+    // recipients
+    for (l, to) in [
+        ("to: plain", TO),
+        ("to: display name", "Pavel Ratushnyi <p@example.test>"),
+        ("to: quoted display name with a comma", "\"Doe, John\" <j@example.test>"),
+        ("to: unicode display name", "P\u{e9}ter <peter@example.test>"),
+        ("to: IDN domain", "user@\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.test"),
+        ("to: unicode local part", "\u{fc}n\u{ef}@example.test"),
+        ("to: quoted local part", "\"a b\"@example.test"),
+        ("to: plus tag", "a+tag@example.test"),
+        ("to: empty", ""),
+        ("to: command smuggling through the address", "a@b>\r\nRCPT TO:<evil@x.test>"),
+        ("to: a list", "a@example.test, b@example.test"),
+        ("to: Bcc header through the address", "a@example.test\r\nBcc: z@example.test"),
+        ("to: trailing >", "a@example.test>"),
+        ("to: angle brackets only", "<a@example.test>"),
+        ("to: a@b@c", "a@b@c"),
+        ("to: address literal", "a@[127.0.0.1]"),
+        ("to: NUL in the address", "a\0@example.test"),
+        ("to: leading and trailing blanks", "  a@example.test  "),
+        ("to: quoted local part with CRLF and a RCPT command", "\"a\r\nRCPT TO:<evil@x.test>\"@example.test"),
+        ("to: quoted local part with a >", "\"a>b\"@example.test"),
+        ("to: quoted local part with > and a space", "\"a b>\"@example.test"),
+        ("to: quoted local part with an escaped quote", "\"a\\\"b\"@example.test"),
+        ("to: quoted local part with a NUL", "\"a\0b\"@example.test"),
+        ("to: quoted local part with a bare LF", "\"a\nb\"@example.test"),
+        ("to: angle form with a quoted > local part", "<\"a>\r\nQUIT\"@example.test>"),
+        ("to: display name with CRLF inside the quotes", "\"x\r\nBcc: y@z.test\" <a@example.test>"),
+        ("to: display name with > and a second address", "\"x <evil@x.test>\" <a@example.test>"),
+        ("to: comment in the address", "a(comment)@example.test"),
+        ("to: route address", "<@relay.test:a@example.test>"),
+        ("to: percent hack", "a%evil.test@example.test"),
+        ("to: backslash local part", "a\\b@example.test"),
+    ] {
+        v.push(case(l, FROM, to, "Your code", "123456"));
+    }
+    let long_display = format!("\"{}\" <a@example.test>", "N".repeat(300));
+    v.push(case("to: 300-octet display name", FROM, &long_display, "Your code", "123456"));
+    let very_long_display = format!("\"{}\" <a@example.test>", "N".repeat(1200));
+    v.push(case("to: 1200-octet display name", FROM, &very_long_display, "Your code", "123456"));
+    // subjects
+    let subjects: Vec<(&str, String)> = vec![
+        ("subject: ascii", "Your code".into()),
+        ("subject: empty", String::new()),
+        ("subject: unicode", "\u{41f}\u{440}\u{438}\u{432}\u{456}\u{442}, \u{441}\u{432}\u{456}\u{442}".into()),
+        ("subject: alert", "Alert: cpu_usage warning threshold".into()),
+        ("subject: CR", "A\rB".into()),
+        ("subject: LF", "A\nB".into()),
+        ("subject: CRLF and a Bcc header", "A\r\nBcc: evil@example.test".into()),
+        ("subject: tab", "A\tB".into()),
+        ("subject: NUL", "A\0B".into()),
+        ("subject: vertical tab", "A\x0bB".into()),
+        ("subject: U+2028 and U+2029", "A\u{2028}B\u{2029}C".into()),
+        ("subject: NEL U+0085", "A\u{85}B".into()),
+        ("subject: encoded word look-alike", "=?utf-8?b?QmNjOiBldmls?= already".into()),
+        ("subject: %0d%0a text", "A%0d%0aBcc: x@y.test".into()),
+        ("subject: leading and trailing blanks", "  lead and trail  ".into()),
+        ("subject: 100 ascii", "a".repeat(100)),
+        ("subject: 989 ascii", "a".repeat(989)),
+        ("subject: 990 ascii", "a".repeat(990)),
+        ("subject: 2000 ascii without blanks", "a".repeat(2000)),
+        ("subject: 1600 ascii with blanks", "ab ".repeat(533)),
+        ("subject: 500 two-octet characters", "\u{e9}".repeat(500)),
+        ("subject: 3000 two-octet characters", "\u{e9}".repeat(3000)),
+        ("subject: bidi override", "Re: \u{202e}drowssap".into()),
+        ("subject: emoji", "\u{1f514} Alert \u{1f534}".into()),
+    ];
+    for (l, s) in subjects {
+        v.push(case(l, FROM, TO, &s, "123456"));
+    }
+    // bodies
+    let bodies: Vec<(&str, String)> = vec![
+        ("body: empty", String::new()),
+        ("body: a code", "Your Vezha verification code is: 123456\n\nThis code expires in 10 minutes.".into()),
+        ("body: lone dots", ".\r\n.\n.\r\nx".into()),
+        ("body: leading dot", ".leading dot".into()),
+        ("body: 2000-octet line", "x".repeat(2000)),
+        ("body: CRLF LF CR mix", "a\r\nb\nc\rd\r\n".into()),
+        ("body: NUL", "a\0b".into()),
+        ("body: unicode", "\u{442}\u{435}\u{441}\u{442}\n\u{1f514}\n".into()),
+        ("body: smuggling", "line\r\n.\r\nMAIL FROM:<x@y.test>\r\nRCPT TO:<z@y.test>\r\nDATA\r\nQUIT\r\n".into()),
+        ("body: trailing newlines", "text\n\n\n".into()),
+        ("body: only CRLF", "\r\n".into()),
+        ("body: 1 MB ascii", "x".repeat(1_000_000)),
+        ("body: 200 KB two-octet", "\u{e9}".repeat(100_000)),
+        ("body: 50000 lines", "line\r\n".repeat(50_000)),
+        ("body: alert text", "Server web-1: cpu_usage returned to normal range\nIncident ID: 3a5e0d6c-0000-4000-8000-000000000000\n\nView incident: https://vezha.test/incidents/1".into()),
+    ];
+    for (l, b) in bodies {
+        v.push(case(l, FROM, TO, "Your code", &b));
+    }
+    // senders
+    for (l, from) in [
+        ("from: bare address", "noreply@vezha.test"),
+        ("from: quoted display name", "\"Vezha\" <noreply@vezha.test>"),
+        ("from: CRLF Bcc", "Vezha <noreply@vezha.test>\r\nBcc: z@example.test"),
+        ("from: empty", ""),
+        ("from: unicode display name", "V\u{e9}z <n@vezha.test>"),
+        ("from: not an address", "not an address"),
+        ("from: with the quotes still on (untrimmed)", "\"Vezha <noreply@vezha.test>\""),
+        ("from: 1200-octet display name", &format!("\"{}\" <n@vezha.test>", "V".repeat(1200))),
+    ] {
+        v.push(case(l, from, TO, "Your code", "123456"));
+    }
+    v
+}
+
+/// The census code of a stage (`## VEZHA-36 O4`).
+fn code_of(stage: MailStage) -> u64 {
+    match stage {
+        MailStage::InvalidFrom => 0x00FF0008,
+        MailStage::InvalidTo => 0x00FF0009,
+        MailStage::BuildMessage => 0x00FF000A,
+        MailStage::RelaySetup => 0x00FF000B,
+        MailStage::Send | MailStage::TimedOut => 0x00FF000C,
+    }
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mask_date(data: &[u8]) -> Vec<u8> {
+    // replace the value of the Date header (one line) with a marker
+    let mut out = Vec::with_capacity(data.len());
+    let mut at = 0;
+    let mut done = false;
+    while at < data.len() {
+        let end = data[at..].iter().position(|b| *b == b'\n').map(|p| at + p + 1).unwrap_or(data.len());
+        let line = &data[at..end];
+        if !done && line.len() >= 6 && line[..6].eq_ignore_ascii_case(b"date: ") {
+            out.extend_from_slice(b"Date: <masked>\r\n");
+            done = true;
+        } else {
+            out.extend_from_slice(line);
+        }
+        at = end;
+    }
+    out
+}
+
+fn unstuff(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut at = 0;
+    while at < data.len() {
+        let end = data[at..].iter().position(|b| *b == b'\n').map(|p| at + p + 1).unwrap_or(data.len());
+        let line = &data[at..end];
+        out.extend_from_slice(if line.starts_with(b"..") { &line[1..] } else { line });
+        at = end;
+    }
+    out
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+enum Outcome {
+    Ok,
+    Failed { code: u64, class: String },
+}
+
+struct Side {
+    outcome: Outcome,
+    rec: Rec,
+}
+
+async fn run_reference(c: &Case) -> Side {
+    let (port, rec) = relay().await;
+    let cfg = crate::SmtpConfig {
+        host: "127.0.0.1".into(),
+        port,
+        user: "user".into(),
+        pass: "pass".into(),
+        from: c.from.clone(),
+    };
+    let r = tokio::time::timeout(
+        Duration::from_secs(60),
+        crate::send_email_classified(&cfg, &c.to, &c.subject, &c.body, Duration::from_secs(5)),
+    )
+    .await
+    .expect("the reference timed out");
+    let outcome = match r {
+        Ok(()) => Outcome::Ok,
+        Err(f) => Outcome::Failed { code: f.error.code, class: f.class.to_string() },
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let rec = rec.lock().unwrap().clone();
+    Side { outcome, rec }
+}
+
+async fn run_adapter(c: &Case) -> Side {
+    let (port, rec) = relay().await;
+    let mailer = SmtpMailer::new(SmtpSettings::new("127.0.0.1", port, "user", "pass", c.from.as_str()).plaintext_loopback_for_tests());
+    let mail = Mail { to: c.to.clone(), subject: c.subject.clone(), body: c.body.clone() };
+    let limits = MailLimits { connect_timeout: Duration::from_secs(5), total_timeout: Duration::from_secs(60) };
+    let outcome = match mailer.send(&mail, limits).await {
+        Ok(()) => Outcome::Ok,
+        Err(MailError::Failed { stage, class, .. }) => Outcome::Failed { code: code_of(stage), class: class.as_str().to_string() },
+        Err(other) => panic!("unexpected {other:?}"),
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let rec = rec.lock().unwrap().clone();
+    Side { outcome, rec }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "QA plant: run by hand, see the module comment"]
+async fn qa_o4_diff_side_by_side() {
+    let out = std::env::var("QA_O4_OUT").ok();
+    if let Some(dir) = &out {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let all = cases();
+    println!("QA-O4 cases: {}", all.len());
+    let (mut same, mut diff, mut smuggled) = (0, 0, 0);
+    for (i, c) in all.iter().enumerate() {
+        let a = run_reference(c).await;
+        let b = run_adapter(c).await;
+        let ref_data: Vec<Vec<u8>> = a.rec.data.iter().map(|d| mask_date(d)).collect();
+        let adp_data: Vec<Vec<u8>> = b.rec.data.iter().map(|d| mask_date(d)).collect();
+        let cmds = |r: &Rec| -> Vec<String> {
+            r.commands.iter().filter(|l| { let u = l.to_ascii_uppercase(); u.starts_with("MAIL FROM") || u.starts_with("RCPT TO") || u.starts_with("AUTH") || u.starts_with("EHLO") || u.starts_with("STARTTLS") }).map(|l| if l.to_ascii_uppercase().starts_with("EHLO") { "EHLO <masked>".to_string() } else { l.clone() }).collect()
+        };
+        let same_outcome = a.outcome == b.outcome;
+        let same_cmds = cmds(&a.rec) == cmds(&b.rec);
+        let same_data = ref_data == adp_data;
+        let verdict = if same_outcome && same_cmds && same_data { same += 1; "IDENTICAL" } else { diff += 1; "DIFFERS" };
+        println!(
+            "QA-O4 {i:02} {verdict:9} | {} | ref {:?} data {}B x{} | adp {:?} data {}B x{} | outcome:{} cmds:{} data:{}",
+            c.label,
+            a.outcome,
+            ref_data.iter().map(Vec::len).sum::<usize>(),
+            ref_data.len(),
+            b.outcome,
+            adp_data.iter().map(Vec::len).sum::<usize>(),
+            adp_data.len(),
+            same_outcome, same_cmds, same_data
+        );
+        if !same_cmds {
+            println!("QA-O4    cmds ref {:?}\nQA-O4    cmds adp {:?}", cmds(&a.rec), cmds(&b.rec));
+        }
+        // command smuggling: every line the relay saw is one of the dialogue's verbs, and one message has exactly one MAIL FROM and one RCPT TO
+        for (side, r) in [("ref", &a.rec), ("adp", &b.rec)] {
+            let mut rcpt = 0;
+            let mut mail_from = 0;
+            for line in &r.commands {
+                let verb = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                match verb.as_str() {
+                    "EHLO" | "AUTH" | "DATA" | "QUIT" | "STARTTLS" => {}
+                    "MAIL" => mail_from += 1,
+                    "RCPT" => rcpt += 1,
+                    _ => {
+                        println!("QA-O4    SMUGGLED {side} {i:02}: the relay saw the command {line:?}");
+                        smuggled += 1;
+                    }
+                }
+            }
+            if mail_from > 1 || rcpt > 1 || (rcpt == 1) != (mail_from == 1) && !r.data.is_empty() {
+                println!("QA-O4    SMUGGLED {side} {i:02}: MAIL FROM x{mail_from} RCPT TO x{rcpt}");
+                smuggled += 1;
+            }
+        }
+        if let Some(dir) = &out {
+            let meta = format!(
+                "label={}\nfrom={}\nto={}\nsubject={}\nbody={}\nref={:?}\nadp={:?}\nverdict={verdict}\n",
+                c.label, hex(&c.from), hex(&c.to), hex(&c.subject), hex(&c.body), a.outcome, b.outcome
+            );
+            std::fs::write(format!("{dir}/{i:02}.in"), meta).unwrap();
+            if let Some(d) = a.rec.data.first() {
+                std::fs::write(format!("{dir}/{i:02}-ref.eml"), unstuff(d)).unwrap();
+            }
+            if let Some(d) = b.rec.data.first() {
+                std::fs::write(format!("{dir}/{i:02}-adp.eml"), unstuff(d)).unwrap();
+            }
+        }
+    }
+    println!("QA-O4 summary: {same} identical, {diff} differ, {smuggled} smuggled commands, of {}", all.len());
+}

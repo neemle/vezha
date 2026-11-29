@@ -121,4 +121,14 @@ pub trait Mailer: Send + Sync {
     /// Sends `mail` within `limits`. An address that does not parse fails with [`MailStage::InvalidTo`] before any
     /// network is touched.
     async fn send(&self, mail: &Mail, limits: MailLimits) -> Result<(), MailError>;
+
+    /// Whether a mail relay is configured (VEZHA-36 O4). `false` only for the mailer of a deployment with no `SMTP_*` settings
+    /// (`DisabledMailer` of `vezha-adapter-smtp`, the double's `RecordingMailer::unconfigured`), whose every send is
+    /// [`MailError::NotConfigured`]: the callers that must answer BEFORE any side effect (`send-otp` answers `0x00060009` before it
+    /// reads the channel) or skip a delivery they would otherwise prepare (the notification worker's `prepare`) ask this instead of
+    /// sending. Default `true`: a wired adapter is configured, and [`crate::Ports::unwired`] stays loud (its `send` says
+    /// [`MailError::NotWired`], so a missing wiring is never mistaken for "mail is off").
+    fn is_configured(&self) -> bool {
+        true
+    }
 }

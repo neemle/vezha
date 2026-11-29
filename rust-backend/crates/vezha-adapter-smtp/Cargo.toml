@@ -1,0 +1,33 @@
+[package]
+name = "vezha-adapter-smtp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-36 O4: the SMTP adapter of the hexagon (layer `adapters` of ci/arch/architecture.toml): `SmtpMailer` implements the
+# `Mailer` port of `vezha-application` over `lettre`, and `DisabledMailer` is the port when no relay is configured. Allowed
+# dependencies (scripts/ci/check-adapter-smtp-deps.sh pins them against Cargo.lock and the text of the source): the sibling
+# crates `vezha-application` and `vezha-domain` (the closed edge set: adapters -> application + domain; the domain is not used
+# yet), the ONE client crate `lettre` (at the workspace entry's feature set, the backend's: `tokio1-rustls-tls`, `smtp-transport`,
+# `builder`: rustls with ring and the webpki roots, no native-tls, no pool, no hostname), `async-trait`, `tokio` (the timer of the
+# outer bound) and `tracing`. All of them are workspace entries the backend already uses: this crate adds NO package to Cargo.lock,
+# only itself and its edges. The dev-dependencies (a TLS server for the STARTTLS tests, a certificate generator) are packages the
+# lock already holds, at their ring-only feature sets.
+
+[dependencies]
+async-trait = { workspace = true }
+lettre = { workspace = true }
+# `time` is the timer of the outer bound on one send (`tokio::time::timeout`); the workspace entry's features stay the backend's.
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+vezha-application = { path = "../vezha-application" }
+
+[dev-dependencies]
+# TEST ONLY: `#[tokio::test]` and a loopback SMTP server that records the wire dialogue (`net`, `io-util`, `sync`, `rt`).
+tokio = { workspace = true, features = ["time", "macros", "rt", "rt-multi-thread", "net", "io-util", "sync"] }
+# TEST ONLY: the server side of STARTTLS (a test CA and a server certificate made by rcgen), ring only (no aws-lc-rs).
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+# TEST ONLY: the in-memory double and the contract suites (`port_contract_*`) the recording-server tests run the adapter through.
+vezha-application = { path = "../vezha-application", features = ["test-support"] }
