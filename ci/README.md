@@ -875,7 +875,9 @@ dependency of a normal or build table is allowed, the two E1 crates are `optiona
 `default` is empty), the `vezha-domain` entry of `rust-backend/Cargo.lock` and the text of the production source (no clock read,
 no `async fn` / `.await`, no tokio / anyhow / std::env / fs / net / process / thread / os / io, no `extern crate`, no aliased or globbed `std`,
 no print macro, no `.elapsed(`; since VEZHA-34 D5 (QA-D4-02) the scan reads each file as ONE joined text and the `std::{..}` groups with
-balanced braces, so a group or a path that rustfmt wrapped over several lines is read like the one-line form). It needs no cargo, so `check-ci-guards.sh` runs
+balanced braces, so a group or a path that rustfmt wrapped over several lines is read like the one-line form; since the D5 QA the `*_tests.rs`
+exemption is sound in EVERY file: a `mod x_tests;` of any file, and a `#[path = "..._tests.rs"]` module under any name, must carry `#[cfg(test)]`,
+a `#[path]` with `..` is refused, and `i . elapsed ()`, `async{` and `. await` are read like their usual spelling). It needs no cargo, so `check-ci-guards.sh` runs
 it (item 10) in every Rust job through `setup-rust.sh`; `check-domain-deps.sh --cargo-tree` is the same rule against
 `cargo tree -p vezha-domain -e normal --prefix none --depth 1` (a local proof). It also pins the backend's clock facade
 `src/datetime.rs` (mapped to the `domain` layer, so the arch gate does not look at the clock it reads) to its four clock
