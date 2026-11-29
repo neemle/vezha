@@ -310,7 +310,7 @@ note = "the mock agent binary used by the end-to-end stack"
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/grpc_modes.rs"
 layer = "backend"
-note = "gRPC ingress, hub, tunnels (7.5k lines after the policy cluster left for grpc_modes/policy.rs; the rest of its split is slice G1)"
+note = "gRPC ingress, hub, tunnels (6.4k lines after the policy cluster left for grpc_modes/policy.rs and the enrolment and identity cluster for grpc_modes/enrolment.rs; the rest of its split is slice G1)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/grpc_modes/**"

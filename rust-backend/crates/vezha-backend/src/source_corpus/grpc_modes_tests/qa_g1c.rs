@@ -1,0 +1,372 @@
+//! VEZHA-37 G1c QA: the glob re-export of the root.
+//!
+//! G1c moved the enrolment and identity cluster into `grpc_modes/enrolment.rs` and gave the root ONE line,
+//! `pub(crate) use enrolment::*;`. A glob import has the lowest precedence in name resolution: an item or a named
+//! import of the same name in the root (or in a child that reads the root by `use super::*`) wins WITHOUT a word from
+//! the compiler (a second glob with the same name is an error only where the name is used). Before the move a second
+//! definition of one of the cluster's names in the root was a compile error (E0428); now it is not, and the root's own
+//! item would silently replace the cluster's function for every caller in the tree. Nothing in the tree defines or
+//! imports such a name today (checked by script on the G1c tip and by `cargo check` probes); this guard keeps it so,
+//! for every production child that the root re-exports by a glob (the next cuts will add more).
+
+use super::*;
+
+/// The names the top-level items of `source` define: `fn`, `struct`, `enum`, `const`, `static`, `type`, `trait`,
+/// `union` and `mod` items, read from the head line of each item (visibility, `async`, `unsafe`, `mut` skipped). An
+/// item with no name of its own (an `impl`, a `use`, a macro call) defines none this reader can see.
+fn defined_names(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in top_level_items(source) {
+        let mut rest = item.head.trim();
+        if let Some(after) = rest.strip_prefix("pub") {
+            let after = after.trim_start();
+            rest = match after.strip_prefix('(') {
+                Some(inner) => inner
+                    .split_once(')')
+                    .map_or(after, |(_, tail)| tail.trim_start()),
+                None => after,
+            };
+        }
+        while let Some(tail) = ["async ", "unsafe ", "default "]
+            .iter()
+            .find_map(|word| rest.strip_prefix(word))
+        {
+            rest = tail.trim_start();
+        }
+        // `const fn name` is a function, `const NAME: T` a constant
+        if let Some(tail) = rest.strip_prefix("const fn ") {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("const ") {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("static mut ") {
+            rest = tail;
+        } else if let Some(tail) = [
+            "static ", "fn ", "struct ", "enum ", "type ", "trait ", "union ", "mod ",
+        ]
+        .iter()
+        .find_map(|word| rest.strip_prefix(word))
+        {
+            rest = tail;
+        } else {
+            continue;
+        }
+        let name: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && name != "_" {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The bodies of the `use` statements that start a line of a blanked text (any visibility), up to the `;`.
+fn use_statements(blanked: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = blanked;
+    while let Some(at) = rest.find("use ") {
+        let line_start = rest[..at].rfind('\n').map_or(0, |n| n + 1);
+        let before = rest[line_start..at].trim();
+        let is_statement = before.is_empty()
+            || before == "pub"
+            || (before.starts_with("pub(") && before.ends_with(')'));
+        let tail = &rest[at + 4..];
+        let end = tail.find(';').unwrap_or(tail.len());
+        if is_statement {
+            found.push(tail[..end].trim().to_string());
+        }
+        rest = &tail[end..];
+    }
+    found
+}
+
+/// The words of a `use` body: identifiers and the four punctuation marks that matter (`{`, `}`, `,`, `*`).
+fn use_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(chars[start..i].iter().collect());
+        } else {
+            if matches!(c, '{' | '}' | ',' | '*') {
+                out.push(c.to_string());
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// One use tree starting at `at`: pushes the names it brings in (`parent` is the segment before a `{`, for `self`).
+fn use_tree(tokens: &[String], at: &mut usize, parent: &str, out: &mut Vec<String>) {
+    let mut last = String::new();
+    while let Some(token) = tokens.get(*at).map(String::as_str) {
+        match token {
+            "}" | "," => break,
+            "*" => {
+                out.push("*".to_string());
+                *at += 1;
+                return;
+            }
+            "{" => {
+                *at += 1;
+                loop {
+                    use_tree(tokens, at, &last, out);
+                    if tokens.get(*at).map(String::as_str) == Some(",") {
+                        *at += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if tokens.get(*at).map(String::as_str) == Some("}") {
+                    *at += 1;
+                }
+                return;
+            }
+            "as" => {
+                *at += 1;
+                if let Some(alias) = tokens.get(*at) {
+                    if alias != "_" {
+                        out.push(alias.clone());
+                    }
+                    *at += 1;
+                }
+                return;
+            }
+            word => {
+                last = if word == "self" { parent } else { word }.to_string();
+                *at += 1;
+                // a path goes on into `{` or `*` (the `::` was dropped by the tokenizer); `as` renames this leaf; a
+                // segment followed by a segment is the middle of a path
+                let next = tokens.get(*at).map(String::as_str);
+                let is_leaf = matches!(next, None | Some("}") | Some(",") | Some("as"));
+                if is_leaf && next != Some("as") {
+                    out.push(last.clone());
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The names a `use` statement body brings in: the last segment of each path, the alias of an `as` (and not the
+/// aliased name), `*` for a glob; `self` stands for its parent; `_` is dropped. `a::{b, c::d as e, f::*}` gives `b`,
+/// `e`, `*`.
+fn use_leaves(body: &str) -> Vec<String> {
+    let tokens = use_tokens(body);
+    let mut out = Vec::new();
+    let mut at = 0;
+    use_tree(&tokens, &mut at, "", &mut out);
+    out
+}
+
+/// The names of the children the root re-exports by a glob that are found elsewhere in the production tree: an item of
+/// that name in ANOTHER file (a local item shadows a glob silently, in that file) or a `use` of that name (`use
+/// x::name;`, an alias: a named import shadows a glob silently, in the importing file). Returns `file: name (how)`;
+/// `Err` when the root re-exports no production child by a glob (so the check would pass for want of anything).
+fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let (root_path, root_text) = files[0];
+    let blanked_root = blank_comments_and_literals(root_text);
+    let mut children = Vec::new();
+    for statement in use_statements(&blanked_root) {
+        if let Some(child) = statement.strip_suffix("::*") {
+            let child = child.trim();
+            let path = format!("grpc_modes/{child}.rs");
+            if child.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && files.iter().any(|(candidate, _)| *candidate == path)
+            {
+                children.push(path);
+            }
+        }
+    }
+    if children.is_empty() {
+        return Err(format!(
+            "{root_path} re-exports no production child by a glob"
+        ));
+    }
+    let mut found = Vec::new();
+    for child in &children {
+        let child_text = files
+            .iter()
+            .find(|(path, _)| path == child)
+            .expect("listed")
+            .1;
+        let names = defined_names(child_text);
+        for (path, text) in files {
+            if path == child {
+                continue;
+            }
+            let own = defined_names(text);
+            let mut imported: Vec<String> = Vec::new();
+            for statement in use_statements(&blank_comments_and_literals(text)) {
+                imported.extend(use_leaves(&statement));
+            }
+            for name in &names {
+                if own.contains(name) {
+                    found.push(format!("{path}: {name} (an item, as one of {child})"));
+                }
+                if imported.contains(name) {
+                    found.push(format!(
+                        "{path}: {name} (a named import, as one of {child})"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// No name the root takes from a child by a glob is defined or imported by name anywhere else in the production tree.
+#[test]
+fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsewhere_in_the_tree() {
+    let files = grpc_modes_production_files();
+    assert!(files.len() >= 6, "the check saw {} files", files.len());
+    let found = glob_names_met_elsewhere(&files).expect("the root has a glob re-export");
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "a name of a glob-exported child is defined or imported elsewhere: it shadows the glob silently"
+    );
+    // the check is not passing for want of anything to see: the child has dozens of names
+    let child = files
+        .iter()
+        .find(|(path, _)| *path == "grpc_modes/enrolment.rs")
+        .expect("the enrolment child");
+    let names = defined_names(child.1);
+    for name in [
+        "owner_gate",
+        "JoinRedeem",
+        "identity_refusal",
+        "IDENTITY_REFUSAL_TEXT",
+    ] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} is not read as defined"
+        );
+    }
+    assert!(names.len() >= 45, "only {} names read", names.len());
+}
+
+/// The checker on planted text: a local item, a named import, a name in a group and an alias, in the root and in a
+/// sibling; and the legal cases (another name, the aliased-away name, another glob, `use super::*`).
+#[test]
+fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
+    let child = "use super::*;\n\npub(super) fn shared_name() {}\npub(crate) struct Kept;\nconst LIMIT: u8 = 1;\nstatic mut FLAG: u8 = 0;\nasync fn quiet() {}\n";
+    let run = |root_extra: &str, sibling: &str| {
+        let root = format!(
+            "mod kid;\npub(crate) use kid::*;\nuse std::fmt;\n{root_extra}\nfn other() {{}}\n"
+        );
+        let view: Vec<(&str, &str)> = vec![
+            ("grpc_modes.rs", root.as_str()),
+            ("grpc_modes/kid.rs", child),
+            ("grpc_modes/sib.rs", sibling),
+        ];
+        glob_names_met_elsewhere(&view).expect("a glob is there")
+    };
+    assert_eq!(
+        run("", "use super::*;\nfn mine() {}\n"),
+        Vec::<String>::new()
+    );
+    assert_eq!(run("fn shared_name() {}", "").len(), 1, "a local fn");
+    assert_eq!(run("const LIMIT: u8 = 2;", "").len(), 1, "a local const");
+    assert_eq!(run("use a::b::Kept;", "").len(), 1, "a named import");
+    assert_eq!(run("use a::b::{c, d::quiet};", "").len(), 1, "in a group");
+    assert_eq!(run("use a::b::other as FLAG;", "").len(), 1, "an alias");
+    assert_eq!(
+        run("use a::b::Kept as Fresh;", "").len(),
+        0,
+        "the aliased-away name is not imported"
+    );
+    assert_eq!(run("", "fn shared_name() {}\n").len(), 1, "a sibling's fn");
+    assert_eq!(
+        run("", "use crate::x::{self as quiet};\n").len(),
+        1,
+        "`self as` renames the parent: the alias is the name imported"
+    );
+    assert_eq!(run("use a::b::*;", "").len(), 0, "another glob is no name");
+    assert!(
+        glob_names_met_elsewhere(&[
+            ("grpc_modes.rs", "mod kid;\nuse kid::Kept;\n"),
+            ("grpc_modes/kid.rs", child)
+        ])
+        .is_err(),
+        "a root with no glob re-export is reported, not passed"
+    );
+    // the readers on their own
+    assert_eq!(
+        use_leaves("a::{b, c::d as e, f::*, g::{self, h}}"),
+        ["b", "e", "*", "g", "h"]
+    );
+    assert_eq!(use_leaves("super::*"), ["*"]);
+    assert_eq!(
+        use_leaves("std::time::Duration as StdDuration"),
+        ["StdDuration"]
+    );
+    assert_eq!(
+        defined_names(
+            "pub(crate) async fn a() {}\nconst fn b() {}\npub(super) static X: u8 = 1;\nimpl A {}\nmod m;\n"
+        ),
+        ["a", "b", "X", "m"]
+    );
+}
+
+/// The events of the enrolment child, by another door than the dev's pin: the dev's test counts `warn!(` and `info!(`
+/// and bans `target:` and `tracing::`; an event made through `event!(Level::WARN, ..)` (after a `use tracing::event`),
+/// a `log::warn!`, a spaced or braced macro call, or an output macro writes a line that no one of those bans sees. Whole
+/// comment lines are not looked at. The count of calls here also requires that no identifier ends in the macro name.
+#[test]
+fn qa_the_enrolment_file_makes_no_event_but_the_seven_calls_of_the_release_note() {
+    let production: String = grpc_modes_production_files()
+        .into_iter()
+        .find(|(path, _)| *path == "grpc_modes/enrolment.rs")
+        .expect("the corpus holds grpc_modes/enrolment.rs")
+        .1
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "event!",
+        "Level::",
+        "log::",
+        "println!",
+        "eprintln!",
+        "dbg!",
+        "debug!",
+        "error!",
+        "trace!",
+        "warn!{",
+        "info!{",
+        "warn! ",
+        "info! ",
+        "warn![",
+        "info![",
+    ] {
+        assert_eq!(
+            production.matches(forbidden).count(),
+            0,
+            "`{forbidden}` in grpc_modes/enrolment.rs: an event the release note does not list"
+        );
+    }
+    let calls = |name: &str| {
+        production
+            .match_indices(name)
+            .filter(|(at, _)| {
+                !production[..*at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .count()
+    };
+    assert_eq!(calls("warn!("), 5, "warn! calls");
+    assert_eq!(calls("info!("), 2, "info! calls");
+}
