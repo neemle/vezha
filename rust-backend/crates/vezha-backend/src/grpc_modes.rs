@@ -35,6 +35,7 @@ use crate::telemetry_ingest::TelemetryIngestStats;
 use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
 mod agent_frames;
+mod agent_stream;
 mod command_waiter_guard;
 use command_waiter_guard::CommandWaiterGuard;
 mod enrolment;
@@ -48,6 +49,7 @@ mod util;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
+pub(crate) use agent_stream::*;
 use policy::run_policy_loop;
 #[cfg(test)]
 use policy::{

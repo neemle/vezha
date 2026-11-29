@@ -7,7 +7,7 @@ const TUNNEL_FRAME_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60)
 
 /// Refuses a tunnel frame the agent could not read ([`TUNNEL_FRAME_MAX_BYTES`]). Nothing is
 /// queued and the content is never logged (it is the user's keystrokes or input), only its size.
-fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
+pub(super) fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
     if len > TUNNEL_FRAME_MAX_BYTES {
         // The NATS path and the resize-shaped frames of the WebSocket path ignore the error and
         // keep the session open, so a sender could make this one line per frame: one line per
@@ -30,7 +30,7 @@ fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
+pub(super) fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
     let Some(payload) = message.payload else {
         return Err(fixed(Code::InvalidArgument, "[0x000C0005] missing payload"));
     };
@@ -43,7 +43,7 @@ fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
     }
 }
 
-async fn read_first_message(
+pub(super) async fn read_first_message(
     inbound: &mut tonic::Streaming<grpc::AgentToServer>,
 ) -> Result<Option<grpc::AgentToServer>, Status> {
     inbound.message().await.map_err(|cause| {
@@ -63,14 +63,17 @@ async fn read_first_message(
 /// agent's own report when it is an address, else the address the ingress resolved
 /// (`TrustedProxies::client_address`). VEZHA-161: the geo blocks no longer read the agent's report
 /// at all, see `load_geo_facts` and `lookup_geo_place`.
-fn effective_ip_for_record(hello: &grpc::Hello, client_ip: Option<IpAddr>) -> Option<String> {
+pub(super) fn effective_ip_for_record(
+    hello: &grpc::Hello,
+    client_ip: Option<IpAddr>,
+) -> Option<String> {
     if !hello.agent_public_ip.is_empty() && hello.agent_public_ip.parse::<IpAddr>().is_ok() {
         return Some(hello.agent_public_ip.clone());
     }
     client_ip.map(|ip| ip.to_string())
 }
 
-async fn resolve_admission(
+pub(super) async fn resolve_admission(
     db: &Client,
     hello: &grpc::Hello,
     client_ip: Option<IpAddr>,
@@ -231,7 +234,7 @@ async fn resolve_admission(
     Ok((Some(server_id), welcome))
 }
 
-async fn send_welcome(
+pub(super) async fn send_welcome(
     tx: &mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     welcome: grpc::Welcome,
 ) -> Result<(), Status> {
@@ -243,7 +246,7 @@ async fn send_welcome(
         .map_err(|_| fixed(Code::Internal, "[0x000C0008] send failed"))
 }
 
-fn wrap_stream(
+pub(super) fn wrap_stream(
     rx: mpsc::Receiver<Result<grpc::ServerToAgent, Status>>,
 ) -> Response<AgentStreamResponse> {
     Response::new(Box::pin(ReceiverStream::new(rx)))
@@ -255,7 +258,7 @@ fn wrap_stream(
 /// the end of a stream). It ends sooner when the agent closes its side first. Before VEZHA-170 this
 /// held the stream open for as long as the client cared to (40 of 40 after an hour of stream time).
 /// The permit is released with the task, on every way out.
-fn close_rejected_stream(
+pub(super) fn close_rejected_stream(
     tx: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
     permit: StreamPermit,
@@ -287,7 +290,7 @@ fn close_rejected_stream(
 /// current await; a message handled in the window before the cancel is seen is still refused by
 /// the generation guard of [`AgentHub::store_telemetry`].
 #[allow(clippy::too_many_arguments)]
-async fn run_agent_loop(
+pub(super) async fn run_agent_loop(
     hub: &AgentHub,
     server_id: Uuid,
     generation: StreamGeneration,
@@ -398,7 +401,7 @@ fn screen_telemetry(
     admission == Admission::Accept
 }
 
-async fn handle_agent_message(
+pub(super) async fn handle_agent_message(
     hub: &AgentHub,
     server_id: Uuid,
     generation: StreamGeneration,
@@ -610,7 +613,7 @@ pub(crate) async fn republish_input_modes(
 
 /// The ticker of [`republish_input_modes`] for one agent (started with the agent's NATS listener,
 /// ends with it): every `every`, until `cancel`.
-async fn run_mode_republisher(
+pub(super) async fn run_mode_republisher(
     nats: async_nats::Client,
     hub: Arc<AgentHub>,
     server_id: Uuid,
