@@ -148,3 +148,6 @@ pub(super) fn is_undefined_column(err: &tokio_postgres::Error) -> bool {
         .map(|db_err| db_err.code() == &tokio_postgres::error::SqlState::UNDEFINED_COLUMN)
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod qa_g1e_util_target_tests;

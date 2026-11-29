@@ -321,6 +321,42 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
         "only {} names read: {names:?}",
         names.len()
     );
+    // VEZHA-37 G1e (cut b): the utility child is reached by a PLAIN `use util::*;` (every name `pub(super)`: a
+    // `pub(crate) use` of it would re-export nothing and warn), and the check reads that form as a glob too; its twelve
+    // names are read, among them the ones a root-level `fn` of the same name would silently replace
+    assert!(
+        children.iter().any(|found| found == "grpc_modes/util.rs"),
+        "grpc_modes/util.rs is not a glob-exported child the check covers: {children:?}"
+    );
+    let util = files
+        .iter()
+        .find(|(path, _)| *path == "grpc_modes/util.rs")
+        .expect("the utility child");
+    let names = defined_names(util.1);
+    for name in [
+        "parse_uuid",
+        "to_prost_timestamp",
+        "non_empty_or",
+        "parse_env_i32",
+        "db_status",
+        "LostConnection",
+        "is_lost_connection",
+        "is_connection_loss_sqlstate",
+        "caused_by_reset_connection",
+        "is_transient_closed",
+        "retry_once_if_closed",
+        "is_undefined_column",
+    ] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} is not read as defined"
+        );
+    }
+    assert!(
+        names.len() >= 12,
+        "only {} names read: {names:?}",
+        names.len()
+    );
 }
 
 /// The checker on planted text: a local item, a named import, a name in a group and an alias, in the root and in a
@@ -383,6 +419,28 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
         2,
         "one name in both globs is met from each side"
     );
+    // VEZHA-37 G1e: a child reached by a PLAIN `use kid2::*;` is a glob-exported child like a `pub(crate) use` one, and a
+    // name defined in two children, one of each form, is met from each side
+    let mixed = |second: &str| {
+        let root = "mod kid;\nmod kid2;\npub(crate) use kid::*;\nuse kid2::*;\n";
+        let view: Vec<(&str, &str)> = vec![
+            ("grpc_modes.rs", root),
+            ("grpc_modes/kid.rs", child),
+            ("grpc_modes/kid2.rs", second),
+        ];
+        (
+            glob_names_met_elsewhere(&view).expect("globs are there"),
+            glob_exported_children(&view).expect("globs are there"),
+        )
+    };
+    let (found, children) = mixed("pub(super) fn another() {}\n");
+    assert_eq!(found, Vec::<String>::new(), "distinct names are clean");
+    assert_eq!(children, ["grpc_modes/kid.rs", "grpc_modes/kid2.rs"]);
+    assert_eq!(
+        mixed("pub(super) async fn shared_name() {}\n").0.len(),
+        2,
+        "one name in a pub(crate) glob and a plain glob is met from each side"
+    );
     assert!(
         glob_names_met_elsewhere(&[
             ("grpc_modes.rs", "mod kid;\nuse kid::Kept;\n"),
@@ -432,8 +490,15 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
 /// tracing::event`), a `log::warn!`, a spaced or braced macro call (`warn! {..}`, `info!{..}`, `debug![..]`), or an
 /// output macro writes a line that no one of those bans sees. Whole comment lines are not looked at. The count of
 /// calls here also requires that no identifier ends in the macro name. `path` is the file, `warn`, `info` and `debug`
-/// the number of calls the release note lists (a level with 0 listed is banned in every form).
-fn assert_no_event_but_the_listed_calls(path: &str, warn: usize, info: usize, debug: usize) {
+/// the number of calls the release note lists (a level with 0 listed is banned in every form; VEZHA-37 G1e: the
+/// `error` level takes a count too, the utility child holds the `grpc database operation failed` event).
+fn assert_no_event_but_the_listed_calls(
+    path: &str,
+    error: usize,
+    warn: usize,
+    info: usize,
+    debug: usize,
+) {
     let production: String = grpc_modes_production_files()
         .into_iter()
         .find(|(candidate, _)| *candidate == path)
@@ -450,18 +515,23 @@ fn assert_no_event_but_the_listed_calls(path: &str, warn: usize, info: usize, de
         "println!",
         "eprintln!",
         "dbg!",
-        "error!",
         "trace!",
+        "error!{",
         "warn!{",
         "info!{",
         "debug!{",
+        "error! ",
         "warn! ",
         "info! ",
         "debug! ",
+        "error![",
         "warn![",
         "info![",
         "debug![",
     ];
+    if error == 0 {
+        forbidden.push("error!");
+    }
     if debug == 0 {
         forbidden.push("debug!");
     }
@@ -483,6 +553,7 @@ fn assert_no_event_but_the_listed_calls(path: &str, warn: usize, info: usize, de
             })
             .count()
     };
+    assert_eq!(calls("error!("), error, "error! calls in {path}");
     assert_eq!(calls("warn!("), warn, "warn! calls in {path}");
     assert_eq!(calls("info!("), info, "info! calls in {path}");
     assert_eq!(calls("debug!("), debug, "debug! calls in {path}");
@@ -522,12 +593,20 @@ fn qa_no_production_file_of_the_grpc_modes_tree_defines_a_macro_the_shadow_guard
 /// The events of the enrolment child: the seven calls of the G1c release note.
 #[test]
 fn qa_the_enrolment_file_makes_no_event_but_the_seven_calls_of_the_release_note() {
-    assert_no_event_but_the_listed_calls("grpc_modes/enrolment.rs", 5, 2, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/enrolment.rs", 0, 5, 2, 0);
 }
 
 /// The events of the NATS and Redis dispatch child (VEZHA-37 G1d): the fourteen calls of the G1d release note,
 /// `warn!` six, `info!` seven, `debug!` one (`received NATS cmd message`), in no other form.
 #[test]
 fn qa_the_nats_dispatch_file_makes_no_event_but_the_fourteen_calls_of_the_release_note() {
-    assert_no_event_but_the_listed_calls("grpc_modes/nats_dispatch.rs", 6, 7, 1);
+    assert_no_event_but_the_listed_calls("grpc_modes/nats_dispatch.rs", 0, 6, 7, 1);
+}
+
+/// The events of the root utility child (VEZHA-37 G1e, cut b): the two calls of the G1e release note, `error!` one
+/// (`grpc database operation failed`, `db_status`) and `warn!` one (`database connection was closed, retrying this step
+/// once`, `retry_once_if_closed`), in no other form.
+#[test]
+fn qa_the_util_file_makes_no_event_but_the_two_calls_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/util.rs", 1, 1, 0, 0);
 }
