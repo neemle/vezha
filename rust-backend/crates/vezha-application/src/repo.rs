@@ -49,7 +49,8 @@ pub enum RepoError {
         /// The column the server names.
         column: Option<String>,
     },
-    /// Anything else: the SQLSTATE and the driver's error kind, never a bound value.
+    /// Anything else: the SQLSTATE and the driver's error kind, the server's message for the classes that name an object and
+    /// cannot quote a value (42xxx, 0Axxx, 58xxx, XXxxx) and the constraint name of class 23; never a bound value.
     Internal(String),
     /// No adapter is wired ([`crate::Ports::unwired`]).
     NotWired(NotWired),

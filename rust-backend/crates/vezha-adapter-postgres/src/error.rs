@@ -8,7 +8,8 @@
 //!
 //! Nothing bound to a statement reaches an error here: the server's `details()` (`Key (email)=(x@y) already exists`) and its
 //! `message()` (which may quote an input value: a 22P02 says `invalid input syntax for type uuid: "<the value>"`) are NOT
-//! copied. An unclassified database error carries the SQLSTATE and the driver's error kind only. The raw
+//! copied. An unclassified database error carries the SQLSTATE and the driver's error kind, plus the message of the classes that
+//! cannot quote a value (42xxx, 0Axxx, 58xxx, XXxxx) and the constraint name of class 23 (see `unclassified`). The raw
 //! `diesel::result::Error` DOES carry them (VEZHA-35 PG0b QA F6), so it never leaves this crate: every public item answers
 //! [`RepoError`], and the source scan `a_raw_driver_error_is_in_no_public_signature` (`tests/qa_pg1_boundary.rs`) says so.
 //!
@@ -163,6 +164,54 @@ impl From<RepoError> for vezha_application::RepoError {
     }
 }
 
+/// The longest server message an unclassified error carries (characters): a message of the classes below is a sentence about
+/// an object, not a document.
+const SERVER_MESSAGE_LIMIT: usize = 200;
+
+/// The text of an error no variant stands for (PG1 QA F-1, closed at the PG1 integration): the SQLSTATE and the driver's error
+/// kind, plus what the operator needs to see WHAT failed and a value cannot ride on:
+///
+/// * the server's MESSAGE for the classes whose message names an object or a feature and never quotes a bound value: `42xxx`
+///   (syntax error or access rule: `column "x" does not exist`), `0Axxx` (feature not supported), `58xxx` (system error: a file
+///   or a path) and `XXxxx` (internal error);
+/// * the CONSTRAINT name for class `23` (an integrity violation that has no variant of its own, e.g. 23514 check, 23P01
+///   exclusion): it is a name from the schema, as the 23505 / 23503 variants already carry;
+/// * nothing else: the message of every other class (22xxx data exception: `invalid input syntax for type uuid: "<the value>"`,
+///   `P0001` raised by a trigger, ...) may quote a bound value and stays out, as the server's `details()` always does.
+fn unclassified(
+    state: Option<diesel::result::SqlState>,
+    kind: DatabaseErrorKind,
+    info: &dyn diesel::result::DatabaseErrorInformation,
+) -> String {
+    let mut text = format!(
+        "sqlstate {} ({kind:?})",
+        state
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |s| format!("{s:?}"))
+    );
+    let class = state.as_ref().map(|s| s.class().as_str().to_owned());
+    match class.as_deref() {
+        Some("42" | "0A" | "58" | "XX") => {
+            let message: String = info
+                .message()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(SERVER_MESSAGE_LIMIT)
+                .collect();
+            if !message.is_empty() {
+                text.push_str(&format!(": {message}"));
+            }
+        }
+        Some("23") => {
+            if let Some(constraint) = info.constraint_name() {
+                text.push_str(&format!(", constraint {constraint:?}"));
+            }
+        }
+        _ => {}
+    }
+    text
+}
+
 impl From<DieselError> for RepoError {
     fn from(error: DieselError) -> Self {
         match error {
@@ -224,10 +273,7 @@ impl From<DieselError> for RepoError {
                         DatabaseErrorKind::ClosedConnection
                         | DatabaseErrorKind::UnableToSendCommand,
                     ) => Self::Unavailable(Unavailable::Closed),
-                    (state, kind) => Self::Internal(format!(
-                        "sqlstate {} ({kind:?})",
-                        state.map_or_else(|| "none".to_owned(), |s| format!("{s:?}"))
-                    )),
+                    (state, kind) => Self::Internal(unclassified(state, kind, &*info)),
                 }
             }
             // an error of our own side (a value that does not fit its type, a query that cannot be built): the text is
@@ -248,10 +294,12 @@ mod tests {
         state: Option<SqlState>,
         constraint: Option<&'static str>,
         column: Option<&'static str>,
+        message: &'static str,
     }
+    const SECRET_MESSAGE: &str = "invalid input value: \"secret-value-1\"";
     impl DatabaseErrorInformation for Info {
         fn message(&self) -> &str {
-            "invalid input value: \"secret-value-1\""
+            self.message
         }
         fn details(&self) -> Option<&str> {
             Some("Key (email)=(secret-value-2) already exists.")
@@ -282,12 +330,23 @@ mod tests {
         constraint: Option<&'static str>,
         column: Option<&'static str>,
     ) -> DieselError {
+        db_message(kind, state, constraint, column, SECRET_MESSAGE)
+    }
+
+    fn db_message(
+        kind: DatabaseErrorKind,
+        state: &str,
+        constraint: Option<&'static str>,
+        column: Option<&'static str>,
+        message: &'static str,
+    ) -> DieselError {
         DieselError::DatabaseError(
             kind,
             Box::new(Info {
                 state: state.parse().ok(),
                 constraint,
                 column,
+                message,
             }),
         )
     }
@@ -495,17 +554,104 @@ mod tests {
     }
 
     /// QA F6: the secret-looking values the server puts in its messages reach NO variant, whatever the SQLSTATE, and none
-    /// reaches the port error either (the one the handlers log and map).
+    /// reaches the port error either (the one the handlers log and map). The classes whose message is logged on purpose
+    /// (F-1: 42xxx, 0Axxx, 58xxx, XXxxx) are not in this list: `the_message_of_a_class_that_cannot_quote_a_value_is_logged`.
     #[test]
     fn no_state_copies_the_server_text_into_the_error_or_the_port_error() {
         for state in [
-            "22P02", "22023", "22003", "23505", "23503", "23502", "23514", "40001", "40P01",
-            "55P03", "57014", "08001", "08006", "25P02", "53300", "42883", "XX000",
+            "22P02", "22023", "22003", "22021", "22001", "23505", "23503", "23502", "23514",
+            "23P01", "40001", "40P01", "55P03", "57014", "08001", "08006", "25P02", "53300",
+            "P0001", "P0002", "21000", "2D000", "09000", "26000", "28000", "3D000", "44000",
         ] {
             let e = RepoError::from(db(DatabaseErrorKind::Unknown, state, Some("c"), Some("k")));
             let port: vezha_application::RepoError = e.clone().into();
             let shown = format!("{e} {e:?} {port} {port:?}");
             assert!(!shown.contains("secret-value"), "SQLSTATE {state}: {shown}");
+        }
+    }
+
+    /// F-1 (PG1 QA, closed at the PG1 integration): an unclassified error used to say `sqlstate SqlState("42703") (Unknown)` and
+    /// nothing else. The message of a class that names an object or a feature and cannot quote a bound value (42xxx, 0Axxx, 58xxx,
+    /// XXxxx) is logged, and the constraint name of class 23 (a name from the schema).
+    #[test]
+    fn the_message_of_a_class_that_cannot_quote_a_value_is_logged() {
+        for (state, message) in [
+            ("42703", "column \"nosuch\" does not exist"),
+            ("42P01", "relation \"process_favorites_x\" does not exist"),
+            ("42601", "syntax error at or near \"FROM\""),
+            ("0A000", "cannot use a thing here"),
+            ("58030", "could not write to file \"base/1/2\""),
+            ("XX000", "unexpected internal error"),
+        ] {
+            let e = RepoError::from(db_message(
+                DatabaseErrorKind::Unknown,
+                state,
+                None,
+                None,
+                message,
+            ));
+            let shown = e.to_string();
+            assert!(shown.contains(state), "{shown}");
+            assert!(shown.contains(message), "SQLSTATE {state}: {shown}");
+            let port: vezha_application::RepoError = e.into();
+            assert!(port.to_string().contains(message), "{port}");
+        }
+        // the constraint name of an integrity violation that has no variant of its own
+        let shown = RepoError::from(db(
+            DatabaseErrorKind::CheckViolation,
+            "23514",
+            Some("favorites_pattern_check"),
+            None,
+        ))
+        .to_string();
+        assert!(shown.contains("23514"), "{shown}");
+        assert!(shown.contains("favorites_pattern_check"), "{shown}");
+        assert!(!shown.contains("secret-value"), "{shown}");
+        // the message of the same classes is bounded and carries no control character (a line of the log stays one line)
+        let long = "x".repeat(5000);
+        let long: &'static str = Box::leak(long.into_boxed_str());
+        let shown = RepoError::from(db_message(
+            DatabaseErrorKind::Unknown,
+            "42703",
+            None,
+            None,
+            long,
+        ))
+        .to_string();
+        assert!(shown.len() < 400, "{}", shown.len());
+        let shown = RepoError::from(db_message(
+            DatabaseErrorKind::Unknown,
+            "42703",
+            None,
+            None,
+            "line one\nline two\r\u{1b}[31m",
+        ))
+        .to_string();
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    }
+
+    /// F-1, the other half: the classes whose message may quote a bound value stay SQLSTATE-only, with the secret planted in the
+    /// message, the detail and the constraint-less shapes of the value paths (22P02 invalid text, 22023 invalid parameter, 23505
+    /// the key value in the detail).
+    #[test]
+    fn a_planted_value_in_a_value_path_error_is_never_logged() {
+        for state in ["22P02", "22023", "22003", "22021", "23505", "P0001"] {
+            let e = RepoError::from(db_message(
+                DatabaseErrorKind::Unknown,
+                state,
+                None,
+                None,
+                "invalid input syntax for type uuid: \"planted-secret-7\"",
+            ));
+            let port: vezha_application::RepoError = e.clone().into();
+            let shown = format!("{e} {e:?} {port} {port:?}");
+            assert!(
+                !shown.contains("planted-secret"),
+                "SQLSTATE {state}: {shown}"
+            );
+            if matches!(e, RepoError::Internal(_)) {
+                assert!(shown.contains(state), "{shown}");
+            }
         }
     }
 

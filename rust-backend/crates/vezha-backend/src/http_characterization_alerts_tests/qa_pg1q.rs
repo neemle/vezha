@@ -220,3 +220,108 @@ async fn qa_no_bound_value_reaches_an_answer_or_a_log_line_whichever_error_the_d
     the_secret_is_nowhere(&built, &buffer, &answers).await;
     eprintln!("qa log lines of the failing favourite routes:\n{logs}");
 }
+
+/// QA F-1 (closed at the PG1 integration), through the real router and a real server: the log line of a failed favourite route names
+/// WHAT failed where the server's message cannot quote a bound value, and still holds no bound value anywhere.
+///
+/// * 42703 (the column the statement names is gone): the server's message, `column "display_name" ..does not exist`, is in the log
+///   (before, the line said `sqlstate SqlState("42703") (Unknown)` and nothing else);
+/// * 23505 (a unique index of the audit table fires for the second create): the constraint NAME is in the log;
+/// * 22P02 / 22023 / 22021 and a trigger's P0001 with the planted secret in the value, in the message and in the detail: nothing of
+///   the secret is in a log line or an answer.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_f1_the_log_names_the_missing_column_and_the_violated_constraint_and_holds_no_bound_value()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let path = "/api/clusters/{cluster_id}/process-favorites";
+    let payload = |pattern: &str, name: &str| {
+        serde_json::json!({"clusterId": "{cluster_id}", "cmdlinePattern": pattern, "displayName": name}).to_string()
+    };
+    let mut answers = Vec::new();
+
+    // 23505: ONE audit row per action may exist; the second create's audit insert fires the index, whose name is the log's
+    run_sql(
+        &built,
+        "CREATE UNIQUE INDEX qa_f1_audit_once ON audit_log (action) WHERE action = 'CreateProcessFavorite'",
+    )
+    .await;
+    let first = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        path,
+        Some(&payload("first-pattern", &format!("n {SECRET}"))),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let second = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        path,
+        Some(&payload(&format!("second {SECRET}"), "n")),
+    )
+    .await;
+    assert_eq!(
+        second.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        second.text()
+    );
+    answers.push(("the second create".to_string(), second));
+    let logs = buffer.text();
+    assert!(
+        logs.contains("qa_f1_audit_once"),
+        "the constraint name of the 23505 is in the log:\n{logs}"
+    );
+
+    // values that the server rejects with a message that quotes them (22021 here, a trigger's message and detail)
+    for (pattern, name) in [
+        (format!("nul-{SECRET}\u{0}-x"), "n".to_string()),
+        ("nul-name".to_string(), format!("{SECRET}\u{0}-y")),
+    ] {
+        let r = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            path,
+            Some(&payload(&pattern, &name)),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+        answers.push(("nul".to_string(), r));
+    }
+
+    // 42703: a column the INSERT names is gone
+    run_sql(
+        &built,
+        "ALTER TABLE process_favorites RENAME COLUMN display_name TO display_name_gone",
+    )
+    .await;
+    let r = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        path,
+        Some(&payload(&format!("third {SECRET}"), &format!("n {SECRET}"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    answers.push(("the missing column".to_string(), r));
+    let logs = buffer.text();
+    assert!(
+        logs.contains("42703") && logs.contains("display_name") && logs.contains("does not exist"),
+        "the message of the 42703 is in the log:\n{logs}"
+    );
+    the_secret_is_nowhere(&built, &buffer, &answers).await;
+    eprintln!("qa f1 log lines:\n{logs}");
+}
