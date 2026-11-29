@@ -471,6 +471,10 @@ pub async fn port_contract_mailer(mailer: &dyn Mailer, to: &str) {
         subject: "contract".to_string(),
         body: "contract body".to_string(),
     };
+    assert!(
+        mailer.is_configured(),
+        "mailer: a mailer that sends says it is configured"
+    );
     mailer
         .send(&mail, limits)
         .await

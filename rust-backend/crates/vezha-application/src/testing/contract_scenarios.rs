@@ -5,6 +5,10 @@
 //!   after (the provider's `exp` check; needs a clock the harness can move);
 //! * [`port_contract_event_bus_timeout`]: a request times out when its `timeout` passes, not before;
 //! * [`port_contract_mailer_delivery`]: a mail that was sent is delivered once, as sent, in order; a mail that failed is not;
+//! * [`port_contract_mailer_disabled`] (VEZHA-36 O4): the mailer of a deployment with no relay is not configured and says
+//!   `NotConfigured` to every send;
+//! * [`port_contract_mailer_hostile_input`] (VEZHA-36 O4): an address that could carry a second recipient or a header is refused and
+//!   delivers nothing, a subject with line breaks is delivered as that subject to the one recipient;
 //! * [`port_contract_agent_gateway_tunnel`]: frames go both ways in order and intact, tunnels are independent, and a tunnel
 //!   ends for the REASON it ended ([`TunnelEnd`]: closed, stalled, stream ended, session ended by the agent).
 //!
@@ -219,6 +223,113 @@ pub async fn port_contract_mailer_delivery(
         delivered().len(),
         before + 2,
         "mailer: a mail that failed is not delivered"
+    );
+}
+
+/// The mailer of a deployment with no relay (VEZHA-36 O4): it says it is not configured, and every send, whatever the mail (a good
+/// address, one that does not parse, an empty subject), is `NotConfigured`: no address is looked at and nothing is delivered (the
+/// callers skip mail on this error, and ask `is_configured` where they must answer before any side effect).
+pub async fn port_contract_mailer_disabled(mailer: &dyn Mailer, to: &str) {
+    let limits = MailLimits {
+        connect_timeout: Duration::from_secs(5),
+        total_timeout: Duration::from_secs(10),
+    };
+    assert!(
+        !mailer.is_configured(),
+        "mailer: a mailer with no relay says it is not configured"
+    );
+    for (address, subject) in [(to, "contract"), ("not an address", "contract"), (to, "")] {
+        let mail = Mail {
+            to: address.to_string(),
+            subject: subject.to_string(),
+            body: "contract body".to_string(),
+        };
+        assert_eq!(
+            mailer.send(&mail, limits).await,
+            Err(crate::mailer::MailError::NotConfigured),
+            "mailer: every send with no relay is NotConfigured ({address:?})"
+        );
+    }
+}
+
+/// Hostile input (VEZHA-36 O4): an address that could carry a second recipient or a header (a line break, a NUL, a list) is refused as
+/// `InvalidTo` / `InvalidRequest` and delivers nothing; a subject that carries line breaks and the text of a header is delivered as THAT
+/// subject, once, to the one recipient, never as a header of its own (the relay's inbox shows one mail to `to` whose subject is the text
+/// sent). `delivered` reads what the relay received (its `to` is what the relay recorded for the recipient); `to` is a mailbox it accepts.
+pub async fn port_contract_mailer_hostile_input(
+    mailer: &dyn Mailer,
+    to: &str,
+    delivered: &dyn Fn() -> Vec<Mail>,
+) {
+    let limits = MailLimits {
+        connect_timeout: Duration::from_secs(5),
+        total_timeout: Duration::from_secs(10),
+    };
+    let before = delivered().len();
+    for hostile in [
+        format!("{to}\r\nBcc: evil@example.test"),
+        format!("{to}\nBcc: evil@example.test"),
+        format!("{to}, evil@example.test"),
+        format!("{to}; evil@example.test"),
+        format!("{to}\0"),
+        format!("evil\r\n{to}"),
+    ] {
+        let mail = Mail {
+            to: hostile.clone(),
+            subject: "hostile".to_string(),
+            body: "body".to_string(),
+        };
+        match mailer
+            .send(&mail, limits)
+            .await
+            .expect_err("mailer: an address that could carry a second recipient or a header")
+        {
+            crate::mailer::MailError::Failed { stage, class, .. } => {
+                assert_eq!(
+                    (stage, class),
+                    (
+                        crate::mailer::MailStage::InvalidTo,
+                        crate::mailer::MailFailureClass::InvalidRequest
+                    ),
+                    "mailer: {hostile:?} is an invalid recipient, not retried"
+                );
+            }
+            other => panic!("mailer: {hostile:?} is a Failed, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        delivered().len(),
+        before,
+        "mailer: a recipient that is refused delivers nothing"
+    );
+
+    let subject = "Alert\r\nBcc: evil@example.test\r\n\r\nInjected: body";
+    let mail = Mail {
+        to: to.to_string(),
+        subject: subject.to_string(),
+        body: "plain body".to_string(),
+    };
+    mailer
+        .send(&mail, limits)
+        .await
+        .expect("mailer: a subject with line breaks is just a subject");
+    let got = delivered();
+    assert_eq!(
+        got.len(),
+        before + 1,
+        "mailer: one mail, not two, for a subject with line breaks"
+    );
+    assert_eq!(
+        got[before].to, to,
+        "mailer: the one recipient is the one asked for"
+    );
+    assert_eq!(
+        got[before].subject, subject,
+        "mailer: the subject is delivered as the subject, not as a header"
+    );
+    assert_eq!(
+        got[before].body, "plain body",
+        "mailer: and the body is the body"
     );
 }
 

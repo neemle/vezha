@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""VEZHA-36 O4 QA: the independent reading of the differential plant's output (qa_o4_diff_tests.rs.txt writes $QA_O4_OUT/NN.in, NN-ref.eml, NN-adp.eml).
+usage: python3 -I qa_o4_parse.py DIR
+For every case: the reference (today's send_email_classified) and the adapter are read back by python's `email` package (policy.default), not lettre:
+the header names, the decoded subject, the From / To addresses, the decoded body, the defects; then compared with each other and with the INPUT.
+Prints one line per case and a summary. Exit 0 always (a judgement, not a gate)."""
+import email
+import email.policy
+import glob
+import os
+import sys
+
+d = sys.argv[1]
+
+
+def unhex(s):
+    return bytes.fromhex(s).decode("utf-8", "surrogateescape")
+
+
+def read(path):
+    if not os.path.exists(path):
+        return None
+    raw = open(path, "rb").read()
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    names = [k for k, _ in msg.raw_items()]
+    try:
+        subject = str(msg["subject"]) if msg["subject"] is not None else None
+    except Exception as e:  # a header python refuses to decode
+        subject = "<%s>" % type(e).__name__
+    try:
+        body = msg.get_payload(decode=True) if not msg.is_multipart() else b"<multipart>"
+    except Exception as e:
+        body = ("<%s>" % type(e).__name__).encode()
+    addrs = {}
+    for h in ("from", "to"):
+        try:
+            v = msg[h]
+            addrs[h] = [a.addr_spec for a in v.addresses] if v is not None else None
+        except Exception as e:
+            addrs[h] = "<%s>" % type(e).__name__
+    return dict(raw=raw, names=names, subject=subject, body=body, addrs=addrs, defects=len(msg.defects),
+                long=max((len(l) for l in raw.split(b"\n")), default=0))
+
+
+def norm_lines(b):
+    return b.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+total = same = 0
+rows = []
+for meta_path in sorted(glob.glob(os.path.join(d, "*.in"))):
+    n = os.path.basename(meta_path)[:-3]
+    meta = dict(l.split("=", 1) for l in open(meta_path, encoding="utf-8").read().splitlines() if "=" in l)
+    inp = {k: unhex(meta[k]) for k in ("from", "to", "subject", "body")}
+    ref = read(os.path.join(d, n + "-ref.eml"))
+    adp = read(os.path.join(d, n + "-adp.eml"))
+    total += 1
+    notes = []
+    if ref is None and adp is None:
+        verdict = "NO-MESSAGE-BOTH"
+    elif ref is None:
+        verdict = "ADAPTER-ONLY"
+    elif adp is None:
+        verdict = "REF-ONLY (adapter refused)"
+    else:
+        diffs = []
+        for k in ("names", "subject", "body", "addrs", "defects"):
+            if ref[k] != adp[k]:
+                diffs.append(k)
+        verdict = "SAME" if not diffs else "DIFF " + ",".join(diffs)
+        if not diffs:
+            same += 1
+    for side, m in (("ref", ref), ("adp", adp)):
+        if m is None:
+            continue
+        flags = []
+        if m["names"] != ["From", "To", "Subject", "Content-Type", "Content-Transfer-Encoding", "Date"]:
+            flags.append("headers=%s" % m["names"])
+        if m["defects"]:
+            flags.append("defects=%d" % m["defects"])
+        if m["long"] > 998:
+            flags.append("line>998 (%d)" % m["long"])
+        sub = m["subject"]
+        want_sub = inp["subject"]
+        if sub is not None and not any(c in want_sub for c in "\r\n"):
+            if sub != want_sub:
+                flags.append("subject-differs-from-input")
+        body = norm_lines(m["body"] or b"")
+        want_body = norm_lines(inp["body"].encode("utf-8", "surrogateescape"))
+        if body.rstrip(b"\n") != want_body.rstrip(b"\n"):
+            flags.append("body-differs-from-input")
+        if flags:
+            notes.append("%s:[%s]" % (side, "; ".join(flags)))
+    rows.append("%s %-34s %s %s | %s" % (n, verdict, "", " ".join(notes), meta.get("label", "")))
+for r in rows:
+    print(r)
+print("SUMMARY: %d cases, %d messages read back identical by python (names, subject, body, addresses, defects), %d with a difference or one side missing" % (total, same, total - same))

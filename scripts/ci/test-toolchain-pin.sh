@@ -447,6 +447,16 @@ fresh; rm "$tmp/t/scripts/ci/test-adapter-keycloak-deps.sh";                    
 fresh; edit $ci '/bash scripts\/ci\/test-adapter-keycloak-deps.sh/d';           meta "item 14: the self-test line of the Keycloak adapter guard deleted from ci.yml" 1
 meta_says "plain step line 'bash scripts/ci/test-adapter-keycloak-deps.sh'" "item 14: the missing Keycloak self-test line is named"
 fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-keycloak-deps.sh$|\1# bash scripts/ci/test-adapter-keycloak-deps.sh|'; meta "item 14: the Keycloak self-test line commented out" 1
+fresh; edit $cg '/^smtp_adapter_manifest=/,/^fi$/d'; meta "item 14: the block of the SMTP adapter guard deleted from check-ci-guards.sh" 1
+meta_says 'smtp_adapter_script=scripts/ci/check-adapter-smtp-deps.sh at column 0' "item 14: the deleted SMTP block is named"
+fresh; edit $cg 's|bash "\$smtp_adapter_script"|true "$smtp_adapter_script"|'; meta "item 14: the call of the SMTP adapter guard replaced by true" 1
+meta_says 'no call bash .\$smtp_adapter_script. within 14 lines' "item 14: the replaced SMTP call is named"
+fresh; rm "$tmp/t/scripts/ci/check-adapter-smtp-deps.sh";                   meta "item 14: the SMTP adapter guard script deleted" 1
+meta_says 'scripts/ci/check-adapter-smtp-deps.sh is missing' "item 14: the missing SMTP guard is named"
+fresh; rm "$tmp/t/scripts/ci/test-adapter-smtp-deps.sh";                    meta "item 14: the self-test of the SMTP adapter guard deleted" 1
+fresh; edit $ci '/bash scripts\/ci\/test-adapter-smtp-deps.sh/d';           meta "item 14: the self-test line of the SMTP adapter guard deleted from ci.yml" 1
+meta_says "plain step line 'bash scripts/ci/test-adapter-smtp-deps.sh'" "item 14: the missing SMTP self-test line is named"
+fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-smtp-deps.sh$|\1# bash scripts/ci/test-adapter-smtp-deps.sh|'; meta "item 14: the SMTP self-test line commented out" 1
 fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-postgres-deps.sh$|\1bash scripts/ci/test-adapter-postgres-deps.sh \|\| true|'; meta "item 14: the Postgres self-test line made non-fatal" 1
 fresh; edit $ci '/bash scripts\/ci\/test-conformance-changes.sh/d';            meta "item 14: the self-test line of the conformance guard deleted from ci.yml" 1
 # --- VEZHA-36 O2 / O3 integration, item 15: the self-tests of the CI scripts are one step each (split from one `run: |` step) ----------------
@@ -457,7 +467,8 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   'Guard-call checks self-test:test-ci-guard-calls.sh' 'Domain dependency guard self-test:test-domain-deps.sh' \
   'Application dependency guard self-test:test-application-deps.sh' 'Postgres adapter dependency guard self-test:test-adapter-postgres-deps.sh' \
   'NATS adapter dependency guard self-test:test-adapter-nats-deps.sh' 'Redis adapter dependency guard self-test:test-adapter-redis-deps.sh' \
-  'Keycloak adapter dependency guard self-test:test-adapter-keycloak-deps.sh' 'Conformance guard self-test:test-conformance-changes.sh'; do
+  'Keycloak adapter dependency guard self-test:test-adapter-keycloak-deps.sh' 'SMTP adapter dependency guard self-test:test-adapter-smtp-deps.sh' \
+  'Conformance guard self-test:test-conformance-changes.sh'; do
   st_name=${st%%:*}; st_script=${st#*:}; st_esc=${st_script//./\\.}
   fresh; edit $ci "/^      - name: ${st_name}/,/^        run: bash scripts\/ci\/${st_esc}\$/d"; meta "item 15: the whole step of $st_script deleted from ci.yml" 1
   meta_says "no step of job lint-rust calls .bash scripts/ci/${st_esc}." "item 15: the deleted step of $st_script is named"
@@ -469,7 +480,7 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   fresh; edit $ci "s|^      - name: ${st_name}.*\$|&\n        if: false|"; meta "item 15: the step of $st_script conditional (if: false)" 1
 done
 fresh; edit $ci 's|^        run: bash scripts/ci/test-ci-paths.sh$|&\n\n      - name: A decoy\n        run: bash scripts/ci/test-ci-paths.sh|'; meta "item 15: a second step calling test-ci-paths.sh (a decoy next to the real one)" 1
-fresh; meta "item 15: the tree as committed passes (twelve split steps, each with a limit of its own)" 0
+fresh; meta "item 15: the tree as committed passes (thirteen split steps, each with a limit of its own)" 0
 fresh; edit $ci 's|^        timeout-minutes: 3$|        timeout-minutes: 4|'; meta "item 15 control: a changed limit of a step passes" 0
 fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1
 meta_says 'check-adapter-zzplant-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted guard is named"

@@ -85,18 +85,18 @@ in plain scripts so they can be run in a container:
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
 - `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
-  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, conformance): the block that runs each is still there
+  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp, conformance): the block that runs each is still there
   (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
   `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
   `scripts/ci/check-*-deps.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
   above and its self-test line in `ci.yml`), or the item says which one is missing. Before it, the self-tests of the guards ran
   on partial copies without a crate manifest, where each block does nothing, so a deleted block was green.
 - `scripts/ci/check-ci-guards.sh` item 15 (VEZHA-36 O2 / O3 integration) holds the **self-test steps of `lint-rust`**. The self-tests
-  of the CI scripts (baseline guard, Dockerfile Rust tag, start-postgres, agent-build path filter, guard-call checks, the five
+  of the CI scripts (baseline guard, Dockerfile Rust tag, start-postgres, agent-build path filter, guard-call checks, the six
   dependency-rule guards, the conformance guard) used to be one `run: |` block in one step; they are fork-bound shell of about 700 CPU
   seconds in all, so no single step limit could hold them, and a red step did not name the guard. Each one is now a step of its own
   (`run: bash scripts/ci/test-<name>.sh`, a limit of at least three times its measured CPU seconds, see `rust-backend/TESTING.md`,
-  `## VEZHA-36 O2 and O3 integration`) and item 15 requires each of the twelve in the job, unconditional, fatal and called once
+  `## VEZHA-36 O2 and O3 integration`) and item 15 requires each of the thirteen in the job, unconditional, fatal and called once
   (the rule of the waiver-scope self-test: no `continue-on-error`, `if`, `|| true`, `exit`), so deleting or weakening a split step is
   red. Several scripts in one step stay legal (a `run: |` block of plain `bash scripts/ci/<name>` lines); item 14's plain line may be
   `bash scripts/ci/<self-test>` or `run: bash scripts/ci/<self-test>`. The job `lint-rust` has a limit of 60 minutes (it was 40).
@@ -969,6 +969,34 @@ for both clients in the adapter's and the backend's graph); `scripts/ci/test-ada
 run by the baseline-governance step of `ci.yml`). The adapter's tests against a REAL Keycloak 26.1 (`tests/real_keycloak.rs`, run by
 `scripts/ci/adapter-keycloak-tests.sh`) are `#[ignore]`d and need `VEZHA_TEST_KEYCLOAK_URL`; no Keycloak service is wired into the workflows yet (the
 proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O3`).
+
+**The SMTP adapter crate has a closed dependency list** (VEZHA-36 O4). `rust-backend/crates/vezha-adapter-smtp` (layer `adapters`: `SmtpMailer`
+and `DisabledMailer`, the `Mailer` port over `lettre`) may depend on the sibling crates `vezha-application` and `vezha-domain` (the domain is not used
+yet), on the ONE client crate `lettre` and on `async-trait`, `tokio` (the timer of the outer bound) and `tracing`; dev additionally `rcgen`, `rustls`
+and `tokio-rustls` (the server side of STARTTLS and a throw-away test CA, for the recording server of the tests) and `vezha-application` with
+`test-support`. Every entry inherits from `[workspace.dependencies]`. `lettre` is the closed feature set the backend already uses, with the defaults
+OFF: `tokio1-rustls-tls`, `smtp-transport`, `builder` (rustls with ring and the bundled webpki roots; the defaults would bring `native-tls`, a C TLS
+stack; `pool` would keep connections between sends, `hostname` would change the EHLO identity, `tracing` would make lettre log the dialogue, the AUTH
+exchange included); the script refuses any other set in the workspace entry, and the two test-only TLS crates must be `default-features = false` with
+`ring` (their defaults pull `aws-lc-rs`, the C build the musl images refuse and the lock bans). The lock gains only the package `vezha-adapter-smtp`
+and its edges, no package. Beyond the manifests the script reads the SOURCE of the crate, outside comment lines: no certificate or host-name check
+switched off (`dangerous_accept_invalid*`), no `Opportunistic` or implicit-TLS transport, no other authentication mechanism, certificate store, TLS
+floor or EHLO identity, `builder_dangerous` only in `src/mailer.rs` (the one place the transport is built), no `unsafe`, no environment / file access
+in `src/`, every `tracing` call of `src/` names no field but `class` (the adapter logs a word, never an address, a subject, a credential or a relay's
+text, also not through a `"{var}"` capture in the format string), the settings type (it holds the password) has no derived `Debug`, and no other
+crate's non-test source names `plaintext_loopback_for_tests` (the loopback switch that turns TLS off is for test files). `lettre` is allowed in
+`vezha-backend` until O4b has moved the last call site: that is the ratchet, and removing the backend's dependency removes the allowance (rule 5 of
+the script). The QA of O4 added: the backend's `lettre` entry is exactly `{ workspace = true }` (cargo unifies the features of one package across the
+workspace), no `#[path]` / `include!` / proc-macro / out-of-tree test target, no conditional compilation but `#[cfg(test)]` and exactly two
+`builder_dangerous` and one `.tls(` in `src/mailer.rs`, no aliased or brace-imported `Tls` variant, no tracing span / `#[instrument]` / aliased macro, and
+another crate's file may name the loopback switch only when cargo builds it for tests only (a crate-level `tests/` target or a module declared under
+`#[cfg(test)]`, whatever its name). `check-ci-guards.sh` runs it (item 13c) in every Rust job and item 14 holds its row; `check-adapter-smtp-deps.sh --cargo-tree` is the
+same rule against the resolved graph (it also compares the features cargo resolves for `lettre` in the adapter's and the backend's graph);
+`scripts/ci/test-adapter-smtp-deps.sh` is its self-test (208 planted evasions on a copy; one of the thirteen split steps of `ci.yml`, item 15 holds it). The
+adapter's tests that open a socket (`tests/*.rs`, against a recording SMTP server the tests start themselves and, in `qa_o4_*.rs`, against an independent
+python relay, `tests/fixtures/qa_relay.py`, with `python3` on PATH) are `#[ignore]`d and run by `scripts/ci/adapter-smtp-tests.sh`, which fails unless the
+number that passed is the number the binaries list; they are not wired into the workflows yet (the proposal is in `rust-backend/TESTING.md`,
+`## VEZHA-36 O4`).
 
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
 on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
