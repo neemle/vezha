@@ -17,6 +17,11 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 tool_dir="$root/tools/arch-check"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# The planted waivers below carry `expires = "2027-02-25"` and the checker judges a waiver against the real clock (at most
+# 180 days ahead, nothing after the date): without this pin the cases changed result from 2027-02-25 on (an expired waiver
+# stops applying, so a glob that is "too broad" was no longer refused). Same pin as test-arch-gate.sh, which pins its day too;
+# this one is 92 days before the expiry. arch-gate.sh keeps the variable when ARCH_GATE_ROOT is set (as in the gate cases here).
+export ARCH_CHECK_TODAY=2026-11-25
 
 if [ -n "${ARCH_CHECK_BIN:-}" ]; then
   bin=$ARCH_CHECK_BIN
