@@ -39575,3 +39575,106 @@ Nothing else is red: every other scan that anchors in the range (`tunnel_closed_
 * **Hook-blocked leftovers**: none. Refused by the guard and redone another way (not worked around): a setup script with a recursive `rm` of a work directory (the first draft; rewritten with fresh directory names), commands that name `git` inside a `docker exec` text or chain `git` with other commands (split into plain commands and script files), a heredoc with a `$` in the command line ("unresolved indirection": the files were written with the file tools), `docker rm` chained with other commands (done alone), and a `sleep` at the head of a polling command (until-loops used). No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` / `checkout --`, no branch deletion, no `git stash drop`.
 * **Host quirks for the next reviewer**: the host has no `cargo` (python3 exists in the container, not on the host); `docker exec` from Git Bash needs `MSYS_NO_PATHCONV=1` for an absolute path argument and for `-e VAR=/path`; a job started with `&` under a tool call dies with it, use `docker exec -d`; the backend crate is a binary only, so a test filter is `cargo test -p vezha-backend --bin vezha-backend`; a Postgres under `libfaketime` needs `initdb` run outside the fake clock (`postgres:17-alpine` has `gosu`, not `su-exec`) and the faked server started with `LD_PRELOAD` only for `postgres`; a container started with `--network none` cannot be connected to a network later (use a new container); three self-tests of the `lint-rust` job failed once on the merged tree under load and passed alone (section (7)).
 * Branch `run8-g1c-qa` only (cut from `run8-g1c` `35463630`, merged with `refactor/backend-hexagonal` `42be84f7`), in the harness worktree; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` and the adapter crates untouched.
+
+## VEZHA-37 G1d
+
+Slice G1d of VEZHA-37 (the third real cut of `grpc_modes.rs`): the NATS and Redis dispatch cluster moves into its own child module `grpc_modes/nats_dispatch.rs`. A pure move, the plan that `## VEZHA-37 G1c QA and TL review` item (8) trialled on a throw-away copy (the binding "next cut trial": exact command, the eight `pub(super)`, the two re-pointed tests, the order against O1b): no behaviour change, no test removed or renamed; the only added tests are pins (the target pins of the new file, one corpus-anchor list extension, the shadow-guard and event-form extensions of the G1c QA tests). Branch `run8-g1d`, cut from `refactor/backend-hexagonal` (`b7b68aba`: G1c and its QA integrated; floors plain 2932, db 1987, agent 786, agent-windows-rdp 81; clippy backend 125 in 37; arch 7602 in 199). Nothing is pushed; no tracker ticket; `stack/`, `.claude/`, `http/favorites.rs` and the adapter crates (the parallel branches of O2, O3 and PG1) are untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. GitHub CI is unavailable: everything ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory, `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), offline, `--locked`, from a `git archive` copy streamed in with `tar`, ONE target sub-directory per purpose (`/target/r8g1d`, plants `/target/r8g1d-mut`, gates and release their own), Postgres from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`. The host has no `python3` or `cargo`: the mover, its verifier and every build ran in the container.
+
+### What moved
+
+`grpc_modes.rs` 6410 -> **5946 lines** (-464: 466 lines out, `mod nats_dispatch;` and the glob import in), `grpc_modes/nats_dispatch.rs` **new, 467 lines at the move commit** (the moved items and the blank lines between them, `use super::*;`; 473 with the declaration of the target-pin test module at its end). The exact command of the QA trial, which refused nothing:
+
+```
+python3 scripts/dev/move-region.py move --src grpc_modes.rs --to grpc_modes/nats_dispatch.rs \
+  --first-item publish_telemetry_to_redis --last-item dispatch_tunnel_command \
+  --compat "" --header "use super::*;" --no-vis
+move-region: 14 items, 452 lines: grpc_modes.rs -> grpc_modes/nats_dispatch.rs
+```
+
+The cluster is the contiguous range of the root from `publish_telemetry_to_redis` (root line 5680) to `dispatch_tunnel_command` (6144): 14 plain `fn` items (no `mod`, `other` or macro-defined item, no struct, no field, no method, so no `--force-kind` and none of the `JoinRedeem` work of G1c). The next item of the root, `parse_uuid` (with its doc comment), stays.
+
+| part | items |
+|---|---|
+| the publish of a telemetry sample | `publish_telemetry_to_redis`, `publish_telemetry_to_nats` |
+| the tunnel frame relay | `relay_tunnel_to_nats` |
+| the per-agent command listener and its three subscriptions | `run_nats_command_listener`, `run_nats_cmd_sub`, `run_nats_tunnel_sub`, `run_nats_config_sub` |
+| the handlers of a command and of a tunnel message | `handle_nats_command`, `handle_nats_command_with`, `command_reply_json`, `handle_nats_tunnel`, `handle_nats_tunnel_with` |
+| the tunnel dispatch | `dispatch_tunnel_action`, `dispatch_tunnel_command` |
+
+Commits, in this order: (1) `7ade8b2b` the move (root, new file: builds, the eight `pub(super)`); (2) `d44173d7` test-only (the two re-pointed tests, anchors, pins, guard extensions); (3) `454d4ff3` `src/README.md` and the comment of `architecture.toml`; (4) `f98fe57a` `baseline:` the arch baseline by script; (5) the floor; (6) this section.
+
+### The mover and the verifier
+
+`--no-vis` writes no visibility (the G1c "tool gap" note, that the mover writes `pub(crate)` everywhere, overlooked this flag): the new file is the removed text line for line and the compiler's list names what needs `pub(super)`. Checks on the move commit `7ade8b2b` (its `src` tree against the `src` tree of `b7b68aba`):
+
+```
+verify (plain):  before 10669 items, after 10669 items, 0 differing   exit 0
+verify (--loose): before 10669 items, after 10669 items, 0 differing   exit 0
+```
+
+(No signature crossed 100 columns with `pub(super)`, so `rustfmt` changed nothing and even the strict mode shows 0 entries; the verifier removes `pub(crate) ` and `pub(super) ` before it hashes an item.) An independent comparison (`difflib` of the root before and after, a script outside the repository): the root diff is ONE removed block (root lines 5680 to 6145, 466 lines with the blank line after the last item) and ONE added block (the two lines `mod nats_dispatch;` and `pub(crate) use nats_dispatch::*;` at 43-44); the 465 non-blank lines of the removed block and the 465 body lines of the new file are equal line by line but the eight lines that take `pub(super) ` (listed below), and equal under a whitespace- and visibility-insensitive comparison (`True`). No doc line, attribute, `cfg`, literal or macro argument differs.
+
+On the FINAL tip the same two commands say, strict and `--loose`: `verify: before 10669 items, after 10678 items, 23 differing`. The 23 are TEST code that this slice adds or edits on purpose (the new pin tests and their helper `warning_line_about` and macro `emitted_under` in `grpc_modes/nats_dispatch/qa_g1d_target_tests.rs`; the edited G1b QA test, the class C anchor test, the corpus guard test, the three G1c QA tests and the helpers `glob_exported_children` and `assert_no_event_but_the_listed_calls`): NO production item is among them.
+
+### Visibility (every change, by hand: the compiler decided, not the grep)
+
+Round 1 on the move commit with no visibility (`cargo check -p vezha-backend --all-targets --message-format=short`): **24 errors, all `E0425 cannot find function .. in this scope`, naming exactly 8 functions** (the number and the names are those of the QA trial): `dispatch_tunnel_action` 14 times, `handle_nats_command` 2, `handle_nats_tunnel` 2, `run_nats_command_listener` 2, `publish_telemetry_to_nats` 1, `publish_telemetry_to_redis` 1, `relay_tunnel_to_nats` 1, `run_nats_config_sub` 1. Each got `pub(super)` (the root `grpc_modes` and everything below it), never `pub(crate)`; round 2: **0 errors, 0 warnings** (`cargo check -p vezha-backend --all-targets`).
+
+| visibility | items | who reads it |
+|---|---|---|
+| `pub(super)` (was private; 8) | `publish_telemetry_to_redis`, `publish_telemetry_to_nats` | `handle_agent_message` (root) |
+| | `relay_tunnel_to_nats` | `relay_agent_tunnel_frame` (root) and `tunnel_out_ownership_tests` |
+| | `run_nats_command_listener` | `AgentHub::ensure_nats_relay` (root), `tunnel_out_qa_tests` |
+| | `run_nats_config_sub`, `handle_nats_command`, `handle_nats_tunnel` | `tunnel_closed_tests/keyed.rs` only (production items, so `pub(super)` and not `cfg(test)`, as in G1c) |
+| | `dispatch_tunnel_action` | `tunnel_consumer_tests`, `tunnel_closed_tests`, `tunnel_out_ownership_tests`, `tunnel_out_qa_tests`, `input_mode_tests`, `message_limits_tests`, the G1d pin; the root's own call sites moved with the code |
+| `pub(crate)` (as before, unchanged; 3) | `handle_nats_command_with`, `command_reply_json`, `handle_nats_tunnel_with` | the rest of the crate as `crate::grpc_modes::x` (the glob keeps them `pub(crate)`) |
+| private (as before; 3) | `run_nats_cmd_sub`, `run_nats_tunnel_sub`, `dispatch_tunnel_command` | the child only |
+
+A glob re-export carries each name at the narrower of its own visibility and the `use`'s: a reference to `crate::grpc_modes::dispatch_tunnel_action` from outside `grpc_modes` is `E0603` (plant K1 below).
+
+### The root's imports
+
+`mod nats_dispatch;` and ONE glob re-export, `pub(crate) use nats_dispatch::*;`, placed between `pub(crate) mod identity_rotation;` and `mod policy;` (the order `rustfmt` keeps: the declarations of the production children are sorted and the glob of `enrolment` stands under its own `mod`; `cargo fmt --all --check` is clean). The same reasoning as G1c applies (the repo does not enable `clippy::wildcard_imports`, the arch gate's only glob rule is `layer-edge` and `nats_dispatch` is in the same layer as the root, a glob carries the narrower visibility, no unused-import lint for a glob; the root and its children keep reaching the names through `use super::*;`). Two glob re-exports now stand in the root, and a name defined in both children is silently ambiguous (a compile error only where it is used): the G1c QA shadowing guard covers it (see "Tests").
+
+### The tracing target (release-note addendum)
+
+G1b's decision stands (`## VEZHA-37 G1b integration`, `### Release note: tracing target`: accept once for the series, no `target:` overrides, one sentence per cut). The events of the 14 items now carry the target `vezha_backend::grpc_modes::nats_dispatch` instead of `vezha_backend::grpc_modes`. Counted on the new file: **14 macro call sites: 6 `warn!`, 7 `info!`, 1 `debug!`**; no `error!`, `trace!`, span, `#[instrument]`, `event!` or `target:` (pinned below). Text, fields and levels are verbatim (verifier).
+
+> Addendum for the build that contains G1d: the log events of the NATS and Redis dispatch code of the gRPC ingress (14 events, listed below: 6 `warn!`, 7 `info!`, 1 `debug!`) now carry the tracing target `vezha_backend::grpc_modes::nats_dispatch` instead of `vezha_backend::grpc_modes`. Text, fields and levels are unchanged. A prefix filter still matches (`RUST_LOG=vezha_backend::grpc_modes=debug` reaches them; `...::nats_dispatch=...` is new and reaches only these fourteen). A filter or pipeline rule that compares the EXACT target text `vezha_backend::grpc_modes` stops matching them and must use the prefix. With G1b and G1c the process now has three children with their own target: `grpc_modes::policy` (11 events), `grpc_modes::enrolment` (7) and `grpc_modes::nats_dispatch` (14).
+
+| nats_dispatch.rs line | level | message (start) | function |
+|---|---|---|---|
+| 27 | `warn` | failed to publish telemetry to Redis | `publish_telemetry_to_redis` |
+| 118 | `info` | NATS relay disabled (no client) | `run_nats_command_listener` |
+| 158 | `warn` | failed to subscribe to NATS cmd subject | `run_nats_cmd_sub` |
+| 161 | `info` | NATS cmd relay active | `run_nats_cmd_sub` |
+| 167 | `debug` | received NATS cmd message | `run_nats_cmd_sub` |
+| 172 | `info` | NATS cmd relay stopped | `run_nats_cmd_sub` |
+| 184 | `warn` | failed to subscribe to NATS tunnel subject | `run_nats_tunnel_sub` |
+| 187 | `info` | NATS tunnel relay active | `run_nats_tunnel_sub` |
+| 197 | `info` | NATS tunnel relay stopped | `run_nats_tunnel_sub` |
+| 211 | `warn` | failed to subscribe to NATS config subject | `run_nats_config_sub` |
+| 214 | `info` | NATS config relay active | `run_nats_config_sub` |
+| 268 | `info` | NATS config relay stopped | `run_nats_config_sub` |
+| 425 | `warn` | dropped a start-docker-exec tunnel command: the container id is missing or invalid | `dispatch_tunnel_command` |
+| 454 | `warn` | dropped a tunnel start: its session cannot be recorded for this agent (rate limited by `log_start`) | `dispatch_tunnel_command` |
+
+Events that did NOT change: everything that stayed in the root (the hub's registration, flap, eviction, relay and stream events, `check_tunnel_frame_size`, the two `tunnel input mode` publishes, `db_status`'s `grpc database operation failed`, `grpc: business database unavailable`) and the events of callees in other modules. **The D2 trace golden (`qa_d34d2_trace_expected.txt`) needs NO change**: none of its 33 `log:` lines comes from the moved code (32 are `grpc_modes::policy`, the 33rd is `db_status`, which stays in the root); the golden and its date normaliser are not in the diff (the DB-tier run below holds the test).
+
+Consumers of the exact old target (searched again over the tracked files): `tests/e2e/mcp-fs/tests/groups/scan.mjs:63` is `/DEBUG vezha_backend::grpc_modes/.test(logTexts.api)`, an UNANCHORED substring match over the e2e log: it stays satisfied (the child's target still contains `vezha_backend::grpc_modes`; the debug event `received NATS cmd message` moves, and the root keeps two `debug!` sites and `agent_frames.rs` one, so the log still holds `DEBUG vezha_backend::grpc_modes` lines; the new pin `qa_a_directive_on_the_dispatch_child_alone_reaches_only_its_events` asserts the substring match on the child's line). Nothing else in the repository compares the target (`scripts/mcp-e2e.sh:190` is a prefix directive; `stack/` and the Dockerfiles set no `RUST_LOG`); the operator's Loki / promtail rules are not in the repository and remain the open operator question of G1b (now covering three children).
+
+### Tests (the only edits outside the move)
+
+| file | edit | why |
+|---|---|---|
+| `grpc_modes/agent_frames_tests.rs:160` | the class C anchor: the END anchor `"\nasync fn publish_telemetry_to_redis("` is now `"\nfn parse_uuid("` | **QA finding F2 of G1c.** The root's `handle_agent_message` calls `publish_telemetry_to_redis`, which therefore cannot stay private and loses its anchor spelling. Re-pointing the text to the new spelling would run the range into `nats_dispatch.rs`, a later file of the corpus (root, then every child by path): the "handler" would swallow `enrolment.rs` and the others. `parse_uuid` is the first item after the cut that stays in the root; no `_ =>` in the 234 lines between (the test is green) |
+| `grpc_modes/policy/qa_g1b_target_tests.rs` | the root half of `qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_keeps_the_root_target`: its event that "stays in the root" (the `warn!` of `dispatch_tunnel_action` since G1c) moved, so it takes the hub's flap-breaker refusal: `AgentHub::new_with_flap_limit(0)`, two `register` calls for one server id, the `warn!` of `FlapVerdict::Refuse` (it names the server id, so `warning_line_about` finds it; a method of the root's own type, which cannot move before the hub does) | the line now would start with `WARN vezha_backend::grpc_modes::nats_dispatch: ` (QA trial: the second red test) |
+| `source_corpus/grpc_modes_tests.rs` | `the_corpus_holds_the_code_the_scans_look_for`: four anchors ADDED (none of the current anchors names the NATS code, so nothing moves): `async fn publish_telemetry_to_redis(`, `async fn run_nats_command_listener(`, `async fn handle_nats_command_with(`, `async fn dispatch_tunnel_command(`, all in `grpc_modes/nats_dispatch.rs`; the doc comment says where the cluster stands | the anchors a later cut or a rename must not hide |
+| `grpc_modes/nats_dispatch/qa_g1d_target_tests.rs` (new), `#[cfg(test)] mod qa_g1d_target_tests;` at the END of `nats_dispatch.rs` | 4 plain tests: (1) `qa_the_moved_nats_dispatch_warning_has_the_nats_dispatch_target`: the REAL `dispatch_tunnel_action` of a `start-docker-exec` with a payload that is no container id logs the `warn!` of `dispatch_tunnel_command`, whose line starts with `WARN vezha_backend::grpc_modes::nats_dispatch: ` and not with the old target; (2) `qa_a_directive_on_the_old_target_still_reaches_the_dispatch_events_by_prefix` (a subscriber with `warn,vezha_backend::grpc_modes=info` writes the dispatch, enrolment, policy and root lines; `=warn` and `=off` silence all four); (3) `qa_a_directive_on_the_dispatch_child_alone_reaches_only_its_events` (`...::nats_dispatch=info` reaches neither the root nor the two siblings; an anchored match on `INFO vezha_backend::grpc_modes: ` finds the root's line only; the unanchored substring of `scan.mjs:63` finds the child's too); (4) `qa_the_nats_dispatch_file_holds_the_fourteen_events_of_the_release_note` (6 `warn!(`, 7 `info!(`, 1 `debug!(`, none of `error!(`, `trace!(`, `span!(`, `#[instrument`, `.instrument(`, `target:`, `tracing::`) | the target pins; the filter cases emit from call sites of their own (the G1b trick) |
+| `source_corpus/grpc_modes_tests/qa_g1c.rs` | (a) `glob_names_met_elsewhere` takes its child list from a new `glob_exported_children`; the shadowing test now asserts that BOTH `enrolment.rs` and `nats_dispatch.rs` are found as glob-exported children, that 8 named names (`publish_telemetry_to_redis`, `publish_telemetry_to_nats`, `run_nats_command_listener`, `handle_nats_command_with`, `command_reply_json`, `handle_nats_tunnel_with`, `dispatch_tunnel_action`, `dispatch_tunnel_command`) are read as defined and that at least 14 names are read; the planted-text test gets a two-glob case (a name defined in both children is met from each side: 2 entries; distinct names: 0). (b) the enrolment event-form test is now a helper `assert_no_event_but_the_listed_calls(path, warn, info, debug)` (same forbidden forms: `event!`, `Level::`, `log::`, `println!`, `eprintln!`, `dbg!`, `error!`, `trace!`, and the braced, spaced and bracketed `warn!{`, `warn! `, `warn![` of every level; `debug!` too unless the release note lists it) used by the enrolment test (5, 2, 0: same assertions as before) and by ONE new test, `qa_the_nats_dispatch_file_makes_no_event_but_the_fourteen_calls_of_the_release_note` (6, 7, 1) | the F1 guard (G1c QA) and the event-form check cover the new file |
+
+The position guard, the `include_str!` ban, the orphan guard and every converted scan needed NO edit: the corpus follows the module tree (G1a), and `nats_dispatch.rs` is a production child with its one test module at the end. The O1a registry and census tests (`nats_wire_golden_tests`, `nats_wire_qa_tests`) count literals through `crate::source_corpus::{MAIN, GRPC_MODES_PRODUCTION}` (`production_text()` concatenates the corpus, not a file list), so a cut leaves their counts unchanged: confirmed, they are green and unedited. The arch `infra-literal-nats` / `infra-literal-redis` rows are per file and are refreshed by script (below).
+
+### README, architecture.toml
+
+`src/README.md`: the module-map row (the NATS and Redis dispatch is out, with the glob, the visibilities and the target), the glob sentence and the mover hint (`--no-vis`, G1c QA F7), the class C anchor sentence (the end anchor, and why a range must not be re-pointed to the new spelling). `ci/arch/architecture.toml`: the `[[module]]` note of `grpc_modes.rs` (5.9k lines, names the three children): a comment only (`grpc_modes/**` takes the new file up with no entry).
