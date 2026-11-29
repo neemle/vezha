@@ -93,8 +93,8 @@ reset
 sed -i 's|^# The pool crate|# chrono is banned; a sqlx / openssl-sys / pq-sys mention in a COMMENT is not a dependency\n# The pool crate|' "$adapter"
 check "banned names inside a comment" green
 reset
-add_line "$adapter" dependencies 'vezha-application = { path = "../vezha-application" }'
-check "the sibling crate vezha-application (the closed edge set: adapters -> application, domain)" green
+sed -i 's|^vezha-application = { path = "../vezha-application", features = \["test-support"\] }$|vezha-application = { path = "../vezha-application", features = ["test-support"] }\nvezha-domain = { path = "../vezha-domain" }|' "$adapter"
+check "the sibling crates vezha-domain and vezha-application in the dev table too (a dev entry may carry test-support)" green
 reset
 sed -i 's|^tokio = { workspace = true, features = \["net", "io-util", "time", "sync", "macros", "rt-multi-thread"\] }|tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread", "test-util"] }|' "$adapter"
 check "another feature of tokio (not pinned) in the dev table" green
@@ -154,8 +154,26 @@ reset
 add_line "$adapter" dependencies 'anyhow = { workspace = true }'
 check "a workspace-inherited crate that is not on the list (anyhow)" red "'anyhow'"
 reset
-add_line "$adapter" dependencies 'time = "0.3"'
-check "time as a NORMAL dependency (dev only)" red "'time'"
+# PG1: time, uuid, serde_json and async-trait are NORMAL dependencies now (the real tree), each with the features of the workspace
+# entry and none of its own
+reset
+sed -i 's|^time = { workspace = true }$|time = { workspace = true, features = ["formatting"] }|' "$adapter"
+check "time with a feature of its own in [dependencies]" red "time in [dependencies] carries"
+reset
+sed -i 's|^uuid = { workspace = true }$|uuid = { workspace = true, features = ["v4"] }|' "$adapter"
+check "uuid with v4 (a random source) in [dependencies]" red "uuid in [dependencies] carries"
+reset
+sed -i 's|^serde_json = { workspace = true }$|serde_json = { workspace = true, features = ["preserve_order"] }|' "$adapter"
+check "serde_json with preserve_order in [dependencies]" red "serde-json in [dependencies] carries"
+reset
+sed -i 's|^async-trait = { workspace = true }$|async-trait = { workspace = true, features = ["x"] }|' "$adapter"
+check "async-trait with a feature of its own in [dependencies]" red "async-trait in [dependencies] carries"
+reset
+sed -i 's|^vezha-application = { path = "../vezha-application" }$|vezha-application = { path = "../vezha-application", features = ["test-support"] }|' "$adapter"
+check "the in-memory doubles (test-support) in [dependencies]" red "vezha-application in [dependencies] carries"
+reset
+sed -i 's|^uuid = { workspace = true, features = \["v4"\] }$|uuid = { workspace = true, features = ["v4", "fast-rng"] }|' "$adapter"
+check "uuid with more features in the DEV table (test code may have a random source)" green
 
 # ---- red: the feature sets of diesel / diesel-async / deadpool
 for feature in chrono numeric network-address postgres r2d2 uuid-compat 128-column-tables; do
