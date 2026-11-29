@@ -279,9 +279,9 @@ async fn the_audit_detail_is_bounded_in_characters_and_carries_the_client_addres
             scalar(
                 &built,
                 &format!(
-                    // the harness gives every request an address of its own (`10.0.0.N`, the X-Forwarded-For it sends): each
-                    // audit row carries the address of ITS request
-                    "SELECT (c.ip ~ '^10\\.0\\.0\\.[0-9]+$')::text || '|' || (d.ip ~ '^10\\.0\\.0\\.[0-9]+$')::text || '|' || (c.ip <> d.ip)::text || '|' || (c.actor_id = d.actor_id) || '|' \
+                    // the harness gives every request an address of its own (`10.a.b.c`, the X-Forwarded-For it sends, counting
+                    // across the whole process): each audit row carries the address of ITS request
+                    "SELECT (c.ip ~ '^10\\.[0-9]+\\.[0-9]+\\.[0-9]+$')::text || '|' || (d.ip ~ '^10\\.[0-9]+\\.[0-9]+\\.[0-9]+$')::text || '|' || (c.ip <> d.ip)::text || '|' || (c.actor_id = d.actor_id) || '|' \
                             || (c.cluster_id = d.cluster_id) || '|' || (d.metadata->>'name' = c.metadata->>'name') \
                      FROM audit_log c, audit_log d \
                      WHERE c.action = 'CreateProcessFavorite' AND c.resource_id = '{id}' \
