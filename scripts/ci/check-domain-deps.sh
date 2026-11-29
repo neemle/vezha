@@ -53,6 +53,10 @@
 #      that the domain never asks for the time). Not seen (a text scan): a macro that builds a path (`concat!`), `include!`, a path
 #      through an allowed crate's re-export, a forbidden call through a function pointer received as an argument (which is the point
 #      of the seam), and a string that holds `/*` (red by the block-comment rule: write the literal another way).
+#  11. (VEZHA-34 D5 QA) the exemption of `*_tests.rs` is read in EVERY scanned file: a `mod x_tests;` (or `mod tests;`) of any file, and a
+#      module declared with `#[path = "..._tests.rs"]` under any name, must carry `#[cfg(test)]` among the attributes above it; a
+#      `#[path]` with `..` is refused. Still not read: the attributes of a declaration written over several lines, and the other
+#      residuals of 10. (strings and trailing `//` comments that merely NAME a banned word are red: a false alarm, not an evasion).
 #   scripts/ci/test-domain-deps.sh is the self-test (planted violations on a copy; VEZHA-34 D1 QA).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-domain -e normal --prefix none --depth 1 --locked` are the allowed ones, once without and once with
@@ -288,9 +292,9 @@ function scan(    rest, i, k, c, depth, item, base) {
   if (fname == "") return
   gsub(/[[:space:]]+/, " ", text)
   gsub(/ ?:: ?/, "::", text)
-  if (match(text, /now_utc|now_local|SystemTime|UNIX_EPOCH|Instant>?::now|Instant as |\.elapsed\(/)) report("a clock read", RSTART)
+  if (match(text, /now_utc|now_local|SystemTime|UNIX_EPOCH|Instant>?::now|Instant as |\. ?elapsed ?\(/)) report("a clock read", RSTART)
   if (match(text, /type [A-Za-z0-9_]+ ?(<[^>]*>)? ?= ?[^;]*Instant/)) report("an alias of Instant (I::now() would read the clock)", RSTART)
-  if (match(text, /async fn|async (move )?[{|]|async unsafe|\.await([^A-Za-z0-9_]|$)/)) report("async", RSTART)
+  if (match(text, /(^|[^A-Za-z0-9_])async ?(fn|unsafe|(move ?)?[{|])|\. ?await([^A-Za-z0-9_]|$)/)) report("async", RSTART)
   if (match(text, /tokio|anyhow/)) report("a runtime or anyhow", RSTART)
   if (match(text, /std::(env|fs|net|process|thread|os|io)/)) report("a std module the domain may not touch", RSTART)
   if (match(text, /(^|[^A-Za-z0-9_:])std as |::std as |extern crate |std::\*/)) report("std aliased, globbed or declared with extern crate", RSTART)
@@ -323,13 +327,29 @@ AWK
     fi
     # the `*_tests.rs` exemption above is only sound for a module that is compiled in test builds only: every `mod x_tests;`
     # of lib.rs must follow a `#[cfg(test)]` line (a `clock_tests.rs` declared without it would be production code the scan skips)
-    bad_tests=$(awk '
+    # (VEZHA-34 D5 QA) ... in EVERY source file that is scanned, not in lib.rs only: a `mod x_tests;` of a nested module (src/sub.rs ->
+    # src/sub/x_tests.rs), and a module whose `#[path = "..._tests.rs"]` gives it another name (`#[path = "evil_tests.rs"] mod evil;`),
+    # put an exempt file into the production build just the same. The attributes stacked above the declaration are read together
+    # (`#[cfg(test)]` and `#[path = ..]` in either order). A `#[path]` that leaves src/ (`".."`) is refused anywhere: the scan reads
+    # src/ only. (An attribute written over several lines is not read: rustfmt does not write one for a short `#[path]`.)
+    bad_tests=$(find "$srcdir" -name '*.rs' ! -name '*_tests.rs' -print0 | sort -z | xargs -0 awk '
       { sub(/\r$/, "") }
-      /^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]*_tests[[:space:]]*;/ { if (prev !~ /^[[:space:]]*#\[cfg\(test\)\][[:space:]]*$/) print FNR ": " $0 }
-      /[^[:space:]]/ { prev = $0 }
-    ' "$srcdir/lib.rs" 2>/dev/null || true)
+      FNR == 1 { attrs = "" }
+      /^[[:space:]]*\/\// { next }
+      /#\[[[:space:]]*path[[:space:]]*=[[:space:]]*"[^"]*\.\./ { f = FILENAME; sub(/^.*\/src\//, "src/", f); print f ":" FNR ": " $0 " (a #[path] that leaves src/)" }
+      # a declaration, with the attributes written on its own line (`#[path = "x_tests.rs"] mod x;`) and the stacked ones above it
+      /^[[:space:]]*(#\[[^]]*\][[:space:]]*)*(pub([(][a-z]+[)])?[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;/ {
+        all = attrs " " $0
+        name = $0; sub(/^[[:space:]]*(#\[[^]]*\][[:space:]]*)*(pub([(][a-z]+[)])?[[:space:]]+)?mod[[:space:]]+/, "", name); sub(/[[:space:]]*;.*$/, "", name)
+        testy = (name ~ /_tests$/ || name == "tests" || all ~ /#\[[[:space:]]*path[[:space:]]*=[[:space:]]*"[^"]*_tests\.rs"/)
+        if (testy && all !~ /#\[[[:space:]]*cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)[[:space:]]*\]/) { f = FILENAME; sub(/^.*\/src\//, "src/", f); print f ":" FNR ": " $0 }
+        attrs = ""; next
+      }
+      /^[[:space:]]*#\[/ { attrs = attrs " " $0; next }
+      /[^[:space:]]/ { attrs = "" }
+    ' 2>/dev/null || true)
     if [ -n "$bad_tests" ]; then
-      violation "lib.rs of the domain crate declares a *_tests module without #[cfg(test)] (the source scan exempts *_tests.rs): $(printf '%s' "$bad_tests" | tr '\n' ';')"
+      violation "the domain crate declares a *_tests module without #[cfg(test)] (or a #[path] out of src/): the source scan exempts *_tests.rs, so such a file would be production code it never reads: $(printf '%s' "$bad_tests" | tr '\n' ';')"
     fi
   fi
   # 5. (VEZHA-34 D1 QA) the clock facade of the backend (src/datetime.rs). It is mapped to the `domain` layer in

@@ -116,6 +116,7 @@ reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"rng\"] 
 reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"v7\"] }|" "$d/Cargo.toml"; check "uuid: serde and v7 in the domain manifest" red "the feature 'v7'"
 reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"fast-rng\"] }|" "$d/Cargo.toml"; check "uuid: fast-rng in the domain manifest" red "the feature 'fast-rng'"
 reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\"], default-features = false }|" "$d/Cargo.toml"; check "uuid: serde with default-features = false is fine" green
+reset; sed -i "s|$uu|uuid = { workspace = true, default-features = false }|" "$d/Cargo.toml"; check "uuid: default-features = false alone in the domain manifest is fine (no random source; the D4 case, kept)" green
 reset; sed -i "s|$uu|uuid = { workspace = true, features = [\n  \"serde\",\n  \"v4\",\n] }|" "$d/Cargo.toml"; check "uuid: a multi-line features array with v4" red "the feature 'v4'"
 reset; sed -i "s|$uu|uuid = { workspace = true } # features = [\"v4\"] is what the telemetry payload would not need|" "$d/Cargo.toml"; check "uuid: no features at all is fine, a comment that spells them is exempt" green
 reset; sed -i "s|$uu|uuid.workspace = true\nuuid.features = [\"v4\"]|" "$d/Cargo.toml"; check "uuid: dotted features key" red "the feature 'v4'"
@@ -308,6 +309,26 @@ reset; src_add x '// a comment about SystemTime::now() and async fn is not code'
 reset; src_add x 'pub fn plain(now: std::time::Instant) -> std::time::Instant { now }'; check "an Instant taken as an argument" green
 reset; src_add x 'use std::sync::{Mutex, atomic::AtomicU64};'; check "std::sync group use" green
 reset; src_add x 'pub fn operand_of(x: u32) -> u32 { x }  // operand::'; check "a word that ends in rand" green
+
+# ---- (VEZHA-34 D5 QA) the `*_tests.rs` exemption is sound only for a module that is test-only: read in every scanned file, with its
+# attributes, not in lib.rs by the module's name alone
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[path = "evil_tests.rs"]\npub mod evil;\n' >>"$d/src/lib.rs"; check "qa: an exempt *_tests.rs file compiled under another module name through #[path]" red "without #[cfg(test)]"
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[cfg(test)]\n#[path = "evil_tests.rs"]\nmod evil;\n' >>"$d/src/lib.rs"; check "qa: the same under #[cfg(test)] (cfg first) stays green" green
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[path = "evil_tests.rs"]\n#[cfg(test)]\nmod evil;\n' >>"$d/src/lib.rs"; check "qa: the same under #[cfg(test)] (path first) stays green" green
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf 'pub mod evil_tests;\n' >"$d/src/sub.rs"; check "qa: a nested module declares mod x_tests; without #[cfg(test)]" red "without #[cfg(test)]"
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf '#[cfg(test)]\nmod evil_tests;\n' >"$d/src/sub.rs"; check "qa: a nested module declares mod x_tests; under #[cfg(test)]" green
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf '// the tests\n#[cfg(test)]\n// still the attribute above\n#[path = "sub_tests.rs"]\nmod t;\n' >"$d/src/sub.rs"; check "qa: a comment between the attributes and the declaration" green
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf '#[cfg(test)]\nuse std::fmt;\n#[path = "sub_tests.rs"]\nmod t;\n' >"$d/src/sub.rs"; check "qa: a cfg(test) on ANOTHER item does not cover the module" red "without #[cfg(test)]"
+reset; printf '#[path = "../outside.rs"]\npub mod outside;\n' >>"$d/src/lib.rs"; check "qa: a #[path] that leaves src/" red "leaves src/"
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[path = "evil_tests.rs"] pub mod evil;\n' >>"$d/src/lib.rs"; check "qa: #[path] and the declaration on ONE line, no cfg(test)" red "without #[cfg(test)]"
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[cfg(test)] #[path = "evil_tests.rs"] pub mod evil;\n' >>"$d/src/lib.rs"; check "qa: #[cfg(test)], #[path] and the declaration on ONE line" green
+# spacing the scan did not normalise: `.` and `async` are written without or with a space the formatter never writes
+reset; src_add x 'pub fn t(i: std::time::Instant) -> std::time::Duration { i . elapsed () }'; check "qa: i . elapsed ()" red "a clock read"
+reset; src_add x 'pub fn t() { let _ = async{ 1 }; }'; check "qa: async{ with no space" red "async"
+reset; src_add x 'pub fn t() { let _ = async move{ 1 }; }'; check "qa: async move{ with no space" red "async"
+reset; src_add x 'pub fn t(f: impl core::future::Future<Output = ()>) { let _ = f. await; }'; check "qa: . await with a space" red "async"
+reset; src_add x 'pub fn t(is_async: bool) -> u8 { if is_async { 1 } else { 2 } }'; check "qa: an identifier that ENDS in async before a block is no async block" green
+reset; printf '#[cfg(test)]\nmod inline_tests { pub fn f() {} }\n' >>"$d/src/lib.rs"; check "qa: an inline test module has no declaration to read" green
 
 echo
 if [ "$fail" -eq 0 ]; then
