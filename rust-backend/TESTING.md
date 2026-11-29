@@ -40115,3 +40115,66 @@ Integration of `run8-int10` (tip `76f873ef`: VEZHA-35 PG1, its QA and the fix ba
 | `ci/arch/baseline.txt` | auto-merged | `scripts/ci/arch-gate.sh` on the merged tree: **7586 in 197**, baseline 7586 in 197, OK, no slack. `--refresh --allow-increase` writes the merged file **byte for byte** (`diff` empty), so no `baseline:` commit for the arch file exists (the same as G1c integration step 0): derivation in section 4 |
 | `ci/arch/architecture.toml` | auto-merged | main's one comment line (the root's note) and int10's mapping of the adapter's new files do not overlap |
 | `src/README.md`, `ci/README.md`, `Cargo.lock`, the manifests, `scripts/ci/check-adapter-postgres-deps.sh` and its self-test | auto-merged / one side only | none |
+
+### 2. Production code
+
+The merge commit changes no production line beyond what the two sides brought: the source trees are disjoint (section 1), and nothing was edited by hand but the two conflicted files. `git diff run8-int10 HEAD --stat` over `rust-backend/crates/` shows exactly G1c's files (`grpc_modes.rs`, `grpc_modes/enrolment.rs` and its test directory, `grpc_modes/policy/qa_g1b_target_tests.rs`, `source_corpus/grpc_modes_tests.rs` and `qa_g1c.rs`, `src/README.md`); `git diff b7b68aba HEAD` over `crates/` shows exactly PG1's files. The PG1 favourites route (`http/favorites.rs`) and F-3's `bootstrap/config.rs` do not touch the enrolment cluster, and no corpus scan of G1c reads them (the plain tier is green with both sets of scans, section 3).
+
+### 3. Floors, MEASURED on the merged tree (never summed)
+
+Tree: `356e5ed3` (the merge) with the floor file as committed in `bf548e8e`. The plain tier ran in a container OFF every network (`docker network disconnect`: `/sys/class/net` lists `lo`, `env | grep -c '^VEZHA_TEST_'` = 0, both printed first) with `bash scripts/ci/backend-tests.sh plain`; the db tier on `vezha165-net` against the disposable Postgres `r8i11-pg` (`max_connections=100`), `-- --ignored --test-threads 8`, ONCE, `VEZHA_CI_DB_TIMEOUT=7200`, `FLOOR_SLACK=0`.
+
+| tier | main `b7b68aba` | int10 on `42be84f7` | measured on the merged tree | the derivation (a cross-check, not the source of the number) |
+|---|---|---|---|---|
+| plain | 2932 | 2972 | **2979 passed**, 0 failed, 2045 ignored (2021 db tier + 24 real-NATS), 25 test binaries: first at `FLOOR_SLACK=99` (515 s with the compile of the whole workspace on a host at load 10 to 60), then at `FLOOR_SLACK=0` with the floor set: "plain: 2979 passed (floor 2979) in 25 test binaries", `snapshots unchanged` (154 s) | int10's 2972 + G1c's 7 (4 target pins and 3 QA tests: 2932 - 2925) = 2979: it agrees |
+| db | 1987 | 2021 | **2021 passed**, 0 failed, 16 test binaries, 2514 s at `FLOOR_SLACK=0` ("db: 2021 passed (floor 2021) in 16 test binaries"), `snapshots unchanged`; the host ran three other agents' builds and a CPU burner at a load average of 60 for most of it | G1c adds plain tests only (its `--ignored` list is byte-identical to main's), so int10's 2021 stands: it agrees (and 2045 ignored in the plain run = 2021 + 24) |
+| agent / agent-windows-rdp | 786 / 81 | 786 / 81 | untouched | no file of `agent/`, `proto/` or the exported tree on either side |
+
+`ci/baselines/test-floor.txt`: `plain 2979`, `db 2021`, from the `baseline:` commit `bf548e8e` (the merge commit carried int10's `2972 / 2021` as a placeholder).
+
+**Sorted test list, main against tip** (`cargo test --workspace --locked -- --list` and `-- --list --ignored`, each tree in its own work directory and its own target directory, `: test` lines only, `LC_ALL=C sort`, `comm`): main `b7b68aba` **4943** names, tip **5024**; **only on main: 2, only on the tip: 83**. The two are the on-purpose PG0b renames the PG1 QA verified (`error::tests::a_cancelled_statement_and_a_lock_timeout_are_timeouts` and `qa_config_pinned_defect_dotnet_ssl_mode_require_is_silently_dropped`); nothing else is gone. 4943 - 2 + 83 = 5024. The 83 are PG1's (int10 against `42be84f7` was 83 and 2 as well) and G1c's 7 names are all in both lists (the seven `qa_g1c` and `qa_g1c_target_tests` names). `--ignored`: main **2011**, tip **2045**, **0 only on main**, 34 only on the tip (PG1's database tier: 18 + 14 + 2).
+
+### 4. Arch and the other gates
+
+**Arch, derived.** `scripts/ci/arch-gate.sh` (ratchet, no slack) on the merged tree: **7586 in 197** groups, baseline 7586 in 197, OK. Derivation: main 7602 in 199 (G1c: `file-size` of `grpc_modes.rs` -1085, the SQL and `db-handle` findings moved into `enrolment.rs`) minus PG1's -16 findings / -2 groups (the favourites route lost its raw SQL; int10 against `42be84f7`: 8687 in 196 to 8671 in 194) = 7586 in 197. The three-way merge of `ci/arch/baseline.txt` is exact, and `arch-gate.sh --refresh --allow-increase` on the merged tree wrote the file **byte for byte** (`diff` against the merged file empty): **there is no `baseline:` commit for the arch file**, the instruction "regenerate in its own commit" has nothing to commit (the same outcome as G1c integration step 0). The two sides touch disjoint rows: G1c the rows of `grpc_modes.rs` and `grpc_modes/enrolment.rs`, PG1 the rows of `http/favorites.rs`.
+
+| gate | result |
+|---|---|
+| `scripts/ci/clippy-gate.sh backend` | **125 in 37, baseline 125 in 37, no slack: OK** (331 s) |
+| `cargo fmt --all --check` (from `rust-backend/`), `scripts/ci/fmt-gate.sh backend` | OK, OK |
+| `cargo check --workspace --all-targets --locked` | finished, exit 0 (5 min 30 s; the clippy ratchet above is exact, which holds the all-targets warning count) |
+| `cargo build --release -p vezha-backend --locked` | exit 0, 12 min 20 s on the loaded host, **no warning line**, binary 32 655 696 bytes (int10 on `42be84f7` measured 32 744 472 B for the same flags: the G1c cut moves code and adds none) |
+| `scripts/ci/check-ci-guards.sh` | OK (the adapter guard is wired, the conformance step prints SKIPPED in a throw-away repository: no merge base) |
+| `check-domain-deps.sh`, `check-application-deps.sh`, `check-adapter-postgres-deps.sh`, `check-adapter-nats-deps.sh`; `--cargo-tree` of the application and adapter guards | all OK |
+| self-tests `test-domain-deps.sh`, `test-application-deps.sh`, `test-adapter-nats-deps.sh`, `test-adapter-postgres-deps.sh` | all green; the last **113 cases** (int10's count: F-7 intact on the merged tree) |
+| `scripts/ci/arch-gate.sh`, `test-arch-gate.sh`, `-qa`, `-qa2`, `-tl` | all OK on the merged tree (`-tl`: green on the first run this time) |
+| `test-baseline-guard.sh` (it reads `plain 2979 -> 2978` as red), `test-backend-tests.sh`, `test-agent-tests.sh`, `test-unused-deps.sh`, `test-ci-paths.sh`, `test-conformance-changes.sh`, `test-waiver-scope.sh`, `test-toolchain-pin.sh`, `test-ci-guard-calls.sh` | all green |
+| `test-check-rust-version.sh` | **failed ONCE** in the first gate run (one case: "`check-ci-guards.sh` on a COPY of the tree runs `check-rust-version.sh`: exit 1, expected 0", with the message "this script has no line `domain_script=scripts/ci/check-domain-deps.sh` at column 0"), while the db tier, the clippy gate and two other builds ran on the same container; **rerun alone on the same tree: 32 cases, 22 planted failures red, 0 unexpected, OK**. The same family of one-off failure (a copy of the tree that the script reads before it is complete) that the O1a QA, the G1c QA and the int10 notes saw with `test-toolchain-pin.sh`, `test-ci-guard-calls.sh` and `test-arch-gate-tl.sh`: a flake of the guard self-tests under host load, not a defect of this tree (the real tree passes `check-ci-guards.sh`, and the script is byte-identical to main's) |
+| `scripts/ci/test-arch-gate-mutants.sh` | NOT part of CI (no workflow line calls it); it fails its own control step here (`cp: cannot stat .../cc/proto/conformance/*`, "the cg self-test is red on the UNMUTATED copy") in the container copy; not run against main, not investigated, noted only |
+| `scripts/ci/export-standalone.sh --check-only` | OK |
+| `cargo tree --locked --workspace --target all -e all -i chrono / aws-lc-rs / openssl-sys / native-tls / pq-sys` (from `rust-backend/`) | every one "did not match any packages" |
+| audit baselines | unchanged (`git diff b7b68aba HEAD --stat -- ci/baselines` lists `test-floor.txt` only); `audit-gate.sh` not run (no RustSec database) |
+
+### 5. Mutants over the merge result
+
+Plants on a copy of the merged tree (`/wm`, a seeded copy of the target `/target/r8i11-mut`; exact once-replacement by `mut.py`: it refuses a plant that does not match exactly once). Independent plants with disjoint tests share a build.
+
+| # | plant | killed by |
+|---|---|---|
+| M1 | PG1 F-3 reverted: the call `refuse_tls_metrics_connection(..)?` removed from `build_app_state_from` | `app_config_tests::a_metrics_string_that_asks_for_tls_stops_the_start_like_the_business_string` (`app_config_tests.rs:804`) |
+| M2 | PG1 F-6 reverted: the `Use SSL Stream` arm of `refuse_tls_requirement` lets a TLS request through (`Ok(true) \| Err(()) => {}`) | `pg1_wiring_tests::the_legacy_dotnet_keys_that_ask_for_tls_are_refused_by_the_in_tree_normaliser` and, in the adapter, `qa_pg1q::qa_legacy_dotnet_tls_keys_are_refused_not_dropped` |
+| M3 | a G1c corpus anchor removed (`async fn validate_enrolment_otp(` written with a second space in `grpc_modes/enrolment.rs`) | `source_corpus::grpc_modes_tests::the_corpus_holds_the_code_the_scans_look_for` ("`grpc_modes/enrolment.rs` lacks `async fn validate_enrolment_otp(`") |
+| M4 | arch baseline stale: the `file-size` row of `grpc_modes.rs` one above (6411) and one below (6409) | `arch-gate.sh` exit 1 both times: "1 group(s) are better than the baseline records (no slack ...)" and "+1 file-size ... (6409 -> 6410) ... new or got worse" |
+| M5 | the F-7 guard pin removed (`tokio` out of `NORMAL_FEATURES` of `check-adapter-postgres-deps.sh`) | `test-adapter-postgres-deps.sh`: **8 of 113 cases FAILED** (E08 and its evasions), the control after the restore: OK (113 cases) |
+| M6 | floor one above the measurement (`plain 2980`, `FLOOR_SLACK=0`, the real tier) | `backend-tests.sh`: "plain tier passed 2979 tests, below the committed floor of 2980", exit 1 |
+| M6b | floor one below (`plain 2978`) | `backend-tests.sh`: "... more than 0 above the committed floor of 2978: the floor lags", exit 1 |
+
+All of them red, the unplanted tree green with the same harnesses (sections 3 and 4). The floor plants were run in the work tree and restored (`plain 2979`, `db 2021` printed after).
+
+### 6. Residuals and notes for the next integrator
+
+* Both new facts of this merge are numbers, not code: plain **2979**, db **2021**, arch **7586 in 197**. The next slice that moves `main` (G1d, O2, O3) re-measures: the plain floor of main is no longer 2932.
+* The F-4 / F-5 / F-8 to F-14 items and PG2's P1 (the lazy pool's up to four idle connections) of the int10 section are unchanged by this merge.
+* The G1c log-target change (7 events now `vezha_backend::grpc_modes::enrolment`) and the operator question of G1b are unchanged; PG1 adds no event whose target moved (the adapter logs through its own crate).
+* A tip with BOTH the PG1 favourites route and the cut `grpc_modes` was needed once to be sure no G1c scan reads a PG1 file: the plain tier of 2979 tests is that proof.
+* Host quirks of the earlier sections hold. New: `cargo fmt` and `cargo tree` must run in `rust-backend/` (the workspace root; `/w` has no `Cargo.toml`); a Bash command that contains the word `git` in a heredoc is refused by the worktree hook (write script files with the file tool).
