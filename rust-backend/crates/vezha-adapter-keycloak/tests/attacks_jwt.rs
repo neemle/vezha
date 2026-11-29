@@ -825,6 +825,27 @@ async fn a_malformed_key_set_is_could_not_verify_and_the_cache_recovers() {
                 &json!({"keys": [{"kid": 5, "kty": "RSA", "n": PRIMARY.n, "e": PRIMARY.e}]}),
             ),
         ),
+        // N5 (VEZHA-36 O3b QA): an entry with an EMPTY modulus or exponent is no key; a set that holds nothing else is a broken
+        // answer ("could not verify"), not a statement about the token (which would demote every stored administrator)
+        (
+            "an RSA key whose n is empty",
+            Reply::ok_json(
+                &json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "n": "", "e": "AQAB"}]}),
+            ),
+        ),
+        (
+            "an RSA key whose e is empty",
+            Reply::ok_json(
+                &json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "n": PRIMARY.n, "e": ""}]}),
+            ),
+        ),
+        // N5 / Q5: a key published for ENCRYPTION is not a verification key
+        (
+            "the only RSA key is published for encryption",
+            Reply::ok_json(
+                &json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "use": "enc", "n": PRIMARY.n, "e": PRIMARY.e}]}),
+            ),
+        ),
         ("a 404", Reply::status(404)),
         (
             "a 302 to nowhere",
@@ -872,6 +893,38 @@ async fn one_usable_key_among_unusable_entries_is_enough() {
     assert_eq!(
         idp.verify_admin_role(&admin_token(&ks)).await,
         AdminVerdict::Admin
+    );
+}
+
+/// N5 / Q5 (VEZHA-36 O3b QA): only a key published for signing verifies. A real Keycloak publishes an RSA-OAEP key with
+/// `use: enc` next to its signing keys; a token whose `kid` names it must not verify, whatever it is signed with. A key with no
+/// `use` (a provider that does not say) and one with `use: sig` are verification keys.
+#[tokio::test]
+async fn a_key_published_for_encryption_never_verifies_a_token() {
+    let doc = json!({"keys": [
+        {"kid": PRIMARY_KID, "kty": "RSA", "alg": "RS256", "use": "sig", "n": PRIMARY.n, "e": PRIMARY.e},
+        {"kid": ROGUE_KID, "kty": "RSA", "alg": "RSA-OAEP", "use": "enc", "n": ROGUE.n, "e": ROGUE.e},
+        {"kid": "no-use", "kty": "RSA", "n": ROGUE.n, "e": ROGUE.e},
+    ]});
+    let ks = KeySet::start_with(Reply::ok_json(&doc)).await;
+    let (idp, _) = identity_clocked(settings(&ks.server));
+    let claims = ks.claims(&["platform-admin"]);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &claims))
+            .await,
+        AdminVerdict::Admin,
+        "the signing key verifies"
+    );
+    assert_eq!(
+        idp.verify_admin_role(&mint(&ROGUE, ROGUE_KID, &claims))
+            .await,
+        AdminVerdict::NotAdmin,
+        "the encryption key is not a verification key: its kid is unknown to the verifier"
+    );
+    assert_eq!(
+        idp.verify_admin_role(&mint(&ROGUE, "no-use", &claims)).await,
+        AdminVerdict::Admin,
+        "a key that does not say what it is for stays a verification key"
     );
 }
 

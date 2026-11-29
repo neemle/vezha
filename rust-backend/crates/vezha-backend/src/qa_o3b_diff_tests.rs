@@ -284,6 +284,12 @@ const KNOWN: &[(&str, &str)] = &[
     ("admin token / a 307 to ANOTHER HOST", "second saw: []"),
     ("admin token / a redirect loop", "requests: 10"),
     ("create user / first call: a 3xx", "0x00010005"),
+    // N5: a key set whose only entry has an EMPTY modulus holds no usable key: "could not verify" (Unknown, nothing decided, no
+    // stored administrator demoted), where the reference counted the set as usable and answered NotAdmin
+    (
+        "key set / odd answer: an empty modulus",
+        "Unknown, Unknown",
+    ),
     // F7: a user id is ONE percent-encoded path segment; `.` and `..` are refused before anything is sent
     (
         "create user / a Location with a query",

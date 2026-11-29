@@ -8,8 +8,9 @@
 //!   at a time, each of them then sees its outcome) and nobody else;
 //! * a failed fetch leaves the keys and their age as they were and is remembered for [`JWKS_FAILURE_BACKOFF`];
 //! * a fresh key set without the kid is refetched at most [`JWKS_UNKNOWN_KID_BURST`] times per [`JWKS_UNKNOWN_KID_WINDOW`];
-//! * only RSA keys with a `kid`, `n` and `e` are kept; a key set with none usable is a failure, not an empty answer (it would
-//!   overwrite the cache with nothing and every admin would be demoted on its strength).
+//! * only RSA keys with a `kid` and a non-empty `n` and `e` that are not published for encryption (`use` absent or `sig`) are
+//!   kept; a key set with none usable is a failure, not an empty answer (it would overwrite the cache with nothing and every
+//!   admin would be demoted on its strength).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -198,6 +199,9 @@ async fn fetch_keys(http: &Http, url: &str) -> Result<HashMap<String, DecodingKe
         // RSA modulus and exponent, base64url-encoded. Skipped for non-RSA.
         n: Option<String>,
         e: Option<String>,
+        // What the key is for (`sig` or `enc`); a key that does not say is a verification key.
+        #[serde(rename = "use")]
+        key_use: Option<String>,
     }
     let response = http
         .client
@@ -229,9 +233,20 @@ async fn fetch_keys(http: &Http, url: &str) -> Result<HashMap<String, DecodingKe
         if kty != "RSA" {
             continue;
         }
+        // A key published for encryption (a real Keycloak ships an RSA-OAEP `enc` key next to its signing keys) is not a
+        // verification key: only an entry that says `sig`, or says nothing, is kept.
+        if jwk.key_use.as_deref().is_some_and(|usage| usage != "sig") {
+            continue;
+        }
         let (Some(n), Some(e)) = (jwk.n, jwk.e) else {
             continue;
         };
+        // An empty modulus or exponent is no key: `from_rsa_components` would accept it, the set would count as usable and a
+        // set holding nothing else would then answer every token with a DECISION (not an administrator) instead of "could not
+        // verify", demoting every stored administrator.
+        if n.is_empty() || e.is_empty() {
+            continue;
+        }
         if let Ok(key) = DecodingKey::from_rsa_components(&n, &e) {
             out.insert(kid, key);
         }

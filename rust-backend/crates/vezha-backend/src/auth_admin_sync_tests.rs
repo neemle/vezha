@@ -52,7 +52,7 @@ const JWKS_FAILURES: [(&str, JwksMode); 4] = [
 
 /// Key sets that answer (200) but cannot verify any token (the TL review of VEZHA-213): what
 /// a broken proxy or a half-started identity provider serves. All are "could not verify".
-const UNUSABLE_KEY_SETS: [(&str, &str); 5] = [
+const UNUSABLE_KEY_SETS: [(&str, &str); 7] = [
     ("an empty key set", r#"{"keys":[]}"#),
     ("no keys member at all", r#"{}"#),
     (
@@ -67,7 +67,41 @@ const UNUSABLE_KEY_SETS: [(&str, &str); 5] = [
         "an RSA key whose modulus does not decode",
         r#"{"keys":[{"kid":"bad-n","kty":"RSA","n":"!!!","e":"AQAB"}]}"#,
     ),
+    // VEZHA-36 O3b N5: an entry whose modulus or exponent is EMPTY decodes to a key that verifies nothing; it is no key, so a set
+    // holding nothing else is "could not verify" and not a statement about the token (which would demote every stored admin)
+    (
+        "an RSA key whose modulus is empty",
+        r#"{"keys":[{"kid":"empty-n","kty":"RSA","n":"","e":"AQAB"}]}"#,
+    ),
+    (
+        "an RSA key whose exponent is empty",
+        r#"{"keys":[{"kid":"empty-e","kty":"RSA","n":"AQAB","e":""}]}"#,
+    ),
 ];
+
+/// VEZHA-36 O3b N5 / Q5: a key set whose only RSA key is published for ENCRYPTION (`use: enc`; a real Keycloak publishes an
+/// RSA-OAEP key next to its signing keys). Its material is the stub's signing key, so nothing but the `use` member tells it apart.
+fn enc_only_key_set() -> &'static str {
+    Box::leak(
+        format!(
+            r#"{{"keys":[{{"kid":"{PRIMARY_KID}","kty":"RSA","alg":"RSA-OAEP","use":"enc","n":"{}","e":"AQAB"}}]}}"#,
+            PRIMARY.public_modulus()
+        )
+        .into_boxed_str(),
+    )
+}
+
+/// The key set of the stub's signing key plus the ROGUE key published for ENCRYPTION under `ROGUE_KID`.
+fn signing_plus_enc_key_set() -> &'static str {
+    Box::leak(
+        format!(
+            r#"{{"keys":[{{"kid":"{PRIMARY_KID}","kty":"RSA","alg":"RS256","use":"sig","n":"{}","e":"AQAB"}},{{"kid":"{ROGUE_KID}","kty":"RSA","alg":"RSA-OAEP","use":"enc","n":"{}","e":"AQAB"}}]}}"#,
+            PRIMARY.public_modulus(),
+            ROGUE.public_modulus()
+        )
+        .into_boxed_str(),
+    )
+}
 
 /// Forgets the JWKS the app has cached, so the next verification fetches again (the
 /// state of a backend whose cache (five minutes by default) has just expired).
@@ -639,6 +673,34 @@ async fn a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone() 
     );
 }
 
+/// VEZHA-36 O3b N5 / Q5: a key published for encryption is not a verification key. Only such a key in the set: nothing can
+/// verify (`Unknown`, the token was not checked), although its material is the signing key's; next to the signing key it is
+/// not a way to a verdict either: a token signed by the other key under its `kid` is a failed authentication (`NotAdmin`).
+#[tokio::test]
+async fn a_key_published_for_encryption_is_not_a_verification_key() {
+    let stub = OidcStub::start().await;
+    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    stub.set_jwks_mode(JwksMode::Body(enc_only_key_set()));
+    assert_eq!(
+        verify_admin_role(&stub.rig(), &admin).await,
+        AdminVerdict::Unknown,
+        "the only key is for encryption: nothing to verify with"
+    );
+    stub.set_jwks_mode(JwksMode::Body(signing_plus_enc_key_set()));
+    let oidc = stub.rig();
+    assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
+    let rogue_under_enc_kid = stub.mint(
+        &TokenSpec::user("a@vezha.test")
+            .admin()
+            .rogue_key_with_its_own_kid(),
+    );
+    assert_eq!(
+        verify_admin_role(&oidc, &rogue_under_enc_kid).await,
+        AdminVerdict::NotAdmin,
+        "signed by the encryption key's material under its kid: not a verification key"
+    );
+}
+
 /// Many requests meeting a dead key-set endpoint at once (a cold cache, every
 /// authenticated request ends in the verifier): each is `Unknown`, none is `Admin`, and
 /// (VEZHA-55 batch 4: the negative cache) the endpoint sees ONE fetch for all of them, not one
@@ -1202,6 +1264,34 @@ async fn db_a_key_set_without_a_usable_key_never_demotes_a_stored_admin() {
     assert_eq!(
         app.request("GET", ADMIN_ROUTE, Some(&admin_token)).await.0,
         StatusCode::OK
+    );
+    assert!(stored_admin_flag(&app, admin.id).await);
+}
+
+/// VEZHA-36 O3b N5 / Q5, through the router: a key set whose only key is published for encryption cannot verify the token, so
+/// it never demotes a stored admin (nothing is written, the request is not elevated), and next to the signing key the admin
+/// verifies as before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_key_set_with_only_an_encryption_key_never_demotes_a_stored_admin() {
+    let (app, fx) = seeded_app().await;
+    let admin = &fx.platform_admin;
+    let token = app.stub.mint(&admin.token_spec().admin());
+    app.stub.set_jwks_mode(JwksMode::Body(enc_only_key_set()));
+    expire_jwks_cache(&app).await;
+    let (status, answer) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    assert_not_admin_but_authenticated(status, &answer, "an encryption key only");
+    assert!(
+        stored_admin_flag(&app, admin.id).await,
+        "a key set without a verification key must not demote"
+    );
+    app.stub
+        .set_jwks_mode(JwksMode::Body(signing_plus_enc_key_set()));
+    expire_jwks_cache(&app).await;
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
+        StatusCode::OK,
+        "the signing key next to it verifies"
     );
     assert!(stored_admin_flag(&app, admin.id).await);
 }
