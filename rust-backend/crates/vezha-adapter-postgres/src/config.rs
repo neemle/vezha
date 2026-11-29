@@ -15,12 +15,26 @@ use std::time::Duration;
 
 /// A configuration that cannot be used. The text never holds a value of the connection string (a password may sit
 /// in any segment): it names a key or a position (VEZHA-253).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigError(String);
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfigError(String, bool);
+
+/// The text only, as the derived `Debug` printed it before the flag below existed (a bare `true` in the output of a refusal
+/// that names its key and never the value would read like the value of `Encrypt=true`).
+impl fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ConfigError").field(&self.0).finish()
+    }
+}
 
 impl ConfigError {
     fn new(text: impl Into<String>) -> Self {
-        Self(text.into())
+        Self(text.into(), false)
+    }
+
+    /// Is this the refusal of a connection string that asks for TLS (this build cannot give it)? A caller that treats a
+    /// malformed string and a TLS requirement differently (the optional metrics pool of the business API: F-3) asks.
+    pub fn is_tls_refusal(&self) -> bool {
+        self.1
     }
 }
 
@@ -171,11 +185,20 @@ fn has_options_parameter(connection: &str) -> bool {
 }
 
 /// The connection string of the backend as the driver wants it: a URL is kept, the .NET form is converted.
+///
+/// TLS (VEZHA-35 PG0b QA F2, closed in PG1): this adapter has no TLS to the database (`NoTls`, section 3 of the PG0b notes in
+/// rust-backend/TESTING.md), so a connection string that REQUIRES TLS is refused here, loudly and at the start, instead of
+/// being run in clear with the requirement dropped: `SSL Mode` = `Require` / `VerifyCA` / `VerifyFull`, `Encrypt` = true, the
+/// certificate and key settings of a TLS client, and in the URL form `sslmode=require|verify-ca|verify-full`. `Disable`,
+/// `Allow`, `Prefer` (which a libpq client runs in clear when the server has no TLS to offer), `Encrypt=false` and a
+/// `Trust Server Certificate` that no TLS requirement goes with are accepted. The text names the KEY, never the value.
 pub fn normalize_connection_string(raw: &str) -> Result<String, ConfigError> {
     if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        refuse_tls_in_url(raw)?;
         return Ok(raw.to_string());
     }
     let kv = parse_dotnet_connection_string(raw)?;
+    refuse_tls_requirement(&kv)?;
     let host = required(&kv, "host")?;
     let port = kv
         .get("port")
@@ -203,6 +226,155 @@ pub fn normalize_connection_string(raw: &str) -> Result<String, ConfigError> {
     }
     parts.push("sslmode=disable".to_string());
     Ok(parts.join(" "))
+}
+
+/// `Ok` when the connection string, in either form, asks for no TLS (see [`normalize_connection_string`]); the error names the
+/// key, never the value. The backend's own normaliser of the `.NET` form (`bootstrap/config.rs`, which serves the pools that are
+/// not behind this adapter yet, the metrics database) calls it so that the rule is one rule, not two.
+pub fn refuse_tls_requirement_in(raw: &str) -> Result<(), ConfigError> {
+    if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        refuse_tls_in_url(raw)
+    } else {
+        refuse_tls_requirement(&parse_dotnet_connection_string(raw)?)
+    }
+}
+
+/// What the connection string of a database that this adapter cannot give TLS to must not ask for.
+fn tls_refusal(key: &str) -> ConfigError {
+    let mut error = ConfigError::new(format!(
+        "the connection string asks for TLS (`{key}`), which this build cannot give: the connection to the database is not \
+         encrypted (no TLS connector, rust-backend/TESTING.md `VEZHA-35 PG0b`, section 3); remove it, or set `SSL Mode` to \
+         `Disable`, only if a connection in clear is intended"
+    ));
+    error.1 = true;
+    error
+}
+
+/// A key as the .NET providers spell it, compared without case, blanks, `_` and `-` (`SSL Mode`, `SslMode`, `ssl_mode`).
+fn squashed(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The values of `SSL Mode` that ask for TLS, and the ones that do not.
+fn ssl_mode_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "disable" | "allow" | "prefer" => Ok(false),
+        "require" | "verifyca" | "verifyfull" => Ok(true),
+        // a value this reader does not know could be a typo of `Require`: not run in clear on a guess
+        _ => Err(()),
+    }
+}
+
+/// `Encrypt` as the SQL-client style spells it: true / yes / 1 / strict ask for TLS.
+fn encrypt_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "false" | "no" | "0" | "optional" => Ok(false),
+        "true" | "yes" | "1" | "mandatory" | "strict" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// A plain switch as the .NET providers spell it (`SSL=true`, `Use SSL Stream=yes`): true / yes / 1 / on ask for TLS.
+fn switch_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "false" | "no" | "0" | "off" => Ok(false),
+        "true" | "yes" | "1" | "on" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// `Channel Binding` and `Gss Encryption Mode` (Npgsql 6 and later; libpq's `channel_binding` and `gssencmode` are the same
+/// words): `Require` is a requirement of an encrypted or authenticated channel this build cannot give.
+fn requirement_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "disable" | "prefer" => Ok(false),
+        "require" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// `SSL Negotiation` (Npgsql 9, libpq 17): `Direct` opens the connection with a TLS handshake, `Postgres` is the plain start.
+fn negotiation_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "postgres" => Ok(false),
+        "direct" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// F2: the keys of the .NET form that ask for TLS are refused (see [`normalize_connection_string`]). F-6 (PG1 QA, closed at
+/// the PG1 integration): so are the legacy and newer keys that ask for it without the word `Mode` (`SSL=true`,
+/// `Use SSL Stream=true`, `Channel Binding=Require`, `SSL Negotiation=direct`, `Gss Encryption Mode=Require`); a value this
+/// reader does not know is not run in clear on a guess, as for `SSL Mode`.
+fn refuse_tls_requirement(kv: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+    for (key, value) in kv {
+        match squashed(key).as_str() {
+            "ssl" => match switch_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("SSL")),
+            },
+            "usesslstream" => match switch_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Use SSL Stream")),
+            },
+            "channelbinding" => match requirement_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Channel Binding")),
+            },
+            "gssencryptionmode" | "gssencmode" => match requirement_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Gss Encryption Mode")),
+            },
+            "sslnegotiation" => match negotiation_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("SSL Negotiation")),
+            },
+            "sslmode" => match ssl_mode_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("SSL Mode")),
+            },
+            "encrypt" => match encrypt_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Encrypt")),
+            },
+            // the material of a TLS client: nothing to give it to
+            "sslcertificate"
+            | "sslkey"
+            | "sslpassword"
+            | "rootcertificate"
+            | "clientcertificate"
+            | "clientcertificatekey"
+            | "checkcertificaterevocation" => {
+                return Err(tls_refusal(key));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The URL form: `sslmode=require | verify-ca | verify-full` (or a value this reader does not know) in the query.
+fn refuse_tls_in_url(url: &str) -> Result<(), ConfigError> {
+    let Some((_, query)) = url.split_once('?') else {
+        return Ok(());
+    };
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match squashed(key).as_str() {
+            "sslmode" => match ssl_mode_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("sslmode")),
+            },
+            "sslcert" | "sslkey" | "sslrootcert" | "sslpassword" => return Err(tls_refusal(key)),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>, ConfigError> {
@@ -386,5 +558,44 @@ mod tests {
         );
         assert_eq!(resolve_max_size(10, Some("many")), 10);
         assert_eq!(resolve_max_size(10, Some("-3")), 10);
+    }
+
+    /// F-3: the refusal of TLS is told apart from every other problem of a string (the metrics pool of the business API treats
+    /// them differently), and its `Debug` is its text only (a bare `true` of the flag would read like the value of `Encrypt=true`).
+    #[test]
+    fn a_tls_refusal_is_told_apart_and_prints_no_flag() {
+        for asks in [
+            "Encrypt=true",
+            "SSL Mode=Require",
+            "SSL=true",
+            "Channel Binding=Require",
+        ] {
+            let raw = format!("Host=h;Database=d;Username=u;{asks}");
+            let refusal = normalize_connection_string(&raw).unwrap_err();
+            assert!(refusal.is_tls_refusal(), "{asks}");
+            assert!(
+                refuse_tls_requirement_in(&raw)
+                    .unwrap_err()
+                    .is_tls_refusal(),
+                "{asks}"
+            );
+            let shown = format!("{refusal:?}");
+            assert!(shown.starts_with("ConfigError(\""), "{shown}");
+            assert!(
+                !shown.contains("true") && !shown.contains("false"),
+                "{asks}: {shown}"
+            );
+        }
+        for other in [
+            "Host=h;Database=d;Username=u;nokeyvalue",
+            "Database=d;Username=u",
+            "Host=h;Username=u",
+        ] {
+            let error = normalize_connection_string(other).unwrap_err();
+            assert!(!error.is_tls_refusal(), "{other}: {error}");
+        }
+        // the URL form
+        let url = normalize_connection_string("postgres://u@h/d?sslmode=require").unwrap_err();
+        assert!(url.is_tls_refusal());
     }
 }

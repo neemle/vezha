@@ -137,7 +137,7 @@ async fn connect_select_round_trip_rollback_and_error_mapping() {
             .values(&kept)
             .execute(tx)
             .await?;
-        Ok::<_, diesel::result::Error>(())
+        Ok::<_, RepoError>(())
     })
     .await
     .unwrap();
@@ -207,11 +207,11 @@ async fn connect_select_round_trip_rollback_and_error_mapping() {
             )
             .await?;
             diesel::select(common::pg_sleep(2.0)).execute(tx).await?;
-            Ok::<_, diesel::result::Error>(())
+            Ok::<_, RepoError>(())
         })
         .await
         .unwrap_err();
-    assert_eq!(RepoError::from(e), RepoError::Timeout);
+    assert_eq!(e, RepoError::Timeout);
 
     // a connection that the server terminates under the next statement: Unavailable(Closed), and the pool replaces it
     let victim = pid(&mut conn).await;

@@ -156,6 +156,10 @@ pub struct ConnectGate {
     /// Attempts made (for the pool's readings and the tests).
     attempts: AtomicU64,
     log: LogGate,
+    /// The text of the latest failed attempt (the driver's error chain, or the bound it ran out of): what a caller that
+    /// is held off, or that waited for another caller's attempt, can be told about WHY (QA F5). It holds no connection
+    /// string: it is the same text the failure line logs.
+    last_failure: Mutex<Option<String>>,
 }
 
 impl ConnectGate {
@@ -174,6 +178,7 @@ impl ConnectGate {
             unauthenticated_failures: AtomicU64::new(0),
             attempts: AtomicU64::new(0),
             log: LogGate::new(),
+            last_failure: Mutex::new(None),
         }
     }
 
@@ -249,16 +254,35 @@ impl ConnectGate {
                 Ok(connection)
             }
             Ok(Err(e)) => {
+                // the cause is written BEFORE the failure is counted: a caller that sees the count change reads it
+                self.remember_failure(e.to_string());
                 self.attempt_failed(class, false);
                 self.log_failure(&e);
                 Err(GateError::Connect(e))
             }
             Err(_) => {
+                self.remember_failure(format!(
+                    "timed out after {remaining:?} connecting to the database"
+                ));
                 self.attempt_failed(class, true);
                 tracing::error!(limit = ?remaining, "database reconnect failed: timed out");
                 Err(GateError::TimedOut(remaining))
             }
         }
+    }
+
+    /// The text of the latest failed attempt, for the caller that was refused without an attempt of its own (a held-off
+    /// one, one that queued behind the attempt, one that waited out its deadline): the leader's cause is theirs too.
+    /// `None` until an attempt has failed; a success does not clear it (it is the last FAILURE, read only after a refusal).
+    pub fn last_failure(&self) -> Option<String> {
+        self.last_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn remember_failure(&self, text: String) {
+        *self.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
     }
 
     /// An attempt made for a caller of `class` failed. It is held against the unauthenticated class alone when it

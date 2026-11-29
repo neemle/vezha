@@ -128,7 +128,8 @@ layer = "application"
 # dependency rule is stronger than the forbid lists below (those name the crates the checker knows and keep the other layers
 # and the backend away from them): scripts/ci/check-adapter-postgres-deps.sh is the closed list (allowed crates, the pinned
 # feature sets, the lock, no other workspace crate naming the ORM), run by check-ci-guards.sh in every Rust job. It depends on
-# vezha-domain (and, once VEZHA-36 O0 lands, on vezha-application); never on the backend, never on another adapter.
+# vezha-domain and, since VEZHA-35 PG1 (the first repository implements an application port), on vezha-application; never on
+# the backend, never on another adapter.
 [[crate]]
 name = "vezha-adapter-postgres"
 path = "rust-backend/crates/vezha-adapter-postgres"
@@ -371,7 +372,17 @@ note = "PgConfig: the backend's connection string and pool settings as a value; 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/error.rs"
 layer = "adapters"
-note = "RepoError, produced in one place from diesel's error (SQLSTATE 23505 / 23503 / 23502 / 57014, closed connection)"
+note = "RepoError, produced in one place from diesel's error by SQLSTATE (constraints, 57014, 55P03, 40001 / 40P01, class 08 / 53, 25P02) and the pool's refusals; the mapping onto the application's port error"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/favorites.rs"
+layer = "adapters"
+note = "PgProcessFavorites: the application's ProcessFavorites port on diesel (VEZHA-35 PG1), the first repository: no raw SQL, a write and its audit row in one transaction"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
+layer = "adapters"
+note = "the table! declarations of the tables the repositories touch (clusters, process_favorites, audit_log), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"

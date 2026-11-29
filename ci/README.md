@@ -946,7 +946,7 @@ and `unix_now` live in the backend facade `src/datetime.rs`.
 `adapters`) is the ONE crate that may name the ORM: `diesel` 2.4 and `diesel-async` 0.10 on `deadpool` 0.13, each with
 `default-features = false` and exactly the feature set the DSL coverage spike measured (`diesel`: `postgres_backend`, `time`, `uuid`,
 `serde_json`, `32-column-tables`; `diesel-async`: `postgres`, `deadpool`; `deadpool`: `managed`, `rt_tokio_1`), plus `tokio`,
-`tracing` and the sibling crates `vezha-domain` / `vezha-application`; dev: `time`, `uuid`, `serde_json`; no build dependency.
+`tracing` and the sibling crates `vezha-domain` / `vezha-application` and, since the first repository (VEZHA-35 PG1), `async-trait`, `time`, `uuid` and `serde_json` with no feature beyond the workspace entries (no `v4` on `uuid`: no random source in the production build; the application crate carries its `test-support` doubles in `[dev-dependencies]` only); no build dependency.
 The `[[forbid]]` entries of `ci/arch/architecture.toml` keep diesel, deadpool and the migration facility out of the domain, the
 application and the backend layers (the backend crate included: a `diesel = ..` line in `vezha-backend/Cargo.toml` is a
 `forbidden-crate` finding); `scripts/ci/check-adapter-postgres-deps.sh` is the closed list. It PARSES the manifests (python3 3.11+,
@@ -956,8 +956,8 @@ checks the effective feature sets, a `[features]` entry that configures another 
 that no other workspace crate names the ORM or its pool, and the lock (every package from the crates.io registry, QA F1; the entry of the adapter; the lock-wide bans: chrono,
 aws-lc-rs, openssl, native-tls, pq-sys, sqlx*, sea-orm*, ...). `check-ci-guards.sh` runs it (item 11) in every Rust job;
 `--cargo-tree` is the same rule against the resolved graph and the features cargo resolves (a local proof);
-`scripts/ci/test-adapter-postgres-deps.sh` is its self-test (88 cases, planted evasions on a copy; run by the baseline-governance
-step of `ci.yml`). TLS to the database is not in the crate (the backend has none: `sslmode=disable`); a connector is its own
+`scripts/ci/test-adapter-postgres-deps.sh` is its self-test (113 cases, the normal-dependency features of PG1 included, planted evasions on a copy; run by the baseline-governance
+step of `ci.yml`). Since the PG1 integration (QA F-7) `vezha-domain` and `tracing` carry no feature in the adapter's normal table (not `postgres`, `test-support`, `log`) and `tokio`'s own entry may declare only `time` and `sync` (the effective set is pinned too: it is the workspace entry's plus those two). TLS to the database is not in the crate (the backend has none): a connection string that ASKS for it (`SSL Mode=Require`, `Encrypt=true`, `SSL=true`, `Use SSL Stream=true`, `Channel Binding=Require`, `SSL Negotiation=direct`, `Gss Encryption Mode=Require`, `sslmode=require`) is refused at the start, not run in clear (PG1, QA F2 and F-6; the metrics string of the business API too, F-3); a connector is its own
 slice with its own dependency intake. The database tier (`scripts/ci/backend-tests.sh db`) runs the adapter's `#[ignore]`d tests
 too: `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored`. `tools/arch-check` treats a crate whose every mapped file is
 in the crate's own layer as ONE module for `same_layer = "deny"` (the Postgres adapter has several files); a crate that mixes layers

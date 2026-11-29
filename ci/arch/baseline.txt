@@ -81,8 +81,6 @@
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/dto/convert.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/http/dto/convert.rs
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/favorites.rs
-8 raw-sql-call rust-backend/crates/vezha-backend/src/http/favorites.rs
-8 raw-sql-literal rust-backend/crates/vezha-backend/src/http/favorites.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/http/health_docs.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/http/health_docs.rs
 5 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/licences.rs

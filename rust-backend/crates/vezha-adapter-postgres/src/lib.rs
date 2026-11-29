@@ -1,23 +1,32 @@
-//! The Postgres adapter of the Vezha backend (VEZHA-35 PG0b): the ONE crate that names the ORM (diesel 2.4 with
-//! diesel-async 0.10 on deadpool). Layer `adapters` of `ci/arch/architecture.toml`; it depends on the domain crate and,
-//! when the outbound ports land (VEZHA-36 O0), on the application crate; never on the backend and never on another
-//! adapter. See `Cargo.toml` for the dependency rule and `rust-backend/TESTING.md` (`## VEZHA-35 PG0b`) for the design.
+//! The Postgres adapter of the Vezha backend (VEZHA-35): the ONE crate that names the ORM (diesel 2.4 with diesel-async 0.10 on
+//! deadpool). Layer `adapters` of `ci/arch/architecture.toml`; it depends on the domain crate and on the application crate (it
+//! implements the persistence ports that crate owns); never on the backend and never on another adapter. See `Cargo.toml` for the
+//! dependency rule and `rust-backend/TESTING.md` (`## VEZHA-35 PG0b`, `## VEZHA-35 PG1`) for the design.
 //!
-//! What is here: the configuration ([`PgConfig`]), the pool with the semantics the in-tree `PgPool` pinned
-//! ([`PgPool`], [`PooledConn`], the single-flight [`ConnectGate`]), the error mapping ([`RepoError`]) and the
-//! per-transaction timeouts ([`set_local_timeouts`]). What is NOT here yet: any repository, any query, any schema
-//! (`schema.rs`, the migrations): PG1 brings the first (process favorites), and the backend does not call this crate.
+//! What is here: the configuration ([`PgConfig`]), the pool with the semantics the in-tree `PgPool` pinned ([`PgPool`],
+//! [`PooledConn`], the single-flight [`ConnectGate`]), the error mapping ([`RepoError`]; the port's error is the application
+//! crate's, `From<RepoError>` maps onto it), the per-transaction timeouts ([`set_local_timeouts`]), the declared tables
+//! ([`schema`]) and the first repository, [`PgProcessFavorites`] (PG1), the implementation of the application's
+//! `ProcessFavorites` port. The backend builds the pool and the repository in its composition root and holds the repository as
+//! the port; no other code names this crate.
+//!
+//! No raw driver error leaves the crate (QA F6): the public functions answer [`RepoError`], and the repositories answer the
+//! port's error.
 
 pub mod config;
 pub mod error;
+pub mod favorites;
 pub mod gate;
 pub mod pool;
+pub mod schema;
 pub mod tx;
 
 pub use config::{
-    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string, resolve_max_size,
+    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string,
+    refuse_tls_requirement_in, resolve_max_size,
 };
-pub use error::{RepoError, Unavailable};
+pub use error::{RepoError, Retryable, Unavailable};
+pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use tx::{TxOptions, set_config, set_local_timeouts};

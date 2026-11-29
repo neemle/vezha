@@ -414,7 +414,10 @@ async fn qa_a_blackholed_endpoint_bounds_every_caller() {
     assert_eq!(pool.connect_attempts(), 1);
     let again = Instant::now();
     let e = pool.get().await.err().unwrap();
-    assert_eq!(e, RepoError::Unavailable(Unavailable::HeldOff));
+    assert!(
+        matches!(e, RepoError::Unavailable(Unavailable::HeldOff(_))),
+        "{e:?}"
+    );
     assert!(
         again.elapsed() < Duration::from_millis(250),
         "held off at once"
@@ -487,13 +490,23 @@ async fn qa_a_reset_or_garbage_in_the_handshake_is_a_failure_not_a_hang() {
             "hung {:?}",
             started.elapsed()
         );
-        let repo = RepoError::from(first);
-        assert_eq!(repo, RepoError::Unavailable(Unavailable::Connect));
+        let repo = first;
+        assert!(
+            matches!(repo, RepoError::Unavailable(Unavailable::Connect(Some(_)))),
+            "{repo:?}"
+        );
         assert!(!format!("{repo} {repo:?}").contains("SECRETPW"));
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
         assert!(pool.cooling_down());
         let second = pool.get().await.err().unwrap();
-        assert_eq!(second, RepoError::Unavailable(Unavailable::HeldOff));
+        assert!(
+            matches!(
+                second,
+                RepoError::Unavailable(Unavailable::HeldOff(Some(_)))
+            ),
+            "{second:?}"
+        );
+        assert!(!format!("{second} {second:?}").contains("SECRETPW"));
         assert_eq!(
             accepted.load(Ordering::SeqCst),
             1,
@@ -638,23 +651,39 @@ async fn qa_the_sqlstate_table_on_the_wire() {
     ));
     assert!(matches!(get("23502"), RepoError::NotNullViolation { .. }));
     assert_eq!(get("57014"), RepoError::Timeout);
-    assert_eq!(get("55P03"), RepoError::Timeout);
-    for closed in ["57P01", "57P02", "57P03", "08000", "08003", "08006"] {
+    // QA F4, closed in PG1: 55P03 is a lock that could not be taken (`lock_timeout` AND `NOWAIT`), not a statement timeout
+    assert_eq!(get("55P03"), RepoError::LockNotAvailable);
+    for closed in [
+        "57P01", "57P02", "57P03", "08000", "08003", "08006", "08007", "08P01", "25P02",
+    ] {
         assert_eq!(
             get(closed),
             RepoError::Unavailable(Unavailable::Closed),
             "{closed}"
         );
     }
-    // QA pins (findings F4 / F5): NOT mapped today. A retry rule for serialization failures and deadlocks, and the
-    // remaining 08xxx and 53300 classes, are for the repository slices; change these assertions when they are mapped.
-    for unmapped in [
-        "40001", "40P01", "53300", "08001", "08004", "08007", "08P01", "25P02",
-    ] {
-        assert!(
-            matches!(get(unmapped), RepoError::Internal(_)),
-            "{unmapped} is mapped now: update the pin and the TESTING.md table: {:?}",
-            get(unmapped)
+    // QA F4, closed in PG1 (these eight used to be pinned as `Internal`): a retry class for serialization failures and
+    // deadlocks, a connect class for 08001 / 08004, an overload class for 53xxx
+    assert_eq!(
+        get("40001"),
+        RepoError::Retryable(vezha_adapter_postgres::Retryable::SerializationFailure)
+    );
+    assert_eq!(
+        get("40P01"),
+        RepoError::Retryable(vezha_adapter_postgres::Retryable::Deadlock)
+    );
+    for connect in ["08001", "08004"] {
+        assert_eq!(
+            get(connect),
+            RepoError::Unavailable(Unavailable::Connect(None)),
+            "{connect}"
+        );
+    }
+    for overload in ["53300", "53100", "53200"] {
+        assert_eq!(
+            get(overload),
+            RepoError::Unavailable(Unavailable::Overloaded),
+            "{overload}"
         );
     }
 
@@ -793,7 +822,7 @@ async fn qa_a_bad_url_never_echoes_its_password() {
         "postgres://u:SECRETPW@h:notaport/db",
         "postgres://u:SECRETPW%ZZ@127.0.0.1:1/db",
         "postgres://u:SECRETPW@[::1/db",
-        "postgres://u:SECRETPW@127.0.0.1:1/db?sslmode=verify-full",
+        "postgres://u:SECRETPW@127.0.0.1:1/db?sslmode=prefer",
         "postgres://u:SECRETPW@127.0.0.1:1/db?connect_timeout=SECRETPW",
         "postgres://u:SECRETPW@127.0.0.1:1/db?target_session_attrs=SECRETPW",
         "postgres://u:SECRETPW@127.0.0.1:1/db?unknown_key=SECRETPW",
@@ -808,7 +837,7 @@ async fn qa_a_bad_url_never_echoes_its_password() {
             .err()
             .unwrap_or_else(|| panic!("a bad url cannot connect"));
         let shown = format!("{e} | {e:?} | {c:?}");
-        let rendered = format!("{shown} | {:?}", RepoError::from(e));
+        let rendered = format!("{shown} | {e:?}");
         eprintln!(
             "qa bad url {url:?} -> {}",
             rendered.replace("SECRETPW", "<LEAK>")
@@ -823,28 +852,94 @@ async fn qa_a_bad_url_never_echoes_its_password() {
 // ---------------------------------------------------------------------------------------------------------------
 // 9. configuration
 
-/// QA PIN (finding F2): the .NET form silently drops an SSL setting and says `sslmode=disable`. The in-tree
-/// `normalize_pg_connection_string` does the same, so this is parity, not a regression; it is a hole all the same for a
-/// deployment that writes `SSL Mode=Require` and believes the link is encrypted. When the normaliser refuses the key
-/// (or TLS exists), replace this test with one that asserts the refusal.
+/// QA finding F2, CLOSED in PG1 (this test used to pin the defect: `qa_config_pinned_defect_dotnet_ssl_mode_require_is_
+/// silently_dropped`): the .NET form silently dropped an SSL setting and said `sslmode=disable`, so a deployment that wrote
+/// `SSL Mode=Require` believed the link encrypted. The normaliser now REFUSES a key that asks for TLS (the adapter has no
+/// TLS connector), naming the key and never the value; what does not ask for TLS stays accepted.
 #[test]
-fn qa_config_pinned_defect_dotnet_ssl_mode_require_is_silently_dropped() {
-    for key in [
-        "SSL Mode",
-        "SslMode",
-        "ssl mode",
-        "Trust Server Certificate",
-        "Options",
-        "Encrypt",
+fn qa_config_dotnet_ssl_mode_require_is_refused_not_dropped() {
+    // asking for TLS, in every spelling of the key and every value that means it
+    for (key, value) in [
+        ("SSL Mode", "Require"),
+        ("SslMode", "VerifyCA"),
+        ("ssl mode", "VerifyFull"),
+        ("SSL_MODE", "verify-full"),
+        ("Encrypt", "true"),
+        ("Encrypt", "Yes"),
+        ("encrypt", "Strict"),
+        // a value nobody can read as "no TLS" is not run in clear on a guess
+        ("SSL Mode", "Requier"),
+        ("Encrypt", "Require"),
+        ("SSL Certificate", "/etc/client.crt"),
+        ("Root Certificate", "/etc/ca.crt"),
+        ("SSL Key", "/etc/client.key"),
+    ] {
+        let e = normalize_connection_string(&format!(
+            "Host=db;Database=d;Username=u;Password=SECRETPW;{key}={value}"
+        ))
+        .expect_err(&format!("{key}={value} asks for TLS: it must be refused"));
+        let shown = format!("{e} | {e:?}");
+        assert!(shown.contains("TLS"), "{key}={value}: {shown}");
+        assert!(!shown.contains("SECRETPW"), "{key}={value}: {shown}");
+        // (a three-letter value such as `Yes` could be a piece of the fixed text: only the longer ones are told apart)
+        assert!(
+            value.len() <= 3 || !shown.contains(value),
+            "{key}={value}: the text names the key, never the value: {shown}"
+        );
+        assert!(
+            PgConfig::new(
+                &format!("Host=db;Database=d;Username=u;Password=SECRETPW;{key}={value}"),
+                1
+            )
+            .is_err(),
+            "{key}={value}: the configuration is refused as well"
+        );
+    }
+    // not asking for TLS: accepted, and `sslmode=disable` is what is said
+    for (key, value) in [
+        ("SSL Mode", "Disable"),
+        ("SslMode", "allow"),
+        ("SslMode", "Prefer"),
+        ("Encrypt", "false"),
+        ("Encrypt", "No"),
+        // meaningful only with TLS, and no requirement for it goes with it
+        ("Trust Server Certificate", "true"),
+        ("Trust Server Certificate", "Require"),
+        ("Options", "Require"),
     ] {
         let got = normalize_connection_string(&format!(
-            "Host=db;Database=d;Username=u;Password=p;{key}=Require"
+            "Host=db;Database=d;Username=u;Password=p;{key}={value}"
         ))
-        .unwrap();
+        .unwrap_or_else(|e| panic!("{key}={value} asks for no TLS: {e}"));
         assert!(
             got.contains("sslmode=disable") && !got.to_lowercase().contains("require"),
-            "{key}: {got}"
+            "{key}={value}: {got}"
         );
+    }
+    // a password that LOOKS like a setting is a password
+    let got =
+        normalize_connection_string("Host=db;Database=d;Username=u;Password=Require").unwrap();
+    assert!(
+        got.contains("password='Require'") && got.contains("sslmode=disable"),
+        "{got}"
+    );
+    // the URL form says the same: `require`, `verify-ca`, `verify-full` fail at the start, `prefer` and `disable` pass
+    for url in [
+        "postgres://u@h/db?sslmode=require",
+        "postgresql://u@h/db?sslmode=verify-ca",
+        "postgres://u@h/db?application_name=x&SSLMODE=VERIFY-FULL",
+        "postgres://u@h/db?sslmode=Requier",
+        "postgres://u@h/db?sslrootcert=/ca.crt",
+    ] {
+        assert!(normalize_connection_string(url).is_err(), "{url}");
+    }
+    for url in [
+        "postgres://u@h/db?sslmode=disable",
+        "postgres://u@h/db?sslmode=prefer",
+        "postgres://u@h/db?sslmode=allow&application_name=x",
+        "postgres://u@h/db",
+    ] {
+        assert_eq!(normalize_connection_string(url).unwrap(), url);
     }
 }
 
@@ -879,8 +974,10 @@ fn qa_config_options_spellings_against_the_refusal() {
     eprintln!("qa fragment -> {dial}");
 }
 
-/// `sslmode=require` (and `verify-full`) with a build that has no TLS: the connect FAILS, it is not downgraded;
-/// `prefer` (the libpq default) connects in clear, as the backend does today.
+/// `sslmode=require` (and `verify-ca`, `verify-full`) with a build that has no TLS: the configuration is REFUSED at the start
+/// (PG1, QA F2: before, the pool was built and every connect failed; the refusal is the same loud failure, earlier, with the
+/// key named and no value); `disable` and `prefer` (the libpq default, which connects in clear when the server has no TLS to
+/// offer) connect in clear, as the backend does today.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_config_sslmode_require_fails_loudly_and_prefer_connects_in_clear() {
@@ -895,20 +992,18 @@ async fn qa_config_sslmode_require_fails_loudly_and_prefer_connects_in_clear() {
         ("verify-full", false),
     ] {
         let url = format!("{base}{sep}sslmode={mode}");
+        if !must_connect {
+            let refused =
+                PgConfig::new(&url, 1).expect_err(&format!("sslmode={mode} asks for TLS"));
+            assert!(
+                refused.to_string().contains("TLS") && !refused.to_string().contains(mode),
+                "sslmode={mode}: {refused}"
+            );
+            continue;
+        }
         let pool = PgPool::build(&config(&url, 1)).unwrap();
         let got = pool.get().await;
-        assert_eq!(
-            got.is_ok(),
-            must_connect,
-            "sslmode={mode}: {:?}",
-            got.as_ref().err()
-        );
-        if !must_connect {
-            assert_eq!(
-                got.err(),
-                Some(RepoError::Unavailable(Unavailable::Connect))
-            );
-        }
+        assert!(got.is_ok(), "sslmode={mode}: {:?}", got.as_ref().err());
     }
 }
 

@@ -51,8 +51,9 @@ vezha-domain = { path = "../vezha-domain", features = ["postgres"] }
 # VEZHA-36 O0: the application crate (layer `application`, edge backend -> application): the outbound ports, held by
 # `AppState::ports`. No feature: the in-memory doubles (`test-support`) are not part of the production build.
 vezha-application = { path = "../vezha-application" }
-# VEZHA-35 PG0b: the Postgres adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). Linked,
-# not used yet: no query is migrated and no call site exists (PG1 wires the first); the unused-deps scan is told so below.
+# VEZHA-35 PG0b: the Postgres adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). Since PG1
+# the composition root (`bootstrap/config.rs`) builds its pool and the process favourites repository and holds the repository
+# as the application's port; no handler names it.
 vezha-adapter-postgres = { path = "../vezha-adapter-postgres" }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
@@ -60,15 +61,6 @@ vezha-adapter-postgres = { path = "../vezha-adapter-postgres" }
 # that the VEZHA-49 test already named as dev-dependencies; only the edge moves from dev to normal.
 rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
 rustls-pki-types = "1"
-
-# cargo-machete (scripts/ci/unused-deps.sh, report only) reads source text: the adapter has no `use` in the backend until PG1.
-# Remove the entry with PG1's first call site.
-[package.metadata.cargo-machete]
-ignored = ["vezha-adapter-postgres"]
-# Cargo's own unused-dependency lint (1.100, `cargo::unused_dependencies`, warn by default) says the same thing on every
-# `cargo check`; the dependency is deliberate until PG1. Remove this table together with the line above.
-[lints.cargo]
-unused_dependencies = "allow"
 
 [build-dependencies]
 protoc-bin-vendored = "3.1.0"

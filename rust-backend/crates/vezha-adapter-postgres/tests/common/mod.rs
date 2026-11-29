@@ -2,6 +2,7 @@
 //! database tier: see rust-backend/TESTING.md, section 2) and the fault-injecting endpoint (`fault.rs`).
 #![allow(dead_code, unused_imports)]
 pub mod fault;
+pub mod favorites_db;
 
 use std::time::Duration;
 
@@ -19,7 +20,9 @@ pub const NEEDS_DATABASE: &str =
 
 /// The admin URL of the disposable server. A host that is not this machine needs `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`
 /// (the backend's harness has the same rule): a test run must never be pointed at a database that holds data by
-/// accident. The adapter's tests create no database and no table outside the session (temporary tables only).
+/// accident. The pool, gate and error tests create no database and no table outside their session (temporary tables only);
+/// the repository tests (PG1, `favorites_db`) create a database of their own, `vezha_pg1_<uuid>`, with the baseline schema,
+/// and drop it when they are done.
 pub fn database_url() -> String {
     let url = std::env::var("VEZHA_TEST_DATABASE_URL").expect(
         "VEZHA_TEST_DATABASE_URL (the disposable Postgres, rust-backend/TESTING.md section 2)",
