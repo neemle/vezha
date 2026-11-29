@@ -10,6 +10,9 @@
 //! * a SOURCE pin for what a constructor cannot see: the ORDER of the fields and their visibility, compared with the text
 //!   of the declaration (the only derive of every entity is `Clone`).
 
+// the typed `let _: (A, B, C, ..) = (..)` of this module ARE the compile-time pin of the field types: a shorter tuple would pin less
+#![allow(clippy::type_complexity)]
+
 use crate::datetime::{self, Timestamp};
 use crate::entities::{
     AlertRule, Cluster, GeoBlock, GlobalGeoBlock, Incident, NotificationChannel, Server, User,

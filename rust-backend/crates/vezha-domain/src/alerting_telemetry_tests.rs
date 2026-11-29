@@ -225,33 +225,33 @@ fn metric_text(rng: &mut Lcg, good: bool) -> String {
     let mut fields: Vec<String> = Vec::new();
     // each field is present most of the time; absent is the `missing field` / `default` edge (never in a good payload, except
     // the labels, which have a default)
-    if good || rng.next() % 12 != 0 {
+    if good || !rng.next().is_multiple_of(12) {
         fields.push(format!(
             "\"metric_key\":{}",
             pick(rng, KEYS, good, GOOD_KEYS)
         ));
     }
-    if rng.next() % 3 != 0 {
+    if !rng.next().is_multiple_of(3) {
         fields.push(format!(
             "\"labels\":{}",
             pick(rng, LABELS, good, GOOD_LABELS)
         ));
     }
-    if good || rng.next() % 12 != 0 {
+    if good || !rng.next().is_multiple_of(12) {
         fields.push(format!(
             "\"value\":{}",
             pick(rng, VALUES, good, GOOD_VALUES)
         ));
     }
-    if rng.next() % 9 == 0 {
+    if rng.next().is_multiple_of(9) {
         fields.push("\"unknown\":{\"x\":[1,2,3]}".to_string());
     }
-    if !good && rng.next() % 17 == 0 {
+    if !good && rng.next().is_multiple_of(17) {
         // a repeated key: the derive refuses it (`duplicate field`)
         fields.push(format!("\"value\":{}", rng.pick(VALUES)));
     }
     // the order of the keys is the payload's own
-    if rng.next() % 2 == 0 {
+    if rng.next().is_multiple_of(2) {
         fields.reverse();
     }
     format!("{{{}}}", fields.join(","))
@@ -259,24 +259,24 @@ fn metric_text(rng: &mut Lcg, good: bool) -> String {
 
 fn payload_text(rng: &mut Lcg) -> String {
     // a third of the corpus is built from valid parts only (any valid combination, the optional cluster id present or not)
-    let good = rng.next() % 3 == 0;
+    let good = rng.next().is_multiple_of(3);
     let mut fields: Vec<String> = Vec::new();
-    if good || rng.next() % 14 != 0 {
+    if good || !rng.next().is_multiple_of(14) {
         fields.push(format!("\"server_id\":{}", pick(rng, IDS, good, GOOD_IDS)));
     }
-    if rng.next() % 3 != 0 {
+    if !rng.next().is_multiple_of(3) {
         fields.push(format!("\"cluster_id\":{}", pick(rng, IDS, good, GOOD_IDS)));
     }
-    if good || rng.next() % 14 != 0 {
+    if good || !rng.next().is_multiple_of(14) {
         fields.push(format!(
             "\"session_id\":{}",
             pick(rng, SESSIONS, good, GOOD_SESSIONS)
         ));
     }
-    if good || rng.next() % 14 != 0 {
+    if good || !rng.next().is_multiple_of(14) {
         fields.push(format!("\"seq\":{}", pick(rng, SEQS, good, GOOD_SEQS)));
     }
-    if good || rng.next() % 14 != 0 {
+    if good || !rng.next().is_multiple_of(14) {
         let metrics = match rng.next() % 12 {
             0 if !good => "null".to_string(),
             1 if !good => "{}".to_string(),
@@ -291,13 +291,13 @@ fn payload_text(rng: &mut Lcg) -> String {
         };
         fields.push(format!("\"metrics\":{metrics}"));
     }
-    if rng.next() % 8 == 0 {
+    if rng.next().is_multiple_of(8) {
         fields.push("\"extra\":null".to_string());
     }
-    if !good && rng.next() % 19 == 0 {
+    if !good && rng.next().is_multiple_of(19) {
         fields.push(format!("\"seq\":{}", rng.pick(SEQS)));
     }
-    if rng.next() % 2 == 0 {
+    if rng.next().is_multiple_of(2) {
         fields.reverse();
     }
     format!("{{{}}}", fields.join(","))
@@ -312,7 +312,7 @@ fn assert_same(text: &str) -> bool {
 
 #[test]
 fn the_moved_payload_reads_the_wire_like_the_old_one_over_a_generated_corpus() {
-    let mut rng = Lcg(0x5EED_D5);
+    let mut rng = Lcg(0x005E_EDD5);
     let (mut accepted, mut refused) = (0usize, 0usize);
     let mut distinct_errors = std::collections::BTreeSet::new();
     for _ in 0..60_000 {
