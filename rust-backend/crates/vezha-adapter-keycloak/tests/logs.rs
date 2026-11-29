@@ -147,6 +147,23 @@ async fn a_transport_error_names_no_url() {
     );
     assert!(!text.contains("logs-url-pw-55"), "{text}");
     assert!(!text.contains("logs-user"), "{text}");
+    // `reqwest::Error` prints the URL of the request (the path of the endpoint included) unless it is told not to: the lines of
+    // the failed calls say what failed, not where
+    let transport: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|l| {
+            l.contains("failed to obtain Keycloak admin token")
+                || l.contains("failed to call OIDC userinfo endpoint")
+        })
+        .collect();
+    assert!(transport.len() >= 2, "{text}");
+    for line in transport {
+        assert!(
+            !line.contains("/realms/") && !line.contains("openid-connect"),
+            "a transport error line names the URL: {line}"
+        );
+    }
 }
 
 #[tokio::test]

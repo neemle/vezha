@@ -118,6 +118,41 @@ async fn a_redirect_to_another_host_is_never_followed_by_any_call() {
     }
 }
 
+/// A stranger on `127.0.0.2` and a provider on `127.0.0.1` that listen on the SAME port: only the host differs.
+async fn provider_and_stranger_on_one_port(status: u16) -> (Server, Server) {
+    let stranger = Server::start_on("127.0.0.2", 0, |_| {
+        Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+    })
+    .await;
+    let port = stranger.addr.port();
+    let location = format!("{}/stolen", stranger.origin());
+    let provider = Server::start_on("127.0.0.1", port, redirecting(status, location)).await;
+    (provider, stranger)
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_host_on_the_same_port_is_not_followed() {
+    // the port is the same, so only the HOST comparison can refuse it (the other test's stranger is on another port as well)
+    for status in [301u16, 302, 303, 307, 308] {
+        let (provider, stranger) = provider_and_stranger_on_one_port(status).await;
+        let idp = identity(&provider);
+        for (name, result) in everything(&idp).await {
+            let err = result.expect_err(name);
+            assert_eq!(
+                err.kind,
+                IdentityErrorKind::Refused { status },
+                "{name} on a {status}"
+            );
+        }
+        assert_eq!(
+            stranger.count(),
+            0,
+            "a {status} to another host was followed: {:?}",
+            stranger.requests()
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_307_does_not_carry_the_client_secret_or_the_password_to_another_host() {
     let stranger = Server::start(|_| Reply::ok_json(&json!({"access_token": "stolen"}))).await;

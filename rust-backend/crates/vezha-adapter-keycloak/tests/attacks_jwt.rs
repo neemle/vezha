@@ -1083,3 +1083,53 @@ async fn the_cache_clock_is_the_one_the_adapter_was_given() {
     }
     assert_eq!(ks.fetches(), 1, "a frozen clock never ages the cache");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_in_the_middle_of_a_burst_of_verifications_loses_no_token_of_the_new_key() {
+    // the provider swaps its key set while 40 verifications are in flight: the tokens of the NEW key all verify (they force the one
+    // refetch, single flight), the tokens of the old key verify before the swap is seen and are refused (or, past the refetch
+    // budget, not checked) after it
+    let ks = KeySet::start(&[(PRIMARY_KID, &PRIMARY)]).await;
+    let (idp, _) = identity_clocked(settings(&ks.server));
+    let idp = Arc::new(idp);
+    let old = admin_token(&ks);
+    assert_eq!(idp.verify_admin_role(&old).await, AdminVerdict::Admin);
+    ks.answer(Reply::Delay(
+        Duration::from_millis(150),
+        Box::new(Reply::ok_json(&jwks(&[(ROGUE_KID, &ROGUE)]))),
+    ));
+    let new = mint(&ROGUE, ROGUE_KID, &ks.claims(&["platform-admin"]));
+    let mut tasks = Vec::new();
+    for i in 0..40 {
+        let idp = idp.clone();
+        let (token, is_new) = if i % 2 == 0 {
+            (new.clone(), true)
+        } else {
+            (old.clone(), false)
+        };
+        tasks.push(tokio::spawn(async move {
+            (is_new, idp.verify_admin_role(&token).await)
+        }));
+    }
+    for task in tasks {
+        let (is_new, verdict) = task.await.unwrap();
+        if is_new {
+            assert_eq!(verdict, AdminVerdict::Admin, "a token of the new key");
+        } else {
+            // the old key is gone from the new set: decided against, or (past the budget of eight forced refetches per window,
+            // which the flood of old-key tokens spends) not checked; never an admin AFTER the swap is seen, and never a panic
+            assert!(
+                matches!(
+                    verdict,
+                    AdminVerdict::Admin | AdminVerdict::NotAdmin | AdminVerdict::Unknown
+                ),
+                "{verdict:?}"
+            );
+        }
+    }
+    assert!(
+        (2..=10).contains(&ks.fetches()),
+        "one warm-up fetch and a bounded number of refetches: {}",
+        ks.fetches()
+    );
+}

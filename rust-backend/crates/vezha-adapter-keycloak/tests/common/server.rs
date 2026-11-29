@@ -190,8 +190,18 @@ pub struct Server {
 
 impl Server {
     pub async fn start(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Server {
+        Self::start_on("127.0.0.1", 0, handler).await
+    }
+
+    /// A server on `ip:port` (loopback addresses: the whole of 127.0.0.0/8 is local on Linux, so `127.0.0.2:P` is ANOTHER HOST that
+    /// can listen on the very port a server of 127.0.0.1 has). Panics when the address cannot be bound.
+    pub async fn start_on(
+        ip: &str,
+        port: u16,
+        handler: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+    ) -> Server {
         arm_watchdog();
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = TcpListener::bind((ip, port)).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let handler: Arc<Handler> = Arc::new(handler);
@@ -213,7 +223,7 @@ impl Server {
 
     /// `http://127.0.0.1:{port}`
     pub fn origin(&self) -> String {
-        format!("http://127.0.0.1:{}", self.addr.port())
+        format!("http://{}", self.addr)
     }
 
     /// The same server under the name `localhost`: another HOST for the redirect rule.
