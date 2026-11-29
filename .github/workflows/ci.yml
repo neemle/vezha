@@ -201,8 +201,9 @@ jobs:
         run: bash scripts/ci/test-adapter-keycloak-deps.sh
 
       # VEZHA-36 O4: the self-test of the SMTP adapter's dependency guard (208 planted cases; item 15 of check-ci-guards.sh holds the step).
+      # 3 -> 5 minutes (QA of O4): 208 cases measured 64 CPU seconds (user 42 + sys 23) on the loaded builder, so 3 minutes was 2.8x, below the 3x rule
       - name: SMTP adapter dependency guard self-test
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: bash scripts/ci/test-adapter-smtp-deps.sh
 
       - name: Conformance guard self-test
