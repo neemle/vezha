@@ -36303,9 +36303,9 @@ The host ran at a load average of 30-70 from the other agents for the whole revi
 ### Leftovers and cleanup
 
 * Containers `r8o0q-w`, `r8o0q-nats`, `r8o0q-redis` (both `--rm`) and `r8o0q-pg` (`--rm`) stopped; `r8o0q-w` removed by name (no `-f`). The trees `/w`, `/wq`, `/wm`, `/wa`, `/h`, `/gt*` lived in the work container and went with it (no recursive `rm` was issued).
-* `cargo clean` of `/target/r8o0q`, `/target/r8o0q-dev`, `/target/r8o0q-h`, `/target/r8o0q-arch`, `/target/r8o0q-rel`, `/target/r8o0q-chk`, `/target/r8o0q-light`; the logs under `/target/r8o0q-logs` deleted by file name. The volumes `vezha-shared-cargo` and `vezha165-target` and every other agent's container and directory were left alone; no volume removed, no builder prune.
+* `cargo clean` of `/target/r8o0q`, `/target/r8o0q-dev`, `/target/r8o0q-h`, `/target/r8o0q-arch`, `/target/r8o0q-rel`, `/target/r8o0q-chk`, `/target/r8o0q-light` (freed 20 GiB in all); the 36 small text logs of the run in `/target/r8o0q-logs` (volume `vezha165-target`) could NOT be deleted: see below. The volumes `vezha-shared-cargo` and `vezha165-target` and every other agent's container and directory were left alone; no volume removed, no builder prune.
 * The scratchpad sub-directory (job scripts, the harness crate, the section drafts, `attack.out`) was deleted by explicit file names.
-* Hook-blocked leftovers: see the final report of the run (none expected).
+* Hook-blocked leftovers: the directory `/target/r8o0q-logs` of the shared volume `vezha165-target` with 36 text logs (a few hundred KB: `plain.log`, `db.log`, `arch-P*.log`, `tip-all.txt`, `main-all.txt`, ...). Every `rm` of a named file in it, through `docker exec`, was refused by the CRR-3 hook ("recursive or wildcard deletion"), and I did not work around it; the owner removes the directory (`rmdir` after the files). Nothing else of the QA is left: `docker ps -a` shows no `r8o0q-*` container; the work container was stopped and removed with `docker rm r8o0q-w` (no `-f`).
 * Branch `run8-o0-qa` only, in the harness worktree; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
 
 ### Verdict: APPROVE WITH NOTES
