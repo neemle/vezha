@@ -70,9 +70,9 @@ mod qa_fix_mutants_tests;
 #[cfg(test)]
 mod qa_mutants_tests;
 #[cfg(test)]
-mod subjects_registry_tests;
-#[cfg(test)]
 mod subjects_registry_qa_tests;
+#[cfg(test)]
+mod subjects_registry_tests;
 #[cfg(test)]
 mod subjects_tests;
 #[cfg(test)]

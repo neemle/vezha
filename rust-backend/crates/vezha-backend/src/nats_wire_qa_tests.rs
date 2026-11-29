@@ -41,7 +41,13 @@ fn big() -> Vec<u8> {
 }
 
 /// (name, subject, reply, payload, the 60-byte header hex computed by the QA script)
-fn golden() -> Vec<(&'static str, String, Option<&'static str>, Vec<u8>, &'static str)> {
+fn golden() -> Vec<(
+    &'static str,
+    String,
+    Option<&'static str>,
+    Vec<u8>,
+    &'static str,
+)> {
     vec![
         (
             "fire-and-forget command (upgrade): no reply subject, first domain tag",
@@ -95,8 +101,16 @@ fn qa_six_messages_computed_by_the_qa_script_are_what_the_envelope_code_makes() 
     let auth = NatsAuth::new(qkey());
     for (name, subject, reply, payload, header) in golden() {
         let made = auth.sign_at_reply(&subject, reply, &payload, QTS, qnonce());
-        assert_eq!(hex::encode(&made[..60]), header, "{name}: the 60-byte header");
-        assert_eq!(&made[60..], payload.as_slice(), "{name}: the payload follows");
+        assert_eq!(
+            hex::encode(&made[..60]),
+            header,
+            "{name}: the 60-byte header"
+        );
+        assert_eq!(
+            &made[60..],
+            payload.as_slice(),
+            "{name}: the payload follows"
+        );
         assert_eq!(made.len(), ENVELOPE_OVERHEAD + payload.len(), "{name}");
         // and the receiving side opens the QA's bytes (fresh memory each time, the clock at the timestamp)
         let wire = made;
@@ -274,7 +288,8 @@ fn families_in(text: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registry_or_is_not_a_subject() {
+fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registry_or_is_not_a_subject()
+ {
     let mut text = String::new();
     text.push_str(crate::source_corpus::MAIN);
     text.push_str(crate::source_corpus::GRPC_MODES_PRODUCTION);
@@ -306,7 +321,11 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
     .iter()
     .map(|s| s.as_str().split('.').nth(1).unwrap().to_string())
     .collect();
-    assert_eq!(known.len(), 10, "ten families, eleven kinds (incident has two)");
+    assert_eq!(
+        known.len(),
+        10,
+        "ten families, eleven kinds (incident has two)"
+    );
     // not NATS subjects: the service-mode names of `ServiceMode::parse_mode_name`, the protobuf package of `include_proto!`
     let not_subjects: BTreeSet<String> = [
         "businessapi",

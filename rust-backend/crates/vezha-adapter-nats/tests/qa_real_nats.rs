@@ -23,9 +23,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use uuid::Uuid;
 use vezha_adapter_nats::NatsEventBus;
-use vezha_application::{
-    BusError, EventBus, Sealer, Subject, SubjectPattern, Subjects,
-};
+use vezha_application::{BusError, EventBus, Sealer, Subject, SubjectPattern, Subjects};
 
 const NEEDS: &str =
     "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)";
@@ -83,8 +81,9 @@ async fn raw_ready(client: &Client, subject: &str, sub: &mut async_nats::Subscri
 }
 
 fn monitor() -> String {
-    std::env::var("VEZHA_TEST_NATS_MONITOR")
-        .expect("needs VEZHA_TEST_NATS_MONITOR (host:8222 of the disposable server started with -m 8222)")
+    std::env::var("VEZHA_TEST_NATS_MONITOR").expect(
+        "needs VEZHA_TEST_NATS_MONITOR (host:8222 of the disposable server started with -m 8222)",
+    )
 }
 
 async fn http_get(path: &str) -> String {
@@ -216,7 +215,11 @@ async fn qa_a_request_cancelled_at_every_phase_leaves_no_subscription_on_the_ser
             for target in [&silent, &nobody] {
                 let _ = tokio::time::timeout(
                     Duration::from_micros(micros),
-                    bus.request(&subject(target), Bytes::from_static(b"x"), Duration::from_secs(60)),
+                    bus.request(
+                        &subject(target),
+                        Bytes::from_static(b"x"),
+                        Duration::from_secs(60),
+                    ),
                 )
                 .await;
             }
@@ -276,7 +279,10 @@ async fn qa_a_panic_in_the_sealer_while_a_request_is_in_flight_leaves_no_subscri
     });
     let request = incoming.next().await.unwrap();
     responder
-        .publish(request.reply.clone().unwrap(), Bytes::from_static(b"anything"))
+        .publish(
+            request.reply.clone().unwrap(),
+            Bytes::from_static(b"anything"),
+        )
         .await
         .unwrap();
     let outcome = asking.await;
@@ -330,7 +336,11 @@ async fn qa_a_zero_timeout_is_a_timeout_or_an_answer_never_a_hang_or_a_leak() {
             .await;
         assert_eq!(outcome, Err(BusError::Timeout));
     }
-    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(settle_to(cid, 0, 100).await, 0);
 }
 
@@ -389,7 +399,8 @@ async fn start_proxy() -> Proxy {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
-async fn qa_a_request_on_a_wedged_connection_ends_at_its_deadline_and_the_inbox_is_unsubscribed_when_the_link_moves_again() {
+async fn qa_a_request_on_a_wedged_connection_ends_at_its_deadline_and_the_inbox_is_unsubscribed_when_the_link_moves_again()
+ {
     let proxy = start_proxy().await;
     let client = async_nats::connect(proxy.addr.clone()).await.unwrap();
     let bus = NatsEventBus::new(client.clone());
@@ -467,11 +478,17 @@ async fn qa_a_flood_of_malformed_messages_is_counted_logged_once_and_does_not_st
     let bus = NatsEventBus::new(client.clone());
     let raw = connect().await;
     let prefix = fresh("flood");
-    let mut sub = bus.subscribe(&pattern(&format!("{prefix}.>"))).await.unwrap();
-    // wait until the server knows the subscription
-    bus.publish(&subject(&format!("{prefix}.ready")), Bytes::from_static(READY))
+    let mut sub = bus
+        .subscribe(&pattern(&format!("{prefix}.>")))
         .await
         .unwrap();
+    // wait until the server knows the subscription
+    bus.publish(
+        &subject(&format!("{prefix}.ready")),
+        Bytes::from_static(READY),
+    )
+    .await
+    .unwrap();
     assert_eq!(sub.next().await.unwrap().payload.as_ref(), READY);
 
     // 50 000 < the 65 536 of the subscription's channel: nothing is lost to the slow consumer rule here
@@ -498,7 +515,10 @@ async fn qa_a_flood_of_malformed_messages_is_counted_logged_once_and_does_not_st
     assert_eq!(got.payload.as_ref(), b"fine");
     assert_eq!(bus.counters().skipped_malformed, N as u64);
     let seen = warns.load(Ordering::SeqCst);
-    eprintln!("flood of {N}: {took:?}, {seen} warn event(s), counters {:?}", bus.counters());
+    eprintln!(
+        "flood of {N}: {took:?}, {seen} warn event(s), counters {:?}",
+        bus.counters()
+    );
     assert!(
         seen <= 2,
         "{seen} warnings for {N} malformed messages: the log is not rate limited"
@@ -514,10 +534,16 @@ async fn qa_a_slow_consumer_loses_messages_and_the_port_says_nothing_about_it() 
     let bus = NatsEventBus::new(client.clone());
     let raw = connect().await;
     let prefix = fresh("slow");
-    let mut sub = bus.subscribe(&pattern(&format!("{prefix}.>"))).await.unwrap();
-    bus.publish(&subject(&format!("{prefix}.ready")), Bytes::from_static(READY))
+    let mut sub = bus
+        .subscribe(&pattern(&format!("{prefix}.>")))
         .await
         .unwrap();
+    bus.publish(
+        &subject(&format!("{prefix}.ready")),
+        Bytes::from_static(READY),
+    )
+    .await
+    .unwrap();
     assert_eq!(sub.next().await.unwrap().payload.as_ref(), READY);
 
     const SENT: usize = 90_000; // async-nats 0.53 default `subscription_capacity` is 64 * 1024 = 65 536
@@ -533,10 +559,19 @@ async fn qa_a_slow_consumer_loses_messages_and_the_port_says_nothing_about_it() 
     while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(500), sub.next()).await {
         delivered += 1;
     }
-    eprintln!("slow consumer: {SENT} published, {delivered} delivered, counters {:?}", bus.counters());
-    assert!(delivered < SENT, "no loss at {SENT} messages: the capacity changed, update this test");
+    eprintln!(
+        "slow consumer: {SENT} published, {delivered} delivered, counters {:?}",
+        bus.counters()
+    );
+    assert!(
+        delivered < SENT,
+        "no loss at {SENT} messages: the capacity changed, update this test"
+    );
     assert_eq!(
-        (bus.counters().skipped_malformed, bus.counters().dropped_unopened),
+        (
+            bus.counters().skipped_malformed,
+            bus.counters().dropped_unopened
+        ),
         (0, 0),
         "the loss is invisible to the counters"
     );
@@ -544,36 +579,48 @@ async fn qa_a_slow_consumer_loses_messages_and_the_port_says_nothing_about_it() 
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
-async fn qa_a_bus_made_with_new_hands_a_foreign_envelope_to_the_caller_raw_so_production_must_always_wire_a_sealer() {
+async fn qa_a_bus_made_with_new_hands_a_foreign_envelope_to_the_caller_raw_so_production_must_always_wire_a_sealer()
+ {
     // PINS A FOOTGUN. `NatsEventBus::new` has no sealer, so the "unkeyed node" rule of `nats_auth` (drop what starts with the
     // envelope magic: a keyed peer is talking, and its 60-byte envelope would be written into an agent's terminal) is not applied.
     // O1b must build the bus with `with_sealer(.., AuthSealer::process_wide())` in EVERY mode, keyed or not, never with `new`.
     let client = connect().await;
     let bare = NatsEventBus::new(client.clone());
-    let guarded = NatsEventBus::with_sealer(client.clone(), Arc::new(Fussy {
-        panic_on_seal: false,
-        panic_on_open_of_inbox: false,
-    }));
+    let guarded = NatsEventBus::with_sealer(
+        client.clone(),
+        Arc::new(Fussy {
+            panic_on_seal: false,
+            panic_on_open_of_inbox: false,
+        }),
+    );
     let raw = connect().await;
     let id = Uuid::new_v4();
     let tunnel = Subjects::tunnel_to_agent(id, "s-qa", "terminal-data").unwrap();
-    let mut bare_sub = bare.subscribe(&SubjectPattern::exact(&tunnel)).await.unwrap();
+    let mut bare_sub = bare
+        .subscribe(&SubjectPattern::exact(&tunnel))
+        .await
+        .unwrap();
     let mut guarded_sub = guarded
         .subscribe(&SubjectPattern::exact(&tunnel))
         .await
         .unwrap();
     // wait until the server knows both subscriptions: a probe through the bare bus comes back on the bare subscription (the
     // guarded one drops it as unopened: its sealer wants its own format)
-    bare.publish(&tunnel, Bytes::from_static(READY)).await.unwrap();
+    bare.publish(&tunnel, Bytes::from_static(READY))
+        .await
+        .unwrap();
     assert_eq!(bare_sub.next().await.unwrap().payload.as_ref(), READY);
     // an envelope-looking payload, as a keyed peer would send it (60 bytes of header then the keystrokes)
     // (the four magic bytes in hex: the guard of this crate refuses the envelope's spelling in code, and this test must not hold it)
     let mut looks_sealed = vec![0x56u8, 0x5a, 0x4e, 0x31];
     looks_sealed.extend_from_slice(&[0u8; 56]);
     looks_sealed.extend_from_slice(b"rm -rf /\n");
-    raw.publish(tunnel.as_str().to_owned(), Bytes::from(looks_sealed.clone()))
-        .await
-        .unwrap();
+    raw.publish(
+        tunnel.as_str().to_owned(),
+        Bytes::from(looks_sealed.clone()),
+    )
+    .await
+    .unwrap();
     raw.flush().await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(10), bare_sub.next())
         .await
