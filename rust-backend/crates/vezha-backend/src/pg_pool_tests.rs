@@ -566,7 +566,7 @@ fn the_production_acquire_bound_is_five_seconds_and_the_lifetime_thirty_minutes(
         "a lifetime shorter than a minute would reconnect all the time"
     );
     // the order the deployment relies on: the pool's 503 arrives before the caller's own bound
-    let grpc = include_str!("grpc_modes.rs");
+    let grpc = crate::source_corpus::GRPC_MODES;
     assert!(
         grpc.contains("StdDuration::from_secs(15)"),
         "ENROLMENT_DB_CALL_TIMEOUT is 15 s"

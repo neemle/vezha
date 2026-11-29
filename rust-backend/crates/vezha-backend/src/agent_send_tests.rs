@@ -722,13 +722,11 @@ fn a_guard_dropped_with_no_runtime_left_does_nothing_and_does_not_panic() {
 
 // ---- source pins -----------------------------------------------------------------------------
 
-/// The production part of `grpc_modes.rs` (its own test module cut off).
+/// The production code of the gRPC module tree (`grpc_modes.rs` and its production child modules, each cut
+/// at its own first test module: VEZHA-37 G1a). The cut that stood here (`mod tests`) matched no module of
+/// the file and read all of it.
 fn production_source() -> &'static str {
-    let source = include_str!("grpc_modes.rs");
-    source
-        .split("\n#[cfg(test)]\nmod tests")
-        .next()
-        .expect("a production part")
+    crate::source_corpus::GRPC_MODES_PRODUCTION
 }
 
 /// `source` without its comment lines (the pins look at code, and a comment may quote it).

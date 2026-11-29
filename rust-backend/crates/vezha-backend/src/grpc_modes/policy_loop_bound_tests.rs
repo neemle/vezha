@@ -122,7 +122,7 @@ async fn a_policy_tick_on_a_database_that_never_answers_ends_at_the_bound_and_th
 /// helper and the loop is given the runtime's own bound.
 #[test]
 fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit() {
-    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let grpc = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     let start = grpc.find("async fn run_policy_loop(").expect("the loop");
     let end = grpc[start..]
         .find("pub(crate) async fn compute_license_days(")
@@ -152,7 +152,7 @@ fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit() {
 /// lock on the server makes the pin give up and the tick go on to send the PolicyUpdate.
 #[test]
 fn the_pin_of_a_refresh_comes_last_in_its_step_and_has_a_bound_of_its_own() {
-    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let grpc = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     let start = grpc.find("async fn run_policy_loop(").expect("the loop");
     let end = grpc[start..]
         .find("pub(crate) async fn compute_license_days(")

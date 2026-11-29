@@ -2003,7 +2003,7 @@ fn the_error_chain_of_a_warning_names_every_cause_in_order() {
     );
 }
 
-const GRPC_MODES_SOURCE: &str = include_str!("grpc_modes.rs");
+const GRPC_MODES_SOURCE: &str = crate::source_corpus::GRPC_MODES;
 
 /// The log sites of a `tokio_postgres` error (VEZHA-229 TL): none prints the error's `Debug` form
 /// (`?err`), which carries the DETAIL of a constraint failure (the failing row, a one-time code

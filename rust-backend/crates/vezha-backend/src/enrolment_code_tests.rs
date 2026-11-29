@@ -23,7 +23,7 @@ use crate::grpc_modes::{
 use crate::oidc_stub::SeedUser;
 use crate::pg_test_harness::TestDb;
 
-const GRPC_MODES_SOURCE: &str = include_str!("grpc_modes.rs");
+const GRPC_MODES_SOURCE: &str = crate::source_corpus::GRPC_MODES;
 const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 // ---------------------------------------------------------------------------

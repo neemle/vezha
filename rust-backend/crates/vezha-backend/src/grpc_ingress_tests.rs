@@ -12867,11 +12867,22 @@ async fn a_fresh_agent_keeps_its_trial_through_the_policy_refresh_in_zones_a_day
 /// `source` with its comments (`//`, `///`, nested `/* */`) and the contents of its string and
 /// character literals blanked out (newlines kept, so line numbers still match), and cut off at
 /// the top-level `#[cfg(test)] mod`: what is left is the production code a call can hide in.
+///
+/// Cuts ONE text at its first `#[cfg(test)] mod`: a scan of the gRPC module tree reads the corpus's per-file
+/// production code (`source_corpus::grpc_modes_production_files`), where every file is already cut at its own
+/// first test module, and passes each file through here only to blank it (VEZHA-37 G1a).
 pub(crate) fn production_code_only(source: &str) -> String {
     let source = source
         .split("\n#[cfg(test)]\nmod ")
         .next()
         .expect("a split has a first part");
+    blank_comments_and_literals(source)
+}
+
+/// `source` with its comments and the contents of its string and character literals blanked out (newlines kept, so
+/// line numbers still match), the whole text, no cut: the half of [`production_code_only`] that the position
+/// guard of `source_corpus` also needs on the text AFTER a test module.
+pub(crate) fn blank_comments_and_literals(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
     let mut i = 0;
@@ -13016,8 +13027,11 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
     // off: `grpc_modes.rs` has an inline one) for the identifiers of the application's clock,
     // so `crate::datetime::today ()`, a `use ... today`, a function pointer and a call split
     // over lines are all found, and a mention in a comment or a string is not.
-    for (file, source) in [
-        ("grpc_modes.rs", include_str!("grpc_modes.rs")),
+    // The gRPC module tree is read through the source corpus (VEZHA-37 G1a): `grpc_modes.rs` and every
+    // production child module, each already cut at its own first test module, so the code a cut moves
+    // out of the root file is scanned where it lands.
+    let mut scanned: Vec<(&str, &str)> = crate::source_corpus::grpc_modes_production_files();
+    scanned.extend([
         ("alert_eval.rs", include_str!("alert_eval.rs")),
         // the cooldown windows that moved out of alert_eval.rs (VEZHA-34 D3a)
         (
@@ -13043,7 +13057,8 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
             "policy.rs",
             include_str!("../../vezha-domain/src/policy.rs"),
         ),
-    ] {
+    ]);
+    for (file, source) in scanned {
         for (line, word) in identifiers_with_lines(&production_code_only(source)) {
             assert!(
                 !matches!(word, "today" | "tomorrow" | "now_utc"),
@@ -13051,7 +13066,7 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
             );
         }
     }
-    let grpc = include_str!("grpc_modes.rs");
+    let grpc = crate::source_corpus::GRPC_MODES;
     let trial = grpc
         .split("fn redeem_join_otp_sql(")
         .nth(1)

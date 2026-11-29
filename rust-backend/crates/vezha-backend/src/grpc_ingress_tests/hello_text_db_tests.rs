@@ -111,7 +111,7 @@ async fn the_one_statement_redeem_of_a_join_stores_the_sanitised_os_and_hostname
     assert_eq!(after.licences - before.licences, 1);
     assert_eq!(after.assignments - before.assignments, 1);
     // and the call site passes the sanitised value (a source pin next to the behaviour)
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let call = source
         .split("let redeemed = redeem_join_otp(")
         .nth(1)
