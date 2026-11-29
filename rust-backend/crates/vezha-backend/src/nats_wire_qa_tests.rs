@@ -221,6 +221,42 @@ fn qa_what_the_call_sites_seal_the_sealer_opens_and_the_other_way_round_once_onl
     );
 }
 
+/// The `[[ignore]]` of the arch gate makes `subjects/registry.rs` a blanket (no `infra-literal-nats` finding is ever raised inside it):
+/// the families it spells in CODE lines are exactly the families of the kinds, so a new family there needs a `SubjectKind`, a seal
+/// decision and a test. (The application crate cannot read its own source: `check-application-deps.sh` refuses `include_str!`.)
+#[test]
+fn qa_the_registry_file_spells_exactly_the_families_of_its_kinds() {
+    let source = include_str!("../../vezha-application/src/subjects/registry.rs");
+    let code: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let spelled = families_in(&code);
+    let id = uuid::Uuid::nil();
+    let of_kinds: BTreeSet<String> = [
+        Subjects::cmd(id),
+        Subjects::config(id),
+        Subjects::tunnel_to_agent(id, "s", "k").unwrap(),
+        Subjects::tunnel_out("s", "k", id).unwrap(),
+        Subjects::tunnel_mode("s", id).unwrap(),
+        Subjects::telemetry_accepted(),
+        Subjects::alert_rules_changed(),
+        Subjects::presence(),
+        Subjects::incident_started(),
+        Subjects::incident_resolved(),
+        Subjects::notification_request(),
+    ]
+    .iter()
+    .map(|s| s.as_str().split('.').nth(1).unwrap().to_string())
+    .collect();
+    assert_eq!(
+        spelled, of_kinds,
+        "registry.rs spells a family that no SubjectKind has (or a kind has no literal): the arch gate does not look inside this \
+         file (the [[ignore]] is a blanket), so a new family needs a SubjectKind, a seal decision and a golden test HERE"
+    );
+}
+
 /// Every text that follows a `"vezha.` in the production source, up to the end of its first token.
 fn families_in(text: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();

@@ -26,7 +26,8 @@
 #      entry inherits from `[workspace.dependencies]`;
 #   3. `[features]` of the crate: none (a feature that configures another crate switches it on in the production build);
 #   4. no build script (`build =` key, `build.rs`), NO `[patch]` / `[replace]` at all in the workspace manifest, no `[source]` / `[patch]` /
-#      `[replace]` / `[registries]` table in rust-backend/.cargo/config.toml;
+#      `[replace]` / `[registries]` table in ANY `.cargo/config(.toml)` cargo can read from where it runs: the repository root,
+#      rust-backend/ and each crate directory (QA of VEZHA-36 O1a: only rust-backend/.cargo was read);
 #   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `async-nats` in any table, under any name, except
 #      `vezha-backend` (see the ratchet above) and the adapter itself; and only `vezha-backend` may name `vezha-adapter-nats` (an adapter
 #      never depends on another adapter, the application and the domain never on an adapter);
@@ -36,7 +37,9 @@
 #   7. Cargo.lock: the entry of vezha-adapter-nats lists only allowed dependencies; no package of the lock is one of the banned C / forbidden
 #      crates (chrono, aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls: the lock-wide bans of audit-gate and the musl image); no
 #      other WORKSPACE package of the lock depends on async-nats except `vezha-backend` and the adapter; every package of the lock comes
-#      from the crates.io registry (a workspace member has no source).
+#      from the crates.io registry (a workspace member has no source); exactly ONE `async-nats` package (QA: a second was invisible).
+#   Not a skip: a manifest named vezha-adapter-nats in another directory of rust-backend/crates (the adapter moved out of the path this
+#   script reads) is a failure, the "no adapter crate" skip is for the partial copies of the other self-tests only (QA).
 #   scripts/ci/test-adapter-nats-deps.sh is the self-test (planted evasions on a copy).
 # --cargo-tree (needs cargo and the locked graph; for a local proof): the DIRECT dependencies of the crate (normal, build, dev, every
 #   target) are the allowed ones; no banned crate is anywhere in the graph of the crate; and the features cargo RESOLVES for async-nats

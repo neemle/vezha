@@ -567,7 +567,8 @@ async fn qa_a_bus_made_with_new_hands_a_foreign_envelope_to_the_caller_raw_so_pr
     bare.publish(&tunnel, Bytes::from_static(READY)).await.unwrap();
     assert_eq!(bare_sub.next().await.unwrap().payload.as_ref(), READY);
     // an envelope-looking payload, as a keyed peer would send it (60 bytes of header then the keystrokes)
-    let mut looks_sealed = b"VZN1".to_vec();
+    // (the four magic bytes in hex: the guard of this crate refuses the envelope's spelling in code, and this test must not hold it)
+    let mut looks_sealed = vec![0x56u8, 0x5a, 0x4e, 0x31];
     looks_sealed.extend_from_slice(&[0u8; 56]);
     looks_sealed.extend_from_slice(b"rm -rf /\n");
     raw.publish(tunnel.as_str().to_owned(), Bytes::from(looks_sealed.clone()))

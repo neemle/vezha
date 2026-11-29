@@ -1,8 +1,9 @@
 //! VEZHA-36 O1a QA: the `[[ignore]]` of the arch gate (`infra-literal-nats`, the file `subjects/registry.rs`) is a BLANKET over that
-//! file: a new `"vezha.<family>..."` literal added there is invisible to the gate. These tests are the net under it: the families the
-//! file spells in code are exactly the families of the kinds, and the seal decision of each family is its kinds' decision (a family
-//! added without a decision would be PLAIN, because `Subjects::seal_of` defaults to plain: a sensitive family on the wire in the
-//! clear).
+//! file: a new `"vezha.<family>..."` literal added there is invisible to the gate. This test is the net under it, together with the
+//! backend's `nats_wire_qa_tests::qa_the_registry_file_spells_exactly_the_families_of_its_kinds` (which reads the source text of
+//! `registry.rs`: this crate may not use `include_str!`, `check-application-deps.sh` refuses it): the seal decision of each family is
+//! its kinds' decision, never mixed (a family added without a decision would be PLAIN, because `Subjects::seal_of` defaults to
+//! plain: a sensitive family on the wire in the clear).
 
 use std::collections::BTreeSet;
 
@@ -38,34 +39,6 @@ fn family_of(subject: &Subject) -> String {
 }
 
 #[test]
-fn qa_the_registry_file_spells_exactly_the_families_of_its_kinds() {
-    let source = include_str!("subjects/registry.rs");
-    // code lines only: the doc comments name every family on purpose
-    let code: String = source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut spelled = BTreeSet::new();
-    let mut rest = code.as_str();
-    while let Some(at) = rest.find("\"vezha.") {
-        let after = &rest[at + "\"vezha.".len()..];
-        let family: String = after
-            .chars()
-            .take_while(|c| !matches!(c, '.' | '"' | '{'))
-            .collect();
-        spelled.insert(family);
-        rest = after;
-    }
-    let of_kinds: BTreeSet<String> = samples().iter().map(|(_, s)| family_of(s)).collect();
-    assert_eq!(
-        spelled, of_kinds,
-        "registry.rs spells a family that no SubjectKind has (or a kind has no literal): the arch gate does not look inside this \
-         file (the [[ignore]] is a blanket), so a new family needs a SubjectKind, a seal decision and a golden test HERE"
-    );
-}
-
-#[test]
 fn qa_the_seal_decision_of_every_family_is_the_decision_of_its_kinds_and_never_mixed() {
     let mut by_family: std::collections::BTreeMap<String, BTreeSet<&'static str>> =
         Default::default();
@@ -77,12 +50,13 @@ fn qa_the_seal_decision_of_every_family_is_the_decision_of_its_kinds_and_never_m
             "{}: seal_of disagrees with the kind",
             kind.name()
         );
-        by_family.entry(family_of(&subject)).or_default().insert(
-            match kind.seal() {
+        by_family
+            .entry(family_of(&subject))
+            .or_default()
+            .insert(match kind.seal() {
                 Seal::Sealed => "sealed",
                 Seal::Plain => "plain",
-            },
-        );
+            });
     }
     for (family, decisions) in &by_family {
         assert_eq!(

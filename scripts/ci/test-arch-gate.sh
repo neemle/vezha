@@ -506,7 +506,10 @@ expect_rc 2 "ratchet: a baseline line without a file is refused"
 
 # ---- 13. the real repository's configuration loads (a config typo must not hide until CI)
 if [ -z "${ARCH_TEST_SKIP_REAL:-}" ] && [ -f "$root/ci/arch/architecture.toml" ] && [ -d "$root/rust-backend/crates" ]; then
-  run --root "$root" --config "$root/ci/arch/architecture.toml" --mode report
+  # the REAL configuration is judged by the real date: the fixtures pin ARCH_CHECK_TODAY to 2026-06-01 (their waiver dates are tied to it),
+  # and a real waiver such as the subject registry's `[[ignore]]` (expires 2027-02-25, VEZHA-36 O1a) is more than 180 days ahead of THAT
+  # day, so the pinned date made this section (and four checks after it) fail on the branch that adds the waiver (QA of VEZHA-36 O1a)
+  ARCH_CHECK_TODAY=$(date -u +%Y-%m-%d) run --root "$root" --config "$root/ci/arch/architecture.toml" --mode report
   expect_rc 0 "ci/arch/architecture.toml parses and the repository scans in report mode"
   # A2: a module that lands before its [[module]] entry is a baseline group of the ratchet (the gate fails on a NEW
   # one), so this check does not insist on 0 any more: the scan may not hold MORE unmapped files than the baseline.
