@@ -90,6 +90,28 @@ fn the_repository_pool_is_built_from_the_business_string_and_refuses_what_it_can
     assert!(!format!("{config:?}").contains(PASSWORD));
 }
 
+/// F-2 (PG1 QA, closed at the PG1 integration): the repository pool is built WITHOUT dialling (no runtime, no server: a port nothing
+/// listens on is not an error of the construction), and the TLS refusal (F2) is still a refusal of the construction, naming the key.
+/// What the pool holds on the server after the start and after a call is counted in `app_config_tests.rs`
+/// (`the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_uses_it`, database tier).
+#[test]
+fn the_repository_pool_is_built_without_dialling_and_still_refuses_tls_at_construction() {
+    let started = std::time::Instant::now();
+    assert!(
+        crate::bootstrap::config::open_process_favorites("postgres://nobody@127.0.0.1:1/none", 10)
+            .is_ok()
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    for raw in [dotnet("SSL Mode=Require"), dotnet("SSL=true")] {
+        let shown = crate::bootstrap::config::open_process_favorites(&raw, 10)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("refused at the construction");
+        assert!(shown.contains("TLS"), "{shown}");
+        assert!(!shown.contains(PASSWORD), "{shown}");
+    }
+}
+
 /// A state whose pool never connects: the favourites port of the state is the ADAPTER (a typed refusal of the pool, with the
 /// cause), not the placeholder (`NotWired`), and building the state did not dial.
 #[tokio::test]

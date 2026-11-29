@@ -244,19 +244,19 @@ pub(crate) async fn build_app_state_from(
     // exists when the process ends with this error.
     let business_connection = require_business_connection(config.business_db_url.clone())?;
     let business_db = open_business_pool(&business_connection).await?;
-    // VEZHA-35 PG1: the process favourites repository (the Postgres adapter, on a pool of its own next to the in-tree one),
-    // opened with ONE connection so that a start that cannot reach the database through it fails here, with the reason (QA
-    // F5), and not at the first request. A connection string that asks for TLS this build cannot give is refused here as well
-    // (QA F2). The backend holds the repository as the application's port: it never names the adapter's pool.
-    let favorites =
-        open_process_favorites(&business_connection, business_db.stats().max_size).await?;
+    // VEZHA-35 PG1: the process favourites repository (the Postgres adapter, on a pool of its own next to the in-tree one). The
+    // pool is lazy (QA F-2): no connection of its own until the first favourites call, the in-tree pool above has just proved the
+    // database reachable. A connection string that asks for TLS this build cannot give is refused here as well (QA F2). The
+    // backend holds the repository as the application's port: it never names the adapter's pool.
+    let favorites = open_process_favorites(&business_connection, business_db.stats().max_size)?;
     assemble_app_state_with(config, web_root, agent_hub, business_db, favorites).await
 }
 
 /// The most connections the repositories' pool may open (VEZHA-35 PG1). Two pools of one process share one Postgres
 /// (`max_connections`, the rule of `PoolConfig::default_max_size`: the sum of the sizes over all replicas stays at 70 or below), and
 /// until PG2 moves the rest of the statements the repositories carry the favourites routes only, a handful of calls a minute:
-/// the pool grows on demand from one connection, and this is its ceiling. The size of the in-tree pool is the other ceiling
+/// the pool is lazy and grows on demand, and this is its ceiling (the adapter has no idle timeout: once a favourites call has
+/// opened them, up to this many connections stay, until PG2 makes the in-tree pool and this one a single pool; see TESTING.md). The size of the in-tree pool is the other ceiling
 /// (`DB_POOL_MAX_SIZE` makes both smaller).
 pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 4;
 
@@ -274,18 +274,18 @@ pub(crate) fn repository_pool_config(
     .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))
 }
 
-/// The process favourites repository on a pool of its own with its first connection open (the start of a process that cannot reach
-/// its database fails, with the reason), held as the application's port.
-pub(crate) async fn open_process_favorites(
+/// The process favourites repository on a pool of its own, held as the application's port. The pool is LAZY (PG1 QA F-2, closed at
+/// the PG1 integration): it dials nothing until the first favourites call, as the old code did (the favourites routes took their
+/// connection from the in-tree business pool, which the start had already proved reachable; the repository's pool added one
+/// connection at start and kept up to four forever, per business-api replica). A string the adapter cannot honour (TLS) is
+/// still refused HERE, at construction, naming the key (QA F2): `repository_pool_config` is the adapter's own configuration check.
+pub(crate) fn open_process_favorites(
     connection: &str,
     business_pool_size: usize,
 ) -> Result<Arc<dyn vezha_application::ProcessFavorites>> {
     let config = repository_pool_config(connection, business_pool_size)?;
-    let repository = vezha_adapter_postgres::PgProcessFavorites::connect(&config)
-        .await
-        .map_err(|e| {
-            anyhow!("the business database is unreachable through the repository pool: {e}")
-        })?;
+    let repository = vezha_adapter_postgres::PgProcessFavorites::lazy(&config)
+        .map_err(|e| anyhow!("the repository pool cannot be built: {e}"))?;
     Ok(Arc::new(repository))
 }
 
@@ -351,7 +351,7 @@ pub(crate) async fn assemble_app_state(
 }
 
 /// The state of the process around the in-tree pool and the favourites repository (the production start opened the latter
-/// with its first connection, [`open_process_favorites`]).
+/// with a lazy pool, [`open_process_favorites`]).
 pub(crate) async fn assemble_app_state_with(
     config: AppConfig,
     web_root: PathBuf,
