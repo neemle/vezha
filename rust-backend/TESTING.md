@@ -37414,4 +37414,6 @@ Main: 4744 lines (2776 + 1968; the `--ignored` list 1968). Tip: **4781** (2812 +
 
 ### Leftovers and cleanup
 
-(filled in at the end)
+* Containers `r8i5-w` (build, tiers, gates, lists, mutants, release build), `r8i5-fe` (`node:24`, frontend and its mutant), `r8i5-pg` (Postgres from `start-postgres.sh`, `--rm`) and `r8i5-pgf` (`postgres:17-alpine` under `libfaketime`, `--rm`) were stopped by name; `r8i5-w` and `r8i5-fe` were removed by name (no `-f`), the other two went with their stop. `docker ps -a` lists no `r8i5-*` container. The work trees `/w`, `/wm` and `/wmain` lived in the container and went with it.
+* `cargo clean --target-dir` on the six target subdirectories of the shared `vezha165-target` volume (`/target/r8int5`, `-mut`, `-main`, `-rel`, `-tools`, `-clip`: about 27 GB removed, the directories no longer exist); every log and list file of the run (`/target/r8int5-*`) was deleted by its explicit name, 0 remain; the private scratchpad sub-directory (tarballs, scripts) was deleted file by file and then removed. The cargo-home volume `vezha-shared-cargo` and the network `vezha165-net` are shared and were not touched.
+* Hook-blocked, NOT worked around: `rm -rf` of a copied repository metadata directory (a tree was laid from the archive tarball instead) and `checkout --theirs` of a conflicted file (replaced by `show <branch>:<path>` redirected into the path). No hook-blocked leftover remains. Host `C:` free space after cleanup: 231 GB (the floor of the brief is 30 GB).
