@@ -1,0 +1,36 @@
+[package]
+name = "vezha-adapter-keycloak"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-36 O3: the Keycloak adapter of the hexagon (layer `adapters` of ci/arch/architecture.toml): `KeycloakIdentity` implements the
+# `IdentityAdmin` and `TokenVerifier` ports of `vezha-application` over `reqwest` (every HTTP exchange with the identity provider:
+# the admin REST API, the token endpoint, userinfo, the JWKS fetch) and `jsonwebtoken` (the local check of an access token's
+# signature, issuer and expiry). Allowed dependencies (scripts/ci/check-adapter-keycloak-deps.sh pins them against Cargo.lock and the
+# text of the source): the two sibling crates `vezha-application` and `vezha-domain` (the closed edge set: adapters -> application +
+# domain; never the backend, never another adapter), the TWO client crates `reqwest` and `jsonwebtoken`, and `async-trait`, `serde`,
+# `serde_json`, `tokio` (the locks of the key-set cache), `tracing`. All of them are workspace entries the backend already uses, with
+# the backend's own features: this crate adds NO package to Cargo.lock, only itself and its edges. reqwest stays at 0.12 with the
+# `rustls-tls` feature (the hold documented at the workspace entry: the TLS provider is ring, not aws-lc-rs).
+
+[dependencies]
+async-trait = { workspace = true }
+jsonwebtoken = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# `sync`: the RwLock and the single-flight Mutex of the key-set cache (the same features the backend's tokio already unifies).
+tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true }
+vezha-application = { path = "../vezha-application" }
+# the rate-limited warning of an unverifiable token (`LogGate`), the backend's own gate
+vezha-domain = { path = "../vezha-domain" }
+
+[dev-dependencies]
+# TEST ONLY: `#[tokio::test]`, the hand-written HTTP servers of the wire tests (raw TCP: `net`, `io-util`), timers (`time`).
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util"] }
+# TEST ONLY: unique e-mail addresses for the real-Keycloak tests.
+uuid = { workspace = true, features = ["v4"] }
+# TEST ONLY: the in-memory double and the contract suites (`port_contract_*`) the real-Keycloak tests run the adapter through.
+vezha-application = { path = "../vezha-application", features = ["test-support"] }
