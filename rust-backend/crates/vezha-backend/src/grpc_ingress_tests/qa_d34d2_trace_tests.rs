@@ -34,6 +34,38 @@ fn normalise(world: &World, text: &str) -> String {
     text
 }
 
+/// `expires=Some(<unix seconds>)` becomes `expires=Some(+30d 23:59:59Z)`: the licence of a test server ends `+30d` from
+/// the database's today, so an absolute time in the expected text is right on the one day the text was written and red on
+/// every other (the first red day was 2026-11-29, a day after the text was written). The offset and the time of the day
+/// are what the test pins, as `render_welcome` does for the Welcome.
+fn expiry_as_an_offset(world: &World, text: &str) -> String {
+    const KEY: &str = "expires=Some(";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        let (head, tail) = rest.split_at(at + KEY.len());
+        out.push_str(head);
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        match tail[..digits].parse::<i64>() {
+            Ok(seconds) if tail[digits..].starts_with(')') => {
+                let moment = datetime::from_unix(seconds, 0).expect("a timestamp");
+                let day = world.day_offset(datetime::test_support::day_of(moment));
+                let of_day = seconds.rem_euclid(86_400);
+                out.push_str(&format!(
+                    "{day} {:02}:{:02}:{:02}Z",
+                    of_day / 3600,
+                    of_day % 3600 / 60,
+                    of_day % 60
+                ));
+            }
+            _ => out.push_str(&tail[..digits]),
+        }
+        rest = &tail[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 struct Trace {
     out: String,
     overhead: i64,
@@ -57,7 +89,7 @@ impl Trace {
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
         let before = commits(&world.db).await;
-        let answer = what.await;
+        let answer = expiry_as_an_offset(world, &what.await);
         let after = commits(&world.db).await;
         drop(guard);
         let mut lines: Vec<String> = normalise(world, &buffer.text())
