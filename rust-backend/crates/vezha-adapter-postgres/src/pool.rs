@@ -230,7 +230,9 @@ impl PgPool {
             .await
             .map_err(RepoError::from)?;
         if one != 1 {
-            return Err(RepoError::Internal("the liveness probe did not answer 1".into()));
+            return Err(RepoError::Internal(
+                "the liveness probe did not answer 1".into(),
+            ));
         }
         drop(conn);
         Ok(Health {

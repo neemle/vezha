@@ -62,6 +62,10 @@ rustls-pki-types = "1"
 # Remove the entry with PG1's first call site.
 [package.metadata.cargo-machete]
 ignored = ["vezha-adapter-postgres"]
+# Cargo's own unused-dependency lint (1.100, `cargo::unused_dependencies`, warn by default) says the same thing on every
+# `cargo check`; the dependency is deliberate until PG1. Remove this table together with the line above.
+[lints.cargo]
+unused_dependencies = "allow"
 
 [build-dependencies]
 protoc-bin-vendored = "3.1.0"
