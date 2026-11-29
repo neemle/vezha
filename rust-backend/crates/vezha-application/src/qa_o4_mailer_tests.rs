@@ -100,3 +100,73 @@ fn an_unconfigured_double_neither_delivers_nor_consumes_a_queued_failure() {
     assert!(mailer.sent().is_empty() && mailer.limits_used().is_empty());
     assert!(RecordingMailer::new().is_configured());
 }
+
+// ---- two more broken mailers: the lines of the contracts that no broken mailer turned red (mutants D11 and D12 of the QA) --------------------------
+
+use std::sync::Mutex;
+
+use crate::testing::{port_contract_mailer_disabled, port_contract_mailer_hostile_input};
+
+/// Refuses what the double refuses, and delivers every good mail to somebody else.
+struct WrongRecipient {
+    outbox: Mutex<Vec<Mail>>,
+}
+
+#[async_trait::async_trait]
+impl Mailer for WrongRecipient {
+    async fn send(&self, mail: &Mail, limits: MailLimits) -> Result<(), MailError> {
+        RecordingMailer::new().send(mail, limits).await?;
+        self.outbox.lock().unwrap().push(Mail {
+            to: "evil@example.test".to_string(),
+            ..mail.clone()
+        });
+        Ok(())
+    }
+}
+
+/// Says it has no relay, but looks at the address before it says so.
+struct AddressFirst;
+
+#[async_trait::async_trait]
+impl Mailer for AddressFirst {
+    async fn send(&self, mail: &Mail, limits: MailLimits) -> Result<(), MailError> {
+        RecordingMailer::new().send(mail, limits).await?;
+        Err(MailError::NotConfigured)
+    }
+
+    fn is_configured(&self) -> bool {
+        false
+    }
+}
+
+fn panic_text(run: impl FnOnce()) -> String {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .expect_err("the contract must turn red on this mailer");
+    caught
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| caught.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_mailer_that_delivers_to_another_recipient_fails_the_hostile_input_contract() {
+    let mailer = WrongRecipient {
+        outbox: Mutex::new(Vec::new()),
+    };
+    let outbox = || mailer.outbox.lock().unwrap().clone();
+    let text = panic_text(|| {
+        block_on(port_contract_mailer_hostile_input(
+            &mailer,
+            "someone@example.test",
+            &outbox,
+        ));
+    });
+    assert!(text.contains("the one recipient is the one asked for"), "{text}");
+}
+
+#[test]
+fn a_mailer_with_no_relay_that_looks_at_the_address_first_fails_the_disabled_contract() {
+    let text = panic_text(|| block_on(port_contract_mailer_disabled(&AddressFirst, "a@example.test")));
+    assert!(text.contains("every send with no relay is NotConfigured"), "{text}");
+}
