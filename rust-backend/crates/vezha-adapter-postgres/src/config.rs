@@ -262,12 +262,16 @@ mod tests {
         );
         // the port defaults to 5432, `dbname` and `user` are accepted spellings, no password is fine
         let got = normalize_connection_string("host=h;dbname=d;user=u").unwrap();
-        assert_eq!(got, "host='h' port='5432' dbname='d' user='u' sslmode=disable");
+        assert_eq!(
+            got,
+            "host='h' port='5432' dbname='d' user='u' sslmode=disable"
+        );
     }
 
     #[test]
     fn a_quote_or_a_backslash_in_a_value_is_escaped() {
-        let got = normalize_connection_string(r"Host=h;Database=d;Username=u;Password=a'b\c").unwrap();
+        let got =
+            normalize_connection_string(r"Host=h;Database=d;Username=u;Password=a'b\c").unwrap();
         assert!(got.contains(r"password='a\'b\\c'"), "{got}");
     }
 
@@ -282,9 +286,10 @@ mod tests {
             assert!(e.contains(needle), "{e}");
         }
         // a password with a `;` splits into a segment with no `=`: the error names the position, not the text
-        let e = normalize_connection_string("Host=h;Database=d;Username=u;Password=ab;cd-secret-tail")
-            .unwrap_err()
-            .to_string();
+        let e =
+            normalize_connection_string("Host=h;Database=d;Username=u;Password=ab;cd-secret-tail")
+                .unwrap_err()
+                .to_string();
         assert!(e.contains("segment 5"), "{e}");
         assert!(!e.contains("secret"), "{e}");
     }
@@ -296,7 +301,10 @@ mod tests {
             .with_statement_timeout(Duration::from_millis(250))
             .dial_string()
             .unwrap();
-        assert_eq!(url, "postgres://u@h/db?options=-c%20statement_timeout%3D250");
+        assert_eq!(
+            url,
+            "postgres://u@h/db?options=-c%20statement_timeout%3D250"
+        );
         let url = PgConfig::new("postgres://u@h/db?sslmode=disable", 2)
             .unwrap()
             .with_statement_timeout(Duration::from_secs(15))
@@ -360,7 +368,10 @@ mod tests {
     fn debug_never_prints_the_connection_string() {
         let c = PgConfig::new("postgres://app:hunter2@h/db", 3).unwrap();
         let shown = format!("{c:?}");
-        assert!(!shown.contains("hunter2") && !shown.contains("postgres://"), "{shown}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("postgres://"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -368,7 +379,11 @@ mod tests {
         assert_eq!(resolve_max_size(10, None), 10);
         assert_eq!(resolve_max_size(10, Some("  ")), 10);
         assert_eq!(resolve_max_size(10, Some(" 7 ")), 7);
-        assert_eq!(resolve_max_size(10, Some("0")), 10, "zero would never hand a connection out");
+        assert_eq!(
+            resolve_max_size(10, Some("0")),
+            10,
+            "zero would never hand a connection out"
+        );
         assert_eq!(resolve_max_size(10, Some("many")), 10);
         assert_eq!(resolve_max_size(10, Some("-3")), 10);
     }
