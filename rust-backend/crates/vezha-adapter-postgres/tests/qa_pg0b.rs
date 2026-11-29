@@ -46,6 +46,10 @@ fn in_secs(n: u64) -> TokioInstant {
     TokioInstant::now() + Duration::from_secs(n)
 }
 
+fn in_ms(n: u64) -> TokioInstant {
+    TokioInstant::now() + Duration::from_millis(n)
+}
+
 /// A clock the test moves by hand.
 fn manual_clock() -> (Clock, Arc<std::sync::Mutex<Instant>>) {
     let now = Arc::new(std::sync::Mutex::new(Instant::now()));
@@ -180,7 +184,7 @@ async fn qa_a_success_of_one_class_clears_the_hold_off_of_the_other() {
         clock,
     );
     let r = gate
-        .run::<u32, String, _, _>(CallerClass::Unauthenticated, in_secs(5), || {
+        .run::<u32, String, _, _>(CallerClass::Unauthenticated, in_ms(80), || {
             std::future::pending::<Result<u32, String>>()
         })
         .await;
@@ -256,6 +260,71 @@ async fn qa_the_hold_off_window_restarts_at_the_latest_failure() {
     );
     *now.lock().unwrap() += Duration::from_secs(5);
     assert!(!gate.cooling_down());
+}
+
+/// A SURVIVOR of the developer's mutation set (QA mutant X1: `failures_for(Unauthenticated)` ignores the
+/// unauthenticated class's own failures; the second hold-off look after the lock was removed as "equivalent", which holds
+/// only while every failure is counted). An unauthenticated caller that arrives while another unauthenticated attempt is
+/// in flight, and whose own deadline outlasts that attempt, must SHARE the attempt's short-bound failure and not make a
+/// second attempt of 2 s against a database that is merely slow (VEZHA-251).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_a_queued_unauthenticated_caller_shares_the_short_bound_failure() {
+    let gate = Arc::new(ConnectGate::new(
+        limits(Duration::from_millis(300)),
+        Duration::from_secs(30),
+    ));
+    let g = gate.clone();
+    let leader = tokio::spawn(async move {
+        g.run::<u32, String, _, _>(CallerClass::Unauthenticated, in_ms(300), || {
+            std::future::pending::<Result<u32, String>>()
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    });
+    while gate.attempts() < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // arrives 100 ms later, with a deadline that outlasts the leader's 300 ms bound
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = gate
+        .run::<u32, String, _, _>(CallerClass::Unauthenticated, in_secs(5), || async {
+            Ok::<u32, String>(9)
+        })
+        .await;
+    assert!(
+        matches!(second, Err(vezha_adapter_postgres::GateError::Shared)),
+        "the queued caller must share the failure, not attempt: {second:?}"
+    );
+    assert_eq!(gate.attempts(), 1, "one attempt for both callers");
+    assert!(leader.await.unwrap().is_err());
+    // and the standard class is not held off by it
+    assert!(!gate.cooling_down());
+}
+
+/// A SURVIVOR of the developer's mutation set (QA mutant X5: the `remaining.is_zero()` check removed). A caller that
+/// gets the lock with its deadline already spent has no time for an attempt: it makes none (`attempts` stays 0) and,
+/// above all, a zero-length attempt that "times out" must not be recorded as a failed connect: that would arm the
+/// hold-off of EVERY class for the whole window against a database nobody asked.
+#[tokio::test]
+async fn qa_a_caller_with_no_time_left_makes_no_attempt_and_arms_no_hold_off() {
+    let gate = ConnectGate::new(limits(Duration::from_secs(2)), Duration::from_secs(30));
+    let spent = TokioInstant::now();
+    let r = gate
+        .run::<u32, String, _, _>(CallerClass::Standard, spent, || {
+            std::future::pending::<Result<u32, String>>()
+        })
+        .await;
+    assert!(
+        matches!(r, Err(vezha_adapter_postgres::GateError::WaitedOut)),
+        "{r:?}"
+    );
+    assert_eq!(gate.attempts(), 0, "no attempt without time");
+    assert!(
+        !gate.cooling_down(),
+        "a caller that never attempted cannot hold the pool off"
+    );
+    assert!(!gate.holding_off_for(CallerClass::Unauthenticated));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
