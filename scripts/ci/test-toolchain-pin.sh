@@ -422,13 +422,25 @@ fresh; edit $cg 's|bash "\$domain_script"|true "$domain_script"|';              
 fresh; rm "$tmp/t/scripts/ci/check-adapter-nats-deps.sh";                      meta "item 14: the NATS adapter guard script deleted" 1
 meta_says 'scripts/ci/check-adapter-nats-deps.sh is missing' "item 14: the missing guard is named"
 fresh; rm "$tmp/t/scripts/ci/test-adapter-nats-deps.sh";                       meta "item 14: the self-test of the NATS adapter guard deleted" 1
+fresh; edit $cg '/^redis_adapter_manifest=/,/^fi$/d';   meta "item 14: the block of the Redis adapter guard deleted from check-ci-guards.sh" 1
+meta_says 'redis_adapter_script=scripts/ci/check-adapter-redis-deps.sh at column 0' "item 14: the deleted Redis block is named"
+fresh; edit $cg 's|bash "\$redis_adapter_script"|true "$redis_adapter_script"|'; meta "item 14: the call of the Redis adapter guard replaced by true" 1
+meta_says 'no call bash .\$redis_adapter_script. within 14 lines' "item 14: the replaced Redis call is named"
+fresh; rm "$tmp/t/scripts/ci/check-adapter-redis-deps.sh";                      meta "item 14: the Redis adapter guard script deleted" 1
+meta_says 'scripts/ci/check-adapter-redis-deps.sh is missing' "item 14: the missing Redis guard is named"
+fresh; rm "$tmp/t/scripts/ci/test-adapter-redis-deps.sh";                       meta "item 14: the self-test of the Redis adapter guard deleted" 1
+fresh; edit $ci '/bash scripts\/ci\/test-adapter-redis-deps.sh/d';              meta "item 14: the self-test line of the Redis adapter guard deleted from ci.yml" 1
+meta_says "plain step line 'bash scripts/ci/test-adapter-redis-deps.sh'" "item 14: the missing Redis self-test line is named"
+fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-redis-deps.sh$|\1# bash scripts/ci/test-adapter-redis-deps.sh|'; meta "item 14: the Redis self-test line commented out" 1
+fresh; edit $cg 's|redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh ||'; meta "item 14: the Redis row removed from the table" 1
+meta_says 'check-adapter-redis-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted Redis guard is named"
 fresh; edit $ci '/bash scripts\/ci\/test-adapter-nats-deps.sh/d';              meta "item 14: the self-test line of the NATS adapter guard deleted from ci.yml" 1
 meta_says "plain step line 'bash scripts/ci/test-adapter-nats-deps.sh'" "item 14: the missing self-test line is named"
 fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-nats-deps.sh$|\1# bash scripts/ci/test-adapter-nats-deps.sh|'; meta "item 14: the self-test line commented out" 1
 fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-postgres-deps.sh$|\1bash scripts/ci/test-adapter-postgres-deps.sh \|\| true|'; meta "item 14: the Postgres self-test line made non-fatal" 1
 fresh; edit $ci '/bash scripts\/ci\/test-conformance-changes.sh/d';            meta "item 14: the self-test line of the conformance guard deleted from ci.yml" 1
-fresh; : >"$tmp/t/scripts/ci/check-adapter-redis-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1
-meta_says 'check-adapter-redis-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted guard is named"
+fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1
+meta_says 'check-adapter-zzplant-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted guard is named"
 fresh; edit $cg 's|^domain_manifest=.*|exit 0\n&|';                             meta "item 14: a bare exit at column 0 above the blocks" 1
 meta_says 'exit or return at column 0' "item 14: the bare exit is named"
 fresh;                                                                          meta "item 14: the tree as committed passes" 0

@@ -4,7 +4,7 @@
 //! at most one other:
 //!
 //! * `vezha:telemetry:{server}`: the latest `TelemetrySample` of a server (the encoded protobuf), `SET .. EX 30` by the ingress's
-//!   agent loop, `GET` by the live-telemetry stream and the REST reads of the services, processes and containers pages;
+//!   agent loop, `GET` by the live-telemetry stream and the REST reads of the services and containers lists;
 //! * `vezha:hello-nonce:{server}:{hex(digest)}`: the shared layer of the hello replay guard, `SET .. 1 NX EX n`; `digest` is the
 //!   first 16 bytes of the SHA-256 of the nonce, which the CALLER computes (`nonce_cache::nonce_key`): the adapter only spells it as
 //!   lower-case hexadecimal.

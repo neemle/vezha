@@ -143,8 +143,11 @@ jobs:
       # VEZHA-184: the self-tests of the baseline guard (and of the gates' no-slack check), of the Dockerfile
       # Rust-tag check, of the start-postgres retry / random-port logic (a fake docker) and of the
       # agent-build path filter. No compile, no Docker daemon.
+      # VEZHA-36 O2: 5 -> 8 minutes. The eleven self-tests took about 280 s in a loaded container (the application guard 74 s,
+      # the guard-call test 87 s, the domain guard 60 s), so a fifth dependency-guard self-test would have put a slow runner
+      # on the old limit.
       - name: Baseline governance self-tests (planted failures)
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
           bash scripts/ci/test-baseline-guard.sh
           bash scripts/ci/test-check-rust-version.sh
