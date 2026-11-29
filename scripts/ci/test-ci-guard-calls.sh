@@ -78,6 +78,7 @@ guards() {
 
 fresh; guards
 check "PASS the real tree: 6 audit / waiver-scope / architecture-gate / export-standalone calls found" 0 "6 audit / waiver-scope / architecture-gate calls"
+check "PASS the real tree: the 12 split self-test steps (item 15) found" 0 "12 self-test steps \(item 15\)"
 
 fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate.sh backend#'; guards
 check "PASS a call with another plain argument (backend) still counts" 0 'OK:'

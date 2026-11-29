@@ -91,6 +91,15 @@ in plain scripts so they can be run in a container:
   `scripts/ci/check-*-deps.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
   above and its self-test line in `ci.yml`), or the item says which one is missing. Before it, the self-tests of the guards ran
   on partial copies without a crate manifest, where each block does nothing, so a deleted block was green.
+- `scripts/ci/check-ci-guards.sh` item 15 (VEZHA-36 O2 / O3 integration) holds the **self-test steps of `lint-rust`**. The self-tests
+  of the CI scripts (baseline guard, Dockerfile Rust tag, start-postgres, agent-build path filter, guard-call checks, the five
+  dependency-rule guards, the conformance guard) used to be one `run: |` block in one step; they are fork-bound shell of about 700 CPU
+  seconds in all, so no single step limit could hold them, and a red step did not name the guard. Each one is now a step of its own
+  (`run: bash scripts/ci/test-<name>.sh`, a limit of at least three times its measured CPU seconds, see `rust-backend/TESTING.md`,
+  `## VEZHA-36 O2 and O3 integration`) and item 15 requires each of the twelve in the job, unconditional, fatal and called once
+  (the rule of the waiver-scope self-test: no `continue-on-error`, `if`, `|| true`, `exit`), so deleting or weakening a split step is
+  red. Several scripts in one step stay legal (a `run: |` block of plain `bash scripts/ci/<name>` lines); item 14's plain line may be
+  `bash scripts/ci/<self-test>` or `run: bash scripts/ci/<self-test>`. The job `lint-rust` has a limit of 60 minutes (it was 40).
 - `scripts/ci/check-ci-guards.sh` (the meta-check; also its own step in `lint-rust`) fails when
   `ci.yml` job `lint-rust` has no step `run: bash scripts/ci/<name>` for each of
   `check-toolchain-pin.sh`, `test-toolchain-pin.sh` and `check-ci-guards.sh` (one line, no

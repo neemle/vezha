@@ -96,7 +96,10 @@ jobs:
   lint-rust:
     name: Rust fmt + clippy
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # 40 -> 60 (VEZHA-36 O2 / O3 integration): the guard self-tests below are about 15 minutes of CPU in all, before the
+    # toolchain install, fmt and the two clippy runs, which was close to the old limit on a runner as fast as the
+    # container they were timed in.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
@@ -117,8 +120,10 @@ jobs:
         timeout-minutes: 2
         run: bash scripts/ci/check-ci-guards.sh
 
+      # 2 -> 10 minutes (VEZHA-36 O2 / O3 integration): the self-test measured about 183 CPU seconds, it has no more than
+      # the 120 s of its old limit only on a runner that is 50 % faster than the container it was timed in.
       - name: Toolchain pin guard self-test (planted mismatches)
-        timeout-minutes: 2
+        timeout-minutes: 10
         run: bash scripts/ci/test-toolchain-pin.sh
 
       # VEZHA-223: the agent test gate (scripts/ci/agent-tests.sh, job test-agent) against a fake
@@ -141,26 +146,62 @@ jobs:
         run: bash scripts/ci/test-unused-deps.sh
 
       # VEZHA-184: the self-tests of the baseline guard (and of the gates' no-slack check), of the Dockerfile
-      # Rust-tag check, of the start-postgres retry / random-port logic (a fake docker) and of the
-      # agent-build path filter. No compile, no Docker daemon.
-      # VEZHA-36 O2: 5 -> 8 minutes. The eleven self-tests took about 280 s in a loaded container (the application guard 74 s,
-      # the guard-call test 87 s, the domain guard 60 s), so a fifth dependency-guard self-test would have put a slow runner
-      # on the old limit.
-      - name: Baseline governance self-tests (planted failures)
+      # Rust-tag check, of the start-postgres retry / random-port logic (a fake docker), of the
+      # agent-build path filter and of the dependency-rule and conformance guards. No compile, no Docker daemon.
+      # VEZHA-36 O2 / O3 integration: ONE STEP PER SELF-TEST. They were one `run: |` block of eleven (then twelve) scripts in a
+      # 5- (then 8-) minute step, but they are fork-bound shell that needs about 700 CPU seconds in all (rust-backend/TESTING.md,
+      # `## VEZHA-36 O2 and O3 integration`: measured per script), so one step could not fit its own limit, and a red step did not
+      # name the guard. Each step below has a limit of at least three times the CPU seconds measured for its script (the
+      # runner's speed against the container's is not known). The script lines stay plain
+      # `bash scripts/ci/<name>` lines: check-ci-guards.sh item 14 reads those of the dependency-rule guards and item 15 holds
+      # these steps (each one present, unconditional, fatal, the only call of its script in the job).
+      - name: Baseline guard self-test (planted failures)
+        timeout-minutes: 5
+        run: bash scripts/ci/test-baseline-guard.sh
+
+      - name: Dockerfile Rust-tag check self-test
+        timeout-minutes: 3
+        run: bash scripts/ci/test-check-rust-version.sh
+
+      - name: start-postgres self-test (fake docker)
+        timeout-minutes: 3
+        run: bash scripts/ci/test-start-postgres.sh
+
+      - name: Agent-build path filter self-test
+        timeout-minutes: 3
+        run: bash scripts/ci/test-ci-paths.sh
+
+      - name: Guard-call checks self-test (planted workflow edits)
+        timeout-minutes: 10
+        run: bash scripts/ci/test-ci-guard-calls.sh
+
+      - name: Domain dependency guard self-test
         timeout-minutes: 8
-        run: |
-          bash scripts/ci/test-baseline-guard.sh
-          bash scripts/ci/test-check-rust-version.sh
-          bash scripts/ci/test-start-postgres.sh
-          bash scripts/ci/test-ci-paths.sh
-          bash scripts/ci/test-ci-guard-calls.sh
-          bash scripts/ci/test-domain-deps.sh
-          bash scripts/ci/test-application-deps.sh
-          bash scripts/ci/test-adapter-postgres-deps.sh
-          bash scripts/ci/test-adapter-nats-deps.sh
-          bash scripts/ci/test-adapter-redis-deps.sh
-          bash scripts/ci/test-adapter-keycloak-deps.sh
-          bash scripts/ci/test-conformance-changes.sh
+        run: bash scripts/ci/test-domain-deps.sh
+
+      - name: Application dependency guard self-test
+        timeout-minutes: 10
+        run: bash scripts/ci/test-application-deps.sh
+
+      - name: Postgres adapter dependency guard self-test
+        timeout-minutes: 3
+        run: bash scripts/ci/test-adapter-postgres-deps.sh
+
+      - name: NATS adapter dependency guard self-test
+        timeout-minutes: 3
+        run: bash scripts/ci/test-adapter-nats-deps.sh
+
+      - name: Redis adapter dependency guard self-test
+        timeout-minutes: 5
+        run: bash scripts/ci/test-adapter-redis-deps.sh
+
+      - name: Keycloak adapter dependency guard self-test
+        timeout-minutes: 5
+        run: bash scripts/ci/test-adapter-keycloak-deps.sh
+
+      - name: Conformance guard self-test
+        timeout-minutes: 3
+        run: bash scripts/ci/test-conformance-changes.sh
 
       # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted
       # new advisory, an expired waiver, an incomplete waiver record and a missing report fail it. No network.

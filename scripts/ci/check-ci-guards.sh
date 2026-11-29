@@ -1182,7 +1182,7 @@ fi
 # that has no crate, so a block that was deleted, a call replaced by `true`, a guard script that was deleted with its crate, or a
 # self-test line taken out of the workflow left every check green. For each guard of the table below this item requires, in the TEXT of
 # this script (comment lines dropped): the assignment `<var>=scripts/ci/<guard>`, at column 0, and within the next 14 lines a call
-# `bash "$<var>"`; scripts/ci/<guard> and scripts/ci/<self-test> exist; and ci.yml has the line `bash scripts/ci/<self-test>` (one plain
+# `bash "$<var>"`; scripts/ci/<guard> and scripts/ci/<self-test> exist; and ci.yml has the line `bash scripts/ci/<self-test>`, or `run: bash scripts/ci/<self-test>` (one plain
 # call, nothing after it, not a comment). Every scripts/ci/check-*-deps.sh on disk must be in the table, so a new adapter's guard is
 # wired in the slice that adds it or this item says so; and this script has no `exit` / `return` at column 0 (a bare exit above the
 # blocks would skip them). Limits, as for the rest of this script: one commit that removes a guard AND its row here together is not
@@ -1210,7 +1210,7 @@ for row in $guard_table; do
   elif ! grep -qF "bash \"\$${g_var}\"" <<<"$g_block"; then
     report "no call bash \"\$${g_var}\" within 14 lines after ${g_var}=scripts/ci/${g_check} (item 14: $g_check is no longer run)"
   fi
-  if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then
+  if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+(run:[[:space:]]+)?bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then
     report "$workflow has no plain step line 'bash scripts/ci/${g_test}' (item 14: the self-test of $g_check is not run)"
   fi
 done
@@ -1222,8 +1222,29 @@ for g_file in scripts/ci/check-*-deps.sh; do
   esac
 done
 
+# 15. (VEZHA-36 O2 / O3 integration) the self-tests of the CI scripts run in a step of their own. They were one `run: |` block in one
+# step whose limit they could not fit (about 700 CPU seconds in a 5 then 8 minute step), and are now one step each in job lint-rust, so
+# a red step names its guard and each step has a limit of its own. Item 14 holds the line of each dependency-rule guard's self-test
+# (anywhere in the workflow); this item holds the STEP: for each script of the list below the job lint-rust has a step that calls it
+# (`bash scripts/ci/<script>`), unconditionally and fatally (no key besides name, id, timeout-minutes and run, no `|| true`, no `exit`)
+# and exactly once in the job (call_ok: the same rule as for the waiver-scope self-test). Deleting a split step, commenting its call
+# out or adding `continue-on-error` / `if` to it is red here, for the six that item 14 does not list as well. The list is the set of
+# self-tests that the one step carried before the split, none dropped.
+selftest_steps=0
+if [ -f "$workflow" ]; then
+  for st in test-baseline-guard.sh test-check-rust-version.sh test-start-postgres.sh test-ci-paths.sh test-ci-guard-calls.sh \
+    test-domain-deps.sh test-application-deps.sh test-adapter-postgres-deps.sh test-adapter-nats-deps.sh test-adapter-redis-deps.sh \
+    test-adapter-keycloak-deps.sh test-conformance-changes.sh; do
+    if call_ok lint-rust "$st"; then
+      selftest_steps=$((selftest_steps + 1))
+    else
+      report "$workflow: $call_why [$st in job lint-rust (item 15): its self-test step must be there, without continue-on-error, if, || true or set +e]"
+    fi
+  done
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
+echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $selftest_steps self-test steps (item 15) and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow;$setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
