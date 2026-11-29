@@ -175,6 +175,82 @@ reset
 sed -i 's|^uuid = { workspace = true, features = \["v4"\] }$|uuid = { workspace = true, features = ["v4", "fast-rng"] }|' "$adapter"
 check "uuid with more features in the DEV table (test code may have a random source)" green
 
+# ---- F-7 (PG1 QA, closed at the PG1 integration): the three crates that were on the list since PG0b are pinned too. The four plants that
+# evaded the guard (E06 vezha-domain `postgres`, E07 vezha-domain `test-support`, E08 tokio `net` / `process` / `rt-multi-thread`,
+# E09 tracing `log`) and their evasions: another table shape, a target table, the workspace entry, the adapter's own entry asking for
+# a feature the workspace happens to give. The real shapes of the crate stay green.
+tokio_line='^tokio = { workspace = true, features = \["time", "sync"\] }$'
+reset
+grep -q "$tokio_line" "$adapter" || { echo "test-adapter-postgres-deps: the tokio line of the adapter manifest changed: update this self-test" >&2; exit 2; }
+sed -i 's|^vezha-domain = { path = "../vezha-domain" }$|vezha-domain = { path = "../vezha-domain", features = ["postgres"] }|' "$adapter"
+check "E06 vezha-domain with the postgres feature in [dependencies]" red "vezha-domain in [dependencies] carries"
+reset
+sed -i 's|^vezha-domain = { path = "../vezha-domain" }$|vezha-domain = { path = "../vezha-domain", features = ["test-support"] }|' "$adapter"
+check "E07 vezha-domain with test-support in [dependencies]" red "vezha-domain in [dependencies] carries"
+reset
+sed -i "s|$tokio_line|tokio = { workspace = true, features = [\"time\", \"sync\", \"net\", \"process\", \"rt-multi-thread\"] }|" "$adapter"
+check "E08 tokio with net, process and rt-multi-thread in [dependencies]" red "tokio in [dependencies] carries"
+reset
+sed -i 's|^tracing = { workspace = true }$|tracing = { workspace = true, features = ["log"] }|' "$adapter"
+check "E09 tracing with the log feature in [dependencies]" red "tracing in [dependencies] carries"
+# the evasions of the four
+reset
+sed -i '/^vezha-domain = /d' "$adapter"
+printf '\n[dependencies.vezha-domain]\npath = "../vezha-domain"\nfeatures = ["postgres"]\n' >>"$adapter"
+check "vezha-domain with postgres as a [dependencies.vezha-domain] table" red "vezha-domain in [dependencies] carries"
+reset
+sed -i '/^vezha-domain = /d' "$adapter"
+printf "\n[target.'cfg(unix)'.dependencies]\nvezha-domain = { path = \"../vezha-domain\", features = [\"postgres\"] }\n" >>"$adapter"
+check "vezha-domain with postgres under a target table" red "vezha-domain in [dependencies] carries"
+reset
+printf '\n[features]\ndefault = []\nx = ["vezha-domain/postgres"]\n' >>"$adapter"
+check "vezha-domain/postgres behind a [features] entry" red "vezha-domain/postgres"
+reset
+sed -i 's|^vezha-domain = { path = "../vezha-domain" }$|vezha-domain = { path = "../vezha-domain", features = ["test-support", "postgres"] }|' "$adapter"
+check "vezha-domain with both features" red "vezha-domain in [dependencies] carries"
+reset
+sed -i '/^tokio = /d' "$adapter"
+printf "\n[target.'cfg(unix)'.dependencies]\ntokio = { workspace = true, features = [\"time\", \"sync\", \"process\"] }\n" >>"$adapter"
+check "tokio with process under a target table" red "tokio in [dependencies] carries"
+reset
+sed -i '/^tokio = { workspace = true, features = \["time", "sync"\] }$/d' "$adapter"
+printf '\n[dependencies.tokio]\nworkspace = true\nfeatures = ["time", "sync", "net"]\n' >>"$adapter"
+check "tokio with net as a [dependencies.tokio] table" red "tokio in [dependencies] carries"
+reset
+sed -i '/^tokio = { workspace = true, features = \["time", "sync"\] }$/d' "$adapter"
+printf '\n[dependencies.tokio]\nworkspace = true\nfeatures = ["time", "sync", "io-util"]\n' >>"$adapter"
+check "tokio with io-util as a [dependencies.tokio] table" red "tokio in [dependencies] carries"
+reset
+sed -i "s|$tokio_line|tokio = { workspace = true, features = [\"time\", \"sync\", \"rt-multi-thread\"] }|" "$adapter"
+check "tokio asking for rt-multi-thread itself (the workspace entry happens to give it: not a reason)" red "in the adapter's own entry"
+reset
+sed -i "s|$tokio_line|tokio = { workspace = true, features = [\"time\", \"sync\", \"macros\"] }|" "$adapter"
+check "tokio asking for macros itself (the workspace entry gives it)" red "in the adapter's own entry"
+reset
+sed -i "s|$tokio_line|tokio = { workspace = true, features = [\"time\", \"sync\", \"signal\"] }|" "$adapter"
+check "tokio asking for signal itself (the workspace entry gives it)" red "in the adapter's own entry"
+reset
+sed -i "s|$tokio_line|tokio = { workspace = true, features = [\"time\"] }|" "$adapter"
+check "tokio asking for less than the adapter needs is not this guard's finding (the build says it)" green
+reset
+sed -i 's|^tokio = { version = "1.48.0", features = \["macros", "rt-multi-thread", "signal", "fs"\] }|tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "signal", "fs", "net"] }|' "$ws"
+grep -q '"fs", "net"' "$ws" || { echo "test-adapter-postgres-deps: the tokio line of the workspace manifest changed: update this self-test" >&2; exit 2; }
+check "the workspace entry of tokio grows a feature (net): the adapter's effective set grows with it" red "tokio in [dependencies] carries"
+reset
+sed -i 's|^tracing = { workspace = true }$|tracing = { workspace = true, features = ["log-always"] }|' "$adapter"
+check "tracing with log-always" red "tracing in [dependencies] carries"
+reset
+sed -i '/^tracing = /d' "$adapter"
+printf '\n[dependencies.tracing]\nworkspace = true\nfeatures = ["log"]\n' >>"$adapter"
+check "tracing with log as a [dependencies.tracing] table" red "tracing in [dependencies] carries"
+reset
+sed -i 's|^tracing = { workspace = true }$|tracing = { workspace = true, features = ["std"] }|' "$adapter"
+check "tracing asking for a feature itself, even one that changes nothing (the pin is the empty set)" red "tracing in [dependencies] carries"
+# the shapes the crate really has, and what a dev table may do
+reset
+sed -i 's|^vezha-application = { path = "../vezha-application", features = \["test-support"\] }$|vezha-application = { path = "../vezha-application", features = ["test-support"] }\nvezha-domain = { path = "../vezha-domain", features = ["test-support", "postgres"] }\ntracing = { workspace = true, features = ["log"] }|' "$adapter"
+check "vezha-domain with postgres and test-support and tracing with log in the DEV table (test code only)" green
+
 # ---- red: the feature sets of diesel / diesel-async / deadpool
 for feature in chrono numeric network-address postgres r2d2 uuid-compat 128-column-tables; do
   reset
