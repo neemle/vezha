@@ -36232,3 +36232,107 @@ Both scripts end with the snapshot-drift step, which needs a `.git` and the work
 ### Leftovers
 
 Containers `r8g1aq-w` (build, tiers, plants, gates, cut) and `r8g1aq-pg` (Postgres, `start-postgres.sh`, `--rm`) were stopped by name (no `docker rm -f`); `docker ps -a` lists none of mine. `cargo clean` of the three target sub-directories `/target/r8g1aq` (8 608 files, 11.7 GiB), `/target/r8g1aq-mut` (4 988 files, 6.1 GiB) and `/target/r8g1aq-gates` (3 506 files, 1.6 GiB): none is left; the volumes `vezha165-target` and `vezha-shared-cargo` are not mine to remove. The 35 log, marker and backup files I made in `/target` were deleted by exact name. HOOK-BLOCKED LEFTOVER: `/target/r8g1aq-bt` (4.2 MB, 116 small files: the hand-made trees and outputs of the builder experiments; its 60 MB test file, its three big outputs and the compiled driver were deleted by name; a recursive delete is blocked by the hook). The working copies inside the container (`/work`, `/work2`, `/expsrc`, `/pristine`) went with the `--rm` container. On the host: the private scratchpad sub-directory `g1aq` (scripts, specs and the source tar) and the temp file `g1a_scan.diff` were deleted by name. Nothing is pushed. `C:` free: 232 GB (the stop line is 30 GB).
+
+## VEZHA-37 G1a integration
+
+Integration of one reviewed branch on `run8-int4`, cut from the local branch `refactor/backend-hexagonal` (main `c9f392b5`: VEZHA-25 wave A, hardening and flake fixes, VEZHA-34 D1 / D3a / D2 / D3a2 / step B / D4 / D3b, VEZHA-59 M5 / M5b / M5c, the SP spike report; floors plain 2658, db 1968, agent 786 (both floor files), agent-windows-rdp 81; clippy backend 125 in 37, arch 9465 in 192). Nothing pushed, no ticket created, `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. GitHub CI is unavailable (quota): everything was built and run in containers of the image `vezha165-live:1` (Rust 1.100.0), `bash -c`, `CARGO_HOME=/cargo-home`, script files mounted read-only from a private scratchpad sub-directory, ONE tree per target (`/target/r8int4`; plant copy `/target/r8int4-mut`), Postgres `r8i4-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `FLOOR_SLACK=0`, work from a `git archive` stream laid into a throw-away repository (the snapshot check of `backend-tests.sh` needs a work tree). The plain tier ran in a container with NO network (interfaces: `lo` only) and 0 `VEZHA_TEST_*` variables; it joined `vezha165-net` for the db tier.
+
+### Merge
+
+`git merge --no-ff run8-g1a-qa` (tip `3f5f9a5c`: VEZHA-37 G1a, the source corpus of `grpc_modes`: `build.rs` `module_tree_corpus`, `source_corpus::GRPC_MODES*`, 48 converted scan tests, 12 dev guard tests and 8 QA tests in `src/source_corpus/grpc_modes_tests/`; QA verdict PASS WITH NOTES; cut from main `9a4604f0`, merged with `f6f4d1d1` by its QA). Merge commit `a237553d`.
+
+| file | conflict | resolution and reason |
+|---|---|---|
+| `rust-backend/TESTING.md` | both sides appended sections at the same place (main: from `## VEZHA-25 / VEZHA-33 flaky tests fixed` to `## VEZHA-34 D4 and D3b integration`; G1a: its QA section, its dev section merged cleanly earlier in the file) | both kept, main's text first, then `## VEZHA-37 G1a QA`; no line of either side changed (the 318 lines of the diff against main are all additions) |
+| `ci/baselines/test-floor.txt` | `plain` / `db` lines of both sides (main 2658 / 1968, G1a 2585 / 1965 against ITS base) | NEVER summed: main's numbers kept while merging, then MEASURED on the final tree (see "Floors") |
+| `rust-backend/crates/vezha-backend/src/README.md` | none (the G1a corpus chapter merged cleanly next to main's rows) | nothing to do |
+| `build.rs`, `src/source_corpus.rs`, `src/source_corpus/grpc_modes_tests*`, the 37 test files of the conversion | none | auto-merged; the files D2 / D4 / D3b / step B / hardening touched in `grpc_modes/*` are different files or different hunks |
+
+Child modules of `grpc_modes` present on main and picked up by the corpus without an edit: see "The corpus on the merged tree".
+
+### The corpus on the merged tree
+
+`src/grpc_modes/` holds 38 `.rs` files on the merged tree: the root `grpc_modes.rs`, 4 production children (`agent_frames.rs`, `command_waiter_guard.rs`, `identity_rotation.rs`, `policy_wire.rs`) and 34 test files (`policy_probes.rs`, declared `#[cfg(test)] mod policy_probes;`, and the `*_tests.rs` modules with their sub-directories). None of the 4 children existed when G1a was cut; all are in `GRPC_MODES` / `GRPC_MODES_PRODUCTION` without an edit. Proved automatically, not by reading: `the_corpus_lists_every_rs_file_of_the_grpc_modes_tree_and_none_is_an_orphan`, `the_kind_of_each_file_is_what_its_declaration_says`, `the_corpus_text_is_the_files_on_disk_end_to_end` and `qa_every_declaration_of_the_tree_is_one_the_builder_follows` pass on the merged tree (plain tier), as do the position guard (`no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code`) and the ban guard (`no_scan_reads_a_file_of_the_grpc_modes_tree_except_through_the_corpus`, `qa_no_read_of_a_file_of_the_tree_by_a_path_that_resolves_into_it`). A search of the merged tree for a direct read of a `grpc_modes` file by a test (`include_str!` of `grpc_modes.rs` or of a child, relative or not) finds none outside the corpus builder: the hardening's `command_waiter_tests/guard_qa_tests` was already converted by the G1a QA (its `QA1`), and nothing that D2 / D3b / D4 / step B added reads the tree directly. So no conversion was needed in this integration.
+
+### One test-only fix that the merge did not cause (own commit `3bcd9348`)
+
+`grpc_ingress_tests::qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines` (VEZHA-34 D2 QA, db tier) FAILED in the first db run of this integration, deterministically (3 of 3 alone, 4 s each), with `expires=Some(1798588799)` against the golden `expires=Some(1798502399)`: the licence of a test server ends `+30d` from the database's today and the golden file (`qa_d34d2_trace_expected.txt`, 14 lines) holds the ABSOLUTE epoch of 2026-12-28 23:59:59 UTC, the day it was written (2026-11-28). The container clock said 2026-11-29 00:34 UTC. It is a calendar time bomb, not a regression: the same test run alone on main `c9f392b5` (built in `/workmain`) fails the same way (`expires=Some(1798588799)`), so every db tier of main is red from 2026-11-29 00:00 UTC. Every earlier db tier of this series ran before the date turned. Fix (test only, no production code): the trace function turns `expires=Some(<unix seconds>)` into `expires=Some(+30d 23:59:59Z)` (the offset from `World::day_offset`, the way `render_welcome` already prints a Welcome, plus the time of day); the 14 golden lines changed the same way. Proof: red on main and on the tip before, green on the tip after (2 of 2 alone, 1.5 s), green in both full db runs below. A reader with the old golden file back gets the old failure, so the test still pins the expiry (offset and time of day). Owner note: if another branch fixes the same test differently, drop this commit; nothing else depends on it.
+
+### Floors: before and after (MEASURED, never summed)
+
+| tier | main `c9f392b5` | G1a alone (`3f5f9a5c`, against ITS base) | merged tip, MEASURED |
+|---|---|---|---|
+| plain (`cargo test --workspace`, container with NO network (interfaces: `lo` only), 0 `VEZHA_TEST_*` variables, checked in the container) | 2658 | 2585 | **2678** (1968 ignored) |
+| db (`cargo test -p vezha-backend -- --ignored`, 8 threads) | 1968 | 1965 | **1968** |
+| agent (`scripts/ci/agent-tests.sh`) | 786 | | 786, NOT re-run: `git diff c9f392b5 HEAD -- agent proto` is empty; both floor files keep 786 |
+| agent-windows-rdp | 81 | | 81 (unchanged, needs the Windows job) |
+
+The expected 2658 + 20 = 2678 agrees with the measurement; nothing was summed to get the floor, the number in the `baseline:` commit (`f6c6e754`) is the one the gate printed ("plain: 2678 passed, 0 failed, 1968 ignored", then "more than 0 above the committed floor of 2658: the floor lags"). The db floor stays 1968 (G1a adds no db test; its 1965 was against the older base). Both tiers then ran at `FLOOR_SLACK=0` on the final tree and said "plain: 2678 passed (floor 2678)" and "db: 1968 passed (floor 1968) in 5 test binaries" (see "Final-tree runs"). `ci/public-export/repo-files/test-floor.txt` holds only the agent line: nothing to change there.
+
+### Test lists (`cargo test --workspace -- --list` and `-- --list --ignored`, sorted, main `c9f392b5` against the tip)
+
+Main 4626 lines (plain list = every test, 2658 + 1968; `--ignored` 1968), tip 4646 (2678 + 1968; `--ignored` 1968). `comm -23` (only in main): **0** in both lists; `comm -13` (only in the tip): **20** in the plain list and 0 in the `--ignored` list. The 20 are exactly the G1a tests: 12 dev guards in `source_corpus::grpc_modes_tests` (`the_corpus_lists_every_rs_file_of_the_grpc_modes_tree_and_none_is_an_orphan`, `the_kind_of_each_file_is_what_its_declaration_says`, `the_corpus_text_is_the_files_on_disk_end_to_end`, `the_production_text_cuts_every_file_at_its_own_first_test_module`, `production_end_cuts_at_the_first_line_that_is_cfg_test_then_mod`, `a_test_module_declared_early_in_one_file_cannot_blind_the_scan_of_the_others`, `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code`, `the_position_guard_sees_a_test_module_above_production_code_and_only_that`, `the_corpus_holds_the_code_the_scans_look_for`, `asking_for_a_test_file_of_the_tree_panics`, `no_scan_reads_a_file_of_the_grpc_modes_tree_except_through_the_corpus`, `the_scan_guard_recognises_the_calls_it_guards`) and the 8 QA tests in `source_corpus::grpc_modes_tests::qa` (`qa_the_cut_of_every_file_is_a_real_test_module`, `qa_the_cut_check_sees_a_cut_inside_a_literal_or_a_comment`, `qa_the_position_guard_survives_nested_braces_literals_and_attributes`, `qa_every_declaration_of_the_tree_is_one_the_builder_follows`, `qa_the_declaration_reader_sees_what_the_builder_does_not_follow`, `qa_no_read_of_a_file_of_the_tree_by_a_path_that_resolves_into_it`, `qa_the_path_reader_resolves_relative_split_and_other_reading_calls`, `qa_no_production_file_of_the_grpc_tree_reads_the_retention_variable`). Only additions, no rename. The 48 converted scans keep their names (they are in both lists).
+
+### Gates (final tree, in the container)
+
+| gate | result |
+|---|---|
+| `scripts/ci/clippy-gate.sh backend` | 125 in 37 groups, baseline 125 in 37, no slack, no new group (249 s) |
+| `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` | clean |
+| `cargo check --workspace --all-targets --locked` | finished, no warning, exit 0 |
+| `scripts/ci/arch-gate.sh` | **9465 in 192**, baseline 9465 in 192, no slack, no delta (`build.rs` and `source_corpus*` are not counted; the G1a files fall in no group; no `baseline:` commit for arch) |
+| `scripts/ci/check-ci-guards.sh` | OK (its `check-conformance-changes` step reports SKIPPED in a work copy without a base branch, as in the earlier integrations) |
+| `scripts/ci/check-domain-deps.sh` / `test-domain-deps.sh` | OK / 132 cases behaved as expected |
+| `scripts/ci/export-standalone.sh --check-only` | OK: 321 files, structure and floors in step (the same 321 as main) |
+| `wire_compat` + `ip_resolution` (modules of the backend binary) | 20 passed |
+| `source_corpus` filter (the G1a guards, 20 new + 4 older) | 24 passed |
+| `qa_a3_migrate_up`, `qa_f2_binary_with_database` | passed inside every complete db run (5 test binaries: 1966 in the backend binary, 1 each in the two integration binaries = 1968) |
+| `proto.lock`, proto mirror, `agent/`, `stack/`, `frontend/` | untouched |
+
+### Planted failures: 6 converted scans, in the root and in a child (all RED on the merged tree)
+
+The QA of G1a planted violations on its own base; here they were repeated on the MERGED tree (copy `/workm` of the tip, own target `/target/r8int4-mut` seeded from the build of the tip, file restored and touched after each round, the planted text inserted before the first top-level `#[cfg(test)]` + `mod` of the file (its own production cut) or, for a child without a test module, appended). One round plants one violation per scan, the six scans then run together; each failure message was read and is about ITS OWN plant. A control round without a plant was green (6 of 6) before and the files were restored after. Each plant is a one-line text item in production position (a `const` holding the banned text, or, for the Status rule, a function calling the banned constructor).
+
+| # | scan (converted, G1a table row) | plant | root `grpc_modes.rs` | child (`agent_frames.rs`, `identity_rotation.rs`, `policy_wire.rs`, `command_waiter_guard.rs`) |
+|---|---|---|---|---|
+| 4 | `audit_retention_qa_tests::qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command` | a literal `"command"` key | RED (`left: 1, right: 0`) | RED (`left: 2`: `agent_frames.rs` and `command_waiter_guard.rs`) |
+| 20 | `client_cert_tests::the_check_is_wired_after_the_proof_and_before_the_nonce_on_both_paths` | a third `.client_cert_admits(` | RED (`3` against `2`) | RED (`agent_frames.rs`: `3` against `2`) |
+| 41 | `owner_gate_tests::both_sides_use_the_one_predicate_and_neither_has_its_own_copy` | `blocked_at` | RED ("grpc_modes.rs must not read `blocked_at` itself") | RED (`identity_rotation.rs`) |
+| 36 | `pool_cooldown_tests::the_production_bound_is_two_seconds_and_only_the_unauthenticated_entry_points_use_it` | a third `CallerClass::Unauthenticated` | RED (`3` against `2`) | RED (`identity_rotation.rs`) |
+| 29 | `ip_resolution_tests::nothing_that_decides_reads_agent_public_ip` | `agent_public_ip` outside `effective_ip_for_record` | RED (`5` against `4`) | RED (`policy_wire.rs`) |
+| 16 | `upstream_text_guard_tests::no_client_visible_grpc_text_is_built_from_an_upstream_error` | a call of `Status::with_details` | RED (`grpc_modes.rs:8003`) | RED (`grpc_modes/policy_wire.rs:40`) |
+
+0 survived. (The first two attempts of the plant script had mistakes of my own, not of the tree: a shell variable that clobbered the plant text, a plant that did not contain the exact banned text (`\"command\"` instead of a raw string), and a function item that needed a type or an import in a file that has none; each was seen as a build error or a still-green scan, corrected and the round repeated; only the corrected rounds are counted.)
+
+### Final-tree runs (db tier TWICE, plain once more)
+
+All on the committed tree `3bcd9348` plus nothing else (the TESTING.md section is documentation and changes no code).
+
+| run | tree | result |
+|---|---|---|
+| plain, container with NO network (interfaces: `lo` only), 0 `VEZHA_TEST_*` variables (checked with `env` in the container) | merge + floor commit (`f6c6e754`) | "plain: 2678 passed, 0 failed, 1968 ignored" in 550 s; the gate said the floor lags (2658), floor raised |
+| plain again, same conditions, own target (seeded from the gates build) | final (`3bcd9348`) | **"plain: 2678 passed (floor 2678) in 8 test binaries"**, 536 s, snapshots unchanged |
+| db 1 (8 threads, Postgres `r8i4-pg`) | `f6c6e754` | 1965 passed, **1 failed** (the time bomb above), cargo stopped at the failing binary, 1539 s |
+| db 2 (a gates job at `nice 19` ran beside it: `cargo check --all-targets`, clippy) | final | **"db: 1968 passed, 0 failed ... in 1858 s", "db: 1968 passed (floor 1968) in 5 test binaries"**, snapshots unchanged |
+| db 3 (nothing of mine beside it; the host ran other agents' builds all the time) | final | **"db: 1968 passed, 0 failed ... in 2376 s", "db: 1968 passed (floor 1968) in 5 test binaries"**, snapshots unchanged |
+
+The run times are long because the host was shared (D5, O0 and PG0b agents ran their own tiers; the second full run is the slower one). `FLOOR_SLACK=0` in every run: a floor below or above the measurement fails, so 2678 and 1968 are exact.
+
+### Flakes
+
+None of the known timing flakes (`a_token_revoked_or_a_server_switched_off_during_the_agent_wait_gets_no_bytes`, `qa_a_client_that_hangs_up_after_asking_still_has_its_read_settled_by_the_bytes_returned`, `n_way_joins_with_one_code_make_one_server_over_one_pool_and_over_several`, `qa_f2_binary_with_database`, `grpc_ingress_tests::agent_frames_tests::qa::several_streams_make_one_statement_each_per_window`) failed in any of the three db runs, although the host was heavily loaded (run 3 took 2376 s against 926 s for the same tier in the last integration), so none needed an isolation run (no loaded rounds were requested for this slice). The one failure of the whole integration is the calendar time bomb above, which is a failure of main, isolated 3 of 3 red alone on the tip and 1 of 1 red alone on main before the fix and 2 of 2 green alone on the tip after it.
+
+### Owner notes
+
+* **Merge is not pushed.** `run8-int4` is local; main moves from `c9f392b5` by one `--no-ff` merge commit (`a237553d`), the floors `baseline:` commit (`f6c6e754`), the time-bomb fix (`3bcd9348`) and this section's commit.
+* **Time bomb.** Main's db tier is red from 2026-11-29 00:00 UTC because of `qa_the_policy_read_costs_the_same_statements...` (above); `3bcd9348` fixes it. Any other golden text that holds an absolute date would fail the same way; the two full db runs below found no other.
+* **Floors of the files.** `ci/baselines/test-floor.txt`: plain 2678, db 1968, agent 786, agent-windows-rdp 81.
+* **Cutting a cluster out of `grpc_modes.rs` (G1) is now guarded**: see `src/README.md`, "The `grpc_modes` corpus". The one human step the G1a QA found stays: the pinned `proof_work` test module in the root turns the position guard red at the first natural cut (its message is misleading; the README says what to do).
+
+### Leftovers and cleanup
+
+* Containers `r8i4-w` (build, db tiers, gates, plants, lists), `r8i4-p` (the network-less plain tier) and `r8i4-pg` (Postgres from `start-postgres.sh`, `--rm`) were stopped by name (no `docker rm -f`); `docker ps -a` lists no `r8i4-*` container. The first work container was created with `--network none` and had to be recreated on `vezha165-net` for the db tier (a container created without a network cannot join one); the trees `/work`, `/workm`, `/workmain` lived in the container layers and went with them.
+* Target sub-directories `/target/r8int4` (db and plain feature sets), `/target/r8int4-mut` (plants), `/target/r8int4-main` (main's lists), `/target/r8int4-gates` (lists of the tip, `check`, the filtered runs), `/target/r8int4-clippy` and `/target/r8int4-p2` (the final plain run) were emptied with `cargo clean` (each 1.5 to 11.9 GiB) and are gone; the 22 log, list and marker files `/target/r8int4-*` of the shared volume `vezha165-target` were deleted by explicit names, one `rm` per file (the hook reads an `rm` of many named files together with a shell glob in the same command line as a wildcard deletion, so no glob was used with them). No volume was created; `vezha165-target` and `vezha-shared-cargo` are not mine to remove.
+* Host scratch: the private scratchpad sub-directory (the tarballs of the tip and of main, the job scripts and the section drafts) is deleted by explicit file names at the end. `C:` has 232 GB free (the stop line is 30 GB).
+* Hook-blocked leftovers: none of mine (a `/target/r8g1aq-bt` of the G1a QA, 4 MB, is still there and is not mine).
+* Branch `run8-int4` only (cut from `refactor/backend-hexagonal` `c9f392b5`), in the harness worktree `worktree-agent-afae6a33bebba1eaa`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
