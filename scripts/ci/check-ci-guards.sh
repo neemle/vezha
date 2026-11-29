@@ -996,10 +996,12 @@ if [ ! -f "$exp_script" ]; then
 else
   exp_body=$(grep -vE '^[[:space:]]*#' "$exp_script" || true)
   exp_pin() { # exp_pin WHY FIXED-STRING: the string must be in the script
-    printf '%s\n' "$exp_body" | grep -qF -- "$2" || report "$exp_script lost required text: $2 ($1)"
+    # a here-string, not `printf | grep -q`: under `set -o pipefail` grep -q leaves at its first match and a printf that is still
+    # writing dies of SIGPIPE (141), which read as "no match" on a loaded host (the O3 QA measured 7 false reds in 40 runs)
+    grep -qF -- "$2" <<<"$exp_body" || report "$exp_script lost required text: $2 ($1)"
   }
   exp_forbid() { # exp_forbid WHY ERE: no line of the script may match
-    if printf '%s\n' "$exp_body" | grep -qE -- "$2"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
+    if grep -qE -- "$2" <<<"$exp_body"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
   }
   exp_pin "a failing script must stop at the first error" 'set -euo pipefail'
   exp_pin "the export step must be fatal" 'fail "export.sh failed'
@@ -1071,7 +1073,7 @@ if [ -d proto/conformance ] || [ -f "$conf_script" ]; then
     conf_out=$(VEZHA_CONFORMANCE_BASE_SKIP_OK=1 bash "$conf_script" 2>&1) || conf_rc=$?
     if [ "$conf_rc" -ne 0 ]; then
       report "a frame of proto/conformance changed or went missing without a contract version and a CHANGES.md row: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
-    elif printf '%s\n' "$conf_out" | grep -q 'SKIPPED'; then
+    elif grep -q 'SKIPPED' <<<"$conf_out"; then
       printf '%s\n' "$conf_out" | grep 'SKIPPED' | while IFS= read -r v; do echo "check-ci-guards: note: $v" >&2; done
     fi
   fi
@@ -1185,9 +1187,9 @@ for row in $guard_table; do
     $0 == want { found = 1; n = 0; next }
     found && n < 14 { print; n++ }
   ')
-  if ! printf '%s\n' "$guard_text" | grep -qxF "${g_var}=scripts/ci/${g_check}"; then
+  if ! grep -qxF "${g_var}=scripts/ci/${g_check}" <<<"$guard_text"; then
     report "this script has no line ${g_var}=scripts/ci/${g_check} at column 0 (item 14: the block that runs $g_check was removed or changed)"
-  elif ! printf '%s\n' "$g_block" | grep -qF "bash \"\$${g_var}\""; then
+  elif ! grep -qF "bash \"\$${g_var}\"" <<<"$g_block"; then
     report "no call bash \"\$${g_var}\" within 14 lines after ${g_var}=scripts/ci/${g_check} (item 14: $g_check is no longer run)"
   fi
   if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then
