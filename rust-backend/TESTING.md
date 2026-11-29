@@ -38412,3 +38412,71 @@ Two files conflicted textually (the floor file and `TESTING.md`); the known over
 | `ci/arch/architecture.toml` | none | the `[[module]]` note of `grpc_modes.rs` said "7.7k lines; its own split is slice G1": it now says 7.5k lines and names the first cut (comment only, its own commit) |
 
 `grpc_modes.rs` and `grpc_modes/` merged without a conflict because main did not change them since `0834a62e` (`git diff --stat 0834a62e refactor/backend-hexagonal -- grpc_modes.rs grpc_modes/` is empty; the O0, D5 and PG0b work was elsewhere), nor the G1a source corpus (`source_corpus/`).
+
+### Floors: before and after (MEASURED, never summed)
+
+| tier | main `2bd3891a` | the QA branch alone (`1dafda3b`, against ITS base `0834a62e`: 2776 / 1968) | integrated tip, MEASURED |
+|---|---|---|---|
+| plain (`cargo test --workspace` through `backend-tests.sh plain`, the container disconnected from every network (`/sys/class/net`: `lo` only), 0 `VEZHA_TEST_*` variables, both printed as the first two lines of the log) | 2860 | 2780 | **2864** (1987 ignored, 16 test binaries) |
+| db (`cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored --test-threads 8`, bound 7200 s, `r8i7-pg`, `max_connections=100`) | 1987 | 1968 | **1987** (11 test binaries: backend 1967 + 0 + 1 + 1 + 0, adapter 0 + 1 + 10 + 5 + 2, doc-tests 0) |
+| agent | 786 | | 786, NOT re-run: `git diff refactor/backend-hexagonal HEAD -- agent proto proto.lock client.lock` is empty (the diff of the tip against main is the 9 files listed under "Gates"); both floor files keep 786 and 81 |
+
+The arithmetic agrees with the branches (the QA adds 4 plain tests to its base and G1b adds none; main moved by +84 plain and +19 db since `0834a62e` (2776 -> 2860, 1968 -> 1987): 2860 + 4 = 2864, 1987 + 0 = 1987), but nothing was summed to set the floor: the first plain run printed "plain: 2864 passed, 0 failed, 1987 ignored" (311 s with the compile, `FLOOR_SLACK=99` because the floor still said 2860). The `baseline:` commit `7ffd2b9b` sets `plain 2864`; the db floor stayed 1987 because the db tier, run ONCE at `FLOOR_SLACK=0` on the unchanged floor, printed "db: 1987 passed (floor 1987) in 11 test binaries" (1180 s, with the `max_connections=100` server shared with a busy host). The plain tier then ran again on the committed floor file at `FLOOR_SLACK=0`: "plain: 2864 passed (floor 2864) in 16 test binaries" (87 s warm). `plain 2864 + db 1987` = 4851 = the length of the sorted tip list. Both tiers ended `OK; snapshots unchanged` (the throw-away repository has one commit, so the drift check had a work tree).
+
+### Gates on the final tree (`git archive` copy in the container, throw-away repository, `--locked`, no slack)
+
+The tree of the container is the commit `7ffd2b9b` less the TESTING.md commits (documentation only, no gate reads that file) and the floor file copied in.
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (no network, no `VEZHA_TEST_*`), `FLOOR_SLACK=0` | 2864 passed (floor 2864), 0 failed, 87 s, `snapshots unchanged`; the first run (`FLOOR_SLACK=99`): 2864, 311 s |
+| `backend-tests.sh db` (8 threads, bound 7200 s, `max_connections=100`) | 1987 passed (floor 1987), 0 failed, 1180 s, `snapshots unchanged`; the DB test of the D2 trace is `ok` in it |
+| `scripts/ci/clippy-gate.sh backend` | OK: **125 in 37** groups (baseline 125 in 37), no new group, no slack (221 s, own target) |
+| `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` | OK, OK |
+| `scripts/ci/arch-gate.sh` (ratchet, no slack), `test-arch-gate.sh`, `test-arch-gate-qa2.sh` | OK (8687 in 196), all checks passed, 25 ok / 0 known gaps / 0 failures; see "Arch gate" |
+| `cargo check --workspace --all-targets --locked` | finished, no warning (148 s, own target) |
+| `cargo build --release -p vezha-backend --locked` (own target `/target/r8i7-rel`) | exit 0, no warning, 174 s, binary 31 550 456 bytes (main's PG0b measurement: 31 560 864; the cut moves code, it adds none) |
+| `scripts/ci/check-ci-guards.sh` | OK (3 guard steps, 6 `setup-rust.sh` steps, 6 audit / waiver-scope / architecture-gate calls, 3 pull-request jobs); its conformance step prints SKIPPED in the throw-away repository (no merge base: nothing to compare; the diff of the tip against main touches no `proto/` file) |
+| `check-domain-deps.sh`, `check-application-deps.sh`, `check-adapter-postgres-deps.sh` | OK, OK, OK |
+| `test-domain-deps.sh`, `test-application-deps.sh`, `test-adapter-postgres-deps.sh` | **196**, **206** and **88** cases behaved as expected |
+| the other self-tests of the `lint-rust` job (`test-toolchain-pin`, `test-agent-tests`, `test-backend-tests`, `test-unused-deps`, `test-baseline-guard` 140 cases, `test-check-rust-version` 32, `test-start-postgres` 34, `test-ci-paths` 56, `test-ci-guard-calls` 179, `test-conformance-changes` 67, `test-waiver-scope`) | all green |
+| `scripts/ci/export-standalone.sh --check-only` | OK: 321 files, structure and floors in step (the same 321 as main) |
+| audit baselines | unchanged: `git diff --stat refactor/backend-hexagonal HEAD -- ci/baselines/audit-agent.txt ci/baselines/audit-backend.txt` is empty; `Cargo.lock` and every manifest are not in the diff either, so the audit result of main (backend 0 advisories, agent 13) stands and `audit-gate.sh` (which needs the advisory database from the network) was not re-run |
+| the position guard and the scans (`source_corpus::grpc_modes_tests`, the converted scans, `qa_g1b_target_tests`) | green in the plain tier; red under the mutants below |
+
+The diff of the tip against main is 9 files (`git diff --stat refactor/backend-hexagonal HEAD`): `ci/arch/architecture.toml` (one comment line), `ci/arch/baseline.txt`, `ci/baselines/test-floor.txt`, `rust-backend/TESTING.md`, the backend `src/README.md`, the trace golden, `grpc_modes.rs`, the new `grpc_modes/policy.rs` and `grpc_modes/policy/qa_g1b_target_tests.rs`, `source_corpus/grpc_modes_tests.rs`. No `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` file.
+
+### Arch gate
+
+Main: **9464 in 192** groups. Integrated tip: **8687 in 196**: delta **-777** in findings, **+4** groups. `scripts/ci/arch-gate.sh --refresh --allow-increase` on the merged tree rewrote `ci/arch/baseline.txt` BYTE FOR BYTE (the committed file is already the refreshed one: git merged G1b's rows next to main's single D5 row without a conflict, and G1b's own `baseline:` commits are in the merge), so there is no change to commit and NO `baseline:` commit for the arch file in this integration; `arch-gate.sh` passes at no slack. Derivation of the -777 (`git diff refactor/backend-hexagonal HEAD -- ci/arch/baseline.txt`, 8 changed rows and 4 new ones):
+
+| rule | file | main | tip | delta |
+|---|---|---|---|---|
+| `file-size` | `grpc_modes.rs` | 8272 | 7495 | -777 |
+| `raw-sql-call` | `grpc_modes.rs` | 20 | 13 | -7 |
+| `raw-sql-literal` | `grpc_modes.rs` | 20 | 15 | -5 |
+| `db-handle-outside-adapter` | `grpc_modes.rs` | 10 | 9 | -1 |
+| `sql-interpolated` | `grpc_modes.rs` | 2 | 1 | -1 |
+| `raw-sql-call` | `grpc_modes/policy.rs` | 0 (new group) | 7 | +7 |
+| `raw-sql-literal` | `grpc_modes/policy.rs` | 0 (new group) | 5 | +5 |
+| `db-handle-outside-adapter` | `grpc_modes/policy.rs` | 0 (new group) | 1 | +1 |
+| `sql-interpolated` | `grpc_modes/policy.rs` | 0 (new group) | 1 | +1 |
+
+Sum: -777 - 7 - 5 - 1 - 1 + 7 + 5 + 1 + 1 = **-777**. Every moved finding is one that LEFT the root and ARRIVED in the child (the SQL counts net to zero: -14 and +14), so the cut loses no finding and hides none; the whole delta is the line count of the root (7495 lines now: 800 lines of `policy.rs` out, 3 lines of imports less). `policy.rs` (800 lines) is below the file-size limit (`size_limit_lines = 2000` in `architecture.toml`) and has no `file-size` row. The same count on the QA's side was 8688 in 196 on its base (main `0834a62e`: 9465 in 192, G1b -777); the one-line D5 improvement of `incident_visibility.rs` (5 -> 4) that main carries since is why the tip is 8687. `ci/arch/architecture.toml`: the note of `grpc_modes.rs` now says 7.5k lines (comment only); the `grpc_modes/**` module entry (layer `backend`) takes `policy.rs` up without a change.
+
+### The trace test (the date overlap), at today's date and with a shifted clock
+
+`qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines` (db tier) on the merged tree, the golden of "Conflicts" above:
+
+| clock | how | result |
+|---|---|---|
+| today, 2026-11-29 | inside the db tier (`ok`) | passed |
+| +40d (2027-01-08) | the test process under `libfaketime` `LD_PRELOAD` (`FAKETIME=+40d`, `FAKETIME_DONT_FAKE_MONOTONIC=1`), the database a `postgres:17-alpine` server under the same `libfaketime` (its `select current_date` read back: 2027-01-08); the test binary run directly from the cargo output with `--ignored --exact` | `1 passed` (4.1 s) |
+| -400d (2025-10-25) | the same, `select current_date` = 2025-10-25 | `1 passed` (4.3 s) |
+| +457d (2028-02-29, a leap day) | the same, `select current_date` = 2028-02-29 | `1 passed` (4.2 s) |
+
+So the merged golden (`end of +30d`, with the 32 renamed target lines) holds at every date tried, and the datefix is not undone by the target rename. The mutant M7 below shows that the normaliser still sees a wrong expiry.
+
+### Test lists (`cargo test --workspace --locked -- --list` and `-- --list --ignored`, filtered to `: test` lines, sorted with `LC_ALL=C`; main `2bd3891a` built in its own tree and target `/target/r8i7-main`, the tip in `/target/r8i7`)
+
+Main: 4847 lines (the `--ignored` list 1987). Tip: **4851** (the `--ignored` list 1987). `comm -23` (only in main): **0** in both lists. `comm -13` (only in the tip): **4** in the full list and 0 in the `--ignored` list: exactly the four QA tests of `grpc_modes::policy::qa_g1b_target_tests` (`qa_a_directive_on_the_child_alone_reaches_only_the_moved_events`, `qa_a_directive_on_the_old_target_still_reaches_the_moved_events_by_prefix`, `qa_an_exact_match_on_the_old_target_string_no_longer_finds_the_moved_events`, `qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_keeps_the_root_target`). Only additions: no test was removed, renamed or re-homed by the move (an unchanged name list is the proof: the cluster's tests keep their paths).
