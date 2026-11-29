@@ -36336,3 +36336,18 @@ None of the known timing flakes (`a_token_revoked_or_a_server_switched_off_durin
 * Host scratch: the private scratchpad sub-directory (the tarballs of the tip and of main, the job scripts and the section drafts) is deleted by explicit file names at the end. `C:` has 232 GB free (the stop line is 30 GB).
 * Hook-blocked leftovers: none of mine (a `/target/r8g1aq-bt` of the G1a QA, 4 MB, is still there and is not mine).
 * Branch `run8-int4` only (cut from `refactor/backend-hexagonal` `c9f392b5`), in the harness worktree `worktree-agent-afae6a33bebba1eaa`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
+
+## VEZHA-37 G1b
+
+Slice G1b of VEZHA-37 (the first real cut of `grpc_modes.rs`; handoff comment `8105f489`, the cut order of the VEZHA-34 D2 review on comment `8b036787`, the instructions of `## VEZHA-37 G1a` and `## VEZHA-37 G1a QA`): the inline `proof_work` test module goes to the END of the file, and the policy cluster moves into its own child module `grpc_modes/policy.rs`. Pure move, no behaviour change, no test added, renamed or removed. Branch `run8-g1b`, cut from `refactor/backend-hexagonal` (`2491fec9`, G1a integrated). Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path. This section is the EARLY version (written while the gates ran); the final numbers follow below it when the run is complete.
+
+### Commits
+
+| # | commit | what |
+|---|---|---|
+| 1 | `689b6173` | `proof_work` (35 lines) to the end of `grpc_modes.rs`; the position guard loses its pinned exception (the expected list of `#[cfg(test)]` modules with a visibility above production code is empty for every file); the bound on the root's test tail 1500 -> 3000 bytes |
+| 2 | `1c96a3cf` | the mover: `ServerPolicy` .. `compute_license_days` (31 items, 626 lines) -> `grpc_modes/policy.rs` |
+| 3 | `b36e0d07` | the mover: the pin step `write_pin` .. `note_ip_mismatch` (7 items, 125 lines) joins; the visibilities are narrowed to what is read |
+| 4 | `f310d96c` | `src/README.md` |
+| 5 | `1b403b5a` | test-only: `the_corpus_holds_the_code_the_scans_look_for` names the policy anchors in `grpc_modes/policy.rs` |
+| 6 | `ebff55fd` | `baseline:` arch, by script |
