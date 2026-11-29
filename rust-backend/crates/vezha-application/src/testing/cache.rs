@@ -12,6 +12,9 @@ use vezha_domain::datetime::{self, Timestamp};
 use crate::cache::{CacheError, CacheStore, NonceClaim};
 use crate::clock::Clock;
 
+/// The longest time to live the double keeps: a century. Longer ones are clamped to it.
+pub const MAX_TTL_SECONDS: u64 = 100 * 365 * 24 * 3600;
+
 #[derive(Default)]
 struct State {
     telemetry: HashMap<Uuid, (Bytes, Timestamp)>,
@@ -58,10 +61,14 @@ impl InMemoryCache {
         }
     }
 
-    /// The deadline of an entry written now: `ttl` rounded up to whole seconds, one at least.
+    /// The deadline of an entry written now: `ttl` rounded up to whole seconds, one at least, and at most
+    /// [`MAX_TTL_SECONDS`] (a longer one is clamped: `Duration::MAX` must neither panic in the date arithmetic nor wrap; Redis
+    /// answers `ERR invalid expire time` above what it can hold, so an adapter clamps as well: VEZHA-36 O0 QA F11).
     fn deadline(&self, ttl: Duration) -> Timestamp {
-        let seconds = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
-        let seconds = i64::try_from(seconds.max(1)).unwrap_or(i64::MAX / 2);
+        let seconds = ttl
+            .as_secs()
+            .saturating_add(u64::from(ttl.subsec_nanos() > 0));
+        let seconds = i64::try_from(seconds.clamp(1, MAX_TTL_SECONDS)).unwrap_or(i64::MAX / 2);
         datetime::plus_seconds(self.clock.now(), seconds)
     }
 

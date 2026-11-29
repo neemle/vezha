@@ -62,7 +62,9 @@ pub enum NonceClaim {
 #[async_trait]
 pub trait CacheStore: Send + Sync {
     /// Stores the latest telemetry sample of `server` (the encoded protobuf, opaque here) for `ttl`; an older one is
-    /// replaced. `ttl` is rounded UP to whole seconds, one second at least (Redis `EX` takes whole seconds).
+    /// replaced. `ttl` is rounded UP to whole seconds, one second at least (Redis `EX` takes whole seconds), and a `ttl`
+    /// longer than the store can hold is CLAMPED to what it can (Redis answers `ERR invalid expire time` above its maximum):
+    /// never an error and never a panic, whatever `Duration` the caller passes (`Duration::MAX` included).
     async fn put_latest_telemetry(
         &self,
         server: Uuid,

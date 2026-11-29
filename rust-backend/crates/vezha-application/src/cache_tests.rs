@@ -185,3 +185,42 @@ fn cache_errors_read_as_text() {
         "cache unavailable: x"
     );
 }
+
+#[test]
+fn a_huge_time_to_live_is_clamped_and_never_panics() {
+    // VEZHA-36 O0 QA F11: `Duration::MAX` and anything past the year 9999 made `datetime::plus_seconds` panic; Redis answers
+    // `ERR invalid expire time` there, so the port says: clamp (an adapter clamps to what Redis holds).
+    let (clock, cache) = cache();
+    let server = Uuid::from_u128(1);
+    block_on(async {
+        for (n, ttl) in [
+            Duration::MAX,
+            Duration::from_secs(u64::MAX / 2),
+            Duration::from_secs(u64::MAX),
+            Duration::new(u64::MAX, 999_999_999),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cache
+                .put_latest_telemetry(server, Bytes::from_static(b"s"), ttl)
+                .await
+                .expect("a huge ttl is clamped, not refused");
+            assert!(cache.latest_telemetry(server).await.unwrap().is_some());
+            let nonce = [u8::try_from(n).unwrap()];
+            assert_eq!(
+                cache.claim_hello_nonce(server, &nonce, ttl).await.unwrap(),
+                NonceClaim::Fresh
+            );
+            assert_eq!(
+                cache.claim_hello_nonce(server, &nonce, ttl).await.unwrap(),
+                NonceClaim::Replayed
+            );
+        }
+        // clamped to a century, not to "for ever": it is still there after a year and gone after a hundred and one
+        clock.advance_seconds(365 * 24 * 3600);
+        assert!(cache.latest_telemetry(server).await.unwrap().is_some());
+        clock.advance_seconds(100 * 365 * 24 * 3600);
+        assert_eq!(cache.latest_telemetry(server).await.unwrap(), None);
+    });
+}
