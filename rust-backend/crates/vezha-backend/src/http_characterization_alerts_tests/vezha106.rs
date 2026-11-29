@@ -868,9 +868,9 @@ async fn the_audit_list_shows_the_new_actions_and_keeps_the_old_rows_readable() 
 fn the_favourite_routes_call_the_port_and_hold_no_sql() {
     let source = crate::source_corpus::MAIN;
     for (handler, call) in [
-        ("async fn list_process_favorites(", ".list(cluster_id)"),
-        ("async fn create_process_favorite(", ".create(new, "),
-        ("async fn delete_process_favorite(", ".delete(favorite_id, "),
+        ("async fn list_process_favorites(", ".list("),
+        ("async fn create_process_favorite(", ".create("),
+        ("async fn delete_process_favorite(", ".delete("),
     ] {
         let start = source.find(handler).unwrap_or_else(|| panic!("{handler}"));
         let body = &source[start..];

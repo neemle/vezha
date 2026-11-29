@@ -331,7 +331,7 @@ pub(crate) async fn assemble_app_state(
     // the repositories' pool is built from the same connection string WITHOUT dialling, so the first call goes to the same
     // place. A pool that never connects has no string at all: its repositories go to a port that refuses.
     let connection = if business_db.conn_str.is_empty() {
-        "postgres://unconnected@127.0.0.1:1/unconnected"
+        "postgres://nobody@127.0.0.1:1/nothing"
     } else {
         business_db.conn_str.as_str()
     };
