@@ -3663,7 +3663,6 @@ dependencies = [
  "hmac 0.12.1",
  "idna",
  "jsonwebtoken",
- "lettre",
  "maxminddb",
  "mime_guess",
  "pbkdf2",

@@ -4,8 +4,8 @@
 #   check-adapter-smtp-deps.sh [--cargo-tree]
 #
 # rust-backend/crates/vezha-adapter-smtp implements the Mailer port of vezha-application over lettre. It is the ONE adapter crate that may name the
-# mail client, next to the backend crate, which since VEZHA-36 O4b sends no mail itself and uses `lettre` only to PARSE an address (the ratchet: when
-# the adapter exports a parser and the backend's last `lettre` use goes, the backend's dependency goes and so does the allowance for it in rule 5 below). This script is the closed list;
+# mail client (the backend crate had the allowance until VEZHA-36 O4b: it sends no mail any more and the address parser it needed is the adapter's
+# `parse_mailbox`, so the backend names no mail library and rule 5 below allows none but the adapter). This script is the closed list;
 # the arch gate's `[[forbid]]` keeps the client out of the domain and application layers and cannot say "adapters except this crate", so the other
 # crates are covered here.
 #
@@ -29,8 +29,8 @@
 #   4. no build script (`build =` key, `build.rs`), NO `[patch]` / `[replace]` at all in the workspace manifest, no `[source]` / `[patch]` /
 #      `[replace]` / `[registries]` table in ANY `.cargo/config(.toml)` cargo can read from where it runs: the repository root, rust-backend/ and
 #      each crate directory;
-#   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `lettre` in any table, under any name, except `vezha-backend` (see the
-#      ratchet above) and the adapter itself; and only `vezha-backend` may name `vezha-adapter-smtp` (an adapter never depends on another adapter,
+#   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `lettre` in any table, under any name, except the adapter itself (the backend
+#      had the allowance until VEZHA-36 O4b, which exports the address parser from the adapter); and only `vezha-backend` may name `vezha-adapter-smtp` (an adapter never depends on another adapter,
 #      the application and the domain never on an adapter);
 #   6. the SOURCE of the crate (`src/`, `tests/`, `benches/`, `examples/`, every `.rs` file), outside the comment lines: nothing that turns the
 #      security of the dialogue down or moves it from today's (a certificate or host-name check switched off, STARTTLS made optional or replaced by
@@ -44,7 +44,7 @@
 #      password); and no other crate's non-test source names `plaintext_loopback_for_tests` (the loopback switch that turns TLS off is for tests);
 #   7. Cargo.lock: the entry of vezha-adapter-smtp lists only allowed dependencies; no package of the lock is one of the banned C / forbidden crates
 #      (chrono, aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls, boring: the lock-wide bans of audit-gate and the musl image); no other
-#      WORKSPACE package of the lock depends on lettre except `vezha-backend` and the adapter; every package of the lock comes from the crates.io
+#      WORKSPACE package of the lock depends on lettre except the adapter; every package of the lock comes from the crates.io
 #      registry (a workspace member has no source); exactly ONE `lettre` package.
 #   Not a skip: a manifest named vezha-adapter-smtp in another directory of rust-backend/crates (the adapter moved out of the path this script reads)
 #   is a failure, the "no adapter crate" skip is for the partial copies of the other self-tests only.
@@ -115,9 +115,10 @@ LOCAL_FEATURES = {
     ("dev", "tokio"): {"time", "macros", "rt", "rt-multi-thread", "net", "io-util", "sync"},
     ("dev", "vezha-application"): {"test-support"},
 }
-# only the backend (until O4b has moved the last call site) and the adapter may name the client; only the backend may name the adapter
+# only the adapter may name the client (the backend named it until VEZHA-36 O4b, to parse an address: the parser is `vezha_adapter_smtp::parse_mailbox` now);
+# only the backend may name the adapter
 CLIENT = "lettre"
-CLIENT_USERS = {"vezha-backend", ME}
+CLIENT_USERS = {ME}
 ADAPTER_USERS = {"vezha-backend"}
 # the closed feature set of the client, the defaults off: rustls (ring, bundled webpki roots), the SMTP client, the builder
 CLIENT_FEATURES = {"tokio1-rustls-tls", "smtp-transport", "builder"}
@@ -392,12 +393,13 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
             package = effective(name, spec, ws_deps)[0]
             for candidate in {norm(name), norm(package)}:
                 if candidate == CLIENT and crate_name not in CLIENT_USERS:
-                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O4b) and {ME} may depend on the mail client")
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only {ME} may depend on the mail client (the backend names no mail library since VEZHA-36 O4b: its address parser is `vezha_adapter_smtp::parse_mailbox`)")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the SMTP adapter (an adapter never depends on another adapter)")
             # (the QA of O4) cargo UNIFIES the features of a package across the workspace: a feature the BACKEND's entry adds (`pool`, `hostname`,
             # `native-tls`, `tracing`) is a feature of the very lettre the adapter links, though the adapter's own entry and the workspace entry are
-            # the closed set. The backend's entry is exactly `{ workspace = true }`.
+            # the closed set. (Since O4b no crate but the adapter may name the client at all, so this holds the line should that ever be allowed again:
+            # such an entry is exactly `{ workspace = true }`.)
             if norm(package) == CLIENT and crate_name in CLIENT_USERS and crate_name != ME:
                 local = spec if isinstance(spec, dict) else {"version": spec}
                 if set(local) != {"workspace"} or local.get("workspace") is not True:
@@ -578,7 +580,7 @@ for p in packages:
     for dep in p.get("dependencies") or []:
         dname = norm(dep.split(" ")[0])
         if dname == CLIENT and p["name"] not in CLIENT_USERS:
-            violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{CLIENT}': only vezha-backend and {ME} may")
+            violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{CLIENT}': only {ME} may (the mail client)")
         if dname == ME and p["name"] not in ADAPTER_USERS:
             violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{ME}': only vezha-backend may")
 

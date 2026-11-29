@@ -425,8 +425,8 @@ pub(crate) const EMAIL_VERIFY_LOCK_SECONDS: i64 = 24 * 60 * 60;
 pub(crate) const EMAIL_VERIFY_SENDS_PER_USER_PER_DAY: i64 = 30;
 
 /// The key of a destination address in `email_verification_sends`: the SHA-256 (hex) of the
-/// MAILBOX the mail goes to, folded by `canonical_mailbox`. `send_email` parses the stored text as a
-/// mailbox with the very parser used here (`lettre::message::Mailbox`), so `Name <a@x.test>` and
+/// MAILBOX the mail goes to, folded by `canonical_mailbox`. The sender parses the stored text as a
+/// mailbox with the very parser used here (`vezha_adapter_smtp::parse_mailbox`), so `Name <a@x.test>` and
 /// `Other <a@x.test>` (the channel route only wants an `@` and a `.`) are mailed at `a@x.test` and
 /// must share its allowance: the key is the address part of what the mail is addressed to (VEZHA-201
 /// QA: keyed on the raw text, every display name was another address and the per-address cap was open
@@ -435,9 +435,9 @@ pub(crate) const EMAIL_VERIFY_SENDS_PER_USER_PER_DAY: i64 = 30;
 pub(crate) fn email_verify_address_key(address: &str) -> String {
     use sha2::Digest;
     let trimmed = address.trim();
-    let canonical = match trimmed.parse::<lettre::message::Mailbox>() {
-        Ok(mailbox) => canonical_mailbox(mailbox.email.user(), mailbox.email.domain()),
-        Err(_) => trimmed.to_lowercase(),
+    let canonical = match vezha_adapter_smtp::parse_mailbox(trimmed) {
+        Some(mailbox) => canonical_mailbox(&mailbox.user, &mailbox.domain),
+        None => trimmed.to_lowercase(),
     };
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }

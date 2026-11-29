@@ -850,12 +850,12 @@ fn the_domain_key_of_odd_spellings_is_pinned() {
         "a@-victim.test",
         "a@victim.test,b@other.test",
     ] {
-        match address.trim().parse::<lettre::message::Mailbox>() {
-            Ok(_) => {
+        match vezha_adapter_smtp::parse_mailbox(address.trim()) {
+            Some(_) => {
                 let key = recipient_domain_key(address).expect(address);
                 assert_eq!(key, key.to_lowercase(), "{address}");
             }
-            Err(_) => assert_eq!(recipient_domain_key(address), None, "{address}"),
+            None => assert_eq!(recipient_domain_key(address), None, "{address}"),
         }
     }
     // OWNER NOTE (not folded): a Unicode domain and its punycode spelling, and a sub-domain of a

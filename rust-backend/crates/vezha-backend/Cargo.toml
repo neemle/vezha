@@ -35,7 +35,6 @@ tonic-prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
-lettre = { workspace = true }
 # VEZHA-236: folds the Unicode spelling of a mail domain to its punycode form in the verification
 # cap key (`canonical_mailbox`). The very crate lettre validates a domain with (lettre does not store
 # the punycode form, only checks it), already in Cargo.lock at 1.1.0 with the default features
@@ -64,8 +63,8 @@ vezha-adapter-keycloak = { path = "../vezha-adapter-keycloak" }
 # VEZHA-36 O4b: the SMTP adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). The composition
 # root builds ONE `SmtpMailer` (or the `DisabledMailer`) from `SMTP_*` (`bootstrap/mail.rs`) for BOTH processes that send mail
 # (`business-api`: `AppState::ports`; `notifications`: `notify::run`), and the two facades (`integration/mail.rs`: `send-otp`;
-# `notify.rs`: the alert mails) call the `Mailer` port. The backend no longer sends mail itself; `lettre` stays here ONLY to parse an
-# address (`channel_config.rs`, `http/notifications.rs`, `verification_mail_guard.rs`).
+# `notify.rs`: the alert mails) call the `Mailer` port. The backend no longer sends mail itself and names no mail library: the address
+# parser it needs (`channel_config.rs`, `http/notifications.rs`, `verification_mail_guard.rs`) is `vezha_adapter_smtp::parse_mailbox`.
 vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:

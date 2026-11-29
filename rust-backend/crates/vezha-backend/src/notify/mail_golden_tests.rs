@@ -212,7 +212,7 @@ async fn golden_otp_every_failure_mode_is_one_code_and_the_fixed_text() {
     ));
     let got = rows.join("\n");
     let want = [
-        &format!("accept: ok | connections 1 | messages 1"),
+        &"accept: ok | connections 1 | messages 1".to_string(),
         &format!("refuse-recipient 550: 0x00FF000C / {FIXED} | connections 1 | messages 0"),
         &format!("refuse-recipient quoting: 0x00FF000C / {FIXED} | connections 1 | messages 0"),
         &format!("refuse-message 554: 0x00FF000C / {FIXED} | connections 1 | messages 0"),
@@ -222,7 +222,7 @@ async fn golden_otp_every_failure_mode_is_one_code_and_the_fixed_text() {
         &format!("hang (no greeting): 0x00FF000C / {FIXED} | connections 1 | messages 0"),
         &format!("silent after the data: 0x00FF000C / {FIXED} | connections 1 | messages 1"),
         // CHANGED (a): before the migration `0x00FF000C / {FIXED}` (a 500 for a mail that arrived); the relay took the message, so it is sent
-        &format!("stall at the QUIT: ok | connections 1 | messages 1"),
+        &"stall at the QUIT: ok | connections 1 | messages 1".to_string(),
         &format!("unparsable sender: 0x00FF0008 / {FIXED} | connections 0 | messages 0"),
         &format!("unparsable recipient: 0x00FF0009 / {FIXED} | connections 0 | messages 0"),
         &format!("sender in quotes (an env file keeps them): 0x00FF0008 / {FIXED} | connections 0 | messages 0"),

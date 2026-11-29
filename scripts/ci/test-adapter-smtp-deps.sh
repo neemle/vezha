@@ -105,7 +105,7 @@ printf '// dangerous_accept_invalid_certs, Tls::Opportunistic, unsafe, println!,
 check "forbidden names in comment lines" green
 reset
 grep -q '^vezha-adapter-smtp = ' "$backend" || { echo "test-adapter-smtp-deps: the real backend manifest does not depend on the adapter (the O4b shape)" >&2; exit 2; }
-check "the backend depending on the adapter (the O4b shape, as the real tree has it) and on lettre (to parse an address)" green
+check "the backend depending on the adapter (the O4b shape, as the real tree has it) and naming no mail library" green
 reset
 sed -i 's|^tokio = { workspace = true, features = \["time", "macros", "rt", "rt-multi-thread", "net", "io-util", "sync"\] }|tokio = { workspace = true, features = ["time", "macros", "rt"] }|' "$adapter"
 check "fewer tokio dev features than the limit" green
@@ -316,8 +316,18 @@ check "a [[bin]] target" red "[[bin]]"
 for crate in vezha-domain vezha-application mock-agent vezha-adapter-nats; do
   reset
   add_line "$p/rust-backend/crates/$crate/Cargo.toml" dependencies 'lettre = { workspace = true }'
-  check "$crate naming lettre" red "only vezha-backend"
+  check "$crate naming lettre" red "mail client"
 done
+# (VEZHA-36 O4b) the backend had the allowance; the parser is the adapter's now
+reset
+add_line "$backend" dependencies 'lettre = { workspace = true }'
+check "the backend naming lettre (the allowance is gone: its address parser is the adapter's)" red "mail client"
+reset
+printf '\n[dev-dependencies]\nlettre = { workspace = true }\n' >>"$backend"
+check "the backend naming lettre in a dev table" red "mail client"
+reset
+lock_add_dep vezha-backend lettre
+check "the backend depending on lettre (lock)" red "vezha-backend"
 reset
 printf '\n[dev-dependencies]\nlettre = { workspace = true }\n' >>"$p/rust-backend/crates/vezha-domain/Cargo.toml"
 check "the domain naming lettre in a dev table" red "vezha-domain"
@@ -326,7 +336,7 @@ printf '\n[target.x86_64-unknown-linux-gnu.dependencies]\nLettre = { workspace =
 check "the application naming lettre under a target table (capitalised)" red "lettre"
 reset
 add_line "$p/rust-backend/crates/vezha-adapter-nats/Cargo.toml" dependencies 'mail = { package = "lettre", workspace = true }'
-check "another adapter naming lettre under a renamed key" red "only vezha-backend"
+check "another adapter naming lettre under a renamed key" red "mail client"
 for crate in vezha-domain vezha-application mock-agent vezha-adapter-nats; do
   reset
   add_line "$p/rust-backend/crates/$crate/Cargo.toml" dependencies 'vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }'
@@ -519,19 +529,20 @@ printf '#[cfg(test)]\nmod shared;\n' >"$be/src/a.rs"
 printf 'mod shared;\n' >"$be/src/b.rs"
 printf 'fn main() {}\nmod a;\nmod b;\n' >"$be/src/main.rs"
 check "two modules of one name, one declared without #[cfg(test)] (the stem alone cannot tell which file: refused)" red "names plaintext_loopback_for_tests"
-# the BACKEND's entry of the client: cargo unifies the features of one package, so a key here changes the lettre the adapter links
+# an entry of the client in the BACKEND with features: cargo unifies the features of one package, so a key here would change the lettre the
+# adapter links; since O4b the backend may not name the client at all (the allowance is gone), so each of these is red for that reason too
 reset
-sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["pool"] }|' "$backend"
-check "the backend adds features = [pool] to its lettre entry" red "exactly"
+add_line "$backend" dependencies 'lettre = { workspace = true, features = ["pool"] }'
+check "the backend adds features = [pool] to a lettre entry" red "mail client"
 reset
-sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["native-tls"] }|' "$backend"
-check "the backend adds features = [native-tls] to its lettre entry" red "exactly"
+add_line "$backend" dependencies 'lettre = { workspace = true, features = ["native-tls"] }'
+check "the backend adds features = [native-tls] to a lettre entry" red "mail client"
 reset
-sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, default-features = true }|' "$backend"
-check "the backend turns the default features of lettre on" red "exactly"
+add_line "$backend" dependencies 'lettre = { workspace = true, default-features = true }'
+check "the backend turns the default features of lettre on" red "mail client"
 reset
 printf '\n[dev-dependencies.lettre]\nworkspace = true\nfeatures = ["hostname"]\n' >>"$backend"
-check "the backend adds features = [hostname] to a dev entry of lettre" red "exactly"
+check "the backend adds features = [hostname] to a dev entry of lettre" red "mail client"
 # code the scan does not read
 reset
 mkdir -p "$d/hack"

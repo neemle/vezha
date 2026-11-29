@@ -6096,11 +6096,7 @@ fn the_send_log_key_folds_the_unicode_and_punycode_spellings_of_a_domain() {
     // the dotless domain, in either spelling, and not folded (nothing to protect: no mail goes out)
     {
         use sha2::Digest;
-        assert!(
-            "a@b\u{fc}cher.example."
-                .parse::<lettre::message::Mailbox>()
-                .is_err()
-        );
+        assert!(vezha_adapter_smtp::parse_mailbox("a@b\u{fc}cher.example.").is_none());
         assert_eq!(
             key("a@B\u{dc}cher.example."),
             hex::encode(sha2::Sha256::digest("a@b\u{fc}cher.example.".as_bytes()))
@@ -6157,7 +6153,7 @@ fn the_send_log_key_of_an_invalid_idn_domain_is_the_old_one_and_never_panics() {
         let hash = key(&text);
         assert_eq!(hash.len(), 64, "{text:?}");
         // a text the mailbox parser refuses is keyed as the trimmed lower-cased text, as it was
-        if text.parse::<lettre::message::Mailbox>().is_err() {
+        if vezha_adapter_smtp::parse_mailbox(&text).is_none() {
             assert_eq!(
                 hash,
                 hex::encode(sha2::Sha256::digest(text.trim().to_lowercase().as_bytes())),

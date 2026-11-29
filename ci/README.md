@@ -985,11 +985,11 @@ floor or EHLO identity (`ClientId` only as `ClientId::default()`), no transport 
 VEZHA-36 O4b: the dialogue is driven with lettre's `AsyncSmtpConnection` in `src/mailer.rs`, so that the adapter knows how far a send got), no `unsafe`, no environment / file access
 in `src/`, every `tracing` call of `src/` names no field but `class` (the adapter logs a word, never an address, a subject, a credential or a relay's
 text, also not through a `"{var}"` capture in the format string), the settings type (it holds the password) has no derived `Debug`, and no other
-crate's non-test source names `plaintext_loopback_for_tests` (the loopback switch that turns TLS off is for test files). `lettre` is allowed in
-`vezha-backend` only to PARSE an address (since VEZHA-36 O4b the backend sends no mail: `channel_config.rs`, `http/notifications.rs` and
-`verification_mail_guard.rs` still use `lettre::message::Mailbox`; exporting a parser from the adapter would remove the dependency and with it the
-allowance, rule 5 of the script). The QA of O4 added: the backend's `lettre` entry is exactly `{ workspace = true }` (cargo unifies the features of one package across the
-workspace), no `#[path]` / `include!` / proc-macro / out-of-tree test target, no conditional compilation but `#[cfg(test)]`, and, since O4b, the shape of the
+crate's non-test source names `plaintext_loopback_for_tests` (the loopback switch that turns TLS off is for test files). `lettre` is named by the
+adapter ALONE since VEZHA-36 O4b: the backend sends no mail and its address parser (`channel_config.rs`, `http/notifications.rs`,
+`verification_mail_guard.rs`) is the adapter's `parse_mailbox`, so the allowance the backend had (rule 5 of the script) is gone; any other crate naming
+`lettre`, in any table, under any name, is red. The QA of O4 added (cargo unifies the features of one package across the
+workspace, so an entry of the client with a `features` key anywhere would change the lettre the adapter links): no `#[path]` / `include!` / proc-macro / out-of-tree test target, no conditional compilation but `#[cfg(test)]`, and, since O4b, the shape of the
 connection in `src/mailer.rs` (ONE `connect_tokio1` whose TLS-parameters and local-address arguments are the literal `None`, ONE `.starttls(` inside
 `if let Mode::StartTls(..) = mode`, `Mode::Plain` built once and only behind `is_loopback_host`, `.auth(` only with `DEFAULT_MECHANISMS`), no aliased or brace-imported `Tls` variant, no tracing span / `#[instrument]` / aliased macro, and
 another crate's file may name the loopback switch only when cargo builds it for tests only (a crate-level `tests/` target or a module declared under

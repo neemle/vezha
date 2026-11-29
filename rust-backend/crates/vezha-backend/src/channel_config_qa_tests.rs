@@ -1,25 +1,51 @@
-//! QA attack on the VEZHA-127 channel validation: the address check against what `send_email`
+//! QA attack on the VEZHA-127 channel validation: the address check against what the mail sender
 //! really does, the Telegram chat ids against what `notify` reads, legacy rows and the body cap.
 
 use super::channel_config::is_mailable_address;
 
-/// What `send_email_within` does with the stored text, up to the network: the untrimmed mailbox
-/// parse of `to`, then the message build (the envelope is derived from the headers there). Returns
-/// the formatted message when the sender gets that far.
+/// What the SMTP adapter does with the stored text, END TO END (VEZHA-36 O4b: the oracle used to be a `lettre` message built here; the
+/// backend names no mail library now, so the oracle is the real `SmtpMailer` sending to the in-process relay): the untrimmed mailbox parse
+/// of `to`, the message build and its checks, the dialogue. Returns the message the relay received (headers, blank line, body) when the
+/// sender gets that far, `None` when it refuses the address before any connection.
 fn sender_message(to: &str) -> Option<Vec<u8>> {
-    use lettre::message::header::ContentType;
-    let from: lettre::message::Mailbox = "Vezha <noreply@vezha.test>".parse().unwrap();
-    let to: lettre::message::Mailbox = to.parse().ok()?;
-    let message = lettre::Message::builder()
-        .from(from)
-        .to(to)
-        .subject("subject")
-        .header(ContentType::TEXT_PLAIN)
-        .body("body".to_string())
-        .ok()?;
-    // the envelope the SMTP transport would use
-    let _ = message.envelope();
-    Some(message.formatted())
+    use vezha_application::{Mail, MailError, MailLimits, MailStage};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        // (a relay that takes an internationalised address: the corpus has IDN recipients, which need SMTPUTF8)
+        let stub = crate::mail_stub::SmtpStub::start_with_smtputf8().await;
+        let mailer = crate::mail_stub::SmtpConfig {
+            host: stub.host().to_string(),
+            port: stub.port(),
+            user: "u".to_string(),
+            pass: "p".to_string(),
+            from: "Vezha <noreply@vezha.test>".to_string(),
+        }
+        .mailer();
+        let mail = Mail {
+            to: to.to_string(),
+            subject: "subject".to_string(),
+            body: "body".to_string(),
+        };
+        let limits = MailLimits {
+            connect_timeout: std::time::Duration::from_secs(2),
+            total_timeout: std::time::Duration::from_secs(5),
+        };
+        match mailer.send(&mail, limits).await {
+            Ok(()) => stub
+                .messages()
+                .into_iter()
+                .next()
+                .map(|message| message.data.into_bytes()),
+            Err(MailError::Failed {
+                stage: MailStage::InvalidFrom | MailStage::InvalidTo | MailStage::BuildMessage,
+                ..
+            }) => None,
+            Err(other) => panic!("the relay should have taken {to:?}: {other:?}"),
+        }
+    })
 }
 
 fn corpus() -> Vec<String> {
@@ -186,13 +212,24 @@ fn every_accepted_address_is_one_the_sender_builds_a_message_for() {
         corpus.len()
     );
     let mut accepted_count = 0;
+    let mut over_long = 0;
     for address in &corpus {
         if !is_mailable_address(address) {
             continue;
         }
         accepted_count += 1;
-        let formatted = sender_message(address)
-            .unwrap_or_else(|| panic!("accepted but the sender fails on it: {}", show(address)));
+        let Some(formatted) = sender_message(address) else {
+            // VEZHA-36 O4b (finding F5, which reaches the recipient too): the adapter REFUSES a header line over 998 octets (`BuildMessage`,
+            // `0x00FF000A` for `send-otp`), where lettre wrote the long `To:` line and the relay decided. Only a text so long that its `To:`
+            // line passes the limit may be refused here; the check does not know it (it accepts any display name the parser reads).
+            assert!(
+                "To: ".len() + address.len() > 998,
+                "accepted but the sender fails on it: {}",
+                show(address)
+            );
+            over_long += 1;
+            continue;
+        };
         let names = header_names(&formatted);
         assert_eq!(
             names.iter().filter(|name| name.as_str() == "To").count(),
@@ -219,6 +256,8 @@ fn every_accepted_address_is_one_the_sender_builds_a_message_for() {
         }
     }
     assert!(accepted_count > 40, "{accepted_count}");
+    // the difference is real and stays pinned: at least one corpus address is stored by the check and refused at the header limit
+    assert!(over_long > 0, "the corpus has an over-long display name");
 }
 
 /// Differential, the other way: nothing the sender reads and the old check accepted is refused,
