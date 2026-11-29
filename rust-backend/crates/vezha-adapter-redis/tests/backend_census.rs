@@ -132,7 +132,7 @@ fn the_backend_issues_exactly_three_redis_commands_in_production() {
     assert_eq!(
         commands,
         vec![
-            ("grpc_modes.rs".to_string(), "SET".to_string()),
+            ("grpc_modes/nats_dispatch.rs".to_string(), "SET".to_string()),
             ("http/telemetry_live.rs".to_string(), "GET".to_string()),
             ("nonce_cache.rs".to_string(), "SET".to_string()),
         ],
@@ -143,7 +143,7 @@ fn the_backend_issues_exactly_three_redis_commands_in_production() {
 #[test]
 fn the_telemetry_write_is_set_key_value_ex_30() {
     // O2b: replaced by `put_latest_telemetry(server, bytes, Duration::from_secs(30))`; this test goes with the literal.
-    let text = squash(&production("grpc_modes.rs"));
+    let text = squash(&production("grpc_modes/nats_dispatch.rs"));
     assert!(
         text.contains(&squash(
             r#"redis::cmd("SET").arg(&key).arg(&bytes).arg("EX").arg(30_u32).query_async(&mut conn)"#
@@ -192,7 +192,7 @@ fn the_nonce_claim_is_set_key_1_nx_ex_seconds() {
 #[test]
 fn the_telemetry_key_the_adapter_builds_is_the_one_the_backend_formats() {
     let template = "vezha:telemetry:{server_id}";
-    for rel in ["grpc_modes.rs", "http/telemetry_live.rs"] {
+    for rel in ["grpc_modes/nats_dispatch.rs", "http/telemetry_live.rs"] {
         assert!(
             squash(&production(rel)).contains(&squash(&format!("format!(\"{template}\")"))),
             "{rel}"
@@ -203,7 +203,7 @@ fn the_telemetry_key_the_adapter_builds_is_the_one_the_backend_formats() {
     assert_eq!(
         files_containing("\"vezha:telemetry:"),
         vec![
-            "grpc_modes.rs".to_string(),
+            "grpc_modes/nats_dispatch.rs".to_string(),
             "http/telemetry_live.rs".to_string()
         ],
         "O2b: the two literals go; the key is the adapter's alone"
@@ -419,6 +419,7 @@ fn the_modes_that_hold_a_redis_connection_are_exactly_these() {
             "bootstrap/config.rs".to_string(),
             "bootstrap/enrolment_ingress.rs".to_string(),
             "grpc_modes.rs".to_string(),
+            "grpc_modes/nats_dispatch.rs".to_string(),
             "http/telemetry_live.rs".to_string(),
             "nonce_cache.rs".to_string(),
         ],
