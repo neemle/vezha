@@ -2818,7 +2818,7 @@ async fn a_platform_admin_whose_token_cannot_be_verified_keeps_the_dashboard_and
         .app
         .stub
         .set_jwks_mode(super::oidc_stub::JwksMode::Status(500));
-    built.app.state.oidc.jwks_cache.write().await.fetched_at = None;
+    built.app.clock.expire_key_set();
     let addr = built.socket().await.addr();
     let me = http_request(addr, "GET", "/api/auth/me", &bearer(&victim_token), &[]).await;
     assert_eq!(me.status, StatusCode::OK);

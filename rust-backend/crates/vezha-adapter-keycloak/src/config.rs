@@ -281,6 +281,26 @@ impl KeycloakConfig {
         &self.realm
     }
 
+    /// The bound of one call to the provider (what the composition root asked for: `OIDC_HTTP_TIMEOUT`).
+    pub fn http_timeout(&self) -> Duration {
+        self.http_timeout
+    }
+
+    /// The `exp` leeway of the local token check.
+    pub fn token_leeway(&self) -> Duration {
+        self.token_leeway
+    }
+
+    /// How long a fetched key set is trusted.
+    pub fn jwks_ttl(&self) -> Duration {
+        self.jwks_ttl
+    }
+
+    /// The configured audiences (`OIDC_AUDIENCE`); empty = the audience is not checked.
+    pub fn audiences(&self) -> &[String] {
+        &self.audiences
+    }
+
     /// `{admin_base_url}/admin/realms/{realm}{path}`: one admin API call (`keycloak_admin_request`).
     pub fn admin_url(&self, path: &str) -> String {
         format!(

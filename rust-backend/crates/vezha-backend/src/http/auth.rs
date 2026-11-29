@@ -38,9 +38,8 @@ pub(crate) async fn register(
         ));
     }
 
-    let oidc = &state.oidc;
-    let admin_token = get_keycloak_admin_token(oidc).await?;
-    create_keycloak_user(oidc, &admin_token, &email, password, name).await?;
+    let admin_token = get_keycloak_admin_token(&state.ports).await?;
+    create_keycloak_user(&state.ports, &admin_token, &email, password, name).await?;
 
     let login_req = LoginRequest {
         email: email.clone(),
@@ -169,11 +168,12 @@ pub(crate) async fn login_oidc(
         ("scope".to_string(), oidc.scope.clone()),
     ];
     let submitted_email = email;
-    let token_response = exchange_oidc_token(oidc, &mut form, "invalid credentials").await?;
+    let token_response =
+        exchange_oidc_token(&state.ports, &mut form, "invalid credentials").await?;
     // VEZHA-64 (3): the identity the provider vouches for must be the one the caller named. A
     // mismatch (case-insensitive) is refused exactly like bad credentials, before anything is
     // stored or any invitation is accepted for the other identity.
-    let profile = fetch_oidc_profile(oidc, &token_response.access_token).await?;
+    let profile = fetch_oidc_profile(&state.ports, &token_response.access_token).await?;
     if !vouched_email_is_submitted(&profile.email, &submitted_email) {
         return Err(ApiError::unauthorized(
             codes::ERR_INVALID_CREDENTIALS,
@@ -208,14 +208,14 @@ pub(crate) async fn oidc_exchange(
         ));
     }
 
-    let oidc = &state.oidc;
     let mut form = vec![
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), payload.code.clone()),
         ("code_verifier".to_string(), payload.code_verifier.clone()),
         ("redirect_uri".to_string(), payload.redirect_uri.clone()),
     ];
-    let token_response = exchange_oidc_token(oidc, &mut form, "code exchange failed").await?;
+    let token_response =
+        exchange_oidc_token(&state.ports, &mut form, "code exchange failed").await?;
     let user = ensure_oidc_user_for_access_token(
         &state,
         &token_response.access_token,
@@ -246,7 +246,6 @@ pub(crate) async fn refresh_oidc(
         return Err(ApiError::unauthorized(0x00010015, "invalid refresh token"));
     }
 
-    let oidc = &state.oidc;
     let mut form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         (
@@ -254,7 +253,8 @@ pub(crate) async fn refresh_oidc(
             payload.refresh_token.trim().to_string(),
         ),
     ];
-    let token_response = exchange_oidc_token(oidc, &mut form, "invalid refresh token").await?;
+    let token_response =
+        exchange_oidc_token(&state.ports, &mut form, "invalid refresh token").await?;
     let user = ensure_oidc_user_for_access_token(
         state,
         &token_response.access_token,

@@ -1,0 +1,14 @@
+// The REFERENCE spelling of the shim of `qa_o3b_diff_tests.rs` (between the lines SHIM-BEGIN and SHIM-END): the facades of the code
+// before VEZHA-36 O3b took `&OidcConfig`, and the key-set cache aged through `OidcConfig::jwks_clock`. Recording the golden:
+// build the tree of commit 16ee1501 (base 6fe3445b + the developer's golden tests), copy `qa_o3b_diff_tests.rs` over a
+// module declared in `main.rs`, replace the lines of the shim with these, add `TestKey::qa_sign` to `oidc_stub.rs`, and run the
+// four `qa_o3b_diff_*` tests with `QA_DIFF_OUT=<dir>`; `cat <dir>/{A,B,C,D}.rows` is `qa_o3b_diff_golden.txt`.
+pub(crate) type Handle = Arc<OidcConfig>;
+
+pub(crate) fn handle(settings: OidcSettings) -> Handle {
+    build_oidc_config_from(settings).expect("the settings build")
+}
+
+pub(crate) fn age(h: &Handle, secs: u64) {
+    h.jwks_clock.advance(StdDuration::from_secs(secs));
+}

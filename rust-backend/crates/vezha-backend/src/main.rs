@@ -23,7 +23,6 @@ use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use log_gate::{IntervalGate, LogGate, Window};
 use path_rejection::ApiPath;
 use pbkdf2::pbkdf2_hmac;
-use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::net::TcpListener;
@@ -188,6 +187,12 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+#[cfg(test)]
+mod identity_facade_golden_tests;
+#[cfg(test)]
+mod identity_hardening_tests;
+#[cfg(test)]
+mod identity_real_keycloak_tests;
 mod idp_standing;
 mod incident_visibility;
 mod ingest_gate;
@@ -280,6 +285,12 @@ mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg1_wiring_tests;
 mod pg_pool;
+#[cfg(test)]
+mod qa_o3b_diff_tests;
+#[cfg(test)]
+mod qa_o3b_real_diff_tests;
+#[cfg(test)]
+mod qa_o3b_wiring_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]

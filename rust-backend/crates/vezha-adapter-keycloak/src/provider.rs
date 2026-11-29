@@ -69,13 +69,40 @@ impl KeycloakIdentity {
         failure: &Failure,
         pass: &[StatusCode],
     ) -> Result<Response, IdentityError> {
+        self.send_checked(request, failure, pass, true).await
+    }
+
+    /// [`KeycloakIdentity::exchange`] that writes NO log line of its own: for the one call a caller makes for every user with an open
+    /// session on every tick (`user_account`, the session watchdog's lookup). During an outage or with a rotated service secret an
+    /// error line per failed call is an error line per user per tick; the watchdog has its own gate (one warning per 5 minutes) and
+    /// reads the typed failure, so the adapter stays silent (O3b, the QA's finding Q1 of the O3 review).
+    pub(crate) async fn exchange_quiet(
+        &self,
+        request: RequestBuilder,
+        failure: &Failure,
+        pass: &[StatusCode],
+    ) -> Result<Response, IdentityError> {
+        self.send_checked(request, failure, pass, false).await
+    }
+
+    async fn send_checked(
+        &self,
+        request: RequestBuilder,
+        failure: &Failure,
+        pass: &[StatusCode],
+        log: bool,
+    ) -> Result<Response, IdentityError> {
         let response = request.send().await.map_err(|err| {
-            error!(error = ?err.without_url(), "{}", failure.transport_log);
+            if log {
+                error!(error = ?err.without_url(), "{}", failure.transport_log);
+            }
             IdentityError::new(failure.step, IdentityErrorKind::Unavailable)
         })?;
         let status = response.status();
         if !status.is_success() && !pass.contains(&status) {
-            error!(status = %status.as_u16(), "{}", failure.status_log);
+            if log {
+                error!(status = %status.as_u16(), "{}", failure.status_log);
+            }
             return Err(IdentityError::new(
                 failure.step,
                 IdentityErrorKind::Refused {
@@ -111,22 +138,30 @@ pub(crate) async fn json_body(
     step: IdentityStep,
     log: &'static str,
 ) -> Result<serde_json::Value, IdentityError> {
-    let unparsable = || IdentityError::new(step, IdentityErrorKind::Unparsable);
+    read_json(response).await.map_err(|reason| {
+        error!(reason, "{log}");
+        IdentityError::new(step, IdentityErrorKind::Unparsable)
+    })
+}
+
+/// [`json_body`] that writes no log line (see [`KeycloakIdentity::exchange_quiet`]).
+pub(crate) async fn json_body_quiet(
+    response: Response,
+    step: IdentityStep,
+) -> Result<serde_json::Value, IdentityError> {
+    read_json(response)
+        .await
+        .map_err(|_| IdentityError::new(step, IdentityErrorKind::Unparsable))
+}
+
+/// The JSON value of a body, or the reason it is not one (a fixed text: never the body).
+async fn read_json(response: Response) -> Result<serde_json::Value, &'static str> {
     let bytes = match read_body(response).await {
         Ok(bytes) => bytes,
-        Err(BodyError::TooLarge) => {
-            error!(reason = "the body is larger than the limit", "{log}");
-            return Err(unparsable());
-        }
-        Err(BodyError::Transport) => {
-            error!(reason = "the body could not be read", "{log}");
-            return Err(unparsable());
-        }
+        Err(BodyError::TooLarge) => return Err("the body is larger than the limit"),
+        Err(BodyError::Transport) => return Err("the body could not be read"),
     };
-    serde_json::from_slice(&bytes).map_err(|_| {
-        error!(reason = "the body is not JSON", "{log}");
-        unparsable()
-    })
+    serde_json::from_slice(&bytes).map_err(|_| "the body is not JSON")
 }
 
 /// Like [`json_body`], for a typed body: a body that does not have the shape of `T` is `Unparsable` too.

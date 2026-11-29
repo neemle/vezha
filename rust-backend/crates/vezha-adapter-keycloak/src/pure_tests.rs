@@ -135,6 +135,54 @@ fn an_audience_is_compared_exactly() {
     }
 }
 
+/// N1 (VEZHA-36 O3b QA): the two optional fields of a grant, the password grant's `scope` and the code grant's `code_verifier`, are
+/// left OUT of the form when empty, as the reference's form (the fields as the handler gave them) was. A real Keycloak refuses
+/// `scope=` with a 401 where it accepts the form without the field. Every other field keeps its place, empty or not.
+#[test]
+fn an_empty_scope_or_verifier_is_left_out_of_the_form() {
+    let no_scope = TokenGrant::Password {
+        username: "a@b.test".to_string(),
+        password: "pw".to_string(),
+        scope: String::new(),
+    };
+    assert_eq!(
+        grant_form(&no_scope),
+        vec![
+            ("grant_type", "password"),
+            ("username", "a@b.test"),
+            ("password", "pw"),
+        ]
+    );
+    let no_verifier = TokenGrant::AuthorizationCode {
+        code: "c".to_string(),
+        code_verifier: String::new(),
+        redirect_uri: "https://app.test/cb".to_string(),
+    };
+    assert_eq!(
+        grant_form(&no_verifier),
+        vec![
+            ("grant_type", "authorization_code"),
+            ("code", "c"),
+            ("redirect_uri", "https://app.test/cb"),
+        ]
+    );
+    // the required fields are never dropped: an empty password or code is the provider's to refuse
+    let empty_required = TokenGrant::Password {
+        username: String::new(),
+        password: String::new(),
+        scope: "openid".to_string(),
+    };
+    assert_eq!(
+        grant_form(&empty_required),
+        vec![
+            ("grant_type", "password"),
+            ("username", ""),
+            ("password", ""),
+            ("scope", "openid"),
+        ]
+    );
+}
+
 #[test]
 fn each_grant_is_the_form_the_backend_builds_in_its_order() {
     let password = TokenGrant::Password {

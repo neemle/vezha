@@ -5,9 +5,11 @@
 #
 # rust-backend/crates/vezha-adapter-keycloak implements the IdentityAdmin and TokenVerifier ports of vezha-application over reqwest (the
 # HTTP exchanges with the identity provider) and jsonwebtoken (the local check of an access token). It is the ONE adapter crate that
-# may name those two clients, next to the backend crate, which still uses them at every call site until VEZHA-36 O3b moves them (the
-# ratchet: when O3b has removed the backend's last `reqwest` / `jsonwebtoken` use, the backend's dependencies go and so does the
-# allowance for them in rule 5 below). This script is the closed list; the arch gate's `[[forbid]]` keeps the clients out of the domain
+# may name those two clients, next to the backend crate. Since VEZHA-36 O3b every HTTP exchange with the identity provider and the local
+# check of a token are the adapter's: the backend keeps `reqwest` only for its Telegram and webhook clients (`notify.rs`) and
+# `jsonwebtoken` ONLY as a dev-dependency (its OIDC stub and QA suites mint tokens); rule 5 below refuses `jsonwebtoken` in any other
+# table of the backend (the ratchet moved one notch; the allowance for `reqwest` stays until the backend's last client of its own goes).
+# This script is the closed list; the arch gate's `[[forbid]]` keeps the clients out of the domain
 # and application layers and cannot say "adapters except this crate", so the other crates are covered here.
 #
 # Default mode (static; no cargo; Python 3.11+ for tomllib; check-ci-guards.sh runs it in every Rust job):
@@ -375,7 +377,12 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
                 if candidate in CLIENTS and crate_name in CLIENT_USERS and crate_name != ME and (member_features or says_default):
                     violation(f"{label} gives '{candidate}' features or a default-features key of its own in [{kind}-dependencies] ({sorted(member_features)}): cargo unifies the features of one package across the workspace, so the adapter's client would get them too; the entry must be `{{ workspace = true }}` as it is")
                 if candidate in CLIENTS and crate_name not in CLIENT_USERS:
-                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O3b) and {ME} may depend on the identity provider clients")
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend and {ME} may depend on the identity provider clients")
+                # VEZHA-36 O3b (the ratchet of the header, one notch): the local check of a token is the adapter's; the backend keeps
+                # `jsonwebtoken` only as a DEV-dependency (its OIDC stub and QA suites MINT tokens with it) and may not name it in a normal
+                # or build table again (that would be a second verifier next to the adapter's)
+                if candidate == "jsonwebtoken" and crate_name == "vezha-backend" and kind != "dev":
+                    violation(f"{label} names 'jsonwebtoken' in [{kind}-dependencies]: since VEZHA-36 O3b the local check of an access token is the adapter's; the backend may name it only in [dev-dependencies] (its tests mint tokens)")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the Keycloak adapter (an adapter never depends on another adapter)")
 

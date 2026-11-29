@@ -68,7 +68,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::log_gate::IntervalGate;
-use crate::{OidcConfig, keycloak_admin_request, request_keycloak_admin_token};
+use vezha_application::{AdminToken, IdentityAccount, IdentityErrorKind, IdentityUserId, Ports};
 
 /// How long one answer about an account is reused: the minimum interval between two lookups of one
 /// user (a burst of sessions shares one; a tick, a minute apart, never reads an older answer).
@@ -200,7 +200,7 @@ impl IdpStanding {
 
     /// The identity provider's view of `user`, bounded by [`LOOKUP_TIMEOUT`]; `Unknown` for every
     /// way of not getting one (logged, rate limited, never with a body or a secret).
-    pub(crate) async fn account(&self, oidc: &OidcConfig, user: Uuid) -> IdpAccount {
+    pub(crate) async fn account(&self, ports: &Ports, user: Uuid) -> IdpAccount {
         if let Some(cached) = self.cached(user, Instant::now()) {
             return cached;
         }
@@ -219,10 +219,10 @@ impl IdpStanding {
             Some(cached) => cached,
             None => {
                 let answer =
-                    match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup(oidc, user)).await {
+                    match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup(ports, user)).await {
                         Ok(answer) => answer,
                         Err(_elapsed) => {
-                            self.note_failure("the lookup did not answer in time");
+                            self.note_failure("the lookup did not answer in time", None);
                             IdpAccount::Unknown
                         }
                     };
@@ -277,10 +277,14 @@ impl IdpStanding {
             .remove(&user);
     }
 
-    fn note_failure(&self, what: &'static str) {
+    /// The one warning of a failed lookup (at most once every 5 minutes). `status` is the HTTP status the provider answered with, when
+    /// it answered one (a refused call: 401, 403, 429, 5xx ...): the line says WHICH failure it was. Never a URL, a body or a
+    /// credential (the adapter's error carries none).
+    fn note_failure(&self, what: &'static str, status: Option<u16>) {
         if self.failure_gate.due(std::time::Instant::now()).is_some() {
             tracing::warn!(
                 what,
+                status,
                 "the identity provider could not say whether an open session's account is still \
                  enabled; the session is kept (fail open) and the next tick asks again. Logged at \
                  most once every 5 minutes"
@@ -288,7 +292,7 @@ impl IdpStanding {
         }
     }
 
-    async fn admin_token(&self, oidc: &OidcConfig) -> Option<String> {
+    async fn admin_token(&self, ports: &Ports) -> Option<String> {
         let mut state = self.token.lock().await;
         let now = Instant::now();
         if let Some((until, token)) = state.token.as_ref()
@@ -305,8 +309,8 @@ impl IdpStanding {
         {
             return None;
         }
-        match request_keycloak_admin_token(oidc).await {
-            Ok((token, expires_in)) => {
+        match ports.identity_admin.admin_token().await {
+            Ok(AdminToken { token, expires_in }) => {
                 let reuse = match expires_in {
                     Some(secs) => Duration::from_secs(secs)
                         .saturating_sub(TOKEN_MARGIN)
@@ -317,69 +321,87 @@ impl IdpStanding {
                 state.token = Some((Instant::now() + reuse, token.clone()));
                 Some(token)
             }
-            Err(_) => {
-                // (`keycloak_exchange` logged the status, never a body)
+            Err(error) => {
+                // (the adapter logged the status, never a body)
                 state.failed_at = Some(now);
                 drop(state);
-                self.note_failure("the admin token could not be had");
+                self.note_failure("the admin token could not be had", status_of(&error));
                 None
             }
         }
     }
 
-    async fn lookup(&self, oidc: &OidcConfig, user: Uuid) -> IdpAccount {
-        let Some(token) = self.admin_token(oidc).await else {
+    /// One lookup of the account at the identity provider: the `IdentityAdmin::user_account` port (`GET /users/{id}`) with the cached
+    /// admin token. The adapter's call is QUIET (no log line of its own): everything that is logged is logged here, through the gates
+    /// of this module (one warning per 5 minutes), so an outage costs one line and not one per user per tick.
+    async fn lookup(&self, ports: &Ports, user: Uuid) -> IdpAccount {
+        let Some(token) = self.admin_token(ports).await else {
             return IdpAccount::Unknown;
         };
-        let response = match keycloak_admin_request(
-            oidc,
-            reqwest::Method::GET,
-            &format!("/users/{user}"),
-            &token,
-            None,
-        )
-        .send()
-        .await
-        {
-            Ok(response) => response,
-            Err(_) => {
-                self.note_failure("the identity provider is unreachable");
-                return IdpAccount::Unknown;
-            }
+        let admin = AdminToken {
+            token,
+            expires_in: None,
         };
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+        let account = ports
+            .identity_admin
+            .user_account(&admin, &IdentityUserId(user.to_string()))
+            .await;
+        match account {
             // a deleted user, or a realm that answers 404 for everyone (see the module comment)
-            if self.note_answer(true, Instant::now()) {
-                self.note_misconfiguration();
-                return IdpAccount::Unknown;
+            Ok(IdentityAccount::Missing) => {
+                if self.note_answer(true, Instant::now()) {
+                    self.note_misconfiguration();
+                    return IdpAccount::Unknown;
+                }
+                IdpAccount::Gone
             }
-            return IdpAccount::Gone;
-        }
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            // a success status: the realm answered with a user (the flag decides), or with one that has no boolean `enabled`
+            Ok(IdentityAccount::Enabled) => {
+                self.note_answer(false, Instant::now());
+                IdpAccount::Active
+            }
+            Ok(IdentityAccount::Disabled) => {
+                self.note_answer(false, Instant::now());
+                IdpAccount::Disabled
+            }
+            Ok(IdentityAccount::Undecided) => {
+                self.note_answer(false, Instant::now());
+                IdpAccount::Unknown
+            }
+            // a success status whose body is not a user (not JSON, too large): the realm still ANSWERED, so it counts as an answer
+            // against the 404s, and the session is kept; nothing is logged, as before
+            Err(error) if error.kind == IdentityErrorKind::Unparsable => {
+                self.note_answer(false, Instant::now());
+                IdpAccount::Unknown
+            }
             // the token was refused: do not reuse it
-            self.token.lock().await.token = None;
-            self.note_failure("the admin token was refused");
-            return IdpAccount::Unknown;
-        }
-        if !status.is_success() {
-            self.note_failure("the identity provider answered a failure status");
-            return IdpAccount::Unknown;
-        }
-        // a success status: the realm answered with a user (or a body that is not one)
-        self.note_answer(false, Instant::now());
-        match response.json::<serde_json::Value>().await {
-            Ok(body) => account_of_body(&body),
-            Err(_) => IdpAccount::Unknown,
+            Err(error)
+                if matches!(error.kind, IdentityErrorKind::Refused { status: 401 | 403 }) =>
+            {
+                self.token.lock().await.token = None;
+                self.note_failure("the admin token was refused", status_of(&error));
+                IdpAccount::Unknown
+            }
+            Err(error) if matches!(error.kind, IdentityErrorKind::Refused { .. }) => {
+                self.note_failure(
+                    "the identity provider answered a failure status",
+                    status_of(&error),
+                );
+                IdpAccount::Unknown
+            }
+            // no answer (and a port that is not wired, which the watchdog cannot tell from it)
+            Err(_) => {
+                self.note_failure("the identity provider is unreachable", None);
+                IdpAccount::Unknown
+            }
         }
     }
 }
 
-/// The verdict of a user representation: only an explicit boolean `enabled` decides.
-pub(crate) fn account_of_body(body: &serde_json::Value) -> IdpAccount {
-    match body.get("enabled").and_then(serde_json::Value::as_bool) {
-        Some(true) => IdpAccount::Active,
-        Some(false) => IdpAccount::Disabled,
-        None => IdpAccount::Unknown,
+/// The HTTP status of a refused call, for the log line; `None` for every other kind of failure.
+fn status_of(error: &vezha_application::IdentityError) -> Option<u16> {
+    match error.kind {
+        IdentityErrorKind::Refused { status } => Some(status),
+        _ => None,
     }
 }

@@ -4,9 +4,11 @@
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
 #   plain  `cargo test --workspace`: every test that needs no database (the `plain` line of the floor file)
-#   db     `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored --test-threads 8`: the #[ignore]d tier (the `db` line;
-#          since VEZHA-35 PG0b the adapter crate's pool and integration tests are in it)
-#          against the disposable Postgres in VEZHA_TEST_DATABASE_URL
+#   db     `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored --test-threads 8 --skip real_keycloak`: the #[ignore]d tier
+#          (the `db` line; since VEZHA-35 PG0b the adapter crate's pool and integration tests are in it) against the disposable Postgres
+#          in VEZHA_TEST_DATABASE_URL. `--skip real_keycloak` (VEZHA-36 O3b): the backend's tests that need a REAL Keycloak
+#          (`identity_real_keycloak_tests`, #[ignore]d like the db tests but needing VEZHA_TEST_KEYCLOAK_URL, which this tier does not have)
+#          are the Keycloak runner's (`scripts/ci/adapter-keycloak-tests.sh`), in no floor
 #   all    plain, then db
 #
 # Every mode first asserts that no environment switch that changes what the tests record
@@ -190,7 +192,7 @@ if [ "$mode" = plain ] || [ "$mode" = all ]; then
   run_tier plain "${VEZHA_CI_PLAIN_TIMEOUT:-1200}" cargo test --workspace --locked
 fi
 if [ "$mode" = db ] || [ "$mode" = all ]; then
-  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8
+  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8 --skip real_keycloak
 fi
 
 # --- snapshot drift ---------------------------------------------------------------------

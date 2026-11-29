@@ -558,7 +558,7 @@ async fn metrics_ignores_the_cookie_and_takes_the_bearer_header() {
 /// nothing else about the representation changed.
 #[test]
 fn the_registered_keycloak_user_has_an_unverified_email() {
-    let payload = crate::keycloak_registration_payload("new@vezha.test", "New", "Person");
+    let payload = vezha_adapter_keycloak::registration_payload("new@vezha.test", "New", "Person");
     assert_eq!(payload["emailVerified"], serde_json::json!(false));
     assert_eq!(
         payload,

@@ -59,29 +59,41 @@ where
     })
 }
 
-/// The form fields of a grant, in the order the backend builds them (the client id and secret follow).
+/// The form fields of a grant, in the order the backend builds them (the client id and secret follow). The two OPTIONAL fields, the
+/// password grant's `scope` and the code grant's `code_verifier`, are left out when empty, as the reference's form (the fields as the
+/// handler gave them) left out a field it did not have: a real Keycloak refuses `scope=` (401) where it accepts no `scope` at all.
 pub(crate) fn grant_form(grant: &TokenGrant) -> Vec<(&'static str, &str)> {
     match grant {
         TokenGrant::Password {
             username,
             password,
             scope,
-        } => vec![
-            ("grant_type", "password"),
-            ("username", username.as_str()),
-            ("password", password.as_str()),
-            ("scope", scope.as_str()),
-        ],
+        } => {
+            let mut form = vec![
+                ("grant_type", "password"),
+                ("username", username.as_str()),
+                ("password", password.as_str()),
+            ];
+            if !scope.is_empty() {
+                form.push(("scope", scope.as_str()));
+            }
+            form
+        }
         TokenGrant::AuthorizationCode {
             code,
             code_verifier,
             redirect_uri,
-        } => vec![
-            ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
-            ("code_verifier", code_verifier.as_str()),
-            ("redirect_uri", redirect_uri.as_str()),
-        ],
+        } => {
+            let mut form = vec![
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+            ];
+            if !code_verifier.is_empty() {
+                form.push(("code_verifier", code_verifier.as_str()));
+            }
+            form.push(("redirect_uri", redirect_uri.as_str()));
+            form
+        }
         TokenGrant::RefreshToken { refresh_token } => vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),

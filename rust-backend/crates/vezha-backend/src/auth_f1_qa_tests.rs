@@ -764,7 +764,7 @@ async fn db_requests_waiting_for_the_identity_provider_hold_no_pooled_connection
         });
     }
     // a cold key cache: every request now needs the identity provider's key set
-    app.state.oidc.jwks_cache.write().await.fetched_at = None;
+    app.clock.expire_key_set();
     let waiting: Vec<_> = tokens
         .iter()
         .map(|token| {

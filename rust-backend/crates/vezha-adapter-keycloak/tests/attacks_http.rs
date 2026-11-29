@@ -226,8 +226,9 @@ async fn a_redirect_to_a_target_that_is_not_http_is_not_followed() {
                 "{name} on {location:?}: {err:?}"
             );
         }
-        // an empty Location is the request's own URL: a same-origin loop (ten requests a call, as reqwest limits it)
-        let expected = if location.is_empty() { 90 } else { 9 };
+        // an empty Location is the request's own URL: a same-origin loop (eleven requests a call: the first and ten follows, as
+        // reqwest limits it; N2)
+        let expected = if location.is_empty() { 99 } else { 9 };
         assert_eq!(
             provider.count(),
             expected,
@@ -293,10 +294,12 @@ async fn a_redirect_loop_ends_in_an_error_after_ten_follows() {
         (err.step, err.kind),
         (IdentityStep::Userinfo, IdentityErrorKind::Unavailable)
     );
+    // N2 (VEZHA-36 O3b QA): the budget is the reference's: reqwest's default policy follows TEN redirects, so a loop costs the first
+    // request and ten follows (the adapter once stopped one follow early, at ten requests)
     assert_eq!(
         provider.count(),
-        10,
-        "the first request and nine follows: reqwest's own limit of ten"
+        11,
+        "the first request and ten follows: reqwest's own limit of ten"
     );
 }
 

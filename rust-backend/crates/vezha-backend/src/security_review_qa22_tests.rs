@@ -487,7 +487,7 @@ fn header_with(alg: &str) -> String {
 
 async fn verdict_of(stub: &OidcStub, token: &str) -> AdminVerdict {
     // a cold cache each time, as in auth_admin_sync_tests
-    verify_admin_role(&stub.oidc_config(), token).await
+    verify_admin_role(&stub.rig(), token).await
 }
 
 #[tokio::test]
@@ -665,7 +665,7 @@ async fn a_hostile_kid_is_not_an_administrator_and_does_not_break_the_verifier()
     // ONE verifier (one key cache, one unknown-kid budget) for every hostile kid, three rounds:
     // the string kids that reach the key lookup are more than the budget of forced refetches
     // (`JWKS_UNKNOWN_KID_BURST`), so the budget is exercised, not skipped by a cold cache each time
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     for round in 0..3 {
         for kid in &kids {
             let head = b64(
@@ -688,7 +688,7 @@ async fn a_hostile_kid_is_not_an_administrator_and_does_not_break_the_verifier()
     // kids: a flood of made-up kids is not a flood of requests to the identity provider
     assert_eq!(
         stub.jwks_hits(),
-        1 + JWKS_UNKNOWN_KID_BURST as usize,
+        1 + vezha_adapter_keycloak::JWKS_UNKNOWN_KID_BURST as usize,
         "the cold fetch plus exactly the budget of forced refetches (18 string-kid attempts)"
     );
     // and the verifier is not broken by it: a genuine token (its kid is in the cache) is still
@@ -748,9 +748,9 @@ fn assert_status_logged_and_body_never(log: &str, line: &str, call: &str) {
 async fn a_refused_identity_provider_answer_is_logged_by_status_and_never_by_body() {
     let (log, _guard) = capture_everything();
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
 
-    // the admin API: the token request goes through `keycloak_exchange`
+    // the admin API: the token request goes through the adapter's checked exchange
     stub.set_admin_mode(AdminMode::TokenStatus(500));
     let refused = get_keycloak_admin_token(&oidc).await;
     assert!(refused.is_err());

@@ -7,7 +7,10 @@
 //! * **redirects**: reqwest follows up to ten redirects to ANY host by default, and a 307 / 308 re-sends the request body, which
 //!   for the token endpoint is the client secret or the password. The adapter follows a redirect only to the SAME host (and the
 //!   same port, unless it is the http -> https upgrade of the same host), never from https to http, at most ten of them
-//!   ([`redirect_allowed`]); any other 3xx answer is returned as it is, and so reads as a refused call (SSRF, secret exfiltration);
+//!   ([`redirect_allowed`]); any other 3xx answer is returned as it is, and so reads as a refused call (SSRF, secret exfiltration).
+//!   The reference followed a redirect to ANOTHER PORT of the same host (another service, with the secret re-sent on a 307 / 308);
+//!   the adapter does not, and nothing in a stack's URLs needs it (the provider's own redirects stay on its host and port).
+//!   The budget of ten is the reference's (eleven requests for a loop), not nine;
 //! * **bodies**: an answer is read up to [`MAX_BODY_BYTES`], not without a bound ([`read_body`]);
 //! * **ids**: a user id is one path segment, percent-encoded, and the ids that would walk the path (`""`, `.`, `..`) are refused
 //!   before anything is sent ([`user_path`]).
@@ -20,7 +23,8 @@ use reqwest::{Response, Url};
 
 use crate::config::MAX_BODY_BYTES;
 
-/// How many redirects one call follows (reqwest's own default limit).
+/// How many redirects one call follows: ten, the reference's (reqwest's default) budget. A loop of redirects therefore costs the
+/// first request and ten follows (eleven requests), and the eleventh redirect is the "too many redirects" error.
 const MAX_REDIRECTS: usize = 10;
 
 /// The adapter could not build its HTTP client (the TLS backend failed to initialise). `Display` is the backend's message.
@@ -54,7 +58,9 @@ impl Http {
 
 fn redirect_policy() -> Policy {
     Policy::custom(|attempt: Attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
+        // `previous()` holds the URL of the first request too, so it is `MAX_REDIRECTS + 1` long at the attempt to follow the
+        // `MAX_REDIRECTS + 1`-th redirect: reqwest's own `Policy::limited` compares with `>` for the same reason.
+        if attempt.previous().len() > MAX_REDIRECTS {
             return attempt.error("too many redirects");
         }
         let allowed = match attempt.previous().last() {
