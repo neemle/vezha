@@ -540,6 +540,50 @@ async fn serve_admin_token(
     }
 }
 
+/// (QA of O3b) `POST /admin/realms/{realm}/users`: the registration's first call. Answers 201 with a `Location` naming a new user id
+/// (or, in [`AdminMode::UsersStatus`], that status), and records the call.
+async fn serve_admin_create_user(
+    State(state): State<Arc<StubState>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    record_admin_call(&state, "POST", &uri, &headers, body);
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::UsersStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => {
+            let location = format!("http://{}{}/{}", state.addr, uri.path(), Uuid::new_v4());
+            let mut response = StatusCode::CREATED.into_response();
+            response.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_str(&location).expect("a location"),
+            );
+            response
+        }
+    }
+}
+
+/// (QA of O3b) `PUT /admin/realms/{realm}/users/{id}/reset-password`: the registration's second call (204, or the
+/// [`AdminMode::UsersStatus`] status), recorded.
+async fn serve_admin_reset_password(
+    State(state): State<Arc<StubState>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    record_admin_call(&state, "PUT", &uri, &headers, body);
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::UsersStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
 /// (VEZHA-46) `PUT|DELETE|GET /admin/realms/{realm}/users/{id}`.
 async fn serve_admin_user(
     State(state): State<Arc<StubState>>,
@@ -855,6 +899,12 @@ impl OidcStub {
                 axum::routing::put(serve_admin_user)
                     .delete(serve_admin_user)
                     .get(serve_admin_user),
+            )
+            // (QA of O3b) the registration's two calls
+            .route("/admin/realms/{realm}/users", post(serve_admin_create_user))
+            .route(
+                "/admin/realms/{realm}/users/{id}/reset-password",
+                axum::routing::put(serve_admin_reset_password),
             )
             // (VEZHA-84) the role calls of the role endpoint
             .route("/admin/realms/{realm}/roles/{role}", get(serve_admin_role))

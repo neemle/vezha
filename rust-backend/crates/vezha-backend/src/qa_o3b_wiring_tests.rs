@@ -376,6 +376,139 @@ fn qa_the_router_login_refresh_and_exchange_paths_leave_no_planted_secret_in_a_b
     );
 }
 
+/// The REGISTRATION handler, end to end. It reads the process-wide `ALLOW_SELF_SERVE_REGISTRATION`, which a test must not set (the
+/// tests run in one process, in parallel): so the test RE-EXECUTES THE TEST BINARY as a child process with the variable set (and a
+/// marker variable that makes the child run the scenario instead of spawning again). The scenario drives `POST /api/auth/register`
+/// through the real router over the OIDC stub: the admin token, the create-user call, the password reset (each recorded by the stub:
+/// the payload has `emailVerified: false`), then the login, which stops at the database (`TestApp::unconnected`: the pool's 503); and
+/// the failure rows of the two Keycloak calls (an admin token refused: 500 `0x00010002`; an existing address: 409 `0x00010006`).
+#[test]
+fn qa_the_registration_handler_is_driven_end_to_end_in_a_child_process_with_the_switch_set() {
+    const MARKER: &str = "QA_O3B_REGISTER_CHILD";
+    const NAME: &str = "qa_o3b_wiring_tests::qa_the_registration_handler_is_driven_end_to_end_in_a_child_process_with_the_switch_set";
+    if std::env::var(MARKER).is_ok() {
+        registration_scenario();
+        return;
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    let out = std::process::Command::new(exe)
+        .args(["--exact", NAME, "--test-threads", "1", "--nocapture"])
+        .env(MARKER, "1")
+        .env("ALLOW_SELF_SERVE_REGISTRATION", "1")
+        .output()
+        .expect("run the child");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "the child failed:\n{text}");
+    assert!(
+        text.contains("1 passed"),
+        "the child did not run the scenario:\n{text}"
+    );
+}
+
+fn registration_scenario() {
+    use crate::http_harness::{TestApp, TestRequest};
+    use crate::oidc_stub::{AdminMode, TokenMode, TokenSpec};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let register = |email: &str| {
+            TestRequest::new("POST", "/api/auth/register").json_body(&format!(
+                r#"{{"email":"{email}","password":"a-long-enough-password","name":"Reg Istrant"}}"#
+            ))
+        };
+        // the happy path up to the database
+        let app = TestApp::unconnected().await;
+        let email = "qa.register@example.test";
+        app.stub
+            .set_token_mode(TokenMode::Issue(TokenSpec::user(email)));
+        let r = app.fetch(register(email)).await;
+        let calls = app.stub.admin_calls();
+        let kinds: Vec<(String, String)> = calls
+            .iter()
+            .map(|c| (c.method.clone(), c.path.clone()))
+            .collect();
+        assert_eq!(
+            kinds.len(),
+            3,
+            "the admin token, the create-user call, the password reset: {kinds:?}"
+        );
+        assert_eq!(kinds[0].1, "/realms/master/protocol/openid-connect/token");
+        assert_eq!(
+            (kinds[1].0.as_str(), kinds[1].1.as_str()),
+            ("POST", "/admin/realms/vezha-test/users")
+        );
+        assert!(
+            kinds[2].0 == "PUT"
+                && kinds[2].1.starts_with("/admin/realms/vezha-test/users/")
+                && kinds[2].1.ends_with("/reset-password"),
+            "{kinds:?}"
+        );
+        let create: serde_json::Value = serde_json::from_str(&calls[1].body).unwrap();
+        assert_eq!(
+            create["emailVerified"], false,
+            "a registrant is never verified"
+        );
+        assert_eq!(create["username"], email);
+        assert_eq!(create["firstName"], "Reg");
+        assert_eq!(create["lastName"], "Istrant");
+        let reset: serde_json::Value = serde_json::from_str(&calls[2].body).unwrap();
+        assert_eq!(reset["type"], "password");
+        assert_eq!(reset["temporary"], false);
+        for c in &calls[1..] {
+            assert_eq!(
+                c.authorization.as_deref(),
+                Some(&*format!("Bearer {}", crate::oidc_stub::ADMIN_ACCESS_TOKEN))
+            );
+        }
+        assert_eq!(
+            app.stub.token_hits(),
+            1,
+            "the login follows the registration"
+        );
+        assert_eq!(
+            r.status.as_u16(),
+            503,
+            "the login stops at the database: {}",
+            r.text()
+        );
+        // the admin token is refused
+        let app = TestApp::unconnected().await;
+        app.stub.set_admin_mode(AdminMode::TokenStatus(401));
+        let r = app.fetch(register(email)).await;
+        assert_eq!(r.status.as_u16(), 500);
+        assert_eq!(r.json()["code"], "0x00010002", "{}", r.text());
+        assert_eq!(
+            app.stub.token_hits(),
+            0,
+            "no login after a failed registration"
+        );
+        // an address the realm already has
+        let app = TestApp::unconnected().await;
+        app.stub.set_admin_mode(AdminMode::UsersStatus(409));
+        let r = app.fetch(register(email)).await;
+        assert_eq!(r.status.as_u16(), 409, "{}", r.text());
+        assert_eq!(r.json()["code"], "0x00010006");
+        assert_eq!(app.stub.token_hits(), 0);
+        // the validation before any call
+        let app = TestApp::unconnected().await;
+        let r = app
+            .fetch(
+                TestRequest::new("POST", "/api/auth/register")
+                    .json_body(r#"{"email":"a@example.test","password":"short","name":"X"}"#),
+            )
+            .await;
+        assert_eq!(r.status.as_u16(), 400);
+        assert!(app.stub.admin_calls().is_empty());
+    });
+}
+
 #[tokio::test]
 async fn qa_both_identity_ports_see_one_key_set_cache() {
     let stub = OidcStub::start().await;
