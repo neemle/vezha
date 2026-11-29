@@ -167,6 +167,11 @@ fn every_unwired_identity_call_fails_at_its_own_step() {
                 admin.user_exists(&token(), &user).await.unwrap_err(),
             ),
             (
+                "user_account",
+                IdentityStep::UserLookup,
+                admin.user_account(&token(), &user).await.unwrap_err(),
+            ),
+            (
                 "exchange_token",
                 IdentityStep::TokenExchange,
                 admin.exchange_token(&grant).await.unwrap_err(),

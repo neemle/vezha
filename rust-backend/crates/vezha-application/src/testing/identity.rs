@@ -12,9 +12,20 @@ use vezha_domain::datetime::{self, Timestamp};
 use super::clock::ManualClock;
 use crate::clock::Clock;
 use crate::identity::{
-    AdminToken, AdminVerdict, IdentityAdmin, IdentityError, IdentityErrorKind, IdentityStep,
-    IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier, UserProfile,
+    AdminToken, AdminVerdict, IdentityAccount, IdentityAdmin, IdentityError, IdentityErrorKind,
+    IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier,
+    UserProfile,
 };
+
+/// A call about a user whose id is empty: the real adapter refuses it before it sends anything (an empty id would address the
+/// user list), so does the double.
+fn refuse_empty(step: IdentityStep, user: &IdentityUserId) -> Result<(), IdentityError> {
+    if user.0.is_empty() {
+        Err(IdentityError::new(step, IdentityErrorKind::InvalidInput))
+    } else {
+        Ok(())
+    }
+}
 
 /// How long an access token the double issues is valid (the `expires_in` it hands out).
 const ACCESS_TOKEN_SECONDS: i64 = 300;
@@ -238,6 +249,7 @@ impl IdentityAdmin for InMemoryIdentity {
         user: &IdentityUserId,
         enabled: bool,
     ) -> Result<(), IdentityError> {
+        refuse_empty(IdentityStep::SetUserEnabled, user)?;
         let mut state = self.admin_guard(IdentityStep::SetUserEnabled, token)?;
         if let Some(record) = state.users.get_mut(user) {
             record.enabled = enabled;
@@ -250,6 +262,7 @@ impl IdentityAdmin for InMemoryIdentity {
         token: &AdminToken,
         user: &IdentityUserId,
     ) -> Result<(), IdentityError> {
+        refuse_empty(IdentityStep::DeleteUser, user)?;
         let mut state = self.admin_guard(IdentityStep::DeleteUser, token)?;
         state.users.remove(user);
         state.access_tokens.retain(|_, (owner, _)| owner != user);
@@ -263,6 +276,7 @@ impl IdentityAdmin for InMemoryIdentity {
         user: &IdentityUserId,
         grant: bool,
     ) -> Result<(), IdentityError> {
+        refuse_empty(IdentityStep::RoleMapping, user)?;
         let mut state = self.admin_guard(IdentityStep::RoleLookup, token)?;
         match state.users.get_mut(user) {
             Some(record) => {
@@ -281,8 +295,23 @@ impl IdentityAdmin for InMemoryIdentity {
         token: &AdminToken,
         user: &IdentityUserId,
     ) -> Result<bool, IdentityError> {
+        refuse_empty(IdentityStep::UserLookup, user)?;
         let state = self.admin_guard(IdentityStep::UserLookup, token)?;
         Ok(state.users.contains_key(user))
+    }
+
+    async fn user_account(
+        &self,
+        token: &AdminToken,
+        user: &IdentityUserId,
+    ) -> Result<IdentityAccount, IdentityError> {
+        refuse_empty(IdentityStep::UserLookup, user)?;
+        let state = self.admin_guard(IdentityStep::UserLookup, token)?;
+        Ok(match state.users.get(user) {
+            None => IdentityAccount::Missing,
+            Some(record) if record.enabled => IdentityAccount::Enabled,
+            Some(_) => IdentityAccount::Disabled,
+        })
     }
 
     async fn exchange_token(&self, grant: &TokenGrant) -> Result<TokenSet, IdentityError> {

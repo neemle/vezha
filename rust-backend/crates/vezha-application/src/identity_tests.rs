@@ -8,8 +8,8 @@ use crate::testing::{
     port_contract_token_lifetime, port_contract_token_verifier,
 };
 use crate::{
-    AdminToken, AdminVerdict, IdentityAdmin, IdentityError, IdentityErrorKind, IdentityStep,
-    IdentityUserId, NewIdentityUser, TokenGrant, TokenVerifier,
+    AdminToken, AdminVerdict, IdentityAccount, IdentityAdmin, IdentityError, IdentityErrorKind,
+    IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenVerifier,
 };
 
 fn new_user(email: &str) -> NewIdentityUser {
@@ -362,5 +362,64 @@ fn an_access_token_lives_for_its_expires_in_to_the_second_and_a_refresh_gives_a_
         assert!(idp.userinfo(&shortcut).await.is_ok());
         clock.advance_seconds(300);
         assert!(idp.userinfo(&shortcut).await.is_err());
+    });
+}
+
+#[test]
+fn the_account_of_a_user_is_what_the_provider_holds() {
+    let idp = InMemoryIdentity::new();
+    block_on(async {
+        let token = idp.admin_token().await.unwrap();
+        let id = idp.seed_user("acc@example.test", "pw-1", "A A", false);
+        assert_eq!(
+            idp.user_account(&token, &id).await.unwrap(),
+            IdentityAccount::Enabled
+        );
+        idp.set_user_enabled(&token, &id, false).await.unwrap();
+        assert_eq!(
+            idp.user_account(&token, &id).await.unwrap(),
+            IdentityAccount::Disabled
+        );
+        idp.delete_user(&token, &id).await.unwrap();
+        assert_eq!(
+            idp.user_account(&token, &id).await.unwrap(),
+            IdentityAccount::Missing
+        );
+        let forged = AdminToken {
+            token: "forged".to_string(),
+            expires_in: None,
+        };
+        let err = idp.user_account(&forged, &id).await.unwrap_err();
+        assert_eq!(
+            (err.step, err.kind),
+            (
+                IdentityStep::UserLookup,
+                IdentityErrorKind::Refused { status: 401 }
+            ),
+            "a token the provider never issued is a 401 here too (the watchdog reads it as refused)"
+        );
+    });
+}
+
+#[test]
+fn an_empty_user_id_is_refused_before_anything_is_asked() {
+    let idp = InMemoryIdentity::new();
+    block_on(async {
+        let nobody = IdentityUserId(String::new());
+        // not even a token check: `forged` would be a 401 if the id were looked at second
+        let forged = AdminToken {
+            token: "forged".to_string(),
+            expires_in: None,
+        };
+        let err = idp.user_exists(&forged, &nobody).await.unwrap_err();
+        assert_eq!(err.kind, IdentityErrorKind::InvalidInput);
+        let err = idp
+            .set_platform_admin_role(&forged, &nobody, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.step, err.kind),
+            (IdentityStep::RoleMapping, IdentityErrorKind::InvalidInput)
+        );
     });
 }
