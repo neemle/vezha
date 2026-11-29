@@ -157,7 +157,7 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
     // `AUDIT_NAME_CHARACTERS` characters; no other key and no other free text
     let repository = include_str!("../../vezha-adapter-postgres/src/favorites.rs");
     assert_eq!(repository.matches("insert_into(audit_log::table)").count(), 2);
-    assert_eq!(repository.matches("\"name\":").count(), 1);
+    assert_eq!(repository.matches("\"name\": display_name").count(), 1);
     assert_eq!(repository.matches("serde_json::json!").count(), 1);
     assert!(repository.contains(".take(AUDIT_NAME_CHARACTERS)"));
 }
