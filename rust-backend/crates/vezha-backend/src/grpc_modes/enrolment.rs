@@ -1103,3 +1103,6 @@ pub(super) fn identity_refusal() -> grpc::Welcome {
 /// The text of [`identity_refusal`]. A server-side code (`0x000C0016`) ties the line the agent
 /// logs to the operator's side.
 pub(super) const IDENTITY_REFUSAL_TEXT: &str = "[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
+
+#[cfg(test)]
+mod qa_g1c_target_tests;

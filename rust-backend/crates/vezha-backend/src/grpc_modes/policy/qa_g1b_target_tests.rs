@@ -36,8 +36,9 @@ fn warning_line_about(subject: Uuid) -> String {
     lines.into_iter().next().unwrap()
 }
 
-#[test]
-fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_keeps_the_root_target() {
+#[tokio::test]
+async fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_keeps_the_root_target()
+ {
     // the process-wide capture must stand BEFORE the first event of this test: it is installed by whichever test asks
     // first, and an event emitted earlier is lost (this test passed in a full run, where another test had installed
     // it, and failed alone: found by the planted-failure run of the QA of G1b)
@@ -54,10 +55,18 @@ fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_keeps_th
         !line.starts_with("WARN vezha_backend::grpc_modes: "),
         "the old target is not the target of the moved event: {line}"
     );
-    // a warning that stayed in the root (the legacy-hello admission note, a private item of the root: a
-    // descendant of the root sees it)
+    // a warning that stayed in the root (VEZHA-37 G1c: the legacy-hello admission note it used here moved to
+    // `grpc_modes/enrolment.rs`; this one is the tunnel dispatch's drop of an invalid container id, a private item
+    // of the root that a descendant sees)
     let stayed = Uuid::new_v4();
-    super::super::note_legacy_hello_admitted(stayed);
+    super::super::dispatch_tunnel_action(
+        &AgentHub::new(),
+        stayed,
+        "sess-qa",
+        "start-docker-exec",
+        b"not a container id".to_vec(),
+    )
+    .await;
     let line = warning_line_about(stayed);
     assert!(
         line.starts_with("WARN vezha_backend::grpc_modes: "),

@@ -549,7 +549,8 @@ fn the_position_guard_sees_a_test_module_above_production_code_and_only_that() {
 
 /// The anchors the scans look for are in the corpus whichever file they sit in: root, and its production
 /// children, in the whole text and in the production text (a few names per cluster that a cut moves; the policy
-/// cluster stands in `grpc_modes/policy.rs` since VEZHA-37 G1b).
+/// cluster stands in `grpc_modes/policy.rs` since VEZHA-37 G1b, the enrolment and identity cluster in
+/// `grpc_modes/enrolment.rs` since G1c).
 #[test]
 fn the_corpus_holds_the_code_the_scans_look_for() {
     let files = grpc_modes_files();
@@ -564,7 +565,13 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ("grpc_modes/policy.rs", "async fn load_policy_facts("),
         ("grpc_modes/policy.rs", "async fn settle_hello_pin("),
         ("grpc_modes/policy.rs", "async fn compute_license_days("),
-        ("grpc_modes.rs", "async fn validate_enrolment_otp("),
+        (
+            "grpc_modes/enrolment.rs",
+            "async fn validate_enrolment_otp(",
+        ),
+        ("grpc_modes/enrolment.rs", "async fn verify_hello_identity("),
+        ("grpc_modes/enrolment.rs", "async fn redeem_join_otp("),
+        ("grpc_modes/enrolment.rs", "fn check_identity_proof("),
         ("grpc_modes.rs", "pub async fn run_ingress_server<F>("),
         ("grpc_modes.rs", "fn is_undefined_column("),
         (
