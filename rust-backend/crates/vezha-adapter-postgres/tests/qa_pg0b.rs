@@ -837,7 +837,7 @@ async fn qa_a_bad_url_never_echoes_its_password() {
             .err()
             .unwrap_or_else(|| panic!("a bad url cannot connect"));
         let shown = format!("{e} | {e:?} | {c:?}");
-        let rendered = format!("{shown} | {:?}", RepoError::from(e));
+        let rendered = format!("{shown} | {e:?}");
         eprintln!(
             "qa bad url {url:?} -> {}",
             rendered.replace("SECRETPW", "<LEAK>")

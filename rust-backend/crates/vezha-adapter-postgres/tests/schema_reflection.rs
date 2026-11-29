@@ -15,10 +15,15 @@ use diesel_async::RunQueryDsl;
 
 const SCHEMA_SOURCE: &str = include_str!("../src/schema.rs");
 
-/// `(table, [(column, information_schema data_type, nullable)])` as `src/schema.rs` declares them.
-fn declared() -> Vec<(String, Vec<(String, String, bool)>)> {
+/// A column as `src/schema.rs` declares it: (name, `information_schema` data type, nullable).
+type Column3 = (String, String, bool);
+/// A table: (name, its columns in order).
+type Table = (String, Vec<Column3>);
+
+/// Every table of `src/schema.rs`, parsed from its text.
+fn declared() -> Vec<Table> {
     let mut tables = Vec::new();
-    let mut current: Option<(String, Vec<(String, String, bool)>)> = None;
+    let mut current: Option<Table> = None;
     let mut inside = false;
     for line in SCHEMA_SOURCE.lines() {
         let t = line.trim();
@@ -126,7 +131,7 @@ async fn every_declared_table_matches_the_baseline_schema_column_for_column() {
     let db = FavoritesDb::create().await;
     let mut conn = db.connection().await;
     for (table, expected) in declared() {
-        let actual: Vec<(String, String, bool)> = diesel::sql_query(
+        let actual: Vec<Column3> = diesel::sql_query(
             "SELECT column_name::text AS column_name, data_type::text AS data_type, \
                     (is_nullable = 'YES') AS nullable \
              FROM information_schema.columns \
