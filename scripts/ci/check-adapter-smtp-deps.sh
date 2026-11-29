@@ -4,8 +4,8 @@
 #   check-adapter-smtp-deps.sh [--cargo-tree]
 #
 # rust-backend/crates/vezha-adapter-smtp implements the Mailer port of vezha-application over lettre. It is the ONE adapter crate that may name the
-# mail client, next to the backend crate, which still uses it at every call site until VEZHA-36 O4b moves them (the ratchet: when O4b has removed
-# the backend's last `lettre` use, the backend's dependency goes and so does the allowance for it in rule 5 below). This script is the closed list;
+# mail client, next to the backend crate, which since VEZHA-36 O4b sends no mail itself and uses `lettre` only to PARSE an address (the ratchet: when
+# the adapter exports a parser and the backend's last `lettre` use goes, the backend's dependency goes and so does the allowance for it in rule 5 below). This script is the closed list;
 # the arch gate's `[[forbid]]` keeps the client out of the domain and application layers and cannot say "adapters except this crate", so the other
 # crates are covered here.
 #
@@ -35,7 +35,10 @@
 #   6. the SOURCE of the crate (`src/`, `tests/`, `benches/`, `examples/`, every `.rs` file), outside the comment lines: nothing that turns the
 #      security of the dialogue down or moves it from today's (a certificate or host-name check switched off, STARTTLS made optional or replaced by
 #      implicit TLS, another authentication mechanism, a certificate store other than the default, a TLS version floor, a changed EHLO identity,
-#      the connection URL parser); `builder_dangerous` only in src/mailer.rs (the one place the transport is built); no `unsafe`; no environment, file
+#      the connection URL parser); no lettre transport at all (`AsyncSmtpTransport`, `starttls_relay`, `builder_dangerous`: since O4b the dialogue is driven with
+#      lettre's `AsyncSmtpConnection` in src/mailer.rs, whose shape is pinned: ONE `connect_tokio1` with `None, None` for the TLS parameters and the local address,
+#      ONE `.starttls(` inside `if let Mode::StartTls(..) = mode`, `Mode::Plain` built once behind `is_loopback_host`, `.auth(` only with `DEFAULT_MECHANISMS`;
+#      `ClientId` only as `ClientId::default()`); no `unsafe`; no environment, file
 #      or process access in `src/` (the composition root passes the settings in); and every `tracing` call of `src/` names no field but `class`:
 #      the adapter logs a word, never an address, a subject, a credential or a relay's text; the settings type has no derived `Debug` (it holds the
 #      password); and no other crate's non-test source names `plaintext_loopback_for_tests` (the loopback switch that turns TLS off is for tests);

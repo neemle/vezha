@@ -115,8 +115,18 @@ async fn mail_e2e_the_verification_mail_goes_through_ports_over_starttls() {
     let received = server.received();
     assert_eq!(received.len(), 1);
     assert!(received[0].tls, "the message arrived inside TLS");
-    assert_eq!(received[0].mail_from, "alerts@vezha.test");
-    assert_eq!(received[0].rcpts, ["ops@vezha.test"]);
+    // (the server records the command lines: `MAIL FROM:<..>` and `RCPT TO:<..>`)
+    assert!(
+        received[0].mail_from.contains("<alerts@vezha.test>"),
+        "{:?}",
+        received[0].mail_from
+    );
+    assert_eq!(received[0].rcpts.len(), 1);
+    assert!(
+        received[0].rcpts[0].contains("<ops@vezha.test>"),
+        "{:?}",
+        received[0].rcpts
+    );
     let text = data_text(&received[0]);
     assert!(
         text.contains("\nSubject: Vezha Email Verification\n"),

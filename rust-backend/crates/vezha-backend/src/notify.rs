@@ -641,12 +641,14 @@ async fn dispatch_email_within(
     body: &str,
     limits: MailLimits,
 ) -> Result<(), MailAttemptFailure> {
+    // the only thing about the recipient that is logged
+    let domain = crate::mail_log_recipient(email);
     match mailer
         .send(&crate::mail_for(email, subject, body), limits)
         .await
     {
         Ok(()) => {
-            info!(recipient_domain = %crate::mail_log_recipient(email), "email sent");
+            info!(recipient_domain = %domain, "email sent");
             Ok(())
         }
         Err(error) => {
@@ -665,7 +667,7 @@ async fn dispatch_email_within(
                         class,
                         detail,
                     } => error!(
-                        recipient_domain = %crate::mail_log_recipient(email),
+                        recipient_domain = %domain,
                         %user_id,
                         stage = ?stage,
                         class = class.as_str(),
@@ -673,12 +675,12 @@ async fn dispatch_email_within(
                         "[0x00060002] failed to send notification email"
                     ),
                     MailError::NotWired(_) => error!(
-                        recipient_domain = %crate::mail_log_recipient(email),
+                        recipient_domain = %domain,
                         %user_id,
                         "[0x00060002] the mail port is not wired (a composition error): the notification is not sent and not retried"
                     ),
                     MailError::NotConfigured => warn!(
-                        recipient_domain = %crate::mail_log_recipient(email),
+                        recipient_domain = %domain,
                         %user_id,
                         "[0x00060002] no mail relay is configured: the notification is not sent"
                     ),

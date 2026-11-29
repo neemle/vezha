@@ -104,9 +104,8 @@ reset
 printf '// dangerous_accept_invalid_certs, Tls::Opportunistic, unsafe, println!, std::env, hello_name: a comment may name them\n/// so may a doc comment: from_url, builder_dangerous, Xoauth2\n//! and an inner one: native_tls\n' >>"$d/src/lib.rs"
 check "forbidden names in comment lines" green
 reset
-add_line "$backend" dependencies 'vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }'
-lock_add_dep vezha-backend vezha-adapter-smtp
-check "the backend depending on the adapter (the O4b shape) and on lettre (until O4b removes it)" green
+grep -q '^vezha-adapter-smtp = ' "$backend" || { echo "test-adapter-smtp-deps: the real backend manifest does not depend on the adapter (the O4b shape)" >&2; exit 2; }
+check "the backend depending on the adapter (the O4b shape, as the real tree has it) and on lettre (to parse an address)" green
 reset
 sed -i 's|^tokio = { workspace = true, features = \["time", "macros", "rt", "rt-multi-thread", "net", "io-util", "sync"\] }|tokio = { workspace = true, features = ["time", "macros", "rt"] }|' "$adapter"
 check "fewer tokio dev features than the limit" green

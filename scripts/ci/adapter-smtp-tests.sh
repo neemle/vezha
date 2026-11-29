@@ -40,4 +40,27 @@ if [ "$passed" -ne "$listed" ]; then
   echo "adapter-smtp-tests: $passed passed but the binaries list $listed ignored tests" >&2
   exit 1
 fi
-echo "adapter-smtp-tests: OK: $passed socket tests passed (all $listed listed)"
+echo "adapter-smtp-tests: OK: $passed socket tests of the adapter passed (all $listed listed)"
+
+# VEZHA-36 O4b: the backend's END-TO-END mail tests (`notify::mail_e2e_tests` of `vezha-backend`): the two send paths (the verification mail's facade and
+# the notification worker) through `Ports` into the adapter over REAL STARTTLS, against the adapter's scripted relay (its `tests/support/{server,pki}.rs`
+# are included by path) and against the independent python relay (`python3` on PATH). They are `#[ignore]`d like the adapter's, in the backend's `--ignored`
+# tier by name but NOT in its floor (the db tier of backend-tests.sh skips them: they need no database and run here), and they are counted the same way:
+# the number that passed must be the number the binary lists for the filter.
+filter='notify::mail_e2e_tests::'
+listed_be=$(cargo test -p vezha-backend --bin vezha-backend --locked -- --ignored --list "$filter" 2>/dev/null | grep -c ': test$' || true)
+[ "$listed_be" -gt 0 ] || { echo "adapter-smtp-tests: the backend binary lists no ignored test for $filter (the filter or the build is broken)" >&2; exit 2; }
+log_be=$(mktemp)
+trap 'rm -f "$log" "$log_be"' EXIT
+timeout "${SMTP_TEST_TIMEOUT:-600}" cargo test -p vezha-backend --bin vezha-backend --locked -- --ignored --test-threads "${SMTP_TEST_THREADS:-4}" "$filter" 2>&1 | tee "$log_be"
+code_be=${PIPESTATUS[0]}
+passed_be=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log_be" | awk '{ s += $1 } END { print s + 0 }')
+if [ "$code_be" -ne 0 ] || [ "$passed_be" -eq 0 ]; then
+  echo "adapter-smtp-tests: FAILED: the backend end-to-end tests (cargo exit $code_be)" >&2
+  exit 1
+fi
+if [ "$passed_be" -ne "$listed_be" ]; then
+  echo "adapter-smtp-tests: $passed_be backend end-to-end tests passed but the binary lists $listed_be" >&2
+  exit 1
+fi
+echo "adapter-smtp-tests: OK: $passed_be backend end-to-end mail tests passed (all $listed_be listed)"
