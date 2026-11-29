@@ -795,3 +795,6 @@ fn note_ip_mismatch(server_id: Uuid, effective_ip: &str, pinned_ip: &str) {
         );
     }
 }
+
+#[cfg(test)]
+mod qa_g1b_target_tests;
