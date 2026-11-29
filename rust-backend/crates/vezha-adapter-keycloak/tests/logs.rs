@@ -8,12 +8,12 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    ADMIN_PASSWORD, CLIENT_SECRET, Reply, SERVICE_SECRET, Server, claims, global_logs, identity,
-    identity_clocked, identity_with, mint, settings, PRIMARY, PRIMARY_KID,
+    ADMIN_PASSWORD, CLIENT_SECRET, PRIMARY, PRIMARY_KID, Reply, SERVICE_SECRET, Server, claims,
+    global_logs, identity, identity_clocked, identity_with, mint, settings,
 };
 use serde_json::json;
 use vezha_application::{
-    AdminToken, IdentityAdmin, NewIdentityUser, TokenGrant, TokenVerifier, IdentityUserId,
+    AdminToken, IdentityAdmin, IdentityUserId, NewIdentityUser, TokenGrant, TokenVerifier,
 };
 
 const ADMIN_BEARER: &str = "logs-admin-bearer-9f3a";
@@ -77,7 +77,11 @@ async fn no_secret_token_or_body_reaches_a_log_line() {
         Reply::text(500, ECHO),
         Reply::text(200, ECHO),
         Reply::Drop,
-        Reply::Truncated { status: 200, claimed: 100, sent: ECHO.as_bytes().to_vec() },
+        Reply::Truncated {
+            status: 200,
+            claimed: 100,
+            sent: ECHO.as_bytes().to_vec(),
+        },
         Reply::Raw(ECHO.as_bytes().to_vec()),
         Reply::json(200, &json!({"error": ECHO})),
         Reply::redirect(302, "http://127.0.0.1:9/ECHO-redirect"),
@@ -88,15 +92,35 @@ async fn no_secret_token_or_body_reaches_a_log_line() {
         call_everything(&identity_with(s)).await;
     }
     let text = logs.text();
-    assert!(text.contains("Keycloak admin token request failed"), "the failure of a call is named: {text}");
+    assert!(
+        text.contains("Keycloak admin token request failed"),
+        "the failure of a call is named: {text}"
+    );
     assert!(text.contains("status=500"), "and its status: {text}");
-    assert!(text.contains("failed to parse OIDC token response"), "{text}");
+    assert!(
+        text.contains("failed to parse OIDC token response"),
+        "{text}"
+    );
     for secret in [
-        ADMIN_BEARER, CLIENT_SECRET, SERVICE_SECRET, ADMIN_PASSWORD, USER_PASSWORD, "logs-the-code-31", "logs-verifier-32",
-        "logs-refresh-33", "logs.user.access.token", "logs.some.jwt", "ECHO-of-the-password", "client_secret-hint",
-        "ECHO-redirect", "logs@b.test",
+        ADMIN_BEARER,
+        CLIENT_SECRET,
+        SERVICE_SECRET,
+        ADMIN_PASSWORD,
+        USER_PASSWORD,
+        "logs-the-code-31",
+        "logs-verifier-32",
+        "logs-refresh-33",
+        "logs.user.access.token",
+        "logs.some.jwt",
+        "ECHO-of-the-password",
+        "client_secret-hint",
+        "ECHO-redirect",
+        "logs@b.test",
     ] {
-        assert!(!text.contains(secret), "{secret:?} reached a log line:\n{text}");
+        assert!(
+            !text.contains(secret),
+            "{secret:?} reached a log line:\n{text}"
+        );
     }
 }
 
@@ -109,9 +133,18 @@ async fn a_transport_error_names_no_url() {
     let idp = identity_with(s);
     let _ = idp.admin_token().await;
     let _ = idp.userinfo("t").await;
-    let _ = idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &claims("x", &["platform-admin"]))).await;
+    let _ = idp
+        .verify_admin_role(&mint(
+            &PRIMARY,
+            PRIMARY_KID,
+            &claims("x", &["platform-admin"]),
+        ))
+        .await;
     let text = logs.text();
-    assert!(text.contains("failed to obtain Keycloak admin token"), "{text}");
+    assert!(
+        text.contains("failed to obtain Keycloak admin token"),
+        "{text}"
+    );
     assert!(!text.contains("logs-url-pw-55"), "{text}");
     assert!(!text.contains("logs-user"), "{text}");
 }
@@ -122,7 +155,11 @@ async fn a_token_that_cannot_be_verified_warns_once_a_minute_and_not_per_request
     let server = Server::start(|_| Reply::status(503)).await;
     let marker = format!("127.0.0.1:{}", server.addr.port());
     let (idp, clock) = identity_clocked(settings(&server));
-    let token = mint(&PRIMARY, PRIMARY_KID, &claims(&common::issuer_of(&server), &["platform-admin"]));
+    let token = mint(
+        &PRIMARY,
+        PRIMARY_KID,
+        &claims(&common::issuer_of(&server), &["platform-admin"]),
+    );
     let ours = |logs: &common::LogCapture| {
         logs.lines()
             .into_iter()
@@ -130,35 +167,70 @@ async fn a_token_that_cannot_be_verified_warns_once_a_minute_and_not_per_request
             .collect::<Vec<_>>()
     };
     for _ in 0..5 {
-        assert_eq!(idp.verify_admin_role(&token).await, vezha_application::AdminVerdict::Unknown);
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            vezha_application::AdminVerdict::Unknown
+        );
     }
     let first = ours(&logs);
-    assert_eq!(first.len(), 1, "five unverifiable tokens, one warning: {first:?}");
-    assert!(first[0].contains("similar_warnings_held_back=0"), "{first:?}");
+    assert_eq!(
+        first.len(),
+        1,
+        "five unverifiable tokens, one warning: {first:?}"
+    );
+    assert!(
+        first[0].contains("similar_warnings_held_back=0"),
+        "{first:?}"
+    );
     assert!(first[0].contains("WARN"), "{first:?}");
     assert!(!first[0].contains(&token), "the token is never logged");
-    assert!(first[0].contains("JWKS HTTP 503"), "the cause is: {first:?}");
-    assert_eq!(idp.jwks_fetches(), 1, "the failure is cached: one fetch for five tokens");
+    assert!(
+        first[0].contains("JWKS HTTP 503"),
+        "the cause is: {first:?}"
+    );
+    assert_eq!(
+        idp.jwks_fetches(),
+        1,
+        "the failure is cached: one fetch for five tokens"
+    );
 
     // the gate counts wall time (the warning window is not the cache clock): move on a minute for real is too slow, so only
     // check what the second window says once it opens: the held back lines are counted into it
     clock.advance(Duration::from_secs(11));
-    assert_eq!(idp.verify_admin_role(&token).await, vezha_application::AdminVerdict::Unknown);
-    assert_eq!(idp.jwks_fetches(), 2, "after the backoff the key set is asked again");
-    assert_eq!(ours(&logs).len(), 1, "still inside the warning's own window: held back");
+    assert_eq!(
+        idp.verify_admin_role(&token).await,
+        vezha_application::AdminVerdict::Unknown
+    );
+    assert_eq!(
+        idp.jwks_fetches(),
+        2,
+        "after the backoff the key set is asked again"
+    );
+    assert_eq!(
+        ours(&logs).len(),
+        1,
+        "still inside the warning's own window: held back"
+    );
 }
 
 #[tokio::test]
 async fn the_adapter_logs_nothing_on_success() {
     let logs = global_logs();
-    let server = Server::start(|_| Reply::ok_json(&json!({"access_token": "logs-ok-token-61", "expires_in": 20, "sub": "s"}))).await;
+    let server = Server::start(|_| {
+        Reply::ok_json(&json!({"access_token": "logs-ok-token-61", "expires_in": 20, "sub": "s"}))
+    })
+    .await;
     let marker = format!("127.0.0.1:{}", server.addr.port());
     let idp = identity(&server);
     let _ = idp.admin_token().await.unwrap();
     let _ = idp.userinfo("logs-ok-user-62").await.unwrap();
     let text = logs.text();
     for needle in ["logs-ok-token-61", "logs-ok-user-62", marker.as_str()] {
-        let hits: Vec<String> = text.lines().filter(|l| l.contains(needle)).map(str::to_string).collect();
+        let hits: Vec<String> = text
+            .lines()
+            .filter(|l| l.contains(needle))
+            .map(str::to_string)
+            .collect();
         assert!(hits.is_empty(), "{needle:?} is in a log line: {hits:?}");
     }
 }

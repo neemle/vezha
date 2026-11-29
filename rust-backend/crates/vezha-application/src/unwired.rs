@@ -22,7 +22,8 @@ use crate::gateway::{
 };
 use crate::identity::{
     AdminToken, AdminVerdict, IdentityAccount, IdentityAdmin, IdentityError, IdentityErrorKind,
-    IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier, UserProfile,
+    IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier,
+    UserProfile,
 };
 use crate::mailer::{Mail, MailError, MailLimits, Mailer};
 use crate::subjects::{Subject, SubjectPattern};

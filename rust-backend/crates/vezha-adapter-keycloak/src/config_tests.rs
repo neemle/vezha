@@ -101,11 +101,7 @@ fn the_admin_base_and_the_realm_are_split_off_the_issuer() {
         ("http://keycloak:8080", "http://keycloak:8080", "vezha"),
         ("http://keycloak:8080/", "http://keycloak:8080/", "vezha"),
         // the FIRST `/realms/`: what follows, whatever it holds, is the realm
-        (
-            "http://kc/realms/a/realms/b",
-            "http://kc",
-            "a/realms/b",
-        ),
+        ("http://kc/realms/a/realms/b", "http://kc", "a/realms/b"),
         ("http://kc/realms/", "http://kc", ""),
     ] {
         assert_eq!(
@@ -214,7 +210,11 @@ fn an_admin_user_alone_is_enough() {
 fn the_defaults_are_the_backends_numbers() {
     let s = KeycloakSettings::new("i", "c");
     assert_eq!(s.http_timeout, Duration::from_secs(10), "OIDC_HTTP_TIMEOUT");
-    assert_eq!(s.token_leeway, Duration::from_secs(60), "jsonwebtoken's leeway");
+    assert_eq!(
+        s.token_leeway,
+        Duration::from_secs(60),
+        "jsonwebtoken's leeway"
+    );
     assert_eq!(s.jwks_ttl, Duration::from_secs(300), "JWKS_CACHE_TTL");
     assert_eq!(JWKS_TTL_MIN, Duration::from_secs(60));
     assert_eq!(JWKS_TTL_MAX, Duration::from_secs(3600));
@@ -277,7 +277,10 @@ fn no_secret_is_in_the_debug_of_the_settings_or_the_config() {
         ] {
             assert!(!text.contains(secret), "{secret} leaked in: {text}");
         }
-        assert!(text.contains("<set>"), "a set secret says that it is set: {text}");
+        assert!(
+            text.contains("<set>"),
+            "a set secret says that it is set: {text}"
+        );
         // what is NOT secret stays readable: an operator needs it
         assert!(text.contains("http://keycloak:8080/realms/vezha"));
         assert!(text.contains("root-user"));

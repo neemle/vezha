@@ -13,7 +13,6 @@ pub struct TestKey {
     pub e: &'static str,
 }
 
-
 /// TEST ONLY - the key the stub publishes in its JWKS.
 pub const PRIMARY: TestKey = TestKey {
     private_pem: "-----BEGIN PRIVATE KEY-----

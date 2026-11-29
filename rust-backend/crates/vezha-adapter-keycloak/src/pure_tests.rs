@@ -53,10 +53,26 @@ fn configured(list: &[&str]) -> Vec<String> {
 #[test]
 fn an_audience_matches_as_a_string_or_in_a_list() {
     let wanted = configured(&["vezha-api", "vezha-cli"]);
-    assert!(token_audience_matches(&wanted, Some(&json!("vezha-api")), None));
-    assert!(token_audience_matches(&wanted, Some(&json!(["x", "vezha-cli"])), None));
-    assert!(!token_audience_matches(&wanted, Some(&json!("other")), None));
-    assert!(!token_audience_matches(&wanted, Some(&json!(["x", "y"])), None));
+    assert!(token_audience_matches(
+        &wanted,
+        Some(&json!("vezha-api")),
+        None
+    ));
+    assert!(token_audience_matches(
+        &wanted,
+        Some(&json!(["x", "vezha-cli"])),
+        None
+    ));
+    assert!(!token_audience_matches(
+        &wanted,
+        Some(&json!("other")),
+        None
+    ));
+    assert!(!token_audience_matches(
+        &wanted,
+        Some(&json!(["x", "y"])),
+        None
+    ));
     assert!(!token_audience_matches(&wanted, Some(&json!([])), None));
 }
 
@@ -64,8 +80,16 @@ fn an_audience_matches_as_a_string_or_in_a_list() {
 fn the_authorized_party_matches_when_the_audience_does_not() {
     let wanted = configured(&["vezha-api"]);
     assert!(token_audience_matches(&wanted, None, Some("vezha-api")));
-    assert!(token_audience_matches(&wanted, Some(&json!("account")), Some("vezha-api")));
-    assert!(!token_audience_matches(&wanted, Some(&json!("account")), Some("other")));
+    assert!(token_audience_matches(
+        &wanted,
+        Some(&json!("account")),
+        Some("vezha-api")
+    ));
+    assert!(!token_audience_matches(
+        &wanted,
+        Some(&json!("account")),
+        Some("other")
+    ));
 }
 
 #[test]
@@ -74,17 +98,40 @@ fn a_missing_or_malformed_claim_matches_nothing() {
     assert!(!token_audience_matches(&wanted, None, None));
     assert!(!token_audience_matches(&wanted, Some(&json!(7)), None));
     assert!(!token_audience_matches(&wanted, Some(&json!(null)), None));
-    assert!(!token_audience_matches(&wanted, Some(&json!({"vezha-api": true})), None));
-    assert!(!token_audience_matches(&wanted, Some(&json!([7, null, ["vezha-api"]])), None));
-    assert!(!token_audience_matches(&[], Some(&json!("vezha-api")), Some("vezha-api")), "nothing configured matches nothing");
+    assert!(!token_audience_matches(
+        &wanted,
+        Some(&json!({"vezha-api": true})),
+        None
+    ));
+    assert!(!token_audience_matches(
+        &wanted,
+        Some(&json!([7, null, ["vezha-api"]])),
+        None
+    ));
+    assert!(
+        !token_audience_matches(&[], Some(&json!("vezha-api")), Some("vezha-api")),
+        "nothing configured matches nothing"
+    );
 }
 
 #[test]
 fn an_audience_is_compared_exactly() {
     let wanted = configured(&["vezha-api"]);
-    for near in ["Vezha-Api", "vezha-api ", " vezha-api", "vezha-api2", "vezha"] {
-        assert!(!token_audience_matches(&wanted, Some(&json!(near)), None), "{near:?}");
-        assert!(!token_audience_matches(&wanted, None, Some(near)), "{near:?}");
+    for near in [
+        "Vezha-Api",
+        "vezha-api ",
+        " vezha-api",
+        "vezha-api2",
+        "vezha",
+    ] {
+        assert!(
+            !token_audience_matches(&wanted, Some(&json!(near)), None),
+            "{near:?}"
+        );
+        assert!(
+            !token_audience_matches(&wanted, None, Some(near)),
+            "{near:?}"
+        );
     }
 }
 

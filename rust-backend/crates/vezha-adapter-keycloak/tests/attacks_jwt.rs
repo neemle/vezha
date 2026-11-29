@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    KeySet, MovableClock, PRIMARY, PRIMARY_KID, ROGUE, ROGUE_KID, Reply, claims, hs256_with_public_key,
-    identity_clocked, identity_with, jwks, mint, mint_alg, now, settings, unsigned,
+    KeySet, MovableClock, PRIMARY, PRIMARY_KID, ROGUE, ROGUE_KID, Reply, claims,
+    hs256_with_public_key, identity_clocked, identity_with, jwks, mint, mint_alg, now, settings,
+    unsigned,
 };
 use jsonwebtoken::Algorithm;
 use serde_json::{Value, json};
@@ -34,21 +35,48 @@ fn admin_token(ks: &KeySet) -> String {
 #[tokio::test]
 async fn a_valid_token_with_the_role_is_admin_and_without_it_is_not() {
     let (ks, idp, _) = started().await;
-    assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&admin_token(&ks)).await,
+        AdminVerdict::Admin
+    );
     let ordinary = mint(&PRIMARY, PRIMARY_KID, &ks.claims(&["customer"]));
-    assert_eq!(idp.verify_admin_role(&ordinary).await, AdminVerdict::NotAdmin);
-    let several = mint(&PRIMARY, PRIMARY_KID, &ks.claims(&["customer", "platform-admin", "x"]));
+    assert_eq!(
+        idp.verify_admin_role(&ordinary).await,
+        AdminVerdict::NotAdmin
+    );
+    let several = mint(
+        &PRIMARY,
+        PRIMARY_KID,
+        &ks.claims(&["customer", "platform-admin", "x"]),
+    );
     assert_eq!(idp.verify_admin_role(&several).await, AdminVerdict::Admin);
     let empty = mint(&PRIMARY, PRIMARY_KID, &ks.claims(&[]));
-    assert_eq!(idp.verify_admin_role(&empty).await, AdminVerdict::NotAdmin, "a role list that is present and empty is a decision");
+    assert_eq!(
+        idp.verify_admin_role(&empty).await,
+        AdminVerdict::NotAdmin,
+        "a role list that is present and empty is a decision"
+    );
 }
 
 #[tokio::test]
 async fn the_role_name_is_compared_exactly() {
     let (ks, idp, _) = started().await;
-    for near in ["Platform-Admin", "platform-admin2", " platform-admin", "platform-admin ", "platform_admin", "admin", "platform-admins", "platform-admin\n"] {
+    for near in [
+        "Platform-Admin",
+        "platform-admin2",
+        " platform-admin",
+        "platform-admin ",
+        "platform_admin",
+        "admin",
+        "platform-admins",
+        "platform-admin\n",
+    ] {
         let token = mint(&PRIMARY, PRIMARY_KID, &ks.claims(&[near]));
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin, "{near:?}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::NotAdmin,
+            "{near:?}"
+        );
     }
 }
 
@@ -68,7 +96,11 @@ async fn a_token_that_is_silent_about_roles_is_no_claim() {
             _ => c["realm_access"] = json!({"roles": null}),
         }
         let token = mint(&PRIMARY, PRIMARY_KID, &c);
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NoClaim, "{label}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::NoClaim,
+            "{label}"
+        );
     }
 }
 
@@ -79,14 +111,21 @@ async fn a_role_claim_of_the_wrong_type_fails_the_decode_and_is_not_admin() {
         (json!("platform-admin"), "realm_access is a string"),
         (json!({"roles": "platform-admin"}), "roles is a string"),
         (json!({"roles": [1, 2]}), "roles are numbers"),
-        (json!({"roles": {"platform-admin": true}}), "roles is an object"),
+        (
+            json!({"roles": {"platform-admin": true}}),
+            "roles is an object",
+        ),
         (json!(["platform-admin"]), "realm_access is a list"),
         (json!(true), "realm_access is a boolean"),
     ] {
         let mut c = ks.claims(&["platform-admin"]);
         c["realm_access"] = claim;
         let token = mint(&PRIMARY, PRIMARY_KID, &c);
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin, "{label}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::NotAdmin,
+            "{label}"
+        );
     }
 }
 
@@ -97,9 +136,17 @@ async fn an_expired_token_is_not_admin_once_it_is_past_the_leeway() {
     let (ks, idp, _) = started().await;
     let mut c = ks.claims(&["platform-admin"]);
     c["exp"] = json!(now() - 120);
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::NotAdmin
+    );
     c["exp"] = json!(now() - 3600);
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::NotAdmin
+    );
 }
 
 #[tokio::test]
@@ -109,7 +156,11 @@ async fn the_sixty_second_leeway_of_the_library_is_kept_as_it_is() {
     let (ks, idp, _) = started().await;
     let mut c = ks.claims(&["platform-admin"]);
     c["exp"] = json!(now() - 30);
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::Admin
+    );
 }
 
 #[tokio::test]
@@ -120,14 +171,28 @@ async fn the_leeway_is_the_configured_one() {
     let strict = identity_with(s);
     let mut c = ks.claims(&["platform-admin"]);
     c["exp"] = json!(now() - 2);
-    assert_eq!(strict.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        strict
+            .verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::NotAdmin
+    );
     c["exp"] = json!(now() + 30);
-    assert_eq!(strict.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::Admin);
+    assert_eq!(
+        strict
+            .verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::Admin
+    );
     let mut s = settings(&ks.server);
     s.token_leeway = Duration::from_secs(600);
     let lax = identity_with(s);
     c["exp"] = json!(now() - 300);
-    assert_eq!(lax.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::Admin);
+    assert_eq!(
+        lax.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::Admin
+    );
 }
 
 #[tokio::test]
@@ -135,11 +200,27 @@ async fn a_token_without_a_usable_expiry_is_not_admin() {
     let (ks, idp, _) = started().await;
     let mut c = ks.claims(&["platform-admin"]);
     c.as_object_mut().unwrap().remove("exp");
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin, "exp is a required claim");
-    for bad in [json!("soon"), json!(-1), json!(null), json!(1.5e3), json!([1])] {
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::NotAdmin,
+        "exp is a required claim"
+    );
+    for bad in [
+        json!("soon"),
+        json!(-1),
+        json!(null),
+        json!(1.5e3),
+        json!([1]),
+    ] {
         let mut c = ks.claims(&["platform-admin"]);
         c["exp"] = bad.clone();
-        assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin, "exp = {bad}");
+        assert_eq!(
+            idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+                .await,
+            AdminVerdict::NotAdmin,
+            "exp = {bad}"
+        );
     }
 }
 
@@ -150,7 +231,11 @@ async fn a_token_that_is_not_valid_yet_is_accepted_because_nbf_is_not_checked() 
     let (ks, idp, _) = started().await;
     let mut c = ks.claims(&["platform-admin"]);
     c["nbf"] = json!(now() + 3600);
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::Admin
+    );
 }
 
 // ----------------------------------------------------------------------------------------------------------------- issuer
@@ -163,16 +248,29 @@ async fn the_issuer_must_be_one_of_the_two_configured_ones() {
     let idp = identity_with(s);
     for (issuer, expected) in [
         (ks.issuer(), AdminVerdict::Admin),
-        ("https://auth.example.test/realms/vezha".to_string(), AdminVerdict::Admin),
-        ("https://auth.example.test/realms/other".to_string(), AdminVerdict::NotAdmin),
-        ("https://evil.example.test/realms/vezha".to_string(), AdminVerdict::NotAdmin),
+        (
+            "https://auth.example.test/realms/vezha".to_string(),
+            AdminVerdict::Admin,
+        ),
+        (
+            "https://auth.example.test/realms/other".to_string(),
+            AdminVerdict::NotAdmin,
+        ),
+        (
+            "https://evil.example.test/realms/vezha".to_string(),
+            AdminVerdict::NotAdmin,
+        ),
         (format!("{}/", ks.issuer()), AdminVerdict::NotAdmin),
         (ks.issuer().to_uppercase(), AdminVerdict::NotAdmin),
         (format!("{}x", ks.issuer()), AdminVerdict::NotAdmin),
         (String::new(), AdminVerdict::NotAdmin),
     ] {
         let token = mint(&PRIMARY, PRIMARY_KID, &claims(&issuer, &["platform-admin"]));
-        assert_eq!(idp.verify_admin_role(&token).await, expected, "iss = {issuer:?}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            expected,
+            "iss = {issuer:?}"
+        );
     }
 }
 
@@ -183,16 +281,36 @@ async fn a_token_without_an_issuer_or_with_a_wrong_one_is_not_admin() {
     let (ks, idp, _) = started().await;
     let mut c = ks.claims(&["platform-admin"]);
     c.as_object_mut().unwrap().remove("iss");
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin, "iss is required");
-    for bad in [json!(7), json!(null), json!([]), json!(["https://evil.example.test/realms/vezha"]), json!({"a": ks.issuer()})] {
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::NotAdmin,
+        "iss is required"
+    );
+    for bad in [
+        json!(7),
+        json!(null),
+        json!([]),
+        json!(["https://evil.example.test/realms/vezha"]),
+        json!({"a": ks.issuer()}),
+    ] {
         let mut c = ks.claims(&["platform-admin"]);
         c["iss"] = bad.clone();
-        assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin, "iss = {bad}");
+        assert_eq!(
+            idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+                .await,
+            AdminVerdict::NotAdmin,
+            "iss = {bad}"
+        );
     }
     // CHARACTERIZATION: the library reads a list of issuers and accepts it when it holds a configured one
     let mut c = ks.claims(&["platform-admin"]);
     c["iss"] = json!(["https://evil.example.test/realms/vezha", ks.issuer()]);
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::Admin
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------ audience
@@ -208,7 +326,11 @@ async fn a_configured_audience_is_checked_after_the_signature() {
     let idp = with(&["vezha-api"]);
     for (aud, azp, expected) in [
         (json!("vezha-api"), json!("other"), AdminVerdict::Admin),
-        (json!(["x", "vezha-api"]), json!("other"), AdminVerdict::Admin),
+        (
+            json!(["x", "vezha-api"]),
+            json!("other"),
+            AdminVerdict::Admin,
+        ),
         (json!("account"), json!("vezha-api"), AdminVerdict::Admin),
         (json!("account"), json!("other"), AdminVerdict::NoClaim),
         (json!(["account"]), json!("other"), AdminVerdict::NoClaim),
@@ -218,16 +340,29 @@ async fn a_configured_audience_is_checked_after_the_signature() {
         let mut c = ks.claims(&["platform-admin"]);
         c["aud"] = aud.clone();
         c["azp"] = azp.clone();
-        assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, expected, "aud {aud} azp {azp}");
+        assert_eq!(
+            idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+                .await,
+            expected,
+            "aud {aud} azp {azp}"
+        );
     }
     // no aud and no azp at all
     let mut c = ks.claims(&["platform-admin"]);
     c.as_object_mut().unwrap().remove("azp");
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NoClaim);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::NoClaim
+    );
     // nothing configured: whatever the token says
     let open = with(&[]);
     c["aud"] = json!("anybody");
-    assert_eq!(open.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::Admin);
+    assert_eq!(
+        open.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::Admin
+    );
 }
 
 #[tokio::test]
@@ -238,7 +373,11 @@ async fn a_forged_token_is_not_admin_however_well_it_names_the_audience() {
     let idp = identity_with(s);
     let mut c = ks.claims(&["platform-admin"]);
     c["aud"] = json!("vezha-api");
-    assert_eq!(idp.verify_admin_role(&mint(&ROGUE, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin, "NoClaim is for authentic tokens only");
+    assert_eq!(
+        idp.verify_admin_role(&mint(&ROGUE, PRIMARY_KID, &c)).await,
+        AdminVerdict::NotAdmin,
+        "NoClaim is for authentic tokens only"
+    );
 }
 
 #[tokio::test]
@@ -246,7 +385,11 @@ async fn an_authorized_party_that_is_not_text_fails_the_decode() {
     let (ks, idp, _) = started().await;
     let mut c = ks.claims(&["platform-admin"]);
     c["azp"] = json!(12);
-    assert_eq!(idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c)).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        idp.verify_admin_role(&mint(&PRIMARY, PRIMARY_KID, &c))
+            .await,
+        AdminVerdict::NotAdmin
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------ the algorithm
@@ -258,11 +401,21 @@ async fn an_unsigned_token_is_never_admin_and_asks_for_no_key_set() {
     for token in [
         unsigned(Some(PRIMARY_KID), &c),
         unsigned(None, &c),
-        unsigned(Some(PRIMARY_KID), &c).trim_end_matches('.').to_string(),
+        unsigned(Some(PRIMARY_KID), &c)
+            .trim_end_matches('.')
+            .to_string(),
     ] {
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin, "{token}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::NotAdmin,
+            "{token}"
+        );
     }
-    assert_eq!(ks.fetches(), 0, "a header that does not parse never gets as far as the key set");
+    assert_eq!(
+        ks.fetches(),
+        0,
+        "a header that does not parse never gets as far as the key set"
+    );
 }
 
 #[tokio::test]
@@ -277,10 +430,24 @@ async fn an_hmac_token_signed_with_the_public_key_is_not_admin() {
 async fn only_rs256_is_accepted() {
     let (ks, idp, _) = started().await;
     let c = ks.claims(&["platform-admin"]);
-    assert_eq!(idp.verify_admin_role(&mint_alg(Algorithm::RS256, &PRIMARY, Some(PRIMARY_KID), &c)).await, AdminVerdict::Admin);
-    for alg in [Algorithm::RS384, Algorithm::RS512, Algorithm::PS256, Algorithm::PS384, Algorithm::PS512] {
+    assert_eq!(
+        idp.verify_admin_role(&mint_alg(Algorithm::RS256, &PRIMARY, Some(PRIMARY_KID), &c))
+            .await,
+        AdminVerdict::Admin
+    );
+    for alg in [
+        Algorithm::RS384,
+        Algorithm::RS512,
+        Algorithm::PS256,
+        Algorithm::PS384,
+        Algorithm::PS512,
+    ] {
         let token = mint_alg(alg, &PRIMARY, Some(PRIMARY_KID), &c);
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin, "{alg:?}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::NotAdmin,
+            "{alg:?}"
+        );
     }
 }
 
@@ -289,7 +456,11 @@ async fn a_token_signed_by_another_key_is_not_admin_whatever_kid_it_claims() {
     let (ks, idp, _) = started().await;
     let c = ks.claims(&["platform-admin"]);
     for kid in [PRIMARY_KID, ROGUE_KID, "x"] {
-        assert_eq!(idp.verify_admin_role(&mint(&ROGUE, kid, &c)).await, AdminVerdict::NotAdmin, "kid {kid}");
+        assert_eq!(
+            idp.verify_admin_role(&mint(&ROGUE, kid, &c)).await,
+            AdminVerdict::NotAdmin,
+            "kid {kid}"
+        );
     }
 }
 
@@ -303,15 +474,27 @@ async fn a_tampered_or_stripped_signature_is_not_admin() {
     let admin_claims_b64 = parts[1];
     // the admin payload under the signature of an ordinary token, and the reverse
     for token in [
-        format!("{}.{}.{}", ordinary_parts[0], admin_claims_b64, ordinary_parts[2]),
+        format!(
+            "{}.{}.{}",
+            ordinary_parts[0], admin_claims_b64, ordinary_parts[2]
+        ),
         format!("{}.{}.", parts[0], parts[1]),
         format!("{}.{}", parts[0], parts[1]),
         format!("{}.{}.{}x", parts[0], parts[1], parts[2]),
-        format!("{}.{}.{}", parts[0], parts[1], &parts[2][..parts[2].len() - 4]),
+        format!(
+            "{}.{}.{}",
+            parts[0],
+            parts[1],
+            &parts[2][..parts[2].len() - 4]
+        ),
         format!("{}.{}.{}.extra", parts[0], parts[1], parts[2]),
         format!("{}.{}.AAAA", parts[0], parts[1]),
     ] {
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin, "{token}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::NotAdmin,
+            "{token}"
+        );
     }
     assert_eq!(idp.verify_admin_role(&good).await, AdminVerdict::Admin);
 }
@@ -319,8 +502,25 @@ async fn a_tampered_or_stripped_signature_is_not_admin() {
 #[tokio::test]
 async fn garbage_is_not_admin_and_costs_no_fetch() {
     let (_ks, idp, _) = started().await;
-    for token in ["", " ", "x", "a.b", "a.b.c", "....", "Bearer abc", "eyJhbGciOiJSUzI1NiJ9", "\u{0}", "ü.ü.ü", "{}", "null"] {
-        assert_eq!(idp.verify_admin_role(token).await, AdminVerdict::NotAdmin, "{token:?}");
+    for token in [
+        "",
+        " ",
+        "x",
+        "a.b",
+        "a.b.c",
+        "....",
+        "Bearer abc",
+        "eyJhbGciOiJSUzI1NiJ9",
+        "\u{0}",
+        "ü.ü.ü",
+        "{}",
+        "null",
+    ] {
+        assert_eq!(
+            idp.verify_admin_role(token).await,
+            AdminVerdict::NotAdmin,
+            "{token:?}"
+        );
     }
     assert_eq!(idp.jwks_fetches(), 0);
 }
@@ -328,7 +528,12 @@ async fn garbage_is_not_admin_and_costs_no_fetch() {
 #[tokio::test]
 async fn a_two_megabyte_token_is_not_admin_and_does_not_hurt() {
     let (_ks, idp, _) = started().await;
-    let huge = format!("{}.{}.{}", "A".repeat(700_000), "B".repeat(700_000), "C".repeat(700_000));
+    let huge = format!(
+        "{}.{}.{}",
+        "A".repeat(700_000),
+        "B".repeat(700_000),
+        "C".repeat(700_000)
+    );
     assert_eq!(idp.verify_admin_role(&huge).await, AdminVerdict::NotAdmin);
     assert_eq!(idp.jwks_fetches(), 0);
 }
@@ -338,7 +543,12 @@ async fn a_two_megabyte_token_is_not_admin_and_does_not_hurt() {
 #[tokio::test]
 async fn a_token_without_a_kid_is_not_admin_and_asks_for_no_key_set() {
     let (ks, idp, _) = started().await;
-    let token = mint_alg(Algorithm::RS256, &PRIMARY, None, &ks.claims(&["platform-admin"]));
+    let token = mint_alg(
+        Algorithm::RS256,
+        &PRIMARY,
+        None,
+        &ks.claims(&["platform-admin"]),
+    );
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin);
     assert_eq!(ks.fetches(), 0);
 }
@@ -349,7 +559,12 @@ async fn a_kid_that_is_not_text_is_not_admin() {
     let good = admin_token(&ks);
     let parts: Vec<&str> = good.split('.').collect();
     let header = json!({"alg": "RS256", "typ": "JWT", "kid": 7});
-    let token = format!("{}.{}.{}", common::b64url(header.to_string().as_bytes()), parts[1], parts[2]);
+    let token = format!(
+        "{}.{}.{}",
+        common::b64url(header.to_string().as_bytes()),
+        parts[1],
+        parts[2]
+    );
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin);
 }
 
@@ -358,7 +573,12 @@ async fn a_kid_the_key_set_does_not_publish_is_not_admin_not_unknown() {
     let (ks, idp, _) = started().await;
     for kid in ["", "nobody", &"k".repeat(4096)] {
         let token = mint(&PRIMARY, kid, &ks.claims(&["platform-admin"]));
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin, "{}", kid.len());
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::NotAdmin,
+            "{}",
+            kid.len()
+        );
     }
 }
 
@@ -391,9 +611,17 @@ async fn a_key_withdrawn_at_the_provider_stops_verifying_when_the_cache_expires(
     let token = admin_token(&ks);
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
     ks.publish(&[(ROGUE_KID, &ROGUE)]);
-    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin, "the cache is still fresh");
+    assert_eq!(
+        idp.verify_admin_role(&token).await,
+        AdminVerdict::Admin,
+        "the cache is still fresh"
+    );
     clock.advance(Duration::from_secs(300));
-    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::NotAdmin, "the new key set has no such key: a decision, not Unknown");
+    assert_eq!(
+        idp.verify_admin_role(&token).await,
+        AdminVerdict::NotAdmin,
+        "the new key set has no such key: a decision, not Unknown"
+    );
 }
 
 #[tokio::test]
@@ -403,7 +631,11 @@ async fn a_rotation_is_picked_up_by_one_refetch_and_the_old_key_leaves_with_the_
     assert_eq!(idp.verify_admin_role(&old).await, AdminVerdict::Admin);
     ks.publish(&[(ROGUE_KID, &ROGUE)]);
     let new = mint(&ROGUE, ROGUE_KID, &ks.claims(&["platform-admin"]));
-    assert_eq!(idp.verify_admin_role(&new).await, AdminVerdict::Admin, "an unknown kid in a fresh cache forces a refetch");
+    assert_eq!(
+        idp.verify_admin_role(&new).await,
+        AdminVerdict::Admin,
+        "an unknown kid in a fresh cache forces a refetch"
+    );
     assert_eq!(ks.fetches(), 2);
     assert_eq!(idp.verify_admin_role(&new).await, AdminVerdict::Admin);
     assert_eq!(ks.fetches(), 2);
@@ -427,24 +659,55 @@ async fn a_rotation_that_keeps_both_keys_keeps_both_verifying() {
 #[tokio::test]
 async fn made_up_key_ids_may_force_only_a_bounded_number_of_refetches() {
     let (ks, idp, clock) = started().await;
-    assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&admin_token(&ks)).await,
+        AdminVerdict::Admin
+    );
     assert_eq!(ks.fetches(), 1);
-    let unknown = |n: usize| mint(&PRIMARY, &format!("made-up-{n}"), &ks.claims(&["platform-admin"]));
+    let unknown = |n: usize| {
+        mint(
+            &PRIMARY,
+            &format!("made-up-{n}"),
+            &ks.claims(&["platform-admin"]),
+        )
+    };
     // the first 8 are fetched (and found missing), the rest are "could not verify" without a call
     for n in 0..8 {
-        assert_eq!(idp.verify_admin_role(&unknown(n)).await, AdminVerdict::NotAdmin, "{n}");
+        assert_eq!(
+            idp.verify_admin_role(&unknown(n)).await,
+            AdminVerdict::NotAdmin,
+            "{n}"
+        );
     }
     assert_eq!(ks.fetches(), 9);
     for n in 8..30 {
-        assert_eq!(idp.verify_admin_role(&unknown(n)).await, AdminVerdict::Unknown, "{n}");
+        assert_eq!(
+            idp.verify_admin_role(&unknown(n)).await,
+            AdminVerdict::Unknown,
+            "{n}"
+        );
     }
-    assert_eq!(ks.fetches(), 9, "the budget of the window is used up: no more calls to the provider");
+    assert_eq!(
+        ks.fetches(),
+        9,
+        "the budget of the window is used up: no more calls to the provider"
+    );
     // a REAL key of the cache is not affected by the budget
-    assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&admin_token(&ks)).await,
+        AdminVerdict::Admin
+    );
     // the window passes: the budget is back
     clock.advance(Duration::from_secs(61));
-    assert_eq!(idp.verify_admin_role(&unknown(99)).await, AdminVerdict::NotAdmin);
-    assert_eq!(ks.fetches(), 10, "one forced refetch (the cache itself is only 61 s old)");
+    assert_eq!(
+        idp.verify_admin_role(&unknown(99)).await,
+        AdminVerdict::NotAdmin
+    );
+    assert_eq!(
+        ks.fetches(),
+        10,
+        "one forced refetch (the cache itself is only 61 s old)"
+    );
 }
 
 #[tokio::test]
@@ -455,16 +718,28 @@ async fn a_failed_fetch_is_not_repeated_for_ten_seconds() {
     for _ in 0..6 {
         assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Unknown);
     }
-    assert_eq!(ks.fetches(), 1, "one fetch for six tokens: the failure is remembered");
+    assert_eq!(
+        ks.fetches(),
+        1,
+        "one fetch for six tokens: the failure is remembered"
+    );
     clock.advance(Duration::from_millis(9_999));
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Unknown);
     assert_eq!(ks.fetches(), 1);
     clock.advance(Duration::from_millis(1));
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Unknown);
-    assert_eq!(ks.fetches(), 2, "10 s after the failure the provider is asked again");
+    assert_eq!(
+        ks.fetches(),
+        2,
+        "10 s after the failure the provider is asked again"
+    );
     ks.publish(&[(PRIMARY_KID, &PRIMARY)]);
     clock.advance(Duration::from_secs(10));
-    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin, "and the cache recovers");
+    assert_eq!(
+        idp.verify_admin_role(&token).await,
+        AdminVerdict::Admin,
+        "and the cache recovers"
+    );
 }
 
 #[tokio::test]
@@ -474,9 +749,17 @@ async fn a_failed_refresh_neither_empties_nor_freshens_the_cache() {
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
     clock.advance(Duration::from_secs(301));
     ks.answer(Reply::status(503));
-    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Unknown, "a stale cache is not trusted, and an outage is not a verdict");
+    assert_eq!(
+        idp.verify_admin_role(&token).await,
+        AdminVerdict::Unknown,
+        "a stale cache is not trusted, and an outage is not a verdict"
+    );
     clock.advance(Duration::from_secs(1));
-    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Unknown, "still not fresh");
+    assert_eq!(
+        idp.verify_admin_role(&token).await,
+        AdminVerdict::Unknown,
+        "still not fresh"
+    );
     assert_eq!(ks.fetches(), 2);
     ks.publish(&[(PRIMARY_KID, &PRIMARY)]);
     clock.advance(Duration::from_secs(10));
@@ -492,33 +775,86 @@ async fn a_malformed_key_set_is_could_not_verify_and_the_cache_recovers() {
     for (label, reply) in [
         ("not JSON", Reply::text(200, "not json")),
         ("empty body", Reply::text(200, "")),
-        ("html", Reply::text(200, "<html><body>maintenance</body></html>")),
+        (
+            "html",
+            Reply::text(200, "<html><body>maintenance</body></html>"),
+        ),
         ("top-level list", Reply::ok_json(&json!([]))),
         ("no keys member", Reply::ok_json(&json!({}))),
         ("keys is a number", Reply::ok_json(&json!({"keys": 5}))),
         ("keys is null", Reply::ok_json(&json!({"keys": null}))),
         ("keys is a string", Reply::ok_json(&json!({"keys": "x"}))),
         ("keys is empty", Reply::ok_json(&json!({"keys": []}))),
-        ("keys hold non-objects", Reply::ok_json(&json!({"keys": [1, "a", null]}))),
-        ("only an EC key", Reply::ok_json(&json!({"keys": [{"kid": PRIMARY_KID, "kty": "EC", "crv": "P-256", "x": "a", "y": "b"}]}))),
-        ("an RSA key without n", Reply::ok_json(&json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "e": "AQAB"}]}))),
-        ("an RSA key without e", Reply::ok_json(&json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "n": PRIMARY.n}]}))),
-        ("an RSA key without kid", Reply::ok_json(&json!({"keys": [{"kty": "RSA", "n": PRIMARY.n, "e": PRIMARY.e}]}))),
-        ("an RSA key without kty", Reply::ok_json(&json!({"keys": [{"kid": PRIMARY_KID, "n": PRIMARY.n, "e": PRIMARY.e}]}))),
-        ("an RSA key whose n is not base64", Reply::ok_json(&json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "n": "!!!not base64!!!", "e": "AQAB"}]}))),
-        ("a kid that is a number", Reply::ok_json(&json!({"keys": [{"kid": 5, "kty": "RSA", "n": PRIMARY.n, "e": PRIMARY.e}]}))),
+        (
+            "keys hold non-objects",
+            Reply::ok_json(&json!({"keys": [1, "a", null]})),
+        ),
+        (
+            "only an EC key",
+            Reply::ok_json(
+                &json!({"keys": [{"kid": PRIMARY_KID, "kty": "EC", "crv": "P-256", "x": "a", "y": "b"}]}),
+            ),
+        ),
+        (
+            "an RSA key without n",
+            Reply::ok_json(&json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "e": "AQAB"}]})),
+        ),
+        (
+            "an RSA key without e",
+            Reply::ok_json(&json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "n": PRIMARY.n}]})),
+        ),
+        (
+            "an RSA key without kid",
+            Reply::ok_json(&json!({"keys": [{"kty": "RSA", "n": PRIMARY.n, "e": PRIMARY.e}]})),
+        ),
+        (
+            "an RSA key without kty",
+            Reply::ok_json(
+                &json!({"keys": [{"kid": PRIMARY_KID, "n": PRIMARY.n, "e": PRIMARY.e}]}),
+            ),
+        ),
+        (
+            "an RSA key whose n is not base64",
+            Reply::ok_json(
+                &json!({"keys": [{"kid": PRIMARY_KID, "kty": "RSA", "n": "!!!not base64!!!", "e": "AQAB"}]}),
+            ),
+        ),
+        (
+            "a kid that is a number",
+            Reply::ok_json(
+                &json!({"keys": [{"kid": 5, "kty": "RSA", "n": PRIMARY.n, "e": PRIMARY.e}]}),
+            ),
+        ),
         ("a 404", Reply::status(404)),
-        ("a 302 to nowhere", Reply::redirect(302, "http://127.0.0.1:9/certs")),
+        (
+            "a 302 to nowhere",
+            Reply::redirect(302, "http://127.0.0.1:9/certs"),
+        ),
         ("a dropped connection", Reply::Drop),
-        ("a truncated body", Reply::Truncated { status: 200, claimed: 5000, sent: b"{\"keys\":[".to_vec() }),
+        (
+            "a truncated body",
+            Reply::Truncated {
+                status: 200,
+                claimed: 5000,
+                sent: b"{\"keys\":[".to_vec(),
+            },
+        ),
     ] {
         let (ks, idp, clock) = started().await;
         ks.answer(reply);
         let token = admin_token(&ks);
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Unknown, "{label}");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::Unknown,
+            "{label}"
+        );
         ks.publish(&[(PRIMARY_KID, &PRIMARY)]);
         clock.advance(Duration::from_secs(11));
-        assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin, "{label}: the next good answer is used");
+        assert_eq!(
+            idp.verify_admin_role(&token).await,
+            AdminVerdict::Admin,
+            "{label}: the next good answer is used"
+        );
     }
 }
 
@@ -533,17 +869,30 @@ async fn one_usable_key_among_unusable_entries_is_enough() {
     ]});
     let ks = KeySet::start_with(Reply::ok_json(&doc)).await;
     let (idp, _) = identity_clocked(settings(&ks.server));
-    assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&admin_token(&ks)).await,
+        AdminVerdict::Admin
+    );
 }
 
 #[tokio::test]
 async fn when_a_kid_is_published_twice_the_last_entry_wins() {
     // CHARACTERIZATION: the map is built in document order
-    let ks = KeySet::start_with(Reply::ok_json(&jwks(&[(PRIMARY_KID, &PRIMARY), (PRIMARY_KID, &ROGUE)]))).await;
+    let ks = KeySet::start_with(Reply::ok_json(&jwks(&[
+        (PRIMARY_KID, &PRIMARY),
+        (PRIMARY_KID, &ROGUE),
+    ])))
+    .await;
     let (idp, _) = identity_clocked(settings(&ks.server));
-    assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        idp.verify_admin_role(&admin_token(&ks)).await,
+        AdminVerdict::NotAdmin
+    );
     let rogue_signed = mint(&ROGUE, PRIMARY_KID, &ks.claims(&["platform-admin"]));
-    assert_eq!(idp.verify_admin_role(&rogue_signed).await, AdminVerdict::Admin);
+    assert_eq!(
+        idp.verify_admin_role(&rogue_signed).await,
+        AdminVerdict::Admin
+    );
 }
 
 #[tokio::test]
@@ -563,7 +912,12 @@ async fn a_key_set_of_exactly_the_bound_is_read_and_one_byte_more_is_not() {
         body.resize(limit + extra, b' ');
         let ks = KeySet::start_with(Reply::bytes(200, body)).await;
         let (idp, _) = identity_clocked(settings(&ks.server));
-        assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, expected, "{} bytes", limit + extra);
+        assert_eq!(
+            idp.verify_admin_role(&admin_token(&ks)).await,
+            expected,
+            "{} bytes",
+            limit + extra
+        );
     }
 }
 
@@ -572,17 +926,35 @@ async fn a_key_set_that_never_ends_is_could_not_verify_without_waiting_for_the_t
     let ks = KeySet::start_with(Reply::Endless { status: 200 }).await;
     let (idp, _) = identity_clocked(settings(&ks.server));
     let started = Instant::now();
-    assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::Unknown);
-    assert!(started.elapsed() < Duration::from_secs(4), "stopped at the bound, not at the 5 s timeout: {:?}", started.elapsed());
+    assert_eq!(
+        idp.verify_admin_role(&admin_token(&ks)).await,
+        AdminVerdict::Unknown
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "stopped at the bound, not at the 5 s timeout: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
 async fn a_key_set_that_announces_too_much_is_refused_before_the_body_is_read() {
-    let ks = KeySet::start_with(Reply::HeadThenHang { status: 200, content_length: 50_000_000 }).await;
+    let ks = KeySet::start_with(Reply::HeadThenHang {
+        status: 200,
+        content_length: 50_000_000,
+    })
+    .await;
     let (idp, _) = identity_clocked(settings(&ks.server));
     let started = Instant::now();
-    assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::Unknown);
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(
+        idp.verify_admin_role(&admin_token(&ks)).await,
+        AdminVerdict::Unknown
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 fn quick(ks: &KeySet) -> KeycloakSettings {
@@ -593,19 +965,35 @@ fn quick(ks: &KeySet) -> KeycloakSettings {
 
 #[tokio::test]
 async fn a_key_set_endpoint_that_hangs_is_could_not_verify_at_the_timeout() {
-    for reply in [Reply::Hang, Reply::HeadThenHang { status: 200, content_length: 100 }] {
+    for reply in [
+        Reply::Hang,
+        Reply::HeadThenHang {
+            status: 200,
+            content_length: 100,
+        },
+    ] {
         let ks = KeySet::start_with(reply).await;
         let (idp, _) = identity_clocked(quick(&ks));
         let started = Instant::now();
-        assert_eq!(idp.verify_admin_role(&admin_token(&ks)).await, AdminVerdict::Unknown);
+        assert_eq!(
+            idp.verify_admin_role(&admin_token(&ks)).await,
+            AdminVerdict::Unknown
+        );
         let took = started.elapsed();
-        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{took:?}");
+        assert!(
+            took >= Duration::from_millis(900) && took < Duration::from_secs(5),
+            "{took:?}"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_callers_of_a_cold_cache_share_one_fetch() {
-    let ks = KeySet::start_with(Reply::Delay(Duration::from_millis(300), Box::new(Reply::ok_json(&jwks(&[(PRIMARY_KID, &PRIMARY)]))))).await;
+    let ks = KeySet::start_with(Reply::Delay(
+        Duration::from_millis(300),
+        Box::new(Reply::ok_json(&jwks(&[(PRIMARY_KID, &PRIMARY)]))),
+    ))
+    .await;
     let (idp, _) = identity_clocked(settings(&ks.server));
     let idp = Arc::new(idp);
     let token = admin_token(&ks);
@@ -613,7 +1001,9 @@ async fn concurrent_callers_of_a_cold_cache_share_one_fetch() {
     for _ in 0..20 {
         let idp = idp.clone();
         let token = token.clone();
-        tasks.push(tokio::spawn(async move { idp.verify_admin_role(&token).await }));
+        tasks.push(tokio::spawn(
+            async move { idp.verify_admin_role(&token).await },
+        ));
     }
     for task in tasks {
         assert_eq!(task.await.unwrap(), AdminVerdict::Admin);
@@ -623,7 +1013,11 @@ async fn concurrent_callers_of_a_cold_cache_share_one_fetch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_callers_of_a_failing_endpoint_share_one_failure() {
-    let ks = KeySet::start_with(Reply::Delay(Duration::from_millis(300), Box::new(Reply::status(500)))).await;
+    let ks = KeySet::start_with(Reply::Delay(
+        Duration::from_millis(300),
+        Box::new(Reply::status(500)),
+    ))
+    .await;
     let (idp, _) = identity_clocked(settings(&ks.server));
     let idp = Arc::new(idp);
     let token = admin_token(&ks);
@@ -631,12 +1025,18 @@ async fn concurrent_callers_of_a_failing_endpoint_share_one_failure() {
     for _ in 0..20 {
         let idp = idp.clone();
         let token = token.clone();
-        tasks.push(tokio::spawn(async move { idp.verify_admin_role(&token).await }));
+        tasks.push(tokio::spawn(
+            async move { idp.verify_admin_role(&token).await },
+        ));
     }
     for task in tasks {
         assert_eq!(task.await.unwrap(), AdminVerdict::Unknown);
     }
-    assert_eq!(ks.fetches(), 1, "the callers behind the flight see its failure, they do not each ask");
+    assert_eq!(
+        ks.fetches(),
+        1,
+        "the callers behind the flight see its failure, they do not each ask"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -658,7 +1058,11 @@ async fn a_slow_fetch_for_one_kid_does_not_block_a_reader_of_a_fresh_cache() {
     for _ in 0..10 {
         assert_eq!(idp.verify_admin_role(&known).await, AdminVerdict::Admin);
     }
-    assert!(started.elapsed() < Duration::from_millis(500), "the readers were not queued behind the fetch: {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the readers were not queued behind the fetch: {:?}",
+        started.elapsed()
+    );
     assert_eq!(slow.await.unwrap(), AdminVerdict::Unknown);
 }
 

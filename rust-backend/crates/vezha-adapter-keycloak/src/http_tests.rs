@@ -17,9 +17,15 @@ fn allowed(from: &str, to: &str) -> bool {
 fn a_redirect_within_one_origin_is_followed() {
     assert!(allowed("http://kc:8080/a", "http://kc:8080/b"));
     assert!(allowed("https://kc/a", "https://kc/b?x=1"));
-    assert!(allowed("https://kc:443/a", "https://kc/b"), "443 is the default port of https");
+    assert!(
+        allowed("https://kc:443/a", "https://kc/b"),
+        "443 is the default port of https"
+    );
     assert!(allowed("http://kc:80/a", "http://kc/b"));
-    assert!(allowed("http://KC/a", "http://kc/b"), "host names compare without case");
+    assert!(
+        allowed("http://KC/a", "http://kc/b"),
+        "host names compare without case"
+    );
 }
 
 #[test]
@@ -37,13 +43,22 @@ fn a_redirect_to_another_host_is_never_followed() {
     assert!(!allowed("https://kc/a", "https://evil.test/a"));
     // an address is another host than its name, and `localhost` another than `127.0.0.1`
     assert!(!allowed("http://kc/a", "http://127.0.0.1/a"));
-    assert!(!allowed("http://localhost:8080/a", "http://127.0.0.1:8080/a"));
+    assert!(!allowed(
+        "http://localhost:8080/a",
+        "http://127.0.0.1:8080/a"
+    ));
     assert!(!allowed("http://127.0.0.1/a", "http://[::1]/a"));
     // the cloud metadata address, the textbook SSRF target
-    assert!(!allowed("http://kc/a", "http://169.254.169.254/latest/meta-data/"));
+    assert!(!allowed(
+        "http://kc/a",
+        "http://169.254.169.254/latest/meta-data/"
+    ));
     // a look-alike: user info that spells the trusted host in front of the real one
     assert!(!allowed("http://kc/a", "http://kc@evil.test/a"));
-    assert!(!allowed("http://kc/a", "http://kc:pw@kc/a"), "credentials in a redirect target are refused");
+    assert!(
+        !allowed("http://kc/a", "http://kc:pw@kc/a"),
+        "credentials in a redirect target are refused"
+    );
 }
 
 #[test]
@@ -82,7 +97,11 @@ fn a_segment_keeps_the_unreserved_characters_and_encodes_the_rest() {
     assert_eq!(encode_segment("a?b=c"), "a%3Fb%3Dc");
     assert_eq!(encode_segment("a#b"), "a%23b");
     assert_eq!(encode_segment("a\\b"), "a%5Cb");
-    assert_eq!(encode_segment("a%2Fb"), "a%252Fb", "an already encoded id is encoded again, not decoded");
+    assert_eq!(
+        encode_segment("a%2Fb"),
+        "a%252Fb",
+        "an already encoded id is encoded again, not decoded"
+    );
     assert_eq!(encode_segment("a b"), "a%20b");
     assert_eq!(encode_segment("a\r\nb"), "a%0D%0Ab");
     assert_eq!(encode_segment("a\0b"), "a%00b");
@@ -128,6 +147,10 @@ fn the_url_parser_does_resolve_the_dot_segments_that_the_refusal_is_for() {
     let encoded = Url::parse("http://kc/admin/realms/vezha/users/%2e%2e").unwrap();
     assert_eq!(encoded.path(), "/admin/realms/vezha/");
     // and the encoded forms of everything else stay put
-    let safe = Url::parse(&format!("http://kc/admin{}", user_path("..%2F", "").unwrap())).unwrap();
+    let safe = Url::parse(&format!(
+        "http://kc/admin{}",
+        user_path("..%2F", "").unwrap()
+    ))
+    .unwrap();
     assert_eq!(safe.path(), "/admin/users/..%252F");
 }

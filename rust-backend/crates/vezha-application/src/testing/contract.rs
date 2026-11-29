@@ -19,8 +19,8 @@ use crate::clock::Clock;
 use crate::event_bus::EventBus;
 use crate::gateway::{AgentGateway, Command, SessionId, TunnelKind};
 use crate::identity::{
-    AdminVerdict, IdentityAccount, IdentityAdmin, IdentityErrorKind, IdentityStep,
-    IdentityUserId, NewIdentityUser, TokenGrant, TokenVerifier,
+    AdminVerdict, IdentityAccount, IdentityAdmin, IdentityErrorKind, IdentityStep, IdentityUserId,
+    NewIdentityUser, TokenGrant, TokenVerifier,
 };
 use crate::mailer::{Mail, MailFailureClass, MailLimits, MailStage, Mailer};
 use crate::subjects::{Subject, SubjectPattern};

@@ -175,7 +175,8 @@ fn token_endpoint(st: &mut State, issuer: &str, req: &Request, master: bool) -> 
     let client = form.get("client_id").map(String::as_str).unwrap_or("");
     match (grant, master) {
         ("client_credentials", false) => {
-            if client == SERVICE_ID && form.get("client_secret").map(String::as_str) == Some(SERVICE_SECRET)
+            if client == SERVICE_ID
+                && form.get("client_secret").map(String::as_str) == Some(SERVICE_SECRET)
             {
                 issue_admin(st)
             } else {
@@ -197,7 +198,10 @@ fn token_endpoint(st: &mut State, issuer: &str, req: &Request, master: bool) -> 
                 return json_error(401, "invalid_client");
             }
             let username = form.get("username").map(|s| s.to_lowercase());
-            let found = st.users.iter().find(|(_, u)| Some(u.email.to_lowercase()) == username);
+            let found = st
+                .users
+                .iter()
+                .find(|(_, u)| Some(u.email.to_lowercase()) == username);
             let Some((id, user)) = found else {
                 return json_error(401, "invalid_grant");
             };

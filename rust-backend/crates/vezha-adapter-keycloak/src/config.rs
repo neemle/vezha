@@ -272,7 +272,10 @@ impl KeycloakConfig {
 
     /// `{admin_base_url}/admin/realms/{realm}{path}`: one admin API call (`keycloak_admin_request`).
     pub fn admin_url(&self, path: &str) -> String {
-        format!("{}/admin/realms/{}{}", self.admin_base_url, self.realm, path)
+        format!(
+            "{}/admin/realms/{}{}",
+            self.admin_base_url, self.realm, path
+        )
     }
 
     /// Whether the admin token comes from the service account (both its id and its secret are set: client credentials) and not

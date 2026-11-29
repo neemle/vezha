@@ -297,7 +297,9 @@ async fn serve(
             headers,
             body,
         } => {
-            stream.write_all(&head(status, &headers, Some(body.len()))).await?;
+            stream
+                .write_all(&head(status, &headers, Some(body.len())))
+                .await?;
             stream.write_all(&body).await?;
             stream.shutdown().await
         }
@@ -314,7 +316,9 @@ async fn serve(
             status,
             content_length,
         } => {
-            stream.write_all(&head(status, &[], Some(content_length))).await?;
+            stream
+                .write_all(&head(status, &[], Some(content_length)))
+                .await?;
             tokio::time::sleep(Duration::from_secs(3600)).await;
             Ok(())
         }
@@ -331,7 +335,9 @@ async fn serve(
             stream.write_all(&head(status, &[], None)).await?;
             let block = vec![b'a'; 4096];
             loop {
-                stream.write_all(format!("{:x}\r\n", block.len()).as_bytes()).await?;
+                stream
+                    .write_all(format!("{:x}\r\n", block.len()).as_bytes())
+                    .await?;
                 stream.write_all(&block).await?;
                 stream.write_all(b"\r\n").await?;
             }

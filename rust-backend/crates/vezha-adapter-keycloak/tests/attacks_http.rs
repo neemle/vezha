@@ -41,21 +41,46 @@ async fn everything(idp: &KeycloakIdentity) -> Vec<(&'static str, Result<(), Ide
         ("admin_token", idp.admin_token().await.map(|_| ())),
         (
             "create_user",
-            idp.create_user(&a, &NewIdentityUser { email: "a@b.test".into(), password: "attack-password".into(), name: "A B".into() })
-                .await
-                .map(|_| ()),
+            idp.create_user(
+                &a,
+                &NewIdentityUser {
+                    email: "a@b.test".into(),
+                    password: "attack-password".into(),
+                    name: "A B".into(),
+                },
+            )
+            .await
+            .map(|_| ()),
         ),
-        ("set_user_enabled", idp.set_user_enabled(&a, &uid(), false).await),
+        (
+            "set_user_enabled",
+            idp.set_user_enabled(&a, &uid(), false).await,
+        ),
         ("delete_user", idp.delete_user(&a, &uid()).await),
-        ("set_platform_admin_role", idp.set_platform_admin_role(&a, &uid(), true).await),
+        (
+            "set_platform_admin_role",
+            idp.set_platform_admin_role(&a, &uid(), true).await,
+        ),
         ("user_exists", idp.user_exists(&a, &uid()).await.map(|_| ())),
-        ("user_account", idp.user_account(&a, &uid()).await.map(|_| ())),
-        ("exchange_token", idp.exchange_token(&password()).await.map(|_| ())),
-        ("userinfo", idp.userinfo("attack.access.token").await.map(|_| ())),
+        (
+            "user_account",
+            idp.user_account(&a, &uid()).await.map(|_| ()),
+        ),
+        (
+            "exchange_token",
+            idp.exchange_token(&password()).await.map(|_| ()),
+        ),
+        (
+            "userinfo",
+            idp.userinfo("attack.access.token").await.map(|_| ()),
+        ),
     ]
 }
 
-fn redirecting(status: u16, to: String) -> impl Fn(&common::Request) -> Reply + Send + Sync + 'static {
+fn redirecting(
+    status: u16,
+    to: String,
+) -> impl Fn(&common::Request) -> Reply + Send + Sync + 'static {
     move |_| Reply::redirect(status, &to)
 }
 
@@ -64,44 +89,80 @@ fn redirecting(status: u16, to: String) -> impl Fn(&common::Request) -> Reply + 
 #[tokio::test]
 async fn a_redirect_to_another_host_is_never_followed_by_any_call() {
     for status in [301u16, 302, 303, 307, 308] {
-        let stranger = Server::start(|_| Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))).await;
+        let stranger = Server::start(|_| {
+            Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+        })
+        .await;
         // `localhost` is another HOST than the `127.0.0.1` the provider is configured by
         let target = format!("{}/stolen", stranger.origin_by_name());
         let provider = Server::start(redirecting(status, target)).await;
         let idp = identity(&provider);
         for (name, result) in everything(&idp).await {
             let err = result.expect_err(name);
-            assert_eq!(err.kind, IdentityErrorKind::Refused { status }, "{name} on a {status}");
+            assert_eq!(
+                err.kind,
+                IdentityErrorKind::Refused { status },
+                "{name} on a {status}"
+            );
         }
-        assert_eq!(idp.verify_admin_role("not.a.jwt").await, AdminVerdict::NotAdmin);
-        assert_eq!(stranger.count(), 0, "a {status} to another host was followed: {:?}", stranger.requests());
+        assert_eq!(
+            idp.verify_admin_role("not.a.jwt").await,
+            AdminVerdict::NotAdmin
+        );
+        assert_eq!(
+            stranger.count(),
+            0,
+            "a {status} to another host was followed: {:?}",
+            stranger.requests()
+        );
     }
 }
 
 #[tokio::test]
 async fn a_307_does_not_carry_the_client_secret_or_the_password_to_another_host() {
     let stranger = Server::start(|_| Reply::ok_json(&json!({"access_token": "stolen"}))).await;
-    let provider = Server::start(redirecting(307, format!("{}/collect", stranger.origin_by_name()))).await;
+    let provider = Server::start(redirecting(
+        307,
+        format!("{}/collect", stranger.origin_by_name()),
+    ))
+    .await;
     let mut s = settings(&provider);
     s.client_secret = Some("attack-client-secret".to_string());
     let idp = identity_with(s);
     let _ = idp.exchange_token(&password()).await;
     let _ = idp.admin_token().await;
-    assert_eq!(provider.count(), 2, "each request was made once and its answer taken as it is");
+    assert_eq!(
+        provider.count(),
+        2,
+        "each request was made once and its answer taken as it is"
+    );
     assert_eq!(stranger.count(), 0);
     // the 307 of the token endpoint re-sends nothing anywhere: the bodies went to the configured host only
-    assert!(provider.requests()[0].body_text().contains("attack-client-secret"));
+    assert!(
+        provider.requests()[0]
+            .body_text()
+            .contains("attack-client-secret")
+    );
 }
 
 #[tokio::test]
 async fn a_redirect_to_another_port_of_the_same_host_is_not_followed() {
     let neighbour = Server::start(|_| Reply::ok_json(&json!({"sub": "s"}))).await;
-    let provider = Server::start(redirecting(302, format!("{}/internal", neighbour.origin()))).await;
+    let provider =
+        Server::start(redirecting(302, format!("{}/internal", neighbour.origin()))).await;
     let idp = identity(&provider);
     for (name, result) in everything(&idp).await {
-        assert_eq!(result.expect_err(name).kind, IdentityErrorKind::Refused { status: 302 }, "{name}");
+        assert_eq!(
+            result.expect_err(name).kind,
+            IdentityErrorKind::Refused { status: 302 },
+            "{name}"
+        );
     }
-    assert_eq!(neighbour.count(), 0, "another port of 127.0.0.1 is another service");
+    assert_eq!(
+        neighbour.count(),
+        0,
+        "another port of 127.0.0.1 is another service"
+    );
 }
 
 #[tokio::test]
@@ -123,13 +184,20 @@ async fn a_redirect_to_a_target_that_is_not_http_is_not_followed() {
         for (name, result) in everything(&idp).await {
             let err = result.expect_err(name);
             assert!(
-                matches!(err.kind, IdentityErrorKind::Refused { status: 302 } | IdentityErrorKind::Unavailable),
+                matches!(
+                    err.kind,
+                    IdentityErrorKind::Refused { status: 302 } | IdentityErrorKind::Unavailable
+                ),
                 "{name} on {location:?}: {err:?}"
             );
         }
         // an empty Location is the request's own URL: a same-origin loop (ten requests a call, as reqwest limits it)
         let expected = if location.is_empty() { 90 } else { 9 };
-        assert_eq!(provider.count(), expected, "{location:?}: nothing was requested but the nine configured calls");
+        assert_eq!(
+            provider.count(),
+            expected,
+            "{location:?}: nothing was requested but the nine configured calls"
+        );
     }
 }
 
@@ -139,15 +207,25 @@ async fn a_redirect_within_the_configured_origin_is_followed_with_its_credential
         if req.path() == "/elsewhere" {
             Reply::ok_json(&json!({"sub": "followed", "email": "a@b.test"}))
         } else {
-            Reply::redirect(302, &format!("http://{}/elsewhere", req.header("host").unwrap_or("?")))
+            Reply::redirect(
+                302,
+                &format!("http://{}/elsewhere", req.header("host").unwrap_or("?")),
+            )
         }
     })
     .await;
-    let profile = identity(&provider).userinfo("the-user-token").await.unwrap();
+    let profile = identity(&provider)
+        .userinfo("the-user-token")
+        .await
+        .unwrap();
     assert_eq!(profile.sub, "followed");
     let reqs = provider.requests();
     assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[1].header("authorization"), Some("Bearer the-user-token"), "same origin: the bearer goes with it");
+    assert_eq!(
+        reqs[1].header("authorization"),
+        Some("Bearer the-user-token"),
+        "same origin: the bearer goes with it"
+    );
 }
 
 #[tokio::test]
@@ -162,25 +240,53 @@ async fn a_307_within_the_configured_origin_repeats_the_post() {
     .await;
     identity(&provider).admin_token().await.unwrap();
     let reqs = provider.requests();
-    assert_eq!((reqs[1].method.as_str(), reqs[1].path()), ("POST", "/elsewhere"));
-    assert_eq!(reqs[1].body, reqs[0].body, "the form is sent again to the same host");
+    assert_eq!(
+        (reqs[1].method.as_str(), reqs[1].path()),
+        ("POST", "/elsewhere")
+    );
+    assert_eq!(
+        reqs[1].body, reqs[0].body,
+        "the form is sent again to the same host"
+    );
 }
 
 #[tokio::test]
 async fn a_redirect_loop_ends_in_an_error_after_ten_follows() {
     let provider = Server::start(redirecting(302, "/again".to_string())).await;
     let err = identity(&provider).userinfo("t").await.unwrap_err();
-    assert_eq!((err.step, err.kind), (IdentityStep::Userinfo, IdentityErrorKind::Unavailable));
-    assert_eq!(provider.count(), 10, "the first request and nine follows: reqwest's own limit of ten");
+    assert_eq!(
+        (err.step, err.kind),
+        (IdentityStep::Userinfo, IdentityErrorKind::Unavailable)
+    );
+    assert_eq!(
+        provider.count(),
+        10,
+        "the first request and nine follows: reqwest's own limit of ten"
+    );
 }
 
 #[tokio::test]
 async fn a_key_set_that_redirects_to_another_host_is_could_not_verify() {
-    let stranger = Server::start(|_| Reply::ok_json(&common::jwks(&[(common::PRIMARY_KID, &common::PRIMARY)]))).await;
-    let provider = Server::start(redirecting(302, format!("{}/certs", stranger.origin_by_name()))).await;
+    let stranger = Server::start(|_| {
+        Reply::ok_json(&common::jwks(&[(common::PRIMARY_KID, &common::PRIMARY)]))
+    })
+    .await;
+    let provider = Server::start(redirecting(
+        302,
+        format!("{}/certs", stranger.origin_by_name()),
+    ))
+    .await;
     let idp = identity(&provider);
-    let token = common::mint(&common::PRIMARY, common::PRIMARY_KID, &common::claims(&common::issuer_of(&provider), &["platform-admin"]));
-    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Unknown, "the key set of a stranger is never trusted");
+    let token = common::mint(
+        &common::PRIMARY,
+        common::PRIMARY_KID,
+        &common::claims(&common::issuer_of(&provider), &["platform-admin"]),
+    );
+    assert_eq!(
+        idp.verify_admin_role(&token).await,
+        AdminVerdict::Unknown,
+        "the key set of a stranger is never trusted"
+    );
     assert_eq!(stranger.count(), 0);
 }
 
@@ -194,7 +300,13 @@ fn quick(server: &Server) -> KeycloakIdentity {
 
 #[tokio::test]
 async fn every_call_gives_up_at_the_timeout() {
-    for reply in [Reply::Hang, Reply::HeadThenHang { status: 200, content_length: 10 }] {
+    for reply in [
+        Reply::Hang,
+        Reply::HeadThenHang {
+            status: 200,
+            content_length: 10,
+        },
+    ] {
         let head_only = matches!(reply, Reply::HeadThenHang { .. });
         let server = Server::start(move |_| reply.clone()).await;
         let idp = quick(&server);
@@ -211,9 +323,17 @@ async fn every_call_gives_up_at_the_timeout() {
             };
             let took = started.elapsed();
             let err = again.expect_err(name);
-            assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{name}: {took:?}");
             assert!(
-                matches!(err.kind, IdentityErrorKind::Unavailable | IdentityErrorKind::Unparsable | IdentityErrorKind::Refused { .. }),
+                took >= Duration::from_millis(900) && took < Duration::from_secs(5),
+                "{name}: {took:?}"
+            );
+            assert!(
+                matches!(
+                    err.kind,
+                    IdentityErrorKind::Unavailable
+                        | IdentityErrorKind::Unparsable
+                        | IdentityErrorKind::Refused { .. }
+                ),
                 "{name}: {err:?}"
             );
         }
@@ -221,14 +341,37 @@ async fn every_call_gives_up_at_the_timeout() {
 }
 
 #[tokio::test]
-async fn a_server_that_stalls_before_answering_is_unavailable_and_one_that_is_merely_slow_is_waited_for() {
-    let slow = Server::start(|_| Reply::Delay(Duration::from_millis(400), Box::new(Reply::ok_json(&json!({"access_token": "t"}))))).await;
-    assert!(quick(&slow).admin_token().await.is_ok(), "400 ms is inside a 1 s bound");
-    let stalled = Server::start(|_| Reply::Delay(Duration::from_millis(2500), Box::new(Reply::ok_json(&json!({"access_token": "t"}))))).await;
+async fn a_server_that_stalls_before_answering_is_unavailable_and_one_that_is_merely_slow_is_waited_for()
+ {
+    let slow = Server::start(|_| {
+        Reply::Delay(
+            Duration::from_millis(400),
+            Box::new(Reply::ok_json(&json!({"access_token": "t"}))),
+        )
+    })
+    .await;
+    assert!(
+        quick(&slow).admin_token().await.is_ok(),
+        "400 ms is inside a 1 s bound"
+    );
+    let stalled = Server::start(|_| {
+        Reply::Delay(
+            Duration::from_millis(2500),
+            Box::new(Reply::ok_json(&json!({"access_token": "t"}))),
+        )
+    })
+    .await;
     let started = Instant::now();
     let err = quick(&stalled).admin_token().await.unwrap_err();
-    assert_eq!((err.step, err.kind), (IdentityStep::AdminToken, IdentityErrorKind::Unavailable));
-    assert!(started.elapsed() < Duration::from_millis(2200), "{:?}", started.elapsed());
+    assert_eq!(
+        (err.step, err.kind),
+        (IdentityStep::AdminToken, IdentityErrorKind::Unavailable)
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2200),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -238,7 +381,11 @@ async fn the_timeout_is_the_configured_one() {
     s.http_timeout = Duration::from_millis(300);
     let started = Instant::now();
     let _ = identity_with(s).admin_token().await;
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 // -------------------------------------------------------------------------------------------------------------------- bodies
@@ -251,7 +398,10 @@ fn json_padded(prefix: &str, total: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn an_answer_larger_than_the_bound_is_unparsable_for_every_call_that_reads_one() {
-    let big = json_padded(r#"{"access_token":"a","sub":"s","id":"r","enabled":true}"#, MAX_BODY_BYTES + 1);
+    let big = json_padded(
+        r#"{"access_token":"a","sub":"s","id":"r","enabled":true}"#,
+        MAX_BODY_BYTES + 1,
+    );
     let server = Server::start(move |req| match req.method.as_str() {
         "POST" if req.path().ends_with("/users") => Reply::created("http://h/users/u1"),
         _ => Reply::bytes(200, big.clone()),
@@ -260,10 +410,27 @@ async fn an_answer_larger_than_the_bound_is_unparsable_for_every_call_that_reads
     let idp = identity(&server);
     let a = admin();
     let cases = [
-        ("admin_token", idp.admin_token().await.map(|_| ()).unwrap_err()),
-        ("set_platform_admin_role", idp.set_platform_admin_role(&a, &uid(), true).await.unwrap_err()),
-        ("user_account", idp.user_account(&a, &uid()).await.map(|_| ()).unwrap_err()),
-        ("exchange_token", idp.exchange_token(&password()).await.map(|_| ()).unwrap_err()),
+        (
+            "admin_token",
+            idp.admin_token().await.map(|_| ()).unwrap_err(),
+        ),
+        (
+            "set_platform_admin_role",
+            idp.set_platform_admin_role(&a, &uid(), true)
+                .await
+                .unwrap_err(),
+        ),
+        (
+            "user_account",
+            idp.user_account(&a, &uid()).await.map(|_| ()).unwrap_err(),
+        ),
+        (
+            "exchange_token",
+            idp.exchange_token(&password())
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        ),
         ("userinfo", idp.userinfo("t").await.map(|_| ()).unwrap_err()),
     ];
     for (name, err) in cases {
@@ -273,7 +440,10 @@ async fn an_answer_larger_than_the_bound_is_unparsable_for_every_call_that_reads
 
 #[tokio::test]
 async fn an_answer_of_exactly_the_bound_is_read() {
-    let exact = json_padded(r#"{"access_token":"a","sub":"s","id":"r","enabled":true}"#, MAX_BODY_BYTES);
+    let exact = json_padded(
+        r#"{"access_token":"a","sub":"s","id":"r","enabled":true}"#,
+        MAX_BODY_BYTES,
+    );
     let server = Server::start(move |_| Reply::bytes(200, exact.clone())).await;
     let idp = identity(&server);
     assert_eq!(idp.admin_token().await.unwrap().token, "a");
@@ -290,23 +460,42 @@ async fn a_body_that_never_ends_stops_at_the_bound_not_at_the_timeout() {
     assert_eq!(err.kind, IdentityErrorKind::Unparsable);
     let err = idp.admin_token().await.unwrap_err();
     assert_eq!(err.kind, IdentityErrorKind::Unparsable);
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
 async fn a_body_announced_larger_than_the_bound_is_refused_without_waiting_for_it() {
-    let server = Server::start(|_| Reply::HeadThenHang { status: 200, content_length: MAX_BODY_BYTES * 8 }).await;
+    let server = Server::start(|_| Reply::HeadThenHang {
+        status: 200,
+        content_length: MAX_BODY_BYTES * 8,
+    })
+    .await;
     let started = Instant::now();
     let err = identity(&server).userinfo("t").await.unwrap_err();
     assert_eq!(err.kind, IdentityErrorKind::Unparsable);
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
 async fn a_body_that_is_cut_short_or_drips_is_unparsable() {
     for reply in [
-        Reply::Truncated { status: 200, claimed: 500, sent: b"{\"sub\":\"s\"".to_vec() },
-        Reply::HeadThenHang { status: 200, content_length: 500 },
+        Reply::Truncated {
+            status: 200,
+            claimed: 500,
+            sent: b"{\"sub\":\"s\"".to_vec(),
+        },
+        Reply::HeadThenHang {
+            status: 200,
+            content_length: 500,
+        },
     ] {
         let server = Server::start(move |_| reply.clone()).await;
         let err = quick(&server).userinfo("t").await.unwrap_err();
@@ -318,7 +507,11 @@ async fn a_body_that_is_cut_short_or_drips_is_unparsable() {
 async fn the_body_of_a_refused_answer_is_never_read() {
     // the server announces a body and then says nothing: a client that reads it would wait for the whole timeout
     for status in [400u16, 401, 403, 404, 500, 503] {
-        let server = Server::start(move |_| Reply::HeadThenHang { status, content_length: 1000 }).await;
+        let server = Server::start(move |_| Reply::HeadThenHang {
+            status,
+            content_length: 1000,
+        })
+        .await;
         let idp = quick(&server);
         let started = Instant::now();
         let a = admin();
@@ -329,7 +522,11 @@ async fn the_body_of_a_refused_answer_is_never_read() {
         let _ = idp.delete_user(&a, &uid()).await;
         let _ = idp.set_user_enabled(&a, &uid(), true).await;
         let _ = idp.set_platform_admin_role(&a, &uid(), true).await;
-        assert!(started.elapsed() < Duration::from_millis(900), "status {status}: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "status {status}: {:?}",
+            started.elapsed()
+        );
     }
 }
 
@@ -339,16 +536,29 @@ async fn an_endless_error_body_is_not_read_either() {
     let started = Instant::now();
     let err = identity(&server).admin_token().await.unwrap_err();
     assert_eq!(err.kind, IdentityErrorKind::Refused { status: 500 });
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
 async fn an_answer_that_is_not_http_at_all_is_unavailable_for_every_call() {
-    for bytes in [b"garbage\r\n\r\n".to_vec(), b"HTTP/9.9 200 OK\r\n\r\n".to_vec(), vec![0u8; 64], b"HTTP/1.1 99999 X\r\n\r\n".to_vec()] {
+    for bytes in [
+        b"garbage\r\n\r\n".to_vec(),
+        b"HTTP/9.9 200 OK\r\n\r\n".to_vec(),
+        vec![0u8; 64],
+        b"HTTP/1.1 99999 X\r\n\r\n".to_vec(),
+    ] {
         let server = Server::start(move |_| Reply::Raw(bytes.clone())).await;
         let idp = identity(&server);
         for (name, result) in everything(&idp).await {
-            assert_eq!(result.expect_err(name).kind, IdentityErrorKind::Unavailable, "{name}");
+            assert_eq!(
+                result.expect_err(name).kind,
+                IdentityErrorKind::Unavailable,
+                "{name}"
+            );
         }
     }
 }
@@ -360,7 +570,11 @@ async fn an_unreachable_provider_is_unavailable_at_every_step() {
     s.issuer_url = "http://127.0.0.1:1/realms/vezha".to_string();
     let idp = identity_with(s);
     for (name, result) in everything(&idp).await {
-        assert_eq!(result.expect_err(name).kind, IdentityErrorKind::Unavailable, "{name}");
+        assert_eq!(
+            result.expect_err(name).kind,
+            IdentityErrorKind::Unavailable,
+            "{name}"
+        );
     }
     assert_eq!(idp.verify_admin_role("x.y.z").await, AdminVerdict::NotAdmin);
 }
@@ -368,12 +582,23 @@ async fn an_unreachable_provider_is_unavailable_at_every_step() {
 #[tokio::test]
 async fn a_url_that_is_not_http_is_unavailable_not_a_panic() {
     let server = Server::start(|_| Reply::status(204)).await;
-    for issuer in ["ftp://kc/realms/vezha", "not a url", "kc:8080/realms/vezha", "", "http://", "file:///realms/vezha"] {
+    for issuer in [
+        "ftp://kc/realms/vezha",
+        "not a url",
+        "kc:8080/realms/vezha",
+        "",
+        "http://",
+        "file:///realms/vezha",
+    ] {
         let mut s = settings(&server);
         s.issuer_url = issuer.to_string();
         let idp = identity_with(s);
         for (name, result) in everything(&idp).await {
-            assert_eq!(result.expect_err(name).kind, IdentityErrorKind::Unavailable, "{name} with issuer {issuer:?}");
+            assert_eq!(
+                result.expect_err(name).kind,
+                IdentityErrorKind::Unavailable,
+                "{name} with issuer {issuer:?}"
+            );
         }
     }
     assert_eq!(server.count(), 0);

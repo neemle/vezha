@@ -43,8 +43,7 @@ use vezha_application::{
     IdentityUserId, NewIdentityUser, TokenGrant, TokenVerifier,
 };
 
-const NEEDS: &str =
-    "needs VEZHA_TEST_KEYCLOAK_URL (a disposable Keycloak with tests/fixtures/test-realm.json, see rust-backend/TESTING.md)";
+const NEEDS: &str = "needs VEZHA_TEST_KEYCLOAK_URL (a disposable Keycloak with tests/fixtures/test-realm.json, see rust-backend/TESTING.md)";
 
 const PUBLIC_CLIENT: &str = "vezha-api";
 const CONFIDENTIAL_CLIENT: &str = "vezha-confidential";
@@ -122,7 +121,10 @@ async fn setup() {
             let deadline = std::time::Instant::now() + Duration::from_secs(240);
             loop {
                 let up = http
-                    .get(format!("{}/.well-known/openid-configuration", realm_issuer()))
+                    .get(format!(
+                        "{}/.well-known/openid-configuration",
+                        realm_issuer()
+                    ))
                     .send()
                     .await
                     .map(|r| r.status().is_success())
@@ -138,7 +140,10 @@ async fn setup() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             let token: Value = http
-                .post(format!("{}/realms/master/protocol/openid-connect/token", base()))
+                .post(format!(
+                    "{}/realms/master/protocol/openid-connect/token",
+                    base()
+                ))
                 .form(&[
                     ("grant_type", "password"),
                     ("client_id", "admin-cli"),
@@ -153,7 +158,9 @@ async fn setup() {
                 .expect("master token body");
             let bearer = token["access_token"]
                 .as_str()
-                .expect("the bootstrap admin can log in (VEZHA_TEST_KEYCLOAK_ADMIN_USER / _PASSWORD)")
+                .expect(
+                    "the bootstrap admin can log in (VEZHA_TEST_KEYCLOAK_ADMIN_USER / _PASSWORD)",
+                )
                 .to_string();
             let admin = format!("{}/admin/realms/vezha", base());
             let get = |path: String| {
@@ -195,13 +202,31 @@ async fn setup() {
                 );
             }
             let service = get(format!("{admin}/clients?clientId={SERVICE_CLIENT}")).await;
-            let service_uuid = service[0]["id"].as_str().expect("service client id").to_string();
-            let account = get(format!("{admin}/clients/{service_uuid}/service-account-user")).await;
-            let account_id = account["id"].as_str().expect("service account user").to_string();
+            let service_uuid = service[0]["id"]
+                .as_str()
+                .expect("service client id")
+                .to_string();
+            let account = get(format!(
+                "{admin}/clients/{service_uuid}/service-account-user"
+            ))
+            .await;
+            let account_id = account["id"]
+                .as_str()
+                .expect("service account user")
+                .to_string();
             let management = get(format!("{admin}/clients?clientId=realm-management")).await;
-            let management_uuid = management[0]["id"].as_str().expect("realm-management").to_string();
+            let management_uuid = management[0]["id"]
+                .as_str()
+                .expect("realm-management")
+                .to_string();
             let mut roles = Vec::new();
-            for name in ["manage-users", "view-users", "query-users", "view-realm", "manage-realm"] {
+            for name in [
+                "manage-users",
+                "view-users",
+                "query-users",
+                "view-realm",
+                "manage-realm",
+            ] {
                 roles.push(get(format!("{admin}/clients/{management_uuid}/roles/{name}")).await);
             }
             let mapped = http
@@ -245,7 +270,12 @@ fn password_grant(email: &str, scope: &str) -> TokenGrant {
     }
 }
 
-async fn new_user(idp: &KeycloakIdentity, token: &AdminToken, email: &str, name: &str) -> IdentityUserId {
+async fn new_user(
+    idp: &KeycloakIdentity,
+    token: &AdminToken,
+    email: &str,
+    name: &str,
+) -> IdentityUserId {
     idp.create_user(
         token,
         &NewIdentityUser {
@@ -356,14 +386,31 @@ async fn userinfo_says_whose_token_it_is_as_the_realm_says_it() {
     let admin = idp.admin_token().await.unwrap();
     let email = fresh_email("Mixed.Case");
     let id = new_user(&idp, &admin, &email, "Ada Lovelace").await;
-    let tokens = idp.exchange_token(&password_grant(&email, "openid profile email")).await.unwrap();
+    let tokens = idp
+        .exchange_token(&password_grant(&email, "openid profile email"))
+        .await
+        .unwrap();
     assert!(!tokens.access_token.is_empty() && !tokens.refresh_token.is_empty());
-    assert!(tokens.expires_in > 0 && tokens.expires_in <= 20, "the realm's lifespan: {}", tokens.expires_in);
+    assert!(
+        tokens.expires_in > 0 && tokens.expires_in <= 20,
+        "the realm's lifespan: {}",
+        tokens.expires_in
+    );
     let profile = idp.userinfo(&tokens.access_token).await.unwrap();
-    assert_eq!(profile.sub, id.0, "`sub` is the id create_user returned (app_users.id is the token's sub)");
-    assert_eq!(profile.email, email.to_lowercase(), "Keycloak stores the address lower-cased (the backend lower-cases too)");
+    assert_eq!(
+        profile.sub, id.0,
+        "`sub` is the id create_user returned (app_users.id is the token's sub)"
+    );
+    assert_eq!(
+        profile.email,
+        email.to_lowercase(),
+        "Keycloak stores the address lower-cased (the backend lower-cases too)"
+    );
     assert_eq!(profile.name, "Ada Lovelace");
-    assert!(!profile.email_verified, "a registrant never proved the address: emailVerified is false");
+    assert!(
+        !profile.email_verified,
+        "a registrant never proved the address: emailVerified is false"
+    );
     idp.delete_user(&admin, &id).await.unwrap();
 }
 
@@ -375,8 +422,14 @@ async fn a_single_word_name_is_both_the_first_and_the_last_name() {
     let admin = idp.admin_token().await.unwrap();
     let email = fresh_email("single");
     let id = new_user(&idp, &admin, &email, "Plato").await;
-    let tokens = idp.exchange_token(&password_grant(&email, "openid profile email")).await.unwrap();
-    assert_eq!(idp.userinfo(&tokens.access_token).await.unwrap().name, "Plato Plato");
+    let tokens = idp
+        .exchange_token(&password_grant(&email, "openid profile email"))
+        .await
+        .unwrap();
+    assert_eq!(
+        idp.userinfo(&tokens.access_token).await.unwrap().name,
+        "Plato Plato"
+    );
     idp.delete_user(&admin, &id).await.unwrap();
 }
 
@@ -399,7 +452,10 @@ async fn the_same_address_in_another_case_is_a_conflict() {
         )
         .await
         .unwrap_err();
-    assert_eq!((err.step, err.kind), (IdentityStep::CreateUser, IdentityErrorKind::Conflict));
+    assert_eq!(
+        (err.step, err.kind),
+        (IdentityStep::CreateUser, IdentityErrorKind::Conflict)
+    );
     idp.delete_user(&admin, &id).await.unwrap();
 }
 
@@ -413,22 +469,37 @@ async fn a_refresh_token_gives_new_tokens_and_a_bad_credential_is_rejected() {
     let admin = idp.admin_token().await.unwrap();
     let email = fresh_email("refresh");
     let id = new_user(&idp, &admin, &email, "R T").await;
-    let first = idp.exchange_token(&password_grant(&email, "openid")).await.unwrap();
+    let first = idp
+        .exchange_token(&password_grant(&email, "openid"))
+        .await
+        .unwrap();
     let second = idp
-        .exchange_token(&TokenGrant::RefreshToken { refresh_token: first.refresh_token.clone() })
+        .exchange_token(&TokenGrant::RefreshToken {
+            refresh_token: first.refresh_token.clone(),
+        })
         .await
         .unwrap();
     assert_ne!(first.access_token, second.access_token);
     assert!(idp.userinfo(&second.access_token).await.is_ok());
     for bad in [
-        TokenGrant::RefreshToken { refresh_token: "not-a-refresh-token".to_string() },
+        TokenGrant::RefreshToken {
+            refresh_token: "not-a-refresh-token".to_string(),
+        },
         TokenGrant::AuthorizationCode {
             code: "not-a-code".to_string(),
             code_verifier: "x".repeat(64),
             redirect_uri: "http://localhost/cb".to_string(),
         },
-        TokenGrant::Password { username: email.clone(), password: "wrong".to_string(), scope: "openid".to_string() },
-        TokenGrant::Password { username: "nobody@real.example.test".to_string(), password: PASSWORD.to_string(), scope: "openid".to_string() },
+        TokenGrant::Password {
+            username: email.clone(),
+            password: "wrong".to_string(),
+            scope: "openid".to_string(),
+        },
+        TokenGrant::Password {
+            username: "nobody@real.example.test".to_string(),
+            password: PASSWORD.to_string(),
+            scope: "openid".to_string(),
+        },
     ] {
         let err = idp.exchange_token(&bad).await.unwrap_err();
         assert_eq!(
@@ -454,7 +525,10 @@ async fn a_confidential_client_needs_its_secret_and_the_adapter_sends_it() {
     with_secret.service_client_id = Some(SERVICE_CLIENT.to_string());
     with_secret.service_client_secret = Some(SERVICE_SECRET.to_string());
     let confidential = identity_with(with_secret);
-    let tokens = confidential.exchange_token(&password_grant(&email, "openid")).await.unwrap();
+    let tokens = confidential
+        .exchange_token(&password_grant(&email, "openid"))
+        .await
+        .unwrap();
     assert_eq!(jwt_claims(&tokens.access_token)["azp"], CONFIDENTIAL_CLIENT);
     assert!(confidential.userinfo(&tokens.access_token).await.is_ok());
 
@@ -463,7 +537,10 @@ async fn a_confidential_client_needs_its_secret_and_the_adapter_sends_it() {
         s.client_secret = secret.clone();
         s.admin_username = "unused".to_string();
         let idp = identity_with(s);
-        let err = idp.exchange_token(&password_grant(&email, "openid")).await.unwrap_err();
+        let err = idp
+            .exchange_token(&password_grant(&email, "openid"))
+            .await
+            .unwrap_err();
         assert_eq!(
             (err.step, err.kind),
             (IdentityStep::TokenExchange, IdentityErrorKind::Rejected),
@@ -482,17 +559,29 @@ async fn the_admin_token_has_a_lifetime_and_is_refused_after_it() {
     let idp = real_identity();
     let admin = idp.admin_token().await.unwrap();
     let lifetime = admin.expires_in.expect("Keycloak says expires_in");
-    assert!(lifetime > 0 && lifetime <= 20, "the realm's access token lifespan: {lifetime}");
+    assert!(
+        lifetime > 0 && lifetime <= 20,
+        "the realm's access token lifespan: {lifetime}"
+    );
     let id = IdentityUserId(Uuid::new_v4().to_string());
-    assert_eq!(idp.user_account(&admin, &id).await.unwrap(), IdentityAccount::Missing);
+    assert_eq!(
+        idp.user_account(&admin, &id).await.unwrap(),
+        IdentityAccount::Missing
+    );
     tokio::time::sleep(Duration::from_secs(lifetime + 3)).await;
     for err in [
         idp.user_exists(&admin, &id).await.unwrap_err(),
-        idp.user_account(&admin, &id).await.map(|_| true).unwrap_err(),
+        idp.user_account(&admin, &id)
+            .await
+            .map(|_| true)
+            .unwrap_err(),
     ] {
         assert_eq!(
             (err.step, err.kind),
-            (IdentityStep::UserLookup, IdentityErrorKind::Refused { status: 401 }),
+            (
+                IdentityStep::UserLookup,
+                IdentityErrorKind::Refused { status: 401 }
+            ),
             "an expired admin token is a 401 (the watchdog drops its cached token on it)"
         );
     }
@@ -507,22 +596,40 @@ async fn a_wrong_secret_a_wrong_password_and_a_wrong_realm_are_refused_at_the_ad
     let mut wrong_secret = real_settings();
     wrong_secret.service_client_secret = Some("wrong".to_string());
     let err = identity_with(wrong_secret).admin_token().await.unwrap_err();
-    assert_eq!((err.step, err.kind), (IdentityStep::AdminToken, IdentityErrorKind::Refused { status: 401 }));
+    assert_eq!(
+        (err.step, err.kind),
+        (
+            IdentityStep::AdminToken,
+            IdentityErrorKind::Refused { status: 401 }
+        )
+    );
 
     let mut wrong_password = real_settings();
     wrong_password.service_client_id = None;
     wrong_password.service_client_secret = None;
     wrong_password.admin_username = admin_user();
     wrong_password.admin_password = "wrong".to_string();
-    let err = identity_with(wrong_password).admin_token().await.unwrap_err();
-    assert_eq!((err.step, err.kind), (IdentityStep::AdminToken, IdentityErrorKind::Refused { status: 401 }));
+    let err = identity_with(wrong_password)
+        .admin_token()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.step, err.kind),
+        (
+            IdentityStep::AdminToken,
+            IdentityErrorKind::Refused { status: 401 }
+        )
+    );
 
     let mut wrong_realm = real_settings();
     wrong_realm.issuer_url = format!("{}/realms/no-such-realm", base());
     let err = identity_with(wrong_realm).admin_token().await.unwrap_err();
     assert_eq!(
         (err.step, err.kind),
-        (IdentityStep::AdminToken, IdentityErrorKind::Refused { status: 404 }),
+        (
+            IdentityStep::AdminToken,
+            IdentityErrorKind::Refused { status: 404 }
+        ),
         "a wrong realm name answers 404 for the token too"
     );
 }
@@ -538,10 +645,15 @@ async fn a_wrong_realm_answers_404_for_every_user_as_the_watchdog_expects() {
     // the service account token is the real realm's; only the admin URLs name the wrong realm
     let other = identity_with(s);
     let id = IdentityUserId(Uuid::new_v4().to_string());
-    assert_eq!(idp.user_account(&admin, &id).await.unwrap(), IdentityAccount::Missing);
+    assert_eq!(
+        idp.user_account(&admin, &id).await.unwrap(),
+        IdentityAccount::Missing
+    );
     match other.user_account(&admin, &id).await {
         Ok(IdentityAccount::Missing) => {}
-        other => panic!("a wrong realm reads as a missing user (the misconfiguration the watchdog guards against): {other:?}"),
+        other => panic!(
+            "a wrong realm reads as a missing user (the misconfiguration the watchdog guards against): {other:?}"
+        ),
     }
 }
 
@@ -555,12 +667,24 @@ async fn a_disabled_user_cannot_log_in_and_a_token_it_holds_is_refused_at_userin
     let admin = idp.admin_token().await.unwrap();
     let email = fresh_email("blocked");
     let id = new_user(&idp, &admin, &email, "B U").await;
-    let tokens = idp.exchange_token(&password_grant(&email, "openid")).await.unwrap();
+    let tokens = idp
+        .exchange_token(&password_grant(&email, "openid"))
+        .await
+        .unwrap();
     assert!(idp.userinfo(&tokens.access_token).await.is_ok());
     idp.set_user_enabled(&admin, &id, false).await.unwrap();
-    assert_eq!(idp.user_account(&admin, &id).await.unwrap(), IdentityAccount::Disabled);
-    let err = idp.exchange_token(&password_grant(&email, "openid")).await.unwrap_err();
-    assert_eq!((err.step, err.kind), (IdentityStep::TokenExchange, IdentityErrorKind::Rejected));
+    assert_eq!(
+        idp.user_account(&admin, &id).await.unwrap(),
+        IdentityAccount::Disabled
+    );
+    let err = idp
+        .exchange_token(&password_grant(&email, "openid"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.step, err.kind),
+        (IdentityStep::TokenExchange, IdentityErrorKind::Rejected)
+    );
     let err = idp.userinfo(&tokens.access_token).await.unwrap_err();
     assert_eq!(
         (err.step, err.kind),
@@ -568,11 +692,21 @@ async fn a_disabled_user_cannot_log_in_and_a_token_it_holds_is_refused_at_userin
         "Keycloak refuses the token of a disabled user at userinfo"
     );
     // the LOCAL check knows nothing of the account: the signature and the claims are still good
-    assert_ne!(idp.verify_admin_role(&tokens.access_token).await, AdminVerdict::Unknown);
+    assert_ne!(
+        idp.verify_admin_role(&tokens.access_token).await,
+        AdminVerdict::Unknown
+    );
     idp.set_user_enabled(&admin, &id, true).await.unwrap();
-    assert!(idp.exchange_token(&password_grant(&email, "openid")).await.is_ok());
+    assert!(
+        idp.exchange_token(&password_grant(&email, "openid"))
+            .await
+            .is_ok()
+    );
     idp.delete_user(&admin, &id).await.unwrap();
-    assert_eq!(idp.user_account(&admin, &id).await.unwrap(), IdentityAccount::Missing);
+    assert_eq!(
+        idp.user_account(&admin, &id).await.unwrap(),
+        IdentityAccount::Missing
+    );
 }
 
 #[tokio::test]
@@ -582,13 +716,32 @@ async fn an_id_that_would_walk_the_path_never_reaches_another_resource() {
     let idp = real_identity();
     let admin = idp.admin_token().await.unwrap();
     for id in ["", ".", ".."] {
-        let err = idp.user_exists(&admin, &IdentityUserId(id.to_string())).await.unwrap_err();
+        let err = idp
+            .user_exists(&admin, &IdentityUserId(id.to_string()))
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, IdentityErrorKind::InvalidInput, "{id:?}");
     }
-    for id in ["../../master", "..%2F..%2Fmaster", "a/b", "a?x=1", "a#b", "%2e%2e", "a\\b", "ünï"] {
+    for id in [
+        "../../master",
+        "..%2F..%2Fmaster",
+        "a/b",
+        "a?x=1",
+        "a#b",
+        "%2e%2e",
+        "a\\b",
+        "ünï",
+    ] {
         let id = IdentityUserId(id.to_string());
-        assert!(!idp.user_exists(&admin, &id).await.unwrap(), "{id:?} is one segment: a user that does not exist");
-        assert_eq!(idp.user_account(&admin, &id).await.unwrap(), IdentityAccount::Missing, "{id:?}");
+        assert!(
+            !idp.user_exists(&admin, &id).await.unwrap(),
+            "{id:?} is one segment: a user that does not exist"
+        );
+        assert_eq!(
+            idp.user_account(&admin, &id).await.unwrap(),
+            IdentityAccount::Missing,
+            "{id:?}"
+        );
         idp.delete_user(&admin, &id).await.unwrap();
         idp.set_user_enabled(&admin, &id, false).await.unwrap();
     }
@@ -596,14 +749,23 @@ async fn an_id_that_would_walk_the_path_never_reaches_another_resource() {
 
 // -------------------------------------------------------------------------------------------- the verifier on real tokens
 
-async fn user_with_token(idp: &KeycloakIdentity, tag: &str, admin_role: bool) -> (IdentityUserId, String, AdminToken) {
+async fn user_with_token(
+    idp: &KeycloakIdentity,
+    tag: &str,
+    admin_role: bool,
+) -> (IdentityUserId, String, AdminToken) {
     let admin = idp.admin_token().await.unwrap();
     let email = fresh_email(tag);
     let id = new_user(idp, &admin, &email, "V U").await;
     if admin_role {
-        idp.set_platform_admin_role(&admin, &id, true).await.unwrap();
+        idp.set_platform_admin_role(&admin, &id, true)
+            .await
+            .unwrap();
     }
-    let tokens = idp.exchange_token(&password_grant(&email, "openid")).await.unwrap();
+    let tokens = idp
+        .exchange_token(&password_grant(&email, "openid"))
+        .await
+        .unwrap();
     (id, tokens.access_token, admin)
 }
 
@@ -613,20 +775,56 @@ async fn the_realm_role_of_a_real_token_decides_the_verdict() {
     setup().await;
     let idp = real_identity();
     let (id, ordinary, admin) = user_with_token(&idp, "ordinary", false).await;
-    assert_eq!(idp.verify_admin_role(&ordinary).await, AdminVerdict::NotAdmin, "a realm role list without platform-admin");
+    assert_eq!(
+        idp.verify_admin_role(&ordinary).await,
+        AdminVerdict::NotAdmin,
+        "a realm role list without platform-admin"
+    );
     let roles = jwt_claims(&ordinary)["realm_access"]["roles"].clone();
-    assert!(roles.is_array(), "the realm-roles mapper puts the list in the token: {roles}");
+    assert!(
+        roles.is_array(),
+        "the realm-roles mapper puts the list in the token: {roles}"
+    );
 
-    idp.set_platform_admin_role(&admin, &id, true).await.unwrap();
-    let tokens = idp.exchange_token(&password_grant(&jwt_claims(&ordinary)["email"].as_str().unwrap().to_string(), "openid")).await.unwrap();
-    assert!(jwt_claims(&tokens.access_token)["realm_access"]["roles"].to_string().contains("platform-admin"));
-    assert_eq!(idp.verify_admin_role(&tokens.access_token).await, AdminVerdict::Admin);
+    idp.set_platform_admin_role(&admin, &id, true)
+        .await
+        .unwrap();
+    let tokens = idp
+        .exchange_token(&password_grant(
+            &jwt_claims(&ordinary)["email"].as_str().unwrap().to_string(),
+            "openid",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        jwt_claims(&tokens.access_token)["realm_access"]["roles"]
+            .to_string()
+            .contains("platform-admin")
+    );
+    assert_eq!(
+        idp.verify_admin_role(&tokens.access_token).await,
+        AdminVerdict::Admin
+    );
     // the OLD token was issued before the grant: its own roles stand (the claim is the token's, not the account's)
-    assert_eq!(idp.verify_admin_role(&ordinary).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        idp.verify_admin_role(&ordinary).await,
+        AdminVerdict::NotAdmin
+    );
 
-    idp.set_platform_admin_role(&admin, &id, false).await.unwrap();
-    let again = idp.exchange_token(&password_grant(&jwt_claims(&ordinary)["email"].as_str().unwrap().to_string(), "openid")).await.unwrap();
-    assert_eq!(idp.verify_admin_role(&again.access_token).await, AdminVerdict::NotAdmin);
+    idp.set_platform_admin_role(&admin, &id, false)
+        .await
+        .unwrap();
+    let again = idp
+        .exchange_token(&password_grant(
+            &jwt_claims(&ordinary)["email"].as_str().unwrap().to_string(),
+            "openid",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        idp.verify_admin_role(&again.access_token).await,
+        AdminVerdict::NotAdmin
+    );
     idp.delete_user(&admin, &id).await.unwrap();
 }
 
@@ -643,11 +841,32 @@ async fn the_audience_rule_runs_on_the_authorized_party_of_a_real_token() {
         s.audiences = audiences.iter().map(|a| a.to_string()).collect();
         identity_with(s)
     };
-    assert_eq!(with(&[]).verify_admin_role(&token).await, AdminVerdict::Admin, "no audience configured: not checked");
-    assert_eq!(with(&[PUBLIC_CLIENT]).verify_admin_role(&token).await, AdminVerdict::Admin, "azp is the configured client");
-    assert_eq!(with(&["nobody", PUBLIC_CLIENT]).verify_admin_role(&token).await, AdminVerdict::Admin);
-    assert_eq!(with(&["account"]).verify_admin_role(&token).await, AdminVerdict::Admin, "aud holds `account` for the default roles audience");
-    assert_eq!(with(&["somebody-else"]).verify_admin_role(&token).await, AdminVerdict::NoClaim, "a token for none of the audiences is silent");
+    assert_eq!(
+        with(&[]).verify_admin_role(&token).await,
+        AdminVerdict::Admin,
+        "no audience configured: not checked"
+    );
+    assert_eq!(
+        with(&[PUBLIC_CLIENT]).verify_admin_role(&token).await,
+        AdminVerdict::Admin,
+        "azp is the configured client"
+    );
+    assert_eq!(
+        with(&["nobody", PUBLIC_CLIENT])
+            .verify_admin_role(&token)
+            .await,
+        AdminVerdict::Admin
+    );
+    assert_eq!(
+        with(&["account"]).verify_admin_role(&token).await,
+        AdminVerdict::Admin,
+        "aud holds `account` for the default roles audience"
+    );
+    assert_eq!(
+        with(&["somebody-else"]).verify_admin_role(&token).await,
+        AdminVerdict::NoClaim,
+        "a token for none of the audiences is silent"
+    );
     idp.delete_user(&admin, &id).await.unwrap();
 }
 
@@ -657,17 +876,27 @@ async fn the_issuer_of_a_real_token_is_checked_against_both_configured_issuers()
     setup().await;
     let idp = real_identity();
     let (id, token, admin) = user_with_token(&idp, "iss", true).await;
-    assert_eq!(jwt_claims(&token)["iss"], realm_issuer(), "the token carries the URL the client reached the realm by");
+    assert_eq!(
+        jwt_claims(&token)["iss"],
+        realm_issuer(),
+        "the token carries the URL the client reached the realm by"
+    );
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
 
     // the issuer the adapter expects is another one, the key set is still the real one
     let mut wrong = real_settings();
     wrong.issuer_url = format!("{}/realms/other", base());
     wrong.jwks_url = Some(format!("{}/protocol/openid-connect/certs", realm_issuer()));
-    assert_eq!(identity_with(wrong.clone()).verify_admin_role(&token).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        identity_with(wrong.clone()).verify_admin_role(&token).await,
+        AdminVerdict::NotAdmin
+    );
     // either configured issuer will do: the external one is the real one
     wrong.external_issuer_url = Some(realm_issuer());
-    assert_eq!(identity_with(wrong).verify_admin_role(&token).await, AdminVerdict::Admin);
+    assert_eq!(
+        identity_with(wrong).verify_admin_role(&token).await,
+        AdminVerdict::Admin
+    );
     idp.delete_user(&admin, &id).await.unwrap();
 }
 
@@ -685,11 +914,32 @@ async fn the_key_set_is_fetched_once_and_a_real_rotation_is_picked_up() {
     // rotate: a new signing key of higher priority becomes the active one
     let http = reqwest::Client::new();
     let master: Value = http
-        .post(format!("{}/realms/master/protocol/openid-connect/token", base()))
-        .form(&[("grant_type", "password"), ("client_id", "admin-cli"), ("username", admin_user().as_str()), ("password", admin_password().as_str())])
-        .send().await.unwrap().json().await.unwrap();
+        .post(format!(
+            "{}/realms/master/protocol/openid-connect/token",
+            base()
+        ))
+        .form(&[
+            ("grant_type", "password"),
+            ("client_id", "admin-cli"),
+            ("username", admin_user().as_str()),
+            ("password", admin_password().as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let bearer = master["access_token"].as_str().unwrap();
-    let realm: Value = http.get(format!("{}/admin/realms/vezha", base())).bearer_auth(bearer).send().await.unwrap().json().await.unwrap();
+    let realm: Value = http
+        .get(format!("{}/admin/realms/vezha", base()))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let created = http
         .post(format!("{}/admin/realms/vezha/components", base()))
         .bearer_auth(bearer)
@@ -701,16 +951,35 @@ async fn the_key_set_is_fetched_once_and_a_real_rotation_is_picked_up() {
             "config": { "priority": [(now() * 10).to_string()], "keySize": ["2048"], "enabled": ["true"], "active": ["true"] },
         }))
         .send().await.unwrap();
-    assert!(created.status().is_success(), "adding a signing key: {}", created.status());
+    assert!(
+        created.status().is_success(),
+        "adding a signing key: {}",
+        created.status()
+    );
 
-    let email = jwt_claims(&old_token)["email"].as_str().unwrap().to_string();
-    let new_token = idp.exchange_token(&password_grant(&email, "openid")).await.unwrap().access_token;
+    let email = jwt_claims(&old_token)["email"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_token = idp
+        .exchange_token(&password_grant(&email, "openid"))
+        .await
+        .unwrap()
+        .access_token;
     let new_kid = jwt_header(&new_token)["kid"].as_str().unwrap().to_string();
     assert_ne!(new_kid, old_kid, "the realm signs with the new key now");
-    assert_eq!(idp.verify_admin_role(&new_token).await, AdminVerdict::Admin, "an unknown kid in a fresh cache forces ONE refetch");
+    assert_eq!(
+        idp.verify_admin_role(&new_token).await,
+        AdminVerdict::Admin,
+        "an unknown kid in a fresh cache forces ONE refetch"
+    );
     assert_eq!(idp.jwks_fetches(), 2);
     assert_eq!(idp.verify_admin_role(&new_token).await, AdminVerdict::Admin);
-    assert_eq!(idp.verify_admin_role(&old_token).await, AdminVerdict::Admin, "the old key is still published: its tokens still verify");
+    assert_eq!(
+        idp.verify_admin_role(&old_token).await,
+        AdminVerdict::Admin,
+        "the old key is still published: its tokens still verify"
+    );
     assert_eq!(idp.jwks_fetches(), 2);
     idp.delete_user(&admin, &id).await.unwrap();
 }
@@ -726,12 +995,18 @@ async fn sixteen_cold_verifications_fetch_the_key_set_once() {
     for _ in 0..16 {
         let idp = fresh.clone();
         let token = token.clone();
-        tasks.push(tokio::spawn(async move { idp.verify_admin_role(&token).await }));
+        tasks.push(tokio::spawn(
+            async move { idp.verify_admin_role(&token).await },
+        ));
     }
     for task in tasks {
         assert_eq!(task.await.unwrap(), AdminVerdict::Admin);
     }
-    assert_eq!(fresh.jwks_fetches(), 1, "single flight: one fetch for sixteen callers");
+    assert_eq!(
+        fresh.jwks_fetches(),
+        1,
+        "single flight: one fetch for sixteen callers"
+    );
     idp.delete_user(&admin, &id).await.unwrap();
 }
 
@@ -745,17 +1020,32 @@ async fn forged_tokens_are_not_admins_on_the_real_key_set() {
     let claims = jwt_claims(&token);
     // alg none with the real kid
     let none_header = json!({ "alg": "none", "kid": kid });
-    let none = format!("{}.{}.", b64url(none_header.to_string().as_bytes()), b64url(claims.to_string().as_bytes()));
+    let none = format!(
+        "{}.{}.",
+        b64url(none_header.to_string().as_bytes()),
+        b64url(claims.to_string().as_bytes())
+    );
     assert_eq!(idp.verify_admin_role(&none).await, AdminVerdict::NotAdmin);
     // the real header and claims with another signature
     let parts: Vec<&str> = token.split('.').collect();
     let resigned = format!("{}.{}.{}", parts[0], parts[1], b64url(&[7u8; 256]));
-    assert_eq!(idp.verify_admin_role(&resigned).await, AdminVerdict::NotAdmin);
+    assert_eq!(
+        idp.verify_admin_role(&resigned).await,
+        AdminVerdict::NotAdmin
+    );
     // a tampered payload under the real signature
     let mut tampered = claims.clone();
     tampered["realm_access"]["roles"] = json!(["platform-admin", "extra"]);
-    let tampered = format!("{}.{}.{}", parts[0], b64url(tampered.to_string().as_bytes()), parts[2]);
-    assert_eq!(idp.verify_admin_role(&tampered).await, AdminVerdict::NotAdmin);
+    let tampered = format!(
+        "{}.{}.{}",
+        parts[0],
+        b64url(tampered.to_string().as_bytes()),
+        parts[2]
+    );
+    assert_eq!(
+        idp.verify_admin_role(&tampered).await,
+        AdminVerdict::NotAdmin
+    );
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
     idp.delete_user(&admin, &id).await.unwrap();
 }
