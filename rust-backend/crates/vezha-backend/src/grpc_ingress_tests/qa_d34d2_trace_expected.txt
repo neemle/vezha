@@ -1,9 +1,9 @@
 == an ordinary server, no geo rule, no database
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == an ordinary server, no geo rule, with a database (not asked)
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == an unknown level is counted and warned about once
@@ -24,52 +24,52 @@
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_nolic> client_ip=198.51.100.7 eff_license=0 platform_paused=false db_ingest=Active mode=2 reasons=[1]
 == the owner's policy is Reject
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=1 effective_ip="198.51.100.7" pinned="203.0.113.50" stick=true collectors=[] owner=active geo=none
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=1 effective_ip="198.51.100.7" pinned="203.0.113.50" stick=true collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_pinned_reject> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == an unknown server
    answer: status NotFound [0x000C0009] Server not found
    transactions: 2
 == pinned, the mode is off, another address: ignored (IP_MISMATCH, logged)
-   answer: mode=2 reasons=[4] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="203.0.113.50" stick=false collectors=[] owner=active geo=none
+   answer: mode=2 reasons=[4] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="203.0.113.50" stick=false collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_pinned> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=2 reasons=[4]
    log:  WARN vezha_backend::grpc_modes: ip_stick_mode is off and the server is reached from an address other than the pinned one: its stream is ignored (IP_MISMATCH). Logged at most once every 10 seconds per server server_id=<s_pinned> effective_ip=198.51.100.7 pinned_ip=203.0.113.50 held_back=0
 == pinned, the mode is off, the pinned address
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="203.0.113.50" pinned="203.0.113.50" stick=false collectors=[] owner=active geo=none
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="203.0.113.50" pinned="203.0.113.50" stick=false collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_pinned> client_ip=203.0.113.50 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == geo: a global block (RU), found
-   answer: mode=2 reasons=[3] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="192.0.2.5" pinned="" stick=true collectors=[] owner=active geo=none
+   answer: mode=2 reasons=[3] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="192.0.2.5" pinned="" stick=true collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: geo blocked
    log:  INFO vezha_backend::grpc_modes: geo lookup result ip=192.0.2.5 country=RU continent=EU
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=192.0.2.5 eff_license=3 platform_paused=false db_ingest=Active mode=2 reasons=[3]
 == geo: an owner block (Subdivision BY), found
-   answer: mode=2 reasons=[3] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
+   answer: mode=2 reasons=[3] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: geo blocked
    log:  INFO vezha_backend::grpc_modes: geo lookup result ip=198.51.100.7 country=DE continent=EU
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_geo> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=2 reasons=[3]
 == geo: rules, the address is allowed
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: geo lookup result ip=198.51.100.7 country=DE continent=EU
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == geo: rules, the address is not in the database
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="10.1.2.3" pinned="" stick=true collectors=[] owner=active geo=address-not-found
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="10.1.2.3" pinned="" stick=true collectors=[] owner=active geo=address-not-found
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=10.1.2.3 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == geo: rules, IPv6 against an IPv4 database
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="2001:db8::1" pinned="" stick=true collectors=[] owner=active geo=ipv6-against-ipv4-database
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="2001:db8::1" pinned="" stick=true collectors=[] owner=active geo=ipv6-against-ipv4-database
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=2001:db8::1 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == geo: rules, no database
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=no-geoip-database
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=no-geoip-database
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == geo: rules, no address
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="" pinned="" stick=true collectors=[] owner=active geo=no-client-address
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="" pinned="" stick=true collectors=[] owner=active geo=no-client-address
    transactions: 10
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip= eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == geo: rules, an owner who is blocked (licence not read, geo still asked)
@@ -88,11 +88,11 @@
    answer: compute_license_days -1 / days -1 unknown 0 winner None
    transactions: 4
 == the owner's IP policy cannot be read: Allow, the policy is complete
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="203.0.113.50" stick=true collectors=[] owner=active geo=no-geoip-database
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="203.0.113.50" stick=true collectors=[] owner=active geo=no-geoip-database
    transactions: 8
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_pinned_reject> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == geo: a block table is unreadable
-   answer: mode=1 reasons=[] licence=3 expires=Some(1798502399) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=block-tables-unreadable
+   answer: mode=1 reasons=[] licence=3 expires=Some(end of +30d) ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=block-tables-unreadable
    transactions: 6
    log:  INFO vezha_backend::grpc_modes: resolved server policy server_id=<s_total> client_ip=198.51.100.7 eff_license=3 platform_paused=false db_ingest=Active mode=1 reasons=[]
 == an owner who is blocked and no assignment table: the licence is not read, no error

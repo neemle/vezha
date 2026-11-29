@@ -25,13 +25,49 @@ async fn commits(db: &tokio_postgres::Client) -> i64 {
     .get(0)
 }
 
-/// Replaces every id of the world by its name and drops the parts that change from run to run.
+/// Replaces every id of the world by its name and drops the parts that change from run to run: the ids, and the
+/// licence's expiry instant (`expires=Some(<unix seconds>)`), an absolute time that depends on the day the test
+/// runs on (the licence of the world ends at the database's `CURRENT_DATE + 30`, reported as 23:59:59 UTC of that
+/// day). It becomes `expires=Some(end of <offset>)` with the offset counted from the database's own today
+/// (`end of +30d`), the same on every date. An instant that is not the end of a day is shown as
+/// `today 00:00 + <n>s`, so a change of the time of day still fails the comparison.
 fn normalise(world: &World, text: &str) -> String {
     let mut text = text.to_string();
     for (name, id) in &world.ids {
         text = text.replace(&id.to_string(), &format!("<{name}>"));
     }
-    text
+    symbolic_expiries(world, &text)
+}
+
+fn symbolic_expiries(world: &World, text: &str) -> String {
+    const OPEN: &str = "expires=Some(";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        let (before, after) = rest.split_at(at + OPEN.len());
+        out.push_str(before);
+        let digits = after
+            .find(|c: char| !c.is_ascii_digit() && c != '-')
+            .unwrap_or(after.len());
+        let (number, tail) = after.split_at(digits);
+        match number.parse::<i64>() {
+            Ok(secs) => out.push_str(&symbolic_instant(world, secs)),
+            Err(_) => out.push_str(number),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn symbolic_instant(world: &World, secs: i64) -> String {
+    let at = datetime::from_unix(secs, 0).expect("a supported instant");
+    let day = datetime::test_support::day_of(at);
+    if datetime::unix_secs(datetime::end_of_day(day)) == secs {
+        return format!("end of {}", world.day_offset(day));
+    }
+    let midnight = datetime::unix_secs(datetime::end_of_day(world.today)) - 86_399;
+    format!("today 00:00 + {}s", secs - midnight)
 }
 
 struct Trace {
@@ -57,7 +93,7 @@ impl Trace {
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
         let before = commits(&world.db).await;
-        let answer = what.await;
+        let answer = symbolic_expiries(world, &what.await);
         let after = commits(&world.db).await;
         drop(guard);
         let mut lines: Vec<String> = normalise(world, &buffer.text())
