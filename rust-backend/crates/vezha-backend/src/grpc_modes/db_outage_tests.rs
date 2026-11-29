@@ -470,32 +470,17 @@ async fn a_failing_ca_initialisation_answers_a_fixed_text_and_logs_the_error() {
 // source pins
 // ---------------------------------------------------------------------------
 
-const GRPC_MODES_SOURCE: &str = include_str!("../grpc_modes.rs");
-
-/// The production part of `grpc_modes.rs` (what precedes its first test module, and whatever is
-/// added after the last one), without the comment lines.
+/// The production code of the gRPC module tree (`grpc_modes.rs` and its production child modules, each up to its
+/// first test module), without the comment lines. What the cut here used to stitch together by hand (the
+/// code that precedes the first test module and whatever is added after the last one) is guarded by
+/// `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code`: production code never
+/// follows a test module.
 fn production_source() -> String {
-    let end = GRPC_MODES_SOURCE
-        .find("#[cfg(test)]\nmod ip_resolution_tests;")
-        .expect("the test module marker exists");
-    let resume_marker = "#[cfg(test)]\nmod db_outage_tests;";
-    let resume = GRPC_MODES_SOURCE
-        .find(resume_marker)
-        .expect("the declaration of this module exists")
-        + resume_marker.len();
-    assert!(
-        resume > end,
-        "this module is declared after the test module"
-    );
-    format!(
-        "{}\n{}",
-        &GRPC_MODES_SOURCE[..end],
-        &GRPC_MODES_SOURCE[resume..]
-    )
-    .lines()
-    .filter(|line| !line.trim_start().starts_with("//"))
-    .collect::<Vec<_>>()
-    .join("\n")
+    crate::source_corpus::GRPC_MODES_PRODUCTION
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // The source scan that stood here (a text scan of every `Status::<constructor>(..)` call of the

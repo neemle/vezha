@@ -515,7 +515,7 @@ async fn a_renewal_is_counted_in_observe_and_needs_the_certificate_only_in_enfor
 /// state's `off`-aware function, and the check runs nowhere else.
 #[test]
 fn the_check_is_wired_after_the_proof_and_before_the_nonce_on_both_paths() {
-    let src = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let src = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     let hello = src
         .split("async fn resolve_admission(")
         .nth(1)
@@ -538,7 +538,8 @@ fn the_check_is_wired_after_the_proof_and_before_the_nonce_on_both_paths() {
                 .expect("the replay memory")
     );
     assert!(cert_at < hello.find("server_owner_may_run_agents").unwrap());
-    let rotation = include_str!("identity_rotation.rs").replace("\r\n", "\n");
+    let rotation = crate::source_corpus::grpc_modes_file("grpc_modes/identity_rotation.rs")
+        .replace("\r\n", "\n");
     let renew = rotation
         .split("pub(super) async fn renew(")
         .nth(1)
@@ -556,9 +557,10 @@ fn the_check_is_wired_after_the_proof_and_before_the_nonce_on_both_paths() {
         2
     );
     assert_eq!(src.matches("fn client_cert_admits(").count(), 1);
+    // (`src` is the whole gRPC module tree since VEZHA-37 G1a, the renewal's file included: the count
+    // that was the sum of two files is now one count, the same two calls)
     assert_eq!(
-        src.matches(".client_cert_admits(").count()
-            + rotation.matches(".client_cert_admits(").count(),
+        src.matches(".client_cert_admits(").count(),
         2,
         "the check is called from the Hello and the renewal and nowhere else"
     );

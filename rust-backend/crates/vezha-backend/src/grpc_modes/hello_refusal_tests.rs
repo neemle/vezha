@@ -247,7 +247,7 @@ async fn an_unreadable_enrolment_request_gets_one_fixed_text_and_nothing_of_the_
 
 // ---- the identity check of the hello -----------------------------------------------------------
 
-const GRPC_MODES_SOURCE: &str = include_str!("../grpc_modes.rs");
+const GRPC_MODES_SOURCE: &str = crate::source_corpus::GRPC_MODES;
 
 const KEY: &[u8] = b"a-secret-the-server-has-recorded";
 
@@ -798,7 +798,7 @@ fn the_never_seen_no_secret_refusal_has_its_own_logged_cause_and_is_throttled() 
 /// `warn!` (a source pin: the DB tier reads the line, the throttle is tested above).
 #[test]
 fn the_resolver_logs_a_refused_hello_through_the_throttled_helper() {
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let resolver = source
         .split("async fn resolve_admission(")
         .nth(1)

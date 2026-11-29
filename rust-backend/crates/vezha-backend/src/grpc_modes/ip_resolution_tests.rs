@@ -46,13 +46,10 @@ fn the_claim_is_only_what_last_ip_shows_never_a_decision() {
     assert_eq!(effective_ip_for_record(&hello_with(""), None), None);
 }
 
-/// The production half of `grpc_modes.rs` (before its test modules).
+/// The production code of the gRPC module tree (`grpc_modes.rs` and its production child modules, each before its
+/// first test module).
 fn production() -> &'static str {
-    let source = include_str!("../grpc_modes.rs");
-    source
-        .split("\n#[cfg(test)]\nmod ip_resolution_tests;")
-        .next()
-        .expect("the production part")
+    crate::source_corpus::GRPC_MODES_PRODUCTION
 }
 
 fn body_of(source: &'static str, start: &str) -> &'static str {

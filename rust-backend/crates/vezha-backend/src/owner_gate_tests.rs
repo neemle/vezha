@@ -1301,7 +1301,7 @@ async fn a_peer_that_retried_a_blocked_owners_join_is_throttled_until_its_window
 use crate::datetime;
 use crate::owner_standing::OwnerState;
 
-const GRPC_MODES_SOURCE: &str = include_str!("grpc_modes.rs");
+const GRPC_MODES_SOURCE: &str = crate::source_corpus::GRPC_MODES;
 const MAIN_SOURCE: &str = crate::source_corpus::MAIN;
 
 #[test]

@@ -158,7 +158,7 @@ async fn a_token_that_is_not_of_the_issued_form_is_refused_without_the_database(
 /// the hash and never the token, and the in-process map is gone (VEZHA-168).
 #[test]
 fn the_token_is_stored_as_a_hash_and_taken_by_one_statement() {
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let body = |from: &str, to: &str| {
         let start = source.find(from).unwrap_or_else(|| panic!("`{from}`"));
         let end = source[start..].find(to).unwrap_or_else(|| panic!("`{to}`")) + start;
@@ -205,7 +205,7 @@ fn the_token_is_stored_as_a_hash_and_taken_by_one_statement() {
 /// and the signing failure are marked as spent.
 #[test]
 fn the_mint_takes_the_token_first_and_gives_it_back_in_one_place() {
-    let source = include_str!("../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let start = source.find("async fn mint_cert(").expect("mint_cert");
     let end = source[start..]
         .find("struct AgentControlGrpcService")

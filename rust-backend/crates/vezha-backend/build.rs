@@ -26,6 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={}", proto_root.display());
 
     source_corpus(&manifest_dir)?;
+    module_tree_corpus(
+        &manifest_dir.join("src"),
+        "grpc_modes",
+        &PathBuf::from(std::env::var("OUT_DIR")?),
+    )?;
 
     tonic_prost_build::configure()
         .build_server(true)
@@ -125,4 +130,181 @@ fn collect_rs_files(
         }
     }
     Ok(())
+}
+
+/// What a file of a module tree is to the scanning tests (VEZHA-37 G1a).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The module's own file (`grpc_modes.rs`).
+    Root,
+    /// A child file reached by `mod x;` declarations that are not `#[cfg(test)]` all the way down.
+    Production,
+    /// A child file only a `#[cfg(test)]` declaration reaches (the unit tests, their helpers and probes).
+    Test,
+    /// A `.rs` file below the module's directory that no declaration reaches (the compiler never reads it).
+    Orphan,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Root => "root",
+            Kind::Production => "production",
+            Kind::Test => "test",
+            Kind::Orphan => "orphan",
+        }
+    }
+}
+
+/// VEZHA-37 G1a: the source corpus of ONE module tree (`grpc_modes.rs` and the child modules below `grpc_modes/`,
+/// recursively), so that the scanning tests do not read a single file: the cut of a cluster out of the root file
+/// into a child module (VEZHA-37 G1) must not blind them. The child files are found the way the compiler finds
+/// them: from the `mod x;` declarations of the root (and, recursively, of each child), with a `#[cfg(test)]`
+/// above a declaration making the file a TEST file; no list to maintain, a new child file is picked up. Three
+/// generated files, all written only when their content changes (no needless rebuild) and all deterministic (the
+/// root first, then the other files sorted by path, line endings normalised to `\n`, no timestamps):
+///
+/// * `source_corpus_<name>.txt`: the text of the root and of every production child, whole files, in that order,
+///   each file ending in a newline, nothing added or removed (`crate::source_corpus::GRPC_MODES`);
+/// * `source_corpus_<name>_production.txt`: the same files, each cut at ITS first `#[cfg(test)]` module (the line
+///   `#[cfg(test)]` directly followed by a `mod` line, at the start of a line: the rule of `production_code_only`),
+///   so that a test module declared early in one file cannot hide the production code of the others
+///   (`GRPC_MODES_PRODUCTION`);
+/// * `source_corpus_<name>_files.txt`: one line per file of the tree, test files and orphans included, `kind path`
+///   and, for the root and the production children, the byte offsets `start end production_start production_end`
+///   of the file in the two texts above (`GRPC_MODES_FILES`); `-` where a file has no text in the corpus.
+///
+/// Test files are listed but their text is not in the corpus: a scan that says "the production code does not
+/// contain X" must not find X in the tests that say so.
+fn module_tree_corpus(
+    src: &Path,
+    name: &str,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root_rel = format!("{name}.rs");
+    for watched in [src.join(&root_rel), src.join(name)] {
+        if watched.exists() {
+            println!("cargo:rerun-if-changed={}", watched.display());
+        }
+    }
+
+    let mut files: Vec<(String, Kind)> = vec![(root_rel.clone(), Kind::Root)];
+    let mut queue: Vec<(String, Kind)> = vec![(root_rel, Kind::Root)];
+    while let Some((rel, kind)) = queue.pop() {
+        let text = std::fs::read_to_string(src.join(&rel))?.replace("\r\n", "\n");
+        let children_dir = match rel.strip_suffix("/mod.rs") {
+            Some(parent) => parent.to_string(),
+            None => rel.trim_end_matches(".rs").to_string(),
+        };
+        for (child, test_only) in declared_modules(&text) {
+            let found = [
+                format!("{children_dir}/{child}.rs"),
+                format!("{children_dir}/{child}/mod.rs"),
+            ]
+            .into_iter()
+            .find(|candidate| src.join(candidate).is_file());
+            let Some(found) = found else { continue };
+            if files.iter().any(|(known, _)| *known == found) {
+                continue;
+            }
+            let child_kind = if kind == Kind::Test || test_only {
+                Kind::Test
+            } else {
+                Kind::Production
+            };
+            files.push((found.clone(), child_kind));
+            queue.push((found, child_kind));
+        }
+    }
+    let mut on_disk: Vec<PathBuf> = Vec::new();
+    collect_rs_files(&src.join(name), &mut on_disk)?;
+    for path in on_disk {
+        let rel = path.strip_prefix(src)?.to_string_lossy().replace('\\', "/");
+        if !files.iter().any(|(known, _)| *known == rel) {
+            files.push((rel, Kind::Orphan));
+        }
+    }
+    // the root first, then every other file sorted by its path
+    files.sort_by(|a, b| (a.1 != Kind::Root, &a.0).cmp(&(b.1 != Kind::Root, &b.0)));
+
+    let mut whole = String::new();
+    let mut production = String::new();
+    let mut listing = String::new();
+    for (rel, kind) in &files {
+        if matches!(kind, Kind::Test | Kind::Orphan) {
+            listing.push_str(&format!("{} {rel} - - - -\n", kind.word()));
+            continue;
+        }
+        let mut text = std::fs::read_to_string(src.join(rel))?.replace("\r\n", "\n");
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let cut = production_end(&text);
+        let (start, production_start) = (whole.len(), production.len());
+        whole.push_str(&text);
+        production.push_str(&text[..cut]);
+        listing.push_str(&format!(
+            "{} {rel} {start} {} {production_start} {}\n",
+            kind.word(),
+            whole.len(),
+            production.len()
+        ));
+    }
+
+    write_if_changed(&out_dir.join(format!("source_corpus_{name}.txt")), &whole)?;
+    write_if_changed(
+        &out_dir.join(format!("source_corpus_{name}_production.txt")),
+        &production,
+    )?;
+    write_if_changed(
+        &out_dir.join(format!("source_corpus_{name}_files.txt")),
+        &listing,
+    )?;
+    Ok(())
+}
+
+/// The end of the production code of `text` (LF line endings): the start of the first line that is `#[cfg(test)]`
+/// directly followed by a `mod` line (the cut of `production_code_only`), or the end of the text. The same rule is
+/// written again in `source_corpus.rs` (`production_end`); a test there compares the two on the real files.
+fn production_end(text: &str) -> usize {
+    if text.starts_with("#[cfg(test)]\nmod ") {
+        return 0;
+    }
+    text.find("\n#[cfg(test)]\nmod ")
+        .map_or(text.len(), |at| at + 1)
+}
+
+/// The `mod name;` declarations at the start of a line of `text` (the module's own, not those inside an inline
+/// module), each with whether a `#[cfg(test)]` attribute stands above it (blank lines, comments and other
+/// attributes in between do not matter; any other line, an item, ends the attribute's reach). `#[cfg(any(test, ..))]`
+/// and `#[cfg(not(test))]` are production, as in the architecture checker.
+fn declared_modules(text: &str) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    let mut test_only = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed == "#[cfg(test)]" {
+            test_only = true;
+            continue;
+        }
+        if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            let rest = ["pub(crate) mod ", "pub(super) mod ", "pub mod ", "mod "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix));
+            if let Some(name) = rest.and_then(|rest| rest.strip_suffix(';'))
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                found.push((name.to_string(), test_only));
+            }
+        }
+        test_only = false;
+    }
+    found
 }
