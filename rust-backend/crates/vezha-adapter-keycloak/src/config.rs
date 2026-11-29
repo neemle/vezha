@@ -345,6 +345,25 @@ impl fmt::Debug for KeycloakConfig {
     }
 }
 
+/// A URL as a log line may show it: scheme, host, port and path. Credentials (`user:password@`), the query and the fragment are
+/// dropped (an operator can put a secret in any of them), and a text that is not a URL is not shown at all.
+pub(crate) fn loggable_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => {
+            let mut out = format!("{}://", parsed.scheme());
+            if let Some(host) = parsed.host_str() {
+                out.push_str(host);
+            }
+            if let Some(port) = parsed.port() {
+                out.push_str(&format!(":{port}"));
+            }
+            out.push_str(parsed.path());
+            out
+        }
+        Err(_) => "<not a URL>".to_string(),
+    }
+}
+
 /// Splits an issuer URL into the admin base and the realm (`parse_keycloak_base_and_realm`): `http://kc:8080/realms/vezha` is
 /// `("http://kc:8080", "vezha")`; an issuer with no `/realms/` part is its own base and the realm `vezha`.
 pub fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {

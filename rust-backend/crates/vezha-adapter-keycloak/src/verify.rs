@@ -16,7 +16,8 @@
 //! usable RSA key (the cache is left as it was).
 //!
 //! The issuer is either of the two configured ones (the internal and the external URL: a token carries the one the client reached
-//! the provider by). `nbf` is NOT checked (`Validation::new` leaves it off: kept as it is, see the findings in
+//! the provider by) and it is REQUIRED: the reference code checked it only when the token had one (see the hardening note at the
+//! validation below). `nbf` is NOT checked (`Validation::new` leaves it off: kept as it is, see the findings in
 //! `rust-backend/TESTING.md`); the `exp` leeway is the configured one (60 s by default, `jsonwebtoken`'s own).
 
 use async_trait::async_trait;
@@ -74,7 +75,7 @@ impl KeycloakIdentity {
             return;
         };
         warn!(
-            jwks_url = %self.cfg.jwks_url,
+            jwks_url = %crate::config::loggable_url(&self.cfg.jwks_url),
             cause = %cause.0,
             similar_warnings_held_back = held_back,
             "could not verify the admin role (JWKS unavailable); this request is not elevated \
@@ -109,6 +110,11 @@ impl KeycloakIdentity {
             self.cfg.issuer_url.as_str(),
             self.cfg.external_issuer_url.as_str(),
         ]);
+        // DELIBERATE HARDENING (the one place this verifier is stricter than the reference code): `set_issuer` alone checks the
+        // issuer only when the token HAS one (the library's doc says `iss` must be added to the required claims to make it
+        // required, and the reference code did not), so a correctly signed token with no `iss` was accepted. Keycloak always sets
+        // it; a token without one is refused.
+        validation.set_required_spec_claims(&["exp", "iss"]);
         // The library does not enforce `aud`: Keycloak puts the client id there only for tokens issued for this client, but
         // tokens issued for other clients of the realm (a CLI, kcadm, a service account) will not match. When the audience is
         // configured it is checked below, from the claims, once the signature has verified.

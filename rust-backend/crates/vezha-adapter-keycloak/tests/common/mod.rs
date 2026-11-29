@@ -178,6 +178,52 @@ pub fn hs256_with_public_key(key: &TestKey, kid: &str, claims: &Value) -> String
     .expect("sign")
 }
 
+/// A provider that serves only a key set, which the test can swap; every request is recorded by the server.
+pub struct KeySet {
+    pub server: Server,
+    certs: Arc<Mutex<Reply>>,
+}
+
+impl KeySet {
+    pub async fn start(keys: &[(&str, &TestKey)]) -> KeySet {
+        Self::start_with(Reply::ok_json(&jwks(keys))).await
+    }
+
+    pub async fn start_with(reply: Reply) -> KeySet {
+        let certs = Arc::new(Mutex::new(reply));
+        let shared = certs.clone();
+        let server = Server::start(move |req| {
+            if req.path() == "/realms/vezha/protocol/openid-connect/certs" {
+                shared.lock().unwrap().clone()
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        KeySet { server, certs }
+    }
+
+    pub fn publish(&self, keys: &[(&str, &TestKey)]) {
+        *self.certs.lock().unwrap() = Reply::ok_json(&jwks(keys));
+    }
+
+    pub fn answer(&self, reply: Reply) {
+        *self.certs.lock().unwrap() = reply;
+    }
+
+    pub fn issuer(&self) -> String {
+        issuer_of(&self.server)
+    }
+
+    pub fn fetches(&self) -> usize {
+        self.server.count()
+    }
+
+    pub fn claims(&self, roles: &[&str]) -> Value {
+        claims(&self.issuer(), roles)
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------------ log capture
 
 /// A `tracing` subscriber that keeps every event as one line (`LEVEL target: fields`), so a test can assert that no secret was
@@ -206,8 +252,10 @@ impl Visit for Fields {
 }
 
 impl Subscriber for LogCapture {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
-        true
+    /// The adapter's own events, at every level. (The dependencies log connection details at DEBUG / TRACE that a production filter
+    /// drops: what is asserted here is what the ADAPTER writes.)
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        meta.target().starts_with("vezha_adapter_keycloak")
     }
     fn new_span(&self, _: &Attributes<'_>) -> Id {
         Id::from_u64(1)
@@ -228,9 +276,17 @@ impl Subscriber for LogCapture {
     fn exit(&self, _: &Id) {}
 }
 
-/// Starts capturing the events of the current thread; keep the guard alive for the length of the test.
-pub fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
-    let capture = LogCapture::default();
-    let guard = tracing::subscriber::set_default(capture.clone());
-    (capture, guard)
+/// The process-wide capture: installed as the GLOBAL subscriber on first use, before any event of the binary. (A thread-local
+/// `set_default` is wrong for tests that run in parallel: a call site first hit by another test while no subscriber was set
+/// caches "never interested" and stays silent for the rest of the process.) Every test of the binary writes into it, so a test
+/// asserts on what is unique to it, and that no secret of any test is in any line.
+pub fn global_logs() -> LogCapture {
+    static CAPTURE: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+    CAPTURE
+        .get_or_init(|| {
+            let capture = LogCapture::default();
+            let _ = tracing::subscriber::set_global_default(capture.clone());
+            capture
+        })
+        .clone()
 }
