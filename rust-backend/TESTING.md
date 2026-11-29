@@ -42760,3 +42760,62 @@ Severity as the project uses it (BLOCK = stops the merge; the rest are follow-up
 * **Hook-blocked, redone another way (not worked around)**: heredocs and `cat >> ` to a path inside the worktree (the Write and Edit tools were used), a `sed` with `$/` or `&Handle|` in its expression ("unresolved indirection": redone with the edit tool), a `git archive` with a path of the scratchpad next to other commands (split into plain commands), `sleep` followed by a command (waits are `until` loops). No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` / `checkout --`, no branch deletion, no `git stash`.
 * **Host quirks for the next reader**: no Python on the host (the container has python3 and perl: the mutant runner and the plants are Python in the container); `docker exec` from Git Bash needs `MSYS_NO_PATHCONV=1`; a scratchpad Monitor with `sleep N` returns at once in this harness (use an `until` loop on a condition); `cargo test -p` alternating shapes flips the feature set of `vezha-application`: the runner shape has its own target (`-kc`); the plain tier and the db tier read `git diff` of the snapshots, so their copies of the tree are throw-away repositories (`git init` + one commit, in a script file); `cargo test -- <name> <name>` takes several filters AFTER `--`, one before it.
 * **Not run**: GitHub CI (quota), the production musl image, `check-conformance-changes.sh` against a real merge base (the self-test passes), `audit-gate.sh agent` (`agent/` untouched), `test-toolchain-pin.sh` (no `ci.yml` or pin file changed by this branch).
+
+
+## VEZHA-36 O3b integration and fix batch
+
+Integration of `run8-o3b-qa` (tip `f6f679e3`: VEZHA-36 O3b, the backend's identity-provider call sites on `vezha-adapter-keycloak`, QA APPROVE WITH NOTES; built on main `43c9423a` (O4), measured on its own base plain 3320 / db 2021 / clippy 124 in 36 / arch 7586 in 197) into `refactor/backend-hexagonal` `3665737b` (G1d merged: plain 3300 / db 2022 / arch 7122 in 198 / clippy 125 in 37), the fix batch the orchestrator decided from the QA's findings, and the one pure refactor the QA recommended (`business_ports` by named fields). Branch `run8-int14`, cut from `3665737b`. Nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched (`stack/DEPLOY.md` is an owner file: its gaps are listed in section 7, not edited); `grpc_modes*` untouched (the parallel G1e dev's). Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no `--amend`. GitHub CI is unavailable (quota): everything is proven in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory (`i14`), explicit `PATH`, `CARGO_HOME=/cargo-home`, offline, `--locked`, work copies from `git archive` with a throw-away repository (`/w`), Postgres `r8i14-pg` (`start-postgres.sh -c max_connections=100`, network `vezha165-net`), real Keycloak `quay.io/keycloak/keycloak:26.1` (cached; `r8i14-kc` the fixture realm, `r8i14-kc2` started like the stack), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` (db tier and runner only). Targets: `/target/r8i14` (tiers, gates, plants), `-kc` (the Keycloak runner's shape), `-main`, `-rel`, `-relmain` (lists, release builds). One deviation from the recipe, as at the G1d integration: the plants ran in the tip copy `/w` itself (each file restored from the tarball with `tar -x` and touched, no `git checkout`) instead of a copy with its own target.
+
+Commits (all on `run8-int14`):
+
+| commit | what |
+|---|---|
+| `477d9517` | the merge of `run8-o3b-qa` (section 1) |
+| `ff1197ff` | N5: a key-set entry with an empty modulus or exponent is no key; an entry with `use: enc` is not a verification key |
+| `f6ee7f55` | N2: the redirect budget is ten follows (eleven requests for a loop); the other-port rule is in the adapter's doc |
+| `f49504c0` | N8: the watchdog's one warning carries the HTTP status of a refused call |
+| `13a123d5` | N1: a password grant without a scope and a code grant without a verifier leave the field out of the token form |
+| `76d874af` | N3: the adapter's real-Keycloak tests read `VEZHA_TEST_EXTERNAL_ISSUER` |
+| `8dbfae71` | refactor: `business_ports` takes `BusinessAdapters { favorites, identity }` |
+| `7809cfae` | `rustfmt:` the test code of the batch (whitespace only) |
+| `f6956460` | `baseline:` the floors, plain 3333 and db 2023, measured (section 4) |
+
+### 1. The merge and the conflicts
+
+`git merge-base HEAD run8-o3b-qa` is `43c9423a` (O4): the branch lacks G1d (`3665737b`) and the O3b side lacks everything main gained since.
+
+| file | conflict | resolution |
+|---|---|---|
+| `ci/baselines/test-floor.txt` | CONFLICT (main 3300 / 2022, the O3b QA 3320 / 2021) | main's pair kept as a placeholder with plain raised to the expected 3327 (main 3300 + the O3b side's 27); both MEASURED at the end (section 4), never summed |
+| `rust-backend/TESTING.md` | CONFLICT (both sides appended sections at the end; the markers sat between main's G1d integration section and the QA's O3b QA section) | both kept, markers removed, one blank line between: the file is the union (the O3b dev section and the O3b QA section come from the QA side, the G1d integration section from main) |
+| `rust-backend/crates/vezha-backend/src/README.md`, `ci/arch/architecture.toml` | auto-merged | none (the G1d side edited the `grpc_modes` rows of the module map and the arch baseline; the O3b side the identity rows) |
+| `ci/baselines/clippy-backend.txt`, `ci/arch/baseline.txt`, `Cargo.toml`, `Cargo.lock`, `ci.yml`, `check-ci-guards.sh`, the sources | no conflict | none: the O3b side touches no `grpc_modes*` file, so the Redis census (`vezha-adapter-redis/tests/backend_census.rs`, re-pointed at the G1d integration) needed no change |
+
+`git grep -n '^<<<<<<<\|^>>>>>>>'` finds nothing; the three baselines were then MEASURED, not summed (sections 4 and 5).
+
+### 2. The fix batch: each fix with the test that fails before and passes after
+
+Method: the tests of all five fixes were written first and run on the merge tip's sources (only the test files copied into the container: plain adapter tier, the backend's filters, the db filter), then the fixes were applied and the same runs repeated; the commits above were cut afterwards, one per fix (the test files of a commit hold only that fix's tests and the QA-differential rows it changes).
+
+| fix | change | tests, BEFORE the fix | tests, AFTER |
+|---|---|---|---|
+| **N5** (`ff1197ff`): `fetch_keys` | an RSA entry with an empty `n` or `e` is skipped; an entry whose `use` is present and not `sig` is skipped; a set with no usable key stays "could not verify" | adapter: `a_malformed_key_set_is_could_not_verify_and_the_cache_recovers` (3 new rows: empty `n`, empty `e`, only an `enc` key) and the new `a_key_published_for_encryption_never_verifies_a_token`: FAILED. Facade: `a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone` (2 new rows in `UNUSABLE_KEY_SETS`) and the new `a_key_published_for_encryption_is_not_a_verification_key`: FAILED. **Through the router** (db tier, a stored administrator over the stub with the key set served as given): `db_a_key_set_without_a_usable_key_never_demotes_a_stored_admin` (the same two rows) and the new `db_a_key_set_with_only_an_encryption_key_never_demotes_a_stored_admin`: **FAILED: the stored administrator was demoted** (`is_admin` flipped to false by a key set that could verify nothing) | all pass. The QA differential's row `key set / odd answer: an empty modulus` is a NEW documented difference (reference `NotAdmin, NotAdmin`, now `Unknown, Unknown`: a `KNOWN` entry); the O3 QA pin `pinned_a_published_rsa_key_verifies_whatever_its_use_key_ops_or_alg_say` now expects `Unknown` for `use: enc` (the name is kept so the test list only grows; the comment says so) |
+| **N2** (`f6ee7f55`): `redirect_policy` | `previous().len() > MAX_REDIRECTS` (was `>=`): ten follows, eleven requests, as the reference (reqwest's default, `Policy::limited(10)` compares with `>`); the adapter's module doc now says another port of the same host is not followed (the reference followed it) | `a_redirect_loop_ends_in_an_error_after_ten_follows` expecting 11: FAILED (10); the QA differential `qa_o3b_diff_b_the_facades_over_new_answers` with the two loop `KNOWN` entries removed: FAILED | pass; `a_redirect_to_a_target_that_is_not_http_is_not_followed` (its empty-`Location` loop is 9 calls x 11 = 99) pass |
+| **N8** (`f49504c0`): `idp_standing` | `note_failure(what, status)`: the `status` of a `Refused` error (the admin-token request, the lookup) is a field of the same warning; none for no answer or a timeout; no URL, body or credential; the 5-minute gate unchanged | `the_watchdogs_warning_carries_the_status_of_a_refused_call_and_never_a_url_or_credential` (500, 503, 429, 403, 401, no answer: one line per 30 lookups, the status in it, none for no answer, no host or `http`): FAILED | pass |
+| **N1** (`13a123d5`): `grant_form` | `scope` of a password grant and `code_verifier` of a code grant are left out when empty; every other field keeps its place; the three grants the handlers build are byte for byte unchanged | `an_empty_scope_or_verifier_is_left_out_of_the_form` (the form), `a_grant_without_a_scope_or_a_verifier_posts_no_such_field` (the adapter on the wire), `a_scope_or_verifier_the_form_does_not_hold_is_left_out_of_the_token_form` (the facade into the adapter: the bytes the provider receives, with the handlers' own forms as controls): all FAILED | pass; the QA differential's `a code grant without a verifier` row matches the recording again (its `KNOWN` entry removed) |
+| **N3** (`76d874af`): `real_keycloak.rs` | `real_settings()` hands `VEZHA_TEST_EXTERNAL_ISSUER` to the adapter as its external issuer; the tests that read `iss` compare with `token_issuer()`; the runner's header says so | the merge tip's `real_keycloak.rs` against the stack-shaped server (`KC_HOSTNAME=https://auth.example.test`, `KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`, `KC_PROXY_HEADERS=xforwarded`) with the variable set: **13 passed, 10 FAILED** (the QA's number) | **23 passed** on the same server (section 3) |
+
+The failures that the first run after the fixes showed (not hidden): three existing tests pinned the old behaviour and were changed in the commit of the fix that moved them, not loosened: the empty-`Location` loop count (90 -> 99, N2), the O3 QA pin for `use: enc` (N5), and the QA differential's empty-modulus row (N5, a new `KNOWN` entry with its reason).
+
+Not changed, by decision: **Q4** (the redirect rule's doc says "the default port"; the rule allows any port of the same host on an http -> https upgrade), **Q6** (`typ` is not required), **Q7** / **F3** (`nbf` is not validated; the 60 s `exp` leeway): queued, no behaviour touched.
+
+### 3. Real Keycloak, the runner `scripts/ci/adapter-keycloak-tests.sh`, on the final tree
+
+`quay.io/keycloak/keycloak:26.1` (26.1.5, cached), `start-dev --import-realm` with the adapter's fixture realm, alone on the host (nothing else of mine running; the other agent's load is not controlled), `VEZHA_TEST_DATABASE_URL` set so the end-to-end test runs, own target `/target/r8i14-kc`.
+
+| run | server | result |
+|---|---|---|
+| 1 | fixture realm (`r8i14-kc`) | **23 adapter tests + 3 backend tests passed**, "OK: 23 real-Keycloak tests passed (all 23 listed)" and "OK: 3 real-Keycloak tests of the backend passed (all 3 listed)", exit 0, 5 m 0 s including the build of the runner shape |
+| 2 | started like the stack (`r8i14-kc2`: `KC_HOSTNAME=https://auth.example.test`, `KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`, `KC_PROXY_HEADERS=xforwarded`; `VEZHA_TEST_EXTERNAL_ISSUER=https://auth.example.test/realms/vezha`) | **23 + 3 passed**, exit 0, 27 s |
+
+The adapter's 23 now prove the production shape (before N3: 13 passed, 10 failed, section 2). Containers `r8i14-kc` and `r8i14-kc2` are `--rm` and were stopped by name.
