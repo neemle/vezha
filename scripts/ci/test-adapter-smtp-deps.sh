@@ -116,6 +116,7 @@ check "tracing calls that name only the class word" green
 reset
 printf 'fn t() { println!("x"); }\n' >"$d/tests/extra.rs"
 printf 'fn t(s: &SmtpSettings) { let _ = s.plaintext_loopback_for_tests(); }\n' >"$p/rust-backend/crates/vezha-backend/src/mail_adapter_tests.rs"
+printf 'fn main() {}\n#[cfg(test)]\nmod mail_adapter_tests;\n' >"$p/rust-backend/crates/vezha-backend/src/main.rs"
 mkdir -p "$p/rust-backend/crates/vezha-backend/tests"
 printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$p/rust-backend/crates/vezha-backend/tests/mail.rs"
 check "println in a test file of the crate; the loopback switch in the backend's test files" green
@@ -480,6 +481,130 @@ check "a registry in the backend's own .cargo/config (no extension)" red "has a 
 reset
 mv "$d" "$p/rust-backend/crates/smtp-adapter"
 check "the adapter directory renamed, the package name kept (the skip must not turn the guard off)" red "is the package vezha-adapter-smtp"
+
+# ---- the QA of O4: what the first version let through (each of these was planted by the QA and passed)
+be="$p/rust-backend/crates/vezha-backend"
+# the loopback switch: a test file is one cargo builds for tests only (declared under #[cfg(test)], or a crate-level tests/ target), not one that is NAMED so
+reset
+printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$be/src/characterization.rs"
+printf 'fn main() {}\n#[cfg(test)]\nmod characterization;\n' >"$be/src/main.rs"
+check "the loopback switch in a module declared under #[cfg(test)] whatever its name (the O4b test app builder)" green
+reset
+mkdir -p "$be/src/mail_adapter_tests"
+printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$be/src/mail_adapter_tests/qa.rs"
+printf 'mod qa;\n' >"$be/src/mail_adapter_tests.rs"
+printf 'fn main() {}\n#[cfg(test)]\nmod mail_adapter_tests;\n' >"$be/src/main.rs"
+check "the loopback switch in a submodule of a #[cfg(test)] module (the declaring module is itself test-only)" green
+reset
+printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$be/src/mail_tests.rs"
+printf 'fn main() {}\nmod mail_tests;\n' >"$be/src/main.rs"
+check "the loopback switch in src/mail_tests.rs declared WITHOUT #[cfg(test)] (the name is no proof)" red "names plaintext_loopback_for_tests"
+reset
+printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$be/src/mail_tests.rs"
+printf 'fn main() {}\n' >"$be/src/main.rs"
+check "the loopback switch in a *_tests.rs file nothing declares" red "names plaintext_loopback_for_tests"
+reset
+mkdir -p "$be/src/tests"
+printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$be/src/tests/mod.rs"
+printf 'fn main() {}\nmod tests;\n' >"$be/src/main.rs"
+check "the loopback switch in src/tests/mod.rs declared as a plain module" red "names plaintext_loopback_for_tests"
+reset
+printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$be/src/characterization.rs"
+printf 'fn main() {}\n#[cfg(test)]\n#[path = "characterization.rs"]\nmod characterization;\n' >"$be/src/main.rs"
+check "the loopback switch behind #[path] (the declaration is not proof of the file)" red "names plaintext_loopback_for_tests"
+reset
+mkdir -p "$be/src/a" "$be/src/b"
+printf 'fn t(s: SmtpSettings) { s.plaintext_loopback_for_tests(); }\n' >"$be/src/a/shared.rs"
+printf 'fn x() {}\n' >"$be/src/b/shared.rs"
+printf '#[cfg(test)]\nmod shared;\n' >"$be/src/a.rs"
+printf 'mod shared;\n' >"$be/src/b.rs"
+printf 'fn main() {}\nmod a;\nmod b;\n' >"$be/src/main.rs"
+check "two modules of one name, one declared without #[cfg(test)] (the stem alone cannot tell which file: refused)" red "names plaintext_loopback_for_tests"
+# the BACKEND's entry of the client: cargo unifies the features of one package, so a key here changes the lettre the adapter links
+reset
+sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["pool"] }|' "$backend"
+check "the backend adds features = [pool] to its lettre entry" red "exactly"
+reset
+sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["native-tls"] }|' "$backend"
+check "the backend adds features = [native-tls] to its lettre entry" red "exactly"
+reset
+sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, default-features = true }|' "$backend"
+check "the backend turns the default features of lettre on" red "exactly"
+reset
+printf '\n[dev-dependencies.lettre]\nworkspace = true\nfeatures = ["hostname"]\n' >>"$backend"
+check "the backend adds features = [hostname] to a dev entry of lettre" red "exactly"
+# code the scan does not read
+reset
+mkdir -p "$d/hack"
+printf 'pub fn x() {}\n' >"$d/hack/x.rs"
+printf '\n#[path = "../hack/x.rs"]\nmod hack;\n' >>"$d/src/lib.rs"
+check "a #[path] module outside src/ (the scan reads src/ tests/ benches/ examples/ only)" red "#[path = ..]"
+reset
+mkdir -p "$d/hack"
+printf 'fn x() {}\n' >"$d/hack/x.rs"
+printf '\ninclude!("../hack/x.rs");\n' >>"$d/src/lib.rs"
+check "include!(..) of a file outside src/" red "include!"
+reset
+printf '\n[lib]\nproc-macro = true\n' >>"$adapter"
+check "[lib] proc-macro = true" red "proc-macro"
+reset
+printf '\n[[test]]\nname = "t"\npath = "hack/t.rs"\n' >>"$adapter"
+check "a [[test]] target whose source is outside tests/" red "[[test]] path"
+reset
+printf '#[cfg(test)]\nmod x { fn t() { let _ = include_str!("../tests/fixtures/qa_relay.py"); } }\n' >>"$d/src/lib.rs"
+check "include_str! of a fixture is data, not code (harmless)" green
+# a test module declared as production code
+reset
+printf 'pub(crate) fn leak(to: &str) { tracing::info!(to, "sent"); }\n' >"$d/src/leak_tests.rs"
+printf '\nmod leak_tests;\n' >>"$d/src/lib.rs"
+check "src/leak_tests.rs declared WITHOUT #[cfg(test)] (exempt as a test file, it logs the recipient)" red "declared without #[cfg(test)]"
+reset
+printf 'pub(crate) fn t(to: &str) { tracing::info!(to, "sent"); }\n' >"$d/src/leak_tests.rs"
+printf '\n#[cfg(test)]\nmod leak_tests;\n' >>"$d/src/lib.rs"
+check "the same module declared under #[cfg(test)] (a test may log what it likes)" green
+reset
+printf 'pub(crate) fn t() {}\n' >"$d/src/tests.rs"
+printf '\nmod tests;\n' >>"$d/src/lib.rs"
+check "src/tests.rs declared as a plain module" red "declared without #[cfg(test)]"
+# the transport mode spelled through an import
+reset
+sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls as T, TlsParameters};|; s|Tls::Required(params)|T::None|' "$d/src/mailer.rs"
+check "plaintext through an alias of Tls (T::None)" red "alias of"
+reset
+sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, Wrapper}, TlsParameters};|; s|Tls::Required(params)|Wrapper(params)|' "$d/src/mailer.rs"
+check "implicit TLS through a brace import (Wrapper(..))" red "Tls"
+reset
+sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, None as Off}, TlsParameters};|; s|Tls::Required(params)|Off|' "$d/src/mailer.rs"
+check "plaintext through a renamed variant import (None as Off)" red "Tls"
+reset
+printf 'fn t(p: lettre::transport::smtp::client::TlsParameters) { let _ = Wrapper(p); }\n' >>"$d/src/mailer.rs"
+check "the bare variant Wrapper" red "Wrapper"
+# logging through a door the macro scan did not read
+reset
+printf 'fn t(to: &str) { tracing::info_span!("send", to = %%to); }\n' >>"$d/src/mailer.rs"
+check "a tracing span with the recipient as a field" red "span"
+reset
+printf 'fn t(to: &str) { tracing::span!(tracing::Level::INFO, "send", to); }\n' >>"$d/src/mailer.rs"
+check "tracing::span!(.., to)" red "span"
+reset
+printf '#[tracing::instrument]\nfn t(to: String) {}\n' >>"$d/src/mailer.rs"
+check "#[tracing::instrument]: every argument becomes a field" red "instrument"
+reset
+printf 'fn t(to: &str) { use tracing::info as i; i!(to, "sent"); }\n' >>"$d/src/mailer.rs"
+check "an aliased import of a tracing macro" red "renamed or glob import"
+reset
+printf 'use tracing::*;\nfn t(to: &str) { info!(to, "sent"); }\n' >>"$d/src/mailer.rs"
+check "a glob import of tracing" red "renamed or glob import"
+# file, environment, stream
+reset
+printf 'use std::{fs};\nfn t() { let _ = fs::read("/etc/passwd"); }\n' >>"$d/src/mailer.rs"
+check "std::{fs} (the brace form hides std::fs)" red "brace import"
+reset
+printf 'async fn t() { let _ = tokio::fs::read("/etc/passwd").await; }\n' >>"$d/src/mailer.rs"
+check "tokio::fs" red "tokio::fs"
+reset
+printf 'fn t(to: &str) { let _ = std::io::Write::write_all(&mut std::io::stderr(), to.as_bytes()); }\n' >>"$d/src/mailer.rs"
+check "a stream of the process written without a print macro" red "std::io::stderr"
 
 # ---- exit 2: the script cannot do its job
 reset

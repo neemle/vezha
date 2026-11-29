@@ -183,7 +183,7 @@ SOURCE_BANNED = [
     ("::relay(", "implicit TLS on port 465 is not today's mode"),
 ]
 LOOPBACK_SWITCH = "plaintext_loopback_for_tests"
-# a path of another crate that may name the switch: the test files (`*_tests.rs`, `tests.rs`, `tests/`, `*_tests/`)
+# a path that is a test file of THIS crate (tracing rule exemption; a src/ file of that name must be declared under #[cfg(test)], rule 6); another crate's file is judged by its declaration (rule 6, the loopback switch)
 TEST_PATH = re.compile(r"(^|/)(tests\.rs|[^/]*_tests\.rs|tests|[^/]*_tests)(/|$)")
 
 status = 0
@@ -362,6 +362,15 @@ if lib_table.get("path") not in (None, "src/lib.rs"):
     violation(f"[lib] path = '{lib_table.get('path')}': the library root is src/lib.rs")
 if manifest.get("bin"):
     violation("[[bin]] targets: the adapter is a library")
+# (the QA of O4) a proc-macro library runs its code inside the compiler of every dependent; a [[test]] / [[bench]] / [[example]] whose path is
+# outside its own directory is a source file the scan of tests/ benches/ examples/ below does not read
+if lib_table.get("proc-macro") or lib_table.get("proc_macro"):
+    violation("[lib] proc-macro = true: the adapter is an ordinary library (a proc-macro crate runs code in the compiler of every crate that uses it)")
+for target_kind, target_dir in (("test", "tests"), ("bench", "benches"), ("example", "examples")):
+    for target in manifest.get(target_kind) or []:
+        target_path = str((target or {}).get("path") or "").replace("\\", "/")
+        if target_path and not target_path.startswith(target_dir + "/"):
+            violation(f"[[{target_kind}]] path = '{target_path}': a {target_kind} target lives in {target_dir}/ (the source scan reads that directory only)")
 
 # 5. who may name the client, who may name the adapter
 for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", "Cargo.toml"))):
@@ -378,6 +387,13 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O4b) and {ME} may depend on the mail client")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the SMTP adapter (an adapter never depends on another adapter)")
+            # (the QA of O4) cargo UNIFIES the features of a package across the workspace: a feature the BACKEND's entry adds (`pool`, `hostname`,
+            # `native-tls`, `tracing`) is a feature of the very lettre the adapter links, though the adapter's own entry and the workspace entry are
+            # the closed set. The backend's entry is exactly `{ workspace = true }`.
+            if norm(package) == CLIENT and crate_name in CLIENT_USERS and crate_name != ME:
+                local = spec if isinstance(spec, dict) else {"version": spec}
+                if set(local) != {"workspace"} or local.get("workspace") is not True:
+                    violation(f"{label} [{kind}-dependencies] {name}: the entry of the mail client is exactly `{{ workspace = true }}` (cargo unifies the features of one package across the workspace: a `features` / `default-features` / `package` key here changes the lettre the adapter links)")
 
 # 6. the source of the crate
 for path in source_files(crate_dir):
@@ -394,13 +410,38 @@ for path in source_files(crate_dir):
         violation(f"{rel} says 'builder_dangerous': the transport is built in src/mailer.rs only (the one place the TLS mode is decided)")
     if re.search(r"\bunsafe\b", code):
         violation(f"{rel} says 'unsafe': the crate has no unsafe code")
+    # (the QA of O4) the transport mode spelled through an import that hides the name the list above looks for: `Tls as T` / `Tls::{self, Wrapper}` /
+    # `None as Off` (then `T::None` is plaintext, `Wrapper(..)` implicit TLS), and the bare variant `Wrapper`
+    for pattern, why in (
+        (r"\bTls\s+as\s+\w+", "an alias of `Tls` hides `Tls::None` / `Tls::Wrapper` / `Tls::Opportunistic` from this check"),
+        (r"\bTls\s*::\s*\{", "a brace import of `Tls` variants hides them from this check (`Tls::{self, Wrapper}`)"),
+        (r"\bNone\s+as\s+\w+", "a renamed `None` import hides the plaintext variant `Tls::None`"),
+        (r"\bWrapper\b", "implicit TLS (`Tls::Wrapper`) is not today's mode (STARTTLS on the submission port)"),
+    ):
+        if re.search(pattern, code):
+            violation(f"{rel}: {why}")
     if in_src:
-        for needle in ("std::env", "env::var", "std::fs", "std::process", "std::net"):
+        # (the QA of O4) code the scan does not read: a module outside src/ (`#[path]`) or a file spliced in (`include!`)
+        if re.search(r"#\s*\[\s*path\s*=", code) or re.search(r"\binclude\s*!", code):
+            violation(f"{rel} has a `#[path = ..]` module or an `include!`: the code it brings in is outside the files this scan reads")
+        for needle in ("std::env", "env::var", "std::fs", "std::process", "std::net", "tokio::fs", "tokio::net", "tokio::process", "std::io::stderr", "std::io::stdout", "stderr()", "stdout()"):
             if needle in code:
-                violation(f"{rel} says '{needle}': the adapter reads no environment, file or socket of its own (the composition root passes the settings in; lettre owns the socket)")
+                violation(f"{rel} says '{needle}': the adapter reads no environment, file or socket of its own and writes no stream of its own (the composition root passes the settings in; lettre owns the socket)")
+        if re.search(r"\buse\s+std::\{[^}]*\b(?:fs|env|process|net)\b", code):
+            violation(f"{rel}: a brace import of std::fs / env / process / net hides the name this check looks for")
         for needle in ("println!", "eprintln!", "dbg!"):
             if needle in code:
                 violation(f"{rel} says '{needle}': the adapter logs through tracing, and only a word (see the tracing rule)")
+        # (the QA of O4) tracing through a door the macro scan below does not look at: a span (its fields are logged), `#[instrument]` (every
+        # argument becomes a field: the `Mail`), an aliased or glob import of the macros (`use tracing::info as i; i!(to)`)
+        if re.search(r"\b\w*span\s*!", code) or re.search(r"#\s*\[\s*(?:tracing\s*::\s*)?instrument\b", code):
+            violation(f"{rel}: a tracing span or #[instrument]: their fields are logged and the adapter logs only the `class` word")
+        if re.search(r"\buse\s+tracing\b[^;]*(?:\bas\b|\*)", code):
+            violation(f"{rel}: a renamed or glob import of tracing hides the macro calls from the tracing rule (write `tracing::warn!(class = ..)`)")
+        # a `*_tests` / `tests` module declared without #[cfg(test)] would compile its (unscanned: they are exempt as test files) code into the crate
+        for m in re.finditer(r"(#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w*_tests|tests)\s*;", code):
+            if not m.group(1):
+                violation(f"{rel}: the module {m.group(2)} is declared without #[cfg(test)]: it would be compiled into the crate and skip this scan as a test file")
     if in_src and not is_test_file:
         # every tracing call names no field but `class` (a word): the recipient, the sender, the subject, the body, the credentials and the text of
         # a relay are never logged. String literals are blanked first (the fixed message may say anything), then the identifiers read.
@@ -424,12 +465,38 @@ for path in source_files(crate_dir):
 for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*"))):
     if os.path.abspath(other) == os.path.abspath(crate_dir) or not os.path.isdir(other):
         continue
+    # (the QA of O4) a file counts as a TEST file for this rule when cargo builds it for tests only: a crate-level `tests/` / `benches/` /
+    # `examples/` target, or a module of src/ that is declared ONLY under #[cfg(test)] (directly or through a declaring module that is itself so
+    # declared), whatever its name. The name alone is no proof: `src/mail_tests.rs` declared without #[cfg(test)] is production code. (O4b: the
+    # backend's test app builder, `characterization.rs`, is such a module, though its name says nothing.)
+    src_files = {}
+    for path in sorted(glob.glob(os.path.join(other, "src", "**", "*.rs"), recursive=True)):
+        src_files[path] = "\n".join(code_lines(read_text(path)))
+    decls = {}
+    for declaring, text in src_files.items():
+        for m in re.finditer(r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;", text):
+            gate = bool(re.search(r"cfg\s*\(\s*test\s*\)", m.group(1))) and "path" not in m.group(1)
+            decls.setdefault(m.group(2), []).append((declaring, gate))
+    gated_memo = {}
+
+    def gated(path):
+        if path in gated_memo:
+            return gated_memo[path]
+        gated_memo[path] = False  # a cycle is not a proof
+        base = os.path.basename(path)
+        name = os.path.basename(os.path.dirname(path)) if base == "mod.rs" else base[:-3]
+        found = decls.get(name, [])
+        gated_memo[path] = bool(found) and all(gate or (declaring != path and gated(declaring)) for declaring, gate in found)
+        return gated_memo[path]
+
     for path in sorted(glob.glob(os.path.join(other, "**", "*.rs"), recursive=True)):
         rel_in = os.path.relpath(path, other).replace(os.sep, "/")
-        if TEST_PATH.search(rel_in) or "/target/" in path.replace(os.sep, "/"):
+        if "/target/" in path.replace(os.sep, "/") or rel_in.startswith("target/"):
+            continue
+        if re.match(r"(tests|benches|examples)/", rel_in) or (path in src_files and gated(path)):
             continue
         if LOOPBACK_SWITCH in "\n".join(code_lines(read_text(path))):
-            violation(f"{os.path.relpath(path, root)} names {LOOPBACK_SWITCH}: the switch that turns TLS off is for test files (`*_tests.rs`, `tests/`); production wiring uses SmtpSettings::new (STARTTLS required)")
+            violation(f"{os.path.relpath(path, root)} names {LOOPBACK_SWITCH}: the switch that turns TLS off is for test code (a crate-level `tests/` file, or a module declared only under #[cfg(test)]); production wiring uses SmtpSettings::new (STARTTLS required)")
 
 # 7. the lock
 lock = load(lock_path)
