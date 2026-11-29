@@ -488,6 +488,37 @@ fn assert_no_event_but_the_listed_calls(path: &str, warn: usize, info: usize, de
     assert_eq!(calls("debug!("), debug, "debug! calls in {path}");
 }
 
+/// Whether a text (comments and literals blanked first) defines a declarative macro.
+fn defines_a_macro(text: &str) -> bool {
+    blank_comments_and_literals(text).contains("macro_rules!")
+}
+
+/// VEZHA-37 G1d QA (F-G2): an item made by a macro expansion in the root shadows a glob-exported name as silently as a
+/// written item (probe `macro`: `macro_rules! planted_gen { () => { pub(crate) fn command_reply_json(..) {..} } }
+/// planted_gen!();` in the root compiled with no word), and `defined_names` cannot see it, because it reads item heads,
+/// not expansions. No production file of the tree defines a macro today; this keeps it so (a macro that is wanted
+/// is a decision: it goes into the shadow guard's reading in the same commit).
+#[test]
+fn qa_no_production_file_of_the_grpc_modes_tree_defines_a_macro_the_shadow_guard_cannot_see() {
+    let files = grpc_modes_production_files();
+    assert!(files.len() >= 6, "the check saw {} files", files.len());
+    let defining: Vec<&str> = files
+        .iter()
+        .filter(|(_, text)| defines_a_macro(text))
+        .map(|(path, _)| *path)
+        .collect();
+    assert_eq!(
+        defining,
+        Vec::<&str>::new(),
+        "a production file defines a macro: the glob shadow guard does not read expansions"
+    );
+    // the detector sees a macro, and not one in a comment or a string
+    assert!(defines_a_macro("macro_rules! m { () => {} }\nm!();\n"));
+    assert!(!defines_a_macro(
+        "// macro_rules! m\nfn a() { let s = \"macro_rules! m\"; }\n"
+    ));
+}
+
 /// The events of the enrolment child: the seven calls of the G1c release note.
 #[test]
 fn qa_the_enrolment_file_makes_no_event_but_the_seven_calls_of_the_release_note() {
