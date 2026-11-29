@@ -37191,8 +37191,8 @@ All in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, offline, `--lo
 | the DB-tier tests of `grpc_ingress_tests`, `policy`, `hello` (handshake) and `ip_stick`, 348 tests, three rounds under 20 CPU burners (load average 28 at the start of round 2) | **3 rounds: 348 passed, 0 failed each** (146 s, 148 s, 147 s; load average 8.8, 27.8 and 30.3 at the start of the rounds; the plant builds of a second container were running at the same time) |
 | test names, sorted `cargo test --workspace -- --list`, plain and `--ignored`, main `0834a62e` vs the tip (own trees, own targets) | ignored: **byte-identical** (1968, sha256 `45cbd978...` as the dev's); plain: main 4744, tip 4748, **0 only in main, 4 only in the tip: my four `qa_` tests** (so the G1b code adds none and renames none; the tip WITHOUT my tests equals main) |
 | `cargo fmt --all --check` (`fmt-gate.sh backend`) | OK |
-| `cargo check --workspace --all-targets --locked` | OK, **0 warnings** |
-| `clippy-gate.sh backend` | **125 in 37** (lint, file) groups = baseline, no new group, no slack (my test file adds no finding) |
+| `cargo check --workspace --all-targets --locked` | OK, **0 warnings** (run before the one-line fix `34beb711` of my test; the plain tier and the release build compiled the fixed file, `rustfmt --check` of it is clean; check and clippy were not re-run after that line) |
+| `clippy-gate.sh backend` | **125 in 37** (lint, file) groups = baseline, no new group, no slack (my test file adds no finding; same remark as above) |
 | `scripts/ci/arch-gate.sh` | **8688 in 196**, OK, no slack; `--refresh --allow-increase` writes a byte-identical file |
 | `scripts/ci/check-ci-guards.sh` (host work tree) | OK |
 | `scripts/ci/check-domain-deps.sh`, `check-application-deps.sh` (new from O0), `test-domain-deps.sh` | OK, OK, OK (132 cases) |
