@@ -254,11 +254,12 @@ fn the_production_text_cuts_every_file_at_its_own_first_test_module() {
         GRPC_MODES_PRODUCTION, expected,
         "the production text is not the concatenation of the per-file cuts"
     );
-    // the root loses only its trailing test-module declarations, and the cut is where it should be
+    // the root loses only its trailing test modules (the declarations and, since VEZHA-37 G1b, the inline `proof_work` seam:
+    // about 2.1 kB together), and the cut is where it should be
     let root = &files[0];
     assert!(root.production.contains("fn is_undefined_column("));
     assert!(
-        root.text.len() - root.production.len() < 1500,
+        root.text.len() - root.production.len() < 3000,
         "the root's test tail is {} bytes: production code was cut off with it",
         root.text.len() - root.production.len()
     );
@@ -433,10 +434,11 @@ fn qualified_test_modules_above_production_code(source: &str) -> Vec<String> {
 /// `grpc_modes.rs`, above 8000 lines of production code, in the D2 slice) would hide the production code below it
 /// from every scan that cuts the file there. Test files are not checked: all of their code is test code.
 ///
-/// One known exception is pinned, not allowed: `grpc_modes.rs` declares `#[cfg(test)] pub(crate) mod proof_work`
-/// inline in the middle of its production code (about 150 lines of production code follow it). The cut does not
-/// stop at a module with a visibility, so it hides nothing; a SECOND such module, or a change of the cut to stop
-/// at one, is a decision (move `proof_work` to the end, or to a file, in the slice that cuts the file).
+/// There is no exception. The one that stood here (`grpc_modes.rs` declared `#[cfg(test)] pub(crate) mod proof_work`
+/// inline in the middle of its production code, about 150 lines of production code after it) was moved to the END
+/// of the file in VEZHA-37 G1b. A `#[cfg(test)]` module WITH a visibility is not the cut (the cut stops at a `mod`
+/// without one), so it would hide nothing, but its text would stay in the production view: it stands at the end
+/// like every other test module, and the second check below fails on any that production code follows.
 #[test]
 fn no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code() {
     let files = grpc_modes_files();
@@ -461,14 +463,10 @@ fn no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code()
             file.path
         );
         let qualified = qualified_test_modules_above_production_code(file.text);
-        let known: &[&str] = if file.path == "grpc_modes.rs" {
-            &["pub(crate) mod proof_work {"]
-        } else {
-            &[]
-        };
         assert_eq!(
-            qualified, known,
-            "{}: a `#[cfg(test)]` module with a visibility stands above production code",
+            qualified,
+            Vec::<String>::new(),
+            "{}: a `#[cfg(test)]` module with a visibility stands above production code (move it to the end of the file)",
             file.path
         );
     }
@@ -549,8 +547,9 @@ fn the_position_guard_sees_a_test_module_above_production_code_and_only_that() {
 // what the scans read
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The anchors the scans look for are in the corpus whichever file they sit in: root, and three children, in the
-/// whole text and in the production text (a few names per cluster that the cut will move).
+/// The anchors the scans look for are in the corpus whichever file they sit in: root, and its production
+/// children, in the whole text and in the production text (a few names per cluster that a cut moves; the policy
+/// cluster stands in `grpc_modes/policy.rs` since VEZHA-37 G1b).
 #[test]
 fn the_corpus_holds_the_code_the_scans_look_for() {
     let files = grpc_modes_files();
@@ -561,7 +560,10 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             .unwrap_or_else(|| panic!("{path}"))
     };
     for (path, anchor) in [
-        ("grpc_modes.rs", "async fn run_policy_loop("),
+        ("grpc_modes/policy.rs", "async fn run_policy_loop("),
+        ("grpc_modes/policy.rs", "async fn load_policy_facts("),
+        ("grpc_modes/policy.rs", "async fn settle_hello_pin("),
+        ("grpc_modes/policy.rs", "async fn compute_license_days("),
         ("grpc_modes.rs", "async fn validate_enrolment_otp("),
         ("grpc_modes.rs", "pub async fn run_ingress_server<F>("),
         ("grpc_modes.rs", "fn is_undefined_column("),
