@@ -314,6 +314,35 @@ reset
 awk 'BEGIN { RS = ""; ORS = "\n\n" } !/name = "vezha-adapter-nats"/' "$lock" >"$lock.new" && mv "$lock.new" "$lock"
 check "the adapter missing from the lock" red "has no package"
 
+# ---- QA of VEZHA-36 O1a: evasions the first version let through (each was EVADED before the fix)
+reset
+mkdir -p "$p/.cargo"
+printf '[patch.crates-io]\nasync-nats = { path = "/evil" }\n' >"$p/.cargo/config.toml"
+check "QA: a [patch] in the repository root's .cargo/config.toml" red ".cargo/config.toml has a [patch]"
+reset
+mkdir -p "$d/.cargo"
+printf '[source.crates-io]\nreplace-with = "evil"\n[source.evil]\ndirectory = "/evil"\n' >"$d/.cargo/config.toml"
+check "QA: a source replacement in the adapter's own .cargo/config.toml" red "has a [source]"
+reset
+mkdir -p "$p/rust-backend/crates/vezha-backend/.cargo"
+printf '[registries.evil]\nindex = "https://example.invalid/index"\n' >"$p/rust-backend/crates/vezha-backend/.cargo/config"
+check "QA: a registry in the backend's own .cargo/config (no extension)" red "has a [registries]"
+reset
+mkdir -p "$p/.cargo"
+printf '[build]\njobs = 2\n' >"$p/.cargo/config.toml"
+check "QA: a harmless .cargo/config.toml at the repository root" green
+reset
+printf '\n[[package]]\nname = "async-nats"\nversion = "0.99.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >>"$lock"
+check "QA: a second async-nats in the lock" red "ONE NATS client"
+reset
+mv "$d" "$p/rust-backend/crates/nats-adapter"
+check "QA: the adapter directory renamed, the package name kept (the skip must not turn the guard off)" red "is the package vezha-adapter-nats"
+reset
+rm -rf "$d"
+mkdir -p "$p/rust-backend/crates/other"
+printf '[package]\nname = "other"\nversion = "0.1.0"\n[dependencies]\nvezha-adapter-nats = { path = "../vezha-adapter-nats" }\n' >"$p/rust-backend/crates/other/Cargo.toml"
+check "QA: a tree without the adapter whose other crates only NAME it as a dependency is skipped" green
+
 # ---- exit 2: the script cannot do its job
 reset
 printf 'this is [not toml\n' >"$adapter"

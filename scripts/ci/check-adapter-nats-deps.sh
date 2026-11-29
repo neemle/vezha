@@ -59,6 +59,16 @@ manifest="$root/rust-backend/crates/vezha-adapter-nats/Cargo.toml"
 lock="$root/rust-backend/Cargo.lock"
 
 if [ ! -f "$manifest" ]; then
+  # QA (VEZHA-36 O1a): the skip is for the partial copies of the other self-tests, which have no adapter crate AT ALL. A crate whose
+  # package is still named vezha-adapter-nats but which lives in another directory is the adapter moved out of the path this
+  # script reads (a rename of the directory used to turn the whole guard off): that is a failure, not a skip.
+  for other in "$root"/rust-backend/crates/*/Cargo.toml; do
+    [ -f "$other" ] || continue
+    if grep -Eq "^[[:space:]]*name[[:space:]]*=[[:space:]]*[\"']vezha-adapter-nats[\"']" "$other"; then
+      echo "check-adapter-nats-deps FAIL: ${other#"$root"/} is the package vezha-adapter-nats but the adapter is expected in rust-backend/crates/vezha-adapter-nats (the guard reads the manifest by its path: a moved crate would escape it)" >&2
+      exit 1
+    fi
+  done
   echo "check-adapter-nats-deps: SKIPPED (no rust-backend/crates/vezha-adapter-nats in this tree)"
   exit 0
 fi
@@ -256,13 +266,19 @@ if os.path.exists(os.path.join(crate_dir, "build.rs")):
 for table_name in ("patch", "replace"):
     if ws_doc.get(table_name):
         violation(f"[{table_name}] in rust-backend/Cargo.toml: no patch or replacement of any crate is allowed (the whole dependency tree is the crates.io registry's)")
-for cfg_name in ("config.toml", "config"):
-    cfg_path = os.path.join(root, "rust-backend", ".cargo", cfg_name)
-    if os.path.isfile(cfg_path):
-        cfg = load(cfg_path)
-        for key in ("source", "patch", "replace", "registries", "registry"):
-            if key in cfg:
-                violation(f"rust-backend/.cargo/{cfg_name} has a [{key}] table: a source replacement or patch would change where the client's crates come from")
+# cargo reads `.cargo/config.toml` from the directory it runs in and every parent (CI runs it in rust-backend/, a developer in a crate
+# directory or at the repository root): all of those places, not only rust-backend/.cargo (QA: a `[patch]` in the repository root's
+# or in the adapter's own .cargo/config.toml was invisible)
+cfg_dirs = [os.path.join(root, ".cargo"), os.path.join(root, "rust-backend", ".cargo")]
+cfg_dirs += sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", ".cargo")))
+for cfg_dir in cfg_dirs:
+    for cfg_name in ("config.toml", "config"):
+        cfg_path = os.path.join(cfg_dir, cfg_name)
+        if os.path.isfile(cfg_path):
+            cfg = load(cfg_path)
+            for key in ("source", "patch", "replace", "registries", "registry"):
+                if key in cfg:
+                    violation(f"{os.path.relpath(cfg_path, root)} has a [{key}] table: a source replacement or patch would change where the client's crates come from")
 lib_table = manifest.get("lib") or {}
 if lib_table.get("path") not in (None, "src/lib.rs"):
     violation(f"[lib] path = '{lib_table.get('path')}': the library root is src/lib.rs")
@@ -312,6 +328,9 @@ for p in packages:
         violation(f"Cargo.lock: package '{p['name']}' {p.get('version', '')} comes from '{p['source']}': only the crates.io registry is allowed")
     if norm(p["name"]) in LOCK_BANNED:
         violation(f"Cargo.lock lists the banned crate '{p['name']}' {p.get('version', '')}: {BANNED.get(norm(p['name']), 'banned in the lock')}")
+if len(by_name.get(CLIENT, [])) > 1:
+    versions = ", ".join(sorted(p.get("version", "?") for p in by_name[CLIENT]))
+    violation(f"Cargo.lock has {len(by_name[CLIENT])} packages named '{CLIENT}' ({versions}): the adapter and the backend link ONE NATS client (QA: a second one was invisible)")
 adapter = by_name.get(ME)
 if not adapter:
     violation(f"{lock_path} has no package {ME} (commit the Cargo.lock that lists it)")
