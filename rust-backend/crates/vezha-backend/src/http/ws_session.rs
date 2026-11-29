@@ -557,7 +557,7 @@ pub(crate) async fn session_watchdog_within(
             // database already ends does not cost a lookup), outside the tick's bound and the
             // unanswered-tick count: a lookup that gets no answer keeps the session (fail open)
             // and never counts toward that limit.
-            let idp = state.idp_standing.account(&state.oidc, user_id).await;
+            let idp = state.idp_standing.account(&state.ports, user_id).await;
             if idp.withdraws() {
                 tracing::info!(
                     user_id = %user_id,

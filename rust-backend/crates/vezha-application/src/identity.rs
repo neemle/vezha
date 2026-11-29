@@ -306,6 +306,10 @@ pub trait IdentityAdmin: Send + Sync {
     /// 404, otherwise the explicit boolean `enabled` of the user representation. Every failure is an error whose step is
     /// `UserLookup`: no answer is `Unavailable`; a status that is not a success is `Refused { status }` (the caller reads a
     /// 401 / 403 as "the admin token was refused"); a body that is not JSON is `Unparsable`.
+    ///
+    /// **Quiet by contract**: an implementation writes NO log line of its own for this call, only the typed failure. The caller asks
+    /// for every user with an open session on every tick and logs through its own gate (one warning per 5 minutes); a line per failed
+    /// lookup would be one per user per tick during an outage.
     async fn user_account(
         &self,
         token: &AdminToken,

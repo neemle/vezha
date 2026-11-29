@@ -4,8 +4,10 @@
 //! `azp` PREFIX matching): both stayed green against the dev suite, so these tests pin them.
 
 use super::oidc_stub::*;
-use crate::{AdminVerdict, build_oidc_config_from, token_audience_matches, verify_admin_role};
+use crate::{AdminVerdict, verify_admin_role};
 use serde_json::json;
+// the pure rule is the adapter's now (O3b); these tests pin it from here as they always did
+use vezha_adapter_keycloak::token_audience_matches;
 
 fn configured() -> Vec<String> {
     vec!["vezha-backend".to_string(), "account2".to_string()]
@@ -69,8 +71,7 @@ fn the_audience_rule_matches_only_an_exact_configured_value() {
 #[tokio::test]
 async fn the_verifier_refuses_every_odd_audience_shape() {
     let stub = OidcStub::start().await;
-    let oidc = build_oidc_config_from(stub.settings(&[("OIDC_AUDIENCE", "vezha-backend")]))
-        .expect("config");
+    let oidc = stub.rig_with(&[("OIDC_AUDIENCE", "vezha-backend")]);
     let admin = || TokenSpec::user("a@vezha.test").admin();
     let cases: Vec<(&str, TokenSpec, AdminVerdict)> = vec![
         (
@@ -148,19 +149,39 @@ async fn odd_key_sets_are_unknown_and_a_mixed_set_keeps_its_good_key() {
         ("an empty body", ""),
         ("an entry without kid or kty", r#"{"keys":[{}]}"#),
     ] {
-        let oidc = stub.oidc_config();
+        let oidc = stub.rig();
         stub.set_jwks_mode(JwksMode::Body(body));
+        let before = stub.jwks_hits();
         assert_eq!(
             verify_admin_role(&oidc, &admin).await,
             AdminVerdict::Unknown,
             "{label}"
         );
-        let cache = oidc.jwks_cache.read().await;
-        assert!(cache.fetched_at.is_none(), "{label}: not a fetch");
-        assert!(cache.keys.is_empty(), "{label}");
-        assert!(
-            cache.last_failure.is_some(),
-            "{label}: remembered as a failure"
+        assert_eq!(
+            stub.jwks_hits(),
+            before + 1,
+            "{label}: the key set was asked for"
+        );
+        // remembered as a failure (and so not a fetch, and nothing cached): the same call, still inside the window, is Unknown
+        // again WITHOUT asking the endpoint
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Unknown,
+            "{label}"
+        );
+        assert_eq!(
+            stub.jwks_hits(),
+            before + 1,
+            "{label}: remembered as a failure, not asked again inside the window"
+        );
+        // and nothing broken was cached: once the endpoint serves a key set, the first call after the window verifies
+        stub.set_jwks_mode(JwksMode::Serve);
+        oidc.clock
+            .advance(vezha_adapter_keycloak::JWKS_FAILURE_BACKOFF);
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Admin,
+            "{label}: repaired by the next answer"
         );
     }
 }

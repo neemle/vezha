@@ -99,9 +99,32 @@ reset
 printf '// danger_accept_invalid_certs, Policy::limited(10), insecure_disable_signature_validation: a comment may name them\n/// so may a doc comment: Policy::default(), validate_signature, println!("x")\n//! and an inner one: dbg!(x)\n' >>"$d/src/lib.rs"
 check "the forbidden names written in comment lines" green
 reset
-add_line "$backend" dependencies 'vezha-adapter-keycloak = { path = "../vezha-adapter-keycloak" }'
-lock_add_dep vezha-backend vezha-adapter-keycloak
-check "the backend depending on the adapter (the O3b shape) and on reqwest and jsonwebtoken (until O3b removes them)" green
+grep -q '^vezha-adapter-keycloak = ' "$backend" && grep -q '^jsonwebtoken = { workspace = true }' "$backend" || { echo "FAIL: the real backend manifest lacks the O3b shape (the adapter edge, jsonwebtoken)"; fail=$((fail + 1)); }
+sed -n '/^\[dev-dependencies\]/,$p' "$backend" | grep -q '^jsonwebtoken = { workspace = true }' || { echo "FAIL: the real backend manifest has jsonwebtoken outside [dev-dependencies]"; fail=$((fail + 1)); }
+check "the backend as O3b leaves it: the adapter edge, reqwest (Telegram), jsonwebtoken ONLY as a dev-dependency" green
+# O3b ratchet: the backend may name jsonwebtoken in a dev table only (the local check of a token is the adapter's)
+reset
+add_line "$backend" dependencies 'jsonwebtoken = { workspace = true }'
+check "O3b: the BACKEND names jsonwebtoken in [dependencies] again (a second verifier beside the adapter's)" red "only in [dev-dependencies]"
+reset
+printf '\n[build-dependencies.jsonwebtoken]\nworkspace = true\n' >>"$backend"
+check "O3b: the BACKEND names jsonwebtoken in [build-dependencies]" red "only in [dev-dependencies]"
+reset
+printf "\n[target.'cfg(unix)'.dependencies]\njsonwebtoken = { workspace = true }\n" >>"$backend"
+check "O3b: the BACKEND names jsonwebtoken in a target-cfg normal table" red "only in [dev-dependencies]"
+reset
+printf "\n[target.'cfg(unix)'.dev-dependencies]\njsonwebtoken = { workspace = true }\n" >>"$backend"
+check "O3b: the BACKEND names jsonwebtoken in a target-cfg DEV table too (harmless)" green
+reset
+sed -i 's|^jsonwebtoken = { workspace = true }$|jwt = { package = "jsonwebtoken", version = "12.0.0" }|' "$backend"
+check "O3b: the BACKEND names jsonwebtoken under another name in the dev table (harmless)" green
+reset
+sed -i '/^jsonwebtoken = { workspace = true }$/d' "$backend"
+printf '\n[dependencies.jwt]\npackage = "jsonwebtoken"\nversion = "12.0.0"\n' >>"$backend"
+check "O3b: the BACKEND names jsonwebtoken under another name in [dependencies]" red "only in [dev-dependencies]"
+reset
+sed -i '/^vezha-adapter-keycloak = /d' "$backend"
+check "O3b: the backend without the adapter edge (nothing requires it: the guard is a closed list, not a presence check)" green
 reset
 sed -i 's|^tokio = { workspace = true, features = \["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util"\] }|tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }|' "$adapter"
 check "fewer tokio dev features than the limit" green

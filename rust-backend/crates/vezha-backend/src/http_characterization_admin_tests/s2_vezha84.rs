@@ -17,8 +17,8 @@ use tokio::net::TcpListener;
 
 use super::s2_vezha88::{memory_call, memory_user};
 use crate::http_harness::TestApp;
-use crate::oidc_stub::AdminHoldPoint;
-use crate::{OidcConfig, get_keycloak_admin_token, keycloak_set_platform_admin_role};
+use crate::oidc_stub::{AdminHoldPoint, CLIENT_ID, IdentityRig, REALM};
+use crate::{OidcSettings, get_keycloak_admin_token, keycloak_set_platform_admin_role};
 
 /// One request the one-shot server saw: `(METHOD path, authorization, body)`.
 type Seen = (String, Option<String>, String);
@@ -97,11 +97,25 @@ async fn one_shot(script: Script) -> (String, Arc<Mutex<Vec<Seen>>>) {
     (base, seen)
 }
 
-async fn config_for(base: &str) -> OidcConfig {
-    let app = TestApp::unconnected().await;
-    let mut config = OidcConfig::clone(&app.state.oidc);
-    config.admin_base_url = base.to_string();
-    config
+/// The service account of `the_admin_token_uses_the_service_account_grant_when_one_is_configured`.
+const SERVICE: Option<(&str, &str)> = Some(("vezha-service", "service-secret"));
+
+/// The identity provider of a test as the composition root builds it (the admin-user flow of the harness's own settings, or with
+/// `service` the service account), the issuer of which is the one-shot server `base` (O3b: the admin base URL used to be patched into
+/// a clone of the `OidcConfig`; it is derived from the issuer now, the realm being the stub's).
+fn config_for(base: &str, service: Option<(&str, &str)>) -> Arc<IdentityRig> {
+    let mut settings = OidcSettings::from_lookup(&|key: &str| match key {
+        "OIDC_ISSUER_URL" => Some(format!("{base}/realms/{REALM}")),
+        "OIDC_CLIENT_ID" => Some(CLIENT_ID.to_string()),
+        "KEYCLOAK_ADMIN" => Some("stub-admin".to_string()),
+        _ => None,
+    })
+    .expect("settings");
+    if let Some((id, secret)) = service {
+        settings.service_client_id = Some(id.to_string());
+        settings.service_client_secret = Some(secret.to_string());
+    }
+    IdentityRig::build(settings)
 }
 
 #[tokio::test]
@@ -163,7 +177,7 @@ async fn every_failure_of_the_role_calls_has_its_own_code_and_text() {
     for grant in [true, false] {
         for (what, script, code, text) in &cases {
             let (base, _seen) = one_shot(script.clone()).await;
-            let config = config_for(&base).await;
+            let config = config_for(&base, None);
             let err = keycloak_set_platform_admin_role(&config, "tok", "user-1", grant)
                 .await
                 .expect_err(what);
@@ -196,7 +210,7 @@ async fn the_role_is_granted_with_a_post_and_removed_with_a_delete_of_the_looked
     let role = r#"{"id":"role-1","name":"platform-admin"}"#;
     for (grant, verb) in [(true, "POST"), (false, "DELETE")] {
         let (base, seen) = one_shot(vec![Some((200, role)), Some((204, ""))]).await;
-        let config = config_for(&base).await;
+        let config = config_for(&base, None);
         keycloak_set_platform_admin_role(&config, "admin-tok", "user-1", grant)
             .await
             .expect("both calls succeed");
@@ -204,14 +218,11 @@ async fn the_role_is_granted_with_a_post_and_removed_with_a_delete_of_the_looked
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!(
             seen[0].0,
-            format!("GET /admin/realms/{}/roles/platform-admin", config.realm)
+            format!("GET /admin/realms/{REALM}/roles/platform-admin")
         );
         assert_eq!(
             seen[1].0,
-            format!(
-                "{verb} /admin/realms/{}/users/user-1/role-mappings/realm",
-                config.realm
-            )
+            format!("{verb} /admin/realms/{REALM}/users/user-1/role-mappings/realm")
         );
         for call in &seen {
             assert_eq!(call.1.as_deref(), Some("Bearer admin-tok"), "{call:?}");
@@ -231,19 +242,14 @@ async fn the_admin_token_uses_the_service_account_grant_when_one_is_configured()
     // the admin user's password grant goes to the master realm.
     let token = r#"{"access_token":"granted-token","expires_in":60}"#;
     let (base, seen) = one_shot(vec![Some((200, token))]).await;
-    let mut config = config_for(&base).await;
-    config.service_client_id = Some("vezha-service".to_string());
-    config.service_client_secret = Some("service-secret".to_string());
+    let config = config_for(&base, SERVICE);
     let got = get_keycloak_admin_token(&config).await.expect("a token");
     assert_eq!(got, "granted-token");
     {
         let seen = seen.lock().unwrap();
         assert_eq!(
             seen[0].0,
-            format!(
-                "POST /realms/{}/protocol/openid-connect/token",
-                config.realm
-            )
+            format!("POST /realms/{REALM}/protocol/openid-connect/token")
         );
         for part in [
             "grant_type=client_credentials",
@@ -255,9 +261,7 @@ async fn the_admin_token_uses_the_service_account_grant_when_one_is_configured()
         assert!(!seen[0].2.contains("password"), "{}", seen[0].2);
     }
     let (base, seen) = one_shot(vec![Some((200, token))]).await;
-    let mut config = config_for(&base).await;
-    config.service_client_id = None;
-    config.service_client_secret = None;
+    let config = config_for(&base, None);
     get_keycloak_admin_token(&config).await.expect("a token");
     let seen = seen.lock().unwrap();
     assert_eq!(
