@@ -15,7 +15,6 @@
 15 clippy::explicit_auto_deref crates/vezha-backend/src/http/alerts.rs
 1 clippy::explicit_auto_deref crates/vezha-backend/src/http/audit.rs
 3 clippy::too_many_arguments crates/vezha-backend/src/http/audit.rs
-1 clippy::collapsible_if crates/vezha-backend/src/http/auth_support.rs
 10 clippy::doc_overindented_list_items crates/vezha-backend/src/http/auth_support.rs
 1 clippy::explicit_auto_deref crates/vezha-backend/src/http/auth_support.rs
 15 clippy::explicit_auto_deref crates/vezha-backend/src/http/clusters.rs
