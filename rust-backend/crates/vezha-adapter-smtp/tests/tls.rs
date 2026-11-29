@@ -68,21 +68,31 @@ fn assert_no_login(server: &Server) {
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn a_relay_that_offers_no_starttls_is_refused_and_gets_neither_credentials_nor_mail() {
-    // offers AUTH in clear and no STARTTLS: the adapter must not log in, and must not send the mail
-    let server = Server::start(Script::open()).await;
-    let err = mailer(default_settings(&server))
-        .send(&mail("a@example.test", "s", "b"), SHORT)
-        .await
-        .unwrap_err();
-    setup_failure(err);
-    assert_no_secret_in_clear(&server);
-    assert!(!server.connections()[0].mail_in_clear());
-    assert!(server.received().is_empty());
-    let verbs = server.connections()[0].verbs();
-    assert!(
-        !verbs.contains(&"MAIL".to_string()) && !verbs.contains(&"AUTH".to_string()),
-        "{verbs:?}"
-    );
+    // offers AUTH in clear and no STARTTLS: the adapter must not log in, and must not send the mail; with the default roots (the
+    // `starttls_relay` path) AND with an extra root (the builder path): both require STARTTLS
+    let ca = Ca::new("trusted by the client");
+    for with_extra_root in [false, true] {
+        let server = Server::start(Script::open()).await;
+        let settings = if with_extra_root {
+            tls_settings(&server, &ca)
+        } else {
+            default_settings(&server)
+        };
+        let err = mailer(settings)
+            .send(&mail("a@example.test", "s", "b"), SHORT)
+            .await
+            .unwrap_err();
+        setup_failure(err);
+        assert_no_secret_in_clear(&server);
+        assert_no_login(&server);
+        assert!(!server.connections()[0].mail_in_clear());
+        assert!(server.received().is_empty());
+        let verbs = server.connections()[0].verbs();
+        assert!(
+            !verbs.contains(&"MAIL".to_string()) && !verbs.contains(&"AUTH".to_string()),
+            "extra root {with_extra_root}: {verbs:?}"
+        );
+    }
 }
 
 #[tokio::test]

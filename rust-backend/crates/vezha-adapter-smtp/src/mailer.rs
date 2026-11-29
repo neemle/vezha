@@ -167,4 +167,8 @@ impl Mailer for DisabledMailer {
     async fn send(&self, _mail: &Mail, _limits: MailLimits) -> Result<(), MailError> {
         Err(MailError::NotConfigured)
     }
+
+    fn is_configured(&self) -> bool {
+        false
+    }
 }

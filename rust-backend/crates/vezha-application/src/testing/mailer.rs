@@ -11,6 +11,8 @@ use crate::mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Ma
 struct State {
     sent: Vec<(Mail, MailLimits)>,
     failures: Vec<MailError>,
+    /// A mailer of a deployment with no relay (see `RecordingMailer::unconfigured`).
+    unconfigured: bool,
 }
 
 /// A mailer that delivers to a list.
@@ -37,6 +39,14 @@ impl RecordingMailer {
     /// A mailer that has sent nothing.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The mailer of a deployment with no relay: `is_configured` is `false` and every send is [`MailError::NotConfigured`] (before
+    /// the address is looked at), like `DisabledMailer`.
+    pub fn unconfigured() -> Self {
+        let mailer = Self::default();
+        mailer.lock().unconfigured = true;
+        mailer
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -67,6 +77,9 @@ impl RecordingMailer {
 impl Mailer for RecordingMailer {
     async fn send(&self, mail: &Mail, limits: MailLimits) -> Result<(), MailError> {
         let mut state = self.lock();
+        if state.unconfigured {
+            return Err(MailError::NotConfigured);
+        }
         if !is_plausible_address(&mail.to) {
             return Err(MailError::Failed {
                 stage: MailStage::InvalidTo,
@@ -79,5 +92,9 @@ impl Mailer for RecordingMailer {
         }
         state.sent.push((mail.clone(), limits));
         Ok(())
+    }
+
+    fn is_configured(&self) -> bool {
+        !self.lock().unconfigured
     }
 }

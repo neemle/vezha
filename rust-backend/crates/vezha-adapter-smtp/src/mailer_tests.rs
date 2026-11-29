@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use vezha_application::testing::port_contract_mailer_disabled;
 use vezha_application::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 
 use crate::{DisabledMailer, SmtpMailer, SmtpSettings};
@@ -61,6 +62,20 @@ async fn the_disabled_mailer_says_not_configured_to_everything() {
         as_port.send(&mail("a@example.test"), LIMITS).await,
         Err(MailError::NotConfigured)
     ));
+}
+
+#[tokio::test]
+async fn the_disabled_mailer_passes_the_disabled_contract_and_the_smtp_mailer_says_it_is_configured()
+ {
+    port_contract_mailer_disabled(&DisabledMailer, "someone@example.test").await;
+    assert!(!DisabledMailer.is_configured());
+    let smtp = SmtpMailer::new(SmtpSettings::new("h", 587, "u", "p", "a@b.test"));
+    assert!(
+        smtp.is_configured(),
+        "a mailer with settings is configured, whether or not the relay is up"
+    );
+    let as_port: std::sync::Arc<dyn Mailer> = std::sync::Arc::new(DisabledMailer);
+    assert!(!as_port.is_configured(), "through the trait object too");
 }
 
 #[tokio::test]

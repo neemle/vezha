@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use vezha_adapter_smtp::{SmtpMailer, SmtpSettings};
-use vezha_application::{Mail, MailLimits};
+use vezha_application::{Mail, MailLimits, Mailer};
 
 pub mod mime;
 pub mod pki;
@@ -41,8 +41,29 @@ pub fn tls_settings(server: &Server, ca: &pki::Ca) -> SmtpSettings {
     SmtpSettings::new("127.0.0.1", server.port(), USER, PASS, FROM).with_extra_root_der(ca.der())
 }
 
-pub fn mailer(settings: SmtpSettings) -> SmtpMailer {
-    SmtpMailer::new(settings)
+/// The adapter under test, with a BACKSTOP: a send that the bounds under test did not end fails the test after 20 s instead of hanging it
+/// (a bound that is missing is exactly what a test of a bound is looking for; without this it would hang for the length of the bound).
+pub struct Backstopped(SmtpMailer);
+
+#[async_trait::async_trait]
+impl vezha_application::Mailer for Backstopped {
+    async fn send(
+        &self,
+        mail: &Mail,
+        limits: MailLimits,
+    ) -> Result<(), vezha_application::MailError> {
+        tokio::time::timeout(Duration::from_secs(20), self.0.send(mail, limits))
+            .await
+            .expect("the bounds of the send did not end it within the 20 s backstop of the test")
+    }
+
+    fn is_configured(&self) -> bool {
+        self.0.is_configured()
+    }
+}
+
+pub fn mailer(settings: SmtpSettings) -> Backstopped {
+    Backstopped(SmtpMailer::new(settings))
 }
 
 /// Settings for a server on 127.0.0.1 with STARTTLS REQUIRED and NO extra root: only the bundled webpki roots are trusted.

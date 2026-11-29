@@ -5,6 +5,8 @@
 //!   after (the provider's `exp` check; needs a clock the harness can move);
 //! * [`port_contract_event_bus_timeout`]: a request times out when its `timeout` passes, not before;
 //! * [`port_contract_mailer_delivery`]: a mail that was sent is delivered once, as sent, in order; a mail that failed is not;
+//! * [`port_contract_mailer_disabled`] (VEZHA-36 O4): the mailer of a deployment with no relay is not configured and says
+//!   `NotConfigured` to every send;
 //! * [`port_contract_mailer_hostile_input`] (VEZHA-36 O4): an address that could carry a second recipient or a header is refused and
 //!   delivers nothing, a subject with line breaks is delivered as that subject to the one recipient;
 //! * [`port_contract_agent_gateway_tunnel`]: frames go both ways in order and intact, tunnels are independent, and a tunnel
@@ -222,6 +224,32 @@ pub async fn port_contract_mailer_delivery(
         before + 2,
         "mailer: a mail that failed is not delivered"
     );
+}
+
+/// The mailer of a deployment with no relay (VEZHA-36 O4): it says it is not configured, and every send, whatever the mail (a good
+/// address, one that does not parse, an empty subject), is `NotConfigured`: no address is looked at and nothing is delivered (the
+/// callers skip mail on this error, and ask `is_configured` where they must answer before any side effect).
+pub async fn port_contract_mailer_disabled(mailer: &dyn Mailer, to: &str) {
+    let limits = MailLimits {
+        connect_timeout: Duration::from_secs(5),
+        total_timeout: Duration::from_secs(10),
+    };
+    assert!(
+        !mailer.is_configured(),
+        "mailer: a mailer with no relay says it is not configured"
+    );
+    for (address, subject) in [(to, "contract"), ("not an address", "contract"), (to, "")] {
+        let mail = Mail {
+            to: address.to_string(),
+            subject: subject.to_string(),
+            body: "contract body".to_string(),
+        };
+        assert_eq!(
+            mailer.send(&mail, limits).await,
+            Err(crate::mailer::MailError::NotConfigured),
+            "mailer: every send with no relay is NotConfigured ({address:?})"
+        );
+    }
 }
 
 /// Hostile input (VEZHA-36 O4): an address that could carry a second recipient or a header (a line break, a NUL, a list) is refused as
