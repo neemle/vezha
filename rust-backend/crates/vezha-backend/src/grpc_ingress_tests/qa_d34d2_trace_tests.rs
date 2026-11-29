@@ -5,24 +5,210 @@
 //! is that trace, so a later change of a log line, of a level, of a field, of the order of the statements or of their
 //! number fails here.
 //!
-//! The number counted is `pg_stat_database.xact_commit` of the test database (each world has its own database; every
-//! statement of the probe runs in its own transaction, so a statement costs a fixed number of them): what matters is
-//! that it does not change. A statement that is added, dropped or repeated changes it.
+//! The number counted is the number of transactions THE PROBE'S OWN SESSION commits (every statement of the probe
+//! runs in its own transaction, so a statement costs a fixed number of them): what matters is that it does not
+//! change. A statement that is added, dropped or repeated changes it.
+//!
+//! VEZHA-37 G1d QA (finding F-D2): the number used to be the difference of `pg_stat_database.xact_commit`, the commit
+//! counter of the whole TEST DATABASE. That counter is process-global state: every other session of the database
+//! (the pool of the world's app, the setup connections of `World::create` that the server closes some time after the
+//! test dropped them, an autovacuum worker) adds to it, and the statistics of a backend reach the shared counter only
+//! when that backend flushes them (a timer of up to 10 s), so a loaded run read 14 where the golden has 10 (2 failures
+//! in 52 isolated runs on the G1d tip, 1 in 52 on main). The rule of the project: no test asserts an equality or a delta
+//! on a process-global counter. The probe's session is now a connection of its own (`CountedSession`) whose byte
+//! stream to the server is read by `CommitTally`: a transaction of that session is a `ReadyForQuery` message that
+//! returns the session to idle after the work that preceded it did not fail, which is what the server counts in
+//! `xact_commit` for that backend and for nobody else. Nothing another session does can reach the count, whatever the
+//! load, and the golden is unchanged (the numbers are the ones the server counted).
 
 use super::*;
 use crate::auth_db_outage_tests::LogBuffer;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-async fn commits(db: &tokio_postgres::Client) -> i64 {
-    db.simple_query("SELECT pg_stat_force_next_flush()")
-        .await
-        .expect("flush the statistics");
-    db.query_one(
-        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
-        &[],
-    )
-    .await
-    .expect("read the statistics")
-    .get(0)
+/// What a session did, counted from the messages the server sent it.
+#[derive(Default)]
+struct Tally {
+    /// A `ReadyForQuery` that ends a transaction which committed.
+    commits: AtomicI64,
+    /// A `ReadyForQuery` that ends a transaction which failed (an `ErrorResponse` came before it, or the transaction
+    /// block was in the failed state): the server counts these as rollbacks, not as commits.
+    rollbacks: AtomicI64,
+}
+
+/// Reads the backend messages of one connection as they pass (a 1 byte type, a 4 byte length that counts itself, the
+/// payload) whatever the size of the reads, and feeds a [`Tally`]. Only two types matter: `E` (an error: the
+/// transaction in progress is lost) and `Z` (`ReadyForQuery`, whose one payload byte is the transaction state: `I`
+/// idle, `T` in a block, `E` in a failed block).
+#[derive(Default)]
+struct CommitTally {
+    header: [u8; 5],
+    have: usize,
+    left: usize,
+    kind: u8,
+    first: Option<u8>,
+    failed: bool,
+    /// A message of real work (not a close, a notice or a parameter report) came since the last `ReadyForQuery`.
+    worked: bool,
+    last_state: u8,
+}
+
+impl CommitTally {
+    fn feed(&mut self, mut bytes: &[u8], tally: &Tally) {
+        while !bytes.is_empty() {
+            if self.have < 5 {
+                let take = (5 - self.have).min(bytes.len());
+                self.header[self.have..self.have + take].copy_from_slice(&bytes[..take]);
+                self.have += take;
+                bytes = &bytes[take..];
+                if self.have == 5 {
+                    let length = u32::from_be_bytes([
+                        self.header[1],
+                        self.header[2],
+                        self.header[3],
+                        self.header[4],
+                    ]) as usize;
+                    self.kind = self.header[0];
+                    self.left = length.saturating_sub(4);
+                    self.first = None;
+                    if self.left == 0 {
+                        self.end_of_message(tally);
+                    }
+                }
+            } else {
+                let take = self.left.min(bytes.len());
+                if self.first.is_none() && take > 0 {
+                    self.first = Some(bytes[0]);
+                }
+                self.left -= take;
+                bytes = &bytes[take..];
+                if self.left == 0 {
+                    self.end_of_message(tally);
+                }
+            }
+        }
+    }
+
+    fn end_of_message(&mut self, tally: &Tally) {
+        self.have = 0;
+        match self.kind {
+            b'E' => self.failed = true,
+            b'Z' => {
+                let state = self.first.unwrap_or(b'I');
+                // a failed statement, or the end of a block that had failed, is a rollback
+                if self.failed || self.last_state == b'E' {
+                    tally.rollbacks.fetch_add(1, Ordering::SeqCst);
+                } else if state == b'I' && self.worked {
+                    tally.commits.fetch_add(1, Ordering::SeqCst);
+                }
+                self.failed = false;
+                self.worked = false;
+                self.last_state = state;
+            }
+            // `CloseComplete` (the answer to a statement that the client dropped), a notice and a parameter report
+            // start no transaction: the server counts no commit for the `Sync` that follows them
+            b'3' | b'N' | b'S' => {}
+            // every other message answers work of the transaction: a parse, a bind, a command, a row
+            _ => self.worked = true,
+        }
+    }
+}
+
+/// A stream whose reads are watched by a [`CommitTally`].
+struct Counted<S> {
+    inner: S,
+    framer: CommitTally,
+    tally: Arc<Tally>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            this.framer.feed(&buf.filled()[before..], &this.tally);
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A connection of its own to a test database, whose commits are counted by the connection itself (see the module
+/// text): the session the probe runs on.
+struct CountedSession {
+    client: tokio_postgres::Client,
+    tally: Arc<Tally>,
+}
+
+impl CountedSession {
+    async fn connect(url: &str) -> CountedSession {
+        let normalized = crate::bootstrap::config::normalize_pg_connection_string(url)
+            .expect("a connection string");
+        let config: tokio_postgres::Config = normalized.parse().expect("a connection string");
+        let host = match config.get_hosts().first() {
+            Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
+            other => panic!("the test database is reached over TCP, found {other:?}"),
+        };
+        let port = config.get_ports().first().copied().unwrap_or(5432);
+        let socket = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .expect("connect to the test database");
+        let tally = Arc::new(Tally::default());
+        let stream = Counted {
+            inner: socket,
+            framer: CommitTally::default(),
+            tally: tally.clone(),
+        };
+        let (client, connection) = config
+            .connect_raw(stream, tokio_postgres::NoTls)
+            .await
+            .expect("start the counted session");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        // the start-up ends with a `ReadyForQuery` too: not a transaction of the probe
+        tally.commits.store(0, Ordering::SeqCst);
+        tally.rollbacks.store(0, Ordering::SeqCst);
+        CountedSession { client, tally }
+    }
+
+    /// The commits of this session so far. One statement of its own is sent first: the answers come back in order, so
+    /// when it returns the server has answered everything the session sent before (the statements the probe's calls
+    /// dropped and the server closes behind them included). That statement is a commit itself: read twice in a row,
+    /// the difference is its cost (`Trace::overhead`).
+    async fn commits(&self) -> i64 {
+        self.client
+            .simple_query("SELECT 1")
+            .await
+            .expect("the barrier of the session");
+        self.tally.commits.load(Ordering::SeqCst)
+    }
 }
 
 /// Replaces every id of the world by its name and drops the parts that change from run to run: the ids, and the
@@ -73,6 +259,8 @@ fn symbolic_instant(world: &World, secs: i64) -> String {
 struct Trace {
     out: String,
     overhead: i64,
+    /// The probe's own session: what it commits is what `transactions:` shows.
+    session: Arc<CountedSession>,
     /// Sort the lines of a scenario (the order of two lines is not what most scenarios pin).
     sorted: bool,
 }
@@ -92,9 +280,9 @@ impl Trace {
             .with_max_level(tracing::Level::DEBUG)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
-        let before = commits(&world.db).await;
+        let before = self.session.commits().await;
         let answer = symbolic_expiries(world, &what.await);
-        let after = commits(&world.db).await;
+        let after = self.session.commits().await;
         drop(guard);
         let mut lines: Vec<String> = normalise(world, &buffer.text())
             .lines()
@@ -119,21 +307,25 @@ impl Trace {
 async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines() {
     let world = World::create().await;
     let reader = build_geoip(&geo_entries());
-    // what two consecutive `commits()` cost by themselves
-    let c0 = commits(&world.db).await;
-    let c1 = commits(&world.db).await;
+    // the probe runs on a session of its own, whose commits are counted by the connection (see the module text)
+    let session = Arc::new(CountedSession::connect(test_db_url(&world)).await);
+    // what two consecutive `commits()` cost by themselves (the barrier statement of the second read)
+    let c0 = session.commits().await;
+    let c1 = session.commits().await;
     let mut t = Trace {
         out: String::new(),
         overhead: c1 - c0,
+        session: session.clone(),
         sorted: true,
     };
     let ip = |text: &str| -> Option<std::net::IpAddr> { Some(text.parse().expect("an address")) };
     let policy = |server: &'static str, addr: Option<&'static str>, with_db: bool| {
         let world = &world;
         let reader = &reader;
+        let session = &session;
         async move {
             crate::grpc_modes::resolve_server_policy_probe(
-                &world.db,
+                &session.client,
                 world.id(server),
                 addr.and_then(ip),
                 with_db.then_some(reader),
@@ -184,7 +376,7 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
         policy("s_pinned_reject", Some("198.51.100.7"), false),
     )
     .await;
-    t.run(&world, "an unknown server", policy_of_unknown(&world))
+    t.run(&world, "an unknown server", policy_of_unknown(&session))
         .await;
 
     world
@@ -259,8 +451,9 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
 
     let days = |server: &'static str| {
         let world = &world;
+        let session = &session;
         async move {
-            let held = crate::grpc_modes::load_licence_of_server(&world.db, world.id(server))
+            let held = crate::grpc_modes::load_licence_of_server(&session.client, world.id(server))
                 .await
                 .map(|h| {
                     format!(
@@ -274,7 +467,7 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
                 .unwrap_or_else(|e| format!("error {e}"));
             format!(
                 "compute_license_days {} / {held}",
-                crate::grpc_modes::compute_license_days(&world.db, world.id(server)).await
+                crate::grpc_modes::compute_license_days(&session.client, world.id(server)).await
             )
         }
     };
@@ -328,9 +521,11 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
     // one visible change of the split (finding Q3 of the QA review); no line was added, dropped or changed.
     let world2 = World::create().await;
     world2.seed_geo_rules().await;
+    let session2 = Arc::new(CountedSession::connect(test_db_url(&world2)).await);
     let mut ordered = Trace {
         out: String::new(),
         overhead: t.overhead,
+        session: session2.clone(),
         sorted: false,
     };
     ordered
@@ -338,7 +533,7 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
             &world2,
             "the order of the lines: an unknown level, rules, an address in the database",
             crate::grpc_modes::resolve_server_policy_probe(
-                &world2.db,
+                &session2.client,
                 world2.id("s_bogus"),
                 ip("198.51.100.7"),
                 Some(&reader),
@@ -356,14 +551,206 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
     );
 }
 
-async fn policy_of_unknown(world: &World) -> String {
+/// The connection string of the world's own database.
+fn test_db_url(world: &World) -> &str {
+    world
+        .app
+        .db
+        .as_ref()
+        .expect("a database-backed world")
+        .url()
+}
+
+async fn policy_of_unknown(session: &CountedSession) -> String {
     crate::grpc_modes::resolve_server_policy_probe(
-        &world.db,
+        &session.client,
         Uuid::nil(),
         Some("198.51.100.7".parse().expect("an address")),
         None,
     )
     .await
+}
+
+/// One backend message as the server writes it: the type byte, the length (which counts itself) and the payload.
+fn backend_message(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut message = vec![kind];
+    message.extend(((payload.len() + 4) as u32).to_be_bytes());
+    message.extend(payload);
+    message
+}
+
+/// The reader of the stream on synthetic server output, cut into reads of every size: a statement that returns rows
+/// and commits, one that fails, a transaction block that commits, a failed block that is rolled back, messages with no
+/// payload and payloads that contain the bytes of a header (`Z`, `E`).
+#[test]
+fn qa_the_commit_tally_counts_the_transactions_of_a_stream_whatever_the_size_of_the_reads() {
+    let mut stream = Vec::new();
+    // 1. a SELECT: row description, a row, the command tag, idle: one commit
+    stream.extend(backend_message(
+        b'T',
+        b"\0\x01ZE\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    ));
+    stream.extend(backend_message(b'D', b"\0\x01\0\0\0\x01Z"));
+    stream.extend(backend_message(b'C', b"SELECT 1\0"));
+    stream.extend(backend_message(b'Z', b"I"));
+    // 2. a statement that fails: an error whose text holds `Z` and `E`, idle: a rollback, no commit
+    stream.extend(backend_message(
+        b'E',
+        b"SERROR\0C22012\0Mdivision by zero ZEZE\0\0",
+    ));
+    stream.extend(backend_message(b'Z', b"I"));
+    // 3. a block that commits: BEGIN (in a block), a statement (in a block), COMMIT (idle): ONE commit
+    stream.extend(backend_message(b'1', b""));
+    stream.extend(backend_message(b'2', b""));
+    stream.extend(backend_message(b'Z', b"T"));
+    stream.extend(backend_message(b'N', b"SNOTICE\0Mnothing\0\0"));
+    stream.extend(backend_message(b'Z', b"T"));
+    stream.extend(backend_message(b'C', b"COMMIT\0"));
+    stream.extend(backend_message(b'Z', b"I"));
+    // 4. a block that fails and is rolled back: an error (failed block), another statement refused (failed block),
+    //    ROLLBACK (idle): no commit at all
+    stream.extend(backend_message(b'E', b"SERROR\0\0"));
+    stream.extend(backend_message(b'Z', b"E"));
+    stream.extend(backend_message(
+        b'E',
+        b"SERROR\0Mcurrent transaction is aborted\0\0",
+    ));
+    stream.extend(backend_message(b'Z', b"E"));
+    stream.extend(backend_message(b'C', b"ROLLBACK\0"));
+    stream.extend(backend_message(b'Z', b"I"));
+    // 5. the answer to a statement the client dropped (`CloseComplete`) and a `Sync` with no work: the server counts
+    //    no commit for it (the 3 of 15 that a first version of this counter over-counted)
+    stream.extend(backend_message(b'3', b""));
+    stream.extend(backend_message(b'Z', b"I"));
+    // 6. one more commit
+    stream.extend(backend_message(b'C', b"SELECT 1\0"));
+    stream.extend(backend_message(b'Z', b"I"));
+    for chunk in [1, 2, 3, 4, 5, 6, 7, 11, 64, stream.len()] {
+        let tally = Tally::default();
+        let mut reader = CommitTally::default();
+        for piece in stream.chunks(chunk) {
+            reader.feed(piece, &tally);
+        }
+        assert_eq!(
+            tally.commits.load(Ordering::SeqCst),
+            3,
+            "commits, reads of {chunk} bytes"
+        );
+        assert_eq!(
+            tally.rollbacks.load(Ordering::SeqCst),
+            4,
+            "rollbacks, reads of {chunk} bytes"
+        );
+    }
+}
+
+/// The counter against a real server, while another session of the same database commits as fast as it can: what the
+/// counted session did is counted exactly and what the other one did is not, which a read of `pg_stat_database` cannot
+/// promise (finding F-D2). One simple statement is one transaction; a statement with parameters is two (the server
+/// prepares it, then runs it); a statement that fails commits nothing; a block commits once, at its `COMMIT`.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_session_counter_counts_its_own_transactions_and_nobody_elses() {
+    let db = TestDb::create().await.expect("create the test database");
+    let session = CountedSession::connect(db.url()).await;
+    let other = connect_postgres(db.url(), "grpc-ingress-noise")
+        .await
+        .expect("connect to the test database");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noise = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut statements = 0_u64;
+            while !stop.load(Ordering::SeqCst) {
+                other
+                    .simple_query("SELECT 1")
+                    .await
+                    .expect("the noise statement");
+                statements += 1;
+                tokio::task::yield_now().await;
+            }
+            statements
+        })
+    };
+    // what a read costs by itself
+    let c0 = session.commits().await;
+    let c1 = session.commits().await;
+    let read = c1 - c0;
+    assert_eq!(read, 1, "the barrier is one statement, one transaction");
+    let cost = |before: i64, after: i64| after - before - read;
+
+    let before = session.commits().await;
+    session
+        .client
+        .simple_query("SELECT 2")
+        .await
+        .expect("a simple statement");
+    assert_eq!(
+        cost(before, session.commits().await),
+        1,
+        "a simple statement"
+    );
+
+    let before = session.commits().await;
+    session
+        .client
+        .query_one("SELECT $1::int4", &[&7_i32])
+        .await
+        .expect("a statement with a parameter");
+    assert_eq!(
+        cost(before, session.commits().await),
+        2,
+        "a statement with a parameter: prepared, then run"
+    );
+
+    let before = session.commits().await;
+    session
+        .client
+        .simple_query("SELECT 1/0")
+        .await
+        .expect_err("division by zero");
+    assert_eq!(
+        cost(before, session.commits().await),
+        0,
+        "a statement that fails commits nothing"
+    );
+
+    let before = session.commits().await;
+    session
+        .client
+        .batch_execute("BEGIN; SELECT 1; SELECT 2; COMMIT")
+        .await
+        .expect("a block");
+    assert_eq!(
+        cost(before, session.commits().await),
+        1,
+        "a block: one commit"
+    );
+
+    let before = session.commits().await;
+    session.client.batch_execute("BEGIN").await.expect("begin");
+    session
+        .client
+        .simple_query("SELECT 1/0")
+        .await
+        .expect_err("division by zero in a block");
+    session
+        .client
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("rollback");
+    assert_eq!(
+        cost(before, session.commits().await),
+        0,
+        "a block that failed and was rolled back commits nothing"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let noisy = noise.await.expect("the noise task");
+    assert!(
+        noisy >= 5,
+        "the other session committed only {noisy} times during the measurement: it proves nothing"
+    );
 }
 
 /// The trace recorded from the UNSPLIT functions and from the split ones (identical, one line apart in order: see the
