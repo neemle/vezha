@@ -39192,6 +39192,8 @@ The plain floor was also attacked in both directions with the real tier (the `FL
 
 ### Gates on the tip (`git archive` copy in the container, throw-away repository where a gate needs one, `--locked`, offline, no slack)
 
+The tree measured is `fcca362f` plus the floor file of `193ab340`; the commits after it are this file (no gate reads it). The fmt / check / clippy / arch / ci-guard / dependency-guard rows ran on the working copy of the container one step earlier (`df07d037`, before the self-test gained its three reason cases and before the floor), and the guard rows that depend on those files (`check-ci-guards.sh`, the Redis self-test, `test-toolchain-pin.sh`) were run again after them.
+
 | gate | result |
 |---|---|
 | `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` | OK, OK |
