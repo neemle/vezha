@@ -239,7 +239,7 @@ note = "the inbound HTTP adapters of the business API, one module per domain (VE
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/integration/**"
 layer = "adapters"
-note = "interim home of the Keycloak client until VEZHA-36 O3"
+note = "interim home of the mail client until VEZHA-36 O4, and of the Keycloak facades (thin delegates to the identity ports since VEZHA-36 O3b: the exchanges themselves are in vezha-adapter-keycloak)"
 
 # mcp/ (VEZHA-25 A3, decision Q13): the SQL of the module lives in repo.rs only, mapped to the adapters layer; every other
 # file is the backend layer and holds no statement (mcp_routes_tests::only_repo_rs_holds_sql). One entry per file on

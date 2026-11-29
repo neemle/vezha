@@ -1,6 +1,7 @@
 // VEZHA-37: auth helpers, cookies, CSRF support and the refusal log (slice H3).
 
 use crate::*;
+use vezha_application::{IdentityErrorKind, Ports, TokenGrant};
 use vezha_domain::access::OwnerState;
 use vezha_domain::entities::User;
 
@@ -153,8 +154,11 @@ pub(crate) fn account_row_for(
     }
 }
 
+/// The token endpoint of the identity provider (login, code exchange, refresh): the `IdentityAdmin::exchange_token` port, which adds
+/// the client id and, for a confidential client, the secret. `form` is the grant the handler built (`grant_type` and its fields);
+/// it is read, never extended.
 pub(crate) async fn exchange_oidc_token(
-    oidc: &OidcConfig,
+    ports: &Ports,
     form: &mut Vec<(String, String)>,
     invalid_message: &str,
 ) -> Result<OidcTokenResponse, ApiError> {
@@ -170,45 +174,31 @@ pub(crate) async fn exchange_oidc_token(
             invalid_message,
         ));
     }
-    form.push(("client_id".to_string(), oidc.client_id.clone()));
-    if let Some(secret) = &oidc.client_secret {
-        form.push(("client_secret".to_string(), secret.clone()));
-    }
-
-    let response = oidc
-        .http_client
-        .post(&oidc.token_url)
-        .form(form)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to call OIDC token endpoint");
-            ApiError::internal(0x00010018, "identity provider token exchange failed")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::unauthorized(
-            codes::ERR_INVALID_CREDENTIALS,
-            invalid_message,
-        ));
-    }
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "OIDC token endpoint returned non-success"
-        );
+    let Some(grant) = token_grant_of(form) else {
+        // Not a grant any handler builds (password, authorization code, refresh token): nothing is sent.
+        error!("the token request has no grant type the identity provider port knows");
         return Err(ApiError::internal(
             0x0001001A,
             "identity provider token exchange failed",
         ));
-    }
-
-    let token_response = response.json::<OidcTokenResponse>().await.map_err(|err| {
-        error!(?err, "failed to parse OIDC token response");
-        ApiError::internal(0x0001001B, "identity provider token payload is invalid")
-    })?;
+    };
+    let tokens =
+        ports
+            .identity_admin
+            .exchange_token(&grant)
+            .await
+            .map_err(|error| match error.kind {
+                // the provider refused the credential itself (400 / 401): the caller's own text
+                IdentityErrorKind::Rejected => {
+                    ApiError::unauthorized(codes::ERR_INVALID_CREDENTIALS, invalid_message)
+                }
+                _ => identity_api_error(error),
+            })?;
+    let token_response = OidcTokenResponse {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_in: tokens.expires_in,
+    };
 
     if token_response.access_token.trim().is_empty()
         || token_response.refresh_token.trim().is_empty()
@@ -220,6 +210,33 @@ pub(crate) async fn exchange_oidc_token(
     }
 
     Ok(token_response)
+}
+
+/// The grant a handler's form asks for. A field the handler did not put in is empty (the provider refuses it, as it refused the
+/// form without the field).
+fn token_grant_of(form: &[(String, String)]) -> Option<TokenGrant> {
+    let field = |name: &str| {
+        form.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    };
+    match field("grant_type").as_str() {
+        "password" => Some(TokenGrant::Password {
+            username: field("username"),
+            password: field("password"),
+            scope: field("scope"),
+        }),
+        "authorization_code" => Some(TokenGrant::AuthorizationCode {
+            code: field("code"),
+            code_verifier: field("code_verifier"),
+            redirect_uri: field("redirect_uri"),
+        }),
+        "refresh_token" => Some(TokenGrant::RefreshToken {
+            refresh_token: field("refresh_token"),
+        }),
+        _ => None,
+    }
 }
 
 pub(crate) fn oidc_token_to_auth_response(token_response: OidcTokenResponse) -> AuthResponse {
@@ -250,7 +267,7 @@ pub(crate) async fn ensure_oidc_user_for_access_token(
     token: &str,
     acceptance: InvitationAcceptance,
 ) -> Result<User, ApiError> {
-    let profile = fetch_oidc_profile(&state.oidc, token).await?;
+    let profile = fetch_oidc_profile(&state.ports, token).await?;
     ensure_oidc_user_for_profile(state, &profile, token, acceptance).await
 }
 
@@ -272,7 +289,7 @@ pub(crate) async fn ensure_oidc_user_for_profile(
     let OidcUserSync {
         user: stored,
         admin_unverified,
-    } = ensure_oidc_user_db(pool, oidc, profile, token, acceptance).await?;
+    } = ensure_oidc_user_db(pool, oidc, &state.ports, profile, token, acceptance).await?;
 
     // What THIS request may do: an unverified admin claim grants no elevation, whatever
     // the stored flag says (the answer is for this request only; nothing is written).
@@ -295,7 +312,7 @@ pub(crate) struct OidcUserSync {
 }
 
 pub(crate) async fn fetch_oidc_profile(
-    oidc: &OidcConfig,
+    ports: &Ports,
     token: &str,
 ) -> Result<OidcUserInfoResponse, ApiError> {
     // VEZHA-25 (BA control 5, TL-A3-03): an MCP token (`vzm_...`) is never forwarded to the identity
@@ -309,37 +326,18 @@ pub(crate) async fn fetch_oidc_profile(
     if crate::mcp::token::mentions_token(token) {
         return Err(ApiError::unauthorized(0x0001001E, "invalid access token"));
     }
-    let response = oidc
-        .http_client
-        .get(&oidc.userinfo_url)
-        .bearer_auth(token)
-        .send()
+    // The userinfo endpoint through the TokenVerifier port: every failure is a 401 to the caller's token (`identity_api_error`).
+    let info = ports
+        .token_verifier
+        .userinfo(token)
         .await
-        .map_err(|err| {
-            error!(?err, "failed to call OIDC userinfo endpoint");
-            ApiError::unauthorized(0x0001001D, "invalid access token")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(ApiError::unauthorized(0x0001001E, "invalid access token"));
-    }
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "OIDC userinfo endpoint returned non-success"
-        );
-        return Err(ApiError::unauthorized(0x0001001F, "invalid access token"));
-    }
-
-    let mut profile = response
-        .json::<OidcUserInfoResponse>()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to parse OIDC userinfo response");
-            ApiError::unauthorized(0x00010020, "invalid access token")
-        })?;
+        .map_err(identity_api_error)?;
+    let mut profile = OidcUserInfoResponse {
+        sub: info.sub,
+        email: info.email,
+        name: info.name,
+        email_verified: info.email_verified,
+    };
     profile.email = profile.email.trim().to_lowercase();
 
     if profile.email.is_empty() {
@@ -379,6 +377,7 @@ pub(crate) const UPSERT_OIDC_USER_SQL: &str = "INSERT INTO app_users \
 pub(crate) async fn ensure_oidc_user_db(
     pool: &PgPool,
     oidc: &OidcConfig,
+    ports: &Ports,
     profile: &OidcUserInfoResponse,
     token: &str,
     acceptance: InvitationAcceptance,
@@ -398,7 +397,7 @@ pub(crate) async fn ensure_oidc_user_db(
         // The token's admin claim is authoritative, but only when it was VERIFIED
         // (VEZHA-213): `Unknown` (the JWKS could not be fetched or parsed) writes
         // nothing, so an identity-provider hiccup never demotes (or promotes) anyone.
-        let verdict = verify_admin_role(oidc, token).await;
+        let verdict = verify_admin_role(ports, token).await;
         if let Some(kc_admin) = verdict.decided()
             && user.is_admin != kc_admin
         {
@@ -438,7 +437,7 @@ pub(crate) async fn ensure_oidc_user_db(
         // A brand-new account starts as an ordinary user unless the role is
         // VERIFIED; an unverified claim (VEZHA-213) leaves it unelevated, and the
         // next request that can verify the token syncs it.
-        let verdict = verify_admin_role(oidc, token).await;
+        let verdict = verify_admin_role(ports, token).await;
         admin_unverified = verdict.decided().is_none();
         User {
             id: kc_id,
@@ -614,468 +613,25 @@ pub(crate) fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
     profile.email.clone()
 }
 
-/// What `verify_admin_role` established about a token's admin claim (VEZHA-213).
+/// What `verify_admin_role` established about a token's admin claim (VEZHA-213): the four verdicts of the application crate
+/// (`Admin`, `NotAdmin`, `Unknown`, `NoClaim`; "the token says no" and "the token could not be checked" are different facts and
+/// the caller must not treat them alike).
+pub(crate) use vezha_application::AdminVerdict;
+
+/// Verifies the token's signature against Keycloak's key set, then checks for the `platform-admin` role inside
+/// `realm_access.roles` (TASK-039-H, defence in depth): the TokenVerifier port, whose adapter holds the key-set cache, the
+/// issuer and audience rules and the one warning of an `Unknown` verdict. Only `AdminVerdict::Admin` elevates; see the port
+/// (`vezha_application::TokenVerifier::verify_admin_role`) and `rust-backend/TESTING.md` (`## VEZHA-36 O3`, `O3b`) for the verdicts.
 ///
-/// Three answers, because "the token says the user is not an admin" and "the token
-/// could not be checked" are different facts and the caller must not treat them alike:
-/// demoting a stored admin because the identity provider's key set was unreachable for
-/// a moment is a false demotion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdminVerdict {
-    /// Verified: the signature, issuer and expiry check out and
-    /// `realm_access.roles` contains `platform-admin`.
-    Admin,
-    /// A decision against admin: the token was checked and does not carry the role,
-    /// OR it failed authentication (no `kid`, a `kid` the key set does not publish,
-    /// a bad signature, an expired token, the wrong issuer, ...). Either way this
-    /// request is not elevated, and the stored flag follows (a verified non-admin is
-    /// demoted, as ever).
-    NotAdmin,
-    /// Could not verify: the JWKS endpoint could not be fetched or parsed, so the token
-    /// was never checked. This request is not elevated, and nothing is written: the
-    /// stored flag is neither cleared nor set.
-    Unknown,
-    /// Verified, and silent: the token authenticates but carries no `realm_access.roles`
-    /// claim at all (VEZHA-219: a client of the same realm whose scope leaves the realm
-    /// roles out, such as a CLI or service client). It says nothing about the role either
-    /// way, so this request is not elevated (fail closed) and nothing is written: only a
-    /// token that carries the role list may grant or take the stored flag, otherwise a
-    /// narrower-scope client of an admin would end their dashboard and tunnels at the next
-    /// tick. A role list that is present and lacks `platform-admin` is `NotAdmin`.
-    NoClaim,
+/// Callers keep the order the QA of O3 pinned: `fetch_oidc_profile` (userinfo, which the provider answers 401 for a token it did
+/// not sign) runs BEFORE this on every path, so only a token the provider accepts reaches the local check (an ID token is `Admin`
+/// to the local check, and the garbage-kid budget of the key-set cache is only reachable through the provider's own acceptance).
+pub(crate) async fn verify_admin_role(ports: &Ports, token: &str) -> AdminVerdict {
+    ports.token_verifier.verify_admin_role(token).await
 }
-
-impl AdminVerdict {
-    /// Only a verified admin elevates the request.
-    pub(crate) fn is_admin(self) -> bool {
-        self == AdminVerdict::Admin
-    }
-
-    /// The verdict as a decision to act on (`Some(is_admin)`), `None` for `Unknown` and
-    /// `NoClaim`.
-    pub(crate) fn decided(self) -> Option<bool> {
-        match self {
-            AdminVerdict::Admin => Some(true),
-            AdminVerdict::NotAdmin => Some(false),
-            AdminVerdict::Unknown | AdminVerdict::NoClaim => None,
-        }
-    }
-}
-
-/// Verify the token's signature against Keycloak's JWKS, then check
-/// for the `platform-admin` role inside `realm_access.roles`.
-/// (TASK-039-H — defence-in-depth.)
-///
-/// Only `AdminVerdict::Admin` elevates. The other two answers both deny
-/// elevation for the request; they differ in what the caller may do with the
-/// STORED flag (VEZHA-213):
-///
-/// `NotAdmin` (a decision; the stored flag follows it):
-///   * Token has no `kid` header, or its header does not parse.
-///   * The JWKS was fetched (or is fresh) and has no key for the token's `kid`.
-///   * Signature verification fails (alg mismatch, tampered token,
-///     wrong key, expired, wrong issuer): a failed authentication.
-///   * `realm_access.roles` is present and doesn't contain `platform-admin`.
-///
-/// `NoClaim` (VEZHA-219; the token is valid and silent: no `realm_access.roles` at all, as
-/// from a client whose scope leaves the realm roles out; not elevated, nothing is written, so
-/// a narrower-scope client of an admin cannot demote them and end their sessions).
-///
-/// `Unknown` (the token was NOT checked; nothing is written):
-///   * The JWKS endpoint could not be fetched (transport error, timeout,
-///     non-2xx) or its body could not be parsed, or it holds no usable RSA key (an
-///     empty key set cannot verify anything). The cache is left as it was.
-///
-/// Note on issuer validation: Keycloak token-bound issuers can be
-/// either the internal or external URL depending on deployment, so
-/// we accept either. `aud`/`azp` are validated ONLY when `OIDC_AUDIENCE` is set
-/// (VEZHA-55; Keycloak's default audience policy doesn't include our backend's
-/// client_id, so an unset variable keeps the old behaviour): a token for none of the
-/// configured audiences is `NoClaim` (not elevated, nothing written). The exp
-/// check is automatic via jsonwebtoken's `validate_exp = true`.
-pub(crate) async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
-    let header = match jsonwebtoken::decode_header(token) {
-        Ok(h) => h,
-        Err(_) => return AdminVerdict::NotAdmin,
-    };
-    let Some(kid) = header.kid else {
-        return AdminVerdict::NotAdmin;
-    };
-
-    // Try the cache once; on miss, refresh and try again. We don't
-    // refresh on every call — only when the kid isn't in the cache or
-    // the cache is older than JWKS_CACHE_TTL.
-    let key = match get_jwks_key(oidc, &kid).await {
-        Ok(Some(k)) => k,
-        // The key set answered and does not publish this kid.
-        Ok(None) => return AdminVerdict::NotAdmin,
-        Err(unavailable) => {
-            warn_admin_unverified(oidc, &unavailable);
-            return AdminVerdict::Unknown;
-        }
-    };
-
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    validation.set_issuer(&[oidc.issuer_url.as_str(), oidc.external_issuer_url.as_str()]);
-    // The library does not enforce `aud` — Keycloak puts client_id there only for
-    // tokens issued for this client, but tokens issued for other
-    // realm clients (CLI, kcadm, service accounts) won't match. When `OIDC_AUDIENCE`
-    // is set it is checked below, from the claims, once the signature has verified
-    // (VEZHA-55).
-    validation.validate_aud = false;
-
-    #[derive(serde::Deserialize)]
-    struct Claims {
-        #[serde(default)]
-        realm_access: Option<RealmAccess>,
-        #[serde(default)]
-        aud: Option<serde_json::Value>,
-        #[serde(default)]
-        azp: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct RealmAccess {
-        #[serde(default)]
-        roles: Option<Vec<String>>,
-    }
-
-    match jsonwebtoken::decode::<Claims>(token, &key, &validation) {
-        Ok(data) => {
-            // `OIDC_AUDIENCE` set (VEZHA-55): the token must be for one of those audiences
-            // (`aud` is, or lists, one of them) or issued to one of those clients (`azp`).
-            // Anything else gets no elevation and, like a client whose scope leaves the roles
-            // out, writes nothing: `NoClaim` (a token of another client of the realm must not
-            // demote a stored admin). It never grants authentication.
-            if !oidc.audiences.is_empty()
-                && !token_audience_matches(
-                    &oidc.audiences,
-                    data.claims.aud.as_ref(),
-                    data.claims.azp.as_deref(),
-                )
-            {
-                return AdminVerdict::NoClaim;
-            }
-            // No `realm_access.roles` at all (VEZHA-219): the token is silent, not a "no".
-            let Some(roles) = data.claims.realm_access.and_then(|ra| ra.roles) else {
-                return AdminVerdict::NoClaim;
-            };
-            if roles.iter().any(|r| r == PLATFORM_ADMIN_REALM_ROLE) {
-                AdminVerdict::Admin
-            } else {
-                AdminVerdict::NotAdmin
-            }
-        }
-        // A failed authentication (signature, expiry, issuer, ...): not Unknown.
-        Err(_) => AdminVerdict::NotAdmin,
-    }
-}
-
-/// Whether a token's `aud` (a string or a list of strings) holds one of the configured
-/// audiences, or its `azp` is one of them (VEZHA-55). A missing or malformed claim matches
-/// nothing.
-pub(crate) fn token_audience_matches(
-    configured: &[String],
-    aud: Option<&serde_json::Value>,
-    azp: Option<&str>,
-) -> bool {
-    let in_aud = match aud {
-        Some(serde_json::Value::String(one)) => configured.iter().any(|c| c == one),
-        Some(serde_json::Value::Array(list)) => list
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .any(|one| configured.iter().any(|c| c == one)),
-        _ => false,
-    };
-    in_aud || azp.is_some_and(|azp| configured.iter().any(|c| c == azp))
-}
-
-/// Why the JWKS could not be used: the endpoint did not give a key set (VEZHA-213).
-/// Carries the cause for the log only; it never holds a token or a claim.
-pub(crate) struct JwksUnavailable(pub(crate) String);
-
-/// The one warning of an `AdminVerdict::Unknown` (rate limited per config). Names
-/// the consequence for the operator and logs the cause (the JWKS URL and the fetch
-/// or parse error); never the token, never a claim.
-pub(crate) fn warn_admin_unverified(oidc: &OidcConfig, cause: &JwksUnavailable) {
-    let Some(held_back) = oidc
-        .admin_unverified_warn
-        .admit(Instant::now(), ADMIN_UNVERIFIED_WARN_WINDOW)
-    else {
-        return;
-    };
-    warn!(
-        jwks_url = %oidc.jwks_url,
-        cause = %cause.0,
-        similar_warnings_held_back = held_back,
-        "could not verify the admin role (JWKS unavailable); this request is not elevated \
-         and the stored admin flag is left unchanged"
-    );
-}
-
-/// Whether a key set fetched at `fetched_at` is still inside the configured lifetime.
-pub(crate) fn jwks_is_fresh(oidc: &OidcConfig, fetched_at: Option<Instant>) -> bool {
-    fetched_at.is_some_and(|t| oidc.jwks_clock.now().saturating_duration_since(t) < oidc.jwks_ttl)
-}
-
-/// Look up a JWK by `kid`. On cache miss or stale cache, refetch the
-/// JWKS once and look again. `Ok(None)`: the key set (fresh or just fetched)
-/// publishes no such key. `Err`: the JWKS endpoint could not be fetched or its
-/// body parsed; the cache is left exactly as it was.
-pub(crate) async fn get_jwks_key(
-    oidc: &OidcConfig,
-    kid: &str,
-) -> Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable> {
-    {
-        let cache = oidc.jwks_cache.read().await;
-        let fresh = jwks_is_fresh(oidc, cache.fetched_at);
-        if fresh {
-            if let Some(k) = cache.keys.get(kid) {
-                return Ok(Some(k.clone()));
-            }
-            // Cache fresh but kid missing — Keycloak rotated keys.
-            // Fall through to refresh.
-        }
-    }
-
-    // Slow path, single flight (VEZHA-55 batch 4). The write lock of the cache is held only to
-    // DECIDE and to SWAP, never across the network call: the single-flight mutex is what is held
-    // while the identity provider is asked, so a slow or blackholed endpoint blocks the callers
-    // that need a fetch (one fetch at a time, each of them then sees its outcome) and nobody
-    // else. A caller that gets its turn first re-decides: the fetch before it may have refreshed
-    // the keys (it returns them) or failed (the negative cache answers `Unknown` at once, so a
-    // failing endpoint is asked once per `JWKS_FAILURE_BACKOFF`, not once per request).
-    let flight = oidc.jwks_cache.read().await.flight.clone();
-    let _turn = flight.lock().await;
-    {
-        let mut cache = oidc.jwks_cache.write().await;
-        match jwks_plan(oidc, &mut cache, kid) {
-            JwksStep::Done(answer) => return answer,
-            JwksStep::Fetch => {}
-        }
-    }
-    let fetched = refresh_jwks(&oidc.http_client, &oidc.jwks_url).await;
-    let mut cache = oidc.jwks_cache.write().await;
-    match fetched {
-        Ok(new_keys) => {
-            cache.keys = new_keys;
-            cache.fetched_at = Some(oidc.jwks_clock.now());
-            cache.last_failure = None;
-            Ok(cache.keys.get(kid).cloned())
-        }
-        // The keys are not touched: a failed fetch neither empties the cache nor marks it
-        // fresh. It is remembered for `JWKS_FAILURE_BACKOFF`.
-        Err(err) => {
-            let cause = format!("{err:#}");
-            cache.last_failure = Some((oidc.jwks_clock.now(), cause.clone()));
-            Err(JwksUnavailable(cause))
-        }
-    }
-}
-
-/// What `get_jwks_key` does next, decided under the cache's write lock.
-pub(crate) enum JwksStep {
-    /// The answer is known without asking the identity provider.
-    Done(Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable>),
-    /// The key set has to be fetched.
-    Fetch,
-}
-
-pub(crate) fn jwks_plan(oidc: &OidcConfig, cache: &mut JwksCacheInner, kid: &str) -> JwksStep {
-    let fresh = jwks_is_fresh(oidc, cache.fetched_at);
-    if fresh && let Some(key) = cache.keys.get(kid) {
-        // refreshed by the fetch that held the flight before this caller
-        return JwksStep::Done(Ok(Some(key.clone())));
-    }
-    // the negative cache: the last fetch failed a moment ago, do not ask again yet
-    let now = oidc.jwks_clock.now();
-    if let Some((failed_at, cause)) = &cache.last_failure
-        && now.saturating_duration_since(*failed_at) < JWKS_FAILURE_BACKOFF
-    {
-        return JwksStep::Done(Err(JwksUnavailable(format!(
-            "{cause} (not asked again for {} s after this failure)",
-            JWKS_FAILURE_BACKOFF.as_secs()
-        ))));
-    }
-    if fresh {
-        // A fresh key set without this kid (a rotation, or a flood of made-up kids): the
-        // refetch is allowed a bounded number of times per window (VEZHA-55).
-        let (started, used) = match cache.unknown_kid_window {
-            Some((started, used))
-                if now.saturating_duration_since(started) < JWKS_UNKNOWN_KID_WINDOW =>
-            {
-                (started, used)
-            }
-            _ => (now, 0),
-        };
-        if used >= JWKS_UNKNOWN_KID_BURST {
-            cache.unknown_kid_window = Some((started, used));
-            return JwksStep::Done(Err(JwksUnavailable(
-                "unknown key id: the forced refetch budget of this window is used up".into(),
-            )));
-        }
-        cache.unknown_kid_window = Some((started, used + 1));
-    }
-    JwksStep::Fetch
-}
-
-/// Fetch and parse Keycloak's JWKS endpoint. Only RSA RS256 keys are
-/// extracted; other types are ignored (Keycloak ships HS, ES, and EdDSA
-/// JWKs in its rotation set, but our token alg pin is RS256).
-pub(crate) async fn refresh_jwks(
-    http: &HttpClient,
-    url: &str,
-) -> Result<HashMap<String, jsonwebtoken::DecodingKey>, anyhow::Error> {
-    #[derive(serde::Deserialize)]
-    struct Jwks {
-        keys: Vec<JwkEntry>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct JwkEntry {
-        kid: Option<String>,
-        kty: Option<String>,
-        // RSA modulus + exponent, base64url-encoded. Skipped for non-RSA.
-        n: Option<String>,
-        e: Option<String>,
-    }
-    let response = http.get(url).send().await.context("fetch JWKS")?;
-    if !response.status().is_success() {
-        return Err(anyhow!("JWKS HTTP {}", response.status()));
-    }
-    let jwks: Jwks = response.json().await.context("parse JWKS body")?;
-    let mut out = HashMap::new();
-    for jwk in jwks.keys {
-        let (Some(kid), Some(kty)) = (jwk.kid, jwk.kty) else {
-            continue;
-        };
-        if kty != "RSA" {
-            continue;
-        }
-        let (Some(n), Some(e)) = (jwk.n, jwk.e) else {
-            continue;
-        };
-        if let Ok(key) = jsonwebtoken::DecodingKey::from_rsa_components(&n, &e) {
-            out.insert(kid, key);
-        }
-    }
-    // A key set with no usable key (`{"keys":[]}`, only non-RSA keys, ...) cannot verify
-    // any token. A realm always publishes an active RSA signing key, so this is a broken
-    // answer (a proxy, a half-started identity provider), not a statement about the
-    // token: it is "could not verify", the same as a failed fetch (VEZHA-213 TL review).
-    // Accepting it would also overwrite the cached keys with nothing and mark the empty
-    // set fresh, and every stored admin would be demoted on the strength of it.
-    if out.is_empty() {
-        return Err(anyhow!("JWKS has no usable RSA key"));
-    }
-    Ok(out)
-}
-
-/// One "could not verify the admin role" warning per this long (VEZHA-213).
-pub(crate) const ADMIN_UNVERIFIED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 /// One "accepting pending cluster invitations failed" warning per this long (VEZHA-70 batch 4).
 pub(crate) const ACCEPTANCE_FAILED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
-
-pub(crate) struct JwksCacheInner {
-    /// kid -> decoding key. Empty until first refresh.
-    pub(crate) keys: HashMap<String, jsonwebtoken::DecodingKey>,
-    /// Instant of last successful fetch. None means "never fetched".
-    pub(crate) fetched_at: Option<Instant>,
-    /// Start of the current window of forced refetches for unknown kids, and how many of
-    /// them it has used (VEZHA-55: a flood of unknown kids must not hammer the IdP).
-    pub(crate) unknown_kid_window: Option<(Instant, u32)>,
-    /// When the last fetch FAILED and why (VEZHA-55 batch 4: the negative cache). Within
-    /// `JWKS_FAILURE_BACKOFF` of it no fetch is made: a verification that needs one is `Unknown`
-    /// at once. Cleared by the next successful fetch. The keys and `fetched_at` are not touched.
-    pub(crate) last_failure: Option<(Instant, String)>,
-    /// Single flight: whoever holds it is the only one fetching. Held across the network call
-    /// INSTEAD of the cache's write lock, so the readers of a fresh cache are never queued
-    /// behind a slow or blackholed identity provider.
-    pub(crate) flight: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl JwksCacheInner {
-    pub(crate) fn empty() -> Self {
-        Self {
-            keys: HashMap::new(),
-            fetched_at: None,
-            unknown_kid_window: None,
-            last_failure: None,
-            flight: Arc::new(tokio::sync::Mutex::new(())),
-        }
-    }
-}
-
-/// After a FAILED fetch of the key set the identity provider is not asked again for this long
-/// (VEZHA-55 batch 4): while it is slow or down every authenticated request that reaches
-/// `verify_admin_role` would otherwise retry the fetch (10 s each) one after the other.
-pub(crate) const JWKS_FAILURE_BACKOFF: StdDuration = StdDuration::from_secs(10);
-
-/// The DEFAULT lifetime of the cached key set (VEZHA-55: it was 1 h): a key withdrawn at
-/// the identity provider stops verifying admin tokens after this long. `OIDC_JWKS_TTL_SECONDS`
-/// overrides it within `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
-pub(crate) const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(300);
-
-/// Floor and ceiling of `OIDC_JWKS_TTL_SECONDS` (a value outside is clamped).
-pub(crate) const JWKS_TTL_MIN: StdDuration = StdDuration::from_secs(60);
-
-pub(crate) const JWKS_TTL_MAX: StdDuration = StdDuration::from_secs(3600);
-
-/// A kid the fresh cache lacks forces a refetch (a key rotation), but at most this many
-/// times per `JWKS_UNKNOWN_KID_WINDOW` per process; past it the token is "could not verify"
-/// (`AdminVerdict::Unknown`: not elevated, nothing written) without a call to the IdP.
-pub(crate) const JWKS_UNKNOWN_KID_BURST: u32 = 8;
-
-pub(crate) const JWKS_UNKNOWN_KID_WINDOW: StdDuration = StdDuration::from_secs(60);
-
-/// The clock of the JWKS cache: the monotonic clock plus an offset that only a test moves
-/// (`advance`), so a test ages the cache past its lifetime without sleeping.
-#[derive(Default)]
-pub(crate) struct JwksClock {
-    pub(crate) offset_millis: std::sync::atomic::AtomicU64,
-}
-
-impl JwksClock {
-    pub(crate) fn now(&self) -> Instant {
-        Instant::now()
-            + StdDuration::from_millis(self.offset_millis.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn advance(&self, by: StdDuration) {
-        self.offset_millis.fetch_add(
-            u64::try_from(by.as_millis()).unwrap_or(u64::MAX),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    }
-}
-
-/// `OIDC_JWKS_TTL_SECONDS` as a lifetime: absent or unparsable -> the default (an
-/// unparsable value is logged), anything else clamped to `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
-pub(crate) fn jwks_ttl_from_setting(raw: Option<&str>) -> StdDuration {
-    let Some(raw) = raw else {
-        return JWKS_CACHE_TTL;
-    };
-    match raw.trim().parse::<u64>() {
-        Ok(seconds) => StdDuration::from_secs(seconds).clamp(JWKS_TTL_MIN, JWKS_TTL_MAX),
-        Err(_) => {
-            warn!("OIDC_JWKS_TTL_SECONDS is not a whole number of seconds; using the default");
-            JWKS_CACHE_TTL
-        }
-    }
-}
-
-/// `OIDC_AUDIENCE`: comma-separated, blanks dropped.
-pub(crate) fn audiences_from_setting(raw: Option<&str>) -> Vec<String> {
-    raw.map(|list| {
-        list.split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
-    .unwrap_or_default()
-}
 
 /// The bound on one call to the identity provider (userinfo, JWKS, token, admin API).
 #[cfg(not(test))]

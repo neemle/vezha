@@ -15,20 +15,23 @@
 //!
 //! Recording: `VEZHA_IDENTITY_GOLDEN_OUT=<path>` writes the rows instead of comparing them.
 
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::idp_standing::IdpStanding;
-use crate::oidc_stub::TokenSpec;
+use crate::oidc_stub::{IdentityRig, TokenSpec};
 use crate::*;
 
 const GOLDEN: &str = include_str!("identity_real_golden.txt");
 
 // ---- the handle the facades take: the ONLY lines of this file O3b changes ------------------------------------------------
 
-type Handle = Arc<OidcConfig>;
+/// What the facades take as their first argument (O3b): the identity provider as the composition root builds it, whose `Ports` the
+/// facades call. (Recorded with the reference configuration, `Arc<OidcConfig>`, in these two lines.)
+type Handle = Arc<IdentityRig>;
 
 fn handle(settings: OidcSettings) -> Handle {
-    build_oidc_config_from(settings).expect("the settings build")
+    IdentityRig::build(settings)
 }
 
 // ---- the server and the variants of the configuration -----------------------------------------------------------------------
@@ -127,7 +130,8 @@ impl Rows {
                 .append(true)
                 .open(&path)
                 .expect("open the golden rows file");
-            file.write_all(actual.as_bytes()).expect("write the golden rows");
+            file.write_all(actual.as_bytes())
+                .expect("write the golden rows");
             println!("appended {} golden rows to {path}", self.1.len());
             return;
         }
@@ -333,7 +337,10 @@ async fn real_keycloak_golden_admin_exchanges() {
     );
     t.row(
         "create_user / the address in another case",
-        unit(create_keycloak_user(&h, &tok, &dup.to_uppercase(), "Contract-Pw-1", "Du Plicate").await),
+        unit(
+            create_keycloak_user(&h, &tok, &dup.to_uppercase(), "Contract-Pw-1", "Du Plicate")
+                .await,
+        ),
     );
     t.row(
         "create_user / a refused admin token",
@@ -371,12 +378,20 @@ async fn real_keycloak_golden_admin_exchanges() {
     );
 
     // 8: role grant and remove, the resulting mapping on the server
-    for (name, grant) in [("grant", true), ("remove", false), ("remove again", false), ("grant", true)] {
+    for (name, grant) in [
+        ("grant", true),
+        ("remove", false),
+        ("remove again", false),
+        ("grant", true),
+    ] {
         t.row(
             &format!("set_platform_admin_role / {name}"),
             unit(keycloak_set_platform_admin_role(&h, &tok, &id, grant).await),
         );
-        t.row(&format!("roles on the server after {name}"), raw.roles_of(&id).await);
+        t.row(
+            &format!("roles on the server after {name}"),
+            raw.roles_of(&id).await,
+        );
     }
     t.row(
         "set_platform_admin_role / an unknown user (404 is NOT success)",
@@ -389,8 +404,14 @@ async fn real_keycloak_golden_admin_exchanges() {
 
     // 9: user exists
     let exists = |r: Result<bool, ApiError>| r.map_err(|e| err(&e));
-    t.row("user_exists / present", exists(keycloak_user_exists(&h, &tok, &id).await));
-    t.row("user_exists / unknown", exists(keycloak_user_exists(&h, &tok, &ghost).await));
+    t.row(
+        "user_exists / present",
+        exists(keycloak_user_exists(&h, &tok, &id).await),
+    );
+    t.row(
+        "user_exists / unknown",
+        exists(keycloak_user_exists(&h, &tok, &ghost).await),
+    );
     t.row(
         "user_exists / a refused admin token",
         exists(keycloak_user_exists(&h, bad_tok, &id).await),
@@ -414,7 +435,9 @@ async fn real_keycloak_golden_admin_exchanges() {
         "idp_standing / an enabled user",
         standing(state.account(&h, uuid).await),
     );
-    keycloak_set_user_enabled(&h, &tok, &id, false).await.unwrap();
+    keycloak_set_user_enabled(&h, &tok, &id, false)
+        .await
+        .unwrap();
     state.forget(uuid);
     t.row(
         "idp_standing / a disabled user",
@@ -480,8 +503,14 @@ async fn real_keycloak_golden_token_endpoint_userinfo_and_verify() {
         ]
     };
     let shape_t = |r: Result<OidcTokenResponse, ApiError>| {
-        r.map(|t| (!t.access_token.is_empty(), !t.refresh_token.is_empty(), t.expires_in > 0))
-            .map_err(|e| err(&e))
+        r.map(|t| {
+            (
+                !t.access_token.is_empty(),
+                !t.refresh_token.is_empty(),
+                t.expires_in > 0,
+            )
+        })
+        .map_err(|e| err(&e))
     };
     let mut form = pw_form(&admin_mail, "Contract-Pw-1");
     t.row(
@@ -510,7 +539,10 @@ async fn real_keycloak_golden_token_endpoint_userinfo_and_verify() {
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), "bogus".to_string()),
         ("code_verifier".to_string(), "v".repeat(50)),
-        ("redirect_uri".to_string(), "http://localhost/cb".to_string()),
+        (
+            "redirect_uri".to_string(),
+            "http://localhost/cb".to_string(),
+        ),
     ];
     t.row(
         "token endpoint / a bogus authorization code",
@@ -566,32 +598,51 @@ async fn real_keycloak_golden_token_endpoint_userinfo_and_verify() {
     };
     for (name, token) in [
         ("an admin's access token", admin_tokens.access_token.clone()),
-        ("a plain user's access token", plain_tokens.access_token.clone()),
+        (
+            "a plain user's access token",
+            plain_tokens.access_token.clone(),
+        ),
         ("a garbage token", "garbage".to_string()),
         ("the id token offered as an access token", id_token.clone()),
-        ("the refresh token offered as an access token", admin_tokens.refresh_token.clone()),
+        (
+            "the refresh token offered as an access token",
+            admin_tokens.refresh_token.clone(),
+        ),
         ("an empty token", String::new()),
     ] {
         let got = profile(fetch_oidc_profile(&h, &token).await);
         // the subject and the address differ per run: compare their SHAPE
         let shown = got.map(|(sub, mail, name, verified)| {
-            (Uuid::parse_str(&sub).is_ok(), mail.ends_with("@real.example.test"), name, verified)
+            (
+                Uuid::parse_str(&sub).is_ok(),
+                mail.ends_with("@real.example.test"),
+                name,
+                verified,
+            )
         });
         t.row(&format!("userinfo / {name}"), shown);
     }
     t.row(
         "userinfo / unreachable",
-        profile(fetch_oidc_profile(&down.handle(), &admin_tokens.access_token).await)
-            .map(|_| ()),
+        profile(fetch_oidc_profile(&down.handle(), &admin_tokens.access_token).await).map(|_| ()),
     );
 
     // 13 + the local check: the verdicts over real tokens
     for (name, token) in [
         ("an admin's access token", admin_tokens.access_token.clone()),
-        ("a plain user's access token", plain_tokens.access_token.clone()),
+        (
+            "a plain user's access token",
+            plain_tokens.access_token.clone(),
+        ),
         ("the id token of an admin", id_token.clone()),
-        ("the refresh token (HS512)", admin_tokens.refresh_token.clone()),
-        ("a master realm token (other realm, other key)", master_token),
+        (
+            "the refresh token (HS512)",
+            admin_tokens.refresh_token.clone(),
+        ),
+        (
+            "a master realm token (other realm, other key)",
+            master_token,
+        ),
         ("the service account's token", tok.clone()),
         ("garbage", "a.b.c".to_string()),
         ("empty", String::new()),
@@ -602,14 +653,21 @@ async fn real_keycloak_golden_token_endpoint_userinfo_and_verify() {
         );
     }
     // the audience rule, the same configuration on every side
-    for aud in [vec!["vezha-api".to_string()], vec!["account".to_string()], vec!["nobody".to_string()]] {
+    for aud in [
+        vec!["vezha-api".to_string()],
+        vec!["account".to_string()],
+        vec!["nobody".to_string()],
+    ] {
         let v = Variant {
             audiences: aud.clone(),
             ..Variant::good()
         };
         t.row(
             &format!("verify_admin_role / audience {aud:?}"),
-            format!("{:?}", verify_admin_role(&v.handle(), &admin_tokens.access_token).await),
+            format!(
+                "{:?}",
+                verify_admin_role(&v.handle(), &admin_tokens.access_token).await
+            ),
         );
     }
     // a stub-minted token is not one of this realm's: the key is not published here
@@ -622,4 +680,279 @@ async fn real_keycloak_golden_token_endpoint_userinfo_and_verify() {
         format!("{:?}", verify_admin_role(&h, &stub_token).await),
     );
     t.finish();
+}
+
+// ---- end to end: the backend's auth paths through the router, the database and the REAL Keycloak ------------------------------
+
+/// The auth paths of the backend with the migrated wiring, over a disposable Postgres and a real Keycloak 26.1: the state is built by
+/// the PRODUCTION assembly (`build_app_state_with_clock`: the settings -> ONE `KeycloakIdentity` behind both identity ports of `Ports`),
+/// and every identity-provider exchange below goes through a handler or a facade into the port and the adapter:
+///
+/// * the registration's two calls (admin token with the service account, create user + password: `create_keycloak_user`);
+/// * the login (the token endpoint of the backend's own client, userinfo, the local check of the role, the user row);
+/// * an authenticated request (userinfo, the key set and the verdict) as an administrator and as an ordinary user;
+/// * the role change route (the realm role granted and removed AT Keycloak, the stored flag after it);
+/// * block, unblock and delete through the admin routes (`PUT /users/{id}` with `enabled`, `DELETE /users/{id}`), the account the
+///   watchdog sees at each step (`IdpStanding` -> `user_account`), and the 5-minute reconciliation (`user_exists`).
+///
+/// Needs VEZHA_TEST_DATABASE_URL as well as VEZHA_TEST_KEYCLOAK_URL; run by `scripts/ci/adapter-keycloak-tests.sh`.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_KEYCLOAK_URL and VEZHA_TEST_DATABASE_URL (see rust-backend/TESTING.md, scripts/ci/adapter-keycloak-tests.sh)"]
+async fn real_keycloak_e2e_the_auth_paths_through_the_router_the_database_and_keycloak() {
+    use crate::http_harness::{TestApp, TestRequest, next_client_ip};
+    use crate::pg_test_harness::TestDb;
+
+    let db = TestDb::create().await.expect("create the test database");
+    let mut builder = TestApp::builder()
+        .database(db)
+        .config_value("OIDC_ISSUER_URL", &format!("{}/realms/vezha", base()))
+        .config_value("OIDC_CLIENT_ID", "vezha-api")
+        .config_value("KEYCLOAK_SERVICE_CLIENT_ID", "vezha-service")
+        .config_value("KEYCLOAK_SERVICE_CLIENT_SECRET", "test-only-service-secret");
+    if let Ok(external) = std::env::var("VEZHA_TEST_EXTERNAL_ISSUER") {
+        builder = builder.config_value("OIDC_EXTERNAL_ISSUER_URL", &external);
+    }
+    let app = builder.build().await;
+    let ports = app.state.ports.clone();
+    let raw = Raw::new().await;
+    let call = |method: &'static str, path: String, token: Option<String>, body: Option<String>| {
+        let app = &app;
+        async move {
+            let mut request = TestRequest::new(method, &path).client_ip(&next_client_ip());
+            if let Some(token) = &token {
+                request = request.bearer(token);
+            }
+            if let Some(body) = &body {
+                request = request.json_body(body);
+            }
+            let response = app.fetch(request).await;
+            (response.status, response.json())
+        }
+    };
+    let login = |email: String, password: &'static str| {
+        let call = &call;
+        async move {
+            call(
+                "POST",
+                "/api/auth/login".to_string(),
+                None,
+                Some(json!({"email": email, "password": password}).to_string()),
+            )
+            .await
+        }
+    };
+
+    // the registration's two calls (the handler needs a process-wide switch; the facades are what it calls)
+    let (admin_mail, plain_mail, victim_mail) =
+        (email("e2e-adm"), email("e2e-pln"), email("e2e-vic"));
+    let tok = get_keycloak_admin_token(&ports)
+        .await
+        .expect("the service account's admin token");
+    for (mail, name) in [
+        (&admin_mail, "E2e Admin"),
+        (&plain_mail, "E2e Plain"),
+        (&victim_mail, "E2e Victim"),
+    ] {
+        create_keycloak_user(&ports, &tok, mail, "Contract-Pw-1", name)
+            .await
+            .expect("create");
+    }
+    let admin_id = raw.find(&admin_mail).await.unwrap();
+    let plain_id = raw.find(&plain_mail).await.unwrap();
+    let victim_id = raw.find(&victim_mail).await.unwrap();
+    keycloak_set_platform_admin_role(&ports, &tok, &admin_id, true)
+        .await
+        .expect("grant");
+
+    // the login: token endpoint -> userinfo -> the verdict of the local check -> the row
+    let (status, admin_login) = login(admin_mail.clone(), "Contract-Pw-1").await;
+    assert_eq!(status, StatusCode::OK, "{admin_login}");
+    let admin_token = admin_login["accessToken"]
+        .as_str()
+        .or_else(|| admin_login["access_token"].as_str())
+        .expect("an access token")
+        .to_string();
+    let (status, plain_login) = login(plain_mail.clone(), "Contract-Pw-1").await;
+    assert_eq!(status, StatusCode::OK, "{plain_login}");
+    let plain_token = plain_login["accessToken"]
+        .as_str()
+        .or_else(|| plain_login["access_token"].as_str())
+        .expect("an access token")
+        .to_string();
+    let (status, bad) = login(plain_mail.clone(), "not-the-password").await;
+    assert_eq!(
+        (status, bad["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("0x00010019")),
+        "{bad}"
+    );
+
+    // authenticated requests: the administrator is one (the realm role in a real token), the other is not
+    let (status, me) = call(
+        "GET",
+        "/api/auth/me".into(),
+        Some(admin_token.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, me["isPlatformAdmin"].as_bool(), me["id"].as_str()),
+        (StatusCode::OK, Some(true), Some(admin_id.as_str())),
+        "{me}"
+    );
+    let (status, me) = call(
+        "GET",
+        "/api/auth/me".into(),
+        Some(plain_token.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, me["isPlatformAdmin"].as_bool(), me["id"].as_str()),
+        (StatusCode::OK, Some(false), Some(plain_id.as_str())),
+        "{me}"
+    );
+    let admin_route = "/api/platform-admin/servers/disk-usage".to_string();
+    let (status, _) = call("GET", admin_route.clone(), Some(admin_token.clone()), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an administrator reaches the admin route"
+    );
+    let (status, refused) = call("GET", admin_route, Some(plain_token.clone()), None).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("0x00080038")),
+        "{refused}"
+    );
+    let (status, garbage) = call("GET", "/api/auth/me".into(), Some("garbage".into()), None).await;
+    assert_eq!(
+        (status, garbage["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("0x0001001E")),
+        "{garbage}"
+    );
+
+    // the role change: made AT Keycloak, then stored
+    let role_route = format!("/api/platform-admin/users/{plain_id}/role");
+    let (status, changed) = call(
+        "PUT",
+        role_route.clone(),
+        Some(admin_token.clone()),
+        Some(json!({"isPlatformAdmin": true}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(
+        raw.roles_of(&plain_id).await,
+        ["platform-admin"],
+        "the realm role was granted at Keycloak"
+    );
+    // (another platform administrator cannot be demoted through the route, by design: the removal is the facade's call, at Keycloak)
+    let (status, refused) = call(
+        "PUT",
+        role_route,
+        Some(admin_token.clone()),
+        Some(json!({"isPlatformAdmin": false}).to_string()),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("0x00080042")),
+        "{refused}"
+    );
+    keycloak_set_platform_admin_role(&ports, &tok, &plain_id, false)
+        .await
+        .expect("remove");
+    assert!(raw.roles_of(&plain_id).await.is_empty(), "and removed");
+
+    // the watchdog's lookup, with every user known to the realm answering first (a 404 among answers is a deleted user)
+    let standing = IdpStanding::new();
+    let account = |id: &str| Uuid::parse_str(id).unwrap();
+    for id in [&admin_id, &plain_id, &victim_id] {
+        assert_eq!(
+            format!("{:?}", standing.account(&ports, account(id)).await),
+            "Active",
+            "{id}"
+        );
+    }
+
+    // the victim signs in once (its row is provisioned by the first login, as in production)
+    let (status, first) = login(victim_mail.clone(), "Contract-Pw-1").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+
+    // block: Keycloak FIRST (`enabled: false`), then the row; the provider then refuses the account's tokens and the watchdog sees it
+    let (status, _) = call(
+        "POST",
+        format!("/api/platform-admin/customers/{victim_id}/block"),
+        Some(admin_token.clone()),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "block: {status}");
+    assert_eq!(
+        raw.user(&victim_id).await["enabled"],
+        json!(false),
+        "disabled at Keycloak"
+    );
+    let fresh = IdpStanding::new();
+    assert_eq!(
+        format!("{:?}", fresh.account(&ports, account(&victim_id)).await),
+        "Disabled"
+    );
+    let (status, refused) = login(victim_mail.clone(), "Contract-Pw-1").await;
+    assert!(
+        !status.is_success(),
+        "a blocked account cannot log in: {refused}"
+    );
+    // unblock
+    let (status, _) = call(
+        "POST",
+        format!("/api/platform-admin/customers/{victim_id}/unblock"),
+        Some(admin_token.clone()),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "unblock: {status}");
+    assert_eq!(
+        raw.user(&victim_id).await["enabled"],
+        json!(true),
+        "enabled again at Keycloak"
+    );
+    let (status, again) = login(victim_mail.clone(), "Contract-Pw-1").await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+
+    // the reconciliation sees them all; then the delete: gone at Keycloak, gone for the watchdog, and the reconciliation says so
+    sync_keycloak_users_once(&app.state)
+        .await
+        .expect("the sync runs");
+    let (status, _) = call(
+        "DELETE",
+        format!("/api/platform-admin/customers/{victim_id}"),
+        Some(admin_token.clone()),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "delete: {status}");
+    assert!(
+        raw.find(&victim_mail).await.is_none(),
+        "deleted at Keycloak"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            IdpStanding::new()
+                .account(&ports, account(&victim_id))
+                .await
+        ),
+        "Unknown",
+        "a 404 alone (no answer of an existing user before it) is read as a misconfigured realm, the session is kept"
+    );
+    for id in [&admin_id, &plain_id] {
+        let _ = standing.account(&ports, account(id)).await;
+    }
+    assert!(
+        !keycloak_user_exists(&ports, &tok, &victim_id)
+            .await
+            .expect("the lookup answers"),
+        "the reconciliation's call: gone"
+    );
 }

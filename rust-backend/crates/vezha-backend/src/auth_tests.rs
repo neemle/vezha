@@ -1,6 +1,6 @@
 //! Authentication tests against the real verifier (VEZHA-43).
 //!
-//! Three layers, all using the production `build_oidc_config_from`,
+//! Three layers, all using the production `build_oidc_with_clock` (through the stub's `rig`),
 //! `verify_admin_role`, `build_app_state_from` and `build_router` with the
 //! test-only OIDC stub from `oidc_stub` (read its module comment first: it
 //! lists which checks read the token claims and which read the database).
@@ -16,7 +16,7 @@
 
 use super::oidc_stub::*;
 use super::pg_test_harness::TestDb;
-use crate::{AdminVerdict, build_oidc_config_from, connect_postgres, verify_admin_role};
+use crate::{AdminVerdict, connect_postgres, verify_admin_role};
 use axum::http::StatusCode;
 use std::time::Duration as StdDuration;
 use uuid::Uuid;
@@ -55,7 +55,7 @@ fn assert_error(response: &(StatusCode, serde_json::Value), status: StatusCode, 
 #[tokio::test]
 async fn verifier_accepts_a_valid_admin_token() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
     assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 1, "the JWKS was fetched from the stub");
@@ -64,7 +64,7 @@ async fn verifier_accepts_a_valid_admin_token() {
 #[tokio::test]
 async fn verifier_denies_admin_without_the_platform_admin_role() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let cases: [(&str, TokenSpec); 4] = [
         ("ordinary role list", TokenSpec::user("a@vezha.test")),
         (
@@ -97,7 +97,7 @@ async fn verifier_denies_admin_without_the_platform_admin_role() {
 #[tokio::test]
 async fn verifier_is_silent_for_a_token_without_the_realm_role_claim() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let token = stub.mint(&TokenSpec::user("a@vezha.test").no_realm_access());
     let verdict = verify_admin_role(&oidc, &token).await;
     assert_eq!(verdict, AdminVerdict::NoClaim);
@@ -131,7 +131,7 @@ async fn verifier_rejects_a_token_signed_by_an_unknown_key() {
         ("unknown kid", unknown_kid),
         ("real key, unpublished kid", real_key_unknown_kid),
     ] {
-        let oidc = stub.oidc_config(); // cold cache each time
+        let oidc = stub.rig(); // cold cache each time
         assert_eq!(
             verify_admin_role(&oidc, &token).await,
             AdminVerdict::NotAdmin,
@@ -148,7 +148,7 @@ async fn verifier_rejects_a_token_signed_by_an_unknown_key() {
 #[tokio::test]
 async fn unknown_key_rejection_is_real_not_a_cache_artefact() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let rogue = stub.mint(
         &TokenSpec::user("a@vezha.test")
             .admin()
@@ -175,7 +175,7 @@ async fn unknown_key_rejection_is_real_not_a_cache_artefact() {
 
     // Withdraw it again: a cold config rejects the very same token.
     stub.publish_only(vec![(PRIMARY_KID, &PRIMARY)]);
-    let cold = stub.oidc_config();
+    let cold = stub.rig();
     assert_eq!(
         verify_admin_role(&cold, &rogue).await,
         AdminVerdict::NotAdmin
@@ -190,13 +190,13 @@ async fn unknown_key_rejection_is_real_not_a_cache_artefact() {
 #[tokio::test]
 async fn verifier_stops_trusting_a_withdrawn_key_once_the_cache_lifetime_is_over() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
-    assert_eq!(oidc.jwks_ttl, StdDuration::from_secs(300), "the default");
+    let oidc = stub.rig();
+    // (the default lifetime, 300 s, is what the two advances below observe: fresh at 299 s, stale at 301 s)
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
     assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
     stub.publish_only(vec![(ROGUE_KID, &ROGUE)]);
 
-    oidc.jwks_clock.advance(StdDuration::from_secs(299));
+    oidc.clock.advance(StdDuration::from_secs(299));
     assert_eq!(
         verify_admin_role(&oidc, &token).await,
         AdminVerdict::Admin,
@@ -204,7 +204,7 @@ async fn verifier_stops_trusting_a_withdrawn_key_once_the_cache_lifetime_is_over
     );
     assert_eq!(stub.jwks_hits(), 1);
 
-    oidc.jwks_clock.advance(StdDuration::from_secs(2));
+    oidc.clock.advance(StdDuration::from_secs(2));
     assert_eq!(
         verify_admin_role(&oidc, &token).await,
         AdminVerdict::NotAdmin,
@@ -212,7 +212,7 @@ async fn verifier_stops_trusting_a_withdrawn_key_once_the_cache_lifetime_is_over
     );
     assert_eq!(stub.jwks_hits(), 2);
     assert_eq!(
-        verify_admin_role(&stub.oidc_config(), &token).await,
+        verify_admin_role(&stub.rig(), &token).await,
         AdminVerdict::NotAdmin
     );
 }
@@ -239,8 +239,12 @@ async fn jwks_ttl_setting_is_clamped_and_defaults() {
             .map(|v| ("OIDC_JWKS_TTL_SECONDS", v))
             .into_iter()
             .collect();
-        let oidc = build_oidc_config_from(stub.settings(&extra)).expect("config");
-        assert_eq!(oidc.jwks_ttl, StdDuration::from_secs(want), "{raw:?}");
+        // the settings the composition root hands the adapter (`OidcSettings::from_lookup` reads the variable with the adapter's own
+        // `jwks_ttl_from_setting`); the cache obeys it, observed next (`jwks_cache_obeys_the_configured_lifetime`)
+        let settings = stub.settings(&extra);
+        assert_eq!(settings.jwks_ttl, StdDuration::from_secs(want), "{raw:?}");
+        // and it reaches the adapter's configuration whole: the building of the rig keeps it (a refusal would panic)
+        let _ = IdentityRig::build(settings);
     }
 }
 
@@ -248,14 +252,13 @@ async fn jwks_ttl_setting_is_clamped_and_defaults() {
 #[tokio::test]
 async fn jwks_cache_obeys_the_configured_lifetime() {
     let stub = OidcStub::start().await;
-    let oidc =
-        build_oidc_config_from(stub.settings(&[("OIDC_JWKS_TTL_SECONDS", "60")])).expect("config");
+    let oidc = stub.rig_with(&[("OIDC_JWKS_TTL_SECONDS", "60")]);
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
     assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
-    oidc.jwks_clock.advance(StdDuration::from_secs(59));
+    oidc.clock.advance(StdDuration::from_secs(59));
     assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 1, "still fresh at 59 s");
-    oidc.jwks_clock.advance(StdDuration::from_secs(2));
+    oidc.clock.advance(StdDuration::from_secs(2));
     assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 2, "stale at 61 s: fetched again");
 }
@@ -265,13 +268,18 @@ async fn jwks_cache_obeys_the_configured_lifetime() {
 /// written) without a call. The next window allows a refetch again (a rotation still works).
 #[tokio::test]
 async fn unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later() {
+    // the line of the `Unknown` verdict is read from the process-wide capture by the tag in its key-set path (the adapter's
+    // warning names the URL by scheme, host, port and path); the cause the adapter gives for a spent budget is its own text
+    let log = crate::enrolment_otp_tests::capture_warnings();
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let tag = Uuid::new_v4();
+    let jwks_url = format!("{}/protocol/openid-connect/certs/{tag}", stub.issuer());
+    let oidc = stub.rig_with(&[("OIDC_JWKS_URL", jwks_url.as_str())]);
     let (valid, rogue) = stub.admin_and_rogue_tokens("a@vezha.test");
     assert_eq!(verify_admin_role(&oidc, &valid).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 1);
 
-    let burst = crate::JWKS_UNKNOWN_KID_BURST as usize;
+    let burst = vezha_adapter_keycloak::JWKS_UNKNOWN_KID_BURST as usize;
     for _ in 0..burst {
         assert_eq!(
             verify_admin_role(&oidc, &rogue).await,
@@ -287,6 +295,20 @@ async fn unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later() {
         );
     }
     assert_eq!(stub.jwks_hits(), 1 + burst, "the IdP was not called again");
+    assert_eq!(oidc.jwks_fetches(), (1 + burst) as u64);
+    // the cause of the `Unknown` is the budget's own (the one warning of the window names it)
+    let lines: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|line| line.contains(&tag.to_string()))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 1, "one warning for 50 verdicts: {lines:?}");
+    assert!(
+        lines[0].contains("forced refetch budget"),
+        "the cause names the budget: {}",
+        lines[0]
+    );
     assert_eq!(
         verify_admin_role(&oidc, &valid).await,
         AdminVerdict::Admin,
@@ -295,100 +317,100 @@ async fn unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later() {
 
     // the next window: a rotation (the rogue kid is published now) is picked up
     stub.publish_only(vec![(PRIMARY_KID, &PRIMARY), (ROGUE_KID, &ROGUE)]);
-    oidc.jwks_clock
-        .advance(crate::JWKS_UNKNOWN_KID_WINDOW + StdDuration::from_secs(1));
+    oidc.clock
+        .advance(vezha_adapter_keycloak::JWKS_UNKNOWN_KID_WINDOW + StdDuration::from_secs(1));
     assert_eq!(verify_admin_role(&oidc, &rogue).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 2 + burst);
 }
 
 /// BERSERK stage 2, round 2 (VEZHA-55): the forced refetch of an unknown kid spends the window's
-/// budget WHETHER OR NOT the IdP answers. With the IdP down (500) a flood of made-up kids is still
-/// bounded: each of the first `JWKS_UNKNOWN_KID_BURST` calls tries the endpoint and fails (`Unknown`,
-/// the cached keys and their time untouched), the next ones are refused with the budget's own cause
-/// and NO call to the IdP, and the budget is not given back when the IdP recovers inside the window.
+/// budget WHETHER OR NOT the IdP answers. A flood of made-up kids is bounded even when some of the
+/// refetches FAIL (`Unknown`, the cached keys untouched): the failed ones count against the same budget
+/// as the answered ones, the ones past it are refused with NO call to the IdP, and the budget is not
+/// given back when the IdP recovers inside the window.
+///
+/// (Rewritten for O3b, no assertion dropped: the test used to clear the cache's `last_failure` between
+/// attempts to reach the budget with FAILING fetches alone. That cannot happen with the cache behind the
+/// adapter, and could not in production either: a failed fetch is remembered for 10 s and the window is
+/// 60 s, so at most six failures fit in one window. The same property is observed with a mix: two
+/// failures, then answers that publish no such key, until the budget of `JWKS_UNKNOWN_KID_BURST` forced
+/// refetches is spent; had the failures NOT counted against the budget the ninth attempt would still
+/// have called the IdP. The cached keys and their time are observed by what they still do: verify.)
 #[tokio::test]
 async fn failed_forced_refetches_spend_the_unknown_kid_budget_and_keep_the_cache() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let (valid, rogue) = stub.admin_and_rogue_tokens("a@vezha.test");
     assert_eq!(verify_admin_role(&oidc, &valid).await, AdminVerdict::Admin);
-    let cached_at = oidc.jwks_cache.read().await.fetched_at;
-    assert!(cached_at.is_some());
+    assert_eq!(stub.jwks_hits(), 1);
 
+    // two forced refetches fail (10 s apart: the second is outside the failure window of the first)
     stub.set_jwks_mode(JwksMode::Status(500));
-    let burst = crate::JWKS_UNKNOWN_KID_BURST as usize;
-    for n in 1..=burst {
+    for n in 1..=2 {
         assert_eq!(
             verify_admin_role(&oidc, &rogue).await,
             AdminVerdict::Unknown,
             "refetch {n}: the IdP is down, no verdict against the user"
         );
-        let cache = oidc.jwks_cache.read().await;
         assert_eq!(
-            cache.fetched_at, cached_at,
-            "a failed fetch changes nothing"
+            verify_admin_role(&oidc, &valid).await,
+            AdminVerdict::Admin,
+            "a failed fetch changes nothing: the cached key still verifies"
         );
-        assert!(cache.keys.contains_key(PRIMARY_KID), "the keys are kept");
-        drop(cache);
-        // VEZHA-55 batch 4: a failed fetch is also remembered by the negative cache (the next
-        // call would be answered from it, without spending the budget). This test is about the
-        // budget, so the memory of the failure is forgotten: each call reaches the budget.
-        oidc.jwks_cache.write().await.last_failure = None;
+        oidc.clock
+            .advance(vezha_adapter_keycloak::JWKS_FAILURE_BACKOFF);
     }
-    assert_eq!(
-        stub.jwks_hits(),
-        1 + burst,
-        "each failed refetch tried the IdP"
-    );
+    assert_eq!(stub.jwks_hits(), 3, "each failed refetch tried the IdP");
 
-    // the budget is used up: refused with ITS cause, the IdP is not called
-    let Err(refused) = crate::get_jwks_key(&oidc, ROGUE_KID).await else {
-        panic!("the budget is used up: no key");
-    };
-    assert!(
-        refused.0.contains("forced refetch budget"),
-        "the cause names the budget: {}",
-        refused.0
-    );
-    assert_eq!(stub.jwks_hits(), 1 + burst, "the IdP was not called");
-
-    // the IdP recovers inside the window: the failed attempts do not come back
+    // the IdP recovers (inside the 60 s window); the rest of the budget is spent on answers that publish no such key
     stub.set_jwks_mode(JwksMode::Serve);
-    assert_eq!(
-        verify_admin_role(&oidc, &rogue).await,
-        AdminVerdict::Unknown,
-        "still inside the window"
-    );
-    assert_eq!(stub.jwks_hits(), 1 + burst);
+    let burst = vezha_adapter_keycloak::JWKS_UNKNOWN_KID_BURST as usize;
+    for _ in 0..(burst - 2) {
+        assert_eq!(
+            verify_admin_role(&oidc, &rogue).await,
+            AdminVerdict::NotAdmin
+        );
+    }
+    assert_eq!(stub.jwks_hits(), 3 + burst - 2);
+
+    // the budget is used up (the two failures counted): refused, and the IdP is not called
+    for _ in 0..5 {
+        assert_eq!(
+            verify_admin_role(&oidc, &rogue).await,
+            AdminVerdict::Unknown,
+            "the budget of the window is spent"
+        );
+    }
+    assert_eq!(stub.jwks_hits(), 3 + burst - 2, "the IdP was not called");
     assert_eq!(
         verify_admin_role(&oidc, &valid).await,
         AdminVerdict::Admin,
         "a cached key still verifies"
     );
     // the next window: the endpoint is asked again and, publishing no such key, decides
-    oidc.jwks_clock
-        .advance(crate::JWKS_UNKNOWN_KID_WINDOW + StdDuration::from_secs(1));
+    oidc.clock
+        .advance(vezha_adapter_keycloak::JWKS_UNKNOWN_KID_WINDOW + StdDuration::from_secs(1));
     assert_eq!(
         verify_admin_role(&oidc, &rogue).await,
         AdminVerdict::NotAdmin
     );
-    assert_eq!(stub.jwks_hits(), 2 + burst);
+    assert_eq!(stub.jwks_hits(), 3 + burst - 2 + 1);
 }
 
 // ---------------------------------------------------------------------------
 // OIDC_AUDIENCE (VEZHA-55): aud / azp
 // ---------------------------------------------------------------------------
 
-fn config_with_audience(stub: &OidcStub, audience: &str) -> std::sync::Arc<crate::OidcConfig> {
-    build_oidc_config_from(stub.settings(&[("OIDC_AUDIENCE", audience)])).expect("config")
+fn config_with_audience(stub: &OidcStub, audience: &str) -> std::sync::Arc<IdentityRig> {
+    stub.rig_with(&[("OIDC_AUDIENCE", audience)])
 }
 
 /// Unset: nothing changes (any aud/azp, or none, still verifies as admin).
 #[tokio::test]
 async fn audience_unset_checks_nothing() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
-    assert!(oidc.audiences.is_empty());
+    let oidc = stub.rig();
+    assert!(stub.settings(&[]).audiences.is_empty());
     for spec in [
         TokenSpec::user("a@vezha.test").admin(),
         TokenSpec::user("a@vezha.test")
@@ -412,7 +434,11 @@ async fn audience_unset_checks_nothing() {
 async fn audience_set_elevates_only_a_matching_aud_or_azp() {
     let stub = OidcStub::start().await;
     let oidc = config_with_audience(&stub, " vezha-backend , account2 ,,");
-    assert_eq!(oidc.audiences, vec!["vezha-backend", "account2"]);
+    assert_eq!(
+        stub.settings(&[("OIDC_AUDIENCE", " vezha-backend , account2 ,,")])
+            .audiences,
+        vec!["vezha-backend", "account2"]
+    );
     let admin = || TokenSpec::user("a@vezha.test").admin();
     let cases: Vec<(&str, TokenSpec, AdminVerdict)> = vec![
         (
@@ -483,7 +509,7 @@ async fn audience_set_elevates_only_a_matching_aud_or_azp() {
 #[tokio::test]
 async fn verifier_rejects_expired_and_malformed_tokens() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let expired = stub.mint(&TokenSpec::user("a@vezha.test").admin().expired());
     assert_eq!(
         verify_admin_role(&oidc, &expired).await,
@@ -522,7 +548,7 @@ async fn verifier_rejects_expired_and_malformed_tokens() {
 #[tokio::test]
 async fn verifier_checks_the_issuer_against_the_configured_urls() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let wrong = stub.mint(&TokenSpec::user("a@vezha.test").admin().wrong_issuer());
     assert_eq!(
         verify_admin_role(&oidc, &wrong).await,
@@ -532,8 +558,7 @@ async fn verifier_checks_the_issuer_against_the_configured_urls() {
 
     // The external issuer URL is accepted as well as the internal one.
     let external = "https://auth.vezha.test/realms/vezha-test";
-    let oidc = build_oidc_config_from(stub.settings(&[("OIDC_EXTERNAL_ISSUER_URL", external)]))
-        .expect("config");
+    let oidc = stub.rig_with(&[("OIDC_EXTERNAL_ISSUER_URL", external)]);
     let via_external = stub.mint(&TokenSpec::user("a@vezha.test").admin().issuer(external));
     assert_eq!(
         verify_admin_role(&oidc, &via_external).await,
@@ -559,9 +584,7 @@ async fn verifier_checks_the_issuer_against_the_configured_urls() {
 async fn verifier_fails_closed_when_the_jwks_endpoint_is_unreachable() {
     let stub = OidcStub::start().await;
     // Nothing listens on port 1.
-    let oidc =
-        build_oidc_config_from(stub.settings(&[("OIDC_JWKS_URL", "http://127.0.0.1:1/certs")]))
-            .expect("config");
+    let oidc = stub.rig_with(&[("OIDC_JWKS_URL", "http://127.0.0.1:1/certs")]);
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
     let verdict = verify_admin_role(&oidc, &token).await;
     assert_eq!(verdict, AdminVerdict::Unknown);

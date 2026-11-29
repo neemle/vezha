@@ -401,7 +401,7 @@ impl World {
     /// `get_during` for any request (the token routes are POSTs).
     async fn send_during(&self, fault: Fault, request: TestRequest) -> Outcome {
         // make the verifier fetch the JWKS (and so run the hook) again
-        self.app.state.oidc.jwks_cache.write().await.fetched_at = None;
+        self.app.clock.expire_key_set();
         let fired = Arc::new(AtomicBool::new(false));
         match fault {
             Fault::ConnectionLost => {

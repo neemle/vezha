@@ -90,14 +90,18 @@ impl vezha_application::Clock for BackendClock {
 }
 
 /// The ports of the process, built in ONE place (`assemble_app_state`): the real clock, the process favourites over the Postgres
-/// adapter, and every other port NOT WIRED ([`vezha_application::Ports::unwired`]: each call fails with a typed `NotWired` error
-/// naming the port). The adapter slices replace the placeholders here, one integration each, and the in-memory doubles are never
-/// constructed outside tests.
+/// adapter, the identity provider (VEZHA-36 O3b: ONE `KeycloakIdentity` behind BOTH identity ports, so the key-set cache and the
+/// HTTP client are shared by the admin side and the verifier), and every other port NOT WIRED
+/// ([`vezha_application::Ports::unwired`]: each call fails with a typed `NotWired` error naming the port). The adapter slices
+/// replace the placeholders here, one integration each, and the in-memory doubles are never constructed outside tests.
 pub(crate) fn business_ports(
     favorites: Arc<dyn vezha_application::ProcessFavorites>,
+    identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
 ) -> Arc<vezha_application::Ports> {
     Arc::new(vezha_application::Ports {
         favorites,
+        identity_admin: identity.clone(),
+        token_verifier: identity,
         ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })
 }
@@ -108,44 +112,20 @@ pub(crate) fn unwired_ports() -> Arc<vezha_application::Ports> {
     Arc::new(vezha_application::Ports::unwired(Arc::new(BackendClock)))
 }
 
+/// What the handlers read of the identity provider's configuration (VEZHA-36 O3b). Everything else the OIDC / Keycloak settings
+/// hold (the endpoint URLs, the secrets, the key-set cache, the audiences, the admin credentials) belongs to the
+/// `vezha-adapter-keycloak` adapter, which `AppState::ports` carries behind the two identity ports; it is built from the same
+/// settings in the same place (`build_oidc_with_clock`).
 #[derive(Clone)]
 pub(crate) struct OidcConfig {
+    /// The issuer URL as the backend reaches it (no trailing slash).
     pub(crate) issuer_url: String,
     /// External (browser-facing) issuer URL; falls back to `issuer_url`.
     pub(crate) external_issuer_url: String,
-    pub(crate) token_url: String,
-    pub(crate) userinfo_url: String,
-    /// Keycloak JWKS endpoint, used by `verify_admin_role` (TASK-039-H)
-    /// for defence-in-depth on the platform-admin claim. Without local
-    /// signature verification, role elevation only requires bypassing
-    /// the userinfo endpoint round-trip — anyone who could intercept or
-    /// cache that response could mint a fake "platform-admin" claim.
-    pub(crate) jwks_url: String,
-    /// Lazily populated, cached for `jwks_ttl` (default `JWKS_CACHE_TTL`, 5 min). RwLock so the
-    /// hot path (read for verify) doesn't serialise on the refresh.
-    pub(crate) jwks_cache: Arc<tokio::sync::RwLock<JwksCacheInner>>,
+    /// The backend's own client (`OIDC_CLIENT_ID`).
     pub(crate) client_id: String,
-    pub(crate) client_secret: Option<String>,
+    /// The scope a password grant asks for.
     pub(crate) scope: String,
-    pub(crate) http_client: HttpClient,
-    pub(crate) admin_base_url: String,
-    pub(crate) admin_username: String,
-    pub(crate) admin_password: String,
-    pub(crate) realm: String,
-    /// Service account client credentials (preferred over admin user/password)
-    pub(crate) service_client_id: Option<String>,
-    pub(crate) service_client_secret: Option<String>,
-    /// Bounds the warning `verify_admin_role` logs when it cannot verify a token
-    /// (VEZHA-213): while the JWKS endpoint is down EVERY authenticated request
-    /// ends there, so an unbounded warning would be one line per request.
-    pub(crate) admin_unverified_warn: Arc<LogGate>,
     /// Bounds the warning of a failed acceptance of pending invitations (VEZHA-70 batch 4).
     pub(crate) acceptance_failed_warn: Arc<LogGate>,
-    /// `OIDC_AUDIENCE` (VEZHA-55): when not empty, `verify_admin_role` elevates only a token
-    /// whose `aud` contains one of these or whose `azp` is one of these. Empty: not checked.
-    pub(crate) audiences: Vec<String>,
-    /// How long a fetched key set is trusted (`OIDC_JWKS_TTL_SECONDS`, default 300 s).
-    pub(crate) jwks_ttl: StdDuration,
-    /// The clock the key set's age is read from (a test moves it).
-    pub(crate) jwks_clock: Arc<JwksClock>,
 }

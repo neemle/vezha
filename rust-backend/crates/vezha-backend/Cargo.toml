@@ -12,7 +12,6 @@ axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
-jsonwebtoken = { workspace = true }
 maxminddb = { workspace = true }
 mime_guess = { workspace = true }
 pbkdf2 = { workspace = true }
@@ -55,6 +54,13 @@ vezha-application = { path = "../vezha-application" }
 # the composition root (`bootstrap/config.rs`) builds its pool and the process favourites repository and holds the repository
 # as the application's port; no handler names it.
 vezha-adapter-postgres = { path = "../vezha-adapter-postgres" }
+# VEZHA-36 O3b: the Keycloak adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). The composition
+# root (`bootstrap/config.rs`) builds ONE `KeycloakIdentity` and holds it as BOTH identity ports of `AppState::ports`; the facades
+# of `integration/keycloak.rs` and `http/auth_support.rs` call the ports, no handler names the adapter. Every HTTP exchange with the
+# identity provider and the local check of an access token (`reqwest`, `jsonwebtoken`) are the adapter's now: the backend keeps
+# `reqwest` for the Telegram / webhook clients of `notify.rs`, and `jsonwebtoken` only as a dev-dependency (the OIDC stub and four QA
+# suites MINT tokens with it).
+vezha-adapter-keycloak = { path = "../vezha-adapter-keycloak" }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
 # rustls-webpki 0.103.17 (as Cargo.lock has it) with its `ring` backend, rustls-pki-types), the same versions and features
@@ -70,6 +76,10 @@ tonic-prost-build = "0.14.9"
 # TEST ONLY (VEZHA-34 D1): `vezha_domain::datetime::test_support` (`utc`, `ymd`, ...) for the test modules that stay here;
 # a feature of the crate this package already depends on, so no package is added and no normal build sees it.
 vezha-domain = { path = "../vezha-domain", features = ["test-support"] }
+# TEST ONLY (VEZHA-36 O3b): signs the tokens the OIDC stub and the QA suites present to the identity ports (the verifier in the
+# adapter only reads them). The same workspace entry as ever, no feature of its own: the backend binary does not link it any more
+# (the adapter does, with the same features).
+jsonwebtoken = { workspace = true }
 # TEST ONLY (VEZHA-192 QA): the raw HTTP/2 client of `grpc_wire_probe_tests` (headers, trailers and
 # bytes chosen by the test). Already in Cargo.lock (hyper depends on it), so only this package's
 # dependency list in Cargo.lock grows.

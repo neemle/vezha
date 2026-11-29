@@ -10,7 +10,6 @@
 use super::http_harness::TestApp;
 use super::oidc_stub::*;
 use crate::auth_db_outage_tests::capture_warnings;
-use crate::build_oidc_config_from;
 use axum::http::StatusCode;
 
 const ADMIN_ROUTE: &str = "/api/platform-admin/servers/disk-usage";
@@ -162,7 +161,7 @@ async fn a_token_of_another_client_never_demotes_a_stored_administrator() {
 async fn the_startup_warns_once_that_the_audience_is_not_checked_and_only_then() {
     let stub = OidcStub::start().await;
     let (log, _guard) = capture_warnings();
-    let _config = build_oidc_config_from(stub.settings(&[])).expect("config");
+    let _rig = stub.rig();
     let logged = log.text();
     assert_eq!(
         logged.matches("OIDC_AUDIENCE is not set").count(),
@@ -172,8 +171,7 @@ async fn the_startup_warns_once_that_the_audience_is_not_checked_and_only_then()
     assert!(logged.contains("NOT checked"), "{logged}");
 
     let (log, _guard) = capture_warnings();
-    let _config = build_oidc_config_from(stub.settings(&[("OIDC_AUDIENCE", "vezha-backend")]))
-        .expect("config");
+    let _rig = stub.rig_with(&[("OIDC_AUDIENCE", "vezha-backend")]);
     assert!(
         !log.text().contains("OIDC_AUDIENCE"),
         "a configured audience warns about nothing: {}",
@@ -181,9 +179,9 @@ async fn the_startup_warns_once_that_the_audience_is_not_checked_and_only_then()
     );
     // blanks only is "unset"
     let (log, _guard) = capture_warnings();
-    let config =
-        build_oidc_config_from(stub.settings(&[("OIDC_AUDIENCE", " , ,")])).expect("config");
-    assert!(config.audiences.is_empty());
+    let settings = stub.settings(&[("OIDC_AUDIENCE", " , ,")]);
+    assert!(settings.audiences.is_empty());
+    let _rig = IdentityRig::build(settings);
     assert!(
         log.text().contains("OIDC_AUDIENCE is not set"),
         "{}",
@@ -198,8 +196,7 @@ async fn an_unparsable_jwks_lifetime_is_the_default_and_is_logged() {
     let stub = OidcStub::start().await;
     for raw in ["abc", "", "1.5", "-5", "3600s"] {
         let (log, _guard) = capture_warnings();
-        let config = build_oidc_config_from(stub.settings(&[("OIDC_JWKS_TTL_SECONDS", raw)]))
-            .expect("config");
+        let config = stub.settings(&[("OIDC_JWKS_TTL_SECONDS", raw)]);
         if raw.is_empty() {
             // an empty variable is "not set": the default, nothing to say
             assert_eq!(config.jwks_ttl, std::time::Duration::from_secs(300));
@@ -225,8 +222,7 @@ async fn an_unparsable_jwks_lifetime_is_the_default_and_is_logged() {
         );
     }
     let (log, _guard) = capture_warnings();
-    let config =
-        build_oidc_config_from(stub.settings(&[("OIDC_JWKS_TTL_SECONDS", "120")])).expect("config");
+    let config = stub.settings(&[("OIDC_JWKS_TTL_SECONDS", "120")]);
     assert_eq!(config.jwks_ttl, std::time::Duration::from_secs(120));
     assert!(
         !log.text().contains("OIDC_JWKS_TTL_SECONDS"),

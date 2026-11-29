@@ -501,9 +501,15 @@ async fn app_with_pool(db: TestDb, size: usize) -> TestApp {
     })
     .expect("test app config");
     config.business_db_url = Some(db.url().to_string());
-    let mut state = build_app_state_from(config, PathBuf::from("."), grpc_modes::AgentHub::new())
-        .await
-        .expect("build the real AppState");
+    let clock = MovableClock::new();
+    let mut state = build_app_state_with_clock(
+        config,
+        PathBuf::from("."),
+        grpc_modes::AgentHub::new(),
+        clock.clone(),
+    )
+    .await
+    .expect("build the real AppState");
     {
         let inner = Arc::get_mut(&mut state).expect("the state is not shared yet");
         let pool = inner.business_db.clone();
@@ -514,6 +520,7 @@ async fn app_with_pool(db: TestDb, size: usize) -> TestApp {
         router,
         state,
         stub,
+        clock,
         client_ip: next_client_ip(),
         db: Some(db),
         metrics_db: None,
