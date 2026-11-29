@@ -14,15 +14,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
-use vezha_domain::licence_resolver::Assignment;
-use vezha_domain::policy::{
-    GeoDecision, GeoLookup, GeoPlace, GeoRule, GeoRuleSet, GeoUndecided, LicenceFacts,
-    LicenceOfServer, PolicyFacts, decide_licence, decide_policy,
-};
 #[cfg(test)]
-use vezha_domain::policy::{IgnoreReason, IngestMode, IpMismatchPolicy};
+use vezha_domain::policy::{
+    GeoDecision, GeoLookup, GeoUndecided, IgnoreReason, IngestMode, IpMismatchPolicy,
+};
 
-use crate::datetime::{self, Day, Timestamp};
+use crate::datetime::{self, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
 use crate::fixed_status::fixed;
 use crate::hello_text::{
