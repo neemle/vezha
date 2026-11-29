@@ -38,6 +38,10 @@ fn warning_line_about(subject: Uuid) -> String {
 
 #[test]
 fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_keeps_the_root_target() {
+    // the process-wide capture must stand BEFORE the first event of this test: it is installed by whichever test asks
+    // first, and an event emitted earlier is lost (this test passed in a full run, where another test had installed
+    // it, and failed alone: found by the planted-failure run of the QA of G1b)
+    capture_warnings();
     // a warning of the moved cluster: `note_ip_mismatch`
     let moved = Uuid::new_v4();
     note_ip_mismatch(moved, "198.51.100.9", "203.0.113.1");
