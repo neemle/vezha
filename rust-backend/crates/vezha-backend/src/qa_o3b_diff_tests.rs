@@ -489,7 +489,8 @@ async fn urls_for(settings: impl FnOnce(&str) -> OidcSettings) -> String {
 }
 
 async fn url_rows(t: &mut Rows) {
-    let cases: Vec<(&str, Box<dyn FnOnce(&str) -> OidcSettings>)> = vec![
+    type Settings = Box<dyn FnOnce(&str) -> OidcSettings>;
+    let cases: Vec<(&str, Settings)> = vec![
         ("plain issuer", Box::new(|o| settings_for(o, |_| {}))),
         (
             "trailing slashes on the issuer",
@@ -1519,7 +1520,7 @@ async fn verdict_rows(t: &mut Rows) {
     let h = stub_handle(&stub, &[]);
     let rs = jsonwebtoken::Algorithm::RS256;
     let good = header_for(rs, Some(PRIMARY_KID));
-    let now = datetime::unix_now() as i64;
+    let now = datetime::unix_now();
 
     let mut cases: Vec<(&str, String)> = Vec::new();
     cases.push(("control: an admin", sign(&good, &claims(&stub))));

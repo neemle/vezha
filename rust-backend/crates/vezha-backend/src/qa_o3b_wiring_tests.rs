@@ -203,6 +203,179 @@ fn qa_an_outage_costs_one_warning_for_eighty_lookups_whichever_way_the_provider_
     }
 }
 
+/// The REAL router (`TestApp::unconnected`: no database, so every path that fails before the first database access answers as in
+/// production) over the OIDC stub in every failing mode, with secrets planted in the request (the password, a refresh token, an
+/// authorization code, a bearer token) and in the PROVIDER's answers (a body that echoes them): no response body and no `tracing`
+/// event of the thread, at TRACE, holds a planted value, and every failure is one of the fixed answers of the identity table.
+#[test]
+fn qa_the_router_login_refresh_and_exchange_paths_leave_no_planted_secret_in_a_body_or_a_log_line()
+{
+    use crate::http_harness::{TestApp, TestRequest};
+    use crate::oidc_stub::{TokenMode, UserinfoMode};
+    use crate::qa_o3b_diff_tests::trace::Everything;
+
+    const PW: &str = "QAB-ROUTER-PASSWORD-1d2c3b";
+    const REFRESH: &str = "QAB-ROUTER-REFRESH-4f5a6b";
+    const CODE: &str = "QAB-ROUTER-CODE-7c8d9e";
+    const BEARER: &str = "QAB-ROUTER-BEARER-2a3b4c";
+    const UPSTREAM: &str = "QAB-UPSTREAM-BODY-SECRET-9e8d7c";
+    let planted = [PW, REFRESH, CODE, BEARER, UPSTREAM];
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sub = Everything::default();
+    let lines = sub.lines.clone();
+    let _guard = tracing::subscriber::set_default(sub);
+    let outcomes: Vec<(String, u16, String)> = rt.block_on(async {
+        let app = TestApp::unconnected().await;
+        let echo = |status: u16| TokenMode::Fixed {
+            status,
+            body: format!(
+                r#"{{"error":"{UPSTREAM}","error_description":"{PW} {REFRESH} {CODE}"}}"#
+            ),
+        };
+        let mut out = Vec::new();
+        let modes: Vec<(&str, TokenMode)> = vec![
+            ("token 400 echo", echo(400)),
+            ("token 401 echo", echo(401)),
+            ("token 403 echo", echo(403)),
+            ("token 500 echo", echo(500)),
+            ("token 502 echo", echo(502)),
+            (
+                "token 200 not a token, echoing",
+                TokenMode::Fixed {
+                    status: 200,
+                    body: format!("<html>{UPSTREAM} {PW}</html>"),
+                },
+            ),
+            (
+                "token 200 incomplete",
+                TokenMode::Fixed {
+                    status: 200,
+                    body: format!(r#"{{"access_token":"{UPSTREAM}","refresh_token":""}}"#),
+                },
+            ),
+        ];
+        let login = format!(r#"{{"email":"qa@example.test","password":"{PW}"}}"#);
+        let refresh = format!(r#"{{"refreshToken":"{REFRESH}"}}"#);
+        let exchange = format!(
+            r#"{{"code":"{CODE}","code_verifier":"{BEARER}","redirect_uri":"http://localhost/cb"}}"#
+        );
+        for (name, mode) in modes {
+            app.stub.set_token_mode(mode);
+            for (route, body) in [
+                ("/api/auth/login", &login),
+                ("/api/auth/refresh", &refresh),
+                ("/api/auth/oidc-exchange", &exchange),
+            ] {
+                let r = app
+                    .fetch(TestRequest::new("POST", route).json_body(body))
+                    .await;
+                out.push((format!("{name} {route}"), r.status.as_u16(), r.text()));
+            }
+        }
+        // the token endpoint issues a token; userinfo is the failing side
+        app.stub
+            .set_token_mode(TokenMode::Issue(crate::oidc_stub::TokenSpec::user(
+                "qa@example.test",
+            )));
+        for (name, mode) in [
+            (
+                "userinfo 500 echo",
+                UserinfoMode::Fixed {
+                    status: 500,
+                    body: "{\"e\":\"QAB-UPSTREAM-BODY-SECRET-9e8d7c\"}",
+                },
+            ),
+            (
+                "userinfo not JSON",
+                UserinfoMode::Fixed {
+                    status: 200,
+                    body: "QAB-UPSTREAM-BODY-SECRET-9e8d7c",
+                },
+            ),
+            (
+                "userinfo no email",
+                UserinfoMode::Fixed {
+                    status: 200,
+                    body: "{\"sub\":\"s\"}",
+                },
+            ),
+        ] {
+            app.stub.set_userinfo_mode(mode);
+            let r = app
+                .fetch(TestRequest::new("POST", "/api/auth/login").json_body(&login))
+                .await;
+            out.push((format!("{name} login"), r.status.as_u16(), r.text()));
+            let r = app
+                .fetch(TestRequest::new("GET", "/api/auth/me").bearer(BEARER))
+                .await;
+            out.push((
+                format!("{name} /me with a bearer token"),
+                r.status.as_u16(),
+                r.text(),
+            ));
+        }
+        // the provider is gone
+        app.stub.drop_connections();
+        for route in [
+            "/api/auth/login",
+            "/api/auth/refresh",
+            "/api/auth/oidc-exchange",
+        ] {
+            let body = match route {
+                "/api/auth/login" => &login,
+                "/api/auth/refresh" => &refresh,
+                _ => &exchange,
+            };
+            let r = app
+                .fetch(TestRequest::new("POST", route).json_body(body))
+                .await;
+            out.push((format!("gone {route}"), r.status.as_u16(), r.text()));
+        }
+        let r = app
+            .fetch(TestRequest::new("GET", "/api/auth/me").bearer(BEARER))
+            .await;
+        out.push(("gone /me".to_string(), r.status.as_u16(), r.text()));
+        out
+    });
+    let captured = lines.lock().unwrap().clone();
+    assert!(
+        captured.len() > 20,
+        "the capture saw {} events: it is not seeing the router",
+        captured.len()
+    );
+    assert!(outcomes.len() >= 30, "{} outcomes", outcomes.len());
+    for (what, status, body) in &outcomes {
+        assert!(
+            (400..600).contains(status),
+            "{what}: a failing provider must not give a success ({status}): {body}"
+        );
+        for secret in planted {
+            assert!(
+                !body.contains(secret),
+                "{what}: the body holds a planted value: {body}"
+            );
+        }
+    }
+    let leaks: Vec<String> = captured
+        .iter()
+        .filter(|(target, line)| {
+            planted
+                .iter()
+                .any(|s| line.contains(s) || target.contains(s))
+        })
+        .map(|(target, line)| format!("{target}: {line}"))
+        .collect();
+    assert!(
+        leaks.is_empty(),
+        "planted values reached the log:\n{}",
+        leaks.join("\n")
+    );
+}
+
 #[tokio::test]
 async fn qa_both_identity_ports_see_one_key_set_cache() {
     let stub = OidcStub::start().await;

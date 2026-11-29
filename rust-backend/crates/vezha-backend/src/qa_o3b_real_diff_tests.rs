@@ -454,10 +454,7 @@ async fn qa_o3b_real_keycloak_differential() {
         ("unblock again", true),
     ] {
         let got = unit(keycloak_set_user_enabled(&h, &tok, &vid, enabled).await);
-        t.row(
-            &format!("{name}"),
-            (got, raw.user(&vid).await["enabled"].clone()),
-        );
+        t.row(name, (got, raw.user(&vid).await["enabled"].clone()));
     }
     t.row(
         "exists / the user",
