@@ -37298,8 +37298,6 @@ Test names, `cargo test --workspace -- --list` (plain, which holds the ignored t
 
 Integration of two reviewed branches on `run8-int5`, cut from the local branch `refactor/backend-hexagonal` (main `0834a62e`: VEZHA-25 wave A and hardening, VEZHA-34 D1 to D4 and D3b, VEZHA-36 O0 and its QA fixes (the `vezha-application` crate), VEZHA-37 G1a, VEZHA-59 M5 to M5c, flake fixes, the SP / PG0 reports; floors plain 2776, db 1968, agent 786 (both floor files), rdp 81; clippy backend 125 in 37; arch 9465 in 192). Nothing pushed, no ticket created, `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. GitHub CI is unavailable (quota): everything was built and run in containers of the image `vezha165-live:1` (Rust 1.100.0), `bash -c`, `CARGO_HOME=/cargo-home`, script files mounted read-only from a private scratchpad sub-directory, ONE tree per target (`/target/r8int5`, mutation copy `/target/r8int5-mut`), Postgres `r8i5-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`, network `vezha165-net`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, work from a `git archive` stream laid into a throw-away `git init`.
 
-(Written early and completed at the end: the sub-sections below are filled in as the work goes.)
-
 ### Merge order
 
 1. `run8-datefix` (tip `5f0f433d`: the date-dependent test fixes: the D2 trace golden normalised to `end of +30d` (test and golden), the frontend `admin-server-licenses` spec fixture dates computed from today, `scripts/ci/test-arch-gate-qa2.sh` pins `ARCH_CHECK_TODAY`; cut from `c9f392b5`; no floor change). Merge commit `680bf27a`.
@@ -37316,3 +37314,104 @@ Integration of two reviewed branches on `run8-int5`, cut from the local branch `
 | `rust-backend/crates/vezha-backend/src/README.md` | D5 | main's `AppState`, the entities, `OidcConfig`; `AppState::ports` row (O0) against D5's `AppState`, `OidcConfig` row and its new entities row | main's row kept (it is the newer text: `ports`, `BackendClock`) with `the entities,` taken out of it (they have moved), the O0 ports row kept, D5's entities row (`vezha_domain::entities`) after it |
 | `crates/vezha-domain/src/lib.rs`, `src/compat.rs`, `scripts/ci/check-domain-deps.sh`, `scripts/ci/test-domain-deps.sh`, `ci/arch/baseline.txt`, `Cargo.lock`, `main.rs` | D5 | none (auto-merged): `git diff --stat c9f392b5 0834a62e` over the domain crate, `compat.rs`, `main.rs` and the two domain-guard scripts is EMPTY (main did not touch them since the D5 merge base; O0 changed only `ci/arch/architecture.toml`, `Cargo.lock` (the new crate) and `app_state.rs`, of which D5 changes the last, merged without a conflict: `AppState::ports` stays, the entity structs leave) | `test-domain-deps.sh` is D5's superset of main's 132 cases (196 cases; run, see "Gates"); `Cargo.lock` is not touched by D5 (a Cargo feature is not recorded in the lock file; `--locked` builds prove it) |
 | the rename `alerting::AlertRule` -> `EvaluatorRule` against anything new on main | D5 | none | `git grep` for `alerting::AlertRule` and for `AlertRule` inside a `use alerting::{..}` over every `*.rs` finds nothing (the only hit is the D5 doc comment of `entities.rs` that names the old name); every other `AlertRule` is the entity (`vezha_domain::entities::AlertRule`, the stored rule) or an audit action / resource string. The O0 application crate does not use either |
+
+### Floors: before and after (MEASURED, never summed)
+
+| tier | main `0834a62e` | D5 alone (`359d2ac1`, against ITS base `c9f392b5`: 2658 / 1968) | integrated tip, MEASURED |
+|---|---|---|---|
+| plain (`cargo test --workspace` through `backend-tests.sh plain`, container with the network disconnected (`/sys/class/net`: `lo` only), 0 `VEZHA_TEST_*` variables, both checked by the log's first two lines) | 2776 | 2694 | **2812** (1969 ignored) |
+| db (`cargo test -p vezha-backend -- --ignored --test-threads 8`) | 1968 | 1969 | **1969** (5 test binaries: 1967 + 0 + 1 + 1 + 0) |
+| agent | 786 | | 786, NOT re-run: `git diff 0834a62e HEAD -- agent proto proto.lock client.lock` is empty; `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt` both keep 786 |
+| agent-windows-rdp | 81 | | 81 (unchanged, needs the Windows job) |
+
+The arithmetic agrees with the branches (D5 adds +36 plain and +1 db over its base: 2776 + 36 = 2812, 1968 + 1 = 1969; datefix adds no test), but nothing was summed to set the floor: the numbers of the `baseline:` commit `368a1375` are the ones the gate printed ("plain: 2812 passed, 0 failed, 1969 ignored", "db: 1969 passed, 0 failed"). Both tiers then ran again at `FLOOR_SLACK=0`: "plain: 2812 passed (floor 2812) in 10 test binaries" (118 s) and "db: 1969 passed (floor 1969) in 5 test binaries" (1456 s). The first measurement runs used `FLOOR_SLACK=99` (the floor was not yet raised); the clean `FLOOR_SLACK=0` runs are the ones that count.
+
+### Gates on the final tree (`git archive` copy in the container, throw-away repository for the snapshot check, `--locked`, no slack)
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (no network, no `VEZHA_TEST_*`) | 2812 passed (floor 2812), 0 failed, 118 s, `snapshots unchanged` (a first run at slack 99: 2812 in 131 s) |
+| `backend-tests.sh db` twice (8 threads, bound 7200 s, `pg.lite` `r8i5-pg`, `max_connections=100`) | run 1: 1969 passed, 1639 s (the backend binary 1967 in 1338.9 s); run 2 (`FLOOR_SLACK=0`): 1969 passed (floor 1969), 1456 s; no failure in either, `snapshots unchanged` |
+| `scripts/ci/clippy-gate.sh backend` | OK: **125 in 37** groups (baseline 125 in 37), no new group, no slack (271 s) |
+| `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` | OK, OK |
+| `scripts/ci/arch-gate.sh` | OK, see "Arch gate" |
+| `scripts/ci/check-ci-guards.sh` | OK (3 guard steps, 6 `setup-rust.sh` steps, 6 audit / waiver-scope / architecture-gate calls, 3 pull-request jobs) |
+| `scripts/ci/check-domain-deps.sh` | OK (closed list `bytes postgres-types serde serde_json sha2 time uuid`; the domain manifest's `uuid` carries the one feature `serde`) |
+| `scripts/ci/test-domain-deps.sh` | **196 cases** behaved as expected (D5's superset of main's 132: main did not change the guard) |
+| `scripts/ci/check-application-deps.sh` and `test-application-deps.sh` | OK; **206 cases** behaved as expected |
+| `cargo check --workspace --all-targets --locked` | finished, no warning (328 s). It compiles the non-test bin target: D5's `cfg(test)`-only re-exports in `compat.rs` cannot hide a missing import |
+| `cargo build --release -p vezha-backend --locked` (production profile, own target `/target/r8int5-rel`) | exit 0, no warning, 143 s, binary 31 562 008 bytes |
+| `wire_compat` and `ip_resolution` (modules of the backend binary) | 16 passed and 4 passed |
+| `qa_a3_migrate_up` (db, own test binary) | 1 passed alone with the database URL set, and inside both db runs; `qa_f2_binary_with_database` passed inside both db runs |
+| `scripts/ci/export-standalone.sh --check-only` | OK: 321 files, structure and floors in step (the same 321 as main: neither branch touches the exported agent) |
+| `scripts/ci/test-arch-gate-qa2.sh` (the datefix script, run by hand) | 25 ok, 0 known gaps, 0 failures |
+| frontend, the repo's `test-frontend` job (`node:24`, `npm ci`, `npm run test:ci` = `ng test --no-watch`, in a copy of the tree) | 108 files passed, **1626 passed, 1 skipped** (1627), 31 s: the number the fixed spec is expected to give |
+
+### Arch gate
+
+Main: 9465 in 192 groups. Integrated tip: **9464 in 192**. `git diff 0834a62e HEAD -- ci/arch/baseline.txt` is exactly one line:
+
+| group | main | tip | owner |
+|---|---|---|---|
+| `layer-edge` `incident_visibility.rs` | 5 | 4 | D5: the file imported `Incident` through `crate::{.., Incident, ..}` (an edge to the application-state layer) and now imports `vezha_domain::entities::Incident`, one layer edge less |
+
+The task text said "9464/9465": main's committed number is 9465, the tip's is 9464, the difference is that one line. The merge result already carried 9464 (D5's own baseline file merged without a conflict), `scripts/ci/arch-gate.sh` passes at no slack, and `--refresh --allow-increase` on the merged tree rewrote the file byte for byte (no diff), so there is no `baseline:` commit for the arch file. `ci/arch/architecture.toml` needed no change.
+
+### The date-dependent tests on the merged tree (the datefix, proven again here)
+
+* The trace test `qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines` passes on the real date (2026-11-29, in both db runs) and, with BOTH clocks moved (the test process under `libfaketime` `LD_PRELOAD`, the database a `postgres:17-alpine` container started with `libfaketime` from `apk`; the test binary run directly from the cargo output with `--ignored --exact`): at **+40d (2027-01-08)**, **-400d (2025-10-25)** and **+457d (2028-02-29)**, each `1 passed`. (PostgreSQL 17 was used for the shifted runs because the image was local; the datefix section used `postgres:18-trixie`; the test needs nothing version specific.)
+* The frontend spec `admin-server-licenses.component.spec.ts` (9 tests) passes in the node container under `libfaketime` at +40d (2027-01-08) and +457d (2028-02-29) (the literal `2026-12-31` fixture would have failed there), and the whole suite passes at the real date (above).
+* `test-arch-gate-qa2.sh` pins `ARCH_CHECK_TODAY` (25 ok).
+
+### Planted failures (all run against the MERGED tree)
+
+Each mutation was an exact one-place text replacement in a COPY of the tree (`/wm`, its own target `/target/r8int5-mut`, a copy of the tip's build; a script outside the repository; the old text had to occur exactly once or the run was refused; the file restored and touched afterwards, each result line says `restored`). KILLED = a build error, a red test or a red guard.
+
+| # | change | result |
+|---|---|---|
+| D5-1 | `vezha_domain::entities::User`: `email` and `password` swapped (same type, still compiles, every constructor is by name) | KILLED `entities_tests::every_entity_declares_exactly_the_fields_in_this_order_all_public` (1) |
+| D5-2 | a second home of the old name: `pub type AlertRule = EvaluatorRule;` in `alerting.rs` (first text put it between the derive and the struct: a build error, killed for the wrong reason; redone as D5-2b with the alias in front of the derive) | D5-2b KILLED `entities_tests::an_entity_name_is_declared_once_in_the_crate_and_in_entities_rs` |
+| D5-2c | partial rename: one use in `alerting_judge.rs` spelled `crate::alerting::AlertRule` again | KILLED, build error `E0425: cannot find type AlertRule in module crate::alerting` (the rename leaves no old name behind) |
+| D5-3 | `MetricPoint.labels`: `#[serde(default)]` removed | KILLED 4: `qa_d5_telemetry_tests::qa_the_edges_of_the_wire_are_pinned_by_value`, `qa_the_moved_wire_equals_the_old_wire_over_generated_payloads`, `alerting_telemetry_tests::the_moved_payload_reads_the_hand_written_edges_like_the_old_one`, `..._over_a_generated_corpus` |
+| D5-9 | `TelemetryAccepted`: `#[serde(deny_unknown_fields)]` added | KILLED (the same telemetry tests, run by filter `telemetry`) |
+| D5-4 | `Shard::push` clamp one ABOVE (`.min(MAX_WINDOW_SAMPLES + 1)`) | KILLED `qa_d5_tests::qa_a_series_pushed_with_a_huge_size_and_then_with_the_bound_keeps_its_samples`, `qa_huge_sizes_allocate_nothing_and_answer_like_the_bound` and more |
+| D5-4b | clamp one BELOW (`MAX_WINDOW_SAMPLES - 1`) | KILLED `clamp_tests::an_oversize_window_is_the_bound_and_never_an_allocation_of_that_size`, `qa_huge_sizes_allocate_nothing_and_answer_like_the_bound` and more |
+| D5-5 | guard evasion: `let _t = <std::time::Instant>::now();` in `alerting_window.rs` | KILLED: `check-domain-deps FAIL: .. src/alerting_window.rs: a clock read` |
+| D5-5b | guard: `std::time::SystemTime::now()` in the same file | KILLED, the same message |
+| D5-6 | guard: the domain manifest's `uuid` gets `features = ["serde", "v4"]` (a random source) | KILLED: `check-domain-deps FAIL: uuid: the feature 'v4' in the domain manifest (allowed: 'serde' ..)` |
+| G1 | the guard script itself weakened: `new_v4` dropped from the random-source pattern | KILLED by the self-test (1 of 196 cases FAILED) |
+| G2 | the guard script: `UNIX_EPOCH` dropped from the clock pattern | KILLED by the self-test (1 of 196) |
+| G3 | the guard script: `Instant as ` (the alias form) dropped from the clock pattern | KILLED by the self-test (2 of 196) |
+| D5-7 | the evaluator's SELECT in `alert_eval.rs`: the last two columns swapped (`group_id, target_user_id`) | first run SURVIVED: it ran the `--ignored` tier only, where the single matching test (the table's columns, `qa_database_the_alert_rules_table_has_exactly_the_columns_of_the_entity`) cannot see an order; that was the wrong tier for this mutant, not a hole |
+| D5-7b | the same mutation, the plain tests of the sync module | KILLED `qa_d5_entity_sync_tests::qa_the_evaluators_select_names_exactly_the_fields_of_its_rule_in_order` |
+| D5-7c | the entity's row mapper `alert_rule_from_row` (`http/dto/convert.rs`): `target_user_id` read from the column `group_id` (same type) | KILLED `qa_d5_entity_sync_tests::qa_the_row_mapper_of_the_stored_rule_reads_every_field_of_the_entity_from_its_column` |
+| D5-8 | production build: `Incident` removed from the entity import of `http/dto/convert.rs` (the `cfg(test)` re-export in `compat.rs` would hide it in a test build) | KILLED by `cargo check -p vezha-backend` (the bin without tests): `E0425: cannot find type Incident in this scope` |
+| DF-1 | datefix: the reported licence end moves one day (`seconds: datetime::unix_secs(timestamp) + 86_400` in `to_prost_timestamp`, `grpc_modes.rs`) | KILLED the trace test (db tier): the trace reads `expires=Some(end of +31d)` instead of `+30d` (so the normaliser does not hide a wrong expiry) |
+| DF-2 | datefix, frontend: the line `if (a.endDate < this.todayUTC()) return 'expired';` removed from `assignmentStatus` | KILLED `AC-7: row whose endDate is before today is labelled expired with non-green colour` (1 failed, 8 passed); the file restored and compared |
+
+**20 runs: 19 killed (D5-2 for the wrong reason, a build error, and redone as D5-2b), 1 survivor (D5-7: the wrong tier, killed in the right one by D5-7b and D5-7c); 0 left alive.** Not re-done here (they are in the D5 and D5 QA sections, and the files they mutate are the QA tip's): the dev's M1 to M20, the QA's Q1 to Q10 and B1 to B4 and the 16 guard-script mutants.
+
+### Flakes
+
+None. No test failed in any of the two plain and two db runs, so there was nothing to isolate. The known timing flakes (`n_way_joins_with_one_code_make_one_server_over_one_pool_and_over_several`, `qa_f2_binary_with_database`, `grpc_ingress_tests::agent_frames_tests::qa::several_streams_make_one_statement_each_per_window`, the `pg_pool_qa_tests` storm test) all passed in both db runs (the host also ran an O1a dev container, a G1b and a PG0b QA container: the load was real). One non-flake note: `qa_a3_migrate_up` run alone without `VEZHA_TEST_DATABASE_URL` fails at once (0.00 s: the harness refuses to start without a database); with the variable it passes, and it passed in both db runs.
+
+### Test lists (`cargo test --workspace -- --list` and `-- --list --ignored`, filtered to test lines, sorted, main `0834a62e` built in its own tree and target against the tip)
+
+Main: 4744 lines (2776 + 1968; the `--ignored` list 1968). Tip: **4781** (2812 + 1969; `--ignored` 1969). `comm -23` (only in main): **0** in both lists. `comm -13` (only in the tip): **37** in the full list (36 plain + 1 db) and 1 in the `--ignored` list (`qa_d5_entity_sync_tests::qa_database_the_alert_rules_table_has_exactly_the_columns_of_the_entity`). Only additions, no rename: the new backend tests are in `entity_paths_tests`, `qa_d5_entity_sync_tests`, and (domain crate) `entities_tests`, `qa_d5_entities_tests`, `qa_d5_telemetry_tests` and the clamp / shard / telemetry test files.
+
+### Owner notes
+
+* **The merge is not pushed.** `run8-int5` is local: main (`0834a62e`) moves by two `--no-ff` merge commits (`680bf27a` datefix, `be14435f` D5), the floors `baseline:` commit (`368a1375`) and the commits of this section.
+* **Floors of the files**: `ci/baselines/test-floor.txt`: plain 2812, db 1969, agent 786, agent-windows-rdp 81 (`ci/public-export/repo-files/test-floor.txt` is the agent copy: unchanged). Arch baseline 9464 in 192.
+* **The three-way trace-test decision** is in the conflict table: datefix's normaliser, the other two edits (main's `3bcd9348`, D5's `3540a520`) are superseded by it. When the branches are merged by hand later, keep the datefix text of `qa_d34d2_trace_tests.rs` and its golden.
+* **Latent (from the datefix section, still true)**: the committed waivers `ci/baselines/audit-agent.txt` / `audit-backend.txt` and the CRR-3 waiver of `CLAUDE.md` expire on 2027-02-23.
+
+### Host quirks (for the next integrator)
+
+* The agent's shell hook refuses a Bash command that names `git` inside a quoted string handed to another command (`docker exec .. bash -c '.. git ..'`), a `rm -rf` anywhere (even `rm -rf /wm/.git`) and `git checkout --theirs`: the datefix side of a conflicted file was restored with `git show <branch>:<path> > <path>` (a plain redirection) instead, a work copy was laid from a `git archive` tarball instead of copying and pruning a tree, and the throw-away repository is made by a script file (`git init`, one commit) run in the container.
+* In Git Bash `docker exec .. bash /job/x.sh` has its path rewritten (`C:/Program Files/Git/job/x.sh`); `export MSYS_NO_PATHCONV=1` first (a detached `docker exec -d` fails silently otherwise).
+* A shifted-date Postgres: `postgres:17-alpine` is enough (`apk add libfaketime`, `initdb`, `postgres` under `LD_PRELOAD=libfaketime.so.1 FAKETIME=+40d FAKETIME_DONT_FAKE_MONOTONIC=1`, `host all all all trust` appended to `pg_hba.conf` and `pg_reload_conf()`), the test binary is run directly with the same `LD_PRELOAD` and spec (`apt-get install libfaketime` in the work container). It takes about a minute per date and needs no rebuild.
+
+### Leftovers and cleanup
+
+(filled in at the end)
