@@ -189,6 +189,10 @@ mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
 mod idp_standing;
+#[cfg(test)]
+mod identity_facade_golden_tests;
+#[cfg(test)]
+mod identity_real_keycloak_tests;
 mod incident_visibility;
 mod ingest_gate;
 mod ingress_guard;
