@@ -763,3 +763,6 @@ mod qa;
 
 #[cfg(test)]
 mod qa_g1c;
+
+#[cfg(test)]
+mod qa_g1e;
