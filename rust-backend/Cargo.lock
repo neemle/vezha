@@ -3594,6 +3594,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vezha-adapter-redis"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "redis",
+ "tokio",
+ "tracing",
+ "uuid",
+ "vezha-application",
+]
+
+[[package]]
 name = "vezha-application"
 version = "0.1.0"
 dependencies = [
