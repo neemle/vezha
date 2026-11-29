@@ -15,7 +15,7 @@ use vezha_application::{
 
 use crate::config::PLATFORM_ADMIN_REALM_ROLE;
 use crate::http::user_path;
-use crate::provider::{Failure, KeycloakIdentity, json_body};
+use crate::provider::{Failure, KeycloakIdentity, json_body, json_body_quiet};
 
 const ADMIN_TOKEN: Failure = Failure {
     step: IdentityStep::AdminToken,
@@ -278,8 +278,10 @@ impl IdentityAdmin for KeycloakIdentity {
         user: &IdentityUserId,
     ) -> Result<IdentityAccount, IdentityError> {
         let path = user_path(&user.0, "").ok_or_else(|| invalid(IdentityStep::UserLookup))?;
+        // QUIET: the watchdog asks for every user with an open session on every tick and logs through its own gate (one warning per
+        // 5 minutes); an error line per failed lookup would be one per user per tick during an outage (the QA's Q1 of the O3 review).
         let response = self
-            .exchange(
+            .exchange_quiet(
                 self.admin_request(Method::GET, &path, token, None),
                 &USER_LOOKUP,
                 &[StatusCode::NOT_FOUND],
@@ -288,12 +290,7 @@ impl IdentityAdmin for KeycloakIdentity {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(IdentityAccount::Missing);
         }
-        let body = json_body(
-            response,
-            IdentityStep::UserLookup,
-            "failed to parse the Keycloak user",
-        )
-        .await?;
+        let body = json_body_quiet(response, IdentityStep::UserLookup).await?;
         Ok(match body.get("enabled").and_then(Value::as_bool) {
             Some(true) => IdentityAccount::Enabled,
             Some(false) => IdentityAccount::Disabled,

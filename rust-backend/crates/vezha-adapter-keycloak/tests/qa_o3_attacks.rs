@@ -105,14 +105,29 @@ async fn keyset_with(entry: Value) -> (Server, vezha_adapter_keycloak::KeycloakI
 
 #[tokio::test]
 async fn pinned_a_published_rsa_key_verifies_whatever_its_use_key_ops_or_alg_say() {
+    // (The name is the O3 QA's and is kept so the test list only grows: since N5 the `use` of the name is read, see below.)
     // Keycloak publishes an RSA-OAEP ENCRYPTION key next to its RS256 signing key (`use: enc`). The reference code and the adapter
-    // keep every RSA key with a kid, n and e: the entry's `use`, `key_ops` and `alg` are not read. Nothing can sign with the
-    // encryption key but the realm itself, so this is not a hole today; it is pinned so that a stricter reading is a decision.
-    for (label, extra) in [
-        ("use enc", json!({ "use": "enc", "alg": "RSA-OAEP" })),
-        ("key_ops encrypt", json!({ "key_ops": ["encrypt"] })),
-        ("alg RS512", json!({ "alg": "RS512", "use": "sig" })),
-        ("no use, no alg", json!({})),
+    // kept every RSA key with a kid, n and e: the entry's `use`, `key_ops` and `alg` were not read. Since the N5 fix of the O3b
+    // integration the adapter reads `use`: a key published for encryption is skipped (a set holding nothing else is "could not
+    // verify"; `a_key_published_for_encryption_never_verifies_a_token` pins the rest). `key_ops` and `alg` are still not read
+    // (Q5: nothing can sign with the encryption key but the realm itself); they are pinned so that a stricter reading is a decision.
+    for (label, extra, expected) in [
+        (
+            "use enc",
+            json!({ "use": "enc", "alg": "RSA-OAEP" }),
+            AdminVerdict::Unknown,
+        ),
+        (
+            "key_ops encrypt",
+            json!({ "key_ops": ["encrypt"] }),
+            AdminVerdict::Admin,
+        ),
+        (
+            "alg RS512",
+            json!({ "alg": "RS512", "use": "sig" }),
+            AdminVerdict::Admin,
+        ),
+        ("no use, no alg", json!({}), AdminVerdict::Admin),
     ] {
         let mut entry = json!({ "kid": PRIMARY_KID, "kty": "RSA", "n": PRIMARY.n, "e": PRIMARY.e });
         for (k, v) in extra.as_object().unwrap() {
@@ -127,11 +142,7 @@ async fn pinned_a_published_rsa_key_verifies_whatever_its_use_key_ops_or_alg_say
                 &["platform-admin"],
             ),
         );
-        assert_eq!(
-            idp.verify_admin_role(&token).await,
-            AdminVerdict::Admin,
-            "{label}"
-        );
+        assert_eq!(idp.verify_admin_role(&token).await, expected, "{label}");
     }
 }
 

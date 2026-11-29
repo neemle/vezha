@@ -239,6 +239,23 @@ pub(crate) async fn build_app_state_from(
     web_root: PathBuf,
     agent_hub: Arc<grpc_modes::AgentHub>,
 ) -> Result<Arc<AppState>> {
+    build_app_state_with_clock(
+        config,
+        web_root,
+        agent_hub,
+        Arc::new(vezha_adapter_keycloak::SystemJwksClock),
+    )
+    .await
+}
+
+/// [`build_app_state_from`] with the clock the identity adapter's key-set cache reads its ages from (the monotonic system clock
+/// in the process; the test harness hands in one it moves, so the cache can be aged without sleeping).
+pub(crate) async fn build_app_state_with_clock(
+    config: AppConfig,
+    web_root: PathBuf,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+    jwks_clock: Arc<dyn vezha_adapter_keycloak::JwksClock>,
+) -> Result<Arc<AppState>> {
     // VEZHA-33 F2: no business database string, no start (there is no in-memory mode to fall back
     // to). The first thing this function does, so nothing else has been started and no listener
     // exists when the process ends with this error.
@@ -253,7 +270,15 @@ pub(crate) async fn build_app_state_from(
     // database reachable. A connection string that asks for TLS this build cannot give is refused here as well (QA F2). The
     // backend holds the repository as the application's port: it never names the adapter's pool.
     let favorites = open_process_favorites(&business_connection, business_db.stats().max_size)?;
-    assemble_app_state_with(config, web_root, agent_hub, business_db, favorites).await
+    assemble_app_state_with(
+        config,
+        web_root,
+        agent_hub,
+        business_db,
+        favorites,
+        jwks_clock,
+    )
+    .await
 }
 
 /// The start refuses a metrics connection string that asks for TLS this build cannot give (naming the key, never a value). Any
@@ -344,6 +369,7 @@ pub(crate) async fn assemble_app_state(
     web_root: PathBuf,
     agent_hub: Arc<grpc_modes::AgentHub>,
     business_db: PgPool,
+    jwks_clock: Arc<dyn vezha_adapter_keycloak::JwksClock>,
 ) -> Result<Arc<AppState>> {
     // the tests put a pool of their own under the state (a fault endpoint, a database of the test, one that never connects):
     // the repositories' pool is built from the same connection string WITHOUT dialling, so the first call goes to the same
@@ -364,20 +390,22 @@ pub(crate) async fn assemble_app_state(
         agent_hub,
         business_db,
         Arc::new(favorites),
+        jwks_clock,
     )
     .await
 }
 
 /// The state of the process around the in-tree pool and the favourites repository (the production start opened the latter
-/// with a lazy pool, [`open_process_favorites`]).
+/// with a lazy pool, [`open_process_favorites`]). `jwks_clock` is where the identity adapter's key-set cache reads its ages from:
+/// the system clock in the production start, one a test moves in the harness.
 pub(crate) async fn assemble_app_state_with(
     config: AppConfig,
     web_root: PathBuf,
     agent_hub: Arc<grpc_modes::AgentHub>,
     business_db: PgPool,
     favorites: Arc<dyn vezha_application::ProcessFavorites>,
+    jwks_clock: Arc<dyn vezha_adapter_keycloak::JwksClock>,
 ) -> Result<Arc<AppState>> {
-    let ports = crate::app_state::business_ports(favorites);
     let AppConfig {
         oidc,
         business_db_url: _,
@@ -398,7 +426,13 @@ pub(crate) async fn assemble_app_state_with(
         verification_mail_limits,
         mcp,
     } = config;
-    let oidc = build_oidc_config_from(oidc)?;
+    // The identity provider is built ONCE, here: the adapter goes into both identity ports of `Ports`, the handlers' view of the
+    // configuration into `AppState::oidc`.
+    let OidcWiring { oidc, identity } = build_oidc_with_clock(oidc, jwks_clock)?;
+    let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
+        favorites,
+        identity,
+    });
     info!(
         issuer = %oidc.issuer_url,
         client_id = %oidc.client_id,
@@ -612,7 +646,7 @@ pub(crate) fn parse_port(value: &str) -> Result<u16> {
 
 /// Explicit OIDC / Keycloak settings. Every field maps 1:1 to one
 /// environment variable (`OIDC_*`, `KEYCLOAK_*`); optional URLs fall back
-/// to the issuer-derived defaults inside `build_oidc_config_from`.
+/// to the issuer-derived defaults inside `build_oidc_with_clock`.
 pub(crate) struct OidcSettings {
     pub(crate) issuer_url: String,
     pub(crate) client_id: String,
@@ -655,15 +689,32 @@ impl OidcSettings {
             service_client_secret: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_SECRET"]),
             admin_username: first_present(lookup, &["KEYCLOAK_ADMIN"]).unwrap_or_default(),
             admin_password: first_present(lookup, &["KEYCLOAK_ADMIN_PASSWORD"]).unwrap_or_default(),
-            audiences: audiences_from_setting(first_present(lookup, &["OIDC_AUDIENCE"]).as_deref()),
-            jwks_ttl: jwks_ttl_from_setting(
+            audiences: vezha_adapter_keycloak::audiences_from_setting(
+                first_present(lookup, &["OIDC_AUDIENCE"]).as_deref(),
+            ),
+            jwks_ttl: vezha_adapter_keycloak::jwks_ttl_from_setting(
                 first_present(lookup, &["OIDC_JWKS_TTL_SECONDS"]).as_deref(),
             ),
         })
     }
 }
 
-pub(crate) fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
+/// The identity provider of the process, built ONCE from the settings (VEZHA-36 O3b): what the handlers read
+/// ([`OidcConfig`]) and the Keycloak adapter that implements both identity ports. The composition root puts the SAME `Arc` into
+/// `Ports::identity_admin` and `Ports::token_verifier` ([`crate::app_state::business_ports`]).
+pub(crate) struct OidcWiring {
+    pub(crate) oidc: Arc<OidcConfig>,
+    pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
+}
+
+/// The settings of the adapter are the `OidcSettings` field for field (`http_timeout` is [`OIDC_HTTP_TIMEOUT`], 300 s in a test
+/// process; the `exp` leeway of the local token check is the library's 60 s, stated here and not left to a default). A
+/// configuration with neither a service client nor an admin user is refused with the text it has always had. `clock` is where the
+/// key-set cache reads its ages from (a test hands in one it moves).
+pub(crate) fn build_oidc_with_clock(
+    settings: OidcSettings,
+    clock: Arc<dyn vezha_adapter_keycloak::JwksClock>,
+) -> Result<OidcWiring> {
     let OidcSettings {
         issuer_url,
         client_id,
@@ -680,58 +731,46 @@ pub(crate) fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcC
         audiences,
         jwks_ttl,
     } = settings;
-
-    let issuer = issuer_url.trim_end_matches('/');
-    let external_issuer_url = external_issuer_url.unwrap_or_else(|| issuer.to_string());
-    let token_url = token_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
-    let userinfo_url =
-        userinfo_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
-    let jwks_url = jwks_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/certs"));
-    let http_client = HttpClient::builder()
-        .timeout(OIDC_HTTP_TIMEOUT)
-        .build()
-        .context("failed to build OIDC HTTP client")?;
-
-    if service_client_id.is_none() && admin_username.is_empty() {
-        return Err(anyhow!(
-            "missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"
-        ));
-    }
-
-    let (admin_base_url, realm) = parse_keycloak_base_and_realm(issuer);
-
     // Once per process (this is built once at startup): say that the admin role is verified
     // without looking at the token's audience until OIDC_AUDIENCE is set (VEZHA-55).
-    if audiences.is_empty() {
+    let audience_unset = audiences.is_empty();
+
+    let mut adapter = vezha_adapter_keycloak::KeycloakSettings::new(issuer_url, client_id.clone());
+    adapter.client_secret = client_secret;
+    adapter.external_issuer_url = external_issuer_url;
+    adapter.token_url = token_url;
+    adapter.userinfo_url = userinfo_url;
+    adapter.jwks_url = jwks_url;
+    adapter.service_client_id = service_client_id;
+    adapter.service_client_secret = service_client_secret;
+    adapter.admin_username = admin_username;
+    adapter.admin_password = admin_password;
+    adapter.audiences = audiences;
+    adapter.jwks_ttl = jwks_ttl;
+    adapter.http_timeout = OIDC_HTTP_TIMEOUT;
+    adapter.token_leeway = vezha_adapter_keycloak::DEFAULT_TOKEN_LEEWAY;
+    let config = vezha_adapter_keycloak::KeycloakConfig::from_settings(adapter)?;
+
+    if audience_unset {
         warn!(
             "OIDC_AUDIENCE is not set: the admin role is verified (signature, issuer, expiry, \
              role) but the token's audience (aud/azp) is NOT checked"
         );
     }
 
-    Ok(Arc::new(OidcConfig {
-        issuer_url: issuer.to_string(),
-        external_issuer_url,
-        token_url,
-        userinfo_url,
-        jwks_url,
-        jwks_cache: Arc::new(tokio::sync::RwLock::new(JwksCacheInner::empty())),
+    let oidc = Arc::new(OidcConfig {
+        issuer_url: config.issuer_url().to_string(),
+        external_issuer_url: config.external_issuer_url().to_string(),
         client_id,
-        client_secret,
         scope,
-        http_client,
-        admin_base_url,
-        admin_username,
-        admin_password,
-        realm,
-        service_client_id,
-        service_client_secret,
-        admin_unverified_warn: Arc::new(LogGate::new()),
         acceptance_failed_warn: Arc::new(LogGate::new()),
-        audiences,
-        jwks_ttl,
-        jwks_clock: Arc::new(JwksClock::default()),
-    }))
+    });
+    let identity = vezha_adapter_keycloak::KeycloakIdentity::with_cache_clock(config, clock)
+        .context("failed to build OIDC HTTP client")?;
+    Ok(OidcWiring {
+        oidc,
+        identity: Arc::new(identity),
+    })
 }
 
 pub(crate) fn env_lookup(key: &str) -> Option<String> {

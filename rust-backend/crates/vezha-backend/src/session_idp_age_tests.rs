@@ -18,7 +18,7 @@ use std::time::Duration as StdDuration;
 use uuid::Uuid;
 
 use crate::http_harness::TestApp;
-use crate::idp_standing::{ACCOUNT_TTL, IdpAccount, IdpStanding, account_of_body};
+use crate::idp_standing::{ACCOUNT_TTL, IdpAccount, IdpStanding};
 use crate::oidc_stub::{AdminHoldPoint, AdminMode, IdpUser, OidcStub};
 use crate::pg_test_harness::TestDb;
 use crate::*;
@@ -410,7 +410,7 @@ async fn the_second_session_of_a_user_does_not_read_an_answer_older_than_the_min
 #[tokio::test]
 async fn the_lookups_of_one_user_are_at_least_ten_seconds_apart_and_no_answer_outlives_that() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let standing = IdpStanding::new();
     let user = Uuid::new_v4();
     stub.set_idp_user(user, IdpUser::Enabled);
@@ -437,7 +437,7 @@ async fn the_lookups_of_one_user_are_at_least_ten_seconds_apart_and_no_answer_ou
 #[tokio::test]
 async fn a_realm_that_answers_404_for_every_user_ends_no_session_and_says_so_once() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let standing = IdpStanding::new();
     for _ in 0..8 {
         let user = Uuid::new_v4();
@@ -459,7 +459,7 @@ async fn a_realm_that_answers_404_for_every_user_ends_no_session_and_says_so_onc
 #[tokio::test]
 async fn a_deleted_user_among_healthy_ones_is_gone_and_a_majority_of_404s_is_not() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let standing = IdpStanding::new();
     let healthy = |stub: &OidcStub| {
         let user = Uuid::new_v4();
@@ -739,26 +739,43 @@ async fn a_session_is_not_ended_by_its_tokens_expiry() {
 // IdpStanding on its own
 // ---------------------------------------------------------------------------
 
-#[test]
-fn only_an_explicit_boolean_decides_the_account() {
-    use serde_json::json;
+/// (Rewritten for O3b, nothing dropped: it called the pure `account_of_body` the watchdog used to have; the rule is the
+/// `IdentityAdmin::user_account` port's now (`Enabled` / `Disabled` / `Undecided`), so the same inputs go through the real lookup
+/// against the stub.)
+#[tokio::test]
+async fn only_an_explicit_boolean_decides_the_account() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.rig();
+    let standing = IdpStanding::new();
+    let answer = |user: IdpUser| {
+        let (stub, oidc, standing) = (&stub, &oidc, &standing);
+        async move {
+            let id = Uuid::new_v4();
+            stub.set_idp_user(id, user);
+            standing.account(oidc, id).await
+        }
+    };
     assert_eq!(
-        account_of_body(&json!({"enabled": true})),
+        answer(IdpUser::Raw(r#"{"enabled": true}"#)).await,
         IdpAccount::Active
     );
     assert_eq!(
-        account_of_body(&json!({"enabled": false})),
+        answer(IdpUser::Raw(r#"{"enabled": false}"#)).await,
         IdpAccount::Disabled
     );
     for unknown in [
-        json!({}),
-        json!({"enabled": "false"}),
-        json!({"enabled": null}),
-        json!({"enabled": 0}),
-        json!([]),
-        json!("x"),
+        r#"{}"#,
+        r#"{"enabled": "false"}"#,
+        r#"{"enabled": null}"#,
+        r#"{"enabled": 0}"#,
+        r#"[]"#,
+        r#""x""#,
     ] {
-        assert_eq!(account_of_body(&unknown), IdpAccount::Unknown, "{unknown}");
+        assert_eq!(
+            answer(IdpUser::Raw(unknown)).await,
+            IdpAccount::Unknown,
+            "{unknown}"
+        );
     }
     assert!(IdpAccount::Disabled.withdraws() && IdpAccount::Gone.withdraws());
     assert!(!IdpAccount::Active.withdraws() && !IdpAccount::Unknown.withdraws());
@@ -767,7 +784,7 @@ fn only_an_explicit_boolean_decides_the_account() {
 #[tokio::test]
 async fn the_lookup_maps_each_answer_and_caches_only_a_real_one() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let standing = IdpStanding::new();
     let (active, disabled, gone, unregistered) = (
         Uuid::new_v4(),
@@ -848,7 +865,7 @@ async fn the_lookup_maps_each_answer_and_caches_only_a_real_one() {
 #[tokio::test]
 async fn an_identity_provider_that_drops_the_user_lookup_after_the_token_was_had_is_no_verdict() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     let standing = IdpStanding::new();
     let user = Uuid::new_v4();
     stub.set_idp_user(user, IdpUser::Enabled);
@@ -877,7 +894,7 @@ async fn an_identity_provider_that_drops_the_user_lookup_after_the_token_was_had
 #[tokio::test]
 async fn a_failed_admin_token_is_not_asked_for_again_for_every_user_of_the_tick() {
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let oidc = stub.rig();
     stub.set_admin_mode(AdminMode::TokenStatus(500));
     let standing = IdpStanding::new();
     for _ in 0..10 {

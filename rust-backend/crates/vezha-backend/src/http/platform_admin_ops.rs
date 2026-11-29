@@ -612,8 +612,8 @@ pub(crate) async fn change_user_role(
     }
 
     // The role is changed in Keycloak FIRST; nothing is stored unless that succeeded.
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_platform_admin_role(&state.oidc, &admin_token, &user_id.to_string(), make_admin)
+    let admin_token = get_keycloak_admin_token(&state.ports).await?;
+    keycloak_set_platform_admin_role(&state.ports, &admin_token, &user_id.to_string(), make_admin)
         .await?;
 
     let _pool_guard = pool.get().await?;
@@ -893,17 +893,17 @@ pub(crate) async fn customer_action(
     }
 
     // Keycloak FIRST: a failure here changes nothing in the database.
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    let admin_token = get_keycloak_admin_token(&state.ports).await?;
     let keycloak_id = customer_id.to_string();
     match action {
         CustomerAction::Block => {
-            keycloak_set_user_enabled(&state.oidc, &admin_token, &keycloak_id, false).await?
+            keycloak_set_user_enabled(&state.ports, &admin_token, &keycloak_id, false).await?
         }
         CustomerAction::Unblock => {
-            keycloak_set_user_enabled(&state.oidc, &admin_token, &keycloak_id, true).await?
+            keycloak_set_user_enabled(&state.ports, &admin_token, &keycloak_id, true).await?
         }
         CustomerAction::Delete => {
-            keycloak_delete_user(&state.oidc, &admin_token, &keycloak_id).await?
+            keycloak_delete_user(&state.ports, &admin_token, &keycloak_id).await?
         }
     }
 

@@ -6,9 +6,9 @@
 //! uses that URL only to find the server, never as `AppState` input.
 
 use crate::{
-    AGENT_BINARY_FILENAMES, AppConfig, ERR_UPGRADE_BASE_URL_UNSET, build_app_state_from,
-    build_oidc_config_from, compute_agent_binary_checksums_in, grpc_modes, pg_test_harness,
-    upgrade_download_base,
+    AGENT_BINARY_FILENAMES, AppConfig, ERR_UPGRADE_BASE_URL_UNSET, OidcSettings, OidcWiring,
+    build_app_state_from, build_oidc_with_clock, compute_agent_binary_checksums_in, grpc_modes,
+    pg_test_harness, upgrade_download_base,
 };
 use anyhow::{Result, anyhow};
 use axum::http::StatusCode;
@@ -25,6 +25,15 @@ const MIN_OIDC: &[(&str, &str)] = &[
     ("OIDC_CLIENT_ID", "vezha"),
     ("KEYCLOAK_ADMIN", "admin"),
 ];
+
+/// The identity provider as the composition root builds it from the settings (O3b: the adapter and the handlers' view of the
+/// configuration), with the system clock for the key-set cache.
+fn build_oidc(settings: OidcSettings) -> Result<OidcWiring> {
+    build_oidc_with_clock(
+        settings,
+        std::sync::Arc::new(vezha_adapter_keycloak::SystemJwksClock),
+    )
+}
 
 fn err_text<T>(r: Result<T>) -> String {
     match r {
@@ -124,27 +133,41 @@ fn smtp_needs_host_and_from_and_defaults_the_port() {
 #[test]
 fn oidc_urls_default_from_the_issuer_and_overrides_win() {
     let cfg = AppConfig::from_lookup(&lookup_from(MIN_OIDC)).unwrap();
-    let oidc = build_oidc_config_from(cfg.oidc).unwrap();
-    assert_eq!(oidc.issuer_url, "http://idp.test/realms/vz");
-    assert_eq!(oidc.external_issuer_url, "http://idp.test/realms/vz");
+    let wiring = build_oidc(cfg.oidc).unwrap();
+    // what the handlers read
+    assert_eq!(wiring.oidc.issuer_url, "http://idp.test/realms/vz");
+    assert_eq!(wiring.oidc.external_issuer_url, "http://idp.test/realms/vz");
+    // what the adapter calls (its `KeycloakConfig`, the derivation the backend's own `build_oidc_config_from` had, verbatim)
+    let adapter = wiring.identity.config();
+    assert_eq!(adapter.issuer_url(), "http://idp.test/realms/vz");
+    assert_eq!(adapter.external_issuer_url(), "http://idp.test/realms/vz");
     assert_eq!(
-        oidc.token_url,
+        adapter.token_url(),
         "http://idp.test/realms/vz/protocol/openid-connect/token"
     );
     assert_eq!(
-        oidc.jwks_url,
+        adapter.jwks_url(),
         "http://idp.test/realms/vz/protocol/openid-connect/certs"
     );
-    assert_eq!(oidc.realm, "vz");
-    assert_eq!(oidc.admin_base_url, "http://idp.test");
+    assert_eq!(adapter.realm(), "vz");
+    assert_eq!(adapter.admin_base_url(), "http://idp.test");
 
     let mut pairs: Vec<(&str, &str)> = MIN_OIDC.to_vec();
     pairs.push(("OIDC_TOKEN_URL", "http://internal/token"));
     pairs.push(("OIDC_EXTERNAL_ISSUER_URL", "https://public.test/realms/vz"));
-    let oidc =
-        build_oidc_config_from(AppConfig::from_lookup(&lookup_from(&pairs)).unwrap().oidc).unwrap();
-    assert_eq!(oidc.token_url, "http://internal/token");
-    assert_eq!(oidc.external_issuer_url, "https://public.test/realms/vz");
+    let wiring = build_oidc(AppConfig::from_lookup(&lookup_from(&pairs)).unwrap().oidc).unwrap();
+    assert_eq!(
+        wiring.identity.config().token_url(),
+        "http://internal/token"
+    );
+    assert_eq!(
+        wiring.oidc.external_issuer_url,
+        "https://public.test/realms/vz"
+    );
+    assert_eq!(
+        wiring.identity.config().external_issuer_url(),
+        "https://public.test/realms/vz"
+    );
 }
 
 #[test]
@@ -156,7 +179,7 @@ fn oidc_requires_a_service_client_or_an_admin_account() {
     // Reading settings succeeds; building the config enforces the rule.
     let cfg = AppConfig::from_lookup(&l).unwrap();
     assert_eq!(
-        err_text(build_oidc_config_from(cfg.oidc)),
+        err_text(build_oidc(cfg.oidc)),
         "missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"
     );
     let l = lookup_from(&[
@@ -165,7 +188,7 @@ fn oidc_requires_a_service_client_or_an_admin_account() {
         ("KEYCLOAK_SERVICE_CLIENT_ID", "svc"),
     ]);
     let cfg = AppConfig::from_lookup(&l).unwrap();
-    assert!(build_oidc_config_from(cfg.oidc).is_ok());
+    assert!(build_oidc(cfg.oidc).is_ok());
 }
 
 #[test]

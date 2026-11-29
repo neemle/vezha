@@ -4,8 +4,8 @@
 //! `main.rs`); the production auth code has no test branches, flags or
 //! alternate constructors. The tests drive the REAL verifier: the stub is
 //! only the identity provider on the other end of two HTTP URLs, and the
-//! `OidcConfig` under test is built by the PRODUCTION
-//! `build_oidc_config_from` (through `OidcSettings::from_lookup`, exactly as
+//! identity provider under test (the `Ports` pair and the `OidcConfig`) is built by the PRODUCTION
+//! `build_oidc_with_clock` (through `OidcSettings::from_lookup`, exactly as
 //! `main` does), pointing at the stub.
 //!
 //! # What the production auth path actually checks (read from the code)
@@ -85,7 +85,7 @@
 use super::pg_test_harness::TestDb;
 use super::stub_net::{StubTask, bind_loopback, serve_http};
 use crate::{
-    OidcConfig, OidcSettings, build_oidc_config_from, connect_postgres, datetime,
+    OidcConfig, OidcSettings, OidcWiring, build_oidc_with_clock, connect_postgres, datetime,
     extract_bearer_token,
 };
 use axum::extract::State;
@@ -100,6 +100,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
+use vezha_adapter_keycloak::{JwksClock, KeycloakIdentity};
+use vezha_application::Ports;
 
 /// Realm path segment of the stub issuer (`<origin>/realms/vezha-test`).
 pub(crate) const REALM: &str = "vezha-test";
@@ -109,6 +111,86 @@ pub(crate) const PRIMARY_KID: &str = "vezha-test-key-1";
 pub(crate) const ROGUE_KID: &str = "vezha-test-rogue-key";
 /// `client_id` the backend is configured with (also the `azp` claim).
 pub(crate) const CLIENT_ID: &str = "vezha";
+
+/// A monotonic clock a test moves (VEZHA-36 O3b): the identity adapter's key-set cache reads its ages from it
+/// (`KeycloakIdentity::with_cache_clock`), so a test ages the cache past its lifetime or its failure back-off without sleeping.
+/// (It replaces the backend's own `JwksClock`, which the tests used to poke through `OidcConfig::jwks_clock`.)
+pub(crate) struct MovableClock {
+    base: Instant,
+    offset: Mutex<StdDuration>,
+}
+
+impl MovableClock {
+    pub(crate) fn new() -> Arc<MovableClock> {
+        Arc::new(MovableClock {
+            base: Instant::now(),
+            offset: Mutex::new(StdDuration::ZERO),
+        })
+    }
+
+    /// Moves the clock forward by `by`.
+    pub(crate) fn advance(&self, by: StdDuration) {
+        *self.offset.lock().unwrap() += by;
+    }
+
+    /// Ages the key-set cache of the adapter past its lifetime AND its failure back-off: the next verification that needs the key
+    /// set fetches it again (what the tests did with `fetched_at = None` and an advance of the back-off).
+    pub(crate) fn expire_key_set(&self) {
+        self.advance(
+            vezha_adapter_keycloak::JWKS_CACHE_TTL + vezha_adapter_keycloak::JWKS_FAILURE_BACKOFF,
+        );
+    }
+}
+
+impl JwksClock for MovableClock {
+    fn now(&self) -> Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+}
+
+/// The identity provider of a test, built exactly as the composition root builds it (`build_oidc_with_clock`): the adapter, the
+/// `Ports` pair over it (the SAME `Arc` in both identity fields; every other port not wired), the handlers' view of the
+/// configuration and the clock of the key-set cache. It dereferences to the `Ports`, so it is what the facades take
+/// (`verify_admin_role(&rig, token)`).
+pub(crate) struct IdentityRig {
+    pub(crate) oidc: Arc<OidcConfig>,
+    pub(crate) identity: Arc<KeycloakIdentity>,
+    pub(crate) ports: Arc<Ports>,
+    pub(crate) clock: Arc<MovableClock>,
+}
+
+impl IdentityRig {
+    pub(crate) fn build(settings: OidcSettings) -> Arc<IdentityRig> {
+        let clock = MovableClock::new();
+        let OidcWiring { oidc, identity } =
+            build_oidc_with_clock(settings, clock.clone()).expect("production OIDC config builds");
+        let ports = Arc::new(Ports {
+            identity_admin: identity.clone(),
+            token_verifier: identity.clone(),
+            ..Ports::unwired(Arc::new(crate::app_state::BackendClock))
+        });
+        Arc::new(IdentityRig {
+            oidc,
+            identity,
+            ports,
+            clock,
+        })
+    }
+
+    /// How many times the adapter has fetched the key set (successes and failures): what the cache tests count next to the stub's
+    /// own `jwks_hits`.
+    pub(crate) fn jwks_fetches(&self) -> u64 {
+        self.identity.jwks_fetches()
+    }
+}
+
+impl std::ops::Deref for IdentityRig {
+    type Target = Ports;
+
+    fn deref(&self) -> &Ports {
+        &self.ports
+    }
+}
 
 /// A fixed, TEST ONLY RSA key pair plus its JWK public components.
 pub(crate) struct TestKey {
@@ -204,6 +286,16 @@ impl TestKey {
     fn decoding_key(&self) -> jsonwebtoken::DecodingKey {
         jsonwebtoken::DecodingKey::from_rsa_components(self.n, self.e)
             .expect("embedded test key has valid JWK components")
+    }
+
+    /// (QA of O3b) Signs `claims` under `header` with this key: the QA differential mints tokens the [`TokenSpec`] cannot express (an
+    /// `nbf`, an `iss` that is a list, a header with another algorithm or a `kid` that is a number).
+    pub(crate) fn qa_sign(
+        &self,
+        header: &jsonwebtoken::Header,
+        claims: &serde_json::Value,
+    ) -> String {
+        jsonwebtoken::encode(header, claims, &self.encoding_key()).expect("sign the QA token")
     }
 
     fn jwk(&self, kid: &str) -> serde_json::Value {
@@ -448,6 +540,50 @@ async fn serve_admin_token(
     }
 }
 
+/// (QA of O3b) `POST /admin/realms/{realm}/users`: the registration's first call. Answers 201 with a `Location` naming a new user id
+/// (or, in [`AdminMode::UsersStatus`], that status), and records the call.
+async fn serve_admin_create_user(
+    State(state): State<Arc<StubState>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    record_admin_call(&state, "POST", &uri, &headers, body);
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::UsersStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => {
+            let location = format!("http://{}{}/{}", state.addr, uri.path(), Uuid::new_v4());
+            let mut response = StatusCode::CREATED.into_response();
+            response.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_str(&location).expect("a location"),
+            );
+            response
+        }
+    }
+}
+
+/// (QA of O3b) `PUT /admin/realms/{realm}/users/{id}/reset-password`: the registration's second call (204, or the
+/// [`AdminMode::UsersStatus`] status), recorded.
+async fn serve_admin_reset_password(
+    State(state): State<Arc<StubState>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    record_admin_call(&state, "PUT", &uri, &headers, body);
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::UsersStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
 /// (VEZHA-46) `PUT|DELETE|GET /admin/realms/{realm}/users/{id}`.
 async fn serve_admin_user(
     State(state): State<Arc<StubState>>,
@@ -486,6 +622,7 @@ async fn serve_admin_user(
                 Some(IdpUser::NoEnabledField) => {
                     fixed_json_response(200, serde_json::json!({"id": id}).to_string())
                 }
+                Some(IdpUser::Raw(body)) => fixed_json_response(200, body.to_string()),
                 None => StatusCode::NO_CONTENT.into_response(),
             }
         }
@@ -505,6 +642,9 @@ pub(crate) enum IdpUser {
     Missing,
     /// 200 with a user that carries no `enabled` field.
     NoEnabledField,
+    /// (VEZHA-36 O3b) 200 with exactly this body (a JSON text: `{"enabled": "false"}`, `[]`, ...): what the explicit-boolean rule of the
+    /// account lookup is tested over.
+    Raw(&'static str),
 }
 
 /// (VEZHA-84) `GET /admin/realms/{realm}/roles/{role}`: the role's representation. Answers
@@ -563,6 +703,14 @@ fn record_admin_call(
             .map(str::to_string),
         body,
     });
+}
+
+/// `serve_jwks` under a tagged path (see the route).
+async fn serve_jwks_tagged(
+    State(state): State<Arc<StubState>>,
+    axum::extract::Path(_tag): axum::extract::Path<String>,
+) -> Response {
+    serve_jwks(State(state)).await
 }
 
 async fn serve_jwks(State(state): State<Arc<StubState>>) -> Response {
@@ -723,6 +871,13 @@ impl OidcStub {
                 &format!("/realms/{REALM}/protocol/openid-connect/certs"),
                 get(serve_jwks),
             )
+            // (VEZHA-36 O3b) the same key set under a path a test tags with its own name: the adapter's warning names the key-set URL by
+            // scheme, host, port and PATH (a query is dropped from every line, like the credentials), so a test that reads the
+            // process-wide log for its own line puts its tag in the path
+            .route(
+                &format!("/realms/{REALM}/protocol/openid-connect/certs/{{tag}}"),
+                get(serve_jwks_tagged),
+            )
             .route(
                 &format!("/realms/{REALM}/protocol/openid-connect/userinfo"),
                 get(serve_userinfo),
@@ -744,6 +899,12 @@ impl OidcStub {
                 axum::routing::put(serve_admin_user)
                     .delete(serve_admin_user)
                     .get(serve_admin_user),
+            )
+            // (QA of O3b) the registration's two calls
+            .route("/admin/realms/{realm}/users", post(serve_admin_create_user))
+            .route(
+                "/admin/realms/{realm}/users/{id}/reset-password",
+                axum::routing::put(serve_admin_reset_password),
             )
             // (VEZHA-84) the role calls of the role endpoint
             .route("/admin/realms/{realm}/roles/{role}", get(serve_admin_role))
@@ -777,8 +938,7 @@ impl OidcStub {
     /// asks for the blocked / deleted status. So the hook is the one place a test
     /// can break the database between those two lookups, deterministically. The
     /// verifier fetches the JWKS only when its cache is cold or lacks the `kid`:
-    /// clear `OidcConfig::jwks_cache.fetched_at` to make the next request fetch
-    /// again.
+    /// `MovableClock::expire_key_set` makes the next request fetch again.
     pub(crate) fn on_jwks_request<F, Fut>(&self, hook: F)
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -923,10 +1083,15 @@ impl OidcStub {
             .expect("stub settings are complete")
     }
 
-    /// A fresh production `OidcConfig` (empty JWKS cache) for the stub. Use
-    /// one per test: the config caches the JWKS for an hour.
-    pub(crate) fn oidc_config(&self) -> Arc<OidcConfig> {
-        build_oidc_config_from(self.settings(&[])).expect("production OIDC config builds")
+    /// A fresh production identity provider (the adapter with an EMPTY key-set cache, the `Ports` pair over it, the handlers' view of
+    /// the configuration, a clock the test moves) pointed at the stub. Use one per test: the adapter caches the key set.
+    pub(crate) fn rig(&self) -> Arc<IdentityRig> {
+        self.rig_with(&[])
+    }
+
+    /// [`OidcStub::rig`] with `extra` settings (`OIDC_AUDIENCE`, `OIDC_EXTERNAL_ISSUER_URL`, ...) over the stub's own.
+    pub(crate) fn rig_with(&self, extra: &[(&str, &str)]) -> Arc<IdentityRig> {
+        IdentityRig::build(self.settings(extra))
     }
 
     /// Mints a token according to `spec`.
@@ -1000,6 +1165,9 @@ fn mint_token(default_issuer: &str, spec: &TokenSpec) -> String {
             None => {}
         }
     }
+    if spec.omit_issuer {
+        claims.as_object_mut().expect("claims").remove("iss");
+    }
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = spec.kid.clone();
     let key = match spec.signer {
@@ -1032,6 +1200,8 @@ pub(crate) struct TokenSpec {
     pub(crate) aud: Option<Box<serde_json::Value>>,
     /// `Some(v)` replaces the `azp` claim (the stub's client id otherwise); `Value::Null` omits it.
     pub(crate) azp: Option<Box<serde_json::Value>>,
+    /// (VEZHA-36 O3b) The token has no `iss` claim at all ([`TokenSpec::without_issuer`]).
+    pub(crate) omit_issuer: bool,
 }
 
 impl TokenSpec {
@@ -1050,6 +1220,7 @@ impl TokenSpec {
             email_verified: None,
             aud: None,
             azp: None,
+            omit_issuer: false,
         }
     }
 
@@ -1134,6 +1305,14 @@ impl TokenSpec {
 
     pub(crate) fn issuer(mut self, issuer: &str) -> Self {
         self.issuer = Some(issuer.to_string());
+        self
+    }
+
+    /// (VEZHA-36 O3b) A correctly signed token with NO `iss` claim: the adapter's verifier requires it (the reference code checked the
+    /// issuer only when the token had one, so such a token was an administrator).
+    pub(crate) fn without_issuer(mut self) -> Self {
+        self.issuer = Some(String::new());
+        self.omit_issuer = true;
         self
     }
 

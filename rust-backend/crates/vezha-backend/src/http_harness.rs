@@ -58,12 +58,13 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use tower::ServiceExt;
 
-use crate::oidc_stub::{CLIENT_ID, OidcStub};
+use crate::oidc_stub::{CLIENT_ID, MovableClock, OidcStub};
 use crate::pg_test_harness::TestDb;
 // The only coupling to `main.rs`: when VEZHA-37 splits it, repoint this one
 // block (the router and state builders and the gRPC hub).
 use crate::{
-    AppConfig, AppState, PgPool, assemble_app_state, build_app_state_from, build_router, grpc_modes,
+    AppConfig, AppState, PgPool, assemble_app_state, build_app_state_with_clock, build_router,
+    grpc_modes,
 };
 
 /// What the router answered: status, ALL headers, raw body bytes.
@@ -290,6 +291,9 @@ pub(crate) struct TestApp {
     pub(crate) router: Router,
     pub(crate) state: Arc<AppState>,
     pub(crate) stub: OidcStub,
+    /// The clock the identity adapter's key-set cache reads its ages from (VEZHA-36 O3b): a test ages the cache past its lifetime
+    /// and its failure back-off with `clock.expire_key_set()` instead of reaching into the cache.
+    pub(crate) clock: Arc<MovableClock>,
     /// This app's default `X-Forwarded-For`; distinct per app (see module
     /// comment).
     pub(crate) client_ip: String,
@@ -429,11 +433,27 @@ impl TestAppBuilder {
             (None, None) => Some(PgPool::unconnected()),
             (None, Some(_)) => None,
         };
+        let clock = MovableClock::new();
         let state = match business_pool {
             Some(pool) => {
-                assemble_app_state(config, self.web_root, grpc_modes::AgentHub::new(), pool).await
+                assemble_app_state(
+                    config,
+                    self.web_root,
+                    grpc_modes::AgentHub::new(),
+                    pool,
+                    clock.clone(),
+                )
+                .await
             }
-            None => build_app_state_from(config, self.web_root, grpc_modes::AgentHub::new()).await,
+            None => {
+                build_app_state_with_clock(
+                    config,
+                    self.web_root,
+                    grpc_modes::AgentHub::new(),
+                    clock.clone(),
+                )
+                .await
+            }
         }
         .expect("build the real AppState");
         if self.cold_pool {
@@ -444,6 +464,7 @@ impl TestAppBuilder {
             router,
             state,
             stub,
+            clock,
             client_ip: next_client_ip(),
             db: self.db,
             metrics_db: self.metrics_db,

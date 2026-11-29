@@ -3,8 +3,9 @@
 //! `vezha-backend/src/integration/keycloak.rs` and `http/auth_support.rs` moved here step for step: the admin REST API, the token
 //! endpoint, userinfo, the key set and its cache.
 //!
-//! O3 moves no call site: nothing in the backend calls this crate yet (O3b does). The behaviour is the backend's today
-//! (the URLs, the statuses that count as a result, the timeouts, the key-set cache), with three hardenings each pinned by a test:
+//! Since VEZHA-36 O3b the backend's composition root builds ONE [`KeycloakIdentity`] and holds it as both identity ports; the
+//! backend's own `reqwest` / `jsonwebtoken` code for this is gone. The behaviour is the backend's of before (the URLs, the statuses
+//! that count as a result, the timeouts, the key-set cache), with three hardenings each pinned by a test:
 //! redirects go to the same host only, an answer is read up to a bound, and a user id is one encoded path segment (see
 //! `http.rs`). No secret is ever in a `Debug`, a `Display` or a log line.
 //!

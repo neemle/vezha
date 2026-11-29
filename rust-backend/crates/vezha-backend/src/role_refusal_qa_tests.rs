@@ -628,7 +628,7 @@ fn no_handler_answers_403_by_a_spelling_the_role_sweep_cannot_see() {
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs");
     let source = &full[..end];
-    let allowed: [(&str, &str); 6] = [
+    let allowed: [(&str, &str); 5] = [
         (
             "status: StatusCode::FORBIDDEN,",
             "the one constructor, ApiError::forbidden",
@@ -653,10 +653,8 @@ fn no_handler_answers_403_by_a_spelling_the_role_sweep_cannot_see() {
             "err.status == StatusCode::FORBIDDEN || err.status == StatusCode::NOT_FOUND",
             "the session watchdog reading a gate's answer",
         ),
-        (
-            "if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {",
-            "the answer of Keycloak, not ours",
-        ),
+        // (O3b: the userinfo call's `status == FORBIDDEN` "answer of Keycloak, not ours" moved into the identity adapter with the call;
+        // no spelling of it is left in the backend, so its entry went with it)
     ];
     let mut unknown = Vec::new();
     for line in source.lines() {

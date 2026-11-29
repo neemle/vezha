@@ -1,0 +1,164 @@
+// ---- the log lines of the facades with planted secrets (every `tracing` event of the thread, at TRACE) ---------------------------
+// (included by `qa_o3b_diff_tests.rs`: `include!("qa_o3b_trace_part.txt")`)
+
+pub(crate) mod trace {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Everything {
+        pub(crate) lines: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    struct Fields(String);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={:?}", field.name(), value));
+        }
+    }
+
+    impl Subscriber for Everything {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let mut fields = Fields(String::new());
+            attrs.record(&mut fields);
+            self.lines.lock().unwrap().push((
+                attrs.metadata().target().to_string(),
+                format!("span {}{}", attrs.metadata().name(), fields.0),
+            ));
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.lines.lock().unwrap().push((
+                event.metadata().target().to_string(),
+                format!("{} {}", event.metadata().level(), fields.0),
+            ));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+}
+
+const P_CLIENT: &str = "QAB-CLIENT-SECRET-7f3a91";
+const P_SERVICE: &str = "QAB-SERVICE-SECRET-9c1d42";
+const P_ADMIN_PW: &str = "QAB-ADMIN-PASSWORD-5b2e07";
+const P_USER_PW: &str = "QAB-USER-PASSWORD-8d4f63";
+const P_BEARER: &str = "QAB-ADMIN-BEARER-1a6c55";
+const P_USER_TOKEN: &str = "QAB-USER-ACCESS-TOKEN-3e9b18";
+const P_REFRESH: &str = "QAB-REFRESH-TOKEN-6a7b29";
+const P_CODE: &str = "QAB-AUTH-CODE-2c8d71";
+const P_URL_PW: &str = "QAB-URL-PASSWORD-0a9b84";
+const P_QUERY: &str = "QAB-QUERY-SECRET-7d2e16";
+const P_LOCATION: &str = "QAB-LOCATION-SECRET-5f3c92";
+const P_ECHO: &str = "QAB-ECHOED-BODY-SECRET-8a4d07";
+const PLANTED: [&str; 12] = [
+    P_CLIENT, P_SERVICE, P_ADMIN_PW, P_USER_PW, P_BEARER, P_USER_TOKEN, P_REFRESH, P_CODE, P_URL_PW, P_QUERY, P_LOCATION, P_ECHO,
+];
+
+/// Every operation of the facades (and the watchdog and the local check) against one hostile server, secrets everywhere.
+async fn every_operation(origin: &str, stub: &OidcStub) {
+    use crate::idp_standing::IdpStanding;
+    let host = origin.trim_start_matches("http://");
+    let h = handle(settings_for(origin, |s| {
+        s.issuer_url = format!("http://qab-url-user:{P_URL_PW}@{host}/realms/vezha");
+        s.client_secret = Some(P_CLIENT.to_string());
+        s.service_client_secret = Some(P_SERVICE.to_string());
+        s.admin_password = P_ADMIN_PW.to_string();
+        s.jwks_url = Some(format!(
+            "http://qab-url-user:{P_URL_PW}@{host}/realms/vezha/protocol/openid-connect/certs?token={P_QUERY}"
+        ));
+        s.external_issuer_url = Some(stub.issuer().to_string());
+    }));
+    let _ = request_keycloak_admin_token(&h).await;
+    let _ = create_keycloak_user(&h, P_BEARER, "qab@example.test", P_USER_PW, "Q B").await;
+    let _ = keycloak_set_user_enabled(&h, P_BEARER, "u-1", false).await;
+    let _ = keycloak_delete_user(&h, P_BEARER, "u-1").await;
+    let _ = keycloak_user_exists(&h, P_BEARER, "u-1").await;
+    let _ = keycloak_set_platform_admin_role(&h, P_BEARER, "u-1", true).await;
+    for form in [
+        vec![
+            ("grant_type", "password"),
+            ("username", "qab@example.test"),
+            ("password", P_USER_PW),
+            ("scope", "openid"),
+        ],
+        vec![("grant_type", "refresh_token"), ("refresh_token", P_REFRESH)],
+        vec![
+            ("grant_type", "authorization_code"),
+            ("code", P_CODE),
+            ("code_verifier", "v"),
+            ("redirect_uri", "http://x/cb"),
+        ],
+    ] {
+        let mut form: Vec<(String, String)> = form
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let _ = exchange_oidc_token(&h, &mut form, "caller text").await;
+    }
+    let _ = fetch_oidc_profile(&h, P_USER_TOKEN).await;
+    let _ = verify_admin_role(&h, &tok_for(stub, PRIMARY_KID)).await;
+    let _ = verify_admin_role(&h, P_USER_TOKEN).await;
+    let state = IdpStanding::new();
+    let _ = state.account(&h, Uuid::from_u128(7)).await;
+}
+
+#[test]
+fn qa_o3b_no_log_line_of_the_facades_holds_a_planted_secret_at_trace() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sub = trace::Everything::default();
+    let lines = sub.lines.clone();
+    let _guard = tracing::subscriber::set_default(sub);
+    rt.block_on(async {
+        let stub = OidcStub::start().await;
+        let servers: Vec<Idp> = vec![
+            Idp::start(|r: &Req| R::Json(200, json!({"echo": format!("{} {} {} {P_ECHO}", r.path, r.body, r.host)}))).await,
+            Idp::start(|r: &Req| R::Json(500, json!({"error": format!("{} {} {P_ECHO}", r.path, r.body)}))).await,
+            Idp::start(|r: &Req| R::Json(401, json!({"error": format!("{} {P_ECHO}", r.body)}))).await,
+            Idp::start(|_| R::Drop).await,
+            Idp::start(|_| R::Text(200, "<html>QAB-ECHOED-BODY-SECRET-8a4d07</html>")).await,
+            Idp::start(|_| R::Redirect(302, format!("/x?token={P_LOCATION}"))).await,
+            Idp::start(|_| R::Truncated(200, 400, br#"{"access_token":"QAB-ECHOED-BODY-SECRET-8a4d07"#.to_vec())).await,
+            Idp::start(|_| R::Json(200, json!({"keys": [{"kid": P_ECHO, "kty": "RSA", "n": P_ECHO, "e": "AQAB"}]}))).await,
+        ];
+        for idp in &servers {
+            every_operation(&idp.origin(), &stub).await;
+        }
+    });
+    let captured = lines.lock().unwrap().clone();
+    assert!(
+        captured.len() > 30,
+        "the capture saw {} events: it is not seeing the process",
+        captured.len()
+    );
+    let mut leaks = Vec::new();
+    for (target, line) in &captured {
+        for secret in PLANTED {
+            if line.contains(secret) || target.contains(secret) {
+                leaks.push(format!("{target}: {line}"));
+            }
+        }
+        // credentials of a URL, whatever their value, never reach a line
+        if line.contains("qab-url-user") {
+            leaks.push(format!("{target}: {line}"));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "planted secrets reached the log:\n{}",
+        leaks.join("\n")
+    );
+}

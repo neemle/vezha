@@ -1,0 +1,171 @@
+admin token / service account => Ok("admin-tok") sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret
+admin token / admin user => Ok("admin-tok") sent: POST /realms/master/protocol/openid-connect/token grant_type=password&client_id=admin-cli&username=golden-admin&password=golden-admin-password
+admin token / a service id without its secret falls back to the admin user => Ok("admin-tok") sent: POST /realms/master/protocol/openid-connect/token grant_type=password&client_id=admin-cli&username=golden-admin&password=golden-admin-password
+admin token / no expiry => Ok(("t", None))
+admin token / a string expiry => Ok(("t", None))
+admin token / a negative expiry => Ok(("t", None))
+admin token / a float expiry => Ok(("t", None))
+admin token / a 401 => 500 0x00010002 failed to authenticate with identity provider admin
+admin token / a 500 => 500 0x00010002 failed to authenticate with identity provider admin
+admin token / a 503 with a body that echoes the secret => 500 0x00010002 failed to authenticate with identity provider admin
+admin token / a body that is not JSON => 500 0x00010003 identity provider unavailable
+admin token / an empty body => 500 0x00010003 identity provider unavailable
+admin token / no access_token => 500 0x00010004 identity provider admin token missing
+admin token / an access_token that is not text => 500 0x00010004 identity provider admin token missing
+admin token / a null access_token => 500 0x00010004 identity provider admin token missing
+admin token / a connection that is dropped => 500 0x00010001 identity provider unavailable
+admin token / nothing listens => 500 0x00010001 identity provider unavailable
+create user / two words => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada@example.test","emailVerified":false,"enabled":true,"firstName":"Ada","lastName":"Lovelace","username":"ada@example.test"} | PUT /admin/realms/vezha/users/new-id-1/reset-password [bearer] {"temporary":false,"type":"password","value":"Golden-Pw-1"}
+create user / one word => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada@example.test","emailVerified":false,"enabled":true,"firstName":"Cher","lastName":"Cher","username":"ada@example.test"} | PUT /admin/realms/vezha/users/new-id-1/reset-password [bearer] {"temporary":false,"type":"password","value":"Golden-Pw-1"}
+create user / three words => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada@example.test","emailVerified":false,"enabled":true,"firstName":"Mary","lastName":"Jane Watson","username":"ada@example.test"} | PUT /admin/realms/vezha/users/new-id-1/reset-password [bearer] {"temporary":false,"type":"password","value":"Golden-Pw-1"}
+create user / a trailing space => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada@example.test","emailVerified":false,"enabled":true,"firstName":"Trailing","lastName":"Trailing","username":"ada@example.test"} | PUT /admin/realms/vezha/users/new-id-1/reset-password [bearer] {"temporary":false,"type":"password","value":"Golden-Pw-1"}
+create user / non-ASCII => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada@example.test","emailVerified":false,"enabled":true,"firstName":"Zoë","lastName":"Müller","username":"ada@example.test"} | PUT /admin/realms/vezha/users/new-id-1/reset-password [bearer] {"temporary":false,"type":"password","value":"Golden-Pw-1"}
+create user / a quote and a backslash => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada@example.test","emailVerified":false,"enabled":true,"firstName":"Quo\"te","lastName":"\\Back","username":"ada@example.test"} | PUT /admin/realms/vezha/users/new-id-1/reset-password [bearer] {"temporary":false,"type":"password","value":"Golden-Pw-1"}
+create user / first call: a 409 => 409 0x00010006 user with this email already exists sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+create user / first call: a 500 => 500 0x00010007 failed to create user in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+create user / first call: a 401 => 500 0x00010007 failed to create user in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+create user / first call: a 403 => 500 0x00010007 failed to create user in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+create user / first call: a connection that is dropped => 500 0x00010005 identity provider unavailable sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+create user / first call: a 201 without a Location => 500 0x00010008 identity provider did not return user id sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+create user / first call: a Location that ends in a slash => 500 0x00010008 identity provider did not return user id sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+create user / first call: a Location that is only a name => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/new-id-2/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+create user / password reset: a 500 => 500 0x0001000a failed to set password in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/new-id-3/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+create user / password reset: a 400 => 500 0x0001000a failed to set password in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/new-id-3/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+create user / password reset: a 404 => 500 0x0001000a failed to set password in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/new-id-3/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+create user / password reset: a connection that is dropped => 500 0x00010009 identity provider unavailable sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/new-id-3/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+block / a 204 => ok sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":false}
+unblock / a 204 => ok sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":true}
+delete / a 204 => ok sent: DELETE /admin/realms/vezha/users/user-1 [bearer]
+block / a 200 => ok sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":false}
+unblock / a 200 => ok sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":true}
+delete / a 200 => ok sent: DELETE /admin/realms/vezha/users/user-1 [bearer]
+block / a 404 => ok sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":false}
+unblock / a 404 => ok sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":true}
+delete / a 404 => ok sent: DELETE /admin/realms/vezha/users/user-1 [bearer]
+block / a 401 => 500 0x0001000c failed to update user in identity provider sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":false}
+unblock / a 401 => 500 0x0001000c failed to update user in identity provider sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":true}
+delete / a 401 => 500 0x0001000e failed to delete user in identity provider sent: DELETE /admin/realms/vezha/users/user-1 [bearer]
+block / a 500 => 500 0x0001000c failed to update user in identity provider sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":false}
+unblock / a 500 => 500 0x0001000c failed to update user in identity provider sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":true}
+delete / a 500 => 500 0x0001000e failed to delete user in identity provider sent: DELETE /admin/realms/vezha/users/user-1 [bearer]
+block / a 302 => 500 0x0001000c failed to update user in identity provider sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":false}
+unblock / a 302 => 500 0x0001000c failed to update user in identity provider sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":true}
+delete / a 302 => 500 0x0001000e failed to delete user in identity provider sent: DELETE /admin/realms/vezha/users/user-1 [bearer]
+block / a connection that is dropped => 500 0x0001000b identity provider unavailable sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":false}
+unblock / a connection that is dropped => 500 0x0001000b identity provider unavailable sent: PUT /admin/realms/vezha/users/user-1 [bearer] {"enabled":true}
+delete / a connection that is dropped => 500 0x0001000d identity provider unavailable sent: DELETE /admin/realms/vezha/users/user-1 [bearer]
+user exists / a 200 with a user => ok true sent: GET /admin/realms/vezha/users/user-1 [bearer]
+user exists / a 200 whose body is not JSON => ok true sent: GET /admin/realms/vezha/users/user-1 [bearer]
+user exists / a 404 => ok false sent: GET /admin/realms/vezha/users/user-1 [bearer]
+user exists / a 500 => 500 0x00010010 failed to query user in identity provider sent: GET /admin/realms/vezha/users/user-1 [bearer]
+user exists / a 401 => 500 0x00010010 failed to query user in identity provider sent: GET /admin/realms/vezha/users/user-1 [bearer]
+user exists / a connection that is dropped => 500 0x0001000f identity provider unavailable sent: GET /admin/realms/vezha/users/user-1 [bearer]
+platform-admin role / grant => ok sent: GET /admin/realms/vezha/roles/platform-admin [bearer] | POST /admin/realms/vezha/users/user-1/role-mappings/realm [bearer] [{"id":"role-id-9","name":"platform-admin"}]
+platform-admin role / remove => ok sent: GET /admin/realms/vezha/roles/platform-admin [bearer] | DELETE /admin/realms/vezha/users/user-1/role-mappings/realm [bearer] [{"id":"role-id-9","name":"platform-admin"}]
+platform-admin role / lookup: a 500 => 500 0x00010031 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+platform-admin role / lookup: a 404 => 500 0x00010031 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+platform-admin role / lookup: a connection that is dropped => 500 0x00010030 identity provider unavailable sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+platform-admin role / lookup: a body that is not JSON => 500 0x00010032 identity provider unavailable sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+platform-admin role / lookup: no id => 500 0x00010033 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+platform-admin role / lookup: an id that is not text => 500 0x00010033 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+platform-admin role / grant / mapping: a 404 => 500 0x00010035 failed to update user in identity provider
+platform-admin role / remove / mapping: a 404 => 500 0x00010035 failed to update user in identity provider
+platform-admin role / grant / mapping: a 500 => 500 0x00010035 failed to update user in identity provider
+platform-admin role / remove / mapping: a 500 => 500 0x00010035 failed to update user in identity provider
+platform-admin role / grant / mapping: a 409 => 500 0x00010035 failed to update user in identity provider
+platform-admin role / remove / mapping: a 409 => 500 0x00010035 failed to update user in identity provider
+platform-admin role / grant / mapping: a connection that is dropped => 500 0x00010034 identity provider unavailable
+platform-admin role / remove / mapping: a connection that is dropped => 500 0x00010034 identity provider unavailable
+token endpoint / password grant, public client => ok access=acc-1 refresh=ref-1 expires_in=300 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=password&username=ada%40example.test&password=Golden-Pw-1&scope=openid+profile+email&client_id=vezha-api
+token endpoint / password grant, confidential client => ok access=acc-1 refresh=ref-1 expires_in=300 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=password&username=ada%40example.test&password=Golden-Pw-1&scope=openid+profile+email&client_id=vezha-api&client_secret=golden-client-secret
+token endpoint / code grant, public client => ok access=acc-1 refresh=ref-1 expires_in=300 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=authorization_code&code=golden-code&code_verifier=golden-verifier&redirect_uri=http%3A%2F%2Flocalhost%2Fcb&client_id=vezha-api
+token endpoint / code grant, confidential client => ok access=acc-1 refresh=ref-1 expires_in=300 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=authorization_code&code=golden-code&code_verifier=golden-verifier&redirect_uri=http%3A%2F%2Flocalhost%2Fcb&client_id=vezha-api&client_secret=golden-client-secret
+token endpoint / refresh grant, public client => ok access=acc-1 refresh=ref-1 expires_in=300 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=refresh_token&refresh_token=golden-refresh&client_id=vezha-api
+token endpoint / refresh grant, confidential client => ok access=acc-1 refresh=ref-1 expires_in=300 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=refresh_token&refresh_token=golden-refresh&client_id=vezha-api&client_secret=golden-client-secret
+token endpoint / a 400 => 401 0x00010019 the caller's text
+token endpoint / a 401 => 401 0x00010019 the caller's text
+token endpoint / a 403 => 500 0x0001001a identity provider token exchange failed
+token endpoint / a 500 => 500 0x0001001a identity provider token exchange failed
+token endpoint / a 503 => 500 0x0001001a identity provider token exchange failed
+token endpoint / a connection that is dropped => 500 0x00010018 identity provider token exchange failed
+token endpoint / a 200 that is not JSON => 500 0x0001001b identity provider token payload is invalid
+token endpoint / a 200 with no access_token => 500 0x0001001b identity provider token payload is invalid
+token endpoint / a 200 with no refresh_token => 500 0x0001001c identity provider returned incomplete token payload
+token endpoint / a 200 with an empty access_token => 500 0x0001001c identity provider returned incomplete token payload
+token endpoint / a 200 with an empty refresh_token => 500 0x0001001c identity provider returned incomplete token payload
+token endpoint / a 200 with no expiry => ok access=a refresh=r expires_in=0
+token endpoint / a 200 with a null expiry => 500 0x0001001b identity provider token payload is invalid
+token endpoint / a 200 with a negative expiry => ok access=a refresh=r expires_in=-9
+token endpoint / a 200 with a string expiry => 500 0x0001001b identity provider token payload is invalid
+token endpoint / an MCP token as the password => 401 0x00010019 the caller's text requests: 0
+token endpoint / an MCP token as the code => 401 0x00010019 the caller's text requests: 0
+token endpoint / an MCP token as the refresh token => 401 0x00010019 the caller's text requests: 0
+userinfo / a full profile => ok sub=s-1 email="ada@example.test" name="Ada" email_verified=true sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / an address to trim and lower-case => ok sub=s-1 email="ada@example.test" name="Ada" email_verified=false sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / email_verified as the text true => ok sub=s-1 email="a@b.test" name="" email_verified=true sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / email_verified as the text yes => ok sub=s-1 email="a@b.test" name="" email_verified=false sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / email_verified false => ok sub=s-1 email="a@b.test" name="" email_verified=false sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / email_verified null => ok sub=s-1 email="a@b.test" name="" email_verified=false sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / email_verified a number => ok sub=s-1 email="a@b.test" name="" email_verified=false sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / no name => ok sub=s-1 email="a@b.test" name="" email_verified=false sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / no email => 401 0x00010021 access token email claim is required sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a blank email => 401 0x00010021 access token email claim is required sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / no sub => 401 0x00010020 invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a body that is not JSON => 401 0x00010020 invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a 401 => 401 0x0001001e invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a 403 => 401 0x0001001e invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a 400 => 401 0x0001001f invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a 404 => 401 0x0001001f invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a 500 => 401 0x0001001f invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / a connection that is dropped => 401 0x0001001d invalid access token sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer]
+userinfo / an MCP token => 401 0x0001001e invalid access token requests: 0
+userinfo / an MCP token after a quote => 401 0x0001001e invalid access token requests: 0
+userinfo / an MCP token after a blank => 401 0x0001001e invalid access token requests: 0
+verify admin role / an admin => Admin
+verify admin role / an ordinary user => NotAdmin
+verify admin role / a token with the roles list empty => NotAdmin
+verify admin role / a token with another realm role => NotAdmin
+verify admin role / a token with no realm_access at all => NoClaim
+verify admin role / an expired admin => NotAdmin
+verify admin role / an admin of another issuer => NotAdmin
+verify admin role / an admin signed by the rogue key under an unpublished kid => NotAdmin
+verify admin role / an admin signed by the rogue key under the published kid => NotAdmin
+verify admin role / an admin with no kid => NotAdmin
+verify admin role / the HS256 algorithm-confusion token => NotAdmin
+verify admin role / garbage => NotAdmin
+verify admin role / an empty token => NotAdmin
+verify admin role / key set fetches over the whole list above => 2
+verify admin role / an admin whose issuer is the external issuer => Admin
+verify admin role / an admin whose issuer is the internal issuer => Admin
+verify admin role / an admin whose issuer is a third issuer => NotAdmin
+verify admin role / the audience is configured as the azp of the stub => Admin
+verify admin role / the audience is configured as the aud of the stub => Admin
+verify admin role / the audience is configured as neither => NoClaim
+verify admin role / the audience is configured as a list with the aud among others => Admin
+verify admin role / the key set is a 500 => Unknown, then Unknown, fetches 1
+verify admin role / the key set is a body that is not a key set => Unknown, then Unknown, fetches 1
+verify admin role / the key set is no keys => Unknown, then Unknown, fetches 1
+verify admin role / the key set is only keys of another type => Unknown, then Unknown, fetches 1
+watchdog / an enabled user => Active sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a disabled user => Disabled sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a user with no enabled flag => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a user whose enabled is text => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a user whose enabled is null => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a body that is not JSON => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a 401 => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a 403 => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a 500 => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a 429 => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a connection that is dropped => Unknown sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=golden-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-000000000001 [bearer]
+watchdog / a 404 as the only answer => Unknown misconfiguration errors: 1
+watchdog / a 404 after three users that were found => Active, Active, Active, Gone misconfiguration errors: 0
+watchdog / a 200 that is not JSON, then a 404 => Unknown, then Gone, misconfiguration errors: 0
+watchdog / a 200 without the enabled flag, then a 404 => Unknown, then Gone, misconfiguration errors: 0
+watchdog / a 200 that says disabled, then a 404 => Disabled, then Gone, misconfiguration errors: 0
+watchdog / three users share one admin token => token requests: 1, lookups: 3
+watchdog / a 401 drops the cached admin token => Unknown, Unknown, token requests: 2
+watchdog / a 403 drops the cached admin token => Unknown, Unknown, token requests: 2
+watchdog / the admin token request gets a 401 => Unknown, Unknown, requests: 1
+watchdog / the admin token request gets a connection that is dropped => Unknown, Unknown, requests: 1
+watchdog / the admin token request gets no access_token => Unknown, Unknown, requests: 1
+watchdog / one user asked twice inside the lifetime => Disabled, Disabled, lookups: 1
