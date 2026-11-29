@@ -18,7 +18,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_nats::Client;
@@ -46,10 +46,10 @@ async fn connect() -> Client {
 
 /// The tests that publish to the singleton subjects of the registry (`vezha.telemetry.accepted` ...) must not run at the same time
 /// (every subscriber of such a subject hears every test).
-static SINGLETONS: Mutex<()> = Mutex::new(());
+static SINGLETONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn serial() -> MutexGuard<'static, ()> {
-    SINGLETONS.lock().unwrap_or_else(PoisonError::into_inner)
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SINGLETONS.lock().await
 }
 
 fn fresh(tag: &str) -> String {
@@ -130,7 +130,7 @@ async fn the_event_bus_timeout_contract_runs_against_a_real_nats_server() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
 async fn the_kinds_contract_runs_against_a_real_nats_server_with_no_sealer() {
-    let _one = serial();
+    let _one = serial().await;
     let (bus, _) = plain_bus().await;
     port_contract_event_bus_kinds(&bus, Uuid::new_v4()).await;
 }
@@ -138,7 +138,7 @@ async fn the_kinds_contract_runs_against_a_real_nats_server_with_no_sealer() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
 async fn the_kinds_contract_runs_against_a_real_nats_server_with_a_sealer() {
-    let _one = serial();
+    let _one = serial().await;
     let (bus, _) = sealed_bus().await;
     port_contract_event_bus_kinds(&bus, Uuid::new_v4()).await;
     assert_eq!(
@@ -163,7 +163,7 @@ async fn every_port_contract_passes_with_a_sealer_wired_because_the_plain_subjec
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
 async fn a_sealed_subject_goes_out_sealed_and_a_plain_one_goes_out_as_it_is() {
-    let _one = serial();
+    let _one = serial().await;
     let (bus, _) = sealed_bus().await;
     let raw = connect().await;
     let id = Uuid::new_v4();
