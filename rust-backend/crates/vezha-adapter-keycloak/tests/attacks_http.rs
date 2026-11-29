@@ -120,13 +120,15 @@ async fn a_redirect_to_another_host_is_never_followed_by_any_call() {
 
 /// A stranger on `127.0.0.2` and a provider on `127.0.0.1` that listen on the SAME port: only the host differs.
 async fn provider_and_stranger_on_one_port(status: u16) -> (Server, Server) {
-    let stranger = Server::start_on("127.0.0.2", 0, |_| {
-        Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
-    })
+    // the pair is made by a helper that retries when `127.0.0.1` already holds the stranger's port (QA of G1e: a bare `bind` here
+    // failed once with "Address already in use" under the load of a shared host)
+    let (provider, stranger) = Server::stranger_and_provider_on_one_port(
+        || |_: &common::Request| {
+            Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+        },
+        |stranger: &Server| redirecting(status, format!("{}/stolen", stranger.origin())),
+    )
     .await;
-    let port = stranger.addr.port();
-    let location = format!("{}/stolen", stranger.origin());
-    let provider = Server::start_on("127.0.0.1", port, redirecting(status, location)).await;
     (provider, stranger)
 }
 

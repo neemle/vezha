@@ -319,14 +319,16 @@ fn pinned_an_http_to_https_upgrade_of_the_same_host_may_name_any_port() {
 #[tokio::test]
 async fn a_protocol_relative_location_to_another_host_is_not_followed_and_a_relative_one_is() {
     // `//127.0.0.2:P/x` is resolved against the scheme of the request: another HOST on the very port of the provider
-    let stranger = Server::start_on("127.0.0.2", 0, |_| {
-        Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
-    })
-    .await;
-    let port = stranger.addr.port();
-    let provider = Server::start_on("127.0.0.1", port, move |_| {
-        Reply::redirect(307, &format!("//127.0.0.2:{port}/stolen"))
-    })
+    // (the pair is made by a helper that retries when `127.0.0.1` already holds the stranger's port: QA of G1e)
+    let (provider, stranger) = Server::stranger_and_provider_on_one_port(
+        || |_: &common::Request| {
+            Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+        },
+        |stranger: &Server| {
+            let port = stranger.addr.port();
+            move |_: &common::Request| Reply::redirect(307, &format!("//127.0.0.2:{port}/stolen"))
+        },
+    )
     .await;
     let idp = identity(&provider);
     let err = idp.admin_token().await.expect_err("a 307 to another host");

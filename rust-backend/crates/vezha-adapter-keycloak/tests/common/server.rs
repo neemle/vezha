@@ -186,6 +186,7 @@ fn arm_watchdog() {
 pub struct Server {
     pub addr: SocketAddr,
     requests: Arc<Mutex<Vec<Request>>>,
+    accept: tokio::task::AbortHandle,
 }
 
 impl Server {
@@ -200,13 +201,22 @@ impl Server {
         port: u16,
         handler: impl Fn(&Request) -> Reply + Send + Sync + 'static,
     ) -> Server {
+        Self::try_start_on(ip, port, handler).await.expect("bind")
+    }
+
+    /// [`Server::start_on`] with a port that is taken as an `Err` and not a panic.
+    pub async fn try_start_on(
+        ip: &str,
+        port: u16,
+        handler: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+    ) -> std::io::Result<Server> {
         arm_watchdog();
-        let listener = TcpListener::bind((ip, port)).await.expect("bind");
+        let listener = TcpListener::bind((ip, port)).await?;
         let addr = listener.local_addr().expect("addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let handler: Arc<Handler> = Arc::new(handler);
         let log = requests.clone();
-        tokio::spawn(async move {
+        let accept = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
@@ -218,7 +228,41 @@ impl Server {
                 });
             }
         });
-        Server { addr, requests }
+        Ok(Server {
+            addr,
+            requests,
+            accept: accept.abort_handle(),
+        })
+    }
+
+    /// Stops accepting (the listener is closed with the task) and gives the port back.
+    pub fn stop(&self) {
+        self.accept.abort();
+    }
+
+    /// A stranger on `127.0.0.2:P` and a provider on `127.0.0.1:P`: the very same port on two loopback HOSTS, so that only the host
+    /// differs. `P` is chosen by the kernel for `127.0.0.2` and is NOT known to be free on `127.0.0.1`: a listener of another test of
+    /// this binary, or the source port of a connection of this very process, can hold it there (the suite failed once with `bind:
+    /// Address already in use` under load). When the provider cannot bind `P` the pair is dropped and another port is tried.
+    /// `stranger` builds the stranger's handler, `provider` the provider's from the stranger (its port is the one to redirect to).
+    pub async fn stranger_and_provider_on_one_port<S, P>(
+        stranger: impl Fn() -> S,
+        provider: impl Fn(&Server) -> P,
+    ) -> (Server, Server)
+    where
+        S: Fn(&Request) -> Reply + Send + Sync + 'static,
+        P: Fn(&Request) -> Reply + Send + Sync + 'static,
+    {
+        for _ in 0..200 {
+            let stranger_server = Self::start_on("127.0.0.2", 0, stranger()).await;
+            let port = stranger_server.addr.port();
+            match Self::try_start_on("127.0.0.1", port, provider(&stranger_server)).await {
+                Ok(provider_server) => return (provider_server, stranger_server),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => stranger_server.stop(),
+                Err(err) => panic!("bind 127.0.0.1:{port}: {err}"),
+            }
+        }
+        panic!("no port is free on both 127.0.0.1 and 127.0.0.2 after 200 tries");
     }
 
     /// `http://127.0.0.1:{port}`
