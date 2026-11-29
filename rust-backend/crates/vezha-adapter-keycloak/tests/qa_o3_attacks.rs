@@ -15,9 +15,7 @@ use common::{
 };
 use jsonwebtoken::{EncodingKey, Header};
 use serde_json::{Value, json};
-use vezha_adapter_keycloak::{
-    JWKS_UNKNOWN_KID_BURST, JWKS_UNKNOWN_KID_WINDOW, redirect_allowed,
-};
+use vezha_adapter_keycloak::{JWKS_UNKNOWN_KID_BURST, JWKS_UNKNOWN_KID_WINDOW, redirect_allowed};
 use vezha_application::{
     AdminToken, AdminVerdict, IdentityAdmin, IdentityErrorKind, IdentityStep, IdentityUserId,
     TokenGrant, TokenVerifier,
@@ -124,7 +122,10 @@ async fn pinned_a_published_rsa_key_verifies_whatever_its_use_key_ops_or_alg_say
         let token = mint(
             &PRIMARY,
             PRIMARY_KID,
-            &claims(&format!("{}/realms/vezha", server.origin()), &["platform-admin"]),
+            &claims(
+                &format!("{}/realms/vezha", server.origin()),
+                &["platform-admin"],
+            ),
         );
         assert_eq!(
             idp.verify_admin_role(&token).await,
@@ -140,10 +141,11 @@ async fn an_ec_or_other_family_header_over_an_rsa_key_is_refused() {
     let idp = identity_with(settings(&ks.server));
     let admin_claims = ks.claims(&["platform-admin"]);
     // the algorithm of the header must be RS256: an ES / EdDSA / HMAC header is refused whatever the signature bytes are
-    for alg in ["ES256", "ES384", "EdDSA", "HS256", "HS384", "HS512", "RS384", "PS256", "none", "RS256 ", "rs256", ""] {
-        let header = format!(
-            r#"{{"typ":"JWT","alg":"{alg}","kid":"{PRIMARY_KID}"}}"#
-        );
+    for alg in [
+        "ES256", "ES384", "EdDSA", "HS256", "HS384", "HS512", "RS384", "PS256", "none", "RS256 ",
+        "rs256", "",
+    ] {
+        let header = format!(r#"{{"typ":"JWT","alg":"{alg}","kid":"{PRIMARY_KID}"}}"#);
         let payload = admin_claims.to_string();
         let signed = mint(&PRIMARY, PRIMARY_KID, &admin_claims);
         let signature = signed.rsplit('.').next().unwrap();
@@ -178,7 +180,8 @@ async fn pinned_a_flood_of_made_up_kids_delays_the_pickup_of_a_rotated_key_by_at
     );
     for n in 0..JWKS_UNKNOWN_KID_BURST {
         assert_eq!(
-            idp.verify_admin_role(&t(&format!("junk-{n}"), &ROGUE)).await,
+            idp.verify_admin_role(&t(&format!("junk-{n}"), &ROGUE))
+                .await,
             AdminVerdict::NotAdmin
         );
     }
@@ -197,7 +200,11 @@ async fn pinned_a_flood_of_made_up_kids_delays_the_pickup_of_a_rotated_key_by_at
         AdminVerdict::Unknown,
         "still inside the window"
     );
-    assert_eq!(ks.fetches(), fetched, "no call to the provider in the window");
+    assert_eq!(
+        ks.fetches(),
+        fetched,
+        "no call to the provider in the window"
+    );
     clock.advance(Duration::from_secs(3));
     assert_eq!(
         idp.verify_admin_role(&rotated).await,
@@ -338,7 +345,10 @@ async fn a_protocol_relative_location_to_another_host_is_not_followed_and_a_rela
     );
     let seen = provider.requests();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[1].header("authorization"), Some("Bearer qa-admin-bearer"));
+    assert_eq!(
+        seen[1].header("authorization"),
+        Some("Bearer qa-admin-bearer")
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------- compression
@@ -355,8 +365,9 @@ async fn no_call_asks_for_a_compressed_answer_and_none_is_inflated() {
         ],
         // the gzip magic and a stored block holding `{"access_token":"x"}`: valid JSON only after inflation
         body: vec![
-            0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0x03, 0x01, 0x14, 0x00, 0xeb, 0xff, b'{', b'"', b'a', b'c', b'c', b'e',
-            b's', b's', b'_', b't', b'o', b'k', b'e', b'n', b'"', b':', b'"', b'x', b'"', b'}', 0, 0, 0, 0, 0, 0, 0, 0,
+            0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0x03, 0x01, 0x14, 0x00, 0xeb, 0xff, b'{', b'"',
+            b'a', b'c', b'c', b'e', b's', b's', b'_', b't', b'o', b'k', b'e', b'n', b'"', b':',
+            b'"', b'x', b'"', b'}', 0, 0, 0, 0, 0, 0, 0, 0,
         ],
     })
     .await;
@@ -366,7 +377,11 @@ async fn no_call_asks_for_a_compressed_answer_and_none_is_inflated() {
         (err.step, err.kind),
         (IdentityStep::AdminToken, IdentityErrorKind::Unparsable)
     );
-    let _ = idp.exchange_token(&TokenGrant::RefreshToken { refresh_token: "r".into() }).await;
+    let _ = idp
+        .exchange_token(&TokenGrant::RefreshToken {
+            refresh_token: "r".into(),
+        })
+        .await;
     let _ = idp.userinfo("t").await;
     let _ = idp.verify_admin_role("a.b.c").await;
     let _ = idp.user_exists(&admin(), &IdentityUserId("u".into())).await;
@@ -405,9 +420,7 @@ async fn more_ids_are_one_segment_and_the_dot_names_are_the_only_refusals() {
     for (id, segment) in cases {
         let server = Server::start(|_| Reply::status(404)).await;
         let idp = identity(&server);
-        let result = idp
-            .user_exists(&admin(), &IdentityUserId(id.clone()))
-            .await;
+        let result = idp.user_exists(&admin(), &IdentityUserId(id.clone())).await;
         match segment {
             None => {
                 let err = result.expect_err("refused");
@@ -415,7 +428,9 @@ async fn more_ids_are_one_segment_and_the_dot_names_are_the_only_refusals() {
                 assert_eq!(server.count(), 0, "{id:?}: nothing was sent");
             }
             Some(segment) => {
-                let exists = result.unwrap_or_else(|e| panic!("{:?}: {e:?}", id.chars().take(20).collect::<String>()));
+                let exists = result.unwrap_or_else(|e| {
+                    panic!("{:?}: {e:?}", id.chars().take(20).collect::<String>())
+                });
                 assert!(!exists, "{id:?}: the 404 reads as not existing");
                 let path = server.only().path().to_string();
                 assert_eq!(path, format!("/admin/realms/vezha/users/{segment}"));

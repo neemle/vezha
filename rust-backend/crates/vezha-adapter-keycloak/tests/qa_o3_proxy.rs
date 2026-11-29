@@ -39,7 +39,13 @@ async fn child_probe() {
 fn run_child(proxy: &Server, extra: &[(&str, &str)]) {
     let mut command = Command::new(std::env::current_exe().expect("this binary"));
     command
-        .args(["--exact", "child_probe", "--nocapture", "--test-threads", "1"])
+        .args([
+            "--exact",
+            "child_probe",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
         .env(CHILD, "1")
         .env("HTTP_PROXY", proxy.origin())
         .env("http_proxy", proxy.origin())
