@@ -25,8 +25,7 @@ use crate::{
 
 fn red(run: impl FnOnce()) -> String {
     let caught = catch_unwind(AssertUnwindSafe(run))
-        .err()
-        .expect("the contract suite must turn red on this broken implementation");
+        .expect_err("the contract suite must turn red on this broken implementation");
     caught
         .downcast_ref::<String>()
         .cloned()
