@@ -380,6 +380,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_callers_that_queued_share_the_failure_even_with_no_hold_off_at_all() {
+        // window zero: the hold-off cannot be what keeps twenty callers to one attempt; the shared answer is
+        let gate = Arc::new(ConnectGate::new(limits(), Duration::ZERO));
+        let fake = Fake::new(true, Duration::from_millis(150));
+        let mut jobs = Vec::new();
+        for _ in 0..20 {
+            let (gate, fake) = (gate.clone(), fake.clone());
+            jobs.push(tokio::spawn(async move {
+                gate.run(CallerClass::Standard, in_secs(5), || fake.connect())
+                    .await
+            }));
+        }
+        let mut shared = 0;
+        for job in jobs {
+            if matches!(job.await.unwrap(), Err(GateError::Shared)) {
+                shared += 1;
+            }
+        }
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            shared, 19,
+            "every caller that queued behind the attempt got its failure"
+        );
+    }
+
+    #[tokio::test]
     async fn no_attempt_inside_the_window_and_the_first_caller_after_it_tries_for_everybody() {
         let (clock, now) = manual_clock();
         let gate = ConnectGate::with_clock(limits(), Duration::from_secs(3), clock);
@@ -485,6 +511,11 @@ mod tests {
                 .await
                 .is_ok()
         );
+        // and that success is evidence for the other class too: the database answers, its hold-off is gone
+        assert!(
+            !gate.holding_off_for(CallerClass::Unauthenticated),
+            "a success clears every hold-off"
+        );
         // and a standard-class failure holds everybody off
         slow.fail.store(true, Ordering::SeqCst);
         let (clock2, _) = manual_clock();
@@ -496,6 +527,46 @@ mod tests {
             gate2.holding_off_for(CallerClass::Unauthenticated)
                 && gate2.holding_off_for(CallerClass::Standard)
         );
+    }
+
+    #[tokio::test]
+    async fn a_caller_inside_the_window_is_refused_at_once_and_does_not_queue_behind_an_attempt_in_flight()
+     {
+        // the unauthenticated class is held off (a short-bound failure); a STANDARD attempt is in flight and holds the
+        // lock for 500 ms: the unauthenticated caller must not wait for it just to be refused
+        let l = GateLimits {
+            connect: Duration::from_secs(10),
+            standard: Duration::from_secs(5),
+            unauthenticated: Duration::from_millis(50),
+        };
+        let (clock, _now) = manual_clock();
+        let gate = Arc::new(ConnectGate::with_clock(l, Duration::from_secs(30), clock));
+        let slow = Fake::new(false, Duration::from_millis(500));
+        let short = TokioInstant::now() + l.limit_for(CallerClass::Unauthenticated);
+        let r = gate
+            .run(CallerClass::Unauthenticated, short, || slow.connect())
+            .await;
+        assert!(matches!(r, Err(GateError::TimedOut(_))), "{:?}", r.err());
+        assert!(gate.holding_off_for(CallerClass::Unauthenticated));
+        let in_flight = {
+            let (gate, slow) = (gate.clone(), slow.clone());
+            tokio::spawn(async move {
+                gate.run(CallerClass::Standard, in_secs(5), || slow.connect())
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await; // the standard attempt holds the lock
+        let started = Instant::now();
+        let r = gate
+            .run(CallerClass::Unauthenticated, in_secs(5), || slow.connect())
+            .await;
+        assert!(matches!(r, Err(GateError::HeldOff)), "{:?}", r.err());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "refused at once, not after the attempt in flight: {:?}",
+            started.elapsed()
+        );
+        assert!(in_flight.await.unwrap().is_ok());
     }
 
     #[test]
